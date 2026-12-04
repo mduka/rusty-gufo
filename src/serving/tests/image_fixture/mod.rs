@@ -27,11 +27,7 @@ impl ImageCodec for FakeCodec {
         if rgba.len() != width as usize * height as usize * 4 {
             return Err(Error::invalid("invalid PNG image"));
         }
-        Ok(Image {
-            width: width as i32,
-            height: height as i32,
-            rgba,
-        })
+        Ok(Image { width: width as i32, height: height as i32, rgba })
     }
 
     fn encode_png(&self, image: &Image) -> Result<Vec<u8>> {
@@ -48,19 +44,13 @@ pub fn image() -> Image {
     Image {
         width: 2,
         height: 2,
-        rgba: vec![
-            255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 127, 63, 21, 255,
-        ],
+        rgba: vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 127, 63, 21, 255],
     }
 }
 
 /// A uniform `width` x `height` image.
 pub fn sized(width: i32, height: i32) -> Image {
-    Image {
-        width,
-        height,
-        rgba: vec![128; width as usize * height as usize * 4],
-    }
+    Image { width, height, rgba: vec![128; width as usize * height as usize * 4] }
 }
 
 /// The base64 of `image` as [`FakeCodec`] encodes it.
@@ -117,10 +107,7 @@ pub fn edit_request(body: Vec<u8>) -> HttpRequest {
     HttpRequest {
         method: "POST".into(),
         path: "/v1/images/edits".into(),
-        headers: vec![(
-            "Content-Type".into(),
-            "multipart/form-data; boundary=\"boundary\"".into(),
-        )],
+        headers: vec![("Content-Type".into(), "multipart/form-data; boundary=\"boundary\"".into())],
         body,
         request_id: "r1".into(),
         ..HttpRequest::default()

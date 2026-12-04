@@ -92,13 +92,11 @@ fn elapsed(start: Instant) -> u64 {
 }
 
 fn add(a: usize, b: usize) -> Result<usize> {
-    a.checked_add(b)
-        .ok_or(Error::InvalidArgument("transfer size overflow"))
+    a.checked_add(b).ok_or(Error::InvalidArgument("transfer size overflow"))
 }
 
 fn multiply(a: usize, b: usize) -> Result<usize> {
-    a.checked_mul(b)
-        .ok_or(Error::InvalidArgument("transfer size overflow"))
+    a.checked_mul(b).ok_or(Error::InvalidArgument("transfer size overflow"))
 }
 
 fn check_stop(stop: &StopToken) -> Result<()> {
@@ -124,11 +122,7 @@ fn pause(stop: &StopToken, duration: Duration) {
 /// smaller staging budget can never restore a checkpoint of these
 /// components.
 pub fn minimum_staging_bytes(components: &[ComponentDescriptor]) -> usize {
-    components
-        .iter()
-        .filter(|d| d.kind.has_rows())
-        .map(|d| d.row_bytes)
-        .fold(1, usize::max)
+    components.iter().filter(|d| d.kind.has_rows()).map(|d| d.row_bytes).fold(1, usize::max)
 }
 
 /// Allocates committed host staging of the requested size (pinned when the
@@ -271,18 +265,14 @@ impl PersistenceSource {
         copy: SourceCopy,
     ) -> Result<Self> {
         if !charge.is_active() || alignment == 0 || !bytes.is_multiple_of(alignment as u64) {
-            return Err(Error::InvalidArgument(
-                "invalid committed persistence source",
-            ));
+            return Err(Error::InvalidArgument("invalid committed persistence source"));
         }
         let info = charge.info()?;
         if info.reserved
             || bytes > info.bytes as u64
             || (info.pool_backing && !info.assigned_backing)
         {
-            return Err(Error::InvalidArgument(
-                "persistence source does not own its allocation",
-            ));
+            return Err(Error::InvalidArgument("persistence source does not own its allocation"));
         }
         if !matches!(
             info.category,
@@ -290,9 +280,7 @@ impl PersistenceSource {
                 | ResourceCategory::PrivateState
                 | ResourceCategory::PrivateTail
         ) {
-            return Err(Error::InvalidArgument(
-                "persistence source is not committed payload",
-            ));
+            return Err(Error::InvalidArgument("persistence source is not committed payload"));
         }
         Ok(Self {
             reader: Reader::Committed(copy),
@@ -337,9 +325,7 @@ impl PersistenceSource {
             || !bytes.is_multiple_of(alignment as u64)
             || bytes > rows.bytes() as u64
         {
-            return Err(Error::InvalidArgument(
-                "invalid borrowed persistence source",
-            ));
+            return Err(Error::InvalidArgument("invalid borrowed persistence source"));
         }
         let reader = match read_live {
             Some(copy) if rows.source_view_bytes() as u64 >= bytes => Reader::Live(copy),
@@ -378,9 +364,7 @@ impl PersistenceSource {
             || first_byte > rows.bytes()
             || bytes > (rows.bytes() - first_byte) as u64
         {
-            return Err(Error::InvalidArgument(
-                "invalid observed persistence source",
-            ));
+            return Err(Error::InvalidArgument("invalid observed persistence source"));
         }
         Ok(Self {
             reader: Reader::Observed { first_byte, copy },
@@ -433,10 +417,8 @@ impl PersistenceSource {
             Reader::Backed => {
                 // Writes wait for preservation first; the owner refuses
                 // retired or still-live rows, so this never reads a slot.
-                let rows = self
-                    .rows
-                    .as_ref()
-                    .ok_or(Error::Logic("borrowed source without rows"))?;
+                let rows =
+                    self.rows.as_ref().ok_or(Error::Logic("borrowed source without rows"))?;
                 let owner = rows
                     .owner()?
                     .ok_or_else(|| Error::Runtime("borrowed persistence source retired".into()))?;
@@ -447,10 +429,8 @@ impl PersistenceSource {
                 // Preserved rows are read from their backing, the others from
                 // the slot. Either way the pin keeps the bytes until the copy
                 // completes.
-                let rows = self
-                    .rows
-                    .as_ref()
-                    .ok_or(Error::Logic("borrowed source without rows"))?;
+                let rows =
+                    self.rows.as_ref().ok_or(Error::Logic("borrowed source without rows"))?;
                 let pin = rows.pin(&StopToken::none())?;
                 let source = pin
                     .bytes()
@@ -461,29 +441,21 @@ impl PersistenceSource {
                     return Ok(Completion::succeeded());
                 }
                 let completion = copy(&source, destination, stream)?;
-                Ok(Completion::new(Box::new(PinnedRowSignal {
-                    completion,
-                    _pin: pin,
-                })))
+                Ok(Completion::new(Box::new(PinnedRowSignal { completion, _pin: pin })))
             }
             Reader::Observed { first_byte, copy } => {
                 if offset > self.bytes || destination.len() as u64 > self.bytes - offset {
                     return Err(Error::InvalidArgument("invalid observed persistence piece"));
                 }
-                let rows = self
-                    .rows
-                    .as_ref()
-                    .ok_or(Error::Logic("observed source without rows"))?;
+                let rows =
+                    self.rows.as_ref().ok_or(Error::Logic("observed source without rows"))?;
                 let pin = rows.pin(&StopToken::none())?;
                 let source = pin
                     .bytes()
                     .ok_or(Error::Logic("pinned rows have no readable view"))?
                     .sub(first_byte + start, destination.len())?;
                 let completion = copy(&source, destination, stream)?;
-                Ok(Completion::new(Box::new(PinnedRowSignal {
-                    completion,
-                    _pin: pin,
-                })))
+                Ok(Completion::new(Box::new(PinnedRowSignal { completion, _pin: pin })))
             }
         }
     }
@@ -552,10 +524,7 @@ impl Prefetcher {
             offsets.push(offsets.last().copied().unwrap_or(0) + item.payload.bytes);
         }
         Self {
-            state: Mutex::new(PrefetchState {
-                cursor: PrefetchCursor::default(),
-                stopped: false,
-            }),
+            state: Mutex::new(PrefetchState { cursor: PrefetchCursor::default(), stopped: false }),
             wake: Condvar::new(),
             offsets,
         }
@@ -583,10 +552,7 @@ impl Prefetcher {
                     if state.cursor.ready(&self.offsets, PREFETCH_WINDOW_BYTES) {
                         break state.cursor.take();
                     }
-                    state = self
-                        .wake
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    state = self.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
                 }
             };
             let item = &items[index];
@@ -630,10 +596,7 @@ impl Drop for StagingGuard<'_> {
 
 impl StagingLock {
     fn new() -> Self {
-        Self {
-            busy: Mutex::new(false),
-            released: Condvar::new(),
-        }
+        Self { busy: Mutex::new(false), released: Condvar::new() }
     }
 
     /// Waits for staging, polling `stop` every 2 ms.
@@ -688,14 +651,7 @@ impl StreamedStore {
         allocator: StagingAllocator,
         lease: StreamLease,
     ) -> Result<Self> {
-        Self::with_pieces(
-            ledger,
-            disk,
-            staging_bytes,
-            DISK_STAGING_PIECE_BYTES,
-            allocator,
-            lease,
-        )
+        Self::with_pieces(ledger, disk, staging_bytes, DISK_STAGING_PIECE_BYTES, allocator, lease)
     }
 
     /// Restores divide `staging_bytes` into pieces of `piece_bytes` (see
@@ -708,9 +664,8 @@ impl StreamedStore {
         allocator: StagingAllocator,
         lease: StreamLease,
     ) -> Result<Self> {
-        let metadata = ledger
-            .reserve(ResourceCategory::Metadata, std::mem::size_of::<Self>())?
-            .convert()?;
+        let metadata =
+            ledger.reserve(ResourceCategory::Metadata, std::mem::size_of::<Self>())?.convert()?;
         if staging_bytes == 0 || piece_bytes == 0 {
             return Err(Error::InvalidArgument("invalid streaming configuration"));
         }
@@ -719,9 +674,7 @@ impl StreamedStore {
         // The allocation drops before its admission on failure.
         let staging = allocator(staging_bytes)?;
         if staging.len() != staging_bytes || !staging.is_host() {
-            return Err(Error::InvalidArgument(
-                "staging allocator returned wrong capacity",
-            ));
+            return Err(Error::InvalidArgument("staging allocator returned wrong capacity"));
         }
         let staging_charge = admission.convert()?;
         Ok(Self {
@@ -775,9 +728,7 @@ impl StreamedStore {
     ) -> Result<Box<dyn Stream>> {
         let start = Instant::now();
         // A busy stream class falls back to the shared pool rather than wait.
-        let stream = preferred
-            .and_then(|lease| lease())
-            .or_else(|| (self.lease)());
+        let stream = preferred.and_then(|lease| lease()).or_else(|| (self.lease)());
         timing.stream_acquire_ns += elapsed(start);
         stream.ok_or(Error::Exhausted)
     }
@@ -811,9 +762,7 @@ impl StreamedStore {
                     return Err(Error::Runtime("borrowed persistence source retired".into()));
                 }
                 if rows.preservation_failed() {
-                    return Err(Error::Runtime(
-                        "borrowed persistence source spill failed".into(),
-                    ));
+                    return Err(Error::Runtime("borrowed persistence source spill failed".into()));
                 }
                 if rows.location().is_none() {
                     break;
@@ -825,11 +774,7 @@ impl StreamedStore {
         let start = Instant::now();
         let observed = Mutex::new(TransferTiming::default());
         let result = self.publish(file, manifest, sources, &observed, start, stop, model_idle);
-        timing.accumulate(
-            &observed
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        timing.accumulate(&observed.into_inner().unwrap_or_else(PoisonError::into_inner));
         result
     }
 
@@ -894,10 +839,7 @@ impl StreamedStore {
         let release = || {
             lock(&piece).take();
         };
-        let access = DiskStagingAccess {
-            acquire: &acquire,
-            release: &release,
-        };
+        let access = DiskStagingAccess { acquire: &acquire, release: &release };
         let staging = &self.staging;
         let mut writes: Vec<DiskWriteSource<'_>> = Vec::with_capacity(sources.len());
         for source in sources.iter() {
@@ -911,10 +853,7 @@ impl StreamedStore {
                     let result = (|| {
                         let mut stream = self.stream(&mut costs, self.write_lease.as_ref())?;
                         let destination = staging.sub(0, piece.len())?;
-                        settle(
-                            source.read(offset, &destination, stream.as_mut())?,
-                            &mut costs,
-                        )?;
+                        settle(source.read(offset, &destination, stream.as_mut())?, &mut costs)?;
                         destination.copy_to(piece)?;
                         check_stop(stop)?;
                         costs.bytes += piece.len() as u64;
@@ -1050,18 +989,12 @@ impl StreamedStore {
         }
         let _metadata = self.ledger.reserve(
             ResourceCategory::Metadata,
-            multiply(
-                manifest.components.len(),
-                std::mem::size_of::<ComponentPosition>(),
-            )?,
+            multiply(manifest.components.len(), std::mem::size_of::<ComponentPosition>())?,
         )?;
         let mut positions = Vec::with_capacity(manifest.components.len());
         for c in &manifest.components {
-            let matches = adapter
-                .components()
-                .iter()
-                .find(|d| d.id == c.descriptor.id)
-                .is_some_and(|d| {
+            let matches =
+                adapter.components().iter().find(|d| d.id == c.descriptor.id).is_some_and(|d| {
                     d.layout_version == c.descriptor.layout_version
                         && d.kind == c.descriptor.kind
                         && d.row_bytes == c.descriptor.row_bytes
@@ -1071,9 +1004,7 @@ impl StreamedStore {
                         && !(d.kind.has_rows() && d.row_bytes > self.staging.len())
                 });
             if !matches {
-                return Err(Error::InvalidArgument(
-                    "checkpoint component layout mismatch",
-                ));
+                return Err(Error::InvalidArgument("checkpoint component layout mismatch"));
             }
             positions.push(c.position);
         }
@@ -1081,18 +1012,13 @@ impl StreamedStore {
         adapter.begin_restore(slot, &positions)?;
         let mut items = Vec::new();
         for c in &manifest.components {
-            items.extend(c.chunks.iter().map(|payload| PrefetchItem {
-                private_file: false,
-                payload,
-            }));
-            items.extend(c.tail.iter().map(|payload| PrefetchItem {
-                private_file: true,
-                payload,
-            }));
-            items.extend(c.private_state.iter().map(|payload| PrefetchItem {
-                private_file: true,
-                payload,
-            }));
+            items.extend(
+                c.chunks.iter().map(|payload| PrefetchItem { private_file: false, payload }),
+            );
+            items.extend(c.tail.iter().map(|payload| PrefetchItem { private_file: true, payload }));
+            items.extend(
+                c.private_state.iter().map(|payload| PrefetchItem { private_file: true, payload }),
+            );
         }
         let prefetch = Prefetcher::new(&items);
         // Plan the copies first, exactly as one staging piece would gather
@@ -1171,9 +1097,7 @@ impl StreamedStore {
         }
         check_stop(stop)?;
         if !adapter.validate(slot, &positions)? {
-            return Err(Error::Runtime(
-                "checkpoint position validation failed".into(),
-            ));
+            return Err(Error::Runtime("checkpoint position validation failed".into()));
         }
         Ok(())
     }
@@ -1209,18 +1133,10 @@ struct StagingPieces {
 impl StagingPieces {
     fn divide(staging: usize, piece: usize, components: &[ComponentDescriptor]) -> Self {
         if staging < piece.saturating_mul(2) || minimum_staging_bytes(components) > piece {
-            return Self {
-                bytes: staging,
-                lanes: 1,
-                readers: 0,
-            };
+            return Self { bytes: staging, lanes: 1, readers: 0 };
         }
         let lanes = staging / piece;
-        Self {
-            bytes: piece,
-            lanes,
-            readers: lanes.min(DISK_RESTORE_READERS),
-        }
+        Self { bytes: piece, lanes, readers: lanes.min(DISK_RESTORE_READERS) }
     }
 
     /// The staging piece unit `unit` is read into.
@@ -1262,10 +1178,7 @@ struct RestorePlan<'m> {
 
 impl<'m> RestorePlan<'m> {
     fn new(manifest: &'m DiskManifest, pieces: &StagingPieces) -> Self {
-        let mut plan = Self {
-            items: Vec::new(),
-            units: Vec::new(),
-        };
+        let mut plan = Self { items: Vec::new(), units: Vec::new() };
         let mut prefetch = 0;
         for (ci, c) in manifest.components.iter().enumerate() {
             let mut first = first_chunk_row(&c.descriptor, c.position.valid_rows);
@@ -1300,28 +1213,16 @@ impl<'m> RestorePlan<'m> {
                         });
                         plan.items.len() - 1
                     });
-                    plan.items[item].files.push(PlanFile {
-                        private_file,
-                        payload,
-                        prefetch,
-                    });
+                    plan.items[item].files.push(PlanFile { private_file, payload, prefetch });
                     let unit = plan.items[item].unit;
                     plan.units[unit].bytes += payload.bytes as usize;
                     if plan.units[unit].bytes == capacity {
                         open = None;
                     }
                 } else {
-                    let piece = if private_state {
-                        pieces.bytes
-                    } else {
-                        capacity
-                    };
+                    let piece = if private_state { pieces.bytes } else { capacity };
                     plan.items.push(PlanItem {
-                        files: vec![PlanFile {
-                            private_file,
-                            payload,
-                            prefetch,
-                        }],
+                        files: vec![PlanFile { private_file, payload, prefetch }],
                         unit: plan.units.len(),
                         capacity: piece,
                         pieces: true,
@@ -1406,10 +1307,8 @@ impl RestorePipeline {
     }
 
     fn observe(&self, costs: &DiskReadStats) {
-        self.filesystem_ns
-            .fetch_add(costs.filesystem_ns, Ordering::Relaxed);
-        self.checksum_ns
-            .fetch_add(costs.checksum_ns, Ordering::Relaxed);
+        self.filesystem_ns.fetch_add(costs.filesystem_ns, Ordering::Relaxed);
+        self.checksum_ns.fetch_add(costs.checksum_ns, Ordering::Relaxed);
     }
 
     fn fail(&self, error: Error) {
@@ -1457,10 +1356,7 @@ impl RestorePipeline {
         let mut state = lock(&self.state);
         let lane = unit % state.next_lane.len();
         while !state.abort && state.next_lane[lane] != unit {
-            state = self
-                .wake
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = self.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         if state.abort {
             return Err(Error::Cancelled("cache transfer cancelled"));
@@ -1625,18 +1521,12 @@ impl<A: Adapter + ?Sized> RestoreCopies<'_, A> {
         let unit = &self.plan.units[index];
         let c = &self.manifest.components[unit.component];
         let d = &c.descriptor;
-        let source = self
-            .pieces
-            .lane(&self.store.staging, index)?
-            .prefix(unit.bytes)?;
-        let mut stream = self
-            .store
-            .stream(self.timing, self.store.restore_lease.as_ref())?;
+        let source = self.pieces.lane(&self.store.staging, index)?.prefix(unit.bytes)?;
+        let mut stream = self.store.stream(self.timing, self.store.restore_lease.as_ref())?;
         let completion = if unit.private_state {
             let at = usize::try_from(unit.offset)
                 .map_err(|_| Error::InvalidArgument("invalid payload piece"))?;
-            self.adapter
-                .load_private_piece(self.slot, d.id, at, &source, stream.as_mut())?
+            self.adapter.load_private_piece(self.slot, d.id, at, &source, stream.as_mut())?
         } else {
             let row_bytes = d.row_bytes as u64;
             self.adapter.copy_rows_in(
@@ -1744,22 +1634,10 @@ impl<A: Adapter + ?Sized> ReadSide for RestoreCopies<'_, A> {
 
 fn manifest_capacity(manifest: &DiskManifest) -> Result<usize> {
     let mut bytes = add(std::mem::size_of::<DiskManifest>(), manifest.input.len())?;
-    bytes = add(
-        bytes,
-        multiply(manifest.tokens.len(), std::mem::size_of::<Token>())?,
-    )?;
-    bytes = add(
-        bytes,
-        multiply(
-            manifest.components.len(),
-            std::mem::size_of::<DiskComponent>(),
-        )?,
-    )?;
+    bytes = add(bytes, multiply(manifest.tokens.len(), std::mem::size_of::<Token>())?)?;
+    bytes = add(bytes, multiply(manifest.components.len(), std::mem::size_of::<DiskComponent>())?)?;
     for component in &manifest.components {
-        bytes = add(
-            bytes,
-            multiply(component.chunks.len(), std::mem::size_of::<DiskPayload>())?,
-        )?;
+        bytes = add(bytes, multiply(component.chunks.len(), std::mem::size_of::<DiskPayload>())?)?;
     }
     Ok(bytes)
 }
@@ -1952,10 +1830,7 @@ fn choose_replaced(
         // Keep the first pending boundary until its write starts. A busy
         // writer may belong to another conversation; replacing this anchor
         // would leave only a deep checkpoint after shutdown.
-        state
-            .active
-            .as_ref()
-            .is_some_and(|active| extends(&other.manifest, active))
+        state.active.as_ref().is_some_and(|active| extends(&other.manifest, active))
             || (0..pending.len()).any(|j| {
                 j != i
                     && present(chosen, j)
@@ -2000,14 +1875,11 @@ fn choose_replaced(
             }
             // Generated jobs go first, then the oldest.
             let other_generated = is_generated(&other.manifest);
-            let better = replacement
-                .and_then(|r| pending[r].as_deref())
-                .is_none_or(|current| {
-                    let current_generated = is_generated(&current.manifest);
-                    (other_generated && !current_generated)
-                        || (other_generated == current_generated
-                            && other.submitted < current.submitted)
-                });
+            let better = replacement.and_then(|r| pending[r].as_deref()).is_none_or(|current| {
+                let current_generated = is_generated(&current.manifest);
+                (other_generated && !current_generated)
+                    || (other_generated == current_generated && other.submitted < current.submitted)
+            });
             if better {
                 replacement = Some(i);
             }
@@ -2050,10 +1922,7 @@ impl QueueShared {
             let mut job = {
                 let mut state = lock(&self.state);
                 while !state.stopped && state.stats.pending == 0 {
-                    state = self
-                        .wake
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    state = self.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
                 }
                 if state.stopped {
                     return;
@@ -2186,11 +2055,7 @@ impl PersistenceQueue {
                 .spawn(move || shared.run())
                 .map_err(Error::Io)?
         };
-        Ok(Self {
-            shared,
-            worker: Mutex::new(Some(worker)),
-            _metadata: metadata,
-        })
+        Ok(Self { shared, worker: Mutex::new(Some(worker)), _metadata: metadata })
     }
 
     /// Queues `job` without waiting. False when stopped, coalesced into an
@@ -2201,27 +2066,15 @@ impl PersistenceQueue {
             state.stats.skipped += 1;
             return false;
         }
-        let duplicate = state
-            .active
-            .as_ref()
-            .is_some_and(|active| same_job(active, &job.manifest))
-            || state
-                .pending
-                .iter()
-                .flatten()
-                .any(|other| same_job(&other.manifest, &job.manifest));
+        let duplicate = state.active.as_ref().is_some_and(|active| same_job(active, &job.manifest))
+            || state.pending.iter().flatten().any(|other| same_job(&other.manifest, &job.manifest));
         if duplicate {
             state.stats.coalesced += 1;
             return false;
         }
         let mut slot = state.pending.iter().position(Option::is_none);
         let mut chosen = std::mem::take(&mut state.chosen);
-        let plan = choose_replaced(
-            &state,
-            &mut chosen,
-            &job,
-            self.shared.config.max_pinned_bytes,
-        );
+        let plan = choose_replaced(&state, &mut chosen, &job, self.shared.config.max_pinned_bytes);
         let Some((replacement, redundant)) = plan else {
             state.chosen = chosen;
             state.stats.skipped += 1;
@@ -2248,13 +2101,10 @@ impl PersistenceQueue {
         if replacement.is_some() {
             slot = replacement;
         }
-        let pinned = next
-            .sources
-            .iter_mut()
-            .try_for_each(|source| -> Result<()> {
-                source.held_pin = source.pin_persistence()?;
-                Ok(())
-            });
+        let pinned = next.sources.iter_mut().try_for_each(|source| -> Result<()> {
+            source.held_pin = source.pin_persistence()?;
+            Ok(())
+        });
         let accepted = match (pinned, slot) {
             (Ok(()), Some(slot)) => {
                 state.sequence += 1;
@@ -2291,10 +2141,10 @@ impl PersistenceQueue {
     pub fn discard_pending(&self, id: CheckpointId) -> bool {
         let discarded = {
             let mut state = lock(&self.shared.state);
-            let found = state.pending.iter().position(|job| {
-                job.as_ref()
-                    .is_some_and(|job| job.manifest.checkpoint == id)
-            });
+            let found = state
+                .pending
+                .iter()
+                .position(|job| job.as_ref().is_some_and(|job| job.manifest.checkpoint == id));
             let Some(found) = found else {
                 return false;
             };
@@ -2319,11 +2169,7 @@ impl PersistenceQueue {
     pub fn drain(&self) {
         let mut state = lock(&self.shared.state);
         while state.stats.pending != 0 || state.discard_callbacks != 0 {
-            state = self
-                .shared
-                .wake
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = self.shared.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     }
 

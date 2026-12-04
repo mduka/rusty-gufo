@@ -84,16 +84,10 @@ pub(crate) fn verify_batch(
 ) -> Result<(), LaunchError> {
     let vocab = f.weights.config.vocab_size as usize;
     // One session may verify a wide chain; batched sessions keep eight rows.
-    let max_rows = if items.len() == 1 {
-        MAX_WIDE_VERIFY_ROWS
-    } else {
-        MAX_VERIFY_ROWS
-    };
+    let max_rows = if items.len() == 1 { MAX_WIDE_VERIFY_ROWS } else { MAX_VERIFY_ROWS };
     if items.is_empty()
         || items.len() > MAX_VERIFY_ROWS
-        || items
-            .iter()
-            .any(|item| item.rows == 0 || item.rows > max_rows)
+        || items.iter().any(|item| item.rows == 0 || item.rows > max_rows)
     {
         return Err(invalid(
             "items",
@@ -103,14 +97,8 @@ pub(crate) fn verify_batch(
     for item in items.iter_mut() {
         item.buffers.recurrent.begin_write();
     }
-    if items
-        .iter()
-        .any(|item| item.buffers.verification_logits.is_none())
-    {
-        return Err(invalid(
-            "verification_logits",
-            "every session holds its logits rows",
-        ));
+    if items.iter().any(|item| item.buffers.verification_logits.is_none()) {
+        return Err(invalid("verification_logits", "every session holds its logits rows"));
     }
     let offsets: Vec<usize> = items
         .iter()
@@ -133,29 +121,15 @@ pub(crate) fn verify_batch(
     } else {
         x.verification_logits.take()
     };
-    let mut buffer = taken.ok_or(invalid(
-        "verification_logits",
-        "allocated before the first verification",
-    ))?;
+    let mut buffer =
+        taken.ok_or(invalid("verification_logits", "allocated before the first verification"))?;
     let features = taps.len() * f.weights.config.hidden_size as usize;
     let logits_len = if reuse_gate { 0 } else { n * vocab };
     let needed = logits_len.max(if capture_hidden { n * features } else { 0 });
     let result = if buffer.len() < needed {
-        Err(invalid(
-            "verification_logits",
-            "holds the rows and features of the verification",
-        ))
+        Err(invalid("verification_logits", "holds the rows and features of the verification"))
     } else {
-        run(
-            f,
-            x,
-            &mut buffer,
-            items,
-            &offsets,
-            taps,
-            capture_hidden,
-            reuse_gate,
-        )
+        run(f, x, &mut buffer, items, &offsets, taps, capture_hidden, reuse_gate)
     };
     if single {
         items[0].buffers.verification_logits = Some(buffer);
@@ -202,8 +176,7 @@ fn run(
     for (item, &offset) in items.iter().zip(offsets) {
         item.buffers.vision.inject(
             s,
-            x.hidden
-                .slice_mut(offset * hidden..(offset + item.rows) * hidden),
+            x.hidden.slice_mut(offset * hidden..(offset + item.rows) * hidden),
             item.position,
             item.rows as u32,
             hidden as u32,
@@ -320,24 +293,8 @@ fn run(
             }
             Mixer::Recurrent(r) => {
                 let input = x.normed.slice(0..n * hidden);
-                project(
-                    s,
-                    &r.qkv,
-                    input,
-                    x.ssm_qkv.slice_mut(0..n * qkv),
-                    n,
-                    qkv,
-                    hidden,
-                )?;
-                project(
-                    s,
-                    &r.gate,
-                    input,
-                    x.ssm_gate.slice_mut(0..n * inner),
-                    n,
-                    inner,
-                    hidden,
-                )?;
+                project(s, &r.qkv, input, x.ssm_qkv.slice_mut(0..n * qkv), n, qkv, hidden)?;
+                project(s, &r.gate, input, x.ssm_gate.slice_mut(0..n * inner), n, inner, hidden)?;
                 let (packed_controls, stride) = ssm_controls(s, x, r, n, rank, hidden)?;
                 if items.len() > 1 {
                     // One launch pair over every item's state and rows
@@ -578,10 +535,7 @@ fn run(
             )?;
         } else if capture_hidden && let Some(host) = item.hidden.as_deref_mut() {
             host.resize(rows * hidden, 0.0);
-            s.download(
-                x.hidden.slice(offset * hidden..(offset + rows) * hidden),
-                host,
-            )?;
+            s.download(x.hidden.slice(offset * hidden..(offset + rows) * hidden), host)?;
         }
     }
     k::batched_rms_norm(
@@ -598,15 +552,7 @@ fn run(
     } else {
         feature_buffer.slice_mut(0..n * vocab)
     };
-    project(
-        s,
-        &w.output,
-        x.normed.slice(0..n * hidden),
-        logits,
-        n,
-        vocab,
-        hidden,
-    )?;
+    project(s, &w.output, x.normed.slice(0..n * hidden), logits, n, vocab, hidden)?;
     let logits = if reuse_gate {
         x.ffn_gate.slice(0..n * vocab)
     } else {
@@ -655,15 +601,7 @@ pub(crate) fn ssm_controls(
         .then(|| r.alpha.join(&r.beta))
         .flatten();
     if let Some(controls) = &packed {
-        project(
-            s,
-            controls,
-            input,
-            x.packed.slice_mut(0..n * 2 * rank),
-            n,
-            2 * rank,
-            hidden,
-        )?;
+        project(s, controls, input, x.packed.slice_mut(0..n * 2 * rank), n, 2 * rank, hidden)?;
         return Ok((true, 2 * rank));
     }
     // Single-token decode computes the controls in its fused input
@@ -685,23 +623,7 @@ pub(crate) fn ssm_controls(
     {
         return Ok((false, rank));
     }
-    project(
-        s,
-        &r.alpha,
-        input,
-        x.alpha.slice_mut(0..n * rank),
-        n,
-        rank,
-        hidden,
-    )?;
-    project(
-        s,
-        &r.beta,
-        input,
-        x.beta.slice_mut(0..n * rank),
-        n,
-        rank,
-        hidden,
-    )?;
+    project(s, &r.alpha, input, x.alpha.slice_mut(0..n * rank), n, rank, hidden)?;
+    project(s, &r.beta, input, x.beta.slice_mut(0..n * rank), n, rank, hidden)?;
     Ok((false, rank))
 }

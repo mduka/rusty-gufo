@@ -73,11 +73,7 @@ where
     let Some(value) = body.find(field).filter(|v| !(nullable && v.is_null())) else {
         return Ok(());
     };
-    let number = if value.is_number() {
-        value.as_double(0.0)
-    } else {
-        0.0
-    };
+    let number = if value.is_number() { value.as_double(0.0) } else { 0.0 };
     let invalid = || SamplingRequestError {
         message: format!("'{field}' must be an integer between {minimum} and {maximum}"),
         code: error_code(field),
@@ -181,17 +177,13 @@ fn check_neutral_llama_samplers(body: &Value) -> Result<(), SamplingRequestError
     sampler_window(body, "dry_allowed_length", &mut error);
     let dry_penalty_last_n = sampler_window(body, "dry_penalty_last_n", &mut error);
     if error.is_none()
-        && let Some(breakers) = body
-            .find("dry_sequence_breakers")
-            .filter(|breakers| !breakers.is_null())
+        && let Some(breakers) =
+            body.find("dry_sequence_breakers").filter(|breakers| !breakers.is_null())
         && !(breakers.is_array()
             && !breakers.is_empty()
             && breakers.items().iter().all(Value::is_string))
     {
-        error = Some(invalid_sampling(
-            "dry_sequence_breakers",
-            "a nonempty array of strings",
-        ));
+        error = Some(invalid_sampling("dry_sequence_breakers", "a nonempty array of strings"));
     }
     if let Some(error) = error {
         return Err(error);
@@ -285,35 +277,11 @@ pub fn parse_sampling_config(
     read_integer(body, "top_k", 0, i32::MAX as u64, &mut output.top_k)?;
     read_float(body, "top_p", &mut output.top_p, true)?;
     read_float(body, "min_p", &mut output.min_p, false)?;
-    read_integer(
-        body,
-        "min_keep",
-        0,
-        MAX_SAMPLING_WINDOW as u64,
-        &mut output.min_keep,
-    )?;
-    read_integer_or_null(
-        body,
-        "seed",
-        -1,
-        MAX_EXACT_JSON_INTEGER as u64,
-        &mut output.seed,
-        true,
-    )?;
+    read_integer(body, "min_keep", 0, MAX_SAMPLING_WINDOW as u64, &mut output.min_keep)?;
+    read_integer_or_null(body, "seed", -1, MAX_EXACT_JSON_INTEGER as u64, &mut output.seed, true)?;
     read_float(body, "repeat_penalty", &mut output.repeat_penalty, false)?;
-    read_integer(
-        body,
-        "repeat_last_n",
-        0,
-        MAX_SAMPLING_WINDOW as u64,
-        &mut output.repeat_last_n,
-    )?;
-    read_float(
-        body,
-        "frequency_penalty",
-        &mut output.frequency_penalty,
-        true,
-    )?;
+    read_integer(body, "repeat_last_n", 0, MAX_SAMPLING_WINDOW as u64, &mut output.repeat_last_n)?;
+    read_float(body, "frequency_penalty", &mut output.frequency_penalty, true)?;
     read_float(body, "presence_penalty", &mut output.presence_penalty, true)?;
     output.validate().map_err(|error| SamplingRequestError {
         message: error.message().to_owned(),

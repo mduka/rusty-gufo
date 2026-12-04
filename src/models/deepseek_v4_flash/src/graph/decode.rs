@@ -35,10 +35,7 @@ pub(crate) fn matmul_plain(
     x: &impl Input,
     n_tok: u64,
 ) -> Result<()> {
-    let w = gufo_deepseek_v4_flash_kernels::Weight {
-        model,
-        offset: weight.offset,
-    };
+    let w = gufo_deepseek_v4_flash_kernels::Weight { model, offset: weight.offset };
     match weight.ty {
         tensor_type::F16 => b.matmul_f16(out, w, in_dim, out_dim, x, n_tok),
         tensor_type::F32 => b.matmul_f32(out, w, in_dim, out_dim, x, n_tok),
@@ -58,10 +55,7 @@ pub(crate) fn routed_experts(
     layer: &LayerWeights,
     model: gufo_deepseek_v4_flash_kernels::Model,
 ) -> RoutedExperts {
-    let w = |t: &TensorInfo| gufo_deepseek_v4_flash_kernels::Weight {
-        model,
-        offset: t.offset,
-    };
+    let w = |t: &TensorInfo| gufo_deepseek_v4_flash_kernels::Weight { model, offset: t.offset };
     RoutedExperts {
         gate: w(&layer.ffn_gate_exps),
         up: w(&layer.ffn_up_exps),
@@ -80,10 +74,7 @@ pub(crate) fn check_strides(layer: &LayerWeights) {
         routed_experts(layer, gufo_deepseek_v4_flash_kernels::Model::Target)
             .strides()
             .map(|s| (s.0, s.2)),
-        Some((
-            routed_row_bytes(&layer.ffn_gate_exps),
-            routed_row_bytes(&layer.ffn_down_exps)
-        ))
+        Some((routed_row_bytes(&layer.ffn_gate_exps), routed_row_bytes(&layer.ffn_down_exps)))
     );
 }
 
@@ -93,33 +84,22 @@ pub(crate) fn compressor(
     norm: &Option<TensorInfo>,
 ) -> Result<CompressorWeights> {
     match (ape, norm) {
-        (Some(ape), Some(norm)) => Ok(CompressorWeights {
-            ape: w(ape),
-            norm: w(norm),
-        }),
-        _ => Err(Error {
-            op: "compressor weights",
-        }),
+        (Some(ape), Some(norm)) => Ok(CompressorWeights { ape: w(ape), norm: w(norm) }),
+        _ => Err(Error { op: "compressor weights" }),
     }
 }
 
 /// A compressed layer's optional tensor, present by the layout checks.
 pub(crate) fn present(t: &Option<TensorInfo>) -> Result<&TensorInfo> {
-    t.as_ref().ok_or(Error {
-        op: "compressed layer weights",
-    })
+    t.as_ref().ok_or(Error { op: "compressed layer weights" })
 }
 
 pub(crate) fn cached(t: &Option<DeviceTensor>) -> Result<&DeviceTensor> {
-    t.as_ref().ok_or(Error {
-        op: "compressed layer cache",
-    })
+    t.as_ref().ok_or(Error { op: "compressed layer cache" })
 }
 
 pub(crate) fn cached_mut(t: &mut Option<DeviceTensor>) -> Result<&mut DeviceTensor> {
-    t.as_mut().ok_or(Error {
-        op: "compressed layer cache",
-    })
+    t.as_mut().ok_or(Error { op: "compressed layer cache" })
 }
 
 /// `1 / sqrt(indexer head dim * indexer heads)`, as C++ computes it in
@@ -135,17 +115,13 @@ impl LayerCache {
     pub(crate) fn quantize_comp_row(&mut self, b: &Backend, row: u32) -> Result<()> {
         let hd = u64::from(N_HEAD_DIM);
         let comp = cached_mut(&mut self.attn_comp)?;
-        let mut row_view = comp
-            .view_mut(u64::from(row) * hd * F32, hd * F32)
-            .ok_or(Error { op: "comp row" })?;
+        let mut row_view =
+            comp.view_mut(u64::from(row) * hd * F32, hd * F32).ok_or(Error { op: "comp row" })?;
         match &mut self.attn_comp_f16 {
             Some(mirror) => {
-                let mut mirror_row =
-                    mirror
-                        .view_mut(u64::from(row) * hd * 2, hd * 2)
-                        .ok_or(Error {
-                            op: "comp mirror row",
-                        })?;
+                let mut mirror_row = mirror
+                    .view_mut(u64::from(row) * hd * 2, hd * 2)
+                    .ok_or(Error { op: "comp mirror row" })?;
                 // in place
                 b.fp8_kv_quantize_mirror_f16(&mut row_view, &mut mirror_row, 1, N_HEAD_DIM, N_ROT)
             }
@@ -431,14 +407,7 @@ impl Graph {
             // in place
             b.rope_tail(&mut rows.kv, 1, N_HEAD_KV, N_HEAD_DIM, false, rope)?;
             // in place, then stored
-            b.kv_fp8_store_raw(
-                &mut rows.kv,
-                &mut cache.raw,
-                raw_cap,
-                raw_row,
-                N_HEAD_DIM,
-                N_ROT,
-            )?;
+            b.kv_fp8_store_raw(&mut rows.kv, &mut cache.raw, raw_cap, raw_row, N_HEAD_DIM, N_ROT)?;
         }
 
         let mut n_comp = 0;
@@ -448,9 +417,7 @@ impl Graph {
             let comp_width = coff * N_HEAD_DIM;
             if emit && cache.n_comp >= cache.comp_cap {
                 eprintln!("ds4: ROCm graph compressed KV cache capacity exceeded at layer {il}");
-                return Err(Error {
-                    op: "compressed capacity",
-                });
+                return Err(Error { op: "compressed capacity" });
             }
             if decode {
                 b.matmul_f16_pair(
@@ -469,9 +436,7 @@ impl Graph {
                         eprintln!(
                             "ds4: ROCm graph indexer compressed KV cache capacity exceeded at layer {il}"
                         );
-                        return Err(Error {
-                            op: "indexer capacity",
-                        });
+                        return Err(Error { op: "indexer capacity" });
                     }
                     b.matmul_f16_pair(
                         &mut d.index_kv_cur,
@@ -566,9 +531,7 @@ impl Graph {
                         eprintln!(
                             "ds4: ROCm graph indexer compressed KV cache capacity exceeded at layer {il}"
                         );
-                        return Err(Error {
-                            op: "indexer capacity",
-                        });
+                        return Err(Error { op: "indexer capacity" });
                     }
                     b.matmul_f16_pair(
                         &mut d.comp_kv_cur,
@@ -588,10 +551,7 @@ impl Graph {
                         cached_mut(&mut cache.index_state_kv)?,
                         cached_mut(&mut cache.index_state_score)?,
                         cached_mut(&mut cache.index_comp)?,
-                        compressor(
-                            &layer.indexer_compressor_ape,
-                            &layer.indexer_compressor_norm,
-                        )?,
+                        compressor(&layer.indexer_compressor_ape, &layer.indexer_compressor_norm)?,
                         N_INDEXER_HEAD_DIM,
                         r,
                         pos,
@@ -697,11 +657,8 @@ impl Graph {
                 N_HEAD_DIM,
             )?;
         } else {
-            let comp = if n_comp != 0 {
-                Some(cached(&cache.attn_comp)? as &dyn Input)
-            } else {
-                None
-            };
+            let comp =
+                if n_comp != 0 { Some(cached(&cache.attn_comp)? as &dyn Input) } else { None };
             b.attention_decode_heads(
                 &mut rows.heads,
                 w(&layer.attn_sinks),
@@ -747,15 +704,7 @@ impl Graph {
             Some(hc) => hc,
             None => d.cur_hc.whole(),
         };
-        b.hc_mix_decode(
-            &mut d.output_pre,
-            &hc,
-            w(&wt.output_hc_fn),
-            N_EMBD,
-            N_HC,
-            N_HC,
-            RMS_EPS,
-        )?;
+        b.hc_mix_decode(&mut d.output_pre, &hc, w(&wt.output_hc_fn), N_EMBD, N_HC, N_HC, RMS_EPS)?;
         b.output_hc_weights(
             &mut d.output_weights,
             &d.output_pre,
@@ -765,13 +714,7 @@ impl Graph {
             HC_EPS,
         )?;
         b.hc_weighted_sum(&mut d.output_embd, &hc, &d.output_weights, N_EMBD, N_HC)?;
-        b.rms_norm_weight(
-            &mut d.output_norm,
-            &d.output_embd,
-            w(&wt.output_norm),
-            N_EMBD,
-            RMS_EPS,
-        )?;
+        b.rms_norm_weight(&mut d.output_norm, &d.output_embd, w(&wt.output_norm), N_EMBD, RMS_EPS)?;
         b.matmul_q8_0(
             &mut d.logits,
             w(&wt.output),

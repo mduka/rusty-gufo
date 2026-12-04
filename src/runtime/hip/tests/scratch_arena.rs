@@ -39,20 +39,13 @@ fn arena(pages: usize) -> Option<Arc<ScratchArena>> {
 }
 
 fn words(bytes: usize, salt: u32) -> Vec<u32> {
-    (0..bytes / 4)
-        .map(|i| salt ^ (i as u32).wrapping_mul(2_654_435_761))
-        .collect()
+    (0..bytes / 4).map(|i| salt ^ (i as u32).wrapping_mul(2_654_435_761)).collect()
 }
 
 /// Writes the pattern into `[at, at + bytes)` of `buffer` and waits.
 fn fill(stream: &Stream, buffer: &mut DeviceBuffer<u32>, at: usize, bytes: usize, salt: u32) {
     let first = at / 4;
-    stream
-        .upload(
-            &words(bytes, salt),
-            buffer.slice_mut(first..first + bytes / 4),
-        )
-        .unwrap();
+    stream.upload(&words(bytes, salt), buffer.slice_mut(first..first + bytes / 4)).unwrap();
 }
 
 fn matches(
@@ -64,9 +57,7 @@ fn matches(
 ) -> bool {
     let first = at / 4;
     let mut back = vec![0u32; bytes / 4];
-    stream
-        .download(buffer.slice(first..first + bytes / 4), &mut back)
-        .unwrap();
+    stream.download(buffer.slice(first..first + bytes / 4), &mut back).unwrap();
     back == words(bytes, salt)
 }
 
@@ -81,17 +72,13 @@ fn resident_rows_survive_transient_cycles() {
     // page and pages 5-6 are resident (two sub-buffers of one carve).
     let mut a: DeviceBuffer<u32> =
         scratch_arena::take(&arena, &stream, 3 * PAGE_BYTES / 4).unwrap();
-    arena
-        .map_resident(a.as_slice().address(), PAGE_BYTES)
-        .unwrap();
+    arena.map_resident(a.as_slice().address(), PAGE_BYTES).unwrap();
     let mut b: DeviceBuffer<u32> =
         scratch_arena::take(&arena, &stream, 10 * PAGE_BYTES / 4).unwrap();
     let b_at = b.as_slice().address();
     assert_eq!(b_at % PAGE_BYTES, 0);
     arena.map_resident(b_at, PAGE_BYTES / 2).unwrap();
-    arena
-        .map_resident(b_at + 5 * PAGE_BYTES, PAGE_BYTES + 1)
-        .unwrap();
+    arena.map_resident(b_at + 5 * PAGE_BYTES, PAGE_BYTES + 1).unwrap();
     assert_eq!(arena.resident_bytes(), 4 * PAGE_BYTES);
     assert_eq!(arena.transient_bytes(), 9 * PAGE_BYTES);
     assert!(!arena.transient_mapped());
@@ -109,13 +96,7 @@ fn resident_rows_survive_transient_cycles() {
         fill(&stream, &mut b, PAGE_BYTES, 4 * PAGE_BYTES, 20 + round);
         fill(&stream, &mut b, 7 * PAGE_BYTES, 3 * PAGE_BYTES, 30 + round);
         assert!(matches(&stream, &a, PAGE_BYTES, 2 * PAGE_BYTES, 10 + round));
-        assert!(matches(
-            &stream,
-            &b,
-            7 * PAGE_BYTES,
-            3 * PAGE_BYTES,
-            30 + round
-        ));
+        assert!(matches(&stream, &b, 7 * PAGE_BYTES, 3 * PAGE_BYTES, 30 + round));
         let tail = PAGE_BYTES / 4..3 * PAGE_BYTES / 4;
         stream.fill_bytes(a.slice_mut(tail.clone()), 0x5a).unwrap();
         let mut back = vec![0u32; tail.len()];

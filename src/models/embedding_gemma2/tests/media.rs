@@ -60,13 +60,8 @@ fn waveform(count: usize, kind: &str) -> Vec<f32> {
 /// The sequence of a fixture case: its token IDs with the features of its
 /// clips and images at their placeholders.
 fn sequence(case: &Value) -> EncoderSequence {
-    let tokens: Vec<u32> = case
-        .find("token_ids")
-        .unwrap()
-        .items()
-        .iter()
-        .map(|id| id.as_size(0) as u32)
-        .collect();
+    let tokens: Vec<u32> =
+        case.find("token_ids").unwrap().items().iter().map(|id| id.as_size(0) as u32).collect();
     let mut sequence = EncoderSequence::text(tokens);
     let mut cursor = 0;
     for clip in case.find("clips").map_or(&[][..], Value::items) {
@@ -80,10 +75,7 @@ fn sequence(case: &Value) -> EncoderSequence {
             cursor += 1;
         }
         let count = features.soft_tokens();
-        sequence.audio.push(SequenceAudio {
-            offset: cursor,
-            features,
-        });
+        sequence.audio.push(SequenceAudio { offset: cursor, features });
         cursor += count;
     }
     cursor = 0;
@@ -94,11 +86,7 @@ fn sequence(case: &Value) -> EncoderSequence {
             cursor += 1;
         }
         let count = patches.soft_tokens();
-        sequence.images.push(SequenceImage {
-            offset: cursor,
-            patches,
-            token_id: IMAGE_TOKEN_ID,
-        });
+        sequence.images.push(SequenceImage { offset: cursor, patches, token_id: IMAGE_TOKEN_ID });
         cursor += count;
     }
     sequence
@@ -119,10 +107,8 @@ fn cosine_with(vector: &[f32], expected: &Value) -> f64 {
 fn image_and_audio_embeddings_match_the_reference_model() {
     let root = common::checkpoint("model.safetensors");
     let runtime = EncoderRuntime::create(&root).unwrap_or_else(|e| panic!("{e}"));
-    for (file, threshold) in [
-        ("image_golden.json", 0.9999),
-        ("audio_embedding_golden.json", 0.999),
-    ] {
+    for (file, threshold) in [("image_golden.json", 0.9999), ("audio_embedding_golden.json", 0.999)]
+    {
         for case in fixture(file).find("cases").unwrap().items() {
             let name = case.member_str("name", "");
             let vectors = runtime
@@ -152,22 +138,15 @@ fn video_embeddings_match_the_reference_model() {
         let settings = case.find("options").unwrap();
         let options = VideoOptions {
             fps: settings.member_double("fps", 1.0),
-            timestamps: settings
-                .find("add_timestamps")
-                .is_some_and(|v| v.as_bool(false)),
+            timestamps: settings.find("add_timestamps").is_some_and(|v| v.as_bool(false)),
             max_frames: settings.member_size("max_frames", 32),
             truncate_overflow: settings.member_str("overflow_strategy", "") == "truncate",
             max_soft_tokens: settings
                 .member_size("max_soft_tokens", DEFAULT_VIDEO_SOFT_TOKENS as usize)
                 as u32,
         };
-        let tokens: Vec<u32> = case
-            .find("token_ids")
-            .unwrap()
-            .items()
-            .iter()
-            .map(|id| id.as_size(0) as u32)
-            .collect();
+        let tokens: Vec<u32> =
+            case.find("token_ids").unwrap().items().iter().map(|id| id.as_size(0) as u32).collect();
         let mut sequence = EncoderSequence::text(tokens);
         // The request-wide bounds of the embedding service: 64 frames and
         // 64 frames' worth of soft tokens at the default budget.

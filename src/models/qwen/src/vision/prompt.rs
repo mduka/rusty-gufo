@@ -102,9 +102,7 @@ impl RopeLayout {
 
     /// The tokens up to the end of the last image.
     pub fn prefix_length(&self) -> u32 {
-        self.images
-            .last()
-            .map_or(0, |last| last.offset + last.height * last.width)
+        self.images.last().map_or(0, |last| last.offset + last.height * last.width)
     }
 
     /// The images contributing at least one embedding to the first
@@ -191,13 +189,9 @@ pub fn prepare(
     let mut offsets = rendered.image_offsets.iter();
     for image in messages.iter().flat_map(|message| &message.images) {
         if encoder_identity.is_empty() {
-            return Err(Error::invalid(
-                "image input requires the model's matching mmproj",
-            ));
+            return Err(Error::invalid("image input requires the model's matching mmproj"));
         }
-        let &offset = offsets
-            .next()
-            .ok_or_else(|| Error::logic("image rendering lost a part"))?;
+        let &offset = offsets.next().ok_or_else(|| Error::logic("image rendering lost a part"))?;
         append(&mut prompt, cursor, offset)?;
         let pixels = match image_cache {
             Some(cache) => cache.get(&image.bytes, image.detail)?,
@@ -216,9 +210,7 @@ pub fn prepare(
             identity.update(value.to_le_bytes());
         }
         identity.update(&pixels.pixels);
-        prompt
-            .tokens
-            .resize(prompt.tokens.len() + count, IMAGE_TOKEN);
+        prompt.tokens.resize(prompt.tokens.len() + count, IMAGE_TOKEN);
         prompt.rope.images.push(grid);
         prompt.images.push(Arc::new(PreparedImage {
             pixels,
@@ -259,10 +251,7 @@ impl ImageContext {
                 }
             })
             .collect();
-        Self {
-            prompt,
-            cache_prefixes,
-        }
+        Self { prompt, cache_prefixes }
     }
 }
 
@@ -327,13 +316,7 @@ pub fn prepare_request_with(
     let tokens = prompt.tokens.clone();
     let context =
         (!prompt.images.is_empty()).then(|| Arc::new(ImageContext::new(Arc::new(prompt))));
-    Ok((
-        PreparedPrompt {
-            tokens,
-            cache_prefix_tokens,
-        },
-        context,
-    ))
+    Ok((PreparedPrompt { tokens, cache_prefix_tokens }, context))
 }
 
 /// `CountQwenPromptTokens`: the prompt
@@ -349,12 +332,7 @@ pub fn count_request_tokens(
     encoder: Option<&Encoder>,
     max_context: u32,
 ) -> Result<Option<usize>> {
-    count_request_tokens_with(
-        tokenizer,
-        request,
-        &request_options(request, max_context),
-        encoder,
-    )
+    count_request_tokens_with(tokenizer, request, &request_options(request, max_context), encoder)
 }
 
 /// [`count_request_tokens`] with the template options of the model's
@@ -367,22 +345,13 @@ pub fn count_request_tokens_with(
 ) -> Result<Option<usize>> {
     let tools = request_tools(request);
     if request.messages.iter().all(|m| m.images.is_empty()) {
-        return Ok(
-            render_and_tokenize(tokenizer, &request.messages, tools, options)
-                .ok()
-                .map(|tokens| tokens.len()),
-        );
+        return Ok(render_and_tokenize(tokenizer, &request.messages, tools, options)
+            .ok()
+            .map(|tokens| tokens.len()));
     }
     let identity = encoder.map_or("", Encoder::identity);
-    let prompt = prepare(
-        tokenizer,
-        &request.messages,
-        tools,
-        options,
-        identity,
-        i32::MAX as u32,
-        None,
-    )?;
+    let prompt =
+        prepare(tokenizer, &request.messages, tools, options, identity, i32::MAX as u32, None)?;
     Ok(Some(prompt.tokens.len()))
 }
 
@@ -393,13 +362,7 @@ mod tests {
     #[test]
     fn positions_continue_after_image_grids() {
         // Tokens 0..2 text, a 2x3 grid at 2, then text.
-        let layout = RopeLayout {
-            images: vec![ImageGrid {
-                offset: 2,
-                height: 2,
-                width: 3,
-            }],
-        };
+        let layout = RopeLayout { images: vec![ImageGrid { offset: 2, height: 2, width: 3 }] };
         assert_eq!(layout.position(1), [1, 1, 1]);
         assert_eq!(layout.position(2), [2, 2, 2]);
         assert_eq!(layout.position(4), [2, 2, 4]);
@@ -413,14 +376,8 @@ mod tests {
 
     #[test]
     fn prefixes_keep_the_images_they_consumed() {
-        let grid = |offset, height, width| ImageGrid {
-            offset,
-            height,
-            width,
-        };
-        let layout = RopeLayout {
-            images: vec![grid(5, 2, 3), grid(15, 3, 2)],
-        };
+        let grid = |offset, height, width| ImageGrid { offset, height, width };
+        let layout = RopeLayout { images: vec![grid(5, 2, 3), grid(15, 3, 2)] };
         assert!(layout.prefix(5).images.is_empty());
         assert_eq!(layout.prefix(6).images.len(), 1);
         assert_eq!(layout.prefix(15).images.len(), 1);
@@ -451,14 +408,8 @@ mod tests {
         assert_eq!(
             context.cache_prefixes,
             [
-                ContinuationInputPrefix {
-                    token_count: 5,
-                    identity: Vec::new(),
-                },
-                ContinuationInputPrefix {
-                    token_count: 15,
-                    identity: vec![1; 32],
-                },
+                ContinuationInputPrefix { token_count: 5, identity: Vec::new() },
+                ContinuationInputPrefix { token_count: 15, identity: vec![1; 32] },
             ]
         );
     }

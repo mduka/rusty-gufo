@@ -243,18 +243,8 @@ fn load_layer(
             &name("input_layernorm.weight"),
             shape.hidden_size,
         )?,
-        q_norm: upload_norm(
-            stream,
-            checkpoint,
-            &name("self_attn.q_norm.weight"),
-            shape.head_dim,
-        )?,
-        k_norm: upload_norm(
-            stream,
-            checkpoint,
-            &name("self_attn.k_norm.weight"),
-            shape.head_dim,
-        )?,
+        q_norm: upload_norm(stream, checkpoint, &name("self_attn.q_norm.weight"), shape.head_dim)?,
+        k_norm: upload_norm(stream, checkpoint, &name("self_attn.k_norm.weight"), shape.head_dim)?,
         post_norm: upload_norm(
             stream,
             checkpoint,
@@ -277,16 +267,9 @@ fn gemm(
 ) -> Result<(), String> {
     let weights = device.region.slice(weights)?;
     let inputs = inputs.range(0..batch * columns);
-    let route = k::bf16_gemv(
-        &device.stream,
-        weights,
-        inputs,
-        output.reborrow(),
-        batch,
-        rows,
-        columns,
-    )
-    .map_err(launch)?;
+    let route =
+        k::bf16_gemv(&device.stream, weights, inputs, output.reborrow(), batch, rows, columns)
+            .map_err(launch)?;
     if matches!(route, Launch::Launched) {
         return Ok(());
     }
@@ -364,15 +347,7 @@ fn gemm_grouped(
         return Ok(());
     }
     for group in groups {
-        gemm(
-            device,
-            group.weights,
-            inputs,
-            group.output.reborrow(),
-            batch,
-            group.rows,
-            columns,
-        )?;
+        gemm(device, group.weights, inputs, group.output.reborrow(), batch, group.rows, columns)?;
     }
     Ok(())
 }
@@ -405,11 +380,7 @@ fn run_stack(
     let ffn_elements = tokens * shape.intermediate_size;
     let q_rows = shape.heads * shape.head_dim;
     let kv_rows = shape.kv_heads * shape.head_dim;
-    let Caches {
-        mut key,
-        mut value,
-        capacity,
-    } = caches;
+    let Caches { mut key, mut value, capacity } = caches;
     let mut layer0 = None;
     k::bf16_residual_add_rms_norm(
         stream,
@@ -426,21 +397,9 @@ fn run_stack(
         gemm_grouped(
             device,
             &mut [
-                Group {
-                    weights: weights.q,
-                    output: buffers.q.as_mut_slice(),
-                    rows: q_rows,
-                },
-                Group {
-                    weights: weights.k,
-                    output: buffers.k.as_mut_slice(),
-                    rows: kv_rows,
-                },
-                Group {
-                    weights: weights.v,
-                    output: buffers.v.as_mut_slice(),
-                    rows: kv_rows,
-                },
+                Group { weights: weights.q, output: buffers.q.as_mut_slice(), rows: q_rows },
+                Group { weights: weights.k, output: buffers.k.as_mut_slice(), rows: kv_rows },
+                Group { weights: weights.v, output: buffers.v.as_mut_slice(), rows: kv_rows },
             ],
             buffers.scratch.as_slice(),
             tokens,
@@ -534,9 +493,7 @@ fn run_stack(
         )?;
         // The next layer opens with an RMSNorm, so the trailing residual
         // folds into it; the last layer folds into the final norm.
-        let next_norm = layers
-            .get(index + 1)
-            .map_or(final_norm, |next| &next.input_norm);
+        let next_norm = layers.get(index + 1).map_or(final_norm, |next| &next.input_norm);
         k::bf16_residual_add_rms_norm(
             stream,
             buffers.hidden.as_mut_slice(),
@@ -669,11 +626,7 @@ impl Talker {
         let region = DeviceRegion::upload(&stream, checkpoint, *region)
             .map_err(|_| "cannot initialize Qwen3-TTS GPU weight mapping".to_string())?;
         let blas = Blas::new(&stream).map_err(hip("hipblasCreate"))?;
-        let device = Device {
-            stream,
-            blas,
-            region,
-        };
+        let device = Device { stream, blas, region };
         let weights = Self::load_weights(&device, checkpoint, &config)?;
         // The bounded uploads above have finished.
         checkpoint.release_host_pages();
@@ -710,10 +663,8 @@ impl Talker {
             host_token: pinned(1)?,
         };
         let cache_elements = talker.num_hidden_layers as usize * kv * maximum_tokens;
-        let cache = KvCache {
-            key: alloc(stream, cache_elements)?,
-            value: alloc(stream, cache_elements)?,
-        };
+        let cache =
+            KvCache { key: alloc(stream, cache_elements)?, value: alloc(stream, cache_elements)? };
         let predictor_elements = predictor.num_hidden_layers as usize
             * (predictor.num_key_value_heads * predictor.head_dim) as usize
             * groups;
@@ -770,18 +721,12 @@ impl Talker {
             u64::from(talker.text_vocab_size),
             text_hidden,
         )?;
-        let text_projection_fc1 = matrix(
-            "talker.text_projection.linear_fc1.weight",
-            text_hidden,
-            text_hidden,
-        )?;
+        let text_projection_fc1 =
+            matrix("talker.text_projection.linear_fc1.weight", text_hidden, text_hidden)?;
         let text_projection_fc1_bias =
             vector("talker.text_projection.linear_fc1.bias", text_hidden)?;
-        let text_projection_fc2 = matrix(
-            "talker.text_projection.linear_fc2.weight",
-            hidden,
-            text_hidden,
-        )?;
+        let text_projection_fc2 =
+            matrix("talker.text_projection.linear_fc2.weight", hidden, text_hidden)?;
         let text_projection_fc2_bias = vector("talker.text_projection.linear_fc2.bias", hidden)?;
 
         let predictor_shape = StackShape::predictor(predictor);
@@ -805,10 +750,8 @@ impl Talker {
             predictor_hidden,
             hidden,
         )?;
-        let predictor_projection_bias = vector(
-            "talker.code_predictor.small_to_mtp_projection.bias",
-            predictor_hidden,
-        )?;
+        let predictor_projection_bias =
+            vector("talker.code_predictor.small_to_mtp_projection.bias", predictor_hidden)?;
         let mut predictor_embeddings = Vec::new();
         let mut predictor_heads = Vec::new();
         for group in 0..talker.num_code_groups.saturating_sub(1) {
@@ -860,10 +803,7 @@ impl Talker {
         if token_ids.len() > self.maximum_tokens {
             return Err("Qwen3-TTS text projection exceeds capacity".into());
         }
-        if token_ids
-            .iter()
-            .any(|&token| token >= config.text_vocab_size)
-        {
+        if token_ids.iter().any(|&token| token >= config.text_vocab_size) {
             return Err("Qwen3-TTS text token is out of range".into());
         }
         let count = token_ids.len();
@@ -957,10 +897,7 @@ impl Talker {
             .map_err(hip("hipMemcpyAsync codec token ids"))?;
         qk::batched_embedding_lookup(
             stream,
-            QuantSlice::new(
-                self.device.region.bytes(self.weights.codec_embedding),
-                GgmlType::Bf16,
-            ),
+            QuantSlice::new(self.device.region.bytes(self.weights.codec_embedding), GgmlType::Bf16),
             self.buffers.codec_ids.slice(0..count),
             self.buffers.hidden.as_mut_slice(),
             count,
@@ -1005,9 +942,7 @@ impl Talker {
         )?;
         k::bf16_bias_in_place(
             &device.stream,
-            device
-                .region
-                .slice(self.weights.predictor_projection_bias)?,
+            device.region.slice(self.weights.predictor_projection_bias)?,
             buffers.hidden.slice_mut(0..rows * predictor_hidden),
             rows,
             predictor_hidden,
@@ -1056,9 +991,7 @@ impl Talker {
         gemm(
             device,
             self.weights.predictor_heads[head_index],
-            buffers
-                .scratch
-                .slice((tokens - 1) * hidden..tokens * hidden),
+            buffers.scratch.slice((tokens - 1) * hidden..tokens * hidden),
             buffers.logits.as_mut_slice(),
             1,
             vocab,
@@ -1084,16 +1017,12 @@ impl Talker {
                 trace.clone_from(&self.predictor_logits);
             }
             self.candidate_scratch.clear();
-            self.candidate_scratch
-                .extend(
-                    self.predictor_logits
-                        .iter()
-                        .enumerate()
-                        .map(|(token, &score)| TokenScore {
-                            token: token as u32,
-                            score,
-                        }),
-                );
+            self.candidate_scratch.extend(
+                self.predictor_logits
+                    .iter()
+                    .enumerate()
+                    .map(|(token, &score)| TokenScore { token: token as u32, score }),
+            );
             return sample_codec(
                 &mut self.candidate_scratch,
                 sampling.top_k,
@@ -1112,15 +1041,9 @@ impl Talker {
         stream
             .download_async(buffers.predictor_token.as_slice(), &mut buffers.host_token)
             .map_err(hip("hipMemcpyAsync predictor token"))?;
-        let token = buffers
-            .host_token
-            .host()
-            .map_err(hip("hipStreamSynchronize predictor"))?[0];
+        let token = buffers.host_token.host().map_err(hip("hipStreamSynchronize predictor"))?[0];
         if let Some(trace) = trace_logits {
-            let host = buffers
-                .host_logits
-                .host()
-                .map_err(hip("hipStreamSynchronize predictor"))?;
+            let host = buffers.host_logits.host().map_err(hip("hipStreamSynchronize predictor"))?;
             trace.clear();
             trace.extend_from_slice(&host[..vocab]);
         }
@@ -1140,9 +1063,7 @@ impl Talker {
         let device = &self.device;
         let stream = &device.stream;
         let buffers = &mut self.buffers;
-        let last = buffers
-            .scratch
-            .slice(last_row * hidden..(last_row + 1) * hidden);
+        let last = buffers.scratch.slice(last_row * hidden..(last_row + 1) * hidden);
         gemm(
             device,
             self.weights.codec_head,
@@ -1154,37 +1075,20 @@ impl Talker {
         )?;
         k::round_bf16_in_place(stream, buffers.logits.slice_mut(0..vocab), vocab)
             .map_err(launch)?;
-        k::bf16_to_f32(
-            stream,
-            last,
-            buffers.attention_output.slice_mut(0..hidden),
-            hidden,
-        )
-        .map_err(launch)?;
+        k::bf16_to_f32(stream, last, buffers.attention_output.slice_mut(0..hidden), hidden)
+            .map_err(launch)?;
         stream
-            .download_async(
-                buffers.attention_output.slice(0..hidden),
-                &mut buffers.host_hidden,
-            )
+            .download_async(buffers.attention_output.slice(0..hidden), &mut buffers.host_hidden)
             .map_err(hip("hipMemcpyAsync talker hidden"))?;
         stream
             .download_async_front(buffers.logits.slice(0..vocab), &mut buffers.host_logits)
             .map_err(hip("hipMemcpyAsync talker logits"))?;
-        let last_hidden = buffers
-            .host_hidden
-            .host()
-            .map_err(hip("hipStreamSynchronize talker"))?
+        let last_hidden =
+            buffers.host_hidden.host().map_err(hip("hipStreamSynchronize talker"))?.to_vec();
+        let logits = buffers.host_logits.host().map_err(hip("hipStreamSynchronize talker"))?
+            [..vocab]
             .to_vec();
-        let logits = buffers
-            .host_logits
-            .host()
-            .map_err(hip("hipStreamSynchronize talker"))?[..vocab]
-            .to_vec();
-        Ok(TalkerPrefillOutput {
-            logits,
-            last_hidden,
-            layer0_output: Vec::new(),
-        })
+        Ok(TalkerPrefillOutput { logits, last_hidden, layer0_output: Vec::new() })
     }
 
     /// `TalkerHipRuntime::Prefill`.
@@ -1516,57 +1420,51 @@ impl Talker {
         let tts_bos = &special[..hidden];
         let tts_eos = &special[hidden..2 * hidden];
         let tts_pad = &special[2 * hidden..3 * hidden];
-        let output =
-            if !input.icl_mode {
-                let text = self.project_text(target_ids)?;
-                let codec_pad = self.lookup_codec(&[talker.codec_pad_id])?;
-                build_non_icl_prompt(&NonIclPromptInput {
-                    hidden_size: hidden,
-                    instruction: &[],
-                    role: &role,
-                    codec: &codec,
-                    text: &text,
-                    tts_bos,
-                    tts_eos,
-                    tts_pad,
-                    codec_pad: &codec_pad,
-                })?
-            } else {
-                let reference_text_ids = &input.reference_ids[3..input.reference_ids.len() - 2];
-                let combined_ids: Vec<u32> = reference_text_ids
-                    .iter()
-                    .chain(target_ids)
-                    .copied()
-                    .collect();
-                let combined_text = self.project_text(&combined_ids)?;
-                let mut reference_codec = self.lookup_codec(&[talker.codec_bos_id])?;
-                for frame in input.reference_codes.chunks_exact(groups) {
-                    for (group, &code) in frame.iter().enumerate() {
-                        let vocabulary = if group == 0 {
-                            talker.vocab_size
-                        } else {
-                            predictor_vocab
-                        };
-                        if code >= vocabulary {
-                            return Err("Qwen3-TTS reference codec token is out of range".into());
-                        }
+        let output = if !input.icl_mode {
+            let text = self.project_text(target_ids)?;
+            let codec_pad = self.lookup_codec(&[talker.codec_pad_id])?;
+            build_non_icl_prompt(&NonIclPromptInput {
+                hidden_size: hidden,
+                instruction: &[],
+                role: &role,
+                codec: &codec,
+                text: &text,
+                tts_bos,
+                tts_eos,
+                tts_pad,
+                codec_pad: &codec_pad,
+            })?
+        } else {
+            let reference_text_ids = &input.reference_ids[3..input.reference_ids.len() - 2];
+            let combined_ids: Vec<u32> =
+                reference_text_ids.iter().chain(target_ids).copied().collect();
+            let combined_text = self.project_text(&combined_ids)?;
+            let mut reference_codec = self.lookup_codec(&[talker.codec_bos_id])?;
+            for frame in input.reference_codes.chunks_exact(groups) {
+                for (group, &code) in frame.iter().enumerate() {
+                    let vocabulary = if group == 0 { talker.vocab_size } else { predictor_vocab };
+                    if code >= vocabulary {
+                        return Err("Qwen3-TTS reference codec token is out of range".into());
                     }
                 }
-                reference_codec.extend(self.build_reference_codec_embeddings(
+            }
+            reference_codec.extend(
+                self.build_reference_codec_embeddings(
                     input.reference_codes,
                     input.reference_frames,
-                )?);
-                build_icl_prompt(&IclPromptInput {
-                    hidden_size: hidden,
-                    role: &role,
-                    codec: &codec,
-                    combined_text: &combined_text,
-                    reference_codec: &reference_codec,
-                    tts_bos,
-                    tts_eos,
-                    tts_pad,
-                })?
-            };
+                )?,
+            );
+            build_icl_prompt(&IclPromptInput {
+                hidden_size: hidden,
+                role: &role,
+                codec: &codec,
+                combined_text: &combined_text,
+                reference_codec: &reference_codec,
+                tts_bos,
+                tts_eos,
+                tts_pad,
+            })?
+        };
         if output.tokens == 0 || output.tokens > self.maximum_tokens {
             return Err("Qwen3-TTS prompt exceeds runtime capacity".into());
         }
@@ -1597,9 +1495,7 @@ impl Talker {
         if !reference_codes.is_empty()
             && (reference_codes.len() != groups
                 || reference_codes[0] != first_code
-                || reference_codes[1..]
-                    .iter()
-                    .any(|&token| token >= predictor.vocab_size))
+                || reference_codes[1..].iter().any(|&token| token >= predictor.vocab_size))
         {
             return Err("Qwen3-TTS predictor reference history is invalid".into());
         }
@@ -1639,38 +1535,24 @@ impl Talker {
             output.projected_input = vec![0.0f32; rows];
             self.device
                 .stream
-                .download(
-                    self.buffers.hidden.slice(0..rows),
-                    &mut output.projected_input,
-                )
+                .download(self.buffers.hidden.slice(0..rows), &mut output.projected_input)
                 .map_err(hip("hipMemcpyAsync predictor projected input"))?;
         }
         output.codes.reserve(groups);
         output.codes.push(first_code);
         let mut head_logits = Vec::new();
-        let mut code = self.run_predictor(
-            2,
-            0,
-            0,
-            collect_logits.then_some(&mut head_logits),
-            sampling,
-        )?;
+        let mut code =
+            self.run_predictor(2, 0, 0, collect_logits.then_some(&mut head_logits), sampling)?;
         if collect_logits {
             output.logits.extend_from_slice(&head_logits);
         }
         output.codes.push(code);
         for head in 1..self.weights.predictor_heads.len() {
-            let token = if reference_codes.is_empty() {
-                code
-            } else {
-                reference_codes[head]
-            };
+            let token = if reference_codes.is_empty() { code } else { reference_codes[head] };
             qk::embedding_lookup_token(
                 &self.device.stream,
                 QuantSlice::new(
-                    self.device
-                        .region
-                        .bytes(self.weights.predictor_embeddings[head - 1]),
+                    self.device.region.bytes(self.weights.predictor_embeddings[head - 1]),
                     GgmlType::Bf16,
                 ),
                 token,
@@ -1707,15 +1589,9 @@ impl Talker {
         talker_hidden: &[f32],
         first_code: u32,
     ) -> Result<Vec<u32>, String> {
-        let mut greedy = PredictorSampling {
-            random: None,
-            top_k: 50,
-            temperature: 0.9,
-            top_p: 1.0,
-        };
-        Ok(self
-            .predict_frame(talker_hidden, first_code, false, &[], &mut greedy)?
-            .codes)
+        let mut greedy =
+            PredictorSampling { random: None, top_k: 50, temperature: 0.9, top_p: 1.0 };
+        Ok(self.predict_frame(talker_hidden, first_code, false, &[], &mut greedy)?.codes)
     }
 
     /// `PredictCodeFrameTrace`: greedy expansion keeping every head's logits.
@@ -1725,19 +1601,9 @@ impl Talker {
         first_code: u32,
         reference_codes: &[u32],
     ) -> Result<CodePredictorOutput, String> {
-        let mut greedy = PredictorSampling {
-            random: None,
-            top_k: 50,
-            temperature: 0.9,
-            top_p: 1.0,
-        };
-        self.predict_frame(
-            talker_hidden,
-            first_code,
-            true,
-            reference_codes,
-            &mut greedy,
-        )
+        let mut greedy =
+            PredictorSampling { random: None, top_k: 50, temperature: 0.9, top_p: 1.0 };
+        self.predict_frame(talker_hidden, first_code, true, reference_codes, &mut greedy)
     }
 
     /// `DecodeCodeFrame`: feeds one complete frame back into the talker.
@@ -1753,11 +1619,8 @@ impl Talker {
             return Err("Qwen3-TTS codec frame shape is invalid".into());
         }
         for (group, &code) in codes.iter().enumerate() {
-            let vocabulary = if group == 0 {
-                talker.vocab_size
-            } else {
-                self.config.code_predictor.vocab_size
-            };
+            let vocabulary =
+                if group == 0 { talker.vocab_size } else { self.config.code_predictor.vocab_size };
             if code >= vocabulary {
                 return Err("Qwen3-TTS codec token is out of range".into());
             }
@@ -1880,10 +1743,7 @@ fn select_main_code(
             continue;
         }
         let mut score = logit;
-        if generated_first_codes
-            .get(token as usize)
-            .is_some_and(|&flag| flag != 0)
-        {
+        if generated_first_codes.get(token as usize).is_some_and(|&flag| flag != 0) {
             score = if score < 0.0 {
                 score * sampling.repetition_penalty
             } else {
@@ -1892,11 +1752,5 @@ fn select_main_code(
         }
         candidates.push(TokenScore { token, score });
     }
-    sample_codec(
-        candidates,
-        sampling.top_k,
-        sampling.top_p,
-        sampling.temperature,
-        random,
-    )
+    sample_codec(candidates, sampling.top_k, sampling.top_p, sampling.temperature, random)
 }

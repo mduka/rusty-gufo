@@ -41,9 +41,7 @@ pub fn parse_response_format(
         return if kind == "text" {
             Ok(None)
         } else {
-            JsonConstraint::object()
-                .map(Some)
-                .map_err(|e| e.message().to_owned())
+            JsonConstraint::object().map(Some).map_err(|e| e.message().to_owned())
         };
     }
     if kind != "json_schema" || format.len() != 2 {
@@ -62,16 +60,11 @@ pub fn parse_response_format(
     let name = specification.member_str("name", "");
     if name.is_empty()
         || name.len() > 64
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
     {
         return invalid("json_schema.name must contain 1–64 letters, digits, '_' or '-'");
     }
-    if specification
-        .find("description")
-        .is_some_and(|d| !d.is_string() || d.str().len() > 8192)
-    {
+    if specification.find("description").is_some_and(|d| !d.is_string() || d.str().len() > 8192) {
         return invalid("json_schema.description must be a string of at most 8192 bytes");
     }
     let strict = specification.find("strict");
@@ -95,7 +88,5 @@ pub fn response_format_description(format: Option<&Value>, responses: bool) -> S
     if responses {
         return format.member_str("description", "");
     }
-    format
-        .find("json_schema")
-        .map_or_else(String::new, |s| s.member_str("description", ""))
+    format.find("json_schema").map_or_else(String::new, |s| s.member_str("description", ""))
 }

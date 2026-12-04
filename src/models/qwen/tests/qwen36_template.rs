@@ -29,10 +29,8 @@ fn role(name: &str) -> ChatRole {
 }
 
 fn message(value: &Value) -> ChatMessage {
-    let mut message = ChatMessage::new(
-        role(value["role"].as_str().unwrap()),
-        value["content"].as_str().unwrap(),
-    );
+    let mut message =
+        ChatMessage::new(role(value["role"].as_str().unwrap()), value["content"].as_str().unwrap());
     message.thought = value["thought"].as_str().unwrap().to_string();
     message.tool_calls = value["tool_calls"]
         .as_array()
@@ -61,14 +59,11 @@ fn reasoning(kwargs: &Value) -> ReasoningOptions {
     ReasoningOptions {
         enabled: kwargs.get("enable_thinking").and_then(Value::as_bool),
         preserve_thinking: kwargs.get("preserve_thinking").and_then(Value::as_bool),
-        effort: kwargs
-            .get("reasoning_effort")
-            .and_then(Value::as_str)
-            .map(|effort| match effort {
-                "low" => ReasoningEffort::Low,
-                "medium" => ReasoningEffort::Medium,
-                _ => ReasoningEffort::XHigh,
-            }),
+        effort: kwargs.get("reasoning_effort").and_then(Value::as_str).map(|effort| match effort {
+            "low" => ReasoningEffort::Low,
+            "medium" => ReasoningEffort::Medium,
+            _ => ReasoningEffort::XHigh,
+        }),
         ..ReasoningOptions::default()
     }
 }
@@ -76,10 +71,7 @@ fn reasoning(kwargs: &Value) -> ReasoningOptions {
 #[test]
 fn qwen36_dialect_matches_its_template() {
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
-    assert_eq!(
-        fixture["template_sha256"].as_str().unwrap(),
-        QWEN36_TEMPLATE_SHA256
-    );
+    assert_eq!(fixture["template_sha256"].as_str().unwrap(), QWEN36_TEMPLATE_SHA256);
     assert_eq!(
         Dialect::of_template(TEMPLATE.as_bytes()),
         Dialect::Qwen36,
@@ -88,12 +80,8 @@ fn qwen36_dialect_matches_its_template() {
     let mut failures = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
-        let messages: Vec<ChatMessage> = case["chat"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(message)
-            .collect();
+        let messages: Vec<ChatMessage> =
+            case["chat"].as_array().unwrap().iter().map(message).collect();
         let tools: Vec<ChatTool> = case["tools"]
             .as_array()
             .unwrap()
@@ -134,24 +122,17 @@ fn dialects_resolve_their_own_defaults() {
     );
     // Every effort renders the same prompt in Qwen3.6.
     let haiku = [ChatMessage::new(ChatRole::User, "Write a haiku.")];
-    let texts: Vec<String> = [
-        ReasoningEffort::Low,
-        ReasoningEffort::Medium,
-        ReasoningEffort::Max,
-    ]
-    .into_iter()
-    .map(|effort| {
-        let options = resolve_dialect_options(
-            Dialect::Qwen36,
-            &ReasoningOptions {
-                effort: Some(effort),
-                ..ReasoningOptions::default()
-            },
-            false,
-        );
-        render(&haiku, &[], &options).unwrap().text
-    })
-    .collect();
+    let texts: Vec<String> = [ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::Max]
+        .into_iter()
+        .map(|effort| {
+            let options = resolve_dialect_options(
+                Dialect::Qwen36,
+                &ReasoningOptions { effort: Some(effort), ..ReasoningOptions::default() },
+                false,
+            );
+            render(&haiku, &[], &options).unwrap().text
+        })
+        .collect();
     assert!(texts.windows(2).all(|pair| pair[0] == pair[1]));
     assert!(!texts[0].contains("Reasoning effort"));
 }

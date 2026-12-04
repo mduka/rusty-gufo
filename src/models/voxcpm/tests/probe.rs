@@ -44,17 +44,11 @@ fn samples() {
         let directory = SampleDirectory::new("complete", MODEL_CONFIG);
         assert!(probe_voxcpm2(directory.root()), "probe accepts VoxCPM2");
         let error = resolve_voxcpm2_artifacts(directory.root()).unwrap_err();
-        assert!(
-            error.contains("model.safetensors"),
-            "resolve names the missing weights: {error}"
-        );
+        assert!(error.contains("model.safetensors"), "resolve names the missing weights: {error}");
         directory.add("model.safetensors");
         directory.add("tokenizer.json");
         let error = resolve_voxcpm2_artifacts(directory.root()).unwrap_err();
-        assert!(
-            error.contains("audiovae.pth"),
-            "resolve names the missing AudioVAE: {error}"
-        );
+        assert!(error.contains("audiovae.pth"), "resolve names the missing AudioVAE: {error}");
         directory.add("audiovae.pth");
         resolve_voxcpm2_artifacts(directory.root()).unwrap();
     }
@@ -63,10 +57,7 @@ fn samples() {
         let directory = SampleDirectory::new("voxcpm1", &config);
         assert!(!probe_voxcpm2(directory.root()), "probe rejects VoxCPM 1");
     }
-    assert!(
-        !probe_voxcpm2(Path::new("/nonexistent/voxcpm")),
-        "probe rejects a missing directory"
-    );
+    assert!(!probe_voxcpm2(Path::new("/nonexistent/voxcpm")), "probe rejects a missing directory");
 }
 
 #[cfg(feature = "models")]

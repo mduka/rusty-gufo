@@ -95,9 +95,7 @@ impl<'a> gufo_gguf::Sink<'a> for Builder<'a> {
         if !first_dimension.is_multiple_of(ty.block().0 as u64) {
             return 0;
         }
-        ty.encoded_bytes(elements)
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .unwrap_or(0)
+        ty.encoded_bytes(elements).and_then(|bytes| usize::try_from(bytes).ok()).unwrap_or(0)
     }
 
     fn counts(&mut self, metadata: usize, tensors: usize) -> Result<(), gufo_gguf::Stopped> {
@@ -184,18 +182,9 @@ impl<'a> gufo_gguf::Sink<'a> for Builder<'a> {
 pub fn open_error(path: &std::path::Path, error: &std::io::Error) -> String {
     // Without Rust's "(os error N)".
     let text = error.to_string();
-    let reason = text
-        .rsplit_once(" (os error ")
-        .map_or(text.as_str(), |(reason, _)| reason);
-    let step = if std::fs::File::open(path).is_err() {
-        "cannot open: "
-    } else {
-        ""
-    };
-    format!(
-        "Failed to open or map file: {}: {step}{reason}",
-        path.display()
-    )
+    let reason = text.rsplit_once(" (os error ").map_or(text.as_str(), |(reason, _)| reason);
+    let step = if std::fs::File::open(path).is_err() { "cannot open: " } else { "" };
+    format!("Failed to open or map file: {}: {step}{reason}", path.display())
 }
 
 impl<'a> Gguf<'a> {
@@ -312,10 +301,7 @@ pub fn split_paths(
         (Some(no), Some(_)) if no < count => {}
         _ => return Err(invalid()),
     }
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
+    let filename = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     // `^(.*)-([0-9]+)-of-([0-9]+)\.gguf$`, the prefix as long as possible.
     let parts = filename.strip_suffix(".gguf").and_then(|stem| {
@@ -331,10 +317,8 @@ pub fn split_paths(
     let directory = path.parent().unwrap_or(std::path::Path::new(""));
     Ok((0..count)
         .map(|i| {
-            directory.join(format!(
-                "{prefix}-{:0index_width$}-of-{count:0count_width$}.gguf",
-                i + 1
-            ))
+            directory
+                .join(format!("{prefix}-{:0index_width$}-of-{count:0count_width$}.gguf", i + 1))
         })
         .collect())
 }
@@ -352,18 +336,14 @@ pub fn check_split(shards: &[Gguf<'_>]) -> Result<(), String> {
     }
     let architecture = first.string("general.architecture");
     for (i, shard) in shards.iter().enumerate() {
-        let architecture_ok = shard
-            .string("general.architecture")
-            .is_none_or(|a| Some(a) == architecture);
+        let architecture_ok =
+            shard.string("general.architecture").is_none_or(|a| Some(a) == architecture);
         if shard.u32("split.no") != u32::try_from(i).ok()
             || shard.u32("split.count") != u32::try_from(shards.len()).ok()
             || shard.version != first.version
             || !architecture_ok
         {
-            return Err(format!(
-                "Inconsistent split GGUF shard metadata: shard {}",
-                i + 1
-            ));
+            return Err(format!("Inconsistent split GGUF shard metadata: shard {}", i + 1));
         }
     }
     let total: usize = shards.iter().map(|s| s.tensors().len()).sum();
@@ -373,10 +353,7 @@ pub fn check_split(shards: &[Gguf<'_>]) -> Result<(), String> {
     let mut names = std::collections::HashSet::new();
     for tensor in shards.iter().flat_map(|s| s.tensors()) {
         if !names.insert(tensor.name) {
-            return Err(format!(
-                "Duplicate tensor across split GGUF shards: {}",
-                tensor.name
-            ));
+            return Err(format!("Duplicate tensor across split GGUF shards: {}", tensor.name));
         }
     }
     Ok(())
@@ -431,21 +408,13 @@ pub(crate) mod tests {
     fn metadata_and_tensors_are_indexed() {
         let bytes = image(
             &[
-                (
-                    "general.architecture",
-                    8,
-                    [&6u64.to_le_bytes()[..], b"qwen35"].concat(),
-                ),
+                ("general.architecture", 8, [&6u64.to_le_bytes()[..], b"qwen35"].concat()),
                 ("qwen35.block_count", 4, 64u32.to_le_bytes().to_vec()),
                 ("qwen35.eps", 6, 1e-6f32.to_bits().to_le_bytes().to_vec()),
                 ("neg", 5, (-3i32).to_le_bytes().to_vec()),
                 ("flag", 7, vec![1]),
                 ("tokens", 9, string_array(&["a", "bc"])),
-                (
-                    "flags",
-                    9,
-                    [&7u32.to_le_bytes()[..], &3u64.to_le_bytes(), &[0, 1, 0]].concat(),
-                ),
+                ("flags", 9, [&7u32.to_le_bytes()[..], &3u64.to_le_bytes(), &[0, 1, 0]].concat()),
             ],
             &[("w", &[256, 2], 12, 0), ("n", &[5], 0, 320)],
             320 + 20,
@@ -483,10 +452,7 @@ pub(crate) mod tests {
         assert_eq!(g.metadata("u8"), Some(&Value::UIntArray(vec![0, 255, 7])));
         assert_eq!(g.metadata("u16"), Some(&Value::UIntArray(vec![65535, 2])));
         assert_eq!(g.metadata("i8"), Some(&Value::IntArray(vec![-128, 5])));
-        assert_eq!(
-            g.metadata("i16"),
-            Some(&Value::IntArray(vec![-32768, 32767]))
-        );
+        assert_eq!(g.metadata("i16"), Some(&Value::IntArray(vec![-32768, 32767])));
     }
 
     #[test]
@@ -505,32 +471,18 @@ pub(crate) mod tests {
         let unknown = image(&[], &[("w", &[32], 4, 0)], 64);
         assert!(Gguf::parse(&unknown).unwrap_err().contains("storage type"));
         let duplicate = image(&[("k", 0, vec![1]), ("k", 0, vec![2])], &[], 0);
-        assert_eq!(
-            Gguf::parse(&duplicate).unwrap_err(),
-            "Duplicate GGUF metadata key"
-        );
-        let alignment = image(
-            &[("general.alignment", 4, 24u32.to_le_bytes().to_vec())],
-            &[],
-            0,
-        );
+        assert_eq!(Gguf::parse(&duplicate).unwrap_err(), "Duplicate GGUF metadata key");
+        let alignment = image(&[("general.alignment", 4, 24u32.to_le_bytes().to_vec())], &[], 0);
         assert!(Gguf::parse(&alignment).unwrap_err().contains("alignment"));
         let flag = [&7u32.to_le_bytes()[..], &1u64.to_le_bytes(), &[2]].concat();
         let boolean = image(&[("flags", 9, flag)], &[], 0);
-        assert_eq!(
-            Gguf::parse(&boolean).unwrap_err(),
-            "Malformed or truncated GGUF"
-        );
+        assert_eq!(Gguf::parse(&boolean).unwrap_err(), "Malformed or truncated GGUF");
         let truncated = &good()[..40];
         assert!(Gguf::parse(truncated).is_err());
         // A file with tensors needs its data section, alignment included:
         // this one ends right after its 57-byte header.
         let cut = &good()[..57];
-        assert!(
-            Gguf::parse(cut)
-                .unwrap_err()
-                .contains("truncated before its alignment")
-        );
+        assert!(Gguf::parse(cut).unwrap_err().contains("truncated before its alignment"));
     }
 
     #[test]
@@ -549,13 +501,7 @@ pub(crate) mod tests {
         let geometry: Vec<_> = g.tensors().iter().map(|t| (t.ty.name(), t.bytes)).collect();
         assert_eq!(
             geometry,
-            [
-                ("IQ2_XS", 74),
-                ("IQ3_XXS", 98),
-                ("IQ1_S", 50),
-                ("IQ2_S", 82),
-                ("IQ1_M", 56)
-            ]
+            [("IQ2_XS", 74), ("IQ3_XXS", 98), ("IQ1_S", 50), ("IQ2_S", 82), ("IQ1_M", 56)]
         );
     }
 
@@ -568,11 +514,7 @@ pub(crate) mod tests {
                 ("split.no", 4, 0u32.to_le_bytes().to_vec()),
                 ("split.count", 4, 2u32.to_le_bytes().to_vec()),
                 ("split.tensors.count", 5, 1i32.to_le_bytes().to_vec()),
-                (
-                    "general.architecture",
-                    8,
-                    [&6u64.to_le_bytes()[..], b"qwen35"].concat(),
-                ),
+                ("general.architecture", 8, [&6u64.to_le_bytes()[..], b"qwen35"].concat()),
             ],
             &[],
             0,
@@ -592,10 +534,7 @@ pub(crate) mod tests {
         );
         let shards = [Gguf::parse(&first).unwrap(), Gguf::parse(&second).unwrap()];
         assert!(shards[0].tensors().is_empty());
-        assert_eq!(
-            shards[0].string("general.architecture"),
-            Some(&b"qwen35"[..])
-        );
+        assert_eq!(shards[0].string("general.architecture"), Some(&b"qwen35"[..]));
         check_split(&shards).unwrap();
     }
 
@@ -636,17 +575,11 @@ pub(crate) mod tests {
                 .contains("does not match")
         );
 
-        let images = [
-            shard(0, 3, 3, "a"),
-            shard(1, 3, 3, "b"),
-            shard(2, 3, 3, "c"),
-        ];
+        let images = [shard(0, 3, 3, "a"), shard(1, 3, 3, "b"), shard(2, 3, 3, "c")];
         let parsed: Vec<_> = images.iter().map(|b| Gguf::parse(b).unwrap()).collect();
         check_split(&parsed).unwrap();
-        let swapped: Vec<_> = [&images[1], &images[0], &images[2]]
-            .iter()
-            .map(|b| Gguf::parse(b).unwrap())
-            .collect();
+        let swapped: Vec<_> =
+            [&images[1], &images[0], &images[2]].iter().map(|b| Gguf::parse(b).unwrap()).collect();
         assert!(check_split(&swapped).unwrap_err().contains("Inconsistent"));
         let duplicate = [shard(0, 2, 2, "a"), shard(1, 2, 2, "a")];
         let parsed: Vec<_> = duplicate.iter().map(|b| Gguf::parse(b).unwrap()).collect();
@@ -661,30 +594,18 @@ pub(crate) mod tests {
         let good = image(&[], &[("w", &[32], 8, 0)], 34);
         let mut magic = good.clone();
         magic[0] = b'X';
-        assert_eq!(
-            Gguf::parse(&magic).unwrap_err(),
-            "Invalid GGUF magic header"
-        );
-        assert_eq!(
-            Gguf::parse(&good[..20]).unwrap_err(),
-            "File too small for GGUF header"
-        );
+        assert_eq!(Gguf::parse(&magic).unwrap_err(), "Invalid GGUF magic header");
+        assert_eq!(Gguf::parse(&good[..20]).unwrap_err(), "File too small for GGUF header");
         let mut version = good.clone();
         version[4] = 4;
-        assert_eq!(
-            Gguf::parse(&version).unwrap_err(),
-            "Unsupported GGUF version: 4"
-        );
+        assert_eq!(Gguf::parse(&version).unwrap_err(), "Unsupported GGUF version: 4");
         let partial = image(&[], &[("w", &[31], 8, 0)], 34);
         assert_eq!(
             Gguf::parse(&partial).unwrap_err(),
             "Invalid GGUF tensor shape or unsupported storage type: w"
         );
         let outside = image(&[], &[("w", &[32], 8, 0)], 20);
-        assert_eq!(
-            Gguf::parse(&outside).unwrap_err(),
-            "Tensor extent or alignment is invalid: w"
-        );
+        assert_eq!(Gguf::parse(&outside).unwrap_err(), "Tensor extent or alignment is invalid: w");
         // A header whose descriptors exceed the 128 MiB budget names it
         // (Gufo #1266): 1.3 million entries charge 104 bytes each.
         let entries = 1_300_000;
@@ -724,11 +645,8 @@ pub(crate) mod tests {
             assert_eq!(split_paths(path, &g).unwrap(), [path]);
             check_split(&[g]).unwrap();
         }
-        let negative = image(
-            &[("split.count", 5, (-1i32).to_le_bytes().to_vec())],
-            &[("w", &[32], 8, 0)],
-            34,
-        );
+        let negative =
+            image(&[("split.count", 5, (-1i32).to_le_bytes().to_vec())], &[("w", &[32], 8, 0)], 34);
         let g = Gguf::parse(&negative).unwrap();
         assert_eq!(
             split_paths(std::path::Path::new("/m/model.gguf"), &g).unwrap_err(),

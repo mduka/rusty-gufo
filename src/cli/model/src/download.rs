@@ -61,10 +61,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self {
-            connections: 16,
-            chunk_bytes: 64 << 20,
-        }
+        Self { connections: 16, chunk_bytes: 64 << 20 }
     }
 }
 
@@ -82,11 +79,9 @@ pub fn endpoint(environment: &Environment) -> String {
 
 /// HF_HOME, else `<user cache>/huggingface`.
 fn hf_home(environment: &Environment) -> Option<PathBuf> {
-    environment.path("HF_HOME").or_else(|| {
-        environment
-            .user_cache_directory()
-            .map(|cache| cache.join("huggingface"))
-    })
+    environment
+        .path("HF_HOME")
+        .or_else(|| environment.user_cache_directory().map(|cache| cache.join("huggingface")))
 }
 
 /// HF_TOKEN, else the token `hf auth login` saved; empty when there is none.
@@ -99,18 +94,12 @@ pub fn token(environment: &Environment) -> String {
         return String::new();
     };
     let text = fs::read_to_string(home.join("token")).unwrap_or_default();
-    text.lines()
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(['\r', ' '])
-        .to_owned()
+    text.lines().next().unwrap_or_default().trim_end_matches(['\r', ' ']).to_owned()
 }
 
 /// HF_HUB_CACHE, else `$HF_HOME/hub`, else `<user cache>/huggingface/hub`.
 pub fn hub_cache(environment: &Environment) -> Option<PathBuf> {
-    environment
-        .path("HF_HUB_CACHE")
-        .or_else(|| hf_home(environment).map(|home| home.join("hub")))
+    environment.path("HF_HUB_CACHE").or_else(|| hf_home(environment).map(|home| home.join("hub")))
 }
 
 /// `path` with each '/'-separated part URL-escaped as `curl_easy_escape`
@@ -139,10 +128,7 @@ pub fn sha256_file(path: &Path, abort: Option<&AtomicBool>) -> io::Result<String
     let mut buffer = vec![0; 4 << 20];
     loop {
         if abort.is_some_and(|abort| abort.load(Ordering::Relaxed)) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "download aborted",
-            ));
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "download aborted"));
         }
         let read = file.read(&mut buffer)?;
         if read == 0 {
@@ -161,10 +147,7 @@ struct Stalling(Box<dyn Transport>);
 impl Stalling {
     fn limit(timeout: NextTimeout) -> NextTimeout {
         if *timeout.after > STALL {
-            NextTimeout {
-                after: NextDuration::Exact(STALL),
-                reason: timeout.reason,
-            }
+            NextTimeout { after: NextDuration::Exact(STALL), reason: timeout.reason }
         } else {
             timeout
         }
@@ -252,11 +235,7 @@ impl Client {
             .timeout_connect(Some(Duration::from_secs(30)))
             .max_idle_connections(connections)
             .max_idle_connections_per_host(connections)
-            .tls_config(
-                TlsConfig::builder()
-                    .root_certs(RootCerts::PlatformVerifier)
-                    .build(),
-            )
+            .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
             .build();
         Self {
             options,
@@ -322,11 +301,7 @@ impl Client {
 /// `%.2f GB` or `%.1f MB`.
 fn bytes(bytes: u64) -> String {
     let value = bytes as f64;
-    if value >= 1e9 {
-        format!("{:.2} GB", value / 1e9)
-    } else {
-        format!("{:.1} MB", value / 1e6)
-    }
+    if value >= 1e9 { format!("{:.2} GB", value / 1e9) } else { format!("{:.1} MB", value / 1e6) }
 }
 
 struct Chunk {
@@ -425,31 +400,18 @@ struct Received {
 
 impl Range {
     fn run(self) -> Event {
-        let Self {
-            request,
-            job,
-            chunk,
-            url,
-            whole,
-            mut sink,
-        } = self;
+        let Self { request, job, chunk, url, whole, mut sink } = self;
         let request = request.header("Range", format!("bytes={}-{}", sink.cursor, sink.end - 1));
         let mut status = 0;
         let received = match request.call() {
-            Err(error) => Received {
-                error: Some(error.to_string()),
-                ..Received::default()
-            },
+            Err(error) => Received { error: Some(error.to_string()), ..Received::default() },
             Ok(response) => {
                 status = response.status().as_u16();
                 // A server that ignores the range must not overwrite other
                 // ranges.
                 let rejected = status < 400 && status != 206 && !(status == 200 && whole);
                 if status >= 400 || rejected {
-                    Received {
-                        rejected,
-                        ..Received::default()
-                    }
+                    Received { rejected, ..Received::default() }
                 } else {
                     sink.receive(response.into_body())
                 }
@@ -474,32 +436,20 @@ impl Sink {
         let mut buffer = vec![0; READ_BYTES];
         loop {
             if self.abort.load(Ordering::Relaxed) {
-                return Received {
-                    error: Some("download aborted".into()),
-                    ..Received::default()
-                };
+                return Received { error: Some("download aborted".into()), ..Received::default() };
             }
             let read = match reader.read(&mut buffer) {
                 Ok(0) => return Received::default(),
                 Ok(read) => read,
                 Err(error) => {
-                    return Received {
-                        error: Some(error.to_string()),
-                        ..Received::default()
-                    };
+                    return Received { error: Some(error.to_string()), ..Received::default() };
                 }
             };
             if self.cursor + read as u64 > self.end {
-                return Received {
-                    rejected: true,
-                    ..Received::default()
-                };
+                return Received { rejected: true, ..Received::default() };
             }
             if let Err(error) = self.file.write_all_at(&buffer[..read], self.cursor) {
-                return Received {
-                    write_error: Some(error.to_string()),
-                    ..Received::default()
-                };
+                return Received { write_error: Some(error.to_string()), ..Received::default() };
             }
             self.cursor += read as u64;
             self.written.fetch_add(read as u64, Ordering::Relaxed);
@@ -627,11 +577,8 @@ impl<'a> Downloader<'a> {
                 continue;
             }
             self.prepare(job, console)?;
-            needed += self.jobs[job]
-                .chunks
-                .iter()
-                .map(|chunk| chunk.end - chunk.cursor)
-                .sum::<u64>();
+            needed +=
+                self.jobs[job].chunks.iter().map(|chunk| chunk.end - chunk.cursor).sum::<u64>();
         }
         if self.jobs.is_empty() {
             return Ok(());
@@ -690,15 +637,9 @@ impl<'a> Downloader<'a> {
             return Ok(false);
         };
         let job = &self.jobs[index];
-        let (owner, name) = job
-            .item
-            .repo
-            .split_once('/')
-            .unwrap_or((&job.item.repo, ""));
-        let cached = hub
-            .join(format!("models--{owner}--{name}"))
-            .join("blobs")
-            .join(&job.item.sha256);
+        let (owner, name) = job.item.repo.split_once('/').unwrap_or((&job.item.repo, ""));
+        let cached =
+            hub.join(format!("models--{owner}--{name}")).join("blobs").join(&job.item.sha256);
         if !fs::metadata(&cached)
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() == job.item.size)
         {
@@ -755,11 +696,9 @@ impl<'a> Downloader<'a> {
             // A new file: the old one may be a hard link into the Hugging
             // Face cache, which must not be truncated.
             let _ = fs::remove_file(&job.part);
-            fs::File::create(&job.part)
-                .and_then(|file| file.set_len(size))
-                .map_err(|error| {
-                    Error::io(format!("cannot create {}", job.part.display()), &error)
-                })?;
+            fs::File::create(&job.part).and_then(|file| file.set_len(size)).map_err(|error| {
+                Error::io(format!("cannot create {}", job.part.display()), &error)
+            })?;
         } else if job.done > 0 {
             console.err(&format!("Resuming {}\n", job.item.path));
         }
@@ -863,10 +802,7 @@ impl<'a> Downloader<'a> {
         job.resolving = true;
         self.active += 1;
         // One byte proves access and gives the size and the CDN location.
-        let request = self
-            .client
-            .request(&job.resolve_url, true)
-            .header("Range", "bytes=0-0");
+        let request = self.client.request(&job.resolve_url, true).header("Range", "bytes=0-0");
         let sender = self.sender.clone();
         spawn("gufo-model-resolve", move || {
             let event = match request.call() {
@@ -885,11 +821,8 @@ impl<'a> Downloader<'a> {
                         .and_then(|value| value.to_str().ok())
                         .and_then(|value| value.rsplit('/').next())
                         .map(|total| {
-                            let digits: String = total
-                                .trim()
-                                .chars()
-                                .take_while(char::is_ascii_digit)
-                                .collect();
+                            let digits: String =
+                                total.trim().chars().take_while(char::is_ascii_digit).collect();
                             digits.parse().unwrap_or(0)
                         })
                         .unwrap_or(0);
@@ -898,18 +831,8 @@ impl<'a> Downloader<'a> {
                     // Read the byte, so the connection can serve again; a
                     // server that ignores the range is cut off.
                     let mut rest = Vec::new();
-                    let _ = response
-                        .into_body()
-                        .into_reader()
-                        .take(1 << 16)
-                        .read_to_end(&mut rest);
-                    Event::Resolved {
-                        job: index,
-                        status,
-                        error: None,
-                        total,
-                        url,
-                    }
+                    let _ = response.into_body().into_reader().take(1 << 16).read_to_end(&mut rest);
+                    Event::Resolved { job: index, status, error: None, total, url }
                 }
             };
             let _ = sender.send(event);
@@ -921,13 +844,9 @@ impl<'a> Downloader<'a> {
         let file = match &job.file {
             Some(file) => Arc::clone(file),
             None => {
-                let file = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&job.part)
-                    .map_err(|error| {
-                        Error::io(format!("cannot open {}", job.part.display()), &error)
-                    })?;
+                let file = fs::OpenOptions::new().read(true).write(true).open(&job.part).map_err(
+                    |error| Error::io(format!("cannot open {}", job.part.display()), &error),
+                )?;
                 let file = Arc::new(file);
                 job.file = Some(Arc::clone(&file));
                 file
@@ -935,11 +854,7 @@ impl<'a> Downloader<'a> {
         };
         // A ranged file goes straight to its CDN location, without the
         // token.
-        let url = if job.ranged {
-            job.url.clone()
-        } else {
-            job.resolve_url.clone()
-        };
+        let url = if job.ranged { job.url.clone() } else { job.resolve_url.clone() };
         let state = &mut job.chunks[chunk];
         state.active = true;
         job.active += 1;
@@ -998,13 +913,7 @@ impl<'a> Downloader<'a> {
     fn complete(&mut self, event: Event, console: &mut Console) -> Result<()> {
         match event {
             Event::Hashed { job, digest } => self.finish_hash(job, digest, console),
-            Event::Resolved {
-                job: index,
-                status,
-                error,
-                total,
-                url,
-            } => {
+            Event::Resolved { job: index, status, error, total, url } => {
                 self.active -= 1;
                 let job = &mut self.jobs[index];
                 job.resolving = false;
@@ -1090,22 +999,15 @@ impl<'a> Downloader<'a> {
             return;
         }
         let now = Instant::now();
-        let interval = if console.terminal() {
-            Duration::from_millis(250)
-        } else {
-            Duration::from_secs(15)
-        };
+        let interval =
+            if console.terminal() { Duration::from_millis(250) } else { Duration::from_secs(15) };
         if !last && now - self.reported < interval {
             return;
         }
         self.reported = now;
         let seconds = (now - self.started).as_secs_f64();
         let done = self.written.load(Ordering::Relaxed);
-        let rate = if seconds > 0.0 {
-            done as f64 / seconds
-        } else {
-            0.0
-        };
+        let rate = if seconds > 0.0 { done as f64 / seconds } else { 0.0 };
         let speed = format!("{:.0} MB/s", rate / 1e6);
         let text = if last {
             format!("Downloaded {} in {seconds:.1} s ({speed})", bytes(done))
@@ -1160,10 +1062,7 @@ mod tests {
 
     #[test]
     fn escapes_like_curl() {
-        assert_eq!(
-            escape_path("UD-Q4_K_XL/a b~.gguf"),
-            "UD-Q4_K_XL/a%20b~.gguf"
-        );
+        assert_eq!(escape_path("UD-Q4_K_XL/a b~.gguf"), "UD-Q4_K_XL/a%20b~.gguf");
         assert_eq!(escape_path("ä/%?#"), "%C3%A4/%25%3F%23");
     }
 
@@ -1173,17 +1072,10 @@ mod tests {
         let mut environment = Environment::default();
         environment.set("HOME", home.path());
         assert_eq!(endpoint(&environment), "https://huggingface.co");
-        assert_eq!(
-            hub_cache(&environment).unwrap(),
-            home.path().join(".cache/huggingface/hub")
-        );
+        assert_eq!(hub_cache(&environment).unwrap(), home.path().join(".cache/huggingface/hub"));
         assert_eq!(token(&environment), "");
         fs::create_dir_all(home.path().join(".cache/huggingface")).unwrap();
-        fs::write(
-            home.path().join(".cache/huggingface/token"),
-            "hf_saved \r\nsecond\n",
-        )
-        .unwrap();
+        fs::write(home.path().join(".cache/huggingface/token"), "hf_saved \r\nsecond\n").unwrap();
         assert_eq!(token(&environment), "hf_saved");
         environment.set("HF_TOKEN", "hf_env");
         environment.set("HF_ENDPOINT", "http://mirror.test//");
@@ -1210,13 +1102,7 @@ mod tests {
             describe(&item, None, 401),
             "owner/repo@0123456789ab w.gguf: access denied (HTTP 401). Accept the model's terms on Hugging Face and set HF_TOKEN."
         );
-        assert_eq!(
-            describe(&item, Some("reset"), 0),
-            "owner/repo@0123456789ab w.gguf: reset"
-        );
-        assert_eq!(
-            describe(&item, None, 503),
-            "owner/repo@0123456789ab w.gguf: HTTP 503"
-        );
+        assert_eq!(describe(&item, Some("reset"), 0), "owner/repo@0123456789ab w.gguf: reset");
+        assert_eq!(describe(&item, None, 503), "owner/repo@0123456789ab w.gguf: HTTP 503");
     }
 }

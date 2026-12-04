@@ -39,13 +39,10 @@ pub fn supports_exact_shared_projection(format: GgmlType) -> bool {
 
 /// The BF16 elements of a BF16 projection, for the exact BF16 kernels.
 pub(crate) fn bf16_weights(w: &QuantTensor) -> Result<DeviceSlice<'_, Bf16>, LaunchError> {
-    w.bytes()
-        .view()
-        .cast::<Bf16>()
-        .ok_or(LaunchError::InvalidArgument {
-            param: "weights",
-            reason: "BF16 weights are not whole, aligned BF16 values",
-        })
+    w.bytes().view().cast::<Bf16>().ok_or(LaunchError::InvalidArgument {
+        param: "weights",
+        reason: "BF16 weights are not whole, aligned BF16 values",
+    })
 }
 
 /// Bytes of the tiled Q8_1 activation of a `[batch, k]` tensor, sum sidecar

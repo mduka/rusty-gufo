@@ -33,10 +33,7 @@ impl VisionOperand {
 /// Workspace for algorithms that split the reduction.
 const WORKSPACE_BYTES: usize = 32 << 20;
 /// hipBLASLt results timed per shape class, and timed launches per result.
-const TUNING: Tuning = Tuning {
-    candidates: 16,
-    runs: 2,
-};
+const TUNING: Tuning = Tuning { candidates: 16, runs: 2 };
 /// Rows of the shape a class is timed at: classes of more rows share it.
 const TUNING_ROWS: usize = 2048;
 
@@ -108,10 +105,7 @@ impl VisionGemm {
         let Some(lt) = &mut self.lt else {
             return Ok(());
         };
-        let (exact, class) = (
-            shape(rows, input, output),
-            representative(rows, input, output),
-        );
+        let (exact, class) = (shape(rows, input, output), representative(rows, input, output));
         match self.operand {
             VisionOperand::Bf16 => {
                 lt.prepare_tuned::<Bf16, Bf16, f32>(stream, &exact, &class, false, TUNING)
@@ -172,19 +166,6 @@ impl VisionGemm {
                 return Ok(());
             }
         }
-        self.fallback.gemm(
-            stream,
-            Op::T,
-            Op::N,
-            output,
-            rows,
-            input,
-            w,
-            input,
-            x,
-            input,
-            y,
-            output,
-        )
+        self.fallback.gemm(stream, Op::T, Op::N, output, rows, input, w, input, x, input, y, output)
     }
 }

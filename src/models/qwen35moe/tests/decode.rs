@@ -25,27 +25,19 @@ fn check(engine: &mut Engine, fixture: &Value, steps: usize) {
     engine.reset().unwrap();
     let mut next = None;
     for (pos, &token) in (0u32..).zip(&prompt) {
-        next = engine
-            .forward_token(token, pos, pos as usize + 1 == prompt.len())
-            .unwrap();
+        next = engine.forward_token(token, pos, pos as usize + 1 == prompt.len()).unwrap();
     }
     for (step, pos) in (0..=steps).zip(prompt.len() as u32..) {
         let token = next.unwrap();
         assert_eq!(token, ids[step], "token of step {step}");
         let digest = fnv1a64(&engine.logits().unwrap());
-        assert_eq!(
-            digest,
-            digests[step].as_str().unwrap(),
-            "logits of step {step}"
-        );
+        assert_eq!(digest, digests[step].as_str().unwrap(), "logits of step {step}");
         next = engine.forward_token(token, pos, true).unwrap();
     }
 }
 
 fn decode_matches(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = quant.fixture("decode");
     let max_context = u32::try_from(fixture["max_context"].as_u64().unwrap()).unwrap();
     let mut engine = Engine::load(&quant.model(), max_context).unwrap();
@@ -55,9 +47,7 @@ fn decode_matches(quant: Quant) {
     // The same engine again: nothing of the first sequence may leak.
     check(&mut engine, &fixture, 8);
     // Taps copy hidden rows without touching the arithmetic.
-    engine
-        .set_hidden_capture(true, &[1, 9, 17, 25, 33, 37, 38, 39])
-        .unwrap();
+    engine.set_hidden_capture(true, &[1, 9, 17, 25, 33, 37, 38, 39]).unwrap();
     check(&mut engine, &fixture, 8);
     assert_eq!(engine.last_hidden().unwrap().len(), 8 * 2048);
 }

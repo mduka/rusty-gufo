@@ -36,17 +36,11 @@ impl std::fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 fn error(message: &'static str) -> SessionError {
-    SessionError {
-        message,
-        interrupted: false,
-    }
+    SessionError { message, interrupted: false }
 }
 
 fn interrupted(message: &'static str) -> SessionError {
-    SessionError {
-        message,
-        interrupted: true,
-    }
+    SessionError { message, interrupted: true }
 }
 
 /// One session of an engine (`ds4_session`).
@@ -107,9 +101,7 @@ impl Engine {
     /// speculative one drafts with the support model.
     pub fn create_session(&mut self, context_size: u32, speculative: bool) -> GpuResult<Session> {
         if speculative && self.dspark.is_none() {
-            return Err(gufo_deepseek_v4_flash_kernels::Error {
-                op: "speculative session",
-            });
+            return Err(gufo_deepseek_v4_flash_kernels::Error { op: "speculative session" });
         }
         // Workspaces are chosen and pruned with every one in its place.
         if self.settle_parked() {
@@ -262,11 +254,7 @@ impl Session {
         if self.checkpoint.len() != position as usize {
             return Err(error("DeepSeek restore lost its frontier"));
         }
-        if self
-            .graph
-            .commit_rows(&engine.backend, position, draft_tokens, draft_capture)
-            .is_err()
-        {
+        if self.graph.commit_rows(&engine.backend, position, draft_tokens, draft_capture).is_err() {
             return Err(error("DeepSeek restore could not commit its rows"));
         }
         self.dspark_state = state;
@@ -391,10 +379,8 @@ impl Session {
             return Err(error("DeepSeek session snapshot payload is empty"));
         }
         self.checkpoint_valid = false;
-        let restored = self
-            .graph
-            .load_payload(&engine.backend, payload, self.context_size)
-            .map_err(error)?;
+        let restored =
+            self.graph.load_payload(&engine.backend, payload, self.context_size).map_err(error)?;
         let n = restored.logits.len().min(self.logits.len());
         self.logits[..n].copy_from_slice(&restored.logits[..n]);
         self.checkpoint = restored.checkpoint;
@@ -420,8 +406,7 @@ impl Session {
     /// end, extending the support ring with the features it captured.
     fn commit(&mut self, engine: &mut Engine, token: i32) -> GpuResult<()> {
         let position = self.checkpoint.len() as u32;
-        self.graph
-            .eval_token(&engine.target(), token, position, Some(&mut self.logits))?;
+        self.graph.eval_token(&engine.target(), token, position, Some(&mut self.logits))?;
         self.checkpoint.push(token);
         if self.graph.dspark_block_size() != 0 && self.graph.dspark_capture_ready() {
             self.dspark_inject(engine, position, 1)?;
@@ -482,16 +467,13 @@ impl Session {
             }
             if suffix > 0 && suffix as u32 >= resume_prefill_min_tokens() {
                 let pass = engine.lend(&self.graph.workspace).and_then(|(_, ws)| {
-                    self.graph
-                        .begin_range_pass(ws, prompt, start as u32, suffix as u32, groups)
+                    self.graph.begin_range_pass(ws, prompt, start as u32, suffix as u32, groups)
                 });
                 return match pass {
                     Ok(pass) => self.run_sync(engine, pass, true),
                     Err(_) => {
                         self.checkpoint_valid = false;
-                        Err(error(
-                            "ROCm resumed prefill failed while extending checkpoint",
-                        ))
+                        Err(error("ROCm resumed prefill failed while extending checkpoint"))
                     }
                 };
             }
@@ -522,12 +504,7 @@ impl Session {
 
     /// Continues the sync stopped between two layer groups.
     pub fn resume_sync(&mut self, engine: &mut Engine) -> Result<SyncProgress, SessionError> {
-        let Some(PausedSync {
-            pass,
-            resumed,
-            owner,
-        }) = self.paused.take()
-        else {
+        let Some(PausedSync { pass, resumed, owner }) = self.paused.take() else {
             return Err(error("session has no paused prefill pass"));
         };
         if !engine.unpark_workspace(&owner) {
@@ -554,8 +531,7 @@ impl Session {
             }))
         };
         let progress = engine.lend(&self.graph.workspace).and_then(|(target, ws)| {
-            self.graph
-                .run_prompt_pass(&target, ws, &mut pass, Some(&mut self.logits))
+            self.graph.run_prompt_pass(&target, ws, &mut pass, Some(&mut self.logits))
         });
         match progress {
             Ok(PassProgress::Done) => {
@@ -567,17 +543,10 @@ impl Session {
                 // Mid-pass, the caches hold no checkpoint.
                 self.checkpoint_valid = false;
                 let owner = Arc::new(());
-                if engine
-                    .park_workspace(&self.graph.workspace, Arc::downgrade(&owner))
-                    .is_err()
-                {
+                if engine.park_workspace(&self.graph.workspace, Arc::downgrade(&owner)).is_err() {
                     return failed(self);
                 }
-                self.paused = Some(PausedSync {
-                    pass,
-                    resumed,
-                    owner,
-                });
+                self.paused = Some(PausedSync { pass, resumed, owner });
                 Ok(SyncProgress::Paused)
             }
             Err(_) => failed(self),
@@ -591,9 +560,7 @@ impl Session {
             || token < 0
             || token >= engine.vocab.len() as i32
         {
-            return Err(error(
-                "decode needs a valid checkpoint, token, and context position",
-            ));
+            return Err(error("decode needs a valid checkpoint, token, and context position"));
         }
         if self.cancelled() {
             return Err(interrupted("decode cancelled"));

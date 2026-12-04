@@ -360,8 +360,7 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
     /// any: a lost device, or a scheduler whose thread panicked. Only a new
     /// process recovers ([`GenerationErrorCode::requires_restart`]).
     fn fatal_failure(&self) -> Option<GenerationErrorCode> {
-        self.device_lost()
-            .then_some(GenerationErrorCode::DeviceLost)
+        self.device_lost().then_some(GenerationErrorCode::DeviceLost)
     }
 
     /// Live execution sessions; empty when the backend has no session pool.
@@ -584,13 +583,9 @@ pub fn start_chat(
     is_cancelled: Option<CancellationCheck>,
     stream_output: bool,
 ) -> Result<Box<dyn GenerationRequest>> {
-    if let Some(started) = backend.start_chat(
-        request,
-        max_tokens,
-        sampling,
-        is_cancelled.clone(),
-        stream_output,
-    )? {
+    if let Some(started) =
+        backend.start_chat(request, max_tokens, sampling, is_cancelled.clone(), stream_output)?
+    {
         return Ok(started);
     }
     Ok(Box::new(DeferredGenerationRequest {
@@ -624,13 +619,7 @@ impl GenerationRequest for DeferredGenerationRequest {
         let check: CancellationCheck = Arc::new(move || {
             cancelled.load(Ordering::Acquire) || external.as_ref().is_some_and(|c| c())
         });
-        self.backend.chat(
-            &self.request,
-            self.max_tokens,
-            &self.sampling,
-            Some(&check),
-            on_token,
-        )
+        self.backend.chat(&self.request, self.max_tokens, &self.sampling, Some(&check), on_token)
     }
 
     fn cancel(&self) {

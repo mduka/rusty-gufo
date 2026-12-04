@@ -46,10 +46,7 @@ fn configuration_parses_and_qualifies_variants() {
         "model identity is preserved"
     );
     assert_eq!(config.talker.spk_id["vivian"], 3065, "speaker token");
-    assert_eq!(
-        config.talker.spk_dialect["vivian"], None,
-        "non-dialect speaker"
-    );
+    assert_eq!(config.talker.spk_dialect["vivian"], None, "non-dialect speaker");
     assert_eq!(
         config.talker.spk_dialect["eric"].as_deref(),
         Some("sichuan_dialect"),
@@ -60,10 +57,7 @@ fn configuration_parses_and_qualifies_variants() {
         config.code_predictor.max_position_embeddings, 65536,
         "code predictor dimensions are independent"
     );
-    assert!(
-        ModelConfig::parse("{").is_none(),
-        "malformed JSON fails closed"
-    );
+    assert!(ModelConfig::parse("{").is_none(), "malformed JSON fails closed");
 
     let parse = |model_size: &str, tokenizer: &str, model_type: &str, extra: &str| {
         ModelConfig::parse(&format!(
@@ -82,9 +76,7 @@ fn configuration_parses_and_qualifies_variants() {
     );
     assert!(
         base.variant == ModelVariant::Base
-            && base
-                .speaker_encoder
-                .is_some_and(|s| s.embedding_dim == 2048)
+            && base.speaker_encoder.is_some_and(|s| s.embedding_dim == 2048)
             && base.is_supported(),
         "1.7B Base speaker encoder is parsed and supported"
     );
@@ -127,9 +119,7 @@ fn prompts_compose_their_rows() {
     assert_eq!(non_icl.trailing_text, tts_pad, "non-ICL trailing text");
     assert_eq!(
         non_icl.embeddings,
-        [
-            1.0, 2.0, 3.0, 4.0, 17.0, 28.0, 130.0, 240.0, 14.0, 16.0, 308.0, 410.0, 57.0, 68.0
-        ],
+        [1.0, 2.0, 3.0, 4.0, 17.0, 28.0, 130.0, 240.0, 14.0, 16.0, 308.0, 410.0, 57.0, 68.0],
         "non-ICL row composition"
     );
 
@@ -167,21 +157,14 @@ fn sine(sample_rate: u32, frequency: f64, frames: usize) -> AudioBuffer {
 }
 
 fn rms(samples: &[f32]) -> f64 {
-    (samples
-        .iter()
-        .map(|&s| f64::from(s) * f64::from(s))
-        .sum::<f64>()
-        / samples.len() as f64)
+    (samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / samples.len() as f64)
         .sqrt()
 }
 
 #[test]
 fn resampling_mixes_mono_and_filters_aliases() {
-    let stereo = AudioBuffer {
-        sample_rate: 24000,
-        channels: 2,
-        samples: vec![1.0, -1.0, 0.5, 0.25],
-    };
+    let stereo =
+        AudioBuffer { sample_rate: 24000, channels: 2, samples: vec![1.0, -1.0, 0.5, 0.25] };
     assert_eq!(
         resample_mono(&stereo, 24000).unwrap(),
         [0.0, 0.375],
@@ -192,10 +175,7 @@ fn resampling_mixes_mono_and_filters_aliases() {
     let stopband = resample_mono(&sine(48000, 18000.0, 48000), 24000).unwrap();
     assert_eq!(passband.len(), 24000, "downsample frame count is exact");
     let pass = rms(&passband[trim..passband.len() - trim]);
-    assert!(
-        pass > 0.68 && pass < 0.73,
-        "speech-band energy is preserved: {pass}"
-    );
+    assert!(pass > 0.68 && pass < 0.73, "speech-band energy is preserved: {pass}");
     let stop = rms(&stopband[trim..stopband.len() - trim]);
     assert!(stop < 0.01, "above-Nyquist energy is filtered: {stop}");
 }

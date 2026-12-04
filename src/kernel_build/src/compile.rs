@@ -41,9 +41,8 @@ pub fn compile_all(
     let pending: Vec<&(Vec<String>, PathBuf)> = jobs.iter().filter(|(_, o)| is_stale(o)).collect();
 
     let tokens = job_tokens();
-    let results = run_parallel(&pending, tokens.as_ref(), |(args, object)| {
-        compile_one(&hipcc, args, object)
-    });
+    let results =
+        run_parallel(&pending, tokens.as_ref(), |(args, object)| compile_one(&hipcc, args, object));
     let failures: Vec<String> = results.into_iter().filter_map(Result::err).collect();
     if !failures.is_empty() {
         return Err(failures.join("\n"));
@@ -103,10 +102,7 @@ fn job_tokens() -> Box<dyn Tokens> {
     if let Some(client) = unsafe { jobserver::Client::from_env() } {
         return Box::new(client);
     }
-    let jobs = env::var("NUM_JOBS")
-        .ok()
-        .and_then(|j| j.parse().ok())
-        .unwrap_or(4usize);
+    let jobs = env::var("NUM_JOBS").ok().and_then(|j| j.parse().ok()).unwrap_or(4usize);
     Box::new(Pool(Mutex::new(jobs.saturating_sub(1))))
 }
 
@@ -164,10 +160,7 @@ where
     results
         .into_iter()
         .map(|slot| {
-            slot.into_inner()
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| Err("hipcc worker panicked".into()))
+            slot.into_inner().ok().flatten().unwrap_or_else(|| Err("hipcc worker panicked".into()))
         })
         .collect()
 }
@@ -178,10 +171,7 @@ fn compiler_identity(hipcc: &str) -> Result<String, String> {
         .arg("--version")
         .output()
         .map_err(|e| format!("cannot run {hipcc}: {e}"))?;
-    Ok(format!(
-        "{hipcc}\n{}",
-        String::from_utf8_lossy(&output.stdout)
-    ))
+    Ok(format!("{hipcc}\n{}", String::from_utf8_lossy(&output.stdout)))
 }
 
 /// GCC installation of the linker driver (`$CC`, default `cc`). ROCm's clang
@@ -231,11 +221,7 @@ fn object_path(unit: &Source, compiler: &str, args: &[String], obj_dir: &Path) -
     let mut hasher = DefaultHasher::new();
     compiler.hash(&mut hasher);
     args.hash(&mut hasher);
-    let stem = unit
-        .path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unit");
+    let stem = unit.path.file_stem().and_then(|s| s.to_str()).unwrap_or("unit");
     obj_dir.join(format!("{stem}-{:016x}.o", hasher.finish()))
 }
 
@@ -299,11 +285,8 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let pool = Pool(Mutex::new(tokens));
-            let (active, peak, done) = (
-                AtomicUsize::new(0),
-                AtomicUsize::new(0),
-                AtomicUsize::new(0),
-            );
+            let (active, peak, done) =
+                (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
             let results = run_parallel(&vec![(); tasks], &pool, |_| {
                 let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
@@ -313,11 +296,7 @@ mod tests {
                 Ok(())
             });
             assert!(results.iter().all(Result::is_ok));
-            assert_eq!(
-                done.load(Ordering::SeqCst),
-                tasks,
-                "every task runs exactly once"
-            );
+            assert_eq!(done.load(Ordering::SeqCst), tasks, "every task runs exactly once");
             assert_eq!(*pool.0.lock().unwrap(), tokens, "every token is returned");
             let _ = sender.send(peak.load(Ordering::SeqCst));
         });
@@ -341,20 +320,13 @@ mod tests {
     #[test]
     fn depfile_continuations_are_joined() {
         let deps = parse_depfile("out.o: a.hip \\\n  include/b.hpp \\\n  c.h\n");
-        assert_eq!(
-            deps,
-            [PathBuf::from("a.hip"), "include/b.hpp".into(), "c.h".into()]
-        );
+        assert_eq!(deps, [PathBuf::from("a.hip"), "include/b.hpp".into(), "c.h".into()]);
     }
 
     #[test]
     fn object_names_change_with_compiler() {
-        let unit = Source {
-            path: "k.hip".into(),
-            std: "c++20".into(),
-            flags: vec![],
-            defines: vec![],
-        };
+        let unit =
+            Source { path: "k.hip".into(), std: "c++20".into(), flags: vec![], defines: vec![] };
         let key = |compiler: &str| object_path(&unit, compiler, &[], Path::new("o"));
         assert_ne!(
             key("/usr/bin/hipcc\nHIP version: 7.1"),
@@ -364,35 +336,17 @@ mod tests {
 
     #[test]
     fn object_names_change_with_flags() {
-        let base = Source {
-            path: "k.hip".into(),
-            std: "c++20".into(),
-            flags: vec![],
-            defines: vec![],
-        };
-        let wave64 = Source {
-            flags: vec!["-mwavefrontsize64".into()],
-            ..base.clone()
-        };
+        let base =
+            Source { path: "k.hip".into(), std: "c++20".into(), flags: vec![], defines: vec![] };
+        let wave64 = Source { flags: vec!["-mwavefrontsize64".into()], ..base.clone() };
         let key = |unit: &Source| {
-            let args = compile_args(
-                Some(Path::new("/opt/rocm")),
-                Path::new("gcc"),
-                unit,
-                Path::new("."),
-            );
+            let args =
+                compile_args(Some(Path::new("/opt/rocm")), Path::new("gcc"), unit, Path::new("."));
             object_path(unit, "hipcc", &args, Path::new("o"))
         };
         assert_ne!(key(&base), key(&wave64));
-        let other_rocm = compile_args(
-            Some(Path::new("/usr")),
-            Path::new("gcc"),
-            &base,
-            Path::new("."),
-        );
-        assert_ne!(
-            key(&base),
-            object_path(&base, "hipcc", &other_rocm, Path::new("o"))
-        );
+        let other_rocm =
+            compile_args(Some(Path::new("/usr")), Path::new("gcc"), &base, Path::new("."));
+        assert_ne!(key(&base), object_path(&base, "hipcc", &other_rocm, Path::new("o")));
     }
 }

@@ -77,16 +77,10 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// answer as text, and `language None` means no speech.
 pub fn parse_transcription(decoded: &[u8], forced_language: Option<&str>) -> Transcription {
     if let Some(language) = forced_language {
-        return Transcription {
-            language: language.as_bytes().to_vec(),
-            text: trim(decoded),
-        };
+        return Transcription { language: language.as_bytes().to_vec(), text: trim(decoded) };
     }
     let Some(tag) = find(decoded, ASR_TEXT_TAG) else {
-        return Transcription {
-            language: Vec::new(),
-            text: trim(decoded),
-        };
+        return Transcription { language: Vec::new(), text: trim(decoded) };
     };
     let metadata = &decoded[..tag];
     let mut language = Vec::new();
@@ -96,10 +90,7 @@ pub fn parse_transcription(decoded: &[u8], forced_language: Option<&str>) -> Tra
             return Transcription::default();
         }
     }
-    Transcription {
-        language,
-        text: trim(&decoded[tag + ASR_TEXT_TAG.len()..]),
-    }
+    Transcription { language, text: trim(&decoded[tag + ASR_TEXT_TAG.len()..]) }
 }
 
 #[cfg(test)]
@@ -111,10 +102,7 @@ mod tests {
         let parsed = parse_transcription(b"language English<asr_text> Hello there.\n", None);
         assert_eq!(parsed.language, b"English");
         assert_eq!(parsed.text, b"Hello there.");
-        assert_eq!(
-            parse_transcription(b"language None<asr_text>", None),
-            Transcription::default()
-        );
+        assert_eq!(parse_transcription(b"language None<asr_text>", None), Transcription::default());
         let forced = parse_transcription(b" Bonjour ", Some("French"));
         assert_eq!(
             (forced.language.as_slice(), forced.text.as_slice()),

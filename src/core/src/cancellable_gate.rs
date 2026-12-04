@@ -42,11 +42,7 @@ impl CancellableGate {
             return Err(Error::invalid("inference capacity must be positive"));
         }
         Ok(Self {
-            state: Mutex::new(State {
-                queue: VecDeque::new(),
-                next: 0,
-                active: 0,
-            }),
+            state: Mutex::new(State { queue: VecDeque::new(), next: 0, active: 0 }),
             ready: Condvar::new(),
             capacity,
         })
@@ -96,11 +92,7 @@ impl Default for CancellableGate {
     /// Capacity one.
     fn default() -> Self {
         Self {
-            state: Mutex::new(State {
-                queue: VecDeque::new(),
-                next: 0,
-                active: 0,
-            }),
+            state: Mutex::new(State { queue: VecDeque::new(), next: 0, active: 0 }),
             ready: Condvar::new(),
             capacity: 1,
         }

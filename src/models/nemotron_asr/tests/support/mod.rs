@@ -10,9 +10,7 @@ use gufo_nemotron_asr::safetensors::SafetensorsFile;
 
 /// A file of `tests/fixtures`.
 pub fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 /// `GUFO_NEMOTRON_ASR_MODEL`, the Hugging Face directory: the model tests
@@ -80,11 +78,7 @@ pub fn golden_json() -> Value {
 }
 
 pub fn ids(array: &Value) -> Vec<u32> {
-    array
-        .items()
-        .iter()
-        .map(|item| item.as_double(0.0) as u32)
-        .collect()
+    array.items().iter().map(|item| item.as_double(0.0) as u32).collect()
 }
 
 /// Deterministic pseudo-random split sizes (`Splits`).
@@ -111,17 +105,9 @@ pub struct Difference {
 
 pub fn compare(actual: &[f32], expected: &[f32]) -> Difference {
     if actual.len() != expected.len() {
-        return Difference {
-            max_abs: f64::INFINITY,
-            max_ref: 0.0,
-            mean_abs: 0.0,
-        };
+        return Difference { max_abs: f64::INFINITY, max_ref: 0.0, mean_abs: 0.0 };
     }
-    let mut d = Difference {
-        max_abs: 0.0,
-        max_ref: 0.0,
-        mean_abs: 0.0,
-    };
+    let mut d = Difference { max_abs: 0.0, max_ref: 0.0, mean_abs: 0.0 };
     for (a, e) in actual.iter().zip(expected) {
         let error = (f64::from(*a) - f64::from(*e)).abs();
         d.max_abs = d.max_abs.max(error);
@@ -135,10 +121,7 @@ pub fn compare(actual: &[f32], expected: &[f32]) -> Difference {
 /// Checks max |a - e| <= relative * max |e| (`ExpectClose`).
 pub fn assert_close(what: &str, actual: &[f32], expected: &[f32], relative: f64) {
     let d = compare(actual, expected);
-    println!(
-        "{what}: max abs {} (of {}), mean abs {}",
-        d.max_abs, d.max_ref, d.mean_abs
-    );
+    println!("{what}: max abs {} (of {}), mean abs {}", d.max_abs, d.max_ref, d.mean_abs);
     assert!(
         d.max_abs <= relative * d.max_ref,
         "{what} differs from the reference: max abs {} of {}",

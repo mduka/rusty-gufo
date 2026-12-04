@@ -20,11 +20,7 @@ pub enum PagePiece {
     /// single row.
     Rows { row: usize, count: usize },
     /// Bytes `[offset, offset + bytes)` of row `row`.
-    Part {
-        row: usize,
-        offset: usize,
-        bytes: usize,
-    },
+    Part { row: usize, offset: usize, bytes: usize },
 }
 
 /// Bytes from `address` to the end of its page.
@@ -56,9 +52,8 @@ pub fn page_pieces(
         if width > to_left.min(from_left) {
             let mut offset = 0;
             while offset < width {
-                let bytes = (width - offset)
-                    .min(page_left(from + offset))
-                    .min(page_left(to + offset));
+                let bytes =
+                    (width - offset).min(page_left(from + offset)).min(page_left(to + offset));
                 pieces.push(PagePiece::Part { row, offset, bytes });
                 offset += bytes;
             }
@@ -67,9 +62,8 @@ pub fn page_pieces(
             // The last row must fit at its pitched offset on both sides.
             let fit =
                 |left: usize, pitch: usize| 1 + (left - width).checked_div(pitch).unwrap_or(0);
-            let count = (rows - row)
-                .min(fit(from_left, source_pitch))
-                .min(fit(to_left, destination_pitch));
+            let count =
+                (rows - row).min(fit(from_left, source_pitch)).min(fit(to_left, destination_pitch));
             pieces.push(PagePiece::Rows { row, count });
             row += count;
         }

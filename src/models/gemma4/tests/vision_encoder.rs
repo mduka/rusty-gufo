@@ -31,11 +31,7 @@ fn test_image() -> Image {
     let pixels = (0..width as usize * height as usize * 3)
         .map(|i| ((i as u64).wrapping_mul(2_654_435_761) >> 24) as u8)
         .collect();
-    Image {
-        width,
-        height,
-        pixels,
-    }
+    Image { width, height, pixels }
 }
 
 fn relative_rms(data: &[f32], reference: &[f32]) -> f64 {
@@ -71,17 +67,12 @@ fn check_encoder(path: &Path, width: u32) {
     let resident = encoder.resident_bytes();
     assert!(resident > 0, "upload did not allocate the weights");
     encoder.upload().expect("second upload");
-    assert_eq!(
-        encoder.resident_bytes(),
-        resident,
-        "a second upload allocated the weights again"
-    );
+    assert_eq!(encoder.resident_bytes(), resident, "a second upload allocated the weights again");
 
     let mut seen = 0;
     let mut compare = |stage: &str, data: &[f32]| {
-        let reference = expected
-            .get(stage)
-            .unwrap_or_else(|| panic!("{stage}: no reference stage"));
+        let reference =
+            expected.get(stage).unwrap_or_else(|| panic!("{stage}: no reference stage"));
         assert_eq!(reference.len(), data.len(), "{stage}: size");
         let relative = relative_rms(data, reference);
         // FP32 patch embedding; binary16 GEMM inputs afterwards.
@@ -90,9 +81,7 @@ fn check_encoder(path: &Path, width: u32) {
         assert!(relative < limit, "{stage} diverges: {relative:e}");
         seen += 1;
     };
-    let embedding = encoder
-        .encode_observed(&image, Some(&mut compare), None)
-        .expect("encode");
+    let embedding = encoder.encode_observed(&image, Some(&mut compare), None).expect("encode");
     assert_eq!(seen, expected.len(), "encoder skipped stages");
     assert_eq!(encoder.resident_bytes(), resident, "encode uploaded again");
     assert_eq!(embedding.len(), 6 * width as usize, "embedding shape");
@@ -110,16 +99,8 @@ fn check_encoder(path: &Path, width: u32) {
         "encodes of one image differ"
     );
     let cancelled = || true;
-    assert!(
-        encoder
-            .encode_observed(&image, None, Some(&cancelled))
-            .is_err()
-    );
-    let unresized = Image {
-        width: 100,
-        height: 96,
-        pixels: vec![0; 100 * 96 * 3],
-    };
+    assert!(encoder.encode_observed(&image, None, Some(&cancelled)).is_err());
+    let unresized = Image { width: 100, height: 96, pixels: vec![0; 100 * 96 * 3] };
     assert!(encoder.encode(&unresized).is_err());
 }
 
@@ -172,18 +153,8 @@ fn specs() -> Vec<Spec> {
             bf16: false,
             fill: uniform(0.5),
         },
-        Spec {
-            name: "v.std_bias".into(),
-            dims: vec![h],
-            bf16: false,
-            fill: uniform(1.0),
-        },
-        Spec {
-            name: "v.std_scale".into(),
-            dims: vec![h],
-            bf16: false,
-            fill: norm,
-        },
+        Spec { name: "v.std_bias".into(), dims: vec![h], bf16: false, fill: uniform(1.0) },
+        Spec { name: "v.std_scale".into(), dims: vec![h], bf16: false, fill: norm },
         Spec {
             name: "mm.input_projection.weight".into(),
             dims: vec![h, u64::from(SYNTHETIC_WIDTH)],
@@ -194,30 +165,15 @@ fn specs() -> Vec<Spec> {
     for l in 0..LAYERS {
         let p = format!("v.blk.{l}.");
         let mut push = |name: &str, dims: Vec<u64>, bf16: bool, fill: Fill| {
-            specs.push(Spec {
-                name: format!("{p}{name}"),
-                dims,
-                bf16,
-                fill,
-            });
+            specs.push(Spec { name: format!("{p}{name}"), dims, bf16, fill });
         };
         push("ln1.weight", vec![h], false, norm);
         for name in ["attn_q.weight", "attn_k.weight", "attn_v.weight"] {
             push(name, vec![h, h], true, uniform(scale(h)));
         }
         // Small Q and K norms keep the scale-1 attention from saturating.
-        push(
-            "attn_q_norm.weight",
-            vec![d],
-            false,
-            Fill::Uniform(0.3, 0.5),
-        );
-        push(
-            "attn_k_norm.weight",
-            vec![d],
-            false,
-            Fill::Uniform(0.3, 0.5),
-        );
+        push("attn_q_norm.weight", vec![d], false, Fill::Uniform(0.3, 0.5));
+        push("attn_k_norm.weight", vec![d], false, Fill::Uniform(0.3, 0.5));
         push("attn_out.weight", vec![h, h], true, uniform(scale(h)));
         push("attn_post_norm.weight", vec![h], false, norm);
         push("ln2.weight", vec![h], false, norm);
@@ -272,10 +228,7 @@ impl Counted {
 fn write_sidecar(path: &Path) {
     let specs = specs();
     let file = std::fs::File::create(path).expect("create sidecar");
-    let mut out = Counted {
-        out: BufWriter::with_capacity(16 << 20, file),
-        written: 0,
-    };
+    let mut out = Counted { out: BufWriter::with_capacity(16 << 20, file), written: 0 };
     let mut header = Vec::new();
     header.extend_from_slice(&0x4655_4747u32.to_le_bytes());
     header.extend_from_slice(&3u32.to_le_bytes());
@@ -303,10 +256,7 @@ fn write_sidecar(path: &Path) {
         text(h, "clip.vision.attention.layer_norm_epsilon");
         h.extend_from_slice(&6u32.to_le_bytes());
         h.extend_from_slice(&1e-6f32.to_le_bytes());
-        for (key, value) in [
-            ("clip.vision.image_mean", 0.0f32),
-            ("clip.vision.image_std", 1.0),
-        ] {
+        for (key, value) in [("clip.vision.image_mean", 0.0f32), ("clip.vision.image_std", 1.0)] {
             text(h, key);
             h.extend_from_slice(&9u32.to_le_bytes());
             h.extend_from_slice(&6u32.to_le_bytes());

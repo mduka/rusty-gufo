@@ -27,10 +27,7 @@ const TOKEN: &str = "hf_fixture_token";
 const CHUNK: u64 = 1 << 20;
 
 fn sha256(data: &[u8]) -> String {
-    Sha256::digest(data)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn git_blob_id(data: &[u8]) -> String {
@@ -123,11 +120,7 @@ fn serve(stream: TcpStream, state: &State, port: u16) {
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             return;
         }
-        let path = line
-            .split_whitespace()
-            .nth(1)
-            .unwrap_or_default()
-            .to_owned();
+        let path = line.split_whitespace().nth(1).unwrap_or_default().to_owned();
         let mut headers = BTreeMap::new();
         loop {
             let mut header = String::new();
@@ -164,10 +157,8 @@ fn handle(
     let path = request.path.as_str();
     if let Some(rest) = path.strip_prefix("/api/models/") {
         let (repo, tail) = rest.split_once("/tree/").unwrap_or((rest, ""));
-        let Some(files) = state
-            .repos
-            .get(repo)
-            .filter(|_| tail == format!("{REVISION}?recursive=true"))
+        let Some(files) =
+            state.repos.get(repo).filter(|_| tail == format!("{REVISION}?recursive=true"))
         else {
             return respond(stream, "404 Not Found", &[], b"");
         };
@@ -183,12 +174,7 @@ fn handle(
             }
             tree.push(entry);
         }
-        return respond(
-            stream,
-            "200 OK",
-            &[],
-            Value::Array(tree).to_string().as_bytes(),
-        );
+        return respond(stream, "200 OK", &[], Value::Array(tree).to_string().as_bytes());
     }
     if let Some((repo, file)) = path.split_once(&format!("/resolve/{REVISION}/")) {
         let repo = repo.trim_start_matches('/');
@@ -205,11 +191,8 @@ fn handle(
         return respond(stream, "302 Found", &[("Location", location)], b"");
     }
     if let Some(sha) = path.strip_prefix("/cdn/") {
-        let Some(data) = state
-            .repos
-            .values()
-            .flat_map(BTreeMap::values)
-            .find(|data| sha256(data) == sha)
+        let Some(data) =
+            state.repos.values().flat_map(BTreeMap::values).find(|data| sha256(data) == sha)
         else {
             return respond(stream, "404 Not Found", &[], b"");
         };
@@ -235,12 +218,7 @@ fn handle(
             stream.write_all(&body[..512 << 10])?;
             return Err(std::io::Error::other("cut"));
         }
-        return respond(
-            stream,
-            "206 Partial Content",
-            &[("Content-Range", content_range)],
-            body,
-        );
+        return respond(stream, "206 Partial Content", &[("Content-Range", content_range)], body);
     }
     respond(stream, "404 Not Found", &[], b"")
 }
@@ -262,20 +240,14 @@ fn component(
 
 /// The lock of `item` over `files`: exact paths and `prefix*` patterns.
 fn lock_entry(item: &Value, files: &BTreeMap<String, Vec<u8>>) -> Value {
-    let include: Vec<&str> = item["include"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
+    let include: Vec<&str> =
+        item["include"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     let pinned: Vec<Value> = files
         .iter()
         .filter(|(path, _)| {
             include.iter().any(|glob| {
                 *glob == path.as_str()
-                    || glob
-                        .strip_suffix('*')
-                        .is_some_and(|prefix| path.starts_with(prefix))
+                    || glob.strip_suffix('*').is_some_and(|prefix| path.starts_with(prefix))
             })
         })
         .map(|(path, data)| json!({"path": path, "size": data.len(), "sha256": sha256(data)}))
@@ -301,10 +273,7 @@ fn manifest(
     for (id, components) in models {
         let mut roles = serde_json::Map::new();
         for item in components {
-            roles.insert(
-                item["role"].as_str().unwrap().to_owned(),
-                lock_entry(item, files),
-            );
+            roles.insert(item["role"].as_str().unwrap().to_owned(), lock_entry(item, files));
         }
         locks.insert((*id).to_owned(), Value::Object(roles));
     }
@@ -320,14 +289,7 @@ fn context(root: &Path, hub: &FakeHub, builtins: Builtins) -> Context {
     environment.set("HF_ENDPOINT", format!("http://127.0.0.1:{}", hub.port));
     environment.set("HF_HOME", root.join("hf"));
     environment.set("HOME", root);
-    Context {
-        builtins,
-        environment,
-        download: Options {
-            connections: 16,
-            chunk_bytes: CHUNK,
-        },
-    }
+    Context { builtins, environment, download: Options { connections: 16, chunk_bytes: CHUNK } }
 }
 
 struct Output {
@@ -340,20 +302,12 @@ fn gufo(context: &Context, args: &[&str]) -> Output {
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let status = gufo_model::run(context, &args, &mut Console::new(&mut out, &mut err, false));
-    Output {
-        status,
-        out: String::from_utf8(out).unwrap(),
-        err: String::from_utf8(err).unwrap(),
-    }
+    Output { status, out: String::from_utf8(out).unwrap(), err: String::from_utf8(err).unwrap() }
 }
 
 fn ok(context: &Context, args: &[&str]) -> Output {
     let output = gufo(context, args);
-    assert_eq!(
-        output.status, 0,
-        "gufo model {args:?}:\n{}\n{}",
-        output.out, output.err
-    );
+    assert_eq!(output.status, 0, "gufo model {args:?}:\n{}\n{}", output.out, output.err);
     output
 }
 
@@ -400,34 +354,22 @@ fn install_verify_and_remove() {
     state.repos.insert("owner/repo".into(), files.clone());
     state.break_first_range.store(true, Ordering::SeqCst);
     let hub = FakeHub::start(state);
-    let weights = component(
-        "weights",
-        "--model",
-        "required",
-        &["weights/*"],
-        Some("weights/big.bin"),
-    );
+    let weights =
+        component("weights", "--model", "required", &["weights/*"], Some("weights/big.bin"));
     let extra = component("extra", "--extra-model", "optional", &["extra.json"], None);
     let gated = component("weights", "--model", "required", &["gated.bin"], None);
     let mut builtins = Builtins::default();
     let (models, lock) = manifest(
         "fixture_models",
         "1.0.0",
-        &[
-            ("fixture-model", vec![weights, extra]),
-            ("gated-model", vec![gated]),
-        ],
+        &[("fixture-model", vec![weights, extra]), ("gated-model", vec![gated])],
         &files,
     );
     builtins.add_catalog(models, lock);
     // A lock for another selection: the model is not offered.
     let stale = component("weights", "--model", "required", &["extra.json"], None);
-    let (models, lock) = manifest(
-        "fixture_stale",
-        "1.0.0",
-        &[("stale-model", vec![stale])],
-        &files,
-    );
+    let (models, lock) =
+        manifest("fixture_stale", "1.0.0", &[("stale-model", vec![stale])], &files);
     builtins.add_catalog(
         models,
         lock.replace("\"include\":[\"extra.json\"]", "\"include\":[\"other\"]"),
@@ -447,13 +389,7 @@ fn install_verify_and_remove() {
         fixture["defaultBytes"],
         files["weights/big.bin"].len() + files["weights/config.json"].len()
     );
-    assert!(
-        report["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|row| row["id"] != "stale-model")
-    );
+    assert!(report["models"].as_array().unwrap().iter().all(|row| row["id"] != "stale-model"));
     let problems = report["problems"].as_array().unwrap();
     assert!(
         problems.iter().any(|p| p
@@ -484,10 +420,7 @@ fn install_verify_and_remove() {
 
     context.environment.set("HF_TOKEN", TOKEN);
     hub.clear();
-    let installed = ok(
-        &context,
-        &["install", "fixture-model", "--connections", "4"],
-    );
+    let installed = ok(&context, &["install", "fixture-model", "--connections", "4"]);
     assert!(
         installed.out.starts_with(
             "Installing fixture-model from fixture_models 1.0.0, license mit: weights (3 MB)\n"
@@ -504,30 +437,13 @@ fn install_verify_and_remove() {
         "{}",
         installed.out
     );
-    assert!(
-        installed
-            .err
-            .contains("Downloading 3.2 MB over 4 connections\n"),
-        "{}",
-        installed.err
-    );
-    assert!(
-        installed.err.contains("Downloaded 3.2 MB in "),
-        "{}",
-        installed.err
-    );
+    assert!(installed.err.contains("Downloading 3.2 MB over 4 connections\n"), "{}", installed.err);
+    assert!(installed.err.contains("Downloaded 3.2 MB in "), "{}", installed.err);
     for path in ["weights/big.bin", "weights/config.json"] {
-        assert_eq!(
-            std::fs::read(directory.join(path)).unwrap(),
-            files[path],
-            "{path}"
-        );
+        assert_eq!(std::fs::read(directory.join(path)).unwrap(), files[path], "{path}");
     }
     assert!(!directory.join("extra.json").exists());
-    assert!(
-        hub.state.broken.load(Ordering::SeqCst),
-        "the interrupted range was not exercised"
-    );
+    assert!(hub.state.broken.load(Ordering::SeqCst), "the interrupted range was not exercised");
     // The token reaches the endpoint only, never the CDN host.
     let requests = hub.requests();
     for request in &requests {
@@ -544,47 +460,25 @@ fn install_verify_and_remove() {
     }
     // The large file resolves once and takes its ranges from the CDN.
     let big = sha256(&files["weights/big.bin"]);
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|r| r.path.ends_with("/weights/big.bin"))
-            .count(),
-        1
-    );
-    assert!(
-        requests
-            .iter()
-            .filter(|r| r.path == format!("/cdn/{big}"))
-            .count()
-            >= 5
-    );
+    assert_eq!(requests.iter().filter(|r| r.path.ends_with("/weights/big.bin")).count(), 1);
+    assert!(requests.iter().filter(|r| r.path == format!("/cdn/{big}")).count() >= 5);
     let partials: Vec<_> = std::fs::read_dir(store.join("downloads"))
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
     assert!(
-        partials.iter().all(|name| name
-            .to_str()
-            .unwrap()
-            .starts_with(&sha256(&files["gated.bin"]))),
+        partials
+            .iter()
+            .all(|name| name.to_str().unwrap().starts_with(&sha256(&files["gated.bin"]))),
         "{partials:?}"
     );
 
-    ok(
-        &context,
-        &["install", "fixture-model", "--component", "extra"],
-    );
-    assert_eq!(
-        std::fs::read(directory.join("extra.json")).unwrap(),
-        files["extra.json"]
-    );
+    ok(&context, &["install", "fixture-model", "--component", "extra"]);
+    assert_eq!(std::fs::read(directory.join("extra.json")).unwrap(), files["extra.json"]);
     let report = listing(&context);
     let fixture = row(&report, "fixture-model");
     assert_eq!(fixture["status"], "installed");
-    assert_eq!(
-        fixture["path"],
-        directory.join("weights/big.bin").to_str().unwrap()
-    );
+    assert_eq!(fixture["path"], directory.join("weights/big.bin").to_str().unwrap());
     assert_eq!(fixture["components"][1]["installed"], true);
     let table = ok(&context, &["list"]).out;
     assert!(
@@ -594,10 +488,7 @@ fn install_verify_and_remove() {
         "{table}"
     );
 
-    let unknown = gufo(
-        &context,
-        &["install", "fixture-model", "--component", "nope"],
-    );
+    let unknown = gufo(&context, &["install", "fixture-model", "--component", "nope"]);
     assert_eq!(unknown.status, 1);
     assert_eq!(
         unknown.err,
@@ -634,32 +525,20 @@ fn install_verify_and_remove() {
     assert_eq!(ok(&context, &["verify"]).out, "fixture-model: ok\n");
 
     // A damaged file is reported, its blob dropped, and install repairs it.
-    std::fs::write(
-        directory.join("weights/config.json"),
-        b"{\"fixture\": fals}\n",
-    )
-    .unwrap();
+    std::fs::write(directory.join("weights/config.json"), b"{\"fixture\": fals}\n").unwrap();
     let damaged = gufo(&context, &["verify", "fixture-model"]);
     assert_eq!(damaged.status, 1);
     assert_eq!(
         damaged.out,
         "fixture-model: weights/config.json: SHA-256 mismatch\nRun gufo model install <ID> again to repair a model.\n"
     );
-    assert!(
-        !store
-            .join("blobs")
-            .join(sha256(&files["weights/config.json"]))
-            .exists()
-    );
+    assert!(!store.join("blobs").join(sha256(&files["weights/config.json"])).exists());
     ok(&context, &["install", "fixture-model"]);
     assert_eq!(
         std::fs::read(directory.join("weights/config.json")).unwrap(),
         files["weights/config.json"]
     );
-    assert_eq!(
-        ok(&context, &["verify", "fixture-model"]).out,
-        "fixture-model: ok\n"
-    );
+    assert_eq!(ok(&context, &["verify", "fixture-model"]).out, "fixture-model: ok\n");
 
     ok(&context, &["install", "gated-model"]);
     let removed = ok(&context, &["remove", "fixture-model"]);
@@ -678,16 +557,9 @@ fn install_verify_and_remove() {
     );
     let usage = gufo(&context, &[]);
     assert_eq!(usage.status, 2);
-    assert!(
-        usage
-            .out
-            .starts_with("Usage: gufo model <COMMAND> [OPTIONS]\n")
-    );
+    assert!(usage.out.starts_with("Usage: gufo model <COMMAND> [OPTIONS]\n"));
     let wrong = gufo(&context, &["list", "--registry"]);
-    assert_eq!(
-        wrong.err,
-        "Error: unexpected argument --registry; see gufo model --help\n"
-    );
+    assert_eq!(wrong.err, "Error: unexpected argument --registry; see gufo model --help\n");
 }
 
 #[test]
@@ -706,10 +578,7 @@ fn resume_reuse_and_mismatch() {
     let hub = FakeHub::start(state);
     let mut builtins = Builtins::default();
     let model = |id: &'static str, file: &str| {
-        (
-            id,
-            vec![component("weights", "--model", "required", &[file], None)],
-        )
+        (id, vec![component("weights", "--model", "required", &[file], None)])
     };
     let (models, mut lock) = manifest(
         "fixture_models",
@@ -743,11 +612,7 @@ fn resume_reuse_and_mismatch() {
     )
     .unwrap();
     let resumed = ok(&context, &["install", "resume-model"]);
-    assert!(
-        resumed.err.contains("Resuming big.bin\n"),
-        "{}",
-        resumed.err
-    );
+    assert!(resumed.err.contains("Resuming big.bin\n"), "{}", resumed.err);
     assert!(
         resumed.err.contains(&format!(
             "Downloading {:.1} MB over 16 connections",
@@ -756,24 +621,15 @@ fn resume_reuse_and_mismatch() {
         "{}",
         resumed.err
     );
-    assert_eq!(
-        std::fs::read(store.join("resume-model/big.bin")).unwrap(),
-        *big
-    );
+    assert_eq!(std::fs::read(store.join("resume-model/big.bin")).unwrap(), *big);
     let ranges: Vec<Option<String>> = hub
         .requests()
         .iter()
         .filter(|r| r.path.starts_with("/cdn/"))
         .map(|r| r.range.clone())
         .collect();
-    assert!(
-        !ranges.contains(&Some(format!("bytes=0-{}", CHUNK - 1))),
-        "{ranges:?}"
-    );
-    assert!(
-        ranges.contains(&Some(format!("bytes={}-{}", CHUNK, 2 * CHUNK - 1))),
-        "{ranges:?}"
-    );
+    assert!(!ranges.contains(&Some(format!("bytes=0-{}", CHUNK - 1))), "{ranges:?}");
+    assert!(ranges.contains(&Some(format!("bytes={}-{}", CHUNK, 2 * CHUNK - 1))), "{ranges:?}");
     assert!(!downloads.join(format!("{}.progress", sha256(big))).exists());
 
     // Files in the Hugging Face cache are linked, not downloaded; a damaged
@@ -824,13 +680,7 @@ fn resume_reuse_and_mismatch() {
             sha256(&files["bad.bin"])
         )
     );
-    assert_eq!(
-        hub.requests()
-            .iter()
-            .filter(|r| r.path.starts_with("/cdn/"))
-            .count(),
-        2
-    );
+    assert_eq!(hub.requests().iter().filter(|r| r.path.starts_with("/cdn/")).count(), 2);
     assert!(!store.join("blobs").join(&wrong).exists());
     assert!(!store.join("bad-model").exists());
     let report = listing(&context);
@@ -889,16 +739,10 @@ fn model_sources() {
     .map(|(path, data)| (path.to_owned(), data))
     .collect();
     let mut state = State::default();
-    state
-        .repos
-        .insert("fixture-src/pkg".into(), package.clone());
+    state.repos.insert("fixture-src/pkg".into(), package.clone());
     state.repos.insert(
         "owner/repo".into(),
-        [(
-            "weights/config.json".to_owned(),
-            b"{\"fixture\": true}\n".to_vec(),
-        )]
-        .into(),
+        [("weights/config.json".to_owned(), b"{\"fixture\": true}\n".to_vec())].into(),
     );
     state.repos.insert(
         "fixture-src/broken".into(),
@@ -917,10 +761,7 @@ fn model_sources() {
         missing.to_string(),
         "model fixture-src/pkg is not installed; run gufo model install fixture-src/pkg"
     );
-    let refused = gufo(
-        &context,
-        &["install", "fixture-src/pkg", "--component", "x"],
-    );
+    let refused = gufo(&context, &["install", "fixture-src/pkg", "--component", "x"]);
     assert_eq!(
         refused.err,
         "Error: --component applies to declared models; a resolved model installs every component\n"
@@ -938,11 +779,7 @@ fn model_sources() {
         )
     );
     for path in ["card.json", "model.bin", "config/settings.json"] {
-        assert_eq!(
-            std::fs::read(directory.join(path)).unwrap(),
-            package[path],
-            "{path}"
-        );
+        assert_eq!(std::fs::read(directory.join(path)).unwrap(), package[path], "{path}");
     }
     assert!(directory.join("weights/config.json").is_file());
     assert!(!directory.join("README.md").exists() && !directory.join("docs").exists());
@@ -952,10 +789,7 @@ fn model_sources() {
     assert_eq!(pkg["status"], "installed");
     assert_eq!(pkg["extension"], "fixture_source");
     assert_eq!(pkg["path"], directory.to_str().unwrap());
-    assert_eq!(
-        report["sources"],
-        json!([{"owner": "fixture-src", "extension": "fixture_source"}])
-    );
+    assert_eq!(report["sources"], json!([{"owner": "fixture-src", "extension": "fixture_source"}]));
     let table = ok(&context, &["list"]).out;
     assert!(table.ends_with(
         "\nAny fixture_source model installs by its repository: gufo model install fixture-src/<NAME>\n(https://huggingface.co/fixture-src)\n"
@@ -967,14 +801,8 @@ fn model_sources() {
         resolve(&context, &["serve", "--model", "fixture-src/PKG"]).unwrap(),
         ["serve", "--model", path.as_str()]
     );
-    assert_eq!(
-        ok(&context, &["update"]).out,
-        "fixture-src/pkg is up to date\n"
-    );
-    assert_eq!(
-        ok(&context, &["verify", "fixture-src/pkg"]).out,
-        "fixture-src/pkg: ok\n"
-    );
+    assert_eq!(ok(&context, &["update"]).out, "fixture-src/pkg is up to date\n");
+    assert_eq!(ok(&context, &["verify", "fixture-src/pkg"]).out, "fixture-src/pkg: ok\n");
 
     let broken = gufo(&context, &["install", "fixture-src/broken"]);
     assert_eq!(
@@ -990,14 +818,11 @@ fn model_sources() {
 
 #[test]
 fn update_follows_the_pins() {
-    let files: BTreeMap<String, Vec<u8>> = [
-        ("a.bin", noise(7, 100)),
-        ("b.bin", noise(8, 200)),
-        ("mmproj.bin", noise(10, 50)),
-    ]
-    .into_iter()
-    .map(|(path, data)| (path.to_owned(), data))
-    .collect();
+    let files: BTreeMap<String, Vec<u8>> =
+        [("a.bin", noise(7, 100)), ("b.bin", noise(8, 200)), ("mmproj.bin", noise(10, 50))]
+            .into_iter()
+            .map(|(path, data)| (path.to_owned(), data))
+            .collect();
     let mut state = State::default();
     state.repos.insert("owner/repo".into(), files.clone());
     let hub = FakeHub::start(state);
@@ -1036,10 +861,7 @@ fn update_follows_the_pins() {
 
     let second = catalog("2.0.0", "b.bin", true);
     assert_eq!(row(&listing(&second), "upd")["status"], "update available");
-    assert_eq!(
-        ok(&second, &["update", "upd"]).out,
-        "Updating upd to fixture 2.0.0\nUpdated upd\n"
-    );
+    assert_eq!(ok(&second, &["update", "upd"]).out, "Updating upd to fixture 2.0.0\nUpdated upd\n");
     assert!(store.join("upd/b.bin").is_file() && !store.join("upd/a.bin").exists());
     assert!(!old_blob.exists());
     assert_eq!(ok(&second, &["update"]).out, "upd is up to date\n");
@@ -1051,10 +873,7 @@ fn update_follows_the_pins() {
         dropped.err,
         "upd: no loaded extension offers it any more (fixture 2.0.0); keeping the installed files\n"
     );
-    assert_eq!(
-        row(&listing(&third), "upd")["status"],
-        "installed, no loaded extension offers it"
-    );
+    assert_eq!(row(&listing(&third), "upd")["status"], "installed, no loaded extension offers it");
     assert!(store.join("upd/b.bin").is_file());
     let unknown = gufo(&third, &["update", "missing"]);
     assert_eq!(unknown.err, "Error: model missing is not installed\n");
@@ -1062,8 +881,5 @@ fn update_follows_the_pins() {
         serde_json::from_str(&std::fs::read_to_string(store.join("installed.json")).unwrap())
             .unwrap();
     assert_eq!(state["models"][0]["extension_version"], "2.0.0");
-    assert_eq!(
-        state["models"][0]["components"][0]["files"][0]["path"],
-        "b.bin"
-    );
+    assert_eq!(state["models"][0]["components"][0]["files"][0]["path"], "b.bin");
 }

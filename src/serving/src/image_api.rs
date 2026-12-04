@@ -25,14 +25,7 @@ fn error(status: u16, message: &str, code: &str) -> HttpResponse {
         "error",
         Value::object()
             .with("message", message)
-            .with(
-                "type",
-                if status < 500 {
-                    "invalid_request_error"
-                } else {
-                    "server_error"
-                },
-            )
+            .with("type", if status < 500 { "invalid_request_error" } else { "server_error" })
             .with("code", code)
             .with("param", Value::Null),
     );
@@ -57,20 +50,14 @@ struct Parsed {
 
 /// `Multipart`: form fields, with reference images decoded as they arrive.
 fn parse_multipart(request: &HttpRequest, codec: &dyn ImageCodec) -> Result<Parsed> {
-    let mut parsed = Parsed {
-        fields: Value::object(),
-        images: Vec::new(),
-    };
+    let mut parsed = Parsed { fields: Value::object(), images: Vec::new() };
     let (mut image_bytes, mut image_pixels) = (0usize, 0usize);
     // Keeps the kind of a field error (codec failures need not be 400s).
     let mut failure: Option<Error> = None;
     let form = multipart::parse(
         &request.header("content-type"),
         &request.body,
-        Limits {
-            max_fields: 32,
-            unique_names: false,
-        },
+        Limits { max_fields: 32, unique_names: false },
         &mut |field| {
             let result = (|| -> Result<()> {
                 let data = field.content;
@@ -209,10 +196,8 @@ fn parse_loras(fields: &Value, service: &ImageService) -> Result<Vec<ImageLora>>
         if !entry.is_object() {
             return Err(Error::invalid("loras entries must be objects"));
         }
-        if let Some((key, _)) = entry
-            .members()
-            .iter()
-            .find(|(key, _)| key != "name" && key != "scale")
+        if let Some((key, _)) =
+            entry.members().iter().find(|(key, _)| key != "name" && key != "scale")
         {
             return Err(Error::invalid(format!("unsupported LoRA parameter: {key}")));
         }
@@ -248,8 +233,7 @@ fn parse_dimension(text: &str) -> Result<i32> {
     if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
         return Err(Error::invalid("invalid image size"));
     }
-    text.parse()
-        .map_err(|_| Error::invalid("invalid image size"))
+    text.parse().map_err(|_| Error::invalid("invalid image size"))
 }
 
 /// A side of the start image's canvas on the 32-pixel grid.
@@ -265,16 +249,10 @@ fn generate(
     let Parsed { fields, images } = if edit {
         parse_multipart(request, service.codec().as_ref())?
     } else {
-        if !request
-            .header("content-type")
-            .starts_with("application/json")
-        {
+        if !request.header("content-type").starts_with("application/json") {
             return Err(Error::invalid("image generations require application/json").into());
         }
-        Parsed {
-            fields: parse_json(&request.body)?,
-            images: Vec::new(),
-        }
+        Parsed { fields: parse_json(&request.body)?, images: Vec::new() }
     };
     if !fields.is_object() {
         return Err(Error::invalid("request must be a JSON object").into());
@@ -286,17 +264,13 @@ fn generate(
     }
     let model = string(&fields, "model", service.model_id())?;
     if !service.serves_model(&model) {
-        return Ok(error(
-            404,
-            "requested image model is not loaded",
-            "model_not_found",
-        ));
+        return Ok(error(404, "requested image model is not loaded", "model_not_found"));
     }
     if string(&fields, "response_format", "b64_json")? != "b64_json"
         || string(&fields, "output_format", "png")? != "png"
     {
         return Err(
-            Error::invalid("image output supports PNG with response_format b64_json").into(),
+            Error::invalid("image output supports PNG with response_format b64_json").into()
         );
     }
     let quality = string(&fields, "quality", "auto")?;
@@ -306,10 +280,7 @@ fn generate(
         )
         .into());
     }
-    if fields
-        .find("stream")
-        .is_some_and(|s| !s.is_bool() || s.as_bool(false))
-    {
+    if fields.find("stream").is_some_and(|s| !s.is_bool() || s.as_bool(false)) {
         return Err(Error::invalid("streaming image responses are unsupported").into());
     }
     string(&fields, "user", "")?;
@@ -317,11 +288,8 @@ fn generate(
     if !matches!(background.as_str(), "auto" | "transparent" | "opaque") {
         return Err(Error::invalid("background must be auto, opaque or transparent").into());
     }
-    let mut generation = ImageRequest {
-        prompt: string(&fields, "prompt", "")?,
-        images,
-        ..ImageRequest::default()
-    };
+    let mut generation =
+        ImageRequest { prompt: string(&fields, "prompt", "")?, images, ..ImageRequest::default() };
     if background == "transparent" {
         generation.prompt = format!(
             "This is an RGBA image with transparency. {} The image has alpha channel and the \
@@ -382,13 +350,9 @@ fn generate(
     )? {
         data.push(Value::object().with("b64_json", gufo_base64::encode_to_string(&image.png)));
     }
-    let body = Value::object()
-        .with("created", crate::util::unix_time() as f64)
-        .with("data", data);
-    Ok(
-        HttpResponse::new(200, "OK", body.dump().unwrap_or_default())
-            .with_header("Content-Type", "application/json"),
-    )
+    let body = Value::object().with("created", crate::util::unix_time() as f64).with("data", data);
+    Ok(HttpResponse::new(200, "OK", body.dump().unwrap_or_default())
+        .with_header("Content-Type", "application/json"))
 }
 
 pub fn handle_image_api_request(

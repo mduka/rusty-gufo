@@ -27,11 +27,7 @@ fn id(n: u32) -> DiskFileId {
 }
 
 fn payload(file: DiskFileId, bytes: u64, checksum: u64) -> DiskPayload {
-    DiskPayload {
-        file,
-        bytes,
-        checksum,
-    }
+    DiskPayload { file, bytes, checksum }
 }
 
 fn component(
@@ -43,10 +39,7 @@ fn component(
 ) -> DiskComponent {
     DiskComponent {
         descriptor,
-        position: ComponentPosition {
-            id: descriptor.id,
-            valid_rows: rows,
-        },
+        position: ComponentPosition { id: descriptor.id, valid_rows: rows },
         chunks,
         tail,
         private_state,
@@ -129,10 +122,7 @@ fn put(root: &Path, m: &DiskManifest, file: u32) {
 }
 
 fn temp() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::Builder::new()
-        .prefix("gufo-disk-test-")
-        .tempdir()
-        .expect("tempdir");
+    let dir = tempfile::Builder::new().prefix("gufo-disk-test-").tempdir().expect("tempdir");
     let path = dir.path().to_path_buf();
     (dir, path)
 }
@@ -151,10 +141,7 @@ fn reseal(bytes: &mut [u8]) {
 fn format() {
     let check = b"123456789";
     assert_eq!(disk_checksum(check, 0), 0x6c40_df5f_0b49_7347);
-    assert_eq!(
-        disk_checksum(&check[4..], disk_checksum(&check[..4], 0)),
-        disk_checksum(check, 0)
-    );
+    assert_eq!(disk_checksum(&check[4..], disk_checksum(&check[..4], 0)), disk_checksum(check, 0));
     let mut m = manifest();
     let encoded = encode_manifest(&m).expect("encode");
     let decoded = decode_manifest(&encoded).expect("decode");
@@ -163,10 +150,7 @@ fn format() {
     assert_eq!(decoded.compatibility, m.compatibility);
     assert_eq!(decoded.lineage, m.lineage);
     assert_eq!(decoded.components[0].chunks, m.components[0].chunks);
-    assert_eq!(
-        decoded.components[1].private_state,
-        m.components[1].private_state
-    );
+    assert_eq!(decoded.components[1].private_state, m.components[1].private_state);
     assert_eq!(encode_manifest(&decoded).expect("encode"), encoded);
     for i in 0..encoded.len() {
         assert!(decode_manifest(&encoded[..i]).is_err());
@@ -219,12 +203,7 @@ fn checksum_reference() {
         for &byte in bytes {
             crc ^= u64::from(byte) << 56;
             for _ in 0..8 {
-                crc = (crc << 1)
-                    ^ if crc >> 63 != 0 {
-                        0x42f0_e1eb_a9ea_3693
-                    } else {
-                        0
-                    };
+                crc = (crc << 1) ^ if crc >> 63 != 0 { 0x42f0_e1eb_a9ea_3693 } else { 0 };
             }
         }
         crc
@@ -266,30 +245,13 @@ fn large_piece_read_and_corruption() {
     component.descriptor.state_bytes = state.len();
     component.private_state = Some(payload(id(3), state.len() as u64, disk_checksum(&state, 0)));
     let writes = [
-        DiskWriteBuffer {
-            private_file: false,
-            file: id(1),
-            bytes: &chunk,
-        },
-        DiskWriteBuffer {
-            private_file: true,
-            file: id(2),
-            bytes: &tail,
-        },
-        DiskWriteBuffer {
-            private_file: true,
-            file: id(3),
-            bytes: &state,
-        },
+        DiskWriteBuffer { private_file: false, file: id(1), bytes: &chunk },
+        DiskWriteBuffer { private_file: true, file: id(2), bytes: &tail },
+        DiskWriteBuffer { private_file: true, file: id(3), bytes: &state },
     ];
     disk.publish(id(7), &manifest, &writes).expect("publish");
-    let snapshot = disk
-        .open_snapshot(CheckpointId(7))
-        .expect("open")
-        .expect("snapshot");
-    let state_payload = snapshot.manifest().components[1]
-        .private_state
-        .expect("state");
+    let snapshot = disk.open_snapshot(CheckpointId(7)).expect("open").expect("snapshot");
+    let state_payload = snapshot.manifest().components[1].private_state.expect("state");
     let mut staging = [0u8; 513];
     let mut copied = 0usize;
     faults.interrupt_next_read.store(true, Ordering::SeqCst);
@@ -302,10 +264,7 @@ fn large_piece_read_and_corruption() {
             &mut staging,
             &mut |offset, bytes| {
                 assert_eq!(offset as usize, copied);
-                assert_eq!(
-                    bytes,
-                    &state[offset as usize..offset as usize + bytes.len()]
-                );
+                assert_eq!(bytes, &state[offset as usize..offset as usize + bytes.len()]);
                 copied += bytes.len();
                 Ok(())
             },
@@ -316,8 +275,7 @@ fn large_piece_read_and_corruption() {
     assert_eq!(copied, state.len());
     assert_eq!(read.bytes, state.len() as u64);
     assert!(!read.verification_cached);
-    disk.prefetch_payload(&snapshot, true, &state_payload, state_payload.bytes)
-        .expect("prefetch");
+    disk.prefetch_payload(&snapshot, true, &state_payload, state_payload.bytes).expect("prefetch");
     {
         use std::io::{Seek, SeekFrom, Write};
         let mut corrupt = std::fs::OpenOptions::new()
@@ -328,14 +286,8 @@ fn large_piece_read_and_corruption() {
         corrupt.seek(SeekFrom::Start(513)).expect("seek");
         corrupt.write_all(&[0xff]).expect("corrupt");
     }
-    let result = disk.read_payload(
-        &snapshot,
-        true,
-        &state_payload,
-        &mut staging,
-        &mut |_, _| Ok(()),
-        None,
-    );
+    let result =
+        disk.read_payload(&snapshot, true, &state_payload, &mut staging, &mut |_, _| Ok(()), None);
     assert!(matches!(
         result,
         Err(Error::DiskDependency { private_file: true, file }) if file == state_payload.file
@@ -385,23 +337,15 @@ fn index() {
         assert_eq!(faults.manifest_bytes.load(Ordering::SeqCst), encoded_size);
         assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
         assert_eq!(store.stats().managed_bytes, encoded_size + 28);
-        assert_eq!(
-            store.owned_manifest_bytes().expect("owned"),
-            manifest_storage(&m)
-        );
+        assert_eq!(store.owned_manifest_bytes().expect("owned"), manifest_storage(&m));
         // Logical estimates and pending allocations do not establish owned
         // bytes.
-        let _pending = ledger
-            .reserve(ResourceCategory::Metadata, 8192)
-            .expect("reserve");
+        let _pending = ledger.reserve(ResourceCategory::Metadata, 8192).expect("reserve");
         let _estimated = ledger
             .reserve(ResourceCategory::Metadata, 16384)
             .and_then(|mut r| r.convert())
             .expect("estimate");
-        assert_eq!(
-            store.owned_manifest_bytes().expect("owned"),
-            manifest_storage(&m)
-        );
+        assert_eq!(store.owned_manifest_bytes().expect("owned"), manifest_storage(&m));
     }
     // Sparse files scale declared payload by 1 GiB, without increasing
     // metadata or startup reads. Their contents fail the declared CRCs.
@@ -415,10 +359,7 @@ fn index() {
         assert_eq!(store.entries().len(), 1);
         assert_eq!(store.stats().manifest_bytes_read, encoded_size);
     }
-    assert_eq!(
-        faults.manifest_bytes.load(Ordering::SeqCst),
-        encoded_size * 2
-    );
+    assert_eq!(faults.manifest_bytes.load(Ordering::SeqCst), encoded_size * 2);
     assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
     resize(&path.join("v2/chunks").join(disk_file_name(id(1))), 7);
     {
@@ -442,10 +383,7 @@ fn index() {
     payloads(&path, &m);
     let mut corrupt = encode_manifest(&m).expect("encode");
     corrupt[8] = 255;
-    write(
-        &path.join("v2/manifests").join(disk_file_name(id(8))),
-        &corrupt,
-    );
+    write(&path.join("v2/manifests").join(disk_file_name(id(8))), &corrupt);
     let oversized = path.join("v2/manifests").join(disk_file_name(id(9)));
     write(&oversized, &[]);
     resize(&oversized, MAX_MANIFEST_BYTES as u64 + 1);
@@ -478,24 +416,16 @@ fn manifest_charged_once() {
         let store = open(&ledger, &path, u64::MAX);
         let entry = store.entries().remove(0);
         let indexed = metadata();
-        description = store
-            .describe(CheckpointId(7))
-            .expect("describe")
-            .expect("description");
+        description = store.describe(CheckpointId(7)).expect("describe").expect("description");
         assert!(std::ptr::eq(description.manifest(), entry.manifest()));
         assert_eq!(metadata(), indexed + description_bytes);
         {
-            let snapshot = store
-                .open_snapshot(CheckpointId(7))
-                .expect("open")
-                .expect("snapshot");
+            let snapshot = store.open_snapshot(CheckpointId(7)).expect("open").expect("snapshot");
             assert!(std::ptr::eq(snapshot.manifest(), entry.manifest()));
             assert_eq!(metadata(), indexed + description_bytes);
         }
         assert_eq!(
-            store
-                .try_retire(CheckpointId(7), entry.epoch())
-                .expect("retire"),
+            store.try_retire(CheckpointId(7), entry.epoch()).expect("retire"),
             DiskRetireResult::Retired
         );
         assert!(store.entries().is_empty());
@@ -545,10 +475,7 @@ fn next_permutation(order: &mut [usize]) -> bool {
         order.reverse();
         return false;
     };
-    let j = (i..order.len())
-        .rev()
-        .find(|&j| order[j] > order[i - 1])
-        .expect("a larger element");
+    let j = (i..order.len()).rev().find(|&j| order[j] > order[i - 1]).expect("a larger element");
     order.swap(i - 1, j);
     order[i..].reverse();
     true
@@ -727,10 +654,8 @@ fn shared_dependency_recovery() {
             assert_eq!(restored.stats().rejected_manifests, 0);
             assert_ne!(faults.manifest_bytes.load(Ordering::SeqCst), 0);
             assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
-            let snapshot = restored
-                .open_snapshot(CheckpointId(7))
-                .expect("open")
-                .expect("snapshot");
+            let snapshot =
+                restored.open_snapshot(CheckpointId(7)).expect("open").expect("snapshot");
             let mut staging = [0u8; 3];
             let mut copied = 0usize;
             let read = restored
@@ -741,10 +666,7 @@ fn shared_dependency_recovery() {
                     &mut staging,
                     &mut |offset, piece| {
                         assert_eq!(offset as usize, copied);
-                        assert_eq!(
-                            piece,
-                            &bytes[offset as usize..offset as usize + piece.len()]
-                        );
+                        assert_eq!(piece, &bytes[offset as usize..offset as usize + piece.len()]);
                         copied += piece.len();
                         Ok(())
                     },
@@ -761,10 +683,7 @@ fn shared_dependency_recovery() {
     // change after recovery still fails the first restore checksum.
     {
         let store = open(&ledger, &path, u64::MAX);
-        let snapshot = store
-            .open_snapshot(CheckpointId(7))
-            .expect("open")
-            .expect("snapshot");
+        let snapshot = store.open_snapshot(CheckpointId(7)).expect("open").expect("snapshot");
         let mut corrupt = bytes;
         corrupt[0] ^= 1;
         write(&shared, &corrupt);
@@ -797,11 +716,7 @@ fn unavailable_owners_do_not_conflict() {
         let good = manifest();
         let mut bad = good.clone();
         bad.components[0].tail.as_mut().expect("tail").file = id(12);
-        bad.components[1]
-            .private_state
-            .as_mut()
-            .expect("state")
-            .file = id(13);
+        bad.components[1].private_state.as_mut().expect("state").file = id(13);
         bad.components[0].chunks[0].checksum += 1;
         if failure == 0 {
             // Both references are well formed, but only the good owner's
@@ -855,27 +770,11 @@ fn managed_usage_requires_payload_metadata() {
     let mut first = manifest();
     first.components[0].chunks[0].checksum = disk_checksum(&chunk, 0);
     first.components[0].tail.as_mut().expect("tail").checksum = disk_checksum(&tail, 0);
-    first.components[1]
-        .private_state
-        .as_mut()
-        .expect("state")
-        .checksum = disk_checksum(&state, 0);
+    first.components[1].private_state.as_mut().expect("state").checksum = disk_checksum(&state, 0);
     let initial = [
-        DiskWriteBuffer {
-            private_file: false,
-            file: id(1),
-            bytes: &chunk,
-        },
-        DiskWriteBuffer {
-            private_file: true,
-            file: id(2),
-            bytes: &tail,
-        },
-        DiskWriteBuffer {
-            private_file: true,
-            file: id(3),
-            bytes: &state,
-        },
+        DiskWriteBuffer { private_file: false, file: id(1), bytes: &chunk },
+        DiskWriteBuffer { private_file: true, file: id(2), bytes: &tail },
+        DiskWriteBuffer { private_file: true, file: id(3), bytes: &state },
     ];
     let encoded = |m: &DiskManifest| encode_manifest(m).expect("encode").len() as u64;
     let first_bytes = encoded(&first) + (chunk.len() + tail.len() + state.len()) as u64;
@@ -884,22 +783,10 @@ fn managed_usage_requires_payload_metadata() {
         let mut next = first.clone();
         next.checkpoint = CheckpointId(8);
         next.components[0].tail.as_mut().expect("tail").file = id(12);
-        next.components[1]
-            .private_state
-            .as_mut()
-            .expect("state")
-            .file = id(13);
+        next.components[1].private_state.as_mut().expect("state").file = id(13);
         let additional = [
-            DiskWriteBuffer {
-                private_file: true,
-                file: id(12),
-                bytes: &tail,
-            },
-            DiskWriteBuffer {
-                private_file: true,
-                file: id(13),
-                bytes: &state,
-            },
+            DiskWriteBuffer { private_file: true, file: id(12), bytes: &tail },
+            DiskWriteBuffer { private_file: true, file: id(13), bytes: &state },
         ];
         // Exactly enough for both manifests and their distinct referenced
         // files. A manifest-only sum cannot account for unrelated orphan or
@@ -924,28 +811,14 @@ fn managed_usage_requires_payload_metadata() {
             let store =
                 DiskStore::open_with_faults(&ledger, &path, budget, faults.clone()).expect("open");
             assert_eq!(store.entries().len(), 1);
-            assert_eq!(
-                store.stats().managed_bytes,
-                first_bytes + ORPHAN_BYTES + TEMPORARY_BYTES
-            );
+            assert_eq!(store.stats().managed_bytes, first_bytes + ORPHAN_BYTES + TEMPORARY_BYTES);
             assert_eq!(store.stats().dependency_stats, 3);
-            assert_eq!(
-                faults.manifest_bytes.load(Ordering::SeqCst),
-                encoded(&first)
-            );
+            assert_eq!(faults.manifest_bytes.load(Ordering::SeqCst), encoded(&first));
             assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
-            assert!(matches!(
-                store.publish(id(8), &next, &additional),
-                Err(Error::DiskExhausted)
-            ));
+            assert!(matches!(store.publish(id(8), &next, &additional), Err(Error::DiskExhausted)));
             assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
             assert_eq!(store.entries().len(), 1);
-            assert!(
-                store
-                    .open_snapshot(CheckpointId(8))
-                    .expect("open")
-                    .is_none()
-            );
+            assert!(store.open_snapshot(CheckpointId(8)).expect("open").is_none());
             store.reclaim_orphans().expect("reclaim");
             store.wait_for_reclamation().expect("reclaimed");
             assert!(!orphan.exists() && !temporary.exists());
@@ -957,10 +830,7 @@ fn managed_usage_requires_payload_metadata() {
         let reopened = open(&ledger, &path, budget);
         assert_eq!(reopened.stats().managed_bytes, budget);
         assert_eq!(reopened.entries().len(), 2);
-        let snapshot = reopened
-            .open_snapshot(next.checkpoint)
-            .expect("open")
-            .expect("snapshot");
+        let snapshot = reopened.open_snapshot(next.checkpoint).expect("open").expect("snapshot");
         let read = |private_file: bool, payload: &DiskPayload, expected: &[u8]| {
             let mut staging = [0u8; 5];
             let mut copied = 0usize;
@@ -987,46 +857,26 @@ fn managed_usage_requires_payload_metadata() {
         };
         read(false, &next.components[0].chunks[0], &chunk);
         read(true, &next.components[0].tail.expect("tail"), &tail);
-        read(
-            true,
-            &next.components[1].private_state.expect("state"),
-            &state,
-        );
+        read(true, &next.components[1].private_state.expect("state"), &state);
     }
     assert_eq!(ledger.snapshot().total_bytes, 0);
     {
         let (_dir, path) = temp();
-        open(&ledger, &path, u64::MAX)
-            .publish(id(7), &first, &initial)
-            .expect("publish");
+        open(&ledger, &path, u64::MAX).publish(id(7), &first, &initial).expect("publish");
         // No namespace change: neither a directory timestamp nor a sum of
         // manifest sizes attests the managed bytes of an existing payload.
         const GROWN_BYTES: u64 = 64 << 10;
-        resize(
-            &path.join("v2/chunks").join(disk_file_name(id(1))),
-            GROWN_BYTES,
-        );
+        resize(&path.join("v2/chunks").join(disk_file_name(id(1))), GROWN_BYTES);
         faults.manifest_bytes.store(0, Ordering::SeqCst);
         faults.payload_bytes.store(0, Ordering::SeqCst);
         let recovered =
             DiskStore::open_with_faults(&ledger, &path, u64::MAX, faults.clone()).expect("open");
-        assert_eq!(
-            recovered.stats().managed_bytes,
-            first_bytes - chunk.len() as u64 + GROWN_BYTES
-        );
+        assert_eq!(recovered.stats().managed_bytes, first_bytes - chunk.len() as u64 + GROWN_BYTES);
         assert_eq!(recovered.stats().dependency_stats, 3);
         assert_eq!(recovered.stats().rejected_manifests, 1);
         assert!(recovered.entries().is_empty());
-        assert!(
-            recovered
-                .open_snapshot(first.checkpoint)
-                .expect("open")
-                .is_none()
-        );
-        assert_eq!(
-            faults.manifest_bytes.load(Ordering::SeqCst),
-            encoded(&first)
-        );
+        assert!(recovered.open_snapshot(first.checkpoint).expect("open").is_none());
+        assert_eq!(faults.manifest_bytes.load(Ordering::SeqCst), encoded(&first));
         assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
     }
     assert_eq!(ledger.snapshot().total_bytes, 0);
@@ -1042,10 +892,7 @@ fn root_symlinks() {
     std::os::unix::fs::symlink(&target, &link).expect("symlink");
     for suffix in ["", "/", "/.", "/./"] {
         let configured = PathBuf::from(format!("{}{suffix}", link.display()));
-        assert!(
-            DiskStore::open(&ledger, &configured, 0).is_err(),
-            "suffix {suffix:?}"
-        );
+        assert!(DiskStore::open(&ledger, &configured, 0).is_err(), "suffix {suffix:?}");
         assert!(target.join("file").exists());
         assert!(!target.join("LOCK").exists());
     }
@@ -1154,21 +1001,10 @@ fn budget_and_directories() {
         next.components[0].tail = None;
         next.components[1].private_state = Some(payload(id(13), 16, disk_checksum(&state, 0)));
         let writes = [
-            DiskWriteBuffer {
-                private_file: false,
-                file: id(11),
-                bytes: &chunk,
-            },
-            DiskWriteBuffer {
-                private_file: true,
-                file: id(13),
-                bytes: &state,
-            },
+            DiskWriteBuffer { private_file: false, file: id(11), bytes: &chunk },
+            DiskWriteBuffer { private_file: true, file: id(13), bytes: &state },
         ];
-        assert!(matches!(
-            store.publish(id(18), &next, &writes),
-            Err(Error::DiskExhausted)
-        ));
+        assert!(matches!(store.publish(id(18), &next, &writes), Err(Error::DiskExhausted)));
         assert!(store.retire(CheckpointId(7)).expect("retire"));
         assert_eq!(store.stats().managed_bytes, 0);
         store.publish(id(18), &next, &writes).expect("publish");
@@ -1178,12 +1014,7 @@ fn budget_and_directories() {
     std::fs::remove_dir_all(path.join("v2/private")).expect("remove");
     std::os::unix::fs::symlink(&unrelated, path.join("v2/private")).expect("symlink");
     assert!(DiskStore::open(&ledger, &path, u64::MAX).is_err());
-    assert!(
-        std::fs::read_dir(&unrelated)
-            .expect("read")
-            .next()
-            .is_none()
-    );
+    assert!(std::fs::read_dir(&unrelated).expect("read").next().is_none());
 }
 
 #[test]
@@ -1244,31 +1075,15 @@ fn capacity_before_payload_reads() {
                     alignment: 1,
                 },
             ];
-            store.publish_stream(
-                id(8),
-                next,
-                &mut sources,
-                staging,
-                None,
-                None,
-                &StopToken::none(),
-            )
+            store.publish_stream(id(8), next, &mut sources, staging, None, None, &StopToken::none())
         };
     for limit in [capacity, capacity + next_size] {
         let store =
             DiskStore::open_with_faults(&ledger, &path, limit, faults.clone()).expect("open");
         if store.entries().is_empty() {
             let buffers = [
-                DiskWriteBuffer {
-                    private_file: false,
-                    file: id(1),
-                    bytes: &chunk,
-                },
-                DiskWriteBuffer {
-                    private_file: true,
-                    file: id(3),
-                    bytes: &state,
-                },
+                DiskWriteBuffer { private_file: false, file: id(1), bytes: &chunk },
+                DiskWriteBuffer { private_file: true, file: id(3), bytes: &state },
             ];
             store.publish(id(7), &first, &buffers).expect("publish");
         }
@@ -1291,22 +1106,9 @@ fn capacity_before_payload_reads() {
                 .expect("open");
         faults.payload_bytes.store(0, Ordering::SeqCst);
         publish_next(&store, &mut staging, &chunk, &next).expect("publish stream");
-        assert!(
-            store
-                .open_snapshot(CheckpointId(7))
-                .expect("open")
-                .is_some()
-        );
-        assert!(
-            store
-                .open_snapshot(CheckpointId(8))
-                .expect("open")
-                .is_some()
-        );
-        assert_eq!(
-            faults.payload_bytes.load(Ordering::SeqCst),
-            chunk.len() as u64
-        );
+        assert!(store.open_snapshot(CheckpointId(7)).expect("open").is_some());
+        assert!(store.open_snapshot(CheckpointId(8)).expect("open").is_some());
+        assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), chunk.len() as u64);
         assert_eq!(copied.get(), 16);
     }
     {
@@ -1342,22 +1144,9 @@ fn capacity_before_payload_reads() {
             None,
             &StopToken::none(),
         );
-        assert!(
-            matches!(result, Err(Error::DiskDependency { .. })),
-            "{result:?}"
-        );
-        assert!(
-            store
-                .open_snapshot(CheckpointId(7))
-                .expect("open")
-                .is_none()
-        );
-        assert!(
-            store
-                .open_snapshot(CheckpointId(8))
-                .expect("open")
-                .is_none()
-        );
+        assert!(matches!(result, Err(Error::DiskDependency { .. })), "{result:?}");
+        assert!(store.open_snapshot(CheckpointId(7)).expect("open").is_none());
+        assert!(store.open_snapshot(CheckpointId(8)).expect("open").is_none());
     }
 }
 
@@ -1383,16 +1172,8 @@ fn verified_dependencies() {
         m.components[1].private_state =
             Some(payload(id(checkpoint + 100), 16, disk_checksum(&state, 0)));
         let buffers = [
-            DiskWriteBuffer {
-                private_file: false,
-                file: id(shared),
-                bytes: chunk,
-            },
-            DiskWriteBuffer {
-                private_file: true,
-                file: id(checkpoint + 100),
-                bytes: &state,
-            },
+            DiskWriteBuffer { private_file: false, file: id(shared), bytes: chunk },
+            DiskWriteBuffer { private_file: true, file: id(checkpoint + 100), bytes: &state },
         ];
         faults.payload_bytes.store(0, Ordering::SeqCst);
         let skip = usize::from(!store.entries().is_empty());
@@ -1411,30 +1192,18 @@ fn verified_dependencies() {
     // Inherited chunks are read once after they were written, then their
     // unchanged identity is trusted by later publications.
     assert_eq!(publish(&store, 7, shared, &chunk).expect("publish"), 0);
-    assert_eq!(
-        publish(&store, 8, shared, &chunk).expect("publish"),
-        chunk.len() as u64
-    );
+    assert_eq!(publish(&store, 8, shared, &chunk).expect("publish"), chunk.len() as u64);
     assert_eq!(publish(&store, 9, shared, &chunk).expect("publish"), 0);
     let settled = retire(&store);
     // Removing a file releases its verification record.
     shared = 2;
     assert_eq!(publish(&store, 7, shared, &chunk).expect("publish"), 0);
-    assert_eq!(
-        publish(&store, 8, shared, &chunk).expect("publish"),
-        chunk.len() as u64
-    );
+    assert_eq!(publish(&store, 8, shared, &chunk).expect("publish"), chunk.len() as u64);
     // A rewritten file changes identity and is verified again.
     chunk[0] ^= 1;
-    write(
-        &path.join("v2/chunks").join(disk_file_name(id(shared))),
-        &chunk,
-    );
+    write(&path.join("v2/chunks").join(disk_file_name(id(shared))), &chunk);
     chunk[0] ^= 1;
-    assert!(matches!(
-        publish(&store, 9, shared, &chunk),
-        Err(Error::DiskDependency { .. })
-    ));
+    assert!(matches!(publish(&store, 9, shared, &chunk), Err(Error::DiskDependency { .. })));
     assert_eq!(retire(&store), settled);
 }
 
@@ -1460,10 +1229,7 @@ fn windowed(rows: Rows, chunks: &[u32], tail: u32, checkpoint: u32) -> DiskManif
             component(
                 window,
                 rows,
-                chunks
-                    .iter()
-                    .map(|&c| payload(id(c), 8, 90 + u64::from(c)))
-                    .collect(),
+                chunks.iter().map(|&c| payload(id(c), 8, 90 + u64::from(c))).collect(),
                 (tail != 0).then(|| payload(id(tail), 4, 90 + u64::from(tail))),
                 None,
             ),
@@ -1543,9 +1309,7 @@ fn validation_independent_of_stored_references() {
         components: vec![component(
             ComponentDescriptor::append(1, 4, 1, 1),
             u64::from(count),
-            (0..count)
-                .map(|row| payload(file(manifest, row), 1, checksum))
-                .collect(),
+            (0..count).map(|row| payload(file(manifest, row), 1, checksum)).collect(),
             None,
             None,
         )],
@@ -1569,44 +1333,23 @@ fn validation_independent_of_stored_references() {
             .reserve(ResourceCategory::Metadata, (1usize << 32) - used - HEADROOM)
             .expect("cache");
         let candidate = rows(STORED, 1);
-        let buffers = [DiskWriteBuffer {
-            private_file: false,
-            file: file(STORED, 0),
-            bytes: &byte,
-        }];
-        store
-            .publish(id(2000), &candidate, &buffers)
-            .expect("publish");
-        assert!(
-            store
-                .open_snapshot(candidate.checkpoint)
-                .expect("open")
-                .is_some()
-        );
+        let buffers =
+            [DiskWriteBuffer { private_file: false, file: file(STORED, 0), bytes: &byte }];
+        store.publish(id(2000), &candidate, &buffers).expect("publish");
+        assert!(store.open_snapshot(candidate.checkpoint).expect("open").is_some());
         // The candidate is still checked against every stored checkpoint.
         let mut conflict = rows(STORED + 1, 1);
         // Same bytes, so verification passes; another lineage cannot share.
         conflict.lineage = LineageId(4);
         conflict.components[0].chunks[0].file = file(0, 0);
         let result = store.publish(id(2001), &conflict, &[]);
-        assert!(
-            matches!(result, Err(Error::InvalidArgument(_))),
-            "{result:?}"
-        );
-        assert!(
-            store
-                .open_snapshot(conflict.checkpoint)
-                .expect("open")
-                .is_none()
-        );
+        assert!(matches!(result, Err(Error::InvalidArgument(_))), "{result:?}");
+        assert!(store.open_snapshot(conflict.checkpoint).expect("open").is_none());
         let mut duplicate = rows(STORED + 2, 1);
         duplicate.checkpoint = CheckpointId(100);
         duplicate.components[0].chunks[0].file = file(0, 0);
         let result = store.publish(id(2002), &duplicate, &[]);
-        assert!(
-            matches!(result, Err(Error::InvalidArgument(_))),
-            "{result:?}"
-        );
+        assert!(matches!(result, Err(Error::InvalidArgument(_))), "{result:?}");
     }
     assert_eq!(full.snapshot().total_bytes, 0);
 }
@@ -1622,16 +1365,10 @@ fn ledger_drains() {
     put(&path, &m, 7);
     {
         let store = open(&ledger, &path, u64::MAX);
-        let description = store
-            .describe(CheckpointId(7))
-            .expect("describe")
-            .expect("entry");
+        let description = store.describe(CheckpointId(7)).expect("describe").expect("entry");
         let pin = description.pin().expect("pin");
         assert!(pin.is_active());
-        let snapshot = store
-            .open_snapshot(CheckpointId(7))
-            .expect("open")
-            .expect("entry");
+        let snapshot = store.open_snapshot(CheckpointId(7)).expect("open").expect("entry");
         assert_eq!(snapshot.manifest().checkpoint, CheckpointId(7));
         drop(store);
         // A description outlives its store without keeping it open.

@@ -37,9 +37,7 @@ pub struct ContinuationRing {
 pub type TensorRange = (ContinuationTensor, u32, u64, u64);
 
 fn missing() -> Error {
-    Error {
-        op: "continuation tensor",
-    }
+    Error { op: "continuation tensor" }
 }
 
 impl Graph {
@@ -92,18 +90,12 @@ impl Graph {
         let Some(&(first, index, _, _)) = ranges.first() else {
             return Ok(Vec::new());
         };
-        if ranges
-            .iter()
-            .any(|r| r.1 != index || (r.0 == DraftWindow) != (first == DraftWindow))
-        {
+        if ranges.iter().any(|r| r.1 != index || (r.0 == DraftWindow) != (first == DraftWindow)) {
             return Err(missing());
         }
         let mut tensors: Vec<(ContinuationTensor, Option<&mut DeviceTensor>)> =
             if first == DraftWindow {
-                let ring = self
-                    .dspark
-                    .as_mut()
-                    .and_then(|ds| ds.kv_cache.get_mut(index as usize));
+                let ring = self.dspark.as_mut().and_then(|ds| ds.kv_cache.get_mut(index as usize));
                 vec![(DraftWindow, ring)]
             } else {
                 let LayerCache {
@@ -158,10 +150,7 @@ impl Graph {
 
     /// The raw window at `position` (`ds4_rocm_graph_raw_ring`).
     pub fn raw_ring(&self, position: u32) -> ContinuationRing {
-        ContinuationRing {
-            capacity: self.raw_cap,
-            live: self.raw_live_rows(position),
-        }
+        ContinuationRing { capacity: self.raw_cap, live: self.raw_live_rows(position) }
     }
 
     /// The DSpark window at `position` (`ds4_rocm_graph_draft_ring`).
@@ -195,9 +184,7 @@ impl Graph {
             let cap = self.layers[il as usize].comp_cap;
             let required = u64::from(position / r) + u64::from(N_SWA.div_ceil(r)) + 2;
             if position / r > cap {
-                return Err(Error {
-                    op: "continuation rows",
-                });
+                return Err(Error { op: "continuation rows" });
             }
             self.reserve_compressed_rows(b, il, required.min(u64::from(cap)) as u32)?;
         }
@@ -230,9 +217,7 @@ impl Graph {
             ds.capture_batch_start = 0;
             ds.capture_batch_tokens = 0;
         } else if draft_capture || draft_tokens != 0 {
-            return Err(Error {
-                op: "continuation rows",
-            });
+            return Err(Error { op: "continuation rows" });
         }
         Ok(())
     }

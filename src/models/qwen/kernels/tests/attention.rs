@@ -127,11 +127,7 @@ fn first_tile_matches(
             first_query,
         )
         .unwrap();
-        assert_eq!(
-            launched,
-            Launch::Launched,
-            "{heads}/{kv_heads} heads run on WMMA"
-        );
+        assert_eq!(launched, Launch::Launched, "{heads}/{kv_heads} heads run on WMMA");
         let mut host = vec![0f32; rows_q];
         stream.download(out.as_slice(), &mut host).unwrap();
         host
@@ -146,10 +142,7 @@ fn first_tile_matches(
         "{heads}/{kv_heads} start {start_pos} batch {batch}: skipped rows were written"
     );
     assert!(
-        tile[first..]
-            .iter()
-            .zip(&full[first..])
-            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        tile[first..].iter().zip(&full[first..]).all(|(a, b)| a.to_bits() == b.to_bits()),
         "{heads}/{kv_heads} start {start_pos} batch {batch} workspace {workspace}: retained rows \
          changed"
     );
@@ -196,11 +189,7 @@ fn reference_row(
         let query = &q[(row * heads + head) * HEAD_DIM..][..HEAD_DIM];
         for (p, score) in scores.iter_mut().enumerate() {
             let key = &k_cache[(p * kv_heads + kv) * HEAD_DIM..][..HEAD_DIM];
-            let dot: f64 = query
-                .iter()
-                .zip(key)
-                .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                .sum();
+            let dot: f64 = query.iter().zip(key).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
             *score = dot / 16.0;
         }
         let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -247,14 +236,10 @@ fn matches_fp64_reference(
     let seed = (start_pos * 131 + batch * 7 + heads) as u32 | 1;
     let q: Vec<f32> = normals(rows_q, seed).iter().map(|x| x * 1.5).collect();
     let gate = normals(rows_q, seed ^ 0x5555);
-    let k_half: Vec<F16> = normals(cache, seed ^ 0x7777)
-        .iter()
-        .map(|x| F16::from_f32(x * 1.5))
-        .collect();
-    let v_half: Vec<F16> = normals(cache, seed ^ 0x9999)
-        .iter()
-        .map(|&x| F16::from_f32(x))
-        .collect();
+    let k_half: Vec<F16> =
+        normals(cache, seed ^ 0x7777).iter().map(|x| F16::from_f32(x * 1.5)).collect();
+    let v_half: Vec<F16> =
+        normals(cache, seed ^ 0x9999).iter().map(|&x| F16::from_f32(x)).collect();
     let d_q = upload(stream, &q);
     let d_gate = upload(stream, &gate);
     // Read only by the KV write, which the caller already did.
@@ -289,44 +274,19 @@ fn matches_fp64_reference(
         0,
     )
     .unwrap();
-    assert_eq!(
-        launched,
-        Launch::Launched,
-        "{heads}/{kv_heads} heads run on WMMA"
-    );
+    assert_eq!(launched, Launch::Launched, "{heads}/{kv_heads} heads run on WMMA");
     let mut host = vec![0f32; rows_q];
     stream.download(out.as_slice(), &mut host).unwrap();
     let case = format!("{heads}/{kv_heads} start {start_pos} batch {batch} workspace {workspace}");
-    assert!(
-        host.iter().all(|v| v.is_finite()),
-        "{case}: an output was not written"
-    );
+    assert!(host.iter().all(|v| v.is_finite()), "{case}: an output was not written");
 
     let k_cache: Vec<f32> = k_half.iter().map(|h| h.to_f32()).collect();
     let v_cache: Vec<f32> = v_half.iter().map(|h| h.to_f32()).collect();
-    let rows = [
-        0,
-        1,
-        31,
-        32,
-        63,
-        64,
-        batch / 2,
-        batch - 33,
-        batch - 32,
-        batch - 1,
-    ];
+    let rows = [0, 1, 31, 32, 63, 64, batch / 2, batch - 33, batch - 32, batch - 1];
     let (mut err2, mut ref2, mut max_err) = (0f64, 0f64, 0f64);
     for row in rows {
-        let expected = reference_row(
-            (heads, kv_heads),
-            &q,
-            &gate,
-            &k_cache,
-            &v_cache,
-            start_pos,
-            row,
-        );
+        let expected =
+            reference_row((heads, kv_heads), &q, &gate, &k_cache, &v_cache, start_pos, row);
         let got = &host[row * heads * HEAD_DIM..][..heads * HEAD_DIM];
         for (&g, &e) in got.iter().zip(&expected) {
             let d = f64::from(g) - e;
@@ -369,26 +329,16 @@ fn verification_rows_match_scalar_decode_rows() {
     const ROW_SCRATCH: usize = HEADS * 32 * (HEAD_DIM + 2);
     let stream = Stream::new().unwrap();
     let cache = 2 * MAX_CONTEXT * KV_HEADS * HEAD_DIM;
-    let host_q: Vec<f32> = (0..MAX_ROWS * WIDTH)
-        .map(|i| 1.5 * (i as f32 * 0.073).sin())
-        .collect();
-    let host_gate: Vec<f32> = (0..MAX_ROWS * WIDTH)
-        .map(|i| (i as f32 * 0.019).cos())
-        .collect();
+    let host_q: Vec<f32> = (0..MAX_ROWS * WIDTH).map(|i| 1.5 * (i as f32 * 0.073).sin()).collect();
+    let host_gate: Vec<f32> = (0..MAX_ROWS * WIDTH).map(|i| (i as f32 * 0.019).cos()).collect();
     // Large keys on some heads keep the running maximum moving.
     let host_k: Vec<F16> = (0..cache)
         .map(|i| {
-            let scale = if (i / HEAD_DIM).is_multiple_of(3) {
-                2.5
-            } else {
-                0.5
-            };
+            let scale = if (i / HEAD_DIM).is_multiple_of(3) { 2.5 } else { 0.5 };
             F16::from_f32(scale * (i as f32 * 0.011).sin())
         })
         .collect();
-    let host_v: Vec<F16> = (0..cache)
-        .map(|i| F16::from_f32((i as f32 * 0.007).cos()))
-        .collect();
+    let host_v: Vec<F16> = (0..cache).map(|i| F16::from_f32((i as f32 * 0.007).cos())).collect();
     let q = upload(&stream, &host_q);
     let gate = upload(&stream, &host_gate);
     let mut k_cache = upload(&stream, &host_k);
@@ -443,17 +393,10 @@ fn verification_rows_match_scalar_decode_rows() {
             .unwrap();
             let mut expected = vec![0f32; rows * WIDTH];
             let mut got = vec![0f32; rows * WIDTH];
-            stream
-                .download(scalar.slice(0..rows * WIDTH), &mut expected)
-                .unwrap();
-            stream
-                .download(batched.slice(0..rows * WIDTH), &mut got)
-                .unwrap();
+            stream.download(scalar.slice(0..rows * WIDTH), &mut expected).unwrap();
+            stream.download(batched.slice(0..rows * WIDTH), &mut got).unwrap();
             assert!(
-                expected
-                    .iter()
-                    .zip(&got)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                expected.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()),
                 "verification attention differs from scalar rows at start {start} with {rows} rows"
             );
             checked += 1;

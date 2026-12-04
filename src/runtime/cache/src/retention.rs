@@ -84,9 +84,7 @@ impl Default for CapturePlanRequest<'_> {
 /// up to four. Speculative edit boundaries then cannot crowd out the
 /// conversations a small budget is meant to keep.
 pub fn grid_limit(ram_bytes: usize, private_bytes: usize) -> usize {
-    (ram_bytes / 12)
-        .checked_div(private_bytes)
-        .map_or(4, |grids| grids.min(4))
+    (ram_bytes / 12).checked_div(private_bytes).map_or(4, |grids| grids.min(4))
 }
 
 /// Plans the captures of one prefill, querying the adapter once. Required
@@ -289,10 +287,7 @@ fn prefix(a: &[Token], b: &[Token]) -> bool {
 }
 
 fn continuation(purpose: RetentionPurpose) -> bool {
-    matches!(
-        purpose,
-        RetentionPurpose::Continuation | RetentionPurpose::BranchPoint
-    )
+    matches!(purpose, RetentionPurpose::Continuation | RetentionPurpose::BranchPoint)
 }
 
 /// Fraction of the RAM budget a cheap conversation keeps its recency for.
@@ -447,20 +442,12 @@ impl RetentionPolicy {
     }
 
     fn checkpoint(&self, i: usize) -> &Checkpoint {
-        self.records[i]
-            .checkpoint
-            .as_deref()
-            .expect("an occupied retention record")
+        self.records[i].checkpoint.as_deref().expect("an occupied retention record")
     }
 
     fn find(&self, id: CheckpointId) -> usize {
         (0..self.limit)
-            .find(|&i| {
-                self.records[i]
-                    .checkpoint
-                    .as_ref()
-                    .is_some_and(|c| c.id() == id)
-            })
+            .find(|&i| self.records[i].checkpoint.as_ref().is_some_and(|c| c.id() == id))
             .unwrap_or(self.limit)
     }
 
@@ -630,9 +617,7 @@ impl RetentionPolicy {
 
     /// Reused within one turnover of the RAM budget.
     fn fresh(&self, record: &Record, turnover: u64) -> bool {
-        record
-            .reused_at()
-            .is_some_and(|at| self.admitted_bytes - at < turnover)
+        record.reused_at().is_some_and(|at| self.admitted_bytes - at < turnover)
     }
 
     /// Used or admitted within the grace window a cheap conversation keeps
@@ -699,10 +684,7 @@ impl RetentionPolicy {
         let shared = fork
             || (covered
                 && !rooted
-                && matches!(
-                    e.purpose,
-                    RetentionPurpose::History | RetentionPurpose::BranchPoint
-                ));
+                && matches!(e.purpose, RetentionPurpose::History | RetentionPurpose::BranchPoint));
         let depth = u64::MAX - checkpoint.boundary();
         let durable = u64::from(!self.index.is_durable(e.entry));
         if reused && !cheap {
@@ -838,11 +820,7 @@ impl RetentionPolicy {
                     .or_else(|| others.iter().find(|p| p.descriptor.id == c.descriptor.id));
                 if let Some(peer) = peer.filter(|p| !p.chunks.is_empty()) {
                     let first = first_chunk(peer);
-                    peers.push(Peer {
-                        component: peer,
-                        first,
-                        end: first + peer.chunks.len(),
-                    });
+                    peers.push(Peer { component: peer, first, end: first + peer.chunks.len() });
                 }
             }
             // Deepest peers first; the peer that held the previous chunk is
@@ -907,11 +885,7 @@ impl RetentionPolicy {
             let level = priority(i);
             let generated =
                 level == 0 && self.checkpoint(i).purpose() == CheckpointPurpose::Generated;
-            [
-                u64::from(level),
-                u64::from(!generated),
-                self.records[i].last_used,
-            ]
+            [u64::from(level), u64::from(!generated), self.records[i].last_used]
         };
         // An unchanged retry's full-prompt copy may replace the checkpoint
         // it was restored from when only the assistant framing separates
@@ -1078,12 +1052,7 @@ impl RetentionPolicy {
             && continuation(r.purpose)
             && priority(source) < 3
             && Self::covers(self.checkpoint(source), r)
-            && (target == limit
-                || (if record_pressure {
-                    priority(target)
-                } else {
-                    lowest
-                }) == 3)
+            && (target == limit || (if record_pressure { priority(target) } else { lowest }) == 3)
         {
             return source;
         }
@@ -1138,10 +1107,7 @@ impl RetentionPolicy {
         };
         let before = self.ledger.snapshot().total_bytes;
         if self.demote.is_some()
-            && matches!(
-                reason,
-                RetentionReason::ByteCapacity | RetentionReason::RecordCapacity
-            )
+            && matches!(reason, RetentionReason::ByteCapacity | RetentionReason::RecordCapacity)
             && self.records[i].persistable
             && let Some(checkpoint) = self.records[i].checkpoint.clone()
             && !self.is_unused_frontier(checkpoint.id())
@@ -1327,9 +1293,7 @@ impl RetentionPolicy {
                     durable: false,
                 })
                 .collect();
-            let entry = match self
-                .index
-                .insert_checkpoint(checkpoint.clone(), available, r.stable)
+            let entry = match self.index.insert_checkpoint(checkpoint.clone(), available, r.stable)
             {
                 Ok(entry) => entry,
                 Err(error) if error.is_exhausted() => {
@@ -1359,10 +1323,7 @@ impl RetentionPolicy {
                 let source = self.find(r.source);
                 let edited = source != limit
                     && !prefix(self.checkpoint(victim).tokens(), r.tokens)
-                    && prefix(
-                        self.checkpoint(source).tokens(),
-                        self.checkpoint(victim).tokens(),
-                    );
+                    && prefix(self.checkpoint(source).tokens(), self.checkpoint(victim).tokens());
                 let rank = self.priority(victim, Some(r));
                 let reason = if edited {
                     RetentionReason::EditedTail
@@ -1390,17 +1351,12 @@ impl RetentionPolicy {
             // Keep each event's exact total without recounting every
             // retained checkpoint after each eviction or insertion.
             if let Some(total) = self.retained_payload_bytes.get() {
-                self.retained_payload_bytes
-                    .set(Some(total + self.unique_payload_bytes(target)));
+                self.retained_payload_bytes.set(Some(total + self.unique_payload_bytes(target)));
             }
             self.admitted_bytes += self.unique_bytes(target) as u64;
             self.records[target].used_bytes = self.admitted_bytes;
             self.relate(target);
-            if let Some(at) = if r.reused {
-                Some(self.admitted_bytes)
-            } else {
-                reused_at
-            } {
+            if let Some(at) = if r.reused { Some(self.admitted_bytes) } else { reused_at } {
                 self.records[target].set_reused_at(at);
             }
             let (id, boundary, last_used) = {
@@ -1448,14 +1404,11 @@ impl RetentionPolicy {
                 // Sharing need not be a prefix: a reader can keep a later
                 // chunk alive while earlier chunks are recreated.
                 let counted = (0..i).any(|earlier| {
-                    self.records[earlier]
-                        .checkpoint
-                        .as_ref()
-                        .is_some_and(|peer| {
-                            peer.components()
-                                .iter()
-                                .any(|p| p.descriptor.id == c.descriptor.id && !p.chunks.is_empty())
-                        })
+                    self.records[earlier].checkpoint.as_ref().is_some_and(|peer| {
+                        peer.components()
+                            .iter()
+                            .any(|p| p.descriptor.id == c.descriptor.id && !p.chunks.is_empty())
+                    })
                 });
                 if counted {
                     continue;
@@ -1466,10 +1419,8 @@ impl RetentionPolicy {
                     let Some(other) = &self.records[j].checkpoint else {
                         continue;
                     };
-                    if let Some(peer) = other
-                        .components()
-                        .iter()
-                        .find(|p| p.descriptor.id == c.descriptor.id)
+                    if let Some(peer) =
+                        other.components().iter().find(|p| p.descriptor.id == c.descriptor.id)
                     {
                         peers.push(peer);
                         first = first.min(first_chunk(peer));

@@ -21,10 +21,8 @@ struct Uniform(u64);
 
 impl Uniform {
     fn bf16(&mut self) -> Bf16 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 =
+            self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         Bf16::from_f32(((self.0 >> 33) % 20_001) as f32 / 10_000.0 - 1.0)
     }
 
@@ -66,11 +64,8 @@ fn segmented_keys_match_contiguous_attention() {
         let queries = random.values(HEADS * rows * DIM);
         let key_values = random.values(HEADS * keys * DIM);
         let values = random.values(HEADS * keys * DIM);
-        let (q, kd, vd) = (
-            device(&stream, &queries),
-            device(&stream, &key_values),
-            device(&stream, &values),
-        );
+        let (q, kd, vd) =
+            (device(&stream, &queries), device(&stream, &key_values), device(&stream, &values));
         let limits: Vec<u32> = (0..rows)
             .map(|q| match q % 3 {
                 0 => 1,
@@ -120,23 +115,14 @@ fn segmented_keys_match_contiguous_attention() {
                 .unwrap();
             }
             let expected = download(&stream, &contiguous);
-            for sizes in [
-                [keys / 3, keys / 2 - keys / 3, keys - keys / 2],
-                [keys - 40, 9, 31],
-            ] {
+            for sizes in [[keys / 3, keys / 2 - keys / 3, keys - keys / 2], [keys - 40, 9, 31]] {
                 let strides = [sizes[0] + 7, sizes[1], sizes[2] + 3];
                 let mut parts = Vec::new();
                 let mut first = 0;
                 for s in 0..3 {
                     parts.push((
-                        device(
-                            &stream,
-                            &segment(&key_values, keys, first, sizes[s], strides[s]),
-                        ),
-                        device(
-                            &stream,
-                            &segment(&values, keys, first, sizes[s], strides[s]),
-                        ),
+                        device(&stream, &segment(&key_values, keys, first, sizes[s], strides[s])),
+                        device(&stream, &segment(&values, keys, first, sizes[s], strides[s])),
                     ));
                     first += sizes[s];
                 }

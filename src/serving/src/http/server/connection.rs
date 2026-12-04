@@ -37,21 +37,13 @@ impl LoadStage {
     /// clamped to [0, 1]; NaN, which would serialise as invalid JSON, reads
     /// as 0.
     pub fn set(&self, progress: f64, message: &str) {
-        let progress = if progress.is_nan() {
-            0.0
-        } else {
-            progress.clamp(0.0, 1.0)
-        };
+        let progress = if progress.is_nan() { 0.0 } else { progress.clamp(0.0, 1.0) };
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (progress, message.to_owned());
     }
 
     /// The loading reply with the current stage (`Reply`).
     fn reply(&self) -> Vec<u8> {
-        let (progress, message) = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let (progress, message) = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let body = Value::object()
             .with(
                 "error",
@@ -86,18 +78,10 @@ impl LoadingResponder {
                         "event=loading_listener_unavailable host={host} port={port} step={step}"
                     ),
                 );
-                return Self {
-                    stopped,
-                    worker: None,
-                    stage: LoadStage::default(),
-                };
+                return Self { stopped, worker: None, stage: LoadStage::default() };
             }
             None => {
-                return Self {
-                    stopped,
-                    worker: None,
-                    stage: LoadStage::default(),
-                };
+                return Self { stopped, worker: None, stage: LoadStage::default() };
             }
         };
         let flag = stopped.clone();
@@ -107,11 +91,7 @@ impl LoadingResponder {
             .name("gufo-loading".into())
             .spawn(move || serve_loading(&listener, &flag, &reported))
             .ok();
-        Self {
-            stopped,
-            worker,
-            stage,
-        }
+        Self { stopped, worker, stage }
     }
 
     /// Reports a load stage in later replies; see [`LoadStage::set`]. Safe
@@ -184,10 +164,7 @@ pub(super) fn serve_loading(listener: &TcpListener, stopped: &AtomicBool, stage:
     const REQUEST_WAIT: Duration = Duration::from_millis(500);
     while !stopped.load(Ordering::Acquire) {
         let mut fds = [PollFd::new(listener, PollFlags::IN)];
-        let timeout = rustix::event::Timespec {
-            tv_sec: 0,
-            tv_nsec: 100_000_000,
-        };
+        let timeout = rustix::event::Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
         if !matches!(rustix::event::poll(&mut fds, Some(&timeout)), Ok(1..)) {
             continue;
         }
@@ -210,9 +187,7 @@ pub(super) fn serve_loading(listener: &TcpListener, stopped: &AtomicBool, stage:
 /// Whether an empty line ends a request head in `buffer`: CRLF CRLF, or a
 /// bare LF on either line, as `gufo_http::request::parse_head` finds it.
 fn head_ended(buffer: &[u8]) -> bool {
-    buffer
-        .windows(2)
-        .any(|pair| pair == b"\n\n" || pair == b"\n\r")
+    buffer.windows(2).any(|pair| pair == b"\n\n" || pair == b"\n\r")
 }
 
 /// A numeric listen address (upstream `ParseListenAddress`), so the
@@ -232,9 +207,7 @@ pub fn parse_listen_address(host: &str, port: u16) -> Option<SocketAddr> {
         None => 0,
         Some(scope) => scope.parse().ok().or_else(|| interface_index(scope))?,
     };
-    Some(SocketAddr::V6(SocketAddrV6::new(
-        address, port, 0, scope_id,
-    )))
+    Some(SocketAddr::V6(SocketAddrV6::new(address, port, 0, scope_id)))
 }
 
 /// Whether `host` is an address [`HttpServer::start`] can listen on
@@ -248,20 +221,12 @@ pub(super) fn interface_index(name: &str) -> Option<u32> {
     if name.is_empty() || name.contains('/') || name.starts_with('.') {
         return None;
     }
-    std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).ok()?.trim().parse().ok()
 }
 
 /// `host` as the host part of a URL: IPv6 in brackets.
 pub(super) fn url_host(host: &str) -> std::borrow::Cow<'_, str> {
-    if host.contains(':') {
-        format!("[{host}]").into()
-    } else {
-        host.into()
-    }
+    if host.contains(':') { format!("[{host}]").into() } else { host.into() }
 }
 
 /// A peer's client ID, which keys per-client scheduling: one client keeps
@@ -441,17 +406,10 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, state: &C
     // for the same reason: waiting for a delayed acknowledgement turns token
     // arrivals into 40 ms bursts on some clients.
     let _ = stream.set_nodelay(true);
-    let mut connection = Connection {
-        pending: Vec::new(),
-        served: 0,
-        was_parked: false,
-    };
+    let mut connection = Connection { pending: Vec::new(), served: 0, was_parked: false };
     loop {
         if connection.served > 0 {
-            let idle = shared
-                .options
-                .keep_alive_idle_timeout
-                .max(Duration::from_millis(1));
+            let idle = shared.options.keep_alive_idle_timeout.max(Duration::from_millis(1));
             let _ = stream.set_read_timeout(Some(idle));
         }
         if !serve_request(shared, &mut stream, state, &mut connection) {
@@ -487,20 +445,11 @@ fn serve_request(
             Ok(peer) => client_address(peer.ip()),
             Err(_) => "anonymous".into(),
         },
-        request_id: format!(
-            "r{}",
-            shared.next_request.fetch_add(1, Ordering::Relaxed) + 1
-        ),
+        request_id: format!("r{}", shared.next_request.fetch_add(1, Ordering::Relaxed) + 1),
         ..HttpRequest::default()
     };
     let mut http11 = false;
-    let parsed = read_request(
-        shared,
-        stream,
-        &mut request,
-        &mut http11,
-        &mut connection.pending,
-    );
+    let parsed = read_request(shared, stream, &mut request, &mut http11, &mut connection.pending);
     let mut idle_close = matches!(parsed, Parsed::Idle);
     if connection.served > 0 {
         // Leave the parked state under the lock the listener evicts with,
@@ -545,11 +494,7 @@ fn serve_request(
         || request.path.ends_with("/content")
         || request.path == "/v1/realtime"
         || request.path == "/v1/audio/speech/stream";
-    let request_level = if log_request {
-        LogLevel::Info
-    } else {
-        LogLevel::Debug
-    };
+    let request_level = if log_request { LogLevel::Info } else { LogLevel::Debug };
     if complete && logging::enabled(request_level) {
         logging::log(
             request_level,
@@ -571,13 +516,9 @@ fn serve_request(
             "invalid_request_error",
             "payload_too_large",
         )),
-        Parsed::Malformed | Parsed::Idle => Ok(err(
-            400,
-            "Bad Request",
-            "malformed request",
-            "invalid_request_error",
-            "bad_request",
-        )),
+        Parsed::Malformed | Parsed::Idle => {
+            Ok(err(400, "Bad Request", "malformed request", "invalid_request_error", "bad_request"))
+        }
         Parsed::TooManyFields => Ok(err(
             431,
             "Request Header Fields Too Large",
@@ -600,9 +541,7 @@ fn serve_request(
             return false;
         }
     };
-    response
-        .headers
-        .push(("X-Request-ID".into(), request.request_id.clone()));
+    response.headers.push(("X-Request-ID".into(), request.request_id.clone()));
     let status = response.status;
     // A HEAD response carries no body, so a streamed one cannot be framed
     // for reuse. The response that reaches the request limit says close, so
@@ -629,9 +568,7 @@ fn serve_request(
         // Without chunked framing only the connection close marks the end.
         keep_alive = keep_alive && chunked;
         if chunked {
-            response
-                .headers
-                .push(("Transfer-Encoding".into(), "chunked".into()));
+            response.headers.push(("Transfer-Encoding".into(), "chunked".into()));
         }
         // Text streams commit their headers when generation starts, so an
         // earlier failure still answers with a real status.
@@ -752,15 +689,9 @@ fn serve_request(
             *lock(&state.parked_since) = Instant::now();
         }
         state.parked.store(connection.was_parked, Ordering::Release);
-        state
-            .response_sent
-            .store(!continues || connection.was_parked, Ordering::Release);
+        state.response_sent.store(!continues || connection.was_parked, Ordering::Release);
     }
-    let mut outcome = if connected {
-        "completed"
-    } else {
-        "disconnected"
-    };
+    let mut outcome = if connected { "completed" } else { "disconnected" };
     if let Some(log) = &response.stream_log {
         let log = lock(log);
         response.log_details = log.details.clone();
@@ -799,11 +730,7 @@ pub(super) fn fail(
     started_status: u16,
     duration_ms: f64,
 ) {
-    let message = if error.message().is_empty() {
-        "generation failed"
-    } else {
-        error.message()
-    };
+    let message = if error.message().is_empty() { "generation failed" } else { error.message() };
     let (mut response, code) = match error.generation_code() {
         Some(code) => {
             let status = code.http_status();
@@ -844,19 +771,10 @@ pub(super) fn fail(
             // Retain the cause in logs alongside the client's stable code.
             logging::error(
                 "http",
-                &format!(
-                    "request={} event=server_exception reason={message}",
-                    request.request_id
-                ),
+                &format!("request={} event=server_exception reason={message}", request.request_id),
             );
             (
-                err(
-                    500,
-                    "Internal Server Error",
-                    message,
-                    "internal_error",
-                    "server_exception",
-                ),
+                err(500, "Internal Server Error", message, "internal_error", "server_exception"),
                 "server_exception",
             )
         }
@@ -866,18 +784,10 @@ pub(super) fn fail(
         &request.request_id,
         &request.method,
         &request.path,
-        if response_started {
-            started_status
-        } else {
-            response.status
-        },
+        if response_started { started_status } else { response.status },
         duration_ms,
         &format!("error_code={code}"),
-        if response_started {
-            "stream_error"
-        } else {
-            "failed"
-        },
+        if response_started { "stream_error" } else { "failed" },
         LogLevel::Info,
     );
     if !response_started {

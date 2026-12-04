@@ -57,9 +57,8 @@ fn decode(model: &mut Model, session: &mut Session, count: usize) {
     let mut sampler = SamplerState::new(config, &history).unwrap();
     let mut decoded = 0;
     while decoded < count {
-        let step = model
-            .decode_step(session, 8.min(count - decoded), &mut sampler, false, 1)
-            .unwrap();
+        let step =
+            model.decode_step(session, 8.min(count - decoded), &mut sampler, false, 1).unwrap();
         assert!(!step.tokens.is_empty(), "empty decode step");
         decoded += step.tokens.len();
     }
@@ -93,9 +92,7 @@ fn borrowed_snapshots(model: &mut Model, prompt: &[i32], mode: SessionMode) {
     model.sync(&mut source, &boundary_prompt).unwrap();
     let boundary_bytes = model.save_snapshot(&source).unwrap();
     let boundary = model.snapshot(&source).unwrap();
-    model
-        .sync(&mut source, &joined(&[&boundary_prompt, &prompt[9..16]]))
-        .unwrap();
+    model.sync(&mut source, &joined(&[&boundary_prompt, &prompt[9..16]])).unwrap();
 
     // Rewind without reading either borrowed payload: the boundary's suffix
     // is copied out, overwritten by another branch, and restored over it.
@@ -142,10 +139,7 @@ fn borrowed_snapshots(model: &mut Model, prompt: &[i32], mode: SessionMode) {
         model.sync(&mut source, &longer).unwrap();
         reader.join().unwrap()
     });
-    assert!(
-        read == frontier_bytes,
-        "{mode:?}: concurrent append changed a borrowed snapshot"
-    );
+    assert!(read == frontier_bytes, "{mode:?}: concurrent append changed a borrowed snapshot");
     model.reset(&mut source);
     assert!(
         boundary.to_bytes().unwrap() == boundary_bytes,
@@ -172,10 +166,7 @@ fn borrowed_snapshots(model: &mut Model, prompt: &[i32], mode: SessionMode) {
         decode(model, &mut source, 16);
         reader.join().unwrap()
     });
-    assert!(
-        read == decode_bytes,
-        "{mode:?}: concurrent decode changed checkpoint bytes"
-    );
+    assert!(read == decode_bytes, "{mode:?}: concurrent decode changed checkpoint bytes");
 
     let survivor = model.snapshot(&source).unwrap();
     let survivor_bytes = model.save_snapshot(&source).unwrap();
@@ -197,10 +188,7 @@ fn retention(model: &mut Model, prompt: &[i32], mode: SessionMode) {
     model.sync(&mut source, &prompt[..32]).unwrap();
     let expected = model.save_snapshot(&source).unwrap();
     let small = model.snapshot(&source).unwrap();
-    assert!(
-        small.borrows_from(&source),
-        "{mode:?}: checkpoint lost its source identity"
-    );
+    assert!(small.borrows_from(&source), "{mode:?}: checkpoint lost its source identity");
     let before = small.device_bytes();
     model.sync(&mut source, prompt).unwrap();
     let large = model.snapshot(&source).unwrap();
@@ -244,10 +232,7 @@ fn exhaustion(model: &mut Model, prompt: &[i32], mode: SessionMode) {
     // move it to the host before the rewind.
     let expected = model.save_snapshot(&source).unwrap();
     let borrowed = model.snapshot(&source).unwrap();
-    assert!(
-        borrowed.device_bytes() != 0,
-        "{mode:?}: the capture did not borrow"
-    );
+    assert!(borrowed.device_bytes() != 0, "{mode:?}: the capture did not borrow");
     gufo_hip::cap_reported_device_free(0);
     model.reset(&mut source);
     model.sync(&mut source, &prompt[20..52]).unwrap();
@@ -317,16 +302,9 @@ fn settled(model: &mut Model, prompt: &[i32], mode: SessionMode) {
     model.sync(&mut source, &prompt[..64]).unwrap();
     let expected = model.save_snapshot(&source).unwrap();
     let snapshot = model.snapshot(&source).unwrap();
-    assert!(
-        snapshot.device_bytes() != 0,
-        "{mode:?}: the capture did not borrow"
-    );
+    assert!(snapshot.device_bytes() != 0, "{mode:?}: the capture did not borrow");
     snapshot.settle().unwrap();
-    assert_eq!(
-        snapshot.device_bytes(),
-        0,
-        "{mode:?}: a settled snapshot kept device blocks"
-    );
+    assert_eq!(snapshot.device_bytes(), 0, "{mode:?}: a settled snapshot kept device blocks");
     decode(model, &mut source, 16);
     model.restore(&mut source, &snapshot).unwrap();
     assert!(
@@ -375,9 +353,7 @@ fn settled(model: &mut Model, prompt: &[i32], mode: SessionMode) {
 /// session, and so the graphs that captured them, for its next decode
 /// (`ContinuationAdapter::BeginRestore`).
 fn cache_restore(model: &mut Model, prompt: &[i32]) {
-    let mut source = model
-        .create_session(SessionMode::Speculative, CONTEXT)
-        .unwrap();
+    let mut source = model.create_session(SessionMode::Speculative, CONTEXT).unwrap();
     model.sync(&mut source, &prompt[..32]).unwrap();
     let expected = model.save_snapshot(&source).unwrap();
     let borrowed = model.snapshot(&source).unwrap();
@@ -386,20 +362,14 @@ fn cache_restore(model: &mut Model, prompt: &[i32]) {
     let warm = source.allocated_bytes();
     assert!(warm > empty, "decoding allocated no rollback rows");
     model.restore_reusing_mtp(&mut source, &borrowed).unwrap();
-    assert_eq!(
-        source.allocated_bytes(),
-        warm,
-        "a cache restore discarded rollback rows"
-    );
+    assert_eq!(source.allocated_bytes(), warm, "a cache restore discarded rollback rows");
     assert!(
         model.save_snapshot(&source).unwrap() == expected,
         "a cache restore differs from its checkpoint"
     );
     decode(model, &mut source, 32);
     let warm = source.allocated_bytes();
-    model
-        .restore_snapshot_reusing_mtp(&mut source, &expected)
-        .unwrap();
+    model.restore_snapshot_reusing_mtp(&mut source, &expected).unwrap();
     assert_eq!(
         source.allocated_bytes(),
         warm,

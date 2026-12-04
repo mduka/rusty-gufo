@@ -45,53 +45,23 @@ fn features_match_the_cpp_extractor_bit_for_bit() {
             None,
         )
         .unwrap();
-        assert_eq!(
-            features.mask.len(),
-            case.member_size("frames", 0),
-            "{name} frames"
-        );
-        assert_eq!(
-            features.soft_tokens(),
-            case.member_size("soft_tokens", 0),
-            "{name} tokens"
-        );
-        let mask: Vec<u8> = case
-            .find("mask")
-            .unwrap()
-            .items()
-            .iter()
-            .map(|v| v.as_size(0) as u8)
-            .collect();
+        assert_eq!(features.mask.len(), case.member_size("frames", 0), "{name} frames");
+        assert_eq!(features.soft_tokens(), case.member_size("soft_tokens", 0), "{name} tokens");
+        let mask: Vec<u8> =
+            case.find("mask").unwrap().items().iter().map(|v| v.as_size(0) as u8).collect();
         assert_eq!(features.mask, mask, "{name} mask");
-        let bytes: Vec<u8> = features
-            .values
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let hash: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(
-            hash,
-            case.member_str("features_sha256", ""),
-            "{name} features"
-        );
+        let bytes: Vec<u8> = features.values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hash, case.member_str("features_sha256", ""), "{name} features");
     }
 }
 
 #[test]
 fn invalid_waveforms_and_cancellation_are_refused() {
-    for samples in [
-        Vec::new(),
-        vec![0.0; MAX_AUDIO_SAMPLES + 1],
-        vec![f32::NAN],
-        vec![f32::INFINITY],
-    ] {
-        assert!(matches!(
-            process_audio(&samples, 0, None),
-            Err(AudioProcessError::Invalid(_))
-        ));
+    for samples in
+        [Vec::new(), vec![0.0; MAX_AUDIO_SAMPLES + 1], vec![f32::NAN], vec![f32::INFINITY]]
+    {
+        assert!(matches!(process_audio(&samples, 0, None), Err(AudioProcessError::Invalid(_))));
     }
     let cancelled = || true;
     assert_eq!(
@@ -101,18 +71,12 @@ fn invalid_waveforms_and_cancellation_are_refused() {
 }
 
 fn hex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-        .collect()
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
 }
 
 fn sha256(samples: &[f32]) -> String {
     let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
-    Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// librosa's waveforms (libsndfile, the channel mean, SOXR_HQ), with the
@@ -128,13 +92,8 @@ fn decoded_waveforms_match_librosa() {
     for case in cases.find("cases").unwrap().items() {
         let name = case.member_str("name", "");
         let bytes = hex(&case.member_str("encoded_hex", ""));
-        let expected: Vec<f64> = case
-            .find("waveform")
-            .unwrap()
-            .items()
-            .iter()
-            .map(|v| v.as_double(0.0))
-            .collect();
+        let expected: Vec<f64> =
+            case.find("waveform").unwrap().items().iter().map(|v| v.as_double(0.0)).collect();
         let actual = decode_audio(&bytes, None).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(actual.len(), expected.len(), "{name} decoded length");
         let resampled = case
@@ -174,25 +133,16 @@ fn decoded_waveforms_match_librosa() {
         }
         // A truncated container fails, and so does a cancelled decode.
         assert!(
-            matches!(
-                decode_audio(&bytes[..20], None),
-                Err(AudioDecodeError::Invalid(_))
-            ),
+            matches!(decode_audio(&bytes[..20], None), Err(AudioDecodeError::Invalid(_))),
             "{name} truncated"
         );
         let cancelled = || true;
         assert_eq!(
             decode_audio(&bytes, Some(&cancelled)),
-            Err(AudioDecodeError::Failed(
-                "embedding audio decoding cancelled or timed out".into()
-            )),
+            Err(AudioDecodeError::Failed("embedding audio decoding cancelled or timed out".into())),
             "{name} cancelled"
         );
-        assert_eq!(
-            decode_audio(&bytes, None).unwrap().len(),
-            actual.len(),
-            "{name} recovers"
-        );
+        assert_eq!(decode_audio(&bytes, None).unwrap().len(), actual.len(), "{name} recovers");
     }
 }
 
@@ -207,12 +157,7 @@ fn decoded_waveforms_match_the_cpp_decoder_bit_for_bit() {
         .unwrap()
         .items()
         .iter()
-        .map(|case| {
-            (
-                case.member_str("name", ""),
-                hex(&case.member_str("encoded_hex", "")),
-            )
-        })
+        .map(|case| (case.member_str("name", ""), hex(&case.member_str("encoded_hex", ""))))
         .collect();
     inputs.push(("id3-cbr-without-xing.mp3".into(), mp3_without_xing()));
     let recorded = fixture("audio_decoder_cpp.json");
@@ -221,16 +166,8 @@ fn decoded_waveforms_match_the_cpp_decoder_bit_for_bit() {
     for (case, (name, bytes)) in cases.iter().zip(&inputs) {
         assert_eq!(&case.member_str("name", ""), name);
         let samples = decode_audio(bytes, None).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(
-            samples.len(),
-            case.member_size("samples", 0),
-            "{name} length"
-        );
-        assert_eq!(
-            sha256(&samples),
-            case.member_str("sha256", ""),
-            "{name} samples"
-        );
+        assert_eq!(samples.len(), case.member_size("samples", 0), "{name} length");
+        assert_eq!(sha256(&samples), case.member_str("sha256", ""), "{name} samples");
     }
 }
 
@@ -265,9 +202,7 @@ fn pcm_wav_at_16_khz_decodes_exactly() {
     }
     assert_eq!(
         decode_audio(b"not audio at all", None),
-        Err(AudioDecodeError::Invalid(
-            "embedding audio could not be decoded".into()
-        ))
+        Err(AudioDecodeError::Invalid("embedding audio could not be decoded".into()))
     );
     assert!(decode_audio(&[], None).is_err());
 }
@@ -286,18 +221,13 @@ fn ogg_opus_is_refused() {
     ));
     assert_eq!(
         decode_audio(&opus, None),
-        Err(AudioDecodeError::Invalid(
-            "embedding audio supports WAV, FLAC, Ogg and MP3".into()
-        ))
+        Err(AudioDecodeError::Invalid("embedding audio supports WAV, FLAC, Ogg and MP3".into()))
     );
 }
 
 /// A CBR MP3 with an ID3v2 tag and no Xing/Info header (Gufo #828).
 fn mp3_without_xing() -> Vec<u8> {
-    let path = format!(
-        "{}/tests/fixtures/id3-cbr-without-xing.mp3",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = format!("{}/tests/fixtures/id3-cbr-without-xing.mp3", env!("CARGO_MANIFEST_DIR"));
     std::fs::read(path).unwrap()
 }
 
@@ -307,25 +237,15 @@ fn mp3_without_xing() -> Vec<u8> {
 #[test]
 fn an_mp3_without_a_xing_header_keeps_its_decoded_samples() {
     let decoded = decode_audio(&mp3_without_xing(), None).unwrap();
-    assert_eq!(
-        decoded.len(),
-        9216,
-        "estimated MP3 length keeps decoded samples"
-    );
+    assert_eq!(decoded.len(), 9216, "estimated MP3 length keeps decoded samples");
     let energy: f64 = decoded.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-    assert!(
-        (energy - 56.380433648018936).abs() < 1e-4,
-        "energy {energy}"
-    );
+    assert!((energy - 56.380433648018936).abs() < 1e-4, "energy {energy}");
     for (index, value) in [
         (0, 0.0),
         (1500, -0.09022247046232224),
         (4600, 0.0770723968744278),
         (9215, -0.0002711241249926388),
     ] {
-        assert!(
-            (f64::from(decoded[index]) - value).abs() < 2e-6,
-            "sample {index}"
-        );
+        assert!((f64::from(decoded[index]) - value).abs() < 2e-6, "sample {index}");
     }
 }

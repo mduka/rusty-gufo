@@ -55,9 +55,7 @@ pub struct VisionEncoderOptions {
 
 impl Default for VisionEncoderOptions {
     fn default() -> Self {
-        Self {
-            operand: VisionOperand::F16,
-        }
+        Self { operand: VisionOperand::F16 }
     }
 }
 
@@ -298,12 +296,7 @@ impl VisionEncoder {
             ]);
         }
         let projector_norm = resident.add(&[&w.projector_norm])?;
-        let Resident {
-            loader,
-            queued,
-            bytes: resident_f32,
-            ..
-        } = resident;
+        let Resident { loader, queued, bytes: resident_f32, .. } = resident;
         let loaded = loader.finish().map_err(hip)?;
         let mut tensors: Vec<Option<DeviceTensor<f32>>> =
             queued.into_iter().map(|p| Some(loaded.get(p))).collect();
@@ -326,9 +319,7 @@ impl VisionEncoder {
                 .add::<f32>(&file, offset, w.patch.size_bytes() / 4)
                 .map_err(|e| format!("vision upload: {e}"))?;
             let staged = staging.finish().map_err(hip)?.get(pending);
-            let mut out = stream
-                .alloc_persistent::<F16>(patch_count.max(1))
-                .map_err(hip)?;
+            let mut out = stream.alloc_persistent::<F16>(patch_count.max(1)).map_err(hip)?;
             launched(
                 k::vision_to_operand(
                     &stream,
@@ -386,13 +377,7 @@ impl VisionEncoder {
             y: None,
             big: None,
         };
-        Ok(Self {
-            config: c,
-            operand,
-            identity,
-            resident_bytes,
-            inner: Mutex::new(inner),
-        })
+        Ok(Self { config: c, operand, identity, resident_bytes, inner: Mutex::new(inner) })
     }
 
     pub fn config(&self) -> &VisionConfig {
@@ -432,43 +417,26 @@ impl VisionEncoder {
         // ViT products have at least min_patches rows; every class from there
         // up shares one timing. The projector's rows start at a quarter of
         // that.
-        let (width, ff, patch_values) = (
-            c.width as usize,
-            c.ff_size as usize,
-            c.patch_values() as usize,
-        );
+        let (width, ff, patch_values) =
+            (c.width as usize, c.ff_size as usize, c.patch_values() as usize);
         let tokens = (c.prefix_tokens + c.min_patches) as usize;
         for rows in [c.min_patches as usize, tokens] {
-            gemm.prepare(stream, rows, patch_values, width)
-                .map_err(fail)?;
+            gemm.prepare(stream, rows, patch_values, width).map_err(fail)?;
         }
-        gemm.prepare(stream, tokens, width, 3 * width)
-            .map_err(fail)?;
+        gemm.prepare(stream, tokens, width, 3 * width).map_err(fail)?;
         gemm.prepare(stream, tokens, width, width).map_err(fail)?;
         gemm.prepare(stream, tokens, width, ff).map_err(fail)?;
         gemm.prepare(stream, tokens, ff, width).map_err(fail)?;
         let merge = (c.merge * c.merge) as usize;
         let mut rows = c.min_patches as usize / merge;
         while rows <= 2 * c.max_patches as usize / merge {
-            gemm.prepare(
-                stream,
-                rows,
-                c.merged_width() as usize,
-                c.projector_hidden as usize,
-            )
-            .map_err(fail)?;
-            gemm.prepare(
-                stream,
-                rows,
-                c.projector_hidden as usize,
-                c.projection as usize,
-            )
-            .map_err(fail)?;
+            gemm.prepare(stream, rows, c.merged_width() as usize, c.projector_hidden as usize)
+                .map_err(fail)?;
+            gemm.prepare(stream, rows, c.projector_hidden as usize, c.projection as usize)
+                .map_err(fail)?;
             rows *= 2;
         }
-        stream
-            .synchronize()
-            .map_err(|e| format!("vision preparation: {e}"))
+        stream.synchronize().map_err(|e| format!("vision preparation: {e}"))
     }
 
     /// Encodes `preprocess_image`'s patches of `grid`. Calls are serialized.
@@ -558,24 +526,9 @@ impl VisionEncoder {
         }
         let prefix_tokens = c.prefix_tokens as usize;
         let tokens = prefix_tokens + n;
-        let mut job = PausedEncode {
-            grid: *grid,
-            next_layer: 0,
-            x: None,
-        };
+        let mut job = PausedEncode { grid: *grid, next_layer: 0, x: None };
         let big_count = self.big_count(&job).max(patches.len());
-        let Inner {
-            stream,
-            gemm: products,
-            patch,
-            position,
-            prefix,
-            x,
-            h,
-            y,
-            big,
-            ..
-        } = inner;
+        let Inner { stream, gemm: products, patch, position, prefix, x, h, y, big, .. } = inner;
         let s = &*stream;
         reserve(s, x, tokens * width).map_err(hip)?;
         reserve(s, h, tokens * width).map_err(hip)?;
@@ -655,15 +608,7 @@ impl VisionEncoder {
         let ff = c.ff_size as usize;
         let tokens = c.prefix_tokens as usize + job.grid.patches() as usize;
         let big_count = self.big_count(job);
-        let Inner {
-            stream,
-            gemm: products,
-            layers,
-            h,
-            y,
-            big,
-            ..
-        } = inner;
+        let Inner { stream, gemm: products, layers, h, y, big, .. } = inner;
         let s = &*stream;
         // Another encoding may have run since this one paused.
         reserve(s, h, tokens * width).map_err(hip)?;
@@ -680,8 +625,7 @@ impl VisionEncoder {
             if yields && il > from {
                 // Between blocks the stream holds nothing but this image's
                 // rows.
-                s.synchronize()
-                    .map_err(|e| format!("vision encoder: {e}"))?;
+                s.synchronize().map_err(|e| format!("vision encoder: {e}"))?;
                 if since.elapsed() >= YIELD_INTERVAL {
                     job.next_layer = il;
                     return Ok(true);
@@ -810,12 +754,7 @@ impl VisionEncoder {
                 "vision residual",
             )?;
             if observer.is_some() {
-                observe(
-                    s,
-                    observer,
-                    &format!("block.{il}"),
-                    xs.slice(0..tokens * width),
-                )?;
+                observe(s, observer, &format!("block.{il}"), xs.slice(0..tokens * width))?;
             }
         }
         job.next_layer = layers.len();
@@ -906,14 +845,8 @@ impl VisionEncoder {
             projector_hidden,
             projection,
         ))?;
-        s.synchronize()
-            .map_err(|e| format!("vision encoder: {e}"))?;
-        observe(
-            s,
-            observer,
-            "output",
-            embedding.slice(0..merged * projection),
-        )?;
+        s.synchronize().map_err(|e| format!("vision encoder: {e}"))?;
+        observe(s, observer, "output", embedding.slice(0..merged * projection))?;
         // The larger residual buffer stays for the next image.
         if let Some(own) = job.x.take()
             && x.as_ref().is_none_or(|b| b.len() < own.len())
@@ -921,11 +854,7 @@ impl VisionEncoder {
             *x = Some(own);
         }
         let data = embedding.freeze(s).map_err(hip)?;
-        Ok(Arc::new(VisionEmbedding {
-            data,
-            rows: merged as u32,
-            width: c.projection,
-        }))
+        Ok(Arc::new(VisionEmbedding { data, rows: merged as u32, width: c.projection }))
     }
 }
 
@@ -938,8 +867,7 @@ fn observe(
 ) -> Result<(), String> {
     if let Some(observer) = observer {
         let mut host = vec![0.0f32; device.len()];
-        s.download_blocking(device, &mut host)
-            .map_err(|e| format!("vision observer copy: {e}"))?;
+        s.download_blocking(device, &mut host).map_err(|e| format!("vision observer copy: {e}"))?;
         observer(name, &host);
     }
     Ok(())

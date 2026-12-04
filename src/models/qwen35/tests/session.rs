@@ -18,43 +18,30 @@ use gufo_qwen35::{Engine, Model, Session};
 use serde_json::Value;
 
 fn model() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap()).join(
-                ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap()).join(
+            ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
                  ce331efc48d5722b4b8041f72793e530eae18d9b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-            )
-        })
+        )
+    })
 }
 
 fn fnv1a64(values: &[f32]) -> String {
     let hash = values
         .iter()
         .flat_map(|v| v.to_le_bytes())
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")
 }
 
 fn u32s(value: &Value) -> Vec<u32> {
-    value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| u32::try_from(v.as_u64().unwrap()).unwrap())
-        .collect()
+    value.as_array().unwrap().iter().map(|v| u32::try_from(v.as_u64().unwrap()).unwrap()).collect()
 }
 
 /// The prefill fixture's chat prompt around `body` synthetic tokens.
 fn synthetic(prefill: &Value, body: usize) -> Vec<u32> {
     let body = (0..body as u32).map(|i| 1000 + (i * 7919 + 13) % 50_000);
-    u32s(&prefill["head"])
-        .into_iter()
-        .chain(body)
-        .chain(u32s(&prefill["tail"]))
-        .collect()
+    u32s(&prefill["head"]).into_iter().chain(body).chain(u32s(&prefill["tail"])).collect()
 }
 
 #[test]
@@ -75,10 +62,7 @@ fn snapshots_and_retained_sequences_match_the_cpp_engine() {
     let ids = u32s(&case["ids"]);
     let digests = case["logits_fnv1a64"].as_array().unwrap();
     engine.reset().unwrap();
-    assert_eq!(
-        engine.forward_prompt(&prompt, 0, true).unwrap(),
-        Some(ids[0])
-    );
+    assert_eq!(engine.forward_prompt(&prompt, 0, true).unwrap(), Some(ids[0]));
     let snapshot = engine.save_snapshot(prompt.len() as u32).unwrap();
     assert_eq!(snapshot.valid_context() as usize, prompt.len());
     // The same capture into recurrent storage allocated ahead (what a
@@ -86,13 +70,9 @@ fn snapshots_and_retained_sequences_match_the_cpp_engine() {
     let ahead = {
         let (model, session) = engine.parts_mut();
         let storage = RecurrentCapture::allocate(model.stream(), session.recurrent_lens()).unwrap();
-        session
-            .capture_with(model.stream(), prompt.len() as u32, Some(storage))
-            .unwrap()
+        session.capture_with(model.stream(), prompt.len() as u32, Some(storage)).unwrap()
     };
-    engine
-        .generate(&synthetic(&prefill, 1129), 4, |_| true)
-        .unwrap();
+    engine.generate(&synthetic(&prefill, 1129), 4, |_| true).unwrap();
     for (round, snapshot) in [&snapshot, &ahead].into_iter().enumerate() {
         engine.restore_snapshot(snapshot).unwrap();
         let mut token = ids[0];
@@ -121,15 +101,9 @@ fn snapshots_and_retained_sequences_match_the_cpp_engine() {
         next_prompt.extend(&first);
         let retained = next_prompt.len();
         next_prompt.extend(&suffix);
-        let second = engine
-            .generate_from_prefix(&next_prompt, retained, max_new, |_| true)
-            .unwrap();
-        assert_eq!(
-            second,
-            u32s(&case["second"]),
-            "{}: second turn",
-            case["prompt"]
-        );
+        let second =
+            engine.generate_from_prefix(&next_prompt, retained, max_new, |_| true).unwrap();
+        assert_eq!(second, u32s(&case["second"]), "{}: second turn", case["prompt"]);
     }
     assert_eq!(engine.graph_mismatches(), 0);
 }
@@ -145,10 +119,7 @@ fn continue_from(
 ) -> Vec<(u32, String)> {
     (position..position + steps)
         .map(|pos| {
-            token = model
-                .forward_token(session, token, pos as u32, true)
-                .unwrap()
-                .unwrap();
+            token = model.forward_token(session, token, pos as u32, true).unwrap().unwrap();
             (token, fnv1a64(&model.logits(session).unwrap()))
         })
         .collect()
@@ -167,10 +138,7 @@ fn snapshots_across_state_pages_continue_exactly() {
     const STEPS: usize = 4;
     for (max_context, bodies) in [(100u32, &[7usize][..]), (1000, &[7, 700])] {
         let mut engine = Engine::load(&model(), max_context).unwrap();
-        assert!(
-            gufo_hip::vmm::demand_mapped(),
-            "state pages are demand-mapped"
-        );
+        assert!(gufo_hip::vmm::demand_mapped(), "state pages are demand-mapped");
         let transfer = Stream::new().unwrap();
         for &body in bodies {
             let prompt = synthetic(&prefill, body);
@@ -184,10 +152,7 @@ fn snapshots_across_state_pages_continue_exactly() {
             };
 
             engine.reset().unwrap();
-            assert_eq!(
-                engine.forward_prompt(&prompt, 0, true).unwrap(),
-                Some(first)
-            );
+            assert_eq!(engine.forward_prompt(&prompt, 0, true).unwrap(), Some(first));
             let own = engine.save_snapshot(valid as u32).unwrap();
             let (model, session) = engine.parts_mut();
             let across = session.capture(&transfer, valid as u32).unwrap();
@@ -203,9 +168,7 @@ fn snapshots_across_state_pages_continue_exactly() {
             let layout = across.vision_layout().clone();
 
             for (name, snapshot) in [("own stream", &own), ("transfer stream", &across)] {
-                engine
-                    .generate(&synthetic(&prefill, 30), 4, |_| true)
-                    .unwrap();
+                engine.generate(&synthetic(&prefill, 30), 4, |_| true).unwrap();
                 engine.restore_snapshot(snapshot).unwrap();
                 let (model, session) = engine.parts_mut();
                 assert_eq!(
@@ -214,13 +177,9 @@ fn snapshots_across_state_pages_continue_exactly() {
                     "context {max_context}, {valid} positions, {name}"
                 );
             }
-            engine
-                .generate(&synthetic(&prefill, 30), 4, |_| true)
-                .unwrap();
+            engine.generate(&synthetic(&prefill, 30), 4, |_| true).unwrap();
             let (model, session) = engine.parts_mut();
-            model
-                .restore_compact(session, k, v, &conv, &deltanet, valid as u32, &layout)
-                .unwrap();
+            model.restore_compact(session, k, v, &conv, &deltanet, valid as u32, &layout).unwrap();
             assert_eq!(
                 continue_from(model, session, first, valid, STEPS),
                 expected,

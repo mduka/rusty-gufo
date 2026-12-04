@@ -35,18 +35,12 @@ fn prefill_and_decode_match_the_cpp_engine() {
         let prompt = match case.find("text") {
             Some(text) => {
                 let mut tokens = Vec::new();
-                engine
-                    .vocab
-                    .encode_chat(b"", text.str().as_bytes(), &mut tokens);
+                engine.vocab.encode_chat(b"", text.str().as_bytes(), &mut tokens);
                 tokens
             }
             None => prompts[&case.member_str("extend_from", "")].clone(),
         };
-        assert_eq!(
-            prompt.len(),
-            case.member_size("prompt_tokens", 0),
-            "{name}: prompt length"
-        );
+        assert_eq!(prompt.len(), case.member_size("prompt_tokens", 0), "{name}: prompt length");
         assert_eq!(
             common::fnv(&common::token_bytes(&prompt)),
             case.member_str("prompt", ""),
@@ -56,9 +50,7 @@ fn prefill_and_decode_match_the_cpp_engine() {
         let context = case.member_size("context", 0) as u32;
         let mut session = engine.create_session(context, false).unwrap();
         if let Some(cached) = case.find("cached") {
-            session
-                .sync(&mut engine, &prompt[..cached.as_size(0)])
-                .unwrap();
+            session.sync(&mut engine, &prompt[..cached.as_size(0)]).unwrap();
         }
         session.sync(&mut engine, &prompt).unwrap();
         let ids = case.find("ids").unwrap().items();
@@ -71,19 +63,12 @@ fn prefill_and_decode_match_the_cpp_engine() {
                 "{name}: logits after step {step}"
             );
             let next = session.argmax();
-            assert_eq!(
-                next as usize,
-                ids[step].as_size(usize::MAX),
-                "{name}: token {step}"
-            );
+            assert_eq!(next as usize, ids[step].as_size(usize::MAX), "{name}: token {step}");
             if step < steps {
                 session.eval(&mut engine, next).unwrap();
             }
         }
-        eprintln!(
-            "{name}: {} prompt tokens, {steps} steps equal",
-            prompt.len()
-        );
+        eprintln!("{name}: {} prompt tokens, {steps} steps equal", prompt.len());
     }
     for batch in fixture.find("batches").unwrap().items() {
         let name = batch.member_str("name", "");
@@ -93,9 +78,7 @@ fn prefill_and_decode_match_the_cpp_engine() {
         let mut sessions = Vec::new();
         for (text, want) in batch.find("texts").unwrap().items().iter().zip(expected) {
             let mut prompt = Vec::new();
-            engine
-                .vocab
-                .encode_chat(b"", text.str().as_bytes(), &mut prompt);
+            engine.vocab.encode_chat(b"", text.str().as_bytes(), &mut prompt);
             assert_eq!(
                 common::fnv(&common::token_bytes(&prompt)),
                 want.member_str("prompt", ""),
@@ -126,19 +109,12 @@ fn prefill_and_decode_match_the_cpp_engine() {
                 Session::eval_batch(&mut engine, &mut items).unwrap();
             }
         }
-        eprintln!(
-            "{name}: {} sessions, {steps} batched steps equal",
-            sessions.len()
-        );
+        eprintln!("{name}: {} sessions, {steps} batched steps equal", sessions.len());
     }
     for snap in fixture.find("snapshots").unwrap().items() {
         let name = snap.member_str("name", "");
         let mut prompt = Vec::new();
-        engine.vocab.encode_chat(
-            b"",
-            snap.find("text").unwrap().str().as_bytes(),
-            &mut prompt,
-        );
+        engine.vocab.encode_chat(b"", snap.find("text").unwrap().str().as_bytes(), &mut prompt);
         assert_eq!(
             common::fnv(&common::token_bytes(&prompt)),
             snap.member_str("prompt", ""),
@@ -147,43 +123,23 @@ fn prefill_and_decode_match_the_cpp_engine() {
         let ids = snap.find("ids").unwrap().items();
         let logits = snap.find("logits").unwrap().items();
         let steps = snap.member_size("steps", 0);
-        let mut saved = engine
-            .create_session(snap.member_size("context", 0) as u32, false)
-            .unwrap();
+        let mut saved =
+            engine.create_session(snap.member_size("context", 0) as u32, false).unwrap();
         saved.sync(&mut engine, &prompt).unwrap();
         for id in &ids[..2] {
             let next = saved.argmax();
-            assert_eq!(
-                next as usize,
-                id.as_size(usize::MAX),
-                "{name}: token before the snapshot"
-            );
+            assert_eq!(next as usize, id.as_size(usize::MAX), "{name}: token before the snapshot");
             saved.eval(&mut engine, next).unwrap();
         }
         let payload = saved.save_snapshot(&engine).unwrap();
-        assert_eq!(
-            payload.len() as u64,
-            saved.payload_bytes(),
-            "{name}: payload size"
-        );
-        assert_eq!(
-            payload.len(),
-            snap.member_size("payload_bytes", 0),
-            "{name}: payload size"
-        );
-        assert_eq!(
-            common::fnv(&payload),
-            snap.member_str("payload", ""),
-            "{name}: payload bytes"
-        );
+        assert_eq!(payload.len() as u64, saved.payload_bytes(), "{name}: payload size");
+        assert_eq!(payload.len(), snap.member_size("payload_bytes", 0), "{name}: payload size");
+        assert_eq!(common::fnv(&payload), snap.member_str("payload", ""), "{name}: payload bytes");
         drop(saved);
-        let mut restored = engine
-            .create_session(snap.member_size("restore_context", 0) as u32, false)
-            .unwrap();
+        let mut restored =
+            engine.create_session(snap.member_size("restore_context", 0) as u32, false).unwrap();
         // A damaged payload is refused, and the session restores afterwards.
-        let error = restored
-            .restore_snapshot(&engine, &payload[..payload.len() - 1])
-            .unwrap_err();
+        let error = restored.restore_snapshot(&engine, &payload[..payload.len() - 1]).unwrap_err();
         assert_eq!(error.message, "truncated session payload");
         let mut extended = payload.clone();
         extended.push(0);
@@ -208,9 +164,6 @@ fn prefill_and_decode_match_the_cpp_engine() {
                 restored.eval(&mut engine, next).unwrap();
             }
         }
-        eprintln!(
-            "{name}: {} payload bytes equal, {steps} restored steps equal",
-            payload.len()
-        );
+        eprintln!("{name}: {} payload bytes equal, {steps} restored steps equal", payload.len());
     }
 }

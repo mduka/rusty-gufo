@@ -74,10 +74,7 @@ struct Q8Weights {
 
 fn make_weights(out: usize, input: usize, rng: &mut Rng) -> Q8Weights {
     let blocks = out * input / 32;
-    let mut weights = Q8Weights {
-        blocks: vec![0; blocks * 34],
-        values: vec![0.0; out * input],
-    };
+    let mut weights = Q8Weights { blocks: vec![0; blocks * 34], values: vec![0.0; out * input] };
     for block in 0..blocks {
         let target = &mut weights.blocks[block * 34..(block + 1) * 34];
         // Scales around 1e-3, as trained weights have them (float16 normals).
@@ -94,16 +91,12 @@ fn make_weights(out: usize, input: usize, rng: &mut Rng) -> Q8Weights {
 }
 
 fn make_activations(rows: usize, input: usize, rng: &mut Rng) -> Vec<Bf16> {
-    (0..rows * input)
-        .map(|_| Bf16(f32_to_bf16(rng.normal(2.0))))
-        .collect()
+    (0..rows * input).map(|_| Bf16(f32_to_bf16(rng.normal(2.0)))).collect()
 }
 
 fn upload<T: DeviceCopy>(stream: &Stream, host: &[T]) -> DeviceBuffer<T> {
     let mut device = stream.alloc(host.len().max(1)).unwrap();
-    stream
-        .upload(host, device.slice_mut(0..host.len()))
-        .unwrap();
+    stream.upload(host, device.slice_mut(0..host.len())).unwrap();
     device
 }
 
@@ -164,40 +157,14 @@ fn tiles(stream: &Stream, weights: &Q8Weights, out: usize, input: usize) -> Tile
     let blocks = upload(stream, &weights.blocks);
     let mut q8 = stream.alloc::<u8>(q8_tiles_bytes(out, input)).unwrap();
     stream.fill_bytes(q8.as_mut_slice(), 0).unwrap();
-    k::q8_0_to_tiles(
-        stream,
-        blocks.slice(0..weights.blocks.len()),
-        out,
-        input,
-        q8.as_mut_slice(),
-    )
-    .unwrap();
-    let mut dequantized = stream.alloc::<Bf16>(out * input).unwrap();
-    k::q8_tiles_to_bf16(
-        stream,
-        q8.as_slice(),
-        out,
-        input,
-        dequantized.as_mut_slice(),
-    )
-    .unwrap();
-    let mut bf16 = stream
-        .alloc::<Bf16>(bf16_tiles_bytes(out, input) / 2)
+    k::q8_0_to_tiles(stream, blocks.slice(0..weights.blocks.len()), out, input, q8.as_mut_slice())
         .unwrap();
+    let mut dequantized = stream.alloc::<Bf16>(out * input).unwrap();
+    k::q8_tiles_to_bf16(stream, q8.as_slice(), out, input, dequantized.as_mut_slice()).unwrap();
+    let mut bf16 = stream.alloc::<Bf16>(bf16_tiles_bytes(out, input) / 2).unwrap();
     stream.fill_bytes(bf16.as_mut_slice(), 0).unwrap();
-    k::bf16_to_tiles(
-        stream,
-        dequantized.as_slice(),
-        out,
-        input,
-        bf16.as_mut_slice(),
-    )
-    .unwrap();
-    Tiles {
-        q8,
-        dequantized,
-        bf16,
-    }
+    k::bf16_to_tiles(stream, dequantized.as_slice(), out, input, bf16.as_mut_slice()).unwrap();
+    Tiles { q8, dequantized, bf16 }
 }
 
 fn test_shape(
@@ -211,24 +178,14 @@ fn test_shape(
     let weights = make_weights(out, input, rng);
     let t = tiles(stream, &weights, out, input);
     let mut unpacked = stream.alloc::<Bf16>(out * input).unwrap();
-    k::bf16_tiles_to_rows(
-        stream,
-        t.bf16.as_slice(),
-        out,
-        input,
-        unpacked.as_mut_slice(),
-    )
-    .unwrap();
+    k::bf16_tiles_to_rows(stream, t.bf16.as_slice(), out, input, unpacked.as_mut_slice()).unwrap();
     let host_bf16 = download(stream, &t.dequantized, out * input);
     let host_unpacked = download(stream, &unpacked, out * input);
     let dequant_ok = host_bf16
         .iter()
         .zip(&weights.values)
         .all(|(&value, &exact)| value.0 == f32_to_bf16(exact as f32));
-    println!(
-        "{} dequantization in {input} out {out}",
-        if dequant_ok { "ok  " } else { "FAIL" }
-    );
+    println!("{} dequantization in {input} out {out}", if dequant_ok { "ok  " } else { "FAIL" });
     failures += usize::from(!dequant_ok);
     let tiles_ok = host_unpacked == host_bf16;
     println!(
@@ -236,10 +193,7 @@ fn test_shape(
         if tiles_ok { "ok  " } else { "FAIL" }
     );
     failures += usize::from(!tiles_ok);
-    let bf16_values: Vec<f64> = host_bf16
-        .iter()
-        .map(|v| f64::from(bf16_to_f32(v.0)))
-        .collect();
+    let bf16_values: Vec<f64> = host_bf16.iter().map(|v| f64::from(bf16_to_f32(v.0))).collect();
 
     let mut partials = stream.alloc::<f32>(32 * 64 * out).unwrap();
     let mut counters = stream.alloc::<u32>(out.div_ceil(16)).unwrap();
@@ -321,10 +275,7 @@ fn test_shape(
             }
         }
     }
-    if download(stream, &counters, counters.len())
-        .iter()
-        .any(|&value| value != 0)
-    {
+    if download(stream, &counters, counters.len()).iter().any(|&value| value != 0) {
         println!("FAIL split counters not reset");
         failures += 1;
     }
@@ -338,10 +289,7 @@ fn test_linear(stream: &Stream, input: usize, out: usize, rng: &mut Rng) -> usiz
     let weights = make_weights(out, input, rng);
     let t = tiles(stream, &weights, out, input);
     let host_bf16 = download(stream, &t.dequantized, out * input);
-    let bf16_values: Vec<f64> = host_bf16
-        .iter()
-        .map(|v| f64::from(bf16_to_f32(v.0)))
-        .collect();
+    let bf16_values: Vec<f64> = host_bf16.iter().map(|v| f64::from(bf16_to_f32(v.0))).collect();
     let mut gemm = Bf16Gemm::new(stream).unwrap();
     for rows in [1, 22, 40, 130] {
         let x = make_activations(rows, input, rng);
@@ -351,10 +299,7 @@ fn test_linear(stream: &Stream, input: usize, out: usize, rng: &mut Rng) -> usiz
         for accumulate in [false, true] {
             for q8 in [true, false] {
                 let matrix = if q8 {
-                    MatrixView {
-                        format: WeightFormat::Q8Tiles,
-                        data: t.q8.as_slice(),
-                    }
+                    MatrixView { format: WeightFormat::Q8Tiles, data: t.q8.as_slice() }
                 } else {
                     MatrixView {
                         format: WeightFormat::Bf16Tiles,
@@ -386,11 +331,7 @@ fn test_linear(stream: &Stream, input: usize, out: usize, rng: &mut Rng) -> usiz
                     &name,
                     &download(stream, &y, rows * out),
                     &x,
-                    if q8 && !expanded {
-                        &weights.values
-                    } else {
-                        &bf16_values
-                    },
+                    if q8 && !expanded { &weights.values } else { &bf16_values },
                     accumulate.then_some(&before[..]),
                     rows,
                     input,

@@ -199,10 +199,7 @@ fn matches_output_contract(request: &VideoJobRequest) -> bool {
         let square = request.size == "512x512"
             && p.output_width == 512
             && p.output_height == 512
-            && matches!(
-                p.preset.as_str(),
-                "exact-512" | "fast-384" | "aggressive-320"
-            );
+            && matches!(p.preset.as_str(), "exact-512" | "fast-384" | "aggressive-320");
         let released_full_resolution = request.size == "1344x768"
             && p.preset == "exact-1344x768"
             && p.internal_width == 1344
@@ -263,9 +260,7 @@ fn unix_now() -> i64 {
 fn is_video_id(id: &str) -> bool {
     id.len() == 30
         && id.starts_with("video_")
-        && id[6..]
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        && id[6..].bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 /// A regular, non-symlinked file whose canonical path lies strictly inside
@@ -416,11 +411,7 @@ impl Shared {
 
     fn persist(&self, snapshot: &VideoJobSnapshot) -> Result<(), String> {
         write_atomic(
-            &self
-                .options
-                .storage_root
-                .join(&snapshot.id)
-                .join("job.json"),
+            &self.options.storage_root.join(&snapshot.id).join("job.json"),
             snapshot_json(snapshot).as_bytes(),
         )
     }
@@ -448,9 +439,8 @@ impl Shared {
             .map_err(|e| format!("cannot inspect video job storage: {e}"))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("cannot inspect video job storage: {e}"))?;
-            let file_type = entry
-                .file_type()
-                .map_err(|e| format!("cannot inspect video job entry: {e}"))?;
+            let file_type =
+                entry.file_type().map_err(|e| format!("cannot inspect video job entry: {e}"))?;
             let directory_id = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
             if file_type.is_symlink() || !file_type.is_dir() || !is_video_id(&directory_id) {
@@ -458,11 +448,7 @@ impl Shared {
             }
             if let Ok(children) = fs::read_dir(&path) {
                 for child in children.flatten() {
-                    if child
-                        .file_name()
-                        .to_string_lossy()
-                        .contains(".gufo-partial-")
-                    {
+                    if child.file_name().to_string_lossy().contains(".gufo-partial-") {
                         let child = child.path();
                         let _ = fs::remove_dir_all(&child).or_else(|_| fs::remove_file(&child));
                     }
@@ -559,15 +545,10 @@ impl Shared {
         if data.deleted || data.snapshot.status != VideoJobStatus::InProgress {
             return;
         }
-        data.snapshot.progress = data
-            .snapshot
-            .progress
-            .max(progress_percent(phase, completed, total).clamp(1, 99));
-        let bucket = if total > 0 {
-            (10 * i64::from(completed) / i64::from(total)) as i32
-        } else {
-            0
-        };
+        data.snapshot.progress =
+            data.snapshot.progress.max(progress_percent(phase, completed, total).clamp(1, 99));
+        let bucket =
+            if total > 0 { (10 * i64::from(completed) / i64::from(total)) as i32 } else { 0 };
         if data.logged_phase != phase || bucket > data.logged_bucket {
             data.logged_phase = phase.to_owned();
             data.logged_bucket = bucket;
@@ -600,10 +581,7 @@ impl Shared {
             let job = {
                 let mut state = self.state();
                 while !self.stop.load(Ordering::Acquire) && state.queue.is_empty() {
-                    state = self
-                        .condition
-                        .wait(state)
-                        .unwrap_or_else(|e| e.into_inner());
+                    state = self.condition.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
                 if self.stop.load(Ordering::Acquire) {
                     break;
@@ -681,11 +659,7 @@ impl Shared {
         let prompt_hash = sha256_hex(generation.prompt.as_bytes());
         let parameters_json =
             generation_parameters_json(&generation.parameters, seed, &prompt_hash);
-        if write_atomic(
-            &job.directory.join("parameters.json"),
-            parameters_json.as_bytes(),
-        )
-        .is_err()
+        if write_atomic(&job.directory.join("parameters.json"), parameters_json.as_bytes()).is_err()
         {
             wipe(&mut generation.prompt);
             let mut state = self.state();
@@ -699,12 +673,7 @@ impl Shared {
                     self.update_progress(job, phase, completed, total);
                 };
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    runner(
-                        &generation,
-                        &job.cancellation,
-                        &mut progress,
-                        &mut telemetry,
-                    )
+                    runner(&generation, &job.cancellation, &mut progress, &mut telemetry)
                 }))
                 .unwrap_or_else(|_| Err("video generation backend failed unexpectedly".into()))
             }
@@ -715,10 +684,7 @@ impl Shared {
         if let Err(error) = &outcome
             && !job.cancellation.is_cancelled()
         {
-            logging::error(
-                "video",
-                &format!("job={} event=backend_failed detail={error}", job.id),
-            );
+            logging::error("video", &format!("job={} event=backend_failed detail={error}", job.id));
         }
 
         let mut content_path = PathBuf::new();
@@ -728,16 +694,8 @@ impl Shared {
             content_path = job.directory.join("output.mp4");
             media_type = "video/mp4".into();
         } else if output_ready {
-            let frame = generation
-                .parameters
-                .selected_frames
-                .first()
-                .copied()
-                .unwrap_or(0);
-            let generated = job
-                .directory
-                .join("frames")
-                .join(format!("frame-{frame:04}.ppm"));
+            let frame = generation.parameters.selected_frames.first().copied().unwrap_or(0);
+            let generated = job.directory.join("frames").join(format!("frame-{frame:04}.ppm"));
             content_path = job.directory.join("output.ppm");
             if fs::rename(&generated, &content_path).is_ok() {
                 let _ = fs::remove_dir_all(job.directory.join("frames"));
@@ -814,11 +772,7 @@ impl Shared {
             &format!(
                 "job={} event=finished state={} elapsed_ms={} error_code={} {}",
                 job.id,
-                if deleted {
-                    "deleted"
-                } else {
-                    snapshot.status.name()
-                },
+                if deleted { "deleted" } else { snapshot.status.name() },
                 start.elapsed().as_millis(),
                 snapshot.error_code,
                 logging::memory_status()
@@ -837,11 +791,8 @@ impl Shared {
 
 impl VideoJobService {
     pub fn new(options: VideoJobServiceOptions) -> Self {
-        let failed = |error: String| Self {
-            shared: None,
-            initialization_error: error,
-            worker: None,
-        };
+        let failed =
+            |error: String| Self { shared: None, initialization_error: error, worker: None };
         if options.model_root.as_os_str().is_empty()
             || options.source_manifest.as_os_str().is_empty()
             || options.storage_root.as_os_str().is_empty()
@@ -929,23 +880,14 @@ impl VideoJobService {
             || validate_generation_parameters(&request.parameters).is_err()
             || !matches_output_contract(request)
         {
-            return reject(
-                VideoJobResult::Invalid,
-                "invalid MiniMax H3 video job request",
-            );
+            return reject(VideoJobResult::Invalid, "invalid MiniMax H3 video job request");
         }
-        let id = shared
-            .options
-            .id_factory
-            .as_ref()
-            .map_or_else(random_video_id, |factory| factory());
+        let id =
+            shared.options.id_factory.as_ref().map_or_else(random_video_id, |factory| factory());
         let mut job_request = request.clone();
         if !is_video_id(&id) {
             wipe(&mut job_request.prompt);
-            return reject(
-                VideoJobResult::Invalid,
-                "video job ID factory returned an invalid ID",
-            );
+            return reject(VideoJobResult::Invalid, "video job ID factory returned an invalid ID");
         }
         let snapshot = VideoJobSnapshot {
             id: id.clone(),
@@ -972,17 +914,11 @@ impl VideoJobService {
             match directory.try_exists() {
                 Err(_) => {
                     wipe(&mut job_request.prompt);
-                    return reject(
-                        VideoJobResult::IoError,
-                        "cannot inspect video job destination",
-                    );
+                    return reject(VideoJobResult::IoError, "cannot inspect video job destination");
                 }
                 Ok(true) => {
                     wipe(&mut job_request.prompt);
-                    return reject(
-                        VideoJobResult::Invalid,
-                        "video job destination already exists",
-                    );
+                    return reject(VideoJobResult::Invalid, "video job destination already exists");
                 }
                 Ok(false) => {}
             }
@@ -1013,10 +949,7 @@ impl VideoJobService {
         };
         logging::info(
             "video",
-            &format!(
-                "job={} event=queued preset={}",
-                admitted.id, request.parameters.preset
-            ),
+            &format!("job={} event=queued preset={}", admitted.id, request.parameters.preset),
         );
         shared.condition.notify_one();
         VideoJobCreateResult {
@@ -1077,11 +1010,7 @@ impl VideoJobService {
         match safe_regular_content(&shared.canonical_storage_root, &path) {
             Some(bytes) => VideoJobContentResult {
                 result: VideoJobResult::Ok,
-                content: Some(VideoJobContent {
-                    path,
-                    media_type,
-                    bytes,
-                }),
+                content: Some(VideoJobContent { path, media_type, bytes }),
                 error: String::new(),
             },
             None => failure(VideoJobResult::IoError, "video content is unavailable"),

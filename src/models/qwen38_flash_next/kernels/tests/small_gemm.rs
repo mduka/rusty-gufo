@@ -87,10 +87,7 @@ fn aligned_and_scalar_kernels_agree() {
                     outputs.push(host.iter().map(|v| v.to_bits()).collect::<Vec<u32>>());
                 }
                 let first = outputs[0].iter().zip(&outputs[1]).position(|(a, b)| a != b);
-                assert_eq!(
-                    first, None,
-                    "{format:?} m {m} k {kk} n {n}: the kernels differ"
-                );
+                assert_eq!(first, None, "{format:?} m {m} k {kk} n {n}: the kernels differ");
                 assert!(
                     outputs[0]
                         .iter()

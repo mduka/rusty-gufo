@@ -29,16 +29,9 @@ fn check_transfer(post: bool, response: &'static str, stalls: bool) {
             let _ = released.recv_timeout(Duration::from_secs(2));
         }
     });
-    let client = HttpClient::new(
-        &format!("http://127.0.0.1:{port}"),
-        "",
-        Duration::from_millis(100),
-    );
-    let result = if post {
-        client.post_json("/completion", "{}")
-    } else {
-        client.get("/models")
-    };
+    let client =
+        HttpClient::new(&format!("http://127.0.0.1:{port}"), "", Duration::from_millis(100));
+    let result = if post { client.post_json("/completion", "{}") } else { client.get("/models") };
     let _ = release.send(());
     server.join().unwrap();
     if stalls {
@@ -62,16 +55,8 @@ fn check_transfer(post: bool, response: &'static str, stalls: bool) {
 fn request_deadlines() {
     for post in [false, true] {
         check_transfer(post, "", true);
-        check_transfer(
-            post,
-            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{",
-            true,
-        );
-        check_transfer(
-            post,
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
-            false,
-        );
+        check_transfer(post, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{", true);
+        check_transfer(post, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", false);
     }
 }
 
@@ -81,19 +66,10 @@ fn base_urls_are_validated_and_normalized() {
     assert!(validate_base_url("https://example.com").is_ok());
     for (url, error) in [
         ("ftp://host/v1", "--base-url must use http:// or https://"),
-        (
-            "http://host/v1?x=1",
-            "--base-url must not contain a query or fragment",
-        ),
-        (
-            "http://host/v1#top",
-            "--base-url must not contain a query or fragment",
-        ),
+        ("http://host/v1?x=1", "--base-url must not contain a query or fragment"),
+        ("http://host/v1#top", "--base-url must not contain a query or fragment"),
         ("http:///v1", "--base-url is missing a host"),
-        (
-            "http://user:secret@host/v1",
-            "--base-url must not embed credentials",
-        ),
+        ("http://user:secret@host/v1", "--base-url must not embed credentials"),
     ] {
         assert_eq!(validate_base_url(url).unwrap_err(), error, "{url}");
     }

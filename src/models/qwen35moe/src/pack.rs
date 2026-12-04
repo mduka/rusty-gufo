@@ -33,9 +33,7 @@ impl Packer<'_> {
         let model = self.model;
         let error = |e| format!("{model} weights: {e}");
         let mut buffer = alloc::<T>(self.stream, values.len())?;
-        self.stream
-            .upload(values, buffer.as_mut_slice())
-            .map_err(error)?;
+        self.stream.upload(values, buffer.as_mut_slice()).map_err(error)?;
         self.bytes += size_of_val(values);
         buffer.freeze(self.stream).map_err(error)
     }
@@ -44,12 +42,9 @@ impl Packer<'_> {
     pub(crate) fn vector(&mut self, tensor: &Tensor<'_>) -> Result<DeviceTensor<f32>, String> {
         let payload = self.payload(tensor);
         let values: Vec<f32> = match tensor.ty {
-            GgmlType::F32 => payload
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| f32::from_le_bytes(b))
-                .collect(),
+            GgmlType::F32 => {
+                payload.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect()
+            }
             _ => payload
                 .as_chunks::<2>()
                 .0
@@ -73,10 +68,7 @@ impl Packer<'_> {
         let mut buffer = alloc::<Bf16>(stream, rows * cols)?;
         self.bf16_rows(tensor, rows, cols, |start, halves| {
             stream
-                .upload(
-                    halves,
-                    buffer.slice_mut(start * cols..start * cols + halves.len()),
-                )
+                .upload(halves, buffer.slice_mut(start * cols..start * cols + halves.len()))
                 .map_err(error)
         })?;
         buffer.freeze(stream).map_err(error)
@@ -95,14 +87,9 @@ impl Packer<'_> {
         self.bf16_rows(tensor, rows, cols, |start, halves| {
             let bytes: Vec<u8> = halves.iter().flat_map(|h| h.0.to_le_bytes()).collect();
             let at = start * cols * 2;
-            stream
-                .upload(&bytes, buffer.slice_mut(at..at + bytes.len()))
-                .map_err(error)
+            stream.upload(&bytes, buffer.slice_mut(at..at + bytes.len())).map_err(error)
         })?;
-        Ok(QuantTensor::new(
-            buffer.freeze(stream).map_err(error)?,
-            GgmlType::Bf16,
-        ))
+        Ok(QuantTensor::new(buffer.freeze(stream).map_err(error)?, GgmlType::Bf16))
     }
 
     /// Hands the BF16 rows of `tensor` to `emit` in chunks, with the first
@@ -117,12 +104,8 @@ impl Packer<'_> {
         let model = self.model;
         let payload = self.payload(tensor);
         if tensor.ty == GgmlType::Bf16 {
-            let values: Vec<Bf16> = payload
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| Bf16(u16::from_le_bytes(b)))
-                .collect();
+            let values: Vec<Bf16> =
+                payload.as_chunks::<2>().0.iter().map(|&b| Bf16(u16::from_le_bytes(b))).collect();
             emit(0, &values)?;
         } else {
             let row_bytes = tensor.bytes / rows;

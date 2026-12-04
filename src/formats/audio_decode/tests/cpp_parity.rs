@@ -15,17 +15,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 /// The bytes of `input`; `a+b` concatenates two files.
 fn input(input: &str) -> Vec<u8> {
-    input
-        .split('+')
-        .flat_map(|name| std::fs::read(fixture(name)).unwrap())
-        .collect()
+    input.split('+').flat_map(|name| std::fs::read(fixture(name)).unwrap()).collect()
 }
 
 fn status(error: Error) -> &'static str {
@@ -65,10 +60,7 @@ fn record(bytes: &[u8], mode: &str) -> Value {
                 audio.sample_rate = 16_000;
             }
             let bytes: Vec<u8> = audio.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let hash: String = Sha256::digest(&bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
             serde_json::json!({
                 "status": "ok",
                 "sample_rate": audio.sample_rate,
@@ -89,10 +81,7 @@ fn every_fixture_decodes_as_gufo_does() {
     assert_eq!(cases.len(), 15 * 5);
     let mut failures = Vec::new();
     for case in cases {
-        let (name, mode) = (
-            case["input"].as_str().unwrap(),
-            case["mode"].as_str().unwrap(),
-        );
+        let (name, mode) = (case["input"].as_str().unwrap(), case["mode"].as_str().unwrap());
         let actual = record(&input(name), mode);
         let mut expected = case.clone();
         let expected = expected.as_object_mut().unwrap();

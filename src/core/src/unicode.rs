@@ -136,20 +136,9 @@ mod tests {
                 recomposed_count += 1;
             }
         }
-        assert_eq!(
-            flags.0, 0x10a1_26d9_01f2_5daf,
-            "general categories and White_Space"
-        );
-        assert_eq!(
-            (fold_count, folds.0),
-            (17, 0x61d8_f497_83db_7c42),
-            "case folds"
-        );
-        assert_eq!(
-            (single_count, singles.0),
-            (1120, 0xfba4_0da9_b805_5f49),
-            "NFC of code points"
-        );
+        assert_eq!(flags.0, 0x10a1_26d9_01f2_5daf, "general categories and White_Space");
+        assert_eq!((fold_count, folds.0), (17, 0x61d8_f497_83db_7c42), "case folds");
+        assert_eq!((single_count, singles.0), (1120, 0xfba4_0da9_b805_5f49), "NFC of code points");
         assert_eq!(
             (recomposed_count, recomposed.0),
             (13_253, 0x1654_bb0b_23bd_8d5b),
@@ -168,10 +157,7 @@ mod tests {
             assert_eq!(is_letter(c), group == GeneralCategoryGroup::Letter, "{c:?}");
             assert_eq!(
                 is_letter_or_mark(c),
-                matches!(
-                    group,
-                    GeneralCategoryGroup::Letter | GeneralCategoryGroup::Mark
-                ),
+                matches!(group, GeneralCategoryGroup::Letter | GeneralCategoryGroup::Mark),
                 "{c:?}"
             );
             assert_eq!(is_number(c), group == GeneralCategoryGroup::Number, "{c:?}");

@@ -56,10 +56,7 @@ impl Tokenizer {
             .find("model")
             .filter(|model| model.is_object())
             .ok_or("tokenizer.json lacks a model")?;
-        if model
-            .find("type")
-            .is_none_or(|kind| !kind.is_string() || kind.str() != "BPE")
-        {
+        if model.find("type").is_none_or(|kind| !kind.is_string() || kind.str() != "BPE") {
             return Err("tokenizer.json is not a BPE model".into());
         }
         if root
@@ -84,9 +81,7 @@ impl Tokenizer {
                 let (Some(content), Some(value)) = (content, token.find("id")) else {
                     return Err("tokenizer.json has a malformed added token".into());
                 };
-                let special = token
-                    .find("special")
-                    .is_some_and(|special| special.as_bool(false));
+                let special = token.find("special").is_some_and(|special| special.as_bool(false));
                 tokenizer.put(content.str(), id(value)?, special);
             }
         }
@@ -104,11 +99,7 @@ impl Tokenizer {
             self.special.resize(id + 1, true);
         }
         self.pieces[id] = piece.to_owned();
-        self.texts[id] = if special {
-            String::new()
-        } else {
-            spaces(piece)
-        };
+        self.texts[id] = if special { String::new() } else { spaces(piece) };
         self.special[id] = special;
     }
 
@@ -169,12 +160,7 @@ pub struct TextDecoder {
 
 impl TextDecoder {
     pub fn new(tokenizer: Arc<Tokenizer>) -> Self {
-        Self {
-            tokenizer,
-            ids: Vec::new(),
-            raw: String::new(),
-            language: None,
-        }
+        Self { tokenizer, ids: Vec::new(), raw: String::new(), language: None }
     }
 
     /// Appends an emitted token (`Push`).

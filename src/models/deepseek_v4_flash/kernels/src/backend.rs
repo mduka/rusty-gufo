@@ -101,9 +101,7 @@ struct SupportRange {
 impl SupportRange {
     fn contains(&self, offset: u64, bytes: u64) -> bool {
         offset >= self.offset
-            && offset
-                .checked_add(bytes)
-                .is_some_and(|end| end <= self.offset + self.bytes)
+            && offset.checked_add(bytes).is_some_and(|end| end <= self.offset + self.bytes)
     }
 }
 
@@ -159,13 +157,8 @@ impl Backend {
     /// tier on a gfx1151 (`ds4_gpu_init`). Fails while another backend
     /// exists.
     pub fn init() -> Result<Self> {
-        if ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(Error {
-                op: "init (one backend per process)",
-            });
+        if ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err(Error { op: "init (one backend per process)" });
         }
         let stream = match Stream::new() {
             Ok(stream) => stream,
@@ -218,15 +211,9 @@ impl Backend {
         };
         // The vendored MMQ tier is the largest prefill win available here;
         // the routes scope it to prompt chunks.
-        let mmq_ready = gfx1151
-            && matches!(
-                crate::generated::mmq_init(&backend.stream),
-                Ok(Launch::Launched)
-            );
-        eprintln!(
-            "ds4: ROCm native MMQ {}",
-            if mmq_ready { "enabled" } else { "unavailable" }
-        );
+        let mmq_ready =
+            gfx1151 && matches!(crate::generated::mmq_init(&backend.stream), Ok(Launch::Launched));
+        eprintln!("ds4: ROCm native MMQ {}", if mmq_ready { "enabled" } else { "unavailable" });
         backend.projections.mmq_ready.set(mmq_ready);
         backend.projections.gfx1151.set(gfx1151);
         Ok(backend)
@@ -261,10 +248,7 @@ impl Backend {
         let padded_bytes = f16_rows
             .iter()
             .try_fold(0u64, |sum, r| {
-                let bytes = r
-                    .out_dim
-                    .checked_mul(r.in_dim + F16_ROW_PAD)?
-                    .checked_mul(2)?;
+                let bytes = r.out_dim.checked_mul(r.in_dim + F16_ROW_PAD)?.checked_mul(2)?;
                 sum.checked_add(bytes)
             })
             .ok_or(Error { op: OP })?;
@@ -295,14 +279,9 @@ impl Backend {
                 .last()
                 .is_some_and(|last| last.offset + last.tensor.len() as u64 > offset)
             {
-                return Err(Error {
-                    op: "load target spans (order)",
-                });
+                return Err(Error { op: "load target spans (order)" });
             }
-            self.target_spans.push(TargetSpan {
-                offset,
-                tensor: loaded.get(pending),
-            });
+            self.target_spans.push(TargetSpan { offset, tensor: loaded.get(pending) });
             total += bytes;
         }
         drop(loaded);
@@ -372,11 +351,7 @@ impl Backend {
             for r in &rows[first..last] {
                 let offset = usize::try_from(r.offset).map_err(|_| Error { op: OP })?;
                 let len = usize::try_from(r.in_dim * r.out_dim).map_err(|_| Error { op: OP })?;
-                pending.push(
-                    loader
-                        .add::<gufo_hip::F16>(map, offset, len)
-                        .map_err(fail)?,
-                );
+                pending.push(loader.add::<gufo_hip::F16>(map, offset, len).map_err(fail)?);
             }
             let loaded = loader.finish().map_err(fail)?;
             let mut padded = Vec::with_capacity(last - first);
@@ -392,14 +367,7 @@ impl Backend {
                 }
                 .map_err(fail)?;
                 stream
-                    .copy_2d(
-                        source.view(),
-                        in_dim,
-                        buffer.as_mut_slice(),
-                        stride,
-                        in_dim,
-                        out_dim,
-                    )
+                    .copy_2d(source.view(), in_dim, buffer.as_mut_slice(), stride, in_dim, out_dim)
                     .map_err(fail)?;
                 padded.push((*r, buffer));
             }
@@ -407,10 +375,8 @@ impl Backend {
             drop(loaded);
             for (rows, buffer) in padded {
                 total += rows.in_dim * rows.out_dim * 2;
-                self.padded_f16.push(PaddedF16 {
-                    rows,
-                    tensor: buffer.freeze(stream).map_err(fail)?,
-                });
+                self.padded_f16
+                    .push(PaddedF16 { rows, tensor: buffer.freeze(stream).map_err(fail)? });
             }
             first = last;
         }
@@ -430,9 +396,7 @@ impl Backend {
         out_dim: u32,
     ) -> Result<(DeviceSlice<'_, gufo_hip::F16>, u32)> {
         if w.model == Model::Target
-            && let Ok(index) = self
-                .padded_f16
-                .binary_search_by_key(&w.offset, |p| p.rows.offset)
+            && let Ok(index) = self.padded_f16.binary_search_by_key(&w.offset, |p| p.rows.offset)
         {
             let p = &self.padded_f16[index];
             if p.rows.in_dim != u64::from(in_dim) || p.rows.out_dim != u64::from(out_dim) {
@@ -447,10 +411,7 @@ impl Backend {
             return Ok((p.tensor.view(), stride as u32));
         }
         let bytes = u64::from(in_dim) * u64::from(out_dim) * 2;
-        let weight = self
-            .weight_bytes(w, bytes)?
-            .cast::<gufo_hip::F16>()
-            .ok_or(Error { op })?;
+        let weight = self.weight_bytes(w, bytes)?.cast::<gufo_hip::F16>().ok_or(Error { op })?;
         Ok((weight, in_dim))
     }
 
@@ -467,9 +428,7 @@ impl Backend {
     ) -> Result<()> {
         const OP: &str = "support arena";
         if self.support.is_some() {
-            return Err(Error {
-                op: "support model already registered",
-            });
+            return Err(Error { op: "support model already registered" });
         }
         let fail = |_| Error { op: OP };
         let host = map.bytes();
@@ -483,9 +442,7 @@ impl Backend {
                 continue;
             }
             if offset > size || len > size - offset {
-                return Err(Error {
-                    op: "support range outside the file",
-                });
+                return Err(Error { op: "support range outside the file" });
             }
             let aligned = used.next_multiple_of(256);
             if aligned > arena_bytes || len > arena_bytes - aligned {
@@ -503,11 +460,7 @@ impl Backend {
                     arena.as_mut_slice().range(start..start + len as usize),
                 )
                 .map_err(fail)?;
-            placed.push(SupportRange {
-                offset,
-                bytes: len,
-                arena: start,
-            });
+            placed.push(SupportRange { offset, bytes: len, arena: start });
             used = aligned + len;
         }
         let arena = arena.freeze(&self.stream).map_err(fail)?;
@@ -526,22 +479,16 @@ impl Backend {
         weight: crate::ops::Weight,
         bytes: u64,
     ) -> Result<DeviceSlice<'_, u8>> {
-        let refuse = Error {
-            op: "weight outside the resident ranges",
-        };
+        let refuse = Error { op: "weight outside the resident ranges" };
         let end = weight.offset.checked_add(bytes).ok_or(refuse)?;
         match weight.model {
             Model::Target => {
                 // A padded F16 weight has no packed resident bytes
                 // (`hip_f16_padded_overlap`).
                 let next = self.padded_f16.partition_point(|p| p.rows.offset < end);
-                if next
-                    .checked_sub(1)
-                    .and_then(|i| self.padded_f16.get(i))
-                    .is_some_and(|p| {
-                        p.rows.offset + p.rows.in_dim * p.rows.out_dim * 2 > weight.offset
-                    })
-                {
+                if next.checked_sub(1).and_then(|i| self.padded_f16.get(i)).is_some_and(|p| {
+                    p.rows.offset + p.rows.in_dim * p.rows.out_dim * 2 > weight.offset
+                }) {
                     eprintln!(
                         "ds4: ROCm reads {bytes} bytes at offset {} as packed bytes, but an F16 \
                          weight there has padded rows",
@@ -549,9 +496,7 @@ impl Backend {
                     );
                     return Err(refuse);
                 }
-                let index = self
-                    .target_spans
-                    .partition_point(|span| span.offset <= weight.offset);
+                let index = self.target_spans.partition_point(|span| span.offset <= weight.offset);
                 let span = index
                     .checked_sub(1)
                     .and_then(|i| self.target_spans.get(i))
@@ -584,9 +529,7 @@ impl Backend {
             Model::Target => self.target.as_ref(),
             Model::Support => self.support.as_ref(),
         }
-        .ok_or(Error {
-            op: "weights of an unregistered model",
-        })
+        .ok_or(Error { op: "weights of an unregistered model" })
     }
 
     /// A device allocation of `bytes` (at least one).
@@ -650,11 +593,7 @@ impl Backend {
     ) -> Result<DeviceTensor> {
         const OP: &str = "state rows";
         let buffer = state.take::<u8>(buffer).map_err(|_| Error { op: OP })?;
-        let row_bytes = buffer
-            .state_region()
-            .ok_or(Error { op: OP })?
-            .shape()
-            .row_bytes as u64;
+        let row_bytes = buffer.state_region().ok_or(Error { op: OP })?.shape().row_bytes as u64;
         DeviceTensor::from_region(buffer, row_bytes, initial_rows.max(1))
     }
 
@@ -742,9 +681,7 @@ impl Backend {
                 other => return other.map(|buffer| (buffer, false)),
             }
         }
-        self.stream
-            .alloc_managed_coarse::<T>(len)
-            .map(|buffer| (buffer, true))
+        self.stream.alloc_managed_coarse::<T>(len).map(|buffer| (buffer, true))
     }
 
     /// Copies `data` into `tensor` at `offset`, after all queued work.
@@ -755,12 +692,10 @@ impl Backend {
         // The blocking path, as the C++ runtime copied: small writes and
         // reads per speculative cycle are slower as an asynchronous copy
         // plus a stream synchronisation.
-        self.stream
-            .upload_blocking(data, device.range(range))
-            .map_err(|error| {
-                eprintln!("ds4: ROCm tensor write failed: {error}");
-                Error { op: OP }
-            })
+        self.stream.upload_blocking(data, device.range(range)).map_err(|error| {
+            eprintln!("ds4: ROCm tensor write failed: {error}");
+            Error { op: OP }
+        })
     }
 
     /// Reads `data.len()` bytes of `tensor` at `offset`, after all queued
@@ -769,12 +704,10 @@ impl Backend {
         const OP: &str = "tensor read";
         let device = tensor.input();
         let range = byte_range(offset, data.len(), device.len()).ok_or(Error { op: OP })?;
-        self.stream
-            .download_blocking(device.range(range), data)
-            .map_err(|error| {
-                eprintln!("ds4: ROCm tensor read failed: {error}");
-                Error { op: OP }
-            })
+        self.stream.download_blocking(device.range(range), data).map_err(|error| {
+            eprintln!("ds4: ROCm tensor read failed: {error}");
+            Error { op: OP }
+        })
     }
 
     /// Reads `data.len()` floats of `tensor` at byte `offset`, after all
@@ -786,19 +719,11 @@ impl Backend {
         let refuse = Error { op: OP };
         let bytes = std::mem::size_of_val(data) as u64;
         let source = tensor.input();
-        let end = offset
-            .checked_add(bytes)
-            .filter(|&end| end <= source.len() as u64)
-            .ok_or(refuse)?;
-        let source = source
-            .range(offset as usize..end as usize)
-            .cast::<f32>()
-            .ok_or(refuse)?;
+        let end =
+            offset.checked_add(bytes).filter(|&end| end <= source.len() as u64).ok_or(refuse)?;
+        let source = source.range(offset as usize..end as usize).cast::<f32>().ok_or(refuse)?;
         let mut staging = self.read_staging.borrow_mut();
-        if staging
-            .as_ref()
-            .is_none_or(|pinned| pinned.len() < data.len())
-        {
+        if staging.as_ref().is_none_or(|pinned| pinned.len() < data.len()) {
             *staging = None;
             *staging = Some(PinnedBuffer::zeroed(data.len()).map_err(|error| {
                 eprintln!("ds4: ROCm pinned read buffer failed: {error}");
@@ -809,11 +734,7 @@ impl Backend {
         let copied = self
             .stream
             .download_async_front(source, pinned)
-            .and_then(|()| {
-                pinned
-                    .host()
-                    .map(|host| data.copy_from_slice(&host[..data.len()]))
-            });
+            .and_then(|()| pinned.host().map(|host| data.copy_from_slice(&host[..data.len()])));
         copied.map_err(|error| {
             eprintln!("ds4: ROCm tensor read failed: {error}");
             refuse
@@ -823,9 +744,7 @@ impl Backend {
     /// A reader of frozen sessions' tensors for snapshot captures on other
     /// threads.
     pub fn snapshot_reader(&self) -> SnapshotReader {
-        SnapshotReader {
-            transfers: Arc::clone(&self.snapshot_transfers),
-        }
+        SnapshotReader { transfers: Arc::clone(&self.snapshot_transfers) }
     }
 
     /// Copies `bytes` from `src` at `src_offset` to `dst` at `dst_offset`.
@@ -857,13 +776,10 @@ impl Backend {
         let destination = dst.output();
         let len = destination.len();
         let destination = destination.range(range(dst_offset, len)?);
-        let copied = self.stream.copy(source, destination).and_then(|()| {
-            if self.in_commands.get() {
-                Ok(())
-            } else {
-                self.stream.synchronize()
-            }
-        });
+        let copied = self
+            .stream
+            .copy(source, destination)
+            .and_then(|()| if self.in_commands.get() { Ok(()) } else { self.stream.synchronize() });
         copied.map_err(|error| {
             eprintln!("ds4: ROCm tensor copy failed: {error}");
             Error { op: OP }
@@ -979,10 +895,7 @@ struct SnapshotTransfer {
 
 impl SnapshotTransfer {
     fn new() -> std::result::Result<Self, gufo_hip::HipError> {
-        Ok(Self {
-            stream: Stream::new()?,
-            staging: PinnedBuffer::zeroed(SNAPSHOT_STAGING)?,
-        })
+        Ok(Self { stream: Stream::new()?, staging: PinnedBuffer::zeroed(SNAPSHOT_STAGING)? })
     }
 
     /// Appends `spans` to `out`, one wait per staging buffer filled.
@@ -1015,9 +928,7 @@ impl SnapshotTransfer {
         group: &mut Vec<DeviceSlice<'_, u8>>,
         out: &mut Vec<u8>,
     ) -> std::result::Result<(), gufo_hip::HipError> {
-        let copied = self
-            .stream
-            .download_bytes_across_pinned(group, &mut self.staging)?;
+        let copied = self.stream.download_bytes_across_pinned(group, &mut self.staging)?;
         out.extend_from_slice(&self.staging.host()?[..copied]);
         group.clear();
         Ok(())
@@ -1047,21 +958,14 @@ impl SnapshotReader {
             eprintln!("ds4: ROCm {OP} failed: {error}");
             Error { op: OP }
         };
-        let idle = self
-            .transfers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop();
+        let idle = self.transfers.lock().unwrap_or_else(PoisonError::into_inner).pop();
         let mut transfer = match idle {
             Some(transfer) => transfer,
             None => SnapshotTransfer::new().map_err(fail)?,
         };
         transfer.read(spans, out).map_err(fail)?;
         // A failed transfer is dropped rather than reused.
-        self.transfers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(transfer);
+        self.transfers.lock().unwrap_or_else(PoisonError::into_inner).push(transfer);
         Ok(())
     }
 }

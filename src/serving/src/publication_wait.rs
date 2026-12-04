@@ -59,9 +59,7 @@ impl PublicationWaitEstimate {
     /// [`MAXIMUM_WAIT`](Self::MAXIMUM_WAIT); `None` before any sample.
     pub fn limit(&self, gain: usize) -> Option<Duration> {
         let cost = self.rate.estimate_ms(gain)?;
-        Some(Duration::from_secs_f64(
-            (cost / 1e3).min(Self::MAXIMUM_WAIT.as_secs_f64()),
-        ))
+        Some(Duration::from_secs_f64((cost / 1e3).min(Self::MAXIMUM_WAIT.as_secs_f64())))
     }
 }
 
@@ -76,11 +74,7 @@ mod tests {
         estimate.observe(255, 100.0);
         estimate.observe(1024, 0.5);
         estimate.observe(1024, f64::NAN);
-        assert_eq!(
-            estimate.limit(8192),
-            None,
-            "short and untimed steps are ignored"
-        );
+        assert_eq!(estimate.limit(8192), None, "short and untimed steps are ignored");
         estimate.observe(2048, 1024.0);
         assert_eq!(estimate.limit(4096), Some(Duration::from_millis(2048)));
         // Eight newer samples replace it.

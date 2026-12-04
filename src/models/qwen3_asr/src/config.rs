@@ -131,37 +131,21 @@ impl ModelConfig {
                 *out = *value as f32;
             }
         };
-        u32_field(
-            thinker,
-            "audio_start_token_id",
-            &mut config.audio_start_token_id,
-        );
-        u32_field(
-            thinker,
-            "audio_end_token_id",
-            &mut config.audio_end_token_id,
-        );
+        u32_field(thinker, "audio_start_token_id", &mut config.audio_start_token_id);
+        u32_field(thinker, "audio_end_token_id", &mut config.audio_end_token_id);
         u32_field(thinker, "audio_token_id", &mut config.audio_token_id);
 
         let a = &mut config.audio;
         u32_field(audio, "num_mel_bins", &mut a.num_mel_bins);
         u32_field(audio, "d_model", &mut a.d_model);
         u32_field(audio, "encoder_layers", &mut a.encoder_layers);
-        u32_field(
-            audio,
-            "encoder_attention_heads",
-            &mut a.encoder_attention_heads,
-        );
+        u32_field(audio, "encoder_attention_heads", &mut a.encoder_attention_heads);
         u32_field(audio, "encoder_ffn_dim", &mut a.encoder_ffn_dim);
         u32_field(audio, "max_source_positions", &mut a.max_source_positions);
         u32_field(audio, "n_window", &mut a.n_window);
         u32_field(audio, "n_window_infer", &mut a.n_window_infer);
         u32_field(audio, "conv_chunksize", &mut a.conv_chunksize);
-        u32_field(
-            audio,
-            "downsample_hidden_size",
-            &mut a.downsample_hidden_size,
-        );
+        u32_field(audio, "downsample_hidden_size", &mut a.downsample_hidden_size);
         u32_field(audio, "output_dim", &mut a.output_dim);
 
         let t = &mut config.text;
@@ -172,11 +156,7 @@ impl ModelConfig {
         u32_field(text, "num_attention_heads", &mut t.num_attention_heads);
         u32_field(text, "num_key_value_heads", &mut t.num_key_value_heads);
         u32_field(text, "head_dim", &mut t.head_dim);
-        u32_field(
-            text,
-            "max_position_embeddings",
-            &mut t.max_position_embeddings,
-        );
+        u32_field(text, "max_position_embeddings", &mut t.max_position_embeddings);
         f32_field(text, "rms_norm_eps", &mut t.rms_norm_eps);
         f32_field(text, "rope_theta", &mut t.rope_theta);
         if let Some(rope) = text.find("rope_scaling").filter(|rope| rope.is_object()) {
@@ -234,9 +214,7 @@ impl ModelConfig {
 
 /// The object `name` of `config.json`.
 fn section<'a>(value: Option<&'a Value>, name: &str) -> Result<&'a Value, String> {
-    value
-        .filter(|value| value.is_object())
-        .ok_or_else(|| format!("config.json has no {name}"))
+    value.filter(|value| value.is_object()).ok_or_else(|| format!("config.json has no {name}"))
 }
 
 #[cfg(test)]
@@ -264,10 +242,7 @@ mod tests {
 
     #[test]
     fn other_geometries_and_types_are_rejected() {
-        let small = MINIMAL.replace(
-            r#""audio_config": {}"#,
-            r#""audio_config": {"d_model": 896}"#,
-        );
+        let small = MINIMAL.replace(r#""audio_config": {}"#, r#""audio_config": {"d_model": 896}"#);
         assert!(!ModelConfig::parse(&small).unwrap().is_supported());
         let half = MINIMAL.replace("bfloat16", "float16");
         assert!(!ModelConfig::parse(&half).unwrap().is_supported());

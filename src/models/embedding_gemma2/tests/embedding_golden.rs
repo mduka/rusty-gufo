@@ -22,15 +22,8 @@ const MINIMUM_COSINE: f64 = 0.9999;
 
 fn truncated(vector: &[f32], dimensions: usize) -> Vec<f32> {
     let prefix = &vector[..dimensions];
-    let norm = prefix
-        .iter()
-        .map(|&v| f64::from(v) * f64::from(v))
-        .sum::<f64>()
-        .sqrt();
-    prefix
-        .iter()
-        .map(|&v| (f64::from(v) / norm) as f32)
-        .collect()
+    let norm = prefix.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+    prefix.iter().map(|&v| (f64::from(v) / norm) as f32).collect()
 }
 
 #[test]
@@ -81,16 +74,8 @@ fn embeddings_match_sentence_transformers() {
     for i in 0..actual.len() {
         let full = cosine(&actual[i], &expected[i]);
         worst = worst.min(full);
-        println!(
-            "{} ({} tokens): cosine {full:.8}",
-            names[i],
-            sequences[i].len()
-        );
-        assert!(
-            full >= MINIMUM_COSINE,
-            "embedding differs from the reference for {}",
-            names[i]
-        );
+        println!("{} ({} tokens): cosine {full:.8}", names[i], sequences[i].len());
+        assert!(full >= MINIMUM_COSINE, "embedding differs from the reference for {}", names[i]);
         for dimensions in [128, 256, 512] {
             worst_truncated = worst_truncated.min(cosine(
                 &truncated(&actual[i], dimensions),
@@ -99,8 +84,5 @@ fn embeddings_match_sentence_transformers() {
         }
     }
     println!("worst full-width cosine {worst:.8}, worst truncated cosine {worst_truncated:.8}");
-    assert!(
-        worst_truncated >= MINIMUM_COSINE,
-        "truncated embeddings differ from the reference"
-    );
+    assert!(worst_truncated >= MINIMUM_COSINE, "truncated embeddings differ from the reference");
 }

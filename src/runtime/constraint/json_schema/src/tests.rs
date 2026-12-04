@@ -12,13 +12,9 @@ struct Sets;
 impl UnicodeSets for Sets {
     fn resolve(&mut self, pattern: &str) -> Result<Option<Chars>> {
         let ranges: &[(u32, u32)] = match pattern {
-            "[\\p{Zs}\\u0009-\\u000d\\u2028\\u2029\\ufeff]" => &[
-                (0x09, 0x0d),
-                (0x20, 0x20),
-                (0xa0, 0xa0),
-                (0x2028, 0x2029),
-                (0xfeff, 0xfeff),
-            ],
+            "[\\p{Zs}\\u0009-\\u000d\\u2028\\u2029\\ufeff]" => {
+                &[(0x09, 0x0d), (0x20, 0x20), (0xa0, 0xa0), (0x2028, 0x2029), (0xfeff, 0xfeff)]
+            }
             "[\\p{L}]" => &[(0x41, 0x5a), (0x61, 0x7a)],
             "[\\p{Fail}]" => return Err(Failure::Stopped),
             "[\\p{Flags}]" => {
@@ -119,10 +115,7 @@ fn rejections() {
     assert_eq!(rejected("a{2,1}"), "invalid regex repetition");
     assert_eq!(rejected("a{4294967295}"), "regex repetition is too large");
     assert_eq!(rejected("\\1"), "unsupported regex escape or backreference");
-    assert_eq!(
-        rejected("(?<=a)"),
-        "unsupported regex group, lookbehind or inline flag"
-    );
+    assert_eq!(rejected("(?<=a)"), "unsupported regex group, lookbehind or inline flag");
     assert_eq!(rejected("\\p{Nope}"), "invalid regex Unicode property");
     assert_eq!(rejected("\\pL"), "Unicode property escape requires braces");
     assert_eq!(rejected("[b-a]"), "invalid regex character range");
@@ -131,14 +124,8 @@ fn rejections() {
     assert_eq!(rejected("\\ud800\\u0041"), "unpaired surrogate in regex");
     assert_eq!(rejected("\\u{110000}"), "invalid regex Unicode code point");
     assert_eq!(rejected("\\u{}"), "empty regex Unicode code point");
-    assert_eq!(
-        rejected("\\01"),
-        "legacy octal regex escapes are unsupported"
-    );
-    assert_eq!(
-        rejected("\\c1"),
-        "regex control escape requires an ASCII letter"
-    );
+    assert_eq!(rejected("\\01"), "legacy octal regex escapes are unsupported");
+    assert_eq!(rejected("\\c1"), "regex control escape requires an ASCII letter");
     assert_eq!(rejected("\\xg0"), "invalid regex Unicode escape");
     assert_eq!(
         rejected("(^)*"),
@@ -146,23 +133,14 @@ fn rejections() {
     );
     assert_eq!(rejected(&"(".repeat(40)), "regex nesting exceeds 32 levels");
     assert_eq!(rejected(&"a".repeat(16385)), "regex exceeds 16384 bytes");
-    assert_eq!(
-        rejected("^[ab]*a[ab]{12}$"),
-        "compiled regex exceeds the state budget"
-    );
-    assert!(matches!(
-        compile(&["\\p{Fail}"], u32::MAX),
-        Err(Failure::Stopped)
-    ));
+    assert_eq!(rejected("^[ab]*a[ab]{12}$"), "compiled regex exceeds the state budget");
+    assert!(matches!(compile(&["\\p{Fail}"], u32::MAX), Err(Failure::Stopped)));
 }
 
 #[test]
 fn string_and_format() {
     let keywords = [
-        Value::Number {
-            value: 1.0,
-            text: b"1",
-        },
+        Value::Number { value: 1.0, text: b"1" },
         Value::Absent,
         Value::String(b"x"),
         Value::String(b"hostname"),
@@ -171,22 +149,11 @@ fn string_and_format() {
     assert_eq!((plan.minimum, plan.maximum), (1, 253));
     assert_eq!(plan.patterns.len(), 2);
     assert_eq!(plan.patterns[0], b"x");
-    assert_eq!(
-        format(b"nope"),
-        Err(Failure::Rejected("unsupported string format".into()))
-    );
+    assert_eq!(format(b"nope"), Err(Failure::Rejected("unsupported string format".into())));
     // Every format compiles.
-    for name in [
-        "date",
-        "time",
-        "date-time",
-        "uuid",
-        "ipv4",
-        "ipv6",
-        "hostname",
-        "email",
-        "duration",
-    ] {
+    for name in
+        ["date", "time", "date-time", "uuid", "ipv4", "ipv6", "hostname", "email", "duration"]
+    {
         let (pattern, cap) = format(name.as_bytes()).unwrap();
         let compiled = compile(&[&pattern], cap).unwrap();
         let sample = match name {
@@ -202,20 +169,13 @@ fn string_and_format() {
         };
         assert!(compiled.matches(sample), "{name}");
     }
-    assert!(
-        !compile(&[&format(b"date").unwrap().0], u32::MAX)
-            .unwrap()
-            .matches("2023-02-29")
-    );
+    assert!(!compile(&[&format(b"date").unwrap().0], u32::MAX).unwrap().matches("2023-02-29"));
 }
 
 #[test]
 fn number_lexeme() {
     let mut keywords = [Value::Absent; 5];
-    keywords[0] = Value::Number {
-        value: 0.5,
-        text: b"0.5",
-    };
+    keywords[0] = Value::Number { value: 0.5, text: b"0.5" };
     let number = Number::new(&keywords, true, 16).unwrap();
     let check = |text: &[u8]| {
         let found = number.check(text);
@@ -226,14 +186,8 @@ fn number_lexeme() {
     assert_eq!(check(b"-"), (false, false));
     assert_eq!(number.accept(b"2"), Ok(true));
 
-    let two = Value::Number {
-        value: 0.2,
-        text: b"0.2",
-    };
-    let three = Value::Number {
-        value: 0.03,
-        text: b"0.03",
-    };
+    let two = Value::Number { value: 0.2, text: b"0.2" };
+    let three = Value::Number { value: 0.03, text: b"0.03" };
     assert_eq!(intersect_multiple_of(&two, &three).unwrap(), b"6e-1");
     assert_eq!(number_equal(b"0.6", b"6e-1"), Ok(true));
 }
@@ -246,8 +200,5 @@ fn a_set_without_a_resolver_stops() {
             Err(Failure::Stopped)
         }
     }
-    assert_eq!(
-        compile_regex(&[b"\\s"], 0, &mut NoSets).map(|_| ()),
-        Err(Failure::Stopped)
-    );
+    assert_eq!(compile_regex(&[b"\\s"], 0, &mut NoSets).map(|_| ()), Err(Failure::Stopped));
 }

@@ -58,22 +58,10 @@ fn argmax(logits: &[f32]) -> i32 {
 }
 
 fn compare(what: &str, rust: &[f32], cpp: &[f32]) {
-    let mismatches = rust
-        .iter()
-        .zip(cpp)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
+    let mismatches = rust.iter().zip(cpp).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
     if mismatches != 0 {
-        let first = rust
-            .iter()
-            .zip(cpp)
-            .position(|(a, b)| a.to_bits() != b.to_bits())
-            .unwrap();
-        let worst = rust
-            .iter()
-            .zip(cpp)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let first = rust.iter().zip(cpp).position(|(a, b)| a.to_bits() != b.to_bits()).unwrap();
+        let worst = rust.iter().zip(cpp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         panic!(
             "{what}: {mismatches} logits differ, first at {first} ({} vs {}), largest difference {worst}",
             rust[first], cpp[first]
@@ -88,11 +76,8 @@ struct Loaded {
 fn load(max_batch: u32) -> Loaded {
     let files = GgufFiles::open(&trunk_path()).unwrap();
     let model = ModelTensors::bind(&files.parse().unwrap()).unwrap();
-    let mapped: Vec<Arc<MappedFile>> = files
-        .paths
-        .iter()
-        .map(|p| MappedFile::open(p).unwrap())
-        .collect();
+    let mapped: Vec<Arc<MappedFile>> =
+        files.paths.iter().map(|p| MappedFile::open(p).unwrap()).collect();
     let stream = Stream::new().unwrap();
     let device = DeviceModel::upload(&stream, &model, &mapped, None).unwrap();
     let table = model.ple_table.as_ref().unwrap();
@@ -134,20 +119,12 @@ fn run(
     let dir = fixtures();
     let expected = dir.join(format!("cpp-{name}"));
     if !expected.join("ids.bin").exists() {
-        panic!(
-            "missing fixture {}; run tests/reference/cpp_forward_dump.cpp",
-            expected.display()
-        );
+        panic!("missing fixture {}; run tests/reference/cpp_forward_dump.cpp", expected.display());
     }
-    let prompt: Vec<i32> = read_u32(&dir.join(prompt))
-        .into_iter()
-        .map(|t| t as i32)
-        .collect();
+    let prompt: Vec<i32> = read_u32(&dir.join(prompt)).into_iter().map(|t| t as i32).collect();
     let ids = read_u32(&expected.join("ids.bin"));
     let vocab = executor.config().vocab_size as usize;
-    let mut session = executor
-        .create_session(SessionMode::Autoregressive, 4096)
-        .unwrap();
+    let mut session = executor.create_session(SessionMode::Autoregressive, 4096).unwrap();
     let mut logits = vec![0f32; vocab];
     match mode {
         "prefill" => {
@@ -188,13 +165,7 @@ fn run(
         assert_eq!(next as u32, id, "{name} step {step}");
         if step + 1 < ids.len() {
             executor
-                .forward(
-                    &mut session,
-                    &[next],
-                    1,
-                    Some(&mut logits),
-                    ForwardMode::Decode,
-                )
+                .forward(&mut session, &[next], 1, Some(&mut logits), ForwardMode::Decode)
                 .unwrap();
         }
     }
@@ -203,10 +174,7 @@ fn run(
 #[test]
 fn logits_match_the_cpp_executor() {
     if !trunk_path().exists() {
-        panic!(
-            "the Flash-Next artifact is missing: {}",
-            trunk_path().display()
-        );
+        panic!("the Flash-Next artifact is missing: {}", trunk_path().display());
     }
     let mut loaded = load(4096);
     let executor = &mut loaded.executor;
@@ -218,40 +186,12 @@ fn logits_match_the_cpp_executor() {
         run(executor, "decode12", "prompt12.bin", "decode", 1, false);
     }
     executor.set_decode_overlap(calibrated);
-    run(
-        executor,
-        "prefill50",
-        "prompt50.bin",
-        "prefill",
-        2048,
-        false,
-    );
+    run(executor, "prefill50", "prompt50.bin", "prefill", 2048, false);
     // Two chunks: the fused and wide routes, then sparse attention with a
     // pooling backlog, then sparse decode graphs; once more with the second
     // chunk's n-gram rows read during the first.
-    run(
-        executor,
-        "prefill2600",
-        "prompt2600.bin",
-        "prefill",
-        2048,
-        false,
-    );
-    run(
-        executor,
-        "prefill2600",
-        "prompt2600.bin",
-        "prefill",
-        2048,
-        true,
-    );
+    run(executor, "prefill2600", "prompt2600.bin", "prefill", 2048, false);
+    run(executor, "prefill2600", "prompt2600.bin", "prefill", 2048, true);
     // One pass: dense tiles below the budget, sparse ones past it.
-    run(
-        executor,
-        "prefill2600",
-        "prompt2600.bin",
-        "prefill",
-        4096,
-        false,
-    );
+    run(executor, "prefill2600", "prompt2600.bin", "prefill", 4096, false);
 }

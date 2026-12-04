@@ -58,13 +58,7 @@ impl DeviceProbe {
             unsafe { sys::hipStreamDestroy(stream) };
             return Err(error);
         }
-        Ok(Self {
-            probe: Mutex::new(Probe {
-                stream,
-                buffer,
-                pending: false,
-            }),
-        })
+        Ok(Self { probe: Mutex::new(Probe { stream, buffer, pending: false }) })
     }
 
     /// Submits a memset unless one is outstanding, then reports its state

@@ -40,13 +40,9 @@ fn load(o: &CliOptions, context: u32) -> Result<Arc<Model>, String> {
     if backend == "dflash2" && o.dflash_model_path.is_empty() {
         return Err("--speculative dflash2 needs --dflash-model".into());
     }
-    let mut model = Model::load(
-        Path::new(&*o.model_path.borrow()),
-        ModelOptions {
-            max_context: context,
-        },
-    )
-    .map_err(|e| format!("load failed: {e}"))?;
+    let mut model =
+        Model::load(Path::new(&*o.model_path.borrow()), ModelOptions { max_context: context })
+            .map_err(|e| format!("load failed: {e}"))?;
     if backend == "dflash2" {
         model
             .load_drafter(Path::new(&o.dflash_model_path))
@@ -67,27 +63,19 @@ fn bench(o: &CliOptions) -> Result<(), String> {
         .max(PREFILL_CHUNK + MAX_BATCH + 2);
     let context = u32::try_from(context).map_err(|_| "the benchmark context is too large")?;
     let model = load(o, context)?;
-    let mut session = model
-        .create_session(context)
-        .map_err(|e| format!("session creation failed: {e}"))?;
+    let mut session =
+        model.create_session(context).map_err(|e| format!("session creation failed: {e}"))?;
     let tokenizer = model.tokenizer();
     let seed = tokenizer.encode("The quick brown fox jumps over the lazy dog. ", false);
     if seed.is_empty() {
         return Err("the benchmark token pattern is empty".into());
     }
     let fill = |n: usize| -> Vec<i32> { (0..n).map(|i| seed[i % seed.len()] as i32).collect() };
-    let draft_tokens = model
-        .drafter()
-        .map_or(0, |d| o.draft_tokens.min(d.config().slots()));
-    let name = if model.drafter().is_none() {
-        "Nemotron-3.5-Bolt"
-    } else {
-        "Nemotron-3.5-Bolt+LiLiCorr"
-    };
-    let mut frontier = Frontier {
-        logits: vec![0.0; model.config().vocab_size as usize],
-        ..Frontier::default()
-    };
+    let draft_tokens = model.drafter().map_or(0, |d| o.draft_tokens.min(d.config().slots()));
+    let name =
+        if model.drafter().is_none() { "Nemotron-3.5-Bolt" } else { "Nemotron-3.5-Bolt+LiLiCorr" };
+    let mut frontier =
+        Frontier { logits: vec![0.0; model.config().vocab_size as usize], ..Frontier::default() };
     let never = |_: i32| false;
     let sampler = || SamplerState::new(o.sampling.clone(), &[]).map_err(|e| e.to_string());
     // Warm the prefill, decode and verification routes.

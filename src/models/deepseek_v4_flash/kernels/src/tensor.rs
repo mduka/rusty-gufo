@@ -60,26 +60,16 @@ pub struct DeviceTensor {
 impl DeviceTensor {
     /// The whole of `buffer`.
     pub(crate) fn from_buffer(buffer: DeviceBuffer<u8>) -> Self {
-        Self {
-            tensor: Tensor::new(buffer.len() as u64),
-            buffer,
-            row_bytes: 0,
-        }
+        Self { tensor: Tensor::new(buffer.len() as u64), buffer, row_bytes: 0 }
     }
 
     /// The rows of the state region `buffer` is, `row_bytes` each, with the
     /// first `rows` backed (`ds4_gpu_tensor_from_state`).
     pub(crate) fn from_region(buffer: DeviceBuffer<u8>, row_bytes: u64, rows: u64) -> Result<Self> {
         if buffer.state_region().is_none() || row_bytes == 0 {
-            return Err(Error {
-                op: "state region tensor",
-            });
+            return Err(Error { op: "state region tensor" });
         }
-        let mut tensor = Self {
-            tensor: Tensor::new(0),
-            buffer,
-            row_bytes,
-        };
+        let mut tensor = Self { tensor: Tensor::new(0), buffer, row_bytes };
         tensor.ensure_rows(rows)?;
         Ok(tensor)
     }
@@ -96,9 +86,7 @@ impl DeviceTensor {
     /// group of tensors from one of them. Refused for a whole allocation,
     /// rows past the region, or when no memory is left.
     pub fn ensure_rows(&mut self, rows: u64) -> Result<()> {
-        let refused = Error {
-            op: "ensure state rows",
-        };
+        let refused = Error { op: "ensure state rows" };
         let Some(region) = self.buffer.state_region() else {
             return Err(refused);
         };
@@ -175,10 +163,7 @@ pub struct TensorView<'a> {
 
 impl<'a> TensorView<'a> {
     fn new(slice: DeviceSlice<'a, u8>) -> Self {
-        Self {
-            tensor: Tensor::new(slice.len() as u64),
-            slice,
-        }
+        Self { tensor: Tensor::new(slice.len() as u64), slice }
     }
 
     /// `bytes` at `offset` of this view; the checks of
@@ -212,10 +197,7 @@ pub struct TensorViewMut<'a> {
 
 impl<'a> TensorViewMut<'a> {
     fn new(slice: DeviceSliceMut<'a, u8>) -> Self {
-        Self {
-            tensor: Tensor::new(slice.len() as u64),
-            slice,
-        }
+        Self { tensor: Tensor::new(slice.len() as u64), slice }
     }
 
     /// `bytes` at `offset` of this view, keeping its borrow; the checks of

@@ -14,15 +14,8 @@ pub const OWNER: &str = "loom-fun";
 
 /// Package files the runtime does not read: the card's prose, reports,
 /// images.
-const PACKAGE_EXCLUDE: [&str; 7] = [
-    "README.md",
-    "REPORT.md",
-    "info.json",
-    ".gitattributes",
-    "*.png",
-    "*.jpg",
-    "*.svg",
-];
+const PACKAGE_EXCLUDE: [&str; 7] =
+    ["README.md", "REPORT.md", "info.json", ".gitattributes", "*.png", "*.jpg", "*.svg"];
 
 fn parse(text: &str) -> Result<Value> {
     json::parse_str(text).map_err(|error| Error::new(format!("loom: {}", error.message())))
@@ -34,11 +27,7 @@ fn sdk_revision(repo: &str, sdk: &str, hub: &dyn Hub) -> Result<String> {
     let refs = parse(&hub.api(&format!("models/{repo}/refs"))?)?;
     if let Some(tags) = refs.find("tags").filter(|tags| tags.is_array()) {
         let wanted = format!("v{sdk}");
-        if let Some(tag) = tags
-            .items()
-            .iter()
-            .find(|tag| tag.member_str("name", "") == wanted)
-        {
+        if let Some(tag) = tags.items().iter().find(|tag| tag.member_str("name", "") == wanted) {
             return Ok(tag.member_str("targetCommit", ""));
         }
     }
@@ -59,10 +48,7 @@ fn license(repo: &str, hub: &dyn Hub) -> Result<String> {
     }
     if value.is_empty()
         && let Some(tags) = info.find("tags").filter(|tags| tags.is_array())
-        && let Some(tag) = tags
-            .items()
-            .iter()
-            .find_map(|tag| tag.str().strip_prefix("license:"))
+        && let Some(tag) = tags.items().iter().find_map(|tag| tag.str().strip_prefix("license:"))
     {
         value = tag.to_owned();
     }
@@ -84,17 +70,14 @@ pub fn model_id(repo: &str) -> String {
             }
         })
         .collect();
-    id.trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
-        .to_owned()
+    id.trim_start_matches(|c: char| !c.is_ascii_alphanumeric()).to_owned()
 }
 
 /// Resolves `repo` (`loom-fun/<name>`) for the runtime's SDK `sdk`
 /// (`Resolve`).
 pub fn resolve(repo: &str, hub: &dyn Hub, sdk: &str) -> Result<SourceModel> {
     if !repo.starts_with(&format!("{OWNER}/")) {
-        return Err(Error::new(format!(
-            "loom: {repo} is not a {OWNER} repository"
-        )));
+        return Err(Error::new(format!("loom: {repo} is not a {OWNER} repository")));
     }
     let revision = sdk_revision(repo, sdk, hub)?;
     if revision.len() != 40 {
@@ -104,13 +87,12 @@ pub fn resolve(repo: &str, hub: &dyn Hub, sdk: &str) -> Result<SourceModel> {
     // The loom-text provider serves text packages only (image packages, such
     // as upscalers, have no text service).
     let text =
-        card.find("services")
-            .filter(|services| services.is_object())
-            .is_some_and(|services| {
-                services.members().iter().any(|(_, service)| {
-                    service.is_object() && service.member_str("kind", "") == "text"
-                })
-            });
+        card.find("services").filter(|services| services.is_object()).is_some_and(|services| {
+            services
+                .members()
+                .iter()
+                .any(|(_, service)| service.is_object() && service.member_str("kind", "") == "text")
+        });
     if !text {
         return Err(Error::new(format!(
             "loom: {repo} is not a text model package; Gufo serves Loom text packages only"
@@ -157,10 +139,7 @@ pub fn resolve(repo: &str, hub: &dyn Hub, sdk: &str) -> Result<SourceModel> {
                 file.origin_path
             )));
         }
-        let index = match origins
-            .iter()
-            .position(|(origin, _)| *origin == file.origin)
-        {
+        let index = match origins.iter().position(|(origin, _)| *origin == file.origin) {
             Some(index) => index,
             None => {
                 origins.push((file.origin.clone(), Vec::new()));
@@ -172,10 +151,7 @@ pub fn resolve(repo: &str, hub: &dyn Hub, sdk: &str) -> Result<SourceModel> {
         }
     }
     let declared = card.find("origins");
-    let mut primary = origins
-        .first()
-        .map(|(origin, _)| origin.clone())
-        .unwrap_or_default();
+    let mut primary = origins.first().map(|(origin, _)| origin.clone()).unwrap_or_default();
     for (origin, _) in &origins {
         if origin == "checkpoint" {
             primary = origin.clone();
@@ -203,11 +179,7 @@ pub fn resolve(repo: &str, hub: &dyn Hub, sdk: &str) -> Result<SourceModel> {
             option: String::new(),
             repo: source.clone(),
             revision: pinned,
-            entry: if paths.len() == 1 {
-                paths[0].clone()
-            } else {
-                ".".into()
-            },
+            entry: if paths.len() == 1 { paths[0].clone() } else { ".".into() },
             include: paths.clone(),
             exclude: Vec::new(),
         });
@@ -217,11 +189,7 @@ pub fn resolve(repo: &str, hub: &dyn Hub, sdk: &str) -> Result<SourceModel> {
         }
         // The checkpoint's license comes first, else the first origin's.
         if *origin == primary {
-            licenses = if licenses.is_empty() {
-                stated
-            } else {
-                format!("{stated}; {licenses}")
-            };
+            licenses = if licenses.is_empty() { stated } else { format!("{stated}; {licenses}") };
         } else if !licenses.contains(&stated) {
             if !licenses.is_empty() {
                 licenses.push_str("; ");
@@ -229,19 +197,10 @@ pub fn resolve(repo: &str, hub: &dyn Hub, sdk: &str) -> Result<SourceModel> {
             licenses.push_str(&format!("{origin} ({source}): {stated}"));
         }
     }
-    model.license = if licenses.is_empty() {
-        "no license stated".into()
-    } else {
-        licenses
-    };
-    let name = card
-        .find("model")
-        .map(|model| model.member_str("id", ""))
-        .unwrap_or_default();
-    model.description = format!(
-        "{} on AMD Loom ({repo})",
-        if name.is_empty() { repo } else { &name }
-    );
+    model.license = if licenses.is_empty() { "no license stated".into() } else { licenses };
+    let name = card.find("model").map(|model| model.member_str("id", "")).unwrap_or_default();
+    model.description =
+        format!("{} on AMD Loom ({repo})", if name.is_empty() { repo } else { &name });
     Ok(model)
 }
 

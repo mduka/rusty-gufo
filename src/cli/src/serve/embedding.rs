@@ -40,10 +40,7 @@ const _: () = {
     assert!(embedding_service::DEFAULT_IMAGE_SOFT_TOKENS == DEFAULT_IMAGE_SOFT_TOKENS);
     assert!(embedding_service::MAX_IMAGE_SOFT_TOKENS == MAX_IMAGE_SOFT_TOKENS);
     assert!(embedding_service::DEFAULT_VIDEO_SOFT_TOKENS == DEFAULT_VIDEO_SOFT_TOKENS);
-    let (service, model) = (
-        embedding_service::IMAGE_SOFT_TOKEN_BUDGETS,
-        IMAGE_SOFT_TOKEN_BUDGETS,
-    );
+    let (service, model) = (embedding_service::IMAGE_SOFT_TOKEN_BUDGETS, IMAGE_SOFT_TOKEN_BUDGETS);
     assert!(service.len() == model.len());
     let mut i = 0;
     while i < model.len() {
@@ -102,10 +99,7 @@ impl EmbeddingEngine for Engine {
     fn process_image(&self, bytes: &[u8], max_soft_tokens: u32) -> Result<EngineMedia, String> {
         let image = decode_image(bytes).map_err(|e| e.message().to_owned())?;
         let patches = process_image(&image, max_soft_tokens)?;
-        Ok(EngineMedia {
-            soft_tokens: patches.soft_tokens(),
-            data: Box::new(patches),
-        })
+        Ok(EngineMedia { soft_tokens: patches.soft_tokens(), data: Box::new(patches) })
     }
 
     fn process_video(
@@ -154,10 +148,7 @@ impl EmbeddingEngine for Engine {
             AudioProcessError::Invalid(message) => message,
             AudioProcessError::Cancelled => e.to_string(),
         })?;
-        Ok(EngineMedia {
-            soft_tokens: features.soft_tokens(),
-            data: Box::new(features),
-        })
+        Ok(EngineMedia { soft_tokens: features.soft_tokens(), data: Box::new(features) })
     }
 
     fn embed(
@@ -186,10 +177,7 @@ impl EmbeddingEngine for Engine {
                     .data
                     .downcast::<AudioFeatures>()
                     .map_err(|_| "embedding audio of another engine".to_owned())?;
-                input.audio.push(SequenceAudio {
-                    offset,
-                    features: *features,
-                });
+                input.audio.push(SequenceAudio { offset, features: *features });
             }
             inputs.push(input);
         }
@@ -205,15 +193,9 @@ impl EmbeddingEngine for Engine {
 fn engine(model_root: &Path) -> Result<Box<dyn EmbeddingEngine>, String> {
     let tokenizer = Tokenizer::load(model_root)
         .map_err(|error| format!("embedding tokenizer failed to load: {error}"))?;
-    let image_processor_error = validate_image_processor(model_root)
-        .err()
-        .unwrap_or_default();
-    let audio_processor_error = validate_audio_processor(model_root)
-        .err()
-        .unwrap_or_default();
-    let video_processor_error = validate_video_processor(model_root)
-        .err()
-        .unwrap_or_default();
+    let image_processor_error = validate_image_processor(model_root).err().unwrap_or_default();
+    let audio_processor_error = validate_audio_processor(model_root).err().unwrap_or_default();
+    let video_processor_error = validate_video_processor(model_root).err().unwrap_or_default();
     let encoder = EncoderRuntime::create(model_root)
         .map_err(|error| format!("embedding encoder failed to load: {error}"))?;
     Ok(Box::new(Engine {
@@ -250,18 +232,10 @@ pub(super) fn load(
         engine_factory: Some(Box::new(engine)),
     });
     if !service.ready() {
-        eprintln!(
-            "Error enabling EmbeddingGemma 2 service: {}",
-            service.initialization_error()
-        );
+        eprintln!("Error enabling EmbeddingGemma 2 service: {}", service.initialization_error());
         return Err(1);
     }
-    load_log.complete(
-        &format!(
-            "model={} context_tokens={MAX_INPUT_TOKENS}",
-            service.model_id()
-        ),
-        true,
-    );
+    load_log
+        .complete(&format!("model={} context_tokens={MAX_INPUT_TOKENS}", service.model_id()), true);
     Ok(service)
 }

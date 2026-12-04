@@ -103,11 +103,7 @@ impl Resampler {
             .map(|n| {
                 let x = n as f64 - center as f64;
                 let arg = 2.0 * cutoff * x;
-                let sinc = if x == 0.0 {
-                    1.0
-                } else {
-                    (PI * arg).sin() / (PI * arg)
-                };
+                let sinc = if x == 0.0 { 1.0 } else { (PI * arg).sin() / (PI * arg) };
                 let ratio = x / center as f64;
                 let window = bessel_i0(beta * 0f64.max(1.0 - ratio * ratio).sqrt()) / norm;
                 (resampler.up as f64 * 2.0 * cutoff * sinc * window) as f32
@@ -164,11 +160,8 @@ impl Resampler {
                 break;
             }
             // Inputs j with 0 <= position - j · L < length.
-            let first = if position + 1 > length {
-                (position + 1 - length).div_ceil(self.up)
-            } else {
-                0
-            };
+            let first =
+                if position + 1 > length { (position + 1 - length).div_ceil(self.up) } else { 0 };
             let mut sum = 0.0f64;
             for j in first..=newest {
                 if j >= self.received {
@@ -182,11 +175,7 @@ impl Resampler {
         }
         // Drop inputs no later output reads.
         let next = self.emitted * self.down + self.center;
-        let keep = if next + 1 > length {
-            (next + 1 - length) / self.up
-        } else {
-            0
-        };
+        let keep = if next + 1 > length { (next + 1 - length) / self.up } else { 0 };
         if keep > self.base + SLACK {
             self.input.drain(..(keep - self.base) as usize);
             self.base = keep;

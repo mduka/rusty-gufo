@@ -223,11 +223,7 @@ impl BackingBlock {
     }
 
     pub fn info(&self) -> Result<ResourceAllocationInfo> {
-        if self.reservation.is_active() {
-            self.reservation.info()
-        } else {
-            self.charge.info()
-        }
+        if self.reservation.is_active() { self.reservation.info() } else { self.charge.info() }
     }
 
     /// Consumes the reservation once the copy into the block succeeded; a
@@ -265,11 +261,7 @@ impl BackingBlock {
             component,
             first,
             end,
-            AssignedBacking {
-                reservation: self.reservation,
-                owner: self.region,
-                bytes,
-            },
+            AssignedBacking { reservation: self.reservation, owner: self.region, bytes },
             source,
         )
     }
@@ -280,10 +272,7 @@ impl BackingBlock {
         } else {
             self.charge.pin_persistence()?
         };
-        Ok(BackingPin {
-            _pin: pin,
-            _memory: self.region.clone(),
-        })
+        Ok(BackingPin { _pin: pin, _memory: self.region.clone() })
     }
 }
 
@@ -428,10 +417,7 @@ enum HeldFor {
 
 impl Held {
     fn new(why: HeldFor, reservation: ResourceReservation) -> Self {
-        Self {
-            why,
-            _reservation: reservation,
-        }
+        Self { why, _reservation: reservation }
     }
 }
 
@@ -464,9 +450,7 @@ impl CommittedBackingPool {
             || config.metadata_headroom_bytes > config.ram_bytes
             || !config.segment_bytes.is_multiple_of(config.block_bytes)
         {
-            return Err(Error::InvalidArgument(
-                "invalid committed backing budget/block size",
-            ));
+            return Err(Error::InvalidArgument("invalid committed backing budget/block size"));
         }
         let capacity = (config.ram_bytes - config.metadata_headroom_bytes) / config.block_bytes;
         // Headroom also covers the ledger's per-block bookkeeping, borrower
@@ -476,15 +460,9 @@ impl CommittedBackingPool {
         if config.metadata_headroom_bytes < state_bytes
             || capacity > (config.metadata_headroom_bytes - state_bytes) / METADATA_PER_BLOCK
         {
-            return Err(Error::InvalidArgument(
-                "insufficient backing metadata headroom",
-            ));
+            return Err(Error::InvalidArgument("insufficient backing metadata headroom"));
         }
-        let metadata = charge(
-            ledger,
-            ResourceCategory::Metadata,
-            config.metadata_headroom_bytes,
-        )?;
+        let metadata = charge(ledger, ResourceCategory::Metadata, config.metadata_headroom_bytes)?;
         let mut segment_blocks = if config.segment_bytes != 0 {
             config.segment_bytes / config.block_bytes
         } else {
@@ -536,11 +514,7 @@ impl CommittedBackingPool {
             ahead_idle: (Mutex::new(()), Condvar::new()),
             ahead_target: AtomicUsize::new(0),
             keep_free: AtomicUsize::new(0),
-            idle: Mutex::new(Idle {
-                last: Instant::now(),
-                armed: false,
-                stop: false,
-            }),
+            idle: Mutex::new(Idle { last: Instant::now(), armed: false, stop: false }),
             idle_changed: Condvar::new(),
             idle_release: config.idle_release.unwrap_or(IDLE_RELEASE),
             on_event: config.on_event,
@@ -553,9 +527,7 @@ impl CommittedBackingPool {
             let restore = select.clone();
             lending.range.set_owner(
                 Arc::new(move |pages, out: &mut Vec<usize>| {
-                    select
-                        .upgrade()
-                        .map_or(0, |shared| shared.select_pages(pages, out))
+                    select.upgrade().map_or(0, |shared| shared.select_pages(pages, out))
                 }),
                 Arc::new(move |page| {
                     if let Some(shared) = restore.upgrade() {
@@ -571,11 +543,7 @@ impl CommittedBackingPool {
                 .spawn(move || shared.run_idle())
                 .map_err(Error::Io)?
         };
-        Ok(Self {
-            shared,
-            ahead: Mutex::new(None),
-            idle: Some(idle),
-        })
+        Ok(Self { shared, ahead: Mutex::new(None), idle: Some(idle) })
     }
 
     /// A run of blocks for `payload_bytes` (one block for zero). `None`
@@ -593,9 +561,7 @@ impl CommittedBackingPool {
                 | ResourceCategory::PrivateState
                 | ResourceCategory::PrivateTail
         ) {
-            return Err(Error::InvalidArgument(
-                "invalid backing assignment category",
-            ));
+            return Err(Error::InvalidArgument("invalid backing assignment category"));
         }
         shared.note_activity();
         let blocks = shared.blocks_for(payload_bytes);
@@ -807,9 +773,10 @@ impl CommittedBackingPool {
     /// Bytes of state pages given back to the host and not committed again
     /// (`SurrenderedBytes` without the host segments, which leave the pool).
     pub fn surrendered_bytes(&self) -> usize {
-        self.shared.lending.as_ref().map_or(0, |lending| {
-            lending.surrendered_bytes.load(Ordering::Relaxed)
-        })
+        self.shared
+            .lending
+            .as_ref()
+            .map_or(0, |lending| lending.surrendered_bytes.load(Ordering::Relaxed))
     }
 
     /// Ends loading: with state pages, later segments take free host pages
@@ -825,18 +792,12 @@ impl CommittedBackingPool {
 
     /// Pages lent to sessions now.
     pub fn lent_pages(&self) -> usize {
-        self.shared
-            .lending
-            .as_ref()
-            .map_or(0, |lending| lending.lent_pages.load(Ordering::Relaxed))
+        self.shared.lending.as_ref().map_or(0, |lending| lending.lent_pages.load(Ordering::Relaxed))
     }
 
     /// Pages lent to sessions since the pool was created.
     pub fn lent_pages_total(&self) -> usize {
-        self.shared
-            .lending
-            .as_ref()
-            .map_or(0, |lending| lending.lent_total.load(Ordering::Relaxed))
+        self.shared.lending.as_ref().map_or(0, |lending| lending.lent_total.load(Ordering::Relaxed))
     }
 
     /// Committed bytes of segments of host pages: what releases can give
@@ -974,8 +935,7 @@ impl Shared {
     }
 
     fn segment_len(&self, segment: usize) -> usize {
-        self.segment_blocks
-            .min(self.capacity - segment * self.segment_blocks)
+        self.segment_blocks.min(self.capacity - segment * self.segment_blocks)
     }
 
     fn block_count(&self) -> usize {
@@ -992,17 +952,11 @@ impl Shared {
     }
 
     fn blocks_for(&self, payload_bytes: usize) -> usize {
-        if payload_bytes == 0 {
-            1
-        } else {
-            1 + (payload_bytes - 1) / self.block_bytes
-        }
+        if payload_bytes == 0 { 1 } else { 1 + (payload_bytes - 1) / self.block_bytes }
     }
 
     fn free_backing(&self) -> usize {
-        self.ledger
-            .snapshot()
-            .category(ResourceCategory::BackingFree)
+        self.ledger.snapshot().category(ResourceCategory::BackingFree)
     }
 
     /// Clears `growing_ahead` and wakes its waiters.
@@ -1082,10 +1036,7 @@ impl Shared {
                 return;
             }
             if !idle.armed {
-                idle = self
-                    .idle_changed
-                    .wait(idle)
-                    .unwrap_or_else(PoisonError::into_inner);
+                idle = self.idle_changed.wait(idle).unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
             let deadline = idle.last + self.idle_release;
@@ -1122,10 +1073,7 @@ impl Shared {
             self.search_window(segments, segment, lo, hi, blocks, category, from_end)
         };
         if from_end {
-            let cursor = self
-                .next_private
-                .load(Ordering::Relaxed)
-                .min(self.capacity - 1);
+            let cursor = self.next_private.load(Ordering::Relaxed).min(self.capacity - 1);
             let s0 = cursor / self.segment_blocks;
             let offset = cursor % self.segment_blocks;
             let len0 = self.segment_len(s0);
@@ -1209,10 +1157,8 @@ impl Shared {
                         );
                     } else {
                         let next = global + blocks;
-                        self.next.store(
-                            if next >= self.capacity { 0 } else { next },
-                            Ordering::Relaxed,
-                        );
+                        self.next
+                            .store(if next >= self.capacity { 0 } else { next }, Ordering::Relaxed);
                     }
                     let memory: Arc<dyn Memory> = segment.clone();
                     let region =
@@ -1269,10 +1215,7 @@ impl Shared {
         }
         let mut reservations = Vec::with_capacity(count);
         for _ in 0..count {
-            match self
-                .ledger
-                .reserve(ResourceCategory::BackingFree, self.block_bytes)
-            {
+            match self.ledger.reserve(ResourceCategory::BackingFree, self.block_bytes) {
                 Ok(reservation) => reservations.push(reservation),
                 Err(error) if error.is_alloc() => return Ok(Growth::Refused),
                 Err(error) => return Err(error),
@@ -1284,10 +1227,7 @@ impl Shared {
             let page = lending.range.page_bytes();
             let first = index * self.segment_blocks * self.block_bytes / page;
             let pages = bytes.div_ceil(page);
-            if lending
-                .range
-                .commit(first, pages, !self.serving.load(Ordering::Acquire))
-            {
+            if lending.range.commit(first, pages, !self.serving.load(Ordering::Acquire)) {
                 let memory = lending.range.clone().memory(first, pages)?;
                 return self.install(index, memory, &mut reservations, bytes, true);
             }
@@ -1310,9 +1250,7 @@ impl Shared {
             return Ok(Growth::Refused);
         };
         if pages.len() < bytes {
-            return Err(Error::Logic(
-                "page provider committed fewer bytes than asked",
-            ));
+            return Err(Error::Logic("page provider committed fewer bytes than asked"));
         }
         if let Some(keep) = &self.keep_segment {
             match self.provider.device_heap_free() {
@@ -1349,12 +1287,7 @@ impl Shared {
                 Err(error) => return Err(error),
             }
         }
-        let segment = Arc::new(SegmentMemory {
-            pages,
-            blocks: charges,
-            bytes,
-            state_pages,
-        });
+        let segment = Arc::new(SegmentMemory { pages, blocks: charges, bytes, state_pages });
         lock(&self.segments)[index] = Some(segment);
         self.commits.fetch_add(1, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::Release);
@@ -1363,9 +1296,7 @@ impl Shared {
 
     /// The bytes of one state page; 0 without state pages.
     fn page_bytes(&self) -> usize {
-        self.lending
-            .as_ref()
-            .map_or(0, |lending| lending.range.page_bytes())
+        self.lending.as_ref().map_or(0, |lending| lending.range.page_bytes())
     }
 
     /// The blocks of state page `p` while its segment holds state pages.
@@ -1377,10 +1308,7 @@ impl Shared {
     ) -> Option<&'a [ResourceCharge]> {
         let first = p * lending.page_blocks;
         let index = first / self.segment_blocks;
-        let segment = segments
-            .get(index)?
-            .as_ref()
-            .filter(|segment| segment.state_pages)?;
+        let segment = segments.get(index)?.as_ref().filter(|segment| segment.state_pages)?;
         let local = first - index * self.segment_blocks;
         // None for a partial last page.
         segment.blocks.get(local..local + lending.page_blocks)
@@ -1433,10 +1361,7 @@ impl Shared {
         let result = lending.range.decommit(&chosen);
         let mut held = lock(&lending.held);
         for &p in &result.retired {
-            if let Some(page) = held[p]
-                .as_mut()
-                .filter(|page| page.why == HeldFor::Surrendered)
-            {
+            if let Some(page) = held[p].as_mut().filter(|page| page.why == HeldFor::Surrendered) {
                 page.why = HeldFor::Retired;
             }
         }
@@ -1446,9 +1371,7 @@ impl Shared {
                 held[p] = None;
             }
         }
-        lending
-            .surrendered_bytes
-            .fetch_add(result.released.len() * page, Ordering::Relaxed);
+        lending.surrendered_bytes.fetch_add(result.released.len() * page, Ordering::Relaxed);
         result.released.len()
     }
 
@@ -1464,17 +1387,15 @@ impl Shared {
         if lending.surrendered_bytes.load(Ordering::Relaxed) == 0 {
             return false;
         }
-        let Some(p) = lock(&lending.held).iter().position(|held| {
-            held.as_ref()
-                .is_some_and(|held| held.why == HeldFor::Surrendered)
-        }) else {
+        let Some(p) = lock(&lending.held)
+            .iter()
+            .position(|held| held.as_ref().is_some_and(|held| held.why == HeldFor::Surrendered))
+        else {
             return false;
         };
         let page = lending.range.page_bytes();
         if !lending.admit.as_ref().is_some_and(|admit| admit(page))
-            || !lending
-                .range
-                .commit(p, 1, !self.serving.load(Ordering::Acquire))
+            || !lending.range.commit(p, 1, !self.serving.load(Ordering::Acquire))
         {
             return false;
         }
@@ -1496,20 +1417,11 @@ impl Shared {
         let Some(lending) = &self.lending else {
             return 0;
         };
-        if lending
-            .may_lend
-            .as_ref()
-            .is_some_and(|may_lend| !may_lend())
-        {
+        if lending.may_lend.as_ref().is_some_and(|may_lend| !may_lend()) {
             return 0;
         }
         let start = out.len();
-        let pool_free = || {
-            lending
-                .state_pool_free_pages
-                .as_ref()
-                .map_or(0, |free| free())
-        };
+        let pool_free = || lending.state_pool_free_pages.as_ref().map_or(0, |free| free());
         let pool_before = pool_free();
         for sheds in 0.. {
             {

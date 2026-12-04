@@ -35,10 +35,7 @@ fn dependencies(
         for payload in &component.chunks {
             visit(false, payload.file)?;
         }
-        for payload in [&component.tail, &component.private_state]
-            .into_iter()
-            .flatten()
-        {
+        for payload in [&component.tail, &component.private_state].into_iter().flatten() {
             visit(true, payload.file)?;
         }
     }
@@ -294,29 +291,13 @@ impl DiskCatalog {
     fn add_dependency(&mut self, key: Key, id: u64) -> Result<()> {
         if !self.reverse.contains_key(&key) {
             let metadata = charge(&self.ledger, std::mem::size_of::<(Key, Bucket)>() + 64)?;
-            self.reverse.insert(
-                key,
-                Bucket {
-                    checkpoints: BTreeMap::new(),
-                    _metadata: metadata,
-                },
-            );
+            self.reverse.insert(key, Bucket { checkpoints: BTreeMap::new(), _metadata: metadata });
         }
-        if self
-            .reverse
-            .get(&key)
-            .is_some_and(|bucket| bucket.checkpoints.contains_key(&id))
-        {
+        if self.reverse.get(&key).is_some_and(|bucket| bucket.checkpoints.contains_key(&id)) {
             return Ok(());
         }
-        let reference = charge(
-            &self.ledger,
-            std::mem::size_of::<(u64, ResourceCharge)>() + 64,
-        );
-        let bucket = self
-            .reverse
-            .get_mut(&key)
-            .ok_or(Error::Logic("dependency bucket"))?;
+        let reference = charge(&self.ledger, std::mem::size_of::<(u64, ResourceCharge)>() + 64);
+        let bucket = self.reverse.get_mut(&key).ok_or(Error::Logic("dependency bucket"))?;
         match reference {
             Ok(reference) => {
                 bucket.checkpoints.insert(id, reference);
@@ -358,9 +339,10 @@ impl DiskCatalog {
     }
 
     fn track_at(&mut self, id: CheckpointId, index: &mut PrefixIndex, loading: bool) -> Result<()> {
-        let description = self.store.describe(id)?.ok_or(Error::InvalidArgument(
-            "cannot track missing disk checkpoint",
-        ))?;
+        let description = self
+            .store
+            .describe(id)?
+            .ok_or(Error::InvalidArgument("cannot track missing disk checkpoint"))?;
         if let Some(existing) = self.records.get(&id.0) {
             if existing.description.epoch() == description.epoch() {
                 return Ok(());
@@ -370,16 +352,8 @@ impl DiskCatalog {
             index.remove_durable(&old, corrupt);
             self.erase(id.0);
         }
-        let history = if loading {
-            self.store.use_history(id)
-        } else {
-            DiskUseHistory::default()
-        };
-        let used = if loading {
-            history.last_used
-        } else {
-            self.tick()?
-        };
+        let history = if loading { self.store.use_history(id) } else { DiskUseHistory::default() };
+        let used = if loading { history.last_used } else { self.tick()? };
         self.admitted_bytes = self.admitted_bytes.max(history.admitted_bytes);
         self.clock = self.clock.max(used);
         let metadata = charge(
@@ -403,26 +377,25 @@ impl DiskCatalog {
             },
         );
         self.lru.insert((used, id.0), id.0);
-        let added = dependencies(manifest, |private, file| {
-            self.add_dependency((private, file), id.0)
-        })
-        .and_then(|()| {
-            if loading {
-                return Ok(());
-            }
-            let bytes = self.unique_bytes(manifest);
-            self.admitted_bytes = self
-                .admitted_bytes
-                .checked_add(bytes)
-                .ok_or(Error::Overflow("disk admission clock exhausted"))?;
-            // Every surviving record carries the newest byte clock at flush;
-            // otherwise retiring the newest admission could revive old reuse
-            // on a clean restart.
-            for record in self.records.values_mut() {
-                record.use_dirty = true;
-            }
-            Ok(())
-        });
+        let added =
+            dependencies(manifest, |private, file| self.add_dependency((private, file), id.0))
+                .and_then(|()| {
+                    if loading {
+                        return Ok(());
+                    }
+                    let bytes = self.unique_bytes(manifest);
+                    self.admitted_bytes = self
+                        .admitted_bytes
+                        .checked_add(bytes)
+                        .ok_or(Error::Overflow("disk admission clock exhausted"))?;
+                    // Every surviving record carries the newest byte clock at flush;
+                    // otherwise retiring the newest admission could revive old reuse
+                    // on a clean restart.
+                    for record in self.records.values_mut() {
+                        record.use_dirty = true;
+                    }
+                    Ok(())
+                });
         if let Err(error) = added {
             self.erase(id.0);
             return Err(error);
@@ -465,19 +438,13 @@ impl DiskCatalog {
     /// the retired entry, or `None` when nothing was retired.
     pub fn evict_one(&mut self, index: &mut PrefixIndex) -> Result<Option<DiskEviction>> {
         self.reconcile(index);
-        let branches: Vec<usize> = self
-            .records
-            .values()
-            .map(|record| self.branch(record))
-            .collect();
+        let branches: Vec<usize> =
+            self.records.values().map(|record| self.branch(record)).collect();
         for (record, branch) in self.records.values_mut().zip(branches) {
             record.branch = branch;
         }
-        let orders: Vec<(u64, [u64; 5])> = self
-            .records
-            .iter()
-            .map(|(&id, record)| (id, self.order(record)))
-            .collect();
+        let orders: Vec<(u64, [u64; 5])> =
+            self.records.iter().map(|(&id, record)| (id, self.order(record))).collect();
         for (id, order) in orders {
             if let Some(record) = self.records.get_mut(&id) {
                 record.eviction_order = order;
@@ -500,9 +467,8 @@ impl DiskCatalog {
             // Marks a reader-pinned candidate as tried.
             record.eviction_order = [u64::MAX; 5];
             let description = record.description.clone();
-            let result = self
-                .store
-                .try_retire(description.manifest().checkpoint, description.epoch())?;
+            let result =
+                self.store.try_retire(description.manifest().checkpoint, description.epoch())?;
             match result {
                 DiskRetireResult::Busy => return Ok(None),
                 DiskRetireResult::Pinned => continue,
@@ -536,8 +502,7 @@ impl DiskCatalog {
             };
             record.invalid = true;
             let description = record.description.clone();
-            self.store
-                .invalidate(description.manifest().checkpoint, description.epoch());
+            self.store.invalidate(description.manifest().checkpoint, description.epoch());
             index.remove_durable(&description, true);
         }
     }
@@ -558,20 +523,15 @@ impl DiskCatalog {
     pub fn reclaim_invalid(&mut self, index: &mut PrefixIndex) -> Result<usize> {
         self.reconcile(index);
         let mut retired = 0;
-        let invalid: Vec<u64> = self
-            .records
-            .iter()
-            .filter(|(_, record)| record.invalid)
-            .map(|(&id, _)| id)
-            .collect();
+        let invalid: Vec<u64> =
+            self.records.iter().filter(|(_, record)| record.invalid).map(|(&id, _)| id).collect();
         for id in invalid {
             let Some(record) = self.records.get(&id) else {
                 continue;
             };
             let description = record.description.clone();
-            let result = self
-                .store
-                .try_retire(description.manifest().checkpoint, description.epoch())?;
+            let result =
+                self.store.try_retire(description.manifest().checkpoint, description.epoch())?;
             match result {
                 DiskRetireResult::Busy => break,
                 DiskRetireResult::Pinned => continue,

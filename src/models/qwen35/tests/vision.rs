@@ -33,12 +33,7 @@ fn read_image(path: &Path) -> Image {
     let newline = data.iter().position(|&b| b == b'\n').unwrap();
     let header = std::str::from_utf8(&data[..newline]).unwrap();
     let (w, h) = header.split_once(' ').unwrap();
-    Image::new(
-        w.parse().unwrap(),
-        h.parse().unwrap(),
-        data[newline + 1..].to_vec(),
-    )
-    .unwrap()
+    Image::new(w.parse().unwrap(), h.parse().unwrap(), data[newline + 1..].to_vec()).unwrap()
 }
 
 #[test]
@@ -60,17 +55,10 @@ fn decoded_and_resized_images_match_the_cpp_path() {
             continue;
         }
         let decoded = read_image(&dir.join(format!("{index}.rgb")));
-        assert!(
-            decode_image(&bytes).unwrap() == decoded,
-            "{path}: decoded pixels"
-        );
+        assert!(decode_image(&bytes).unwrap() == decoded, "{path}: decoded pixels");
         let resized = resize_image(&decoded, ImageDetail::Auto).unwrap();
         let expected = read_image(&dir.join(format!("{index}.resized")));
-        assert_eq!(
-            (resized.width, resized.height),
-            (expected.width, expected.height),
-            "{path}"
-        );
+        assert_eq!((resized.width, resized.height), (expected.width, expected.height), "{path}");
         assert!(resized.pixels == expected.pixels, "{path}: resized pixels");
         compared += 1;
     }
@@ -97,26 +85,16 @@ fn encoder_stages_match_the_cpp_encoder() {
         let mut observe = |stage: &str, values: &[f32]| {
             let expected = std::fs::read(dir.join(format!("{index}.{stage}.f32"))).unwrap();
             let actual: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let differing = expected
-                .chunks(4)
-                .zip(actual.chunks(4))
-                .filter(|(a, b)| a != b)
-                .count();
+            let differing =
+                expected.chunks(4).zip(actual.chunks(4)).filter(|(a, b)| a != b).count();
             stages.push((stage.to_string(), expected.len() == actual.len(), differing));
         };
         let observer: Observer<'_> = &mut observe;
         let embedding = encoder.encode(&resized, Some(observer), None).unwrap();
-        assert_eq!(
-            embedding.rows,
-            resized.width / 32 * (resized.height / 32),
-            "image {index}"
-        );
+        assert_eq!(embedding.rows, resized.width / 32 * (resized.height / 32), "image {index}");
         assert_eq!(stages.len(), 29, "image {index}");
         for (stage, same_len, differing) in stages {
-            assert!(
-                same_len && differing == 0,
-                "image {index} {stage}: {differing} values differ"
-            );
+            assert!(same_len && differing == 0, "image {index} {stage}: {differing} values differ");
         }
     }
     assert!(encoder.resident_bytes() > 0);
@@ -124,14 +102,12 @@ fn encoder_stages_match_the_cpp_encoder() {
 
 #[cfg(feature = "gpu")]
 fn model() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap()).join(
-                ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap()).join(
+            ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
                  ce331efc48d5722b4b8041f72793e530eae18d9b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-            )
-        })
+        )
+    })
 }
 
 #[cfg(feature = "gpu")]
@@ -148,9 +124,7 @@ fn red_png() -> Vec<u8> {
     let mut encoder = png::Encoder::new(&mut bytes, 64, 64);
     encoder.set_color(png::ColorType::Rgb);
     let mut writer = encoder.write_header().unwrap();
-    writer
-        .write_image_data(&[255, 0, 0].repeat(64 * 64))
-        .unwrap();
+    writer.write_image_data(&[255, 0, 0].repeat(64 * 64)).unwrap();
     writer.finish().unwrap();
     bytes
 }
@@ -181,20 +155,12 @@ fn an_image_after_text_decodes_as_on_a_fresh_session() {
                 detail: Default::default(),
             });
         }
-        ChatRequest {
-            messages: vec![message],
-            ..ChatRequest::default()
-        }
+        ChatRequest { messages: vec![message], ..ChatRequest::default() }
     };
     let cache = ImageCache::default();
-    let (text, _) = prepare_request(
-        &tokenizer,
-        &request("Say hi.", None),
-        Some(&encoder),
-        4096,
-        &cache,
-    )
-    .unwrap();
+    let (text, _) =
+        prepare_request(&tokenizer, &request("Say hi.", None), Some(&encoder), 4096, &cache)
+            .unwrap();
     let (image, context) = prepare_request(
         &tokenizer,
         &request("What color is this image?", Some(red_png())),
@@ -207,33 +173,19 @@ fn an_image_after_text_decodes_as_on_a_fresh_session() {
     let greedy = SamplingConfig::default();
 
     let (model, session) = engine.parts_mut();
-    model
-        .configure_vision(session, None, Some(Arc::clone(&encoder)))
-        .unwrap();
-    model
-        .generate_from_prefix(session, &text.tokens, 0, 8, &greedy, |_| true)
-        .unwrap();
+    model.configure_vision(session, None, Some(Arc::clone(&encoder))).unwrap();
+    model.generate_from_prefix(session, &text.tokens, 0, 8, &greedy, |_| true).unwrap();
     model.reset(session).unwrap();
-    model
-        .configure_vision(
-            session,
-            Some(Arc::clone(&prompt)),
-            Some(Arc::clone(&encoder)),
-        )
-        .unwrap();
-    let after_text = model
-        .generate_from_prefix(session, &image.tokens, 0, 8, &greedy, |_| true)
-        .unwrap();
+    model.configure_vision(session, Some(Arc::clone(&prompt)), Some(Arc::clone(&encoder))).unwrap();
+    let after_text =
+        model.generate_from_prefix(session, &image.tokens, 0, 8, &greedy, |_| true).unwrap();
     assert_eq!(session.captured_graphs(), 2);
     assert_eq!(session.graph_mismatches(), 0);
 
     let mut fresh = model.new_session().unwrap();
-    model
-        .configure_vision(&mut fresh, Some(prompt), Some(encoder))
-        .unwrap();
-    let first = model
-        .generate_from_prefix(&mut fresh, &image.tokens, 0, 8, &greedy, |_| true)
-        .unwrap();
+    model.configure_vision(&mut fresh, Some(prompt), Some(encoder)).unwrap();
+    let first =
+        model.generate_from_prefix(&mut fresh, &image.tokens, 0, 8, &greedy, |_| true).unwrap();
     assert_eq!(after_text, first);
     assert_eq!(after_text.len(), 8);
 }

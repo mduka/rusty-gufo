@@ -49,24 +49,16 @@ impl Dtype {
 /// dtypes (BF16 and F16 widen without rounding).
 pub fn widen(dtype: Dtype, bytes: &[u8]) -> Vec<f32> {
     match dtype {
-        Dtype::F32 => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect(),
+        Dtype::F32 => bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
         Dtype::Bf16 => bytes
             .as_chunks::<2>()
             .0
             .iter()
             .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
             .collect(),
-        Dtype::F16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| f16_to_f32(u16::from_le_bytes(*b)))
-            .collect(),
+        Dtype::F16 => {
+            bytes.as_chunks::<2>().0.iter().map(|b| f16_to_f32(u16::from_le_bytes(*b))).collect()
+        }
     }
 }
 
@@ -103,10 +95,7 @@ impl Tensor {
         }
         let size = self.dtype.bytes();
         let start = self.offset + first * size;
-        Ok(widen(
-            self.dtype,
-            &self.file.bytes()[start..start + count * size],
-        ))
+        Ok(widen(self.dtype, &self.file.bytes()[start..start + count * size]))
     }
 
     /// Whether both views start at the same element of the same file.
@@ -152,11 +141,7 @@ pub struct Slice {
 
 impl Slice {
     pub fn whole(target: impl Into<String>) -> Self {
-        Self {
-            target: target.into(),
-            base_row: 0,
-            rows: 0,
-        }
+        Self { target: target.into(), base_row: 0, rows: 0 }
     }
 }
 
@@ -214,15 +199,8 @@ const SUFFIXES: [(&str, Role, &str); 16] = [
 ];
 
 /// Layout names in the order the format lists them.
-const LAYOUTS: [&str; 7] = [
-    "peft",
-    "peft-default",
-    "peft-bare",
-    "kohya",
-    "down-up",
-    "down-up-bare",
-    "diffusers-legacy",
-];
+const LAYOUTS: [&str; 7] =
+    ["peft", "peft-default", "peft-bare", "kohya", "down-up", "down-up-bare", "diffusers-legacy"];
 
 /// `Fail`: `path: key: reason`, or `path: reason` without a key.
 fn fail(path: &Path, key: &str, reason: &str) -> Error {
@@ -267,26 +245,16 @@ impl Adapter {
         let kohya: BTreeMap<String, &str> = schema
             .modules
             .keys()
-            .map(|module| {
-                (
-                    format!("lora_unet_{}", module.replace('.', "_")),
-                    module.as_str(),
-                )
-            })
+            .map(|module| (format!("lora_unet_{}", module.replace('.', "_")), module.as_str()))
             .collect();
 
         let mut modules: BTreeMap<String, Module> = BTreeMap::new();
         let mut layouts: BTreeSet<&str> = BTreeSet::new();
         for (key, entry) in header.tensors() {
-            if ["lora_te", "text_encoder", "te1_", "te2_"]
-                .iter()
-                .any(|text| key.contains(text))
-            {
+            if ["lora_te", "text_encoder", "te1_", "te2_"].iter().any(|text| key.contains(text)) {
                 return Err(fail(path, key, "text-encoder adapters are unsupported"));
             }
-            if ["hada_", "lokr_", "oft_", ".lora_mid", "boft"]
-                .iter()
-                .any(|text| key.contains(text))
+            if ["hada_", "lokr_", "oft_", ".lora_mid", "boft"].iter().any(|text| key.contains(text))
             {
                 return Err(fail(
                     path,
@@ -344,24 +312,15 @@ impl Adapter {
                 ));
             };
             let mut module = &key[..key.len() - suffix.len()];
-            if let Some(prefix) = schema
-                .prefixes
-                .iter()
-                .find(|prefix| module.starts_with(prefix.as_str()))
+            if let Some(prefix) =
+                schema.prefixes.iter().find(|prefix| module.starts_with(prefix.as_str()))
             {
                 module = &module[prefix.len()..];
             }
             let unknown = |module: &str, fallback: &str| {
-                let reason = schema
-                    .unknown
-                    .as_ref()
-                    .map(|unknown| unknown(module))
-                    .unwrap_or_default();
-                fail(
-                    path,
-                    key,
-                    if reason.is_empty() { fallback } else { &reason },
-                )
+                let reason =
+                    schema.unknown.as_ref().map(|unknown| unknown(module)).unwrap_or_default();
+                fail(path, key, if reason.is_empty() { fallback } else { &reason })
             };
             let mut layout = layout;
             if module.starts_with("lora_unet_") {
@@ -394,34 +353,23 @@ impl Adapter {
         // ignored like ComfyUI and diffusers do.
         let mut metadata_alpha = None;
         let mut rslora = false;
-        if let Some((_, text)) = header
-            .metadata()
-            .find(|(name, _)| *name == "lora_adapter_metadata")
+        if let Some((_, text)) =
+            header.metadata().find(|(name, _)| *name == "lora_adapter_metadata")
         {
             let config = json::parse(text.as_bytes())
                 .map_err(|_| fail(path, "__metadata__", "invalid lora_adapter_metadata"))?;
             let find = |name: &str| {
-                config
-                    .find(&format!("transformer.{name}"))
-                    .or_else(|| config.find(name))
+                config.find(&format!("transformer.{name}")).or_else(|| config.find(name))
             };
             for name in ["alpha_pattern", "rank_pattern"] {
                 if find(name).is_some_and(|value| {
                     !value.is_null() && !(value.is_object() && value.is_empty())
                 }) {
-                    return Err(fail(
-                        path,
-                        "__metadata__",
-                        &format!("{name} is unsupported"),
-                    ));
+                    return Err(fail(path, "__metadata__", &format!("{name} is unsupported")));
                 }
             }
             if find("use_dora").is_some_and(|value| value.as_bool(false)) {
-                return Err(fail(
-                    path,
-                    "__metadata__",
-                    "use_dora metadata is unsupported",
-                ));
+                return Err(fail(path, "__metadata__", "use_dora metadata is unsupported"));
             }
             if let Some(value) = find("lora_alpha").filter(|value| !value.is_null()) {
                 if !value.is_number() || !value.as_double(0.0).is_finite() {
@@ -448,22 +396,14 @@ impl Adapter {
             let has = |role: Role| t[role as usize].is_some();
             let key = |role: Role| slot.keys[role as usize].as_str();
             let tensor = |role: Role| t[role as usize].as_ref();
-            let first_key = slot
-                .keys
-                .iter()
-                .find(|key| !key.is_empty())
-                .map_or("", String::as_str);
+            let first_key = slot.keys.iter().find(|key| !key.is_empty()).map_or("", String::as_str);
             for (role, tensor) in t.iter().enumerate() {
                 let Some(tensor) = tensor else { continue };
                 let count = tensor.elements();
                 let mut offset = 0;
                 while offset < count {
                     let chunk = (1 << 20).min(count - offset);
-                    if tensor
-                        .floats(offset, chunk)?
-                        .iter()
-                        .any(|value| !value.is_finite())
-                    {
+                    if tensor.floats(offset, chunk)?.iter().any(|value| !value.is_finite()) {
                         return Err(fail(path, &slot.keys[role], "non-finite value"));
                     }
                     offset += chunk;
@@ -482,11 +422,7 @@ impl Adapter {
             }
             let pair = has(Role::Down);
             if pair && has(Role::Diff) {
-                return Err(fail(
-                    path,
-                    key(Role::Diff),
-                    "both a low-rank pair and a diff",
-                ));
+                return Err(fail(path, key(Role::Diff), "both a low-rank pair and a diff"));
             }
             if !pair && !has(Role::Diff) {
                 return Err(fail(path, first_key, "alpha/dora_scale without a pair"));
@@ -731,10 +667,7 @@ impl Adapter {
         if patches.is_empty() {
             return Err(fail(path, "", "no adapter tensors"));
         }
-        Ok(Self {
-            patches,
-            format: parts.join("+"),
-        })
+        Ok(Self { patches, format: parts.join("+") })
     }
 
     /// Sorted by target, then base row.
@@ -749,20 +682,11 @@ impl Adapter {
 
     /// Smallest pair rank; 0 if the file only has diffs.
     pub fn min_rank(&self) -> usize {
-        self.patches
-            .iter()
-            .map(|patch| patch.rank)
-            .filter(|&rank| rank != 0)
-            .min()
-            .unwrap_or(0)
+        self.patches.iter().map(|patch| patch.rank).filter(|&rank| rank != 0).min().unwrap_or(0)
     }
 
     /// Largest pair rank; 0 if the file only has diffs.
     pub fn max_rank(&self) -> usize {
-        self.patches
-            .iter()
-            .map(|patch| patch.rank)
-            .max()
-            .unwrap_or(0)
+        self.patches.iter().map(|patch| patch.rank).max().unwrap_or(0)
     }
 }

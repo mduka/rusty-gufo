@@ -70,9 +70,7 @@ const DIALECTS: [&str; 12] = [
 ];
 
 fn find_pair<'a>(pairs: &'a [InstructPair], item: &str) -> Option<&'a InstructPair> {
-    pairs
-        .iter()
-        .find(|pair| pair.english == item || pair.chinese == item)
+    pairs.iter().find(|pair| pair.english == item || pair.chinese == item)
 }
 
 fn find_any_pair(item: &str) -> Option<&'static InstructPair> {
@@ -323,11 +321,7 @@ fn character_weight(c: char) -> f64 {
     if let Some(&(_, script)) = SCRIPT_RANGES.get(range) {
         return script_weight(script);
     }
-    if code > 0x20000 {
-        script_weight(Script::Cjk)
-    } else {
-        script_weight(Script::Default)
-    }
+    if code > 0x20000 { script_weight(Script::Cjk) } else { script_weight(Script::Default) }
 }
 
 /// RuleDurationEstimator.estimate_duration with its default low threshold
@@ -404,10 +398,7 @@ pub fn resolve_language(language: &str) -> Option<String> {
         return Some(language.to_owned());
     }
     let found = LANGUAGES.partition_point(|&(name, _)| name < lower.as_str());
-    LANGUAGES
-        .get(found)
-        .filter(|&&(name, _)| name == lower)
-        .map(|&(_, id)| id.to_owned())
+    LANGUAGES.get(found).filter(|&&(name, _)| name == lower).map(|&(_, id)| id.to_owned())
 }
 
 /// `_resolve_instruct`: validates comma-separated voice-design items
@@ -453,12 +444,7 @@ pub fn resolve_instruct(instruct: &str, use_chinese: bool) -> Result<Option<Stri
     };
     for item in &mut items {
         if let Some(pair) = find_any_pair(item) {
-            *item = if use_chinese {
-                pair.chinese
-            } else {
-                pair.english
-            }
-            .to_owned();
+            *item = if use_chinese { pair.chinese } else { pair.english }.to_owned();
         }
     }
     let mut counts = [0usize; 6];
@@ -466,11 +452,9 @@ pub fn resolve_instruct(instruct: &str, use_chinese: bool) -> Result<Option<Stri
         if let Some(category) = category_of(item) {
             counts[category] += 1;
             if counts[category] > 1 {
-                return Err(
-                    "a voice design allows one item per category (gender, age, pitch, \
+                return Err("a voice design allows one item per category (gender, age, pitch, \
                             style, accent, dialect)"
-                        .into(),
-                );
+                    .into());
             }
         }
     }
@@ -481,9 +465,7 @@ pub fn resolve_instruct(instruct: &str, use_chinese: bool) -> Result<Option<Stri
 /// `RuleDurationEstimator.calculate_total_weight`: phonetic weight of the
 /// text's characters (`TextWeight`).
 pub fn text_weight(text: &str) -> f64 {
-    text.chars()
-        .map(character_weight)
-        .fold(0.0, |weight, character| weight + character)
+    text.chars().map(character_weight).fold(0.0, |weight, character| weight + character)
 }
 
 /// `OmniVoice._estimate_target_tokens`: audio frames for `text`, scaled from
@@ -565,11 +547,7 @@ pub fn add_punctuation(text: &str) -> String {
         return stripped;
     };
     if !is_end_punctuation(last as u32) {
-        stripped += if contains_cjk_ideograph(&stripped) {
-            "。"
-        } else {
-            "."
-        };
+        stripped += if contains_cjk_ideograph(&stripped) { "。" } else { "." };
     }
     stripped
 }
@@ -626,9 +604,7 @@ pub fn chunk_text_punctuation(
     }
     // 3. Fold undersized chunks into the previous one; a short first chunk
     // takes the second.
-    let first_short = merged
-        .first()
-        .is_some_and(|piece| piece.len() < min_chunk_length);
+    let first_short = merged.first().is_some_and(|piece| piece.len() < min_chunk_length);
     let mut final_chunks: Vec<Piece> = Vec::new();
     for (index, piece) in merged.into_iter().enumerate() {
         let fold = (index == 1 && first_short) || piece.len() < min_chunk_length;

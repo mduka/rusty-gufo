@@ -54,12 +54,10 @@ impl Default for CanonicalFingerprint {
 
 /// Lowercase hexadecimal SHA-256 of `data`.
 pub fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data)
-        .iter()
-        .fold(String::new(), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
+    Sha256::digest(data).iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
 }
 
 impl CanonicalFingerprint {
@@ -122,10 +120,7 @@ pub fn generate(inventory: &SystemInventory) -> MachineFingerprint {
         language_standard: inventory.toolchain.language_standard.clone(),
         ..CanonicalFingerprint::default()
     };
-    MachineFingerprint {
-        fingerprint_id: canonical.fingerprint_id(),
-        canonical,
-    }
+    MachineFingerprint { fingerprint_id: canonical.fingerprint_id(), canonical }
 }
 
 impl MachineFingerprint {

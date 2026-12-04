@@ -37,11 +37,7 @@ impl Arbiter {
         let address = format!("127.0.0.1:{}", server.port());
         let running = server.clone();
         let thread = std::thread::spawn(move || running.run(false));
-        Self {
-            server,
-            thread: Some(thread),
-            address,
-        }
+        Self { server, thread: Some(thread), address }
     }
 
     fn stop(&mut self) {
@@ -53,9 +49,7 @@ impl Arbiter {
 
     fn request(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(&self.address).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -66,14 +60,8 @@ impl Arbiter {
         let mut response = Vec::new();
         let _ = stream.read_to_end(&mut response);
         let text = String::from_utf8_lossy(&response).into_owned();
-        let status = text
-            .split(' ')
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let body = text
-            .split_once("\r\n\r\n")
-            .map_or(String::new(), |(_, b)| b.to_owned());
+        let status = text.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let body = text.split_once("\r\n\r\n").map_or(String::new(), |(_, b)| b.to_owned());
         (status, body)
     }
 
@@ -108,10 +96,7 @@ fn wait_until(what: &str, condition: impl Fn() -> bool) {
 }
 
 fn connected(arbiter: &Arbiter) -> usize {
-    arbiter
-        .instances()
-        .find("instances")
-        .map_or(0, |i| i.items().len())
+    arbiter.instances().find("instances").map_or(0, |i| i.items().len())
 }
 
 #[test]
@@ -169,9 +154,7 @@ fn a_streamed_tts_behind_throttles_text_generation() {
     assert_eq!(arbiter.request("POST", "/v1/pressure", pressure).0, 200);
     wait_until("pressure again", || share.current() < 1.0);
     arbiter.stop();
-    wait_until("the release after the arbiter stopped", || {
-        share.current() == 1.0
-    });
+    wait_until("the release after the arbiter stopped", || share.current() == 1.0);
 }
 
 #[test]
@@ -209,9 +192,7 @@ fn per_instance_rules_and_unique_ids() {
     let pressure = r#"{"source": "test", "pressure": 1.0, "ttl_ms": 60000}"#;
     assert_eq!(arbiter.request("POST", "/v1/pressure", pressure).0, 200);
     wait_until("the rule's share", || (big.current() - 0.5).abs() < 1e-3);
-    wait_until("the default share", || {
-        (small.current() - 0.25).abs() < 1e-3
-    });
+    wait_until("the default share", || (small.current() - 0.25).abs() < 1e-3);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(connected(&arbiter), 2, "the twin never registered");
 }
@@ -222,13 +203,7 @@ fn routes_report_and_refuse() {
     let (status, body) = arbiter.request("GET", "/v1/config", "");
     assert_eq!(status, 200);
     let config = json::parse_str(&body).expect("config json");
-    assert_eq!(
-        config
-            .find("tts")
-            .expect("tts")
-            .member_double("buffer_target_s", 0.0),
-        2.5
-    );
+    assert_eq!(config.find("tts").expect("tts").member_double("buffer_target_s", 0.0), 2.5);
     assert_eq!(arbiter.request("GET", "/health", "").0, 200);
     assert_eq!(arbiter.request("GET", "/v1/models", "").0, 404);
     for body in [
@@ -237,16 +212,9 @@ fn routes_report_and_refuse() {
         r#"{"source": "", "pressure": 1, "ttl_ms": 100}"#,
         r#"{"source": "x", "pressure": 1, "ttl_ms": 0}"#,
     ] {
-        assert_eq!(
-            arbiter.request("POST", "/v1/pressure", body).0,
-            400,
-            "{body}"
-        );
+        assert_eq!(arbiter.request("POST", "/v1/pressure", body).0, 400, "{body}");
     }
-    let unknown = arbiter.request(
-        "POST",
-        "/v1/instances/nobody/share",
-        r#"{"share": 0.5, "ttl_ms": 100}"#,
-    );
+    let unknown =
+        arbiter.request("POST", "/v1/instances/nobody/share", r#"{"share": 0.5, "ttl_ms": 100}"#);
     assert_eq!(unknown.0, 404, "{}", unknown.1);
 }

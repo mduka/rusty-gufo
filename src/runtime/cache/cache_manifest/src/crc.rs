@@ -41,11 +41,7 @@ const fn table() -> [[u64; 256]; 8] {
 
 /// The CRC of `bytes` after the bytes whose CRC is `crc`.
 pub fn checksum(bytes: &[u8], crc: u64) -> u64 {
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "pclmulqdq",
-        target_feature = "ssse3"
-    ))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3"))]
     if let Some(crc) = fold::checksum(bytes, crc) {
         return crc;
     }
@@ -77,11 +73,7 @@ pub fn table_checksum(bytes: &[u8], mut crc: u64) -> u64 {
 }
 
 /// x^exponent modulo the polynomial.
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "pclmulqdq",
-    target_feature = "ssse3"
-))]
+#[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3"))]
 const fn power(mut exponent: u32) -> u64 {
     let mut result = 1u64;
     while exponent > 0 {
@@ -93,11 +85,7 @@ const fn power(mut exponent: u32) -> u64 {
 
 /// The low 64 bits of floor(x^128 / P), whose x^64 term is implied: the
 /// Barrett constant.
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "pclmulqdq",
-    target_feature = "ssse3"
-))]
+#[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3"))]
 const fn barrett() -> u64 {
     // Long division: x^128 minus x^64 * P leaves POLYNOMIAL * x^64; each
     // further quotient bit cancels the remainder's x^(64 + i) term.
@@ -115,11 +103,7 @@ const fn barrett() -> u64 {
     quotient
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "pclmulqdq",
-    target_feature = "ssse3"
-))]
+#[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3"))]
 pub mod fold {
     //! Folding with PCLMULQDQ in GF(2), modulo the same polynomial. A
     //! 128-bit lane's low limb advances by x^128 (or x^512 across four
@@ -286,11 +270,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "pclmulqdq",
-        target_feature = "ssse3"
-    ))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3"))]
     #[test]
     fn barrett_constant() {
         // floor(x^128 / P) * P differs from x^128 by less than P.

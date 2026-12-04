@@ -103,11 +103,7 @@ impl JsonSchemaRegex {
             return DEAD;
         }
         // The lookup starts at 0 and ends at 0x110000.
-        let index = self
-            .dfa
-            .lookup_starts
-            .partition_point(|&start| start <= code_point)
-            - 1;
+        let index = self.dfa.lookup_starts.partition_point(|&start| start <= code_point) - 1;
         match self.dfa.lookup_classes[index] {
             DEAD => DEAD,
             class => self.next(state, class as usize),
@@ -147,13 +143,7 @@ impl JsonSchemaRegex {
                 }
             }
             active.clear();
-            active.extend(
-                reachable
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &r)| r)
-                    .map(|(n, _)| n as Id),
-            );
+            active.extend(reachable.iter().enumerate().filter(|&(_, &r)| r).map(|(n, _)| n as Id));
             if active.is_empty() {
                 return false;
             }
@@ -173,9 +163,7 @@ impl JsonSchemaRegex {
                 }
             }
         }
-        active
-            .iter()
-            .any(|&current| distances[current as usize] <= maximum - minimum)
+        active.iter().any(|&current| distances[current as usize] <= maximum - minimum)
     }
 
     /// Whether a code point of `first..=last` continues `state` towards an
@@ -209,9 +197,7 @@ mod tests {
     }
 
     fn matches(regex: &JsonSchemaRegex, text: &str) -> bool {
-        let state = text
-            .chars()
-            .fold(regex.start(), |state, c| regex.advance(state, u32::from(c)));
+        let state = text.chars().fold(regex.start(), |state, c| regex.advance(state, u32::from(c)));
         regex.accepting(state)
     }
 

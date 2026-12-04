@@ -57,10 +57,7 @@ fn synthesis_end_to_end() {
     let duration = seconds(&first, &synthesizer);
     assert!(duration > 1.0 && duration < 6.0, "a plausible duration");
     assert!(rms(&first) > 0.01, "audible output");
-    assert!(
-        codes.len() % 8 == 0 && !codes.is_empty(),
-        "frame-major codes"
-    );
+    assert!(codes.len() % 8 == 0 && !codes.is_empty(), "frame-major codes");
     options.seed = 43;
     let (third, _) = run(&mut synthesizer, &options, "seed 43");
     assert_ne!(third, first, "another seed changes the audio");
@@ -101,10 +98,7 @@ fn synthesis_end_to_end() {
                     and then it runs back home before the evening rain. "
         .repeat(9);
     let (long_audio, _) = run(&mut synthesizer, &options, "chunked story");
-    assert!(
-        seconds(&long_audio, &synthesizer) > 30.0,
-        "the long text is spoken in full"
-    );
+    assert!(seconds(&long_audio, &synthesizer) > 30.0, "the long text is spoken in full");
 
     // Cancellation stops the generation.
     options.text = "This request is cancelled before it starts.".into();

@@ -34,11 +34,7 @@ struct FakeRunner {
 
 impl FakeRunner {
     fn new(blocked: bool) -> Arc<Self> {
-        Arc::new(Self {
-            blocked,
-            state: Mutex::default(),
-            condition: Condvar::new(),
-        })
+        Arc::new(Self { blocked, state: Mutex::default(), condition: Condvar::new() })
     }
 
     fn run(
@@ -57,11 +53,8 @@ impl FakeRunner {
         {
             let mut state = self.state.lock().expect("runner");
             while self.blocked && !state.released && !cancellation.is_cancelled() {
-                state = self
-                    .condition
-                    .wait_timeout(state, Duration::from_millis(5))
-                    .expect("runner")
-                    .0;
+                state =
+                    self.condition.wait_timeout(state, Duration::from_millis(5)).expect("runner").0;
             }
         }
         if cancellation.is_cancelled() {
@@ -75,9 +68,7 @@ impl FakeRunner {
             fs::create_dir_all(&request.frames_directory).map_err(|e| e.to_string())?;
             let frame = request.parameters.selected_frames[0];
             fs::write(
-                request
-                    .frames_directory
-                    .join(format!("frame-{frame:04}.ppm")),
+                request.frames_directory.join(format!("frame-{frame:04}.ppm")),
                 "P6\n1 1\n255\nabc",
             )
             .map_err(|e| e.to_string())
@@ -142,9 +133,7 @@ fn send(
         request.headers.push(("RaNgE".into(), range.into()));
     }
     if !content_type.is_empty() {
-        request
-            .headers
-            .push(("CoNtEnT-TyPe".into(), content_type.into()));
+        request.headers.push(("CoNtEnT-TyPe".into(), content_type.into()));
     }
     handle_video_api_request(&request, service).expect("video API")
 }
@@ -173,9 +162,7 @@ fn multipart(boundary: &str, fields: &[(&str, &str)]) -> Vec<u8> {
 }
 
 fn created_id(response: &HttpResponse) -> String {
-    gufo_core::json::parse(&response.body)
-        .expect("JSON")
-        .member_str("id", "")
+    gufo_core::json::parse(&response.body).expect("JSON").member_str("id", "")
 }
 
 fn wait_completed(service: &Arc<VideoJobService>, id: &str) {
@@ -232,14 +219,7 @@ fn lifecycle_and_range() {
         content.status == 200 && content.body == b"P6\n1 1\n255\nabc",
         "completed diagnostic frame is returned"
     );
-    let partial = send(
-        &service,
-        "GET",
-        &format!("/v1/videos/{id}/content"),
-        b"",
-        "bytes=0-4",
-        "",
-    );
+    let partial = send(&service, "GET", &format!("/v1/videos/{id}/content"), b"", "bytes=0-4", "");
     assert!(
         partial.status == 206 && partial.body == b"P6\n1 ",
         "single HTTP byte range is returned"
@@ -251,18 +231,9 @@ fn lifecycle_and_range() {
             .any(|(name, value)| name == "Content-Range" && value == "bytes 0-4/14"),
         "partial content includes a stable Content-Range"
     );
-    let invalid_range = send(
-        &service,
-        "GET",
-        &format!("/v1/videos/{id}/content"),
-        b"",
-        "bytes=99-100",
-        "",
-    );
-    assert_eq!(
-        invalid_range.status, 416,
-        "unsatisfiable range returns HTTP 416"
-    );
+    let invalid_range =
+        send(&service, "GET", &format!("/v1/videos/{id}/content"), b"", "bytes=99-100", "");
+    assert_eq!(invalid_range.status, 416, "unsatisfiable range returns HTTP 416");
     let deleted = send(&service, "DELETE", &format!("/v1/videos/{id}"), b"", "", "");
     assert!(
         deleted.status == 200 && text(&deleted).contains("\"deleted\":true"),
@@ -284,10 +255,7 @@ fn validation() {
         &service,
         r#"{"model":"minimax-h3","prompt":"A goalkeeper saves a shot","size":"1344x768","seconds":5}"#,
     );
-    assert_eq!(
-        fullres.status, 202,
-        "released full-resolution API request accepted"
-    );
+    assert_eq!(fullres.status, 202, "released full-resolution API request accepted");
     runner.wait_for_calls(1);
     let p = runner.latest().parameters;
     assert!(
@@ -382,10 +350,7 @@ fn validation() {
         "",
         "multipart/form-data; boundary=\"gufo-openai-video-boundary\"",
     );
-    assert_eq!(
-        accepted.status, 202,
-        "OpenAI-style multipart text-to-video request is admitted"
-    );
+    assert_eq!(accepted.status, 202, "OpenAI-style multipart text-to-video request is admitted");
     runner.wait_for_calls(2);
     assert_eq!(
         runner.latest().parameters.preset,
@@ -398,12 +363,7 @@ fn validation() {
         "/v1/videos",
         &multipart(
             boundary,
-            &[
-                ("model", "minimax-h3"),
-                ("prompt", "first"),
-                ("prompt", "second"),
-                ("seconds", "1"),
-            ],
+            &[("model", "minimax-h3"), ("prompt", "first"), ("prompt", "second"), ("seconds", "1")],
         ),
         "",
         "multipart/form-data; boundary=gufo-openai-video-boundary",
@@ -571,10 +531,7 @@ fn durations() {
         "",
         &format!("multipart/form-data; boundary={boundary}"),
     );
-    assert_eq!(
-        response.status, 202,
-        "multipart accepts fractional duration"
-    );
+    assert_eq!(response.status, 202, "multipart accepts fractional duration");
     calls += 1;
     runner.wait_for_calls(calls);
     wait_completed(&service, &created_id(&response));
@@ -593,10 +550,8 @@ fn durations() {
             "unsupported duration fails before job admission"
         );
     }
-    let mismatch = post(
-        &service,
-        r#"{"model":"minimax-h3","prompt":"x","seconds":10,"gufo":{"frames":124}}"#,
-    );
+    let mismatch =
+        post(&service, r#"{"model":"minimax-h3","prompt":"x","seconds":10,"gufo":{"frames":124}}"#);
     assert!(
         mismatch.status == 400 && text(&mismatch).contains("invalid_frames"),
         "explicit frames cannot disagree with duration"
@@ -616,11 +571,7 @@ fn long_prompts() {
                 (
                     multipart(
                         "long-prompt",
-                        &[
-                            ("model", "minimax-h3"),
-                            ("prompt", &prompt),
-                            ("seconds", "1"),
-                        ],
+                        &[("model", "minimax-h3"), ("prompt", &prompt), ("seconds", "1")],
                     ),
                     "multipart/form-data; boundary=long-prompt",
                 )
@@ -667,15 +618,7 @@ fn queue_saturation() {
         "queue saturation supplies Retry-After"
     );
     assert_eq!(
-        send(
-            &service,
-            "DELETE",
-            &format!("/v1/videos/{}", created_id(&first)),
-            b"",
-            "",
-            ""
-        )
-        .status,
+        send(&service, "DELETE", &format!("/v1/videos/{}", created_id(&first)), b"", "", "").status,
         200,
         "active request can be cancelled through DELETE"
     );

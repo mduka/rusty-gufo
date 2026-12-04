@@ -132,11 +132,7 @@ impl ConcurrentSync {
                 Err(_) => break,
             }
         }
-        Self {
-            job,
-            workers,
-            begin,
-        }
+        Self { job, workers, begin }
     }
 
     /// Joins the helpers; a helper that panicked leaves its file unsynced.
@@ -192,12 +188,10 @@ fn contains(manifest: &DiskManifest, private_file: bool, payload: &DiskPayload) 
 /// Every payload a manifest references, with its kind.
 fn references(manifest: &DiskManifest) -> impl Iterator<Item = (bool, &DiskPayload)> {
     manifest.components.iter().flat_map(|c| {
-        c.chunks.iter().map(|p| (false, p)).chain(
-            [&c.tail, &c.private_state]
-                .into_iter()
-                .flatten()
-                .map(|p| (true, p)),
-        )
+        c.chunks
+            .iter()
+            .map(|p| (false, p))
+            .chain([&c.tail, &c.private_state].into_iter().flatten().map(|p| (true, p)))
     })
 }
 
@@ -384,11 +378,7 @@ enum Area {
 }
 
 fn payload_area(private_file: bool) -> Area {
-    if private_file {
-        Area::Private
-    } else {
-        Area::Chunks
-    }
+    if private_file { Area::Private } else { Area::Chunks }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -519,16 +509,11 @@ impl StoreShared {
 
     fn new_availability(&self) -> Result<Arc<DiskAvailability>> {
         let metadata = charge(&self.ledger, std::mem::size_of::<DiskAvailability>() + 64)?;
-        Ok(Arc::new(DiskAvailability {
-            _metadata: metadata,
-            quarantined: Default::default(),
-        }))
+        Ok(Arc::new(DiskAvailability { _metadata: metadata, quarantined: Default::default() }))
     }
 
     fn verification_cached(&self, key: (bool, DiskFileId), identity: &FileIdentity) -> bool {
-        lock(&self.verified)
-            .get(&key)
-            .is_some_and(|verified| verified.identity == *identity)
+        lock(&self.verified).get(&key).is_some_and(|verified| verified.identity == *identity)
     }
 
     fn remember_verified(&self, key: (bool, DiskFileId), identity: FileIdentity) {
@@ -539,13 +524,7 @@ impl StoreShared {
         }
         // Verification caching is optional; the completed read stays valid.
         if let Ok(charge) = charge(&self.ledger, 256) {
-            verified.insert(
-                key,
-                VerifiedFile {
-                    identity,
-                    _charge: charge,
-                },
-            );
+            verified.insert(key, VerifiedFile { identity, _charge: charge });
         }
     }
 
@@ -610,17 +589,14 @@ impl StoreShared {
         let index = lock(&self.index);
         index.entries.iter().any(|entry| match area {
             Area::Manifests | Area::Uses => entry.file == id,
-            Area::Chunks => entry
-                .manifest
-                .components
-                .iter()
-                .any(|c| c.chunks.iter().any(|p| p.file == id)),
-            Area::Private => entry.manifest.components.iter().any(|c| {
-                [&c.tail, &c.private_state]
-                    .into_iter()
-                    .flatten()
-                    .any(|p| p.file == id)
-            }),
+            Area::Chunks => {
+                entry.manifest.components.iter().any(|c| c.chunks.iter().any(|p| p.file == id))
+            }
+            Area::Private => {
+                entry.manifest.components.iter().any(|c| {
+                    [&c.tail, &c.private_state].into_iter().flatten().any(|p| p.file == id)
+                })
+            }
             Area::Temporary => false,
         })
     }
@@ -649,13 +625,7 @@ impl StoreShared {
         // An incomplete cleanup must establish deletion durability before
         // its released capacity can fund another publication.
         st.recovery_required = true;
-        for area in [
-            Area::Manifests,
-            Area::Chunks,
-            Area::Private,
-            Area::Temporary,
-            Area::Uses,
-        ] {
+        for area in [Area::Manifests, Area::Chunks, Area::Private, Area::Temporary, Area::Uses] {
             for (name, _) in self.scan(area)? {
                 if let Some(id) = parse_name(&name)
                     && !self.referenced(area, id)
@@ -668,13 +638,7 @@ impl StoreShared {
         // A failed unlink can leave its outcome uncertain. Reconcile the
         // conservative charge with the actual namespace.
         let mut managed = 0u64;
-        for area in [
-            Area::Manifests,
-            Area::Chunks,
-            Area::Private,
-            Area::Temporary,
-            Area::Uses,
-        ] {
+        for area in [Area::Manifests, Area::Chunks, Area::Private, Area::Temporary, Area::Uses] {
             for (name, info) in self.scan(area)? {
                 if parse_name(&name).is_some() {
                     managed = checked_add(managed, info.size)?;
@@ -695,18 +659,15 @@ impl StoreShared {
 
     fn write_file(&self, st: &mut IoState, file: &File, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
-            let written = timed(&mut st.publication_stats.filesystem_ns, || {
-                self.io.write(file, bytes)
-            });
+            let written =
+                timed(&mut st.publication_stats.filesystem_ns, || self.io.write(file, bytes));
             let n = match written {
                 Ok(0) => return Err(io_error("write cache file", ErrorKind::WriteZero.into())),
                 Ok(n) => n,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(io_error("write cache file", error)),
             };
-            let mut stats = timed(&mut st.publication_stats.metadata_lock_ns, || {
-                lock(&self.stats)
-            });
+            let mut stats = timed(&mut st.publication_stats.metadata_lock_ns, || lock(&self.stats));
             stats.managed_bytes += n as u64;
             drop(stats);
             bytes = &bytes[n..];
@@ -722,9 +683,8 @@ impl StoreShared {
     }
 
     fn exists(&self, st: &mut IoState, area: Area, name: &str) -> Result<bool> {
-        match timed(&mut st.publication_stats.filesystem_ns, || {
-            fsio::stat_at(self.dir(area), name)
-        }) {
+        match timed(&mut st.publication_stats.filesystem_ns, || fsio::stat_at(self.dir(area), name))
+        {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) => Err(io_error("stat publication destination", error)),
@@ -739,10 +699,7 @@ impl StoreShared {
                 references(&entry.manifest).any(|(kind, p)| kind == private_file && p.file == file);
             if matches {
                 entry.available = false;
-                entry
-                    .availability
-                    .quarantined
-                    .store(true, std::sync::atomic::Ordering::Release);
+                entry.availability.quarantined.store(true, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -778,28 +735,19 @@ impl StoreShared {
             }
         }
         let opened = timed(&mut st.publication_stats.filesystem_ns, || {
-            fsio::open_at(
-                self.dir(area),
-                &disk_file_name(payload.file),
-                FileMode::Read,
-            )
+            fsio::open_at(self.dir(area), &disk_file_name(payload.file), FileMode::Read)
         });
         let Ok(file) = opened else {
             return self.dependency_failure(private_file, payload.file);
         };
-        let status = timed(&mut st.publication_stats.filesystem_ns, || {
-            fsio::stat(&file)
-        });
+        let status = timed(&mut st.publication_stats.filesystem_ns, || fsio::stat(&file));
         let info = match status {
             Ok(info) if info.managed() && info.size == payload.bytes => info,
             _ => return self.dependency_failure(private_file, payload.file),
         };
         // Each publication inherits the chunks of earlier checkpoints.
         let key = (private_file, payload.file);
-        let identity = FileIdentity {
-            info,
-            checksum: payload.checksum,
-        };
+        let identity = FileIdentity { info, checksum: payload.checksum };
         if self.verification_cached(key, &identity) {
             return Ok(());
         }
@@ -823,8 +771,7 @@ impl StoreShared {
             }
             let piece = remaining.min(staging.len() as u64) as usize;
             let read = timed(&mut st.publication_stats.filesystem_ns, || {
-                self.io
-                    .read(&file, &mut staging[..piece], ReadKind::Payload)
+                self.io.read(&file, &mut staging[..piece], ReadKind::Payload)
             });
             let n = match read {
                 Err(error) if error.kind() == ErrorKind::Interrupted => {
@@ -841,26 +788,21 @@ impl StoreShared {
                     return self.dependency_failure(private_file, payload.file);
                 }
             };
-            crc = timed(&mut st.publication_stats.checksum_ns, || {
-                disk_checksum(&staging[..n], crc)
-            });
+            crc =
+                timed(&mut st.publication_stats.checksum_ns, || disk_checksum(&staging[..n], crc));
             if let Some(access) = access {
                 (access.release)();
             }
             remaining -= n as u64;
         }
-        let after = timed(&mut st.publication_stats.filesystem_ns, || {
-            fsio::stat(&file)
-        });
+        let after = timed(&mut st.publication_stats.filesystem_ns, || fsio::stat(&file));
         match after {
             Ok(after) if crc == payload.checksum && after.managed() && after == info => {}
             _ => return self.dependency_failure(private_file, payload.file),
         }
         self.remember_verified(key, identity);
         // Verified; drop the pages this reread brought in.
-        timed(&mut st.publication_stats.filesystem_ns, || {
-            fsio::advise(&file, 0, 0, false)
-        });
+        timed(&mut st.publication_stats.filesystem_ns, || fsio::advise(&file, 0, 0, false));
         Ok(())
     }
 
@@ -923,10 +865,7 @@ impl StoreShared {
         // allocating them. Host buffers remain caller-owned.
         let mut estimate = checked_add(
             128,
-            checked_add(
-                m.input.len() as u64,
-                checked_multiply(m.tokens.len() as u64, 4)?,
-            )?,
+            checked_add(m.input.len() as u64, checked_multiply(m.tokens.len() as u64, 4)?)?,
         )?;
         for c in &m.components {
             estimate = checked_add(
@@ -941,9 +880,7 @@ impl StoreShared {
         )?;
         let mut bytes = encode_manifest(m)?;
         let plan = plan_metadata(&bytes)?;
-        let mut retained = self
-            .ledger
-            .reserve(ResourceCategory::Metadata, plan.retained)?;
+        let mut retained = self.ledger.reserve(ResourceCategory::Metadata, plan.retained)?;
         let candidate_manifest = decode_manifest(&bytes)?;
         let availability = self.new_availability()?;
         let pin = Arc::new(charge(&self.ledger, std::mem::size_of::<ResourceCharge>())?);
@@ -1034,9 +971,7 @@ impl StoreShared {
         for key in &keys {
             let (private_file, id) = *key;
             let area = payload_area(private_file);
-            let streamed = sources
-                .iter()
-                .any(|s| s.private_file == private_file && s.file == id);
+            let streamed = sources.iter().any(|s| s.private_file == private_file && s.file == id);
             if self.referenced(area, id) {
                 let mut p = dependencies[key];
                 // Streamed captures do not hash immutable sources up front. A
@@ -1081,9 +1016,7 @@ impl StoreShared {
                 // The temporary namespace is shared.
                 return invalid();
             }
-            let buffered = buffers
-                .iter()
-                .any(|b| b.private_file == private_file && b.file == id);
+            let buffered = buffers.iter().any(|b| b.private_file == private_file && b.file == id);
             if !buffered && !streamed {
                 return invalid();
             }
@@ -1095,16 +1028,11 @@ impl StoreShared {
         if managed > self.budget_bytes || additional > self.budget_bytes - managed {
             return Err(Error::DiskExhausted);
         }
-        let mut index = timed(&mut st.publication_stats.metadata_lock_ns, || {
-            lock(&self.index)
-        });
+        let mut index = timed(&mut st.publication_stats.metadata_lock_ns, || lock(&self.index));
         for entry in index.entries.iter().filter(|entry| !entry.available) {
             for (private_file, p) in references(&entry.manifest) {
                 if dependencies.contains_key(&(private_file, p.file)) {
-                    return Err(Error::DiskDependency {
-                        private_file,
-                        file: p.file,
-                    });
+                    return Err(Error::DiskDependency { private_file, file: p.file });
                 }
             }
         }
@@ -1117,9 +1045,8 @@ impl StoreShared {
         if index.next_epoch == u64::MAX {
             return Err(Error::Overflow("disk publication epochs exhausted"));
         }
-        let mut candidate = candidate
-            .take()
-            .ok_or(Error::Logic("missing publication candidate"))?;
+        let mut candidate =
+            candidate.take().ok_or(Error::Logic("missing publication candidate"))?;
         candidate.epoch = index.next_epoch;
         index.next_epoch += 1;
         index.entries.push(candidate);
@@ -1133,10 +1060,8 @@ impl StoreShared {
             // Each payload is renamed into place only after its own sync. A
             // batch syncs on helper threads while the next one is written.
             type Names = Vec<(Area, String)>;
-            let mut written: (Vec<File>, Names) = (
-                Vec::with_capacity(PAYLOAD_SYNC_BATCH),
-                Vec::with_capacity(PAYLOAD_SYNC_BATCH),
-            );
+            let mut written: (Vec<File>, Names) =
+                (Vec::with_capacity(PAYLOAD_SYNC_BATCH), Vec::with_capacity(PAYLOAD_SYNC_BATCH));
             let mut syncing: Option<(ConcurrentSync, Names)> = None;
             let finish_sync =
                 |st: &mut IoState, syncing: &mut Option<(ConcurrentSync, Names)>| -> Result<()> {
@@ -1182,9 +1107,8 @@ impl StoreShared {
                     continue;
                 }
                 let target = self.create(st, &payload_name)?;
-                if let Some(buffer) = buffers
-                    .iter()
-                    .find(|b| b.private_file == private_file && b.file == id)
+                if let Some(buffer) =
+                    buffers.iter().find(|b| b.private_file == private_file && b.file == id)
                 {
                     self.write_file(st, &target, buffer.bytes)?;
                 } else {
@@ -1246,10 +1170,8 @@ impl StoreShared {
             st.step(Step::DependenciesSynced);
             let final_manifest = {
                 let index = lock(&self.index);
-                let entry = index
-                    .entries
-                    .last()
-                    .ok_or(Error::Logic("missing publication candidate"))?;
+                let entry =
+                    index.entries.last().ok_or(Error::Logic("missing publication candidate"))?;
                 if !entry.available {
                     return Err(Error::Runtime("checkpoint dependency quarantined".into()));
                 }
@@ -1273,10 +1195,8 @@ impl StoreShared {
             self.sync(st, &self.temporary)?;
             st.step(Step::FinalTemporaryDirectorySynced);
             let mut index = lock(&self.index);
-            let entry = index
-                .entries
-                .last_mut()
-                .ok_or(Error::Logic("missing publication candidate"))?;
+            let entry =
+                index.entries.last_mut().ok_or(Error::Logic("missing publication candidate"))?;
             if !entry.available {
                 return Err(Error::Runtime("checkpoint dependency quarantined".into()));
             }
@@ -1319,10 +1239,7 @@ impl StoreShared {
         let mut bytes = vec![0; found.size as usize];
         let mut offset = 0;
         while offset < bytes.len() {
-            match self
-                .io
-                .read(&file, &mut bytes[offset..], ReadKind::Manifest)
-            {
+            match self.io.read(&file, &mut bytes[offset..], ReadKind::Manifest) {
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Ok(n) if n != 0 => {
                     offset += n;
@@ -1332,9 +1249,7 @@ impl StoreShared {
             }
         }
         let plan = plan_metadata(&bytes)?;
-        let mut retained = self
-            .ledger
-            .reserve(ResourceCategory::Metadata, plan.retained)?;
+        let mut retained = self.ledger.reserve(ResourceCategory::Metadata, plan.retained)?;
         let _validation = if plan.references != 0 {
             Some(charge(
                 &self.ledger,
@@ -1358,12 +1273,7 @@ impl StoreShared {
         }
         let pin = Arc::new(charge(&self.ledger, std::mem::size_of::<ResourceCharge>())?);
         let metadata = retained.convert()?;
-        Ok(Discovered {
-            manifest,
-            availability,
-            pin,
-            metadata,
-        })
+        Ok(Discovered { manifest, availability, pin, metadata })
     }
 
     /// Rejects every side of a conflicting claim at startup: shared files
@@ -1482,10 +1392,7 @@ impl StoreShared {
                     let d = &c.descriptor;
                     let mut first = first_chunk_row(d, c.position.valid_rows);
                     let payloads = c.chunks.iter().map(|p| (false, p)).chain(
-                        [&c.tail, &c.private_state]
-                            .into_iter()
-                            .flatten()
-                            .map(|p| (true, p)),
+                        [&c.tail, &c.private_state].into_iter().flatten().map(|p| (true, p)),
                     );
                     for (private_file, p) in payloads {
                         let current = Claim {
@@ -1560,10 +1467,7 @@ impl StoreShared {
                     && entry.manifest.checkpoint == checkpoint
                     && (epoch == 0 || epoch == entry.epoch)
             })
-            .map(|entry| DiskReadPin {
-                token: Some(entry.pin.clone()),
-                epoch: entry.epoch,
-            })
+            .map(|entry| DiskReadPin { token: Some(entry.pin.clone()), epoch: entry.epoch })
             .unwrap_or_default()
     }
 
@@ -1576,10 +1480,8 @@ impl StoreShared {
         Self::require_recovered(st)?;
         let retired = {
             let mut index = lock(&self.index);
-            let Some(position) = index
-                .entries
-                .iter()
-                .position(|entry| entry.manifest.checkpoint == checkpoint)
+            let Some(position) =
+                index.entries.iter().position(|entry| entry.manifest.checkpoint == checkpoint)
             else {
                 return Ok(DiskRetireResult::Missing);
             };
@@ -1640,8 +1542,7 @@ fn set_checksum(manifest: &mut DiskManifest, private_file: bool, file: DiskFileI
 }
 
 fn sync_startup(io: &Io, fd: &OwnedFd) -> Result<()> {
-    io.sync(fd.as_fd())
-        .map_err(|error| io_error("sync cache file/directory", error))
+    io.sync(fd.as_fd()).map_err(|error| io_error("sync cache file/directory", error))
 }
 
 impl DiskStore {
@@ -1659,14 +1560,7 @@ impl DiskStore {
         budget_bytes: u64,
         faults: Arc<super::io::IoFaults>,
     ) -> Result<Self> {
-        Self::open_with(
-            ledger,
-            directory,
-            budget_bytes,
-            Io {
-                faults: Some(faults),
-            },
-        )
+        Self::open_with(ledger, directory, budget_bytes, Io { faults: Some(faults) })
     }
 
     fn open_with(
@@ -1677,10 +1571,7 @@ impl DiskStore {
     ) -> Result<Self> {
         let metadata = charge(ledger, std::mem::size_of::<StoreShared>())?;
         let open_error = |error: io::Error| {
-            io_error(
-                &format!("open cache directory {}", directory.display()),
-                error,
-            )
+            io_error(&format!("open cache directory {}", directory.display()), error)
         };
         let root = fsio::open_root(directory).map_err(open_error)?;
         let lock_file = fsio::open_at(&root, "LOCK", FileMode::OpenOrCreate);
@@ -1717,10 +1608,7 @@ impl DiskStore {
             .map_err(|error| io_error("sync cache ancestors", error))?;
         let shared = StoreShared {
             state: Mutex::new(IoState::default()),
-            index: Mutex::new(IndexState {
-                next_epoch: 1,
-                ..IndexState::default()
-            }),
+            index: Mutex::new(IndexState { next_epoch: 1, ..IndexState::default() }),
             stats: Mutex::new(DiskStartupStats::default()),
             verified: Mutex::new(HashMap::new()),
             ledger: ledger.clone(),
@@ -1737,10 +1625,7 @@ impl DiskStore {
             _metadata: metadata,
         };
         shared.discover()?;
-        Ok(Self {
-            shared: Arc::new(shared),
-            reclamation: Mutex::new(None),
-        })
+        Ok(Self { shared: Arc::new(shared), reclamation: Mutex::new(None) })
     }
 
     /// A snapshot of the indexed checkpoints, sorted by manifest file at
@@ -1793,10 +1678,7 @@ impl DiskStore {
             return DiskUseHistory::default();
         }
         if size == 16 {
-            return DiskUseHistory {
-                last_used: word(0),
-                ..DiskUseHistory::default()
-            };
+            return DiskUseHistory { last_used: word(0), ..DiskUseHistory::default() };
         }
         if word(16) > 1 || (word(16) != 0 && word(24) > word(8)) {
             return DiskUseHistory::default();
@@ -1818,19 +1700,13 @@ impl DiskStore {
     pub fn try_record_use(&self, id: CheckpointId, used: u64) -> bool {
         self.try_record_use_history(
             id,
-            &DiskUseHistory {
-                last_used: used,
-                ..DiskUseHistory::default()
-            },
+            &DiskUseHistory { last_used: used, ..DiskUseHistory::default() },
         )
     }
 
     /// [`DiskStore::try_record_use`] with the whole history.
     pub fn try_record_use_history(&self, id: CheckpointId, history: &DiskUseHistory) -> bool {
-        if history
-            .reused_at
-            .is_some_and(|at| at > history.admitted_bytes)
-        {
+        if history.reused_at.is_some_and(|at| at > history.admitted_bytes) {
             return false;
         }
         let shared = &self.shared;
@@ -1946,15 +1822,7 @@ impl DiskStore {
         buffers: &[DiskWriteBuffer<'_>],
     ) -> Result<()> {
         let mut st = lock(&self.shared.state);
-        self.shared.publish(
-            &mut st,
-            manifest_file,
-            manifest,
-            buffers,
-            &mut [],
-            &mut [],
-            None,
-        )
+        self.shared.publish(&mut st, manifest_file, manifest, buffers, &mut [], &mut [], None)
     }
 
     /// Publishes from sources through one caller-admitted staging piece; no
@@ -1992,15 +1860,7 @@ impl DiskStore {
         let result = if stop.stop_requested() {
             Err(Error::Cancelled("cache publication cancelled"))
         } else {
-            self.shared.publish(
-                &mut st,
-                manifest_file,
-                manifest,
-                &[],
-                sources,
-                staging,
-                access,
-            )
+            self.shared.publish(&mut st, manifest_file, manifest, &[], sources, staging, access)
         };
         let observed = difference(&st.publication_stats, &before);
         if let Some(observation) = observation {
@@ -2019,10 +1879,7 @@ impl DiskStore {
         };
         Ok(Some(DiskSnapshot {
             manifest: entry.manifest.clone(),
-            pin: DiskReadPin {
-                token: Some(entry.pin.clone()),
-                epoch: entry.epoch,
-            },
+            pin: DiskReadPin { token: Some(entry.pin.clone()), epoch: entry.epoch },
             store: Arc::downgrade(&self.shared),
             _metadata: entry.metadata.clone(),
         }))
@@ -2036,10 +1893,7 @@ impl DiskStore {
         }) else {
             return Ok(None);
         };
-        let metadata = charge(
-            &self.shared.ledger,
-            std::mem::size_of::<DiskDescription>() + 64,
-        )?;
+        let metadata = charge(&self.shared.ledger, std::mem::size_of::<DiskDescription>() + 64)?;
         Ok(Some(Arc::new(DiskDescription {
             manifest: entry.manifest.clone(),
             _manifest_metadata: entry.metadata.clone(),
@@ -2071,11 +1925,9 @@ impl DiskStore {
             return Ok(());
         }
         let area = payload_area(private_file);
-        if let Ok(file) = fsio::open_at(
-            self.shared.dir(area),
-            &disk_file_name(payload.file),
-            FileMode::Read,
-        ) && fsio::stat(&file).is_ok_and(|info| info.managed())
+        if let Ok(file) =
+            fsio::open_at(self.shared.dir(area), &disk_file_name(payload.file), FileMode::Read)
+            && fsio::stat(&file).is_ok_and(|info| info.managed())
         {
             fsio::advise(&file, 0, bytes, true);
         }
@@ -2233,11 +2085,8 @@ impl DiskStore {
         let result = (|| -> Result<()> {
             let mut begin = Instant::now();
             let area = payload_area(private_file);
-            let opened = fsio::open_at(
-                shared.dir(area),
-                &disk_file_name(payload.file),
-                FileMode::Read,
-            );
+            let opened =
+                fsio::open_at(shared.dir(area), &disk_file_name(payload.file), FileMode::Read);
             let Ok(file) = opened else {
                 return shared.dependency_failure(private_file, payload.file);
             };
@@ -2245,10 +2094,7 @@ impl DiskStore {
                 Ok(info) if info.managed() && info.size == payload.bytes => info,
                 _ => return shared.dependency_failure(private_file, payload.file),
             };
-            let identity = FileIdentity {
-                info: before,
-                checksum: payload.checksum,
-            };
+            let identity = FileIdentity { info: before, checksum: payload.checksum };
             stats.filesystem_ns += nanoseconds(begin);
             let key = (private_file, payload.file);
             stats.verification_cached = shared.verification_cached(key, &identity);
@@ -2316,10 +2162,7 @@ impl DiskStore {
         for entry in &mut index.entries {
             if entry.manifest.checkpoint == checkpoint && entry.epoch == epoch {
                 entry.available = false;
-                entry
-                    .availability
-                    .quarantined
-                    .store(true, std::sync::atomic::Ordering::Release);
+                entry.availability.quarantined.store(true, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -2395,13 +2238,7 @@ impl StoreShared {
     fn discover(&self) -> Result<()> {
         let mut stats = DiskStartupStats::default();
         let mut manifest_count = 0usize;
-        for area in [
-            Area::Manifests,
-            Area::Chunks,
-            Area::Private,
-            Area::Temporary,
-            Area::Uses,
-        ] {
+        for area in [Area::Manifests, Area::Chunks, Area::Private, Area::Temporary, Area::Uses] {
             for (name, info) in self.scan(area)? {
                 if parse_name(&name).is_some() {
                     stats.managed_bytes = checked_add(stats.managed_bytes, info.size)?;
@@ -2450,12 +2287,7 @@ impl StoreShared {
         // A process abort can leave unsynced renames or deletions in any
         // managed namespace. Persist it before exposing entries or spending
         // deletion credits.
-        for area in [
-            Area::Manifests,
-            Area::Chunks,
-            Area::Private,
-            Area::Temporary,
-        ] {
+        for area in [Area::Manifests, Area::Chunks, Area::Private, Area::Temporary] {
             sync_startup(&self.io, self.dir(area))?;
         }
         entries.sort_by_key(|entry| entry.file);

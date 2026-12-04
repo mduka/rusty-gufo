@@ -81,10 +81,7 @@ fn wait_for(job: &FakeTransfer) -> TransferResult {
     if let Some(result) = job.result() {
         return result;
     }
-    let stream = job
-        .stream
-        .upgrade()
-        .expect("a fake transfer outlived its stream without running");
+    let stream = job.stream.upgrade().expect("a fake transfer outlived its stream without running");
     loop {
         if let Some(result) = job.result() {
             return result;
@@ -125,21 +122,13 @@ impl FakeStream {
     }
 
     fn with_delay(delayed: bool) -> Self {
-        Self {
-            state: Arc::default(),
-            delayed,
-            fail_submission: false,
-        }
+        Self { state: Arc::default(), delayed, fail_submission: false }
     }
 
     /// Another handle to the same FIFO (C++ tests pass one stream object
     /// to a slot and keep using it).
     pub fn share(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            delayed: self.delayed,
-            fail_submission: false,
-        }
+        Self { state: self.state.clone(), delayed: self.delayed, fail_submission: false }
     }
 
     pub fn boxed() -> Box<dyn Stream> {
@@ -171,9 +160,7 @@ impl FakeStream {
         transfers: Option<&mut Vec<Arc<FakeTransfer>>>,
     ) -> Result<Completion> {
         if lock(&self.state).running {
-            return Err(Error::Logic(
-                "submission must run on the host, outside stream jobs",
-            ));
+            return Err(Error::Logic("submission must run on the host, outside stream jobs"));
         }
         if std::mem::take(&mut self.fail_submission) {
             return Err(Error::Alloc);
@@ -203,10 +190,7 @@ impl Default for FakeStream {
 
 impl Stream for FakeStream {
     fn synchronize(&mut self) -> TransferResult {
-        assert!(
-            !lock(&self.state).running,
-            "a fake stream job synchronized its own stream"
-        );
+        assert!(!lock(&self.state).running, "a fake stream job synchronized its own stream");
         let mut result = TransferResult::Succeeded;
         while !lock(&self.state).jobs.is_empty() {
             if advance(&self.state) == TransferResult::Failed {
@@ -232,9 +216,7 @@ const MULTIPLIER: u64 = 0x0000_0100_0000_01b3;
 const EMPTY_RING_SLOT: Rows = Rows::MAX;
 
 fn row_hash(tokens: &[Token]) -> u64 {
-    tokens.iter().fold(SEED, |hash, &token| {
-        (hash ^ u64::from(token)).wrapping_mul(MULTIPLIER)
-    })
+    tokens.iter().fold(SEED, |hash, &token| (hash ^ u64::from(token)).wrapping_mul(MULTIPLIER))
 }
 
 /// Execution depends on both restored private state and preceding row bytes.
@@ -248,19 +230,11 @@ fn advance_hash(mut hash: u64, rows: &[Token], first: usize) -> u64 {
 }
 
 fn token_bytes(tokens: &[Token]) -> Vec<u8> {
-    tokens
-        .iter()
-        .flat_map(|token| token.to_le_bytes())
-        .collect()
+    tokens.iter().flat_map(|token| token.to_le_bytes()).collect()
 }
 
 fn read_tokens(bytes: &[u8]) -> Vec<Token> {
-    bytes
-        .as_chunks::<TOKEN>()
-        .0
-        .iter()
-        .map(|chunk| Token::from_le_bytes(*chunk))
-        .collect()
+    bytes.as_chunks::<TOKEN>().0.iter().map(|chunk| Token::from_le_bytes(*chunk)).collect()
 }
 
 fn recurrent_bytes(recurrent: &[u64; 4]) -> [u8; PRIVATE_BYTES] {
@@ -348,9 +322,7 @@ impl FakeSlot {
     }
 
     pub fn reader(&self) -> FakeSlotReader {
-        FakeSlotReader {
-            data: self.data.clone(),
-        }
+        FakeSlotReader { data: self.data.clone() }
     }
 
     /// The adapter's invalidation, without counting it: false while a
@@ -387,11 +359,7 @@ impl FakeSlot {
     fn release_rows(&self) {
         let (target, draft, window) = {
             let data = self.data();
-            (
-                data.target.len() as Rows,
-                data.draft.len() as Rows,
-                data.window_rows,
-            )
+            (data.target.len() as Rows, data.draft.len() as Rows, data.window_rows)
         };
         if target != 0 {
             self.guard.before_release(self, TARGET, 0, target);
@@ -444,9 +412,7 @@ fn position(positions: &[ComponentPosition], id: ComponentId) -> Result<Rows> {
     let mut matching = positions.iter().filter(|p| p.id == id);
     match (matching.next(), matching.next()) {
         (Some(p), None) => Ok(p.valid_rows),
-        _ => Err(Error::InvalidArgument(
-            "missing or duplicate component position",
-        )),
+        _ => Err(Error::InvalidArgument("missing or duplicate component position")),
     }
 }
 
@@ -471,9 +437,7 @@ fn require_load(data: &FakeSlotData) -> Result<()> {
 fn as_fake(stream: &mut dyn Stream) -> Result<&mut FakeStream> {
     stream
         .downcast_mut::<FakeStream>()
-        .ok_or(Error::InvalidArgument(
-            "fake adapter requires a fake stream",
-        ))
+        .ok_or(Error::InvalidArgument("fake adapter requires a fake stream"))
 }
 
 pub struct FakeAdapter {
@@ -547,9 +511,7 @@ impl FakeAdapter {
                     return Err(Error::InvalidArgument("restore range outside the window"));
                 }
             } else if end as usize > data.rows(id)?.len() {
-                return Err(Error::InvalidArgument(
-                    "restore range exceeds prepared capacity",
-                ));
+                return Err(Error::InvalidArgument("restore range exceeds prepared capacity"));
             }
             Ok(())
         })();
@@ -606,18 +568,10 @@ impl FakeAdapter {
     /// is dropped and the hash chains are rebuilt from the restored rows.
     pub fn windowed(window_rows: Rows, ring_rows: Rows, private_state: bool) -> Result<Self> {
         if window_rows == 0 || !ring_rows.is_multiple_of(4) || ring_rows < window_rows + 3 {
-            return Err(Error::InvalidArgument(
-                "fake window ring cannot hold a window",
-            ));
+            return Err(Error::InvalidArgument("fake window ring cannot hold a window"));
         }
         let mut adapter = Self::new(4);
-        adapter.components.push(ComponentDescriptor::window(
-            WINDOW.0,
-            1,
-            TOKEN,
-            4,
-            window_rows,
-        ));
+        adapter.components.push(ComponentDescriptor::window(WINDOW.0, 1, TOKEN, 4, window_rows));
         adapter.ring_rows = ring_rows;
         adapter.private_state = private_state;
         if !private_state {
@@ -753,9 +707,7 @@ impl FakeAdapter {
         let ring_rows = self.ring_rows;
         self.submit(slot, stream, false, move |data| {
             let tokens: Vec<Token> = if ring_rows != 0 && id == WINDOW {
-                (first..end)
-                    .map(|row| data.ring[(row % ring_rows) as usize])
-                    .collect()
+                (first..end).map(|row| data.ring[(row % ring_rows) as usize]).collect()
             } else {
                 data.rows(id)?[first as usize..end as usize].to_vec()
             };
@@ -798,25 +750,16 @@ impl FakeAdapter {
             new_draft.extend_from_slice(draft);
             let target_hash = advance_hash(data.recurrent[2], &new_target, data.target.len());
             let draft_hash = advance_hash(data.recurrent[3], &new_draft, data.draft.len());
-            (
-                new_target,
-                new_draft,
-                target_hash,
-                draft_hash,
-                data.window_rows,
-            )
+            (new_target, new_draft, target_hash, draft_hash, data.window_rows)
         };
-        slot.guard
-            .before_overwrite(slot, TARGET, 0, new_target.len() as Rows)?;
-        slot.guard
-            .before_overwrite(slot, DRAFT, 0, new_draft.len() as Rows)?;
+        slot.guard.before_overwrite(slot, TARGET, 0, new_target.len() as Rows)?;
+        slot.guard.before_overwrite(slot, DRAFT, 0, new_draft.len() as Rows)?;
         let end = new_target.len() as Rows;
         if self.ring_rows != 0 {
             // Each new row evicts the one a ring length earlier.
             let evict = |row: Rows| row.saturating_sub(self.ring_rows);
             if evict(first) < evict(end) {
-                slot.guard
-                    .before_overwrite(slot, WINDOW, evict(first), evict(end))?;
+                slot.guard.before_overwrite(slot, WINDOW, evict(first), evict(end))?;
             }
             if first < end {
                 slot.guard.before_overwrite(slot, WINDOW, first, end)?;
@@ -824,9 +767,7 @@ impl FakeAdapter {
         }
         let mut data = slot.data();
         if data.busy() {
-            return Err(Error::Logic(
-                "guard returned with preservation transfers pending",
-            ));
+            return Err(Error::Logic("guard returned with preservation transfers pending"));
         }
         if self.ring_rows != 0 {
             for row in first..end {
@@ -836,12 +777,7 @@ impl FakeAdapter {
             }
             data.window_rows = end;
         }
-        data.recurrent = [
-            new_target.len() as u64,
-            new_draft.len() as u64,
-            target_hash,
-            draft_hash,
-        ];
+        data.recurrent = [new_target.len() as u64, new_draft.len() as u64, target_hash, draft_hash];
         data.target = new_target;
         data.draft = new_draft;
         Ok(())
@@ -849,9 +785,7 @@ impl FakeAdapter {
 
     pub fn recurrent_hash(&self, slot: &FakeSlot) -> u64 {
         let data = slot.data();
-        data.recurrent[2]
-            .wrapping_mul(MULTIPLIER)
-            .wrapping_add(data.recurrent[3])
+        data.recurrent[2].wrapping_mul(MULTIPLIER).wrapping_add(data.recurrent[3])
     }
 
     /// Calls the slot's guard alone, without mutating the fixture.
@@ -868,9 +802,7 @@ impl FakeAdapter {
     /// Window rows a continuation reads, from the ring; fails if any of them
     /// were evicted or never loaded.
     pub fn window_tokens(&self, slot: &FakeSlot) -> Result<Vec<Token>> {
-        let window = self
-            .window()
-            .ok_or(Error::Logic("fake adapter has no window component"))?;
+        let window = self.window().ok_or(Error::Logic("fake adapter has no window component"))?;
         let data = slot.data();
         let first = window_first_row(window, data.window_rows);
         if !data.resident(first, data.window_rows) {
@@ -935,9 +867,7 @@ impl Adapter for FakeAdapter {
             return Err(Error::Alloc);
         }
         let ring = self.ring_rows as usize;
-        let account = lock(&self.slot_accounts)
-            .clone()
-            .and_then(|accounts| accounts());
+        let account = lock(&self.slot_accounts).clone().and_then(|accounts| accounts());
         Ok(FakeSlot {
             guard,
             account,
@@ -986,10 +916,7 @@ impl Adapter for FakeAdapter {
             },
         ];
         if self.private_state {
-            positions.push(ComponentPosition {
-                id: RECURRENT,
-                valid_rows: data.recurrent[0],
-            });
+            positions.push(ComponentPosition { id: RECURRENT, valid_rows: data.recurrent[0] });
         }
         if let Some(window) = self.window() {
             positions.push(ComponentPosition {
@@ -1029,26 +956,17 @@ impl Adapter for FakeAdapter {
         }
         // The serving fixture advances target and draft by the same tail.
         let mut positions = vec![
-            ComponentPosition {
-                id: TARGET,
-                valid_rows: boundary,
-            },
+            ComponentPosition { id: TARGET, valid_rows: boundary },
             ComponentPosition {
                 id: DRAFT,
                 valid_rows: data.draft.len() as Rows + boundary - target,
             },
         ];
         if self.private_state {
-            positions.push(ComponentPosition {
-                id: RECURRENT,
-                valid_rows: boundary,
-            });
+            positions.push(ComponentPosition { id: RECURRENT, valid_rows: boundary });
         }
         if self.ring_rows != 0 {
-            positions.push(ComponentPosition {
-                id: WINDOW,
-                valid_rows: boundary,
-            });
+            positions.push(ComponentPosition { id: WINDOW, valid_rows: boundary });
         }
         positions
     }
@@ -1061,25 +979,17 @@ impl Adapter for FakeAdapter {
                     "reset failed restores and settle transfers before begin_restore",
                 ));
             }
-            (
-                data.target.len() as Rows,
-                data.draft.len() as Rows,
-                data.window_rows,
-            )
+            (data.target.len() as Rows, data.draft.len() as Rows, data.window_rows)
         };
         if positions.len() != self.components.len() {
-            return Err(Error::InvalidArgument(
-                "restore requires every component position",
-            ));
+            return Err(Error::InvalidArgument("restore requires every component position"));
         }
         let target_end = position(positions, TARGET)?;
         let draft_end = position(positions, DRAFT)?;
         if (self.private_state && position(positions, RECURRENT)? != target_end)
             || (self.ring_rows != 0 && position(positions, WINDOW)? != target_end)
         {
-            return Err(Error::InvalidArgument(
-                "private boundary differs from target boundary",
-            ));
+            return Err(Error::InvalidArgument("private boundary differs from target boundary"));
         }
         check_range(0, target_end, target_end as usize * TOKEN)?;
         check_range(0, draft_end, draft_end as usize * TOKEN)?;
@@ -1087,45 +997,28 @@ impl Adapter for FakeAdapter {
             return Err(Error::Alloc);
         }
         // All preservation runs while the old rows remain readable.
-        slot.guard
-            .before_overwrite(slot, TARGET, 0, old_target.max(target_end))?;
-        slot.guard
-            .before_overwrite(slot, DRAFT, 0, old_draft.max(draft_end))?;
+        slot.guard.before_overwrite(slot, TARGET, 0, old_target.max(target_end))?;
+        slot.guard.before_overwrite(slot, DRAFT, 0, old_draft.max(draft_end))?;
         if self.ring_rows != 0 {
-            slot.guard
-                .before_overwrite(slot, WINDOW, 0, old_window.max(target_end))?;
+            slot.guard.before_overwrite(slot, WINDOW, 0, old_window.max(target_end))?;
         }
         let mut data = slot.data();
         if data.busy() {
-            return Err(Error::Logic(
-                "guard returned with preservation transfers pending",
-            ));
+            return Err(Error::Logic("guard returned with preservation transfers pending"));
         }
         data.target = vec![0; target_end as usize];
         data.draft = vec![0; draft_end as usize];
         data.target_loaded = vec![false; target_end as usize];
         data.draft_loaded = vec![false; draft_end as usize];
         data.expected = vec![
-            ComponentPosition {
-                id: TARGET,
-                valid_rows: target_end,
-            },
-            ComponentPosition {
-                id: DRAFT,
-                valid_rows: draft_end,
-            },
+            ComponentPosition { id: TARGET, valid_rows: target_end },
+            ComponentPosition { id: DRAFT, valid_rows: draft_end },
         ];
         if self.private_state {
-            data.expected.push(ComponentPosition {
-                id: RECURRENT,
-                valid_rows: target_end,
-            });
+            data.expected.push(ComponentPosition { id: RECURRENT, valid_rows: target_end });
         }
         if self.ring_rows != 0 {
-            data.expected.push(ComponentPosition {
-                id: WINDOW,
-                valid_rows: target_end,
-            });
+            data.expected.push(ComponentPosition { id: WINDOW, valid_rows: target_end });
             data.occupant.fill(EMPTY_RING_SLOT);
             data.window_rows = target_end;
             data.window_loaded = vec![false; target_end as usize];
@@ -1146,9 +1039,7 @@ impl Adapter for FakeAdapter {
         stream: &mut dyn Stream,
     ) -> Result<Completion> {
         if id != RECURRENT || destination.len() != PRIVATE_BYTES {
-            return Err(Error::InvalidArgument(
-                "invalid private component or buffer size",
-            ));
+            return Err(Error::InvalidArgument("invalid private component or buffer size"));
         }
         self.capture_private_piece(slot, id, 0, destination, stream)
     }
@@ -1208,10 +1099,7 @@ impl Adapter for FakeAdapter {
             data.ring[at as usize..(at + end - first) as usize].to_vec()
         } else {
             let rows = data.rows(id).ok()?;
-            assert!(
-                first < end && end as usize <= rows.len(),
-                "invalid borrowed fake range"
-            );
+            assert!(first < end && end as usize <= rows.len(), "invalid borrowed fake range");
             rows[first as usize..end as usize].to_vec()
         };
         Some(Region::new(HostMemory::from_vec(token_bytes(&tokens))))
@@ -1254,8 +1142,7 @@ impl Adapter for FakeAdapter {
                     end: source.end,
                 }),
             }
-            self.taken_rows
-                .fetch_add(source.end - source.first, Ordering::Relaxed);
+            self.taken_rows.fetch_add(source.end - source.first, Ordering::Relaxed);
         }
         Ok(taken)
     }
@@ -1283,9 +1170,7 @@ impl Adapter for FakeAdapter {
         require_load(&slot.data())?;
         if id != RECURRENT || source.len() != PRIVATE_BYTES {
             slot.data().failed = true;
-            return Err(Error::InvalidArgument(
-                "invalid private component or buffer size",
-            ));
+            return Err(Error::InvalidArgument("invalid private component or buffer size"));
         }
         self.load_private_piece(slot, id, 0, source, stream)
     }
@@ -1362,9 +1247,8 @@ pub fn opaque_payload(
     ledger: &crate::ledger::ResourceLedger,
     request: &crate::checkpoint::PayloadRequest,
 ) -> Result<crate::checkpoint::Payload> {
-    let pool = ledger
-        .reserve(crate::ledger::ResourceCategory::BackingFree, request.bytes)?
-        .convert()?;
+    let pool =
+        ledger.reserve(crate::ledger::ResourceCategory::BackingFree, request.bytes)?.convert()?;
     let charge = pool.reserve_backing(request.category)?.convert()?;
     crate::checkpoint::Payload::committed(
         charge,
@@ -1377,13 +1261,9 @@ pub fn host_payload(
     ledger: &crate::ledger::ResourceLedger,
     request: &crate::checkpoint::PayloadRequest,
 ) -> Result<(crate::checkpoint::Payload, Region)> {
-    let pool = ledger
-        .reserve(crate::ledger::ResourceCategory::BackingFree, request.bytes)?
-        .convert()?;
+    let pool =
+        ledger.reserve(crate::ledger::ResourceCategory::BackingFree, request.bytes)?.convert()?;
     let charge = pool.reserve_backing(request.category)?.convert()?;
     let region = HostMemory::region(request.bytes);
-    Ok((
-        crate::checkpoint::Payload::committed(charge, region.clone())?,
-        region,
-    ))
+    Ok((crate::checkpoint::Payload::committed(charge, region.clone())?, region))
 }

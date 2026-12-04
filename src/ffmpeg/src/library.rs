@@ -28,9 +28,7 @@ fn last_error() -> String {
         return String::new();
     }
     // SAFETY: non-null, NUL-terminated (see above).
-    unsafe { CStr::from_ptr(message) }
-        .to_string_lossy()
-        .into_owned()
+    unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned()
 }
 
 fn open(name: &str) -> Option<NonNull<c_void>> {
@@ -53,10 +51,7 @@ impl Library {
                 .and_then(open)
         });
         handle.map(|handle| Self { handle }).ok_or_else(|| {
-            Error::Library(format!(
-                "cannot load runtime library {name}: {}",
-                last_error()
-            ))
+            Error::Library(format!("cannot load runtime library {name}: {}", last_error()))
         })
     }
 
@@ -75,9 +70,7 @@ impl Library {
         let error = last_error();
         let name = name.to_string_lossy();
         if !error.is_empty() {
-            return Err(Error::Library(format!(
-                "missing runtime symbol {name}: {error}"
-            )));
+            return Err(Error::Library(format!("missing runtime symbol {name}: {error}")));
         }
         if address.is_null() {
             return Err(Error::Library(format!("missing runtime symbol {name}")));
@@ -116,10 +109,7 @@ mod tests {
         else {
             panic!("a missing library opened");
         };
-        assert!(
-            message.contains("libgufo-missing-library.so.0"),
-            "{message}"
-        );
+        assert!(message.contains("libgufo-missing-library.so.0"), "{message}");
     }
 
     #[test]
@@ -135,9 +125,6 @@ mod tests {
         let Err(Error::Library(message)) = missing else {
             panic!("a missing symbol resolved");
         };
-        assert!(
-            message.starts_with("missing runtime symbol gufo_missing_symbol"),
-            "{message}"
-        );
+        assert!(message.starts_with("missing runtime symbol gufo_missing_symbol"), "{message}");
     }
 }

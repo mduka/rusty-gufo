@@ -45,9 +45,8 @@ fn mel_to_hz(mel: f64) -> f64 {
 /// (`MelFilters`).
 fn mel_filters(rate: usize, n_fft: usize, bins: usize) -> Vec<f32> {
     let spectrum = n_fft / 2 + 1;
-    let frequencies: Vec<f64> = (0..spectrum)
-        .map(|k| k as f64 * rate as f64 / n_fft as f64)
-        .collect();
+    let frequencies: Vec<f64> =
+        (0..spectrum).map(|k| k as f64 * rate as f64 / n_fft as f64).collect();
     let low = hz_to_mel(0.0);
     let high = hz_to_mel(rate as f64 / 2.0);
     let points = bins + 2;
@@ -55,11 +54,7 @@ fn mel_filters(rate: usize, n_fft: usize, bins: usize) -> Vec<f32> {
         .map(|i| {
             // numpy.linspace: start + i * step, the last point exact.
             let step = (high - low) / (bins + 1) as f64;
-            let point = if i + 1 == points {
-                high
-            } else {
-                low + i as f64 * step
-            };
+            let point = if i + 1 == points { high } else { low + i as f64 * step };
             mel_to_hz(point)
         })
         .collect();
@@ -104,10 +99,7 @@ impl Complex {
 
     /// (a + bi)(c + di) = (ac - bd) + (ad + bc)i.
     fn mul(self, other: Self) -> Self {
-        Self::new(
-            self.re * other.re - self.im * other.im,
-            self.re * other.im + self.im * other.re,
-        )
+        Self::new(self.re * other.re - self.im * other.im, self.re * other.im + self.im * other.re)
     }
 
     fn scale(self, factor: f64) -> Self {
@@ -250,11 +242,8 @@ impl FeatureStream {
     pub fn push(&mut self, samples: &[f32], frames: &mut Vec<f32>) {
         let coefficient = self.config.preemphasis as f32;
         for &sample in samples {
-            let emphasized = if self.started {
-                sample - coefficient * self.previous
-            } else {
-                sample
-            };
+            let emphasized =
+                if self.started { sample - coefficient * self.previous } else { sample };
             self.append(emphasized);
             self.previous = sample;
             self.started = true;
@@ -325,10 +314,8 @@ impl FeatureStream {
                 .zip(self.window.as_chunks::<2>().0)
                 .zip(&self.reversal[..half])
             {
-                self.fft[slot] = Complex::new(
-                    f64::from(pair[0] * window[0]),
-                    f64::from(pair[1] * window[1]),
-                );
+                self.fft[slot] =
+                    Complex::new(f64::from(pair[0] * window[0]), f64::from(pair[1] * window[1]));
             }
         } else {
             for i in 0..half {
@@ -346,10 +333,8 @@ impl FeatureStream {
             let stride = n / size;
             for block in fft.chunks_exact_mut(size) {
                 let (low, high) = block.split_at_mut(size / 2);
-                for ((a, b), twiddle) in low
-                    .iter_mut()
-                    .zip(high.iter_mut())
-                    .zip(twiddles.iter().step_by(stride))
+                for ((a, b), twiddle) in
+                    low.iter_mut().zip(high.iter_mut()).zip(twiddles.iter().step_by(stride))
                 {
                     let t = twiddle.mul(*b);
                     *b = a.sub(t);
@@ -365,11 +350,7 @@ impl FeatureStream {
             let mirror = self.fft[(half - k) % half].conj();
             let even = z.add(mirror).scale(0.5);
             let odd = Complex::new(0.0, -0.5).mul(z.sub(mirror));
-            let turn = if k < half {
-                self.twiddles[k]
-            } else {
-                Complex::new(-1.0, 0.0)
-            };
+            let turn = if k < half { self.twiddles[k] } else { Complex::new(-1.0, 0.0) };
             self.power[k] = even.add(turn.mul(odd)).norm() as f32;
         }
         for (m, value) in out.iter_mut().enumerate().take(self.bins) {

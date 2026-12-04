@@ -188,11 +188,7 @@ impl SafetensorsFile {
             .map_err(|error| format!("cannot map {}: {error}", path.display()))?;
         let tensors = parse_tensors(mapping.bytes())
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        Ok(Self {
-            path: path.to_owned(),
-            mapping,
-            tensors,
-        })
+        Ok(Self { path: path.to_owned(), mapping, tensors })
     }
 
     pub fn path(&self) -> &Path {
@@ -247,11 +243,7 @@ impl SafetensorsFile {
     /// A copy of an F32 tensor's values (little-endian payload).
     pub fn f32_values(&self, tensor: &Tensor) -> Result<Vec<f32>, String> {
         if tensor.dtype != DType::F32 {
-            return Err(format!(
-                "{} is {}, expected F32",
-                tensor.name,
-                tensor.dtype.name()
-            ));
+            return Err(format!("{} is {}, expected F32", tensor.name, tensor.dtype.name()));
         }
         Ok(self
             .bytes(tensor)

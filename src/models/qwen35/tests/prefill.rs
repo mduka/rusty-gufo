@@ -74,10 +74,7 @@ fn model(checkpoint: &Checkpoint) -> PathBuf {
     }
     PathBuf::from(std::env::var_os("HOME").unwrap())
         .join(".cache/huggingface/hub")
-        .join(format!(
-            "models--{}",
-            checkpoint.repository.replace('/', "--")
-        ))
+        .join(format!("models--{}", checkpoint.repository.replace('/', "--")))
         .join("snapshots")
         .join(checkpoint.revision)
         .join(checkpoint.file)
@@ -87,29 +84,18 @@ fn fnv1a64(values: &[f32]) -> String {
     let hash = values
         .iter()
         .flat_map(|v| v.to_le_bytes())
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")
 }
 
 fn u32s(value: &Value) -> Vec<u32> {
-    value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| u32::try_from(v.as_u64().unwrap()).unwrap())
-        .collect()
+    value.as_array().unwrap().iter().map(|v| u32::try_from(v.as_u64().unwrap()).unwrap()).collect()
 }
 
 /// The fixture's chat prompt around `body` synthetic tokens.
 fn prompt(fixture: &Value, body: usize) -> Vec<u32> {
     let body = (0..body as u32).map(|i| 1000 + (i * 7919 + 13) % 50_000);
-    u32s(&fixture["head"])
-        .into_iter()
-        .chain(body)
-        .chain(u32s(&fixture["tail"]))
-        .collect()
+    u32s(&fixture["head"]).into_iter().chain(body).chain(u32s(&fixture["tail"])).collect()
 }
 
 /// Steps where a Qwen3.5 checkpoint's greedy token differs from C++'s: near
@@ -139,9 +125,7 @@ fn top_two(logits: &[f32]) -> (u32, f32) {
 }
 
 fn prefill_and_generation_match(checkpoint: &Checkpoint) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture: Value = serde_json::from_str(checkpoint.fixture).unwrap();
     let max_context = u32::try_from(fixture["max_context"].as_u64().unwrap()).unwrap();
     let mut engine = Engine::load(&model(checkpoint), max_context).unwrap();
@@ -169,10 +153,7 @@ fn prefill_and_generation_match(checkpoint: &Checkpoint) {
                 );
             } else {
                 let (best, margin) = top_two(&logits);
-                assert_eq!(
-                    best, token,
-                    "prompt of {len}: the greedy token is the argmax"
-                );
+                assert_eq!(best, token, "prompt of {len}: the greedy token is the argmax");
                 smallest_margin = smallest_margin.min(margin);
                 if token != ids[step] {
                     let cpp = ids[step];
@@ -298,9 +279,7 @@ checkpoints! {
 /// prefill there, and the reset session prefills exactly again.
 #[test]
 fn prefill_cancellation_stops_between_layers() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture: Value = serde_json::from_str(QWEN38_27B_Q4_K_XL.fixture).unwrap();
     let max_context = u32::try_from(fixture["max_context"].as_u64().unwrap()).unwrap();
     let mut model = Model::load(&model(&QWEN38_27B_Q4_K_XL), max_context).unwrap();
@@ -317,18 +296,10 @@ fn prefill_cancellation_stops_between_layers() {
         counter.fetch_add(1, Ordering::SeqCst);
         false
     })));
-    assert_eq!(
-        model
-            .forward_prompt(&mut checked, &prompt, 0, true)
-            .unwrap(),
-        expected
-    );
+    assert_eq!(model.forward_prompt(&mut checked, &prompt, 0, true).unwrap(), expected);
     assert_eq!(fnv1a64(&model.logits(&checked).unwrap()), expected_logits);
     let layers = model.config().num_layers as usize;
-    assert!(
-        asks.load(Ordering::SeqCst) >= layers,
-        "every layer asks the check"
-    );
+    assert!(asks.load(Ordering::SeqCst) >= layers, "every layer asks the check");
 
     let asks = Arc::new(AtomicUsize::new(0));
     let counter = asks.clone();
@@ -340,18 +311,10 @@ fn prefill_cancellation_stops_between_layers() {
         model.forward_prompt(&mut checked, &prompt, 0, true),
         Err("Qwen prefill cancelled".to_string())
     );
-    assert!(
-        asks.load(Ordering::SeqCst) < layers,
-        "the prefill stopped inside the layer stack"
-    );
+    assert!(asks.load(Ordering::SeqCst) < layers, "the prefill stopped inside the layer stack");
     checked.set_cancellation_check(None);
     model.reset(&mut checked).unwrap();
-    assert_eq!(
-        model
-            .forward_prompt(&mut checked, &prompt, 0, true)
-            .unwrap(),
-        expected
-    );
+    assert_eq!(model.forward_prompt(&mut checked, &prompt, 0, true).unwrap(), expected);
     assert_eq!(fnv1a64(&model.logits(&checked).unwrap()), expected_logits);
 }
 
@@ -365,8 +328,7 @@ fn state_bytes(model: &Model, st: &Session, valid: u32) -> (Vec<u16>, Vec<u32>, 
     let mut conv = vec![0f32; snapshot.conv().len()];
     s.download(snapshot.conv().view(), &mut conv).unwrap();
     let mut deltanet = vec![0f32; snapshot.deltanet().len()];
-    s.download(snapshot.deltanet().view(), &mut deltanet)
-        .unwrap();
+    s.download(snapshot.deltanet().view(), &mut deltanet).unwrap();
     (
         kv.iter().map(|v| v.0).collect(),
         conv.iter().map(|v| v.to_bits()).collect(),
@@ -375,12 +337,7 @@ fn state_bytes(model: &Model, st: &Session, valid: u32) -> (Vec<u16>, Vec<u32>, 
 }
 
 fn logit_bits(model: &Model, st: &Session) -> Vec<u32> {
-    model
-        .logits(st)
-        .unwrap()
-        .iter()
-        .map(|v| v.to_bits())
-        .collect()
+    model.logits(st).unwrap().iter().map(|v| v.to_bits()).collect()
 }
 
 /// A prefill step pinned at its start (`ContinuationAdapter::BeginPrefill`)
@@ -395,9 +352,7 @@ fn logit_bits(model: &Model, st: &Session) -> Vec<u32> {
 /// (`CheckPrefillCancellation`).
 fn pinned_prefill_matches_in_place(path: &std::path::Path) {
     let mut model = Model::load(path, 4096).unwrap();
-    let tokens: Vec<u32> = (0..2048u32)
-        .map(|i| 1000 + (i * 7919 + 13) % 50_000)
-        .collect();
+    let tokens: Vec<u32> = (0..2048u32).map(|i| 1000 + (i * 7919 + 13) % 50_000).collect();
     let mut pinned = model.new_session().unwrap();
     let mut plain = model.new_session().unwrap();
     for prefix in [0usize, 37] {
@@ -406,9 +361,7 @@ fn pinned_prefill_matches_in_place(path: &std::path::Path) {
             for st in [&mut pinned, &mut plain] {
                 model.reset(st).unwrap();
                 if prefix > 0 {
-                    model
-                        .forward_prompt(st, &tokens[..prefix], 0, true)
-                        .unwrap();
+                    model.forward_prompt(st, &tokens[..prefix], 0, true).unwrap();
                 }
             }
             let start = prefix as u32;
@@ -424,11 +377,7 @@ fn pinned_prefill_matches_in_place(path: &std::path::Path) {
                 let outcome = model
                     .begin_prompt(&mut pinned, chunk, start, true, 1)
                     .and_then(|mut pass| model.run_prompt(&mut pinned, &mut pass));
-                assert_eq!(
-                    outcome.err(),
-                    Some(PromptError::Cancelled),
-                    "{case}: stop {stop}"
-                );
+                assert_eq!(outcome.err(), Some(PromptError::Cancelled), "{case}: stop {stop}");
                 assert!(polls.load(Ordering::SeqCst) >= stop);
                 assert_eq!(model.rollback_prefill(&mut pinned).unwrap(), start);
                 pinned.set_cancellation_check(None);
@@ -438,13 +387,9 @@ fn pinned_prefill_matches_in_place(path: &std::path::Path) {
                 );
             }
             model.pin_prefill(&mut pinned, start).unwrap();
-            let token = model
-                .forward_prompt(&mut pinned, chunk, start, true)
-                .unwrap();
+            let token = model.forward_prompt(&mut pinned, chunk, start, true).unwrap();
             model.unpin_prefill(&mut pinned);
-            let expected = model
-                .forward_prompt(&mut plain, chunk, start, true)
-                .unwrap();
+            let expected = model.forward_prompt(&mut plain, chunk, start, true).unwrap();
             assert_eq!(token, expected, "{case}: token");
             assert!(
                 logit_bits(&model, &pinned) == logit_bits(&model, &plain),
@@ -475,17 +420,13 @@ fn pinned_prefill_matches_in_place(path: &std::path::Path) {
 
 #[test]
 fn pinned_prefill_matches_in_place_and_rolls_back() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     pinned_prefill_matches_in_place(&model(&QWEN38_27B_Q4_K_XL));
 }
 
 #[test]
 fn dense_pinned_prefill_matches_in_place_and_rolls_back() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     pinned_prefill_matches_in_place(&PathBuf::from(std::env::var_os("HOME").unwrap()).join(
         ".cache/huggingface/hub/models--unsloth--Qwen3.5-0.8B-GGUF/snapshots/\
              6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q8_0.gguf",
@@ -502,14 +443,10 @@ fn dense_pinned_prefill_matches_in_place_and_rolls_back() {
 /// `target_test.cpp`).
 #[test]
 fn final_output_tile_matches_full_layer_capture() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let cases = [(0usize, 2048usize), (8192, 1025)];
     let total = 8192 + 1025 + 1;
-    let tokens: Vec<u32> = (0..total as u32)
-        .map(|i| 1000 + (i * 7919 + 13) % 50_000)
-        .collect();
+    let tokens: Vec<u32> = (0..total as u32).map(|i| 1000 + (i * 7919 + 13) % 50_000).collect();
     let mut engine = Engine::load(&model(&QWEN38_27B_Q4_K_XL), total as u32 + 64).unwrap();
     let hidden = engine.config().hidden_size as usize;
     let last_layer = engine.config().num_layers - 1;

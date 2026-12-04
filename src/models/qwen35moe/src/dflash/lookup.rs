@@ -139,11 +139,8 @@ impl DraftLookup {
         let mut copy: Vec<u32> = Vec::with_capacity(cap);
         let mut source = found.start;
         while copy.len() < cap {
-            let token = if source <= position {
-                tokens[source]
-            } else {
-                copy[source - position - 1]
-            };
+            let token =
+                if source <= position { tokens[source] } else { copy[source - position - 1] };
             if token >= limits.vocab_size || boundary(&token) {
                 break;
             }
@@ -153,10 +150,7 @@ impl DraftLookup {
         if copy.is_empty() {
             return None;
         }
-        let mut proposal = Proposal {
-            from_lookup: true,
-            ..Proposal::default()
-        };
+        let mut proposal = Proposal { from_lookup: true, ..Proposal::default() };
         if sampled {
             // A deterministic copy is q(token) = 1, conditional only on the
             // prior history; the ordinary p/q verifier still accepts or

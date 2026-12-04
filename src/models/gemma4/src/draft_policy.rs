@@ -275,11 +275,7 @@ impl<'c> CalibratedChain<'c> {
             costs,
             // Beside other sessions even the first draft must pay for its
             // row.
-            min_drafts: if others.rows > 0 {
-                0
-            } else {
-                min_drafts.max(1)
-            },
+            min_drafts: if others.rows > 0 { 0 } else { min_drafts.max(1) },
             cap: cap.min(costs.draft.len() as u32 - 1),
             others,
             kept: 0,

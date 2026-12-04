@@ -251,11 +251,7 @@ struct OutputPiece {
 /// slot, so it costs one byte, or a slow consumer could let any number of
 /// them pile up. Log probabilities count their storage.
 fn queued_piece_cost(piece: &OutputPiece) -> usize {
-    piece.text.len().max(1)
-        + piece
-            .logprobs
-            .as_ref()
-            .map_or(0, DecodedLogprobs::storage_bytes)
+    piece.text.len().max(1) + piece.logprobs.as_ref().map_or(0, DecodedLogprobs::storage_bytes)
 }
 
 /// The server-wide bound on output pieces not yet taken by their waiters.
@@ -406,22 +402,16 @@ impl<R: TextModelRunner> Work<R> {
     }
 
     fn snapshot_pending(&self) -> bool {
-        self.runner_request
-            .as_ref()
-            .is_some_and(|r| r.snapshot_pending())
+        self.runner_request.as_ref().is_some_and(|r| r.snapshot_pending())
     }
 
     fn prefill_complete(&self) -> bool {
-        self.runner_request
-            .as_ref()
-            .is_some_and(|r| r.prefill_complete())
+        self.runner_request.as_ref().is_some_and(|r| r.prefill_complete())
     }
 
     /// Prompt tokens still to prefill.
     fn prefill_remaining(&self) -> usize {
-        self.runner_request
-            .as_ref()
-            .map_or(0, |r| r.prompt_tokens() - r.prefill_position())
+        self.runner_request.as_ref().map_or(0, |r| r.prompt_tokens() - r.prefill_position())
     }
 
     /// Lets a streaming waiter commit its response before prompt processing.
@@ -539,10 +529,7 @@ fn device_lost_error() -> Error {
 }
 
 fn scheduler_failed_error() -> Error {
-    Error::generation(
-        GenerationErrorCode::SchedulerFailed,
-        SCHEDULER_FAILED_MESSAGE,
-    )
+    Error::generation(GenerationErrorCode::SchedulerFailed, SCHEDULER_FAILED_MESSAGE)
 }
 
 /// The message of a panic payload, as `std` prints it.
@@ -560,10 +547,7 @@ impl<R: TextModelRunner> SchedulerShared<R> {
             return;
         }
         metrics::add_device_lost();
-        logging::error(
-            "scheduler",
-            &format!("event=device_lost remedy=restart reason={reason}"),
-        );
+        logging::error("scheduler", &format!("event=device_lost remedy=restart reason={reason}"));
     }
 
     /// The stall watchdog (`MonitorStalls`): a device call that never
@@ -608,20 +592,13 @@ impl<R: TextModelRunner> SchedulerShared<R> {
     fn fail_after_panic(&self, payload: &(dyn Any + Send)) {
         logging::error(
             "scheduler",
-            &format!(
-                "event=scheduler_failed remedy=restart reason={:?}",
-                panic_message(payload)
-            ),
+            &format!("event=scheduler_failed remedy=restart reason={:?}", panic_message(payload)),
         );
         let queued: Vec<Box<Work<R>>> = {
             let mut queue = self.queue();
             self.failed.store(true, Ordering::Release);
             queue.set_count(0);
-            queue
-                .clients
-                .drain(..)
-                .flat_map(|client| client.requests)
-                .collect()
+            queue.clients.drain(..).flat_map(|client| client.requests).collect()
         };
         drop(queued);
     }

@@ -81,10 +81,7 @@ pub const NO_STATE: u32 = u32::MAX;
 
 impl Default for LookupState {
     fn default() -> Self {
-        Self {
-            resume: NO_STATE,
-            request_start: NO_STATE,
-        }
+        Self { resume: NO_STATE, request_start: NO_STATE }
     }
 }
 
@@ -100,10 +97,7 @@ impl LookupState {
         let word = |at: usize| {
             u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
         };
-        Self {
-            resume: word(0),
-            request_start: word(4),
-        }
+        Self { resume: word(0), request_start: word(4) }
     }
 
     /// Whether the state can belong to a history of `tokens` committed
@@ -153,10 +147,7 @@ impl<T: LookupToken> PromptLookup<T> {
 
     pub fn save(&self) -> LookupState {
         let state = |value: Option<usize>| value.map_or(NO_STATE, |v| v as u32);
-        LookupState {
-            resume: state(self.resume),
-            request_start: state(self.request_start),
-        }
+        LookupState { resume: state(self.resume), request_start: state(self.request_start) }
     }
 
     /// Clears the index and adopts `state` (checked with
@@ -194,8 +185,7 @@ impl<T: LookupToken> PromptLookup<T> {
         }
         for end in self.prev.len()..committed.len() {
             let previous = if end >= KEY_TOKENS {
-                self.head
-                    .exchange(key(&committed[end - KEY_TOKENS..end]), end as u32)
+                self.head.exchange(key(&committed[end - KEY_TOKENS..end]), end as u32)
             } else {
                 NONE
             };
@@ -236,14 +226,7 @@ impl<T: LookupToken> PromptLookup<T> {
         accept_source: impl Fn(usize) -> bool,
         require_resume: bool,
     ) -> Match {
-        self.search(
-            committed,
-            tail,
-            minimum,
-            accept_source,
-            require_resume,
-            None,
-        )
+        self.search(committed, tail, minimum, accept_source, require_resume, None)
     }
 
     /// [`Self::find_accepted`] that also reports how many tokens of the best
@@ -264,14 +247,8 @@ impl<T: LookupToken> PromptLookup<T> {
         require_resume: bool,
     ) -> (Match, Option<usize>) {
         let mut agreed = None;
-        let found = self.search(
-            committed,
-            tail,
-            minimum,
-            accept_source,
-            require_resume,
-            Some(&mut agreed),
-        );
+        let found =
+            self.search(committed, tail, minimum, accept_source, require_resume, Some(&mut agreed));
         (found, agreed)
     }
 
@@ -296,11 +273,7 @@ impl<T: LookupToken> PromptLookup<T> {
             return Match::default();
         }
         let at = |i: usize| {
-            if i < committed.len() {
-                committed[i]
-            } else {
-                tail[i - committed.len()]
-            }
+            if i < committed.len() { committed[i] } else { tail[i - committed.len()] }
         };
         let mut key_tokens = [T::default(); KEY_TOKENS];
         for (i, token) in key_tokens.iter_mut().enumerate() {
@@ -333,16 +306,10 @@ impl<T: LookupToken> PromptLookup<T> {
                 length >= minimum || (resumes && length >= RESUME_MIN_MATCH)
             };
             if end_at < self.prev.len() {
-                candidates[candidate_count] = Match {
-                    start: end_at,
-                    length,
-                };
+                candidates[candidate_count] = Match { start: end_at, length };
                 candidate_count += 1;
                 if length > best.length && allowed && accept_source(end_at) {
-                    best = Match {
-                        start: end_at,
-                        length,
-                    };
+                    best = Match { start: end_at, length };
                 }
             }
             end = self.prev[end_at];
@@ -379,9 +346,7 @@ impl<T: LookupToken> PromptLookup<T> {
 /// Token ids fit in 21 bits (vocabularies up to 2M), so a key packs exactly:
 /// equal keys are equal token triples.
 fn key<T: LookupToken>(tokens: &[T]) -> u64 {
-    tokens.iter().fold(0u64, |key, &t| {
-        (key << 21) | (u64::from(t.bits()) & 0x1F_FFFF)
-    })
+    tokens.iter().fold(0u64, |key, &t| (key << 21) | (u64::from(t.bits()) & 0x1F_FFFF))
 }
 
 /// Key -> end of its most recent occurrence: open addressing with linear
@@ -400,12 +365,7 @@ const EMPTY: u64 = u64::MAX;
 
 impl Default for Heads {
     fn default() -> Self {
-        Self {
-            keys: Vec::new(),
-            values: Vec::new(),
-            size: 0,
-            shift: 64,
-        }
+        Self { keys: Vec::new(), values: Vec::new(), size: 0, shift: 64 }
     }
 }
 
@@ -459,11 +419,7 @@ impl Heads {
     }
 
     fn grow(&mut self) {
-        let capacity = if self.keys.is_empty() {
-            1024
-        } else {
-            2 * self.keys.len()
-        };
+        let capacity = if self.keys.is_empty() { 1024 } else { 2 * self.keys.len() };
         let keys = std::mem::replace(&mut self.keys, vec![EMPTY; capacity]);
         let values = std::mem::replace(&mut self.values, vec![0; capacity]);
         self.shift = 64 - capacity.trailing_zeros();
@@ -505,15 +461,9 @@ mod tests {
         let found = lookup.find(&committed, &[1015, 1016], MIN_MATCH, false);
         assert_eq!((found.length, found.start), (12, 17));
         assert_eq!(committed[found.start], 1017);
+        assert_eq!(lookup.find(&committed, &[1015], MIN_MATCH, false).length, 0, "11 tokens");
         assert_eq!(
-            lookup.find(&committed, &[1015], MIN_MATCH, false).length,
-            0,
-            "11 tokens"
-        );
-        assert_eq!(
-            lookup
-                .find(&committed, &[1015, 1016], SAMPLED_MIN_MATCH, false)
-                .length,
+            lookup.find(&committed, &[1015, 1016], SAMPLED_MIN_MATCH, false).length,
             0,
             "a short match passed the sampled gate"
         );
@@ -584,16 +534,12 @@ mod tests {
             "rejected boundary did not select an earlier valid continuation"
         );
         assert_eq!(
-            lookup
-                .find_accepted(&committed, &tail, 24, |_| false, false)
-                .length,
+            lookup.find_accepted(&committed, &tail, 24, |_| false, false).length,
             0,
             "lookup ignored a source rejection"
         );
         assert_eq!(
-            lookup
-                .find_accepted(&committed, &tail, 24, valid_source, true)
-                .length,
+            lookup.find_accepted(&committed, &tail, 24, valid_source, true).length,
             0,
             "filtering bypassed the required accepted copy"
         );
@@ -605,9 +551,7 @@ mod tests {
         );
         lookup.observe(63, 1, 1);
         assert_eq!(
-            lookup
-                .find_accepted(&committed, &tail, 24, valid_source, true)
-                .length,
+            lookup.find_accepted(&committed, &tail, 24, valid_source, true).length,
             0,
             "filtering resumed a different source outside the resume window"
         );
@@ -637,10 +581,7 @@ mod tests {
 
         let rewritten = range(700, committed.len());
         whole.extend(&rewritten, false);
-        assert_eq!(
-            whole.find(&rewritten, &[1, 2, 3], MIN_MATCH, false).length,
-            0
-        );
+        assert_eq!(whole.find(&rewritten, &[1, 2, 3], MIN_MATCH, false).length, 0);
         let mut longer = range(300, 25);
         longer.extend(range(300, 15));
         whole.extend(&longer, false);
@@ -659,17 +600,9 @@ mod tests {
         let mut lookup = PromptLookup::default();
         lookup.extend(&committed, false);
         let tail = [1025];
-        assert_eq!(
-            lookup.find(&committed, &tail, MIN_MATCH, false).length,
-            0,
-            "no resume yet"
-        );
+        assert_eq!(lookup.find(&committed, &tail, MIN_MATCH, false).length, 0, "no resume yet");
         lookup.observe(20, 4, 1);
-        assert_eq!(
-            lookup.find(&committed, &tail, MIN_MATCH, false).length,
-            0,
-            "a rejected copy"
-        );
+        assert_eq!(lookup.find(&committed, &tail, MIN_MATCH, false).length, 0, "a rejected copy");
         lookup.observe(20, 4, 4);
         let found = lookup.find(&committed, &tail, MIN_MATCH, false);
         assert_eq!((found.length, found.start), (6, 26));
@@ -685,12 +618,7 @@ mod tests {
         assert_eq!(restored.find(&committed, &tail, MIN_MATCH, false).length, 0);
         // A sampled copy skips the neural head only from a resume point and
         // with a full sampled match.
-        assert_eq!(
-            lookup
-                .find(&committed, &tail, SAMPLED_MIN_MATCH, true)
-                .length,
-            0
-        );
+        assert_eq!(lookup.find(&committed, &tail, SAMPLED_MIN_MATCH, true).length, 0);
     }
 
     /// A request's first step copies nothing and bounds later matches to

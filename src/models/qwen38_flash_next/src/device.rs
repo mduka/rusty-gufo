@@ -96,12 +96,7 @@ impl Matrix {
     }
 
     fn quant(weights: QuantTensor, rows: u64, cols: u64, experts: u64) -> Self {
-        Self {
-            weights,
-            rows: rows as u32,
-            cols: cols as u32,
-            experts: experts as u32,
-        }
+        Self { weights, rows: rows as u32, cols: cols as u32, experts: experts as u32 }
     }
 }
 
@@ -263,10 +258,7 @@ impl DeviceModel {
             .first_rows(prefix_rows)
             .filter(|_| prefix_rows > 0)
             .ok_or("draft vocabulary prefix must leave rows out")?;
-        if specials
-            .iter()
-            .any(|&id| id < prefix_rows as i32 || id as u32 >= self.output.rows)
-        {
+        if specials.iter().any(|&id| id < prefix_rows as i32 || id as u32 >= self.output.rows) {
             return Err("draft special tokens must lie above the prefix".into());
         }
         if self.output.format() == GgmlType::Q8_0 && self.output.cols.is_multiple_of(256) {
@@ -301,11 +293,7 @@ impl DeviceModel {
                 1,
             );
         }
-        self.draft = Some(DraftHead {
-            prefix,
-            specials,
-            row_bytes,
-        });
+        self.draft = Some(DraftHead { prefix, specials, row_bytes });
         Ok(())
     }
 
@@ -339,29 +327,16 @@ impl DeviceModel {
         if let Some((m, _)) = mtp {
             layer_supported(&m.block)?;
         }
-        let mut up = Uploader {
-            stream,
-            files,
-            resident_bytes: 0,
-            max_half_cols: 1,
-            max_q8_cols: 32,
-        };
+        let mut up =
+            Uploader { stream, files, resident_bytes: 0, max_half_cols: 1, max_q8_cols: 32 };
         // One loader for every tensor: its arenas are allocated while the
         // earlier ones fill, like the C++ upload's single stager.
         let all = up.group(|g| {
             let token_embd = g.matrix(&model.token_embd)?;
             let tied = model.output == model.token_embd;
-            let output = if tied {
-                None
-            } else {
-                Some(g.matrix(&model.output)?)
-            };
+            let output = if tied { None } else { Some(g.matrix(&model.output)?) };
             let hc_head = g.mixer(&model.hc_head)?;
-            let layers = model
-                .layers
-                .iter()
-                .map(|l| g.layer(l))
-                .collect::<Result<Vec<_>, _>>()?;
+            let layers = model.layers.iter().map(|l| g.layer(l)).collect::<Result<Vec<_>, _>>()?;
             let mtp = match mtp {
                 Some((m, mtp_files)) => {
                     // The sidecar's shards index its own files.
@@ -494,11 +469,7 @@ impl<T: Redeem> Redeem for Vec<T> {
 impl<A: Redeem, B: Redeem, C: Redeem> Redeem for (A, B, C) {
     type Output = (A::Output, B::Output, C::Output);
     fn redeem(self, loaded: &Loaded) -> Self::Output {
-        (
-            self.0.redeem(loaded),
-            self.1.redeem(loaded),
-            self.2.redeem(loaded),
-        )
+        (self.0.redeem(loaded), self.1.redeem(loaded), self.2.redeem(loaded))
     }
 }
 
@@ -530,18 +501,9 @@ impl<'s> Uploader<'s> {
             up: self,
         };
         let slots = queue(&mut group)?;
-        let Group {
-            loader,
-            sources,
-            queued,
-            ..
-        } = group;
-        let loaded = loader
-            .finish()
-            .map_err(|e| format!("weight upload failed: {e}"))?;
-        let sources = sources
-            .finish()
-            .map_err(|e| format!("weight upload failed: {e}"))?;
+        let Group { loader, sources, queued, .. } = group;
+        let loaded = loader.finish().map_err(|e| format!("weight upload failed: {e}"))?;
+        let sources = sources.finish().map_err(|e| format!("weight upload failed: {e}"))?;
         let loaded = self.convert(queued, loaded, sources)?;
         Ok(Finished { slots, loaded })
     }
@@ -560,22 +522,14 @@ impl<'s> Uploader<'s> {
         sources: LoadedWeights,
     ) -> Result<Loaded, String> {
         let error = |e: gufo_hip::HipError| format!("weight conversion failed: {e}");
-        let mut out = Loaded {
-            matrices: Vec::new(),
-            vectors: Vec::new(),
-            splits: Vec::new(),
-        };
+        let mut out = Loaded { matrices: Vec::new(), vectors: Vec::new(), splits: Vec::new() };
         for q in queued {
             let (mut matrix, mut vector, mut split) = (None, None, None);
             match q {
                 Queued::Matrix(pending, format, rows, cols, experts) => {
                     let tensor = loaded.get(pending);
-                    matrix = Some(Matrix::quant(
-                        QuantTensor::new(tensor, format),
-                        rows,
-                        cols,
-                        experts,
-                    ));
+                    matrix =
+                        Some(Matrix::quant(QuantTensor::new(tensor, format), rows, cols, experts));
                 }
                 Queued::Vector(pending) => vector = Some(loaded.get(pending)),
                 Queued::Narrow(pending, rows, cols) => {
@@ -600,10 +554,8 @@ impl<'s> Uploader<'s> {
                 Queued::Expand(pending, rows, cols, experts) => {
                     let source = sources.get(pending);
                     let count = (rows * cols * experts) as usize;
-                    let mut values = self
-                        .stream
-                        .alloc_persistent::<u8>(count * 4 + TAIL)
-                        .map_err(error)?;
+                    let mut values =
+                        self.stream.alloc_persistent::<u8>(count * 4 + TAIL).map_err(error)?;
                     let target = values
                         .slice_mut(0..count * 4)
                         .cast::<f32>()
@@ -634,10 +586,8 @@ impl<'s> Uploader<'s> {
                         .ok_or_else(|| format!("{} lies outside its file", t.name))?;
                     let mut host = vec![0f32; count];
                     widen_bf16(encoded, &mut host);
-                    let mut values = self
-                        .stream
-                        .alloc_persistent::<u8>(count * 4 + TAIL)
-                        .map_err(error)?;
+                    let mut values =
+                        self.stream.alloc_persistent::<u8>(count * 4 + TAIL).map_err(error)?;
                     let target = values
                         .slice_mut(0..count * 4)
                         .cast::<f32>()
@@ -664,10 +614,8 @@ impl<'s> Uploader<'s> {
                     let part_bytes = row_bytes * rows;
                     let mut halves = Vec::with_capacity(2);
                     for part in 0..2 {
-                        let mut buffer = self
-                            .stream
-                            .alloc_persistent::<u8>(part_bytes + TAIL)
-                            .map_err(error)?;
+                        let mut buffer =
+                            self.stream.alloc_persistent::<u8>(part_bytes + TAIL).map_err(error)?;
                         self.stream
                             .copy_2d(
                                 combined.slice(part * row_bytes..t.bytes),
@@ -718,28 +666,15 @@ impl<'s> Uploader<'s> {
     ) -> Result<Matrix, String> {
         let error = |e: gufo_hip::HipError| format!("weight conversion failed: {e}");
         let count = (rows * cols) as usize;
-        let mut half = self
-            .stream
-            .alloc_persistent::<u8>(count * 2 + TAIL)
-            .map_err(error)?;
-        let target = half
-            .slice_mut(0..count * 2)
-            .cast::<F16>()
-            .ok_or("misaligned F16 stack")?;
+        let mut half = self.stream.alloc_persistent::<u8>(count * 2 + TAIL).map_err(error)?;
+        let target = half.slice_mut(0..count * 2).cast::<F16>().ok_or("misaligned F16 stack")?;
         k::narrow_f16(self.stream, source, target, count)
             .map_err(|e| format!("weight conversion failed: {e}"))?;
-        self.stream
-            .fill_bytes(half.slice_mut(count * 2..count * 2 + TAIL), 0)
-            .map_err(error)?;
+        self.stream.fill_bytes(half.slice_mut(count * 2..count * 2 + TAIL), 0).map_err(error)?;
         let tensor = half.freeze(self.stream).map_err(error)?;
         self.resident_bytes += count * 2 + TAIL;
         self.max_half_cols = self.max_half_cols.max(cols as usize);
-        Ok(Matrix::quant(
-            QuantTensor::new(tensor, GgmlType::F16),
-            rows,
-            cols,
-            1,
-        ))
+        Ok(Matrix::quant(QuantTensor::new(tensor, GgmlType::F16), rows, cols, 1))
     }
 }
 
@@ -809,27 +744,19 @@ impl Redeem for LayerSlots {
     type Output = Layer;
     fn redeem(self, d: &Loaded) -> Layer {
         let block = match self.block {
-            BlockSlots::Linear {
-                ssm_in,
-                qkv,
-                gate,
-                conv1d,
-                alpha_beta,
-                dt,
-                a,
-                norm,
-                out,
-            } => Block::Linear(Linear {
-                ssm_in: ssm_in.redeem(d),
-                qkv: qkv.redeem(d),
-                gate: gate.redeem(d),
-                conv1d: conv1d.redeem(d),
-                alpha_beta: alpha_beta.redeem(d),
-                dt: dt.redeem(d),
-                a: a.redeem(d),
-                norm: norm.redeem(d),
-                out: out.redeem(d),
-            }),
+            BlockSlots::Linear { ssm_in, qkv, gate, conv1d, alpha_beta, dt, a, norm, out } => {
+                Block::Linear(Linear {
+                    ssm_in: ssm_in.redeem(d),
+                    qkv: qkv.redeem(d),
+                    gate: gate.redeem(d),
+                    conv1d: conv1d.redeem(d),
+                    alpha_beta: alpha_beta.redeem(d),
+                    dt: dt.redeem(d),
+                    a: a.redeem(d),
+                    norm: norm.redeem(d),
+                    out: out.redeem(d),
+                })
+            }
             BlockSlots::Attention {
                 qkv,
                 q,
@@ -922,9 +849,7 @@ impl Group<'_, '_> {
         if t.ty == GgmlType::Q8_0 && t.experts == 1 {
             self.up.max_q8_cols = self.up.max_q8_cols.max(t.cols as usize);
         }
-        Ok(Slot(self.push(Queued::Matrix(
-            pending, t.ty, t.rows, t.cols, t.experts,
-        ))))
+        Ok(Slot(self.push(Queued::Matrix(pending, t.ty, t.rows, t.cols, t.experts))))
     }
 
     /// A narrow projection the quantized tier does not cover (the
@@ -951,18 +876,14 @@ impl Group<'_, '_> {
         if t.experts == 1 {
             self.up.max_q8_cols = self.up.max_q8_cols.max(t.cols as usize);
         }
-        Ok(Slot(
-            self.push(Queued::Expand(pending, t.rows, t.cols, t.experts)),
-        ))
+        Ok(Slot(self.push(Queued::Expand(pending, t.rows, t.cols, t.experts))))
     }
 
     /// An F32 vector (norms, biases, convolution taps).
     fn vector(&mut self, t: &TensorRef) -> Result<VectorSlot, String> {
         let file = Arc::clone(self.file(t)?);
-        let pending = self
-            .loader
-            .add::<f32>(&file, t.offset, t.bytes / 4)
-            .map_err(|e| Self::fail(t, e))?;
+        let pending =
+            self.loader.add::<f32>(&file, t.offset, t.bytes / 4).map_err(|e| Self::fail(t, e))?;
         // Counted like the C++ upload, which pads every tensor.
         self.up.resident_bytes += t.bytes + TAIL;
         Ok(VectorSlot(self.push(Queued::Vector(pending))))
@@ -980,15 +901,10 @@ impl Group<'_, '_> {
         {
             return Err("stacked upload needs F32 or Q8_0 tensors of one shape".into());
         }
-        let files: Vec<Arc<MappedFile>> = parts
-            .iter()
-            .map(|t| self.file(t).map(Arc::clone))
-            .collect::<Result<_, _>>()?;
-        let ranges: Vec<_> = parts
-            .iter()
-            .zip(&files)
-            .map(|(t, f)| (f, t.offset, t.bytes))
-            .collect();
+        let files: Vec<Arc<MappedFile>> =
+            parts.iter().map(|t| self.file(t).map(Arc::clone)).collect::<Result<_, _>>()?;
+        let ranges: Vec<_> =
+            parts.iter().zip(&files).map(|(t, f)| (f, t.offset, t.bytes)).collect();
         let rows: u64 = parts.iter().map(|t| t.rows).sum();
         let bytes: usize = parts.iter().map(|t| t.bytes).sum();
         let fail = |e| format!("upload failed for {}: {e}", first.name);
@@ -1001,9 +917,7 @@ impl Group<'_, '_> {
             let pending = self.loader.add_parts::<u8>(&ranges, TAIL).map_err(fail)?;
             self.up.resident_bytes += bytes + TAIL;
             self.up.max_q8_cols = self.up.max_q8_cols.max(first.cols as usize);
-            return Ok(Slot(
-                self.push(Queued::Matrix(pending, ty, rows, first.cols, 1)),
-            ));
+            return Ok(Slot(self.push(Queued::Matrix(pending, ty, rows, first.cols, 1))));
         }
         // The F32 source lives only until it is narrowed.
         let pending = self.sources.add_parts::<f32>(&ranges, 0).map_err(fail)?;
@@ -1034,20 +948,14 @@ impl Group<'_, '_> {
         // Projections of one input share one Q8_0 GEMV where the formats
         // allow; otherwise they stay separate.
         let stackable = |parts: &[&TensorRef]| {
-            parts
-                .iter()
-                .all(|t| t.ty == GgmlType::Q8_0 && t.cols == parts[0].cols)
+            parts.iter().all(|t| t.ty == GgmlType::Q8_0 && t.cols == parts[0].cols)
         };
         let block = match &l.mixer {
             MixerKind::Linear(s) => {
                 let (ssm_in, qkv, gate) = if stackable(&[&s.qkv, &s.gate]) {
                     (Some(self.stack(&[&s.qkv, &s.gate], false)?), None, None)
                 } else {
-                    (
-                        None,
-                        Some(self.matrix(&s.qkv)?),
-                        Some(self.matrix(&s.gate)?),
-                    )
+                    (None, Some(self.matrix(&s.qkv)?), Some(self.matrix(&s.gate)?))
                 };
                 BlockSlots::Linear {
                     ssm_in,
@@ -1063,12 +971,7 @@ impl Group<'_, '_> {
             }
             MixerKind::Attention(a) => {
                 let (qkv, q, k, v) = if stackable(&[&a.q, &a.k, &a.v]) {
-                    (
-                        Some(self.stack(&[&a.q, &a.k, &a.v], false)?),
-                        None,
-                        None,
-                        None,
-                    )
+                    (Some(self.stack(&[&a.q, &a.k, &a.v], false)?), None, None, None)
                 } else {
                     (
                         None,
@@ -1122,14 +1025,7 @@ impl Group<'_, '_> {
             }),
             None => None,
         };
-        Ok(LayerSlots {
-            hc_attn,
-            hc_ffn,
-            block,
-            ple,
-            moe,
-            nextn,
-        })
+        Ok(LayerSlots { hc_attn, hc_ffn, block, ple, moe, nextn })
     }
 }
 
@@ -1141,9 +1037,7 @@ mod tests {
     /// halves they are, signs, subnormals and non-finite values included.
     #[test]
     fn bf16_widening_is_exact() {
-        let halves: [u16; 8] = [
-            0x0000, 0x8000, 0x3F80, 0xC2F7, 0x0001, 0x807F, 0x7F80, 0xFFC1,
-        ];
+        let halves: [u16; 8] = [0x0000, 0x8000, 0x3F80, 0xC2F7, 0x0001, 0x807F, 0x7F80, 0xFFC1];
         let bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
         let mut widened = [0f32; 8];
         widen_bf16(&bytes, &mut widened);

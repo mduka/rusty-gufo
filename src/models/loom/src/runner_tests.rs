@@ -97,15 +97,10 @@ impl Fixture {
     /// Prepares and prefills `request` on `state`.
     fn start(&self, state: &mut LoomState<FakeEmbed>, request: &ChatRequest) {
         let prepared = self.runner.prepare_prompt(request).unwrap().unwrap();
-        self.runner
-            .set_prompt_context(state, prepared.context.as_ref())
-            .unwrap();
+        self.runner.set_prompt_context(state, prepared.context.as_ref()).unwrap();
         let mut offset = 0;
         loop {
-            let step = self
-                .runner
-                .prefill(state, &prepared.tokens, offset, 64)
-                .unwrap();
+            let step = self.runner.prefill(state, &prepared.tokens, offset, 64).unwrap();
             offset += step.consumed_tokens;
             if step.decode_ready {
                 break;
@@ -135,19 +130,13 @@ impl Fixture {
                     max_tokens: max_tokens - n,
                     sampler: &mut sampler,
                 }];
-                self.runner
-                    .decode_batch(&mut decodes)
-                    .unwrap()
-                    .pop()
-                    .unwrap()
-                    .unwrap()
+                self.runner.decode_batch(&mut decodes).unwrap().pop().unwrap().unwrap()
             };
             for selection in &step.selections {
                 sampler.accept(selection.token).unwrap();
                 run.tokens.push(selection.token);
                 run.logprobs.push(selection.logprobs.clone());
-                run.text
-                    .push_str(&String::from_utf8_lossy(&selection.piece));
+                run.text.push_str(&String::from_utf8_lossy(&selection.piece));
                 n += 1;
             }
             run.stopped = step.stop;
@@ -207,10 +196,7 @@ fn the_device_path_is_unchanged_without_a_host_need() {
 fn logprobs_come_from_the_host_path() {
     let runtime = runtime(Arc::new(peak));
     let f = Fixture::new(&runtime, true, 2, Some(QWEN_CHAT));
-    let config = SamplingConfig {
-        logprobs: Some(3),
-        ..greedy()
-    };
+    let config = SamplingConfig { logprobs: Some(3), ..greedy() };
     let run = f.generate(0, config, 6, &default_request());
     assert_eq!(run.tokens.len(), 6);
     assert!(run.epochs_host >= 5, "host tokens used");
@@ -218,10 +204,7 @@ fn logprobs_come_from_the_host_path() {
         let logprobs = logprobs.as_ref().expect("logprobs present");
         assert_eq!(logprobs.selected.token, *token);
         assert_eq!(logprobs.top.len(), 3);
-        assert_eq!(
-            logprobs.top[0].token, logprobs.selected.token,
-            "greedy is top-1"
-        );
+        assert_eq!(logprobs.top[0].token, logprobs.selected.token, "greedy is top-1");
         assert!(logprobs.selected.logprob <= 0.0);
         assert!(logprobs.top[0].logprob >= logprobs.top[1].logprob);
         assert!(logprobs.top[1].logprob >= logprobs.top[2].logprob);
@@ -244,19 +227,11 @@ fn the_host_applies_penalties() {
     let f = Fixture::new(&runtime, true, 2, Some(QWEN_CHAT));
     let device = f.generate(0, greedy(), 6, &default_request());
     assert!(device.tokens.iter().all(|&t| t == u32::from(b'A')));
-    let config = SamplingConfig {
-        repeat_penalty: 2.0,
-        repeat_last_n: 64,
-        ..greedy()
-    };
+    let config = SamplingConfig { repeat_penalty: 2.0, repeat_last_n: 64, ..greedy() };
     let host = f.generate(0, config, 6, &default_request());
     assert_eq!(host.tokens.len(), 6);
     assert_eq!(host.tokens[0], u32::from(b'A'));
-    assert_eq!(
-        host.tokens[1],
-        u32::from(b'B'),
-        "the penalty moves the second token"
-    );
+    assert_eq!(host.tokens[1], u32::from(b'B'), "the penalty moves the second token");
     assert!(host.epochs_host >= 5);
 }
 
@@ -268,19 +243,10 @@ fn min_p_drops_unlikely_tokens() {
         out[EOS as usize] = -50.0;
     }));
     let f = Fixture::new(&runtime, true, 2, Some(QWEN_CHAT));
-    let config = SamplingConfig {
-        temperature: 1.5,
-        min_p: 0.5,
-        seed: 11,
-        ..greedy()
-    };
+    let config = SamplingConfig { temperature: 1.5, min_p: 0.5, seed: 11, ..greedy() };
     let run = f.generate(0, config.clone(), 12, &default_request());
     assert!(run.tokens.iter().all(|&t| t == u32::from(b'A')));
-    let loose = SamplingConfig {
-        min_p: 0.0,
-        logprobs: Some(1),
-        ..config
-    };
+    let loose = SamplingConfig { min_p: 0.0, logprobs: Some(1), ..config };
     let run = f.generate(0, loose, 40, &default_request());
     assert!(run.tokens.iter().any(|&t| t != u32::from(b'A')));
 }
@@ -289,21 +255,11 @@ fn min_p_drops_unlikely_tokens() {
 fn seeded_host_sampling_is_deterministic() {
     let runtime = runtime(Arc::new(peak));
     let f = Fixture::new(&runtime, true, 2, Some(QWEN_CHAT));
-    let config = SamplingConfig {
-        temperature: 2.0,
-        seed: 5,
-        logprobs: Some(1),
-        ..greedy()
-    };
+    let config = SamplingConfig { temperature: 2.0, seed: 5, logprobs: Some(1), ..greedy() };
     let a = f.generate(0, config.clone(), 16, &default_request());
     let b = f.generate(0, config.clone(), 16, &default_request());
     assert_eq!(a.tokens, b.tokens);
-    let c = f.generate(
-        0,
-        SamplingConfig { seed: 6, ..config },
-        16,
-        &default_request(),
-    );
+    let c = f.generate(0, SamplingConfig { seed: 6, ..config }, 16, &default_request());
     assert_ne!(a.tokens, c.tokens);
 }
 
@@ -320,25 +276,15 @@ fn json_schemas_are_enforced_from_the_logits() {
     )
     .unwrap();
     let grammar = JsonConstraint::compile(&schema, true).unwrap();
-    let config = SamplingConfig {
-        constraint: Some(f.bind(grammar.clone())),
-        ..greedy()
-    };
+    let config = SamplingConfig { constraint: Some(f.bind(grammar.clone())), ..greedy() };
     let run = f.generate(0, config, 200, &default_request());
-    assert!(
-        run.stopped,
-        "the grammar completes and EOS ends: {}",
-        run.text
-    );
+    assert!(run.stopped, "the grammar completes and EOS ends: {}", run.text);
     let parsed = json::parse_str(&run.text).expect("output parses as JSON");
     assert!(parsed.contains("city") && parsed.contains("n"));
     assert!(run.epochs_host > 0);
     // Without logits the same request is served unconstrained.
     let g = Fixture::new(&runtime, false, 2, Some(QWEN_CHAT));
-    let config = SamplingConfig {
-        constraint: Some(g.bind(grammar)),
-        ..greedy()
-    };
+    let config = SamplingConfig { constraint: Some(g.bind(grammar)), ..greedy() };
     let plain = g.generate(0, config, 12, &default_request());
     assert_eq!(plain.epochs_host, 0, "device only without logits");
 }
@@ -373,9 +319,8 @@ fn weather_grammar(syntax: Option<&ToolSyntax>, required: bool) -> Arc<JsonConst
             )
         }
         None => {
-            let arguments = JsonConstraint::tool_parameters(&params, true, ToolFormat::Json)
-                .unwrap()
-                .unwrap();
+            let arguments =
+                JsonConstraint::tool_parameters(&params, true, ToolFormat::Json).unwrap().unwrap();
             JsonConstraint::with_tools(
                 None,
                 vec![("get_weather".into(), arguments)],
@@ -390,10 +335,9 @@ fn weather_grammar(syntax: Option<&ToolSyntax>, required: bool) -> Arc<JsonConst
 
 #[test]
 fn a_required_tool_call_is_forced_in_the_native_syntax() {
-    for (chat, call) in [
-        (HERMES_CHAT, "\"name\": \"get_weather\""),
-        (QWEN_CHAT, "<function=get_weather>"),
-    ] {
+    for (chat, call) in
+        [(HERMES_CHAT, "\"name\": \"get_weather\""), (QWEN_CHAT, "<function=get_weather>")]
+    {
         let runtime = runtime(Arc::new(peak));
         let f = Fixture::new(&runtime, true, 2, Some(chat));
         let syntax = f
@@ -419,10 +363,7 @@ fn a_required_tool_call_is_forced_in_the_native_syntax() {
 fn automatic_tools_sample_on_the_device_until_the_call_starts() {
     let runtime = runtime(Arc::new(peak));
     let f = Fixture::new(&runtime, true, 2, Some(HERMES_CHAT));
-    let syntax = f
-        .runner
-        .tool_grammar_syntax(&ChatRequest::default())
-        .unwrap();
+    let syntax = f.runner.tool_grammar_syntax(&ChatRequest::default()).unwrap();
     let config = SamplingConfig {
         constraint: Some(f.bind(weather_grammar(Some(&syntax), false))),
         ..greedy()
@@ -444,10 +385,7 @@ fn automatic_tools_sample_on_the_device_until_the_call_starts() {
     let run = f.generate(0, config, 60, &request);
     assert!(run.text.starts_with("ok <tool_call>"), "{}", run.text);
     assert!(run.epochs_device >= 1, "device epochs before the call");
-    assert!(
-        run.epochs_host >= 1,
-        "host epochs once the grammar restricts"
-    );
+    assert!(run.epochs_host >= 1, "host epochs once the grammar restricts");
     // After the marker the grammar owns the output: a name and arguments.
     assert!(run.text.contains("\"name\""), "{}", run.text);
 }
@@ -458,31 +396,20 @@ fn a_package_without_a_dialect_keeps_tool_grammars_off() {
     // No llm_config.json.
     let f = Fixture::new(&runtime, true, 2, None);
     assert!(!f.runner.native_tool_grammar());
-    assert!(
-        f.runner
-            .tool_grammar_syntax(&ChatRequest::default())
-            .is_none()
-    );
-    let config = SamplingConfig {
-        constraint: Some(f.bind(weather_grammar(None, true))),
-        ..greedy()
-    };
+    assert!(f.runner.tool_grammar_syntax(&ChatRequest::default()).is_none());
+    let config =
+        SamplingConfig { constraint: Some(f.bind(weather_grammar(None, true))), ..greedy() };
     let request = weather_request(ToolChoice::Required);
     let run = f.generate(0, config, 10, &request);
     assert_eq!(run.epochs_host, 0, "unconstrained: the device serves it");
     // The same package still honours logprobs on a tools request.
-    let config = SamplingConfig {
-        logprobs: Some(2),
-        ..greedy()
-    };
+    let config = SamplingConfig { logprobs: Some(2), ..greedy() };
     assert!(f.generate(0, config, 4, &request).epochs_host > 0);
     // A reasoning close that is not </think> turns every grammar off.
     let runtime = runtime_with_close(Arc::new(peak), "<|end|>");
     let g = Fixture::new(&runtime, true, 2, None);
-    let config = SamplingConfig {
-        constraint: Some(g.bind(JsonConstraint::object().unwrap())),
-        ..greedy()
-    };
+    let config =
+        SamplingConfig { constraint: Some(g.bind(JsonConstraint::object().unwrap())), ..greedy() };
     assert_eq!(g.generate(0, config, 6, &default_request()).epochs_host, 0);
 }
 
@@ -500,10 +427,7 @@ fn hosted_and_device_rows_share_one_batch() {
     let mut samplers = Vec::new();
     for (row, state) in states.iter_mut().enumerate() {
         f.start(state, &default_request());
-        let config = SamplingConfig {
-            logprobs: (row == 0).then_some(2),
-            ..greedy()
-        };
+        let config = SamplingConfig { logprobs: (row == 0).then_some(2), ..greedy() };
         samplers.push(SamplerState::new(config, &[]).unwrap());
     }
     let mut tokens = [Vec::new(), Vec::new()];
@@ -512,16 +436,8 @@ fn hosted_and_device_rows_share_one_batch() {
         let (p0, p1) = samplers.split_at_mut(1);
         let steps = {
             let mut decodes = [
-                TextRunnerDecode {
-                    state: s0,
-                    max_tokens: 1,
-                    sampler: &mut p0[0],
-                },
-                TextRunnerDecode {
-                    state: s1,
-                    max_tokens: 1,
-                    sampler: &mut p1[0],
-                },
+                TextRunnerDecode { state: s0, max_tokens: 1, sampler: &mut p0[0] },
+                TextRunnerDecode { state: s1, max_tokens: 1, sampler: &mut p1[0] },
             ];
             f.runner.decode_batch(&mut decodes).unwrap()
         };
@@ -529,11 +445,7 @@ fn hosted_and_device_rows_share_one_batch() {
             for selection in step.unwrap().selections {
                 samplers[i].accept(selection.token).unwrap();
                 tokens[i].push(selection.token);
-                assert_eq!(
-                    selection.logprobs.is_some(),
-                    i == 0,
-                    "logprobs only when hosted"
-                );
+                assert_eq!(selection.logprobs.is_some(), i == 0, "logprobs only when hosted");
             }
         }
     }
@@ -545,10 +457,7 @@ fn hosted_and_device_rows_share_one_batch() {
 fn select_and_advance_match_the_batch() {
     let runtime = runtime(Arc::new(peak));
     let f = Fixture::new(&runtime, true, 2, Some(QWEN_CHAT));
-    let config = SamplingConfig {
-        logprobs: Some(2),
-        ..greedy()
-    };
+    let config = SamplingConfig { logprobs: Some(2), ..greedy() };
     let batch = f.generate(0, config.clone(), 6, &default_request());
     let mut state = f.state(0);
     f.start(&mut state, &default_request());
@@ -572,14 +481,8 @@ fn the_reasoning_close_comes_from_the_template() {
     let close = f.runner.model().lock().close_tokens.clone();
     assert_eq!(close, b"</think>".map(i32::from));
     // The fake's prompt never ends inside reasoning.
-    assert_eq!(
-        f.runner.initial_output_state(&default_request()),
-        InitialOutputState::Auto
-    );
-    let markers = f
-        .runner
-        .reasoning_grammar_markers(&default_request())
-        .unwrap();
+    assert_eq!(f.runner.initial_output_state(&default_request()), InitialOutputState::Auto);
+    let markers = f.runner.reasoning_grammar_markers(&default_request()).unwrap();
     assert_eq!((markers.start, markers.end), ("<think>\n", "</think>"));
 }
 
@@ -692,18 +595,9 @@ fn dialects_follow_the_package() {
         // model that would write something else. After its first bytes the
         // script follows the template's call, so the run ends exactly when
         // the grammar says the call is complete.
-        let config = SamplingConfig {
-            constraint: Some(f.bind(grammar.clone())),
-            ..greedy()
-        };
+        let config = SamplingConfig { constraint: Some(f.bind(grammar.clone())), ..greedy() };
         let request = weather_request(ToolChoice::Required);
-        let base = f
-            .runner
-            .prepare_prompt(&request)
-            .unwrap()
-            .unwrap()
-            .tokens
-            .len() as i32;
+        let base = f.runner.prepare_prompt(&request).unwrap().unwrap().tokens.len() as i32;
         let example_bytes = example.as_bytes().to_vec();
         runtime.state().script = Arc::new(move |last, position, out: &mut [f32]| {
             peak(last, position, out);
@@ -716,16 +610,8 @@ fn dialects_follow_the_package() {
             }
         });
         let run = f.generate(0, config, 400, &request);
-        assert!(
-            run.text.contains(open),
-            "{format}: writes the call: {}",
-            run.text
-        );
-        assert!(
-            accepts(&grammar, &run.text),
-            "{format}: complete: {}",
-            run.text
-        );
+        assert!(run.text.contains(open), "{format}: writes the call: {}", run.text);
+        assert!(accepts(&grammar, &run.text), "{format}: complete: {}", run.text);
         assert!(run.stopped, "{format}: ends at the stop token");
         // Reasoning markers of the grammar are the model's own.
         let markers = f.runner.reasoning_grammar_markers(&request).unwrap();
@@ -736,16 +622,10 @@ fn dialects_follow_the_package() {
             "harmony" => {
                 assert_eq!(markers.start, "<|channel|>analysis<|message|>");
                 assert_eq!(markers.end, "<|end|><|start|>assistant");
-                assert_eq!(
-                    formatted.end,
-                    "<|end|><|start|>assistant<|channel|>final<|message|>"
-                );
+                assert_eq!(formatted.end, "<|end|><|start|>assistant<|channel|>final<|message|>");
             }
             "gemma4" => {
-                assert_eq!(
-                    (markers.start, markers.end),
-                    ("<|channel>thought\n", "<channel|>")
-                );
+                assert_eq!((markers.start, markers.end), ("<|channel>thought\n", "<channel|>"));
             }
             "pythonic" => assert_eq!((markers.start, markers.end), ("<think>", "</think>")),
             "atem" => {
@@ -771,15 +651,9 @@ fn dialects_follow_the_package() {
             r#"{"call_format":"none","think_open":"<think>","think_end":"</think>","thinking":"toggle"}"#,
         ),
     );
-    assert!(
-        f.runner
-            .tool_grammar_syntax(&ChatRequest::default())
-            .is_none()
-    );
-    let config = SamplingConfig {
-        constraint: Some(f.bind(JsonConstraint::object().unwrap())),
-        ..greedy()
-    };
+    assert!(f.runner.tool_grammar_syntax(&ChatRequest::default()).is_none());
+    let config =
+        SamplingConfig { constraint: Some(f.bind(JsonConstraint::object().unwrap())), ..greedy() };
     let tools = f.generate(0, config.clone(), 6, &weather_request(ToolChoice::Auto));
     assert_eq!(tools.epochs_host, 0, "tools requests run on the device");
     assert!(f.generate(0, config, 6, &default_request()).epochs_host > 0);
@@ -853,11 +727,7 @@ fn dialect_grammars_accept_the_templates_own_rendering() {
         )
         .unwrap()
         .unwrap();
-        assert!(
-            accepts(&grammar, rendered),
-            "{}: {rendered}",
-            dialect.call_format
-        );
+        assert!(accepts(&grammar, rendered), "{}: {rendered}", dialect.call_format);
     }
 }
 
@@ -883,23 +753,17 @@ fn dialect_parallel_calls_and_edges() {
                 JsonConstraint::tool_parameters_syntax(&none, false, syntax).unwrap(),
             ),
         ];
-        JsonConstraint::with_tools_syntax(None, tools, required, parallel, syntax)
-            .unwrap()
-            .unwrap()
+        JsonConstraint::with_tools_syntax(None, tools, required, parallel, syntax).unwrap().unwrap()
     };
     let py = native_dialect_of(&json::parse_str(r#"{"call_format":"pythonic"}"#).unwrap())
         .tools
         .unwrap();
-    let atem = native_dialect_of(&json::parse_str(r#"{"call_format":"atem"}"#).unwrap())
-        .tools
-        .unwrap();
+    let atem =
+        native_dialect_of(&json::parse_str(r#"{"call_format":"atem"}"#).unwrap()).tools.unwrap();
     let list = |calls: &str| format!("<|tool_call_start|>[{calls}]<|tool_call_end|>");
     let one = build(&py, false, true);
     let many = build(&py, true, true);
-    assert!(accepts(
-        &many,
-        &list("get_weather(city='Paris'), get_time()")
-    ));
+    assert!(accepts(&many, &list("get_weather(city='Paris'), get_time()")));
     assert!(accepts(
         &many,
         &list("get_time(), get_weather(city='A', days=2, unit='c'), get_time()")
@@ -907,10 +771,7 @@ fn dialect_parallel_calls_and_edges() {
     assert!(accepts(&many, &list("get_weather(city='Paris')")));
     assert!(accepts(&many, &list("get_time()")));
     assert!(accepts(&many, &list("get_weather(city=\"it's\")")));
-    assert!(!accepts(
-        &one,
-        &list("get_weather(city='Paris'), get_time()")
-    ));
+    assert!(!accepts(&one, &list("get_weather(city='Paris'), get_time()")));
     assert!(accepts(&one, &list("get_weather(city='Paris')")));
     for rejected in [
         list("get_weather(days=2)"),
@@ -953,10 +814,7 @@ fn dialect_parallel_calls_and_edges() {
     assert!(JsonConstraint::tool_parameters_syntax(&odd, true, &py).is_err());
     let open = JsonConstraint::with_tools_syntax(
         None,
-        vec![(
-            "f".into(),
-            JsonConstraint::tool_parameters_syntax(&odd, false, &py).unwrap(),
-        )],
+        vec![("f".into(), JsonConstraint::tool_parameters_syntax(&odd, false, &py).unwrap())],
         true,
         false,
         &py,
@@ -979,10 +837,7 @@ fn dialect_parallel_calls_and_edges() {
     assert!(accepts(&many, &weather));
     assert!(accepts(&many, time));
     assert!(accepts(&many, &format!("{weather}{next}{time}")));
-    assert!(accepts(
-        &many,
-        &format!("{time}{next}{weather}{next}{time}")
-    ));
+    assert!(accepts(&many, &format!("{time}{next}{weather}{next}{time}")));
     assert!(!accepts(&one, &format!("{weather}{next}{time}")));
     assert!(!accepts(&many, &format!("{weather}{time}")));
     assert!(!accepts(
@@ -990,10 +845,7 @@ fn dialect_parallel_calls_and_edges() {
         " to=get_time<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n</atem:invoke>\n</atem:function_calls>"
     ));
     assert!(!accepts(&many, " to=user<|message|>Hello"));
-    assert!(!accepts(
-        &many,
-        &format!("{head}</atem:invoke>\n</atem:function_calls>")
-    ));
+    assert!(!accepts(&many, &format!("{head}</atem:invoke>\n</atem:function_calls>")));
     assert!(!accepts(
         &many,
         &format!(
@@ -1012,10 +864,7 @@ fn dialect_parallel_calls_and_edges() {
             r#"{"call_format":"atem","think_open":"<|start|>assistant to=self<|message|>","think_end":"<|start|>assistant to=user<|message|>","thinking":"always"}"#,
         ),
     );
-    let config = SamplingConfig {
-        constraint: Some(f.bind(build(&atem, true, false))),
-        ..greedy()
-    };
+    let config = SamplingConfig { constraint: Some(f.bind(build(&atem, true, false))), ..greedy() };
     let mut request = weather_request(ToolChoice::Auto);
     assert_eq!(
         f.generate(0, config, 6, &request).epochs_host,
@@ -1023,10 +872,7 @@ fn dialect_parallel_calls_and_edges() {
         "atem: automatic tool use runs on the device"
     );
     request.tool_choice = ToolChoice::Required;
-    let config = SamplingConfig {
-        constraint: Some(f.bind(build(&atem, true, true))),
-        ..greedy()
-    };
+    let config = SamplingConfig { constraint: Some(f.bind(build(&atem, true, true))), ..greedy() };
     assert!(
         f.generate(0, config, 6, &request).epochs_host > 0,
         "atem: a required call is constrained"

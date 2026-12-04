@@ -12,10 +12,7 @@ use gufo_gemma4::config::Config;
 use gufo_gemma4::weights::{DraftWeights, GgufShard, ModelWeights};
 
 fn meta(entries: &[(&str, Meta)]) -> Metadata {
-    entries
-        .iter()
-        .map(|(key, value)| ((*key).to_owned(), value.clone()))
-        .collect()
+    entries.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect()
 }
 
 /// A two-layer miniature of the 31B layout: one sliding and one global
@@ -30,14 +27,8 @@ fn target_metadata() -> Metadata {
         (&format!("{p}embedding_length"), Meta::U32(64)),
         (&format!("{p}feed_forward_length"), Meta::U32(128)),
         (&format!("{p}attention.head_count"), Meta::U32(4)),
-        (
-            &format!("{p}attention.head_count_kv"),
-            Meta::I32Array(vec![2, 1]),
-        ),
-        (
-            &format!("{p}attention.sliding_window_pattern"),
-            Meta::BoolArray(vec![true, false]),
-        ),
+        (&format!("{p}attention.head_count_kv"), Meta::I32Array(vec![2, 1])),
+        (&format!("{p}attention.sliding_window_pattern"), Meta::BoolArray(vec![true, false])),
         (&format!("{p}attention.key_length"), Meta::U32(128)),
         (&format!("{p}attention.value_length"), Meta::U32(128)),
         (&format!("{p}attention.key_length_swa"), Meta::U32(64)),
@@ -47,16 +38,10 @@ fn target_metadata() -> Metadata {
         (&format!("{p}rope.freq_base"), Meta::F32(1_000_000.0)),
         (&format!("{p}rope.freq_base_swa"), Meta::F32(10_000.0)),
         (&format!("{p}attention.sliding_window"), Meta::U32(16)),
-        (
-            &format!("{p}attention.layer_norm_rms_epsilon"),
-            Meta::F32(1e-6),
-        ),
+        (&format!("{p}attention.layer_norm_rms_epsilon"), Meta::F32(1e-6)),
         (&format!("{p}final_logit_softcapping"), Meta::F32(30.0)),
         (&format!("{p}attention.shared_kv_layers"), Meta::U32(0)),
-        (
-            &format!("{p}embedding_length_per_layer_input"),
-            Meta::U32(0),
-        ),
+        (&format!("{p}embedding_length_per_layer_input"), Meta::U32(0)),
     ])
 }
 
@@ -69,14 +54,8 @@ fn draft_metadata() -> Metadata {
         (&format!("{p}embedding_length"), Meta::U32(32)),
         (&format!("{p}feed_forward_length"), Meta::U32(64)),
         (&format!("{p}attention.head_count"), Meta::U32(4)),
-        (
-            &format!("{p}attention.head_count_kv"),
-            Meta::I32Array(vec![2, 1]),
-        ),
-        (
-            &format!("{p}attention.sliding_window_pattern"),
-            Meta::BoolArray(vec![true, false]),
-        ),
+        (&format!("{p}attention.head_count_kv"), Meta::I32Array(vec![2, 1])),
+        (&format!("{p}attention.sliding_window_pattern"), Meta::BoolArray(vec![true, false])),
         (&format!("{p}attention.key_length"), Meta::U32(128)),
         (&format!("{p}attention.value_length"), Meta::U32(128)),
         (&format!("{p}attention.key_length_swa"), Meta::U32(64)),
@@ -86,10 +65,7 @@ fn draft_metadata() -> Metadata {
         (&format!("{p}rope.freq_base"), Meta::F32(1_000_000.0)),
         (&format!("{p}rope.freq_base_swa"), Meta::F32(10_000.0)),
         (&format!("{p}attention.sliding_window"), Meta::U32(16)),
-        (
-            &format!("{p}attention.layer_norm_rms_epsilon"),
-            Meta::F32(1e-6),
-        ),
+        (&format!("{p}attention.layer_norm_rms_epsilon"), Meta::F32(1e-6)),
         (&format!("{p}attention.shared_kv_layers"), Meta::U32(2)),
         (&format!("{p}embedding_length_out"), Meta::U32(64)),
         (&format!("{p}nextn_predict_layers"), Meta::U32(2)),
@@ -101,10 +77,7 @@ fn parse(metadata: &Metadata) -> Result<Config, String> {
     let gguf = gufo_core::gguf::Gguf::parse(&image).expect("in-memory GGUF");
     let config = Config::from_gguf(&gguf);
     if let Err(error) = &config {
-        assert!(
-            !error.is_empty(),
-            "an error message accompanies every rejection"
-        );
+        assert!(!error.is_empty(), "an error message accompanies every rejection");
     }
     config
 }
@@ -112,25 +85,13 @@ fn parse(metadata: &Metadata) -> Result<Config, String> {
 #[test]
 fn target() {
     let c = parse(&target_metadata()).expect("valid gemma4 metadata");
-    assert!(
-        c.num_layers == 2 && c.hidden_size == 64 && c.ffn_size == 128,
-        "dimensions"
-    );
+    assert!(c.num_layers == 2 && c.hidden_size == 64 && c.ffn_size == 128, "dimensions");
     assert!(c.is_sliding(0) && !c.is_sliding(1), "sliding pattern");
-    assert!(
-        c.head_dim(0) == 64 && c.head_dim(1) == 128,
-        "per-layer head dims"
-    );
+    assert!(c.head_dim(0) == 64 && c.head_dim(1) == 128, "per-layer head dims");
     assert!(c.kv_heads == [2, 1], "per-layer KV heads");
     assert!(c.q_dim(1) == 512 && c.kv_dim(1) == 128, "projection widths");
-    assert!(
-        c.rope_theta(0) == 10_000.0 && c.rope_theta(1) == 1_000_000.0,
-        "per-layer rope bases"
-    );
-    assert!(
-        c.sliding_window == 16 && c.final_logit_softcap == 30.0,
-        "window and softcap"
-    );
+    assert!(c.rope_theta(0) == 10_000.0 && c.rope_theta(1) == 1_000_000.0, "per-layer rope bases");
+    assert!(c.sliding_window == 16 && c.final_logit_softcap == 30.0, "window and softcap");
     assert_eq!(c.global_layer_count(), 1, "global layer count");
 }
 
@@ -142,67 +103,27 @@ fn rejections() {
         wrong.insert(key.to_owned(), value);
         assert!(parse(&wrong).is_err(), "{what}");
     };
-    reject(
-        "general.architecture",
-        Meta::Str("qwen35".into()),
-        "other architecture",
-    );
-    reject(
-        "gemma4.attention.head_count_kv",
-        Meta::I32Array(vec![2]),
-        "short KV array",
-    );
+    reject("general.architecture", Meta::Str("qwen35".into()), "other architecture");
+    reject("gemma4.attention.head_count_kv", Meta::I32Array(vec![2]), "short KV array");
     reject(
         "gemma4.attention.head_count_kv",
         Meta::I32Array(vec![3, 1]),
         "KV heads not dividing query heads",
     );
-    reject(
-        "gemma4.attention.head_count_kv",
-        Meta::I32Array(vec![-2, 1]),
-        "negative KV heads",
-    );
-    reject(
-        "gemma4.attention.sliding_window_pattern",
-        Meta::BoolArray(vec![true]),
-        "short pattern",
-    );
+    reject("gemma4.attention.head_count_kv", Meta::I32Array(vec![-2, 1]), "negative KV heads");
+    reject("gemma4.attention.sliding_window_pattern", Meta::BoolArray(vec![true]), "short pattern");
     reject(
         "gemma4.attention.sliding_window_pattern",
         Meta::BoolArray(vec![true, true]),
         "no global layer",
     );
-    reject(
-        "gemma4.attention.value_length",
-        Meta::U32(64),
-        "key and value widths differ",
-    );
-    reject(
-        "gemma4.attention.key_length_swa",
-        Meta::U32(48),
-        "head dimension not a multiple of 64",
-    );
+    reject("gemma4.attention.value_length", Meta::U32(64), "key and value widths differ");
+    reject("gemma4.attention.key_length_swa", Meta::U32(48), "head dimension not a multiple of 64");
     reject("gemma4.rope.dimension_count", Meta::U32(64), "partial rope");
-    reject(
-        "gemma4.embedding_length_per_layer_input",
-        Meta::U32(256),
-        "per-layer embeddings",
-    );
-    reject(
-        "gemma4.attention.shared_kv_layers",
-        Meta::U32(1),
-        "KV-shared target layers",
-    );
-    reject(
-        "gemma4.attention.sliding_window",
-        Meta::U32(0),
-        "zero window",
-    );
-    reject(
-        "gemma4.rope.freq_base",
-        Meta::F32(-1.0),
-        "negative rope base",
-    );
+    reject("gemma4.embedding_length_per_layer_input", Meta::U32(256), "per-layer embeddings");
+    reject("gemma4.attention.shared_kv_layers", Meta::U32(1), "KV-shared target layers");
+    reject("gemma4.attention.sliding_window", Meta::U32(0), "zero window");
+    reject("gemma4.rope.freq_base", Meta::F32(-1.0), "negative rope base");
     for key in [
         "gemma4.block_count",
         "gemma4.attention.head_count_kv",
@@ -238,10 +159,7 @@ fn expert_config() {
         c.has_experts() && c.num_experts == 8 && c.experts_used == 2 && c.expert_ffn_size == 32,
         "expert metadata"
     );
-    assert!(
-        !parse(&target_metadata()).unwrap().has_experts(),
-        "dense target has experts"
-    );
+    assert!(!parse(&target_metadata()).unwrap().has_experts(), "dense target has experts");
     let reject = |key: &str, value: Meta, what: &str| {
         let mut wrong = moe_metadata();
         wrong.insert(key.to_owned(), value);
@@ -252,11 +170,7 @@ fn expert_config() {
         Meta::U32(9),
         "more routed experts than the kernels support",
     );
-    reject(
-        "gemma4.expert_used_count",
-        Meta::U32(0),
-        "no routed experts",
-    );
+    reject("gemma4.expert_used_count", Meta::U32(0), "no routed experts");
     reject("gemma4.expert_count", Meta::U32(512), "too many experts");
     let mut missing = moe_metadata();
     missing.remove("gemma4.expert_feed_forward_length");
@@ -285,10 +199,7 @@ fn target_tensors(c: &Config, vocab: u64) -> Tensors {
     let hidden = u64::from(c.hidden_size);
     t.insert("token_embd.weight".into(), q8(hidden, vocab));
     t.insert("output_norm.weight".into(), f32s(hidden, 1.0));
-    t.insert(
-        "rope_freqs.weight".into(),
-        f32s(u64::from(c.head_dim_global / 2), 1.0),
-    );
+    t.insert("rope_freqs.weight".into(), f32s(u64::from(c.head_dim_global / 2), 1.0));
     for l in 0..c.num_layers {
         let p = format!("blk.{l}.");
         let mut add = |name: &str, spec: TensorSpec| {
@@ -322,11 +233,8 @@ fn target_tensors(c: &Config, vocab: u64) -> Tensors {
 
 /// Adds the router, norms and stacked experts of every layer.
 fn add_experts(c: &Config, t: &mut Tensors) {
-    let (hidden, experts, width) = (
-        u64::from(c.hidden_size),
-        u64::from(c.num_experts),
-        u64::from(c.expert_ffn_size),
-    );
+    let (hidden, experts, width) =
+        (u64::from(c.hidden_size), u64::from(c.num_experts), u64::from(c.expert_ffn_size));
     for l in 0..c.num_layers {
         let p = format!("blk.{l}.");
         t.insert(
@@ -394,16 +302,8 @@ fn expert_weights() {
     rejects(&wrong, &moe_metadata(), "short expert stack accepted");
     let mut wrong = tensors.clone();
     wrong.get_mut("blk.1.ffn_gate_up_exps.weight").unwrap().ty = GgmlType::Q5_1;
-    rejects(
-        &wrong,
-        &moe_metadata(),
-        "unsupported expert format accepted",
-    );
-    rejects(
-        &tensors,
-        &target_metadata(),
-        "experts in a dense model accepted",
-    );
+    rejects(&wrong, &moe_metadata(), "unsupported expert format accepted");
+    rejects(&tensors, &target_metadata(), "experts in a dense model accepted");
 }
 
 #[test]
@@ -413,10 +313,7 @@ fn weights() {
     let image = gguf_image(&target_metadata(), &tensors);
     let shards = [GgufShard::parse(&image).unwrap()];
     let w = ModelWeights::bind(&shards).expect("valid weights");
-    assert!(
-        w.vocab_size == 96 && w.tied_output(),
-        "tied vocabulary head"
-    );
+    assert!(w.vocab_size == 96 && w.tied_output(), "tied vocabulary head");
     assert!(
         w.layers[0].output_scale == 0.5 && w.layers[1].output_scale == 1.5,
         "layer output scales"
@@ -462,16 +359,10 @@ fn weights() {
     );
     let mut wrong_vocab = dt.clone();
     wrong_vocab.insert("token_embd.weight".into(), q8(32, 95));
-    assert!(
-        bind_draft(&wrong_vocab).is_err(),
-        "draft with another vocabulary accepted"
-    );
+    assert!(bind_draft(&wrong_vocab).is_err(), "draft with another vocabulary accepted");
     let mut with_k = dt.clone();
     with_k.insert("blk.0.attn_k.weight".into(), q8(32, 128));
-    assert!(
-        bind_draft(&with_k).is_err(),
-        "draft layer with its own K accepted"
-    );
+    assert!(bind_draft(&with_k).is_err(), "draft layer with its own K accepted");
 
     let rejects = |wrong: &Tensors, what: &str| {
         let error = bind(&target_metadata(), wrong).expect_err(what);

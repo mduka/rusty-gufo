@@ -91,11 +91,8 @@ impl State {
     /// extension's runner rejects it, since Gufo's API asks for a transcript
     /// otherwise.
     fn reference(&mut self, request: &SynthesisRequest) -> Result<Arc<ReferenceVoice>, String> {
-        let transcript = if request.speaker_embedding_only {
-            ""
-        } else {
-            request.reference_text.as_str()
-        };
+        let transcript =
+            if request.speaker_embedding_only { "" } else { request.reference_text.as_str() };
         let key = fingerprint(&request.reference_audio, transcript);
         if let Some(index) = self.cache.iter().position(|(k, _)| *k == key) {
             let hit = self.cache.remove(index).ok_or("cache")?;
@@ -121,10 +118,8 @@ impl State {
 /// text-length cap is generated again with the next seed (up to three
 /// attempts), as the reference retries it.
 pub fn runtime(model_root: &Path) -> Result<TtsRunner, String> {
-    let state = Mutex::new(State {
-        synthesizer: Synthesizer::load(model_root)?,
-        cache: VecDeque::new(),
-    });
+    let state =
+        Mutex::new(State { synthesizer: Synthesizer::load(model_root)?, cache: VecDeque::new() });
     Ok(Box::new(move |request, on_audio, is_cancelled| {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         let voice = if request.reference_audio.samples.is_empty() {
@@ -144,11 +139,8 @@ pub fn runtime(model_root: &Path) -> Result<TtsRunner, String> {
             ..SynthesisOptions::default()
         };
         let rate = state.synthesizer.sample_rate();
-        let mut result = SynthesisResult {
-            sample_rate: rate,
-            code_groups: 0,
-            ..SynthesisResult::default()
-        };
+        let mut result =
+            SynthesisResult { sample_rate: rate, code_groups: 0, ..SynthesisResult::default() };
         match on_audio {
             Some(sink) => {
                 let mut streamed = 0usize;

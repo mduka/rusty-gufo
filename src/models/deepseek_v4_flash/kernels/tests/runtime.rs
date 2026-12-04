@@ -12,12 +12,7 @@ use gufo_deepseek_v4_flash_kernels::{Backend, Input};
 static RUNTIME: Mutex<()> = Mutex::new(());
 
 fn floats(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+    bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
 #[test]
@@ -54,11 +49,7 @@ fn transfers_views_and_their_ranges() {
 
     // Transfers outside a descriptor fail without touching memory.
     assert!(backend.read(&view, 1, &mut part).is_err());
-    assert!(
-        backend
-            .write(&mut a.view_mut(16, 32).unwrap(), 32, &[1])
-            .is_err()
-    );
+    assert!(backend.write(&mut a.view_mut(16, 32).unwrap(), 32, &[1]).is_err());
 
     // Exclusive views split their base at view offsets.
     let mut c = backend.alloc(64).unwrap();
@@ -88,10 +79,7 @@ fn transfers_views_and_their_ranges() {
     let reader = backend.snapshot_reader();
     let mut snapshot = vec![7u8];
     reader
-        .read_spans(
-            &[f.input().range(4..12), a.input().range(60..64), b.input()],
-            &mut snapshot,
-        )
+        .read_spans(&[f.input().range(4..12), a.input().range(60..64), b.input()], &mut snapshot)
         .unwrap();
     assert_eq!(snapshot.len(), 1 + 8 + 4 + 64);
     assert_eq!(snapshot[0], 7);

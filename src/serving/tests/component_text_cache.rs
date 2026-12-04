@@ -36,16 +36,11 @@ fn acquire(
 }
 
 fn append(runner: &FakeRunner, lease: &mut ComponentLease<FakeRunner>, tokens: &[Token]) {
-    runner
-        .adapter()
-        .append(lease.state_mut().expect("state"), tokens, tokens)
-        .expect("append");
+    runner.adapter().append(lease.state_mut().expect("state"), tokens, tokens).expect("append");
 }
 
 fn hash(runner: &FakeRunner, lease: &ComponentLease<FakeRunner>) -> u64 {
-    runner
-        .adapter()
-        .recurrent_hash(lease.state().expect("state"))
+    runner.adapter().recurrent_hash(lease.state().expect("state"))
 }
 
 /// Reserves and publishes a continuation checkpoint of the current
@@ -66,12 +61,8 @@ fn publish(lease: &mut ComponentLease<FakeRunner>, tokens: &[Token]) -> usize {
 fn guard_rows(runner: &FakeRunner, lease: &mut ComponentLease<FakeRunner>, rows: usize) {
     let adapter = runner.adapter();
     let state = lease.state_mut().expect("state");
-    adapter
-        .guard_rows(state, TARGET, 0, rows as u64)
-        .expect("guard target");
-    adapter
-        .guard_rows(state, DRAFT, 0, rows as u64)
-        .expect("guard draft");
+    adapter.guard_rows(state, TARGET, 0, rows as u64).expect("guard target");
+    adapter.guard_rows(state, DRAFT, 0, rows as u64).expect("guard draft");
 }
 
 fn reserved_assigned(lease: &ComponentLease<FakeRunner>) -> usize {
@@ -91,9 +82,7 @@ fn cold_acquire_resets_once() {
     let mut first = acquire(&cache, &prompt, true);
     assert_eq!(runner.adapter().invalidations(), 1);
     append(&runner, &mut first, &prompt);
-    first
-        .commit(prompt.to_vec(), None, prompt.to_vec())
-        .expect("commit");
+    first.commit(prompt.to_vec(), None, prompt.to_vec()).expect("commit");
     let second = acquire(&cache, &prompt, false);
     assert!(!second.cache_hit());
     assert_eq!(runner.adapter().invalidations(), 2);
@@ -112,18 +101,14 @@ fn cold_assignment_avoids_draining_cancelled_slot(deep: bool) {
         assert!(publish(&mut completed, &prompt) != 0);
         guard_rows(&runner, &mut completed, prompt.len());
     }
-    completed
-        .commit(Vec::new(), None, prompt.clone())
-        .expect("commit");
+    completed.commit(Vec::new(), None, prompt.clone()).expect("commit");
 
     let long_prompt = [11, 12, 13];
     let mut cancelled = acquire(&cache, &long_prompt, true);
     // Slots do not move while not leased: the boxed state keeps its address.
     let draining = slot_id(&cancelled);
     assert_ne!(draining, ready_slot);
-    runner
-        .adapter()
-        .set_execution_complete(cancelled.state().expect("state"), false);
+    runner.adapter().set_execution_complete(cancelled.state().expect("state"), false);
     cancelled.invalidate();
 
     let unrelated = [21, 22, 23];
@@ -136,9 +121,7 @@ fn cold_assignment_avoids_draining_cancelled_slot(deep: bool) {
     // Readiness is a preference, not an admission condition.
     let mut fallback = acquire(&cache, &unrelated, false);
     assert_eq!(slot_id(&fallback), draining);
-    runner
-        .adapter()
-        .set_execution_complete(fallback.state().expect("state"), true);
+    runner.adapter().set_execution_complete(fallback.state().expect("state"), true);
     peer.invalidate();
     fallback.invalidate();
     if deep {
@@ -177,19 +160,13 @@ fn cold_assignment_keeps_one_duplicate_deep_frontier() {
     append(&runner, &mut second, reply);
     let expected = hash(&runner, &first);
     assert_eq!(hash(&runner, &second), expected);
-    first
-        .commit(Vec::new(), None, conversation.clone())
-        .expect("commit");
-    second
-        .commit(Vec::new(), None, conversation.clone())
-        .expect("commit");
+    first.commit(Vec::new(), None, conversation.clone()).expect("commit");
+    second.commit(Vec::new(), None, conversation.clone()).expect("commit");
 
     let short_prompt = [2, 3, 4];
     let mut cancelled = acquire(&cache, &short_prompt, true);
     let draining = slot_id(&cancelled);
-    runner
-        .adapter()
-        .set_execution_complete(cancelled.state().expect("state"), false);
+    runner.adapter().set_execution_complete(cancelled.state().expect("state"), false);
     cancelled.invalidate();
     let peer = acquire(&cache, &short_prompt, false);
     assert_ne!(slot_id(&peer), draining);
@@ -200,9 +177,7 @@ fn cold_assignment_keeps_one_duplicate_deep_frontier() {
     assert_eq!(retained.cached_tokens(), conversation.len());
     assert_eq!(retained.restored_snapshot_bytes(), 0);
     assert_eq!(hash(&runner, &retained), expected);
-    runner
-        .adapter()
-        .set_execution_complete(fallback.state().expect("state"), true);
+    runner.adapter().set_execution_complete(fallback.state().expect("state"), true);
 }
 
 #[test]
@@ -252,9 +227,7 @@ fn cold_assignment_prefers_preserved_slot() {
     let mut source = acquire(&cache, &prompt, true);
     append(&runner, &mut source, &prompt);
     assert!(publish(&mut source, &prompt) != 0);
-    source
-        .commit(prompt.clone(), None, prompt.clone())
-        .expect("commit");
+    source.commit(prompt.clone(), None, prompt.clone()).expect("commit");
     // Idle streams are unavailable. Replacing the first slot would need
     // foreground preservation; the untouched second slot needs no copy.
     let mut unrelated = prompt.clone();
@@ -289,11 +262,7 @@ fn pool(runner: &Arc<FakeRunner>, sessions: usize) -> TextRunnerPool<FakeRunner>
 }
 
 fn options(reuse: bool, stable: usize) -> AcquireOptions<FakeContext> {
-    AcquireOptions {
-        reuse_prompt: reuse,
-        cache_prefix_tokens: stable,
-        ..AcquireOptions::default()
-    }
+    AcquireOptions { reuse_prompt: reuse, cache_prefix_tokens: stable, ..AcquireOptions::default() }
 }
 
 fn request(
@@ -301,8 +270,7 @@ fn request(
     prompt: &[Token],
     options: AcquireOptions<FakeContext>,
 ) -> PoolRequest<FakeRunner> {
-    pool.acquire_with(prompt.to_vec(), options)
-        .expect("acquire")
+    pool.acquire_with(prompt.to_vec(), options).expect("acquire")
 }
 
 fn prefill(request: &mut PoolRequest<FakeRunner>) {
@@ -335,10 +303,7 @@ fn image_after_cached_text_prefix_captures() {
     image.extend([60, 61]);
     let mut context = FakeContext {
         identity: vec![1, 2, 3],
-        prefixes: vec![ContinuationInputPrefix {
-            token_count: 44,
-            identity: Vec::new(),
-        }],
+        prefixes: vec![ContinuationInputPrefix { token_count: 44, identity: Vec::new() }],
         ..FakeContext::default()
     };
     let cold_runner = Arc::new(FakeRunner::default());
@@ -386,10 +351,7 @@ fn image_after_cached_text_prefix_captures() {
     // prefix: changing the first image permits only the text checkpoint.
     let changed = Arc::new(FakeContext {
         identity: vec![9, 9, 9],
-        prefixes: vec![ContinuationInputPrefix {
-            token_count: 44,
-            identity: Vec::new(),
-        }],
+        prefixes: vec![ContinuationInputPrefix { token_count: 44, identity: Vec::new() }],
         ..FakeContext::default()
     });
     let replacement = acquire_with(&cache, &image, Some(changed));
@@ -412,9 +374,7 @@ fn cold_assignment_keeps_live_frontiers() {
         let live = lease.cache_hit() && lease.restored_snapshot_bytes() == 0;
         let cached = lease.cached_tokens();
         append(&runner, &mut lease, &tokens[cached..]);
-        lease
-            .commit(Vec::new(), None, tokens.to_vec())
-            .expect("commit");
+        lease.commit(Vec::new(), None, tokens.to_vec()).expect("commit");
         if live { cached } else { 0 }
     };
     let mut conversation = vec![7; 12];
@@ -443,9 +403,7 @@ fn cold_side_requests_keep_preserved_deep_frontier() {
         guard_rows(&runner, &mut source, prefix.len());
         assert_eq!(reserved_assigned(&source), 0);
         append(&runner, &mut source, &conversation[4088..]);
-        source
-            .commit(Vec::new(), None, conversation.clone())
-            .expect("commit");
+        source.commit(Vec::new(), None, conversation.clone()).expect("commit");
     }
     for code in [100, 101, 102] {
         let short_prompt = [code; 12];
@@ -453,11 +411,8 @@ fn cold_side_requests_keep_preserved_deep_frontier() {
         append(&runner, &mut side, &short_prompt);
         // Readiness must not let short cancelled traffic evict the deep
         // reply, even though its older checkpoint finished preservation.
-        runner
-            .adapter()
-            .set_execution_complete(side.state().expect("state"), false);
-        side.commit(Vec::new(), None, short_prompt.to_vec())
-            .expect("commit");
+        runner.adapter().set_execution_complete(side.state().expect("state"), false);
+        side.commit(Vec::new(), None, short_prompt.to_vec()).expect("commit");
     }
     let resumed = acquire(&cache, &conversation, true);
     assert!(
@@ -472,10 +427,7 @@ fn cancelled_prefill_keeps_completed_steps() {
     // live prefix when the runner retains partial prefill (#486, #491), as
     // Flash-Next does on the component path.
     for partial in [false, true] {
-        let runner = Arc::new(FakeRunner {
-            partial,
-            ..FakeRunner::default()
-        });
+        let runner = Arc::new(FakeRunner { partial, ..FakeRunner::default() });
         let pool = pool(&runner, 1);
         let mut prompt = iota(40, 10);
         let mut options = options(true, 0);
@@ -524,10 +476,7 @@ fn short_shared_system_prompt_is_learned() {
         generate(&mut second);
         second.commit().expect("commit");
         let mut third = request(&pool, &conversation(shared, 60000), options(true, 0));
-        assert_eq!(
-            third.cached_prompt_tokens(),
-            if shared == 300 { shared } else { 0 }
-        );
+        assert_eq!(third.cached_prompt_tokens(), if shared == 300 { shared } else { 0 });
         third.invalidate();
     }
 }
@@ -589,10 +538,8 @@ fn refused_frontier_serves_from_shallower_boundary() {
     // continues the frontier. First a live frontier a cancelled prefill
     // left.
     for next_size in [20usize, 40] {
-        let runner = Arc::new(FakeRunner {
-            partial: true,
-            ..FakeRunner::with_hooks(RefusingHooks)
-        });
+        let runner =
+            Arc::new(FakeRunner { partial: true, ..FakeRunner::with_hooks(RefusingHooks) });
         let pool = pool(&runner, 1);
         let prompt = iota(40, 10);
         let mut cancellable = options(true, 0);
@@ -700,10 +647,7 @@ fn unsupported_in_pass_boundary_is_not_an_error() {
         assert_eq!(lease.capture_bytes_at(40).expect("capture bytes"), None);
         assert_eq!(lease.capture_bytes_at(12).expect("capture bytes"), None);
     });
-    assert!(
-        logs.contains("event=in_pass_unsupported tokens=40"),
-        "{logs}"
-    );
+    assert!(logs.contains("event=in_pass_unsupported tokens=40"), "{logs}");
     assert!(lease.capture_bytes_at(44).expect("capture bytes").is_some());
     assert!(lease.state().expect("state").is_valid());
     lease.invalidate();
@@ -797,10 +741,7 @@ impl Hooks for PrepareHooks {
 
 /// Records what the cache asks `prepare_capture` for, and counts
 /// `await_capture` calls.
-struct PrepareCapture(
-    Arc<std::sync::Mutex<Vec<usize>>>,
-    Arc<std::sync::atomic::AtomicUsize>,
-);
+struct PrepareCapture(Arc<std::sync::Mutex<Vec<usize>>>, Arc<std::sync::atomic::AtomicUsize>);
 
 impl Hooks for PrepareCapture {
     fn resources(
@@ -830,10 +771,8 @@ impl Hooks for PrepareCapture {
 fn disk_restore_prepares_capture_backing() {
     let prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
     let awaited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let runner = Arc::new(FakeRunner::with_hooks(PrepareCapture(
-        prepared.clone(),
-        awaited.clone(),
-    )));
+    let runner =
+        Arc::new(FakeRunner::with_hooks(PrepareCapture(prepared.clone(), awaited.clone())));
     let temp = tempfile::tempdir().expect("temporary directory");
     let disk = TextRunnerDiskCacheOptions {
         staging_capacity_bytes: 1 << 12,
@@ -1071,19 +1010,12 @@ fn warm_turns_advance_the_stable_checkpoint() {
     repeated.commit().expect("commit");
     // Dropped reasoning rewrites 40,41 at token 7, the last stable boundary.
     let mut third = acquire(&[1, 2, 3, 40, 41, reply, 7, 50, 51, 8, 40, 41], 10);
-    assert_eq!(
-        third.cached_prompt_tokens(),
-        7,
-        "a warm turn checkpoints its own stable boundary"
-    );
+    assert_eq!(third.cached_prompt_tokens(), 7, "a warm turn checkpoints its own stable boundary");
     finish(&mut third);
     generate(&mut third);
     third.commit().expect("commit");
     // Dropping reasoning again keeps advancing instead of falling back.
-    let mut fourth = acquire(
-        &[1, 2, 3, 40, 41, reply, 7, 50, 51, 8, 60, 61, 11, 40, 41],
-        13,
-    );
+    let mut fourth = acquire(&[1, 2, 3, 40, 41, reply, 7, 50, 51, 8, 60, 61, 11, 40, 41], 13);
     assert_eq!(
         fourth.cached_prompt_tokens(),
         10,
@@ -1115,11 +1047,7 @@ fn full_chat_checkpoint_restores_without_suffix_prefill() {
             && exact.prefill_complete(),
         "disk restores the exact prompt instead of recomputing its suffix"
     );
-    assert_eq!(
-        generate(&mut exact),
-        token,
-        "a disk restore selects the same token"
-    );
+    assert_eq!(generate(&mut exact), token, "a disk restore selects the same token");
     exact.commit().expect("commit");
     let mut repeated = request(&reader, &prompt, options(true, 3));
     assert!(
@@ -1187,18 +1115,13 @@ fn commit_with_output(
     capture_with(lease, prompt, SnapshotPurpose::Retry);
     append(runner, lease, output);
     let frontier = [prompt, output].concat();
-    lease
-        .commit(Vec::new(), None, frontier.clone())
-        .expect("commit");
+    lease.commit(Vec::new(), None, frontier.clone()).expect("commit");
     frontier
 }
 
 #[test]
 fn generated_frontier_keeps_the_current_retry_under_pressure() {
-    let runner = Arc::new(FakeRunner {
-        private_blocks: 1,
-        ..FakeRunner::default()
-    });
+    let runner = Arc::new(FakeRunner { private_blocks: 1, ..FakeRunner::default() });
     let cache = cache(&runner, 1);
     let prompt = [1, 2, 3, 4];
     let output = [50, 51, 52, 53];
@@ -1208,9 +1131,7 @@ fn generated_frontier_keeps_the_current_retry_under_pressure() {
     capture_with(&mut lease, &prompt, SnapshotPurpose::Retry);
     append(&runner, &mut lease, &output);
     let frontier = [&prompt[..], &output[..]].concat();
-    lease
-        .commit(Vec::new(), None, frontier.clone())
-        .expect("commit");
+    lease.commit(Vec::new(), None, frontier.clone()).expect("commit");
     acquire(&cache, &[90], true).invalidate();
     let mut retry = acquire(&cache, &prompt, true);
     assert_eq!(retry.cached_tokens(), prompt.len());
@@ -1218,9 +1139,7 @@ fn generated_frontier_keeps_the_current_retry_under_pressure() {
     // Reusing the exact checkpoint does not publish a new prompt snapshot;
     // it still needs the same protection when this retry finishes.
     append(&runner, &mut retry, &output);
-    retry
-        .commit(Vec::new(), None, frontier.clone())
-        .expect("commit");
+    retry.commit(Vec::new(), None, frontier.clone()).expect("commit");
     acquire(&cache, &[91], true).invalidate();
     let mut repeated = acquire(&cache, &prompt, true);
     assert_eq!(repeated.cached_tokens(), prompt.len());
@@ -1266,10 +1185,7 @@ fn optional_frontiers_leave_the_next_prompt_a_complete_capture() {
             let store = gufo_cache::disk::DiskStore::open(&ledger, temp.path(), 1 << 20)
                 .expect("disk store");
             for entry in store.entries() {
-                assert_ne!(
-                    entry.manifest().purpose,
-                    gufo_cache::CheckpointPurpose::Generated
-                );
+                assert_ne!(entry.manifest().purpose, gufo_cache::CheckpointPurpose::Generated);
             }
         }
     }
@@ -1277,10 +1193,7 @@ fn optional_frontiers_leave_the_next_prompt_a_complete_capture() {
 
 #[test]
 fn prompt_capture_reclaims_unused_generated_state_first() {
-    let runner = Arc::new(FakeRunner {
-        private_blocks: 2,
-        ..FakeRunner::default()
-    });
+    let runner = Arc::new(FakeRunner { private_blocks: 2, ..FakeRunner::default() });
     let cache = cache(&runner, 1);
     let prompt = [1, 2, 3, 4];
     let mut first = acquire(&cache, &prompt, true);
@@ -1348,9 +1261,7 @@ fn idle_frontier_capture_returns_before_copy_and_admission_waits() {
     let frontier = [1, 2, 3, 4, 5];
     let mut lease = acquire(&cache, &prompt, true);
     append(&runner, &mut lease, &frontier);
-    lease
-        .commit(Vec::new(), None, frontier.to_vec())
-        .expect("commit");
+    lease.commit(Vec::new(), None, frontier.to_vec()).expect("commit");
     // Commit returned although its idle task cannot copy the slot yet.
     entered_rx.recv().expect("frontier task started");
     std::thread::scope(|scope| {
@@ -1382,9 +1293,7 @@ fn idle_frontier_setup_refusal_keeps_the_completed_live_execution() {
     let mut lease = acquire(&cache, &prompt, true);
     append(&runner, &mut lease, &frontier);
     let expected = hash(&runner, &lease);
-    lease
-        .commit(Vec::new(), None, frontier.to_vec())
-        .expect("commit");
+    lease.commit(Vec::new(), None, frontier.to_vec()).expect("commit");
     let mut next = acquire(&cache, &frontier, true);
     assert_eq!(next.cached_tokens(), frontier.len());
     assert_eq!(next.restored_snapshot_bytes(), 0);
@@ -1405,21 +1314,13 @@ fn full_ledger_leaves_the_frontier_unindexed() {
     // Nothing is retained, so the reclaim finds nothing to free.
     let mut next = None;
     let logs = capture_logs(|| {
-        runner
-            .ledger()
-            .fail_after(gufo_cache::LedgerStep::Reserve, 0)
-            .expect("fault");
-        lease
-            .commit(Vec::new(), None, frontier.to_vec())
-            .expect("commit");
+        runner.ledger().fail_after(gufo_cache::LedgerStep::Reserve, 0).expect("fault");
+        lease.commit(Vec::new(), None, frontier.to_vec()).expect("commit");
         runner.ledger().clear_faults();
         // Acquire waits for the idle frontier worker, which may log too.
         next = Some(acquire(&cache, &frontier, true));
     });
-    assert!(
-        logs.contains("event=live_frontier_refused reason=allocation tokens=4"),
-        "{logs}"
-    );
+    assert!(logs.contains("event=live_frontier_refused reason=allocation tokens=4"), "{logs}");
     let mut next = next.expect("next lease");
     assert_eq!(next.cached_tokens(), frontier.len());
     assert_ne!(next.restored_snapshot_bytes(), 0);
@@ -1440,13 +1341,8 @@ fn full_ledger_reclaims_for_the_live_frontier() {
     capture_with(&mut lease, &prompt, SnapshotPurpose::Continuation);
     append(&runner, &mut lease, &frontier[prompt.len()..]);
     let expected = hash(&runner, &lease);
-    runner
-        .ledger()
-        .fail_after(gufo_cache::LedgerStep::Reserve, 0)
-        .expect("fault");
-    lease
-        .commit(Vec::new(), None, frontier.to_vec())
-        .expect("commit");
+    runner.ledger().fail_after(gufo_cache::LedgerStep::Reserve, 0).expect("fault");
+    lease.commit(Vec::new(), None, frontier.to_vec()).expect("commit");
     runner.ledger().clear_faults();
     let mut next = acquire(&cache, &frontier, true);
     assert_eq!(next.cached_tokens(), frontier.len());
@@ -1464,11 +1360,8 @@ fn full_ledger_reclaims_for_the_live_frontier() {
 fn full_ledger_refuses_the_disk_write_not_the_reply() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let disk = disk_options(temp.path(), 0, 1);
-    let runner = Arc::new(FakeRunner {
-        private_blocks: 2,
-        rows_per_chunk: 4096,
-        ..FakeRunner::default()
-    });
+    let runner =
+        Arc::new(FakeRunner { private_blocks: 2, rows_per_chunk: 4096, ..FakeRunner::default() });
     const RAM: usize = 448 << 10;
     let cache = ComponentTextCache::new(runner.clone(), 1, RAM, Some(&disk), false, 0, true)
         .expect("cache");
@@ -1490,24 +1383,13 @@ fn full_ledger_refuses_the_disk_write_not_the_reply() {
     append(&runner, &mut lease, &frontier[prompt.len()..]);
     let mut next = None;
     let logs = capture_logs(|| {
-        runner
-            .ledger()
-            .fail_after(gufo_cache::LedgerStep::Reserve, 0)
-            .expect("fault");
-        lease
-            .commit(prompt.clone(), Some(Arc::new(snapshot)), frontier.clone())
-            .expect("commit");
+        runner.ledger().fail_after(gufo_cache::LedgerStep::Reserve, 0).expect("fault");
+        lease.commit(prompt.clone(), Some(Arc::new(snapshot)), frontier.clone()).expect("commit");
         runner.ledger().clear_faults();
         next = Some(acquire(&cache, &frontier, true));
     });
-    assert!(
-        logs.contains("event=persistence_refused reason=allocation tokens=65536"),
-        "{logs}"
-    );
-    assert!(
-        logs.contains("event=live_frontier_refused reason=allocation tokens=65537"),
-        "{logs}"
-    );
+    assert!(logs.contains("event=persistence_refused reason=allocation tokens=65536"), "{logs}");
+    assert!(logs.contains("event=live_frontier_refused reason=allocation tokens=65537"), "{logs}");
     let mut next = next.expect("next lease");
     assert_eq!(next.cached_tokens(), 0);
     next.invalidate();
@@ -1518,10 +1400,7 @@ fn generated_frontier_survives_reassignment_and_restart() {
     for disk_on in [false, true] {
         let temp = tempfile::tempdir().expect("temporary directory");
         let disk = disk_on.then(|| disk_options(temp.path(), 0, 2048));
-        let runner = Arc::new(FakeRunner {
-            alignment: 4,
-            ..FakeRunner::default()
-        });
+        let runner = Arc::new(FakeRunner { alignment: 4, ..FakeRunner::default() });
         let prompt = [1, 2, 3, 4];
         let frontier = [1, 2, 3, 4, 50, 51, 52];
         let continuation = [&frontier[..], &[60]].concat();
@@ -1535,9 +1414,7 @@ fn generated_frontier_survives_reassignment_and_restart() {
             capture_with(&mut lease, &prompt, SnapshotPurpose::Continuation);
             append(&runner, &mut lease, &frontier[prompt.len()..]);
             expected = hash(&runner, &lease);
-            lease
-                .commit(Vec::new(), None, frontier.to_vec())
-                .expect("commit");
+            lease.commit(Vec::new(), None, frontier.to_vec()).expect("commit");
             drop(lease);
             // With one slot this destroys the live frontier. Its retained
             // copy still includes the output, below the disk step.
@@ -1574,19 +1451,14 @@ fn capture_with(
 
 #[test]
 fn edit_boundaries_survive_actual_backing_pressure() {
-    let runner = Arc::new(FakeRunner {
-        private_blocks: 4,
-        ..FakeRunner::default()
-    });
+    let runner = Arc::new(FakeRunner { private_blocks: 4, ..FakeRunner::default() });
     let cache = cache(&runner, 1);
     for family in 100..104 {
         let tokens = [family; 12];
         let mut lease = acquire(&cache, &tokens, true);
         append(&runner, &mut lease, &tokens);
         capture_with(&mut lease, &tokens, SnapshotPurpose::Continuation);
-        lease
-            .commit(Vec::new(), None, tokens.to_vec())
-            .expect("commit");
+        lease.commit(Vec::new(), None, tokens.to_vec()).expect("commit");
     }
     let prompt = iota(12, 1);
     {
@@ -1603,9 +1475,7 @@ fn edit_boundaries_survive_actual_backing_pressure() {
                 },
             );
         }
-        lease
-            .commit(Vec::new(), None, prompt.clone())
-            .expect("commit");
+        lease.commit(Vec::new(), None, prompt.clone()).expect("commit");
     }
     for edit in [5usize, 9] {
         let mut branch = prompt.clone();
@@ -1627,19 +1497,14 @@ fn edit_boundaries_survive_actual_backing_pressure() {
 fn reused_conversation_outlives_one_use_requests() {
     // Backing holds three private states. A continued conversation keeps its
     // latest boundary while newer one-use requests replace each other.
-    let runner = Arc::new(FakeRunner {
-        private_blocks: 3,
-        ..FakeRunner::default()
-    });
+    let runner = Arc::new(FakeRunner { private_blocks: 3, ..FakeRunner::default() });
     let cache = cache(&runner, 1);
     let turn = |tokens: &[Token]| {
         let mut lease = acquire(&cache, tokens, true);
         let cached = lease.cached_tokens();
         append(&runner, &mut lease, &tokens[cached..]);
         capture_with(&mut lease, tokens, SnapshotPurpose::Continuation);
-        lease
-            .commit(Vec::new(), None, tokens.to_vec())
-            .expect("commit");
+        lease.commit(Vec::new(), None, tokens.to_vec()).expect("commit");
         cached
     };
     let mut conversation = vec![7; 12];
@@ -1766,9 +1631,8 @@ impl Hooks for PressureHooks {
             let state = self.0.clone();
             let ledger = ledger.clone();
             resources.can_capture = Some(Arc::new(move |payloads: &[PayloadRequest]| {
-                let needs_private = payloads
-                    .iter()
-                    .any(|p| p.category == ResourceCategory::PrivateState);
+                let needs_private =
+                    payloads.iter().any(|p| p.category == ResourceCategory::PrivateState);
                 let fits = !needs_private
                     || ledger.snapshot().bytes[ResourceCategory::PrivateState.index()] == 0;
                 if !fits {
@@ -1782,10 +1646,7 @@ impl Hooks for PressureHooks {
 }
 
 fn backing_pressure_keeps_shared_prefix(capacity_check: bool) {
-    let state = Arc::new(PressureState {
-        capacity_check,
-        ..PressureState::default()
-    });
+    let state = Arc::new(PressureState { capacity_check, ..PressureState::default() });
     // The next private frontier cannot fit until the old checkpoint leaves.
     let runner = Arc::new(FakeRunner {
         private_blocks: 1,
@@ -1861,22 +1722,15 @@ impl Hooks for FragmentedHooks {
     ) -> gufo_core::text::Result<()> {
         let mut pages = Vec::new();
         for _ in 0..6 {
-            pages.push(
-                ledger
-                    .reserve(ResourceCategory::BackingFree, 16)?
-                    .convert()?,
-            );
+            pages.push(ledger.reserve(ResourceCategory::BackingFree, 16)?.convert()?);
         }
         // Free runs of 32, 16 and 16 bytes: two 16-byte row captures and the
         // 32-byte state fit only largest first. The occupied pages cannot be
         // evicted.
         let mut occupied = Vec::new();
         for i in 0..2 {
-            occupied.push(
-                pages[2 + 2 * i]
-                    .reserve_backing(ResourceCategory::PrivateState)?
-                    .convert()?,
-            );
+            occupied
+                .push(pages[2 + 2 * i].reserve_backing(ResourceCategory::PrivateState)?.convert()?);
         }
         let data = gufo_cache::HostMemory::zeroed(96);
         let pages = Arc::new(pages);
@@ -1894,10 +1748,7 @@ impl Hooks for FragmentedHooks {
                 request.category,
             )?;
             let owner = Region::of(data.clone(), first * 16, count * 16)?;
-            Ok(CaptureBuffer::new(
-                owner.clone(),
-                Box::new(CopyStorage { reservation, owner }),
-            ))
+            Ok(CaptureBuffer::new(owner.clone(), Box::new(CopyStorage { reservation, owner })))
         });
         Ok(())
     }
@@ -1920,9 +1771,7 @@ fn fragmented_backing_keeps_complete_prompt() {
         SnapshotPurpose::Continuation,
         &[]
     ));
-    let snapshot = lease
-        .capture()
-        .expect("fragmented backing rejected a complete prompt");
+    let snapshot = lease.capture().expect("fragmented backing rejected a complete prompt");
     assert!(lease.publish_snapshot(prompt.to_vec(), Arc::new(snapshot), false) != 0);
     assert_eq!(failed.load(Ordering::Relaxed), 0);
     lease.invalidate();
@@ -1941,11 +1790,7 @@ fn managed_bytes(directory: &std::path::Path) -> u64 {
             .flatten()
             .map(|entry| {
                 let path = entry.path();
-                if path.is_dir() {
-                    walk(&path)
-                } else {
-                    entry.metadata().map_or(0, |m| m.len())
-                }
+                if path.is_dir() { walk(&path) } else { entry.metadata().map_or(0, |m| m.len()) }
             })
             .sum()
     }
@@ -2037,11 +1882,8 @@ fn unpersisted_over_ram_capture_is_refused() {
     // only; a request that stays off disk refuses it instead.
     let temp = tempfile::tempdir().expect("temporary directory");
     let disk = disk_options(temp.path(), 0, 1);
-    let runner = Arc::new(FakeRunner {
-        private_blocks: 2,
-        rows_per_chunk: 4096,
-        ..FakeRunner::default()
-    });
+    let runner =
+        Arc::new(FakeRunner { private_blocks: 2, rows_per_chunk: 4096, ..FakeRunner::default() });
     const RAM: usize = 448 << 10;
     {
         let cache = ComponentTextCache::new(runner.clone(), 1, RAM, Some(&disk), false, 0, true)
@@ -2105,10 +1947,7 @@ fn orphans_leave_before_checkpoints() {
     // A crash left an unreferenced chunk that pushes the directory over a
     // budget the referenced checkpoints still fit; reclaiming it suffices.
     disk.capacity_bytes = managed_bytes(temp.path()) as usize;
-    let orphan = temp
-        .path()
-        .join("v2/chunks")
-        .join(format!("{}.bin", "f".repeat(32)));
+    let orphan = temp.path().join("v2/chunks").join(format!("{}.bin", "f".repeat(32)));
     std::fs::write(&orphan, vec![b'x'; 4096]).expect("orphan");
     let runner = Arc::new(FakeRunner::default());
     let pool = disk_pool(&runner, 1, &disk);
@@ -2131,25 +1970,16 @@ fn warm_disk_reads_only_disk_checkpoints() {
     {
         let pool = TextRunnerPool::new(Arc::new(FakeRunner::default()), 1, Some(disk.clone()))
             .expect("pool");
-        assert!(
-            pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX)
-                .is_none()
-        );
+        assert!(pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX).is_none());
         let mut first = request(&pool, &prompt, options(true, 0));
         prefill(&mut first);
         token = generate(&mut first);
         first.commit().expect("commit");
         // Live or in RAM: a restore reads nothing from disk.
-        assert!(
-            pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX)
-                .is_none()
-        );
+        assert!(pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX).is_none());
     }
     let pool = TextRunnerPool::new(Arc::new(FakeRunner::default()), 1, Some(disk)).expect("pool");
-    assert!(
-        pool.warm_disk(&other, None, 0, std::time::Duration::MAX)
-            .is_none()
-    );
+    assert!(pool.warm_disk(&other, None, 0, std::time::Duration::MAX).is_none());
     // None too when the host lacks the free pages it keeps.
     if let Some(warm) = pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX) {
         // One read per checkpoint.
@@ -2255,9 +2085,7 @@ impl Hooks for BudgetHooks {
             let commit_ledger = ledger.clone();
             resources.commit_backing = Some(Arc::new(move |budget| {
                 state.committed.store(budget, Ordering::Relaxed);
-                state
-                    .limit
-                    .store(commit_ledger.limits().ram_bytes, Ordering::Relaxed);
+                state.limit.store(commit_ledger.limits().ram_bytes, Ordering::Relaxed);
                 Ok(())
             }));
         }
@@ -2266,10 +2094,7 @@ impl Hooks for BudgetHooks {
 }
 
 fn ram_cache(bytes: usize) -> TextRunnerRamCacheOptions {
-    TextRunnerRamCacheOptions {
-        capacity_bytes: bytes,
-        ..TextRunnerRamCacheOptions::default()
-    }
+    TextRunnerRamCacheOptions { capacity_bytes: bytes, ..TextRunnerRamCacheOptions::default() }
 }
 
 #[test]
@@ -2286,10 +2111,7 @@ fn staging_counts_against_ram_ceiling() {
             ..TextRunnerDiskCacheOptions::default()
         };
         let state = Arc::new(BudgetState {
-            claim: Some((
-                2 << 20,
-                gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES + (3 << 20),
-            )),
+            claim: Some((2 << 20, gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES + (3 << 20))),
             ..BudgetState::default()
         });
         let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state.clone())));
@@ -2303,15 +2125,8 @@ fn staging_counts_against_ram_ceiling() {
 fn pinned_slot_bytes_count_once() {
     // Automatic, an explicit budget smaller than the pins, and one the
     // 4 MiB host ceiling cuts to make room for them.
-    for (requested, backing) in [
-        (0usize, 2usize << 20),
-        (1 << 20, 1 << 20),
-        (8 << 20, 3 << 20),
-    ] {
-        let state = Arc::new(BudgetState {
-            pin: true,
-            ..BudgetState::default()
-        });
+    for (requested, backing) in [(0usize, 2usize << 20), (1 << 20, 1 << 20), (8 << 20, 3 << 20)] {
+        let state = Arc::new(BudgetState { pin: true, ..BudgetState::default() });
         let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state.clone())));
         let _pool =
             TextRunnerPool::with_ram_cache(runner, 2, None, ram_cache(requested)).expect("pool");
@@ -2321,10 +2136,7 @@ fn pinned_slot_bytes_count_once() {
     }
     // Pins never raise the limit past a budget the other charges exceed:
     // the fake backing alone holds 40 KiB.
-    let state = Arc::new(BudgetState {
-        pin: true,
-        ..BudgetState::default()
-    });
+    let state = Arc::new(BudgetState { pin: true, ..BudgetState::default() });
     let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state)));
     assert!(TextRunnerPool::with_ram_cache(runner, 2, None, ram_cache(16 << 10)).is_err());
     // Staging shares the ceiling: with 1 MiB more than staging above the
@@ -2384,10 +2196,7 @@ fn recovered_manifest_storage_counts_once() {
             // The post-slot observation already excludes the manifest bytes;
             // future staging remains a separate obligation.
             let state = Arc::new(BudgetState {
-                claim: Some((
-                    BUDGET - recovered / 2,
-                    BUDGET + STAGING - recovered - shortfall,
-                )),
+                claim: Some((BUDGET - recovered / 2, BUDGET + STAGING - recovered - shortfall)),
                 ..BudgetState::default()
             });
             let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state.clone())));
@@ -2429,10 +2238,7 @@ fn recovered_manifest_storage_counts_once() {
         }
         // Too little headroom refuses the load, releases the directory and
         // keeps the valid persisted entry.
-        let state = Arc::new(BudgetState {
-            claim: Some((0, 0)),
-            ..BudgetState::default()
-        });
+        let state = Arc::new(BudgetState { claim: Some((0, 0)), ..BudgetState::default() });
         let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state.clone())));
         let Err(error) =
             ComponentTextCache::new(runner, 2, BUDGET, Some(&disk), false, 2 * BUDGET, true)
@@ -2451,10 +2257,7 @@ fn unpinned_runners_keep_their_limit() {
     // the runner commits backing, and a budget below what is already
     // charged still fails at startup.
     for commit in [false, true] {
-        let state = Arc::new(BudgetState {
-            commit,
-            ..BudgetState::default()
-        });
+        let state = Arc::new(BudgetState { commit, ..BudgetState::default() });
         let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state.clone())));
         {
             let _pool = TextRunnerPool::with_ram_cache(runner.clone(), 2, None, ram_cache(1 << 20))
@@ -2504,11 +2307,8 @@ fn disk_directory_has_one_owner() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let disk = disk_options(temp.path(), 7, 2048);
     {
-        let _owner = disk_pool(
-            &Arc::new(FakeRunner::with_hooks(OwnerHooks(Arc::default()))),
-            1,
-            &disk,
-        );
+        let _owner =
+            disk_pool(&Arc::new(FakeRunner::with_hooks(OwnerHooks(Arc::default()))), 1, &disk);
         let second = Arc::new(OwnerState::default());
         let runner = Arc::new(FakeRunner::with_hooks(OwnerHooks(second.clone())));
         let Err(error) = TextRunnerPool::new(runner, 1, Some(disk.clone())) else {
@@ -2516,10 +2316,7 @@ fn disk_directory_has_one_owner() {
         };
         let message = error.to_string();
         assert!(message.contains("ownership"), "{message}");
-        assert!(
-            message.contains(&temp.path().display().to_string()),
-            "{message}"
-        );
+        assert!(message.contains(&temp.path().display().to_string()), "{message}");
         // The losing server fails before allocating slots or committing RAM.
         assert_eq!(second.streams.load(Ordering::Relaxed), 0);
         assert!(!second.committed.load(Ordering::Relaxed));
@@ -2634,12 +2431,7 @@ fn near_tail_disk_branch_survives_restart() {
 
 fn window_runner(private_state: bool) -> FakeRunner {
     // Window 6 rows, ring 16, chunks of 4.
-    FakeRunner {
-        window_rows: 6,
-        ring_rows: 16,
-        private_state,
-        ..FakeRunner::default()
-    }
+    FakeRunner { window_rows: 6, ring_rows: 16, private_state, ..FakeRunner::default() }
 }
 
 fn window_rows_reuse_and_branches(private_state: bool) {
@@ -2703,11 +2495,7 @@ fn disk_entries(
     let ledger = ResourceLedger::new(gufo_cache::ResourceLimits::new(1 << 24, 1 << 24, 0, 0));
     let store =
         gufo_cache::disk::DiskStore::open(&ledger, directory, capacity as u64).expect("store");
-    store
-        .entries()
-        .into_iter()
-        .map(|entry| entry.manifest().clone())
-        .collect()
+    store.entries().into_iter().map(|entry| entry.manifest().clone()).collect()
 }
 
 /// Rows beyond the RAM pool go to disk only. A later capture three tokens
@@ -2728,14 +2516,9 @@ fn windowed_deep_rows_survive_disk_restart(private_state: bool) {
             prompt
         ));
         let snapshot = lease.capture().expect("capture");
-        assert_eq!(
-            lease.publish_snapshot(prompt.to_vec(), Arc::new(snapshot), false),
-            0
-        );
+        assert_eq!(lease.publish_snapshot(prompt.to_vec(), Arc::new(snapshot), false), 0);
         assert!(lease.metrics().disk_queued_bytes > 40000);
-        lease
-            .commit(prompt.to_vec(), None, prompt.to_vec())
-            .expect("commit");
+        lease.commit(prompt.to_vec(), None, prompt.to_vec()).expect("commit");
     };
     let mut expected;
     {
@@ -2757,10 +2540,7 @@ fn windowed_deep_rows_survive_disk_restart(private_state: bool) {
         assert!(lease.restored_from_disk() && lease.cached_tokens() == seed_size);
         assert_eq!(hash(&runner, &lease), expected);
         assert_eq!(
-            runner
-                .adapter()
-                .window_tokens(lease.state().expect("state"))
-                .expect("window"),
+            runner.adapter().window_tokens(lease.state().expect("state")).expect("window"),
             window(&prompt, seed_size)
         );
         append(&runner, &mut lease, &appended);
@@ -2771,14 +2551,8 @@ fn windowed_deep_rows_survive_disk_restart(private_state: bool) {
     {
         let manifests = disk_entries(temp.path(), disk.capacity_bytes);
         assert_eq!(manifests.len(), 2);
-        let parent = manifests
-            .iter()
-            .find(|m| m.tokens.len() == 5001)
-            .expect("parent");
-        let child = manifests
-            .iter()
-            .find(|m| m.tokens.len() != 5001)
-            .expect("child");
+        let parent = manifests.iter().find(|m| m.tokens.len() == 5001).expect("parent");
+        let child = manifests.iter().find(|m| m.tokens.len() != 5001).expect("child");
         let before = parent.components.last().expect("window");
         let after = child.components.last().expect("window");
         assert_eq!(before.descriptor.id, gufo_cache::testing::WINDOW);
@@ -2796,10 +2570,7 @@ fn windowed_deep_rows_survive_disk_restart(private_state: bool) {
     assert!(lease.restored_from_disk() && lease.cached_tokens() == prompt.len());
     assert_eq!(hash(&runner, &lease), expected);
     assert_eq!(
-        runner
-            .adapter()
-            .window_tokens(lease.state().expect("state"))
-            .expect("window"),
+        runner.adapter().window_tokens(lease.state().expect("state")).expect("window"),
         window(&prompt, prompt.len())
     );
 }
@@ -2891,67 +2662,35 @@ fn unbacked_deep_rows_survive_disk_restart() {
         ));
         // Over 40,000 logical row bytes exceed the 32,768-byte row pool.
         let snapshot = lease.capture().expect("capture");
-        assert_eq!(
-            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false),
-            0
-        );
+        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
         assert!(lease.metrics().disk_queued_bytes > 40000);
-        assert!(wait_signal(
-            &gate.reading,
-            std::time::Duration::from_secs(5)
-        ));
-        let pending = cache
-            .pending_publication(&prompt, None, 0)
-            .expect("pending");
+        assert!(wait_signal(&gate.reading, std::time::Duration::from_secs(5)));
+        let pending = cache.pending_publication(&prompt, None, 0).expect("pending");
         assert!(pending.checkpoint_id != 0 && pending.pending_tokens == prompt.len());
         assert!(pending.available_tokens == 0 && pending.gain() == prompt.len());
-        assert!(
-            cache
-                .pending_publication(&prompt, None, pending.checkpoint_id + 1)
-                .is_none()
-        );
-        assert!(
-            cache
-                .pending_publication(&prompt[..4096], None, 0)
-                .is_none()
-        );
+        assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id + 1).is_none());
+        assert!(cache.pending_publication(&prompt[..4096], None, 0).is_none());
         let mut different = prompt.clone();
         different[0] += 1;
         assert!(cache.pending_publication(&different, None, 0).is_none());
-        let image = FakeContext {
-            identity: vec![99],
-            ..FakeContext::default()
-        };
-        assert!(
-            cache
-                .pending_publication(&prompt, Some(&image), 0)
-                .is_none()
-        );
-        lease
-            .commit(prompt.clone(), None, prompt.clone())
-            .expect("commit");
+        let image = FakeContext { identity: vec![99], ..FakeContext::default() };
+        assert!(cache.pending_publication(&prompt, Some(&image), 0).is_none());
+        lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
         // A newly usable live frontier makes the pending write unhelpful.
         // The tracked job stays identifiable; a fresh admission does not
         // wait for it.
-        let tracked = cache
-            .pending_publication(&prompt, None, pending.checkpoint_id)
-            .expect("tracked");
+        let tracked =
+            cache.pending_publication(&prompt, None, pending.checkpoint_id).expect("tracked");
         assert_eq!(tracked.gain(), 0);
         assert!(cache.pending_publication(&prompt, None, 0).is_none());
         signal(&gate.release);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while cache
-            .pending_publication(&prompt, None, pending.checkpoint_id)
-            .is_some()
+        while cache.pending_publication(&prompt, None, pending.checkpoint_id).is_some()
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(
-            cache
-                .pending_publication(&prompt, None, pending.checkpoint_id)
-                .is_none()
-        );
+        assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id).is_none());
     }
     {
         let seed_size = prompt.len();
@@ -2973,27 +2712,16 @@ fn unbacked_deep_rows_survive_disk_restart() {
             &prompt
         ));
         let snapshot = lease.capture().expect("capture");
-        assert_eq!(
-            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false),
-            0
-        );
+        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
         assert!(lease.metrics().disk_queued_bytes > 40000);
-        lease
-            .commit(prompt.clone(), None, prompt.clone())
-            .expect("commit");
+        lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
         cache.flush_disk();
     }
     {
         let manifests = disk_entries(temp.path(), disk.capacity_bytes);
         assert_eq!(manifests.len(), 2);
-        let parent = manifests
-            .iter()
-            .find(|m| m.tokens.len() == 5001)
-            .expect("parent");
-        let child = manifests
-            .iter()
-            .find(|m| m.tokens.len() == prompt.len())
-            .expect("child");
+        let parent = manifests.iter().find(|m| m.tokens.len() == 5001).expect("parent");
+        let child = manifests.iter().find(|m| m.tokens.len() == prompt.len()).expect("child");
         let mut checked_tail = false;
         for (before, after) in parent.components.iter().zip(&child.components) {
             for (j, chunk) in before.chunks.iter().enumerate() {
@@ -3028,11 +2756,8 @@ fn over_ram_capture_stages_private_state_under_pressure(protect: bool) {
     // two retained checkpoints fill. Wide chunks keep the metadata in RAM.
     let temp = tempfile::tempdir().expect("temporary directory");
     let disk = disk_options(temp.path(), 0, 1);
-    let runner = Arc::new(FakeRunner {
-        private_blocks: 2,
-        rows_per_chunk: 4096,
-        ..FakeRunner::default()
-    });
+    let runner =
+        Arc::new(FakeRunner { private_blocks: 2, rows_per_chunk: 4096, ..FakeRunner::default() });
     const RAM: usize = 448 << 10;
     let log = capture_logs(|| {
         let cache = ComponentTextCache::new(runner.clone(), 1, RAM, Some(&disk), false, 0, true)
@@ -3062,9 +2787,7 @@ fn over_ram_capture_stages_private_state_under_pressure(protect: bool) {
             history(&mut lease, &other, 2);
             append(&runner, &mut lease, &other[2..]);
             history(&mut lease, &other, 4);
-            lease
-                .commit(Vec::new(), None, other.to_vec())
-                .expect("commit");
+            lease.commit(Vec::new(), None, other.to_vec()).expect("commit");
         }
         let mut lease = acquire(&cache, &prompt, true);
         if protect {
@@ -3164,10 +2887,7 @@ impl Hooks for CountingHooks {
 #[test]
 fn ram_cache_off_commits_no_backing_and_keeps_live_frontiers() {
     for enabled in [true, false] {
-        let state = Arc::new(CountingState {
-            prepare: true,
-            ..CountingState::default()
-        });
+        let state = Arc::new(CountingState { prepare: true, ..CountingState::default() });
         let runner = Arc::new(FakeRunner::with_hooks(CountingHooks(state.clone())));
         let cache = ComponentTextCache::new(runner.clone(), 2, 1 << 22, None, false, 0, enabled)
             .expect("cache");
@@ -3217,19 +2937,11 @@ fn ram_cache_off_commits_no_backing_and_keeps_live_frontiers() {
             assert!(json.contains("captures") && json.contains("global_ram_bytes"));
             // The second turn continues the first turn's live frontier.
             assert_eq!(cached, if turn != 0 { 12 } else { 0 });
-            lease
-                .commit(Vec::new(), None, conversation.clone())
-                .expect("commit");
+            lease.commit(Vec::new(), None, conversation.clone()).expect("commit");
             conversation.push(8);
         }
-        assert_eq!(
-            state.committed.load(Ordering::Relaxed),
-            usize::from(enabled)
-        );
-        assert_eq!(
-            state.prepared.load(Ordering::Relaxed),
-            if enabled { 2 } else { 0 }
-        );
+        assert_eq!(state.committed.load(Ordering::Relaxed), usize::from(enabled));
+        assert_eq!(state.prepared.load(Ordering::Relaxed), if enabled { 2 } else { 0 });
         // The budget comes from the runner's claim, which off never reads.
         assert_eq!(state.claims.load(Ordering::Relaxed) != 0, enabled);
         assert_eq!(runner.captures() != 0, enabled);
@@ -3289,9 +3001,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         let mut lease = acquire(cache, &frontier[..reply], true);
         lease.prepare_prefill(reply);
         append(&runner, &mut lease, frontier);
-        lease
-            .commit(Vec::new(), None, frontier.to_vec())
-            .expect("commit");
+        lease.commit(Vec::new(), None, frontier.to_vec()).expect("commit");
     };
     let acquire_stable = |cache: &ComponentTextCache<FakeRunner>, prompt: &[Token], stable| {
         cache
@@ -3353,9 +3063,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         append(&runner, &mut lease, &aligned);
         retry_checkpoint(&mut lease, &aligned);
         append(&runner, &mut lease, &[7]);
-        lease
-            .commit(Vec::new(), None, [&aligned[..], &[7]].concat())
-            .expect("commit");
+        lease.commit(Vec::new(), None, [&aligned[..], &[7]].concat()).expect("commit");
         // The stable boundary before the user turn moves with the rewrite.
         let mut retry = vec![1, 2, 22, 50, 6];
         let mut stable = 4;
@@ -3390,9 +3098,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         append(&runner, &mut lease, &[6]);
         retry_checkpoint(&mut lease, &aligned);
         append(&runner, &mut lease, &[7]);
-        lease
-            .commit(Vec::new(), None, vec![1, 40, 42, 50, 6, 7])
-            .expect("commit");
+        lease.commit(Vec::new(), None, vec![1, 40, 42, 50, 6, 7]).expect("commit");
         // The stable boundary after the trimmed edge maps across it.
         let mut retry = vec![1, 40, 50, 6];
         let mut stable = 3;
@@ -3420,34 +3126,19 @@ fn retokenized_answer_continues_the_live_frontier() {
     };
     let aligned = |frontier: &[Token], prompt: &[Token]| align(frontier, prompt, 1, true);
     // finish=length on whitespace: the prompt trims it before <|im_end|>.
-    assert_eq!(
-        aligned(&[1, 40, 42], &[1, 40, 50, 6]),
-        Some(vec![1, 40, 42, 50, 6])
-    );
-    assert_eq!(
-        aligned(&[1, 40, 44, 43], &[1, 40, 50, 6]),
-        Some(vec![1, 40, 44, 43, 50, 6])
-    );
+    assert_eq!(aligned(&[1, 40, 42], &[1, 40, 50, 6]), Some(vec![1, 40, 42, 50, 6]));
+    assert_eq!(aligned(&[1, 40, 44, 43], &[1, 40, 50, 6]), Some(vec![1, 40, 44, 43, 50, 6]));
     // finish=stop after whitespace, and whitespace merged into punctuation.
-    assert_eq!(
-        aligned(&[1, 40, 42, 50], &[1, 40, 50, 6]),
-        Some(vec![1, 40, 42, 50, 6])
-    );
+    assert_eq!(aligned(&[1, 40, 42, 50], &[1, 40, 50, 6]), Some(vec![1, 40, 42, 50, 6]));
     assert_eq!(aligned(&[1, 41], &[1, 40, 50, 6]), Some(vec![1, 41, 50, 6]));
-    assert_eq!(
-        aligned(&[1, 41, 50], &[1, 40, 50, 6]),
-        Some(vec![1, 41, 50, 6])
-    );
+    assert_eq!(aligned(&[1, 41, 50], &[1, 40, 50, 6]), Some(vec![1, 41, 50, 6]));
     // Leading whitespace of a reply.
     assert_eq!(
         aligned(&[1, 42, 32, 33, 50], &[1, 32, 33, 50, 6]),
         Some(vec![1, 42, 32, 33, 50, 6])
     );
     // Cut off inside "ský": the rest of that token follows the frontier.
-    assert_eq!(
-        aligned(&[1, 2, 20], &[1, 2, 22, 50, 6]),
-        Some(vec![1, 2, 20, 21, 50, 6])
-    );
+    assert_eq!(aligned(&[1, 2, 20], &[1, 2, 22, 50, 6]), Some(vec![1, 2, 20, 21, 50, 6]));
     // Whitespace is not dropped before text that differs, nor kept where
     // the prompt continues the frontier differently.
     assert_eq!(aligned(&[1, 42, 5], &[1, 6]), None);
@@ -3458,19 +3149,10 @@ fn retokenized_answer_continues_the_live_frontier() {
     assert_eq!(aligned(&[1, 30], &[1, 32, 50]), None);
     // Whitespace removed inside a reply, or from a prompt the model did not
     // answer, is an edit, as is any whitespace without a template.
-    assert_eq!(
-        aligned(&[1, 40, 42, 32, 33, 50], &[1, 40, 32, 33, 50, 6]),
-        None
-    );
-    assert_eq!(
-        align(&[1, 40, 42, 32, 33, 50], &[1, 40, 32, 33, 50, 6], 4, true),
-        None
-    );
+    assert_eq!(aligned(&[1, 40, 42, 32, 33, 50], &[1, 40, 32, 33, 50, 6]), None);
+    assert_eq!(align(&[1, 40, 42, 32, 33, 50], &[1, 40, 32, 33, 50, 6], 4, true), None);
     assert_eq!(align(&[1, 40, 42], &[1, 40, 50, 6], 1, false), None);
-    assert_eq!(
-        align(&[1, 42, 32, 33, 50], &[1, 32, 33, 50, 6], 1, false),
-        None
-    );
+    assert_eq!(align(&[1, 42, 32, 33, 50], &[1, 32, 33, 50, 6], 1, false), None);
     assert_eq!(
         align(&[1, 2, 20, 21, 50], &[1, 2, 22, 50, 6], 1, false),
         Some(vec![1, 2, 20, 21, 50, 6])
@@ -3488,9 +3170,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         assert!(lease.cache_hit() && lease.cached_tokens() == 4);
         lease.prepare_prefill(prompt.len());
         append(&runner, &mut lease, &[6, 7]);
-        lease
-            .commit(Vec::new(), None, vec![1, 40, 42, 50, 6, 7])
-            .expect("commit");
+        lease.commit(Vec::new(), None, vec![1, 40, 42, 50, 6, 7]).expect("commit");
         let mut next = vec![1, 40, 50, 6, 7, 8];
         assert!(cache.align_to_live_frontier(&mut next, &mut stable, 4096, true));
         assert_eq!(next, vec![1, 40, 42, 50, 6, 7, 8]);
@@ -3554,11 +3234,8 @@ impl Hooks for AccountingHooks {
         let state = self.0.clone();
         let ledger = ledger.clone();
         resources.commit_backing = Some(Arc::new(move |bytes| {
-            *lock(&state.backing) = Some(
-                ledger
-                    .reserve(ResourceCategory::BackingFree, bytes)?
-                    .convert()?,
-            );
+            *lock(&state.backing) =
+                Some(ledger.reserve(ResourceCategory::BackingFree, bytes)?.convert()?);
             Ok(())
         }));
         Ok(())
@@ -3583,9 +3260,7 @@ fn ram_cache_off_allows_large_disk_index_metadata() {
             gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES
         );
         let before = ledger.snapshot().ram_bytes;
-        let _metadata = ledger
-            .reserve(ResourceCategory::Metadata, 128 << 20)
-            .expect("metadata");
+        let _metadata = ledger.reserve(ResourceCategory::Metadata, 128 << 20).expect("metadata");
         assert_eq!(ledger.snapshot().ram_bytes, before + (128 << 20));
         let payload = backing
             .reserve_backing(ResourceCategory::PrivateState)
@@ -3642,14 +3317,9 @@ fn ram_cache_off_with_disk_commits_only_staging_backing() {
         assert!(queued > 0);
         // Nothing stays in RAM; the checkpoint goes to disk alone, and
         // publication queues it no second time.
-        assert_eq!(
-            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false),
-            0
-        );
+        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
         assert_eq!(lease.metrics().disk_queued_bytes, queued);
-        lease
-            .commit(prompt.clone(), None, prompt.clone())
-            .expect("commit");
+        lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
         cache.flush_disk();
     }
     let runner = Arc::new(FakeRunner::with_hooks(CountingHooks(Arc::default())));
@@ -3686,10 +3356,7 @@ impl Hooks for ShortHostHooks {
 }
 
 fn short_host() -> (Arc<BudgetState>, Arc<FakeRunner>) {
-    let state = Arc::new(BudgetState {
-        pin: true,
-        ..BudgetState::default()
-    });
+    let state = Arc::new(BudgetState { pin: true, ..BudgetState::default() });
     let runner = Arc::new(FakeRunner::with_hooks(ShortHostHooks(state.clone())));
     (state, runner)
 }
@@ -3763,14 +3430,9 @@ fn host_below_reserve_refuses_unless_ram_cache_off() {
             &prompt
         ));
         let snapshot = lease.capture().expect("capture");
-        assert_eq!(
-            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false),
-            0
-        );
+        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
         assert!(lease.metrics().disk_queued_bytes > 0);
-        lease
-            .commit(prompt.clone(), None, prompt.clone())
-            .expect("commit");
+        lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
         cache.flush_disk();
     }
     let (_, runner) = short_host();
@@ -3784,10 +3446,8 @@ fn host_below_reserve_refuses_unless_ram_cache_off() {
 #[test]
 fn trimmed_ram_budget_is_reported() {
     let trim = || {
-        let state = Arc::new(BudgetState {
-            claim: Some((1 << 20, 2 << 20)),
-            ..BudgetState::default()
-        });
+        let state =
+            Arc::new(BudgetState { claim: Some((1 << 20, 2 << 20)), ..BudgetState::default() });
         Arc::new(FakeRunner::with_hooks(BudgetHooks(state)))
     };
     let trimmed =
@@ -3829,19 +3489,14 @@ fn ram_cache_off_refuses_captures_within_the_disk_step() {
                 let retained = lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false);
                 assert_eq!(retained != 0, enabled);
             }
-            lease
-                .commit(prompt.clone(), None, prompt.clone())
-                .expect("commit");
+            lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
             prompt.push(99);
         }
     }
 }
 
 fn spans(spans: &[(usize, usize)]) -> Option<Arc<FakeContext>> {
-    Some(Arc::new(FakeContext {
-        spans: spans.to_vec(),
-        ..FakeContext::default()
-    }))
+    Some(Arc::new(FakeContext { spans: spans.to_vec(), ..FakeContext::default() }))
 }
 
 /// Prefills in steps of `budget` and reports where the steps ended.
@@ -3852,10 +3507,7 @@ fn steps(
     alignment: usize,
     stable: usize,
 ) -> Vec<usize> {
-    let runner = Arc::new(FakeRunner {
-        alignment,
-        ..FakeRunner::default()
-    });
+    let runner = Arc::new(FakeRunner { alignment, ..FakeRunner::default() });
     let pool = pool(&runner, 1);
     let mut options = options(true, stable);
     options.context = context;
@@ -3872,25 +3524,16 @@ fn indivisible_inputs_are_not_split() {
     // A budget stops before an input, and a step starting at one takes it
     // whole.
     assert_eq!(steps(20, 3, spans(&[(4, 14)]), 1, 0), [3, 4, 14, 17, 20]);
-    assert_eq!(
-        steps(20, 3, spans(&[(4, 10), (10, 16)]), 1, 0),
-        [3, 4, 10, 16, 19, 20]
-    );
+    assert_eq!(steps(20, 3, spans(&[(4, 10), (10, 16)]), 1, 0), [3, 4, 10, 16, 19, 20]);
     assert_eq!(steps(12, 3, spans(&[(0, 6)]), 1, 0), [6, 9, 12]);
     assert_eq!(steps(12, 3, spans(&[(8, 12)]), 1, 0), [3, 6, 8, 12]);
     // A budget ending exactly at an input's edges is not moved.
-    assert_eq!(
-        steps(20, 3, spans(&[(5, 8)]), 1, 0),
-        [3, 5, 8, 11, 14, 17, 20]
-    );
+    assert_eq!(steps(20, 3, spans(&[(5, 8)]), 1, 0), [3, 5, 8, 11, 14, 17, 20]);
     // No declared spans change no step.
     assert_eq!(steps(20, 3, None, 1, 0), [3, 6, 9, 12, 15, 18, 20]);
     assert_eq!(steps(20, 3, spans(&[]), 1, 0), steps(20, 3, None, 1, 0));
     // With an alignment a stop is both aligned and outside every input.
-    assert_eq!(
-        steps(42, 6, spans(&[(10, 19)]), 4, 0),
-        [4, 8, 20, 24, 28, 32, 36, 40, 42]
-    );
+    assert_eq!(steps(42, 6, spans(&[(10, 19)]), 4, 0), [4, 8, 20, 24, 28, 32, 36, 40, 42]);
     assert_eq!(steps(42, 64, spans(&[(22, 29)]), 4, 30), [20, 42]);
     assert_eq!(steps(42, 64, spans(&[]), 4, 30), [28, 42]);
     // A planned capture inside an input moves before it.
@@ -3899,18 +3542,12 @@ fn indivisible_inputs_are_not_split() {
     let capture = planned[0];
     let moved = steps(3000, 4096, spans(&[(capture - 8, capture + 8)]), 1, 0);
     assert_eq!(moved[0], capture - 8);
-    assert_eq!(
-        steps(3000, 4096, spans(&[(capture, capture + 8)]), 1, 0)[0],
-        capture
-    );
+    assert_eq!(steps(3000, 4096, spans(&[(capture, capture + 8)]), 1, 0)[0], capture);
     // The stable boundary lies inside the input: its checkpoint moves
     // before it, captured in place by a runner that can.
     for in_pass in [false, true] {
-        let runner = Arc::new(FakeRunner {
-            in_pass,
-            max_in_pass_tail: 16,
-            ..FakeRunner::default()
-        });
+        let runner =
+            Arc::new(FakeRunner { in_pass, max_in_pass_tail: 16, ..FakeRunner::default() });
         let pool = pool(&runner, 1);
         let prompt = iota(20, 10);
         let mut first_options = options(true, 10);
@@ -4096,11 +3733,7 @@ fn budget_uses_allocated_slots_instead_of_lazy_state_claim() {
 use gufo_core::text::{TextPrefillPass, TextPrefillProgress};
 
 fn in_pass_runner(alignment: usize) -> FakeRunner {
-    FakeRunner {
-        in_pass: true,
-        alignment,
-        ..FakeRunner::default()
-    }
+    FakeRunner { in_pass: true, alignment, ..FakeRunner::default() }
 }
 
 fn in_pass_points(runner: &FakeRunner) -> Vec<usize> {
@@ -4156,9 +3789,7 @@ fn aligned_prefill_keeps_aligned_boundaries() {
     // continues it.
     let prompt = iota(41, 10);
     let aligned = |positions: &[usize], last: usize| {
-        positions
-            .iter()
-            .all(|&position| position % 4 == 0 || position == last)
+        positions.iter().all(|&position| position % 4 == 0 || position == last)
     };
     let runner = Arc::new(in_pass_runner(4));
     let pool = pool(&runner, 2);
@@ -4279,10 +3910,7 @@ fn disabled_cache_does_not_prepare_a_raw_prompt_checkpoint() {
         in_pass: true,
         ..FakeRunner::with_hooks(NoCheckpointHooks)
     });
-    let off = TextRunnerRamCacheOptions {
-        enabled: false,
-        ..TextRunnerRamCacheOptions::default()
-    };
+    let off = TextRunnerRamCacheOptions { enabled: false, ..TextRunnerRamCacheOptions::default() };
     let pool = TextRunnerPool::with_ram_cache(runner.clone(), 1, None, off).expect("pool");
     let prompt = iota(41, 10);
     let mut request = request(&pool, &prompt, options(true, 0));
@@ -4308,20 +3936,14 @@ fn grid_checkpoints_capture_in_pass() {
     prefill(&mut cold);
     let expected = generate(&mut cold);
     cold.invalidate();
-    let runner = Arc::new(FakeRunner {
-        max_in_pass_tail: usize::MAX,
-        ..in_pass_runner(1)
-    });
+    let runner = Arc::new(FakeRunner { max_in_pass_tail: usize::MAX, ..in_pass_runner(1) });
     let pool = pool(&runner, 2);
     let mut seed = request(&pool, &prompt, options(true, 3990));
     let step = seed.prefill(8192).expect("prefill");
     assert!(step.consumed_tokens == prompt.len() && step.decode_ready);
     assert_eq!(runner.pass_ends(), [4000]);
     let points = in_pass_points(&runner);
-    assert!(
-        points.contains(&2048) && points.contains(&3990),
-        "{points:?}"
-    );
+    assert!(points.contains(&2048) && points.contains(&3990), "{points:?}");
     generate(&mut seed);
     seed.commit().expect("commit");
     lock(&runner.pass_ends).clear();
@@ -4347,10 +3969,7 @@ fn persisted_grid_serves_another_question_after_restart() {
         let prompt = iota(length, 10);
         let mut question = prompt.clone();
         question[diverge] = 999;
-        let runner = Arc::new(FakeRunner {
-            max_in_pass_tail: usize::MAX,
-            ..in_pass_runner(1)
-        });
+        let runner = Arc::new(FakeRunner { max_in_pass_tail: usize::MAX, ..in_pass_runner(1) });
         let expected = {
             let cold = pool(&runner, 1);
             let mut reference = request(&cold, &question, options(false, 0));
@@ -4498,12 +4117,10 @@ fn admitted_purpose(logs: &str, tokens: usize) -> Option<u8> {
         gufo_cache::retention::RetentionAction::Admitted as u8
     );
     let at = format!(" tokens={tokens} purpose=");
-    logs.lines()
-        .filter(|line| line.contains(&admitted))
-        .find_map(|line| {
-            let rest = &line[line.find(&at)? + at.len()..];
-            rest.split_whitespace().next()?.parse().ok()
-        })
+    logs.lines().filter(|line| line.contains(&admitted)).find_map(|line| {
+        let rest = &line[line.find(&at)? + at.len()..];
+        rest.split_whitespace().next()?.parse().ok()
+    })
 }
 
 #[test]
@@ -4512,10 +4129,7 @@ fn prompt_target_before_grid_keeps_its_purpose() {
     // same pass is admitted as a continuation boundary, not as the grid
     // checkpoint whose reservation the lease held last.
     let prompt = iota(4000, 10);
-    let runner = Arc::new(FakeRunner {
-        max_in_pass_tail: usize::MAX,
-        ..in_pass_runner(1)
-    });
+    let runner = Arc::new(FakeRunner { max_in_pass_tail: usize::MAX, ..in_pass_runner(1) });
     let logs = capture_logs(|| {
         let pool = pool(&runner, 1);
         let mut seed = request(&pool, &prompt, options(true, 2000));
@@ -4523,22 +4137,13 @@ fn prompt_target_before_grid_keeps_its_purpose() {
         assert!(seed.prefill_complete());
         assert_eq!(runner.pass_ends(), [4000]);
         let points = in_pass_points(&runner);
-        assert!(
-            points.contains(&2000) && points.contains(&2048),
-            "{points:?}"
-        );
+        assert!(points.contains(&2000) && points.contains(&2048), "{points:?}");
         generate(&mut seed);
         seed.commit().expect("commit");
     });
     use gufo_cache::retention::RetentionPurpose;
-    assert_eq!(
-        admitted_purpose(&logs, 2000),
-        Some(RetentionPurpose::Continuation as u8)
-    );
-    assert_eq!(
-        admitted_purpose(&logs, 2048),
-        Some(RetentionPurpose::History as u8)
-    );
+    assert_eq!(admitted_purpose(&logs, 2000), Some(RetentionPurpose::Continuation as u8));
+    assert_eq!(admitted_purpose(&logs, 2048), Some(RetentionPurpose::History as u8));
 }
 
 #[test]
@@ -4558,11 +4163,7 @@ fn prefill_lookahead_reaches_the_next_frontier() {
             .map(|later| later.frontier)
             .find(|&frontier| frontier > step.frontier)
             .unwrap_or(prompt.len());
-        let expected = if step.frontier == prompt.len() {
-            step.frontier
-        } else {
-            next
-        };
+        let expected = if step.frontier == prompt.len() { step.frontier } else { next };
         assert_eq!(step.lookahead_end, expected, "step {i}: {steps:?}");
     }
     request.invalidate();
@@ -4715,11 +4316,7 @@ fn interrupted_prefill_retains_only_its_entry_frontier() {
         let valid = rollback && cancel;
         assert_eq!(
             error.message(),
-            if valid {
-                "generation cancelled"
-            } else {
-                "invalid interrupted prefill frontier"
-            }
+            if valid { "generation cancelled" } else { "invalid interrupted prefill frontier" }
         );
         request.cancel();
         cancelled.store(false, Ordering::Relaxed);
@@ -4887,10 +4484,7 @@ fn request_reports_the_ngram_rows_it_gathered() {
     prefill(&mut first);
     prompt.push(generate(&mut first));
     let metrics = first.commit().expect("commit");
-    assert_eq!(
-        (metrics.ngram_rows.rows, metrics.ngram_rows.dedup_rows),
-        (12, 1)
-    );
+    assert_eq!((metrics.ngram_rows.rows, metrics.ngram_rows.dedup_rows), (12, 1));
     prompt.extend(iota(8, 500));
     let mut second = request(&pool, &prompt, options(true, 0));
     assert_eq!(second.cached_prompt_tokens(), 13);
@@ -4920,25 +4514,19 @@ impl Hooks for SharingRows {
     ) -> gufo_core::text::Result<()> {
         runner.adapter().set_shared_restore(true);
         let (ledger, storage) = (ledger.clone(), self.storage.clone());
-        resources.share = Some(Arc::new(
-            move |request: &PayloadRequest, view: &Region| -> Option<Payload> {
+        resources.share =
+            Some(Arc::new(move |request: &PayloadRequest, view: &Region| -> Option<Payload> {
                 let rows = gufo_cache::HostMemory::region(view.len());
                 rows.copy_from(&view.to_vec().ok()?).ok()?;
                 lock(&storage).push(rows.memory().clone());
                 let mut reservation = ledger.reserve_shared(request.bytes).ok()?;
                 Payload::committed(reservation.convert().ok()?, rows).ok()
-            },
-        ));
+            }));
         let storage = self.storage.clone();
         resources.device_only = Some(Arc::new(move |region: &Region| {
-            lock(&storage)
-                .iter()
-                .any(|memory| Arc::ptr_eq(memory, region.memory()))
+            lock(&storage).iter().any(|memory| Arc::ptr_eq(memory, region.memory()))
         }));
-        let copy = resources
-            .copy_observed_rows
-            .clone()
-            .expect("observed-row copy");
+        let copy = resources.copy_observed_rows.clone().expect("observed-row copy");
         let observed = self.observed.clone();
         resources.copy_observed_rows = Some(Arc::new(move |source, destination, stream| {
             observed.fetch_add(1, Ordering::Relaxed);
@@ -4968,14 +4556,8 @@ fn shared_rows_need_no_backing_and_restore_in_place() {
     let metrics = source.metrics();
     assert_eq!(metrics.shared_payload_bytes, 320);
     assert_eq!(metrics.borrowed_capacity_bytes, 320);
-    assert_eq!(
-        metrics.ledger.bytes[ResourceCategory::BackingAssigned.index()],
-        0
-    );
-    assert_eq!(
-        metrics.ledger.bytes[ResourceCategory::BackingMaterialized.index()],
-        320
-    );
+    assert_eq!(metrics.ledger.bytes[ResourceCategory::BackingAssigned.index()], 0);
+    assert_eq!(metrics.ledger.bytes[ResourceCategory::BackingMaterialized.index()], 320);
     // The slot moves on at once: nothing to preserve, the checkpoint intact.
     append(&runner, &mut source, &[999]);
     assert_eq!(source.metrics().spill.foreground_bytes, 0);

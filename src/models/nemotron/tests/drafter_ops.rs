@@ -23,11 +23,7 @@ fn gemv_bf16() {
     const COLS: usize = 4096;
     for rows in [256usize, 1024, 4096] {
         for tokens in [1usize, 3, 8] {
-            let w: Vec<Bf16> = rng
-                .random(rows * COLS, -1.0, 1.0)
-                .into_iter()
-                .map(bf16)
-                .collect();
+            let w: Vec<Bf16> = rng.random(rows * COLS, -1.0, 1.0).into_iter().map(bf16).collect();
             let x = rng.random(tokens * COLS, -1.0, 1.0);
             let mut want = vec![0f32; tokens * rows];
             for t in 0..tokens {
@@ -104,10 +100,7 @@ fn dflash_conv() {
             ),
             "dflash conv",
         );
-        assert!(
-            rel_err(&down(&s, &out, want.len()), &want) < 1e-6,
-            "dflash conv side {side}"
-        );
+        assert!(rel_err(&down(&s, &out, want.len()), &want) < 1e-6, "dflash conv side {side}");
     }
 }
 
@@ -136,18 +129,7 @@ fn rope_neox() {
     }
     let mut dx = up(&s, &x);
     let first = up(&s, &[FIRST]);
-    ok(
-        k::rope_neox(
-            &s,
-            dx.as_mut_slice(),
-            first.as_slice(),
-            TOKENS,
-            HEADS,
-            DIM,
-            10000.0,
-        ),
-        "rope",
-    );
+    ok(k::rope_neox(&s, dx.as_mut_slice(), first.as_slice(), TOKENS, HEADS, DIM, 10000.0), "rope");
     // The device evaluates the angle in float, as ggml does.
     assert!(rel_err(&down(&s, &dx, x.len()), &want) < 5e-4, "neox rope");
 }
@@ -178,11 +160,7 @@ fn ring_attention() {
     let (dck, dcv, dbk, dbv) = (up(&s, &ck), up(&s, &cv), up(&s, &bk), up(&s, &bv));
     let (dq, dsinks) = (up(&s, &q), up(&s, &sinks));
     let mut out = zeros::<f32>(&s, q.len());
-    let ctx_first = indices(
-        &s,
-        &[(FIRST - CONTEXT) as i32],
-        (POSITIONS - CONTEXT + 1) as u32,
-    );
+    let ctx_first = indices(&s, &[(FIRST - CONTEXT) as i32], (POSITIONS - CONTEXT + 1) as u32);
     let first = indices(&s, &[FIRST as i32], (POSITIONS - TOKENS + 1) as u32);
     ok(
         k::ring_append(
@@ -303,22 +281,15 @@ fn top_k8() {
         ),
         "top-8",
     );
-    let (ids, values, lse) = (
-        down(&s, &ids, ROWS * 8),
-        down(&s, &values, ROWS * 8),
-        down(&s, &lse, ROWS),
-    );
+    let (ids, values, lse) =
+        (down(&s, &ids, ROWS * 8), down(&s, &values, ROWS * 8), down(&s, &lse, ROWS));
     let mut want_lse = vec![0f32; ROWS];
     for r in 0..ROWS {
         let row = &logits[r * VOCAB..(r + 1) * VOCAB];
         let mut order: Vec<usize> = (0..VOCAB).collect();
         order.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap());
         for j in 0..8 {
-            assert_eq!(
-                ids[r * 8 + j],
-                order[j] as i32,
-                "top-8 candidates in descending order"
-            );
+            assert_eq!(ids[r * 8 + j], order[j] as i32, "top-8 candidates in descending order");
             assert_eq!(values[r * 8 + j], row[order[j]], "top-8 values");
         }
         let m = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
@@ -354,13 +325,7 @@ fn lilicorr() {
         let (sl, r) = (n / TOP, n % TOP);
         let lp = f64::from(values[n]) - f64::from(lse[sl]);
         let lp0 = f64::from(values[sl * TOP]) - f64::from(lse[sl]);
-        let f = [
-            lp,
-            lp.exp(),
-            lp - lp0,
-            r as f64 / 7.0,
-            if r == 0 { 1.0 } else { 0.0 },
-        ];
+        let f = [lp, lp.exp(), lp - lp0, r as f64 / 7.0, if r == 0 { 1.0 } else { 0.0 }];
         let mean: f64 = f.iter().map(|v| v / 5.0).sum();
         let var: f64 = f.iter().map(|v| (v - mean) * (v - mean) / 5.0).sum();
         for i in 0..5 {
@@ -382,10 +347,7 @@ fn lilicorr() {
         ),
         "features",
     );
-    assert!(
-        rel_err(&down(&s, &feat, want.len()), &want) < 1e-5,
-        "lilicorr candidate features"
-    );
+    assert!(rel_err(&down(&s, &feat, want.len()), &want) < 1e-5, "lilicorr candidate features");
 
     // Node attention with a per-head additive bias.
     let qkv = rng.random(NODES * 3 * WIDTH, -1.0, 1.0);
@@ -433,20 +395,14 @@ fn lilicorr() {
         ),
         "node attention",
     );
-    assert!(
-        rel_err(&down(&s, &datt, att.len()), &att) < 1e-5,
-        "lilicorr node attention"
-    );
+    assert!(rel_err(&down(&s, &datt, att.len()), &att) < 1e-5, "lilicorr node attention");
 
     // Normalized factors and lattice scores.
     let mut input = rng.random(NODES * WIDTH, -1.0, 1.0);
     let mut output = rng.random(NODES * WIDTH, -1.0, 1.0);
     let mut anchor = rng.random(WIDTH, -1.0, 1.0);
-    let (in_b, out_b, anchor_b) = (
-        rng.random(WIDTH, -1.0, 1.0),
-        rng.random(WIDTH, -1.0, 1.0),
-        rng.random(WIDTH, -1.0, 1.0),
-    );
+    let (in_b, out_b, anchor_b) =
+        (rng.random(WIDTH, -1.0, 1.0), rng.random(WIDTH, -1.0, 1.0), rng.random(WIDTH, -1.0, 1.0));
     let (mut din, mut dout, mut danchor) = (up(&s, &input), up(&s, &output), up(&s, &anchor));
     let (din_b, dout_b, danchor_b) = (up(&s, &in_b), up(&s, &out_b), up(&s, &anchor_b));
     let normalize = |x: &mut [f32], b: &[f32], rows: usize| {
@@ -466,41 +422,12 @@ fn lilicorr() {
     normalize(&mut input, &in_b, NODES);
     normalize(&mut output, &out_b, NODES);
     normalize(&mut anchor, &anchor_b, 1);
-    ok(
-        k::bias_l2_norm(&s, din.as_mut_slice(), din_b.as_slice(), NODES, WIDTH, 1e-4),
-        "l2",
-    );
-    ok(
-        k::bias_l2_norm(
-            &s,
-            dout.as_mut_slice(),
-            dout_b.as_slice(),
-            NODES,
-            WIDTH,
-            1e-4,
-        ),
-        "l2",
-    );
-    ok(
-        k::bias_l2_norm(
-            &s,
-            danchor.as_mut_slice(),
-            danchor_b.as_slice(),
-            1,
-            WIDTH,
-            1e-4,
-        ),
-        "l2",
-    );
-    assert!(
-        rel_err(&down(&s, &din, input.len()), &input) < 1e-5,
-        "lilicorr l2 norm"
-    );
+    ok(k::bias_l2_norm(&s, din.as_mut_slice(), din_b.as_slice(), NODES, WIDTH, 1e-4), "l2");
+    ok(k::bias_l2_norm(&s, dout.as_mut_slice(), dout_b.as_slice(), NODES, WIDTH, 1e-4), "l2");
+    ok(k::bias_l2_norm(&s, danchor.as_mut_slice(), danchor_b.as_slice(), 1, WIDTH, 1e-4), "l2");
+    assert!(rel_err(&down(&s, &din, input.len()), &input) < 1e-5, "lilicorr l2 norm");
     let dot = |a: &[f32], b: &[f32]| {
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| f64::from(*x) * f64::from(*y))
-            .sum::<f64>()
+        a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum::<f64>()
     };
     let mut scores = vec![0f32; TOP + (SLOTS - 1) * TOP * TOP];
     for j in 0..TOP {
@@ -530,8 +457,5 @@ fn lilicorr() {
         ),
         "lattice",
     );
-    assert!(
-        rel_err(&down(&s, &dscores, scores.len()), &scores) < 1e-5,
-        "lilicorr lattice scores"
-    );
+    assert!(rel_err(&down(&s, &dscores, scores.len()), &scores) < 1e-5, "lilicorr lattice scores");
 }

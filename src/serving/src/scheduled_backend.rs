@@ -91,11 +91,7 @@ fn resident_kib() -> usize {
         .ok()
         .and_then(|status| {
             status.lines().find_map(|line| {
-                line.strip_prefix("VmRSS:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse()
-                    .ok()
+                line.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse().ok()
             })
         })
         .unwrap_or(0)
@@ -139,10 +135,7 @@ struct ScheduledGenerationRequest {
 
 impl GenerationRequest for ScheduledGenerationRequest {
     fn wait(&mut self, on_token: Option<TokenCallback<'_>>) -> Result<GenerationResult> {
-        self.wait_streaming(StreamCallbacks {
-            on_token,
-            ..StreamCallbacks::default()
-        })
+        self.wait_streaming(StreamCallbacks { on_token, ..StreamCallbacks::default() })
     }
 
     fn wait_streaming(&mut self, callbacks: StreamCallbacks<'_>) -> Result<GenerationResult> {
@@ -190,19 +183,16 @@ pub fn count_reasoning_tokens(
     markup: &ReasoningMarkup,
 ) -> usize {
     let (open, close) = (markup.start.as_bytes(), markup.end.as_bytes());
-    if matches!(
-        initial,
-        InitialOutputState::Content | InitialOutputState::ContentAfterReasoning
-    ) || close.is_empty()
+    if matches!(initial, InitialOutputState::Content | InitialOutputState::ContentAfterReasoning)
+        || close.is_empty()
         || (initial == InitialOutputState::Auto && open.is_empty())
     {
         return 0;
     }
     let mut begin = 0;
     if initial == InitialOutputState::Auto {
-        let Some(leading) = text
-            .iter()
-            .position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        let Some(leading) =
+            text.iter().position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
         else {
             return 0;
         };
@@ -231,10 +221,7 @@ pub fn count_reasoning_tokens_decoded(
     markup: &ReasoningMarkup,
     decode: &dyn Fn(Token) -> Result<Vec<u8>>,
 ) -> Result<usize> {
-    if matches!(
-        initial,
-        InitialOutputState::Content | InitialOutputState::ContentAfterReasoning
-    ) {
+    if matches!(initial, InitialOutputState::Content | InitialOutputState::ContentAfterReasoning) {
         return Ok(0);
     }
     let mut text = Vec::new();
@@ -259,12 +246,7 @@ fn count_reasoning(
     if result.piece_ends.is_empty() {
         count_reasoning_tokens_decoded(&result.tokens, initial, markup, &**decode)
     } else {
-        Ok(count_reasoning_tokens(
-            &result.text,
-            &result.piece_ends,
-            initial,
-            markup,
-        ))
+        Ok(count_reasoning_tokens(&result.text, &result.piece_ends, initial, markup))
     }
 }
 
@@ -299,10 +281,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         let Some(budget) = self.reasoning_budget(tokens, prompt, opens)? else {
             return Ok(None);
         };
-        Ok(Some(SamplingConfig {
-            reasoning_budget: Some(budget),
-            ..sampling.clone()
-        }))
+        Ok(Some(SamplingConfig { reasoning_budget: Some(budget), ..sampling.clone() }))
     }
 
     /// A budget of `tokens` for a prompt that opens reasoning, or with
@@ -435,10 +414,8 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
     /// cached masks) of the same compiled grammar (`BindConstraint`).
     fn bind_constraint(&self, grammar: Arc<JsonConstraint>) -> Result<Arc<TokenConstraint>> {
         let mut constraints = self.constraints.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(binding) = constraints
-            .bindings
-            .iter()
-            .find(|binding| Arc::ptr_eq(binding.grammar(), &grammar))
+        if let Some(binding) =
+            constraints.bindings.iter().find(|binding| Arc::ptr_eq(binding.grammar(), &grammar))
         {
             return Ok(binding.clone());
         }
@@ -474,9 +451,8 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         if response_format.is_none() && !tools_apply {
             return Ok(None);
         }
-        let mut instruction = response_format
-            .as_ref()
-            .map_or_else(String::new, |format| format.prompt().to_owned());
+        let mut instruction =
+            response_format.as_ref().map_or_else(String::new, |format| format.prompt().to_owned());
         let mut grammar = response_format.clone();
         if tools_apply {
             let required = request.tool_choice == ToolChoice::Required;
@@ -498,12 +474,8 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
                         .ok_or_else(|| Error::logic("tool parameters always compile"))?,
                 });
             }
-            let tools: Vec<Tool> = request
-                .tools
-                .iter()
-                .map(|tool| tool.name.clone())
-                .zip(parameters)
-                .collect();
+            let tools: Vec<Tool> =
+                request.tools.iter().map(|tool| tool.name.clone()).zip(parameters).collect();
             let parallel = response_format.is_none() && request.parallel_tool_calls;
             grammar = match &native {
                 Some(syntax) => {
@@ -551,9 +523,8 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         // publishes others); output that may open it itself keeps that
         // choice.
         let runner = self.scheduler.runner();
-        let markup = runner
-            .reasoning_grammar_markers(request)
-            .unwrap_or_else(|| runner.reasoning_markup());
+        let markup =
+            runner.reasoning_grammar_markers(request).unwrap_or_else(|| runner.reasoning_markup());
         match runner.initial_output_state(request) {
             InitialOutputState::Reasoning => {
                 grammar = JsonConstraint::with_reasoning_markup(grammar, markup.end, "")?;
@@ -565,10 +536,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         }
         let mut sampling = sampling.clone();
         sampling.constraint = Some(self.bind_constraint(grammar)?);
-        Ok(Some(Constrained {
-            request: constrained,
-            sampling,
-        }))
+        Ok(Some(Constrained { request: constrained, sampling }))
     }
 
     pub fn scheduler(&self) -> &Arc<TextGenerationScheduler<R>> {
@@ -576,10 +544,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
     }
 
     fn settings(&self) -> Settings {
-        self.settings
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.settings.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn update(&self, change: impl FnOnce(&mut Settings)) {
@@ -655,11 +620,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
     ) -> Result<GenerationResult> {
         let mut result = GenerationResult {
             prompt_tokens: prompt.len(),
-            client_id: if client_id.is_empty() {
-                "anonymous".into()
-            } else {
-                client_id.to_owned()
-            },
+            client_id: if client_id.is_empty() { "anonymous".into() } else { client_id.to_owned() },
             ..GenerationResult::default()
         };
         if prompt.is_empty() {
@@ -938,10 +899,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
 
     fn count_tokens(&self, text: &str) -> usize {
         // C++ lets a tokenizer failure escape; no route counts tokens.
-        self.scheduler
-            .runner()
-            .tokenize(text)
-            .map_or(0, |tokens| tokens.len())
+        self.scheduler.runner().tokenize(text).map_or(0, |tokens| tokens.len())
     }
 
     fn count_chat_tokens(&self, request: &ChatRequest) -> Result<Option<usize>> {
@@ -969,11 +927,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
 
     fn token_pieces(&self, tokens: &[Token]) -> Result<Option<Vec<Vec<u8>>>> {
         let runner = self.scheduler.runner();
-        tokens
-            .iter()
-            .map(|&token| runner.decode(&[token]))
-            .collect::<Result<Vec<_>>>()
-            .map(Some)
+        tokens.iter().map(|&token| runner.decode(&[token])).collect::<Result<Vec<_>>>().map(Some)
     }
 }
 
@@ -986,11 +940,7 @@ mod tests {
     #[test]
     fn reasoning_token_count() {
         use InitialOutputState as State;
-        let markup = ReasoningMarkup {
-            start: "<a>\n",
-            end: "</a>",
-            model_opens: true,
-        };
+        let markup = ReasoningMarkup { start: "<a>\n", end: "</a>", model_opens: true };
         let count = |pieces: &[&str], initial: State| {
             let tokens: Vec<Token> = (0..pieces.len() as Token).collect();
             count_reasoning_tokens_decoded(&tokens, initial, &markup, &|token| {

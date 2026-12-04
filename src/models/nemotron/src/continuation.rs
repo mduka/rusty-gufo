@@ -134,10 +134,7 @@ impl Layout {
         if let Some(bytes) = draft_bytes {
             add(Part::Draft, 0, bytes, 0);
         }
-        Ok(Self {
-            context,
-            components,
-        })
+        Ok(Self { context, components })
     }
 
     pub fn components(&self) -> &[Component] {
@@ -152,27 +149,18 @@ impl Layout {
     pub fn positions(&self, position: Rows) -> Vec<ComponentPosition> {
         self.components
             .iter()
-            .map(|c| ComponentPosition {
-                id: c.descriptor.id,
-                valid_rows: position,
-            })
+            .map(|c| ComponentPosition { id: c.descriptor.id, valid_rows: position })
             .collect()
     }
 
     pub fn private_bytes(&self) -> usize {
-        self.components
-            .iter()
-            .map(|c| c.descriptor.state_bytes)
-            .sum()
+        self.components.iter().map(|c| c.descriptor.state_bytes).sum()
     }
 
     /// Exact row bytes at a frontier; a checkpoint adds
     /// [`private_bytes`](Self::private_bytes) to them.
     pub fn row_bytes(&self, position: Rows) -> usize {
-        self.components
-            .iter()
-            .map(|c| c.descriptor.row_bytes * position as usize)
-            .sum()
+        self.components.iter().map(|c| c.descriptor.row_bytes * position as usize).sum()
     }
 
     /// Rows and private state share the same committed pages
@@ -182,11 +170,7 @@ impl Layout {
         const PAGE: usize = 65536;
         const PER_BLOCK: usize = 1024;
         const HEADER: usize = 4096;
-        let budget = if ram > 4 << 20 {
-            (ram - (4 << 20)) / 10 * 9
-        } else {
-            0
-        };
+        let budget = if ram > 4 << 20 { (ram - (4 << 20)) / 10 * 9 } else { 0 };
         if budget <= HEADER {
             return Vec::new();
         }
@@ -354,11 +338,8 @@ pub(crate) fn guard_writes(state: &NemotronState, first: usize, end: usize) -> t
     if state.component.busy() {
         return Err(not_ready());
     }
-    let (first, end) = if state.session().needs_reset() {
-        (0, handle.context as usize)
-    } else {
-        (first, end)
-    };
+    let (first, end) =
+        if state.session().needs_reset() { (0, handle.context as usize) } else { (first, end) };
     guard_rows(state, first as Rows, end as Rows).map_err(text::Error::from)
 }
 
@@ -369,9 +350,7 @@ pub(crate) fn release_rows(state: &NemotronState) {
         return;
     };
     for &id in handle.rows.iter() {
-        handle
-            .guard
-            .before_release(state, id, 0, Rows::from(handle.context));
+        handle.guard.before_release(state, id, 0, Rows::from(handle.context));
     }
 }
 
@@ -389,11 +368,7 @@ pub(crate) fn invalidate_slot(state: &mut NemotronState) -> bool {
     state.clear_frontier();
     state.component.failed = false;
     state.component.restore = None;
-    state
-        .component
-        .tracking
-        .failed
-        .store(false, Ordering::Release);
+    state.component.tracking.failed.store(false, Ordering::Release);
     if let Some(handle) = state.component.guard.clone() {
         handle.guard.after_reset();
     }
@@ -419,9 +394,7 @@ fn settled_download(
 fn transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
     stream
         .downcast_mut::<TransferStream>()
-        .ok_or(CacheError::InvalidArgument(
-            "Nemotron components need a HIP transfer stream",
-        ))
+        .ok_or(CacheError::InvalidArgument("Nemotron components need a HIP transfer stream"))
 }
 
 /// Covered when the sorted ranges reach `end` without a gap (`Covered`).
@@ -451,9 +424,8 @@ pub struct NemotronAdapter {
 
 impl NemotronAdapter {
     pub fn new(model: Arc<Model>, context: u32, identity: Identity) -> Result<Self, String> {
-        let draft_bytes = model
-            .drafter()
-            .map(|drafter| DraftContext::state_bytes_for(drafter.config()));
+        let draft_bytes =
+            model.drafter().map(|drafter| DraftContext::state_bytes_for(drafter.config()));
         let layout = Layout::new(model.config(), context, draft_bytes)?;
         if identity.is_empty() {
             return Err("invalid Nemotron adapter configuration".into());
@@ -472,13 +444,7 @@ impl NemotronAdapter {
             .filter(|c| c.descriptor.kind == ComponentKind::AppendRows)
             .map(|c| c.descriptor.id)
             .collect();
-        Ok(Self {
-            model,
-            layout,
-            descriptors,
-            rows,
-            identity,
-        })
+        Ok(Self { model, layout, descriptors, rows, identity })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -536,9 +502,7 @@ impl NemotronAdapter {
     /// The slot may be captured: valid, with no pass or encoding paused.
     fn stable(&self, state: &NemotronState) -> CacheResult<()> {
         if !self.is_valid(state) || state.paused_prefill() {
-            return Err(CacheError::Logic(
-                "cannot capture an invalid Nemotron frontier",
-            ));
+            return Err(CacheError::Logic("cannot capture an invalid Nemotron frontier"));
         }
         Ok(())
     }
@@ -558,13 +522,13 @@ impl NemotronAdapter {
             || offset > total
             || len > total - offset
         {
-            return Err(CacheError::InvalidArgument(
-                "invalid Nemotron private piece",
-            ));
+            return Err(CacheError::InvalidArgument("invalid Nemotron private piece"));
         }
-        let restore = state.component.restore.as_mut().ok_or(CacheError::Logic(
-            "Nemotron load requires an unfailed restore",
-        ))?;
+        let restore = state
+            .component
+            .restore
+            .as_mut()
+            .ok_or(CacheError::Logic("Nemotron load requires an unfailed restore"))?;
         restore.coverage[id.0 as usize - 1].push((offset, offset + len));
         if component.part == Part::Metadata {
             if len != 0 {
@@ -593,9 +557,7 @@ impl NemotronAdapter {
             _ => None,
         }
         .filter(|target| target.len() == total)
-        .ok_or(CacheError::Logic(
-            "Nemotron session lacks a private component",
-        ))?;
+        .ok_or(CacheError::Logic("Nemotron session lacks a private component"))?;
         if engine {
             return self.submit_with(&tracking, true, || {
                 transfer.upload_settled(vec![(source.clone(), target.range(offset..offset + len))])
@@ -611,13 +573,13 @@ impl NemotronAdapter {
     /// stream finished the work queued so far, this state's included. Other
     /// sessions decode meanwhile; later copies take no lock.
     fn settle_restore(&self, state: &mut NemotronState) -> CacheResult<()> {
-        let restore = state.component.restore.as_mut().ok_or(CacheError::Logic(
-            "Nemotron load requires an unfailed restore",
-        ))?;
+        let restore = state
+            .component
+            .restore
+            .as_mut()
+            .ok_or(CacheError::Logic("Nemotron load requires an unfailed restore"))?;
         if !restore.settled {
-            self.model
-                .with_stream(gufo_hip::Stream::synchronize)
-                .map_err(cache_error)?;
+            self.model.with_stream(gufo_hip::Stream::synchronize).map_err(cache_error)?;
             restore.settled = true;
         }
         Ok(())
@@ -638,11 +600,7 @@ impl Adapter for NemotronAdapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            continuation: true,
-            persistent_encoding: true,
-            shared_restore: false,
-        }
+        Capabilities { continuation: true, persistent_encoding: true, shared_restore: false }
     }
 
     fn components(&self) -> &[ComponentDescriptor] {
@@ -665,8 +623,7 @@ impl Adapter for NemotronAdapter {
     }
 
     fn positions(&self, state: &NemotronState) -> Vec<ComponentPosition> {
-        self.layout
-            .positions(Rows::from(state.session().position()))
+        self.layout.positions(Rows::from(state.session().position()))
     }
 
     fn plan_prefill(&self, _state: &NemotronState, first: Rows, end: Rows) -> Vec<Rows> {
@@ -686,14 +643,10 @@ impl Adapter for NemotronAdapter {
         positions: &[ComponentPosition],
     ) -> CacheResult<()> {
         if state.component.busy() {
-            return Err(CacheError::Logic(
-                "Nemotron slot is not ready for execution",
-            ));
+            return Err(CacheError::Logic("Nemotron slot is not ready for execution"));
         }
         if positions.len() != self.descriptors.len() {
-            return Err(CacheError::InvalidArgument(
-                "incomplete Nemotron restore positions",
-            ));
+            return Err(CacheError::InvalidArgument("incomplete Nemotron restore positions"));
         }
         let mut ordered = Vec::with_capacity(self.descriptors.len());
         for d in &self.descriptors {
@@ -709,14 +662,10 @@ impl Adapter for NemotronAdapter {
         }
         let target = ordered[0].valid_rows;
         if target > Rows::from(self.layout.context()) {
-            return Err(CacheError::InvalidArgument(
-                "Nemotron frontier exceeds context",
-            ));
+            return Err(CacheError::InvalidArgument("Nemotron frontier exceeds context"));
         }
         if ordered != self.layout.positions(target) {
-            return Err(CacheError::InvalidArgument(
-                "inconsistent Nemotron component frontiers",
-            ));
+            return Err(CacheError::InvalidArgument("inconsistent Nemotron component frontiers"));
         }
         // Guard all ranges while the original state is still readable; a
         // refusal leaves execution valid.
@@ -739,9 +688,7 @@ impl Adapter for NemotronAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if destination.len() != self.component(id)?.descriptor.state_bytes {
-            return Err(CacheError::InvalidArgument(
-                "incorrect Nemotron private buffer size",
-            ));
+            return Err(CacheError::InvalidArgument("incorrect Nemotron private buffer size"));
         }
         self.capture_private_piece(state, id, 0, destination, stream)
     }
@@ -762,9 +709,7 @@ impl Adapter for NemotronAdapter {
             || offset > total
             || len > total - offset
         {
-            return Err(CacheError::InvalidArgument(
-                "invalid Nemotron private piece",
-            ));
+            return Err(CacheError::InvalidArgument("invalid Nemotron private piece"));
         }
         if len == 0 {
             return Ok(Completion::succeeded());
@@ -785,17 +730,10 @@ impl Adapter for NemotronAdapter {
             Part::Key | Part::Value => None,
         }
         .filter(|source| source.len() == total)
-        .ok_or(CacheError::Logic(
-            "Nemotron session lacks a private component",
-        ))?;
+        .ok_or(CacheError::Logic("Nemotron session lacks a private component"))?;
         let transfer = transfer(stream)?;
         let completion = self.submit(&state.component.tracking, false, |home| {
-            settled_download(
-                transfer,
-                source.range(offset..offset + len),
-                home,
-                destination,
-            )
+            settled_download(transfer, source.range(offset..offset + len), home, destination)
         })?;
         Ok(completion)
     }
@@ -849,14 +787,10 @@ impl Adapter for NemotronAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         let Some(restore) = state.component.restore.as_mut() else {
-            return Err(CacheError::Logic(
-                "Nemotron load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Nemotron load requires an unfailed restore"));
         };
         if state.component.failed {
-            return Err(CacheError::Logic(
-                "Nemotron load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Nemotron load requires an unfailed restore"));
         }
         let checked = (|| {
             let component = self.component(id)?;
@@ -904,9 +838,7 @@ impl Adapter for NemotronAdapter {
                     transfer.upload_settled(vec![(source.clone(), destination)])
                 });
             }
-            self.submit(&tracking, true, |home| {
-                transfer.upload(source, destination, home)
-            })
+            self.submit(&tracking, true, |home| transfer.upload(source, destination, home))
         })();
         if result.is_err() {
             state.component.failed = true;
@@ -922,16 +854,12 @@ impl Adapter for NemotronAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if state.component.restore.is_none() || state.component.failed {
-            return Err(CacheError::Logic(
-                "Nemotron load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Nemotron load requires an unfailed restore"));
         }
         let size = self.component(id).map(|c| c.descriptor.state_bytes);
         if size.ok() != Some(source.len()) {
             state.component.failed = true;
-            return Err(CacheError::InvalidArgument(
-                "incorrect Nemotron private buffer size",
-            ));
+            return Err(CacheError::InvalidArgument("incorrect Nemotron private buffer size"));
         }
         self.load_private_piece(state, id, 0, source, stream)
     }
@@ -945,9 +873,7 @@ impl Adapter for NemotronAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if state.component.restore.is_none() || state.component.failed {
-            return Err(CacheError::Logic(
-                "Nemotron load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Nemotron load requires an unfailed restore"));
         }
         let result = self.load_piece(state, id, offset, source, stream);
         if result.is_err() {
@@ -962,9 +888,7 @@ impl Adapter for NemotronAdapter {
         positions: &[ComponentPosition],
     ) -> CacheResult<bool> {
         let Some(restore) = state.component.restore.take() else {
-            return Err(CacheError::Logic(
-                "Nemotron validation requires an active restore",
-            ));
+            return Err(CacheError::Logic("Nemotron validation requires an active restore"));
         };
         let refused = |state: &mut NemotronState, restore: Restore| {
             state.component.restore = Some(restore);

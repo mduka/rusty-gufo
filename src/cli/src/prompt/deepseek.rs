@@ -49,10 +49,7 @@ fn load(options: &PromptOptions, load_start: Instant) -> Option<(Engine, Session
             }
         }
         Err(error) => {
-            return failed(format!(
-                "Error loading GGUF model '{}': {error}",
-                options.model_path
-            ));
+            return failed(format!("Error loading GGUF model '{}': {error}", options.model_path));
         }
     }
     let spec = options.speculative_backend.as_str();
@@ -106,9 +103,7 @@ fn respond(
     if prompt.len() >= context || max_tokens >= context - prompt.len() {
         return Err("DeepSeek V4 Flash prompt and output exceed the 4096-token CLI context".into());
     }
-    session
-        .sync(engine, prompt)
-        .map_err(|e| format!("DeepSeek V4 Flash prefill failed: {e}"))?;
+    session.sync(engine, prompt).map_err(|e| format!("DeepSeek V4 Flash prefill failed: {e}"))?;
     // Chat can extend an existing prefix. A new turn keeps its support KV
     // but discards the previous turn's deferred draw and controller history.
     session.begin_request();
@@ -190,13 +185,8 @@ fn respond(
     println!();
     if use_dspark {
         let s = session.dspark_stats();
-        let ratio = |num: u64, den: u64| {
-            cpp_double(if den != 0 {
-                num as f64 / den as f64
-            } else {
-                0.0
-            })
-        };
+        let ratio =
+            |num: u64, den: u64| cpp_double(if den != 0 { num as f64 / den as f64 } else { 0.0 });
         eprintln!(
             "[Speculative]: acceptance={} drafted={} accepted={} verification_steps={} skipped={} positional_acceptance={} positional_accepted={} full_block_rate={} full_blocks={} anchors={} verifier_rows={}",
             ratio(s.support_accepted, s.support_drafted),
@@ -226,11 +216,7 @@ fn respond(
 }
 
 fn message(role: &str, content: String) -> ChatMessage {
-    ChatMessage {
-        role: role.into(),
-        content,
-        ..ChatMessage::default()
-    }
+    ChatMessage { role: role.into(), content, ..ChatMessage::default() }
 }
 
 /// `RunDeepSeekPrompt`.
@@ -250,9 +236,7 @@ pub(super) fn run_prompt(options: &PromptOptions, load_start: Instant) -> ExitCo
         engine.encode_chat_messages(&messages, &[], &chat_options(options))
     } else {
         let mut tokens = Vec::new();
-        engine
-            .vocab
-            .tokenize(options.prompt_text.as_bytes(), &mut tokens);
+        engine.vocab.tokenize(options.prompt_text.as_bytes(), &mut tokens);
         tokens
     };
     match respond(options, &mut engine, &mut session, &prompt, None) {
@@ -308,13 +292,7 @@ pub(super) fn run_chat(options: &PromptOptions, load_start: Instant) -> ExitCode
         print!("<<< Assistant: ");
         let _ = std::io::stdout().flush();
         let mut reply = Vec::new();
-        if let Err(error) = respond(
-            options,
-            &mut engine,
-            &mut session,
-            &prompt,
-            Some(&mut reply),
-        ) {
+        if let Err(error) = respond(options, &mut engine, &mut session, &prompt, Some(&mut reply)) {
             eprintln!("{error}");
             return ExitCode::from(1);
         }

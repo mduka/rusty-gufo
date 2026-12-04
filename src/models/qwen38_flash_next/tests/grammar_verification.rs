@@ -58,9 +58,7 @@ fn vocabulary(vocab: u32) -> Arc<ConstraintVocabulary> {
                 text: if i + 1 == vocab {
                     Vec::new()
                 } else {
-                    fragments[(i as usize * 7 + 3) % fragments.len()]
-                        .as_bytes()
-                        .to_vec()
+                    fragments[(i as usize * 7 + 3) % fragments.len()].as_bytes().to_vec()
                 },
                 stop: i + 1 == vocab,
             })
@@ -72,10 +70,8 @@ fn vocabulary(vocab: u32) -> Arc<ConstraintVocabulary> {
 /// Draft proposals over `ids` with the row's logits, as the draft head's
 /// candidates would carry them.
 fn proposal(full: &[f32], ids: &[u32], draft: &SamplerState, rng: &mut u64) -> Proposal {
-    let mut candidates = MtpCandidates {
-        size: ids.len().min(MTP_CANDIDATES),
-        ..MtpCandidates::default()
-    };
+    let mut candidates =
+        MtpCandidates { size: ids.len().min(MTP_CANDIDATES), ..MtpCandidates::default() };
     for (i, &id) in ids.iter().take(candidates.size).enumerate() {
         candidates.ids[i] = id;
         candidates.logits[i] = full[id as usize];
@@ -85,15 +81,9 @@ fn proposal(full: &[f32], ids: &[u32], draft: &SamplerState, rng: &mut u64) -> P
 
 /// The `count` best tokens of `full` that `keep` admits, best first.
 fn best(full: &[f32], count: usize, keep: impl Fn(u32) -> bool) -> Vec<u32> {
-    let mut ids: Vec<u32> = (0..full.len() as u32)
-        .filter(|&t| full[t as usize].is_finite() && keep(t))
-        .collect();
-    ids.sort_by(|&a, &b| {
-        full[b as usize]
-            .partial_cmp(&full[a as usize])
-            .unwrap()
-            .then(a.cmp(&b))
-    });
+    let mut ids: Vec<u32> =
+        (0..full.len() as u32).filter(|&t| full[t as usize].is_finite() && keep(t)).collect();
+    ids.sort_by(|&a, &b| full[b as usize].partial_cmp(&full[a as usize]).unwrap().then(a.cmp(&b)));
     ids.truncate(count);
     ids
 }
@@ -117,14 +107,7 @@ fn grammar_rows_verify_like_their_full_rows() {
     let history: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
     let mut session = ex.create_session(SessionMode::Speculative, 4096).unwrap();
     let mut last = vec![0f32; v];
-    ex.forward(
-        &mut session,
-        &prompt,
-        1,
-        Some(&mut last),
-        ForwardMode::Prefill,
-    )
-    .unwrap();
+    ex.forward(&mut session, &prompt, 1, Some(&mut last), ForwardMode::Prefill).unwrap();
     let mut anchor = best(&last, 1, |_| true)[0] as i32;
     let (mut masked_proven, mut unmasked_undecided) = (0, 0);
     // Case 0 caches every row's mask, case 1 only the first and third
@@ -146,10 +129,7 @@ fn grammar_rows_verify_like_their_full_rows() {
             ..SamplingConfig::default()
         };
         let sampler = SamplerState::new(config, &history).unwrap();
-        assert!(
-            can_compact_mtp_verification(&sampler),
-            "a grammar keeps compact verification"
-        );
+        assert!(can_compact_mtp_verification(&sampler), "a grammar keeps compact verification");
         // Row r's state follows the drafts before it, as the tentative
         // sampler walks them; the grammar ends at the first one it forbids.
         let (mut states, mut drafts) = (Vec::new(), Vec::new());
@@ -178,17 +158,8 @@ fn grammar_rows_verify_like_their_full_rows() {
                 state = None;
             }
         }
-        let chain: Vec<i32> = std::iter::once(anchor)
-            .chain(drafts.iter().copied())
-            .collect();
-        ex.forward(
-            &mut session,
-            &chain,
-            chain.len() as u32,
-            None,
-            ForwardMode::Verify,
-        )
-        .unwrap();
+        let chain: Vec<i32> = std::iter::once(anchor).chain(drafts.iter().copied()).collect();
+        ex.forward(&mut session, &chain, chain.len() as u32, None, ForwardMode::Verify).unwrap();
         let candidates = ex.sampled_mtp_candidates(ROWS, &sampler, &drafts).unwrap();
         let mut full = vec![0f32; ROWS * v];
         ex.read_verification_rows(0, &mut full).unwrap();
@@ -196,9 +167,7 @@ fn grammar_rows_verify_like_their_full_rows() {
             let Some(state) = state else { continue };
             let row_logits = &full[row * v..(row + 1) * v];
             let row_candidates: &[LogitCandidate] = &candidates[row];
-            let masked = state
-                .cached_constraint_bitmask()
-                .is_some_and(|bits| bits.restricts);
+            let masked = state.cached_constraint_bitmask().is_some_and(|bits| bits.restricts);
             if masked {
                 for c in &row_candidates[..MTP_CANDIDATES] {
                     assert!(
@@ -211,17 +180,10 @@ fn grammar_rows_verify_like_their_full_rows() {
             let draft = state.without_constraint();
             let mut rng = 0x5eed ^ u64::from(case * 16 + row as u32);
             let proposals = [
+                proposal(row_logits, &best(row_logits, MTP_CANDIDATES, |_| true), &draft, &mut rng),
                 proposal(
                     row_logits,
-                    &best(row_logits, MTP_CANDIDATES, |_| true),
-                    &draft,
-                    &mut rng,
-                ),
-                proposal(
-                    row_logits,
-                    &best(row_logits, MTP_CANDIDATES, |t| {
-                        state.allows_token(t).unwrap()
-                    }),
+                    &best(row_logits, MTP_CANDIDATES, |t| state.allows_token(t).unwrap()),
                     &draft,
                     &mut rng,
                 ),

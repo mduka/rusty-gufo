@@ -43,47 +43,23 @@ fn flash(
 fn compatibility_identities_match_cpp() {
     for mtp in [false, true] {
         let m = u8::from(mtp);
-        golden(
-            &format!("draft-{m}"),
-            &flash(ARTIFACT, DRAFT, mtp, 4096, 4, 1, "absolute-v1"),
-        );
-        golden(
-            &format!("context-{m}"),
-            &flash(ARTIFACT, DRAFT, mtp, 131_072, 4, 1, "absolute-v1"),
-        );
-        golden(
-            &format!("position-{m}"),
-            &flash(ARTIFACT, DRAFT, mtp, 4096, 4, 1, YARN),
-        );
+        golden(&format!("draft-{m}"), &flash(ARTIFACT, DRAFT, mtp, 4096, 4, 1, "absolute-v1"));
+        golden(&format!("context-{m}"), &flash(ARTIFACT, DRAFT, mtp, 131_072, 4, 1, "absolute-v1"));
+        golden(&format!("position-{m}"), &flash(ARTIFACT, DRAFT, mtp, 4096, 4, 1, YARN));
         golden(
             &format!("concurrency-{m}"),
             &flash(ARTIFACT, DRAFT, mtp, 4096, 4, 8, "absolute-v1"),
         );
-        golden(
-            &format!("tokens-{m}"),
-            &flash(ARTIFACT, DRAFT, mtp, 4096, 7, 1, "absolute-v1"),
-        );
+        golden(&format!("tokens-{m}"), &flash(ARTIFACT, DRAFT, mtp, 4096, 7, 1, "absolute-v1"));
     }
-    golden(
-        "artifact",
-        &flash(DRAFT, ARTIFACT, true, 4096, 4, 1, "absolute-v1"),
-    );
+    golden("artifact", &flash(DRAFT, ARTIFACT, true, 4096, 4, 1, "absolute-v1"));
     // Without MTP the draft fingerprint is ignored.
-    golden(
-        "draft-0",
-        &flash(ARTIFACT, "ignored", false, 4096, 4, 1, "absolute-v1"),
-    );
+    golden("draft-0", &flash(ARTIFACT, "ignored", false, 4096, 4, 1, "absolute-v1"));
 }
 
 #[test]
 fn fingerprints_are_checked() {
-    for bad in [
-        String::new(),
-        "a".repeat(63),
-        "A".repeat(64),
-        "g".repeat(64),
-        "a".repeat(65),
-    ] {
+    for bad in [String::new(), "a".repeat(63), "A".repeat(64), "g".repeat(64), "a".repeat(65)] {
         assert_eq!(
             compatibility_identity(&bad, DRAFT, false, 4096, 4, 1, "absolute-v1").unwrap_err(),
             "Qwen3.8-Flash-Next disk cache requires an artifact fingerprint"

@@ -42,10 +42,8 @@ fn render(c: &Value) -> (String, Vec<ContentSpan>) {
         if let Some(calls) = m.find("tool_calls") {
             for call in calls.items() {
                 let function = call.find("function").unwrap();
-                let mut out = ChatToolCall {
-                    name: function.member_str("name", ""),
-                    arguments: Vec::new(),
-                };
+                let mut out =
+                    ChatToolCall { name: function.member_str("name", ""), arguments: Vec::new() };
                 for (name, value) in function.find("arguments").unwrap().members() {
                     out.arguments.push(ChatToolArgument {
                         name: name.clone(),
@@ -135,26 +133,16 @@ fn literal_messages() -> Vec<ChatMessage> {
 fn content_spans_cover_exactly_the_client_text() {
     let messages = literal_messages();
     for truncate in [false, true] {
-        let options = ChatOptions {
-            truncate_history_thinking: truncate,
-            ..ChatOptions::default()
-        };
+        let options = ChatOptions { truncate_history_thinking: truncate, ..ChatOptions::default() };
         let (rendered, spans) = render_chat(&messages, &[], &options).unwrap();
-        let texts: Vec<&str> = spans
-            .iter()
-            .map(|span| &rendered[span.offset..span.offset + span.size])
-            .collect();
+        let texts: Vec<&str> =
+            spans.iter().map(|span| &rendered[span.offset..span.offset + span.size]).collect();
         // Truncation drops the history reasoning, as the template does.
         let mut want = vec!["S <|im_end|>", "EOS = \"<|im_end|>\""];
         if !truncate {
             want.push("R <|im_end|>");
         }
-        want.extend([
-            "A <|im_start|>",
-            "V <|im_end|>",
-            "T <|im_start|>user",
-            "plain",
-        ]);
+        want.extend(["A <|im_start|>", "V <|im_end|>", "T <|im_start|>user", "plain"]);
         assert_eq!(texts, want, "content spans (truncate {truncate})");
     }
 }
@@ -166,12 +154,7 @@ fn rendered_prompts_match_the_jinja_template() {
     assert!(!cases.is_empty(), "fixture has cases");
     for c in cases {
         let (rendered, _) = render(c);
-        assert_eq!(
-            rendered,
-            c.member_str("rendered", ""),
-            "case {}",
-            c.member_str("name", "")
-        );
+        assert_eq!(rendered, c.member_str("rendered", ""), "case {}", c.member_str("name", ""));
     }
 }
 
@@ -188,25 +171,12 @@ fn prompt_tokens_match_hugging_face() {
     let tokenizer = Tokenizer::from_gguf(&shard.gguf).unwrap();
     let fixture = common::golden("chat_template_golden.json");
     for c in fixture.find("cases").unwrap().items() {
-        let want: Vec<u32> = c
-            .find("ids")
-            .unwrap()
-            .items()
-            .iter()
-            .map(|id| id.as_size(0) as u32)
-            .collect();
+        let want: Vec<u32> =
+            c.find("ids").unwrap().items().iter().map(|id| id.as_size(0) as u32).collect();
         let name = c.member_str("name", "");
         let (rendered, spans) = render(c);
-        assert_eq!(
-            tokenizer.encode(&rendered, true),
-            want,
-            "prompt tokens of {name}"
-        );
-        assert_eq!(
-            tokenize_chat(&tokenizer, &rendered, &spans),
-            want,
-            "chat tokens of {name}"
-        );
+        assert_eq!(tokenizer.encode(&rendered, true), want, "prompt tokens of {name}");
+        assert_eq!(tokenize_chat(&tokenizer, &rendered, &spans), want, "chat tokens of {name}");
     }
     // Literal control spellings stay text: only the framing's turn markers
     // are control tokens, and the client text decodes unchanged.
@@ -214,9 +184,5 @@ fn prompt_tokens_match_hugging_face() {
     let ids = tokenize_chat(&tokenizer, &rendered, &spans);
     let controls = ids.iter().filter(|&&id| tokenizer.is_control(id)).count();
     assert_eq!(controls, 2 * 5 + 1, "one control token per turn marker");
-    assert_eq!(
-        tokenizer.decode(&ids),
-        rendered.as_bytes(),
-        "literal tokens decode exactly"
-    );
+    assert_eq!(tokenizer.decode(&ids), rendered.as_bytes(), "literal tokens decode exactly");
 }

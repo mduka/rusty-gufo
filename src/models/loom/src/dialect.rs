@@ -240,10 +240,7 @@ mod tests {
         let never = native_dialect_of(
             &json::parse_str(r#"{"call_format":"json","think_open":"<think>"}"#).unwrap(),
         );
-        assert!(
-            never.reasoning_open.is_empty(),
-            "thinking defaults to never"
-        );
+        assert!(never.reasoning_open.is_empty(), "thinking defaults to never");
 
         let atem = native_dialect_of(
             &json::parse_str(r#"{"call_format":"atem","think_open":"x","thinking":"toggle"}"#)

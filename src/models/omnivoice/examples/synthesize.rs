@@ -46,12 +46,9 @@ fn read_wav(path: &str) -> Result<(Vec<f32>, u32, u32), String> {
                         .iter()
                         .map(|s| f32::from(i16::from_le_bytes(*s)) / 32768.0)
                         .collect(),
-                    (3, 32) => data
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|s| f32::from_le_bytes(*s))
-                        .collect(),
+                    (3, 32) => {
+                        data.as_chunks::<4>().0.iter().map(|s| f32::from_le_bytes(*s)).collect()
+                    }
                     _ => return Err(format!("{path}: unsupported WAV encoding")),
                 };
                 return Ok((samples, channels, rate));
@@ -95,10 +92,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    let mut options = SynthesisOptions {
-        text: args[3].clone(),
-        ..SynthesisOptions::default()
-    };
+    let mut options = SynthesisOptions { text: args[3].clone(), ..SynthesisOptions::default() };
     let (mut reference_path, mut reference_text) = (String::new(), String::new());
     let mut repeats = 1usize;
     let mut index = 4;

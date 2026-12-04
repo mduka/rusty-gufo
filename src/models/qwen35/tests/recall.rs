@@ -28,9 +28,8 @@ fn model() -> PathBuf {
 
 /// Distinct, plausible filler sentences: no sentence repeats.
 fn filler(sentences: usize) -> String {
-    const PLACES: [&str; 7] = [
-        "harbor", "orchard", "library", "foundry", "market", "valley", "station",
-    ];
+    const PLACES: [&str; 7] =
+        ["harbor", "orchard", "library", "foundry", "market", "valley", "station"];
     const THINGS: [&str; 6] = [
         "crates of apples",
         "spools of copper wire",
@@ -39,13 +38,8 @@ fn filler(sentences: usize) -> String {
         "sacks of grain",
         "boxes of candles",
     ];
-    const PEOPLE: [&str; 5] = [
-        "the clerk",
-        "a courier",
-        "the foreman",
-        "an inspector",
-        "the night guard",
-    ];
+    const PEOPLE: [&str; 5] =
+        ["the clerk", "a courier", "the foreman", "an inspector", "the night guard"];
     (0..sentences)
         .map(|i| {
             format!(
@@ -75,11 +69,7 @@ fn a_fact_at_the_start_of_23k_tokens_is_recalled() {
     let prompt = tokenizer.encode(&format!(
         "<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     ));
-    assert!(
-        (22_000..24_500).contains(&prompt.len()),
-        "prompt of {} tokens",
-        prompt.len()
-    );
+    assert!((22_000..24_500).contains(&prompt.len()), "prompt of {} tokens", prompt.len());
     let mut engine = Engine::load(&path, prompt.len() as u32 + 64).unwrap();
     let answer = engine.generate(&prompt, 16, |_| true).unwrap();
     let answer = String::from_utf8_lossy(&tokenizer.decode(&answer)).into_owned();

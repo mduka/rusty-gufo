@@ -38,9 +38,8 @@ fn filters(input: u32, output: u32) -> FilterBank {
         let center = (f64::from(i) + 0.5) * scale;
         let begin = ((center - support + 0.5) as i32).max(0);
         let end = (input as i32).min((center + support + 0.5) as i32);
-        let mut weights: Vec<f64> = (begin..end)
-            .map(|j| cubic((f64::from(j) + 0.5 - center) / antialias))
-            .collect();
+        let mut weights: Vec<f64> =
+            (begin..end).map(|j| cubic((f64::from(j) + 0.5 - center) / antialias)).collect();
         let sum: f64 = weights.iter().sum();
         for weight in &mut weights {
             *weight /= sum;
@@ -67,11 +66,7 @@ fn filters(input: u32, output: u32) -> FilterBank {
                 .into_iter()
                 .map(|weight| {
                     let scaled = weight * f64::from(1u32 << precision);
-                    (if scaled < 0.0 {
-                        scaled - 0.5
-                    } else {
-                        scaled + 0.5
-                    }) as i16
+                    (if scaled < 0.0 { scaled - 0.5 } else { scaled + 0.5 }) as i16
                 })
                 .collect(),
         })
@@ -104,10 +99,8 @@ pub fn resize_bicubic(image: &Image, width: u32, height: u32) -> Result<Image, S
     let (in_row, out_row) = (image.width as usize * 3, width as usize * 3);
     let mut intermediate = vec![0u8; out_row * image.height as usize];
     let round_h = (1i64 << horizontal.precision) >> 1;
-    for (source, target) in image
-        .pixels
-        .chunks_exact(in_row)
-        .zip(intermediate.chunks_exact_mut(out_row))
+    for (source, target) in
+        image.pixels.chunks_exact(in_row).zip(intermediate.chunks_exact_mut(out_row))
     {
         for (filter, out) in horizontal.rows.iter().zip(target.as_chunks_mut::<3>().0) {
             let taps = &source[filter.begin * 3..(filter.begin + filter.weights.len()) * 3];
@@ -138,9 +131,5 @@ pub fn resize_bicubic(image: &Image, width: u32, height: u32) -> Result<Image, S
             *o = pixel(sum, vertical.precision);
         }
     }
-    Ok(Image {
-        width,
-        height,
-        pixels,
-    })
+    Ok(Image { width, height, pixels })
 }

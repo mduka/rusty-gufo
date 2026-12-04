@@ -128,9 +128,7 @@ pub(super) fn schema_accepts_at(root: &Value, schema: &Value, value: &Value, dep
     }
     for name in ["anyOf", "oneOf"] {
         if let Some(Value::Array(choices)) = schema.find(name) {
-            return choices
-                .iter()
-                .any(|choice| schema_accepts_at(root, choice, value, depth + 1));
+            return choices.iter().any(|choice| schema_accepts_at(root, choice, value, depth + 1));
         }
     }
     if schema.contains("properties")
@@ -141,9 +139,7 @@ pub(super) fn schema_accepts_at(root: &Value, schema: &Value, value: &Value, dep
         return value.is_object();
     }
     if let Some(Value::Array(parts)) = schema.find("allOf") {
-        return parts
-            .iter()
-            .all(|part| schema_accepts_at(root, part, value, depth + 1));
+        return parts.iter().all(|part| schema_accepts_at(root, part, value, depth + 1));
     }
     if schema.contains("items") || schema.contains("prefixItems") {
         return value.is_array();
@@ -178,9 +174,7 @@ pub(super) fn string_only(root: &Value, schema: &Value, depth: usize) -> bool {
     for key in ["anyOf", "oneOf"] {
         if let Some(Value::Array(values)) = schema.find(key) {
             return !values.is_empty()
-                && values
-                    .iter()
-                    .all(|value| string_only(root, value, depth + 1));
+                && values.iter().all(|value| string_only(root, value, depth + 1));
         }
     }
     false
@@ -217,9 +211,7 @@ pub(super) fn partial_string_argument(call: &mut ParsedToolCall, name: &str, val
 pub(super) fn before_partial_delimiter<'v>(value: &'v str, delimiter: &str) -> &'v str {
     for size in (1..=value.len().min(delimiter.len())).rev() {
         if value.is_char_boundary(value.len() - size)
-            && delimiter
-                .as_bytes()
-                .starts_with(&value.as_bytes()[value.len() - size..])
+            && delimiter.as_bytes().starts_with(&value.as_bytes()[value.len() - size..])
         {
             return &value[..value.len() - size];
         }
@@ -381,11 +373,7 @@ pub(super) fn parse_qwen_calls(
                         && !name.is_empty()
                         && property.is_none_or(|p| root.is_some_and(|r| string_only(r, p, 0)))
                     {
-                        let frame = if body.starts_with("\r\n") {
-                            "\r\n"
-                        } else {
-                            "\n"
-                        };
+                        let frame = if body.starts_with("\r\n") { "\r\n" } else { "\n" };
                         let mut value = &body[frame.len()..];
                         value = before_partial_delimiter(value, "\n</parameter>\n");
                         value = before_partial_delimiter(value, "\n</parameter>\r\n");
@@ -436,11 +424,7 @@ pub(super) fn parse_qwen_calls(
                 // Models sometimes repeat a parameter: an identical copy is
                 // harmless, conflicting copies leave no safe choice.
                 match call.arguments.iter().find(|a| a.name == name) {
-                    None => call.arguments.push(ToolArgument {
-                        name,
-                        value: raw,
-                        is_string,
-                    }),
+                    None => call.arguments.push(ToolArgument { name, value: raw, is_string }),
                     Some(previous) if previous.value == raw && previous.is_string == is_string => {}
                     Some(_) => {
                         valid = false;
@@ -617,35 +601,16 @@ pub(super) fn parse_dsml_calls(
     mut spans: Option<&mut Vec<(usize, usize)>>,
     partial: bool,
 ) {
-    const INVOKE_STARTS: [&str; 4] = [
-        "<｜DSML｜invoke",
-        "<DSML｜invoke",
-        "<｜DS｜invoke",
-        "<DS｜invoke",
-    ];
-    const INVOKE_ENDS: [&str; 4] = [
-        "</｜DSML｜invoke>",
-        "</DSML｜invoke>",
-        "</｜DS｜invoke>",
-        "</DS｜invoke>",
-    ];
-    const PARAMETER_STARTS: [&str; 4] = [
-        "<｜DSML｜parameter",
-        "<DSML｜parameter",
-        "<｜DS｜parameter",
-        "<DS｜parameter",
-    ];
-    const PARAMETER_ENDS: [&str; 4] = [
-        "</｜DSML｜parameter>",
-        "</DSML｜parameter>",
-        "</｜DS｜parameter>",
-        "</DS｜parameter>",
-    ];
-    let find_from = |needle: &str, from: usize| {
-        text.get(from..)
-            .and_then(|t| t.find(needle))
-            .map(|p| p + from)
-    };
+    const INVOKE_STARTS: [&str; 4] =
+        ["<｜DSML｜invoke", "<DSML｜invoke", "<｜DS｜invoke", "<DS｜invoke"];
+    const INVOKE_ENDS: [&str; 4] =
+        ["</｜DSML｜invoke>", "</DSML｜invoke>", "</｜DS｜invoke>", "</DS｜invoke>"];
+    const PARAMETER_STARTS: [&str; 4] =
+        ["<｜DSML｜parameter", "<DSML｜parameter", "<｜DS｜parameter", "<DS｜parameter"];
+    const PARAMETER_ENDS: [&str; 4] =
+        ["</｜DSML｜parameter>", "</DSML｜parameter>", "</｜DS｜parameter>", "</DS｜parameter>"];
+    let find_from =
+        |needle: &str, from: usize| text.get(from..).and_then(|t| t.find(needle)).map(|p| p + from);
     let mut cursor = 0;
     let mut envelope_begin: Option<usize> = None;
     let mut envelope_end = String::new();
@@ -811,11 +776,8 @@ pub(super) fn parse_dsml_calls(
             calls.push(call);
             break;
         }
-        cursor = if complete {
-            parameter_cursor + INVOKE_ENDS[syntax].len()
-        } else {
-            protected_end
-        };
+        cursor =
+            if complete { parameter_cursor + INVOKE_ENDS[syntax].len() } else { protected_end };
     }
 }
 

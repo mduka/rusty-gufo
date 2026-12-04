@@ -91,14 +91,7 @@ fn draft_vocabulary_selects_as_the_masked_full_vocabulary() {
         )
         .unwrap();
     s.upload_indices(&ids, &mut table_ids).unwrap();
-    for (count, temperature) in [
-        (1u32, 0.0f32),
-        (4, 0.0),
-        (7, 0.0),
-        (1, 0.8),
-        (4, 1.2),
-        (7, 0.8),
-    ] {
+    for (count, temperature) in [(1u32, 0.0f32), (4, 0.0), (7, 0.0), (1, 0.8), (4, 1.2), (7, 0.8)] {
         let n = count as usize;
         let what = format!("{count} rows at temperature {temperature}");
         let (vocab, prefix, table_rows) = (VOCAB as usize, PREFIX as usize, TABLE_ROWS as usize);
@@ -114,11 +107,8 @@ fn draft_vocabulary_selects_as_the_masked_full_vocabulary() {
             narrow[row * prefix..(row + 1) * prefix].copy_from_slice(&full[..prefix]);
             for (slot, &id) in ids.iter().enumerate() {
                 // Empty slots hold scores that would win unless masked.
-                own[row * table_rows + slot] = if id == u32::MAX {
-                    1e4 + sample(slot, 5)
-                } else {
-                    full[id as usize]
-                };
+                own[row * table_rows + slot] =
+                    if id == u32::MAX { 1e4 + sample(slot, 5) } else { full[id as usize] };
             }
             let out = &mut masked[row * vocab..(row + 1) * vocab];
             out[prefix..].fill(f32::NEG_INFINITY);
@@ -127,9 +117,7 @@ fn draft_vocabulary_selects_as_the_masked_full_vocabulary() {
             }
         }
         let hidden: Vec<f32> = (0..n * RANK as usize).map(|i| sample(i, 89)).collect();
-        let uniforms: Vec<f32> = (0..n)
-            .map(|row| ((row * 37) % 101) as f32 / 101.0)
-            .collect();
+        let uniforms: Vec<f32> = (0..n).map(|row| ((row * 37) % 101) as f32 / 101.0).collect();
         let d_logits = upload(s, &logits);
         let d_masked = upload(s, &masked);
         let d_narrow = upload(s, &narrow);
@@ -200,17 +188,9 @@ fn draft_vocabulary_selects_as_the_masked_full_vocabulary() {
                     None,
                     0,
                 ),
-                Rows::Vocab {
-                    logits,
-                    stride,
-                    source,
-                    table,
-                } => {
+                Rows::Vocab { logits, stride, source, table } => {
                     let (candidate_ids, candidate_probabilities) = if sampled {
-                        (
-                            Some(candidates.as_mut_slice()),
-                            Some(probabilities.as_mut_slice()),
-                        )
+                        (Some(candidates.as_mut_slice()), Some(probabilities.as_mut_slice()))
                     } else {
                         (None, None)
                     };
@@ -276,12 +256,8 @@ fn draft_vocabulary_selects_as_the_masked_full_vocabulary() {
         // candidates, they would send it outside the codebooks).
         let mut table = upload(s, &own);
         assert!(
-            run(Rows::Vocab {
-                logits: &d_narrow,
-                stride: PREFIX,
-                source: None,
-                table: &mut table,
-            }) == expected,
+            run(Rows::Vocab { logits: &d_narrow, stride: PREFIX, source: None, table: &mut table })
+                == expected,
             "{what}: the draft vocabulary over prefix rows differs from the masked vocabulary"
         );
     }

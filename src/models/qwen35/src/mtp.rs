@@ -66,17 +66,12 @@ fn tensor<'a>(
     elements: usize,
     matrix: bool,
 ) -> Result<&'a Tensor<'a>, String> {
-    let tensor = gguf
-        .tensor(name)
-        .ok_or_else(|| format!("Missing Qwen MTP tensor: {name}"))?;
+    let tensor = gguf.tensor(name).ok_or_else(|| format!("Missing Qwen MTP tensor: {name}"))?;
     let norm = matches!(tensor.ty, GgmlType::F32 | GgmlType::Bf16);
     let supported =
         norm || (matrix && matches!(tensor.ty, GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q6K));
     if !supported {
-        return Err(format!(
-            "Unsupported Qwen MTP tensor type for {name}: {}",
-            tensor.ty.name()
-        ));
+        return Err(format!("Unsupported Qwen MTP tensor type for {name}: {}", tensor.ty.name()));
     }
     if tensor.elements() != elements as u64 {
         return Err(format!("Qwen MTP tensor shape mismatch for {name}"));
@@ -134,12 +129,7 @@ impl MtpModel {
         }
 
         let start = Instant::now();
-        let mut p = Packer {
-            stream,
-            file: &file,
-            model: "Qwen MTP",
-            bytes: 0,
-        };
+        let mut p = Packer { stream, file: &file, model: "Qwen MTP", bytes: 0 };
         // `PackPrivateWeights` order.
         let embedding_norm = p.vector(enorm)?;
         let hidden_norm = p.vector(hnorm)?;
@@ -333,15 +323,7 @@ impl MtpHead {
         if row.len() != model.config.hidden_size as usize {
             return Err("MTP target hidden width is invalid".into());
         }
-        self.run(
-            stream,
-            model,
-            vision,
-            token,
-            Input::Device(row),
-            position,
-            compute_logits,
-        )
+        self.run(stream, model, vision, token, Input::Device(row), position, compute_logits)
     }
 
     /// One step on the head's previous output (`ForwardFeedback`).
@@ -354,15 +336,7 @@ impl MtpHead {
         position: u32,
         compute_logits: bool,
     ) -> Result<u32, String> {
-        self.run(
-            stream,
-            model,
-            vision,
-            token,
-            Input::Feedback,
-            position,
-            compute_logits,
-        )
+        self.run(stream, model, vision, token, Input::Feedback, position, compute_logits)
     }
 
     /// The logits of the last step that computed them (`CopyLastLogits`).
@@ -420,14 +394,7 @@ impl MtpHead {
         .map_err(launch)?;
         if let Some(vision) = vision {
             vision
-                .inject(
-                    s,
-                    self.embedding.as_mut_slice(),
-                    position + 1,
-                    1,
-                    hidden as u32,
-                    1,
-                )
+                .inject(s, self.embedding.as_mut_slice(), position + 1, 1, hidden as u32, 1)
                 .map_err(launch)?;
         }
         k::rms_norm(
@@ -553,13 +520,8 @@ impl MtpHead {
             attention,
         )
         .map_err(launch)?;
-        k::residual_add(
-            s,
-            self.attn_out.as_slice(),
-            self.hidden.as_mut_slice(),
-            hidden,
-        )
-        .map_err(launch)?;
+        k::residual_add(s, self.attn_out.as_slice(), self.hidden.as_mut_slice(), hidden)
+            .map_err(launch)?;
 
         k::rms_norm(
             s,
@@ -589,13 +551,8 @@ impl MtpHead {
             ffn,
         )
         .map_err(launch)?;
-        k::residual_add(
-            s,
-            self.ffn_out.as_slice(),
-            self.hidden.as_mut_slice(),
-            hidden,
-        )
-        .map_err(launch)?;
+        k::residual_add(s, self.ffn_out.as_slice(), self.hidden.as_mut_slice(), hidden)
+            .map_err(launch)?;
         k::rms_norm(
             s,
             self.hidden.as_slice(),

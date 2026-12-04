@@ -24,24 +24,14 @@ fn blocking_copies_complete_in_stream_order() {
     let stream = Stream::new().unwrap();
     let values: Vec<u32> = (0..1_000).collect();
     let mut device = stream.alloc::<u32>(values.len()).unwrap();
-    stream
-        .upload_blocking(&values, device.as_mut_slice())
-        .unwrap();
+    stream.upload_blocking(&values, device.as_mut_slice()).unwrap();
     // A queued fill precedes the blocking read of its own bytes.
-    stream
-        .fill_bytes(device.as_mut_slice().range(0..10), 0)
-        .unwrap();
+    stream.fill_bytes(device.as_mut_slice().range(0..10), 0).unwrap();
     let mut back = vec![u32::MAX; values.len()];
-    stream
-        .download_blocking(device.as_slice(), &mut back)
-        .unwrap();
+    stream.download_blocking(device.as_slice(), &mut back).unwrap();
     assert_eq!(back[..10], [0; 10]);
     assert_eq!(back[10..], values[10..]);
-    assert!(
-        stream
-            .download_blocking(device.as_slice(), &mut back[..3])
-            .is_err()
-    );
+    assert!(stream.download_blocking(device.as_slice(), &mut back[..3]).is_err());
 }
 
 #[test]
@@ -54,26 +44,15 @@ fn pinned_gathers_copy_spans_of_other_streams_in_order() {
     let mut staging = PinnedBuffer::<u8>::zeroed(64).unwrap();
     let whole = device.as_slice();
     let spans = [whole.range(200..210), whole.range(0..0), whole.range(3..7)];
-    let copied = transfer
-        .download_bytes_across_pinned(&spans, &mut staging)
-        .unwrap();
+    let copied = transfer.download_bytes_across_pinned(&spans, &mut staging).unwrap();
     assert_eq!(copied, 14);
     let host = staging.host().unwrap();
     assert_eq!(host[..10], values[200..210]);
     assert_eq!(host[10..14], values[3..7]);
     assert_eq!(host[14..], [0; 50]);
     // Spans longer than the staging buffer are refused before any copy.
-    assert!(
-        transfer
-            .download_bytes_across_pinned(&[whole.range(0..65)], &mut staging)
-            .is_err()
-    );
-    assert_eq!(
-        transfer
-            .download_bytes_across_pinned::<u8>(&[], &mut staging)
-            .unwrap(),
-        0
-    );
+    assert!(transfer.download_bytes_across_pinned(&[whole.range(0..65)], &mut staging).is_err());
+    assert_eq!(transfer.download_bytes_across_pinned::<u8>(&[], &mut staging).unwrap(), 0);
 }
 
 #[test]
@@ -82,16 +61,12 @@ fn staged_uploads_copy_in_pieces_through_both_buffers() {
     // Seven pieces of 24 bytes and a tail of 12, alternating between the
     // buffers; the source is released before the copies are confirmed.
     let values: Vec<f32> = (0..45).map(|i| i as f32 * 0.5 - 3.0).collect();
-    let mut staging = [
-        PinnedBuffer::<u8>::zeroed(24).unwrap(),
-        PinnedBuffer::<u8>::zeroed(32).unwrap(),
-    ];
+    let mut staging =
+        [PinnedBuffer::<u8>::zeroed(24).unwrap(), PinnedBuffer::<u8>::zeroed(32).unwrap()];
     let mut device = stream.alloc::<f32>(values.len()).unwrap();
     {
         let host: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        stream
-            .upload_bytes_staged(&host, device.as_mut_slice(), &mut staging)
-            .unwrap();
+        stream.upload_bytes_staged(&host, device.as_mut_slice(), &mut staging).unwrap();
     }
     let mut back = vec![0.0f32; values.len()];
     stream.download(device.as_slice(), &mut back).unwrap();
@@ -100,15 +75,9 @@ fn staged_uploads_copy_in_pieces_through_both_buffers() {
     assert_eq!(staging[0].host().unwrap()[..24], f32_bytes(&values[36..42]));
     assert_eq!(staging[1].host().unwrap()[..12], f32_bytes(&values[42..]));
     // Lengths must match, and an empty copy needs no staging.
-    assert!(
-        stream
-            .upload_bytes_staged(&[0u8; 8], device.as_mut_slice(), &mut staging)
-            .is_err()
-    );
+    assert!(stream.upload_bytes_staged(&[0u8; 8], device.as_mut_slice(), &mut staging).is_err());
     let mut empty = stream.alloc::<f32>(0).unwrap();
-    stream
-        .upload_bytes_staged(&[], empty.as_mut_slice(), &mut staging)
-        .unwrap();
+    stream.upload_bytes_staged(&[], empty.as_mut_slice(), &mut staging).unwrap();
 }
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -119,9 +88,7 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
 fn casts_reinterpret_whole_aligned_values_only() {
     let stream = Stream::new().unwrap();
     let mut device = stream.alloc::<f32>(4).unwrap();
-    stream
-        .upload(&[1.0f32, -2.0, 0.5, 3.0], device.as_mut_slice())
-        .unwrap();
+    stream.upload(&[1.0f32, -2.0, 0.5, 3.0], device.as_mut_slice()).unwrap();
     let words = device.as_slice().cast::<u32>().unwrap();
     assert_eq!(words.len(), 4);
     let mut back = [0u32; 4];
@@ -146,10 +113,7 @@ fn views_share_overlapping_reads_and_keep_writes_exclusive() {
     stream.upload(&values, device.as_mut_slice()).unwrap();
     // Two overlapping reads beside a write; an empty view overlaps nothing.
     let ([first, second], [mut out, empty]) = device.views([0..4, 2..6], [8..12, 3..3]);
-    assert_eq!(
-        (first.len(), second.len(), out.len(), empty.len()),
-        (4, 4, 4, 0)
-    );
+    assert_eq!((first.len(), second.len(), out.len(), empty.len()), (4, 4, 4, 0));
     stream.copy(second, out.reborrow()).unwrap();
     let mut back = [0u32; 16];
     stream.download(device.as_slice(), &mut back).unwrap();
@@ -252,8 +216,7 @@ fn fork_body(
         s.graph_copy(b.middle.as_slice(), b.handed.as_mut_slice())?;
         None
     } else {
-        fork.side()
-            .graph_copy(b.middle.as_slice(), b.handed.as_mut_slice())?;
+        fork.side().graph_copy(b.middle.as_slice(), b.handed.as_mut_slice())?;
         Some(fork)
     };
     s.graph_copy(b.source.as_slice(), b.main.as_mut_slice())?;
@@ -348,10 +311,7 @@ fn forks_join_graph_captures_and_validations() {
         )
     };
     let error = run(&mut b).unwrap_err();
-    assert!(
-        matches!(error, LaunchError::GraphMismatch { .. }),
-        "{error}"
-    );
+    assert!(matches!(error, LaunchError::GraphMismatch { .. }), "{error}");
     assert_eq!(run(&mut b).unwrap(), Eager);
     // A body failing inside a fork joins it, ends the capture and leaves
     // both streams free to record and synchronise again.
@@ -359,8 +319,7 @@ fn forks_join_graph_captures_and_validations() {
         let fork = s.fork(&side, &start, &done)?;
         fork.lend(b.source.allocation())?;
         fork.hand_over(b.main.allocation())?;
-        fork.side()
-            .graph_copy(b.source.as_slice(), b.main.as_mut_slice())?;
+        fork.side().graph_copy(b.source.as_slice(), b.main.as_mut_slice())?;
         Err(LaunchError::Hip(HipError {
             code: 0,
             operation: "test failure",
@@ -369,13 +328,7 @@ fn forks_join_graph_captures_and_validations() {
     });
     let error = failed.err();
     assert!(
-        matches!(
-            error,
-            Some(LaunchError::Hip(HipError {
-                operation: "test failure",
-                ..
-            }))
-        ),
+        matches!(error, Some(LaunchError::Hip(HipError { operation: "test failure", .. }))),
         "{error:?}"
     );
     assert!(!parent.is_recording() && !side.is_recording());
@@ -387,13 +340,7 @@ fn forks_join_graph_captures_and_validations() {
         let _fork = s.fork(&side, &start, &done)?;
         let error = side.fork(&parent, &start, &done).err();
         assert!(
-            matches!(
-                error,
-                Some(HipError {
-                    kind: ErrorKind::CaptureViolation,
-                    ..
-                })
-            ),
+            matches!(error, Some(HipError { kind: ErrorKind::CaptureViolation, .. })),
             "nested fork"
         );
         Ok(())
@@ -430,28 +377,17 @@ fn joined_side_streams_refuse_unrecorded_work_until_the_capture_ends() {
         states.push(side.hip_capturing()?);
         {
             let fork = s.fork(&side, &start, &done)?;
-            refused.push(
-                fork.side()
-                    .graph_copy(source.as_slice(), copied.as_mut_slice())
-                    .err(),
-            );
+            refused.push(fork.side().graph_copy(source.as_slice(), copied.as_mut_slice()).err());
             fork.join()?;
         }
         states.push(side.hip_capturing()?);
-        refused.push(
-            side.copy(source.as_slice(), copied.as_mut_slice())
-                .err()
-                .map(LaunchError::Hip),
-        );
-        refused.push(
-            side.graph_copy(source.as_slice(), copied.as_mut_slice())
-                .err(),
-        );
+        refused
+            .push(side.copy(source.as_slice(), copied.as_mut_slice()).err().map(LaunchError::Hip));
+        refused.push(side.graph_copy(source.as_slice(), copied.as_mut_slice()).err());
         let fork = s.fork(&side, &start, &done)?;
         fork.lend(lent.allocation())?;
         fork.hand_over(handed.allocation())?;
-        fork.side()
-            .graph_copy(lent.as_slice(), handed.as_mut_slice())?;
+        fork.side().graph_copy(lent.as_slice(), handed.as_mut_slice())?;
         fork.join()?;
         Ok(())
     })
@@ -461,10 +397,7 @@ fn joined_side_streams_refuse_unrecorded_work_until_the_capture_ends() {
         assert!(
             matches!(
                 error,
-                Some(LaunchError::Hip(HipError {
-                    kind: ErrorKind::CaptureViolation,
-                    ..
-                }))
+                Some(LaunchError::Hip(HipError { kind: ErrorKind::CaptureViolation, .. }))
             ),
             "{error:?}"
         );
@@ -474,10 +407,7 @@ fn joined_side_streams_refuse_unrecorded_work_until_the_capture_ends() {
     parent.synchronize().unwrap();
     let mut back = vec![0u32; n];
     side.download(copied.as_slice(), &mut back).unwrap();
-    assert!(
-        back.iter().all(|&v| v == 0),
-        "refused work entered the graph"
-    );
+    assert!(back.iter().all(|&v| v == 0), "refused work entered the graph");
     parent.download(handed.as_slice(), &mut back).unwrap();
     assert_eq!(back, values, "the second fork replays");
 }
@@ -491,33 +421,17 @@ fn two_dimensional_copies_move_strided_rows_within_bounds() {
     // Rows of 3 at pitch 6 into rows of 3 at pitch 4.
     let mut target = stream.alloc::<u32>(12).unwrap();
     stream.fill_bytes(target.as_mut_slice(), 0).unwrap();
-    stream
-        .copy_2d(source.as_slice(), 6, target.as_mut_slice(), 4, 3, 3)
-        .unwrap();
+    stream.copy_2d(source.as_slice(), 6, target.as_mut_slice(), 4, 3, 3).unwrap();
     let mut back = [0u32; 12];
     stream.download(target.as_slice(), &mut back).unwrap();
     assert_eq!(back, [0, 1, 2, 0, 6, 7, 8, 0, 12, 13, 14, 0]);
     let mut host = vec![99u32; 8];
-    stream
-        .download_2d(source.as_slice().range(1..24), 6, &mut host, 4, 2, 2)
-        .unwrap();
+    stream.download_2d(source.as_slice().range(1..24), 6, &mut host, 4, 2, 2).unwrap();
     assert_eq!(host, [1, 2, 99, 99, 7, 8, 99, 99]);
     // A fourth row would end past the target; a row wider than its pitch.
-    assert!(
-        stream
-            .copy_2d(source.as_slice(), 6, target.as_mut_slice(), 4, 3, 4)
-            .is_err()
-    );
-    assert!(
-        stream
-            .copy_2d(source.as_slice(), 2, target.as_mut_slice(), 4, 3, 1)
-            .is_err()
-    );
-    assert!(
-        stream
-            .download_2d(source.as_slice(), 6, &mut host, 4, 3, 3)
-            .is_err()
-    );
+    assert!(stream.copy_2d(source.as_slice(), 6, target.as_mut_slice(), 4, 3, 4).is_err());
+    assert!(stream.copy_2d(source.as_slice(), 2, target.as_mut_slice(), 4, 3, 1).is_err());
+    assert!(stream.download_2d(source.as_slice(), 6, &mut host, 4, 3, 3).is_err());
 }
 
 #[test]
@@ -527,18 +441,14 @@ fn strided_uploads_place_host_rows_at_their_pitch() {
     let mut device = stream.alloc::<u32>(20).unwrap();
     stream.fill_bytes(device.as_mut_slice(), 0).unwrap();
     // Two rows of four, packed on the host, eight apart on the device.
-    stream
-        .upload_2d(&host[..], 4, device.slice_mut(0..20), 8, 4, 2)
-        .unwrap();
+    stream.upload_2d(&host[..], 4, device.slice_mut(0..20), 8, 4, 2).unwrap();
     let mut back = vec![0u32; 20];
     stream.download(device.as_slice(), &mut back).unwrap();
     assert_eq!(&back[..4], &host[..4]);
     assert_eq!(&back[4..8], &[0; 4]);
     assert_eq!(&back[8..12], &host[4..8]);
     assert!(
-        stream
-            .upload_2d(&host[..], 4, device.slice_mut(0..19), 8, 4, 3)
-            .is_err(),
+        stream.upload_2d(&host[..], 4, device.slice_mut(0..19), 8, 4, 3).is_err(),
         "the third row ends outside the target"
     );
 }
@@ -552,12 +462,8 @@ fn pinned_copies_are_fenced_until_complete() {
     let mut device = stream.alloc::<f32>(count).unwrap();
     let mut target = PinnedBuffer::<f32>::zeroed(count).unwrap();
 
-    stream
-        .upload_async(&mut source, device.as_mut_slice())
-        .unwrap();
-    stream
-        .download_async(device.as_slice(), &mut target)
-        .unwrap();
+    stream.upload_async(&mut source, device.as_mut_slice()).unwrap();
+    stream.download_async(device.as_slice(), &mut target).unwrap();
     // No explicit synchronisation: host access waits for the fence.
     assert_eq!(target.host().unwrap(), values.as_slice());
     assert!(target.is_ready().unwrap());
@@ -581,9 +487,7 @@ fn pinned_downloads_stay_in_flight_together() {
     let mut host = PinnedBuffer::<f32>::zeroed(2 + 24).unwrap();
     let mut download = stream.begin_download(&mut host).unwrap();
     download.copy_2d(scratch.as_slice(), 4, 2, 8, 4, 3).unwrap();
-    stream
-        .copy(next.as_slice(), scratch.as_mut_slice())
-        .unwrap();
+    stream.copy(next.as_slice(), scratch.as_mut_slice()).unwrap();
     download.copy_2d(scratch.as_slice(), 4, 6, 8, 4, 3).unwrap();
     download.finish().unwrap();
     let mut expected = vec![0f32; 2];
@@ -605,13 +509,9 @@ fn pinned_downloads_stay_in_flight_together() {
     let other = Stream::new().unwrap();
     let foreign = other.alloc::<f32>(12).unwrap();
     let mut download = stream.begin_download(&mut host).unwrap();
-    let error = download
-        .copy_2d(scratch.as_slice(), 4, 20, 8, 4, 3)
-        .unwrap_err();
+    let error = download.copy_2d(scratch.as_slice(), 4, 20, 8, 4, 3).unwrap_err();
     assert!(error.operation.contains("outside"), "{error}");
-    let error = download
-        .copy_2d(foreign.as_slice(), 4, 0, 8, 4, 3)
-        .unwrap_err();
+    let error = download.copy_2d(foreign.as_slice(), 4, 0, 8, 4, 3).unwrap_err();
     assert!(error.operation.contains("another stream"), "{error}");
     download.finish().unwrap();
     assert!(host.is_ready().unwrap());
@@ -622,13 +522,9 @@ fn copies_refuse_foreign_streams_and_length_mismatches() {
     let stream = Stream::new().unwrap();
     let other = Stream::new().unwrap();
     let mut device = stream.alloc::<u32>(4).unwrap();
-    let error = other
-        .upload(&[1, 2, 3, 4], device.as_mut_slice())
-        .unwrap_err();
+    let error = other.upload(&[1, 2, 3, 4], device.as_mut_slice()).unwrap_err();
     assert!(error.operation.contains("another stream"), "{error}");
-    let error = stream
-        .upload(&[1, 2, 3], device.as_mut_slice())
-        .unwrap_err();
+    let error = stream.upload(&[1, 2, 3], device.as_mut_slice()).unwrap_err();
     assert!(error.operation.contains("length mismatch"), "{error}");
 }
 
@@ -648,10 +544,7 @@ fn timed_events_measure_enqueued_work() {
 
 #[test]
 fn loaded_runtime_is_the_one_the_build_used() {
-    assert_eq!(
-        gufo_hip::runtime_version().unwrap(),
-        gufo_hip::BUILD_HIP_VERSION
-    );
+    assert_eq!(gufo_hip::runtime_version().unwrap(), gufo_hip::BUILD_HIP_VERSION);
     assert!(Stream::new().is_ok());
 }
 
@@ -659,10 +552,7 @@ fn loaded_runtime_is_the_one_the_build_used() {
 fn devices_report_their_properties_and_errors_their_names() {
     assert!(gufo_hip::device_count().unwrap() >= 1);
     let properties = gufo_hip::device_properties(0).unwrap();
-    assert!(
-        properties.arch_name.starts_with("gfx1151"),
-        "{properties:?}"
-    );
+    assert!(properties.arch_name.starts_with("gfx1151"), "{properties:?}");
     assert!(!properties.name.is_empty());
     assert!(properties.multiprocessor_count > 0 && properties.total_global_memory > 0);
     assert_eq!((properties.major, properties.minor), (11, 5));
@@ -708,19 +598,13 @@ fn allocations_report_when_their_owner_is_gone() {
     let held = std::sync::Arc::clone(buffer.allocation());
     assert!(held.is_owned());
     drop(buffer);
-    assert!(
-        !held.is_owned(),
-        "a holder must see that the buffer was released"
-    );
+    assert!(!held.is_owned(), "a holder must see that the buffer was released");
 
     let tensor = stream.alloc::<f32>(8).unwrap().freeze(&stream).unwrap();
     let held = std::sync::Arc::clone(tensor.allocation());
     let clone = tensor.clone();
     drop(tensor);
-    assert!(
-        held.is_owned(),
-        "a tensor stays owned while any clone exists"
-    );
+    assert!(held.is_owned(), "a tensor stays owned while any clone exists");
     drop(clone);
     assert!(!held.is_owned());
 }
@@ -732,18 +616,12 @@ fn byte_fills_and_raw_downloads_round_trip() {
     stream.fill_bytes(buffer.as_mut_slice(), 0xA5).unwrap();
     stream.fill_bytes(buffer.slice_mut(0..16), 0).unwrap();
     let mut bytes = vec![0u8; 64 * 4];
-    stream
-        .download_bytes(buffer.as_slice(), &mut bytes)
-        .unwrap();
+    stream.download_bytes(buffer.as_slice(), &mut bytes).unwrap();
     assert!(bytes[..64].iter().all(|&b| b == 0));
     assert!(bytes[64..].iter().all(|&b| b == 0xA5));
     let other = Stream::new().unwrap();
     assert!(other.fill_bytes(buffer.as_mut_slice(), 0).is_err());
-    assert!(
-        stream
-            .download_bytes(buffer.as_slice(), &mut bytes[..8])
-            .is_err()
-    );
+    assert!(stream.download_bytes(buffer.as_slice(), &mut bytes[..8]).is_err());
 }
 
 #[test]
@@ -753,13 +631,9 @@ fn device_copies_read_tensors_and_own_buffers_only() {
     let mut source = stream.alloc::<u32>(256).unwrap();
     stream.upload(&values, source.as_mut_slice()).unwrap();
     let mut target = stream.alloc::<u32>(256).unwrap();
-    stream
-        .copy(source.slice(0..128), target.slice_mut(128..256))
-        .unwrap();
+    stream.copy(source.slice(0..128), target.slice_mut(128..256)).unwrap();
     let tensor = source.freeze(&stream).unwrap();
-    stream
-        .copy(tensor.slice(128..256), target.slice_mut(0..128))
-        .unwrap();
+    stream.copy(tensor.slice(128..256), target.slice_mut(0..128)).unwrap();
     let mut back = vec![0u32; 256];
     stream.download(target.as_slice(), &mut back).unwrap();
     assert_eq!(&back[..128], &values[128..]);
@@ -767,17 +641,11 @@ fn device_copies_read_tensors_and_own_buffers_only() {
 
     let other = Stream::new().unwrap();
     let mut foreign = other.alloc::<u32>(256).unwrap();
-    let error = stream
-        .copy(foreign.as_slice(), target.as_mut_slice())
-        .unwrap_err();
+    let error = stream.copy(foreign.as_slice(), target.as_mut_slice()).unwrap_err();
     assert!(error.operation.contains("another stream"), "{error}");
-    let error = stream
-        .copy(tensor.view(), foreign.as_mut_slice())
-        .unwrap_err();
+    let error = stream.copy(tensor.view(), foreign.as_mut_slice()).unwrap_err();
     assert!(error.operation.contains("another stream"), "{error}");
-    let error = stream
-        .copy(tensor.slice(0..8), target.slice_mut(0..9))
-        .unwrap_err();
+    let error = stream.copy(tensor.slice(0..8), target.slice_mut(0..9)).unwrap_err();
     assert!(error.operation.contains("length mismatch"), "{error}");
 }
 
@@ -807,9 +675,7 @@ fn shared_bytes_outlive_their_owner_and_copy_in_one_batch() {
     let mut bytes = vec![0u8; 64];
     transfer.download(first.as_slice(), &mut bytes).unwrap();
     let words = |b: &[u8]| -> Vec<u32> {
-        b.chunks(4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-            .collect()
+        b.chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
     };
     assert_eq!(words(&bytes), &values[..16]);
     let mut bytes = vec![0u8; 128];
@@ -819,14 +685,12 @@ fn shared_bytes_outlive_their_owner_and_copy_in_one_batch() {
     // Lengths must match, and the destinations must be the stream's own.
     let foreign = owner.alloc::<u8>(64).unwrap();
     let shared = foreign.share();
-    let error = transfer
-        .copy_across_all(&mut [(shared.slice(0..8), first.slice_mut(0..9))])
-        .unwrap_err();
+    let error =
+        transfer.copy_across_all(&mut [(shared.slice(0..8), first.slice_mut(0..9))]).unwrap_err();
     assert!(error.operation.contains("length mismatch"), "{error}");
     let mut foreign = foreign;
-    let error = transfer
-        .copy_across_all(&mut [(first.slice(0..8), foreign.slice_mut(0..8))])
-        .unwrap_err();
+    let error =
+        transfer.copy_across_all(&mut [(first.slice(0..8), foreign.slice_mut(0..8))]).unwrap_err();
     assert!(error.operation.contains("another stream"), "{error}");
 }
 
@@ -839,22 +703,16 @@ fn copies_across_streams_read_foreign_buffers_and_wait() {
     owner.upload(&values, state.as_mut_slice()).unwrap();
 
     let mut copy = transfer.alloc_persistent::<u32>(256).unwrap();
-    transfer
-        .copy_across(state.as_slice(), copy.as_mut_slice())
-        .unwrap();
+    transfer.copy_across(state.as_slice(), copy.as_mut_slice()).unwrap();
     // Rows 1 and 3 of a 4 x 64 layout, packed.
     let mut rows = transfer.alloc::<u32>(64).unwrap();
-    transfer
-        .copy_2d_across(state.slice(64..256), 128, rows.as_mut_slice(), 32, 32, 2)
-        .unwrap();
+    transfer.copy_2d_across(state.slice(64..256), 128, rows.as_mut_slice(), 32, 32, 2).unwrap();
     drop(state);
     let snapshot = copy.freeze(&transfer).unwrap();
 
     // The frozen copy restores on the owner like any tensor.
     let mut restored = owner.alloc::<u32>(256).unwrap();
-    owner
-        .copy(snapshot.view(), restored.as_mut_slice())
-        .unwrap();
+    owner.copy(snapshot.view(), restored.as_mut_slice()).unwrap();
     let mut back = vec![0u32; 256];
     owner.download(restored.as_slice(), &mut back).unwrap();
     assert_eq!(back, values);
@@ -864,13 +722,9 @@ fn copies_across_streams_read_foreign_buffers_and_wait() {
     assert_eq!(&packed[32..], &values[192..224]);
 
     // The destination must still be the stream's own.
-    let error = transfer
-        .copy_across(snapshot.view(), restored.as_mut_slice())
-        .unwrap_err();
+    let error = transfer.copy_across(snapshot.view(), restored.as_mut_slice()).unwrap_err();
     assert!(error.operation.contains("another stream"), "{error}");
-    let error = transfer
-        .copy_across(restored.slice(0..8), rows.slice_mut(0..9))
-        .unwrap_err();
+    let error = transfer.copy_across(restored.slice(0..8), rows.slice_mut(0..9)).unwrap_err();
     assert!(error.operation.contains("length mismatch"), "{error}");
 }
 
@@ -881,9 +735,7 @@ fn persistent_buffers_behave_like_pooled_ones() {
     let mut exact = stream.alloc_persistent::<u32>(values.len()).unwrap();
     stream.upload(&values, exact.as_mut_slice()).unwrap();
     let mut pooled = stream.alloc::<u32>(values.len()).unwrap();
-    stream
-        .copy(exact.as_slice(), pooled.as_mut_slice())
-        .unwrap();
+    stream.copy(exact.as_slice(), pooled.as_mut_slice()).unwrap();
     let tensor = exact.freeze(&stream).unwrap();
     let other = Stream::new().unwrap();
     let mut back = vec![0u32; values.len()];
@@ -894,10 +746,7 @@ fn persistent_buffers_behave_like_pooled_ones() {
     gufo_hip::collect_deferred_frees();
     assert!(held.upgrade().is_none());
     let error = other
-        .copy(
-            pooled.as_slice(),
-            other.alloc::<u32>(values.len()).unwrap().as_mut_slice(),
-        )
+        .copy(pooled.as_slice(), other.alloc::<u32>(values.len()).unwrap().as_mut_slice())
         .unwrap_err();
     assert!(error.operation.contains("another stream"), "{error}");
 }
@@ -935,9 +784,7 @@ fn indices_hold_only_checked_values() {
     let mut indices = stream.alloc_indices(8, 100).unwrap();
     assert_eq!(indices.bound(), 100);
     let mut back = vec![7u8; 32];
-    stream
-        .download_bytes(indices.view().values(), &mut back)
-        .unwrap();
+    stream.download_bytes(indices.view().values(), &mut back).unwrap();
     assert!(back.iter().all(|&b| b == 0), "allocation zeroes the values");
 
     stream.upload_indices(&[3, 99, 0], &mut indices).unwrap();
@@ -946,14 +793,8 @@ fn indices_hold_only_checked_values() {
     let error = stream.upload_indices(&[0; 9], &mut indices).unwrap_err();
     assert!(error.operation.contains("more indices"), "{error}");
     let mut values = vec![0u32; 8];
-    stream
-        .download(indices.view().values(), &mut values)
-        .unwrap();
-    assert_eq!(
-        values,
-        [3, 99, 0, 0, 0, 0, 0, 0],
-        "rejected uploads write nothing"
-    );
+    stream.download(indices.view().values(), &mut values).unwrap();
+    assert_eq!(values, [3, 99, 0, 0, 0, 0, 0, 0], "rejected uploads write nothing");
     assert_eq!(indices.slice(1..3).len(), 2);
 }
 
@@ -961,19 +802,13 @@ fn indices_hold_only_checked_values() {
 fn index_pairs_check_each_range_and_upload_in_one_copy() {
     let stream = Stream::new().unwrap();
     let specs = [IndexSpec::below(1000), IndexSpec::below(16)];
-    assert!(
-        stream
-            .zeroed_index_pair(stream.alloc(2).unwrap(), 3, specs)
-            .is_err()
-    );
+    assert!(stream.zeroed_index_pair(stream.alloc(2).unwrap(), 3, specs).is_err());
     assert!(
         stream
             .zeroed_index_pair(stream.alloc(2).unwrap(), 1, [specs[0], IndexSpec::below(0)])
             .is_err()
     );
-    let mut pair = stream
-        .zeroed_index_pair(stream.alloc(2).unwrap(), 1, specs)
-        .unwrap();
+    let mut pair = stream.zeroed_index_pair(stream.alloc(2).unwrap(), 1, specs).unwrap();
     assert_eq!((pair.first().bound(), pair.second().bound()), (1000, 16));
     assert_eq!((pair.first().len(), pair.second().len()), (1, 1));
     assert_eq!(
@@ -984,31 +819,19 @@ fn index_pairs_check_each_range_and_upload_in_one_copy() {
 
     let mut host = PinnedBuffer::<u32>::zeroed(2).unwrap();
     host.host_mut().unwrap().copy_from_slice(&[999, 15]);
-    stream
-        .upload_index_pair_async(&mut host, &mut pair)
-        .unwrap();
+    stream.upload_index_pair_async(&mut host, &mut pair).unwrap();
     assert_eq!(pair.generation(), 1);
     // A token ID the position's bound would reject, and the reverse.
     for values in [[1000, 0], [20, 16]] {
         host.host_mut().unwrap().copy_from_slice(&values);
-        let error = stream
-            .upload_index_pair_async(&mut host, &mut pair)
-            .unwrap_err();
+        let error = stream.upload_index_pair_async(&mut host, &mut pair).unwrap_err();
         assert!(error.operation.contains("out of range"), "{error}");
     }
     let mut short = PinnedBuffer::<u32>::zeroed(1).unwrap();
-    assert!(
-        stream
-            .upload_index_pair_async(&mut short, &mut pair)
-            .is_err()
-    );
+    assert!(stream.upload_index_pair_async(&mut short, &mut pair).is_err());
     let mut values = vec![0u32; 2];
-    stream
-        .download(pair.first().values(), &mut values[..1])
-        .unwrap();
-    stream
-        .download(pair.second().values(), &mut values[1..])
-        .unwrap();
+    stream.download(pair.first().values(), &mut values[..1]).unwrap();
+    stream.download(pair.second().values(), &mut values[1..]).unwrap();
     assert_eq!(values, [999, 15], "rejected uploads write nothing");
 }
 
@@ -1018,14 +841,10 @@ fn index_specs_mask_pad_and_track_their_source() {
     // A tile map bounds only its low 16 bits; padding is `u32::MAX` only.
     let tiles_spec = IndexSpec::below(8).masked(0xFFFF);
     let mut tiles = stream.alloc_indices_with(4, tiles_spec).unwrap();
-    stream
-        .upload_indices(&[7, 7 | (3 << 16), 1 | (9 << 16)], &mut tiles)
-        .unwrap();
+    stream.upload_indices(&[7, 7 | (3 << 16), 1 | (9 << 16)], &mut tiles).unwrap();
     assert!(stream.upload_indices(&[8 | (1 << 16)], &mut tiles).is_err());
     assert!(stream.upload_indices(&[u32::MAX], &mut tiles).is_err());
-    let mut rows = stream
-        .alloc_indices_with(4, IndexSpec::below(5).padded())
-        .unwrap();
+    let mut rows = stream.alloc_indices_with(4, IndexSpec::below(5).padded()).unwrap();
     stream.upload_indices(&[4, u32::MAX, 0], &mut rows).unwrap();
     assert!(stream.upload_indices(&[5], &mut rows).is_err());
     assert!(stream.upload_indices(&[u32::MAX - 1], &mut rows).is_err());
@@ -1057,16 +876,7 @@ fn index_specs_mask_pad_and_track_their_source() {
 
     // Consumers state the mask and whether they skip padding.
     let l = |r: Result<(), LaunchError>| r.map_err(|e| e.to_string());
-    assert!(
-        l(gufo_hip::launch::require_indices(
-            &stream,
-            "rows",
-            &rows.view(),
-            4,
-            5
-        ))
-        .is_err()
-    );
+    assert!(l(gufo_hip::launch::require_indices(&stream, "rows", &rows.view(), 4, 5)).is_err());
     l(gufo_hip::launch::require_index_spec(
         &stream,
         "rows",
@@ -1078,16 +888,7 @@ fn index_specs_mask_pad_and_track_their_source() {
         false,
     ))
     .unwrap();
-    assert!(
-        l(gufo_hip::launch::require_indices(
-            &stream,
-            "tiles",
-            &tiles.view(),
-            4,
-            8
-        ))
-        .is_err()
-    );
+    assert!(l(gufo_hip::launch::require_indices(&stream, "tiles", &tiles.view(), 4, 8)).is_err());
     l(gufo_hip::launch::require_index_spec(
         &stream,
         "tiles",
@@ -1102,17 +903,8 @@ fn index_specs_mask_pad_and_track_their_source() {
 
     // A kernel may write only what the buffer's spec admits.
     let out = ids.view_mut();
-    l(gufo_hip::launch::require_indices_out(
-        &stream,
-        "ids",
-        &out,
-        6,
-        8,
-        u32::MAX,
-        false,
-        false,
-    ))
-    .unwrap();
+    l(gufo_hip::launch::require_indices_out(&stream, "ids", &out, 6, 8, u32::MAX, false, false))
+        .unwrap();
     assert!(
         l(gufo_hip::launch::require_indices_out(
             &stream,
@@ -1127,16 +919,18 @@ fn index_specs_mask_pad_and_track_their_source() {
         .is_err()
     );
     assert!(
-        l(gufo_hip::launch::require_indices_out(
-            &stream,
-            "ids",
-            &out,
-            6,
-            8,
-            u32::MAX,
-            true,
-            false,
-        ))
+        l(
+            gufo_hip::launch::require_indices_out(
+                &stream,
+                "ids",
+                &out,
+                6,
+                8,
+                u32::MAX,
+                true,
+                false,
+            )
+        )
         .is_err(),
         "padding needs a padded buffer"
     );
@@ -1181,14 +975,8 @@ fn index_specs_mask_pad_and_track_their_source() {
     );
     let signed_spec = IndexSpec::below(8).masked(0xFFFF).signed();
     let mut signed_tiles = stream.alloc_indices_with(2, signed_spec).unwrap();
-    stream
-        .upload_indices(&[7 | (0x7FFF << 16)], &mut signed_tiles)
-        .unwrap();
-    assert!(
-        stream
-            .upload_indices(&[7 | (0x8000 << 16)], &mut signed_tiles)
-            .is_err()
-    );
+    stream.upload_indices(&[7 | (0x7FFF << 16)], &mut signed_tiles).unwrap();
+    assert!(stream.upload_indices(&[7 | (0x8000 << 16)], &mut signed_tiles).is_err());
     l(gufo_hip::launch::require_index_spec(
         &stream,
         "tiles",
@@ -1315,10 +1103,7 @@ mod weights {
             for (buffer, &(offset, bytes, len)) in buffers.iter().zip(chunk) {
                 let mut got = vec![0u8; len];
                 stream.download(buffer.as_slice(), &mut got).unwrap();
-                assert!(
-                    got[..bytes] == *expected(offset, bytes),
-                    "range at {offset}"
-                );
+                assert!(got[..bytes] == *expected(offset, bytes), "range at {offset}");
                 assert!(got[bytes..].iter().all(|&b| b == 0xA5), "tail of {offset}");
             }
         }
@@ -1333,11 +1118,7 @@ mod weights {
 
     #[test]
     fn copies_reproduce_the_file_with_direct_io() {
-        round_trip(
-            Path::new(env!("CARGO_TARGET_TMPDIR")),
-            "copy-direct",
-            Placement::DirectCopy,
-        );
+        round_trip(Path::new(env!("CARGO_TARGET_TMPDIR")), "copy-direct", Placement::DirectCopy);
     }
 
     #[test]
@@ -1347,38 +1128,22 @@ mod weights {
 
     #[test]
     fn cached_copies_reproduce_the_file() {
-        round_trip(
-            Path::new(env!("CARGO_TARGET_TMPDIR")),
-            "copy-cached",
-            Placement::CachedCopy,
-        );
+        round_trip(Path::new(env!("CARGO_TARGET_TMPDIR")), "copy-cached", Placement::CachedCopy);
     }
 
     #[test]
     fn mappings_reproduce_the_file() {
-        round_trip(
-            Path::new(env!("CARGO_TARGET_TMPDIR")),
-            "map",
-            Placement::Map,
-        );
+        round_trip(Path::new(env!("CARGO_TARGET_TMPDIR")), "map", Placement::Map);
     }
 
     #[test]
     fn host_copies_reproduce_the_file() {
-        round_trip(
-            Path::new(env!("CARGO_TARGET_TMPDIR")),
-            "host-copy",
-            Placement::HostCopy,
-        );
+        round_trip(Path::new(env!("CARGO_TARGET_TMPDIR")), "host-copy", Placement::HostCopy);
     }
 
     #[test]
     fn device_images_reproduce_the_file() {
-        round_trip(
-            Path::new(env!("CARGO_TARGET_TMPDIR")),
-            "device-image",
-            Placement::DeviceImage,
-        );
+        round_trip(Path::new(env!("CARGO_TARGET_TMPDIR")), "device-image", Placement::DeviceImage);
     }
 
     #[test]
@@ -1403,9 +1168,7 @@ mod weights {
         let stream = Stream::new().unwrap();
         let mut first = WeightLoader::new(&stream, Placement::DirectCopy);
         let handle = first.add::<u8>(&file, 0, 16).unwrap();
-        let second = WeightLoader::new(&stream, Placement::DirectCopy)
-            .finish()
-            .unwrap();
+        let second = WeightLoader::new(&stream, Placement::DirectCopy).finish().unwrap();
         let _ = second.get(handle);
     }
 
@@ -1472,10 +1235,7 @@ fn managed_memory_has_host_views_and_takes_advice() {
     let residency = managed.host_residency().unwrap().unwrap();
     assert!(residency.pages >= (1 << 20) / 4096 && residency.resident <= residency.pages);
     let other = Stream::new().unwrap();
-    assert_eq!(
-        managed.prefetch(&other, Some(0)).unwrap_err().kind,
-        ErrorKind::Refused
-    );
+    assert_eq!(managed.prefetch(&other, Some(0)).unwrap_err().kind, ErrorKind::Refused);
 }
 
 #[test]
@@ -1485,10 +1245,7 @@ fn pinned_host_memory_becomes_a_buffer_with_host_views() {
     pinned.as_mut_slice().fill(3);
     let mut buffer = pinned.into_device(&stream).unwrap();
     assert!(buffer.allocation().is_host_visible());
-    assert_eq!(
-        buffer.pointer_attributes().unwrap().memory_type,
-        MemoryType::Host
-    );
+    assert_eq!(buffer.pointer_attributes().unwrap().memory_type, MemoryType::Host);
     // A device write through the alias is visible to the host view.
     stream.fill_bytes(buffer.slice_mut(8..24), 5).unwrap();
     let host = buffer.host().unwrap();
@@ -1496,24 +1253,16 @@ fn pinned_host_memory_becomes_a_buffer_with_host_views() {
     buffer.host_mut().unwrap()[0] = 11;
     // Host-view copies in both directions, in stream order.
     let mut device = stream.alloc::<u8>(1 << 16).unwrap();
-    stream
-        .copy_from_host_view(buffer.as_slice(), device.as_mut_slice())
-        .unwrap();
+    stream.copy_from_host_view(buffer.as_slice(), device.as_mut_slice()).unwrap();
     stream.fill_bytes(device.slice_mut(1..2), 6).unwrap();
-    stream
-        .copy_to_host_view(device.as_slice(), buffer.as_mut_slice())
-        .unwrap();
+    stream.copy_to_host_view(device.as_slice(), buffer.as_mut_slice()).unwrap();
     let host = buffer.host().unwrap();
     assert_eq!(&host[..3], &[11, 6, 3]);
     // Device memory has no host view.
     let device_only = stream.alloc::<u8>(16).unwrap();
     assert!(device_only.host().is_err() && device_only.host_residency().is_none());
     let mut target = stream.alloc::<u8>(16).unwrap();
-    assert!(
-        stream
-            .copy_from_host_view(device_only.as_slice(), target.as_mut_slice())
-            .is_err()
-    );
+    assert!(stream.copy_from_host_view(device_only.as_slice(), target.as_mut_slice()).is_err());
 }
 
 #[test]
@@ -1530,9 +1279,7 @@ fn memory_files_register_and_report_their_residency() {
     assert_eq!(file.register().unwrap_err().kind, ErrorKind::Refused);
     let buffer = file.into_device(&stream).unwrap();
     let mut device = stream.alloc::<u8>(bytes).unwrap();
-    stream
-        .copy_from_host_view(buffer.as_slice(), device.as_mut_slice())
-        .unwrap();
+    stream.copy_from_host_view(buffer.as_slice(), device.as_mut_slice()).unwrap();
     let mut back = vec![0u8; bytes];
     stream.download(device.as_slice(), &mut back).unwrap();
     assert!(back[..4096].iter().all(|&b| b == 1) && back[4096..].iter().all(|&b| b == 0));
@@ -1555,10 +1302,7 @@ fn row_tables_point_their_header_at_the_current_rows() {
     assert!(table.rows().is_none());
     table.set(&stream, &[[1, 2, 3], [4, 5, 6]], -7).unwrap();
     let rows = table.rows().unwrap();
-    assert_eq!(
-        header(&table),
-        [rows.address() as u64, 2 | (u64::from(-7i32 as u32) << 32)]
-    );
+    assert_eq!(header(&table), [rows.address() as u64, 2 | (u64::from(-7i32 as u32) << 32)]);
     let mut back = [0i32; 6];
     stream.download(rows.range(0..6), &mut back).unwrap();
     assert_eq!(back, [1, 2, 3, 4, 5, 6]);

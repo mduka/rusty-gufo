@@ -69,12 +69,7 @@ impl ResourceLimits {
         staging_bytes: usize,
         persistence_pinned_bytes: usize,
     ) -> Self {
-        Self {
-            total_bytes,
-            ram_bytes,
-            staging_bytes,
-            persistence_pinned_bytes,
-        }
+        Self { total_bytes, ram_bytes, staging_bytes, persistence_pinned_bytes }
     }
 
     pub const UNLIMITED: Self = Self::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX);
@@ -105,9 +100,8 @@ impl ResourceSnapshot {
         }
         self.peak_total_bytes = self.peak_total_bytes.max(self.total_bytes);
         self.peak_ram_bytes = self.peak_ram_bytes.max(self.ram_bytes);
-        self.peak_persistence_pinned_bytes = self
-            .peak_persistence_pinned_bytes
-            .max(self.persistence_pinned_bytes);
+        self.peak_persistence_pinned_bytes =
+            self.peak_persistence_pinned_bytes.max(self.persistence_pinned_bytes);
     }
 }
 
@@ -184,11 +178,7 @@ impl LedgerState {
     fn lock(&self, step: LedgerStep) -> Lock<'_> {
         let waiting = self.timing.then(Instant::now);
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        Lock {
-            guard,
-            step,
-            times: waiting.map(|waiting| (waiting, Instant::now())),
-        }
+        Lock { guard, step, times: waiting.map(|waiting| (waiting, Instant::now())) }
     }
 
     fn plain(&self) -> MutexGuard<'_, Inner> {
@@ -358,25 +348,19 @@ pub struct PersistencePin {
 
 impl std::fmt::Debug for ResourceReservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResourceReservation")
-            .field("active", &self.token.is_some())
-            .finish()
+        f.debug_struct("ResourceReservation").field("active", &self.token.is_some()).finish()
     }
 }
 
 impl std::fmt::Debug for ResourceCharge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResourceCharge")
-            .field("active", &self.token.is_some())
-            .finish()
+        f.debug_struct("ResourceCharge").field("active", &self.token.is_some()).finish()
     }
 }
 
 impl std::fmt::Debug for PersistencePin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PersistencePin")
-            .field("active", &self.token.is_some())
-            .finish()
+        f.debug_struct("PersistencePin").field("active", &self.token.is_some()).finish()
     }
 }
 
@@ -443,21 +427,13 @@ fn pin(token: &Option<Arc<ChargeToken>>) -> Result<PersistencePin> {
     }
     s.peaks();
     drop(lock);
-    Ok(PersistencePin {
-        token: Some(Arc::new(PinToken {
-            charge: token.clone(),
-            active: true,
-        })),
-    })
+    Ok(PersistencePin { token: Some(Arc::new(PinToken { charge: token.clone(), active: true })) })
 }
 
 impl ResourceReservation {
     /// Consumes the reservation on success and retains it on failure.
     pub fn convert(&mut self) -> Result<ResourceCharge> {
-        let token = self
-            .token
-            .as_ref()
-            .ok_or(Error::Logic("empty ledger reservation"))?;
+        let token = self.token.as_ref().ok_or(Error::Logic("empty ledger reservation"))?;
         {
             let mut lock = token.ledger().lock(LedgerStep::Convert);
             lock.fail(LedgerStep::Convert)?;
@@ -475,9 +451,7 @@ impl ResourceReservation {
             }
             s.peaks();
         }
-        Ok(ResourceCharge {
-            token: self.token.take(),
-        })
+        Ok(ResourceCharge { token: self.token.take() })
     }
 
     pub fn info(&self) -> Result<ResourceAllocationInfo> {
@@ -533,14 +507,9 @@ impl ResourceCharge {
         }
         let mut allocations = Vec::with_capacity(blocks.len());
         for block in blocks {
-            let Some(token) = block
-                .token
-                .as_ref()
-                .filter(|t| !t.pooled && t.allocation.backing)
+            let Some(token) = block.token.as_ref().filter(|t| !t.pooled && t.allocation.backing)
             else {
-                return Err(Error::Logic(
-                    "assignment requires original pool backing handles",
-                ));
+                return Err(Error::Logic("assignment requires original pool backing handles"));
             };
             allocations.push(token.allocation.clone());
         }
@@ -586,9 +555,7 @@ impl ResourceCharge {
             assignment.active.store(true, Ordering::Relaxed);
             s.peaks();
         }
-        Ok(ResourceReservation {
-            token: Some(assignment),
-        })
+        Ok(ResourceReservation { token: Some(assignment) })
     }
 
     /// Finds a free run of `count` blocks under one ledger lock, scanning from
@@ -603,11 +570,7 @@ impl ResourceCharge {
         if count == 0 {
             return Err(Error::InvalidArgument("empty backing run"));
         }
-        let Some(edge) = (if from_end {
-            blocks.last()
-        } else {
-            blocks.first()
-        }) else {
+        let Some(edge) = (if from_end { blocks.last() } else { blocks.first() }) else {
             return Ok(0);
         };
         // Tokens are read in place (C++ scans const references): no
@@ -617,9 +580,7 @@ impl ResourceCharge {
                 .token
                 .as_deref()
                 .filter(|t| !t.pooled && t.allocation.backing)
-                .ok_or(Error::Logic(
-                    "search requires original pool backing handles",
-                ))
+                .ok_or(Error::Logic("search requires original pool backing handles"))
         }
         let ledger = &original(edge)?.allocation.ledger;
         let _lock = ledger.plain();
@@ -630,11 +591,7 @@ impl ResourceCharge {
             if !Arc::ptr_eq(&block.allocation.ledger, ledger) {
                 return Err(Error::InvalidArgument("backing search spans ledgers"));
             }
-            run = if block.allocation.category() == FREE {
-                run + 1
-            } else {
-                0
-            };
+            run = if block.allocation.category() == FREE { run + 1 } else { 0 };
             if run == count {
                 return Ok(if from_end { index } else { index + 1 - count });
             }

@@ -211,11 +211,9 @@ fn warm_router_gemm(experts: usize, hidden: usize) -> Result<(), HipError> {
     )
     .map_err(|e| match e {
         LaunchError::Hip(error) => error,
-        _ => HipError {
-            code: 0,
-            operation: "gemma4 router GEMM warm-up",
-            kind: ErrorKind::Refused,
-        },
+        _ => {
+            HipError { code: 0, operation: "gemma4 router GEMM warm-up", kind: ErrorKind::Refused }
+        }
     })?;
     stream.synchronize()
 }
@@ -247,10 +245,10 @@ impl Model {
             let template_warning = chat_template::validate_gguf_template(&shard.gguf)
                 .err()
                 .map(|e| format!("{e}; rendering prompts with the built-in template"));
-            let name = shard.gguf.string("general.name").map_or_else(
-                || "gemma4".to_string(),
-                |n| String::from_utf8_lossy(n).into_owned(),
-            );
+            let name = shard
+                .gguf
+                .string("general.name")
+                .map_or_else(|| "gemma4".to_string(), |n| String::from_utf8_lossy(n).into_owned());
             let shards = [shard];
             let weights = ModelWeights::bind(&shards)?;
             let tokenizer = Tokenizer::from_gguf(&shards[0].gguf)?;
@@ -317,9 +315,7 @@ impl Model {
             options.max_logit_rows,
             options.max_context,
         )?;
-        code_objects
-            .wait()
-            .map_err(|e| format!("gemma4 kernel code objects: {e}"))?;
+        code_objects.wait().map_err(|e| format!("gemma4 kernel code objects: {e}"))?;
         if weights.config.has_experts() {
             warm_router_gemm(
                 weights.config.num_experts as usize,
@@ -362,11 +358,7 @@ impl Model {
 
     /// A session of up to `max_context` tokens (0: the model's maximum).
     pub fn create_session(self: &Arc<Self>, max_context: u32) -> Result<Session, String> {
-        let max_context = if max_context == 0 {
-            self.options.max_context
-        } else {
-            max_context
-        };
+        let max_context = if max_context == 0 { self.options.max_context } else { max_context };
         let cache = self.exec().create_cache(&self.device, max_context)?;
         Ok(Session {
             model: Arc::clone(self),
@@ -537,13 +529,7 @@ impl Session {
     /// Feeds a prompt, reusing the longest common prefix the sliding-window
     /// ring can still serve.
     pub fn sync(&mut self, prompt: &[TokenId]) -> Result<(), String> {
-        self.sync_with(
-            prompt,
-            &[],
-            &|_| Err("gemma4 prompt has no images".into()),
-            &[],
-            &[],
-        )
+        self.sync_with(prompt, &[], &|_| Err("gemma4 prompt has no images".into()), &[], &[])
     }
 
     /// Starts a request on the current context (`sync` does this too):
@@ -578,9 +564,7 @@ impl Session {
             return Err("prompt is empty".into());
         }
         if lookahead_stops.windows(2).any(|w| w[0] > w[1])
-            || lookahead_stops
-                .last()
-                .is_some_and(|&last| last >= lookahead.len())
+            || lookahead_stops.last().is_some_and(|&last| last >= lookahead.len())
         {
             return Err("lookahead stops must ascend below the lookahead".into());
         }
@@ -598,10 +582,7 @@ impl Session {
         // the rest for the next sync.
         if !self.ahead.is_empty() {
             let n = self.tokens.len();
-            let stop = self
-                .ahead_stops
-                .iter()
-                .position(|s| prompt.len() == n + s.count);
+            let stop = self.ahead_stops.iter().position(|s| prompt.len() == n + s.count);
             let adopt = stop.filter(|&i| {
                 self.valid
                     && self.pending.is_none()
@@ -674,12 +655,8 @@ impl Session {
         }
         self.pending = None;
         let limit = prompt.len().min(self.tokens.len());
-        let mut common = prompt
-            .iter()
-            .zip(&self.tokens)
-            .take(limit)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let mut common =
+            prompt.iter().zip(&self.tokens).take(limit).take_while(|(a, b)| a == b).count();
         // The lookup index stays valid while the prompt extends the tokens.
         let extends = common == self.tokens.len();
         // Equal tokens do not mean equal images: stop at the first image that
@@ -704,10 +681,7 @@ impl Session {
         // The last prompt token is re-evaluated to produce its logits.
         common = common.min(prompt.len() - 1);
         for image in images {
-            let (first, end) = (
-                image.offset as usize,
-                image.offset as usize + image.rows as usize,
-            );
+            let (first, end) = (image.offset as usize, image.offset as usize + image.rows as usize);
             if common > first && common < end {
                 common = first;
             }
@@ -749,19 +723,11 @@ impl Session {
         self.valid = false;
         let mut ahead = Vec::new();
         let mut ridden = 0;
-        let result = self.run_extend(
-            begin,
-            frontier,
-            embed,
-            lookahead,
-            stops,
-            &mut ahead,
-            &mut ridden,
-        );
+        let result =
+            self.run_extend(begin, frontier, embed, lookahead, stops, &mut ahead, &mut ridden);
         if let Err(e) = result {
             self.tokens.truncate(begin);
-            self.images
-                .retain(|image| image.offset as usize + image.rows as usize <= begin);
+            self.images.retain(|image| image.offset as usize + image.rows as usize <= begin);
             self.lookup.clear();
             self.draft_vocab.reset();
             self.drop_lookahead();
@@ -979,9 +945,7 @@ impl Session {
             return Ok(&[]);
         }
         if self.logits_on_device {
-            self.model
-                .exec()
-                .copy_cache_logits(&self.cache, &mut self.logits)?;
+            self.model.exec().copy_cache_logits(&self.cache, &mut self.logits)?;
             self.logits_on_device = false;
         }
         Ok(&self.logits)

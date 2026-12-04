@@ -28,11 +28,7 @@ pub struct MtpCandidateLogits {
 
 impl Default for MtpCandidateLogits {
     fn default() -> Self {
-        Self {
-            ids: [0; MTP_CANDIDATES],
-            logits: [0.0; MTP_CANDIDATES],
-            size: 0,
-        }
+        Self { ids: [0; MTP_CANDIDATES], logits: [0.0; MTP_CANDIDATES], size: 0 }
     }
 }
 
@@ -79,10 +75,7 @@ pub fn sample_mtp_proposal(
         .map_err(|e| e.to_string())?;
     const UNITS: u32 = 1 << 24;
     let mut mass = [0u32; MTP_CANDIDATES];
-    let mut proposal = MtpProposal {
-        size: distribution.entries().len(),
-        ..MtpProposal::default()
-    };
+    let mut proposal = MtpProposal { size: distribution.entries().len(), ..MtpProposal::default() };
     let mut total = 0u32;
     for (i, entry) in distribution.entries().iter().enumerate() {
         proposal.ids[i] = candidates.ids[entry.token as usize];
@@ -94,12 +87,8 @@ pub fn sample_mtp_proposal(
     let mut cumulative = 0u32;
     let mut selected = None;
     let size = proposal.size;
-    for ((probability, &id), &m) in proposal
-        .probabilities
-        .iter_mut()
-        .zip(&proposal.ids)
-        .zip(&mass)
-        .take(size)
+    for ((probability, &id), &m) in
+        proposal.probabilities.iter_mut().zip(&proposal.ids).zip(&mass).take(size)
     {
         *probability = m as f32 / UNITS as f32;
         cumulative = cumulative.wrapping_add(m);
@@ -128,9 +117,7 @@ pub fn verify_mtp_proposal(
     proposal: &MtpProposal,
     sampler: &mut SamplerState,
 ) -> Result<MtpVerification, String> {
-    verify_mtp_target(logits.len(), proposal, sampler, |sampler| {
-        sampler.distribution(logits)
-    })
+    verify_mtp_target(logits.len(), proposal, sampler, |sampler| sampler.distribution(logits))
 }
 
 /// [`verify_mtp_proposal`] against a compact target row; the same FP64
@@ -181,10 +168,7 @@ pub fn verify_mtp_target(
     }
     let target = distribution(sampler).map_err(|e| e.to_string())?;
     if sampler.uniform() * f64::from(proposal.probability) < target.probability(proposal.token) {
-        return Ok(MtpVerification {
-            token: proposal.token,
-            accepted: true,
-        });
+        return Ok(MtpVerification { token: proposal.token, accepted: true });
     }
     let token = target
         .sample_residual(
@@ -193,10 +177,7 @@ pub fn verify_mtp_target(
             sampler.mutable_rng_state(),
         )
         .map_err(|e| e.to_string())?;
-    Ok(MtpVerification {
-        token,
-        accepted: false,
-    })
+    Ok(MtpVerification { token, accepted: false })
 }
 
 /// The draft is deterministic, so an exact target sample decides

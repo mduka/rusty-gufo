@@ -72,12 +72,8 @@ impl QwenTokenizer {
             .filter(|(_, t)| is_special(t))
             .map(|(id, t)| (t.to_vec(), id as TokenId))
             .collect();
-        let find = |name: &str| {
-            special
-                .iter()
-                .find(|(t, _)| t == name.as_bytes())
-                .map(|&(_, id)| id)
-        };
+        let find =
+            |name: &str| special.iter().find(|(t, _)| t == name.as_bytes()).map(|&(_, id)| id);
         let mut bpe = BpeTokenizer::new(tokens, merges, &special)?;
         if gguf.string("tokenizer.ggml.pre") == Some(b"qwen35") {
             bpe = bpe.with_pre_tokenizer(PreTokenizer::Qwen35);
@@ -85,29 +81,15 @@ impl QwenTokenizer {
         // The vocabulary names the stop tokens; fixed IDs of one Qwen
         // generation are ordinary tokens in another.
         let endoftext = find("<|endoftext|>");
-        let eos = gguf
-            .u32("tokenizer.ggml.eos_token_id")
-            .or_else(|| find("<|im_end|>"))
-            .or(endoftext);
-        let bos = gguf
-            .u32("tokenizer.ggml.bos_token_id")
-            .or_else(|| find("<|im_start|>"));
+        let eos =
+            gguf.u32("tokenizer.ggml.eos_token_id").or_else(|| find("<|im_end|>")).or(endoftext);
+        let bos = gguf.u32("tokenizer.ggml.bos_token_id").or_else(|| find("<|im_start|>"));
         let pad = gguf.u32("tokenizer.ggml.padding_token_id").or(endoftext);
-        Ok(Self {
-            bpe,
-            special,
-            eos,
-            bos,
-            pad,
-            endoftext,
-        })
+        Ok(Self { bpe, special, eos, bos, pad, endoftext })
     }
 
     pub fn stop_tokens(&self) -> StopTokens {
-        StopTokens {
-            eos: self.eos,
-            endoftext: self.endoftext,
-        }
+        StopTokens { eos: self.eos, endoftext: self.endoftext }
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -129,11 +111,8 @@ impl QwenTokenizer {
     pub fn spells_special_token(&self, text: &str) -> bool {
         // Every added token starts with '<': only those positions are checked.
         let bytes = text.as_bytes();
-        memchr::memchr_iter(b'<', bytes).any(|at| {
-            self.special
-                .iter()
-                .any(|(token, _)| bytes[at..].starts_with(token))
-        })
+        memchr::memchr_iter(b'<', bytes)
+            .any(|at| self.special.iter().any(|(token, _)| bytes[at..].starts_with(token)))
     }
 
     /// Each token's bytes and whether it stops generation, for grammar
@@ -144,18 +123,13 @@ impl QwenTokenizer {
             .map_err(|_| crate::text::Error::invalid("vocabulary exceeds the token ID range"))?;
         let stops = self.stop_tokens();
         ConstraintVocabulary::new(size, |id| {
-            Ok(Piece {
-                text: self.bpe.decode_token(id),
-                stop: stops.contains(id),
-            })
+            Ok(Piece { text: self.bpe.decode_token(id), stop: stops.contains(id) })
         })
     }
 
     /// Raw bytes of `ids`; may end inside a UTF-8 sequence.
     pub fn decode(&self, ids: &[TokenId]) -> Vec<u8> {
-        ids.iter()
-            .flat_map(|&id| self.bpe.decode_token(id))
-            .collect()
+        ids.iter().flat_map(|&id| self.bpe.decode_token(id)).collect()
     }
 
     /// The IDs of the special tokens, in vocabulary order.
@@ -164,10 +138,7 @@ impl QwenTokenizer {
     }
 
     pub fn special(&self, name: &str) -> Option<TokenId> {
-        self.special
-            .iter()
-            .find(|(t, _)| t == name.as_bytes())
-            .map(|&(_, id)| id)
+        self.special.iter().find(|(t, _)| t == name.as_bytes()).map(|&(_, id)| id)
     }
 }
 
@@ -178,30 +149,13 @@ mod tests {
 
     #[test]
     fn special_tokens_and_ids_come_from_the_metadata() {
-        let tokens = [
-            "a",
-            "b",
-            "ab",
-            "<|im_start|>",
-            "<|im_end|>",
-            "<think>",
-            "<odd>",
-            "<||>",
-        ];
+        let tokens = ["a", "b", "ab", "<|im_start|>", "<|im_end|>", "<think>", "<odd>", "<||>"];
         let bytes = image(
             &[
                 ("tokenizer.ggml.tokens", 9, string_array(&tokens)),
                 ("tokenizer.ggml.merges", 9, string_array(&["a b"])),
-                (
-                    "tokenizer.ggml.pre",
-                    8,
-                    [&6u64.to_le_bytes()[..], b"qwen35"].concat(),
-                ),
-                (
-                    "tokenizer.ggml.eos_token_id",
-                    4,
-                    4u32.to_le_bytes().to_vec(),
-                ),
+                ("tokenizer.ggml.pre", 8, [&6u64.to_le_bytes()[..], b"qwen35"].concat()),
+                ("tokenizer.ggml.eos_token_id", 4, 4u32.to_le_bytes().to_vec()),
             ],
             &[],
             0,
@@ -222,10 +176,7 @@ mod tests {
     fn reference_spells(special: &[(Vec<u8>, TokenId)], text: &str) -> bool {
         let bytes = text.as_bytes();
         bytes.iter().enumerate().any(|(at, &byte)| {
-            byte == b'<'
-                && special
-                    .iter()
-                    .any(|(token, _)| bytes[at..].starts_with(token))
+            byte == b'<' && special.iter().any(|(token, _)| bytes[at..].starts_with(token))
         })
     }
 
@@ -234,28 +185,13 @@ mod tests {
         use crate::bpe::tests::{SAMPLE_ADDED, sample_texts};
         // `<|...|>` and `</think>` are added tokens here, `<tag>` is not.
         let tokens: Vec<&str> = ["a", "</think>"].into_iter().chain(SAMPLE_ADDED).collect();
-        let bytes = image(
-            &[("tokenizer.ggml.tokens", 9, string_array(&tokens))],
-            &[],
-            0,
-        );
+        let bytes = image(&[("tokenizer.ggml.tokens", 9, string_array(&tokens))], &[], 0);
         let gguf = Gguf::parse(&bytes).unwrap();
         let t = QwenTokenizer::from_gguf(&gguf).unwrap();
-        let edges = [
-            "",
-            "<",
-            "<<",
-            "<</think>",
-            "x</think",
-            "</think>",
-            "<|eot|",
-            "a<|eot|>",
-            "<tag>",
-        ];
-        let texts: Vec<String> = sample_texts(120)
-            .into_iter()
-            .chain(edges.map(String::from))
-            .collect();
+        let edges =
+            ["", "<", "<<", "<</think>", "x</think", "</think>", "<|eot|", "a<|eot|>", "<tag>"];
+        let texts: Vec<String> =
+            sample_texts(120).into_iter().chain(edges.map(String::from)).collect();
         let mut spelled = 0;
         for text in &texts {
             let spells = t.spells_special_token(text);

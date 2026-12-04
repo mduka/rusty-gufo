@@ -233,10 +233,7 @@ impl Ord for Bigram {
     /// Lowest rank first, then the leftmost pair (llama.cpp's comparator), as
     /// the greatest element of a max-heap.
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .rank
-            .cmp(&self.rank)
-            .then_with(|| other.left.cmp(&self.left))
+        other.rank.cmp(&self.rank).then_with(|| other.left.cmp(&self.left))
     }
 }
 
@@ -312,10 +309,9 @@ impl Tokenizer {
             Some(Value::IntArray(values)) => {
                 values.iter().map(|&v| TokenType::from_value(v)).collect()
             }
-            Some(Value::UIntArray(values)) => values
-                .iter()
-                .map(|&v| TokenType::from_value(v.min(7) as i64))
-                .collect(),
+            Some(Value::UIntArray(values)) => {
+                values.iter().map(|&v| TokenType::from_value(v.min(7) as i64)).collect()
+            }
             Some(_) => return Err("tokenizer.ggml.token_type must be an integer array".into()),
         };
         let id = |key: &str| gguf.u32(key).map_or(-1, |v| v as TokenId);
@@ -384,18 +380,15 @@ impl Tokenizer {
                 let value = byte_value(&t.tokens[i as usize])
                     .ok_or_else(|| format!("byte token {i} is malformed"))?;
                 t.byte_tokens[usize::from(value)] = i;
-            } else if matches!(
-                ty,
-                TokenType::Control | TokenType::UserDefined | TokenType::Unknown
-            ) && !t.tokens[i as usize].is_empty()
+            } else if matches!(ty, TokenType::Control | TokenType::UserDefined | TokenType::Unknown)
+                && !t.tokens[i as usize].is_empty()
             {
                 t.special.push(i);
             }
         }
         // Longest text first; equal lengths keep id order for determinism.
         let tokens = &t.tokens;
-        t.special
-            .sort_by(|&a, &b| tokens[b as usize].len().cmp(&tokens[a as usize].len()));
+        t.special.sort_by(|&a, &b| tokens[b as usize].len().cmp(&tokens[a as usize].len()));
 
         // A power-of-two table at most half full.
         let mut bits = 4u32;
@@ -403,14 +396,7 @@ impl Tokenizer {
             bits += 1;
         }
         t.merge_shift = 64 - bits;
-        t.merges = vec![
-            MergeSlot {
-                key: EMPTY_PAIR,
-                rank: 0,
-                merged: -1,
-            };
-            1usize << bits
-        ];
+        t.merges = vec![MergeSlot { key: EMPTY_PAIR, rank: 0, merged: -1 }; 1usize << bits];
         let mask = t.merges.len() - 1;
         for (rank, merge) in v.merges.iter().enumerate() {
             let split = merge
@@ -438,11 +424,7 @@ impl Tokenizer {
                     break; // an earlier rank already holds this pair
                 }
                 if entry.key == EMPTY_PAIR {
-                    *entry = MergeSlot {
-                        key,
-                        rank: rank as u32,
-                        merged,
-                    };
+                    *entry = MergeSlot { key, rank: rank as u32, merged };
                     break;
                 }
                 slot = (slot + 1) & mask;
@@ -468,10 +450,7 @@ impl Tokenizer {
     /// A token's vocabulary text as stored (`▁` for a space); empty outside
     /// the vocabulary.
     pub fn piece(&self, token: TokenId) -> &[u8] {
-        usize::try_from(token)
-            .ok()
-            .and_then(|i| self.tokens.get(i))
-            .map_or(&[], Vec::as_slice)
+        usize::try_from(token).ok().and_then(|i| self.tokens.get(i)).map_or(&[], Vec::as_slice)
     }
 
     /// Per token, the rank of the earliest merge that creates it, or
@@ -598,11 +577,7 @@ impl Tokenizer {
         }
         // Valid UTF-8 stays valid with U+2581 for its spaces, and the
         // permissive decoder returns valid UTF-8 unchanged.
-        let text = if std::str::from_utf8(raw).is_ok() {
-            escaped
-        } else {
-            canonicalize(&escaped)
-        };
+        let text = if std::str::from_utf8(raw).is_ok() { escaped } else { canonicalize(&escaped) };
         // Short word -> the range of `out` that holds its tokens.
         let mut repeated: HashMap<&[u8], Range<usize>> = HashMap::new();
         // Pre-split into maximal runs of newlines and of everything else.
@@ -631,12 +606,7 @@ impl Tokenizer {
 
     /// Tokens of a long pre-split word, through the word cache.
     fn encode_long_word(&self, word: &[u8], out: &mut Vec<TokenId>, scratch: &mut WordScratch) {
-        if self
-            .word_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(word, out)
-        {
+        if self.word_cache.lock().unwrap_or_else(|e| e.into_inner()).get(word, out) {
             return;
         }
         let first = out.len();
@@ -645,10 +615,7 @@ impl Tokenizer {
         if word.len() + std::mem::size_of_val(ids) > WORD_CACHE_BYTES {
             return;
         }
-        self.word_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(word, ids.to_vec());
+        self.word_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(word, ids.to_vec());
     }
 
     fn encode_word(&self, word: &[u8], out: &mut Vec<TokenId>, scratch: &mut WordScratch) {
@@ -670,8 +637,7 @@ impl Tokenizer {
             let id = if length == 1 {
                 self.char_tokens[usize::from(word[offset])]
             } else {
-                self.find_token(&word[offset..offset + length])
-                    .unwrap_or(-1)
+                self.find_token(&word[offset..offset + length]).unwrap_or(-1)
             };
             let index = symbols.len() as i32;
             symbols.push(Symbol {
@@ -679,11 +645,7 @@ impl Tokenizer {
                 length,
                 id,
                 prev: index - 1,
-                next: if offset + length == word.len() {
-                    -1
-                } else {
-                    index + 1
-                },
+                next: if offset + length == word.len() { -1 } else { index + 1 },
             });
             offset += length;
         }
@@ -694,14 +656,7 @@ impl Tokenizer {
             }
             let (l, r) = (symbols[left as usize].id, symbols[right as usize].id);
             if let Some((rank, merged)) = self.find_merge(l, r) {
-                queue.push(Bigram {
-                    rank,
-                    left,
-                    right,
-                    left_id: l,
-                    right_id: r,
-                    merged,
-                });
+                queue.push(Bigram { rank, left, right, left_id: l, right_id: r, merged });
             }
         };
         for i in 1..symbols.len() as i32 {
@@ -763,9 +718,9 @@ impl Tokenizer {
                 }
             }
             TokenType::UserDefined => self.tokens[token as usize].clone(),
-            TokenType::Byte => byte_value(&self.tokens[token as usize])
-                .map(|b| vec![b])
-                .unwrap_or_default(),
+            TokenType::Byte => {
+                byte_value(&self.tokens[token as usize]).map(|b| vec![b]).unwrap_or_default()
+            }
             TokenType::Normal => {
                 let text = &self.tokens[token as usize];
                 let mut out = Vec::with_capacity(text.len());
@@ -823,9 +778,7 @@ mod tests {
             Token(TokenId),
         }
         let naive = |haystack: &[u8], needle: &[u8]| {
-            haystack
-                .windows(needle.len())
-                .position(|window| window == needle)
+            haystack.windows(needle.len()).position(|window| window == needle)
         };
         let mut fragments = Vec::new();
         if !text.is_empty() {

@@ -74,10 +74,7 @@ impl Fixture {
     }
 
     fn save(&mut self, request: &PayloadRequest) -> gufo_cache::Result<Payload> {
-        let pool = self
-            .ledger
-            .reserve(ResourceCategory::BackingFree, request.bytes)?
-            .convert()?;
+        let pool = self.ledger.reserve(ResourceCategory::BackingFree, request.bytes)?.convert()?;
         let mut assigned = pool.reserve_backing(request.category)?;
         let buffer = HostMemory::region(request.bytes);
         let mut transfer = if request.category == ResourceCategory::PrivateState {
@@ -125,19 +122,12 @@ impl Fixture {
 
     fn append(&mut self, count: usize, value: Token) {
         let suffix = vec![value; count];
-        self.adapter
-            .append(&mut self.slot, &suffix, &suffix)
-            .unwrap();
+        self.adapter.append(&mut self.slot, &suffix, &suffix).unwrap();
         self.tokens.extend_from_slice(&suffix);
     }
 
     fn read(&mut self, component: ComponentId) -> Vec<u8> {
-        let descriptor = *self
-            .adapter
-            .components()
-            .iter()
-            .find(|d| d.id == component)
-            .unwrap();
+        let descriptor = *self.adapter.components().iter().find(|d| d.id == component).unwrap();
         let rows = self
             .adapter
             .positions(&self.slot)
@@ -153,9 +143,7 @@ impl Fixture {
             (rows - first) as usize * descriptor.row_bytes
         });
         let mut transfer = if descriptor.kind == ComponentKind::PrivateState {
-            self.adapter
-                .capture_private(&self.slot, component, &bytes, &mut self.stream)
-                .unwrap()
+            self.adapter.capture_private(&self.slot, component, &bytes, &mut self.stream).unwrap()
         } else {
             self.adapter
                 .copy_rows_out(&self.slot, component, first, rows, &bytes, &mut self.stream)
@@ -168,9 +156,7 @@ impl Fixture {
     fn restore(&mut self, checkpoint: &Checkpoint) {
         let positions: Vec<ComponentPosition> =
             checkpoint.components().iter().map(|c| c.position).collect();
-        self.adapter
-            .begin_restore(&mut self.slot, &positions)
-            .unwrap();
+        self.adapter.begin_restore(&mut self.slot, &positions).unwrap();
         for c in checkpoint.components() {
             for chunk in &c.chunks {
                 let buffer = chunk.storage().owner().unwrap().unwrap();
@@ -191,9 +177,8 @@ impl Fixture {
                 let buffer = tail.owner().unwrap().unwrap();
                 let end = c.position.valid_rows;
                 let first = end - end % c.descriptor.rows_per_chunk;
-                let buffer = buffer
-                    .prefix((end - first) as usize * c.descriptor.row_bytes)
-                    .unwrap();
+                let buffer =
+                    buffer.prefix((end - first) as usize * c.descriptor.row_bytes).unwrap();
                 let mut transfer = self
                     .adapter
                     .copy_rows_in(
@@ -243,18 +228,11 @@ fn assert_same_state(restored: &mut Fixture, control: &mut Fixture) {
 }
 
 fn references(checkpoints: usize, readers: usize, persistence: usize) -> ChunkReferences {
-    ChunkReferences {
-        checkpoints,
-        readers,
-        persistence,
-    }
+    ChunkReferences { checkpoints, readers, persistence }
 }
 
 fn same_owner(a: &Payload, b: &Payload) -> bool {
-    a.owner()
-        .unwrap()
-        .unwrap()
-        .same_memory(&b.owner().unwrap().unwrap())
+    a.owner().unwrap().unwrap().same_memory(&b.owner().unwrap().unwrap())
 }
 
 #[test]
@@ -284,10 +262,7 @@ fn sharing_and_teardown() {
         assert_eq!(reader.references(), references(1, 1, 1));
         drop(parent);
         assert_eq!(reader.references(), references(0, 1, 1));
-        assert_eq!(
-            f.ledger.snapshot().persistence_pinned_bytes,
-            4 * std::mem::size_of::<Token>()
-        );
+        assert_eq!(f.ledger.snapshot().persistence_pinned_bytes, 4 * std::mem::size_of::<Token>());
     }
     assert_eq!(f.ledger.snapshot().total_bytes, 0);
 }
@@ -326,10 +301,7 @@ fn copied_owners_outlive_checkpoint_and_history() {
         assert_eq!(owner.len(), 4 * std::mem::size_of::<Token>());
         let bytes = owner.to_vec().unwrap();
         assert_eq!(bytes[..], f.read(TARGET)[..bytes.len()]);
-        assert_eq!(
-            f.ledger.snapshot().persistence_pinned_bytes,
-            4 * std::mem::size_of::<Token>()
-        );
+        assert_eq!(f.ledger.snapshot().persistence_pinned_bytes, 4 * std::mem::size_of::<Token>());
     }
     assert_eq!(f.ledger.snapshot().total_bytes, 0);
 }
@@ -344,26 +316,14 @@ fn unordered_descriptors_share_across_restore_and_prune() {
             .unwrap();
     f.append(8, 7);
     let first = f.capture(&mut history);
-    assert_eq!(
-        history
-            .new_payload_bytes(&f.adapter.positions(&f.slot))
-            .unwrap(),
-        32
-    );
+    assert_eq!(history.new_payload_bytes(&f.adapter.positions(&f.slot)).unwrap(), 32);
     let mut fork = ExecutionHistory::restored(&f.ledger, &first).unwrap();
     f.append(4, 7);
-    assert_eq!(
-        fork.new_payload_bytes(&f.adapter.positions(&f.slot))
-            .unwrap(),
-        64
-    );
+    assert_eq!(fork.new_payload_bytes(&f.adapter.positions(&f.slot)).unwrap(), 64);
     let second = f.capture(&mut fork);
     for i in 1..3 {
         for n in 0..2 {
-            assert_eq!(
-                first.components()[i].chunks[n].id(),
-                second.components()[i].chunks[n].id()
-            );
+            assert_eq!(first.components()[i].chunks[n].id(), second.components()[i].chunks[n].id());
         }
     }
     drop(first);
@@ -371,17 +331,9 @@ fn unordered_descriptors_share_across_restore_and_prune() {
     fork.prune();
     // Removing expired keys must not hide a newly captured range or charge an
     // expired range as shared storage.
-    assert_eq!(
-        fork.new_payload_bytes(&f.adapter.positions(&f.slot))
-            .unwrap(),
-        128
-    );
+    assert_eq!(fork.new_payload_bytes(&f.adapter.positions(&f.slot)).unwrap(), 128);
     let _fresh = f.capture(&mut fork);
-    assert_eq!(
-        fork.new_payload_bytes(&f.adapter.positions(&f.slot))
-            .unwrap(),
-        32
-    );
+    assert_eq!(fork.new_payload_bytes(&f.adapter.positions(&f.slot)).unwrap(), 32);
 }
 
 #[test]
@@ -402,11 +354,7 @@ fn sparse_history_chunks() {
             // The unchanged-size case starts with a live chunk before its
             // first expired hole, so rebuilding must keep that prefix.
             let keep = |row: usize, component: usize| {
-                if appended != 0 {
-                    (row + component) % 3 == 1
-                } else {
-                    (row + component) % 3 != 1
-                }
+                if appended != 0 { (row + component) % 3 == 1 } else { (row + component) % 3 != 1 }
             };
             for (component, ids) in ids.iter_mut().enumerate() {
                 let chunks = &first.components()[if component == 0 { 0 } else { 2 }].chunks;
@@ -427,9 +375,7 @@ fn sparse_history_chunks() {
             // Two token-row components plus one private state; only the
             // externally retained chunks may be reused, pruned or not.
             assert_eq!(
-                history
-                    .new_payload_bytes(&f.adapter.positions(&f.slot))
-                    .unwrap(),
+                history.new_payload_bytes(&f.adapter.positions(&f.slot)).unwrap(),
                 2 * count * std::mem::size_of::<Token>() + 32 - shared_bytes
             );
             let next = f.capture(&mut history);
@@ -441,9 +387,7 @@ fn sparse_history_chunks() {
                 }
             }
             assert_eq!(
-                history
-                    .new_payload_bytes(&f.adapter.positions(&f.slot))
-                    .unwrap(),
+                history.new_payload_bytes(&f.adapter.positions(&f.slot)).unwrap(),
                 2 * (count % 4) * std::mem::size_of::<Token>() + 32
             );
             let expected = f.read(TARGET);
@@ -511,10 +455,7 @@ fn cold_prefills_never_share() {
         assert_ne!(a.lineage(), b.lineage());
         for i in 0..2 {
             for j in 0..a.components()[i].chunks.len() {
-                assert_ne!(
-                    a.components()[i].chunks[j].id(),
-                    b.components()[i].chunks[j].id()
-                );
+                assert_ne!(a.components()[i].chunks[j].id(), b.components()[i].chunks[j].id());
             }
         }
         assert!(!same_owner(
@@ -548,10 +489,7 @@ fn restored_forks_and_private_tails() {
         f.append(3, 9);
         let child = f.capture(&mut fork);
         assert_eq!(child.lineage(), parent.lineage());
-        assert_eq!(
-            child.components()[0].chunks[0].id(),
-            parent.components()[0].chunks[0].id()
-        );
+        assert_eq!(child.components()[0].chunks[0].id(), parent.components()[0].chunks[0].id());
         assert_ne!(
             child.components()[0].chunks[1].id(),
             original_child.components()[0].chunks[1].id()
@@ -628,10 +566,7 @@ fn failed_captures_are_invisible() {
         assert_eq!(f.ledger.snapshot().bytes, before.bytes);
         assert_eq!(f.ledger.snapshot().reserved_bytes, before.reserved_bytes);
         f.adapter.fail_next_transfer();
-        assert!(matches!(
-            f.try_capture(&mut history),
-            Err(Error::Runtime(_))
-        ));
+        assert!(matches!(f.try_capture(&mut history), Err(Error::Runtime(_))));
         let failed = f.ledger.snapshot();
         assert_eq!(failed.bytes, before.bytes);
         assert_eq!(failed.reserved_bytes, before.reserved_bytes);
@@ -642,10 +577,7 @@ fn failed_captures_are_invisible() {
         assert!(f.try_capture(&mut history).unwrap_err().is_alloc());
         assert_eq!(f.ledger.snapshot().bytes, before.bytes);
         let child = f.capture(&mut history);
-        assert_eq!(
-            child.components()[0].chunks[0].id(),
-            parent.components()[0].chunks[0].id()
-        );
+        assert_eq!(child.components()[0].chunks[0].id(), parent.components()[0].chunks[0].id());
         assert_eq!(child.components()[0].chunks[1].references().checkpoints, 1);
         // A callback failure after copying private state still cannot
         // publish it.
@@ -691,22 +623,17 @@ fn private_only_checkpoints() {
         let request = CheckpointRequest {
             tokens: &tokens,
             input: input(3),
-            positions: vec![ComponentPosition {
-                id: RECURRENT,
-                valid_rows: 3,
-            }],
+            positions: vec![ComponentPosition { id: RECURRENT, valid_rows: 3 }],
             purpose: CheckpointPurpose::Prompt,
             rank: 1,
         };
-        let checkpoint = history
-            .capture(&request, &mut |r| accounting_payload(&ledger, r), None)
-            .unwrap();
+        let checkpoint =
+            history.capture(&request, &mut |r| accounting_payload(&ledger, r), None).unwrap();
         assert!(checkpoint.components()[0].chunks.is_empty());
         assert!(checkpoint.components()[0].private_state.is_some());
         let mut restored = ExecutionHistory::restored(&ledger, &checkpoint).unwrap();
-        let child = restored
-            .capture(&request, &mut |r| accounting_payload(&ledger, r), None)
-            .unwrap();
+        let child =
+            restored.capture(&request, &mut |r| accounting_payload(&ledger, r), None).unwrap();
         assert_eq!(child.lineage(), checkpoint.lineage());
         assert!(!same_owner(
             child.components()[0].private_state.as_ref().unwrap(),
@@ -738,24 +665,17 @@ fn geometry_locations_and_pins() {
             purpose: CheckpointPurpose::Generated,
             rank: 4,
         };
-        let checkpoint = history
-            .capture(&request, &mut |r| accounting_payload(&ledger, r), None)
-            .unwrap();
+        let checkpoint =
+            history.capture(&request, &mut |r| accounting_payload(&ledger, r), None).unwrap();
         assert_eq!(checkpoint.boundary(), 8);
         assert_eq!(checkpoint.rank(), 4);
         assert_eq!(checkpoint.purpose(), CheckpointPurpose::Generated);
         assert_eq!(checkpoint.compatibility(), &Identity::from([1, 2]));
         assert_eq!(checkpoint.input(), &Identity::from([3]));
         assert_eq!(checkpoint.components()[0].chunks.len(), 2);
-        assert_eq!(
-            checkpoint.components()[0].tail.as_ref().unwrap().bytes(),
-            16
-        );
+        assert_eq!(checkpoint.components()[0].tail.as_ref().unwrap().bytes(), 16);
         assert_eq!(checkpoint.components()[1].chunks.len(), 1);
-        assert_eq!(
-            checkpoint.components()[1].tail.as_ref().unwrap().bytes(),
-            16
-        );
+        assert_eq!(checkpoint.components()[1].tail.as_ref().unwrap().bytes(), 16);
         let chunk = &checkpoint.components()[1].chunks[0];
         assert!(chunk.first() == 0 && chunk.end() == 5);
         assert!(chunk.storage().borrowed_from().is_none());
@@ -769,12 +689,7 @@ fn geometry_locations_and_pins() {
         assert_eq!(ledger.snapshot().persistence_pinned_bytes, 80);
         drop(checkpoint);
         history.prune();
-        assert_eq!(
-            ledger
-                .snapshot()
-                .category(ResourceCategory::BackingMaterialized),
-            80
-        );
+        assert_eq!(ledger.snapshot().category(ResourceCategory::BackingMaterialized), 80);
         assert_eq!(ledger.snapshot().category(ResourceCategory::PrivateTail), 0);
         assert_eq!(read.references(), references(0, 1, 2));
     }
@@ -854,10 +769,7 @@ fn reject_invalid_descriptions_and_provenance() {
         let image = InputIdentity::new(
             8,
             vec![99],
-            vec![InputPrefix {
-                token_count: 5,
-                identity: Vec::new(),
-            }],
+            vec![InputPrefix { token_count: 5, identity: Vec::new() }],
         )
         .unwrap();
         let after_image = attempt(&mut f, &mut history, &tokens, image, positions).unwrap();
@@ -959,38 +871,24 @@ impl Drop for Observed {
 }
 
 fn observed(on_drop: impl FnOnce() + Send + Sync + 'static) -> Region {
-    Region::new(Arc::new(Observed {
-        on_drop: Some(Box::new(on_drop)),
-    }))
+    Region::new(Arc::new(Observed { on_drop: Some(Box::new(on_drop)) }))
 }
 
 #[test]
 fn payload_validation_and_release_order() {
     let ledger = ResourceLedger::new(LIMITS);
     {
-        let first_charge = ledger
-            .reserve(ResourceCategory::PrivateState, 64)
-            .unwrap()
-            .convert()
-            .unwrap();
-        let second_charge = ledger
-            .reserve(ResourceCategory::PrivateTail, 128)
-            .unwrap()
-            .convert()
-            .unwrap();
+        let first_charge =
+            ledger.reserve(ResourceCategory::PrivateState, 64).unwrap().convert().unwrap();
+        let second_charge =
+            ledger.reserve(ResourceCategory::PrivateTail, 128).unwrap().convert().unwrap();
         let check = ledger.clone();
         let first_owner = observed(move || {
-            assert_eq!(
-                check.snapshot().category(ResourceCategory::PrivateState),
-                64
-            )
+            assert_eq!(check.snapshot().category(ResourceCategory::PrivateState), 64)
         });
         let check = ledger.clone();
         let second_owner = observed(move || {
-            assert_eq!(
-                check.snapshot().category(ResourceCategory::PrivateTail),
-                128
-            )
+            assert_eq!(check.snapshot().category(ResourceCategory::PrivateTail), 128)
         });
         let mut first = Payload::committed(first_charge, first_owner).unwrap();
         let second = Payload::committed(second_charge, second_owner).unwrap();
@@ -1000,14 +898,8 @@ fn payload_validation_and_release_order() {
     }
     assert_eq!(ledger.snapshot().total_bytes, 0);
     {
-        let pool = ledger
-            .reserve(ResourceCategory::BackingFree, 64)
-            .unwrap()
-            .convert()
-            .unwrap();
-        let mut assigned = pool
-            .reserve_backing(ResourceCategory::BackingAssigned)
-            .unwrap();
+        let pool = ledger.reserve(ResourceCategory::BackingFree, 64).unwrap().convert().unwrap();
+        let mut assigned = pool.reserve_backing(ResourceCategory::BackingAssigned).unwrap();
         let materialized = assigned.convert().unwrap();
         assert!(matches!(
             Payload::committed(pool.clone(), gufo_cache::OpaqueMemory::region(1)),
@@ -1025,20 +917,13 @@ fn rejected_payloads_release_owners_first() {
     let ledger = ResourceLedger::new(LIMITS);
     let destroyed = Arc::new(AtomicBool::new(false));
     {
-        let charge = ledger
-            .reserve(ResourceCategory::Metadata, 64)
-            .unwrap()
-            .convert()
-            .unwrap();
+        let charge = ledger.reserve(ResourceCategory::Metadata, 64).unwrap().convert().unwrap();
         let (check, flag) = (ledger.clone(), destroyed.clone());
         let owner = observed(move || {
             assert_eq!(check.snapshot().category(ResourceCategory::Metadata), 64);
             flag.store(true, Ordering::SeqCst);
         });
-        assert!(matches!(
-            Payload::committed(charge, owner),
-            Err(Error::InvalidArgument(_))
-        ));
+        assert!(matches!(Payload::committed(charge, owner), Err(Error::InvalidArgument(_))));
         assert!(destroyed.load(Ordering::SeqCst));
     }
     assert_eq!(ledger.snapshot().total_bytes, 0);
@@ -1053,27 +938,19 @@ fn window_rows() {
     {
         let mut history = f.history();
         fn window(c: &Checkpoint) -> &CheckpointComponent {
-            c.components()
-                .iter()
-                .find(|x| x.descriptor.id == WINDOW)
-                .unwrap()
+            c.components().iter().find(|x| x.descriptor.id == WINDOW).unwrap()
         }
         // Window [7, 13): chunks from row 4, tail row 12.
         f.append(13, 1);
         let early = f.capture(&mut history);
         assert_eq!(window(&early).chunks.len(), 2);
         assert_eq!(window(&early).chunks[0].first(), 4);
-        assert_eq!(
-            window(&early).tail.as_ref().unwrap().bytes(),
-            std::mem::size_of::<Token>()
-        );
+        assert_eq!(window(&early).tail.as_ref().unwrap().bytes(), std::mem::size_of::<Token>());
         // Window [8, 14): only the chunk at row 8 remains. New: the target,
         // draft and window tails [12, 14) and private state.
         f.append(1, 2);
         assert_eq!(
-            history
-                .new_payload_bytes(&f.adapter.positions(&f.slot))
-                .unwrap(),
+            history.new_payload_bytes(&f.adapter.positions(&f.slot)).unwrap(),
             3 * 2 * std::mem::size_of::<Token>() + 32
         );
         let late = f.capture(&mut history);
@@ -1084,9 +961,7 @@ fn window_rows() {
         // chunks below row 12.
         f.append(6, 3);
         assert_eq!(
-            history
-                .new_payload_bytes(&f.adapter.positions(&f.slot))
-                .unwrap(),
+            history.new_payload_bytes(&f.adapter.positions(&f.slot)).unwrap(),
             3 * 8 * std::mem::size_of::<Token>() + 32
         );
         let deep = f.capture(&mut history);
@@ -1148,25 +1023,15 @@ fn baseline() {
                 tokens: &tokens,
                 input: input(boundary as usize),
                 positions: vec![
-                    ComponentPosition {
-                        id: TARGET,
-                        valid_rows: boundary,
-                    },
-                    ComponentPosition {
-                        id: DRAFT,
-                        valid_rows: boundary,
-                    },
-                    ComponentPosition {
-                        id: RECURRENT,
-                        valid_rows: boundary,
-                    },
+                    ComponentPosition { id: TARGET, valid_rows: boundary },
+                    ComponentPosition { id: DRAFT, valid_rows: boundary },
+                    ComponentPosition { id: RECURRENT, valid_rows: boundary },
                 ],
                 purpose: CheckpointPurpose::Grid,
                 rank: 1,
             };
-            let checkpoint = history
-                .capture(&request, &mut |r| accounting_payload(&ledger, r), None)
-                .unwrap();
+            let checkpoint =
+                history.capture(&request, &mut |r| accounting_payload(&ledger, r), None).unwrap();
             checkpoint_metadata += checkpoint.metadata_bytes();
             by_boundary.push(checkpoint.metadata_bytes());
             checkpoints.push(checkpoint);

@@ -24,11 +24,7 @@ pub(super) fn trim_trailing(value: &str) -> &str {
 pub(super) fn strip_framing_newlines(value: &str) -> &str {
     // The closing frame matches the opening one: a literal final CR before
     // an LF frame is data.
-    let frame = if value.starts_with("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let frame = if value.starts_with("\r\n") { "\r\n" } else { "\n" };
     match value.strip_prefix(frame) {
         Some(inner) => inner.strip_suffix(frame).unwrap_or(inner),
         None => value,
@@ -165,11 +161,7 @@ pub(super) const NO_TOOL_SYNTAX: ToolSyntax = ToolSyntax {
     closers: &[],
     qwen: false,
     gemma4: false,
-    reasoning: ReasoningMarkup {
-        start: "<think>",
-        end: "</think>",
-        model_opens: false,
-    },
+    reasoning: ReasoningMarkup { start: "<think>", end: "</think>", model_opens: false },
 };
 
 /// The tool syntax of a request admitted with `format` (`ToolMarkers`,
@@ -188,11 +180,7 @@ pub(super) fn tool_syntax(
 ) -> ToolSyntax {
     let qwen = format == Some(ToolFormat::Qwen);
     if chat.tools.is_empty() || chat.tool_choice == ToolChoice::None {
-        return ToolSyntax {
-            qwen,
-            reasoning,
-            ..NO_TOOL_SYNTAX
-        };
+        return ToolSyntax { qwen, reasoning, ..NO_TOOL_SYNTAX };
     }
     let (markers, closers): (&'static [&'static str], &'static [&'static str]) = match format {
         None => (&TOOL_MARKERS, &TOOL_CLOSERS),
@@ -201,13 +189,7 @@ pub(super) fn tool_syntax(
         Some(ToolFormat::DeepSeek) => (&DEEPSEEK_TOOL_MARKERS, &[]),
         Some(ToolFormat::Gemma4) => (&GEMMA4_TOOL_MARKERS, &GEMMA4_TOOL_CLOSERS),
     };
-    ToolSyntax {
-        markers,
-        closers,
-        qwen,
-        gemma4: format == Some(ToolFormat::Gemma4),
-        reasoning,
-    }
+    ToolSyntax { markers, closers, qwen, gemma4: format == Some(ToolFormat::Gemma4), reasoning }
 }
 
 /// The answer after an explicit `</think>` (`AfterReasoningSeparator`):
@@ -358,19 +340,14 @@ pub(super) fn envelope_block_start(
 ) -> Option<usize> {
     let opening = last_unquoted_tag(full, stop, floor, ENVELOPE_HEAD, quotes)?;
     if !after_call {
-        let tag_end = full[opening..]
-            .find('>')
-            .map(|end| opening + end)
-            .filter(|&end| end < stop)?;
+        let tag_end =
+            full[opening..].find('>').map(|end| opening + end).filter(|&end| end < stop)?;
         if !declared_envelope(&full[opening..tag_end], tools) {
             return None;
         }
     }
     let region = trim_trailing(&full[opening..stop]);
-    if ENVELOPE_CLOSERS
-        .iter()
-        .any(|closer| region.ends_with(closer))
-    {
+    if ENVELOPE_CLOSERS.iter().any(|closer| region.ends_with(closer)) {
         return Some(opening);
     }
     if !region.contains(ENVELOPE_PARAMETER) || closers.iter().any(|closer| region.contains(closer))
@@ -407,9 +384,8 @@ pub(super) fn content_before<'t>(
         while cursor < stop {
             cursor +=
                 full[cursor..stop].len() - full[cursor..stop].trim_start_matches(is_space).len();
-            let Some(closer) = closers
-                .iter()
-                .find(|closer| full[cursor..stop].starts_with(**closer))
+            let Some(closer) =
+                closers.iter().find(|closer| full[cursor..stop].starts_with(**closer))
             else {
                 break;
             };

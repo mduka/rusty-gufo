@@ -236,13 +236,8 @@ pub struct MtpTensors {
 }
 
 const DENSE: &[GgmlType] = &[GgmlType::Q8_0, GgmlType::Bf16, GgmlType::F16, GgmlType::F32];
-const EXPERTS: &[GgmlType] = &[
-    GgmlType::Q4K,
-    GgmlType::Q5K,
-    GgmlType::Q6K,
-    GgmlType::Q5_1,
-    GgmlType::Q8_0,
-];
+const EXPERTS: &[GgmlType] =
+    &[GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q5_1, GgmlType::Q8_0];
 const F32: &[GgmlType] = &[GgmlType::F32];
 
 impl ModelTensors {
@@ -260,19 +255,12 @@ impl ModelTensors {
             _ => return Err("missing token_embd.weight".into()),
         }
         let c = &config;
-        let dense = &[
-            GgmlType::Q8_0,
-            GgmlType::Q6K,
-            GgmlType::Bf16,
-            GgmlType::F16,
-            GgmlType::F32,
-        ];
+        let dense = &[GgmlType::Q8_0, GgmlType::Q6K, GgmlType::Bf16, GgmlType::F16, GgmlType::F32];
         let hidden = u64::from(c.hidden_size);
         let vocab = u64::from(c.vocab_size);
         let token_embd = b.get("token_embd.weight", hidden, vocab, 1, dense);
-        let output = b
-            .get_optional("output.weight", hidden, vocab, 1, dense)
-            .or_else(|| token_embd.clone());
+        let output =
+            b.get_optional("output.weight", hidden, vocab, 1, dense).or_else(|| token_embd.clone());
         let hc_head = b.mixer("output_hc", c, false);
         let mut ple_table = None;
         if c.ple_layer.is_some() {
@@ -304,10 +292,7 @@ impl ModelTensors {
             output: output.ok_or_else(missing)?,
             hc_head: hc_head.ok_or_else(missing)?,
             ple_table,
-            layers: layers
-                .into_iter()
-                .collect::<Option<_>>()
-                .ok_or_else(missing)?,
+            layers: layers.into_iter().collect::<Option<_>>().ok_or_else(missing)?,
             config,
         })
     }
@@ -320,7 +305,7 @@ impl MtpTensors {
         let mut config = Config::from_gguf(first, false)?;
         if !config.mtp_matches(trunk) {
             return Err(
-                "MTP sidecar architecture or inference constants differ from the trunk".into(),
+                "MTP sidecar architecture or inference constants differ from the trunk".into()
             );
         }
         config.vocab_size = trunk.vocab_size;
@@ -328,10 +313,7 @@ impl MtpTensors {
         // The draft block is a full-attention layer at index num_layers.
         let block = b.layer(&config, config.num_layers, false, false, true);
         b.finish()?;
-        Ok(Self {
-            block: block.ok_or("missing tensor")?,
-            config,
-        })
+        Ok(Self { block: block.ok_or("missing tensor")?, config })
     }
 }
 
@@ -403,10 +385,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         let row_bytes = t.ty.encoded_bytes(cols);
         let size = row_bytes.and_then(|r| r.checked_mul(rows)?.checked_mul(experts));
         if !types.contains(&t.ty) || size != Some(t.bytes as u64) {
-            self.fail(format!(
-                "tensor {name} has unsupported format {}",
-                t.ty.name()
-            ));
+            self.fail(format!("tensor {name} has unsupported format {}", t.ty.name()));
             return None;
         }
         Some(TensorRef {
@@ -439,12 +418,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         } else {
             None
         };
-        Some(MixerRefs {
-            norm: norm?,
-            down: down?,
-            up: up?,
-            inject,
-        })
+        Some(MixerRefs { norm: norm?, down: down?, up: up?, inject })
     }
 
     fn layer(
@@ -485,36 +459,12 @@ impl<'s, 'a> Binder<'s, 'a> {
                     1,
                     F32,
                 ),
-                self.get(
-                    &format!("{p}ssm_alpha.weight"),
-                    hidden,
-                    v_heads,
-                    1,
-                    alpha_beta,
-                ),
-                self.get(
-                    &format!("{p}ssm_beta.weight"),
-                    hidden,
-                    v_heads,
-                    1,
-                    alpha_beta,
-                ),
+                self.get(&format!("{p}ssm_alpha.weight"), hidden, v_heads, 1, alpha_beta),
+                self.get(&format!("{p}ssm_beta.weight"), hidden, v_heads, 1, alpha_beta),
                 self.get(&format!("{p}ssm_dt.bias"), v_heads, 1, 1, F32),
                 self.get(&format!("{p}ssm_a"), v_heads, 1, 1, F32),
-                self.get(
-                    &format!("{p}ssm_norm.weight"),
-                    c.ssm_head_dim.into(),
-                    1,
-                    1,
-                    F32,
-                ),
-                self.get(
-                    &format!("{p}ssm_out.weight"),
-                    c.ssm_value_dim().into(),
-                    hidden,
-                    1,
-                    DENSE,
-                ),
+                self.get(&format!("{p}ssm_norm.weight"), c.ssm_head_dim.into(), 1, 1, F32),
+                self.get(&format!("{p}ssm_out.weight"), c.ssm_value_dim().into(), hidden, 1, DENSE),
             );
             match refs {
                 (
@@ -581,13 +531,7 @@ impl<'s, 'a> Binder<'s, 'a> {
                     1,
                     DENSE,
                 ),
-                self.get(
-                    &format!("{p}indexer.k_proj.weight"),
-                    hidden,
-                    indexer_dim,
-                    1,
-                    DENSE,
-                ),
+                self.get(&format!("{p}indexer.k_proj.weight"), hidden, indexer_dim, 1, DENSE),
                 self.get(&format!("{p}indexer.q_norm.weight"), indexer_dim, 1, 1, F32),
                 self.get(&format!("{p}indexer.k_norm.weight"), indexer_dim, 1, 1, F32),
             );
@@ -642,14 +586,7 @@ impl<'s, 'a> Binder<'s, 'a> {
                     Some(norm_query),
                     Some(norm_conv),
                     Some(conv1d),
-                ) => Some(Some(PleRefs {
-                    key,
-                    value,
-                    norm_key,
-                    norm_query,
-                    norm_conv,
-                    conv1d,
-                })),
+                ) => Some(Some(PleRefs { key, value, norm_key, norm_query, norm_conv, conv1d })),
                 _ => None,
             }
         } else {
@@ -660,49 +597,13 @@ impl<'s, 'a> Binder<'s, 'a> {
         let shared_ff = u64::from(c.shared_expert_ff);
         let moe = (
             self.get(&format!("{p}ffn_gate_inp.weight"), hidden, experts, 1, F32),
-            self.get(
-                &format!("{p}ffn_gate_exps.weight"),
-                hidden,
-                expert_ff,
-                experts,
-                EXPERTS,
-            ),
-            self.get(
-                &format!("{p}ffn_up_exps.weight"),
-                hidden,
-                expert_ff,
-                experts,
-                EXPERTS,
-            ),
-            self.get(
-                &format!("{p}ffn_down_exps.weight"),
-                expert_ff,
-                hidden,
-                experts,
-                EXPERTS,
-            ),
+            self.get(&format!("{p}ffn_gate_exps.weight"), hidden, expert_ff, experts, EXPERTS),
+            self.get(&format!("{p}ffn_up_exps.weight"), hidden, expert_ff, experts, EXPERTS),
+            self.get(&format!("{p}ffn_down_exps.weight"), expert_ff, hidden, experts, EXPERTS),
             self.get(&format!("{p}ffn_gate_inp_shexp.weight"), hidden, 1, 1, F32),
-            self.get(
-                &format!("{p}ffn_gate_shexp.weight"),
-                hidden,
-                shared_ff,
-                1,
-                DENSE,
-            ),
-            self.get(
-                &format!("{p}ffn_up_shexp.weight"),
-                hidden,
-                shared_ff,
-                1,
-                DENSE,
-            ),
-            self.get(
-                &format!("{p}ffn_down_shexp.weight"),
-                shared_ff,
-                hidden,
-                1,
-                DENSE,
-            ),
+            self.get(&format!("{p}ffn_gate_shexp.weight"), hidden, shared_ff, 1, DENSE),
+            self.get(&format!("{p}ffn_up_shexp.weight"), hidden, shared_ff, 1, DENSE),
+            self.get(&format!("{p}ffn_down_shexp.weight"), shared_ff, hidden, 1, DENSE),
         );
         let moe = match moe {
             (
@@ -730,22 +631,13 @@ impl<'s, 'a> Binder<'s, 'a> {
             let refs = (
                 self.get(&format!("{p}nextn.enorm.weight"), hidden, 1, 1, F32),
                 self.get(&format!("{p}nextn.hnorm.weight"), hc_dim, 1, 1, F32),
-                self.get(
-                    &format!("{p}nextn.eh_proj.weight"),
-                    2 * hidden,
-                    hidden,
-                    1,
-                    DENSE,
-                ),
+                self.get(&format!("{p}nextn.eh_proj.weight"), 2 * hidden, hidden, 1, DENSE),
                 self.mixer(&format!("{p}nextn.hc_head"), c, false),
             );
             match refs {
-                (Some(enorm), Some(hnorm), Some(eh_proj), Some(head)) => Some(Some(NextnRefs {
-                    enorm,
-                    hnorm,
-                    eh_proj,
-                    head,
-                })),
+                (Some(enorm), Some(hnorm), Some(eh_proj), Some(head)) => {
+                    Some(Some(NextnRefs { enorm, hnorm, eh_proj, head }))
+                }
                 _ => None,
             }
         } else {

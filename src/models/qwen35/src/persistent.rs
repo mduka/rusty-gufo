@@ -154,10 +154,8 @@ impl CompactLayout {
             WHAT,
         )?;
         let conv_bytes = product(&[conv_elements, 4], WHAT)?;
-        let deltanet_bytes = product(
-            &[deltanet_elements, recurrent_storage.element_bytes()],
-            WHAT,
-        )?;
+        let deltanet_bytes =
+            product(&[deltanet_elements, recurrent_storage.element_bytes()], WHAT)?;
         let total_bytes = checked(
             &[
                 COMPACT_HEADER_BYTES,
@@ -331,19 +329,12 @@ pub struct VerifierLimits {
 
 impl VerifierHeader {
     fn rolling_bytes(&self) -> Result<usize, String> {
-        product(
-            &[self.rolling_acceptance.len(), 4],
-            "speculative verifier persistent",
-        )
+        product(&[self.rolling_acceptance.len(), 4], "speculative verifier persistent")
     }
 
     pub fn total_bytes(&self) -> Result<usize, String> {
         checked(
-            &[
-                VERIFIER_HEADER_BYTES,
-                self.rolling_bytes()?,
-                self.draft_bytes,
-            ],
+            &[VERIFIER_HEADER_BYTES, self.rolling_bytes()?, self.draft_bytes],
             "speculative verifier persistent",
         )
     }
@@ -372,11 +363,7 @@ impl VerifierHeader {
         put_u32(destination, 64, self.current_draft_length);
         put_u64(destination, 72, destination.len() as u64);
         for (index, rate) in self.rolling_acceptance.iter().enumerate() {
-            put_u32(
-                destination,
-                VERIFIER_HEADER_BYTES + index * 4,
-                rate.to_bits(),
-            );
+            put_u32(destination, VERIFIER_HEADER_BYTES + index * 4, rate.to_bits());
         }
         Ok(())
     }
@@ -412,10 +399,7 @@ impl VerifierHeader {
         {
             return Err("speculative verifier persistent metadata is invalid".into());
         }
-        if checked(
-            &[VERIFIER_HEADER_BYTES, rolling_count * 4, draft_bytes],
-            WHAT,
-        )? != payload.len()
+        if checked(&[VERIFIER_HEADER_BYTES, rolling_count * 4, draft_bytes], WHAT)? != payload.len()
         {
             return Err("speculative verifier persistent payload size is invalid".into());
         }
@@ -469,10 +453,7 @@ impl DraftGpuLayout {
         }
         let rows = u64::from(valid_context).min(history_capacity) as usize;
         let elements_per_layer = product(&[rows, kv_width as usize], "DFlash GPU persistent")?;
-        product(
-            &[num_layers as usize, elements_per_layer, 4, 2],
-            "DFlash GPU persistent",
-        )?;
+        product(&[num_layers as usize, elements_per_layer, 4, 2], "DFlash GPU persistent")?;
         Ok(Self {
             num_layers,
             kv_width,
@@ -551,14 +532,9 @@ impl DraftGpuLayout {
         {
             return Err(incompatible());
         }
-        let layout = Self::new(
-            num_layers,
-            kv_width,
-            max_context,
-            valid_context,
-            expected.history_capacity,
-        )
-        .map_err(|_| incompatible())?;
+        let layout =
+            Self::new(num_layers, kv_width, max_context, valid_context, expected.history_capacity)
+                .map_err(|_| incompatible())?;
         if elements_per_layer != layout.elements_per_layer {
             return Err(incompatible());
         }
@@ -627,9 +603,7 @@ impl DraftHeader {
     pub fn write(&self, destination: &mut [u8]) -> Result<(), String> {
         if destination.len() != self.total_bytes()?
             || self.target_feature_width == 0
-            || !self
-                .pending_features
-                .is_multiple_of(self.target_feature_width as usize)
+            || !self.pending_features.is_multiple_of(self.target_feature_width as usize)
         {
             return Err("DFlash draft persistent destination is invalid".into());
         }
@@ -639,11 +613,7 @@ impl DraftHeader {
         destination[..8].copy_from_slice(&DRAFT_MAGIC);
         put_u32(destination, 8, DRAFT_VERSION);
         put_u32(destination, 12, DRAFT_HEADER_BYTES as u32);
-        put_u32(
-            destination,
-            16,
-            if self.primed { DRAFT_PRIMED_FLAG } else { 0 },
-        );
+        put_u32(destination, 16, if self.primed { DRAFT_PRIMED_FLAG } else { 0 });
         put_u32(destination, 20, self.target_feature_width);
         put_u64(destination, 24, self.pending_features as u64);
         put_u64(destination, 32, self.gpu_bytes as u64);
@@ -707,9 +677,7 @@ impl DraftHeader {
         {
             return Err("DFlash draft persistent metadata is incompatible".into());
         }
-        if !header
-            .lookup
-            .valid(header.injected_context as usize + header.pending_features / width)
+        if !header.lookup.valid(header.injected_context as usize + header.pending_features / width)
         {
             return Err("DFlash persistent lookup positions are invalid".into());
         }
@@ -728,18 +696,8 @@ mod tests {
     use super::*;
 
     fn compact(images: Vec<ImageGrid>) -> CompactLayout {
-        CompactLayout::new(
-            2,
-            8,
-            64,
-            5,
-            KvStorage::F16,
-            RecurrentStorage::F32,
-            12,
-            20,
-            images,
-        )
-        .unwrap()
+        CompactLayout::new(2, 8, 64, 5, KvStorage::F16, RecurrentStorage::F32, 12, 20, images)
+            .unwrap()
     }
 
     /// No fixed image count: the grids are bounded by the populated context
@@ -747,35 +705,16 @@ mod tests {
     /// `RopeLayout`).
     #[test]
     fn image_grids_are_bounded_by_the_context() {
-        let grids: Vec<ImageGrid> = (0..257)
-            .map(|i| ImageGrid {
-                offset: i * 64,
-                height: 8,
-                width: 8,
-            })
-            .collect();
+        let grids: Vec<ImageGrid> =
+            (0..257).map(|i| ImageGrid { offset: i * 64, height: 8, width: 8 }).collect();
         assert!(validate_image_grids(&grids, 257 * 64).is_ok());
         assert!(validate_image_grids(&grids, 257 * 64 - 1).is_err());
 
-        let ones: Vec<ImageGrid> = (0..257)
-            .map(|offset| ImageGrid {
-                offset,
-                height: 1,
-                width: 1,
-            })
-            .collect();
-        let layout = CompactLayout::new(
-            2,
-            8,
-            512,
-            257,
-            KvStorage::F16,
-            RecurrentStorage::F32,
-            12,
-            20,
-            ones,
-        )
-        .unwrap();
+        let ones: Vec<ImageGrid> =
+            (0..257).map(|offset| ImageGrid { offset, height: 1, width: 1 }).collect();
+        let layout =
+            CompactLayout::new(2, 8, 512, 257, KvStorage::F16, RecurrentStorage::F32, 12, 20, ones)
+                .unwrap();
         let mut bytes = vec![0; layout.total_bytes()];
         layout.write(&mut bytes).unwrap();
         assert_eq!(CompactLayout::parse(&bytes).unwrap(), layout);
@@ -786,11 +725,7 @@ mod tests {
 
     #[test]
     fn compact_sections_follow_the_header_in_order() {
-        let layout = compact(vec![ImageGrid {
-            offset: 1,
-            height: 2,
-            width: 2,
-        }]);
+        let layout = compact(vec![ImageGrid { offset: 1, height: 2, width: 2 }]);
         assert_eq!(layout.k(), 80..80 + 2 * 5 * 8 * 2);
         assert_eq!(layout.v(), 240..400);
         assert_eq!(layout.conv(), 400..448);
@@ -828,31 +763,17 @@ mod tests {
 
     #[test]
     fn image_grids_must_be_ordered_and_inside_the_context() {
-        let grid = |offset, height, width| ImageGrid {
-            offset,
-            height,
-            width,
-        };
+        let grid = |offset, height, width| ImageGrid { offset, height, width };
         assert!(validate_image_grids(&[grid(0, 2, 2), grid(4, 1, 1)], 5).is_ok());
-        for bad in [
-            vec![grid(0, 0, 2)],
-            vec![grid(0, 2, 2), grid(3, 1, 1)],
-            vec![grid(4, 1, 2)],
-        ] {
-            assert_eq!(
-                validate_image_grids(&bad, 5).unwrap_err(),
-                "invalid image position layout"
-            );
+        for bad in [vec![grid(0, 0, 2)], vec![grid(0, 2, 2), grid(3, 1, 1)], vec![grid(4, 1, 2)]] {
+            assert_eq!(validate_image_grids(&bad, 5).unwrap_err(), "invalid image position layout");
         }
     }
 
     #[test]
     fn verifier_payload_round_trips() {
-        let limits = VerifierLimits {
-            rolling_window: 16,
-            min_draft_tokens: 1,
-            max_draft_tokens: 7,
-        };
+        let limits =
+            VerifierLimits { rolling_window: 16, min_draft_tokens: 1, max_draft_tokens: 7 };
         let verifier = VerifierHeader {
             draft_bytes: 20,
             rolling_acceptance: vec![0.5, 1.0, 0.0],
@@ -872,14 +793,8 @@ mod tests {
             "speculative verifier rolling acceptance is invalid"
         );
         assert_eq!(
-            VerifierHeader::parse(
-                &bytes,
-                VerifierLimits {
-                    max_draft_tokens: 3,
-                    ..limits
-                }
-            )
-            .unwrap_err(),
+            VerifierHeader::parse(&bytes, VerifierLimits { max_draft_tokens: 3, ..limits })
+                .unwrap_err(),
             "speculative verifier persistent metadata is invalid"
         );
     }
@@ -887,11 +802,7 @@ mod tests {
     #[test]
     fn draft_payloads_round_trip() {
         let gpu = DraftGpuLayout::new(5, 8, 64, 40, 32).unwrap();
-        assert_eq!(
-            gpu.elements_per_layer(),
-            32 * 8,
-            "the history ring caps the rows"
-        );
+        assert_eq!(gpu.elements_per_layer(), 32 * 8, "the history ring caps the rows");
         let mut gpu_bytes = vec![1; gpu.total_bytes()];
         gpu.write(&mut gpu_bytes).unwrap();
         assert_eq!(DraftGpuLayout::parse(&gpu_bytes, &gpu).unwrap(), gpu);
@@ -918,10 +829,7 @@ mod tests {
             policy: 1,
             max_draft_tokens: 7,
             last_full_width: 4,
-            lookup: LookupState {
-                resume: 41,
-                request_start: 30,
-            },
+            lookup: LookupState { resume: 41, request_start: 30 },
         };
         let mut bytes = vec![0; draft.total_bytes().unwrap()];
         draft.write(&mut bytes).unwrap();
@@ -937,10 +845,7 @@ mod tests {
         legacy[72..80].fill(0);
         assert_eq!(
             DraftHeader::parse(&legacy, limits).unwrap(),
-            DraftHeader {
-                lookup: LookupState::default(),
-                ..draft.clone()
-            }
+            DraftHeader { lookup: LookupState::default(), ..draft.clone() }
         );
         // The injected and pending positions bound the lookup state.
         let mut beyond = bytes.clone();
@@ -952,14 +857,7 @@ mod tests {
         put_u32(&mut beyond, 72, 42);
         assert!(DraftHeader::parse(&beyond, limits).is_ok());
         assert_eq!(
-            DraftHeader::parse(
-                &bytes,
-                DraftLimits {
-                    max_draft_tokens: 8,
-                    ..limits
-                }
-            )
-            .unwrap_err(),
+            DraftHeader::parse(&bytes, DraftLimits { max_draft_tokens: 8, ..limits }).unwrap_err(),
             "DFlash draft persistent metadata is incompatible"
         );
     }

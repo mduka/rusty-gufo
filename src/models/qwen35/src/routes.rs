@@ -41,13 +41,10 @@ pub fn supports_exact_shared_projection(format: GgmlType) -> bool {
 
 /// The BF16 elements of a BF16 projection, for the exact BF16 kernels.
 pub(crate) fn bf16_weights(w: &QuantTensor) -> Result<DeviceSlice<'_, Bf16>, LaunchError> {
-    w.bytes()
-        .view()
-        .cast::<Bf16>()
-        .ok_or(LaunchError::InvalidArgument {
-            param: "weights",
-            reason: "BF16 weights are not whole, aligned BF16 values",
-        })
+    w.bytes().view().cast::<Bf16>().ok_or(LaunchError::InvalidArgument {
+        param: "weights",
+        reason: "BF16 weights are not whole, aligned BF16 values",
+    })
 }
 
 /// Bytes of the tiled Q8_1 activation of a `[batch, k]` tensor, sum sidecar
@@ -102,11 +99,7 @@ pub fn use_fp16_prefill(weights: &Weights, batch: usize) -> bool {
     let supported = |f: GgmlType| f == GgmlType::Q8_0 || is_native_wmma_quant(f);
     let mut low_bit_ffn = false;
     for layer in &weights.layers {
-        let ffn = [
-            layer.ffn_gate.format(),
-            layer.ffn_up.format(),
-            layer.ffn_down.format(),
-        ];
+        let ffn = [layer.ffn_gate.format(), layer.ffn_up.format(), layer.ffn_down.format()];
         if !ffn.into_iter().all(supported) {
             return false;
         }
@@ -151,24 +144,9 @@ mod tests {
         assert!(fused_ssm_epilogue_supported(128, 6144));
         assert!(!fused_ssm_epilogue_supported(256, 6144));
         assert!(deltanet_row_split_supported(128, 128));
-        assert!(!fused_swiglu_epilogue_supported(
-            GgmlType::Q4K,
-            128,
-            17408,
-            usize::MAX
-        ));
-        assert!(fused_swiglu_epilogue_supported(
-            GgmlType::Q8_0,
-            96,
-            17408,
-            usize::MAX
-        ));
-        assert!(!fused_swiglu_epilogue_supported(
-            GgmlType::Q8_0,
-            95,
-            17408,
-            usize::MAX
-        ));
+        assert!(!fused_swiglu_epilogue_supported(GgmlType::Q4K, 128, 17408, usize::MAX));
+        assert!(fused_swiglu_epilogue_supported(GgmlType::Q8_0, 96, 17408, usize::MAX));
+        assert!(!fused_swiglu_epilogue_supported(GgmlType::Q8_0, 95, 17408, usize::MAX));
         assert!(reads_q8_activation(GgmlType::Iq3S));
         assert!(!reads_q8_activation(GgmlType::Q8K));
     }

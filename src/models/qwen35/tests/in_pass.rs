@@ -49,27 +49,21 @@ const GROUPS: usize = 5;
 const DECODED: usize = 24;
 
 fn hub(relative: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join(".cache/huggingface/hub")
-        .join(relative)
+    PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/huggingface/hub").join(relative)
 }
 
 fn target() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            hub("models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
+        hub("models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
                  ce331efc48d5722b4b8041f72793e530eae18d9b/Qwen3.8-27B-UD-Q4_K_XL.gguf")
-        })
+    })
 }
 
 fn draft() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_DFLASH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            hub("models--z-lab--Qwen3.8-27B-DFlash2-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_DFLASH").map(PathBuf::from).unwrap_or_else(|| {
+        hub("models--z-lab--Qwen3.8-27B-DFlash2-GGUF/snapshots/\
                  2d9571f8ce46e151f61c6499c99dee6079e1d610/Qwen3.8-27B-DFlash2-Q4_K_M.gguf")
-        })
+    })
 }
 
 fn runner(model: &Path, draft: Option<&Path>) -> Arc<QwenRunner> {
@@ -94,11 +88,7 @@ fn runner(model: &Path, draft: Option<&Path>) -> Arc<QwenRunner> {
 fn ledger(entries: usize) -> String {
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..entries {
-        text += &format!(
-            "Entry {i} holds {} units of part {}.\n",
-            i * 7919 % 1009,
-            i * 31 % 97
-        );
+        text += &format!("Entry {i} holds {} units of part {}.\n", i * 7919 % 1009, i * 31 % 97);
     }
     text + "Which part does entry 42 hold? Answer briefly."
 }
@@ -162,11 +152,7 @@ impl Cache {
             .map(|(d, p)| {
                 assert_eq!(d.id, p.id);
                 let rows = d.kind.has_rows();
-                let len = if rows {
-                    p.valid_rows as usize * d.row_bytes
-                } else {
-                    d.state_bytes
-                };
+                let len = if rows { p.valid_rows as usize * d.row_bytes } else { d.state_bytes };
                 let region = Region::new(PinnedPages::commit(len, true).unwrap());
                 let mut stream = self.stream();
                 let mut done = if rows {
@@ -174,9 +160,7 @@ impl Cache {
                         .copy_rows_out(state, d.id, 0, p.valid_rows, &region, stream.as_mut())
                         .unwrap()
                 } else {
-                    adapter
-                        .capture_private(state, d.id, &region, stream.as_mut())
-                        .unwrap()
+                    adapter.capture_private(state, d.id, &region, stream.as_mut()).unwrap()
                 };
                 assert!(done.succeeded_after_wait(), "transfer failed");
                 region.to_vec().unwrap()
@@ -189,11 +173,7 @@ impl Cache {
     fn load(&self, state: &mut QwenState, frozen: &Frozen) {
         let adapter = self.adapter();
         adapter.begin_restore(state, &frozen.positions).unwrap();
-        for ((d, p), bytes) in adapter
-            .components()
-            .iter()
-            .zip(&frozen.positions)
-            .zip(&frozen.bytes)
+        for ((d, p), bytes) in adapter.components().iter().zip(&frozen.positions).zip(&frozen.bytes)
         {
             let region = Region::new(PinnedPages::commit(bytes.len(), true).unwrap());
             region.copy_from(bytes).unwrap();
@@ -203,16 +183,11 @@ impl Cache {
                     .copy_rows_in(state, d.id, 0, p.valid_rows, &region, stream.as_mut())
                     .unwrap()
             } else {
-                adapter
-                    .load_private(state, d.id, &region, stream.as_mut())
-                    .unwrap()
+                adapter.load_private(state, d.id, &region, stream.as_mut()).unwrap()
             };
             assert!(done.succeeded_after_wait(), "transfer failed");
         }
-        assert!(
-            adapter.validate(state, &frozen.positions).unwrap(),
-            "restore rejected"
-        );
+        assert!(adapter.validate(state, &frozen.positions).unwrap(), "restore rejected");
     }
 }
 
@@ -238,16 +213,11 @@ fn same(actual: &Frozen, expected: &Frozen, what: &str) {
 }
 
 fn greedy(runner: &QwenRunner, state: &mut QwenState, count: usize) -> Vec<Token> {
-    let config = SamplingConfig {
-        temperature: 0.0,
-        ..SamplingConfig::default()
-    };
+    let config = SamplingConfig { temperature: 0.0, ..SamplingConfig::default() };
     let mut sampler = SamplerState::new(config, &[]).unwrap();
     let mut tokens = Vec::new();
     while tokens.len() < count {
-        let step = runner
-            .decode_step(state, count - tokens.len(), &mut sampler)
-            .unwrap();
+        let step = runner.decode_step(state, count - tokens.len(), &mut sampler).unwrap();
         tokens.extend(step.selections.iter().map(|s| s.token));
         if step.stop || step.selections.is_empty() {
             break;
@@ -327,9 +297,7 @@ fn check(name: &str, runner: &QwenRunner) {
     let mut split = Vec::new();
     let mut at = 0;
     for boundary in BOUNDARIES {
-        let step = runner
-            .prefill(&mut b, &prompt[..boundary], at, BUDGET)
-            .unwrap();
+        let step = runner.prefill(&mut b, &prompt[..boundary], at, BUDGET).unwrap();
         assert!(
             step.consumed_tokens == boundary - at && step.decode_ready,
             "reference step did not end at its boundary"
@@ -338,10 +306,7 @@ fn check(name: &str, runner: &QwenRunner) {
         at = boundary;
     }
     assert!(
-        runner
-            .prefill(&mut b, &prompt, at, BUDGET)
-            .unwrap()
-            .decode_ready,
+        runner.prefill(&mut b, &prompt, at, BUDGET).unwrap().decode_ready,
         "reference prompt incomplete"
     );
     let complete = cache.capture(&b);
@@ -351,16 +316,10 @@ fn check(name: &str, runner: &QwenRunner) {
     // boundary at most one 512-row prefill unit before the step's end. One
     // further from it ends the step, as without in-pass checkpoints.
     let claim = |prompt: &[Token], budget: usize, boundary: usize| {
-        runner
-            .prefill_checkpoint_bytes(&a, prompt, 0, budget, boundary)
-            .unwrap()
+        runner.prefill_checkpoint_bytes(&a, prompt, 0, budget, boundary).unwrap()
     };
     for boundary in [BOUNDARIES[1], BOUNDARIES[2], END - 512] {
-        assert_eq!(
-            claim(&prompt, BUDGET, boundary),
-            Some(0),
-            "{boundary} refused"
-        );
+        assert_eq!(claim(&prompt, BUDGET, boundary), Some(0), "{boundary} refused");
     }
     for boundary in [0, BOUNDARIES[0], END - 513, END, BUDGET] {
         assert_eq!(
@@ -372,11 +331,7 @@ fn check(name: &str, runner: &QwenRunner) {
     assert_eq!(claim(&prompt, 2000, 2048), None, "claim beyond the budget");
     // A step of one unit or less runs unsplit and takes no boundary in
     // place.
-    assert_eq!(
-        claim(&prompt[..512], BUDGET, 500),
-        None,
-        "claim in one unit"
-    );
+    assert_eq!(claim(&prompt[..512], BUDGET, 500), None, "claim in one unit");
 
     // In place, with the step split into layer groups across its passes. The
     // step also captures a boundary it would not claim, the five-row pass.
@@ -387,32 +342,20 @@ fn check(name: &str, runner: &QwenRunner) {
     assert!(predicted.iter().all(|p| !p.is_empty()));
     let mut frozen = Vec::new();
     let mut yields = 0;
-    let outcome = drive(
-        runner,
-        &mut a,
-        &prompt,
-        0,
-        &BOUNDARIES,
-        &mut yields,
-        &mut |state, index| {
+    let outcome =
+        drive(runner, &mut a, &prompt, 0, &BOUNDARIES, &mut yields, &mut |state, index| {
             assert_eq!(index, frozen.len(), "in-pass captures out of order");
             assert!(
                 adapter.positions(state) == predicted[index],
                 "in-pass positions differ from the admission prediction"
             );
             assert!(
-                runner
-                    .prefill(state, &prompt, BOUNDARIES[index], BUDGET)
-                    .is_err(),
+                runner.prefill(state, &prompt, BOUNDARIES[index], BUDGET).is_err(),
                 "a pass ran while a consumer read its boundary"
             );
-            assert!(
-                !adapter.invalidate(state),
-                "a consumer invalidated the frontier it reads"
-            );
+            assert!(!adapter.invalidate(state), "a consumer invalidated the frontier it reads");
             frozen.push(cache.capture(state));
-        },
-    );
+        });
     let Outcome::Done(step) = outcome else {
         panic!("in-pass step interrupted");
     };
@@ -424,11 +367,7 @@ fn check(name: &str, runner: &QwenRunner) {
     // groups.
     assert_eq!(yields, GROUPS - 1, "in-pass step yields");
     for (i, (frozen, split)) in frozen.iter().zip(&split).enumerate() {
-        same(
-            frozen,
-            split,
-            &format!("in-pass checkpoint at {}", BOUNDARIES[i]),
-        );
+        same(frozen, split, &format!("in-pass checkpoint at {}", BOUNDARIES[i]));
     }
     same(&cache.capture(&a), &complete, "completed frontier");
     assert_eq!(
@@ -442,19 +381,12 @@ fn check(name: &str, runner: &QwenRunner) {
     assert!(adapter.invalidate(&mut a), "reset before restore failed");
     cache.load(&mut a, &frozen[1]);
     runner.reconcile_state(&mut a, BOUNDARIES[1]).unwrap();
-    runner
-        .prepare_prefix_reuse(&mut a, &prompt[..BOUNDARIES[1]])
-        .unwrap();
+    runner.prepare_prefix_reuse(&mut a, &prompt[..BOUNDARIES[1]]).unwrap();
     let mut resumed = Vec::new();
-    let outcome = drive(
-        runner,
-        &mut a,
-        &prompt,
-        BOUNDARIES[1],
-        &BOUNDARIES[2..],
-        &mut 0,
-        &mut |state, _| resumed.push(cache.capture(state)),
-    );
+    let outcome =
+        drive(runner, &mut a, &prompt, BOUNDARIES[1], &BOUNDARIES[2..], &mut 0, &mut |state, _| {
+            resumed.push(cache.capture(state))
+        });
     assert!(
         matches!(outcome, Outcome::Done(step) if step.decode_ready) && resumed.len() == 1,
         "restored in-pass step did not complete the prompt"
@@ -472,24 +404,13 @@ fn check(name: &str, runner: &QwenRunner) {
     // steps would: at its start, or between its layers while the step's
     // layer groups yield. Cancelling the first pass rolls the whole step
     // back.
-    for cancel in [
-        Cancel::LaterPassStart,
-        Cancel::LaterPassLayers,
-        Cancel::FirstPass,
-    ] {
-        assert!(
-            adapter.invalidate(&mut a),
-            "reset before cancellation failed"
-        );
+    for cancel in [Cancel::LaterPassStart, Cancel::LaterPassLayers, Cancel::FirstPass] {
+        assert!(adapter.invalidate(&mut a), "reset before cancellation failed");
         runner.reconcile_state(&mut a, 0).unwrap();
         // The checks the cancelled pass passes first: none, or twelve, its
         // entry and first chunk and then at least one per layer, so that it
         // stops with eight or more layers queued and four of them complete.
-        let pass_checks = if cancel == Cancel::LaterPassLayers {
-            12
-        } else {
-            0
-        };
+        let pass_checks = if cancel == Cancel::LaterPassLayers { 12 } else { 0 };
         let armed = Arc::new(AtomicBool::new(cancel == Cancel::FirstPass));
         let checks = Arc::new(AtomicUsize::new(0));
         let (armed_check, counted) = (armed.clone(), checks.clone());
@@ -498,20 +419,12 @@ fn check(name: &str, runner: &QwenRunner) {
                 && counted.fetch_add(1, Ordering::Relaxed) >= pass_checks
         })));
         let mut consumed = 0;
-        let outcome = drive(
-            runner,
-            &mut a,
-            &prompt,
-            0,
-            &BOUNDARIES,
-            &mut 0,
-            &mut |_, index| {
-                consumed += 1;
-                if index == 1 {
-                    armed.store(true, Ordering::Relaxed);
-                }
-            },
-        );
+        let outcome = drive(runner, &mut a, &prompt, 0, &BOUNDARIES, &mut 0, &mut |_, index| {
+            consumed += 1;
+            if index == 1 {
+                armed.store(true, Ordering::Relaxed);
+            }
+        });
         a.set_cancellation_check(None);
         if cancel == Cancel::FirstPass {
             assert!(
@@ -533,11 +446,7 @@ fn check(name: &str, runner: &QwenRunner) {
                 && consumed == 2,
             "{cancel:?}: a cancelled later pass did not keep the passes before it"
         );
-        same(
-            &cache.capture(&a),
-            &split[1],
-            "frontier kept by a cancelled step",
-        );
+        same(&cache.capture(&a), &split[1], "frontier kept by a cancelled step");
     }
     println!("{name},in_pass_cancel,PASS");
 
@@ -548,36 +457,21 @@ fn check(name: &str, runner: &QwenRunner) {
     runner.reconcile_state(&mut a, 0).unwrap();
     let frontier = BOUNDARIES[0];
     assert!(
-        runner
-            .prefill(&mut a, &prompt[..frontier], 0, BUDGET)
-            .unwrap()
-            .decode_ready,
+        runner.prefill(&mut a, &prompt[..frontier], 0, BUDGET).unwrap().decode_ready,
         "short prompt incomplete"
     );
     let mut sampler = SamplerState::new(SamplingConfig::default(), &[]).unwrap();
     let published = runner.select_next(&mut a, &mut sampler).unwrap().token;
-    runner
-        .prepare_prefix_reuse(&mut a, &prompt[..frontier])
-        .unwrap();
+    runner.prepare_prefix_reuse(&mut a, &prompt[..frontier]).unwrap();
     let mut continued = prompt[..100].to_vec();
     continued[frontier] = published;
     let mut diverging = continued.clone();
-    diverging[frontier] = if prompt[frontier] != published {
-        prompt[frontier]
-    } else {
-        prompt[frontier + 1]
-    };
+    diverging[frontier] =
+        if prompt[frontier] != published { prompt[frontier] } else { prompt[frontier + 1] };
     assert_ne!(diverging[frontier], published, "no diverging token");
     a.set_cancellation_check(Some(Arc::new(|| true)));
-    let dropped = drive(
-        runner,
-        &mut a,
-        &diverging,
-        frontier,
-        &[frontier + 8],
-        &mut 0,
-        &mut |_, _| {},
-    );
+    let dropped =
+        drive(runner, &mut a, &diverging, frontier, &[frontier + 8], &mut 0, &mut |_, _| {});
     a.set_cancellation_check(None);
     assert!(
         matches!(dropped, Outcome::Interrupted)
@@ -585,10 +479,7 @@ fn check(name: &str, runner: &QwenRunner) {
         "a cancelled diverging step moved the frontier"
     );
     assert_eq!(
-        runner
-            .prefill(&mut a, &continued, frontier, BUDGET)
-            .unwrap()
-            .consumed_tokens,
+        runner.prefill(&mut a, &continued, frontier, BUDGET).unwrap().consumed_tokens,
         1,
         "a cancelled step lost the published token"
     );
@@ -610,15 +501,9 @@ fn check(name: &str, runner: &QwenRunner) {
         runner.begin_prefill(&mut a, pass).unwrap(),
         TextPrefillProgress::Boundary(0)
     ));
-    assert!(
-        runner.begin_prefill(&mut a, pass).is_err(),
-        "a second step ran"
-    );
+    assert!(runner.begin_prefill(&mut a, pass).is_err(), "a second step ran");
     TextRunnerState::invalidate(&mut a);
-    assert!(
-        runner.resume_prefill(&mut a).is_err(),
-        "an invalidated step resumed"
-    );
+    assert!(runner.resume_prefill(&mut a).is_err(), "an invalidated step resumed");
     assert!(adapter.invalidate(&mut a), "final reset failed");
 }
 

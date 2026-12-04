@@ -192,18 +192,11 @@ struct ProgressRequest {
 
 impl GenerationRequest for ProgressRequest {
     fn wait(&mut self, on_token: Option<TokenCallback<'_>>) -> Result<GenerationResult> {
-        self.wait_streaming(StreamCallbacks {
-            on_token,
-            ..StreamCallbacks::default()
-        })
+        self.wait_streaming(StreamCallbacks { on_token, ..StreamCallbacks::default() })
     }
 
     fn wait_streaming(&mut self, callbacks: StreamCallbacks<'_>) -> Result<GenerationResult> {
-        let StreamCallbacks {
-            on_token,
-            mut on_progress,
-            on_start,
-        } = callbacks;
+        let StreamCallbacks { on_token, mut on_progress, on_start } = callbacks;
         let mut cancelled = false;
         if self.admit
             && let Some(on_start) = on_start
@@ -218,10 +211,7 @@ impl GenerationRequest for ProgressRequest {
                 break;
             }
         }
-        let run = self
-            .run
-            .take()
-            .ok_or_else(|| Error::logic("request consumed"))?;
+        let run = self.run.take().ok_or_else(|| Error::logic("request consumed"))?;
         let mut result = run(&self.backend, on_token)?;
         result.cancelled |= cancelled;
         Ok(result)
@@ -286,13 +276,11 @@ impl TextGenerationBackend for FakeBackend {
         Ok(Some(
             tokens
                 .iter()
-                .map(|&token| {
-                    if token == 255 {
-                        vec![0xFF]
-                    } else {
-                        format!("<{token}>").into_bytes()
-                    }
-                })
+                .map(
+                    |&token| {
+                        if token == 255 { vec![0xFF] } else { format!("<{token}>").into_bytes() }
+                    },
+                )
                 .collect(),
         ))
     }
@@ -325,8 +313,7 @@ impl TextGenerationBackend for FakeBackend {
         if self.scheduler_failed.load(Ordering::SeqCst) {
             Some(GenerationErrorCode::SchedulerFailed)
         } else {
-            self.device_lost()
-                .then_some(GenerationErrorCode::DeviceLost)
+            self.device_lost().then_some(GenerationErrorCode::DeviceLost)
         }
     }
 
@@ -407,8 +394,7 @@ impl TextGenerationBackend for FakeBackend {
     ) -> Result<GenerationResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.last_cache_prompt.store(cache_prompt, Ordering::SeqCst);
-        self.last_cache_persist
-            .store(cache_persist, Ordering::SeqCst);
+        self.last_cache_persist.store(cache_persist, Ordering::SeqCst);
         match self.failure.load(Ordering::SeqCst) {
             1 => return Err(Error::length("context exceeded")),
             2 => return Err(Error::invalid("invalid prompt")),
@@ -463,11 +449,8 @@ impl TextGenerationBackend for FakeBackend {
         result.prefill_ms = 4.0;
         result.completion_tokens = 1;
         result.decode_ms = 2.0;
-        result.finish_reason = if max_tokens == 1 {
-            FinishReason::Length
-        } else {
-            FinishReason::Stop
-        };
+        result.finish_reason =
+            if max_tokens == 1 { FinishReason::Length } else { FinishReason::Stop };
         let forced = self.forced_stop_sequence.lock().expect("stop").clone();
         if !forced.is_empty() {
             result.finish_reason = FinishReason::StopSequence;
@@ -500,10 +483,7 @@ impl TextGenerationBackend for FakeBackend {
         {
             std::thread::sleep(*self.token_delay.lock().expect("delay"));
             if pieces.is_empty() {
-                let _ = on_token(&TokenPiece::with_logprobs(
-                    &result.text,
-                    result.logprobs.first(),
-                ));
+                let _ = on_token(&TokenPiece::with_logprobs(&result.text, result.logprobs.first()));
             }
             for piece in &pieces {
                 if !on_token(&TokenPiece::new(piece)) {
@@ -515,10 +495,7 @@ impl TextGenerationBackend for FakeBackend {
             6 => Err(Error::runtime("context exceeded")),
             7 => {
                 self.lost.store(true, Ordering::SeqCst);
-                Err(Error::generation(
-                    GenerationErrorCode::DeviceLost,
-                    DEVICE_LOST_MESSAGE,
-                ))
+                Err(Error::generation(GenerationErrorCode::DeviceLost, DEVICE_LOST_MESSAGE))
             }
             _ => Ok(result),
         }
@@ -666,19 +643,12 @@ impl RunningServer {
             running.run(handle_signals);
             finished.release();
         });
-        Self {
-            backend,
-            server,
-            run_finished,
-            worker: Some(worker),
-        }
+        Self { backend, server, run_finished, worker: Some(worker) }
     }
 
     pub fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(("127.0.0.1", self.server.port())).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("timeout");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
         stream
     }
 
@@ -697,10 +667,7 @@ impl RunningServer {
 
     pub fn post(&self, path: &str, body: &str) -> String {
         self.send(
-            &format!(
-                "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
+            &format!("POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
             false,
         )
     }
@@ -716,14 +683,9 @@ impl Drop for RunningServer {
 }
 
 pub fn expect_status(response: &str, status: u16) {
-    assert!(
-        response.starts_with(&format!("HTTP/1.1 {status} ")),
-        "expected {status}:\n{response}"
-    );
+    assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "expected {status}:\n{response}");
 }
 
 pub fn body_of(response: &str) -> &str {
-    response
-        .find("\r\n\r\n")
-        .map_or("", |position| &response[position + 4..])
+    response.find("\r\n\r\n").map_or("", |position| &response[position + 4..])
 }

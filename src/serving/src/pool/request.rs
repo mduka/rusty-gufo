@@ -9,9 +9,7 @@ impl<R: TextModelRunner> PoolRequest<R> {
     }
 
     pub(super) fn active(request: ComponentRequest<R>) -> Self {
-        Self {
-            inner: Some(Box::new(request)),
-        }
+        Self { inner: Some(Box::new(request)) }
     }
 
     fn inner_mut(&mut self) -> Result<&mut ComponentRequest<R>> {
@@ -27,9 +25,7 @@ impl<R: TextModelRunner> PoolRequest<R> {
     }
 
     pub fn cache_lookup(&self) -> ContinuationLookup {
-        self.inner
-            .as_ref()
-            .map_or_else(ContinuationLookup::default, |i| i.cache_lookup())
+        self.inner.as_ref().map_or_else(ContinuationLookup::default, |i| i.cache_lookup())
     }
 
     pub fn cached_prompt_tokens(&self) -> usize {
@@ -81,9 +77,7 @@ impl<R: TextModelRunner> PoolRequest<R> {
 
     /// The input identity of the prompt's first `token_count` tokens.
     pub fn input_identity(&self, token_count: usize) -> &[u8] {
-        self.inner
-            .as_ref()
-            .map_or(&[], |i| i.input_identity(token_count))
+        self.inner.as_ref().map_or(&[], |i| i.input_identity(token_count))
     }
 
     /// Lets another request reuse this prompt's first `common_tokens`: the
@@ -94,9 +88,7 @@ impl<R: TextModelRunner> PoolRequest<R> {
     /// arriving later, so it is retained with continuation priority rather
     /// than as an optional copy.
     pub fn share_checkpoint(&mut self, common_tokens: usize) -> usize {
-        self.inner
-            .as_mut()
-            .map_or(0, |i| i.share_checkpoint(common_tokens))
+        self.inner.as_mut().map_or(0, |i| i.share_checkpoint(common_tokens))
     }
 
     pub fn prefill_complete(&self) -> bool {
@@ -113,9 +105,7 @@ impl<R: TextModelRunner> PoolRequest<R> {
     /// Starts a due capture and polls it without blocking other requests;
     /// true once no capture is outstanding.
     pub fn prepare_prompt_snapshot(&mut self) -> bool {
-        self.inner
-            .as_mut()
-            .is_none_or(|i| i.prepare_prompt_snapshot())
+        self.inner.as_mut().is_none_or(|i| i.prepare_prompt_snapshot())
     }
 
     pub fn snapshot_pending(&self) -> bool {
@@ -149,8 +139,7 @@ impl<R: TextModelRunner> PoolRequest<R> {
         layer_groups: usize,
         yield_round: &mut dyn FnMut(),
     ) -> Result<TextPrefillStep> {
-        self.inner_mut()?
-            .prefill_layered(max_input_tokens, layer_groups, yield_round)
+        self.inner_mut()?.prefill_layered(max_input_tokens, layer_groups, yield_round)
     }
 
     pub fn select_next(&mut self) -> Result<TextDecodeSelection> {
@@ -174,9 +163,7 @@ impl<R: TextModelRunner> PoolRequest<R> {
     /// Releases a cancelled request, keeping only completed model work and an
     /// already captured prompt snapshot. Neither advances nor samples.
     pub fn cancel(&mut self) -> CommitMetrics {
-        self.inner
-            .take()
-            .map_or_else(CommitMetrics::default, |i| i.cancel())
+        self.inner.take().map_or_else(CommitMetrics::default, |i| i.cancel())
     }
 
     /// Discards the request's state.

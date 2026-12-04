@@ -27,10 +27,7 @@ impl Fixture {
         let _ = std::fs::remove_dir_all(&root);
         let fixture = Self { root };
         let root = &fixture.root;
-        write(
-            &root.join("model_index.json"),
-            r#"{"_class_name":"QwenImage21Pipeline"}"#,
-        );
+        write(&root.join("model_index.json"), r#"{"_class_name":"QwenImage21Pipeline"}"#);
         write(
             &root.join("transformer/config.json"),
             r#"{
@@ -91,20 +88,8 @@ impl Fixture {
       "model.language_model.a":"a.safetensors",
       "model.language_model.b":"b.safetensors"}}"#,
         );
-        fixture.tensor(
-            "text_encoder/a.safetensors",
-            "model.language_model.a",
-            true,
-            false,
-            1,
-        );
-        fixture.tensor(
-            "text_encoder/b.safetensors",
-            "model.language_model.b",
-            false,
-            false,
-            1,
-        );
+        fixture.tensor("text_encoder/a.safetensors", "model.language_model.a", true, false, 1);
+        fixture.tensor("text_encoder/b.safetensors", "model.language_model.b", false, false, 1);
         write(
             &root.join("transformer/diffusion_pytorch_model.safetensors.index.json"),
             r#"{"weight_map":{"a.weight":"a.safetensors",
@@ -119,13 +104,7 @@ impl Fixture {
                 1,
             );
         }
-        fixture.tensor(
-            "vae/diffusion_pytorch_model.safetensors",
-            "quant_conv.a",
-            true,
-            false,
-            1,
-        );
+        fixture.tensor("vae/diffusion_pytorch_model.safetensors", "quant_conv.a", true, false, 1);
         fixture
     }
 
@@ -149,12 +128,7 @@ impl Fixture {
         out.extend_from_slice(&(header.len() as u64).to_le_bytes());
         out.extend_from_slice(header.as_bytes());
         for i in 0..count {
-            let value = values[i % 4]
-                * if large {
-                    (1 << ((i / 4096) % 4)) as f32
-                } else {
-                    1.0
-                };
+            let value = values[i % 4] * if large { (1 << ((i / 4096) % 4)) as f32 } else { 1.0 };
             if bf16 {
                 let bits = value.to_bits();
                 let rounded = ((bits + 32767 + ((bits >> 16) & 1)) >> 16) as u16;
@@ -229,16 +203,8 @@ fn turbo_layout_loads_single_files_and_the_combined_processor() {
         &format!(r#"{{"image_processor":{processor},"video_processor":{{}}}}"#),
     );
     for (component, file, name) in [
-        (
-            "text_encoder",
-            "model.safetensors",
-            "model.language_model.a",
-        ),
-        (
-            "transformer",
-            "diffusion_pytorch_model.safetensors",
-            "a.weight",
-        ),
+        ("text_encoder", "model.safetensors", "model.language_model.a"),
+        ("transformer", "diffusion_pytorch_model.safetensors", "a.weight"),
     ] {
         for entry in std::fs::read_dir(root.join(component)).unwrap() {
             let path = entry.unwrap().path();
@@ -255,23 +221,13 @@ fn turbo_layout_loads_single_files_and_the_combined_processor() {
     let names: Vec<&str> = weights.group("").iter().map(|(name, _)| *name).collect();
     assert_eq!(
         names,
-        [
-            "text_encoder.model.language_model.a",
-            "transformer.a.weight",
-            "vae.quant_conv.a"
-        ]
+        ["text_encoder.model.language_model.a", "transformer.a.weight", "vae.quant_conv.a"]
     );
     // Without either processor file the configuration is missing.
-    std::fs::write(
-        root.join("processor/processor_config.json"),
-        r#"{"video_processor":{}}"#,
-    )
-    .unwrap();
+    std::fs::write(root.join("processor/processor_config.json"), r#"{"video_processor":{}}"#)
+        .unwrap();
     let error = Weights::load(root).err().unwrap();
-    assert_eq!(
-        error.message(),
-        "missing Qwen-Image image processor configuration"
-    );
+    assert_eq!(error.message(), "missing Qwen-Image image processor configuration");
 }
 
 /// `Upload`: the streamed components read the descriptors the shards were
@@ -307,12 +263,8 @@ fn streamed_uploads_read_the_retained_files() {
     }
     let mut runtime = Runtime::new().unwrap();
     let expected = vec![1.0f32, -2.5, 171.0 / 512.0, 13.0625];
-    let a = runtime
-        .weight(&weights, "text_encoder.model.language_model.a")
-        .unwrap();
-    let b = runtime
-        .weight(&weights, "text_encoder.model.language_model.b")
-        .unwrap();
+    let a = runtime.weight(&weights, "text_encoder.model.language_model.a").unwrap();
+    let b = runtime.weight(&weights, "text_encoder.model.language_model.b").unwrap();
     assert_eq!(runtime.download(&a).unwrap(), expected);
     assert_eq!(runtime.download(&b).unwrap(), expected);
     assert_eq!(runtime.weight_bytes(), 16);

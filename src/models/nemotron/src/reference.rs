@@ -60,11 +60,7 @@ impl<'w, 'a> ReferenceModel<'w, 'a> {
     pub fn new(weights: &'w ModelWeights, shards: &'w [GgufShard<'a>], max_context: u32) -> Self {
         let c = &weights.config;
         let f32s = |t: &crate::weights::TensorRef| {
-            if t.is_empty() {
-                Vec::new()
-            } else {
-                t.f32_values(shards)
-            }
+            if t.is_empty() { Vec::new() } else { t.f32_values(shards) }
         };
         let vectors = weights
             .layers
@@ -86,9 +82,7 @@ impl<'w, 'a> ReferenceModel<'w, 'a> {
             max_context,
             position: 0,
             mamba: (0..c.num_layers).map(|_| MambaState::default()).collect(),
-            attention: (0..c.num_layers)
-                .map(|_| AttentionState::default())
-                .collect(),
+            attention: (0..c.num_layers).map(|_| AttentionState::default()).collect(),
             vectors,
             output_norm: f32s(&weights.output_norm),
         };
@@ -203,8 +197,7 @@ impl<'w, 'a> ReferenceModel<'w, 'a> {
             conv[ch] = silu(acc + v.conv1d_b[ch]);
         }
         for k in 0..kernel.saturating_sub(2) {
-            s.conv
-                .copy_within((k + 1) * channels..(k + 2) * channels, k * channels);
+            s.conv.copy_within((k + 1) * channels..(k + 2) * channels, k * channels);
         }
         s.conv[(kernel - 2) * channels..(kernel - 1) * channels].copy_from_slice(xbc);
 

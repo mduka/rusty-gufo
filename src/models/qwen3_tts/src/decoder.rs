@@ -229,13 +229,7 @@ impl DecoderHistory {
         for (id, previous) in &source.convolutions {
             let next = self.convolutions.entry(*id).or_default();
             let count = previous.rows * previous.channels;
-            copy(
-                stream,
-                &mut next.input,
-                previous.input.as_ref(),
-                count,
-                count,
-            )?;
+            copy(stream, &mut next.input, previous.input.as_ref(), count, count)?;
             next.rows = previous.rows;
             next.channels = previous.channels;
         }
@@ -247,20 +241,8 @@ impl DecoderHistory {
                 Some(cache) => (Some(cache.key), Some(cache.value)),
                 None => (None, None),
             };
-            copy(
-                stream,
-                &mut key,
-                previous.as_ref().map(|c| &c.key),
-                count,
-                capacity,
-            )?;
-            copy(
-                stream,
-                &mut value,
-                previous.as_ref().map(|c| &c.value),
-                count,
-                capacity,
-            )?;
+            copy(stream, &mut key, previous.as_ref().map(|c| &c.key), count, capacity)?;
+            copy(stream, &mut value, previous.as_ref().map(|c| &c.value), count, capacity)?;
             if let (Some(key), Some(value)) = (key, value) {
                 self.attention[layer] = Some(AttentionHistory { key, value });
             }
@@ -363,10 +345,8 @@ impl Loader<'_> {
     ) -> Result<Linear, String> {
         self.prepare_columns(output_columns);
         Ok(Linear {
-            weight: self.f32(
-                &format!("{prefix}.weight"),
-                &[output_columns as u64, input_columns as u64],
-            )?,
+            weight: self
+                .f32(&format!("{prefix}.weight"), &[output_columns as u64, input_columns as u64])?,
             bias: if bias {
                 Some(self.vector(&format!("{prefix}.bias"), output_columns)?)
             } else {
@@ -457,10 +437,7 @@ impl Loader<'_> {
     }
 
     fn snake_beta(&self, alpha: &str, beta: &str, channels: usize) -> Result<SnakeBeta, String> {
-        Ok(SnakeBeta {
-            alpha: self.vector(alpha, channels)?,
-            beta: self.vector(beta, channels)?,
-        })
+        Ok(SnakeBeta { alpha: self.vector(alpha, channels)?, beta: self.vector(beta, channels)? })
     }
 
     fn codebook(&self, prefix: &str, codebook_size: usize) -> Result<Codebook, String> {
@@ -512,9 +489,7 @@ impl SpeechDecoder {
         let zero_beta_input = stream
             .alloc_persistent::<f32>(gemm_columns)
             .map_err(hip("hipMalloc Qwen3-TTS speech decoder"))?;
-        stream
-            .synchronize()
-            .map_err(hip("synchronize Qwen3-TTS speech weights"))?;
+        stream.synchronize().map_err(hip("synchronize Qwen3-TTS speech weights"))?;
         checkpoint.release_host_pages();
         let gemm = F32Gemm {
             blas: RocBlas::new(&stream).map_err(hip("rocblas_create_handle"))?,
@@ -531,11 +506,7 @@ impl SpeechDecoder {
             head_dim: config.head_dim as usize,
             rope_theta: config.rope_theta,
             sliding_window: config.sliding_window as usize,
-            workspace: Workspace {
-                capacity_frames: 0,
-                codes: None,
-                scratch: Vec::new(),
-            },
+            workspace: Workspace { capacity_frames: 0, codes: None, scratch: Vec::new() },
             conv: ConvSpace::default(),
             history: DecoderHistory::default(),
             reference_history: None,
@@ -550,17 +521,10 @@ impl SpeechDecoder {
         codebook_size: usize,
     ) -> Result<(Weights, usize), String> {
         let config = &checkpoint.config.speech_tokenizer;
-        let mut loader = Loader {
-            stream,
-            checkpoint,
-            region,
-            next_id: 0,
-            gemm_columns: Cell::new(0),
-        };
-        let semantic_codebook = loader.codebook(
-            "decoder.quantizer.rvq_first.vq.layers.0._codebook.",
-            codebook_size,
-        )?;
+        let mut loader =
+            Loader { stream, checkpoint, region, next_id: 0, gemm_columns: Cell::new(0) };
+        let semantic_codebook =
+            loader.codebook("decoder.quantizer.rvq_first.vq.layers.0._codebook.", codebook_size)?;
         let acoustic_codebooks = (0..CODE_GROUPS - 1)
             .map(|group| {
                 loader.codebook(
@@ -667,19 +631,10 @@ impl SpeechDecoder {
                     1,
                     false,
                 )?;
-                Ok(ResidualUnit {
-                    activation1,
-                    conv1,
-                    activation2,
-                    conv2,
-                })
+                Ok(ResidualUnit { activation1, conv1, activation2, conv2 })
             };
             let residuals = [residual(0, 1)?, residual(1, 3)?, residual(2, 9)?];
-            decoder_blocks.push(DecoderBlock {
-                activation,
-                upsample,
-                residuals,
-            });
+            decoder_blocks.push(DecoderBlock { activation, upsample, residuals });
             input_channels = output_channels;
         }
         let output_activation =
@@ -712,14 +667,11 @@ impl SpeechDecoder {
         let scratch_elements = frames
             .checked_mul(SAMPLES_PER_CODE * 96)
             .ok_or("Qwen3-TTS speech decoder frame overflow")?;
-        let column_elements = scratch_elements
-            .checked_mul(7)
-            .ok_or("Qwen3-TTS speech decoder frame overflow")?;
+        let column_elements =
+            scratch_elements.checked_mul(7).ok_or("Qwen3-TTS speech decoder frame overflow")?;
         let stream = &self.stream;
         let alloc = |len: usize| {
-            stream
-                .alloc_persistent::<f32>(len)
-                .map_err(hip("hipMalloc Qwen3-TTS speech decoder"))
+            stream.alloc_persistent::<f32>(len).map_err(hip("hipMalloc Qwen3-TTS speech decoder"))
         };
         // Released before the replacements are allocated, as `Reset` does.
         self.workspace.codes = None;
@@ -768,13 +720,9 @@ impl SpeechDecoder {
             (*heads, *head_dim, *rope_theta, *sliding_window);
         let stream: &Stream = stream;
         let mut history = incremental.then_some(history);
-        let indices = workspace
-            .codes
-            .as_mut()
-            .ok_or("Qwen3-TTS speech decoder workspace is missing")?;
-        stream
-            .upload_indices(codes, indices)
-            .map_err(hip("copy Qwen3-TTS codec frames"))?;
+        let indices =
+            workspace.codes.as_mut().ok_or("Qwen3-TTS speech decoder workspace is missing")?;
+        stream.upload_indices(codes, indices).map_err(hip("copy Qwen3-TTS codec frames"))?;
         let codes_view = indices.slice(0..frames * CODE_GROUPS);
         let scratch = &mut workspace.scratch;
 
@@ -894,21 +842,11 @@ impl SpeechDecoder {
             let query = find_scratch(&[hidden, normalized])?;
             let key = find_scratch(&[hidden, normalized, query])?;
             let value = find_scratch(&[hidden, normalized, query, key])?;
-            for (linear, output) in [
-                (&layer.query, query),
-                (&layer.key, key),
-                (&layer.value, value),
-            ] {
+            for (linear, output) in
+                [(&layer.query, query), (&layer.key, key), (&layer.value, value)]
+            {
                 let [n, o] = disjoint(scratch, [normalized, output])?;
-                run_linear(
-                    stream,
-                    gemm,
-                    region,
-                    linear,
-                    n.as_slice(),
-                    o.as_mut_slice(),
-                    frames,
-                )?;
+                run_linear(stream, gemm, region, linear, n.as_slice(), o.as_mut_slice(), frames)?;
             }
             {
                 let [q, k_] = disjoint(scratch, [query, key])?;
@@ -928,9 +866,7 @@ impl SpeechDecoder {
             {
                 let [q, k_, v, out] = disjoint(scratch, [query, key, value, attention])?;
                 if let Some(active) = history.as_deref_mut() {
-                    active
-                        .attention
-                        .resize_with(weights.transformer_layers.len(), || None);
+                    active.attention.resize_with(weights.transformer_layers.len(), || None);
                     let cache_elements = (CHUNK_FRAMES + LEFT_CONTEXT_FRAMES) * width;
                     if active.attention[layer_index].is_none() {
                         active.attention[layer_index] = Some(AttentionHistory {
@@ -951,17 +887,13 @@ impl SpeechDecoder {
                     stream
                         .copy(
                             k_.slice(0..frames * width),
-                            cache
-                                .key
-                                .slice_mut(position * width..(position + frames) * width),
+                            cache.key.slice_mut(position * width..(position + frames) * width),
                         )
                         .map_err(hip("append decoder attention keys"))?;
                     stream
                         .copy(
                             v.slice(0..frames * width),
-                            cache
-                                .value
-                                .slice_mut(position * width..(position + frames) * width),
+                            cache.value.slice_mut(position * width..(position + frames) * width),
                         )
                         .map_err(hip("append decoder attention values"))?;
                     k::sliding_causal_attention(
@@ -1183,12 +1115,8 @@ impl SpeechDecoder {
                     w.as_mut_slice(),
                     output_length,
                 )?;
-                k::gelu(
-                    stream,
-                    w.slice_mut(0..output_length * 4096),
-                    output_length * 4096,
-                )
-                .map_err(launch)?;
+                k::gelu(stream, w.slice_mut(0..output_length * 4096), output_length * 4096)
+                    .map_err(launch)?;
                 let [w, d] = disjoint(scratch, [wide, depthwise])?;
                 run_linear(
                     stream,
@@ -1238,9 +1166,7 @@ impl SpeechDecoder {
             )?;
         }
         if let Some(trace) = trace.as_deref_mut() {
-            trace
-                .decoder_outputs
-                .push(capture(stream, &scratch[decoder_hidden], length * 1536)?);
+            trace.decoder_outputs.push(capture(stream, &scratch[decoder_hidden], length * 1536)?);
         }
         hidden = decoder_hidden;
         let mut channels = 1536;
@@ -1337,9 +1263,7 @@ impl SpeechDecoder {
             hidden = upsampled;
             length = output_length;
             if let Some(trace) = trace.as_deref_mut() {
-                trace
-                    .decoder_outputs
-                    .push(capture(stream, &scratch[hidden], length * channels)?);
+                trace.decoder_outputs.push(capture(stream, &scratch[hidden], length * channels)?);
             }
         }
 
@@ -1357,9 +1281,7 @@ impl SpeechDecoder {
             )?;
         }
         if let Some(trace) = trace.as_deref_mut() {
-            trace
-                .decoder_outputs
-                .push(capture(stream, &scratch[activated], length * 96)?);
+            trace.decoder_outputs.push(capture(stream, &scratch[activated], length * 96)?);
         }
         let waveform = find_scratch(&[hidden, activated])?;
         {
@@ -1378,18 +1300,10 @@ impl SpeechDecoder {
             )?;
         }
         if let Some(trace) = trace {
-            trace
-                .decoder_outputs
-                .push(capture(stream, &scratch[waveform], length)?);
+            trace.decoder_outputs.push(capture(stream, &scratch[waveform], length)?);
         }
-        k::clamp(
-            stream,
-            scratch[waveform].slice_mut(0..length),
-            length,
-            -1.0,
-            1.0,
-        )
-        .map_err(launch)?;
+        k::clamp(stream, scratch[waveform].slice_mut(0..length), length, -1.0, 1.0)
+            .map_err(launch)?;
         let mut samples = vec![0.0f32; length];
         stream
             .download(scratch[waveform].slice(0..length), &mut samples)
@@ -1401,10 +1315,7 @@ impl SpeechDecoder {
     }
 
     fn check_codes(&self, codes: &[u32], message: &str) -> Result<(), String> {
-        if codes
-            .iter()
-            .any(|&code| code as usize >= self.codebook_size)
-        {
+        if codes.iter().any(|&code| code as usize >= self.codebook_size) {
             return Err(message.into());
         }
         Ok(())
@@ -1523,9 +1434,7 @@ impl SpeechDecoder {
                     warm += count;
                 }
             }
-            let count = 16
-                .min(frames - cursor)
-                .min(CHUNK_FRAMES - cursor % CHUNK_FRAMES);
+            let count = 16.min(frames - cursor).min(CHUNK_FRAMES - cursor % CHUNK_FRAMES);
             let chunk = &codes[cursor * CODE_GROUPS..(cursor + count) * CODE_GROUPS];
             samples.extend(self.decode_chunk(chunk, count, None, true)?);
             self.history.codes.extend_from_slice(chunk);
@@ -1558,10 +1467,8 @@ impl SpeechDecoder {
             if prefix_frames != 0 {
                 let prefix = &codes[..prefix_frames * CODE_GROUPS];
                 let width = self.heads * self.head_dim;
-                let reusable = self
-                    .reference_history
-                    .as_ref()
-                    .is_some_and(|saved| saved.codes[..] == *prefix);
+                let reusable =
+                    self.reference_history.as_ref().is_some_and(|saved| saved.codes[..] == *prefix);
                 if !reusable {
                     self.decode_incremental(prefix, prefix_frames, 0)?;
                     let mut replacement = DecoderHistory::default();
@@ -1571,9 +1478,7 @@ impl SpeechDecoder {
                         self.history.position,
                         &self.stream,
                     )?;
-                    self.stream
-                        .synchronize()
-                        .map_err(hip("capture decoder reference state"))?;
+                    self.stream.synchronize().map_err(hip("capture decoder reference state"))?;
                     self.reference_history = Some(replacement);
                 } else if let Some(saved) = self.reference_history.as_ref() {
                     self.history.copy_from(
@@ -1797,10 +1702,8 @@ fn run_conv(
         (weights.kernel - 1) * weights.dilation
     };
     let Some(active) = history.filter(|_| keep != 0) else {
-        let columns = conv
-            .columns
-            .as_mut()
-            .ok_or("Qwen3-TTS speech decoder workspace is missing")?;
+        let columns =
+            conv.columns.as_mut().ok_or("Qwen3-TTS speech decoder workspace is missing")?;
         return run_conv_raw(
             stream,
             gemm,
@@ -1821,11 +1724,7 @@ fn run_conv(
     let rows = previous + input_length;
     let stride = if weights.transpose { weights.stride } else { 1 };
     grow(stream, &mut conv.history_input, rows * channels)?;
-    grow(
-        stream,
-        &mut conv.history_output,
-        rows * stride * weights.output_channels,
-    )?;
+    grow(stream, &mut conv.history_output, rows * stride * weights.output_channels)?;
     let (Some(joined), Some(joined_output), Some(columns), Some(retained)) = (
         conv.history_input.as_mut(),
         conv.history_output.as_mut(),
@@ -1836,10 +1735,7 @@ fn run_conv(
     };
     if previous != 0 {
         stream
-            .copy(
-                retained.slice(0..previous * channels),
-                joined.slice_mut(0..previous * channels),
-            )
+            .copy(retained.slice(0..previous * channels), joined.slice_mut(0..previous * channels))
             .map_err(hip("copy convolution history"))?;
     }
     stream

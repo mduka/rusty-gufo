@@ -65,9 +65,7 @@ struct TtsSession<'a> {
 
 impl TtsSession<'_> {
     fn error(&self, message: &str) -> bool {
-        let event = Value::object()
-            .with("type", "error")
-            .with("message", message);
+        let event = Value::object().with("type", "error").with("message", message);
         self.socket.send_text(&dump(&event))
     }
 
@@ -188,11 +186,7 @@ impl TtsSession<'_> {
                     }
                     next.set(
                         "voice_clone_mode",
-                        if value.as_bool(false) {
-                            "speaker_embedding_only"
-                        } else {
-                            "icl"
-                        },
+                        if value.as_bool(false) { "speaker_embedding_only" } else { "icl" },
                     );
                 }
                 "task_type" => {
@@ -363,11 +357,7 @@ fn members(object: &Value, allowed: &[&str]) -> std::result::Result<(), String> 
     if !object.is_object() {
         return Err("configuration must be an object".into());
     }
-    match object
-        .members()
-        .iter()
-        .find(|(name, _)| !allowed.contains(&name.as_str()))
-    {
+    match object.members().iter().find(|(name, _)| !allowed.contains(&name.as_str())) {
         Some((name, _)) => Err(format!("unsupported transcription field: {name}")),
         None => Ok(()),
     }
@@ -435,9 +425,7 @@ impl<'a> AsrSession<'a> {
     }
 
     fn session_event(&mut self, kind: &str) -> bool {
-        let event = Value::object()
-            .with("type", kind)
-            .with("session", self.config.clone());
+        let event = Value::object().with("type", kind).with("session", self.config.clone());
         self.send(event)
     }
 
@@ -482,16 +470,10 @@ impl<'a> AsrSession<'a> {
             return Err("session.update requires session".into());
         };
         members(session, &["type", "audio", "include"])?;
-        if session
-            .find("type")
-            .is_some_and(|k| !k.is_string() || k.str() != "transcription")
-        {
+        if session.find("type").is_some_and(|k| !k.is_string() || k.str() != "transcription") {
             return Err("only transcription sessions are supported".into());
         }
-        if session
-            .find("include")
-            .is_some_and(|i| !i.is_array() || !i.items().is_empty())
-        {
+        if session.find("include").is_some_and(|i| !i.is_array() || !i.items().is_empty()) {
             return Err("transcription logprobs are not supported".into());
         }
         let mut next = self.config.clone();
@@ -502,15 +484,7 @@ impl<'a> AsrSession<'a> {
         if let Some(audio) = session.find("audio") {
             members(audio, &["input"])?;
             if let Some(input) = audio.find("input") {
-                members(
-                    input,
-                    &[
-                        "format",
-                        "transcription",
-                        "turn_detection",
-                        "noise_reduction",
-                    ],
-                )?;
+                members(input, &["format", "transcription", "turn_detection", "noise_reduction"])?;
                 if let Some(format) = input.find("format") {
                     members(format, &["type", "rate"])?;
                     if format.member_str("type", "") != "audio/pcm"
@@ -685,10 +659,7 @@ impl<'a> AsrSession<'a> {
         }
         // Prefix padding plus the 60 ms that confirm a start.
         self.ring.extend_from_slice(&bytes[cursor..]);
-        let padding = self
-            .vad
-            .as_ref()
-            .map_or(0, |vad| vad.settings().prefix_padding_ms);
+        let padding = self.vad.as_ref().map_or(0, |vad| vad.settings().prefix_padding_ms);
         let keep = (padding + 60) as usize * REALTIME_RATE as usize / 1000 * 2;
         if self.ring.len() > keep {
             self.ring.drain(..self.ring.len() - keep);
@@ -823,10 +794,7 @@ impl<'a> AsrSession<'a> {
         if ok {
             completed.set("transcript", live.text());
         } else {
-            completed.set(
-                "error",
-                transcription_failed(&finished.err().unwrap_or_default()),
-            );
+            completed.set("error", transcription_failed(&finished.err().unwrap_or_default()));
         }
         if !self.send(completed) {
             return false;
@@ -911,9 +879,8 @@ fn asr_session(socket: &WebSocket, service: &AsrService, id: &str) {
     }
     while let Some(raw) = socket.receive() {
         let mut client_event = String::new();
-        let outcome = json::parse_str(&raw)
-            .map_err(|e| e.message().to_owned())
-            .and_then(|message| {
+        let outcome =
+            json::parse_str(&raw).map_err(|e| e.message().to_owned()).and_then(|message| {
                 if !message.is_object() {
                     return Err("event must be an object".into());
                 }

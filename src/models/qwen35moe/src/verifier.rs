@@ -375,9 +375,7 @@ fn select_row(
     working: &mut SamplerState,
 ) -> Result<u32, String> {
     if let Some(&prediction) = predictions.get(row)
-        && working
-            .can_select_argmax(prediction, false)
-            .map_err(|e| e.to_string())?
+        && working.can_select_argmax(prediction, false).map_err(|e| e.to_string())?
     {
         return Ok(prediction);
     }
@@ -389,11 +387,7 @@ fn err(message: &str) -> String {
 }
 
 fn validate<D: DraftBackend>(request: &StepRequest<'_, D>) -> Result<(), String> {
-    request
-        .sampler
-        .config()
-        .validate()
-        .map_err(|e| e.to_string())
+    request.sampler.config().validate().map_err(|e| e.to_string())
 }
 
 /// The guide a request's draft q follows: from the working sampler of a
@@ -468,15 +462,11 @@ impl<D: DraftBackend> Verifier<D> {
         if !self.adaptive || drafted == 0 {
             return;
         }
-        self.rolling_acceptance
-            .push(accepted as f32 / drafted as f32);
+        self.rolling_acceptance.push(accepted as f32 / drafted as f32);
         if self.rolling_acceptance.len() > ROLLING_WINDOW {
             self.rolling_acceptance.remove(0);
         }
-        let average = self
-            .rolling_acceptance
-            .iter()
-            .fold(0.0f32, |sum, &rate| sum + rate)
+        let average = self.rolling_acceptance.iter().fold(0.0f32, |sum, &rate| sum + rate)
             / self.rolling_acceptance.len() as f32;
         if average > TARGET_ACCEPTANCE && self.draft_length < self.max_draft_tokens {
             self.draft_length += 1;
@@ -509,10 +499,7 @@ impl<D: DraftBackend> Verifier<D> {
         compute_logits: bool,
     ) -> Result<u32, String> {
         self.begin_prime(exec, st, prompt.len())?;
-        let first = exec
-            .target()
-            .forward_prompt(st, prompt, 0, compute_logits)?
-            .unwrap_or(0);
+        let first = exec.target().forward_prompt(st, prompt, 0, compute_logits)?.unwrap_or(0);
         self.finish_prime(exec, st, prompt, first)?;
         Ok(first)
     }
@@ -556,10 +543,7 @@ impl<D: DraftBackend> Verifier<D> {
         compute_logits: bool,
     ) -> Result<u32, String> {
         self.begin_extend(exec, st, tokens.len(), position)?;
-        let next = exec
-            .target()
-            .forward_prompt(st, tokens, position, compute_logits)?
-            .unwrap_or(0);
+        let next = exec.target().forward_prompt(st, tokens, position, compute_logits)?.unwrap_or(0);
         self.finish_extend(exec, st, tokens, next, position)?;
         Ok(next)
     }
@@ -725,9 +709,8 @@ impl<D: DraftBackend> Verifier<D> {
         for request in requests.iter_mut() {
             prepared.push(Self::prepare(exec, request, true, true)?);
         }
-        let drafting: Vec<usize> = (0..prepared.len())
-            .filter(|&index| prepared[index].max_draft_tokens > 0)
-            .collect();
+        let drafting: Vec<usize> =
+            (0..prepared.len()).filter(|&index| prepared[index].max_draft_tokens > 0).collect();
         if !drafting.is_empty() {
             let proposals = {
                 let guides: Vec<D::Guide> = requests
@@ -791,13 +774,7 @@ impl<D: DraftBackend> Verifier<D> {
                     step.chunk_limit = usize::MAX;
                 }
                 let begin = step.verified_rows;
-                spans.push(
-                    begin
-                        ..step
-                            .inputs
-                            .len()
-                            .min(begin.saturating_add(step.chunk_limit)),
-                );
+                spans.push(begin..step.inputs.len().min(begin.saturating_add(step.chunk_limit)));
             }
             let rows: usize = spans.iter().map(|span| span.len()).sum();
             // One pass for two to eight sessions within the prompt batch
@@ -806,10 +783,8 @@ impl<D: DraftBackend> Verifier<D> {
             let batched = indices.len() >= 2
                 && indices.len() <= 8
                 && rows <= exec.target_ref().max_prompt_batch() as usize;
-            let mut sessions: Vec<Option<&mut Session>> = requests
-                .iter_mut()
-                .map(|request| Some(&mut *request.session))
-                .collect();
+            let mut sessions: Vec<Option<&mut Session>> =
+                requests.iter_mut().map(|request| Some(&mut *request.session)).collect();
             let mut items: Vec<VerifyRequest<'_>> = Vec::with_capacity(indices.len());
             for (&index, span) in indices.iter().zip(&spans) {
                 let step = &prepared[index];
@@ -926,10 +901,7 @@ impl<D: DraftBackend> Verifier<D> {
             request.position,
         )?;
         if let Some(working) = step.working.as_mut() {
-            if !working
-                .can_select_argmax(next, false)
-                .map_err(|e| e.to_string())?
-            {
+            if !working.can_select_argmax(next, false).map_err(|e| e.to_string())? {
                 next = exec.target().sample(request.session, None, working)?;
             }
             request.sampler.set_rng_state(working.rng_state());
@@ -976,11 +948,7 @@ impl<D: DraftBackend> Verifier<D> {
         }
         if step.random {
             let proposal = &step.proposal;
-            let per_token = proposal
-                .candidate_ids
-                .len()
-                .checked_div(drafts)
-                .unwrap_or(0);
+            let per_token = proposal.candidate_ids.len().checked_div(drafts).unwrap_or(0);
             if per_token == 0
                 || proposal.candidate_ids.len() != drafts * per_token
                 || proposal.candidate_probabilities.len() != proposal.candidate_ids.len()
@@ -1040,9 +1008,7 @@ impl<D: DraftBackend> Verifier<D> {
         if step.target_only {
             exec.target().finish_verification(session)?;
             let prediction = predictions[0];
-            verifier
-                .draft
-                .append_verified(exec, session, step.inputs[0], prediction, position)?;
+            verifier.draft.append_verified(exec, session, step.inputs[0], prediction, position)?;
             let mut next = prediction;
             if let Some(working) = step.working.as_mut() {
                 next = select_row(exec.target(), session, predictions, 0, working)?;
@@ -1077,12 +1043,7 @@ impl<D: DraftBackend> Verifier<D> {
                 ..StepResult::default()
             }));
         }
-        let per_token = step
-            .proposal
-            .candidate_ids
-            .len()
-            .checked_div(drafts)
-            .unwrap_or(0);
+        let per_token = step.proposal.candidate_ids.len().checked_div(drafts).unwrap_or(0);
         let mut correction = 0u32;
         while step.accepted < drafts.min(chunk_end) {
             let row = step.accepted;
@@ -1139,18 +1100,13 @@ impl<D: DraftBackend> Verifier<D> {
         let committed = if complete { accepted + 1 } else { chunk_end };
         // Only committed rows reach the draft, in their order.
         for row in chunk_begin..committed {
-            verifier
-                .draft
-                .update_verified(exec, session, row - chunk_begin)?;
+            verifier.draft.update_verified(exec, session, row - chunk_begin)?;
         }
         let count = request.sampler.config().logprobs;
         if count.is_some() {
             for row in chunk_begin..accepted {
-                let logits = exec
-                    .target_ref()
-                    .verification_logits(session, row - chunk_begin)?;
-                step.logprobs
-                    .extend(token_logprobs(&logits, step.proposal.tokens[row], count)?);
+                let logits = exec.target_ref().verification_logits(session, row - chunk_begin)?;
+                step.logprobs.extend(token_logprobs(&logits, step.proposal.tokens[row], count)?);
             }
         }
         step.verified_rows = chunk_end;
@@ -1168,23 +1124,19 @@ impl<D: DraftBackend> Verifier<D> {
             };
         }
         let frontier = if verifier.retain_frontier_logits {
-            exec.target_ref()
-                .verification_logits(session, correction_row)?
+            exec.target_ref().verification_logits(session, correction_row)?
         } else {
             Vec::new()
         };
         if count.is_some() {
             let fetched;
             let logits = if frontier.is_empty() {
-                fetched = exec
-                    .target_ref()
-                    .verification_logits(session, correction_row)?;
+                fetched = exec.target_ref().verification_logits(session, correction_row)?;
                 &fetched
             } else {
                 &frontier
             };
-            step.logprobs
-                .extend(token_logprobs(logits, correction, count)?);
+            step.logprobs.extend(token_logprobs(logits, correction, count)?);
         }
         if chunk_end > committed {
             let model = exec.target();
@@ -1203,9 +1155,7 @@ impl<D: DraftBackend> Verifier<D> {
         if let Some(working) = &step.working {
             request.sampler.set_rng_state(working.rng_state());
         }
-        verifier
-            .draft
-            .accept(exec, &step.proposal.tokens[..accepted], correction)?;
+        verifier.draft.accept(exec, &step.proposal.tokens[..accepted], correction)?;
         let copied = step.proposal.from_lookup;
         Ok(Some(StepResult {
             emitted,
@@ -1275,8 +1225,7 @@ impl<D: DraftBackend> Verifier<D> {
             },
         )?;
         D::capture(exec, st)?;
-        self.draft
-            .restore_persistent(exec, &payload[header.draft()])?;
+        self.draft.restore_persistent(exec, &payload[header.draft()])?;
         self.stats = Stats {
             draft_tokens: header.total_draft_tokens,
             accepted_tokens: header.total_accepted_tokens,
@@ -1345,12 +1294,7 @@ impl Verifier<Draft> {
         max_draft_tokens: u32,
     ) -> Result<Self, String> {
         let draft = Draft::new(ctx, config)?;
-        Ok(Self::with_draft(
-            draft,
-            min_draft_tokens,
-            max_draft_tokens,
-            false,
-        ))
+        Ok(Self::with_draft(draft, min_draft_tokens, max_draft_tokens, false))
     }
 }
 
@@ -1441,14 +1385,8 @@ impl DraftBackend for Draft {
         _next: u32,
         position: u32,
     ) -> Result<(), String> {
-        Draft::append(
-            self,
-            &mut exec.draft(),
-            st.verification_hidden(),
-            1,
-            position,
-        )
-        .map_err(|_| err("draft failed to append committed target token"))
+        Draft::append(self, &mut exec.draft(), st.verification_hidden(), 1, position)
+            .map_err(|_| err("draft failed to append committed target token"))
     }
 
     fn check_verified(exec: &SpecExec<'_>, st: &Session, rows: usize) -> Result<(), String> {
@@ -1482,15 +1420,7 @@ impl DraftBackend for Draft {
         sampling: Option<(f32, &mut u64)>,
         guide: Option<&DraftPenalties>,
     ) -> Result<Proposal, String> {
-        Draft::propose(
-            self,
-            &mut exec.draft(),
-            tokens,
-            position,
-            max_tokens,
-            sampling,
-            guide,
-        )
+        Draft::propose(self, &mut exec.draft(), tokens, position, max_tokens, sampling, guide)
     }
 
     fn propose_batch(

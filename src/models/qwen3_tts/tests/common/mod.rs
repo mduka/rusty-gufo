@@ -26,19 +26,13 @@ pub fn model_root(variant: ModelVariant) -> PathBuf {
             "5ecdb67327fd37bb2e042aab12ff7391903235d3",
             "QWEN3_TTS_VOICEDESIGN_ROOT",
         ),
-        _ => (
-            "Base",
-            "fd4b254389122332181a7c3db7f27e918eec64e3",
-            "QWEN3_TTS_BASE_ROOT",
-        ),
+        _ => ("Base", "fd4b254389122332181a7c3db7f27e918eec64e3", "QWEN3_TTS_BASE_ROOT"),
     };
-    std::env::var_os(variable)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            home().join(format!(
+    std::env::var_os(variable).map(PathBuf::from).unwrap_or_else(|| {
+        home().join(format!(
             ".cache/huggingface/hub/models--Qwen--Qwen3-TTS-12Hz-1.7B-{name}/snapshots/{snapshot}"
         ))
-        })
+    })
 }
 
 /// The Qwen3-ASR English example (48 kHz, 24-bit mono) and its transcript,
@@ -48,10 +42,7 @@ pub fn reference() -> (AudioBuffer, String) {
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".cache/gufo/fixtures/qwen3-asr-en.wav"));
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("fixture {}: {e}", path.display()));
-    let data = bytes
-        .windows(4)
-        .position(|w| w == b"data")
-        .expect("data chunk");
+    let data = bytes.windows(4).position(|w| w == b"data").expect("data chunk");
     let size = u32::from_le_bytes(bytes[data + 4..data + 8].try_into().unwrap()) as usize;
     let samples = bytes[data + 8..data + 8 + size]
         .as_chunks::<3>()
@@ -65,12 +56,5 @@ pub fn reference() -> (AudioBuffer, String) {
     let text = "Uh huh. Oh yeah, yeah. He wasn't even that big when I started listening to \
                 him, but and his solo music didn't do overly well, but he did very well when \
                 he started writing for other people.";
-    (
-        AudioBuffer {
-            sample_rate: 48000,
-            channels: 1,
-            samples,
-        },
-        text.to_owned(),
-    )
+    (AudioBuffer { sample_rate: 48000, channels: 1, samples }, text.to_owned())
 }

@@ -35,27 +35,21 @@ static SERIAL: Mutex<()> = Mutex::new(());
 const CONTEXT: u32 = 16384;
 
 fn hub(relative: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join(".cache/huggingface/hub")
-        .join(relative)
+    PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/huggingface/hub").join(relative)
 }
 
 fn target() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            hub("models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
+        hub("models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
                  ce331efc48d5722b4b8041f72793e530eae18d9b/Qwen3.8-27B-UD-Q4_K_XL.gguf")
-        })
+    })
 }
 
 fn draft() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_DFLASH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            hub("models--z-lab--Qwen3.8-27B-DFlash2-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_DFLASH").map(PathBuf::from).unwrap_or_else(|| {
+        hub("models--z-lab--Qwen3.8-27B-DFlash2-GGUF/snapshots/\
                  2d9571f8ce46e151f61c6499c99dee6079e1d610/Qwen3.8-27B-DFlash2-Q4_K_M.gguf")
-        })
+    })
 }
 
 fn dense() -> PathBuf {
@@ -67,11 +61,7 @@ fn dense() -> PathBuf {
 fn ledger(entries: usize) -> String {
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..entries {
-        text += &format!(
-            "Entry {i} holds {} units of part {}.\n",
-            i * 7919 % 1009,
-            i * 31 % 97
-        );
+        text += &format!("Entry {i} holds {} units of part {}.\n", i * 7919 % 1009, i * 31 % 97);
     }
     text + "Which part does entry 42 hold? Answer briefly."
 }
@@ -104,10 +94,7 @@ fn check(name: &str, runner: &Arc<QwenRunner>, test: &LayeredPrefillCase) -> boo
     for failure in &failures {
         eprintln!("{name}: {failure}");
     }
-    println!(
-        "{name},{}",
-        if failures.is_empty() { "PASS" } else { "FAIL" }
-    );
+    println!("{name},{}", if failures.is_empty() { "PASS" } else { "FAIL" });
     failures.is_empty()
 }
 
@@ -128,18 +115,12 @@ fn conformance(mode: &str, runner: &Arc<QwenRunner>) {
         prompt_output_tokens: 8,
         ..LayeredPrefillCase::default()
     };
-    assert!(
-        test.prompt.len() > 2 * 4096,
-        "the layered prompt is shorter than two passes"
-    );
+    assert!(test.prompt.len() > 2 * 4096, "the layered prompt is shorter than two passes");
     let mut passed = true;
     let batched = LayeredPrefillCase {
         layer_groups: 16,
         more_decoder_prompts: vec![
-            tokens(
-                runner,
-                "List the planets of the solar system with one fact each.",
-            ),
+            tokens(runner, "List the planets of the solar system with one fact each."),
             tokens(
                 runner,
                 "Translate 'the quick brown fox jumps over the lazy dog' into French, German \
@@ -202,10 +183,7 @@ fn cancellation(mode: &str, runner: &Arc<QwenRunner>) {
     for failure in &failures {
         eprintln!("{mode}: {failure}");
     }
-    println!(
-        "{mode},prefill_cancellation,{}",
-        if failures.is_empty() { "PASS" } else { "FAIL" }
-    );
+    println!("{mode},prefill_cancellation,{}", if failures.is_empty() { "PASS" } else { "FAIL" });
     assert!(failures.is_empty(), "{mode}: cancelled prefill");
 }
 
@@ -235,9 +213,7 @@ fn dense_qwen35_cancelled_prefill_keeps_completed_passes() {
 fn split_pass_logits_equal_the_unsplit_pass() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let mut model = Model::load(&target(), 8192).unwrap();
-    let prompt: Vec<u32> = (0..5000u32)
-        .map(|i| 1000 + (i * 7919 + 13) % 50_000)
-        .collect();
+    let prompt: Vec<u32> = (0..5000u32).map(|i| 1000 + (i * 7919 + 13) % 50_000).collect();
     let mut plain = model.new_session().unwrap();
     let expected_token = model.forward_prompt(&mut plain, &prompt, 0, true).unwrap();
     let expected = model.logits(&plain).unwrap();
@@ -248,9 +224,7 @@ fn split_pass_logits_equal_the_unsplit_pass() {
         model.forward_prompt(other, &warm, 0, true).unwrap();
     }
     let mut split = model.new_session().unwrap();
-    let mut pass = model
-        .begin_prompt(&mut split, &prompt, 0, true, 16)
-        .unwrap();
+    let mut pass = model.begin_prompt(&mut split, &prompt, 0, true, 16).unwrap();
     let mut stops = 0u32;
     let token = loop {
         match model.run_prompt(&mut split, &mut pass).unwrap() {
@@ -260,9 +234,7 @@ fn split_pass_logits_equal_the_unsplit_pass() {
                 let position = 80 + stops;
                 match stops % 3 {
                     0 => {
-                        model
-                            .forward_token(&mut others[0], 3000 + stops, position, true)
-                            .unwrap();
+                        model.forward_token(&mut others[0], 3000 + stops, position, true).unwrap();
                     }
                     1 => {
                         let mut items: Vec<_> = others
@@ -274,9 +246,7 @@ fn split_pass_logits_equal_the_unsplit_pass() {
                     _ => {
                         let rows: Vec<u32> =
                             (0..MAX_WIDE_VERIFY_ROWS as u32).map(|i| 4000 + i).collect();
-                        model
-                            .verify(&mut others[7], &rows, 200 + stops * 64)
-                            .unwrap();
+                        model.verify(&mut others[7], &rows, 200 + stops * 64).unwrap();
                     }
                 }
                 stops += 1;
@@ -288,10 +258,7 @@ fn split_pass_logits_equal_the_unsplit_pass() {
     assert_eq!(token, expected_token);
     let logits = model.logits(&split).unwrap();
     assert!(
-        logits
-            .iter()
-            .zip(&expected)
-            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        logits.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()),
         "the split pass changed the logits"
     );
 }

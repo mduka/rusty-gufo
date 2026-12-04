@@ -61,15 +61,8 @@ impl MtpBackend {
     /// A draft of `config` on the target's stream
     /// (`QwenMtpGpuDraftBackend::Create`).
     pub fn new(stream: &Stream, model: &MtpModel, config: MtpDraftConfig) -> Result<Self, String> {
-        let ctx = MtpContext {
-            stream,
-            model,
-            vision: None,
-        };
-        Ok(Self {
-            draft: MtpDraft::with_config(&ctx, config)?,
-            rope: VisionInput::default(),
-        })
+        let ctx = MtpContext { stream, model, vision: None };
+        Ok(Self { draft: MtpDraft::with_config(&ctx, config)?, rope: VisionInput::default() })
     }
 
     pub fn draft(&self) -> &MtpDraft {
@@ -82,18 +75,12 @@ impl MtpBackend {
 
     /// Copies the session's image positions.
     pub(crate) fn follow(&mut self, stream: &Stream, st: &Session) -> Result<(), String> {
-        self.rope
-            .restore_layout(st.vision_layout(), stream)
-            .map_err(|e| e.message().to_string())
+        self.rope.restore_layout(st.vision_layout(), stream).map_err(|e| e.message().to_string())
     }
 
     /// The context of a call that sees the session: its own image input.
     fn with_session<'a>(exec: &'a MtpExec<'_>, st: &'a Session) -> MtpContext<'a> {
-        MtpContext {
-            stream: exec.model.stream(),
-            model: exec.mtp,
-            vision: Some(st.vision()),
-        }
+        MtpContext { stream: exec.model.stream(), model: exec.mtp, vision: Some(st.vision()) }
     }
 
     /// `AppendTargetContext` of `tokens` at `position` with their rows.
@@ -277,25 +264,16 @@ impl DraftBackend for MtpBackend {
         sampling: Option<(f32, &mut u64)>,
         _guide: Option<&()>,
     ) -> Result<Proposal, String> {
-        let ctx = MtpContext {
-            stream: exec.model.stream(),
-            model: exec.mtp,
-            vision: Some(&self.rope),
-        };
-        self.draft
-            .propose_for(&ctx, tokens, position, max_tokens, sampling)
-            .map(proposal)
+        let ctx =
+            MtpContext { stream: exec.model.stream(), model: exec.mtp, vision: Some(&self.rope) };
+        self.draft.propose_for(&ctx, tokens, position, max_tokens, sampling).map(proposal)
     }
 
     fn propose_batch(
         exec: &mut MtpExec<'_>,
         requests: Vec<Proposing<'_, Self>>,
     ) -> Result<Vec<Proposal>, String> {
-        let ctx = MtpContext {
-            stream: exec.model.stream(),
-            model: exec.mtp,
-            vision: None,
-        };
+        let ctx = MtpContext { stream: exec.model.stream(), model: exec.mtp, vision: None };
         let mut batch: Vec<ProposalRequest<'_>> = requests
             .into_iter()
             .map(|request| {
@@ -310,10 +288,7 @@ impl DraftBackend for MtpBackend {
                 }
             })
             .collect();
-        Ok(MtpDraft::propose_batch(&ctx, &mut batch)?
-            .into_iter()
-            .map(proposal)
-            .collect())
+        Ok(MtpDraft::propose_batch(&ctx, &mut batch)?.into_iter().map(proposal).collect())
     }
 
     fn accept(
@@ -322,11 +297,8 @@ impl DraftBackend for MtpBackend {
         accepted: &[u32],
         _correction: u32,
     ) -> Result<(), String> {
-        let ctx = MtpContext {
-            stream: exec.model.stream(),
-            model: exec.mtp,
-            vision: Some(&self.rope),
-        };
+        let ctx =
+            MtpContext { stream: exec.model.stream(), model: exec.mtp, vision: Some(&self.rope) };
         self.draft.accept(&ctx, accepted)
     }
 
@@ -351,14 +323,8 @@ impl DraftBackend for MtpBackend {
         snapshot: &MtpBackendSnapshot,
     ) -> Result<(), String> {
         let stream = exec.model.stream();
-        self.rope
-            .restore_layout(&snapshot.layout, stream)
-            .map_err(|e| e.message().to_string())?;
-        let ctx = MtpContext {
-            stream,
-            model: exec.mtp,
-            vision: Some(&self.rope),
-        };
+        self.rope.restore_layout(&snapshot.layout, stream).map_err(|e| e.message().to_string())?;
+        let ctx = MtpContext { stream, model: exec.mtp, vision: Some(&self.rope) };
         self.draft.restore(&ctx, &snapshot.draft)
     }
 
@@ -384,11 +350,8 @@ impl DraftBackend for MtpBackend {
     /// it saw until the next call that sees the session (the decode or
     /// prompt extension that follows a restore) copies the session's.
     fn restore_persistent(&mut self, exec: &mut MtpExec<'_>, payload: &[u8]) -> Result<(), String> {
-        let ctx = MtpContext {
-            stream: exec.model.stream(),
-            model: exec.mtp,
-            vision: Some(&self.rope),
-        };
+        let ctx =
+            MtpContext { stream: exec.model.stream(), model: exec.mtp, vision: Some(&self.rope) };
         self.draft.restore_persistent(&ctx, payload)
     }
 }

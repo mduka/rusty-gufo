@@ -160,9 +160,7 @@ impl Backend {
         let experts = IndexSpec::below(N_EXPERT);
         let mut all = indices(N_EXPERT, experts)?;
         let order: Vec<u32> = (0..N_EXPERT).collect();
-        self.stream()
-            .upload_indices(&order, &mut all)
-            .map_err(|_| Error { op: OP })?;
+        self.stream().upload_indices(&order, &mut all).map_err(|_| Error { op: OP })?;
         // `routed_moe_launch`'s bound: a 32-row group per pair and the
         // expert table, plus one.
         let map_len = pairs / 32 + N_EXPERT + 1;
@@ -205,10 +203,7 @@ impl Backend {
             (0..N_EXPERT as i32).contains(&id)
         });
         ensure(OP, valid)?;
-        Ok(HashTable {
-            weight: Weight::target(offset),
-            rows,
-        })
+        Ok(HashTable { weight: Weight::target(offset), rows })
     }
 
     /// `ds4_gpu_router_select_tensor`: one token's six experts and weights
@@ -223,18 +218,7 @@ impl Backend {
         hash: Option<&HashTable>,
         token: u32,
     ) -> Result<()> {
-        self.router(
-            "router select",
-            selection,
-            0,
-            probs,
-            logits,
-            None,
-            bias,
-            hash,
-            token,
-            1,
-        )?;
+        self.router("router select", selection, 0, probs, logits, None, bias, hash, token, 1)?;
         selection.written = 1;
         Ok(())
     }
@@ -306,10 +290,9 @@ impl Backend {
         let weights = typed_mut::<f32>(op, selection.weights.output())?.range(rows);
         // Hash-routed layers take no bias.
         let bias = match (bias, hash) {
-            (Some(b), None) => Some(typed::<f32>(
-                op,
-                self.weight_bytes(b, u64::from(N_EXPERT) * F32)?,
-            )?),
+            (Some(b), None) => {
+                Some(typed::<f32>(op, self.weight_bytes(b, u64::from(N_EXPERT) * F32)?)?)
+            }
             _ => None,
         };
         let table = hash

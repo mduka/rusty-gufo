@@ -34,11 +34,7 @@ const CONTEXT: u32 = 16384;
 fn ledger(entries: usize) -> String {
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..entries {
-        text += &format!(
-            "Entry {i} holds {} units of part {}.\n",
-            i * 7919 % 1009,
-            i * 31 % 97
-        );
+        text += &format!("Entry {i} holds {} units of part {}.\n", i * 7919 % 1009, i * 31 % 97);
     }
     text + "Which part does entry 42 hold? Answer briefly."
 }
@@ -66,10 +62,7 @@ fn check(name: &str, runner: &Arc<DeepSeekRunner>, test: &LayeredPrefillCase) ->
     for failure in &failures {
         eprintln!("{name}: {failure}");
     }
-    println!(
-        "{name},{}",
-        if failures.is_empty() { "PASS" } else { "FAIL" }
-    );
+    println!("{name},{}", if failures.is_empty() { "PASS" } else { "FAIL" });
     failures.is_empty()
 }
 
@@ -100,10 +93,7 @@ fn conformance(mode: &str, runner: &Arc<DeepSeekRunner>) {
     let batched = LayeredPrefillCase {
         layer_groups: 16,
         more_decoder_prompts: vec![
-            tokens(
-                runner,
-                "List the planets of the solar system with one fact each.",
-            ),
+            tokens(runner, "List the planets of the solar system with one fact each."),
             tokens(
                 runner,
                 "Translate 'the quick brown fox jumps over the lazy dog' into French, German \
@@ -152,18 +142,15 @@ fn split_pass_equals_the_unsplit_pass() {
     let dspark = common::dspark_path();
     let mut engine = Engine::open(&common::model_path(), Some(dspark.as_path())).unwrap();
     let context = 8192;
-    let prompt: Vec<i32> = (0..5000i32)
-        .map(|i| 1000 + (i * 7919 + 13) % 100_000)
-        .collect();
+    let prompt: Vec<i32> = (0..5000i32).map(|i| 1000 + (i * 7919 + 13) % 100_000).collect();
     let mut plain = engine.create_session(context, false).unwrap();
     plain.sync(&mut engine, &prompt).unwrap();
     let expected = bits(plain.logits().unwrap());
     let expected_snapshot = plain.save_snapshot(&engine).unwrap();
 
     // Sessions are created before any pass stops.
-    let mut others: Vec<Session> = (0..3)
-        .map(|_| engine.create_session(context, false).unwrap())
-        .collect();
+    let mut others: Vec<Session> =
+        (0..3).map(|_| engine.create_session(context, false).unwrap()).collect();
     let mut speculative = engine.create_session(context, true).unwrap();
     let mut split = engine.create_session(context, false).unwrap();
     let mut abandoned = engine.create_session(context, false).unwrap();
@@ -188,9 +175,7 @@ fn split_pass_equals_the_unsplit_pass() {
                 Session::eval_batch(&mut engine, &mut items).unwrap();
             }
             _ => {
-                let emitted = speculative
-                    .dspark_step(&mut engine, 8, 7, None, false)
-                    .unwrap();
+                let emitted = speculative.dspark_step(&mut engine, 8, 7, None, false).unwrap();
                 assert!(!emitted.is_empty(), "a DSpark cycle between groups emits");
             }
         }
@@ -199,19 +184,13 @@ fn split_pass_equals_the_unsplit_pass() {
     }
     // 15 stops in each of the two chunks.
     assert_eq!(stops, 30);
-    assert!(
-        bits(split.logits().unwrap()) == expected,
-        "the split pass changed the logits"
-    );
+    assert!(bits(split.logits().unwrap()) == expected, "the split pass changed the logits");
     assert!(
         split.save_snapshot(&engine).unwrap() == expected_snapshot,
         "the split pass changed the session state"
     );
 
-    assert_eq!(
-        abandoned.begin_sync(&mut engine, &prompt, 3).unwrap(),
-        SyncProgress::Paused
-    );
+    assert_eq!(abandoned.begin_sync(&mut engine, &prompt, 3).unwrap(), SyncProgress::Paused);
     abandoned.invalidate();
     let mut again = plain;
     again.invalidate();

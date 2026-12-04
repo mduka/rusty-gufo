@@ -88,17 +88,9 @@ fn build_prefix(
         return Err("Qwen3-TTS codec prompt is too short".into());
     }
     for index in 0..codec_rows - 2 {
-        append_added_row(
-            &mut output.embeddings,
-            tts_pad,
-            row(codec, index, hidden_size),
-        )?;
+        append_added_row(&mut output.embeddings, tts_pad, row(codec, index, hidden_size))?;
     }
-    append_added_row(
-        &mut output.embeddings,
-        tts_bos,
-        row(codec, codec_rows - 2, hidden_size),
-    )
+    append_added_row(&mut output.embeddings, tts_bos, row(codec, codec_rows - 2, hidden_size))
 }
 
 fn finish(output: &mut PromptOutput, hidden_size: usize) -> Result<(), String> {
@@ -142,11 +134,7 @@ pub fn build_non_icl_prompt(input: &NonIclPromptInput<'_>) -> Result<PromptOutpu
         &mut output,
     )?;
     for index in 0..input.text.len() / hidden {
-        append_added_row(
-            &mut output.embeddings,
-            row(input.text, index, hidden),
-            input.codec_pad,
-        )?;
+        append_added_row(&mut output.embeddings, row(input.text, index, hidden), input.codec_pad)?;
     }
     append_added_row(&mut output.embeddings, input.tts_eos, input.codec_pad)?;
     let codec_rows = input.codec.len() / hidden;
@@ -175,19 +163,8 @@ pub fn build_icl_prompt(input: &IclPromptInput<'_>) -> Result<PromptOutput, Stri
     {
         return Err("Qwen3-TTS special embedding must contain one row".into());
     }
-    let mut output = PromptOutput {
-        tts_pad: input.tts_pad.to_vec(),
-        ..PromptOutput::default()
-    };
-    build_prefix(
-        &[],
-        input.role,
-        input.codec,
-        input.tts_bos,
-        input.tts_pad,
-        hidden,
-        &mut output,
-    )?;
+    let mut output = PromptOutput { tts_pad: input.tts_pad.to_vec(), ..PromptOutput::default() };
+    build_prefix(&[], input.role, input.codec, input.tts_bos, input.tts_pad, hidden, &mut output)?;
     let mut text = input.combined_text.to_vec();
     text.extend_from_slice(input.tts_eos);
     let text_rows = text.len() / hidden;

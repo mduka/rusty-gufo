@@ -173,16 +173,7 @@ impl Backend {
         x: &impl Input,
         n_tokens: u32,
     ) -> Result<()> {
-        self.routed_moe(
-            "routed moe batch",
-            &mut t,
-            experts,
-            selection,
-            clamp,
-            x,
-            None,
-            n_tokens,
-        )
+        self.routed_moe("routed moe batch", &mut t, experts, selection, clamp, x, None, n_tokens)
     }
 
     /// `ds4_gpu_routed_moe_one_tensor`: the routed experts of one token;
@@ -197,16 +188,7 @@ impl Backend {
         x: &impl Input,
         xq8k: Option<&dyn Input>,
     ) -> Result<()> {
-        self.routed_moe(
-            "routed moe one",
-            &mut t,
-            experts,
-            selection,
-            clamp,
-            x,
-            xq8k,
-            1,
-        )
+        self.routed_moe("routed moe one", &mut t, experts, selection, clamp, x, xq8k, 1)
     }
 
     /// `ds4_gpu_set_routed_defer_sum`: asks the next routed calls to leave
@@ -252,10 +234,7 @@ impl Backend {
             (10, 10) => ExpertPath::Q2k,
             _ => return Err(Error { op }),
         };
-        debug_assert!(
-            sel.written >= n,
-            "experts read rows the router did not write"
-        );
+        debug_assert!(sel.written >= n, "experts read rows the router did not write");
         let (_, gate_expert, _, down_expert) = e.strides().ok_or(Error { op })?;
         let n_expert = u64::from(N_EXPERT);
         let w = ExpertWeights {
@@ -343,11 +322,7 @@ impl Backend {
         let mut tile16_cap = 0;
         if use_sorted {
             tile_cap = tile_capacity(pairs, 1 << tile_shift);
-            tile16_cap = if use_down_tile16 {
-                tile_capacity(pairs, 16)
-            } else {
-                0
-            };
+            tile16_cap = if use_down_tile16 { tile_capacity(pairs, 16) } else { 0 };
             self.routed_plan(
                 op,
                 sel,
@@ -415,15 +390,11 @@ impl Backend {
                 Some(c) => c,
                 None => *counts.insert(self.routed_counts(op, sel)?),
             };
-            let hot: Vec<u32> = (0..N_EXPERT)
-                .filter(|&e| host[e as usize] >= IQ2_HOT)
-                .collect();
+            let hot: Vec<u32> = (0..N_EXPERT).filter(|&e| host[e as usize] >= IQ2_HOT).collect();
             hot_count = hot.len() as u32;
             hot_max = hot.iter().map(|&e| host[e as usize]).max().unwrap_or(0);
             if hot_count != 0 {
-                stream
-                    .upload_indices(&hot, &mut sel.plan.hot)
-                    .map_err(|_| Error { op })?;
+                stream.upload_indices(&hot, &mut sel.plan.hot).map_err(|_| Error { op })?;
             }
         }
         let gate_max = if hot_count != 0 { IQ2_HOT } else { 0 };
@@ -438,10 +409,7 @@ impl Backend {
         if use_x_f16 {
             let dst = typed_mut::<Half>(op, t.up.output())?;
             let count = n as usize * in_dim as usize;
-            launched(
-                op,
-                generated::convert_f32_to_f16(stream, dst, x.range(0..count), count),
-            )?;
+            launched(op, generated::convert_f32_to_f16(stream, dst, x.range(0..count), count))?;
         }
 
         if !mmq_done {
@@ -465,9 +433,7 @@ impl Backend {
             if use_iq2_gate_wmma && hot_count != 0 {
                 let plan = sel.plan_views(n);
                 let up = t.up.output();
-                let x_h = use_x_f16
-                    .then(|| typed::<Half>(op, up.as_const()))
-                    .transpose()?;
+                let x_h = use_x_f16.then(|| typed::<Half>(op, up.as_const())).transpose()?;
                 if iq2_hot_mid_f16 {
                     launched(
                         op,
@@ -532,11 +498,7 @@ impl Backend {
                 sel,
                 n,
                 w,
-                if iq2_hot_mid_f16 {
-                    mid_half
-                } else {
-                    MidHalf::None
-                },
+                if iq2_hot_mid_f16 { mid_half } else { MidHalf::None },
                 counts.as_ref(),
             );
         }
@@ -750,11 +712,8 @@ impl Backend {
         let selected = sel.selected.slice(0..pairs);
         let tile_offsets = typed_mut::<i32>(op, plan.tile_offsets.output())?;
         let tiles = &mut plan.tiles;
-        let (total, experts, starts) = (
-            tiles.total.view_mut(),
-            tiles.experts.view_mut(),
-            tiles.starts.view_mut(),
-        );
+        let (total, experts, starts) =
+            (tiles.total.view_mut(), tiles.experts.view_mut(), tiles.starts.view_mut());
         if narrow {
             return launched(
                 op,
@@ -933,14 +892,7 @@ impl Backend {
                 if fused { " fused SwiGLU" } else { "" }
             );
         }
-        Ok((
-            true,
-            if has_mid_h {
-                MidHalf::Down
-            } else {
-                MidHalf::None
-            },
-        ))
+        Ok((true, if has_mid_h { MidHalf::Down } else { MidHalf::None }))
     }
 
     /// The gate/up kernels of the quantized routes: expert tiles over the
@@ -1172,11 +1124,7 @@ impl Backend {
             active.extend((0..N_EXPERT).filter(|&e| counts[e as usize] >= hot_threshold));
         }
         let hot_count = active.len() as u32;
-        let hot_max = active
-            .iter()
-            .map(|&e| counts[e as usize])
-            .max()
-            .unwrap_or(0);
+        let hot_max = active.iter().map(|&e| counts[e as usize]).max().unwrap_or(0);
         let scalar_max = if hot_count != 0 { hot_threshold } else { 0 };
         let cold = |c: u32| scalar_max == 0 || c < scalar_max;
         active.extend((0..N_EXPERT).filter(|&e| counts[e as usize] == 1 && cold(1)));
@@ -1187,9 +1135,7 @@ impl Backend {
         }));
         let cold_multi_count = active.len() as u32 - hot_count - singleton_count;
         if !active.is_empty() {
-            stream
-                .upload_indices(&active, &mut sel.plan.hot)
-                .map_err(|_| Error { op })?;
+            stream.upload_indices(&active, &mut sel.plan.hot).map_err(|_| Error { op })?;
         }
         let range = |from: u32, len: u32| from as usize..(from + len) as usize;
         let batch = |t: &mut RoutedMoe<'_>,
@@ -1340,15 +1286,10 @@ impl Backend {
             let mapped = !map.is_empty() && map.len() <= cap as usize;
             if mapped {
                 let dst = typed_mut::<u32>(op, sel.plan.tile_map.output())?.range(0..map.len());
-                stream
-                    .upload_blocking(&map, dst)
-                    .map_err(|_| Error { op })?;
+                stream.upload_blocking(&map, dst).map_err(|_| Error { op })?;
             }
-            let (paired, wide_tiles) = if mapped {
-                (paired, map.len() as u32 - paired)
-            } else {
-                (0, 0)
-            };
+            let (paired, wide_tiles) =
+                if mapped { (paired, map.len() as u32 - paired) } else { (0, 0) };
             let launch = |t: &mut RoutedMoe<'_>,
                           mtiles: u32,
                           map_range: Option<std::ops::Range<usize>>|
@@ -1594,21 +1535,12 @@ impl Backend {
         // The F16 mid, down and input rows of the WMMA kernels, in the
         // shared scratch at the selection's capacity.
         let align = |v: u64| v.div_ceil(256) * 256;
-        let mid_h_bytes = if wmma_hot {
-            product(op, &[cap_pairs, u64::from(mid_dim), F16])?
-        } else {
-            0
-        };
-        let down_h_bytes = if wmma_hot {
-            product(op, &[cap_pairs, u64::from(out_dim), F16])?
-        } else {
-            0
-        };
-        let x_h_bytes = if wmma_hot {
-            product(op, &[u64::from(rows_cap), u64::from(in_dim), F16])?
-        } else {
-            0
-        };
+        let mid_h_bytes =
+            if wmma_hot { product(op, &[cap_pairs, u64::from(mid_dim), F16])? } else { 0 };
+        let down_h_bytes =
+            if wmma_hot { product(op, &[cap_pairs, u64::from(out_dim), F16])? } else { 0 };
+        let x_h_bytes =
+            if wmma_hot { product(op, &[u64::from(rows_cap), u64::from(in_dim), F16])? } else { 0 };
         let down_off = align(mid_h_bytes);
         let x_off = align(down_off + down_h_bytes);
         let total = align(x_off + x_h_bytes).max(256);
@@ -1631,28 +1563,16 @@ impl Backend {
         const HOT: u32 = 8;
         const F16_LOW: u32 = 64;
         let (mut low, mut hot) = (Vec::new(), Vec::new());
-        let counts = if wmma_hot {
-            self.routed_counts(op, sel)?
-        } else {
-            [0; 256]
-        };
+        let counts = if wmma_hot { self.routed_counts(op, sel)? } else { [0; 256] };
         for e in 0..N_EXPERT {
             let c = counts[e as usize];
             if wmma_hot && c >= HOT {
-                if c < F16_LOW {
-                    low.push(e)
-                } else {
-                    hot.push(e)
-                }
+                if c < F16_LOW { low.push(e) } else { hot.push(e) }
             }
         }
         let max_of = |list: &[u32]| list.iter().map(|&e| counts[e as usize]).max().unwrap_or(0);
         let (low_max, hot_max) = (max_of(&low), max_of(&hot));
-        let scalar_max = if wmma_hot && !(low.is_empty() && hot.is_empty()) {
-            HOT
-        } else {
-            0
-        };
+        let scalar_max = if wmma_hot && !(low.is_empty() && hot.is_empty()) { HOT } else { 0 };
         let weights = typed::<f32>(op, sel.weights.input())?;
         {
             let plan = sel.plan_views(n);
@@ -1679,25 +1599,18 @@ impl Backend {
             )?;
         }
         if !low.is_empty() {
-            stream
-                .upload_indices(&low, &mut sel.plan.hot_low)
-                .map_err(|_| Error { op })?;
+            stream.upload_indices(&low, &mut sel.plan.hot_low).map_err(|_| Error { op })?;
         }
         if !hot.is_empty() {
-            stream
-                .upload_indices(&hot, &mut sel.plan.hot)
-                .map_err(|_| Error { op })?;
+            stream.upload_indices(&hot, &mut sel.plan.hot).map_err(|_| Error { op })?;
         }
         for (list, mtiles, max) in [(&low, 4, low_max), (&hot, 8, hot_max)] {
             if list.is_empty() {
                 continue;
             }
             let plan = sel.plan_views(n);
-            let hot_experts = if mtiles == 4 {
-                sel.plan.hot_low.view()
-            } else {
-                sel.plan.hot.view()
-            };
+            let hot_experts =
+                if mtiles == 4 { sel.plan.hot_low.view() } else { sel.plan.hot.view() };
             launched(
                 op,
                 generated::moe_q2k_gate_up_hot(
@@ -1784,11 +1697,8 @@ impl Backend {
                 continue;
             }
             let plan = sel.plan_views(n);
-            let hot_experts = if mtiles == 4 {
-                sel.plan.hot_low.view()
-            } else {
-                sel.plan.hot.view()
-            };
+            let hot_experts =
+                if mtiles == 4 { sel.plan.hot_low.view() } else { sel.plan.hot.view() };
             let ran = generated::moe_q2_down_hot(
                 stream,
                 None,

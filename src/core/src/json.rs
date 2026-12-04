@@ -140,9 +140,7 @@ impl Value {
         if !self.is_object() {
             *self = Self::object();
         }
-        let Self::Object(members) = self else {
-            unreachable!("value was just made an object")
-        };
+        let Self::Object(members) = self else { unreachable!("value was just made an object") };
         let index = match members.iter().position(|(k, _)| k == key) {
             Some(index) => index,
             None => {
@@ -412,9 +410,7 @@ pub fn format_number(value: f64) -> String {
     }
     let sign = if value < 0.0 { "-" } else { "" };
     let scientific = format!("{:e}", value.abs());
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .unwrap_or((scientific.as_str(), "0"));
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific.as_str(), "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
     let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
     let digits = digits.trim_end_matches('0');
@@ -460,17 +456,10 @@ fn exact_integer(value: f64) -> String {
     let bits = value.to_bits();
     let exponent = ((bits >> 52) & 0x7ff) as i32;
     let fraction = bits & ((1 << 52) - 1);
-    let (mantissa, shift) = if exponent == 0 {
-        (fraction, -1074)
-    } else {
-        (fraction | (1 << 52), exponent - 1075)
-    };
+    let (mantissa, shift) =
+        if exponent == 0 { (fraction, -1074) } else { (fraction | (1 << 52), exponent - 1075) };
     let mantissa = u128::from(mantissa);
-    let integer = if shift >= 0 {
-        mantissa << shift
-    } else {
-        mantissa >> (-shift)
-    };
+    let integer = if shift >= 0 { mantissa << shift } else { mantissa >> (-shift) };
     integer.to_string()
 }
 
@@ -535,9 +524,7 @@ impl Builder {
 
 /// Decoded text, which the parser has validated as UTF-8.
 fn text(bytes: &[u8]) -> std::result::Result<String, gufo_json::Stopped> {
-    std::str::from_utf8(bytes)
-        .map(str::to_owned)
-        .map_err(|_| gufo_json::Stopped)
+    std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| gufo_json::Stopped)
 }
 
 impl gufo_json::Sink for Builder {
@@ -555,11 +542,7 @@ impl gufo_json::Sink for Builder {
                 // of token IDs allocate nothing per number.
                 let digits = token.strip_prefix(b"-").unwrap_or(token);
                 let canonical = digits.len() <= 15 && digits.iter().all(u8::is_ascii_digit);
-                let spelled = if canonical {
-                    None
-                } else {
-                    Some(text(token)?.into_boxed_str())
-                };
+                let spelled = if canonical { None } else { Some(text(token)?.into_boxed_str()) };
                 self.place(Value::Number(value, spelled))
             }
             Event::String(bytes) => self.place(Value::String(text(bytes)?)),
@@ -651,10 +634,7 @@ mod tests {
         }
         let nested = parse_str(r#"{"a":[1.0, {"b":1e5}],"c":-0.0}"#).expect("parse");
         assert_eq!(as_parsed(&nested), r#"{"a":[1.0,{"b":1e5}],"c":-0.0}"#);
-        assert_eq!(
-            nested.dump().expect("dump"),
-            r#"{"a":[1,{"b":100000}],"c":-0}"#
-        );
+        assert_eq!(nested.dump().expect("dump"), r#"{"a":[1,{"b":100000}],"c":-0}"#);
         assert_eq!(
             parse_str(r#"{"a":[1.0,{"b":1e5}]}"#)
                 .expect("parse")
@@ -766,12 +746,7 @@ mod tests {
             expect_invalid(&[b"{\"", bytes, b"\":0}"].concat());
         }
         let utf8 = "\u{80}\u{800}\u{10FFFF}";
-        assert_eq!(
-            parse(format!("\"{utf8}\"").as_bytes())
-                .expect("parse")
-                .str(),
-            utf8
-        );
+        assert_eq!(parse(format!("\"{utf8}\"").as_bytes()).expect("parse").str(), utf8);
         for input in [
             "",
             "01",
@@ -794,27 +769,19 @@ mod tests {
         let unicode = parse_str(r#"{"text":"😀\n\t\\\""}"#).expect("parse");
         assert_eq!(unicode.member_str("text", ""), "\u{1F600}\n\t\\\"");
         assert_eq!(
-            parse_str(&unicode.dump().expect("dump"))
-                .expect("parse")
-                .member_str("text", ""),
+            parse_str(&unicode.dump().expect("dump")).expect("parse").member_str("text", ""),
             unicode.member_str("text", "")
         );
         let ordered = parse_str(r#"{"z":1,"a":[true,null,{"n":2}]}"#).expect("parse");
         assert_eq!(ordered.members()[0].0, "z");
         assert_eq!(ordered.members()[1].0, "a");
-        assert_eq!(
-            ordered.dump().expect("dump"),
-            r#"{"z":1,"a":[true,null,{"n":2}]}"#
-        );
+        assert_eq!(ordered.dump().expect("dump"), r#"{"z":1,"a":[true,null,{"n":2}]}"#);
         let bounded = format!("{}null{}", "[".repeat(128), "]".repeat(128));
         assert!(parse_str(&bounded).expect("parse").is_array());
         expect_invalid(format!("[{bounded}]").as_bytes());
         let wide = format!(
             "{{{}}}",
-            (0..4096)
-                .map(|i| format!("\"{i}\":{i}"))
-                .collect::<Vec<_>>()
-                .join(",")
+            (0..4096).map(|i| format!("\"{i}\":{i}")).collect::<Vec<_>>().join(",")
         );
         let metadata = parse_str(&wide).expect("parse");
         assert_eq!(metadata.len(), 4096);
@@ -827,15 +794,9 @@ mod tests {
     #[test]
     fn tojson_spaces_separators() {
         let ordered = parse_str(r#"{"z":1,"a":[true,null,{"n":2}]}"#).unwrap();
+        assert_eq!(ordered.tojson().unwrap(), r#"{"z": 1, "a": [true, null, {"n": 2}]}"#);
         assert_eq!(
-            ordered.tojson().unwrap(),
-            r#"{"z": 1, "a": [true, null, {"n": 2}]}"#
-        );
-        assert_eq!(
-            parse_str(r#"{"e":[],"o":{},"t":"\u00e9\n"}"#)
-                .unwrap()
-                .tojson()
-                .unwrap(),
+            parse_str(r#"{"e":[],"o":{},"t":"\u00e9\n"}"#).unwrap().tojson().unwrap(),
             "{\"e\": [], \"o\": {}, \"t\": \"\u{e9}\\n\"}"
         );
     }
@@ -851,10 +812,7 @@ mod tests {
     #[test]
     fn escaping_keeps_non_ascii_and_escapes_controls() {
         let value = Value::object().with("t", "é\u{1}/\"").with("n", 3);
-        assert_eq!(
-            value.dump().expect("dump"),
-            "{\"t\":\"é\\u0001/\\\"\",\"n\":3}"
-        );
+        assert_eq!(value.dump().expect("dump"), "{\"t\":\"é\\u0001/\\\"\",\"n\":3}");
     }
 
     /// The run-copying escape equals escaping character by character.

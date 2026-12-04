@@ -31,10 +31,8 @@ impl Semaphore {
 
     pub fn try_acquire_for(&self, timeout: Duration) -> bool {
         let count = self.count.lock().expect("semaphore");
-        let (mut count, _) = self
-            .signal
-            .wait_timeout_while(count, timeout, |c| *c == 0)
-            .expect("semaphore");
+        let (mut count, _) =
+            self.signal.wait_timeout_while(count, timeout, |c| *c == 0).expect("semaphore");
         if *count == 0 {
             return false;
         }

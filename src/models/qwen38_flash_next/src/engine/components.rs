@@ -67,10 +67,8 @@ impl Session {
     /// session or an in-pass checkpoint's, whose kept trunk rows are
     /// `hidden_rows`.
     pub(crate) fn frontier(&self, native: &state::Session, hidden_rows: u32) -> Frontier {
-        let (draft, draft_blocks, residual_valid) = native
-            .mtp
-            .as_ref()
-            .map_or((0, 0, false), |m| (m.position, m.blocks, m.residual_valid));
+        let (draft, draft_blocks, residual_valid) =
+            native.mtp.as_ref().map_or((0, 0, false), |m| (m.position, m.blocks, m.residual_valid));
         Frontier {
             target: native.position,
             draft,
@@ -158,10 +156,7 @@ impl Model {
         s: &mut Session,
         target: u32,
     ) -> Result<(), String> {
-        self.executor
-            .stream()
-            .synchronize()
-            .map_err(|e| format!("restore drain: {e}"))?;
+        self.executor.stream().synchronize().map_err(|e| format!("restore drain: {e}"))?;
         s.native.preserve(0, 0)?;
         s.valid = false;
         // Greedy anchors and the draft table follow the rewritten history.
@@ -215,9 +210,7 @@ impl Model {
                 s.image_prompt = None;
             }
         }
-        stream
-            .synchronize()
-            .map_err(|e| format!("restore drain: {e}"))?;
+        stream.synchronize().map_err(|e| format!("restore drain: {e}"))?;
         let native = &mut s.native;
         native.position = f.target;
         native.blocks = f.blocks;
@@ -255,10 +248,7 @@ impl Model {
         } else {
             self.reset(s);
         }
-        self.executor
-            .stream()
-            .synchronize()
-            .map_err(|e| format!("reset drain: {e}"))?;
+        self.executor.stream().synchronize().map_err(|e| format!("reset drain: {e}"))?;
         if !s.valid {
             return Err("Flash-Next session reset failed".into());
         }

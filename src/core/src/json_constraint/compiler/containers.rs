@@ -36,10 +36,8 @@ impl<'a> Compiler<'a> {
             if !ALLOWED.contains(&key.as_str()) && !annotation(key) && !self.ignore_unknown_keys {
                 return Err(invalid(&format!("unsupported keyword: {key}")));
             }
-            if matches!(
-                key.as_str(),
-                "title" | "description" | "$schema" | "$comment"
-            ) && !value.is_string()
+            if matches!(key.as_str(), "title" | "description" | "$schema" | "$comment")
+                && !value.is_string()
             {
                 return Err(invalid(&format!("{key} must be a string")));
             }
@@ -80,9 +78,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn count_value_strings(&mut self, value: &Value) -> Result<(), SchemaError> {
         match value {
             Value::String(text) => self.count_strings(text),
-            Value::Array(items) => items
-                .iter()
-                .try_for_each(|item| self.count_value_strings(item)),
+            Value::Array(items) => items.iter().try_for_each(|item| self.count_value_strings(item)),
             Value::Object(members) => members.iter().try_for_each(|(name, item)| {
                 self.count_strings(name)?;
                 self.count_value_strings(item)
@@ -157,9 +153,8 @@ impl<'a> Compiler<'a> {
                 // Like llama.cpp, each listed type contributes an
                 // alternative. Names are validated here so malformed arrays
                 // cannot grow the union beyond 7 types.
-                const NAMES: [&str; 7] = [
-                    "object", "array", "string", "integer", "number", "boolean", "null",
-                ];
+                const NAMES: [&str; 7] =
+                    ["object", "array", "string", "integer", "number", "boolean", "null"];
                 for value in items {
                     let Value::String(name) = value else {
                         return Err(invalid("type members must be strings"));
@@ -232,15 +227,9 @@ impl<'a> Compiler<'a> {
                 self.lexeme(JsonSchemaLexeme::number(schema, true)?)
             }
             "number"
-                if [
-                    "minimum",
-                    "maximum",
-                    "exclusiveMinimum",
-                    "exclusiveMaximum",
-                    "multipleOf",
-                ]
-                .iter()
-                .any(|key| schema.contains(key)) =>
+                if ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]
+                    .iter()
+                    .any(|key| schema.contains(key)) =>
             {
                 self.lexeme(JsonSchemaLexeme::number(schema, false)?)
             }
@@ -338,9 +327,7 @@ impl<'a> Compiler<'a> {
             return Err(invalid("invalid object properties or additionalProperties"));
         }
         if !closed && !self.open_objects && !self.open_response_objects {
-            return Err(invalid(
-                "objects require properties and additionalProperties: false",
-            ));
+            return Err(invalid("objects require properties and additionalProperties: false"));
         }
         // The root object of keyword arguments has no braces and `=` after
         // each name.
@@ -363,9 +350,7 @@ impl<'a> Compiler<'a> {
                     || !properties.contains(field.str())
                     || !required.insert(field.str())
                 {
-                    return Err(invalid(
-                        "required contains an unknown or duplicate property",
-                    ));
+                    return Err(invalid("required contains an unknown or duplicate property"));
                 }
             }
         }
@@ -384,11 +369,7 @@ impl<'a> Compiler<'a> {
             // extra, wrongly typed duplicate cannot overwrite a validated
             // field; it matches decoded Unicode, so escapes cannot bypass it.
             let key = if self.values.bare_keys {
-                let declared = properties
-                    .members()
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect();
+                let declared = properties.members().iter().map(|(name, _)| name.clone()).collect();
                 self.bare_key(&declared)?
             } else if properties.is_empty() {
                 self.key
@@ -419,9 +400,7 @@ impl<'a> Compiler<'a> {
                 required_at.push(members.len());
             }
             if keywords && !is_identifier(key) {
-                return Err(invalid(
-                    "property name cannot be written as a keyword argument",
-                ));
+                return Err(invalid("property name cannot be written as a keyword argument"));
             }
             let name = self.key_literal(key, keywords)?;
             let ws = if keywords { self.seq(vec![])? } else { self.ws };
@@ -445,11 +424,7 @@ impl<'a> Compiler<'a> {
         type Next = [u32; 2];
         let ws = self.ws;
         let step = |comma: usize, member: u32, next: u32| -> Sequence {
-            let mut sequence = if comma != 0 {
-                vec![ws, byte(b','), ws]
-            } else {
-                Vec::new()
-            };
+            let mut sequence = if comma != 0 { vec![ws, byte(b','), ws] } else { Vec::new() };
             sequence.extend([member, next]);
             sequence
         };
@@ -499,10 +474,8 @@ impl<'a> Compiler<'a> {
         // yet.
         let mut spine: Next = [0; 2];
         for comma in 0..2 {
-            spine[comma] = self.new_rule(vec![
-                vec![after[last + 1][comma]],
-                vec![some_early[0][comma]],
-            ])?;
+            spine[comma] =
+                self.new_rule(vec![vec![after[last + 1][comma]], vec![some_early[0][comma]]])?;
         }
         for i in (0..required_at.len()).rev() {
             // Optional members between the previous required member and this

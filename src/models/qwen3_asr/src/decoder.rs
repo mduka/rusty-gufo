@@ -22,9 +22,7 @@ fn launch(error: LaunchError) -> String {
 
 /// Buffers live as long as the model: exactly sized, outside the pool.
 fn alloc<T: DeviceCopy>(stream: &Stream, len: usize) -> Result<DeviceBuffer<T>, String> {
-    stream
-        .alloc_persistent(len)
-        .map_err(|e| format!("Qwen3-ASR text buffer: {e}"))
+    stream.alloc_persistent(len).map_err(|e| format!("Qwen3-ASR text buffer: {e}"))
 }
 
 pub fn is_stop_token(token: u32) -> bool {
@@ -125,10 +123,8 @@ impl TextDecoder {
         columns: usize,
     ) -> Result<(), String> {
         if batch == 1 && projections.len() <= 3 {
-            let rows: Option<Vec<u32>> = projections
-                .iter()
-                .map(|p| u32::try_from(p.rows).ok())
-                .collect();
+            let rows: Option<Vec<u32>> =
+                projections.iter().map(|p| u32::try_from(p.rows).ok()).collect();
             if let Some(rows) = rows {
                 let mut it = projections.iter_mut();
                 let first = it.next().ok_or("empty projection batch")?;
@@ -158,15 +154,8 @@ impl TextDecoder {
                 // Fallback for a geometry the fused kernel declines.
                 k::bf16_to_f32(stream, input, gemv_input.as_mut_slice(), columns)
                     .map_err(launch)?;
-                k::row_gemv(
-                    stream,
-                    p.weights,
-                    gemv_input.as_slice(),
-                    p.output,
-                    p.rows,
-                    columns,
-                )
-                .map_err(launch)?;
+                k::row_gemv(stream, p.weights, gemv_input.as_slice(), p.output, p.rows, columns)
+                    .map_err(launch)?;
                 continue;
             }
             projector
@@ -483,10 +472,7 @@ impl TextDecoder {
                 tokens,
                 ffn,
             )?;
-            let next_norm = w
-                .layers
-                .get(index + 1)
-                .map_or(&w.final_norm, |next| &next.input_norm);
+            let next_norm = w.layers.get(index + 1).map_or(&w.final_norm, |next| &next.input_norm);
             k::residual_add_rms_norm(
                 stream,
                 self.hidden.as_mut_slice(),
@@ -530,8 +516,6 @@ impl TextDecoder {
 
 fn download(stream: &Stream, source: DeviceSlice<'_, f32>) -> Result<Vec<f32>, String> {
     let mut values = vec![0.0; source.len()];
-    stream
-        .download(source, &mut values)
-        .map_err(|e| format!("Qwen3-ASR trace download: {e}"))?;
+    stream.download(source, &mut values).map_err(|e| format!("Qwen3-ASR trace download: {e}"))?;
     Ok(values)
 }

@@ -107,10 +107,7 @@ pub struct HttpServices {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn send_all(stream: &mut TcpStream, data: &[u8]) -> bool {
@@ -175,14 +172,9 @@ fn watch_shutdown_signals(
 /// Whether the client closed its side: a readable socket with nothing to
 /// peek, or an error or hang-up (a non-blocking check).
 fn is_peer_disconnected(stream: &TcpStream) -> bool {
-    let mut descriptor = [PollFd::new(
-        stream,
-        PollFlags::IN | PollFlags::ERR | PollFlags::HUP | PollFlags::RDHUP,
-    )];
-    let zero = rustix::event::Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
+    let mut descriptor =
+        [PollFd::new(stream, PollFlags::IN | PollFlags::ERR | PollFlags::HUP | PollFlags::RDHUP)];
+    let zero = rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 };
     match rustix::event::poll(&mut descriptor, Some(&zero)) {
         Ok(ready) if ready > 0 => {}
         _ => return false,
@@ -328,10 +320,7 @@ fn ok(value: &Value) -> HttpResponse {
 fn err(status: u16, reason: &str, message: &str, kind: &str, code: &str) -> HttpResponse {
     let body = Value::object().with(
         "error",
-        Value::object()
-            .with("message", message)
-            .with("type", kind)
-            .with("code", code),
+        Value::object().with("message", message).with("type", kind).with("code", code),
     );
     HttpResponse::new(status, reason, dump(&body))
 }
@@ -345,19 +334,13 @@ fn usage_json(result: &GenerationResult) -> Value {
     Value::object()
         .with("prompt_tokens", result.prompt_tokens)
         .with("completion_tokens", result.completion_tokens)
-        .with(
-            "total_tokens",
-            result.prompt_tokens + result.completion_tokens,
-        )
+        .with("total_tokens", result.prompt_tokens + result.completion_tokens)
         .with(
             "prompt_tokens_details",
             Value::object().with("cached_tokens", result.cached_prompt_tokens),
         )
         .with("cached_tokens", result.cached_prompt_tokens)
-        .with(
-            "prompt_tokens_per_second",
-            prefill_tokens_per_second(result),
-        )
+        .with("prompt_tokens_per_second", prefill_tokens_per_second(result))
         .with("completion_tokens_per_second", predicted_per_second)
         .with("draft_tokens", result.draft_tokens)
         .with("draft_tokens_accepted", result.draft_accepted_tokens)
@@ -365,9 +348,7 @@ fn usage_json(result: &GenerationResult) -> Value {
 
 fn with_timing(mut response: HttpResponse, result: &GenerationResult) -> HttpResponse {
     record_server_metrics(result);
-    response
-        .headers
-        .push(("Server-Timing".into(), server_timing(result)));
+    response.headers.push(("Server-Timing".into(), server_timing(result)));
     response.log_details = generation_log_details(result);
     response
 }
@@ -425,26 +406,19 @@ struct Shared {
 /// observation runs the hook. Health, readiness and generation answer 503
 /// with its code from then on.
 fn fatal_failure(shared: &Shared) -> Option<GenerationErrorCode> {
-    let code = shared
-        .backend
-        .as_ref()
-        .and_then(|b| b.fatal_failure())
-        .or_else(|| {
-            let embeddings = shared.services.embeddings.as_ref();
-            let images = shared.services.images.as_ref();
-            (embeddings.is_some_and(|e| e.device_lost()) || images.is_some_and(|i| i.device_lost()))
-                .then_some(GenerationErrorCode::DeviceLost)
-        })?;
+    let code = shared.backend.as_ref().and_then(|b| b.fatal_failure()).or_else(|| {
+        let embeddings = shared.services.embeddings.as_ref();
+        let images = shared.services.images.as_ref();
+        (embeddings.is_some_and(|e| e.device_lost()) || images.is_some_and(|i| i.device_lost()))
+            .then_some(GenerationErrorCode::DeviceLost)
+    })?;
     if !shared.fatal_failure_reported.swap(true, Ordering::AcqRel)
         && let Some(hook) = shared.fatal_failure_hook.get()
         && catch_unwind(AssertUnwindSafe(|| hook(code))).is_err()
     {
         logging::error(
             "server",
-            &format!(
-                "event=fatal_failure_hook_failed code={}",
-                code.stable_code()
-            ),
+            &format!("event=fatal_failure_hook_failed code={}", code.stable_code()),
         );
     }
     Some(code)
@@ -456,10 +430,7 @@ fn fatal_failure_response(code: GenerationErrorCode) -> HttpResponse {
     let body = Value::object().with("status", code.stable_code()).with(
         "error",
         Value::object()
-            .with(
-                "message",
-                code.restart_message().unwrap_or("restart required"),
-            )
+            .with("message", code.restart_message().unwrap_or("restart required"))
             .with("type", "server_error")
             .with("code", code.stable_code()),
     );
@@ -525,11 +496,11 @@ impl HttpServer {
     }
 
     pub fn add(&self, method: &str, path: &str, handler: Handler) {
-        self.shared
-            .routes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((method.into(), path.into(), handler));
+        self.shared.routes.write().unwrap_or_else(|e| e.into_inner()).push((
+            method.into(),
+            path.into(),
+            handler,
+        ));
     }
 
     fn add_fn(
@@ -548,11 +519,7 @@ impl HttpServer {
         // OpenAI
         self.add_fn("POST", "/v1/completions", openai_completions);
         self.add_fn("POST", "/v1/chat/completions", handle_openai_chat);
-        self.add_fn(
-            "POST",
-            "/v1/chat/completions/input_tokens",
-            handle_openai_chat_input_tokens,
-        );
+        self.add_fn("POST", "/v1/chat/completions/input_tokens", handle_openai_chat_input_tokens);
         let semantics = Semantics {
             compat: self.shared.options.api_compat,
             target: self.shared.options.responses_reasoning_target,
@@ -630,9 +597,7 @@ impl HttpServer {
             }
             step => format!("{step} failed"),
         })?;
-        let bound = listener
-            .local_addr()
-            .map_err(|_| "getsockname() failed".to_owned())?;
+        let bound = listener.local_addr().map_err(|_| "getsockname() failed".to_owned())?;
         self.port.store(bound.port(), Ordering::Release);
         self.listener
             .set(listener)
@@ -654,20 +619,14 @@ impl HttpServer {
         };
         let signal = Arc::new(AtomicUsize::new(0));
         if handle_signals && let Err(error) = watch_shutdown_signals(listener, &signal) {
-            logging::error(
-                "server",
-                &format!("event=signal_setup_failed error=\"{error}\""),
-            );
+            logging::error("server", &format!("event=signal_setup_failed error=\"{error}\""));
             return;
         }
         // Polled even without signal handling, so a lost device is seen while
         // a request worker blocks writing to a slow client; non-blocking, so
         // a connection that vanishes between poll and accept cannot block.
         if let Err(error) = listener.set_nonblocking(true) {
-            logging::error(
-                "server",
-                &format!("event=listener_setup_failed error=\"{error}\""),
-            );
+            logging::error("server", &format!("event=listener_setup_failed error=\"{error}\""));
             return;
         }
         let options = &self.shared.options;
@@ -677,11 +636,7 @@ impl HttpServer {
                 "event=listening address=http://{}:{} auth={} max_connections={} max_body_bytes={}",
                 url_host(&self.host),
                 self.port(),
-                if options.api_key.is_empty() {
-                    "off"
-                } else {
-                    "bearer"
-                },
+                if options.api_key.is_empty() { "off" } else { "bearer" },
                 options.max_connections,
                 options.max_request_body_bytes
             ),
@@ -691,19 +646,13 @@ impl HttpServer {
             if handle_signals {
                 let received = signal.load(Ordering::Relaxed);
                 if received != 0 {
-                    logging::info(
-                        "server",
-                        &format!("event=shutdown_requested signal={received}"),
-                    );
+                    logging::info("server", &format!("event=shutdown_requested signal={received}"));
                     self.stop();
                     break;
                 }
             }
             let mut descriptor = [PollFd::new(listener, PollFlags::IN)];
-            let tick = rustix::event::Timespec {
-                tv_sec: 0,
-                tv_nsec: 100_000_000,
-            };
+            let tick = rustix::event::Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
             if !matches!(rustix::event::poll(&mut descriptor, Some(&tick)), Ok(ready) if ready > 0)
             {
                 continue;
@@ -733,10 +682,8 @@ impl HttpServer {
             .iter()
             .filter(|existing| !existing.state.response_sent.load(Ordering::Acquire))
             .count();
-        let parked = workers
-            .iter()
-            .filter(|existing| existing.state.parked.load(Ordering::Acquire))
-            .count();
+        let parked =
+            workers.iter().filter(|existing| existing.state.parked.load(Ordering::Acquire)).count();
         let limit = self.shared.options.max_connections;
         let overloaded = self.shared.stopped.load(Ordering::Acquire) || serving >= limit;
         // Parked keep-alive connections are bounded by the same limit, but
@@ -757,11 +704,7 @@ impl HttpServer {
                 }
             }
         }
-        let clone = if overloaded {
-            None
-        } else {
-            stream.try_clone().ok()
-        };
+        let clone = if overloaded { None } else { stream.try_clone().ok() };
         let Some(clone) = clone else {
             drop(workers);
             let response = err(
@@ -782,27 +725,20 @@ impl HttpServer {
         let thread_handle = handle.clone();
         let thread_state = state.clone();
         let thread_done = done.clone();
-        let spawned = std::thread::Builder::new()
-            .name("gufo-http".into())
-            .spawn(move || {
-                handle_connection(&shared, stream, &thread_state);
-                // Under the workers lock, as the listener reads the stream
-                // there to evict a parked connection.
-                {
-                    let _workers = lock(&shared.workers);
-                    thread_state.parked.store(false, Ordering::Release);
-                    lock(&thread_handle).take();
-                }
-                thread_state.response_sent.store(true, Ordering::Release);
-                thread_done.store(true, Ordering::Release);
-            });
+        let spawned = std::thread::Builder::new().name("gufo-http".into()).spawn(move || {
+            handle_connection(&shared, stream, &thread_state);
+            // Under the workers lock, as the listener reads the stream
+            // there to evict a parked connection.
+            {
+                let _workers = lock(&shared.workers);
+                thread_state.parked.store(false, Ordering::Release);
+                lock(&thread_handle).take();
+            }
+            thread_state.response_sent.store(true, Ordering::Release);
+            thread_done.store(true, Ordering::Release);
+        });
         if let Ok(thread) = spawned {
-            workers.push(Worker {
-                stream: handle,
-                state,
-                done,
-                thread,
-            });
+            workers.push(Worker { stream: handle, state, done, thread });
         }
     }
 
@@ -892,30 +828,19 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
             || embeddings_ready
             || services.images.is_some())
         {
-            return Ok(service_unavailable(
-                "model service is not ready",
-                "not_ready",
-            ));
+            return Ok(service_unavailable("model service is not ready", "not_ready"));
         }
-        let model = match (
-            &shared.backend,
-            &services.asr,
-            &services.tts,
-            &services.images,
-        ) {
+        let model = match (&shared.backend, &services.asr, &services.tts, &services.images) {
             (Some(backend), _, _, _) if backend_ready => backend.model_id(),
             (_, Some(asr), _, _) if asr_ready => asr.model_id(),
             (_, _, Some(tts), _) if tts_ready => tts.model_id(),
-            _ if embeddings_ready => services
-                .embeddings
-                .as_ref()
-                .map_or_else(String::new, |e| e.model_id()),
+            _ if embeddings_ready => {
+                services.embeddings.as_ref().map_or_else(String::new, |e| e.model_id())
+            }
             (_, _, _, Some(images)) => images.model_id().to_owned(),
             _ => "minimax-h3".to_owned(),
         };
-        return Ok(ok(&Value::object()
-            .with("status", "ready")
-            .with("model", model)));
+        return Ok(ok(&Value::object().with("status", "ready").with("model", model)));
     }
     if method == "GET" && matches!(path, "/v1/models" | "/models") {
         return Ok(list_models(shared.backend.as_ref(), services));
@@ -939,19 +864,13 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
     if path == "/v1/audio/speech/stream" {
         return match services.tts.as_ref().filter(|t| t.ready()) {
             Some(tts) => handle_tts_websocket(request, tts),
-            None => Ok(service_unavailable(
-                "TTS is not configured",
-                "tts_service_unavailable",
-            )),
+            None => Ok(service_unavailable("TTS is not configured", "tts_service_unavailable")),
         };
     }
     if path == "/v1/realtime" {
         return match services.asr.as_ref().filter(|a| a.ready()) {
             Some(asr) => handle_asr_websocket(request, asr),
-            None => Ok(service_unavailable(
-                "ASR is not configured",
-                "asr_service_unavailable",
-            )),
+            None => Ok(service_unavailable("ASR is not configured", "asr_service_unavailable")),
         };
     }
     if is_video_api_path(path) {
@@ -1021,13 +940,7 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
             return handler(request, backend);
         }
     }
-    Ok(err(
-        404,
-        "Not Found",
-        "no route for this path",
-        "invalid_request_error",
-        "not_found",
-    ))
+    Ok(err(404, "Not Found", "no route for this path", "invalid_request_error", "not_found"))
 }
 
 /// A listening socket on `address` (backlog 16), or the step that failed.
@@ -1046,11 +959,7 @@ impl std::fmt::Display for ListenError {
 fn bind_listener(address: &SocketAddr) -> std::result::Result<TcpListener, ListenError> {
     use rustix::net::{AddressFamily, SocketType};
     let failed = |step| move |errno| ListenError { step, errno };
-    let family = if address.is_ipv6() {
-        AddressFamily::INET6
-    } else {
-        AddressFamily::INET
-    };
+    let family = if address.is_ipv6() { AddressFamily::INET6 } else { AddressFamily::INET };
     let socket =
         rustix::net::socket(family, SocketType::STREAM, None).map_err(failed("socket()"))?;
     // A restart binds through TIME_WAIT; a port another socket listens on

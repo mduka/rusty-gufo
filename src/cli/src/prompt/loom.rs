@@ -58,10 +58,7 @@ pub(crate) fn load_backend(model: &str, vision_model: &str, start: Instant) -> O
     })();
     match loaded {
         Ok(backend) => {
-            eprintln!(
-                "Model loaded in {} s",
-                cpp_double(start.elapsed().as_secs_f64())
-            );
+            eprintln!("Model loaded in {} s", cpp_double(start.elapsed().as_secs_f64()));
             Some(backend)
         }
         Err(error) => {
@@ -111,9 +108,7 @@ fn print(piece: &TokenPiece<'_>) -> bool {
 /// Splits `<open>reasoning<close>answer` with the request's own
 /// delimiters, as the server's parsers do (`SplitReasoning`).
 fn split_reasoning(text: &str, markup: &ReasoningMarkup) -> (String, String) {
-    let close = (!markup.end.is_empty())
-        .then(|| text.rfind(markup.end))
-        .flatten();
+    let close = (!markup.end.is_empty()).then(|| text.rfind(markup.end)).flatten();
     let Some(close) = close else {
         return (String::new(), text.to_owned());
     };
@@ -123,9 +118,8 @@ fn split_reasoning(text: &str, markup: &ReasoningMarkup) -> (String, String) {
         .filter(|&open| open <= close)
         .map_or(0, |open| open + markup.start.len());
     let thought = text.get(open..close).unwrap_or_default().to_owned();
-    let content = text[close + markup.end.len()..]
-        .trim_start_matches([' ', '\t', '\r', '\n'])
-        .to_owned();
+    let content =
+        text[close + markup.end.len()..].trim_start_matches([' ', '\t', '\r', '\n']).to_owned();
     (thought, content)
 }
 
@@ -136,23 +130,13 @@ pub(super) fn run_prompt(options: &PromptOptions, start: Instant) -> ExitCode {
     let result = if options.use_chat_template {
         let mut request = ChatRequest::default();
         if !options.system_prompt.is_empty() {
-            request.messages.push(ChatMessage::new(
-                ChatRole::System,
-                options.system_prompt.as_str(),
-            ));
+            request
+                .messages
+                .push(ChatMessage::new(ChatRole::System, options.system_prompt.as_str()));
         }
-        request.messages.push(ChatMessage::new(
-            ChatRole::User,
-            options.prompt_text.as_str(),
-        ));
+        request.messages.push(ChatMessage::new(ChatRole::User, options.prompt_text.as_str()));
         request.reasoning.enabled = thinking(options);
-        backend.chat(
-            &request,
-            options.max_tokens,
-            &options.sampling,
-            None,
-            Some(&mut print),
-        )
+        backend.chat(&request, options.max_tokens, &options.sampling, None, Some(&mut print))
     } else {
         backend.complete(
             &options.prompt_text,
@@ -188,10 +172,7 @@ pub(super) fn run_chat(options: &PromptOptions, start: Instant) -> ExitCode {
     let mut request = ChatRequest::default();
     request.reasoning.enabled = thinking(options);
     if !options.system_prompt.is_empty() {
-        request.messages.push(ChatMessage::new(
-            ChatRole::System,
-            options.system_prompt.as_str(),
-        ));
+        request.messages.push(ChatMessage::new(ChatRole::System, options.system_prompt.as_str()));
     }
     let markup = backend.scheduler().runner().reasoning_markup();
     let stdin = std::io::stdin();
@@ -208,9 +189,7 @@ pub(super) fn run_chat(options: &PromptOptions, start: Instant) -> ExitCode {
         if line.is_empty() {
             continue;
         }
-        request
-            .messages
-            .push(ChatMessage::new(ChatRole::User, line));
+        request.messages.push(ChatMessage::new(ChatRole::User, line));
         let result = match backend.chat(
             &request,
             options.max_tokens,
@@ -225,10 +204,9 @@ pub(super) fn run_chat(options: &PromptOptions, start: Instant) -> ExitCode {
             }
         };
         let (thought, content) = split_reasoning(&String::from_utf8_lossy(&result.text), &markup);
-        request.messages.push(ChatMessage {
-            thought,
-            ..ChatMessage::new(ChatRole::Assistant, content)
-        });
+        request
+            .messages
+            .push(ChatMessage { thought, ..ChatMessage::new(ChatRole::Assistant, content) });
         println!();
         if options.verbose {
             print_stats(&result);
@@ -248,13 +226,7 @@ mod tests {
             split_reasoning("<think>a</think>\n\nb", &markup),
             ("a".to_owned(), "b".to_owned())
         );
-        assert_eq!(
-            split_reasoning("a</think> b", &markup),
-            ("a".to_owned(), "b".to_owned())
-        );
-        assert_eq!(
-            split_reasoning("plain", &markup),
-            (String::new(), "plain".to_owned())
-        );
+        assert_eq!(split_reasoning("a</think> b", &markup), ("a".to_owned(), "b".to_owned()));
+        assert_eq!(split_reasoning("plain", &markup), (String::new(), "plain".to_owned()));
     }
 }

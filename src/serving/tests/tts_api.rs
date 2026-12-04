@@ -58,9 +58,7 @@ fn service_with(fake: &Fake, options: TtsServiceOptions) -> Arc<TtsService> {
     let fake = fake.clone();
     Arc::new(TtsService::new(TtsServiceOptions {
         validate_model: false,
-        runner: Some(Box::new(move |request, on_audio, _cancelled| {
-            run(&fake, request, on_audio)
-        })),
+        runner: Some(Box::new(move |request, on_audio, _cancelled| run(&fake, request, on_audio))),
         ..options
     }))
 }
@@ -77,13 +75,7 @@ fn make_service(fake: &Fake) -> Arc<TtsService> {
 }
 
 fn make_variant_service(fake: &Fake, variant: ModelVariant) -> Arc<TtsService> {
-    service_with(
-        fake,
-        TtsServiceOptions {
-            variant,
-            ..TtsServiceOptions::default()
-        },
-    )
+    service_with(fake, TtsServiceOptions { variant, ..TtsServiceOptions::default() })
 }
 
 fn send(service: &Arc<TtsService>, method: &str, path: &str, body: &str) -> HttpResponse {
@@ -104,10 +96,7 @@ fn speech(service: &Arc<TtsService>, body: &str) -> HttpResponse {
 }
 
 fn has_header(response: &HttpResponse, name: &str, value: &str) -> bool {
-    response
-        .headers
-        .iter()
-        .any(|(n, v)| n == name && v == value)
+    response.headers.iter().any(|(n, v)| n == name && v == value)
 }
 
 fn body_text(response: &HttpResponse) -> String {
@@ -124,9 +113,7 @@ fn consume(response: HttpResponse) -> (Vec<u8>, String) {
         true
     })
     .expect("stream");
-    let code = log
-        .map(|log| log.lock().expect("log").error_code.clone())
-        .unwrap_or_default();
+    let code = log.map(|log| log.lock().expect("log").error_code.clone()).unwrap_or_default();
     (output, code)
 }
 
@@ -152,14 +139,8 @@ fn speech_reaches_the_model_contract() {
             && &response.body[8..16] == b"WAVEfmt ",
         "response is a mono PCM16 WAV"
     );
-    assert!(
-        has_header(&response, "Content-Type", "audio/wav"),
-        "WAV content type is explicit"
-    );
-    assert!(
-        has_header(&response, "X-Gufo-Codec-Steps", "2"),
-        "codec step count is exposed"
-    );
+    assert!(has_header(&response, "Content-Type", "audio/wav"), "WAV content type is explicit");
+    assert!(has_header(&response, "X-Gufo-Codec-Steps", "2"), "codec step count is exposed");
     {
         let fake = fake.lock().expect("fake");
         let latest = &fake.latest;
@@ -234,11 +215,7 @@ fn sampling_controls_reach_both_distributions() {
             "invalid sampling rejected: {field}"
         );
     }
-    assert_eq!(
-        fake.lock().expect("fake").calls,
-        1,
-        "invalid sampling never invokes inference"
-    );
+    assert_eq!(fake.lock().expect("fake").calls, 1, "invalid sampling never invokes inference");
 }
 
 #[test]
@@ -315,10 +292,7 @@ fn streaming_pcm_and_sse() {
         let mut actual = take_speech_segments(&mut pending, "sentence", false);
         pending.push_str(&text[split..]);
         actual.extend(take_speech_segments(&mut pending, "sentence", true));
-        assert_eq!(
-            actual, expected,
-            "text splitting is independent of packet boundaries"
-        );
+        assert_eq!(actual, expected, "text splitting is independent of packet boundaries");
     }
 }
 
@@ -335,29 +309,22 @@ fn queued_cancellation() {
                 calls.fetch_add(1, Ordering::SeqCst);
                 entered.release();
                 release.acquire();
-                Ok(SynthesisResult {
-                    sample_rate: 24000,
-                    ..SynthesisResult::default()
-                })
+                Ok(SynthesisResult { sample_rate: 24000, ..SynthesisResult::default() })
             })),
             ..TtsServiceOptions::default()
         })
     };
     let cancel = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let active = scope.spawn(|| {
-            service
-                .synthesize(&SynthesisRequest::default(), None, &|| false)
-                .is_ok()
-        });
+        let active = scope
+            .spawn(|| service.synthesize(&SynthesisRequest::default(), None, &|| false).is_ok());
         entered.acquire();
         let (sender, receiver) = mpsc::channel();
         let cancel = &cancel;
         let service = &service;
         scope.spawn(move || {
-            let outcome = service.synthesize(&SynthesisRequest::default(), None, &|| {
-                cancel.load(Ordering::SeqCst)
-            });
+            let outcome = service
+                .synthesize(&SynthesisRequest::default(), None, &|| cancel.load(Ordering::SeqCst));
             let _ = sender.send(outcome.is_err());
         });
         cancel.store(true, Ordering::SeqCst);
@@ -391,11 +358,7 @@ fn validation_and_voices() {
         "voice discovery lists configured CustomVoice speakers"
     );
     assert_eq!(
-        speech(
-            &service,
-            r#"{"model":"qwen3-tts","input":"x","voice":"unknown"}"#
-        )
-        .status,
+        speech(&service, r#"{"model":"qwen3-tts","input":"x","voice":"unknown"}"#).status,
         400,
         "unknown voice fails closed"
     );
@@ -409,25 +372,14 @@ fn validation_and_voices() {
         "unsupported format fails closed"
     );
     assert_eq!(
-        speech(
-            &service,
-            r#"{"model":"qwen3-tts","input":"x","voice":"vivian","seed":1.5}"#
-        )
-        .status,
+        speech(&service, r#"{"model":"qwen3-tts","input":"x","voice":"vivian","seed":1.5}"#).status,
         400,
         "fractional seed fails closed"
     );
-    assert_eq!(
-        fake.lock().expect("fake").calls,
-        0,
-        "invalid requests never invoke inference"
-    );
+    assert_eq!(fake.lock().expect("fake").calls, 0, "invalid requests never invoke inference");
     assert!(
-        speech(
-            &service,
-            r#"{"model":"qwen3-tts","input":"x","voice":"vivian","typo":true}"#
-        )
-        .status
+        speech(&service, r#"{"model":"qwen3-tts","input":"x","voice":"vivian","typo":true}"#)
+            .status
             == 200
             && fake.lock().expect("fake").calls == 1,
         "unknown fields are ignored"
@@ -550,10 +502,7 @@ fn invalid_waveform() {
             })),
             ..TtsServiceOptions::default()
         }));
-        let wav = speech(
-            &service,
-            r#"{"model":"qwen3-tts","input":"x","voice":"vivian"}"#,
-        );
+        let wav = speech(&service, r#"{"model":"qwen3-tts","input":"x","voice":"vivian"}"#);
         assert!(
             wav.status == 500 && body_text(&wav).contains("invalid_audio"),
             "nonfinite WAV samples fail before conversion"
@@ -565,10 +514,7 @@ fn invalid_waveform() {
                     r#"{{"model":"qwen3-tts","input":"x","voice":"vivian","response_format":"pcm","stream_format":"{format}"}}"#
                 ),
             ));
-            assert_eq!(
-                code, "invalid_audio",
-                "nonfinite streaming samples report invalid audio"
-            );
+            assert_eq!(code, "invalid_audio", "nonfinite streaming samples report invalid audio");
             let body = String::from_utf8_lossy(&body);
             assert!(
                 !body.contains("speech.audio.delta")
@@ -602,10 +548,7 @@ fn the_runtime_is_created_after_validation() {
         runtime_factory: Some(Box::new(|_, _, _| panic!("created before validation"))),
         ..TtsServiceOptions::default()
     });
-    assert_eq!(
-        service.initialization_error(),
-        "Qwen3-TTS service requires a supported 1.7B model"
-    );
+    assert_eq!(service.initialization_error(), "Qwen3-TTS service requires a supported 1.7B model");
 }
 
 /// Gufo #984's `TestConditioningCapabilities`: a runtime declares what
@@ -615,11 +558,7 @@ fn conditioning_capabilities() {
     const REFERENCE_WAV: &str =
         "UklGRiwAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQgAAAAAAOgDGPwAAA==";
     let preset = |samples: Vec<f32>, text: &str, language: &str| TtsVoicePreset {
-        reference_audio: AudioBuffer {
-            sample_rate: 24000,
-            channels: 1,
-            samples,
-        },
+        reference_audio: AudioBuffer { sample_rate: 24000, channels: 1, samples },
         reference_text: text.into(),
         speaker_embedding_only: false,
         language: language.into(),
@@ -635,10 +574,7 @@ fn conditioning_capabilities() {
                 ..TtsServiceOptions::default()
             },
         );
-        assert!(
-            !rejected.ready(),
-            "startup rejects voice presets when reference_presets is false"
-        );
+        assert!(!rejected.ready(), "startup rejects voice presets when reference_presets is false");
     }
     let capabilities =
         |unconditioned, default_voice: &str, reference_audio| ConditioningCapabilities {
@@ -661,10 +597,7 @@ fn conditioning_capabilities() {
                 ..TtsServiceOptions::default()
             },
         );
-        assert!(
-            !invalid.ready(),
-            "contradictory conditioning capabilities rejected at startup"
-        );
+        assert!(!invalid.ready(), "contradictory conditioning capabilities rejected at startup");
     }
 
     let hybrid = service_with(
@@ -689,17 +622,12 @@ fn conditioning_capabilities() {
             ..TtsServiceOptions::default()
         },
     );
-    assert!(
-        hybrid.ready(),
-        "hybrid conditioning service with presets is ready"
-    );
+    assert!(hybrid.ready(), "hybrid conditioning service with presets is ready");
     let latest = || fake.lock().expect("fake").latest.clone();
     let calls = || fake.lock().expect("fake").calls;
 
-    let unconditioned = speech(
-        &hybrid,
-        r#"{"model":"fish-drama-3","input":"Unconditioned hello."}"#,
-    );
+    let unconditioned =
+        speech(&hybrid, r#"{"model":"fish-drama-3","input":"Unconditioned hello."}"#);
     let request = latest();
     assert!(
         unconditioned.status == 200
@@ -724,10 +652,8 @@ fn conditioning_capabilities() {
             && request.reference_text == "Reference phrase.",
         "hybrid runner accepts explicit per-request reference cloning"
     );
-    let with_preset = speech(
-        &hybrid,
-        r#"{"model":"fish-drama-3","input":"Preset hello.","voice":"aaa_preset"}"#,
-    );
+    let with_preset =
+        speech(&hybrid, r#"{"model":"fish-drama-3","input":"Preset hello.","voice":"aaa_preset"}"#);
     let request = latest();
     assert!(
         with_preset.status == 200
@@ -780,10 +706,7 @@ fn sample_rate_and_duration() {
             runner: Some(Box::new(|_, _, _| Ok(SynthesisResult::default()))),
             ..TtsServiceOptions::default()
         });
-        assert!(
-            !invalid.ready(),
-            "invalid output sample rate rejected at startup"
-        );
+        assert!(!invalid.ready(), "invalid output sample rate rejected at startup");
         assert!(
             invalid
                 .synthesize(&SynthesisRequest::default(), None, &|| false)
@@ -827,10 +750,8 @@ fn sample_rate_and_duration() {
     for (rate, half_second) in [(24_000u32, 12_000usize), (44_100, 22_050)] {
         let service = service_at(rate, rate, half_second);
         assert!(service.ready() && service.sample_rate() == rate);
-        let wav = speech(
-            &service,
-            r#"{"model":"test-tts","input":"half second","voice":"default"}"#,
-        );
+        let wav =
+            speech(&service, r#"{"model":"test-tts","input":"half second","voice":"default"}"#);
         assert!(
             wav.status == 200 && wav.log_details.contains("audio_ms=500"),
             "buffered WAV duration uses the exact sample rate"
@@ -850,10 +771,7 @@ fn sample_rate_and_duration() {
     }
 
     let mismatched = service_at(44_100, 24_000, 2);
-    let wav = speech(
-        &mismatched,
-        r#"{"model":"test-tts","input":"x","voice":"default"}"#,
-    );
+    let wav = speech(&mismatched, r#"{"model":"test-tts","input":"x","voice":"default"}"#);
     assert!(
         wav.status == 500 && body_text(&wav).contains("invalid_audio"),
         "a mismatched result sample rate fails closed for buffered WAV"

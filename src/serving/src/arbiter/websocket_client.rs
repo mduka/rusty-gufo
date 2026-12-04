@@ -47,20 +47,14 @@ impl WebSocketClient {
         let mut stream = TcpStream::connect_timeout(&target, Duration::from_secs(2))
             .map_err(|e| format!("{address}: {e}"))?;
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .map_err(|e| e.to_string())?;
+        stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(Duration::from_millis(200))).map_err(|e| e.to_string())?;
         let key = encode_audio_base64(&random_bytes::<16>());
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\n\
              Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| format!("{address}: {e}"))?;
+        stream.write_all(request.as_bytes()).map_err(|e| format!("{address}: {e}"))?;
         // The response head; anything after it already belongs to frames.
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut received = Vec::new();
@@ -83,9 +77,7 @@ impl WebSocketClient {
         let mut lines = head.split("\r\n");
         let status = lines.next().unwrap_or_default();
         if status.split(' ').nth(1) != Some("101") {
-            return Err(format!(
-                "{address}: the arbiter refused the WebSocket: {status}"
-            ));
+            return Err(format!("{address}: the arbiter refused the WebSocket: {status}"));
         }
         let expected = accept_key(&key);
         let accepted = lines.any(|line| {
@@ -96,13 +88,8 @@ impl WebSocketClient {
         if !accepted {
             return Err(format!("{address}: invalid Sec-WebSocket-Accept"));
         }
-        stream
-            .set_read_timeout(Some(poll))
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            stream,
-            buffer: received[end + 4..].to_vec(),
-        })
+        stream.set_read_timeout(Some(poll)).map_err(|e| e.to_string())?;
+        Ok(Self { stream, buffer: received[end + 4..].to_vec() })
     }
 
     pub(super) fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -156,13 +143,7 @@ impl WebSocketClient {
     /// frames are handled here.
     fn parse(&mut self) -> Result<Option<String>, String> {
         loop {
-            let Some(Frame {
-                last,
-                opcode,
-                payload,
-                used,
-            }) = frame(&self.buffer)?
-            else {
+            let Some(Frame { last, opcode, payload, used }) = frame(&self.buffer)? else {
                 return Ok(None);
             };
             self.buffer.drain(..used);
@@ -174,9 +155,7 @@ impl WebSocketClient {
                 }
                 8 => {
                     let _ = self.send(8, &payload);
-                    let code = payload
-                        .get(..2)
-                        .map_or(1005, |c| u16::from_be_bytes([c[0], c[1]]));
+                    let code = payload.get(..2).map_or(1005, |c| u16::from_be_bytes([c[0], c[1]]));
                     return Err(format!("the arbiter closed the connection ({code})"));
                 }
                 9 => self.send(10, &payload)?,
@@ -209,10 +188,7 @@ fn frame(bytes: &[u8]) -> Result<Option<Frame>, String> {
         127 if bytes.len() >= 10 => {
             let mut length = [0u8; 8];
             length.copy_from_slice(&bytes[2..10]);
-            (
-                usize::try_from(u64::from_be_bytes(length)).unwrap_or(usize::MAX),
-                10,
-            )
+            (usize::try_from(u64::from_be_bytes(length)).unwrap_or(usize::MAX), 10)
         }
         126 | 127 => return Ok(None),
         length => (usize::from(length), 2),
@@ -237,10 +213,7 @@ mod tests {
 
     #[test]
     fn the_accept_key_matches_the_rfc_example() {
-        assert_eq!(
-            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
-            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-        );
+        assert_eq!(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     }
 
     #[test]
@@ -249,19 +222,11 @@ mod tests {
         assert_eq!(frame(&[0x81, 3, b'a', b'b']).unwrap(), None);
         assert_eq!(
             frame(&[0x81, 3, b'a', b'b', b'c', 0x89]).unwrap(),
-            Some(Frame {
-                last: true,
-                opcode: 1,
-                payload: b"abc".to_vec(),
-                used: 5
-            })
+            Some(Frame { last: true, opcode: 1, payload: b"abc".to_vec(), used: 5 })
         );
         let mut long = vec![0x81, 126, 0x01, 0x00];
         long.extend(std::iter::repeat_n(b'x', 256));
         assert_eq!(frame(&long).unwrap().unwrap().payload.len(), 256);
-        assert!(
-            frame(&[0x81, 0x83, 0, 0, 0, 0, b'a', b'b', b'c']).is_err(),
-            "masked"
-        );
+        assert!(frame(&[0x81, 0x83, 0, 0, 0, 0, b'a', b'b', b'c']).is_err(), "masked");
     }
 }

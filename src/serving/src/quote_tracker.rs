@@ -35,11 +35,8 @@ impl QuoteTracker {
     /// the end of `</think>` starts a fresh quote scope).
     pub fn reset(&mut self, text: &str, origin: usize) {
         let origin = origin.min(text.len());
-        *self = Self {
-            text: vec![b' '; origin],
-            bytes_scanned: self.bytes_scanned,
-            ..Self::default()
-        };
+        *self =
+            Self { text: vec![b' '; origin], bytes_scanned: self.bytes_scanned, ..Self::default() };
         self.append(&text[origin..]);
     }
 
@@ -95,9 +92,7 @@ impl QuoteTracker {
         {
             return true;
         }
-        let next = self
-            .unfinished_inline
-            .partition_point(|span| span.begin <= position);
+        let next = self.unfinished_inline.partition_point(|span| span.begin <= position);
         next > 0 && position < self.unfinished_inline[next - 1].end
     }
 
@@ -131,10 +126,7 @@ impl QuoteTracker {
                 self.inline_size = self.run_size;
                 self.inline_begin = self.run_begin + self.run_size;
             } else if self.run_size == self.inline_size {
-                self.spans.push(Span {
-                    begin: self.inline_begin,
-                    end: self.run_begin,
-                });
+                self.spans.push(Span { begin: self.inline_begin, end: self.run_begin });
                 self.inline_size = 0;
             }
         }
@@ -160,20 +152,14 @@ impl QuoteTracker {
         self.flush_run();
         if byte == b'\n' {
             if self.fence_size > 0 && self.closing_fence {
-                self.spans.push(Span {
-                    begin: self.fence_begin,
-                    end: self.close_begin,
-                });
+                self.spans.push(Span { begin: self.fence_begin, end: self.close_begin });
                 self.fence_size = 0;
                 self.fence_char = 0;
             }
             if self.inline_size > 0 && self.first_nonblank.is_none() {
                 // A blank line ends an unfinished inline span. Its range is
                 // kept, so a possible call still needs the schema fallback.
-                self.unfinished_inline.push(Span {
-                    begin: self.inline_begin,
-                    end: cursor,
-                });
+                self.unfinished_inline.push(Span { begin: self.inline_begin, end: cursor });
                 self.inline_size = 0;
             }
             self.closing_fence = false;
@@ -239,15 +225,9 @@ mod tests {
     fn unfinished_fence_decision() {
         let mut tracker = QuoteTracker::default();
         tracker.append("```xml\n<marker>\n");
-        assert!(
-            !tracker.quoted_at(7),
-            "an unfinished fence does not hide a possible call"
-        );
+        assert!(!tracker.quoted_at(7), "an unfinished fence does not hide a possible call");
         tracker.append("```\n");
-        assert!(
-            tracker.quoted_at(7),
-            "a completed fence turns the held marker into documentation"
-        );
+        assert!(tracker.quoted_at(7), "a completed fence turns the held marker into documentation");
         tracker.reset("`<marker>\n\n", 0);
         assert!(
             !tracker.quoted_at(1) && tracker.unclosed_at(1),
@@ -259,10 +239,7 @@ mod tests {
             "a complete inline span never uses the fallback"
         );
         tracker.reset("plain <marker>", 0);
-        assert!(
-            !tracker.quoted_at(6),
-            "reset discards the preceding response's quote state"
-        );
+        assert!(!tracker.quoted_at(6), "reset discards the preceding response's quote state");
     }
 
     #[test]
@@ -275,10 +252,7 @@ mod tests {
             "the actual phase transition starts a fresh quote scope"
         );
         tracker.reset("`literal </think>\n<marker>`", 0);
-        assert!(
-            tracker.quoted_at(18),
-            "spelled phase tags inside inline text do not reset quotes"
-        );
+        assert!(tracker.quoted_at(18), "spelled phase tags inside inline text do not reset quotes");
     }
 
     #[test]
@@ -289,19 +263,13 @@ mod tests {
         reused = "no quotes".into();
         assert!(tracker.quoted_at(1), "the tracker owns its text");
         tracker.reset(&reused, 0);
-        assert!(
-            !tracker.quoted_at(1),
-            "an explicit reset installs the new response"
-        );
+        assert!(!tracker.quoted_at(1), "an explicit reset installs the new response");
         tracker.reset("", 0);
         let before = tracker.bytes_scanned();
         const UNITS: usize = 4000;
         for i in 0..UNITS {
             tracker.append("<a>");
-            assert!(
-                !tracker.quoted_at(i * 3),
-                "bracket-dense text remains prose"
-            );
+            assert!(!tracker.quoted_at(i * 3), "bracket-dense text remains prose");
         }
         for i in (0..UNITS).rev() {
             assert!(!tracker.quoted_at(i * 3), "backward lookups remain prose");

@@ -56,9 +56,7 @@ fn session_speed() {
     let mut sessions = Vec::new();
     let mut samplers = Vec::new();
     for i in 0..k {
-        let mut session = model
-            .create_session(SessionMode::Speculative, 4096)
-            .unwrap();
+        let mut session = model.create_session(SessionMode::Speculative, 4096).unwrap();
         let length = prompt.len() - 7 * i;
         let start = Instant::now();
         model.sync(&mut session, &prompt[..length]).unwrap();
@@ -74,12 +72,7 @@ fn session_speed() {
             ..SamplingConfig::default()
         };
         let config = if temperature > 0.0 {
-            SamplingConfig {
-                temperature,
-                top_k: 40,
-                seed: seed + i as i64,
-                ..base
-            }
+            SamplingConfig { temperature, top_k: 40, seed: seed + i as i64, ..base }
         } else {
             base
         };
@@ -94,9 +87,8 @@ fn session_speed() {
             warm = generated;
         }
         if k == 1 {
-            let result = model
-                .decode_step(&mut sessions[0], 8, &mut samplers[0], false, 1)
-                .unwrap();
+            let result =
+                model.decode_step(&mut sessions[0], 8, &mut samplers[0], false, 1).unwrap();
             generated += result.tokens.len();
         } else {
             let mut requests: Vec<DecodeRequest<'_>> = sessions
@@ -152,11 +144,8 @@ fn executor_speed() {
         .collect();
     let files = GgufFiles::open(&trunk_path()).unwrap();
     let model = ModelTensors::bind(&files.parse().unwrap()).unwrap();
-    let mapped: Vec<Arc<MappedFile>> = files
-        .paths
-        .iter()
-        .map(|p| MappedFile::open(p).unwrap())
-        .collect();
+    let mapped: Vec<Arc<MappedFile>> =
+        files.paths.iter().map(|p| MappedFile::open(p).unwrap()).collect();
     let stream = Stream::new().unwrap();
     let upload = Instant::now();
     let device = DeviceModel::upload(&stream, &model, &mapped, None).unwrap();
@@ -187,9 +176,7 @@ fn executor_speed() {
     let mut logits = vec![0f32; 8 * vocab];
     let mut sessions: Vec<_> = (0..4)
         .map(|i| {
-            let mut s = ex
-                .create_session(SessionMode::Autoregressive, 4096)
-                .unwrap();
+            let mut s = ex.create_session(SessionMode::Autoregressive, 4096).unwrap();
             ex.forward(
                 &mut s,
                 &prompt[..prompt.len() - 7 * i],
@@ -211,18 +198,13 @@ fn executor_speed() {
             let mut items: Vec<BatchItem<'_>> = sessions
                 .iter_mut()
                 .zip(widths)
-                .map(|(session, w)| BatchItem {
-                    session,
-                    tokens: &tokens[..w],
-                    speculative: false,
-                })
+                .map(|(session, w)| BatchItem { session, tokens: &tokens[..w], speculative: false })
                 .collect();
             ex.forward_batch(&mut items).unwrap();
         }
         let mut offset = 0;
         for w in widths {
-            ex.select_batch_logits(offset, w as u32, Some(&mut logits))
-                .unwrap();
+            ex.select_batch_logits(offset, w as u32, Some(&mut logits)).unwrap();
             offset += w as u32;
         }
         if round >= warmup {
@@ -232,14 +214,8 @@ fn executor_speed() {
     let mut single = std::time::Duration::ZERO;
     for round in 0..rounds + warmup {
         let start = Instant::now();
-        ex.forward(
-            &mut sessions[0],
-            &tokens[..1],
-            1,
-            Some(&mut logits),
-            ForwardMode::Decode,
-        )
-        .unwrap();
+        ex.forward(&mut sessions[0], &tokens[..1], 1, Some(&mut logits), ForwardMode::Decode)
+            .unwrap();
         if round >= warmup {
             single += start.elapsed();
         }

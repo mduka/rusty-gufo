@@ -51,13 +51,8 @@ fn residual_only_combine_keeps_the_residual() {
     let residual = random(&mut seed, TOKENS * hc, 1.0);
     let experts = upload(&stream, &random(&mut seed, TOKENS * USED * HIDDEN, 0.5));
     let mut experts_half = stream.alloc::<F16>(TOKENS * USED * HIDDEN).unwrap();
-    k::narrow_f16(
-        &stream,
-        experts.as_slice(),
-        experts_half.as_mut_slice(),
-        TOKENS * USED * HIDDEN,
-    )
-    .unwrap();
+    k::narrow_f16(&stream, experts.as_slice(), experts_half.as_mut_slice(), TOKENS * USED * HIDDEN)
+        .unwrap();
     let weights = upload(&stream, &random(&mut seed, TOKENS * USED, 1.0));
     let shared = upload(&stream, &random(&mut seed, TOKENS * HIDDEN, 0.5));
     let gate = upload(&stream, &random(&mut seed, TOKENS * GATE_STRIDE, 2.0));
@@ -68,9 +63,7 @@ fn residual_only_combine_keeps_the_residual() {
     let fused = |normalize: bool| {
         let mut res = upload(&stream, &residual);
         let mut xn = stream.alloc::<F16>(TOKENS * hc).unwrap();
-        let mut xn_q8 = stream
-            .alloc::<u8>(TOKENS.div_ceil(128) * 8 * (hc / 32) * 576)
-            .unwrap();
+        let mut xn_q8 = stream.alloc::<u8>(TOKENS.div_ceil(128) * 8 * (hc / 32) * 576).unwrap();
         let launched = k::hc_combine_moe_f16(
             &stream,
             res.as_mut_slice(),
@@ -96,10 +89,7 @@ fn residual_only_combine_keeps_the_residual() {
     };
     let with_norm = fused(true);
     let residual_only = fused(false);
-    assert_eq!(
-        with_norm, residual_only,
-        "skipping the unused norm changed the residual"
-    );
+    assert_eq!(with_norm, residual_only, "skipping the unused norm changed the residual");
 
     let mut block_out = stream.alloc::<f32>(TOKENS * HIDDEN).unwrap();
     k::moe_epilogue_vec4_f16(
@@ -151,13 +141,8 @@ fn chunked_selection_over_compact_rows_keeps_the_masks() {
     let mut seed = 0x2468;
     let max_blocks_full = (MAX_CONTEXT / RATIO).div_ceil(32) * 32;
     let mask_words = max_blocks_full / 32;
-    let blocks_f32 = upload(
-        &stream,
-        &random(&mut seed, (MAX_CONTEXT / RATIO) as usize * DIM, 1.0),
-    );
-    let mut blocks = stream
-        .alloc::<F16>((MAX_CONTEXT / RATIO) as usize * DIM)
-        .unwrap();
+    let blocks_f32 = upload(&stream, &random(&mut seed, (MAX_CONTEXT / RATIO) as usize * DIM, 1.0));
+    let mut blocks = stream.alloc::<F16>((MAX_CONTEXT / RATIO) as usize * DIM).unwrap();
     k::narrow_f16(
         &stream,
         blocks_f32.as_slice(),
@@ -167,17 +152,13 @@ fn chunked_selection_over_compact_rows_keeps_the_masks() {
     .unwrap();
     for (start_pos, n) in [(1000u32, 100u32), (37, 300), (3000, 64)] {
         let q = upload(&stream, &random(&mut seed, n as usize * HEADS * DIM, 1.0));
-        let mut position = stream
-            .alloc_indices_with(1, IndexSpec::below(MAX_CONTEXT - n + 1))
-            .unwrap();
+        let mut position =
+            stream.alloc_indices_with(1, IndexSpec::below(MAX_CONTEXT - n + 1)).unwrap();
         stream.upload_indices(&[start_pos], &mut position).unwrap();
         let select = |chunk: u32, max_blocks: u32| {
-            let mut mask = stream
-                .alloc::<u32>(n as usize * mask_words as usize)
-                .unwrap();
-            let mut scores = stream
-                .alloc::<f32>(chunk.min(n) as usize * max_blocks as usize)
-                .unwrap();
+            let mut mask = stream.alloc::<u32>(n as usize * mask_words as usize).unwrap();
+            let mut scores =
+                stream.alloc::<f32>(chunk.min(n) as usize * max_blocks as usize).unwrap();
             let mut first = 0;
             while first < n {
                 let count = chunk.min(n - first);

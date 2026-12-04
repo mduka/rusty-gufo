@@ -38,11 +38,7 @@ fn synthetic(width: u32, height: u32) -> Image {
             }
         }
     }
-    Image {
-        width,
-        height,
-        pixels,
-    }
+    Image { width, height, pixels }
 }
 
 /// Multiply-adds times two of one encode: ViT products and attention, then

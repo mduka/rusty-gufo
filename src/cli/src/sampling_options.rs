@@ -160,9 +160,7 @@ pub fn text_preset_of(path: &Path) -> TextModelPreset {
     let Ok(file) = gufo_hip::MappedFile::open(path) else {
         return TextModelPreset::default();
     };
-    Gguf::parse(file.bytes())
-        .map(|gguf| text_preset(&gguf))
-        .unwrap_or_default()
+    Gguf::parse(file.bytes()).map(|gguf| text_preset(&gguf)).unwrap_or_default()
 }
 
 #[cfg(test)]

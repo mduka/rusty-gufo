@@ -41,9 +41,7 @@ impl Model {
             }
         }
         let shared = if active.iter().any(|&a| a) {
-            self.decode_batch_active(requests, &active, &mut outcomes)
-                .err()
-                .unwrap_or_default()
+            self.decode_batch_active(requests, &active, &mut outcomes).err().unwrap_or_default()
         } else {
             String::new()
         };
@@ -122,9 +120,7 @@ impl Model {
             }
         }
         let shared = if active.iter().any(|&a| a) {
-            self.evaluate_batch_active(requests, &active, &mut outcomes)
-                .err()
-                .unwrap_or_default()
+            self.evaluate_batch_active(requests, &active, &mut outcomes).err().unwrap_or_default()
         } else {
             String::new()
         };
@@ -175,11 +171,7 @@ impl Model {
         }
         let mut replays = Vec::with_capacity(sessions.len());
         for (s, token) in sessions.iter() {
-            replays.push(if s.mtp_enabled() {
-                self.draft_replay(s, *token)?
-            } else {
-                None
-            });
+            replays.push(if s.mtp_enabled() { self.draft_replay(s, *token)? } else { None });
         }
         let mut items: Vec<MtpBatchItem<'_>> = sessions
             .iter_mut()
@@ -222,9 +214,7 @@ impl Model {
         let max_speculative = self.executor.options().max_speculative as usize;
         let mut batch_context = 0;
         let batch_drafts = if ids.iter().all(|&i| requests[i].session.mtp_enabled())
-            && ids
-                .iter()
-                .all(|&i| !requests[i].sampler.config().uses_random_sampling())
+            && ids.iter().all(|&i| !requests[i].sampler.config().uses_random_sampling())
         {
             let rows: Vec<BatchRow<'_>> = ids
                 .iter()
@@ -245,9 +235,8 @@ impl Model {
             None
         };
         let cycle_start = std::time::Instant::now();
-        let mut pending: Vec<PendingDecode> = (0..requests.len())
-            .map(|_| PendingDecode::default())
-            .collect();
+        let mut pending: Vec<PendingDecode> =
+            (0..requests.len()).map(|_| PendingDecode::default()).collect();
         for &i in &ids {
             let r = &mut requests[i];
             let prepared = self.prepare_decode(
@@ -308,10 +297,7 @@ impl Model {
                             draft_subset: p.draft_subset,
                         }
                     };
-                    MtpHeadItem {
-                        session: &mut r.session.native,
-                        output,
-                    }
+                    MtpHeadItem { session: &mut r.session.native, output }
                 })
                 .collect();
             if heads.is_empty() {
@@ -456,8 +442,7 @@ impl Model {
             && ids.iter().all(|&i| outcomes[i].completed)
         {
             let ms = cycle_start.elapsed().as_secs_f32() * 1000.0;
-            self.batch_policy
-                .observe(ids.len(), batch_context, drafts, ms);
+            self.batch_policy.observe(ids.len(), batch_context, drafts, ms);
         }
         Ok(())
     }
@@ -510,10 +495,7 @@ impl Model {
                 continue;
             }
             let s = &mut *r.session;
-            match self
-                .executor
-                .select_batch_logits(row as u32, 1, Some(&mut s.logits[..]))
-            {
+            match self.executor.select_batch_logits(row as u32, 1, Some(&mut s.logits[..])) {
                 Ok(()) => {
                     s.hidden_base = s.tokens.len() as u32;
                     s.tokens.push(r.token);

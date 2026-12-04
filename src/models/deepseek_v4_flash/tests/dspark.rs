@@ -26,29 +26,18 @@ fn digest(logits: &[f32]) -> String {
 }
 
 fn ids(value: &json::Value) -> Vec<i32> {
-    value
-        .items()
-        .iter()
-        .map(|v| v.as_size(usize::MAX) as i32)
-        .collect()
+    value.items().iter().map(|v| v.as_size(usize::MAX) as i32).collect()
 }
 
 /// The request samplers of a case's "T,P,K,SEED;greedy;..." spec, with
 /// the prompts as history.
 fn request_samplers(spec: &str, prompts: &[Vec<i32>]) -> Vec<Option<SamplerState>> {
-    let items: Vec<&str> = if spec.is_empty() {
-        Vec::new()
-    } else {
-        spec.split(';').collect()
-    };
+    let items: Vec<&str> = if spec.is_empty() { Vec::new() } else { spec.split(';').collect() };
     prompts
         .iter()
         .enumerate()
         .map(|(index, prompt)| {
-            let item = items
-                .get(index)
-                .copied()
-                .filter(|i| !i.is_empty() && *i != "greedy")?;
+            let item = items.get(index).copied().filter(|i| !i.is_empty() && *i != "greedy")?;
             let fields: Vec<&str> = item.split(',').collect();
             let config = SamplingConfig {
                 temperature: fields[0].parse().unwrap(),
@@ -80,9 +69,7 @@ fn speculative_cycles_match_the_cpp_engine() {
         let mut prompts = Vec::new();
         for (text, want) in case.find("texts").unwrap().items().iter().zip(expected) {
             let mut prompt = Vec::new();
-            engine
-                .vocab
-                .encode_chat(b"", text.str().as_bytes(), &mut prompt);
+            engine.vocab.encode_chat(b"", text.str().as_bytes(), &mut prompt);
             assert_eq!(
                 common::fnv(&common::token_bytes(&prompt)),
                 want.member_str("prompt", ""),
@@ -95,10 +82,8 @@ fn speculative_cycles_match_the_cpp_engine() {
         }
         let mut samplers = request_samplers(&case.member_str("sampling", ""), &prompts);
         for cycle in 0..cycles {
-            let mut bridges: Vec<Option<DsparkSampler>> = samplers
-                .iter()
-                .map(|s| s.as_ref().map(DsparkSampler::new))
-                .collect();
+            let mut bridges: Vec<Option<DsparkSampler>> =
+                samplers.iter().map(|s| s.as_ref().map(DsparkSampler::new)).collect();
             let mut items: Vec<DsparkItem<'_>> = sessions
                 .iter_mut()
                 .zip(bridges.iter_mut())
@@ -159,11 +144,7 @@ fn speculative_cycles_match_the_cpp_engine() {
                 .iter()
                 .map(|v| v.as_size(usize::MAX) as u64)
                 .collect();
-            assert_eq!(
-                stats.to_vec(),
-                want_stats,
-                "{name}: session {row} statistics"
-            );
+            assert_eq!(stats.to_vec(), want_stats, "{name}: session {row} statistics");
             let payload = session.save_snapshot(&engine).unwrap();
             assert_eq!(
                 payload.len(),
@@ -183,9 +164,7 @@ fn speculative_cycles_match_the_cpp_engine() {
             session.restore_snapshot(&engine, &payload).unwrap();
             let logits = restored.find("logits").unwrap().items();
             for (cycle, want) in restored.find("emitted").unwrap().items().iter().enumerate() {
-                let emitted = session
-                    .dspark_step(&mut engine, 32, max_draft, None, false)
-                    .unwrap();
+                let emitted = session.dspark_step(&mut engine, 32, max_draft, None, false).unwrap();
                 assert_eq!(emitted, ids(want), "{name}: restored cycle {cycle}");
                 assert_eq!(
                     digest(session.logits().unwrap()),

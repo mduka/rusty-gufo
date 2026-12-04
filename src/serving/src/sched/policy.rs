@@ -229,11 +229,7 @@ impl Policy {
         } else {
             None
         };
-        Some(Work::Prefill(PrefillWork {
-            peer_waiting,
-            max_tokens,
-            ..PrefillWork::default()
-        }))
+        Some(Work::Prefill(PrefillWork { peer_waiting, max_tokens, ..PrefillWork::default() }))
     }
 
     /// One decode step of the round between two layer groups of a pass, from
@@ -245,9 +241,7 @@ impl Policy {
             return None;
         }
         Some(DecodeWork {
-            candidates: decoding
-                .len()
-                .min(self.options.profile.max_yield_decode_width),
+            candidates: decoding.len().min(self.options.profile.max_yield_decode_width),
             due_only: false,
         })
     }
@@ -333,21 +327,12 @@ mod tests {
     fn prefilling(remaining: &[usize]) -> Vec<PrefillingRequest> {
         remaining
             .iter()
-            .map(|&remaining_tokens| PrefillingRequest {
-                remaining_tokens,
-                position: 0,
-            })
+            .map(|&remaining_tokens| PrefillingRequest { remaining_tokens, position: 0 })
             .collect()
     }
 
     fn started(count: usize) -> Vec<DecodingRequest> {
-        vec![
-            DecodingRequest {
-                due: false,
-                started: true
-            };
-            count
-        ]
+        vec![DecodingRequest { due: false, started: true }; count]
     }
 
     fn prefill(work: Option<Work>) -> PrefillWork {
@@ -374,10 +359,7 @@ mod tests {
         queues: WorkQueues<'a>,
         prefilling: &'a [PrefillingRequest],
     ) -> WorkQueues<'a> {
-        WorkQueues {
-            prefilling,
-            ..queues
-        }
+        WorkQueues { prefilling, ..queues }
     }
 
     fn next(policy: &Policy, queues: WorkQueues<'_>) -> Option<Work> {
@@ -387,12 +369,8 @@ mod tests {
     #[test]
     fn preconditions() {
         assert!(
-            Policy::new(PolicyOptions {
-                profile: UNIT,
-                incremental_prefill: true,
-                unit_tokens: 0,
-            })
-            .is_err()
+            Policy::new(PolicyOptions { profile: UNIT, incremental_prefill: true, unit_tokens: 0 })
+                .is_err()
         );
         assert_eq!(next(&incremental(), WorkQueues::default()), None);
     }
@@ -402,10 +380,7 @@ mod tests {
         let queue = prefilling(&[9000]);
         let work = prefill(next(
             &incremental(),
-            WorkQueues {
-                prefilling: &queue,
-                ..WorkQueues::default()
-            },
+            WorkQueues { prefilling: &queue, ..WorkQueues::default() },
         ));
         assert!(!work.beside_decoders && !work.peer_waiting && work.max_tokens.is_none());
     }
@@ -417,11 +392,8 @@ mod tests {
     fn a_free_session_bounds_lone_passes() {
         let policy = profiled(4096, 8, 1);
         let queue = prefilling(&[12000]);
-        let open = |queue| WorkQueues {
-            prefilling: queue,
-            admission_open: true,
-            ..WorkQueues::default()
-        };
+        let open =
+            |queue| WorkQueues { prefilling: queue, admission_open: true, ..WorkQueues::default() };
         let work = prefill(next(&policy, open(&queue)));
         assert!(
             !work.beside_decoders
@@ -430,10 +402,7 @@ mod tests {
                 && work.layer_groups == 1
         );
         // Every session taken: nobody can join, so the runner's widest pass.
-        let work = prefill(next(
-            &policy,
-            with_prefilling(WorkQueues::default(), &queue),
-        ));
+        let work = prefill(next(&policy, with_prefilling(WorkQueues::default(), &queue)));
         assert_eq!(work.max_tokens, None);
         // A waiting short peer still bounds it to one unit.
         let short_peer = prefilling(&[12000, 25]);
@@ -441,10 +410,7 @@ mod tests {
         assert!(work.peer_waiting && work.max_tokens == Some(PREFILL_UNIT_TOKENS));
         // A runner that prefills whole prompts is not bounded.
         let whole = Policy::new(PolicyOptions {
-            profile: TextSchedulingProfile {
-                pass_tokens: 4096,
-                ..UNIT
-            },
+            profile: TextSchedulingProfile { pass_tokens: 4096, ..UNIT },
             ..PolicyOptions::default()
         })
         .unwrap();
@@ -456,32 +422,18 @@ mod tests {
         let policy = incremental();
         // A short prompt behind a long one bounds the long one's unit.
         let short_peer = prefilling(&[9000, 512]);
-        let work = prefill(next(
-            &policy,
-            WorkQueues {
-                prefilling: &short_peer,
-                ..WorkQueues::default()
-            },
-        ));
+        let work =
+            prefill(next(&policy, WorkQueues { prefilling: &short_peer, ..WorkQueues::default() }));
         assert!(work.peer_waiting && work.max_tokens == Some(512));
         // A long peer does not; the front request is not its own peer.
         let long_peer = prefilling(&[100, 513]);
-        let work = prefill(next(
-            &policy,
-            WorkQueues {
-                prefilling: &long_peer,
-                ..WorkQueues::default()
-            },
-        ));
+        let work =
+            prefill(next(&policy, WorkQueues { prefilling: &long_peer, ..WorkQueues::default() }));
         assert!(!work.peer_waiting && work.max_tokens.is_none());
         // A pending capture is a waiting peer.
         let work = prefill(next(
             &policy,
-            WorkQueues {
-                prefilling: &long_peer,
-                capturing: true,
-                ..WorkQueues::default()
-            },
+            WorkQueues { prefilling: &long_peer, capturing: true, ..WorkQueues::default() },
         ));
         assert!(work.peer_waiting && work.max_tokens == Some(512));
     }
@@ -493,11 +445,7 @@ mod tests {
         let mut decoding = started(2);
         let work = prefill(next(
             &policy,
-            WorkQueues {
-                prefilling: &queue,
-                decoding: &decoding,
-                ..WorkQueues::default()
-            },
+            WorkQueues { prefilling: &queue, decoding: &decoding, ..WorkQueues::default() },
         ));
         assert!(work.beside_decoders && !work.peer_waiting && work.max_tokens == Some(512));
         // A due decoder runs before more prefill; only due ones are
@@ -505,11 +453,7 @@ mod tests {
         decoding[1].due = true;
         let work = decode(next(
             &policy,
-            WorkQueues {
-                prefilling: &queue,
-                decoding: &decoding,
-                ..WorkQueues::default()
-            },
+            WorkQueues { prefilling: &queue, decoding: &decoding, ..WorkQueues::default() },
         ));
         assert!(work.due_only && work.candidates == 1);
     }
@@ -518,35 +462,14 @@ mod tests {
     fn decoders_without_prefill() {
         let policy = incremental();
         let idle = started(2);
-        let work = decode(next(
-            &policy,
-            WorkQueues {
-                decoding: &idle,
-                ..WorkQueues::default()
-            },
-        ));
+        let work = decode(next(&policy, WorkQueues { decoding: &idle, ..WorkQueues::default() }));
         assert!(!work.due_only && work.candidates == 2);
         let due = [
-            DecodingRequest {
-                due: true,
-                started: true,
-            },
-            DecodingRequest {
-                due: false,
-                started: true,
-            },
-            DecodingRequest {
-                due: true,
-                started: false,
-            },
+            DecodingRequest { due: true, started: true },
+            DecodingRequest { due: false, started: true },
+            DecodingRequest { due: true, started: false },
         ];
-        let work = decode(next(
-            &policy,
-            WorkQueues {
-                decoding: &due,
-                ..WorkQueues::default()
-            },
-        ));
+        let work = decode(next(&policy, WorkQueues { decoding: &due, ..WorkQueues::default() }));
         assert!(work.due_only && work.candidates == 2);
     }
 
@@ -557,20 +480,12 @@ mod tests {
         // after a decode.
         let policy = incremental();
         let queue = prefilling(&[300]);
-        let mut decoding = vec![DecodingRequest {
-            due: true,
-            started: false,
-        }];
+        let mut decoding = vec![DecodingRequest { due: true, started: false }];
         fn forming<'a>(
             queue: &'a [PrefillingRequest],
             decoding: &'a [DecodingRequest],
         ) -> WorkQueues<'a> {
-            WorkQueues {
-                prefilling: queue,
-                decoding,
-                forming_batch: true,
-                ..WorkQueues::default()
-            }
+            WorkQueues { prefilling: queue, decoding, forming_batch: true, ..WorkQueues::default() }
         }
         assert!(prefill(next(&policy, forming(&queue, &decoding))).beside_decoders);
         let mut queues = forming(&queue, &decoding);
@@ -584,10 +499,7 @@ mod tests {
         queues.prefilling = &long_prompt;
         assert!(matches!(next(&policy, queues), Some(Work::Decode(_))));
         decoding[0].started = true;
-        assert!(matches!(
-            next(&policy, forming(&queue, &decoding)),
-            Some(Work::Decode(_))
-        ));
+        assert!(matches!(next(&policy, forming(&queue, &decoding)), Some(Work::Decode(_))));
     }
 
     #[test]
@@ -608,20 +520,11 @@ mod tests {
         let decoding = started(1);
         let beside = prefill(next(
             &whole,
-            WorkQueues {
-                prefilling: &queue,
-                decoding: &decoding,
-                ..WorkQueues::default()
-            },
+            WorkQueues { prefilling: &queue, decoding: &decoding, ..WorkQueues::default() },
         ));
         assert!(beside.beside_decoders && beside.max_tokens.is_none() && beside.layer_groups == 1);
-        let work = prefill(next(
-            &whole,
-            WorkQueues {
-                prefilling: &queue,
-                ..WorkQueues::default()
-            },
-        ));
+        let work =
+            prefill(next(&whole, WorkQueues { prefilling: &queue, ..WorkQueues::default() }));
         assert!(work.peer_waiting && work.max_tokens.is_none());
     }
 
@@ -634,13 +537,8 @@ mod tests {
         })
         .unwrap();
         let queue = prefilling(&[9000, 2048]);
-        let work = prefill(next(
-            &policy,
-            WorkQueues {
-                prefilling: &queue,
-                ..WorkQueues::default()
-            },
-        ));
+        let work =
+            prefill(next(&policy, WorkQueues { prefilling: &queue, ..WorkQueues::default() }));
         assert_eq!(work.max_tokens, Some(2048));
     }
 
@@ -649,11 +547,8 @@ mod tests {
         let policy = profiled(4096, 8, 2);
         let queue = prefilling(&[9000]);
         let decoding = started(1);
-        let queues = WorkQueues {
-            prefilling: &queue,
-            decoding: &decoding,
-            ..WorkQueues::default()
-        };
+        let queues =
+            WorkQueues { prefilling: &queue, decoding: &decoding, ..WorkQueues::default() };
         let groups = |queues: WorkQueues<'_>, rate: &PrefillRate| {
             prefill(policy.next(&queues, rate)).layer_groups
         };
@@ -687,47 +582,27 @@ mod tests {
         // Up to one 512-token unit, even a slow pass runs unsplit: 512 tokens
         // at 2 ms each would be five groups.
         let slow = rate(4096, 8192.0);
-        assert_eq!(
-            groups(with_prefilling(queues, &prefilling(&[512])), &slow),
-            1
-        );
+        assert_eq!(groups(with_prefilling(queues, &prefilling(&[512])), &slow), 1);
         // Past it, a slow pass gets at most one group per unit: 513 tokens
         // take about 1 s, four target waits, but two units.
-        assert_eq!(
-            groups(with_prefilling(queues, &prefilling(&[513])), &slow),
-            2
-        );
+        assert_eq!(groups(with_prefilling(queues, &prefilling(&[513])), &slow), 2);
         // A slow full pass (8 s) reaches the profile's maximum.
         assert_eq!(groups(queues, &slow), 8);
         // Uncalibrated, the most groups scale with the remainder:
         // ceil(8 * 1000 / 4096) = 2, and a continuation still runs unsplit.
         assert_eq!(groups(tail_queues, &PrefillRate::default()), 2);
-        assert_eq!(
-            groups(
-                with_prefilling(queues, &continuation),
-                &PrefillRate::default()
-            ),
-            1
-        );
+        assert_eq!(groups(with_prefilling(queues, &continuation), &PrefillRate::default()), 1);
 
         // Alone, or beside a waiting short peer, the profile does not apply:
         // a short peer bounds the long prompt to one unit.
-        let work = prefill(policy.next(
-            &WorkQueues {
-                prefilling: &queue,
-                ..WorkQueues::default()
-            },
-            &fast,
-        ));
+        let work = prefill(
+            policy.next(&WorkQueues { prefilling: &queue, ..WorkQueues::default() }, &fast),
+        );
         assert!(work.max_tokens.is_none() && work.layer_groups == 1);
         let short_peer = prefilling(&[9000, 100]);
-        let work = prefill(policy.next(
-            &WorkQueues {
-                prefilling: &short_peer,
-                ..WorkQueues::default()
-            },
-            &fast,
-        ));
+        let work = prefill(
+            policy.next(&WorkQueues { prefilling: &short_peer, ..WorkQueues::default() }, &fast),
+        );
         assert!(work.max_tokens == Some(512) && work.layer_groups == 1);
     }
 
@@ -739,16 +614,9 @@ mod tests {
         let policy = profiled(4096, 4, 2);
         let decoding = started(1);
         let groups = |remaining: usize, position: usize, measured: &PrefillRate| {
-            let queue = [PrefillingRequest {
-                remaining_tokens: remaining,
-                position,
-            }];
+            let queue = [PrefillingRequest { remaining_tokens: remaining, position }];
             prefill(policy.next(
-                &WorkQueues {
-                    prefilling: &queue,
-                    decoding: &decoding,
-                    ..WorkQueues::default()
-                },
+                &WorkQueues { prefilling: &queue, decoding: &decoding, ..WorkQueues::default() },
                 measured,
             ))
             .layer_groups
@@ -780,11 +648,7 @@ mod tests {
         let measured = rate(4096, 2100.0);
         let next_with = |queue: &[PrefillingRequest], decoding: &[DecodingRequest]| {
             prefill(policy.next(
-                &WorkQueues {
-                    prefilling: queue,
-                    decoding,
-                    ..WorkQueues::default()
-                },
+                &WorkQueues { prefilling: queue, decoding, ..WorkQueues::default() },
                 &measured,
             ))
         };
@@ -800,20 +664,13 @@ mod tests {
                 && work.layer_groups == 2
         );
         // Exactly one pass still fits; only longer peers keep queue order.
-        assert_eq!(
-            next_with(&prefilling(&[9000, 4097, 4096]), &decoding).request,
-            2
-        );
+        assert_eq!(next_with(&prefilling(&[9000, 4097, 4096]), &decoding).request, 2);
         assert_eq!(next_with(&prefilling(&[9000, 5000]), &decoding).request, 0);
         // Without decoders, or when no peer fits one pass, the front runs.
         assert_eq!(next_with(&burst, &[]).request, 0);
         let work = prefill(next(
             &incremental(),
-            WorkQueues {
-                prefilling: &burst,
-                decoding: &decoding,
-                ..WorkQueues::default()
-            },
+            WorkQueues { prefilling: &burst, decoding: &decoding, ..WorkQueues::default() },
         ));
         assert_eq!(work.request, 0);
     }
@@ -825,19 +682,11 @@ mod tests {
         let three = [DecodingRequest::default(); 3];
         assert_eq!(
             batched.between_groups(&three),
-            Some(DecodeWork {
-                candidates: 2,
-                due_only: false
-            })
+            Some(DecodeWork { candidates: 2, due_only: false })
         );
+        assert_eq!(incremental().between_groups(&three).map(|w| w.candidates), Some(1));
         assert_eq!(
-            incremental().between_groups(&three).map(|w| w.candidates),
-            Some(1)
-        );
-        assert_eq!(
-            batched
-                .between_groups(&[DecodingRequest::default()])
-                .map(|w| w.candidates),
+            batched.between_groups(&[DecodingRequest::default()]).map(|w| w.candidates),
             Some(1)
         );
     }
@@ -845,11 +694,9 @@ mod tests {
     #[test]
     fn invalid_profiles() {
         // Every runner declares a profile; the default one is empty.
-        let error = Policy::new(PolicyOptions {
-            incremental_prefill: true,
-            ..PolicyOptions::default()
-        })
-        .unwrap_err();
+        let error =
+            Policy::new(PolicyOptions { incremental_prefill: true, ..PolicyOptions::default() })
+                .unwrap_err();
         assert!(error.message().contains("scheduling profile"), "{error:?}");
         let valid = TextSchedulingProfile {
             pass_tokens: 4096,
@@ -858,26 +705,11 @@ mod tests {
         };
         // One that cannot resume a prompt mid-way may declare any valid
         // profile.
-        assert!(
-            Policy::new(PolicyOptions {
-                profile: valid,
-                ..PolicyOptions::default()
-            })
-            .is_ok()
-        );
+        assert!(Policy::new(PolicyOptions { profile: valid, ..PolicyOptions::default() }).is_ok());
         for profile in [
-            TextSchedulingProfile {
-                pass_tokens: 0,
-                ..valid
-            },
-            TextSchedulingProfile {
-                max_layer_groups: 0,
-                ..valid
-            },
-            TextSchedulingProfile {
-                max_yield_decode_width: 0,
-                ..valid
-            },
+            TextSchedulingProfile { pass_tokens: 0, ..valid },
+            TextSchedulingProfile { max_layer_groups: 0, ..valid },
+            TextSchedulingProfile { max_yield_decode_width: 0, ..valid },
         ] {
             assert!(
                 Policy::new(PolicyOptions {

@@ -48,9 +48,7 @@ impl Fixture {
         let adapter = Arc::new(FakeAdapter::new(4));
         let mut source = adapter.create_slot(guard()).expect("slot");
         let tokens: Vec<Token> = (7..7 + target as Token).collect();
-        adapter
-            .append(&mut source, &tokens, &tokens[..target - 4])
-            .expect("append");
+        adapter.append(&mut source, &tokens, &tokens[..target - 4]).expect("append");
         let hash = adapter.recurrent_hash(&source);
         let mut manifest = DiskManifest {
             checkpoint: CheckpointId(checkpoint),
@@ -102,18 +100,10 @@ impl Fixture {
                     owner,
                     private_file: private_state || private_file,
                     file,
-                    alignment: if private_state {
-                        1
-                    } else {
-                        descriptor.row_bytes
-                    },
+                    alignment: if private_state { 1 } else { descriptor.row_bytes },
                 });
                 // New streamed files compute their CRC while writing.
-                DiskPayload {
-                    file,
-                    bytes: bytes as u64,
-                    checksum: 0,
-                }
+                DiskPayload { file, bytes: bytes as u64, checksum: 0 }
             };
             if descriptor.kind == ComponentKind::PrivateState {
                 component.private_state = Some(capture(0, 0, true, false));
@@ -136,13 +126,7 @@ impl Fixture {
             }
             manifest.components.push(component);
         }
-        Self {
-            buffers,
-            source,
-            adapter,
-            manifest,
-            hash,
-        }
+        Self { buffers, source, adapter, manifest, hash }
     }
 
     fn sources(&self) -> Vec<PersistenceSource> {
@@ -162,32 +146,30 @@ impl Fixture {
                     buffer.alignment,
                     buffer.charge.clone(),
                     buffer.owner.clone(),
-                    Box::new(
-                        move |offset, destination: &Region, stream: &mut dyn Stream| {
-                            if let Some(hook) = &on_copy {
+                    Box::new(move |offset, destination: &Region, stream: &mut dyn Stream| {
+                        if let Some(hook) = &on_copy {
+                            hook();
+                        }
+                        let fake = stream
+                            .downcast_mut::<FakeStream>()
+                            .ok_or(Error::InvalidArgument("fake stream expected"))?;
+                        let (owner, destination, on_settle) =
+                            (owner.clone(), destination.clone(), on_settle.clone());
+                        fake.submit(move || {
+                            if let Some(hook) = &on_settle {
                                 hook();
                             }
-                            let fake = stream
-                                .downcast_mut::<FakeStream>()
-                                .ok_or(Error::InvalidArgument("fake stream expected"))?;
-                            let (owner, destination, on_settle) =
-                                (owner.clone(), destination.clone(), on_settle.clone());
-                            fake.submit(move || {
-                                if let Some(hook) = &on_settle {
-                                    hook();
-                                }
-                                let copied = owner
-                                    .sub(offset as usize, destination.len())
-                                    .and_then(|piece| piece.to_vec())
-                                    .and_then(|bytes| destination.copy_from(&bytes));
-                                if copied.is_ok() {
-                                    TransferResult::Succeeded
-                                } else {
-                                    TransferResult::Failed
-                                }
-                            })
-                        },
-                    ),
+                            let copied = owner
+                                .sub(offset as usize, destination.len())
+                                .and_then(|piece| piece.to_vec())
+                                .and_then(|bytes| destination.copy_from(&bytes));
+                            if copied.is_ok() {
+                                TransferResult::Succeeded
+                            } else {
+                                TransferResult::Failed
+                            }
+                        })
+                    }),
                 )
                 .expect("committed source")
             })
@@ -241,14 +223,7 @@ fn write(
     sources: &mut [PersistenceSource],
 ) -> gufo_cache::Result<TransferTiming> {
     let mut timing = TransferTiming::default();
-    streams.write(
-        id(file),
-        manifest,
-        sources,
-        &mut timing,
-        &StopToken::none(),
-        None,
-    )?;
+    streams.write(id(file), manifest, sources, &mut timing, &StopToken::none(), None)?;
     Ok(timing)
 }
 
@@ -313,23 +288,16 @@ fn component_bytes(
 }
 
 fn copy_rows() -> CopyRows {
-    Arc::new(
-        |source: &Region, destination: &Region, stream: &mut dyn Stream| {
-            let fake = stream
-                .downcast_mut::<FakeStream>()
-                .ok_or(Error::InvalidArgument("fake stream expected"))?;
-            let (source, destination) = (source.clone(), destination.clone());
-            fake.submit(move || {
-                match source
-                    .to_vec()
-                    .and_then(|bytes| destination.copy_from(&bytes))
-                {
-                    Ok(()) => TransferResult::Succeeded,
-                    Err(_) => TransferResult::Failed,
-                }
-            })
-        },
-    )
+    Arc::new(|source: &Region, destination: &Region, stream: &mut dyn Stream| {
+        let fake = stream
+            .downcast_mut::<FakeStream>()
+            .ok_or(Error::InvalidArgument("fake stream expected"))?;
+        let (source, destination) = (source.clone(), destination.clone());
+        fake.submit(move || match source.to_vec().and_then(|bytes| destination.copy_from(&bytes)) {
+            Ok(()) => TransferResult::Succeeded,
+            Err(_) => TransferResult::Failed,
+        })
+    })
 }
 
 #[test]
@@ -387,32 +355,16 @@ fn prefetch_does_not_validate_or_admit_payload() {
     assert_eq!(ledger.snapshot().total_bytes, before);
     let mut foreign = payload;
     foreign.file = id(999);
-    assert!(
-        disk.prefetch_payload(&snapshot, false, &foreign, foreign.bytes)
-            .is_err()
-    );
+    assert!(disk.prefetch_payload(&snapshot, false, &foreign, foreign.bytes).is_err());
     let mut staging = [0u8; 16];
     let read = disk
-        .read_payload(
-            &snapshot,
-            false,
-            &payload,
-            &mut staging,
-            &mut |_, _| Ok(()),
-            None,
-        )
+        .read_payload(&snapshot, false, &payload, &mut staging, &mut |_, _| Ok(()), None)
         .expect("read");
     assert!(!read.verification_cached && read.bytes == payload.bytes);
     let _ = disk.prefetch_payload(&snapshot, false, &payload, payload.bytes);
     corrupt(&chunk_path(dir.path(), payload.file), 0xff);
-    let invalid = disk.read_payload(
-        &snapshot,
-        false,
-        &payload,
-        &mut staging,
-        &mut |_, _| Ok(()),
-        None,
-    );
+    let invalid =
+        disk.read_payload(&snapshot, false, &payload, &mut staging, &mut |_, _| Ok(()), None);
     assert!(
         matches!(invalid, Err(Error::DiskDependency { private_file: false, file }) if file == payload.file),
         "{invalid:?}"
@@ -436,14 +388,8 @@ fn restore_groups_adjacent_files_within_staging() {
     assert_eq!((restored.pieces, restored.bytes), (12, 360));
     assert_eq!(fixture.adapter.recurrent_hash(&destination), fixture.hash);
     let next = [88, 91];
-    fixture
-        .adapter
-        .append(&mut destination, &next, &next)
-        .expect("append");
-    fixture
-        .adapter
-        .append(&mut fixture.source, &next, &next)
-        .expect("append");
+    fixture.adapter.append(&mut destination, &next, &next).expect("append");
+    fixture.adapter.append(&mut fixture.source, &next, &next).expect("append");
     assert_eq!(
         fixture.adapter.recurrent_hash(&destination),
         fixture.adapter.recurrent_hash(&fixture.source)
@@ -455,13 +401,7 @@ fn restore_groups_adjacent_files_within_staging() {
     corrupt(&chunk_path(dir.path(), file), 0xff);
     let mut failed = TransferTiming::default();
     assert!(!fixture.restore(&streams, 1, &mut destination, &mut failed));
-    assert!(
-        fixture
-            .adapter
-            .positions(&destination)
-            .iter()
-            .all(|p| p.valid_rows == 0)
-    );
+    assert!(fixture.adapter.positions(&destination).iter().all(|p| p.valid_rows == 0));
 }
 
 /// A restore that must fail: the reported dependency and an empty slot.
@@ -491,13 +431,7 @@ fn restore_fails_at(
             .expect("restore settles")
     );
     assert_eq!(reported, Some((false, file)));
-    assert!(
-        fixture
-            .adapter
-            .positions(&destination)
-            .iter()
-            .all(|p| p.valid_rows == 0)
-    );
+    assert!(fixture.adapter.positions(&destination).iter().all(|p| p.valid_rows == 0));
 }
 
 /// Readers fill eight 35-byte pieces in parallel. The copies, their
@@ -542,14 +476,8 @@ fn restore_reads_groups_in_parallel() {
         let mut restored = TransferTiming::default();
         assert!(fixture.restore(&streams, 1, &mut destination, &mut restored));
         let next = [88, 91];
-        fixture
-            .adapter
-            .append(&mut destination, &next, &next)
-            .expect("append");
-        fixture
-            .adapter
-            .append(&mut fixture.source, &next, &next)
-            .expect("append");
+        fixture.adapter.append(&mut destination, &next, &next).expect("append");
+        fixture.adapter.append(&mut fixture.source, &next, &next).expect("append");
         assert_eq!(
             fixture.adapter.recurrent_hash(&destination),
             fixture.adapter.recurrent_hash(&fixture.source)
@@ -579,13 +507,7 @@ fn restore_reads_groups_in_parallel() {
                 .expect("restore settles")
         );
         assert!(!fallback && destination.is_valid());
-        assert!(
-            fixture
-                .adapter
-                .positions(&destination)
-                .iter()
-                .all(|p| p.valid_rows == 0)
-        );
+        assert!(fixture.adapter.positions(&destination).iter().all(|p| p.valid_rows == 0));
         stop_at.store(0, Ordering::SeqCst);
     }
     // A corrupt file in a later group fails after earlier groups were
@@ -705,14 +627,7 @@ fn round_trip_and_failures() {
         for fault in [LedgerStep::Reserve, LedgerStep::Convert] {
             ledger.fail_after(fault, 0).expect("fault");
             let read = disk
-                .read_payload(
-                    &snapshot,
-                    true,
-                    &payload,
-                    &mut piece,
-                    &mut |_, _| Ok(()),
-                    None,
-                )
+                .read_payload(&snapshot, true, &payload, &mut piece, &mut |_, _| Ok(()), None)
                 .expect("read");
             assert!(!read.verification_cached && read.bytes == payload.bytes);
             ledger.clear_faults();
@@ -722,10 +637,7 @@ fn round_trip_and_failures() {
     let mut destination = fixture.create_slot();
     let mut timing = TransferTiming::default();
     assert!(fixture.restore(&streams, 1, &mut destination, &mut timing));
-    assert_eq!(
-        fixture.adapter.positions(&destination),
-        fixture.adapter.positions(&fixture.source)
-    );
+    assert_eq!(fixture.adapter.positions(&destination), fixture.adapter.positions(&fixture.source));
     assert_eq!(fixture.adapter.recurrent_hash(&destination), fixture.hash);
     for descriptor in fixture.adapter.components() {
         let rows =
@@ -736,14 +648,8 @@ fn round_trip_and_failures() {
         );
     }
     let next = [88, 91];
-    fixture
-        .adapter
-        .append(&mut destination, &next, &next)
-        .expect("append");
-    fixture
-        .adapter
-        .append(&mut fixture.source, &next, &next)
-        .expect("append");
+    fixture.adapter.append(&mut destination, &next, &next).expect("append");
+    fixture.adapter.append(&mut fixture.source, &next, &next).expect("append");
     assert_eq!(
         fixture.adapter.recurrent_hash(&destination),
         fixture.adapter.recurrent_hash(&fixture.source)
@@ -756,14 +662,7 @@ fn round_trip_and_failures() {
         let payload = snapshot.manifest().components[0].chunks[0];
         let mut staging = [0u8; 5];
         let stats = disk
-            .read_payload(
-                &snapshot,
-                false,
-                &payload,
-                &mut staging,
-                &mut |_, _| Ok(()),
-                None,
-            )
+            .read_payload(&snapshot, false, &payload, &mut staging, &mut |_, _| Ok(()), None)
             .expect("read");
         assert!(stats.verification_cached && stats.bytes == payload.bytes);
         assert!(!disk.retire(CheckpointId(1)).expect("retire"));
@@ -780,10 +679,7 @@ fn round_trip_and_failures() {
         reused.components[0].chunks.truncate(1);
         let mut sources = fixture.sources();
         let rejected = write(&streams, 103, &reused, &mut sources[..1]);
-        assert!(
-            matches!(rejected, Err(Error::DiskDependency { .. })),
-            "{rejected:?}"
-        );
+        assert!(matches!(rejected, Err(Error::DiskDependency { .. })), "{rejected:?}");
         assert!(open(&disk, CheckpointId(4)).is_none());
     }
     let mut fallback = false;
@@ -840,23 +736,14 @@ fn live_rows_stream_without_whole_history_backing() {
         let streams = streams(&ledger, &disk, 8);
         let mut fixture = Fixture::new(&ledger);
         fixture.buffers.retain(|b| b.private_file);
-        let slot = LeasedSlot::new(
-            &ledger,
-            fixture.adapter.clone(),
-            FakeStream::boxed(),
-            SlotId(1),
-            None,
-        )
-        .expect("slot");
+        let slot =
+            LeasedSlot::new(&ledger, fixture.adapter.clone(), FakeStream::boxed(), SlotId(1), None)
+                .expect("slot");
         let mut lease = slot.acquire(None, &StopToken::none()).expect("lease");
         let tokens = fixture.manifest.tokens.clone();
         fixture
             .adapter
-            .append(
-                lease.execution().expect("execution"),
-                &tokens,
-                &tokens[..36],
-            )
+            .append(lease.execution().expect("execution"), &tokens, &tokens[..36])
             .expect("append");
         let mut sources = fixture.sources();
         let before = ledger.snapshot();
@@ -874,9 +761,8 @@ fn live_rows_stream_without_whole_history_backing() {
                     component.position.valid_rows,
                 )
                 .expect("view");
-            let rows = lease
-                .observe(d.id, 0, component.position.valid_rows, view)
-                .expect("observe");
+            let rows =
+                lease.observe(d.id, 0, component.position.valid_rows, view).expect("observe");
             let mut first = 0;
             for chunk in &component.chunks {
                 sources.push(
@@ -933,19 +819,13 @@ fn borrow_first_chunk(
         .reserve(ResourceCategory::BackingFree, 16)
         .and_then(|mut r| r.convert())
         .expect("pool");
-    let reservation = pool
-        .reserve_backing(ResourceCategory::BackingAssigned)
-        .expect("assign");
+    let reservation = pool.reserve_backing(ResourceCategory::BackingAssigned).expect("assign");
     let rows = lease
         .borrow(
             TARGET,
             0,
             4,
-            AssignedBacking {
-                reservation,
-                owner: allocation.clone(),
-                bytes: allocation.clone(),
-            },
+            AssignedBacking { reservation, owner: allocation.clone(), bytes: allocation.clone() },
             source,
         )
         .expect("borrow");
@@ -959,23 +839,14 @@ fn borrowed_sources_wait_without_blocking_foreground() {
     let disk = disk(&ledger, dir.path());
     let streams = streams(&ledger, &disk, 10);
     let fixture = Fixture::new(&ledger);
-    let slot = LeasedSlot::new(
-        &ledger,
-        fixture.adapter.clone(),
-        FakeStream::boxed(),
-        SlotId(1),
-        None,
-    )
-    .expect("slot");
+    let slot =
+        LeasedSlot::new(&ledger, fixture.adapter.clone(), FakeStream::boxed(), SlotId(1), None)
+            .expect("slot");
     let mut lease = slot.acquire(None, &StopToken::none()).expect("lease");
     let tokens = fixture.manifest.tokens.clone();
     fixture
         .adapter
-        .append(
-            lease.execution().expect("execution"),
-            &tokens,
-            &tokens[..36],
-        )
+        .append(lease.execution().expect("execution"), &tokens, &tokens[..36])
         .expect("append");
     let (rows, allocation, _pool) = borrow_first_chunk(&ledger, &mut lease, None);
     let committed = fixture.sources();
@@ -1013,20 +884,10 @@ fn borrowed_sources_wait_without_blocking_foreground() {
         let restored_rows = HostMemory::region(16);
         let mut capture = fixture
             .adapter
-            .copy_rows_out(
-                &restored,
-                TARGET,
-                0,
-                4,
-                &restored_rows,
-                &mut FakeStream::new(),
-            )
+            .copy_rows_out(&restored, TARGET, 0, 4, &restored_rows, &mut FakeStream::new())
             .expect("capture");
         assert!(capture.succeeded_after_wait());
-        assert_eq!(
-            restored_rows.to_vec().expect("bytes"),
-            allocation.to_vec().expect("bytes")
-        );
+        assert_eq!(restored_rows.to_vec().expect("bytes"), allocation.to_vec().expect("bytes"));
     }
 }
 
@@ -1040,48 +901,30 @@ fn live_borrowed_sources_publish_from_slot() {
     let disk = disk(&ledger, dir.path());
     let streams = streams(&ledger, &disk, 10);
     let fixture = Fixture::new(&ledger);
-    let slot = LeasedSlot::new(
-        &ledger,
-        fixture.adapter.clone(),
-        FakeStream::boxed(),
-        SlotId(1),
-        None,
-    )
-    .expect("slot");
+    let slot =
+        LeasedSlot::new(&ledger, fixture.adapter.clone(), FakeStream::boxed(), SlotId(1), None)
+            .expect("slot");
     let mut lease = slot.acquire(None, &StopToken::none()).expect("lease");
     let tokens = fixture.manifest.tokens.clone();
     fixture
         .adapter
-        .append(
-            lease.execution().expect("execution"),
-            &tokens,
-            &tokens[..36],
-        )
+        .append(lease.execution().expect("execution"), &tokens, &tokens[..36])
         .expect("append");
     let native = HostMemory::region(16);
     let mut read = fixture
         .adapter
-        .copy_rows_out(
-            lease.slot().expect("slot"),
-            TARGET,
-            0,
-            4,
-            &native,
-            &mut FakeStream::new(),
-        )
+        .copy_rows_out(lease.slot().expect("slot"), TARGET, 0, 4, &native, &mut FakeStream::new())
         .expect("read");
     assert!(read.succeeded_after_wait());
     let (rows, _allocation, _pool) = borrow_first_chunk(&ledger, &mut lease, Some(native.clone()));
     let live_reads = Arc::new(AtomicU32::new(0));
     let reader: CopyRows = {
         let live_reads = live_reads.clone();
-        Arc::new(
-            move |source: &Region, destination: &Region, _: &mut dyn Stream| {
-                live_reads.fetch_add(1, Ordering::Relaxed);
-                destination.copy_from(&source.to_vec()?)?;
-                Ok(gufo_cache::Completion::succeeded())
-            },
-        )
+        Arc::new(move |source: &Region, destination: &Region, _: &mut dyn Stream| {
+            live_reads.fetch_add(1, Ordering::Relaxed);
+            destination.copy_from(&source.to_vec()?)?;
+            Ok(gufo_cache::Completion::succeeded())
+        })
     };
     let committed = fixture.sources();
     let mut sources = vec![
@@ -1109,20 +952,10 @@ fn live_borrowed_sources_publish_from_slot() {
     let restored_rows = HostMemory::region(16);
     let mut capture = fixture
         .adapter
-        .copy_rows_out(
-            &restored,
-            TARGET,
-            0,
-            4,
-            &restored_rows,
-            &mut FakeStream::new(),
-        )
+        .copy_rows_out(&restored, TARGET, 0, 4, &restored_rows, &mut FakeStream::new())
         .expect("capture");
     assert!(capture.succeeded_after_wait());
-    assert_eq!(
-        restored_rows.to_vec().expect("bytes"),
-        native.to_vec().expect("bytes")
-    );
+    assert_eq!(restored_rows.to_vec().expect("bytes"), native.to_vec().expect("bytes"));
     lease.commit().expect("commit");
 }
 
@@ -1150,11 +983,7 @@ fn stop_waiting_borrowed_publication(fail_idle: bool) {
     let tokens = fixture.manifest.tokens.clone();
     fixture
         .adapter
-        .append(
-            lease.execution().expect("execution"),
-            &tokens,
-            &tokens[..36],
-        )
+        .append(lease.execution().expect("execution"), &tokens, &tokens[..36])
         .expect("append");
     let (rows, _allocation, _pool) = borrow_first_chunk(&ledger, &mut lease, None);
     let committed = fixture.sources();
@@ -1239,13 +1068,7 @@ fn cancel_restore() {
         .expect("restore settles");
     assert!(!restored);
     assert!(leases.load(Ordering::Relaxed) == 3 && !fallback && destination.is_valid());
-    assert!(
-        fixture
-            .adapter
-            .positions(&destination)
-            .iter()
-            .all(|p| p.valid_rows == 0)
-    );
+    assert!(fixture.adapter.positions(&destination).iter().all(|p| p.valid_rows == 0));
     assert!(disk.retire(CheckpointId(1)).expect("retire"));
 }
 
@@ -1293,9 +1116,7 @@ fn queue_bounds_and_yield() {
     // and no disk metadata lock.
     let lookup = {
         let disk = disk.clone();
-        within(Duration::from_secs(2), move || {
-            open(&disk, CheckpointId(99)).is_none()
-        })
+        within(Duration::from_secs(2), move || open(&disk, CheckpointId(99)).is_none())
     };
     assert_eq!(lookup, Some(true));
     let counters = {
@@ -1330,14 +1151,7 @@ fn busy_model_yield_is_bounded() {
     let streams = streams(&ledger, &disk, 16);
     let fixture = Fixture::new(&ledger);
     // A model that is never idle must not keep a job's pins forever.
-    let queue = queue(
-        &ledger,
-        &streams,
-        1,
-        336,
-        || false,
-        Some(Duration::from_millis(20)),
-    );
+    let queue = queue(&ledger, &streams, 1, 336, || false, Some(Duration::from_millis(20)));
     assert!(queue.try_submit(job(&ledger, 100, &fixture.manifest, fixture.sources())));
     queue.drain();
     assert_eq!(queue.stats().completed, 1);
@@ -1385,17 +1199,15 @@ fn newest_pending_frontier_survives() {
             config.yield_limit = Duration::from_secs(3600);
             config.completed = {
                 let (query, discarded) = (query.clone(), discarded.clone());
-                Some(Arc::new(
-                    move |checkpoint: CheckpointId, succeeded: bool| {
-                        if checkpoint == CheckpointId(2) && !succeeded {
-                            // Replacement callbacks may query the queue; neither
-                            // runs under the queue lock.
-                            let queue = query.get().and_then(Weak::upgrade).expect("queue");
-                            assert!(queue.stats().pending <= 2);
-                            discarded.store(true, Ordering::Relaxed);
-                        }
-                    },
-                ))
+                Some(Arc::new(move |checkpoint: CheckpointId, succeeded: bool| {
+                    if checkpoint == CheckpointId(2) && !succeeded {
+                        // Replacement callbacks may query the queue; neither
+                        // runs under the queue lock.
+                        let queue = query.get().and_then(Weak::upgrade).expect("queue");
+                        assert!(queue.stats().pending <= 2);
+                        discarded.store(true, Ordering::Relaxed);
+                    }
+                }))
             };
             let queue =
                 Arc::new(PersistenceQueue::new(&ledger, streams.clone(), config).expect("queue"));
@@ -1424,10 +1236,7 @@ fn newest_pending_frontier_survives() {
             queue.drain();
             assert!(open(&disk, CheckpointId(1)).is_some());
             assert_eq!(open(&disk, CheckpointId(2)).is_some(), learned);
-            assert_eq!(
-                open(&disk, CheckpointId(3)).is_some(),
-                !learned && !pin_failure
-            );
+            assert_eq!(open(&disk, CheckpointId(3)).is_some(), !learned && !pin_failure);
             assert_eq!(ledger.snapshot().persistence_pinned_bytes, 0);
             if !learned && !pin_failure {
                 let mut destination = next.create_slot();
@@ -1562,15 +1371,13 @@ fn discard_pending_releases_pins_and_drain_waits_for_its_callback() {
     config.yield_limit = Duration::from_secs(3600);
     config.completed = {
         let (entered, release) = (entered.clone(), release.clone());
-        Some(Arc::new(
-            move |checkpoint: CheckpointId, succeeded: bool| {
-                if checkpoint == CheckpointId(2) {
-                    assert!(!succeeded);
-                    entered.wait();
-                    release.wait();
-                }
-            },
-        ))
+        Some(Arc::new(move |checkpoint: CheckpointId, succeeded: bool| {
+            if checkpoint == CheckpointId(2) {
+                assert!(!succeeded);
+                entered.wait();
+                release.wait();
+            }
+        }))
     };
     let queue = PersistenceQueue::new(&ledger, streams.clone(), config).expect("queue");
     assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
@@ -1592,10 +1399,7 @@ fn discard_pending_releases_pins_and_drain_waits_for_its_callback() {
         }
         assert_eq!(queue.stats().pending, 0);
         std::thread::sleep(Duration::from_millis(50));
-        assert!(
-            !drained.load(Ordering::SeqCst),
-            "drain ended before the discard callback"
-        );
+        assert!(!drained.load(Ordering::SeqCst), "drain ended before the discard callback");
         release.wait();
         assert!(discarded.join().expect("discard"));
         drain.join().expect("drain");
@@ -1678,13 +1482,11 @@ fn recording_queue(
     config.yield_limit = Duration::from_secs(3600);
     config.completed = {
         let superseded = superseded.clone();
-        Some(Arc::new(
-            move |checkpoint: CheckpointId, succeeded: bool| {
-                if !succeeded {
-                    superseded.lock().expect("superseded").push(checkpoint);
-                }
-            },
-        ))
+        Some(Arc::new(move |checkpoint: CheckpointId, succeeded: bool| {
+            if !succeeded {
+                superseded.lock().expect("superseded").push(checkpoint);
+            }
+        }))
     };
     PersistenceQueue::new(ledger, streams.clone(), config).expect("queue")
 }
@@ -1795,12 +1597,8 @@ fn newest_turn_end_coalesces_enough_to_fit() {
     let streams = streams(&ledger, &disk, 16);
     let turns: Vec<Fixture> = (0..9u32)
         .map(|i| {
-            let mut turn = Fixture::with(
-                &ledger,
-                u64::from(i) + 1,
-                100 * (i + 1),
-                40 + 8 * i as usize,
-            );
+            let mut turn =
+                Fixture::with(&ledger, u64::from(i) + 1, 100 * (i + 1), 40 + 8 * i as usize);
             turn.manifest.purpose = CheckpointPurpose::Generated;
             turn
         })
@@ -1824,11 +1622,7 @@ fn newest_turn_end_coalesces_enough_to_fit() {
         [CheckpointId(2), CheckpointId(3), CheckpointId(4)]
     );
     for i in 1..=9 {
-        assert_eq!(
-            open(&disk, CheckpointId(i)).is_some(),
-            i == 1 || i > 4,
-            "checkpoint {i}"
-        );
+        assert_eq!(open(&disk, CheckpointId(i)).is_some(), i == 1 || i > 4, "checkpoint {i}");
     }
     assert_eq!(ledger.snapshot().persistence_pinned_bytes, 0);
 }
@@ -1865,12 +1659,7 @@ impl Memory for CheckedStaging {
 
 impl Drop for CheckedStaging {
     fn drop(&mut self) {
-        assert_eq!(
-            self.ledger
-                .snapshot()
-                .category(ResourceCategory::TransferStaging),
-            16
-        );
+        assert_eq!(self.ledger.snapshot().category(ResourceCategory::TransferStaging), 16);
     }
 }
 
@@ -1954,14 +1743,7 @@ fn failed_submission() {
     disk.wait_for_reclamation().expect("reclamation");
     assert_eq!(disk.stats().managed_bytes, 0);
     streams
-        .write(
-            id(100),
-            &fixture.manifest,
-            &mut sources,
-            &mut costs,
-            &StopToken::none(),
-            None,
-        )
+        .write(id(100), &fixture.manifest, &mut sources, &mut costs, &StopToken::none(), None)
         .expect("write");
     let mut destination = fixture.create_slot();
     fixture.adapter.fail_next_transfer();
@@ -2077,12 +1859,8 @@ fn cancelled_staging_wait() {
     let stop = StopSource::new();
     let started = Gate::new();
     let restore = {
-        let (first, streams, stop, started) = (
-            first.clone(),
-            streams.clone(),
-            stop.token(),
-            started.clone(),
-        );
+        let (first, streams, stop, started) =
+            (first.clone(), streams.clone(), stop.token(), started.clone());
         std::thread::spawn(move || {
             let first = first.lock().expect("fixture");
             let mut destination = first.create_slot();

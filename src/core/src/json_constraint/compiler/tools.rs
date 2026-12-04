@@ -42,9 +42,7 @@ impl<'a> Compiler<'a> {
         if open && qwen {
             return Ok(None);
         }
-        if root
-            .find("additionalProperties")
-            .is_some_and(|extra| !extra.is_bool())
+        if root.find("additionalProperties").is_some_and(|extra| !extra.is_bool())
             && !(best_effort && admits_extra_properties(root))
         {
             return Ok(None);
@@ -74,12 +72,12 @@ impl<'a> Compiler<'a> {
                 return Ok(None);
             }
             let schema = self.native_schema(original)?;
-            let typed = schema
-                .filter(|schema| !schema.contains("anyOf"))
-                .and_then(|schema| match schema.find("type") {
+            let typed = schema.filter(|schema| !schema.contains("anyOf")).and_then(|schema| {
+                match schema.find("type") {
                     Some(Value::String(ty)) => Some((schema, ty.as_str())),
                     _ => None,
-                });
+                }
+            });
             let Some((schema, ty)) = typed else {
                 // Strict unions take the loose native route. Agent
                 // harnesses routinely declare unions: switching
@@ -142,11 +140,7 @@ impl<'a> Compiler<'a> {
                         JsonSchemaLexeme::raw_string(&self.string_predicate(schema), close)?;
                     let nullable = matcher.check(b"").complete;
                     let value = self.lexeme(matcher);
-                    if nullable {
-                        self.optional(value)?
-                    } else {
-                        value
-                    }
+                    if nullable { self.optional(value)? } else { value }
                 }
             } else if best_effort {
                 // An unsupported keyword elsewhere must not erase this
@@ -166,11 +160,7 @@ impl<'a> Compiler<'a> {
             let tag = format!(
                 "{}{name}{}",
                 tags.parameter_open,
-                if string {
-                    &tags.raw_value_open
-                } else {
-                    &tags.typed_value_open
-                }
+                if string { &tags.raw_value_open } else { &tags.typed_value_open }
             );
             let tag = self.literal(tag.as_bytes())?;
             let end = self.literal(end_tag.as_bytes())?;
@@ -218,9 +208,7 @@ impl<'a> Compiler<'a> {
         }
         let properties = root.find("properties").filter(|properties| {
             properties.is_object()
-                && !["anyOf", "oneOf", "const", "enum"]
-                    .iter()
-                    .any(|key| root.contains(key))
+                && !["anyOf", "oneOf", "const", "enum"].iter().any(|key| root.contains(key))
         });
         let mut required = BTreeSet::new();
         if let (Some(properties), Some(Value::Array(fields))) = (properties, root.find("required"))
@@ -317,11 +305,7 @@ impl<'a> Compiler<'a> {
         let matcher = JsonSchemaLexeme::raw_string(&self.string_predicate(schema), close)?;
         let nullable = matcher.check(b"").complete;
         let value = self.lexeme(matcher);
-        if nullable {
-            self.optional(value).map(Some)
-        } else {
-            Ok(Some(value))
-        }
+        if nullable { self.optional(value).map(Some) } else { Ok(Some(value)) }
     }
 
     /// Native arguments in any order (`Arguments`): small objects share
@@ -407,9 +391,7 @@ impl<'a> Compiler<'a> {
         } else {
             exclude_names(properties, &NAME[1..])
         };
-        let name_schema = Value::object()
-            .with("type", "string")
-            .with("pattern", pattern);
+        let name_schema = Value::object().with("type", "string").with("pattern", pattern);
         let key_end = &tags.raw_value_open[..1];
         let name = self.lexeme(JsonSchemaLexeme::raw_string(&name_schema, key_end)?);
         let close = tags.value_close.as_str();

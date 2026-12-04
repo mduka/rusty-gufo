@@ -40,35 +40,22 @@ pub struct Weight {
 
 impl Weight {
     pub const fn target(offset: u64) -> Self {
-        Self {
-            model: Model::Target,
-            offset,
-        }
+        Self { model: Model::Target, offset }
     }
 
     pub const fn support(offset: u64) -> Self {
-        Self {
-            model: Model::Support,
-            offset,
-        }
+        Self { model: Model::Support, offset }
     }
 }
 
 /// The product of `factors`, refused on overflow.
 pub(crate) fn product(op: &'static str, factors: &[u64]) -> Result<u64> {
-    factors
-        .iter()
-        .try_fold(1u64, |acc, &f| acc.checked_mul(f))
-        .ok_or(Error { op })
+    factors.iter().try_fold(1u64, |acc, &f| acc.checked_mul(f)).ok_or(Error { op })
 }
 
 /// `tensor` holds at least the product of `factors` bytes.
 pub(crate) fn need(op: &'static str, tensor: &Tensor, factors: &[u64]) -> Result<()> {
-    if tensor.bytes() >= product(op, factors)? {
-        Ok(())
-    } else {
-        Err(Error { op })
-    }
+    if tensor.bytes() >= product(op, factors)? { Ok(()) } else { Err(Error { op }) }
 }
 
 /// A generated launch's result as the backend reports failures.
@@ -135,14 +122,9 @@ pub(crate) fn q8_act<'a>(
 ) -> Result<(DeviceSlice<'a, u8>, DeviceSlice<'a, f32>)> {
     let values = product(op, &[blocks, Q8_0_VALUES])?;
     let scales = values.next_multiple_of(16);
-    let end = product(op, &[blocks, F32])?
-        .checked_add(scales)
-        .ok_or(Error { op })?;
+    let end = product(op, &[blocks, F32])?.checked_add(scales).ok_or(Error { op })?;
     ensure(op, end <= bytes.len() as u64)?;
-    Ok((
-        bytes.range(0..values as usize),
-        typed(op, bytes.range(scales as usize..end as usize))?,
-    ))
+    Ok((bytes.range(0..values as usize), typed(op, bytes.range(scales as usize..end as usize))?))
 }
 
 /// [`q8_act`] of an output.
@@ -153,15 +135,10 @@ pub(crate) fn q8_act_mut<'a>(
 ) -> Result<(DeviceSliceMut<'a, u8>, DeviceSliceMut<'a, f32>)> {
     let values = product(op, &[blocks, Q8_0_VALUES])?;
     let scales = values.next_multiple_of(16);
-    let end = product(op, &[blocks, F32])?
-        .checked_add(scales)
-        .ok_or(Error { op })?;
+    let end = product(op, &[blocks, F32])?.checked_add(scales).ok_or(Error { op })?;
     ensure(op, end <= bytes.len() as u64)?;
     let (values_part, scale_part) = bytes.range(0..end as usize).split_at(scales as usize);
-    Ok((
-        values_part.range(0..values as usize),
-        typed_mut(op, scale_part)?,
-    ))
+    Ok((values_part.range(0..values as usize), typed_mut(op, scale_part)?))
 }
 
 /// The RoPE parameters the rotating launchers take, in their order.

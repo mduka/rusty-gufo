@@ -19,9 +19,7 @@ pub(super) fn llama_completion(
         let prompt = match body.find("prompt") {
             Some(Value::String(prompt)) if !prompt.is_empty() => prompt,
             _ => {
-                return Ok(invalid_compatibility_request(
-                    "'prompt' must be a nonempty string",
-                ));
+                return Ok(invalid_compatibility_request("'prompt' must be a nonempty string"));
             }
         };
         let stop_sequences =
@@ -67,12 +65,9 @@ pub(super) fn llama_completion(
 fn piece_json(piece: &[u8]) -> Value {
     match std::str::from_utf8(piece) {
         Ok(text) => Value::from(text),
-        Err(_) => Value::from(
-            piece
-                .iter()
-                .map(|&byte| Value::from(u32::from(byte)))
-                .collect::<Vec<_>>(),
-        ),
+        Err(_) => {
+            Value::from(piece.iter().map(|&byte| Value::from(u32::from(byte))).collect::<Vec<_>>())
+        }
     }
 }
 
@@ -90,18 +85,14 @@ pub(super) fn llama_tokenize(
             return Ok(invalid_compatibility_request("'content' must be a string"));
         };
         let mut with_pieces = false;
-        for (field, supported) in [
-            ("add_special", Some(false)),
-            ("parse_special", Some(true)),
-            ("with_pieces", None),
-        ] {
+        for (field, supported) in
+            [("add_special", Some(false)), ("parse_special", Some(true)), ("with_pieces", None)]
+        {
             let Some(value) = body.find(field).filter(|value| !value.is_null()) else {
                 continue;
             };
             let Value::Bool(value) = *value else {
-                return Ok(invalid_compatibility_request(&format!(
-                    "'{field}' must be a boolean"
-                )));
+                return Ok(invalid_compatibility_request(&format!("'{field}' must be a boolean")));
             };
             match supported {
                 Some(supported) if value != supported => {
@@ -124,9 +115,7 @@ pub(super) fn llama_tokenize(
                 .iter()
                 .zip(&pieces)
                 .map(|(&token, piece)| {
-                    Value::object()
-                        .with("id", token)
-                        .with("piece", piece_json(piece))
+                    Value::object().with("id", token).with("piece", piece_json(piece))
                 })
                 .collect()
         } else {
@@ -147,9 +136,7 @@ pub(super) fn llama_detokenize(
         let mut tokens = Vec::new();
         if let Some(values) = body.find("tokens") {
             let Value::Array(values) = values else {
-                return Ok(invalid_compatibility_request(
-                    "'tokens' must be an array of token IDs",
-                ));
+                return Ok(invalid_compatibility_request("'tokens' must be an array of token IDs"));
             };
             for value in values {
                 let id = value.as_double(-1.0);
@@ -180,14 +167,7 @@ pub(super) fn llama_props(
     let requested = request.query_param("model");
     let alias = backend.model_id();
     let mut response = Value::object()
-        .with(
-            "model",
-            if requested.is_empty() {
-                alias.clone()
-            } else {
-                requested
-            },
-        )
+        .with("model", if requested.is_empty() { alias.clone() } else { requested })
         .with("model_alias", alias)
         .with("template", "")
         .with("model_info", Value::object());
@@ -212,11 +192,7 @@ pub(super) fn llama_props(
     let defaults = backend.sampling_defaults();
     let sampling = defaults.resolve(backend.reasoning_defaults().enabled);
     // -1 means no default limit, as in llama-server, which reports both keys.
-    let n_predict = if defaults.max_tokens > 0 {
-        defaults.max_tokens as i64
-    } else {
-        -1
-    };
+    let n_predict = if defaults.max_tokens > 0 { defaults.max_tokens as i64 } else { -1 };
     let params = Value::object()
         .with("temperature", f64::from(sampling.temperature))
         .with("top_k", sampling.top_k)
@@ -234,18 +210,13 @@ pub(super) fn llama_props(
     if context > 0 {
         generation = generation.with("n_ctx", context);
     }
-    Ok(ok(&response
-        .with(
-            "default_generation_settings",
-            generation.with("params", params),
-        )
-        .with(
-            "modalities",
-            Value::object()
-                .with("vision", backend.supports_images())
-                .with("video", false)
-                .with("audio", false),
-        )))
+    Ok(ok(&response.with("default_generation_settings", generation.with("params", params)).with(
+        "modalities",
+        Value::object()
+            .with("vision", backend.supports_images())
+            .with("video", false)
+            .with("audio", false),
+    )))
 }
 
 /// llama-server slots, one per execution session. `task_id`, `state` and an
@@ -264,21 +235,13 @@ pub(super) fn llama_slots(
         .iter()
         .enumerate()
         .map(|(index, session)| {
-            let task = if session.processing {
-                session.request_id as i64
-            } else {
-                -1
-            };
+            let task = if session.processing { session.request_id as i64 } else { -1 };
             let next_token = Value::object()
                 .with("has_next_token", session.processing)
                 .with("has_new_line", false)
                 .with(
                     "n_remain",
-                    if session.processing {
-                        session.remaining_tokens as i64
-                    } else {
-                        -1
-                    },
+                    if session.processing { session.remaining_tokens as i64 } else { -1 },
                 )
                 .with("n_decoded", session.generated_tokens);
             Value::object()
@@ -307,10 +270,8 @@ pub(super) fn kv_cache_usage_ratio(backend: &dyn TextGenerationBackend) -> f64 {
     if capacity == 0 {
         return 0.0;
     }
-    let used: usize = sessions
-        .iter()
-        .map(|session| session.prompt_tokens + session.generated_tokens)
-        .sum();
+    let used: usize =
+        sessions.iter().map(|session| session.prompt_tokens + session.generated_tokens).sum();
     used as f64 / capacity as f64
 }
 
@@ -352,10 +313,8 @@ pub(super) fn list_models(
         if backend.supports_images() {
             modalities.push(Value::from("image"));
         }
-        entry.set(
-            "architecture",
-            Value::object().with("input_modalities", Value::from(modalities)),
-        );
+        entry
+            .set("architecture", Value::object().with("input_modalities", Value::from(modalities)));
         data.push(entry);
     }
     if let Some(video) = services.video_jobs.as_ref().filter(|v| v.ready()) {
@@ -385,28 +344,13 @@ pub(super) fn list_models(
         }
     };
     if let Some(tts) = services.tts.as_ref().filter(|t| t.ready()) {
-        served(
-            &tts.model_id(),
-            tts.model_aliases(),
-            "operator-supplied-qwen",
-            "audio_tts",
-        );
+        served(&tts.model_id(), tts.model_aliases(), "operator-supplied-qwen", "audio_tts");
     }
     if let Some(asr) = services.asr.as_ref().filter(|a| a.ready()) {
-        served(
-            &asr.model_id(),
-            asr.model_aliases(),
-            "operator-supplied-qwen",
-            "audio_asr",
-        );
+        served(&asr.model_id(), asr.model_aliases(), "operator-supplied-qwen", "audio_asr");
     }
     if let Some(images) = &services.images {
-        served(
-            images.model_id(),
-            images.model_aliases(),
-            "operator-supplied-qwen",
-            "image",
-        );
+        served(images.model_id(), images.model_aliases(), "operator-supplied-qwen", "image");
     }
     if let Some(embeddings) = services.embeddings.as_ref().filter(|e| e.ready()) {
         served(

@@ -23,11 +23,7 @@ impl Hasher for Fnv {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        let mut hash = if self.0 == 0 {
-            1_469_598_103_934_665_603
-        } else {
-            self.0
-        };
+        let mut hash = if self.0 == 0 { 1_469_598_103_934_665_603 } else { self.0 };
         for &b in bytes {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(1_099_511_628_211);
@@ -67,9 +63,7 @@ impl Vocab {
         let mut token_to_id = Table::with_capacity_and_hasher(n_vocab, Default::default());
         let mut tokens = tokens;
         for i in 0..n_vocab {
-            let token = tokens
-                .next()
-                .ok_or("GGUF tokenizer token table ended early")?;
+            let token = tokens.next().ok_or("GGUF tokenizer token table ended early")?;
             token_to_id.insert(token.to_vec(), i as i32);
             strings.push(token.to_vec());
         }

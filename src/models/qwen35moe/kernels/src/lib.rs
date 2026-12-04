@@ -215,11 +215,7 @@ pub mod blas {
             if m <= 1024 {
                 return LARGE_WIDE_RANK;
             }
-            return if k >= WIDE_FFN_THRESHOLD * m {
-                TALL_RANK
-            } else {
-                LARGE_WIDE_RANK
-            };
+            return if k >= WIDE_FFN_THRESHOLD * m { TALL_RANK } else { LARGE_WIDE_RANK };
         }
         let tall_m_threshold = if batch >= 128 { k } else { 2 * k };
         if m > tall_m_threshold || k >= WIDE_FFN_THRESHOLD * m {
@@ -231,10 +227,7 @@ pub mod blas {
     impl AlgoPolicy for HipblasLtPlans {
         fn choose(&self, ranked: &[Heuristic], workspace_capacity: usize) -> Option<usize> {
             let preferred = heuristic_rank(self.batch, self.m, self.k, ranked.len());
-            if ranked
-                .get(preferred)
-                .is_some_and(|h| h.is_usable(workspace_capacity))
-            {
+            if ranked.get(preferred).is_some_and(|h| h.is_usable(workspace_capacity)) {
                 return Some(preferred);
             }
             ranked.iter().position(|h| h.is_usable(workspace_capacity))

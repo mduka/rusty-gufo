@@ -48,10 +48,7 @@ impl Fake {
     }
 
     fn released_on(&self) -> Vec<ThreadId> {
-        self.released_on
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.released_on.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -99,10 +96,7 @@ impl FakeRange {
     }
 
     fn mapped_pages(&self) -> usize {
-        self.slots()
-            .iter()
-            .filter(|slot| matches!(slot, Slot::Mapped { .. }))
-            .count()
+        self.slots().iter().filter(|slot| matches!(slot, Slot::Mapped { .. })).count()
     }
 
     fn all_accessible(&self) -> bool {
@@ -122,10 +116,7 @@ impl StateBackend for Fake {
     fn create_page(&self) -> Option<FakePage> {
         self.created.fetch_add(1, Ordering::SeqCst);
         self.live_pages.fetch_add(1, Ordering::SeqCst);
-        Some(FakePage {
-            dirty: false,
-            live: self.live_pages.clone(),
-        })
+        Some(FakePage { dirty: false, live: self.live_pages.clone() })
     }
 
     fn reserve(&self, pages: usize) -> Option<FakeRange> {
@@ -133,10 +124,7 @@ impl StateBackend for Fake {
             return None;
         }
         let base = (self.next_base.fetch_add(pages + 1, Ordering::SeqCst) + 1) * PAGE_BYTES;
-        Some(FakeRange {
-            base,
-            slots: Mutex::new((0..pages).map(|_| Slot::Never).collect()),
-        })
+        Some(FakeRange { base, slots: Mutex::new((0..pages).map(|_| Slot::Never).collect()) })
     }
 
     fn address(&self, range: &FakeRange) -> usize {
@@ -147,10 +135,7 @@ impl StateBackend for Fake {
         let mut closed = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         while *closed {
             self.waiting.store(true, Ordering::SeqCst);
-            closed = self
-                .gate_changed
-                .wait(closed)
-                .unwrap_or_else(PoisonError::into_inner);
+            closed = self.gate_changed.wait(closed).unwrap_or_else(PoisonError::into_inner);
         }
         drop(closed);
         let mut slots = range.slots();
@@ -158,10 +143,7 @@ impl StateBackend for Fake {
             Some(Slot::Never | Slot::Unmapped) => {}
             _ => return Err(page),
         }
-        slots[index] = Slot::Mapped {
-            page,
-            accessible: false,
-        };
+        slots[index] = Slot::Mapped { page, accessible: false };
         Ok(())
     }
 
@@ -198,11 +180,7 @@ impl StateBackend for Fake {
     fn clear(&self, range: &FakeRange, pages: &[usize]) -> bool {
         let mut slots = range.slots();
         for &p in pages {
-            let Some(Slot::Mapped {
-                page,
-                accessible: true,
-            }) = slots.get_mut(p)
-            else {
+            let Some(Slot::Mapped { page, accessible: true }) = slots.get_mut(p) else {
                 return false;
             };
             page.dirty = false;
@@ -270,10 +248,7 @@ impl Drop for Pool {
 }
 
 fn shape(row_bytes: usize, rows: usize, segments: usize) -> RegionShape {
-    RegionShape {
-        segments,
-        ..RegionShape::new(row_bytes, rows)
-    }
+    RegionShape { segments, ..RegionShape::new(row_bytes, rows) }
 }
 
 fn wait_until(mut done: impl FnMut() -> bool) -> bool {
@@ -324,15 +299,9 @@ fn ledger_follows_the_region() {
     let before = ledger.totals();
     {
         let region = pool.region(RegionShape::new(4096, 4096), None); // 16 MiB
-        assert_eq!(
-            ledger.totals().reserved_bytes,
-            before.reserved_bytes + (16 << 20)
-        );
+        assert_eq!(ledger.totals().reserved_bytes, before.reserved_bytes + (16 << 20));
         region.ensure(512).unwrap(); // one page
-        assert_eq!(
-            ledger.totals().mapped_bytes,
-            before.mapped_bytes + PAGE_BYTES
-        );
+        assert_eq!(ledger.totals().mapped_bytes, before.mapped_bytes + PAGE_BYTES);
     }
     let after = ledger.totals();
     assert_eq!(after.reserved_bytes, before.reserved_bytes);
@@ -530,10 +499,7 @@ fn whole_allocation_without_demand_mapping() {
     assert!(region.whole_memory().unwrap().iter().all(|&byte| byte == 0));
     region.ensure(1 << 20).unwrap();
     region.map_ahead(5000);
-    assert_eq!(
-        region.address(),
-        region.whole_memory().unwrap().as_ptr() as usize
-    );
+    assert_eq!(region.address(), region.whole_memory().unwrap().as_ptr() as usize);
 
     let pool = Pool::new(Fake::default());
     pool.fake().refuse_reserve.store(true, Ordering::SeqCst);
@@ -551,10 +517,7 @@ fn invalid_shapes_are_refused() {
         RegionShape::new(0, 1),
         RegionShape::new(1, 0),
         shape(1, 1, 0),
-        RegionShape {
-            segment_stride: 32,
-            ..shape(64, 1, 2)
-        },
+        RegionShape { segment_stride: 32, ..shape(64, 1, 2) },
         RegionShape::new(2, usize::MAX / 2 + 1),
         RegionShape::new(1, usize::MAX - PAGE_BYTES + 1),
     ] {
@@ -585,9 +548,7 @@ fn the_pool_thread_hands_a_last_region_to_the_backend() {
     drop(gate);
     assert!(wait_until(|| fake.released_on().len() == 1));
     assert_ne!(fake.released_on()[0], std::thread::current().id());
-    assert!(wait_until(
-        || ledger.totals().reserved_bytes == before.reserved_bytes
-    ));
+    assert!(wait_until(|| ledger.totals().reserved_bytes == before.reserved_bytes));
     assert_eq!(ledger.totals().mapped_bytes, before.mapped_bytes);
 }
 

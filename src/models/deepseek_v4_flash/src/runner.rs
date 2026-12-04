@@ -81,10 +81,7 @@ fn native_context(path: &Path) -> Result<u32> {
 
 /// `IsSha256Hex`: 64 lowercase hex digits.
 fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64 && value.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `DeepSeekCompatibilityIdentity`: what a persisted continuation depends
@@ -97,9 +94,7 @@ fn compatibility_identity(
     max_draft_tokens: u32,
 ) -> Result<Vec<u8>> {
     if !is_sha256_hex(artifact) {
-        return Err(Error::invalid(
-            "DeepSeek disk cache requires an artifact fingerprint",
-        ));
+        return Err(Error::invalid("DeepSeek disk cache requires an artifact fingerprint"));
     }
     let scheme = gguf_identity::SCHEME;
     Ok(format!(
@@ -168,17 +163,12 @@ fn fit_session_state(
         .measure_session_state(speculative, context)
         .map_err(|e| engine_error(format!("DeepSeek V4 Flash session: {e}")))?;
     let (Some(session), Ok(demand)) = (
-        engine
-            .session_bytes(context)
-            .and_then(|bytes| usize::try_from(bytes).ok()),
+        engine.session_bytes(context).and_then(|bytes| usize::try_from(bytes).ok()),
         usize::try_from(demand),
     ) else {
         return Ok(None);
     };
-    let claim = SessionClaim {
-        session_bytes: session,
-        demand_mapped_bytes: demand,
-    };
+    let claim = SessionClaim { session_bytes: session, demand_mapped_bytes: demand };
     let Ok((free, _)) = gufo_hip::device_memory() else {
         return Ok(Some(claim));
     };
@@ -365,14 +355,10 @@ impl DeepSeekRunner {
             context => context,
         };
         if max_context < 2 {
-            return Err(Error::invalid(
-                "DeepSeek V4 Flash context must be at least 2",
-            ));
+            return Err(Error::invalid("DeepSeek V4 Flash context must be at least 2"));
         }
         if max_context > i32::MAX as u32 {
-            return Err(Error::invalid(
-                "DeepSeek V4 Flash context exceeds engine limits",
-            ));
+            return Err(Error::invalid("DeepSeek V4 Flash context exceeds engine limits"));
         }
         let mut engine = Engine::open(&options.model_path, options.dspark_model_path.as_deref())
             .map_err(|_| {
@@ -436,9 +422,7 @@ impl DeepSeekRunner {
     ) -> Result<TextPrefillProgress> {
         state.check_running()?;
         if offset != state.position {
-            return Err(Error::logic(
-                "DeepSeek prefill offset does not match retained state",
-            ));
+            return Err(Error::logic("DeepSeek prefill offset does not match retained state"));
         }
         if offset >= prompt.len() {
             return Err(Error::logic("DeepSeek prefill has no remaining input"));
@@ -460,18 +444,12 @@ impl DeepSeekRunner {
         }
         let progress = {
             let mut engine = self.exec();
-            state
-                .session
-                .begin_sync(&mut engine, &prefix, groups.max(1))
+            state.session.begin_sync(&mut engine, &prefix, groups.max(1))
         };
         Self::finish_prefill(
             state,
             progress,
-            PausedStep {
-                next,
-                consumed,
-                decode_ready: next == prompt.len(),
-            },
+            PausedStep { next, consumed, decode_ready: next == prompt.len() },
         )
     }
 
@@ -601,11 +579,7 @@ impl DeepSeekRunner {
                     String::new()
                 } else {
                     let definition = json::parse(tool.definition_json.as_bytes())?;
-                    definition
-                        .find("function")
-                        .cloned()
-                        .unwrap_or_default()
-                        .dump()?
+                    definition.find("function").cloned().unwrap_or_default().dump()?
                 };
                 tools.push(ChatTool {
                     name: tool.name.clone(),
@@ -637,10 +611,7 @@ impl DeepSeekRunner {
                     .then(|| DsparkSampler::new(d.sampler))
             })
             .collect();
-        let before: Vec<_> = decodes
-            .iter()
-            .map(|d| d.state.session.dspark_stats())
-            .collect();
+        let before: Vec<_> = decodes.iter().map(|d| d.state.session.dspark_stats()).collect();
         let emitted = {
             let mut engine = self.exec();
             let mut items: Vec<DsparkItem<'_>> = decodes
@@ -659,15 +630,10 @@ impl DeepSeekRunner {
                 Ok(()) => {}
                 Err(e) if e.interrupted => return Ok(None),
                 Err(e) => {
-                    return Err(engine_error(format!(
-                        "DeepSeek DSpark batch decode failed: {e}"
-                    )));
+                    return Err(engine_error(format!("DeepSeek DSpark batch decode failed: {e}")));
                 }
             }
-            items
-                .into_iter()
-                .map(|item| item.emitted)
-                .collect::<Vec<_>>()
+            items.into_iter().map(|item| item.emitted).collect::<Vec<_>>()
         };
         let width = decodes.len();
         decodes
@@ -676,9 +642,7 @@ impl DeepSeekRunner {
             .zip(before.into_iter().zip(bridges))
             .map(|((d, emitted), (before, bridge))| {
                 if emitted.is_empty() {
-                    return Err(engine_error(
-                        "DeepSeek DSpark batch produced no tokens".into(),
-                    ));
+                    return Err(engine_error("DeepSeek DSpark batch produced no tokens".into()));
                 }
                 if let Some(bridge) = &bridge {
                     d.sampler.set_rng_state(bridge.rng_state());
@@ -759,8 +723,7 @@ impl TextModelRunner for DeepSeekRunner {
     /// ([`Self::render_and_tokenize`]).
     fn tokenize(&self, text: &str) -> Result<Vec<Token>> {
         let mut tokens = Vec::new();
-        self.vocab
-            .tokenize_rendered_chat(text.as_bytes(), &mut tokens);
+        self.vocab.tokenize_rendered_chat(text.as_bytes(), &mut tokens);
         runner_tokens(&tokens)
     }
 
@@ -793,22 +756,12 @@ impl TextModelRunner for DeepSeekRunner {
         // change the final token before the generation suffix: the stable
         // frontier comes from the renderer and tokenizer.
         let mut continuation = request.clone();
-        continuation
-            .messages
-            .push(gufo_core::text::ChatMessage::new(ChatRole::User, ""));
+        continuation.messages.push(gufo_core::text::ChatMessage::new(ChatRole::User, ""));
         let cache_prefix_tokens = match self.render_and_tokenize(&continuation)? {
-            Some(continued) => tokens
-                .iter()
-                .zip(&continued)
-                .take_while(|(a, b)| a == b)
-                .count(),
+            Some(continued) => tokens.iter().zip(&continued).take_while(|(a, b)| a == b).count(),
             None => 0,
         };
-        Ok(Some(TextPreparedPrompt {
-            tokens,
-            context: None,
-            cache_prefix_tokens,
-        }))
+        Ok(Some(TextPreparedPrompt { tokens, context: None, cache_prefix_tokens }))
     }
 
     fn poll_device(&self) -> text::DeviceStatus {
@@ -855,10 +808,7 @@ impl TextModelRunner for DeepSeekRunner {
     ) -> Result<Option<TextDecodeSelection>> {
         state.check_running()?;
         if state.position >= self.max_context as usize {
-            return Ok(Some(TextDecodeSelection {
-                stop: true,
-                ..TextDecodeSelection::default()
-            }));
+            return Ok(Some(TextDecodeSelection { stop: true, ..TextDecodeSelection::default() }));
         }
         let logits = state.session.logits().ok_or_else(|| {
             engine_error("DeepSeek token preview failed: session has no valid checkpoint".into())
@@ -875,9 +825,7 @@ impl TextModelRunner for DeepSeekRunner {
     fn prepare_prefix_reuse(&self, state: &mut DeepSeekState, prefix: &[Token]) -> Result<()> {
         state.check_running()?;
         if state.position != prefix.len() {
-            return Err(Error::logic(
-                "DeepSeek reused prefix does not match checkpoint",
-            ));
+            return Err(Error::logic("DeepSeek reused prefix does not match checkpoint"));
         }
         state.session.begin_request();
         Ok(())
@@ -929,9 +877,7 @@ impl TextModelRunner for DeepSeekRunner {
         pass: TextPrefillPass<'_>,
     ) -> Result<TextPrefillProgress> {
         if !pass.boundaries.is_empty() {
-            return Err(Error::logic(
-                "DeepSeek does not support in-pass checkpoints",
-            ));
+            return Err(Error::logic("DeepSeek does not support in-pass checkpoints"));
         }
         self.start_prefill(
             state,
@@ -961,10 +907,7 @@ impl TextModelRunner for DeepSeekRunner {
     ) -> Result<TextDecodeSelection> {
         state.check_running()?;
         if state.position >= self.max_context as usize {
-            return Ok(TextDecodeSelection {
-                stop: true,
-                ..TextDecodeSelection::default()
-            });
+            return Ok(TextDecodeSelection { stop: true, ..TextDecodeSelection::default() });
         }
         // A sampled DSpark cycle may have drawn the next token already.
         let mut token = state.session.take_pending_dspark_token();
@@ -1013,22 +956,13 @@ impl TextModelRunner for DeepSeekRunner {
             return text::default_decode_step(self, state, max_tokens, sampler);
         }
         if max_tokens == 0 {
-            return Err(Error::invalid(
-                "DeepSeek DSpark decode budget must be at least one token",
-            ));
+            return Err(Error::invalid("DeepSeek DSpark decode budget must be at least one token"));
         }
         if state.position >= self.max_context as usize {
-            return Ok(TextDecodeStep {
-                stop: true,
-                ..TextDecodeStep::default()
-            });
+            return Ok(TextDecodeStep { stop: true, ..TextDecodeStep::default() });
         }
         continuation::guard_writes(state, state.position, state.position + DSPARK_WRITE_ROWS)?;
-        let mut decodes = [TextRunnerDecode {
-            state,
-            max_tokens,
-            sampler,
-        }];
+        let mut decodes = [TextRunnerDecode { state, max_tokens, sampler }];
         let mut steps = self
             .try_dspark_cohort(&mut decodes)?
             .ok_or_else(|| engine_error("DeepSeek DSpark decode cancelled".into()))?;
@@ -1050,10 +984,8 @@ impl TextModelRunner for DeepSeekRunner {
             continuation::guard_writes(decode.state, position, position + DSPARK_WRITE_ROWS)?;
         }
         // Requests at the context limit stop; the others step together.
-        let full: Vec<bool> = decodes
-            .iter()
-            .map(|d| d.state.position >= self.max_context as usize)
-            .collect();
+        let full: Vec<bool> =
+            decodes.iter().map(|d| d.state.position >= self.max_context as usize).collect();
         let mut active: Vec<TextRunnerDecode<'_, DeepSeekState, SamplerState>> = decodes
             .iter_mut()
             .zip(&full)
@@ -1081,14 +1013,9 @@ impl TextModelRunner for DeepSeekRunner {
             .iter()
             .map(|&full| {
                 Ok(if full {
-                    TextDecodeStep {
-                        stop: true,
-                        ..TextDecodeStep::default()
-                    }
+                    TextDecodeStep { stop: true, ..TextDecodeStep::default() }
                 } else {
-                    active_steps
-                        .next()
-                        .unwrap_or_else(|| Ok(TextDecodeStep::default()))?
+                    active_steps.next().unwrap_or_else(|| Ok(TextDecodeStep::default()))?
                 })
             })
             .collect())
@@ -1099,19 +1026,14 @@ impl TextModelRunner for DeepSeekRunner {
         advances: &mut [TextRunnerAdvance<'_, DeepSeekState>],
     ) -> Result<Vec<Result<()>>> {
         if advances.len() < 2 || advances.len() > 8 {
-            return Err(Error::invalid(
-                "DeepSeek batched decode requires two to eight sessions",
-            ));
+            return Err(Error::invalid("DeepSeek batched decode requires two to eight sessions"));
         }
         for advance in advances.iter() {
             advance.state.check_running()?;
             let position = advance.state.position;
             continuation::guard_writes(advance.state, position, position + 1)?;
         }
-        let tokens = advances
-            .iter()
-            .map(|a| engine_token(a.token))
-            .collect::<Result<Vec<_>>>()?;
+        let tokens = advances.iter().map(|a| engine_token(a.token)).collect::<Result<Vec<_>>>()?;
         let interrupted = {
             let mut engine = self.exec();
             let mut items: Vec<(&mut Session, i32)> = advances
@@ -1159,9 +1081,7 @@ impl TextModelRunner for DeepSeekRunner {
         .map_err(Error::invalid)?;
         let adapter: Arc<dyn gufo_cache::Adapter<Slot = DeepSeekState>> = Arc::new(adapter);
         let hooks = text::component_cache_hooks();
-        Ok(gufo_hip::cache_backing::component_cache_resources(
-            adapter, ledger, hooks,
-        )?)
+        Ok(gufo_hip::cache_backing::component_cache_resources(adapter, ledger, hooks)?)
     }
 
     /// `ReconcileComponentState`: the restored position.
@@ -1246,18 +1166,10 @@ mod tests {
                 "{name}"
             );
         }
-        for bad in [
-            String::new(),
-            "a".repeat(63),
-            "A".repeat(64),
-            "g".repeat(64),
-            "a".repeat(65),
-        ] {
+        for bad in [String::new(), "a".repeat(63), "A".repeat(64), "g".repeat(64), "a".repeat(65)] {
             let error = compatibility_identity(&bad, &draft, 4096, 4).unwrap_err();
             assert!(
-                error
-                    .to_string()
-                    .contains("DeepSeek disk cache requires an artifact fingerprint"),
+                error.to_string().contains("DeepSeek disk cache requires an artifact fingerprint"),
                 "{bad}"
             );
         }

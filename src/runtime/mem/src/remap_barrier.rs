@@ -155,8 +155,7 @@ fn open_gate(s: &State) {
 
 /// Closes the gate for `kHoldLimit` from now, held by this thread.
 fn close_gate(s: &State) {
-    s.gate_until
-        .store(now_ns().saturating_add(hold_limit_ns()), Ordering::Release);
+    s.gate_until.store(now_ns().saturating_add(hold_limit_ns()), Ordering::Release);
     s.settler.store(thread_token(), Ordering::Relaxed);
     s.settling.store(true, Ordering::Release);
     // Pairs with the fence in enter(): either this thread sees the scope's
@@ -249,10 +248,7 @@ impl RemapBarrier {
     #[must_use = "false: the remapped addresses may not be used yet"]
     pub fn settle() -> bool {
         let s = &STATE;
-        let _settle = s
-            .settle_mutex
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _settle = s.settle_mutex.lock().unwrap_or_else(PoisonError::into_inner);
         close_gate(s);
         // What this call covers: addresses stamped and remaps noted before
         // it. A thread that unmaps or maps during the settle gets the next
@@ -340,8 +336,7 @@ impl RemapBarrier {
         let s = &STATE;
         if s.settling.load(Ordering::Acquire) && s.settler.load(Ordering::Relaxed) == thread_token()
         {
-            s.gate_until
-                .store(now_ns().saturating_add(hold_limit_ns()), Ordering::Release);
+            s.gate_until.store(now_ns().saturating_add(hold_limit_ns()), Ordering::Release);
             return;
         }
         close_gate(s);
@@ -369,10 +364,7 @@ impl RemapBarrier {
         loop {
             if gated(s) {
                 let gate = s.gate_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-                let left = s
-                    .gate_until
-                    .load(Ordering::Acquire)
-                    .saturating_sub(now_ns());
+                let left = s.gate_until.load(Ordering::Acquire).saturating_sub(now_ns());
                 let _ = s
                     .gate
                     .wait_timeout_while(gate, Duration::from_nanos(left), |_| {

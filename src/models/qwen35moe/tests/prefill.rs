@@ -21,9 +21,7 @@ use common::{Q8_0, Quant, SERIAL, UD_Q4_K_M, case_prompt, trace, u32s};
 use gufo_qwen35moe::Engine;
 
 fn prefill_and_generation_match(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = quant.fixture("prefill");
     let max_context = u32::try_from(fixture["max_context"].as_u64().unwrap()).unwrap();
     let mut engine = Engine::load(&quant.model(), max_context).unwrap();

@@ -115,9 +115,7 @@ fn transient_pages_come_and_go_beside_resident_ones() {
     assert_eq!(a, BASE);
     assert_eq!(b, BASE + 3 * PAGE_BYTES);
     arena.map_resident(b, PAGE_BYTES / 2).unwrap();
-    arena
-        .map_resident(b + 5 * PAGE_BYTES, PAGE_BYTES + 1)
-        .unwrap();
+    arena.map_resident(b + 5 * PAGE_BYTES, PAGE_BYTES + 1).unwrap();
     // Mapping a resident range again changes nothing.
     arena.map_resident(b, PAGE_BYTES).unwrap();
     assert_eq!(arena.resident_bytes(), 4 * PAGE_BYTES);
@@ -153,10 +151,7 @@ fn carving_stops_at_the_reservation_and_while_mapped() {
     assert_eq!(arena.take(52 * PAGE_BYTES, 0), Err(ScratchError::Exhausted));
     arena.map_transient().unwrap();
     assert_eq!(arena.take(PAGE_BYTES, 0), Err(ScratchError::Exhausted));
-    assert_eq!(
-        arena.map_resident(BASE, PAGE_BYTES),
-        Err(ScratchError::OutsideArena)
-    );
+    assert_eq!(arena.map_resident(BASE, PAGE_BYTES), Err(ScratchError::OutsideArena));
     assert!(arena.release_transient());
     let c = arena.take(PAGE_BYTES, PAGE_BYTES).unwrap();
     assert_eq!(c, BASE + 13 * PAGE_BYTES);
@@ -167,14 +162,8 @@ fn carving_stops_at_the_reservation_and_while_mapped() {
         arena.map_resident(BASE + 40 * PAGE_BYTES, PAGE_BYTES),
         Err(ScratchError::OutsideArena)
     );
-    assert_eq!(
-        arena.map_resident(BASE - PAGE_BYTES, PAGE_BYTES),
-        Err(ScratchError::OutsideArena)
-    );
-    assert_eq!(
-        arena.map_resident(usize::MAX - 4, 8),
-        Err(ScratchError::OutsideArena)
-    );
+    assert_eq!(arena.map_resident(BASE - PAGE_BYTES, PAGE_BYTES), Err(ScratchError::OutsideArena));
+    assert_eq!(arena.map_resident(usize::MAX - 4, 8), Err(ScratchError::OutsideArena));
     assert!(ScratchArena::reserve(&Arc::new(Fake::default()), 0).is_none());
 }
 

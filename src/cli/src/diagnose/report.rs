@@ -34,12 +34,7 @@ pub struct Check {
 
 impl Check {
     pub fn new(name: &str, status: Status, message: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            status,
-            message: message.into(),
-            details: BTreeMap::new(),
-        }
+        Self { name: name.into(), status, message: message.into(), details: BTreeMap::new() }
     }
 
     pub fn detail(mut self, key: &str, value: impl ToString) -> Self {
@@ -144,10 +139,8 @@ impl DiagnosticReport {
                 status = Status::Warn;
             }
         }
-        let unsupported = self
-            .compatibility
-            .as_ref()
-            .is_some_and(|c| c.overall_verdict == Verdict::Unsupported);
+        let unsupported =
+            self.compatibility.as_ref().is_some_and(|c| c.overall_verdict == Verdict::Unsupported);
         if !self.errors.is_empty() || unsupported {
             status = Status::Fail;
         } else if !self.warnings.is_empty() && status == Status::Pass {
@@ -209,10 +202,9 @@ impl DiagnosticReport {
             out.push('\n');
         }
         out.push_str("  ],\n");
-        for (name, list, last) in [
-            ("warnings", &self.warnings, false),
-            ("errors", &self.errors, true),
-        ] {
+        for (name, list, last) in
+            [("warnings", &self.warnings, false), ("errors", &self.errors, true)]
+        {
             let _ = write!(out, "  \"{name}\": [");
             if list.is_empty() {
                 out.push(']');
@@ -253,13 +245,8 @@ impl DiagnosticReport {
         }
         out.push_str("--- Checks ---\n");
         for check in &self.checks {
-            let _ = writeln!(
-                out,
-                "  [{}] {}: {}",
-                check.status.as_str(),
-                check.name,
-                check.message
-            );
+            let _ =
+                writeln!(out, "  [{}] {}: {}", check.status.as_str(), check.name, check.message);
             for (key, value) in &check.details {
                 let _ = writeln!(out, "      - {key}: {value}");
             }
@@ -292,11 +279,7 @@ mod tests {
         report.add_error("broken");
         assert_eq!(report.status(), Status::Fail);
         report.add_check(Check::new("b", Status::Pass, "p"));
-        assert_eq!(
-            report.status(),
-            Status::Fail,
-            "errors keep the report failed"
-        );
+        assert_eq!(report.status(), Status::Fail, "errors keep the report failed");
 
         let mut unsupported = DiagnosticReport::new("dev");
         unsupported.set_compatibility(CompatibilityReport {

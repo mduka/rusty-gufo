@@ -138,9 +138,7 @@ pub(super) fn read_anthropic_user(
     budget: &mut ImageReadBudget,
 ) -> std::result::Result<(), Option<String>> {
     let Some(Value::Array(blocks)) = content else {
-        return read_text_content(content, &mut message.content)
-            .then_some(())
-            .ok_or(None);
+        return read_text_content(content, &mut message.content).then_some(()).ok_or(None);
     };
     for block in blocks {
         let kind = block.member_str("type", "");
@@ -186,10 +184,8 @@ pub(super) fn read_text_messages(
     }
     // Whether the last message holds only a reasoning item so far.
     let mut reasoning_only = false;
-    let mut budget = ImageReadBudget {
-        accepts_images: images_supported,
-        ..ImageReadBudget::default()
-    };
+    let mut budget =
+        ImageReadBudget { accepts_images: images_supported, ..ImageReadBudget::default() };
     let mut deferred = Vec::new();
     let push = |messages: &mut Vec<ChatMessage>, deferred: &mut Vec<_>, message| {
         messages.append(deferred);
@@ -202,10 +198,7 @@ pub(super) fn read_text_messages(
             && let Some(Value::Array(parts)) = item.find("content")
             && parts.iter().any(|part| {
                 part.is_object()
-                    && matches!(
-                        part.member_str("type", "").as_str(),
-                        "tool_use" | "tool_result"
-                    )
+                    && matches!(part.member_str("type", "").as_str(), "tool_use" | "tool_result")
             })
         {
             if let Err(error) = parse_anthropic_tool_message(item, messages, &mut budget) {
@@ -313,9 +306,7 @@ pub(super) fn read_text_messages(
         }
         if api == ChatApi::Responses
             && matches!(message.role, ChatRole::System | ChatRole::Developer)
-            && messages
-                .last()
-                .is_some_and(|last| last.role == ChatRole::Assistant)
+            && messages.last().is_some_and(|last| last.role == ChatRole::Assistant)
         {
             deferred.push(message);
             continue;
@@ -382,11 +373,9 @@ pub(super) fn read_reasoning(
                         || budget > f64::from(i32::MAX)
                         || budget.floor() != budget
                     {
-                        return Err(
-                            "'thinking.budget_tokens' must be a positive integer at most \
+                        return Err("'thinking.budget_tokens' must be a positive integer at most \
                                 2147483647"
-                                .into(),
-                        );
+                            .into());
                     }
                     if options.enabled == Some(true) {
                         options.budget_tokens = Some(budget as usize);
@@ -492,13 +481,7 @@ pub(super) fn with_reasoning_defaults(
 }
 
 pub(super) fn invalid_compatibility_request(message: &str) -> HttpResponse {
-    err(
-        400,
-        "Bad Request",
-        message,
-        "invalid_request_error",
-        "invalid_request",
-    )
+    err(400, "Bad Request", message, "invalid_request_error", "invalid_request")
 }
 
 /// The served name a validated request selected (`RequestedModel`);
@@ -523,9 +506,7 @@ pub(super) fn read_compatibility_options(
     thinking: Option<bool>,
 ) -> std::result::Result<(usize, SamplingConfig), HttpResponse> {
     if !body.is_object() {
-        return Err(invalid_compatibility_request(
-            "request body must be an object",
-        ));
+        return Err(invalid_compatibility_request("request body must be an object"));
     }
     if let Some(model) = body.find("model") {
         let Value::String(model) = model else {
@@ -548,25 +529,19 @@ pub(super) fn read_compatibility_options(
         if accepted.contains(&field) {
             // As on Chat Completions, null leaves the option off.
             if !value.is_null() && !value.is_bool() {
-                return Err(invalid_compatibility_request(&format!(
-                    "'{field}' must be a boolean"
-                )));
+                return Err(invalid_compatibility_request(&format!("'{field}' must be a boolean")));
             }
             continue;
         }
         if !value.is_bool() || value.as_bool(false) {
-            return Err(invalid_compatibility_request(&format!(
-                "'{field}' must be false"
-            )));
+            return Err(invalid_compatibility_request(&format!("'{field}' must be false")));
         }
     }
     for field in ["n", "best_of"] {
         if let Some(value) = body.find(field)
             && (!value.is_number() || value.as_double(0.0) != 1.0)
         {
-            return Err(invalid_compatibility_request(&format!(
-                "only '{field}=1' is supported"
-            )));
+            return Err(invalid_compatibility_request(&format!("only '{field}=1' is supported")));
         }
     }
     for field in [
@@ -600,12 +575,7 @@ pub(super) fn read_compatibility_options(
             )));
         }
     }
-    for field in [
-        "max_tokens",
-        "max_completion_tokens",
-        "max_output_tokens",
-        "n_predict",
-    ] {
+    for field in ["max_tokens", "max_completion_tokens", "max_output_tokens", "n_predict"] {
         if field != token_field && body.contains(field) {
             return Err(invalid_compatibility_request(&format!(
                 "use '{token_field}' on this endpoint"
@@ -616,15 +586,8 @@ pub(super) fn read_compatibility_options(
     let mut max_tokens = defaults.max_tokens;
     read_integer(body, token_field, 1, u64::from(u32::MAX), &mut max_tokens)
         .map_err(|e| invalid_compatibility_request(&e.message))?;
-    let sampling = parse_sampling_config(body, &defaults.resolve(thinking)).map_err(|e| {
-        err(
-            400,
-            "Bad Request",
-            &e.message,
-            "invalid_request_error",
-            &e.code,
-        )
-    })?;
+    let sampling = parse_sampling_config(body, &defaults.resolve(thinking))
+        .map_err(|e| err(400, "Bad Request", &e.message, "invalid_request_error", &e.code))?;
     Ok((max_tokens, sampling))
 }
 
@@ -635,9 +598,7 @@ pub(super) fn read_cache_prompt(body: &Value) -> std::result::Result<bool, HttpR
     match body.find("cache_prompt") {
         None | Some(Value::Null) => Ok(true),
         Some(Value::Bool(cache_prompt)) => Ok(*cache_prompt),
-        Some(_) => Err(invalid_compatibility_request(
-            "'cache_prompt' must be a boolean",
-        )),
+        Some(_) => Err(invalid_compatibility_request("'cache_prompt' must be a boolean")),
     }
 }
 
@@ -647,23 +608,14 @@ pub(super) fn read_cache_persist(body: &Value) -> std::result::Result<bool, Http
     match body.find("cache_persist") {
         None | Some(Value::Null) => Ok(true),
         Some(Value::Bool(cache_persist)) => Ok(*cache_persist),
-        Some(_) => Err(invalid_compatibility_request(
-            "'cache_persist' must be a boolean",
-        )),
+        Some(_) => Err(invalid_compatibility_request("'cache_persist' must be a boolean")),
     }
 }
 
 #[allow(clippy::result_large_err)]
 pub(super) fn parse_body(request: &HttpRequest) -> std::result::Result<Value, HttpResponse> {
-    json::parse(&request.body).map_err(|e| {
-        err(
-            400,
-            "Bad Request",
-            e.message(),
-            "invalid_request_error",
-            "parse_error",
-        )
-    })
+    json::parse(&request.body)
+        .map_err(|e| err(400, "Bad Request", e.message(), "invalid_request_error", "parse_error"))
 }
 
 /// Maps `length_error` and `invalid_argument` of a compatibility route to
@@ -677,13 +629,9 @@ pub(super) fn compatibility_errors(result: Result<HttpResponse>) -> Result<HttpR
             "invalid_request_error",
             "context_length_exceeded",
         )),
-        Err(error) if error.kind() == TextErrorKind::InvalidArgument => Ok(err(
-            400,
-            "Bad Request",
-            error.message(),
-            "invalid_request_error",
-            "invalid_prompt",
-        )),
+        Err(error) if error.kind() == TextErrorKind::InvalidArgument => {
+            Ok(err(400, "Bad Request", error.message(), "invalid_request_error", "invalid_prompt"))
+        }
         other => other,
     }
 }

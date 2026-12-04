@@ -34,11 +34,7 @@ pub struct MtpDraftConfig {
 
 impl Default for MtpDraftConfig {
     fn default() -> Self {
-        Self {
-            max_context: 4096,
-            max_draft_tokens: 4,
-            prime_chunk: DEFAULT_PRIME_CHUNK,
-        }
+        Self { max_context: 4096, max_draft_tokens: 4, prime_chunk: DEFAULT_PRIME_CHUNK }
     }
 }
 
@@ -76,9 +72,7 @@ impl Rows<'_> {
         match self {
             Self::Host(rows) => stream.upload(&rows[range], destination).map_err(error),
             Self::Device(rows) if rows.home_stream().is_some_and(|home| home != stream.id()) => {
-                stream
-                    .copy_across(rows.range(range), destination)
-                    .map_err(error)
+                stream.copy_across(rows.range(range), destination).map_err(error)
             }
             Self::Device(rows) => stream.copy(rows.range(range), destination).map_err(error),
         }
@@ -112,11 +106,7 @@ pub struct ProposalRequest<'a> {
 
 /// `ctx` with one session's image input.
 fn session<'a>(ctx: &MtpContext<'a>, vision: Option<&'a VisionInput>) -> MtpContext<'a> {
-    MtpContext {
-        stream: ctx.stream,
-        model: ctx.model,
-        vision,
-    }
+    MtpContext { stream: ctx.stream, model: ctx.model, vision }
 }
 
 /// The MTP draft of one sequence (`QwenMtpGpuDraftBackend`).
@@ -195,9 +185,8 @@ impl MtpDraftSnapshot {
         put_u64(destination, 48, expected as u64);
         put_u64(destination, 56, self.target_hidden.len() as u64);
         let hidden_offset = DRAFT_HEADER_BYTES + gpu_bytes;
-        let written = self
-            .gpu
-            .serialize(stream, &mut destination[DRAFT_HEADER_BYTES..hidden_offset])?;
+        let written =
+            self.gpu.serialize(stream, &mut destination[DRAFT_HEADER_BYTES..hidden_offset])?;
         if written != gpu_bytes {
             return Err("MTP GPU persistent serializer returned the wrong byte count".into());
         }
@@ -217,16 +206,8 @@ impl MtpDraft {
         max_draft_tokens: u32,
     ) -> Result<Self, String> {
         Self::with_config(
-            &MtpContext {
-                stream,
-                model,
-                vision: None,
-            },
-            MtpDraftConfig {
-                max_context,
-                max_draft_tokens,
-                prime_chunk: DEFAULT_PRIME_CHUNK,
-            },
+            &MtpContext { stream, model, vision: None },
+            MtpDraftConfig { max_context, max_draft_tokens, prime_chunk: DEFAULT_PRIME_CHUNK },
         )
     }
 
@@ -385,8 +366,7 @@ impl MtpDraft {
             // Projection-only: the rows the serial loop writes (position `i`
             // takes token `i + 1` and the target row of `i`), without
             // attention, MoE or logits, which the draft never reads.
-            self.head
-                .prime_batch(ctx, 0, &tokens[1..], &hidden[..rows * width])?;
+            self.head.prime_batch(ctx, 0, &tokens[1..], &hidden[..rows * width])?;
         } else {
             for index in 0..rows {
                 self.head.forward_target_hidden(
@@ -427,25 +407,24 @@ impl MtpDraft {
             // target row of `j - 1` (the newest committed row for `j == 0`):
             // what the serial loop below computes, projection-only.
             let target_row = &self.target_row;
-            self.head
-                .prime_rows(ctx, position - 1, tokens, |s, offset, n, mut staging| {
-                    let mut first = 0;
-                    if offset == 0 {
-                        s.copy(target_row.as_slice(), staging.reborrow().range(0..width))
-                            .map_err(|e| format!("MTP hidden copy failed: {e}"))?;
-                        first = 1;
-                    }
-                    if first < n {
-                        rows.store(
-                            s,
-                            offset + first - 1,
-                            n - first,
-                            width,
-                            staging.range(first * width..n * width),
-                        )?;
-                    }
-                    Ok(())
-                })?;
+            self.head.prime_rows(ctx, position - 1, tokens, |s, offset, n, mut staging| {
+                let mut first = 0;
+                if offset == 0 {
+                    s.copy(target_row.as_slice(), staging.reborrow().range(0..width))
+                        .map_err(|e| format!("MTP hidden copy failed: {e}"))?;
+                    first = 1;
+                }
+                if first < n {
+                    rows.store(
+                        s,
+                        offset + first - 1,
+                        n - first,
+                        width,
+                        staging.range(first * width..n * width),
+                    )?;
+                }
+                Ok(())
+            })?;
             return rows.store(ctx.stream, count, 1, width, self.target_row.as_mut_slice());
         }
         for (row, &token) in tokens.iter().enumerate() {
@@ -473,9 +452,7 @@ impl MtpDraft {
         if self.head.next_position() + 1 != position {
             return Err("MTP GPU draft position is inconsistent".into());
         }
-        Ok(max_tokens
-            .min(self.config.max_draft_tokens)
-            .min(self.step_draft_cap))
+        Ok(max_tokens.min(self.config.max_draft_tokens).min(self.step_draft_cap))
     }
 
     /// Records the proposal's anchor and starting row.
@@ -533,10 +510,7 @@ impl MtpDraft {
         max_tokens: u32,
     ) -> Result<Proposal, String> {
         let count = self.begin(tokens, position, max_tokens)?;
-        let mut proposal = Proposal {
-            start_pos: position,
-            ..Proposal::default()
-        };
+        let mut proposal = Proposal { start_pos: position, ..Proposal::default() };
         if count == 0 {
             return Ok(proposal);
         }
@@ -554,9 +528,7 @@ impl MtpDraft {
         )?;
         self.proposed.push(token);
         for index in 1..count {
-            token = self
-                .head
-                .forward_feedback(ctx, token, checkpoint + index, true, small)?;
+            token = self.head.forward_feedback(ctx, token, checkpoint + index, true, small)?;
             self.proposed.push(token);
         }
         proposal.tokens = self.proposed.clone();
@@ -581,10 +553,7 @@ impl MtpDraft {
             return Err("MTP sampled proposal temperature must be finite and positive".into());
         }
         let count = self.begin(tokens, position, max_tokens)?;
-        let mut proposal = Proposal {
-            start_pos: position,
-            ..Proposal::default()
-        };
+        let mut proposal = Proposal { start_pos: position, ..Proposal::default() };
         if count == 0 {
             return Ok(proposal);
         }
@@ -608,28 +577,21 @@ impl MtpDraft {
                 )?;
             } else {
                 let last = self.proposed[self.proposed.len() - 1];
-                self.head
-                    .forward_feedback(ctx, last, checkpoint + index, true, false)?;
+                self.head.forward_feedback(ctx, last, checkpoint + index, true, false)?;
             }
             let candidates = self.head.top_candidates(ctx)?;
             if width == 0 {
                 width = candidates.size;
                 proposal.candidates_per_token = width;
                 proposal.candidate_ids.reserve(count as usize * width);
-                proposal
-                    .candidate_probabilities
-                    .reserve(count as usize * width);
+                proposal.candidate_probabilities.reserve(count as usize * width);
             } else if candidates.size != width {
                 return Err("MTP candidate width changed within a proposal".into());
             }
             let drawn = sample_proposal(&candidates, &sampler, rng)?;
             let row = proposal.candidate_ids.len();
-            proposal
-                .candidate_ids
-                .extend_from_slice(&drawn.ids[..drawn.size]);
-            proposal
-                .candidate_probabilities
-                .extend_from_slice(&drawn.probabilities[..drawn.size]);
+            proposal.candidate_ids.extend_from_slice(&drawn.ids[..drawn.size]);
+            proposal.candidate_probabilities.extend_from_slice(&drawn.probabilities[..drawn.size]);
             for &id in &candidates.ids[..width] {
                 if proposal.candidate_ids.len() >= row + width {
                     break;
@@ -673,9 +635,7 @@ impl MtpDraft {
         ctx: &MtpContext<'_>,
         requests: &mut [ProposalRequest<'_>],
     ) -> Result<Vec<Proposal>, String> {
-        let greedy = requests
-            .iter()
-            .all(|r| r.sampling.as_ref().is_none_or(|(t, _)| *t == 0.0));
+        let greedy = requests.iter().all(|r| r.sampling.as_ref().is_none_or(|(t, _)| *t == 0.0));
         if requests.len() < 2 || requests.len() > MAX_CHAIN_TOKENS || !greedy {
             return requests
                 .iter_mut()
@@ -707,10 +667,8 @@ impl MtpDraft {
         let mut counts = Vec::with_capacity(requests.len());
         for request in requests.iter() {
             let draft = &request.draft;
-            let count = request
-                .max_tokens
-                .min(draft.config.max_draft_tokens)
-                .min(draft.step_draft_cap);
+            let count =
+                request.max_tokens.min(draft.config.max_draft_tokens).min(draft.step_draft_cap);
             if draft.head.next_position() + count > draft.head.max_context() {
                 return Err("MTP proposal batch exceeds a session context limit".into());
             }
@@ -726,10 +684,7 @@ impl MtpDraft {
                     .sync_draft_vocab(&session(ctx, request.vision), request.tokens)?;
             }
         }
-        let checkpoints: Vec<u32> = requests
-            .iter()
-            .map(|r| r.draft.head.next_position())
-            .collect();
+        let checkpoints: Vec<u32> = requests.iter().map(|r| r.draft.head.next_position()).collect();
         let result = Self::run_batch(ctx, requests, &counts, &small);
         if let Err(error) = result {
             // A failed batch leaves every session at its committed frontier.
@@ -751,11 +706,7 @@ impl MtpDraft {
             .zip(&counts)
             .map(|(request, &count)| Proposal {
                 start_pos: request.position,
-                tokens: if count == 0 {
-                    Vec::new()
-                } else {
-                    request.draft.proposed.clone()
-                },
+                tokens: if count == 0 { Vec::new() } else { request.draft.proposed.clone() },
                 ..Proposal::default()
             })
             .collect())
@@ -794,9 +745,7 @@ impl MtpDraft {
                     )?;
                 } else {
                     let token = draft.proposed[step as usize - 1];
-                    draft
-                        .head
-                        .step(ctx, token, Input::Feedback, position, slot, small[index])?;
+                    draft.head.step(ctx, token, Input::Feedback, position, slot, small[index])?;
                 }
             }
             for (index, request) in requests.iter_mut().enumerate() {
@@ -854,12 +803,7 @@ impl MtpDraft {
         let checkpoint = self.proposal_checkpoint;
         self.head.rewind(checkpoint)?;
         // Only the cache rows of these steps are read later.
-        self.head.replay_row(
-            ctx,
-            self.proposal_input,
-            self.proposal_row.as_slice(),
-            checkpoint,
-        )?;
+        self.head.replay_row(ctx, self.proposal_input, self.proposal_row.as_slice(), checkpoint)?;
         for (index, &token) in accepted.iter().enumerate() {
             self.head.replay_row(
                 ctx,
@@ -913,12 +857,8 @@ impl MtpDraft {
         transfer
             .download_bytes_across(self.target_row.as_slice(), &mut bytes)
             .map_err(|e| format!("MTP hidden synchronization failed: {e}"))?;
-        let target_hidden = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect();
+        let target_hidden =
+            bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
         Ok(MtpDraftSnapshot {
             gpu: self.head.save_snapshot(transfer, model)?,
             target_hidden,
@@ -967,9 +907,7 @@ impl MtpDraft {
         }
         let field = |offset| get_u32(payload, offset).ok_or_else(invalid);
         let wide = |offset| {
-            get_u64(payload, offset)
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(invalid)
+            get_u64(payload, offset).and_then(|v| usize::try_from(v).ok()).ok_or_else(invalid)
         };
         let flags = field(16)?;
         let hidden_size = field(20)? as usize;
@@ -1001,20 +939,15 @@ impl MtpDraft {
             .iter()
             .map(|&b| f32::from_bits(u32::from_le_bytes(b)))
             .collect();
-        self.head
-            .restore_persistent(ctx, &payload[DRAFT_HEADER_BYTES..hidden_offset])?;
+        self.head.restore_persistent(ctx, &payload[DRAFT_HEADER_BYTES..hidden_offset])?;
         if self.head.next_position() != valid_context {
             return Err("MTP draft persistent context length is inconsistent".into());
         }
         let error = |e| format!("MTP hidden copy failed: {e}");
         if primed {
-            ctx.stream
-                .upload(&target_hidden, self.target_row.as_mut_slice())
-                .map_err(error)?;
+            ctx.stream.upload(&target_hidden, self.target_row.as_mut_slice()).map_err(error)?;
         } else {
-            ctx.stream
-                .fill_bytes(self.target_row.as_mut_slice(), 0)
-                .map_err(error)?;
+            ctx.stream.fill_bytes(self.target_row.as_mut_slice(), 0).map_err(error)?;
         }
         self.after_restore(primed);
         Ok(())

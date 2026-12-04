@@ -103,11 +103,7 @@ fn reserve<T: gufo_hip::DeviceCopy>(
 ) -> Result<(), String> {
     if buffer.as_ref().map_or(0, DeviceBuffer::len) < count {
         *buffer = None;
-        *buffer = Some(
-            stream
-                .alloc_persistent(count.max(1))
-                .map_err(|e| e.to_string())?,
-        );
+        *buffer = Some(stream.alloc_persistent(count.max(1)).map_err(|e| e.to_string())?);
     }
     Ok(())
 }
@@ -121,9 +117,7 @@ impl Target<'_> {
     fn stage(&mut self, tensor: &Tensor) -> Result<(), String> {
         reserve(self.stream, &mut self.staging, tensor.bytes)?;
         let staging = self.staging.as_mut().ok_or("staging")?;
-        self.stream
-            .upload_bytes(tensor.data(), staging.slice_mut(0..tensor.bytes))
-            .map_err(gpu)
+        self.stream.upload_bytes(tensor.data(), staging.slice_mut(0..tensor.bytes)).map_err(gpu)
     }
 
     /// Writes `tensor` as `elements` bfloat16 values at byte `offset` of the
@@ -143,16 +137,11 @@ impl Target<'_> {
             }
             return match offset {
                 Some(offset) => stream
-                    .upload_bytes(
-                        tensor.data(),
-                        self.storage.slice_mut(offset..offset + bytes),
-                    )
+                    .upload_bytes(tensor.data(), self.storage.slice_mut(offset..offset + bytes))
                     .map_err(gpu),
                 None => {
                     let rows = self.rows.as_mut().ok_or("rows")?;
-                    stream
-                        .upload_bytes(tensor.data(), rows.slice_mut(0..elements))
-                        .map_err(gpu)
+                    stream.upload_bytes(tensor.data(), rows.slice_mut(0..elements)).map_err(gpu)
                 }
             };
         }
@@ -270,13 +259,7 @@ struct Uploader<'a> {
 impl<'a> Uploader<'a> {
     fn new(files: &'a ModelFiles, target: Option<Target<'a>>) -> Self {
         let capacity = target.as_ref().map_or(0, |t| t.storage.len());
-        Self {
-            files,
-            target,
-            capacity,
-            used: 0,
-            taken: 0,
-        }
+        Self { files, target, capacity, used: 0, taken: 0 }
     }
 
     /// A vector (or the embedding table) as bfloat16 (`Take`).
@@ -287,10 +270,7 @@ impl<'a> Uploader<'a> {
         if let Some(target) = &mut self.target {
             target.write_bf16(tensor, name, Some(offset))?;
         }
-        Ok(Vector {
-            offset,
-            len: elements,
-        })
+        Ok(Vector { offset, len: elements })
     }
 
     /// An `[out][in]` matrix: Q8_0 tiles for a Q8_0 tensor when `q8`,
@@ -311,11 +291,7 @@ impl<'a> Uploader<'a> {
         if let Some(target) = &mut self.target {
             target.write(tensor, name, format, out, input, offset)?;
         }
-        Ok(Matrix {
-            format,
-            offset,
-            bytes,
-        })
+        Ok(Matrix { format, offset, bytes })
     }
 
     /// `names` (`[outs[i]][in]` each) side by side as one matrix: Q8_0
@@ -347,11 +323,7 @@ impl<'a> Uploader<'a> {
                 at += format.bytes(out, input);
             }
         }
-        Ok(Matrix {
-            format,
-            offset,
-            bytes: total,
-        })
+        Ok(Matrix { format, offset, bytes: total })
     }
 
     /// `Linear`.
@@ -364,17 +336,8 @@ impl<'a> Uploader<'a> {
         tiles: bool,
     ) -> Result<Projection, String> {
         let weight = self.take_matrix(&format!("{prefix}.weight"), output, input, tiles, true)?;
-        let bias = if bias {
-            Some(self.take(&format!("{prefix}.bias"), &[output])?)
-        } else {
-            None
-        };
-        Ok(Projection {
-            weight,
-            bias,
-            input,
-            output,
-        })
+        let bias = if bias { Some(self.take(&format!("{prefix}.bias"), &[output])?) } else { None };
+        Ok(Projection { weight, bias, input, output })
     }
 
     /// One MiniCPM4 stack; `tiles` stores its bfloat16 matrices as tiles
@@ -409,10 +372,8 @@ impl<'a> Uploader<'a> {
                 output: q + 2 * kv,
             };
             let o = self.linear(&format!("{attention}o_proj"), q, hidden, false, tiles)?;
-            let post_norm = self.take(
-                &format!("{layer}.post_attention_layernorm.weight"),
-                &[hidden],
-            )?;
+            let post_norm =
+                self.take(&format!("{layer}.post_attention_layernorm.weight"), &[hidden])?;
             let gate_up = Projection {
                 weight: self.fused(
                     &[
@@ -434,29 +395,16 @@ impl<'a> Uploader<'a> {
                 false,
                 tiles,
             )?;
-            layers.push(LayerWeights {
-                input_norm,
-                qkv,
-                o,
-                post_norm,
-                gate_up,
-                down,
-            });
+            layers.push(LayerWeights { input_norm, qkv, o, post_norm, gate_up, down });
         }
         let norm = self.take(&format!("{prefix}.norm.weight"), &[hidden])?;
-        Ok(StackWeights {
-            config: config.clone(),
-            layers,
-            norm,
-        })
+        Ok(StackWeights { config: config.clone(), layers, norm })
     }
 
     /// The checkpoint's tensor `name` of `shape` (`Find`).
     fn find(&mut self, name: &str, shape: &[usize]) -> Result<&'a Tensor, String> {
         let files: &'a ModelFiles = self.files;
-        let tensor = files
-            .model(name)
-            .ok_or_else(|| format!("the checkpoint lacks {name}"))?;
+        let tensor = files.model(name).ok_or_else(|| format!("the checkpoint lacks {name}"))?;
         if !same_shape(&tensor.shape, shape) {
             return Err(format!("{name} has an unexpected shape"));
         }
@@ -494,52 +442,18 @@ fn take_all(take: &mut Uploader<'_>, config: &Config) -> Result<GeneratorWeights
     let dit_in = take.linear(&format!("{estimator}in_proj"), feat, dit, true, false)?;
     let dit_cond = take.linear(&format!("{estimator}cond_proj"), feat, dit, true, false)?;
     let dit_out = take.linear(&format!("{estimator}out_proj"), dit, feat, true, false)?;
-    let time_1 = take.linear(
-        &format!("{estimator}time_mlp.linear_1"),
-        dit,
-        dit,
-        true,
-        false,
-    )?;
-    let time_2 = take.linear(
-        &format!("{estimator}time_mlp.linear_2"),
-        dit,
-        dit,
-        true,
-        false,
-    )?;
-    let delta_time_1 = take.linear(
-        &format!("{estimator}delta_time_mlp.linear_1"),
-        dit,
-        dit,
-        true,
-        false,
-    )?;
-    let delta_time_2 = take.linear(
-        &format!("{estimator}delta_time_mlp.linear_2"),
-        dit,
-        dit,
-        true,
-        false,
-    )?;
+    let time_1 = take.linear(&format!("{estimator}time_mlp.linear_1"), dit, dit, true, false)?;
+    let time_2 = take.linear(&format!("{estimator}time_mlp.linear_2"), dit, dit, true, false)?;
+    let delta_time_1 =
+        take.linear(&format!("{estimator}delta_time_mlp.linear_1"), dit, dit, true, false)?;
+    let delta_time_2 =
+        take.linear(&format!("{estimator}delta_time_mlp.linear_2"), dit, dit, true, false)?;
     let enc_to_lm = take.linear("enc_to_lm_proj", local, hidden, true, false)?;
     let lm_to_dit = take.linear("lm_to_dit_proj", hidden, dit, true, false)?;
     let res_to_dit = take.linear("res_to_dit_proj", hidden, dit, true, false)?;
     let fusion = take.linear("fusion_concat_proj", 2 * hidden, hidden, true, false)?;
-    let fsq_in = take.linear(
-        "fsq_layer.in_proj",
-        hidden,
-        config.fsq_latent_dim,
-        true,
-        false,
-    )?;
-    let fsq_out = take.linear(
-        "fsq_layer.out_proj",
-        config.fsq_latent_dim,
-        hidden,
-        true,
-        false,
-    )?;
+    let fsq_in = take.linear("fsq_layer.in_proj", hidden, config.fsq_latent_dim, true, false)?;
+    let fsq_out = take.linear("fsq_layer.out_proj", config.fsq_latent_dim, hidden, true, false)?;
     let stop_proj = take.linear("stop_proj", hidden, hidden, true, false)?;
     let stop_head = take.linear("stop_head", hidden, 2, false, false)?;
     Ok(GeneratorWeights {
@@ -586,18 +500,11 @@ impl DeviceWeights {
         if count.taken != files.model_tensors().len() {
             return Err("the checkpoint holds tensors VoxCPM2 does not use".into());
         }
-        let mut storage = stream
-            .alloc_persistent::<u8>(count.used.max(1))
-            .map_err(gpu)?;
+        let mut storage = stream.alloc_persistent::<u8>(count.used.max(1)).map_err(gpu)?;
         let weights = {
             let mut take = Uploader::new(
                 files,
-                Some(Target {
-                    stream,
-                    storage: &mut storage,
-                    staging: None,
-                    rows: None,
-                }),
+                Some(Target { stream, storage: &mut storage, staging: None, rows: None }),
             );
             take.capacity = count.used;
             take_all(&mut take, config)?
@@ -626,9 +533,7 @@ impl DeviceWeights {
     pub fn matrix(&self, matrix: Matrix) -> MatrixView<'_> {
         MatrixView {
             format: matrix.format,
-            data: self
-                .storage
-                .slice(matrix.offset..matrix.offset + matrix.bytes),
+            data: self.storage.slice(matrix.offset..matrix.offset + matrix.bytes),
         }
     }
 }

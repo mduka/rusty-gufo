@@ -38,11 +38,7 @@ mod tests {
         }
 
         fn tensor_bytes(&mut self, ggml_type: u32, elements: u64, _: u64) -> usize {
-            if ggml_type == 0 {
-                elements as usize * 4
-            } else {
-                0
-            }
+            if ggml_type == 0 { elements as usize * 4 } else { 0 }
         }
 
         fn counts(&mut self, metadata: usize, tensors: usize) -> Result<(), Stopped> {
@@ -97,11 +93,7 @@ mod tests {
     /// One string array and one F32 tensor of two elements at offset 0.
     fn file() -> Vec<u8> {
         let mut bytes = b"GGUF".to_vec();
-        for value in [
-            3u32.to_le_bytes().as_slice(),
-            &1u64.to_le_bytes(),
-            &1u64.to_le_bytes(),
-        ] {
+        for value in [3u32.to_le_bytes().as_slice(), &1u64.to_le_bytes(), &1u64.to_le_bytes()] {
             bytes.extend_from_slice(value);
         }
         let string = |bytes: &mut Vec<u8>, value: &[u8]| {
@@ -150,10 +142,7 @@ mod tests {
         );
         assert!(seen.tensors.is_empty());
 
-        let mut seen = Seen {
-            stop: true,
-            ..Seen::default()
-        };
+        let mut seen = Seen { stop: true, ..Seen::default() };
         assert_eq!(parse(&file(), &LIMITS, &mut seen), Err(Failure::Stopped));
     }
 }

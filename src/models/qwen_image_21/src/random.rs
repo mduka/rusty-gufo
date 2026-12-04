@@ -25,10 +25,7 @@ impl Mt19937_64 {
                 .wrapping_mul(previous ^ (previous >> 62))
                 .wrapping_add(i as u64);
         }
-        Self {
-            state,
-            index: Self::N,
-        }
+        Self { state, index: Self::N }
     }
 
     fn twist(&mut self) {
@@ -59,11 +56,7 @@ impl Mt19937_64 {
     /// a result that rounds up to 1 replaced by the float below 1.
     pub fn canonical(&mut self) -> f32 {
         let value = self.next_u64() as f32 / 18_446_744_073_709_551_616.0f32;
-        if value >= 1.0 {
-            1.0 - f32::EPSILON / 2.0
-        } else {
-            value
-        }
+        if value >= 1.0 { 1.0 - f32::EPSILON / 2.0 } else { value }
     }
 }
 

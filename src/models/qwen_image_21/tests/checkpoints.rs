@@ -32,27 +32,21 @@ use sha2::{Digest, Sha256};
 static DEVICE: Mutex<()> = Mutex::new(());
 
 fn hub(relative: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join(".cache/huggingface/hub")
-        .join(relative)
+    PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/huggingface/hub").join(relative)
 }
 
 fn turbo_root() -> PathBuf {
-    std::env::var_os("QWEN_IMAGE_21_TURBO_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            hub("models--Qwen--Qwen-Image-2.1-Turbo/snapshots/\
+    std::env::var_os("QWEN_IMAGE_21_TURBO_ROOT").map(PathBuf::from).unwrap_or_else(|| {
+        hub("models--Qwen--Qwen-Image-2.1-Turbo/snapshots/\
                  fc13ba1986fcb905854dc8de2f52eee395f49b5b")
-        })
+    })
 }
 
 fn adapter() -> PathBuf {
-    std::env::var_os("QWEN_IMAGE_21_LORA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            hub("models--e-n-v-y--Qwen-Image-2.1-Fix/snapshots/\
+    std::env::var_os("QWEN_IMAGE_21_LORA").map(PathBuf::from).unwrap_or_else(|| {
+        hub("models--e-n-v-y--Qwen-Image-2.1-Fix/snapshots/\
                  5b2c7be6ced92cc2e09f9309ad00567b3a3bb6ce/qwen-image-2.1-fix-1.0-comfy.safetensors")
-        })
+    })
 }
 
 fn cases(model: &str) -> Vec<Value> {
@@ -88,9 +82,7 @@ fn replay(model: &Model, cases: &[Value]) -> Vec<String> {
                 .map(|images| images.items().iter().map(pattern).collect())
                 .unwrap_or_default(),
             negative_prompt: case.member_str("negative_prompt", ""),
-            guidance_scale: case
-                .find("guidance_scale")
-                .map(|scale| scale.as_double(0.0) as f32),
+            guidance_scale: case.find("guidance_scale").map(|scale| scale.as_double(0.0) as f32),
             init_image: case.find("init_image").map(pattern),
             strength: case.member_double("strength", 1.0),
             prompt: case.member_str("prompt", ""),
@@ -113,17 +105,10 @@ fn replay(model: &Model, cases: &[Value]) -> Vec<String> {
                 .unwrap_or_default(),
         };
         let generation = model.generate(&request, None, None).unwrap();
-        let digest: String = Sha256::digest(&generation.image.rgba)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let digest: String =
+            Sha256::digest(&generation.image.rgba).iter().map(|b| format!("{b:02x}")).collect();
         let expected_steps = case.member_double("executed_steps", 0.0) as i32;
-        assert_eq!(
-            generation.metrics.steps,
-            expected_steps,
-            "{}",
-            case.member_str("name", "")
-        );
+        assert_eq!(generation.metrics.steps, expected_steps, "{}", case.member_str("name", ""));
         if digest != case.member_str("rgba_sha256", "") {
             mismatches.push(case.member_str("name", ""));
         }

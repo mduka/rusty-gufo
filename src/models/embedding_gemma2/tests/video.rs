@@ -20,10 +20,7 @@ fn fixtures() -> PathBuf {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn refused(result: Result<impl std::fmt::Debug, VideoError>, name: &str) {
@@ -41,9 +38,7 @@ fn frames_match_the_reference_processor() {
         let settings = probe.find("options").unwrap();
         let options = VideoOptions {
             fps: settings.member_double("fps", 1.0),
-            timestamps: settings
-                .find("add_timestamps")
-                .is_some_and(|v| v.as_bool(false)),
+            timestamps: settings.find("add_timestamps").is_some_and(|v| v.as_bool(false)),
             max_frames: settings.member_size("max_frames", 32),
             truncate_overflow: settings.member_str("overflow_strategy", "") == "truncate",
             max_soft_tokens: settings
@@ -58,17 +53,10 @@ fn frames_match_the_reference_processor() {
             let expected = video.find("patches").unwrap().items();
             assert_eq!(frames.len(), indices.len(), "{name} sampled frame count");
             for (i, frame) in frames.iter().enumerate() {
-                assert_eq!(
-                    frame.index,
-                    indices[i].as_size(0),
-                    "{name} selected frame index"
-                );
+                assert_eq!(frame.index, indices[i].as_size(0), "{name} selected frame index");
                 assert_eq!(
                     (frame.patches.rows as usize, frame.patches.columns as usize),
-                    (
-                        expected[i].member_size("rows", 0),
-                        expected[i].member_size("columns", 0)
-                    ),
+                    (expected[i].member_size("rows", 0), expected[i].member_size("columns", 0)),
                     "{name} patch geometry"
                 );
                 // `std::lround(value * 255)`.
@@ -84,15 +72,10 @@ fn frames_match_the_reference_processor() {
                     "{name} decoded RGB and resized patch bytes"
                 );
             }
-            refused(
-                process_video(&bytes, &options, None, 0, usize::MAX),
-                "request frame budget",
-            );
+            refused(process_video(&bytes, &options, None, 0, usize::MAX), "request frame budget");
             let soft_tokens: usize = frames.iter().map(|f| f.patches.soft_tokens()).sum();
             assert_eq!(
-                process_video(&bytes, &options, None, 32, soft_tokens)
-                    .unwrap()
-                    .len(),
+                process_video(&bytes, &options, None, 32, soft_tokens).unwrap().len(),
                 frames.len(),
                 "{name} exact request soft-token budget"
             );
@@ -101,19 +84,10 @@ fn frames_match_the_reference_processor() {
                 "request soft-token budget",
             );
             let framed = frame_video(&frames, &options);
-            assert!(
-                !framed.is_empty() && framed.contains("<|video|>"),
-                "{name} video framing"
-            );
+            assert!(!framed.is_empty() && framed.contains("<|video|>"), "{name} video framing");
             let cancelled = || true;
             refused(
-                process_video(
-                    &bytes,
-                    &VideoOptions::default(),
-                    Some(&cancelled),
-                    32,
-                    usize::MAX,
-                ),
+                process_video(&bytes, &VideoOptions::default(), Some(&cancelled), 32, usize::MAX),
                 "cancelled decoder",
             );
         }
@@ -126,23 +100,11 @@ fn resource_bounds_refuse_videos() {
     for name in ["oversized.mp4", "overduration.mp4", "overframes.mp4"] {
         let bytes = std::fs::read(fixtures().join("video").join(name))
             .unwrap_or_else(|e| panic!("missing resource fixture {name}: {e}"));
-        refused(
-            process_video(&bytes, &VideoOptions::default(), None, 32, usize::MAX),
-            name,
-        );
+        refused(process_video(&bytes, &VideoOptions::default(), None, 32, usize::MAX), name);
     }
+    refused(process_video(&[], &VideoOptions::default(), None, 32, usize::MAX), "empty video");
     refused(
-        process_video(&[], &VideoOptions::default(), None, 32, usize::MAX),
-        "empty video",
-    );
-    refused(
-        process_video(
-            &[1, 2, 3, 4],
-            &VideoOptions::default(),
-            None,
-            32,
-            usize::MAX,
-        ),
+        process_video(&[1, 2, 3, 4], &VideoOptions::default(), None, 32, usize::MAX),
         "malformed video",
     );
     refused(
@@ -156,10 +118,7 @@ fn resource_bounds_refuse_videos() {
         "encoded video bound",
     );
     let short = std::fs::read(fixtures().join("video/short.mp4")).unwrap();
-    let unsupported = VideoOptions {
-        max_soft_tokens: 100,
-        ..VideoOptions::default()
-    };
+    let unsupported = VideoOptions { max_soft_tokens: 100, ..VideoOptions::default() };
     refused(
         process_video(&short, &unsupported, None, 32, usize::MAX),
         "unsupported video max_soft_tokens",
@@ -174,19 +133,13 @@ fn sampling_matches_the_reference_arithmetic() {
         [0, 29],
         "fractional floor sampling"
     );
-    let tiny_fps = VideoOptions {
-        fps: 1e-320,
-        ..defaults
-    };
+    let tiny_fps = VideoOptions { fps: 1e-320, ..defaults };
     assert_eq!(
         sample_video_frames(60, 30.0, &tiny_fps).unwrap(),
         [0],
         "tiny positive FPS avoids nonfinite arithmetic"
     );
-    let rounding = VideoOptions {
-        max_frames: 23,
-        ..defaults
-    };
+    let rounding = VideoOptions { max_frames: 23, ..defaults };
     let rounded = sample_video_frames(31, 1.0, &rounding).unwrap();
     assert!(
         rounded.len() == 23 && rounded[11] == 14 && rounded[22] == 30,
@@ -197,34 +150,19 @@ fn sampling_matches_the_reference_arithmetic() {
         capped.len() == 32 && capped[0] == 0 && capped[31] == 64 && capped[30] == 60,
         "uniform overflow boundary"
     );
-    assert!(
-        sample_video_frames(1, 0.0, &defaults).is_err(),
-        "missing fps"
-    );
-    assert!(
-        sample_video_frames(4097, 25.0, &defaults).is_err(),
-        "frame work limit"
-    );
-    assert!(
-        sample_video_frames(301, 1.0, &defaults).is_err(),
-        "duration limit"
-    );
+    assert!(sample_video_frames(1, 0.0, &defaults).is_err(), "missing fps");
+    assert!(sample_video_frames(4097, 25.0, &defaults).is_err(), "frame work limit");
+    assert!(sample_video_frames(301, 1.0, &defaults).is_err(), "duration limit");
 }
 
 #[test]
 fn timestamps_frame_each_video_frame() {
     let bytes = std::fs::read(fixtures().join("video/portrait.webm")).unwrap();
-    let options = VideoOptions {
-        timestamps: true,
-        ..VideoOptions::default()
-    };
+    let options = VideoOptions { timestamps: true, ..VideoOptions::default() };
     let frames = process_video(&bytes, &options, None, 32, usize::MAX).unwrap();
     let framed = frame_video(&frames, &options);
     let soft_tokens = frames[0].patches.soft_tokens();
     let frame = |time: &str| format!("{time} <|image>{}<image|>", "<|video|>".repeat(soft_tokens));
     // Frames 0, 2 and 4 of a 2-FPS clip.
-    assert_eq!(
-        framed,
-        [frame("00:00"), frame("00:01"), frame("00:02")].join(" ")
-    );
+    assert_eq!(framed, [frame("00:00"), frame("00:01"), frame("00:02")].join(" "));
 }

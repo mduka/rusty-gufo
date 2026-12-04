@@ -57,9 +57,7 @@ impl Default for ArbiterConfig {
 
 impl InstanceRule {
     fn matches(&self, identity: &Identity) -> bool {
-        self.modality
-            .as_ref()
-            .is_none_or(|m| *m == identity.modality)
+        self.modality.as_ref().is_none_or(|m| *m == identity.modality)
             && self.model.as_ref().is_none_or(|m| *m == identity.model)
     }
 }
@@ -147,10 +145,7 @@ impl ArbiterConfig {
                     .with("min_share", f64::from(self.min_share))
                     .with("lease_ms", self.lease.as_millis() as u64),
             )
-            .with(
-                "tts",
-                Value::object().with("buffer_target_s", self.tts_buffer_target_s),
-            )
+            .with("tts", Value::object().with("buffer_target_s", self.tts_buffer_target_s))
             .with("instances", instances)
     }
 }
@@ -158,11 +153,7 @@ impl ArbiterConfig {
 fn instance_rule(value: &toml::Value, index: usize) -> Result<InstanceRule, String> {
     let at = format!("instances[{index}]");
     let table = as_table(value, &at)?;
-    let mut rule = InstanceRule {
-        modality: None,
-        model: None,
-        min_share: None,
-    };
+    let mut rule = InstanceRule { modality: None, model: None, min_share: None };
     for (name, value) in table {
         match name.as_str() {
             "modality" => rule.modality = Some(string(value, &format!("{at}.modality"))?),
@@ -178,9 +169,7 @@ fn instance_rule(value: &toml::Value, index: usize) -> Result<InstanceRule, Stri
 }
 
 fn as_table<'a>(value: &'a toml::Value, name: &str) -> Result<&'a toml::Table, String> {
-    value
-        .as_table()
-        .ok_or_else(|| format!("'{name}' must be a table"))
+    value.as_table().ok_or_else(|| format!("'{name}' must be a table"))
 }
 
 fn string(value: &toml::Value, name: &str) -> Result<String, String> {
@@ -250,22 +239,13 @@ mod tests {
     fn mistakes_are_errors() {
         for (text, needle) in [
             ("[backgrund]\n", "unknown section 'backgrund'"),
-            (
-                "[background]\nmin_shar = 0.3\n",
-                "unknown key 'background.min_shar'",
-            ),
+            ("[background]\nmin_shar = 0.3\n", "unknown key 'background.min_shar'"),
             ("[background]\nmin_share = 0\n", "must be from"),
             ("[background]\nmin_share = 1.5\n", "must be from"),
             ("[background]\nlease_ms = 5\n", "integer from 100"),
             ("[tts]\nbuffer_target_s = -1\n", "above 0"),
-            (
-                "[[instances]]\nmin_share = 0.5\n",
-                "needs a 'modality' or a 'model'",
-            ),
-            (
-                "[[instances]]\nmodality = \"llm\"\nshare = 1\n",
-                "unknown key 'instances[0].share'",
-            ),
+            ("[[instances]]\nmin_share = 0.5\n", "needs a 'modality' or a 'model'"),
+            ("[[instances]]\nmodality = \"llm\"\nshare = 1\n", "unknown key 'instances[0].share'"),
             ("background = 1\n", "must be a table"),
             ("[background\n", ""),
         ] {

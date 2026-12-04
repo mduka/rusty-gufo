@@ -46,11 +46,7 @@ fn q4_k_block(block: &[u8], out: &mut [f32]) {
     for (index, value) in out.iter_mut().enumerate().take(256) {
         let group = index / 32;
         let packed = quants[(group / 2) * 32 + index % 32];
-        let quant = if group & 1 != 0 {
-            packed >> 4
-        } else {
-            packed & 0x0F
-        };
+        let quant = if group & 1 != 0 { packed >> 4 } else { packed & 0x0F };
         let (scale, minimum) = q4_scale_min(group, scales);
         *value = d * f32::from(scale) * f32::from(quant) - dmin * f32::from(minimum);
     }
@@ -83,11 +79,7 @@ fn q3_k_block(block: &[u8], out: &mut [f32]) {
     let (hmask, quants, packed) = (&block[..32], &block[32..96], &block[96..108]);
     let d = half(block, 108);
     let scales: [i8; 16] = std::array::from_fn(|index| {
-        let low = if index < 8 {
-            packed[index] & 0x0F
-        } else {
-            (packed[index - 8] >> 4) & 0x0F
-        };
+        let low = if index < 8 { packed[index] & 0x0F } else { (packed[index - 8] >> 4) & 0x0F };
         let high = (packed[8 + index % 4] >> (2 * (index / 4))) & 0x03;
         (i32::from(low | (high << 4)) - 32) as i8
     });
@@ -104,9 +96,8 @@ fn q3_k_block(block: &[u8], out: &mut [f32]) {
 
 /// One Q8_0 block (34 bytes: d, 32 signed quants).
 /// Non-linear 4-bit codebook of IQ4_NL (`kValuesIq4Nl`).
-const IQ4_NL_VALUES: [i8; 16] = [
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-];
+const IQ4_NL_VALUES: [i8; 16] =
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 /// IQ4_NL: one scale, then 16 bytes holding values i (low nibble) and
 /// i + 16 (high nibble) (`Iq4NlValue`).
@@ -140,10 +131,7 @@ pub fn dequantize(format: GgmlType, bytes: &[u8], out: &mut [f32]) -> Option<()>
     if !out.len().is_multiple_of(elements) || bytes.len() < out.len() / elements * block_bytes {
         return None;
     }
-    for (block, values) in bytes
-        .chunks_exact(block_bytes)
-        .zip(out.chunks_exact_mut(elements))
-    {
+    for (block, values) in bytes.chunks_exact(block_bytes).zip(out.chunks_exact_mut(elements)) {
         decode(block, values);
     }
     Some(())
@@ -215,14 +203,9 @@ mod tests {
         q3[218..220].copy_from_slice(&0xBE00u16.to_le_bytes());
         let mut out = vec![0f32; 512];
         dequantize(GgmlType::Q3K, &q3, &mut out).unwrap();
-        assert_eq!(
-            (out[0], out[1], out[255], out[511]),
-            (0.1875, -0.25, 0.0, 39.0)
-        );
-        let digest = out
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        assert_eq!((out[0], out[1], out[255], out[511]), (0.1875, -0.25, 0.0, 39.0));
+        let digest =
+            out.iter().flat_map(|v| v.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
                 (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
             });
         assert_eq!(digest, 0xf761_4da0_af72_d8aa);

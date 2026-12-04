@@ -81,9 +81,7 @@ fn build(add_bos: bool) -> Fixture {
     v.pad = 0;
     v.unknown = 3;
     v.add_bos = add_bos;
-    Fixture {
-        tokenizer: Tokenizer::new(v).expect("synthetic vocabulary"),
-    }
+    Fixture { tokenizer: Tokenizer::new(v).expect("synthetic vocabulary") }
 }
 
 fn expect(f: &Fixture, text: &[u8], parse_special: bool, expected: &[TokenId], what: &str) {
@@ -95,22 +93,10 @@ fn expect(f: &Fixture, text: &[u8], parse_special: bool, expected: &[TokenId], w
 fn merges() {
     let f = build(true);
     expect(&f, b"hello", false, &[f.id("hello")], "full merge chain");
-    expect(
-        &f,
-        b" hello",
-        false,
-        &[f.id("\u{2581}hello")],
-        "space escapes to U+2581",
-    );
+    expect(&f, b" hello", false, &[f.id("\u{2581}hello")], "space escapes to U+2581");
     expect(&f, b"  ", false, &[f.id("\u{2581}\u{2581}")], "space pair");
     // Equal ranks resolve leftmost first: lll -> ll l, never l ll.
-    expect(
-        &f,
-        b"lll",
-        false,
-        &[f.id("ll"), f.id("l")],
-        "leftmost tie break",
-    );
+    expect(&f, b"lll", false, &[f.id("ll"), f.id("l")], "leftmost tie break");
     expect(&f, b"user", false, &[f.id("user")], "multi-step merges");
 }
 
@@ -125,13 +111,7 @@ fn newlines() {
         "newline runs split words",
     );
     // A run that is not itself a token is merged like any other word.
-    expect(
-        &f,
-        b"\n\n\n",
-        false,
-        &[f.id("\n\n"), f.id("\n")],
-        "newline run outside the vocabulary",
-    );
+    expect(&f, b"\n\n\n", false, &[f.id("\n\n"), f.id("\n")], "newline run outside the vocabulary");
     expect(&f, b"\n", false, &[f.id("\n")], "single newline");
 }
 
@@ -144,43 +124,21 @@ fn word_cache() {
     let mut expected = Vec::new();
     for i in 0..20 {
         line.push_str(if i % 3 == 0 { " user" } else { " hello" });
-        expected.push(f.id(if i % 3 == 0 {
-            "\u{2581}"
-        } else {
-            "\u{2581}hello"
-        }));
+        expected.push(f.id(if i % 3 == 0 { "\u{2581}" } else { "\u{2581}hello" }));
         if i % 3 == 0 {
             expected.push(f.id("user"));
         }
     }
-    expect(
-        &f,
-        line.as_bytes(),
-        false,
-        &expected,
-        "long line, first encode",
-    );
+    expect(&f, line.as_bytes(), false, &expected, "long line, first encode");
     expect(&f, line.as_bytes(), false, &expected, "long line, cached");
     let mut twice = expected.clone();
     twice.push(f.id("\n\n"));
     twice.extend_from_slice(&expected);
-    expect(
-        &f,
-        format!("{line}\n\n{line}").as_bytes(),
-        false,
-        &twice,
-        "cached line inside text",
-    );
+    expect(&f, format!("{line}\n\n{line}").as_bytes(), false, &twice, "cached line inside text");
     // A line differing only at its end is its own entry.
     let mut longer = expected.clone();
     longer.push(f.id("\u{2581}hello"));
-    expect(
-        &f,
-        format!("{line} hello").as_bytes(),
-        false,
-        &longer,
-        "extended long line",
-    );
+    expect(&f, format!("{line} hello").as_bytes(), false, &longer, "extended long line");
 }
 
 #[test]
@@ -222,18 +180,9 @@ fn byte_fallback() {
 fn specials() {
     let f = build(true);
     let turn = f.id("<|turn>");
-    expect(
-        &f,
-        b"<|turn>user",
-        true,
-        &[turn, f.id("user")],
-        "control token parsed as special",
-    );
+    expect(&f, b"<|turn>user", true, &[turn, f.id("user")], "control token parsed as special");
     let plain = f.tokenizer.encode(b"<|turn>", false, false);
-    assert!(
-        plain.len() > 1 && plain[0] != turn,
-        "control token matched without parse_special"
-    );
+    assert!(plain.len() > 1 && plain[0] != turn, "control token matched without parse_special");
     expect(
         &f,
         b"<|tool_call>hello",
@@ -241,13 +190,7 @@ fn specials() {
         &[f.id("<|tool_call>"), f.id("hello")],
         "user-defined token always matched",
     );
-    expect(
-        &f,
-        b"hello<eos>",
-        true,
-        &[f.id("hello"), 1],
-        "EOG text promoted to a control token",
-    );
+    expect(&f, b"hello<eos>", true, &[f.id("hello"), 1], "EOG text promoted to a control token");
     // Fragments around specials are tokenized independently.
     expect(
         &f,
@@ -257,10 +200,7 @@ fn specials() {
         "special splits words",
     );
     let with_bos = f.tokenizer.encode(b"hello", true, true);
-    assert!(
-        with_bos.len() == 2 && with_bos[0] == 2,
-        "BOS added on request"
-    );
+    assert!(with_bos.len() == 2 && with_bos[0] == 2, "BOS added on request");
     let no_bos = build(false);
     assert_eq!(
         no_bos.tokenizer.encode(b"hello", true, true).len(),
@@ -295,14 +235,8 @@ fn decode() {
 fn end_of_generation() {
     let f = build(true);
     assert!(f.tokenizer.is_end_of_generation(1), "<eos> ends generation");
-    assert!(
-        f.tokenizer.is_end_of_generation(5),
-        "<turn|> ends generation"
-    );
-    assert!(
-        f.tokenizer.is_end_of_generation(7),
-        "<|tool_response> ends generation"
-    );
+    assert!(f.tokenizer.is_end_of_generation(5), "<turn|> ends generation");
+    assert!(f.tokenizer.is_end_of_generation(7), "<|tool_response> ends generation");
     assert!(!f.tokenizer.is_end_of_generation(4), "<|turn> does not");
     assert_eq!(
         f.tokenizer.token_type(7),
@@ -324,10 +258,7 @@ fn malformed() {
     let error = Tokenizer::new(v.clone()).expect_err("merge outside the vocabulary accepted");
     assert!(!error.is_empty());
     v.merges = vec![b"ab".to_vec()];
-    assert!(
-        Tokenizer::new(v.clone()).is_err(),
-        "merge without a space accepted"
-    );
+    assert!(Tokenizer::new(v.clone()).is_err(), "merge without a space accepted");
     v.merges.clear();
     v.types.pop();
     assert!(Tokenizer::new(v).is_err(), "type count mismatch accepted");
@@ -356,10 +287,7 @@ fn draft_head_order_ranks_merges() {
     v.eos = 9;
     let tokenizer = Tokenizer::new(v).unwrap();
     let ranks = tokenizer.creation_ranks();
-    assert!(
-        ranks[7] == 0 && ranks[3] == 1 && ranks[4] == u32::MAX,
-        "creation ranks"
-    );
+    assert!(ranks[7] == 0 && ranks[3] == 1 && ranks[4] == u32::MAX, "creation ranks");
     assert!(
         tokenizer.piece(5) == "\u{2581}".as_bytes() && tokenizer.piece(12).is_empty(),
         "pieces"

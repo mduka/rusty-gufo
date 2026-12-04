@@ -59,9 +59,8 @@ impl Mt19937 {
         state[0] = seed;
         for i in 1..624 {
             let previous = state[i - 1];
-            state[i] = 1_812_433_253u32
-                .wrapping_mul(previous ^ (previous >> 30))
-                .wrapping_add(i as u32);
+            state[i] =
+                1_812_433_253u32.wrapping_mul(previous ^ (previous >> 30)).wrapping_add(i as u32);
         }
         Self { state, index: 624 }
     }
@@ -173,11 +172,8 @@ pub fn sample_codec(
         return Err("Qwen3-TTS sampler received nonfinite logits".into());
     }
     let Some(random) = random else {
-        let best = candidates
-            .iter()
-            .min_by(|a, b| higher(a, b))
-            .map(|c| c.token)
-            .unwrap_or_default();
+        let best =
+            candidates.iter().min_by(|a, b| higher(a, b)).map(|c| c.token).unwrap_or_default();
         return Ok(best);
     };
     if top_k != 0 && top_k < candidates.len() {
@@ -226,24 +222,12 @@ mod tests {
     #[test]
     fn greedy_takes_the_lowest_token_among_equal_maxima() {
         let mut candidates = vec![
-            TokenScore {
-                token: 4,
-                score: 2.0,
-            },
-            TokenScore {
-                token: 1,
-                score: 2.0,
-            },
-            TokenScore {
-                token: 0,
-                score: 1.0,
-            },
+            TokenScore { token: 4, score: 2.0 },
+            TokenScore { token: 1, score: 2.0 },
+            TokenScore { token: 0, score: 1.0 },
         ];
         assert_eq!(sample_codec(&mut candidates, 50, 1.0, 0.9, None), Ok(1));
-        let mut bad = vec![TokenScore {
-            token: 0,
-            score: f32::NAN,
-        }];
+        let mut bad = vec![TokenScore { token: 0, score: f32::NAN }];
         assert!(sample_codec(&mut bad, 50, 1.0, 0.9, None).is_err());
     }
 
@@ -251,20 +235,9 @@ mod tests {
     fn a_single_candidate_draws_nothing() {
         let mut engine = Mt19937::new(1);
         let mut reference = Mt19937::new(1);
-        let mut candidates = vec![
-            TokenScore {
-                token: 7,
-                score: 9.0,
-            },
-            TokenScore {
-                token: 3,
-                score: 1.0,
-            },
-        ];
-        assert_eq!(
-            sample_codec(&mut candidates, 1, 1.0, 1.0, Some(&mut engine)),
-            Ok(7)
-        );
+        let mut candidates =
+            vec![TokenScore { token: 7, score: 9.0 }, TokenScore { token: 3, score: 1.0 }];
+        assert_eq!(sample_codec(&mut candidates, 1, 1.0, 1.0, Some(&mut engine)), Ok(7));
         assert_eq!(engine.next_u32(), reference.next_u32());
     }
 }

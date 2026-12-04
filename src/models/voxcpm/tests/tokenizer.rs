@@ -19,26 +19,19 @@ fn golden_cases() {
     let mut failures = Vec::new();
     for entry in cases {
         let text = entry.find("text").unwrap().str();
-        let expected: Vec<u32> = entry
-            .find("ids")
-            .unwrap()
-            .items()
-            .iter()
-            .map(|id| id.as_size(0) as u32)
-            .collect();
+        let expected: Vec<u32> =
+            entry.find("ids").unwrap().items().iter().map(|id| id.as_size(0) as u32).collect();
         match tokenizer.encode_to_vec(text) {
             Ok(ids) if ids == expected => {}
-            Ok(ids) => failures.push(format!(
-                "{text:?}\n  got      {ids:?}\n  expected {expected:?}"
-            )),
+            Ok(ids) => {
+                failures.push(format!("{text:?}\n  got      {ids:?}\n  expected {expected:?}"))
+            }
             Err(error) => failures.push(format!("{text:?}: {error}")),
         }
     }
     let mut ids = Vec::new();
     assert!(
-        tokenizer
-            .encode_bytes(b"bad \xC3\x28 byte", &mut ids)
-            .is_err(),
+        tokenizer.encode_bytes(b"bad \xC3\x28 byte", &mut ids).is_err(),
         "invalid UTF-8 accepted"
     );
     assert_eq!(cases.len(), 21, "golden cases");

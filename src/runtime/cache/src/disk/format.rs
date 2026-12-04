@@ -54,38 +54,19 @@ pub(crate) struct MetadataPlan {
 /// before decoding allocates them (`PlanMetadata`).
 pub(crate) fn plan_metadata(bytes: &[u8]) -> Result<MetadataPlan> {
     let plan = codec::plan(bytes).map_err(check)?;
-    let mut retained = add(
-        plan.input_bytes as u64,
-        (plan.tokens * std::mem::size_of::<Token>()) as u64,
-    )?;
-    retained = add(
-        retained,
-        (plan.components * std::mem::size_of::<DiskComponent>()) as u64,
-    )?;
-    retained = add(
-        retained,
-        (plan.chunks * std::mem::size_of::<DiskPayload>()) as u64,
-    )?;
-    Ok(MetadataPlan {
-        retained: retained as usize,
-        references: plan.references,
-    })
+    let mut retained =
+        add(plan.input_bytes as u64, (plan.tokens * std::mem::size_of::<Token>()) as u64)?;
+    retained = add(retained, (plan.components * std::mem::size_of::<DiskComponent>()) as u64)?;
+    retained = add(retained, (plan.chunks * std::mem::size_of::<DiskPayload>()) as u64)?;
+    Ok(MetadataPlan { retained: retained as usize, references: plan.references })
 }
 
 fn codec_payload(p: &DiskPayload) -> codec::Payload {
-    codec::Payload {
-        file: p.file,
-        bytes: p.bytes,
-        checksum: p.checksum,
-    }
+    codec::Payload { file: p.file, bytes: p.bytes, checksum: p.checksum }
 }
 
 fn disk_payload(p: &codec::Payload) -> DiskPayload {
-    DiskPayload {
-        file: p.file,
-        bytes: p.bytes,
-        checksum: p.checksum,
-    }
+    DiskPayload { file: p.file, bytes: p.bytes, checksum: p.checksum }
 }
 
 /// Encodes a manifest; rejects incoherent geometry and excessive metadata.
@@ -285,40 +266,18 @@ mod tests {
 
     #[test]
     fn manifests_round_trip_through_the_codec() {
-        let payload = |n: u8, bytes: u64| DiskPayload {
-            file: [n; 16],
-            bytes,
-            checksum: u64::from(n),
-        };
+        let payload =
+            |n: u8, bytes: u64| DiskPayload { file: [n; 16], bytes, checksum: u64::from(n) };
         let descriptor = |id: u32, kind: ComponentKind| ComponentDescriptor {
             id: ComponentId(id),
             layout_version: 1,
             kind,
-            row_bytes: if kind == ComponentKind::PrivateState {
-                0
-            } else {
-                4
-            },
-            rows_per_chunk: if kind == ComponentKind::PrivateState {
-                0
-            } else {
-                16
-            },
-            state_bytes: if kind == ComponentKind::PrivateState {
-                8
-            } else {
-                0
-            },
-            window_rows: if kind == ComponentKind::WindowRows {
-                20
-            } else {
-                0
-            },
+            row_bytes: if kind == ComponentKind::PrivateState { 0 } else { 4 },
+            rows_per_chunk: if kind == ComponentKind::PrivateState { 0 } else { 16 },
+            state_bytes: if kind == ComponentKind::PrivateState { 8 } else { 0 },
+            window_rows: if kind == ComponentKind::WindowRows { 20 } else { 0 },
         };
-        let position = |id: u32| ComponentPosition {
-            id: ComponentId(id),
-            valid_rows: 40,
-        };
+        let position = |id: u32| ComponentPosition { id: ComponentId(id), valid_rows: 40 };
         let manifest = DiskManifest {
             checkpoint: CheckpointId(5),
             lineage: LineageId(6),
@@ -381,9 +340,7 @@ mod tests {
         assert_eq!(disk_checksum(b"123456789", 0), 0x6c40_df5f_0b49_7347);
         let bytes: Vec<u8> = (0..10_000u32).map(|i| (i * 7 + i / 3) as u8).collect();
         let whole = disk_checksum(&bytes, 0);
-        let pieces = bytes
-            .chunks(1001)
-            .fold(0, |crc, piece| disk_checksum(piece, crc));
+        let pieces = bytes.chunks(1001).fold(0, |crc, piece| disk_checksum(piece, crc));
         assert_eq!(whole, pieces);
     }
 }

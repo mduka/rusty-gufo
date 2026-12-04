@@ -96,10 +96,7 @@ mod tests {
         buffer.add(2.0, half);
         assert!((buffer.snapshot(half).buffer_s - 2.5).abs() < 1e-9);
         // Playback ran dry: the buffer stays empty instead of going negative.
-        assert_eq!(
-            buffer.snapshot(half + Duration::from_secs(10)).buffer_s,
-            0.0
-        );
+        assert_eq!(buffer.snapshot(half + Duration::from_secs(10)).buffer_s, 0.0);
         assert!((buffer.snapshot(half).audio_s - 3.0).abs() < 1e-9);
         buffer.end();
         assert!(!buffer.snapshot(half).active);

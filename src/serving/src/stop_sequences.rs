@@ -67,11 +67,7 @@ pub fn parse_stop_sequences(
     };
     validate_stop_sequences(
         &sequences,
-        if openai {
-            MAX_OPENAI_STOP_SEQUENCES
-        } else {
-            MAX_STOP_SEQUENCES
-        },
+        if openai { MAX_OPENAI_STOP_SEQUENCES } else { MAX_STOP_SEQUENCES },
     )?;
     Ok(sequences)
 }
@@ -89,10 +85,7 @@ pub struct StopSequenceFilter {
 impl StopSequenceFilter {
     pub fn new(sequences: Vec<String>) -> Result<Self, String> {
         validate_stop_sequences(&sequences, MAX_STOP_SEQUENCES)?;
-        Ok(Self {
-            sequences,
-            ..Self::default()
-        })
+        Ok(Self { sequences, ..Self::default() })
     }
 
     pub fn enabled(&self) -> bool {
@@ -136,9 +129,8 @@ impl StopSequenceFilter {
         for sequence in &self.sequences {
             let sequence = sequence.as_bytes();
             let longest = self.pending.len().min(sequence.len() - 1);
-            if let Some(length) = (keep + 1..=longest)
-                .rev()
-                .find(|&n| self.pending.ends_with(&sequence[..n]))
+            if let Some(length) =
+                (keep + 1..=longest).rev().find(|&n| self.pending.ends_with(&sequence[..n]))
             {
                 keep = length;
             }
@@ -246,16 +238,8 @@ mod tests {
         let anthropic = StopSequenceFormat::Anthropic;
         assert!(parse(r#"{"stop":"x"}"#, anthropic).is_err());
         assert!(parse(r#"{"stop":null}"#, anthropic).is_err());
-        assert_eq!(
-            parse(r#"{"stop":["a","b","c","d","e"]}"#, anthropic)
-                .unwrap()
-                .len(),
-            5
-        );
-        let long = format!(
-            r#"{{"stop":["{}"]}}"#,
-            "x".repeat(MAX_STOP_SEQUENCE_BYTES + 1)
-        );
+        assert_eq!(parse(r#"{"stop":["a","b","c","d","e"]}"#, anthropic).unwrap().len(), 5);
+        let long = format!(r#"{{"stop":["{}"]}}"#, "x".repeat(MAX_STOP_SEQUENCE_BYTES + 1));
         assert!(parse(&long, anthropic).is_err());
     }
 }

@@ -52,17 +52,10 @@ impl Pass<'_> {
                 && d == 256
                 && rotary == 64;
             if fused_projection {
-                self.ctx
-                    .prepare_half(at(&self.s.mixed, r * w.hidden), n, qkv.cols as usize)?;
-                let half = self
-                    .ctx
-                    .stage
-                    .x_half
-                    .slice(0..n as usize * qkv.cols as usize);
-                let ([], [q, gate]) = self
-                    .s
-                    .phase
-                    .views([], [self.s.q.at(r * w.q), self.s.attn_gate.at(r * w.q)]);
+                self.ctx.prepare_half(at(&self.s.mixed, r * w.hidden), n, qkv.cols as usize)?;
+                let half = self.ctx.stage.x_half.slice(0..n as usize * qkv.cols as usize);
+                let ([], [q, gate]) =
+                    self.s.phase.views([], [self.s.q.at(r * w.q), self.s.attn_gate.at(r * w.q)]);
                 launched(
                     k::attention_f16_gemm(
                         stream,
@@ -156,12 +149,9 @@ impl Pass<'_> {
             if !projections_ready {
                 let x = at(&self.s.mixed, r * w.hidden);
                 let xq = self.ctx.quantize(x, n, c.hidden_size)?;
-                self.ctx
-                    .dense_q(q, &xq, self.s.phase.slice_mut(self.s.qg.at(r * w.qg)))?;
-                self.ctx
-                    .dense_q(kk, &xq, self.s.phase.slice_mut(self.s.k.at(r * w.kv)))?;
-                self.ctx
-                    .dense_q(v, &xq, self.s.phase.slice_mut(self.s.v.at(r * w.kv)))?;
+                self.ctx.dense_q(q, &xq, self.s.phase.slice_mut(self.s.qg.at(r * w.qg)))?;
+                self.ctx.dense_q(kk, &xq, self.s.phase.slice_mut(self.s.k.at(r * w.kv)))?;
+                self.ctx.dense_q(v, &xq, self.s.phase.slice_mut(self.s.v.at(r * w.kv)))?;
             }
             let ([qg], [q, gate]) = self.s.phase.views(
                 [self.s.qg.at(r * w.qg)],
@@ -254,10 +244,8 @@ impl Pass<'_> {
         // Raw indexer keys live until pooling, in a ring holding the backlog
         // before the budget is reached and one batch. Batched projections
         // keep each row's decode arithmetic for these keys as well.
-        let (x, ik) = (
-            at(&self.s.mixed, r * w.hidden),
-            self.s.phase.slice_mut(self.s.ik.at(r * w.ik)),
-        );
+        let (x, ik) =
+            (at(&self.s.mixed, r * w.hidden), self.s.phase.slice_mut(self.s.ik.at(r * w.ik)));
         if projections_ready {
             self.ctx.dense_batch(&a.indexer_k, x, ik, n)?;
         } else {
@@ -340,11 +328,7 @@ impl Pass<'_> {
             // captured, so its rows cover the populated context; graphs keep
             // the maximum stride for replay at later positions, and the score
             // scratch bounds the queries per launch.
-            let score_context = if n > VEC_BATCH {
-                control.start_pos + n
-            } else {
-                max_context
-            };
+            let score_context = if n > VEC_BATCH { control.start_pos + n } else { max_context };
             let blocks = score_context.div_ceil(ratio);
             let max_blocks = blocks.div_ceil(32) * 32;
             // Query rows are independent: a power-of-two chunk wasted up to
@@ -361,11 +345,7 @@ impl Pass<'_> {
                 // Batches wider than VEC_BATCH are never captured, so the host
                 // position bounds the scored range; a replayed graph must
                 // cover max_blocks.
-                let live = if n > VEC_BATCH {
-                    (control.start_pos + t0 + nn) / ratio
-                } else {
-                    0
-                };
+                let live = if n > VEC_BATCH { (control.start_pos + t0 + nn) / ratio } else { 0 };
                 let ([iq], [mask]) = self.s.phase.views(
                     [self.s.iq.at((r + t0 as usize) * w.iq)],
                     [self.s.mask.at((r + t0 as usize) * w.mask)],
@@ -394,13 +374,9 @@ impl Pass<'_> {
         }
         let ctx_len = n as usize * w.q;
         if last_only {
-            self.ctx.stream.fill_bytes(
-                self.s
-                    .phase
-                    .slice_mut(self.s.ctx.at(r * w.q))
-                    .range(0..ctx_len),
-                0,
-            )?;
+            self.ctx
+                .stream
+                .fill_bytes(self.s.phase.slice_mut(self.s.ctx.at(r * w.q)).range(0..ctx_len), 0)?;
         }
         let checkpoints: Vec<u32> = self.checkpoints.iter().map(|c| c.tokens).collect();
         if checkpoints.first().is_some_and(|&first| first < n) {
@@ -440,15 +416,12 @@ impl Pass<'_> {
         // Narrow batches split each row's key tiles so a decode step at
         // depth fills the device.
         let split = !self.ctx.matrix_rows(n);
-        let ([mask, q], [out]) = self.s.phase.views(
-            [self.s.mask.at(r * w.mask), self.s.q.at(r * w.q)],
-            [self.s.ctx.at(r * w.q)],
-        );
-        let mask = if control.sparse {
-            Some(words(mask.range(0..n as usize * w.mask))?)
-        } else {
-            None
-        };
+        let ([mask, q], [out]) = self
+            .s
+            .phase
+            .views([self.s.mask.at(r * w.mask), self.s.q.at(r * w.q)], [self.s.ctx.at(r * w.q)]);
+        let mask =
+            if control.sparse { Some(words(mask.range(0..n as usize * w.mask))?) } else { None };
         if split {
             k::attention_split(
                 stream,
@@ -496,10 +469,8 @@ impl Pass<'_> {
         let rows = if project_output && self.ctx.q8_vector(&a.out, n) && a.out.cols as usize == w.q
         {
             let (slot, rows_q8) = self.ctx.claim_q8(n, a.out.cols);
-            let ([gate], [out]) = self
-                .s
-                .phase
-                .views([self.s.attn_gate.at(r * w.q)], [self.s.ctx.at(r * w.q)]);
+            let ([gate], [out]) =
+                self.s.phase.views([self.s.attn_gate.at(r * w.q)], [self.s.ctx.at(r * w.q)]);
             let launch = k::sigmoid_mul_q8_1(
                 stream,
                 out.range(0..ctx_len),
@@ -514,27 +485,14 @@ impl Pass<'_> {
             None
         };
         if let Some(slot) = rows {
-            let q = self.ctx.record_q8(
-                slot,
-                self.s.phase.slice(self.s.ctx.at(r * w.q)),
-                n,
-                a.out.cols,
-            );
-            return self
-                .ctx
-                .dense_q(&a.out, &q, at_mut(&mut self.s.block_out, r * w.hidden));
+            let q =
+                self.ctx.record_q8(slot, self.s.phase.slice(self.s.ctx.at(r * w.q)), n, a.out.cols);
+            return self.ctx.dense_q(&a.out, &q, at_mut(&mut self.s.block_out, r * w.hidden));
         }
-        let ([gate], [out]) = self
-            .s
-            .phase
-            .views([self.s.attn_gate.at(r * w.q)], [self.s.ctx.at(r * w.q)]);
-        k::sigmoid_mul(
-            stream,
-            out.range(0..ctx_len),
-            gate.range(0..ctx_len),
-            ctx_len,
-        )
-        .map_err(launch_error("attention gate"))?;
+        let ([gate], [out]) =
+            self.s.phase.views([self.s.attn_gate.at(r * w.q)], [self.s.ctx.at(r * w.q)]);
+        k::sigmoid_mul(stream, out.range(0..ctx_len), gate.range(0..ctx_len), ctx_len)
+            .map_err(launch_error("attention gate"))?;
         if !project_output {
             return Ok(());
         }
@@ -566,11 +524,7 @@ impl Pass<'_> {
             (c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio);
         let top_k = c.indexer_top_k;
         let pos = control.start_pos + first;
-        let dense_rows = if control.sparse && pos < top_k {
-            rows.min(top_k - pos)
-        } else {
-            0
-        };
+        let dense_rows = if control.sparse && pos < top_k { rows.min(top_k - pos) } else { 0 };
         let mut launch = |from: u32, count: u32, sparse: bool, last: bool| -> Result<bool> {
             let (r, w) = (self.row, self.w);
             let at_row = r + from as usize;

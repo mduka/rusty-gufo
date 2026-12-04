@@ -36,15 +36,8 @@ impl Fixture {
         let index = PrefixIndex::new(&ledger).expect("index");
         let mut policy =
             RetentionPolicy::new(&ledger, index, Some(log.clone()), limit).expect("policy");
-        policy
-            .index_mut()
-            .register(vec![1], &INDEX_COMPONENTS, None)
-            .expect("register");
-        Self {
-            policy,
-            log,
-            ledger,
-        }
+        policy.index_mut().register(vec![1], &INDEX_COMPONENTS, None).expect("register");
+        Self { policy, log, ledger }
     }
 
     fn add(&mut self, tokens: &[Token]) -> CheckpointId {
@@ -147,10 +140,7 @@ fn planning() {
     let captures = |r: CapturePlanRequest<'_>| plan_captures(&adapter, &slot, &r).expect("plan");
     let result = captures(plan(10000, 0, 1500, 0, true, &[], 4));
     let expected = [1500, 2048, 4096, 6144, 8192, 10000];
-    assert_eq!(
-        result.iter().map(|c| c.boundary).collect::<Vec<_>>(),
-        expected
-    );
+    assert_eq!(result.iter().map(|c| c.boundary).collect::<Vec<_>>(), expected);
     for c in &result {
         assert_eq!(c.splits_pass, c.boundary == 1500);
     }
@@ -159,10 +149,7 @@ fn planning() {
     let result = captures(plan(2177, 0, 0, 0, true, &[], 4));
     assert!(result.len() == 2 && result[0].boundary == 2048);
     // Less than 512 improvement: no learned point or grid.
-    assert_eq!(
-        captures(plan(5000, 4000, 4500, 4511, true, &[], 4)).len(),
-        3
-    );
+    assert_eq!(captures(plan(5000, 4000, 4500, 4511, true, &[], 4)).len(), 3);
     let result = captures(plan(6000, 4000, 4500, 4512, true, &[], 4));
     assert!(result.len() == 3 && result[1].boundary == 4500 && result[1].required);
     let result = captures(plan(6000, 4000, 4500, 4600, true, &[], 4));
@@ -300,22 +287,8 @@ fn ranks_and_sources() {
     }
     {
         let mut g = Fixture::new(2);
-        let a = g.add_with(
-            &[1, 2],
-            Continuation,
-            0,
-            CheckpointId::default(),
-            true,
-            &[1],
-        );
-        g.add_with(
-            &[1, 2, 3],
-            Continuation,
-            0,
-            CheckpointId::default(),
-            true,
-            &[2],
-        );
+        let a = g.add_with(&[1, 2], Continuation, 0, CheckpointId::default(), true, &[1]);
+        g.add_with(&[1, 2, 3], Continuation, 0, CheckpointId::default(), true, &[2]);
         // Image identities never cover each other.
         assert_eq!(g.rank(a), 3);
     }
@@ -396,14 +369,7 @@ fn long_prefix_relations_after_replacement() {
     assert_eq!(f.rank(root), 2);
     f.policy.remove(b).expect("remove");
     assert_eq!(f.rank(root), 3);
-    f.add_with(
-        &right,
-        Continuation,
-        0,
-        CheckpointId::default(),
-        true,
-        &[42],
-    );
+    f.add_with(&right, Continuation, 0, CheckpointId::default(), true, &[42]);
     // Another input cannot cover the prefix.
     assert_eq!(f.rank(root), 3);
     f.policy.remove(unrelated).expect("remove");
@@ -444,22 +410,8 @@ fn short_peers_do_not_cover_history() {
     }
     {
         let mut f = Fixture::new(3);
-        let history = f.add_with(
-            &[1, 2, 3, 4],
-            History,
-            0,
-            CheckpointId::default(),
-            true,
-            &[1],
-        );
-        f.add_with(
-            &[1, 2, 3, 4, 5],
-            Continuation,
-            0,
-            CheckpointId::default(),
-            true,
-            &[2],
-        );
+        let history = f.add_with(&[1, 2, 3, 4], History, 0, CheckpointId::default(), true, &[1]);
+        f.add_with(&[1, 2, 3, 4, 5], Continuation, 0, CheckpointId::default(), true, &[2]);
         // Different inputs cannot cover it.
         assert_eq!(f.rank(history), 3);
     }
@@ -511,10 +463,8 @@ fn current_turn_keeps_its_edit_boundaries() {
 
 /// Eight tokens of rows cost as much as one private state: shorter
 /// checkpoints are cheap to recompute relative to the budget they hold.
-const PRESSURE_COMPONENTS: [ComponentDescriptor; 2] = [
-    ComponentDescriptor::append(1, 1, 64, 4),
-    ComponentDescriptor::private(2, 1, 4096),
-];
+const PRESSURE_COMPONENTS: [ComponentDescriptor; 2] =
+    [ComponentDescriptor::append(1, 1, 64, 4), ComponentDescriptor::private(2, 1, 4096)];
 
 struct PressureFixture {
     policy: RetentionPolicy,
@@ -527,22 +477,11 @@ impl PressureFixture {
         let ledger = ResourceLedger::new(ResourceLimits::new(ram, ram, 0, ram));
         let log = Arc::new(Log::default());
         let index = PrefixIndex::new(&ledger).expect("index");
-        let mut policy = RetentionPolicy::new(
-            &ledger,
-            index,
-            Some(log.clone()),
-            RetentionPolicy::RECORD_LIMIT,
-        )
-        .expect("policy");
-        policy
-            .index_mut()
-            .register(vec![1], &PRESSURE_COMPONENTS, None)
-            .expect("register");
-        Self {
-            policy,
-            log,
-            ledger,
-        }
+        let mut policy =
+            RetentionPolicy::new(&ledger, index, Some(log.clone()), RetentionPolicy::RECORD_LIMIT)
+                .expect("policy");
+        policy.index_mut().register(vec![1], &PRESSURE_COMPONENTS, None).expect("register");
+        Self { policy, log, ledger }
     }
 
     /// Each conversation executes separately, so no two share chunks.
@@ -665,9 +604,7 @@ fn capture_with(
 }
 
 fn positions(ids: &[u32], rows: Rows) -> Vec<ComponentPosition> {
-    ids.iter()
-        .map(|&id| ComponentPosition::new(id, rows))
-        .collect()
+    ids.iter().map(|&id| ComponentPosition::new(id, rows)).collect()
 }
 
 /// A window is a fixed cost per checkpoint, like private state:
@@ -689,25 +626,19 @@ fn short_window_checkpoints_are_cheap() {
         let log = Arc::new(Log::default());
         let mut index = PrefixIndex::new(&ledger).expect("index");
         index.register(vec![1], &WINDOWED, None).expect("register");
-        let mut policy = RetentionPolicy::new(
-            &ledger,
-            index,
-            Some(log.clone()),
-            RetentionPolicy::RECORD_LIMIT,
-        )
-        .expect("policy");
+        let mut policy =
+            RetentionPolicy::new(&ledger, index, Some(log.clone()), RetentionPolicy::RECORD_LIMIT)
+                .expect("policy");
         let mut add = |tokens: &[Token]| {
             let n = tokens.len() as Rows;
             let mut history = ExecutionHistory::cold(&ledger, &WINDOWED, vec![1]).expect("history");
-            assert!(
-                policy.admit(&request(tokens, Continuation), &mut || capture_with(
-                    &mut history,
-                    &ledger,
-                    tokens,
-                    positions(&[1, 2, 3], n),
-                    1
-                ))
-            );
+            assert!(policy.admit(&request(tokens, Continuation), &mut || capture_with(
+                &mut history,
+                &ledger,
+                tokens,
+                positions(&[1, 2, 3], n),
+                1
+            )));
             log.last().checkpoint
         };
         let idle = add(&conversation(1, 80));
@@ -762,9 +693,8 @@ fn persisting_checkpoint_is_not_a_victim() {
         history.capture(
             &request,
             &mut |payload| {
-                let pool = ledger
-                    .reserve(ResourceCategory::BackingFree, payload.bytes)?
-                    .convert()?;
+                let pool =
+                    ledger.reserve(ResourceCategory::BackingFree, payload.bytes)?.convert()?;
                 let charge = pool.reserve_backing(payload.category)?.convert()?;
                 charges.push(charge.clone());
                 Payload::committed(charge, OpaqueMemory::region(payload.bytes))
@@ -773,10 +703,8 @@ fn persisting_checkpoint_is_not_a_victim() {
         )
     }));
     let written = f.log.last().checkpoint;
-    let mut pins: Vec<PersistencePin> = charges
-        .iter()
-        .map(|charge| charge.pin_persistence().expect("pin"))
-        .collect();
+    let mut pins: Vec<PersistencePin> =
+        charges.iter().map(|charge| charge.pin_persistence().expect("pin")).collect();
     // The written checkpoint is newer, so it would otherwise go second.
     f.policy.touch(older).expect("touch");
     assert_eq!(f.reclaim(), older);
@@ -859,10 +787,7 @@ fn resumed_retry_reclaims_covered_history() {
     );
     r.reused = true;
     r.reused_tokens = current.len() as Rows;
-    assert!(
-        f.policy.reclaim(&r),
-        "resumed retry starved behind covered history"
-    );
+    assert!(f.policy.reclaim(&r), "resumed retry starved behind covered history");
     assert_eq!(f.log.last().checkpoint, ancestor);
     assert_eq!(f.cached(&old), old.len() as Rows);
     assert_eq!(f.cached(&unrelated), unrelated.len() as Rows);
@@ -927,16 +852,9 @@ fn long_resumed_retry_reclaims_only_own_ancestors() {
         r.stable = 211;
         r.reused = true;
         r.reused_tokens = current.len() as Rows;
-        r.source = if named_source {
-            source
-        } else {
-            CheckpointId::default()
-        };
+        r.source = if named_source { source } else { CheckpointId::default() };
         r.protected_checkpoints = &protected_ids;
-        assert!(
-            f.policy.reclaim(&r),
-            "long resumed retry starved behind its own covered ancestor"
-        );
+        assert!(f.policy.reclaim(&r), "long resumed retry starved behind its own covered ancestor");
         assert_eq!(f.log.last().checkpoint, ancestor);
         assert_eq!(f.cached(&current), current.len() as Rows);
         assert_eq!(f.cached(&unrelated), unrelated.len() as Rows);
@@ -1102,11 +1020,7 @@ fn pressure_demotion_respects_disk_opt_out() {
     assert!(demoted.lock().expect("demotion").is_none());
     assert_eq!(f.reclaim(), allowed);
     assert_eq!(
-        demoted
-            .lock()
-            .expect("demotion")
-            .as_ref()
-            .map(|checkpoint| checkpoint.id()),
+        demoted.lock().expect("demotion").as_ref().map(|checkpoint| checkpoint.id()),
         Some(allowed)
     );
     assert_eq!(f.cached(&conversation(2, 16)), 0);
@@ -1126,23 +1040,11 @@ fn cost_intervals() {
     let second = cost.prefill_seconds(50_000, 100_000).expect("second");
     assert!((first - 75.0).abs() < 1e-12);
     assert!((second - 125.0).abs() < 1e-12);
-    assert_eq!(
-        cost.prefill_seconds(0, 100_000).expect("whole"),
-        first + second
-    );
+    assert_eq!(cost.prefill_seconds(0, 100_000).expect("whole"), first + second);
     assert_eq!(cost.prefill_seconds(100_000, 100_000).expect("empty"), 0.0);
-    assert_eq!(
-        cost.restore_seconds(3_300_000_000, true).expect("disk"),
-        1.0
-    );
-    assert_eq!(
-        cost.restore_seconds(96_000_000_000, false).expect("ram"),
-        1.0
-    );
-    assert!(matches!(
-        cost.prefill_seconds(9, 8),
-        Err(Error::InvalidArgument(_))
-    ));
+    assert_eq!(cost.restore_seconds(3_300_000_000, true).expect("disk"), 1.0);
+    assert_eq!(cost.restore_seconds(96_000_000_000, false).expect("ram"), 1.0);
+    assert!(matches!(cost.prefill_seconds(9, 8), Err(Error::InvalidArgument(_))));
 }
 
 #[test]
@@ -1165,12 +1067,7 @@ fn reuse_protection_lasts_one_turnover() {
     }
     // The budget filled; LRU order alone would have removed the
     // conversation before any of these newer requests.
-    assert!(
-        f.log
-            .events()
-            .iter()
-            .any(|e| e.action == RetentionAction::Removed)
-    );
+    assert!(f.log.events().iter().any(|e| e.action == RetentionAction::Removed));
     assert_eq!(f.cached(&conversation_tokens), 16);
     while admitted < 2 * RAM {
         f.add_plain(&conversation(next, 16));
@@ -1343,9 +1240,7 @@ fn failure_and_replay() {
         let log = Arc::new(Log::default());
         {
             let mut index = PrefixIndex::new(&ledger).expect("index");
-            index
-                .register(vec![1], &INDEX_COMPONENTS, None)
-                .expect("register");
+            index.register(vec![1], &INDEX_COMPONENTS, None).expect("register");
             let mut policy =
                 RetentionPolicy::new(&ledger, index, Some(log.clone()), 2).expect("policy");
             let t = [1, 2, 3];
@@ -1372,10 +1267,7 @@ fn failure_and_replay() {
             )));
             let id = log.last().checkpoint;
             let mut pin = Some(
-                policy
-                    .index()
-                    .lookup(&PrefixQuery::new(vec![1], &t, Vec::new()))
-                    .expect("lookup"),
+                policy.index().lookup(&PrefixQuery::new(vec![1], &t, Vec::new())).expect("lookup"),
             );
             let before = ledger.snapshot().total_bytes;
             assert!(policy.retained_payload_bytes() > 0);
@@ -1388,10 +1280,7 @@ fn failure_and_replay() {
                 .and_then(|selected| selected.checkpoint.clone())
                 .expect("pinned checkpoint");
             assert!(selected.is_valid());
-            assert_eq!(
-                log.last().unique_bytes_freed,
-                before - ledger.snapshot().total_bytes
-            );
+            assert_eq!(log.last().unique_bytes_freed, before - ledger.snapshot().total_bytes);
             assert!(log.last().unique_bytes_freed < selected.metadata_bytes());
             drop(selected);
             pin = None;
@@ -1473,26 +1362,17 @@ fn capacity_and_sharing() {
         index
             .register(adapter.compatibility_identity(), adapter.components(), None)
             .expect("register");
-        let mut policy = RetentionPolicy::new(
-            &ledger,
-            index,
-            Some(log.clone()),
-            RetentionPolicy::RECORD_LIMIT,
-        )
-        .expect("policy");
-        let mut history = ExecutionHistory::cold(
-            &ledger,
-            adapter.components(),
-            adapter.compatibility_identity(),
-        )
-        .expect("history");
+        let mut policy =
+            RetentionPolicy::new(&ledger, index, Some(log.clone()), RetentionPolicy::RECORD_LIMIT)
+                .expect("policy");
+        let mut history =
+            ExecutionHistory::cold(&ledger, adapter.components(), adapter.compatibility_identity())
+                .expect("history");
         let mut tokens: Vec<Token> = Vec::new();
         let mut copies = 0;
         for _ in 0..2 {
             let more = [1, 2, 3, 4];
-            adapter
-                .append(lease.execution().expect("execution"), &more, &more)
-                .expect("append");
+            adapter.append(lease.execution().expect("execution"), &more, &more).expect("append");
             tokens.extend(more);
             let r = RetentionRequest::new(&tokens, adapter.compatibility_identity(), Vec::new());
             let slot_positions = adapter.positions(lease.slot().expect("slot"));
@@ -1507,9 +1387,8 @@ fn capacity_and_sharing() {
                 history.capture(
                     &request,
                     &mut |r| {
-                        let pool = ledger
-                            .reserve(ResourceCategory::BackingFree, r.bytes)?
-                            .convert()?;
+                        let pool =
+                            ledger.reserve(ResourceCategory::BackingFree, r.bytes)?.convert()?;
                         let mut reservation = pool.reserve_backing(r.category)?;
                         let bytes = HostMemory::region(r.bytes);
                         let execution = lease.slot()?;
@@ -1537,20 +1416,11 @@ fn capacity_and_sharing() {
         assert_eq!(copies, 6);
         let hits = policy
             .index()
-            .lookup(&PrefixQuery::new(
-                adapter.compatibility_identity(),
-                &tokens,
-                Vec::new(),
-            ))
+            .lookup(&PrefixQuery::new(adapter.compatibility_identity(), &tokens, Vec::new()))
             .expect("lookup");
         assert_eq!(hits.candidates.len(), 2);
         let chunk = |i: usize| {
-            hits.candidates[i]
-                .checkpoint
-                .as_ref()
-                .expect("checkpoint")
-                .components()[0]
-                .chunks[0]
+            hits.candidates[i].checkpoint.as_ref().expect("checkpoint").components()[0].chunks[0]
                 .id()
         };
         assert_eq!(chunk(0), chunk(1));
@@ -1626,26 +1496,14 @@ fn shared_chunk_accounting() {
             ComponentDescriptor::private(3, 1, 32),
         ];
         let mut index = PrefixIndex::new(&ledger).expect("index");
-        index
-            .register(vec![1], &COMPONENTS, None)
-            .expect("register");
+        index.register(vec![1], &COMPONENTS, None).expect("register");
         let log = Arc::new(Log::default());
-        let mut policy = RetentionPolicy::new(
-            &ledger,
-            index,
-            Some(log.clone()),
-            RetentionPolicy::RECORD_LIMIT,
-        )
-        .expect("policy");
+        let mut policy =
+            RetentionPolicy::new(&ledger, index, Some(log.clone()), RetentionPolicy::RECORD_LIMIT)
+                .expect("policy");
         let capture = |history: &mut ExecutionHistory, tokens: &[Token]| {
-            capture_with(
-                history,
-                &ledger,
-                tokens,
-                positions(&[1, 2, 3], tokens.len() as Rows),
-                3,
-            )
-            .expect("capture")
+            capture_with(history, &ledger, tokens, positions(&[1, 2, 3], tokens.len() as Rows), 3)
+                .expect("capture")
         };
         let mut retained: Vec<Arc<Checkpoint>> = Vec::new();
         let check = |policy: &RetentionPolicy, retained: &[Arc<Checkpoint>]| {
@@ -1670,9 +1528,7 @@ fn shared_chunk_accounting() {
                      retained: &mut Vec<Arc<Checkpoint>>,
                      checkpoint: Arc<Checkpoint>| {
             let tokens = checkpoint.tokens().to_vec();
-            assert!(policy.admit(&request(&tokens, Continuation), &mut || Ok(
-                checkpoint.clone()
-            )));
+            assert!(policy.admit(&request(&tokens, Continuation), &mut || Ok(checkpoint.clone())));
             retained.push(checkpoint);
             check(policy, retained);
         };
@@ -1719,18 +1575,12 @@ fn shared_chunk_accounting() {
             for n in 0..40 {
                 tokens.resize((n + 1) * 4 + 1, 71);
                 saved.push(capture(&mut growing, &tokens));
-                admit(
-                    &mut policy,
-                    &mut retained,
-                    saved.last().expect("saved").clone(),
-                );
+                admit(&mut policy, &mut retained, saved.last().expect("saved").clone());
             }
             for n in 0..saved.len() {
                 let checkpoint = &saved[n * 17 % saved.len()];
-                let found = retained
-                    .iter()
-                    .position(|c| Arc::ptr_eq(c, checkpoint))
-                    .expect("retained");
+                let found =
+                    retained.iter().position(|c| Arc::ptr_eq(c, checkpoint)).expect("retained");
                 retained.remove(found);
                 policy.remove(checkpoint.id()).expect("remove");
                 check(&policy, &retained);
@@ -1777,22 +1627,14 @@ fn shared_chunk_accounting() {
 fn real_capacity_and_unique_admission() {
     let ledger = ResourceLedger::new(ResourceLimits::new(32768, 32768, 0, 0));
     {
-        const COMPONENTS: [ComponentDescriptor; 2] = [
-            ComponentDescriptor::append(1, 1, 1024, 4),
-            ComponentDescriptor::private(2, 1, 32),
-        ];
+        const COMPONENTS: [ComponentDescriptor; 2] =
+            [ComponentDescriptor::append(1, 1, 1024, 4), ComponentDescriptor::private(2, 1, 32)];
         let mut index = PrefixIndex::new(&ledger).expect("index");
-        index
-            .register(vec![1], &COMPONENTS, None)
-            .expect("register");
+        index.register(vec![1], &COMPONENTS, None).expect("register");
         let log = Arc::new(Log::default());
-        let mut policy = RetentionPolicy::new(
-            &ledger,
-            index,
-            Some(log.clone()),
-            RetentionPolicy::RECORD_LIMIT,
-        )
-        .expect("policy");
+        let mut policy =
+            RetentionPolicy::new(&ledger, index, Some(log.clone()), RetentionPolicy::RECORD_LIMIT)
+                .expect("policy");
         let mut history = ExecutionHistory::cold(&ledger, &COMPONENTS, vec![1]).expect("history");
         let mut tokens: Vec<Token> = Vec::new();
         for end in (4..=12).step_by(4) {
@@ -1810,10 +1652,7 @@ fn real_capacity_and_unique_admission() {
                 3
             )));
             assert_eq!(policy.retained_payload_bytes(), end * 1024 + end / 4 * 32);
-            assert_eq!(
-                log.last().retained_payload_bytes,
-                policy.retained_payload_bytes()
-            );
+            assert_eq!(log.last().retained_payload_bytes, policy.retained_payload_bytes());
         }
         assert_eq!(policy.size(), 3);
         assert_eq!(policy.retained_payload_bytes(), 12 * 1024 + 3 * 32);
@@ -1828,18 +1667,10 @@ fn real_capacity_and_unique_admission() {
         let at = positions(&[1, 2], 16);
         let mut r = request(&tokens, Continuation);
         r.new_payload_bytes = cold.new_payload_bytes(&at).expect("estimate");
-        assert!(policy.admit(&r, &mut || capture_with(
-            &mut cold,
-            &ledger,
-            &tokens,
-            at.clone(),
-            3
-        )));
+        assert!(policy.admit(&r, &mut || capture_with(&mut cold, &ledger, &tokens, at.clone(), 3)));
         assert!(
-            log.events()
-                .iter()
-                .any(|e| e.action == RetentionAction::Removed
-                    && e.reason == RetentionReason::ByteCapacity)
+            log.events().iter().any(|e| e.action == RetentionAction::Removed
+                && e.reason == RetentionReason::ByteCapacity)
         );
         assert!(ledger.snapshot().total_bytes <= 32768);
     }
@@ -1882,48 +1713,29 @@ fn window_peers_align_by_row() {
         let mut index = PrefixIndex::new(&ledger).expect("index");
         index.register(vec![2], &WINDOWED, None).expect("register");
         let log = Arc::new(Log::default());
-        let mut policy = RetentionPolicy::new(
-            &ledger,
-            index,
-            Some(log.clone()),
-            RetentionPolicy::RECORD_LIMIT,
-        )
-        .expect("policy");
+        let mut policy =
+            RetentionPolicy::new(&ledger, index, Some(log.clone()), RetentionPolicy::RECORD_LIMIT)
+                .expect("policy");
         let mut history = ExecutionHistory::cold(&ledger, &WINDOWED, vec![2]).expect("history");
         let tokens = [1; 14];
         let mut capture = |n: usize| {
-            capture_with(
-                &mut history,
-                &ledger,
-                &tokens[..n],
-                positions(&[1, 2, 3], n as Rows),
-                1,
-            )
-            .expect("capture")
+            capture_with(&mut history, &ledger, &tokens[..n], positions(&[1, 2, 3], n as Rows), 1)
+                .expect("capture")
         };
         // Window chunks [4, 8) and [8, 12), then only [8, 12): one shared
         // chunk at index 1 of the first checkpoint and 0 of the second.
         let early = capture(13);
         let r = RetentionRequest::new(&tokens[..13], vec![2], Vec::new()).with_purpose(History);
         assert!(policy.admit(&r, &mut || Ok(early.clone())));
-        assert_eq!(
-            policy.retained_payload_bytes(),
-            distinct_payload_bytes(&[&early])
-        );
+        assert_eq!(policy.retained_payload_bytes(), distinct_payload_bytes(&[&early]));
         let late = capture(14);
         let r = RetentionRequest::new(&tokens[..14], vec![2], Vec::new()).with_purpose(History);
         assert!(policy.admit(&r, &mut || Ok(late.clone())));
         assert_eq!(policy.size(), 2);
         assert!(early.components()[1].chunks[1].same_chunk(&late.components()[1].chunks[0]));
-        assert_eq!(
-            policy.retained_payload_bytes(),
-            distinct_payload_bytes(&[&early, &late])
-        );
+        assert_eq!(policy.retained_payload_bytes(), distinct_payload_bytes(&[&early, &late]));
         policy.remove(early.id()).expect("remove");
-        assert_eq!(
-            policy.retained_payload_bytes(),
-            distinct_payload_bytes(&[&late])
-        );
+        assert_eq!(policy.retained_payload_bytes(), distinct_payload_bytes(&[&late]));
         policy.remove(late.id()).expect("remove");
         assert_eq!(policy.retained_payload_bytes(), 0);
     }

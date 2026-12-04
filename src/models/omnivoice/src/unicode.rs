@@ -44,11 +44,7 @@ pub fn decode_utf8(text: &[u8]) -> Option<Vec<Codepoint>> {
         {
             return None;
         }
-        output.push(Codepoint {
-            value,
-            begin,
-            end: index,
-        });
+        output.push(Codepoint { value, begin, end: index });
     }
     Some(output)
 }

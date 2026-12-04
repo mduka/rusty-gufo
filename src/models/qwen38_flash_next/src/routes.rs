@@ -90,9 +90,7 @@ struct FlashNextPlans;
 
 impl AlgoPolicy for FlashNextPlans {
     fn choose(&self, ranked: &[Heuristic], workspace_capacity: usize) -> Option<usize> {
-        ranked
-            .iter()
-            .position(|h| h.is_usable(workspace_capacity) && h.workspace_bytes == 0)
+        ranked.iter().position(|h| h.is_usable(workspace_capacity) && h.workspace_bytes == 0)
     }
 
     fn verify_supported(&self) -> bool {
@@ -248,12 +246,7 @@ impl Ctx<'_> {
     /// quantization.
     pub fn quantize<'a>(&mut self, x: DeviceSlice<'a, f32>, n: u32, k: u32) -> Result<Q8Input<'a>> {
         if self.matrix_rows(n) {
-            return Ok(Q8Input {
-                x,
-                slot: None,
-                n,
-                k,
-            });
+            return Ok(Q8Input { x, slot: None, n, k });
         }
         if let Some(q) = self.held_q8(self.route.mixed_q8, x, n, k) {
             return Ok(q);
@@ -293,12 +286,7 @@ impl Ctx<'_> {
         k: u32,
     ) -> Q8Input<'a> {
         self.stage.q8_src[slot] = Some((x.address(), n, k));
-        Q8Input {
-            x,
-            slot: Some(slot),
-            n,
-            k,
-        }
+        Q8Input { x, slot: Some(slot), n, k }
     }
 
     /// The Q8_1 rows of `x` in `slot`, if it still holds them.
@@ -310,12 +298,7 @@ impl Ctx<'_> {
         k: u32,
     ) -> Option<Q8Input<'a>> {
         slot.filter(|&slot| self.stage.q8_src[slot] == Some((x.address(), n, k)))
-            .map(|slot| Q8Input {
-                x,
-                slot: Some(slot),
-                n,
-                k,
-            })
+            .map(|slot| Q8Input { x, slot: Some(slot), n, k })
     }
 
     /// `out = w . x` over a quantized input (`Dense(w, Q8Input)`).
@@ -365,13 +348,8 @@ impl Ctx<'_> {
             return Ok(());
         }
         let count = rows as usize * cols;
-        k::narrow_f16(
-            self.stream,
-            x.range(0..count),
-            self.stage.x_half.slice_mut(0..count),
-            count,
-        )
-        .map_err(launch_error("activation narrowing"))?;
+        k::narrow_f16(self.stream, x.range(0..count), self.stage.x_half.slice_mut(0..count), count)
+            .map_err(launch_error("activation narrowing"))?;
         self.stage.half_src = Some(key);
         Ok(())
     }
@@ -445,9 +423,7 @@ impl Ctx<'_> {
             while r0 < n {
                 let rows_now = piece.min(n - r0);
                 let src = x.range(r0 as usize * kk..(r0 + rows_now) as usize * kk);
-                let dst = out
-                    .reborrow()
-                    .range(r0 as usize * m..(r0 + rows_now) as usize * m);
+                let dst = out.reborrow().range(r0 as usize * m..(r0 + rows_now) as usize * m);
                 if f16 {
                     self.prepare_half(src, rows_now, kk)?;
                     let half = self.stage.x_half.slice(0..rows_now as usize * kk);
@@ -558,12 +534,8 @@ impl Ctx<'_> {
         // index, so a score depended on the token's position modulo 128 in
         // the chunk and a top-k near-tie could pick another key.
         if bf16 && kk == 2560 && matches!(m, 64 | 128 | 256 | 512) {
-            let x = self
-                .stage
-                .x_half
-                .slice(0..count)
-                .cast::<Bf16>()
-                .ok_or("misaligned BF16 rows")?;
+            let x =
+                self.stage.x_half.slice(0..count).cast::<Bf16>().ok_or("misaligned BF16 rows")?;
             return launched(
                 k::dense_bf16_gemm(self.stream, w.view(), x, out, n as usize, m, kk),
                 "BF16 GEMM failed",
@@ -580,24 +552,15 @@ impl Ctx<'_> {
         let weights = w.view().bytes().range(0..m * kk * 2);
         let result = if bf16 {
             let a = weights.cast::<Bf16>().ok_or("misaligned BF16 weights")?;
-            let b = self
-                .stage
-                .x_half
-                .slice(0..count)
-                .cast::<Bf16>()
-                .ok_or("misaligned BF16 rows")?;
-            self.blaslt
-                .matmul(self.stream, &shape, a, b, out, &FlashNextPlans)
+            let b =
+                self.stage.x_half.slice(0..count).cast::<Bf16>().ok_or("misaligned BF16 rows")?;
+            self.blaslt.matmul(self.stream, &shape, a, b, out, &FlashNextPlans)
         } else {
             let a = weights.cast::<F16>().ok_or("misaligned F16 weights")?;
             let b = self.stage.x_half.slice(0..count);
-            self.blaslt
-                .matmul(self.stream, &shape, a, b, out, &FlashNextPlans)
+            self.blaslt.matmul(self.stream, &shape, a, b, out, &FlashNextPlans)
         };
-        launched(
-            result,
-            "no workspace-free hipBLASLt kernel for the GEMM shape",
-        )
+        launched(result, "no workspace-free hipBLASLt kernel for the GEMM shape")
     }
 
     /// `out = (up . x) * silu(gate . x)` (`GatedDense`); `gate_scratch` is the
@@ -684,13 +647,8 @@ impl Ctx<'_> {
                 }
             }
         }
-        k::swiglu(
-            self.stream,
-            out.range(0..count),
-            gate_scratch.as_const().range(0..count),
-            count,
-        )
-        .map_err(launch_error("SwiGLU"))?;
+        k::swiglu(self.stream, out.range(0..count), gate_scratch.as_const().range(0..count), count)
+            .map_err(launch_error("SwiGLU"))?;
         Ok(None)
     }
 
@@ -702,10 +660,7 @@ impl Ctx<'_> {
         if h.max_rows > 0 {
             return (h.max_rows, h.tile_cols);
         }
-        (
-            n,
-            routed_tile_cols(n, self.config().num_experts_used, w.experts),
-        )
+        (n, routed_tile_cols(n, self.config().num_experts_used, w.experts))
     }
 
     /// Routed projection `out[t][s] = W[ids[t][s]] . x[t]` (`Experts`).
@@ -877,13 +832,8 @@ impl Ctx<'_> {
             self.experts(a, x, ids, out.reborrow(), n_tokens, n_used, n_tokens)?;
             self.experts(b, x, ids, up_e.reborrow(), n_tokens, n_used, n_tokens)?;
         }
-        k::swiglu(
-            self.stream,
-            out.range(0..count),
-            up_e.as_const().range(0..count),
-            count,
-        )
-        .map_err(launch_error("SwiGLU"))
+        k::swiglu(self.stream, out.range(0..count), up_e.as_const().range(0..count), count)
+            .map_err(launch_error("SwiGLU"))
     }
 }
 

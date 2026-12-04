@@ -16,10 +16,7 @@ use crate::vision_weights::{
 /// Runs `f(begin, end)` over `[0, count)` on all hardware threads; the
 /// results are returned in order.
 fn parallel<T: Send>(count: usize, f: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(count)
-        .max(1);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(count).max(1);
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|w| {
@@ -77,11 +74,7 @@ fn rms_norm(x: &mut [f32], width: usize, weight: &[f32]) {
         let sum: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
         let scale = 1.0 / (sum / width as f64 + f64::from(EPS)).sqrt();
         for (i, v) in row.iter_mut().enumerate() {
-            let w = if weight.is_empty() {
-                1.0
-            } else {
-                f64::from(weight[i])
-            };
+            let w = if weight.is_empty() { 1.0 } else { f64::from(weight[i]) };
             *v = (f64::from(*v) * scale * w) as f32;
         }
     }

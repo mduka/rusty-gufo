@@ -15,10 +15,7 @@ use gufo_deepseek_v4_flash::gguf::Model;
 use gufo_deepseek_v4_flash::tokenizer::Vocab;
 
 fn hex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-        .collect()
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
 }
 
 #[test]
@@ -41,11 +38,7 @@ fn token_ids_and_texts_match_the_cpp_engine() {
         assert_eq!(digest(&tokens), expected(case, "tokens"), "text {index}");
         tokens.clear();
         vocab.tokenize_rendered_chat(&text, &mut tokens);
-        assert_eq!(
-            digest(&tokens),
-            expected(case, "rendered"),
-            "rendered {index}"
-        );
+        assert_eq!(digest(&tokens), expected(case, "rendered"), "rendered {index}");
         tokens.clear();
         vocab.encode_chat(b"", &text, &mut tokens);
         assert_eq!(digest(&tokens), expected(case, "chat"), "chat {index}");

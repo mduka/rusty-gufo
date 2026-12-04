@@ -206,9 +206,7 @@ impl Session {
         if emitted_cap <= 1 || room <= 2 {
             return 0;
         }
-        self.adaptive_width(maximum)
-            .min(emitted_cap - 1)
-            .min((room - 2) as u32)
+        self.adaptive_width(maximum).min(emitted_cap - 1).min((room - 2) as u32)
     }
 
     /// `session_dspark_update_adaptive_width`: one wider after a full
@@ -241,11 +239,7 @@ impl Session {
             return Ok(argmax(&self.logits[..vocabulary]));
         };
         let pending = std::mem::replace(&mut self.dspark_state.pending_anchor, -1);
-        let pending = if sampler.unmodified_argmax() {
-            -1
-        } else {
-            pending
-        };
+        let pending = if sampler.unmodified_argmax() { -1 } else { pending };
         if pending >= 0 {
             sampler
                 .observe(&self.logits[..vocabulary], pending)
@@ -253,9 +247,7 @@ impl Session {
                 .map_err(|_| error(SAMPLER_FAILED))?;
             return Ok(pending);
         }
-        sampler
-            .sample(&self.logits[..vocabulary])
-            .map_err(|_| error(SAMPLER_FAILED))
+        sampler.sample(&self.logits[..vocabulary]).map_err(|_| error(SAMPLER_FAILED))
     }
 
     /// `ds4_session_dspark_take_pending_anchor`: the token a sampled cycle
@@ -295,9 +287,7 @@ impl Session {
             let draft = drafts[accepted as usize];
             let top = row_tops[row as usize];
             let argmax = usize::try_from(top).is_ok_and(|top| top < vocabulary)
-                && sampler
-                    .try_accept_argmax(top)
-                    .map_err(|_| error(SAMPLER_FAILED))?;
+                && sampler.try_accept_argmax(top).map_err(|_| error(SAMPLER_FAILED))?;
             let drawn = if argmax {
                 // A legal greedy argmax needs no vocabulary download or full
                 // mask; a rejection below still fetches its row as the
@@ -374,9 +364,8 @@ impl Session {
             self.checkpoint_valid = false;
             return Err(error("DSpark verified row read failed"));
         }
-        let positional_accepted = (1..drafts.len())
-            .filter(|&i| row_tops[i - 1] == drafts[i])
-            .count() as u64;
+        let positional_accepted =
+            (1..drafts.len()).filter(|&i| row_tops[i - 1] == drafts[i]).count() as u64;
         let record = |s: &mut crate::dspark_policy::RequestState, committed: u32, full: bool| {
             s.drafted += u64::from(drafted);
             s.accepted += u64::from(committed);
@@ -426,23 +415,16 @@ impl Session {
                     .graph
                     .read_spec_logits_row(&engine.backend, accepted - 1, &mut self.logits)
                     .is_ok())
-                && self
-                    .graph
-                    .spec_frontier_commit_prefix(&engine.backend, accepted)
-                    .is_ok();
+                && self.graph.spec_frontier_commit_prefix(&engine.backend, accepted).is_ok();
             if committed_prefix {
                 self.checkpoint.truncate(length);
-                self.checkpoint
-                    .extend_from_slice(&drafts[..accepted as usize]);
+                self.checkpoint.extend_from_slice(&drafts[..accepted as usize]);
                 if self.graph.dspark_capture_ready() {
                     committed_prefix = self.dspark_inject(engine, length as u32, accepted).is_ok();
                 }
             }
         } else if accepted == 5 {
-            committed_prefix = self
-                .graph
-                .spec_frontier_commit_prefix(&engine.backend, 4)
-                .is_ok();
+            committed_prefix = self.graph.spec_frontier_commit_prefix(&engine.backend, 4).is_ok();
             if committed_prefix {
                 self.checkpoint.truncate(length);
                 self.checkpoint.extend_from_slice(&drafts[..4]);
@@ -471,11 +453,7 @@ impl Session {
         // sampled prefix was accepted by draws the request already consumed.
         let mut committed = 0;
         for &draft in &drafts[..accepted as usize] {
-            let sequential_top = if sampled {
-                draft
-            } else {
-                argmax(&self.logits[..vocabulary])
-            };
+            let sequential_top = if sampled { draft } else { argmax(&self.logits[..vocabulary]) };
             if sequential_top < 0 {
                 self.checkpoint_valid = false;
                 return Err(error("DSpark replay logits contain no finite values"));
@@ -517,11 +495,7 @@ impl Session {
         }
         self.use_concurrency(1);
         let block = self.graph.dspark_block_size();
-        let maximum = if max_draft_tokens == 0 {
-            block
-        } else {
-            block.min(max_draft_tokens)
-        };
+        let maximum = if max_draft_tokens == 0 { block } else { block.min(max_draft_tokens) };
         let requested_tail = self.usable_tail(maximum, emitted_cap);
         let length = self.checkpoint.len();
         let vocabulary = engine.vocab.len() as i32;
@@ -583,18 +557,14 @@ impl Session {
         }
         // Row 0 is the target-known anchor, so every pass commits it.
         let drafted = drafts.len() as u32;
-        if self
-            .graph
-            .spec_prepare(&engine.backend, &engine.weights, drafted)
-            .is_err()
+        if self.graph.spec_prepare(&engine.backend, &engine.weights, drafted).is_err()
             || self.graph.spec_frontier_save(&engine.backend).is_err()
         {
             return Err(error("DSpark verification setup failed"));
         }
         self.checkpoint.extend_from_slice(&drafts);
         let verified = engine.lend(&self.graph.workspace).and_then(|(target, ws)| {
-            self.graph
-                .verify_suffix(&target, ws, &self.checkpoint, length as u32, drafted)
+            self.graph.verify_suffix(&target, ws, &self.checkpoint, length as u32, drafted)
         });
         self.checkpoint.truncate(length);
         let Ok(row_tops) = verified else {
@@ -675,14 +645,9 @@ impl Session {
     ) -> Result<(), SessionError> {
         let count = items.len();
         if count == 0 || count > 8 {
-            return Err(error(
-                "DeepSeek DSpark batch requires one to eight sessions",
-            ));
+            return Err(error("DeepSeek DSpark batch requires one to eight sessions"));
         }
-        if items
-            .iter()
-            .any(|i| i.max_tokens == 0 || i.max_draft_tokens == 0)
-        {
+        if items.iter().any(|i| i.max_tokens == 0 || i.max_draft_tokens == 0) {
             return Err(error("DeepSeek DSpark batch needs positive token budgets"));
         }
         for item in items.iter_mut() {
@@ -796,12 +761,7 @@ impl Session {
         };
         if any_stopped || !any_can_draft {
             // Completed requests stay at the frontier before EOS.
-            return fallback(
-                engine,
-                items,
-                "DeepSeek DSpark fallback batch decode failed",
-                true,
-            );
+            return fallback(engine, items, "DeepSeek DSpark fallback batch decode failed", true);
         }
         let mut tails: Vec<Vec<i32>> = vec![Vec::new(); count];
         let drafting: Vec<usize> = (0..count).filter(|&i| can_draft[i]).collect();
@@ -897,9 +857,7 @@ impl Session {
             // Sampled requests decide on every verified row
             // (`session_spec_rows`).
             if item.sampler.is_some() {
-                item.session
-                    .spec_rows
-                    .resize(drafted_counts[index] as usize * vocabulary, 0.0);
+                item.session.spec_rows.resize(drafted_counts[index] as usize * vocabulary, 0.0);
             }
         }
         let mut verify_items: Vec<VerifyItem<'_>> = items
@@ -917,11 +875,7 @@ impl Session {
                     row_tops: Vec::new(),
                     frontier_logits: Some(&mut session.logits),
                     row_logits: sampled.then_some(&mut session.spec_rows[..]),
-                    stop_token: if item.stop_at_eos {
-                        engine.vocab.eos
-                    } else {
-                        -1
-                    },
+                    stop_token: if item.stop_at_eos { engine.vocab.eos } else { -1 },
                 }
             })
             .collect();
@@ -966,8 +920,7 @@ impl Session {
                 let policy_maximum = maximum.min(policy_tails[index]);
                 let support_drafted = drafted_counts[index].saturating_sub(1);
                 let support_accepted = (item.emitted.len() as u32).saturating_sub(1);
-                item.session
-                    .note_concurrent_cycle(support_drafted, support_accepted, count);
+                item.session.note_concurrent_cycle(support_drafted, support_accepted, count);
                 item.session.update_adaptive_width(
                     support_drafted,
                     support_accepted,
@@ -1022,10 +975,7 @@ mod eos {
             .collect();
         Session::dspark_step_batch(engine, &mut items).unwrap();
         let emitted = items.into_iter().map(|item| item.emitted).collect();
-        (
-            emitted,
-            samplers.iter().map(DsparkSampler::fixed_draws).collect(),
-        )
+        (emitted, samplers.iter().map(DsparkSampler::fixed_draws).collect())
     }
 
     #[test]
@@ -1035,9 +985,7 @@ mod eos {
         let support = artifact("GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL");
         let mut engine = Engine::open(&model, Some(&support)).unwrap();
         let mut prompt = Vec::new();
-        engine
-            .vocab
-            .tokenize(b"Continue the pattern: red, blue, red,", &mut prompt);
+        engine.vocab.tokenize(b"Continue the pattern: red, blue, red,", &mut prompt);
         let eos = engine.vocab.eos;
         let last = *prompt.last().unwrap();
         let tokens = [eos, last, last];
@@ -1078,9 +1026,8 @@ mod eos {
             );
         }
         let mut sampler = DsparkSampler::fixed(eos);
-        let emitted = sessions[0]
-            .dspark_step(&mut engine, 1, 1, Some(&mut sampler), false)
-            .unwrap();
+        let emitted =
+            sessions[0].dspark_step(&mut engine, 1, 1, Some(&mut sampler), false).unwrap();
         assert!(
             sessions[0].position() == prompt.len() + 1 && emitted == [eos],
             "fixed-length decoding still consumes EOS as an ordinary token"

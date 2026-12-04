@@ -31,24 +31,17 @@ fn retained_sequences(engine: &mut Engine, quant: Quant, failures: &mut Vec<Stri
         let max_new = case["max_new_tokens"].as_u64().unwrap() as usize;
         let first = engine.generate(&prompt, max_new, |_| true).unwrap();
         if first != u32s(&case["first"]) {
-            failures.push(format!(
-                "{}: session {}: first turn",
-                quant.set, case["prompt"]
-            ));
+            failures.push(format!("{}: session {}: first turn", quant.set, case["prompt"]));
             continue;
         }
         let mut next_prompt = prompt.clone();
         next_prompt.extend(&first);
         let retained = next_prompt.len();
         next_prompt.extend(&suffix);
-        let second = engine
-            .generate_from_prefix(&next_prompt, retained, max_new, |_| true)
-            .unwrap();
+        let second =
+            engine.generate_from_prefix(&next_prompt, retained, max_new, |_| true).unwrap();
         if second != u32s(&case["second"]) {
-            failures.push(format!(
-                "{}: session {}: second turn",
-                quant.set, case["prompt"]
-            ));
+            failures.push(format!("{}: session {}: second turn", quant.set, case["prompt"]));
         }
     }
 }
@@ -67,18 +60,12 @@ fn snapshots(engine: &mut Engine, quant: Quant, failures: &mut Vec<String>) {
     engine.reset().unwrap();
     let frontier = engine.forward_prompt(&prompt, 0, true).unwrap();
     let snapshot = engine.save_snapshot(len as u32).unwrap();
-    check(
-        "fresh",
-        trace(engine, &fixture["fresh"], frontier, len, false),
-    );
+    check("fresh", trace(engine, &fixture["fresh"], frontier, len, false));
 
     // The snapshot holds no logits: the restored trace starts by feeding the
     // frontier token.
     engine.restore_snapshot(&snapshot).unwrap();
-    check(
-        "restored",
-        trace(engine, &fixture["restored"], frontier, len, true),
-    );
+    check("restored", trace(engine, &fixture["restored"], frontier, len, true));
 
     // The compact serialization (`SerializeCompact`), restored into a reset
     // sequence (`RestoreCompactSnapshot`).
@@ -98,27 +85,16 @@ fn snapshots(engine: &mut Engine, quant: Quant, failures: &mut Vec<String>) {
         Vec::new(),
     )
     .unwrap();
-    assert_eq!(
-        layout.total_bytes() as u64,
-        fixture["compact_payload_bytes"].as_u64().unwrap()
-    );
+    assert_eq!(layout.total_bytes() as u64, fixture["compact_payload_bytes"].as_u64().unwrap());
     let mut payload = vec![0u8; layout.total_bytes()];
     layout.write(&mut payload).unwrap();
     let stream = engine.model().stream();
     let kv = snapshot.kv();
     let plane = kv.len() / 2;
-    stream
-        .download_bytes(kv.slice(0..plane), &mut payload[layout.k()])
-        .unwrap();
-    stream
-        .download_bytes(kv.slice(plane..2 * plane), &mut payload[layout.v()])
-        .unwrap();
-    stream
-        .download_bytes(snapshot.conv().view(), &mut payload[layout.conv()])
-        .unwrap();
-    stream
-        .download_bytes(snapshot.deltanet().view(), &mut payload[layout.deltanet()])
-        .unwrap();
+    stream.download_bytes(kv.slice(0..plane), &mut payload[layout.k()]).unwrap();
+    stream.download_bytes(kv.slice(plane..2 * plane), &mut payload[layout.v()]).unwrap();
+    stream.download_bytes(snapshot.conv().view(), &mut payload[layout.conv()]).unwrap();
+    stream.download_bytes(snapshot.deltanet().view(), &mut payload[layout.deltanet()]).unwrap();
     engine.reset().unwrap();
     let parsed = CompactLayout::parse(&payload).unwrap();
     assert_eq!(parsed, layout);
@@ -136,40 +112,23 @@ fn snapshots(engine: &mut Engine, quant: Quant, failures: &mut Vec<String>) {
             )
             .unwrap();
     }
-    check(
-        "compact restored",
-        trace(engine, &fixture["compact_restored"], frontier, len, true),
-    );
+    check("compact restored", trace(engine, &fixture["compact_restored"], frontier, len, true));
 
     // Restored and continued with the suffix as one prefill at its offset.
     engine.restore_snapshot(&snapshot).unwrap();
     let next = engine.forward_prompt(&suffix, len as u32, true).unwrap();
-    check(
-        "continued",
-        trace(
-            engine,
-            &fixture["continued"],
-            next,
-            len + suffix.len(),
-            false,
-        ),
-    );
+    check("continued", trace(engine, &fixture["continued"], next, len + suffix.len(), false));
 
     // One cold prefill of prompt and suffix.
     let mut whole = prompt.clone();
     whole.extend(&suffix);
     engine.reset().unwrap();
     let next = engine.forward_prompt(&whole, 0, true).unwrap();
-    check(
-        "cold",
-        trace(engine, &fixture["cold"], next, whole.len(), false),
-    );
+    check("cold", trace(engine, &fixture["cold"], next, whole.len(), false));
 }
 
 fn sessions_and_snapshots_match(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let max_context =
         u32::try_from(quant.fixture("session")["max_context"].as_u64().unwrap()).unwrap();
     let mut engine = Engine::load(&quant.model(), max_context).unwrap();

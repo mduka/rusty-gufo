@@ -116,11 +116,7 @@ fn match_length(points: &[Codepoint], index: usize) -> usize {
     if run_end == count {
         return run_end - index;
     }
-    if run_end - index > 1 {
-        run_end - index - 1
-    } else {
-        1
-    }
+    if run_end - index > 1 { run_end - index - 1 } else { 1 }
 }
 
 fn pair_key(left: &str, right: &str) -> String {
@@ -290,23 +286,17 @@ impl Tokenizer {
 
     /// The ID of an added token such as `<|text_start|>` (`AddedTokenId`).
     pub fn added_token_id(&self, content: &str) -> Option<u32> {
-        self.added_tokens
-            .iter()
-            .find(|token| token.content == content)
-            .map(|token| token.id)
+        self.added_tokens.iter().find(|token| token.content == content).map(|token| token.id)
     }
 
     fn encode_piece(&self, piece: &[u8], ids: &mut Vec<u32>) -> Result<(), String> {
-        let mut symbols: Vec<String> = piece
-            .iter()
-            .map(|&byte| self.byte_symbols[byte as usize].clone())
-            .collect();
+        let mut symbols: Vec<String> =
+            piece.iter().map(|&byte| self.byte_symbols[byte as usize].clone()).collect();
         while symbols.len() > 1 {
             let mut best: Option<(u32, usize)> = None;
             for index in 0..symbols.len() - 1 {
-                if let Some(&rank) = self
-                    .merge_ranks
-                    .get(&pair_key(&symbols[index], &symbols[index + 1]))
+                if let Some(&rank) =
+                    self.merge_ranks.get(&pair_key(&symbols[index], &symbols[index + 1]))
                     && best.is_none_or(|(best_rank, _)| rank < best_rank)
                 {
                     best = Some((rank, index));
@@ -370,9 +360,8 @@ impl Tokenizer {
         while start < text.len() {
             let mut selected: Option<(&AddedToken, usize)> = None;
             for candidate in &self.added_tokens {
-                if let Some(at) = text[start..]
-                    .find(candidate.content.as_str())
-                    .map(|at| at + start)
+                if let Some(at) =
+                    text[start..].find(candidate.content.as_str()).map(|at| at + start)
                     && selected.is_none_or(|(_, selected_at)| at < selected_at)
                 {
                     selected = Some((candidate, at));

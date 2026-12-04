@@ -73,16 +73,12 @@ pub struct Model {
 
 impl Model {
     pub fn find(&self, role: &str) -> Option<&Component> {
-        self.components
-            .iter()
-            .find(|component| component.role == role)
+        self.components.iter().find(|component| component.role == role)
     }
 
     /// The component that `--model` takes.
     pub fn primary(&self) -> Option<&Component> {
-        self.components
-            .iter()
-            .find(|component| component.option == "--model")
+        self.components.iter().find(|component| component.option == "--model")
     }
 }
 
@@ -125,9 +121,7 @@ fn repository_part(byte: u8) -> bool {
 
 fn lower_hex(text: &str, length: usize) -> bool {
     text.len() == length
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// `^[a-z0-9][a-z0-9._-]*$`: a model ID.
@@ -187,8 +181,7 @@ pub fn safe_relative_path(path: &str) -> bool {
     {
         return false;
     }
-    path.split('/')
-        .all(|segment| !matches!(segment, "" | "." | ".."))
+    path.split('/').all(|segment| !matches!(segment, "" | "." | ".."))
 }
 
 /// The string member `key` of `value`, empty when it is missing or not a
@@ -245,14 +238,10 @@ fn parse_component(declared: &Value, lock: Option<&Value>) -> Result<Component> 
         return Err(Error::new(format!("{at}source.hf must be <owner>/<name>")));
     }
     if !is_revision(&revision) {
-        return Err(Error::new(format!(
-            "{at}source.revision must be a 40-hex commit"
-        )));
+        return Err(Error::new(format!("{at}source.revision must be a 40-hex commit")));
     }
     let Some(lock) = lock.filter(|lock| lock.is_object()) else {
-        return Err(Error::new(format!(
-            "{at}not in models.lock.json; run tools/models/lock.py"
-        )));
+        return Err(Error::new(format!("{at}not in models.lock.json; run tools/models/lock.py")));
     };
     // The lock must describe exactly this source and selection.
     let stale = match lock.find("source") {
@@ -265,9 +254,7 @@ fn parse_component(declared: &Value, lock: Option<&Value>) -> Result<Component> 
         }
     };
     if stale {
-        return Err(Error::new(format!(
-            "{at}models.lock.json is stale; run tools/models/lock.py"
-        )));
+        return Err(Error::new(format!("{at}models.lock.json is stale; run tools/models/lock.py")));
     }
     let items = lock
         .find("files")
@@ -298,19 +285,9 @@ fn parse_component(declared: &Value, lock: Option<&Value>) -> Result<Component> 
         }
         entry = files[0].path.clone();
     } else if entry != "." && !files.iter().any(|file| file.path == entry) {
-        return Err(Error::new(format!(
-            "{at}entry {entry} is not one of its files"
-        )));
+        return Err(Error::new(format!("{at}entry {entry} is not one of its files")));
     }
-    Ok(Component {
-        role,
-        option,
-        install,
-        repo,
-        revision,
-        entry,
-        files,
-    })
+    Ok(Component { role, option, install, repo, revision, entry, files })
 }
 
 fn parse_model(declared: &Value, lock: &Value) -> Result<Model> {
@@ -344,10 +321,7 @@ fn parse_model(declared: &Value, lock: &Value) -> Result<Model> {
         let role_lock = locked.and_then(|locked| locked.find(&text(item, "role")));
         let added = parse_component(item, role_lock).and_then(|component| {
             if model.find(&component.role).is_some() {
-                return Err(Error::new(format!(
-                    "duplicate component {}",
-                    component.role
-                )));
+                return Err(Error::new(format!("duplicate component {}", component.role)));
             }
             if component.option == "--model" {
                 if component.install != Install::Required {
@@ -369,20 +343,12 @@ fn parse_model(declared: &Value, lock: &Value) -> Result<Model> {
         )));
     }
     // Components share the model directory: one path, one file.
-    let files: Vec<&File> = model
-        .components
-        .iter()
-        .flat_map(|component| &component.files)
-        .collect();
+    let files: Vec<&File> =
+        model.components.iter().flat_map(|component| &component.files).collect();
     for (index, file) in files.iter().enumerate() {
-        if files[..index]
-            .iter()
-            .any(|other| other.path == file.path && other.sha256 != file.sha256)
+        if files[..index].iter().any(|other| other.path == file.path && other.sha256 != file.sha256)
         {
-            return Err(Error::new(format!(
-                "model {}: two files at {}",
-                model.id, file.path
-            )));
+            return Err(Error::new(format!("model {}: two files at {}", model.id, file.path)));
         }
     }
     Ok(model)
@@ -434,9 +400,7 @@ pub fn load(builtins: &[Builtin]) -> Catalog {
         let manifest = match json::parse_str(&builtin.manifest) {
             Ok(manifest) => manifest,
             Err(error) => {
-                catalog
-                    .problems
-                    .push(format!("built-in model manifest: {error}"));
+                catalog.problems.push(format!("built-in model manifest: {error}"));
                 continue;
             }
         };
@@ -444,26 +408,15 @@ pub fn load(builtins: &[Builtin]) -> Catalog {
         let lock = match json::parse_str(&builtin.lock) {
             Ok(lock) => lock,
             Err(error) => {
-                catalog
-                    .problems
-                    .push(format!("{name}: models.lock.json: {error}"));
+                catalog.problems.push(format!("{name}: models.lock.json: {error}"));
                 continue;
             }
         };
         let empty_models = Value::array();
         let empty_lock = Value::object();
         let models = manifest.find("models").unwrap_or(&empty_models);
-        let locked = lock
-            .find("models")
-            .filter(|locked| locked.is_object())
-            .unwrap_or(&empty_lock);
-        add(
-            &mut catalog,
-            models,
-            locked,
-            &name,
-            &text(&manifest, "version"),
-        );
+        let locked = lock.find("models").filter(|locked| locked.is_object()).unwrap_or(&empty_lock);
+        add(&mut catalog, models, locked, &name, &text(&manifest, "version"));
     }
     catalog.models.sort_by(|a, b| a.id.cmp(&b.id));
     catalog
@@ -517,17 +470,10 @@ mod tests {
 
     #[test]
     fn safe_paths() {
-        for path in [
-            "a",
-            "a/b.gguf",
-            "UD-Q4_K_XL/x-00001-of-00004.gguf",
-            ".gitattributes",
-        ] {
+        for path in ["a", "a/b.gguf", "UD-Q4_K_XL/x-00001-of-00004.gguf", ".gitattributes"] {
             assert!(safe_relative_path(path), "{path}");
         }
-        for path in [
-            "", "/a", "a/", "a//b", "./a", "a/../b", "..", "a\\b", "c:a", "a\0b",
-        ] {
+        for path in ["", "/a", "a/", "a//b", "./a", "a/../b", "..", "a\\b", "c:a", "a\0b"] {
             assert!(!safe_relative_path(path), "{path:?}");
         }
     }
@@ -575,10 +521,7 @@ mod tests {
         extra["option"] = json!("--extra-model");
         extra["install"] = json!("default");
         assert_eq!(
-            error(
-                model(json!([extra])),
-                json!({"m": {"extra": lock["m"]["weights"]}})
-            ),
+            error(model(json!([extra])), json!({"m": {"extra": lock["m"]["weights"]}})),
             "model m: exactly one component must fill --model"
         );
         assert_eq!(
@@ -592,10 +535,7 @@ mod tests {
             "model m: component weights: entry c is not one of its files"
         );
         assert_eq!(
-            error(
-                json!([{"id": "M", "provider": "p", "components": []}]),
-                json!({})
-            ),
+            error(json!([{"id": "M", "provider": "p", "components": []}]), json!({})),
             "invalid model id 'M'"
         );
         let mut unsafe_lock = lock.clone();
@@ -618,26 +558,14 @@ mod tests {
             json!({"schema": 1, "models": {"m": {"weights": lock_entry(&["w"], &[("w", 1)])}}})
                 .to_string();
         let builtins = [
-            Builtin {
-                manifest: manifest("first").into(),
-                lock: lock.clone().into(),
-            },
-            Builtin {
-                manifest: manifest("second").into(),
-                lock: lock.into(),
-            },
-            Builtin {
-                manifest: "{".into(),
-                lock: "{}".into(),
-            },
+            Builtin { manifest: manifest("first").into(), lock: lock.clone().into() },
+            Builtin { manifest: manifest("second").into(), lock: lock.into() },
+            Builtin { manifest: "{".into(), lock: "{}".into() },
         ];
         let catalog = load(&builtins);
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.models[0].extension, "first");
-        assert_eq!(
-            catalog.problems[0],
-            "second: model m is already provided by first"
-        );
+        assert_eq!(catalog.problems[0], "second: model m is already provided by first");
         assert!(catalog.problems[1].starts_with("built-in model manifest: "));
     }
 }

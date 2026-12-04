@@ -61,14 +61,7 @@ struct Options {
 
 impl Options {
     fn new(context: u32, sessions: usize, dspark: bool) -> Self {
-        Self {
-            context,
-            sessions,
-            dspark,
-            prefill_unit_tokens: 0,
-            disk: None,
-            max_draft_tokens: 7,
-        }
+        Self { context, sessions, dspark, prefill_unit_tokens: 0, disk: None, max_draft_tokens: 7 }
     }
 }
 
@@ -116,19 +109,7 @@ fn complete(
     max_tokens: usize,
     sampling: &SamplingConfig,
 ) -> GenerationResult {
-    backend
-        .complete(
-            prompt,
-            max_tokens,
-            sampling,
-            None,
-            None,
-            "quality",
-            &[],
-            true,
-            true,
-        )
-        .unwrap()
+    backend.complete(prompt, max_tokens, sampling, None, None, "quality", &[], true, true).unwrap()
 }
 
 fn chat(
@@ -137,9 +118,7 @@ fn chat(
     max_tokens: usize,
     sampling: &SamplingConfig,
 ) -> GenerationResult {
-    backend
-        .chat(request, max_tokens, sampling, None, None)
-        .unwrap()
+    backend.chat(request, max_tokens, sampling, None, None).unwrap()
 }
 
 fn start(
@@ -155,28 +134,17 @@ fn start(
 }
 
 fn request(messages: Vec<RequestMessage>, client_id: &str) -> ChatRequest {
-    ChatRequest {
-        client_id: client_id.into(),
-        ..ChatRequest::new(messages)
-    }
+    ChatRequest { client_id: client_id.into(), ..ChatRequest::new(messages) }
 }
 
 fn message(role: &str, content: &str) -> ChatMessage {
-    ChatMessage {
-        role: role.into(),
-        content: content.into(),
-        ..ChatMessage::default()
-    }
+    ChatMessage { role: role.into(), content: content.into(), ..ChatMessage::default() }
 }
 
 /// The prompt of `messages` with the request defaults (thinking at high
 /// effort), as the runner renders a chat request.
 fn chat_prompt(engine: &Engine, messages: &[ChatMessage]) -> Vec<i32> {
-    engine.encode_chat_messages(
-        messages,
-        &[],
-        &resolve_chat_options(&ReasoningOptions::default()),
-    )
+    engine.encode_chat_messages(messages, &[], &resolve_chat_options(&ReasoningOptions::default()))
 }
 
 fn tokenize(engine: &Engine, text: &str) -> Vec<i32> {
@@ -208,9 +176,7 @@ fn scheduled(
     sampling: &SamplingConfig,
     dspark: bool,
 ) -> Vec<Token> {
-    let mut session = engine
-        .create_session(if dspark { 4096 } else { 512 }, dspark)
-        .unwrap();
+    let mut session = engine.create_session(if dspark { 4096 } else { 512 }, dspark).unwrap();
     if boundary < prompt.len() {
         session.sync(engine, &prompt[..boundary]).unwrap();
     }
@@ -222,13 +188,7 @@ fn scheduled(
         while result.len() < max_tokens {
             let mut bridge = DsparkSampler::new(&sampler);
             let emitted = session
-                .dspark_step(
-                    engine,
-                    max_tokens - result.len(),
-                    7,
-                    Some(&mut bridge),
-                    false,
-                )
+                .dspark_step(engine, max_tokens - result.len(), 7, Some(&mut bridge), false)
                 .unwrap();
             assert!(!emitted.is_empty(), "direct DSpark progress");
             sampler.set_rng_state(bridge.rng_state());
@@ -297,11 +257,7 @@ const SEQUENCES: [&str; 2] = [
 
 fn serve_autoregressive() -> Served {
     let backend = backend(Options::new(512, 2, false));
-    assert_eq!(
-        backend.model_id(),
-        "DeepSeek V4 Flash",
-        "HTTP model identifier"
-    );
+    assert_eq!(backend.model_id(), "DeepSeek V4 Flash", "HTTP model identifier");
     let raw = complete(&backend, RAW_PROMPT, 2, &greedy());
     assert!(raw.ttft_ms > 0.0, "raw TTFT");
     // A backend without DSpark never drafts (`CheckExecutionModes`).
@@ -349,29 +305,20 @@ fn serve_autoregressive() -> Served {
     let text = String::from_utf8_lossy(&first.text).into_owned();
     let mut continuation = start(
         &backend,
-        &request(
-            branch(&text, "Name a different primary color."),
-            "deepseek-snapshot-branch-a",
-        ),
+        &request(branch(&text, "Name a different primary color."), "deepseek-snapshot-branch-a"),
         2,
         &greedy(),
     );
     let mut fork = start(
         &backend,
-        &request(
-            branch(&text, "Name one warm primary color."),
-            "deepseek-snapshot-branch-b",
-        ),
+        &request(branch(&text, "Name one warm primary color."), "deepseek-snapshot-branch-b"),
         2,
         &greedy(),
     );
     let continuation = continuation.wait(None).unwrap();
     let fork = fork.wait(None).unwrap();
     for result in [&continuation, &fork] {
-        assert!(
-            result.cache_hit,
-            "concurrent DeepSeek branches restore the retained root"
-        );
+        assert!(result.cache_hit, "concurrent DeepSeek branches restore the retained root");
         assert!(
             result.cached_prompt_tokens > 0,
             "DeepSeek branches reuse their longest available prefix"
@@ -449,17 +396,7 @@ fn serve_autoregressive() -> Served {
     let cancel: CancellationCheck =
         Arc::new(move || counter.fetch_add(1, Ordering::SeqCst) + 1 > 2);
     let cancelled = backend
-        .complete(
-            CANCEL_PROMPT,
-            4,
-            &greedy(),
-            Some(&cancel),
-            None,
-            "quality",
-            &[],
-            true,
-            true,
-        )
+        .complete(CANCEL_PROMPT, 4, &greedy(), Some(&cancel), None, "quality", &[], true, true)
         .unwrap();
     assert!(cancelled.cancelled, "cancellation status");
     assert!(cancelled.completion_tokens <= 1, "cancellation token bound");
@@ -485,10 +422,7 @@ fn check_autoregressive(served: &Served) {
     let mut engine = Engine::open(&common::model_path(), None).unwrap();
     let raw_prompt = tokenize(&engine, RAW_PROMPT);
     let direct_raw = direct(&mut engine, &raw_prompt, 2, &greedy(), false);
-    assert_eq!(
-        served.raw.tokens, direct_raw,
-        "raw direct/HTTP token parity"
-    );
+    assert_eq!(served.raw.tokens, direct_raw, "raw direct/HTTP token parity");
     let cancel_prompt = tokenize(&engine, CANCEL_PROMPT);
     assert_eq!(
         served.recovered.tokens,
@@ -512,10 +446,7 @@ fn check_autoregressive(served: &Served) {
     ];
     let chat_tokens = chat_prompt(&engine, &system_user);
     let direct_chat = direct(&mut engine, &chat_tokens, 2, &greedy(), false);
-    assert_eq!(
-        served.chat.tokens, direct_chat,
-        "chat direct/HTTP token parity"
-    );
+    assert_eq!(served.chat.tokens, direct_chat, "chat direct/HTTP token parity");
     assert_eq!(
         served.repeated_chat.tokens, direct_chat,
         "repeated DeepSeek chat differs from cold target execution"
@@ -526,11 +457,7 @@ fn check_autoregressive(served: &Served) {
     );
     let text = String::from_utf8_lossy(&served.chat.text).into_owned();
     for (result, question, what) in [
-        (
-            &served.continuation,
-            "Name a different primary color.",
-            "continuation",
-        ),
+        (&served.continuation, "Name a different primary color.", "continuation"),
         (&served.fork, "Name one warm primary color.", "fork"),
     ] {
         let mut messages = system_user.to_vec();
@@ -575,10 +502,7 @@ fn direct_dspark() -> Vec<Reference> {
     let prompt = tokenize(&engine, RAW_PROMPT);
     ar.sync(&mut engine, &prompt).unwrap();
     spec.sync(&mut engine, &prompt).unwrap();
-    assert!(
-        ar.logits() == spec.logits(),
-        "DSpark sidecar changes AR logits"
-    );
+    assert!(ar.logits() == spec.logits(), "DSpark sidecar changes AR logits");
     assert!(
         ar.dspark_stats().context_tokens == 0
             && spec.dspark_stats().context_tokens as usize == prompt.len(),
@@ -586,10 +510,7 @@ fn direct_dspark() -> Vec<Reference> {
     );
     let saved_ar = ar.save_snapshot(&engine).unwrap();
     let saved_spec = spec.save_snapshot(&engine).unwrap();
-    assert!(
-        saved_ar.len() < saved_spec.len(),
-        "AR snapshot includes predictor state"
-    );
+    assert!(saved_ar.len() < saved_spec.len(), "AR snapshot includes predictor state");
     assert!(
         ar.restore_snapshot(&engine, &saved_spec).is_err()
             && spec.restore_snapshot(&engine, &saved_ar).is_err(),
@@ -602,23 +523,11 @@ fn direct_dspark() -> Vec<Reference> {
     let direct_prompt = chat_prompt(&engine, &[message("user", PATTERN)]);
     // The cache boundary of the runner: the prefix a further user turn keeps.
     let continued = chat_prompt(&engine, &[message("user", PATTERN), message("user", "")]);
-    let boundary = direct_prompt
-        .iter()
-        .zip(&continued)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let boundary = direct_prompt.iter().zip(&continued).take_while(|(a, b)| a == b).count();
     let mut references = Vec::new();
     for sampling in [
-        SamplingConfig {
-            temperature: 0.6,
-            seed: 7,
-            ..SamplingConfig::default()
-        },
-        SamplingConfig {
-            temperature: 1.0,
-            seed: 7,
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { temperature: 0.6, seed: 7, ..SamplingConfig::default() },
+        SamplingConfig { temperature: 1.0, seed: 7, ..SamplingConfig::default() },
         SamplingConfig {
             temperature: 0.6,
             top_k: 40,
@@ -636,10 +545,7 @@ fn direct_dspark() -> Vec<Reference> {
             "C1 direct DSpark retains the direct AR seeded trace"
         );
         let served = scheduled(&mut engine, &direct_prompt, boundary, 32, &sampling, true);
-        references.push(Reference {
-            sampling,
-            scheduled: served,
-        });
+        references.push(Reference { sampling, scheduled: served });
     }
     sampled_batch_replay(&mut engine, &direct_prompt);
     references
@@ -651,12 +557,7 @@ fn direct_dspark() -> Vec<Reference> {
 fn sampled_batch_replay(engine: &mut Engine, prompt: &[i32]) {
     let history: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
     let configs = [
-        SamplingConfig {
-            temperature: 1.0,
-            top_p: 0.95,
-            seed: 7,
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { temperature: 1.0, top_p: 0.95, seed: 7, ..SamplingConfig::default() },
         SamplingConfig {
             temperature: 0.8,
             top_k: 40,
@@ -676,10 +577,8 @@ fn sampled_batch_replay(engine: &mut Engine, prompt: &[i32]) {
                 s
             })
             .collect();
-        let mut samplers: Vec<SamplerState> = configs
-            .iter()
-            .map(|c| SamplerState::new(c.clone(), &history).unwrap())
-            .collect();
+        let mut samplers: Vec<SamplerState> =
+            configs.iter().map(|c| SamplerState::new(c.clone(), &history).unwrap()).collect();
         let mut output = vec![Vec::new(); 2];
         for _ in 0..16 {
             let mut bridges: Vec<DsparkSampler> = samplers.iter().map(DsparkSampler::new).collect();
@@ -697,10 +596,8 @@ fn sampled_batch_replay(engine: &mut Engine, prompt: &[i32]) {
                 .collect();
             Session::dspark_step_batch(engine, &mut items).unwrap();
             let emitted: Vec<Vec<i32>> = items.into_iter().map(|item| item.emitted).collect();
-            for ((sampler, bridge), (emitted, output)) in samplers
-                .iter_mut()
-                .zip(&bridges)
-                .zip(emitted.iter().zip(output.iter_mut()))
+            for ((sampler, bridge), (emitted, output)) in
+                samplers.iter_mut().zip(&bridges).zip(emitted.iter().zip(output.iter_mut()))
             {
                 assert!(!emitted.is_empty(), "sampled batch makes progress");
                 sampler.set_rng_state(bridge.rng_state());
@@ -741,10 +638,7 @@ fn sampled_batch_replay(engine: &mut Engine, prompt: &[i32]) {
 }
 
 fn serve_dspark(references: &[Reference]) {
-    let prompt = request(
-        vec![RequestMessage::new(ChatRole::User, PATTERN)],
-        "anonymous",
-    );
+    let prompt = request(vec![RequestMessage::new(ChatRole::User, PATTERN)], "anonymous");
     {
         let backend = backend(Options::new(262_144, 1, true));
         let cold = chat(&backend, &prompt, 32, &greedy());
@@ -794,17 +688,12 @@ fn serve_dspark(references: &[Reference]) {
         }
     }
     {
-        let backend = backend(Options {
-            prefill_unit_tokens: 32,
-            ..Options::new(4096, 2, true)
-        });
+        let backend = backend(Options { prefill_unit_tokens: 32, ..Options::new(4096, 2, true) });
         let mut active = start(&backend, &prompt, 64, &greedy());
         let mut long_request = prompt.clone();
         long_request.client_id = "late-long-prompt".into();
         for _ in 0..256 {
-            long_request.messages[0]
-                .content
-                .push_str(" additional context");
+            long_request.messages[0].content.push_str(" additional context");
         }
         let mut late = None;
         let mut on_token = |_: &TokenPiece<'_>| {
@@ -815,10 +704,7 @@ fn serve_dspark(references: &[Reference]) {
         };
         let first = active.wait(Some(&mut on_token)).unwrap();
         let mut late = late.expect("late prompt arrives during decoding");
-        assert!(
-            !first.tokens.is_empty(),
-            "late prompt arrives during decoding"
-        );
+        assert!(!first.tokens.is_empty(), "late prompt arrives during decoding");
         let second = late.wait(None).unwrap();
         assert!(
             second.active_decode_prefill_chunks > 0
@@ -830,17 +716,12 @@ fn serve_dspark(references: &[Reference]) {
         // Without thinking, as the C++ check was written before thinking
         // became the default: the prompt fits the 64 tokens.
         let short = ChatRequest {
-            reasoning: ReasoningOptions {
-                enabled: Some(false),
-                ..ReasoningOptions::default()
-            },
+            reasoning: ReasoningOptions { enabled: Some(false), ..ReasoningOptions::default() },
             ..prompt.clone()
         };
         let backend = backend(Options::new(64, 2, true));
-        let mut pending = [
-            start(&backend, &short, 128, &greedy()),
-            start(&backend, &short, 128, &sampled()),
-        ];
+        let mut pending =
+            [start(&backend, &short, 128, &greedy()), start(&backend, &short, 128, &sampled())];
         for request in &mut pending {
             let result = request.wait(None).unwrap();
             assert_eq!(
@@ -853,10 +734,7 @@ fn serve_dspark(references: &[Reference]) {
     // The C++ test changes the support fingerprint it passes in; the Rust
     // runner fingerprints the files, so another draft limit changes the
     // support configuration of the identity instead.
-    let directory = tempfile::Builder::new()
-        .prefix("ds4-support-cache-")
-        .tempdir()
-        .unwrap();
+    let directory = tempfile::Builder::new().prefix("ds4-support-cache-").tempdir().unwrap();
     let mut expected = None;
     for run in 0..3 {
         let backend = backend(Options {
@@ -872,10 +750,9 @@ fn serve_dspark(references: &[Reference]) {
         );
         match &expected {
             None => expected = Some(result.tokens),
-            Some(expected) => assert_eq!(
-                &result.tokens, expected,
-                "DSpark disk restore retains output quality"
-            ),
+            Some(expected) => {
+                assert_eq!(&result.tokens, expected, "DSpark disk restore retains output quality")
+            }
         }
     }
     println!("DSpark serving: prefix/disk reuse, mixed sampling, and late prefill passed");
@@ -919,10 +796,7 @@ fn serve_dspark(references: &[Reference]) {
                  {sampling:?}"
             );
         }
-        assert!(
-            sampled_drafts > 0,
-            "sampled C1 serving exercises DSpark verification"
-        );
+        assert!(sampled_drafts > 0, "sampled C1 serving exercises DSpark verification");
         let again = chat(&backend, &prompt, 32, &greedy());
         assert!(
             again.tokens == greedy_result.tokens

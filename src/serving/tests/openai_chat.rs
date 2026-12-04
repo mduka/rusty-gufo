@@ -238,9 +238,8 @@ impl TextGenerationBackend for FakeBackend {
             result.cache_checkpoint_tokens = 5;
         }
         for piece in pieces {
-            let probabilities = logprob_pieces
-                .get(result.tokens.len())
-                .filter(|_| sampling.logprobs.is_some());
+            let probabilities =
+                logprob_pieces.get(result.tokens.len()).filter(|_| sampling.logprobs.is_some());
             if let Some(probabilities) = probabilities {
                 result.logprobs.push(probabilities.clone());
             }
@@ -260,10 +259,7 @@ impl TextGenerationBackend for FakeBackend {
                 self.gate.lock().expect("gate").first_piece_emitted = true;
                 self.condition.notify_all();
                 let gate = self.gate.lock().expect("gate");
-                let _gate = self
-                    .condition
-                    .wait_while(gate, |g| !g.released)
-                    .expect("gate");
+                let _gate = self.condition.wait_while(gate, |g| !g.released).expect("gate");
             }
         }
         result.completion_tokens = result.tokens.len();
@@ -283,11 +279,7 @@ impl TextGenerationBackend for FakeBackend {
     ) -> Result<Option<Box<dyn GenerationRequest>>> {
         let (reject, tool_format, reasoning_markup) = {
             let config = self.config();
-            (
-                config.reject_on_start,
-                config.tool_format,
-                config.reasoning_markup,
-            )
+            (config.reject_on_start, config.tool_format, config.reasoning_markup)
         };
         if let Some(code) = reject {
             return Err(Error::generation(code, "injected admission rejection"));
@@ -331,13 +323,7 @@ impl GenerationRequest for FormattedRequest {
         let check: CancellationCheck = Arc::new(move || {
             cancelled.load(Ordering::Acquire) || external.as_ref().is_some_and(|c| c())
         });
-        self.backend.chat(
-            &self.request,
-            self.max_tokens,
-            &self.sampling,
-            Some(&check),
-            on_token,
-        )
+        self.backend.chat(&self.request, self.max_tokens, &self.sampling, Some(&check), on_token)
     }
 
     fn cancel(&self) {
@@ -381,12 +367,7 @@ fn responses(
         let flat: Vec<Value> = tools
             .items()
             .iter()
-            .map(|tool| {
-                tool.find("function")
-                    .expect("function")
-                    .clone()
-                    .with("type", "function")
-            })
+            .map(|tool| tool.find("function").expect("function").clone().with("type", "function"))
             .collect();
         body.set("tools", flat);
     }
@@ -458,12 +439,7 @@ fn hello_with(fields: &[(&str, &str)]) -> String {
 
 #[test]
 fn stop_sequences_and_default_fields() {
-    for (stop, count) in [
-        ("null", 0),
-        ("[]", 0),
-        ("\"END\"", 1),
-        ("[\"END\",\"終\"]", 2),
-    ] {
+    for (stop, count) in [("null", 0), ("[]", 0), ("\"END\"", 1), ("[\"END\",\"終\"]", 2)] {
         let backend = FakeBackend::new();
         backend.set_pieces(&["hello"]);
         let response = chat(&backend, &hello_with(&[("stop", stop)]));
@@ -587,20 +563,13 @@ fn stop_sequences_and_default_fields() {
 /// The assistant content of a buffered body or of an event stream's deltas.
 fn output_content(output: &str, stream: bool) -> String {
     if !stream {
-        return json::parse_str(output)
-            .expect("json")
-            .find("choices")
-            .expect("choices")
-            .items()[0]
+        return json::parse_str(output).expect("json").find("choices").expect("choices").items()[0]
             .find("message")
             .expect("message")
             .member_str("content", "");
     }
     let mut content = String::new();
-    for data in output
-        .split("\n\n")
-        .filter_map(|line| line.strip_prefix("data: "))
-    {
+    for data in output.split("\n\n").filter_map(|line| line.strip_prefix("data: ")) {
         if data == "[DONE]" {
             continue;
         }
@@ -762,10 +731,7 @@ fn structured_response_format() {
         bytes[bytes.len() - 4..bytes.len() - 3].to_vec(),
         bytes[bytes.len() - 3..].to_vec(),
     ];
-    body.set(
-        "response_format",
-        json::parse_str(r#"{"type":"json_object"}"#).expect("json"),
-    );
+    body.set("response_format", json::parse_str(r#"{"type":"json_object"}"#).expect("json"));
     body.set("reasoning_effort", "none");
     for stream in [false, true] {
         body.set("stream", stream);
@@ -847,10 +813,7 @@ fn response_schemas_without_additional_properties() {
     for stream in [false, true] {
         open.set("stream", stream);
         let response = chat(&backend, &open.dump().expect("dump"));
-        assert_eq!(
-            response.status, 200,
-            "admitted without additionalProperties"
-        );
+        assert_eq!(response.status, 200, "admitted without additionalProperties");
         let grammar = backend.last_request().response_format.expect("format").0;
         assert!(
             grammar_accepts(&grammar, r#"{"name":"Nostradamus","born":1503}"#)
@@ -913,10 +876,7 @@ fn structured_tool_truncation() {
             .expect("json");
             body.set("stream", stream);
             let mut response = chat(&backend, &body.dump().expect("dump"));
-            assert_eq!(
-                response.status, 200,
-                "truncated constrained tool is a length result"
-            );
+            assert_eq!(response.status, 200, "truncated constrained tool is a length result");
             if stream {
                 let output = drain(&mut response);
                 assert!(
@@ -1091,10 +1051,7 @@ fn explicit_stop_output_framing() {
                 config.stop_sequence = "END".into();
             }
             let body = hello_with(&[
-                (
-                    "tools",
-                    r#"[{"type":"function","function":{"name":"f","parameters":{}}}]"#,
-                ),
+                ("tools", r#"[{"type":"function","function":{"name":"f","parameters":{}}}]"#),
                 ("tool_choice", "\"required\""),
                 ("stop", "\"END\""),
                 ("stream", if stream { "true" } else { "false" }),
@@ -1178,10 +1135,7 @@ fn stop_inside_tool_arguments() {
                         ),
                     ]);
                     let mut response = chat(&backend, &body);
-                    assert_eq!(
-                        response.status, 200,
-                        "a stop inside a tool argument succeeds"
-                    );
+                    assert_eq!(response.status, 200, "a stop inside a tool argument succeeds");
                     let output = body_text(&response) + &drain(&mut response);
                     assert!(
                         !output.contains("partial-")
@@ -1297,17 +1251,12 @@ fn json_tool_string_ownership() {
             let response = chat(&backend, &body);
             assert_eq!(response.status, 200);
             let output = json::parse(&response.body).unwrap();
-            let message = output.find("choices").unwrap().items()[0]
-                .find("message")
-                .unwrap()
-                .clone();
+            let message =
+                output.find("choices").unwrap().items()[0].find("message").unwrap().clone();
             let calls = message.find("tool_calls").expect("tool_calls");
             assert_eq!(calls.items().len(), 1, "{}", body_text(&response));
             assert_eq!(
-                calls.items()[0]
-                    .find("function")
-                    .unwrap()
-                    .member_str("arguments", ""),
+                calls.items()[0].find("function").unwrap().member_str("arguments", ""),
                 arguments,
                 "rejected JSON envelopes cannot invoke quoted XML during recovery"
             );
@@ -1328,30 +1277,20 @@ fn streaming_is_live() {
             "max_tokens":2,"stream":true,"stream_options":{"include_usage":true}}"#,
     );
     assert_eq!(response.status, 200, "Streaming request is accepted");
-    let body = response
-        .streaming_body
-        .take()
-        .expect("Streaming request returns a streaming body");
+    let body = response.streaming_body.take().expect("Streaming request returns a streaming body");
     let output = Arc::new((Mutex::new(String::new()), Condvar::new()));
     let writer = {
         let output = output.clone();
         std::thread::spawn(move || {
             body(&mut |chunk: &[u8]| {
-                output
-                    .0
-                    .lock()
-                    .expect("output")
-                    .push_str(&String::from_utf8_lossy(chunk));
+                output.0.lock().expect("output").push_str(&String::from_utf8_lossy(chunk));
                 output.1.notify_all();
                 true
             })
             .expect("stream");
         })
     };
-    assert!(
-        backend.wait_for_first_piece(),
-        "Backend emits the first token"
-    );
+    assert!(backend.wait_for_first_piece(), "Backend emits the first token");
     {
         let text = output.0.lock().expect("output");
         let (_text, timeout) = output
@@ -1360,10 +1299,7 @@ fn streaming_is_live() {
                 !t.contains(r#""content":"Hel<tool_call>""#)
             })
             .expect("output");
-        assert!(
-            !timeout.timed_out(),
-            "First content delta is written promptly"
-        );
+        assert!(!timeout.timed_out(), "First content delta is written promptly");
         assert!(
             !backend.completed.load(Ordering::SeqCst),
             "First content delta arrives before generation completes"
@@ -1373,15 +1309,9 @@ fn streaming_is_live() {
     writer.join().expect("writer");
     let output = output.0.lock().expect("output").clone();
     for (needle, message) in [
-        (
-            r#""finish_reason":"length""#,
-            "Token limit is reported as finish_reason length",
-        ),
+        (r#""finish_reason":"length""#, "Token limit is reported as finish_reason length"),
         (r#""prompt_tokens":7"#, "Usage is emitted when requested"),
-        (
-            r#""cached_tokens":5"#,
-            "Usage reports transparently reused prompt tokens",
-        ),
+        (r#""cached_tokens":5"#, "Usage reports transparently reused prompt tokens"),
         (r#""prefill_tokens":2"#, "Usage reports actual prefill work"),
         (r#""prompt_n":2"#, "Timings exclude cached tokens"),
         (
@@ -1390,14 +1320,8 @@ fn streaming_is_live() {
         ),
         (r#""prefill_ms":2.5"#, "Usage reports server prefill time"),
         (r#""decode_ms":4"#, "Usage reports server decode time"),
-        (
-            r#""requested_logical_concurrency":4"#,
-            "Usage reports configured logical concurrency",
-        ),
-        (
-            r#""execution_plan":"serial-fallback""#,
-            "Usage reports the executed serving plan",
-        ),
+        (r#""requested_logical_concurrency":4"#, "Usage reports configured logical concurrency"),
+        (r#""execution_plan":"serial-fallback""#, "Usage reports the executed serving plan"),
     ] {
         assert!(output.contains(needle), "{message}: {output}");
     }
@@ -1477,13 +1401,8 @@ fn check_utf8(pieces: Vec<Vec<u8>>, expected: &str, reasoning: bool) {
     let backend = FakeBackend::new();
     backend.config().pieces = pieces;
     let mut body = json::parse_str(HELLO).expect("json");
-    body.member_mut("chat_template_kwargs")
-        .set("enable_thinking", reasoning);
-    let field = if reasoning {
-        "reasoning_content"
-    } else {
-        "content"
-    };
+    body.member_mut("chat_template_kwargs").set("enable_thinking", reasoning);
+    let field = if reasoning { "reasoning_content" } else { "content" };
     let complete = chat(&backend, &body.dump().expect("dump"));
     assert_eq!(complete.status, 200, "Unicode completion succeeds");
     let parsed = json::parse(&complete.body).expect("json");
@@ -1497,10 +1416,7 @@ fn check_utf8(pieces: Vec<Vec<u8>>, expected: &str, reasoning: bool) {
     );
     body.set("stream", true);
     let mut stream = chat(&backend, &body.dump().expect("dump"));
-    assert!(
-        stream.status == 200 && stream.streaming_body.is_some(),
-        "Unicode stream succeeds"
-    );
+    assert!(stream.status == 200 && stream.streaming_body.is_some(), "Unicode stream succeeds");
     let mut text = String::new();
     if let Some(write) = stream.streaming_body.take() {
         write(&mut |chunk: &[u8]| {
@@ -1548,41 +1464,17 @@ fn utf8_output() {
                 reasoning,
             );
         }
-        check_utf8(
-            valid.iter().map(|b| vec![*b]).collect(),
-            valid_text,
-            reasoning,
-        );
+        check_utf8(valid.iter().map(|b| vec![*b]).collect(), valid_text, reasoning);
         check_utf8(
             vec![b"\xE2\x82".to_vec(), b"X".to_vec()],
             &format!("{replacement}X"),
             reasoning,
         );
-        check_utf8(
-            vec![b"\xF0".to_vec(), b"\x9F".to_vec()],
-            replacement,
-            reasoning,
-        );
-        check_utf8(
-            vec![b"\x80".to_vec(), b"ok".to_vec()],
-            &format!("{replacement}ok"),
-            reasoning,
-        );
-        check_utf8(
-            vec![b"\xC0\xAF".to_vec()],
-            &replacement.repeat(2),
-            reasoning,
-        );
-        check_utf8(
-            vec![b"\xED".to_vec(), b"\xA0\x80".to_vec()],
-            &replacement.repeat(3),
-            reasoning,
-        );
-        check_utf8(
-            vec![b"\xF4\x90\x80\x80".to_vec()],
-            &replacement.repeat(4),
-            reasoning,
-        );
+        check_utf8(vec![b"\xF0".to_vec(), b"\x9F".to_vec()], replacement, reasoning);
+        check_utf8(vec![b"\x80".to_vec(), b"ok".to_vec()], &format!("{replacement}ok"), reasoning);
+        check_utf8(vec![b"\xC0\xAF".to_vec()], &replacement.repeat(2), reasoning);
+        check_utf8(vec![b"\xED".to_vec(), b"\xA0\x80".to_vec()], &replacement.repeat(3), reasoning);
+        check_utf8(vec![b"\xF4\x90\x80\x80".to_vec()], &replacement.repeat(4), reasoning);
         // The stream writer escapes text itself rather than through a JSON
         // DOM; every JSON-significant and control byte must survive the
         // round trip.
@@ -1590,10 +1482,7 @@ fn utf8_output() {
         escapes.extend((1u8..0x20).map(char::from));
         escapes.push('\x7f');
         check_utf8(
-            vec![
-                escapes.as_bytes()[..9].to_vec(),
-                escapes.as_bytes()[9..].to_vec(),
-            ],
+            vec![escapes.as_bytes()[..9].to_vec(), escapes.as_bytes()[9..].to_vec()],
             &escapes,
             reasoning,
         );
@@ -1605,10 +1494,7 @@ fn cached_prefill_metrics() {
     let backend = FakeBackend::new();
     backend.set_pieces(&["ok"]);
     let response = chat(&backend, HELLO);
-    assert_eq!(
-        response.status, 200,
-        "Cached non-streaming response succeeds"
-    );
+    assert_eq!(response.status, 200, "Cached non-streaming response succeeds");
     let body = json::parse(&response.body).expect("json");
     let usage = body.find("usage").expect("usage");
     let timings = body.find("timings").expect("timings");
@@ -1616,11 +1502,7 @@ fn cached_prefill_metrics() {
         body.find("metrics").is_none(),
         "One timing schema prevents proxies from subtracting cached tokens twice"
     );
-    assert_eq!(
-        usage.member_size("prompt_tokens", 0),
-        7,
-        "Token usage includes cached tokens"
-    );
+    assert_eq!(usage.member_size("prompt_tokens", 0), 7, "Token usage includes cached tokens");
     assert!(
         timings.member_size("prompt_n", 0) == 2
             && timings.member_double("prompt_per_second", 0.0) == 800.0
@@ -1640,11 +1522,7 @@ fn cached_prefill_metrics() {
     );
     cached.prefill_tokens = 10;
     cached.prefill_ms = 0.0;
-    assert_eq!(
-        prefill_tokens_per_second(&cached),
-        0.0,
-        "Untimed work does not divide by zero"
-    );
+    assert_eq!(prefill_tokens_per_second(&cached), 0.0, "Untimed work does not divide by zero");
 
     backend.config().cache_miss_reason = "prefix_changed".into();
     let miss = chat(
@@ -1652,10 +1530,7 @@ fn cached_prefill_metrics() {
         r#"{"model":"test-model","messages":[{"role":"user","content":"changed"}]}"#,
     );
     let miss_body = json::parse(&miss.body).expect("json");
-    let metrics = miss_body
-        .find("usage")
-        .and_then(|u| u.find("gufo"))
-        .expect("metrics");
+    let metrics = miss_body.find("usage").and_then(|u| u.find("gufo")).expect("metrics");
     assert!(
         metrics.member_str("cache_miss_reason", "") == "prefix_changed"
             && metrics.member_size("cache_common_prefix_tokens", 0) == 2
@@ -1683,14 +1558,8 @@ fn tool_calls_are_structured() {
         text.contains(r#""finish_reason":"tool_calls""#),
         "Tool generation reports tool_calls finish reason"
     );
-    assert!(
-        text.contains(r#""name":"get_weather""#),
-        "Tool name is translated to OpenAI format"
-    );
-    assert!(
-        text.contains(r#"\"city\":\"Rome\""#),
-        "Tool arguments are translated to JSON"
-    );
+    assert!(text.contains(r#""name":"get_weather""#), "Tool name is translated to OpenAI format");
+    assert!(text.contains(r#"\"city\":\"Rome\""#), "Tool arguments are translated to JSON");
     let last = backend.last_request();
     assert_eq!(last.tools.len(), 1, "Tool schema reaches the model backend");
     assert_eq!(
@@ -1707,18 +1576,12 @@ fn tool_parameter_compatibility() {
         (r#"{"name":"f","parameters":null}"#, "{}"),
         (r#"{"name":"f","parameters":{}}"#, "{}"),
         (r#"{"name":"f","parametersJsonSchema":null}"#, "{}"),
-        (
-            r#"{"name":"f","parametersJsonSchema":{"type":"object"}}"#,
-            r#"{"type":"object"}"#,
-        ),
+        (r#"{"name":"f","parametersJsonSchema":{"type":"object"}}"#, r#"{"type":"object"}"#),
         (
             r#"{"name":"f","parameters":null,"parametersJsonSchema":{"type":"object"}}"#,
             r#"{"type":"object"}"#,
         ),
-        (
-            r#"{"name":"f","parameters":{},"parametersJsonSchema":"ignored"}"#,
-            "{}",
-        ),
+        (r#"{"name":"f","parameters":{},"parametersJsonSchema":"ignored"}"#, "{}"),
     ];
     for flat in [false, true] {
         for stream in [false, true] {
@@ -1765,10 +1628,9 @@ fn tool_parameter_compatibility() {
                 );
                 let expected_definition = Value::object().with("type", "function").with(
                     "function",
-                    Value::object().with("name", "f").with(
-                        "parameters",
-                        json::parse_str(expected_parameters).expect("json"),
-                    ),
+                    Value::object()
+                        .with("name", "f")
+                        .with("parameters", json::parse_str(expected_parameters).expect("json")),
                 );
                 assert_eq!(
                     tool.definition_json,
@@ -1814,8 +1676,7 @@ fn invalid_tools_fail_before_generation() {
                         .expect("json"),
                     );
                 }
-                body.member_mut("tools")
-                    .push(json::parse_str(entry).expect("json"));
+                body.member_mut("tools").push(json::parse_str(entry).expect("json"));
                 body.set("stream", stream);
                 let response = chat(&backend, &body.dump().expect("dump"));
                 assert!(
@@ -1878,9 +1739,7 @@ fn collect_calls(response: &mut HttpResponse, stream: bool, expect_calls: bool) 
     let mut cursor = 0;
     while let Some(found) = output[cursor..].find("data: ") {
         let begin = cursor + found + 6;
-        let end = output[begin..]
-            .find('\n')
-            .map_or(output.len(), |e| begin + e);
+        let end = output[begin..].find('\n').map_or(output.len(), |e| begin + e);
         cursor = end;
         let payload = &output[begin..end];
         if payload == "[DONE]" {
@@ -2052,14 +1911,8 @@ fn qwen_tool_boundaries_and_schema() {
                     Value::object().with("enable_thinking", reasoning),
                 );
                 let backend = FakeBackend::new();
-                let full = format!(
-                    "{}{text}",
-                    if reasoning {
-                        "Considering. </think>"
-                    } else {
-                        ""
-                    }
-                );
+                let full =
+                    format!("{}{text}", if reasoning { "Considering. </think>" } else { "" });
                 // Split every marker and argument across token callbacks.
                 backend.config().pieces = full.bytes().map(|b| vec![b]).collect();
                 let mut response = chat(&backend, &body.dump().expect("dump"));
@@ -2072,9 +1925,7 @@ fn qwen_tool_boundaries_and_schema() {
                 );
                 if let Some(last) = calls.last() {
                     assert_eq!(
-                        last.find("function")
-                            .expect("function")
-                            .member_str("arguments", ""),
+                        last.find("function").expect("function").member_str("arguments", ""),
                         *argument,
                         "tool argument values and schema types preserved"
                     );
@@ -2130,17 +1981,11 @@ fn structured_required_holds_call_separator() {
                     .flat_map(|event| event.find("choices").map(|c| c.items().to_vec()))
                     .flatten()
                     .filter_map(|choice| {
-                        choice
-                            .find("delta")
-                            .map(|delta| delta.member_str("content", ""))
+                        choice.find("delta").map(|delta| delta.member_str("content", ""))
                     })
                     .collect::<String>()
             } else {
-                json::parse_str(&output)
-                    .expect("json")
-                    .find("choices")
-                    .expect("choices")
-                    .items()[0]
+                json::parse_str(&output).expect("json").find("choices").expect("choices").items()[0]
                     .find("message")
                     .expect("message")
                     .member_str("content", "")
@@ -2215,10 +2060,7 @@ fn tool_choice_enforcement() {
         r#"{"model":"test-model","messages":[{"role":"user","content":"call f"}],"tool_choice":"required",
             "tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}"#,
     );
-    assert_eq!(
-        response.status, 502,
-        "ordinary text cannot fulfill required tool choice"
-    );
+    assert_eq!(response.status, 502, "ordinary text cannot fulfill required tool choice");
 }
 
 #[test]
@@ -2240,10 +2082,7 @@ fn deepseek_tool_calls_are_structured() {
         text.contains(r#""finish_reason":"tool_calls""#),
         "Hybrid DeepSeek syntax reports tool_calls finish reason"
     );
-    assert!(
-        text.contains(r#""name":"read""#),
-        "Hybrid DeepSeek tool name is translated"
-    );
+    assert!(text.contains(r#""name":"read""#), "Hybrid DeepSeek tool name is translated");
     assert!(
         text.contains(r#"\"path\":\"/etc/hostname\""#),
         "Hybrid DeepSeek tool arguments are translated"
@@ -2279,11 +2118,7 @@ fn native_tool_dialect_selection() {
             .with("parameters", schema.clone());
         body.set(
             "tools",
-            vec![
-                Value::object()
-                    .with("type", "function")
-                    .with("function", function),
-            ],
+            vec![Value::object().with("type", "function").with("function", function)],
         );
         body.set("stream", stream);
         body
@@ -2292,11 +2127,7 @@ fn native_tool_dialect_selection() {
         let (mut content, mut arguments) = (String::new(), Vec::new());
         for event in events(response, stream) {
             if over_responses {
-                let result = if stream {
-                    event.find("response")
-                } else {
-                    Some(&event)
-                };
+                let result = if stream { event.find("response") } else { Some(&event) };
                 let Some(result) = result.filter(|r| r.member_str("status", "") == "completed")
                 else {
                     continue;
@@ -2315,25 +2146,18 @@ fn native_tool_dialect_selection() {
                 continue;
             }
             for choice in event.find("choices").map_or(&[][..], |c| c.items()) {
-                let message = choice
-                    .find(if stream { "delta" } else { "message" })
-                    .expect("message");
+                let message =
+                    choice.find(if stream { "delta" } else { "message" }).expect("message");
                 content += &message.member_str("content", "");
                 for item in message.find("tool_calls").map_or(&[][..], |t| t.items()) {
                     // Streamed arguments arrive in pieces under a stable index.
-                    let index = if stream {
-                        item.member_size("index", 0)
-                    } else {
-                        arguments.len()
-                    };
+                    let index = if stream { item.member_size("index", 0) } else { arguments.len() };
                     if index == arguments.len() {
                         arguments.push(String::new());
                     }
                     assert!(index < arguments.len(), "tool index is stable");
-                    arguments[index] += &item
-                        .find("function")
-                        .expect("function")
-                        .member_str("arguments", "");
+                    arguments[index] +=
+                        &item.find("function").expect("function").member_str("arguments", "");
                 }
             }
         }
@@ -2358,10 +2182,7 @@ fn native_tool_dialect_selection() {
         let backend = FakeBackend::new();
         backend.config().tool_format = Some(ToolFormat::Json);
         backend.set_pieces(&[&native_call(ToolFormat::DeepSeek, "fixture.xml")]);
-        let mut response = chat(
-            &backend,
-            &request_with(&patterned, stream).dump().expect("dump"),
-        );
+        let mut response = chat(&backend, &request_with(&patterned, stream).dump().expect("dump"));
         assert_eq!(response.status, 200, "JSON fallback request succeeds");
         let (content, arguments) = collect(&mut response, stream, false);
         assert_eq!(
@@ -2369,10 +2190,7 @@ fn native_tool_dialect_selection() {
             [r#"{"path":"fixture.xml"}"#],
             "a native call written under the JSON fallback is returned"
         );
-        assert!(
-            !content.contains("DSML"),
-            "the recognized native call is not content"
-        );
+        assert!(!content.contains("DSML"), "the recognized native call is not content");
     }
     let schema = json::parse_str(
         r#"{"type":"object","properties":{"path":{"type":"string"}},
@@ -2393,20 +2211,13 @@ fn native_tool_dialect_selection() {
         .expect("grammar")
         .expect("tools");
         let call = native_call(format, "fixture.xml");
-        let foreign = if format == ToolFormat::DeepSeek {
-            ToolFormat::Qwen
-        } else {
-            ToolFormat::DeepSeek
-        };
+        let foreign =
+            if format == ToolFormat::DeepSeek { ToolFormat::Qwen } else { ToolFormat::DeepSeek };
         let prefixes = [
             "The XML root is `<tool_calls></tool_calls>`.\n".to_owned(),
             format!(
                 "The foreign wrapper is `{}`.\n",
-                if foreign == ToolFormat::Qwen {
-                    "<tool_call>"
-                } else {
-                    "<｜DSML｜tool_calls>"
-                }
+                if foreign == ToolFormat::Qwen { "<tool_call>" } else { "<｜DSML｜tool_calls>" }
             ),
             format!(
                 "Example syntax:\n{}\nNow inspect the fixture.\n",
@@ -2468,10 +2279,7 @@ fn native_tool_dialect_selection() {
     for prose in ["", "Reading the fixture."] {
         for stream in [false, true] {
             let backend = FakeBackend::new();
-            let raw = format!(
-                "{prose}\n\n{}",
-                native_call(ToolFormat::DeepSeek, "fixture.xml")
-            );
+            let raw = format!("{prose}\n\n{}", native_call(ToolFormat::DeepSeek, "fixture.xml"));
             {
                 let mut config = backend.config();
                 config.tool_format = Some(ToolFormat::DeepSeek);
@@ -2680,18 +2488,12 @@ fn tool_markers_when_tools_are_disabled() {
                 let backend = FakeBackend::new();
                 {
                     let mut config = backend.config();
-                    config.finish_reason = if incomplete {
-                        FinishReason::Length
-                    } else {
-                        FinishReason::Stop
-                    };
+                    config.finish_reason =
+                        if incomplete { FinishReason::Length } else { FinishReason::Stop };
                     config.pieces = raw.bytes().map(|byte| vec![byte]).collect();
                 }
                 let mut fields = vec![
-                    (
-                        "messages",
-                        r#"[{"role":"user","content":"Explain syntax"}]"#,
-                    ),
+                    ("messages", r#"[{"role":"user","content":"Explain syntax"}]"#),
                     ("tool_choice", "\"none\""),
                     ("stream", if stream { "true" } else { "false" }),
                     (
@@ -2733,13 +2535,9 @@ fn historical_typed_arguments_use_tojson() {
           "arguments":"{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}],\"n\":2}"}}]},
         {"role":"tool","tool_call_id":"call_1","content":"ok"}]}"#;
     assert_eq!(chat(&backend, body).status, 200);
-    let arguments = backend.last_request().messages[1].tool_calls[0]
-        .arguments
-        .clone();
-    let values: Vec<(&str, &str, bool)> = arguments
-        .iter()
-        .map(|a| (a.name.as_str(), a.value.as_str(), a.is_string))
-        .collect();
+    let arguments = backend.last_request().messages[1].tool_calls[0].arguments.clone();
+    let values: Vec<(&str, &str, bool)> =
+        arguments.iter().map(|a| (a.name.as_str(), a.value.as_str(), a.is_string)).collect();
     assert_eq!(
         values,
         [
@@ -2755,20 +2553,9 @@ fn historical_typed_arguments_use_tojson() {
           "arguments":"{\"id\":9007199254740993,\"ratio\":1.0,\"scale\":1e5,\"zero\":-0.0,\"pair\":[1.0,{\"x\":2.50}]}"}}]},
         {"role":"tool","tool_call_id":"call_1","content":"ok"}]}"#;
     assert_eq!(chat(&backend, spelled).status, 200);
-    let arguments = backend.last_request().messages[1].tool_calls[0]
-        .arguments
-        .clone();
+    let arguments = backend.last_request().messages[1].tool_calls[0].arguments.clone();
     let values: Vec<&str> = arguments.iter().map(|a| a.value.as_str()).collect();
-    assert_eq!(
-        values,
-        [
-            "9007199254740993",
-            "1.0",
-            "1e5",
-            "-0.0",
-            r#"[1.0, {"x": 2.50}]"#
-        ]
-    );
+    assert_eq!(values, ["9007199254740993", "1.0", "1e5", "-0.0", r#"[1.0, {"x": 2.50}]"#]);
 }
 
 /// The schema check after an unfinished quote reads the canonical spelling,
@@ -2793,10 +2580,8 @@ fn schema_checked_numbers_keep_spelling() {
             chat.constrained_tools = false;
             let backend = FakeBackend::new();
             backend.config().tool_format = Some(ToolFormat::Qwen);
-            let piece = format!(
-                "{prefix}{}{call}",
-                if prefix.is_empty() { "</think>" } else { "" }
-            );
+            let piece =
+                format!("{prefix}{}{call}", if prefix.is_empty() { "</think>" } else { "" });
             backend.set_pieces(&[&piece]);
             let dynamic: Arc<dyn TextGenerationBackend> = backend.clone();
             let mut response = create_openai_response(
@@ -2880,10 +2665,7 @@ fn qwen_union_tool_types() {
             "label":null,"note":"plain text","limit":3}"##,
     )
     .unwrap();
-    assert_eq!(
-        json::parse_str(&arguments).unwrap().dump().unwrap(),
-        expected.dump().unwrap()
-    );
+    assert_eq!(json::parse_str(&arguments).unwrap().dump().unwrap(), expected.dump().unwrap());
 }
 
 #[test]
@@ -2903,12 +2685,7 @@ fn model_sampling_defaults() {
             ),
         );
         assert_eq!(response.status, 200, "model default request accepted");
-        backend
-            .observed
-            .lock()
-            .expect("observed")
-            .last_sampling
-            .clone()
+        backend.observed.lock().expect("observed").last_sampling.clone()
     };
     let config = send("");
     assert!(
@@ -2975,10 +2752,7 @@ fn backend_sampling_defaults() {
     assert_eq!(response.status, 200, "Defaulted request is accepted");
     {
         let observed = backend.observed.lock().expect("observed");
-        assert_eq!(
-            observed.last_max_tokens, 37,
-            "Backend max-token default reaches generation"
-        );
+        assert_eq!(observed.last_max_tokens, 37, "Backend max-token default reaches generation");
         assert!(
             observed.last_sampling.temperature > 0.24 && observed.last_sampling.temperature < 0.26,
             "Backend temperature default reaches generation"
@@ -2990,10 +2764,7 @@ fn backend_sampling_defaults() {
     );
     assert_eq!(response.status, 200, "Sampling override is accepted");
     let observed = backend.observed.lock().expect("observed");
-    assert_eq!(
-        observed.last_max_tokens, 11,
-        "Explicit max tokens override the backend default"
-    );
+    assert_eq!(observed.last_max_tokens, 11, "Explicit max tokens override the backend default");
     assert_eq!(
         observed.last_sampling.temperature, 0.0,
         "Explicit temperature overrides the backend default"
@@ -3050,9 +2821,7 @@ fn flat_tool_fields_reach_backend() {
                 && !definition.contains("vendor"),
             "All flat function fields survive DS4's nested function extraction"
         );
-        let canonical = Value::object()
-            .with("type", "function")
-            .with("function", function);
+        let canonical = Value::object().with("type", "function").with("function", function);
         body.set("tools", vec![canonical]);
         let nested_response = chat(&backend, &body.dump().expect("dump"));
         assert_eq!(nested_response.status, 200, "Nested equivalent is accepted");
@@ -3073,29 +2842,15 @@ fn all_sampling_controls_reach_backend() {
             "top_p":0.9,"min_p":0.05,"min_keep":3,"seed":123,"repeat_penalty":1.1,"repeat_last_n":32,
             "frequency_penalty":0.25,"presence_penalty":0.5}"#,
     );
-    assert_eq!(
-        response.status, 200,
-        "Complete sampling request is accepted"
-    );
-    let sampling = backend
-        .observed
-        .lock()
-        .expect("observed")
-        .last_sampling
-        .clone();
+    assert_eq!(response.status, 200, "Complete sampling request is accepted");
+    let sampling = backend.observed.lock().expect("observed").last_sampling.clone();
     assert!(
         sampling.temperature > 0.79 && sampling.temperature < 0.81,
         "temperature reaches backend"
     );
     assert_eq!(sampling.top_k, 40, "top-k reaches backend");
-    assert!(
-        sampling.top_p > 0.89 && sampling.top_p < 0.91,
-        "top-p reaches backend"
-    );
-    assert!(
-        sampling.min_p > 0.04 && sampling.min_p < 0.06,
-        "min-p reaches backend"
-    );
+    assert!(sampling.top_p > 0.89 && sampling.top_p < 0.91, "top-p reaches backend");
+    assert!(sampling.min_p > 0.04 && sampling.min_p < 0.06, "min-p reaches backend");
     assert_eq!(sampling.min_keep, 3, "min-keep reaches backend");
     assert_eq!(sampling.seed, 123, "seed reaches backend");
     assert!(
@@ -3160,19 +2915,10 @@ fn unsupported_sampling_controls_are_rejected() {
 #[test]
 fn neutral_llama_sampler_fields() {
     let sampling_of = |backend: &Arc<FakeBackend>| {
-        backend
-            .observed
-            .lock()
-            .expect("observed")
-            .last_sampling
-            .clone()
+        backend.observed.lock().expect("observed").last_sampling.clone()
     };
     let baseline = FakeBackend::new();
-    assert_eq!(
-        chat(&baseline, HELLO).status,
-        200,
-        "plain sampling request is accepted"
-    );
+    assert_eq!(chat(&baseline, HELLO).status, 200, "plain sampling request is accepted");
     let expected = sampling_of(&baseline);
     let run = |fields: &str| {
         let backend = FakeBackend::new();
@@ -3292,11 +3038,7 @@ fn sampling_ranges() {
                 .with(field, value);
             let response = chat(&backend, &body.dump().unwrap());
             let rejected = value < minimum || value > maximum;
-            assert_eq!(
-                response.status,
-                if rejected { 400 } else { 200 },
-                "{field}={value}"
-            );
+            assert_eq!(response.status, if rejected { 400 } else { 200 }, "{field}={value}");
             if rejected {
                 assert!(body_text(&response).contains(&format!("invalid_{field}")));
             }
@@ -3314,16 +3056,9 @@ fn assistant_reasoning_content_reaches_backend() {
             {"role":"assistant","reasoning_content":"I should answer concisely.","content":"Red"},
             {"role":"user","content":"Name another."}],"max_tokens":1}"#,
     );
-    assert_eq!(
-        response.status, 200,
-        "Assistant reasoning history is accepted"
-    );
+    assert_eq!(response.status, 200, "Assistant reasoning history is accepted");
     let last = backend.last_request();
-    assert_eq!(
-        last.messages.len(),
-        3,
-        "Complete reasoning history reaches the backend"
-    );
+    assert_eq!(last.messages.len(), 3, "Complete reasoning history reaches the backend");
     assert_eq!(
         last.messages[1].thought, "I should answer concisely.",
         "Assistant reasoning_content reaches the model template"
@@ -3346,11 +3081,7 @@ fn pi_reasoning_controls_and_output_framing() {
     );
     assert_eq!(response.status, 200, "Pi reasoning request is accepted");
     let last = backend.last_request();
-    assert_eq!(
-        last.reasoning.enabled,
-        Some(true),
-        "Pi enable_thinking reaches the backend"
-    );
+    assert_eq!(last.reasoning.enabled, Some(true), "Pi enable_thinking reaches the backend");
     assert_eq!(
         last.reasoning.effort,
         Some(ReasoningEffort::High),
@@ -3366,10 +3097,7 @@ fn pi_reasoning_controls_and_output_framing() {
         text.contains(r#""reasoning_content":"I should verify this.""#),
         "Prompt-opened reasoning is returned separately"
     );
-    assert!(
-        text.contains(r#""content":"Forty-two.""#),
-        "Visible answer excludes reasoning"
-    );
+    assert!(text.contains(r#""content":"Forty-two.""#), "Visible answer excludes reasoning");
     for effort in ["low", "medium", "xhigh"] {
         let native = chat(
             &backend,
@@ -3420,16 +3148,9 @@ fn pi_native_deepseek_thinking_object() {
         r#"{"model":"test-model","messages":[{"role":"user","content":"Check this."}],
             "thinking":{"type":"enabled"},"reasoning_effort":"high"}"#,
     );
-    assert_eq!(
-        response.status, 200,
-        "Pi native DeepSeek thinking object is accepted"
-    );
+    assert_eq!(response.status, 200, "Pi native DeepSeek thinking object is accepted");
     let last = backend.last_request();
-    assert_eq!(
-        last.reasoning.enabled,
-        Some(true),
-        "Pi DeepSeek thinking.type enables reasoning"
-    );
+    assert_eq!(last.reasoning.enabled, Some(true), "Pi DeepSeek thinking.type enables reasoning");
     assert_eq!(
         last.reasoning.effort,
         Some(ReasoningEffort::High),
@@ -3439,10 +3160,7 @@ fn pi_native_deepseek_thinking_object() {
         &backend,
         r#"{"model":"test-model","messages":[{"role":"user","content":"Answer directly."}],"thinking":{"type":"disabled"}}"#,
     );
-    assert_eq!(
-        disabled.status, 200,
-        "Pi native DeepSeek disabled thinking object is accepted"
-    );
+    assert_eq!(disabled.status, 200, "Pi native DeepSeek disabled thinking object is accepted");
     assert_eq!(
         backend.last_request().reasoning.enabled,
         Some(false),
@@ -3458,10 +3176,7 @@ fn streaming_prompt_opened_reasoning() {
         &backend,
         r#"{"model":"test-model","messages":[{"role":"user","content":"Check it."}],"reasoning_effort":"xhigh","stream":true}"#,
     );
-    assert_eq!(
-        response.status, 200,
-        "Streaming reasoning request is accepted"
-    );
+    assert_eq!(response.status, 200, "Streaming reasoning request is accepted");
     let output = drain(&mut response);
     assert!(
         output.contains(r#""reasoning_content":"Check""#),
@@ -3485,10 +3200,7 @@ fn conflicting_reasoning_controls_are_rejected() {
         r#"{"model":"test-model","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"high",
             "chat_template_kwargs":{"enable_thinking":false}}"#,
     );
-    assert_eq!(
-        response.status, 400,
-        "Conflicting reasoning controls are rejected"
-    );
+    assert_eq!(response.status, 400, "Conflicting reasoning controls are rejected");
     assert!(
         body_text(&response).contains("invalid_reasoning"),
         "Reasoning conflict has a stable error code"
@@ -3503,10 +3215,8 @@ fn conflicting_reasoning_controls_are_rejected() {
 #[test]
 fn wrong_model_is_rejected() {
     let backend = FakeBackend::new();
-    let response = chat(
-        &backend,
-        r#"{"model":"wrong-model","messages":[{"role":"user","content":"hello"}]}"#,
-    );
+    let response =
+        chat(&backend, r#"{"model":"wrong-model","messages":[{"role":"user","content":"hello"}]}"#);
     assert_eq!(response.status, 404, "Unknown model is rejected");
     assert!(
         body_text(&response).contains("model_not_found"),
@@ -3541,10 +3251,8 @@ fn served_model_names_are_echoed() {
         }
     }
     backend.config().names = vec!["test-model".into()];
-    let response = chat(
-        &backend,
-        r#"{"model":"additional","messages":[{"role":"user","content":"hi"}]}"#,
-    );
+    let response =
+        chat(&backend, r#"{"model":"additional","messages":[{"role":"user","content":"hi"}]}"#);
     assert!(
         response.status == 404 && body_text(&response).contains("model_not_found"),
         "A single served name accepts nothing else"
@@ -3578,10 +3286,7 @@ fn cache_persist_option() {
                     value != "false",
                     "cache_persist reaches both buffered and streaming backends"
                 );
-                assert!(
-                    request.cache_prompt,
-                    "cache_persist leaves prompt reuse enabled"
-                );
+                assert!(request.cache_prompt, "cache_persist leaves prompt reuse enabled");
             } else {
                 assert!(
                     body_text(&response).contains("invalid_cache_persist"),
@@ -3617,10 +3322,7 @@ fn streaming_overload_is_rejected_before_headers() {
         &backend,
         r#"{"model":"test-model","messages":[{"role":"user","content":"hello"}],"stream":true}"#,
     );
-    assert_eq!(
-        response.status, 429,
-        "streaming overload is rejected synchronously"
-    );
+    assert_eq!(response.status, 429, "streaming overload is rejected synchronously");
     assert!(
         response.streaming_body.is_none(),
         "overloaded stream does not commit successful SSE headers"
@@ -3630,10 +3332,7 @@ fn streaming_overload_is_rejected_before_headers() {
         "overload response carries a stable retry code"
     );
     assert!(
-        response
-            .headers
-            .iter()
-            .any(|(n, v)| n == "Retry-After" && v == "1"),
+        response.headers.iter().any(|(n, v)| n == "Retry-After" && v == "1"),
         "retryable overload advertises Retry-After"
     );
 }
@@ -3650,10 +3349,7 @@ fn image_parts_retain_order_and_identity() {
             {"type":"text","text":"right"},
             {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BAUG"}}]}]}"#,
     );
-    assert_eq!(
-        response.status, 200,
-        "image content parts reach the backend"
-    );
+    assert_eq!(response.status, 200, "image content parts reach the backend");
     let message = backend.last_request().messages[0].clone();
     assert!(
         message.content == "leftright" && message.images.len() == 2,
@@ -3689,11 +3385,7 @@ fn image_parts_retain_order_and_identity() {
         );
         let status = chat(&backend, &body).status;
         let images = backend.last_request().messages[0].images.clone();
-        let expected = if detail == "low" {
-            ImageDetail::Low
-        } else {
-            ImageDetail::Auto
-        };
+        let expected = if detail == "low" { ImageDetail::Low } else { ImageDetail::Auto };
         assert!(
             status == 200 && images.len() == 1 && images[0].detail == expected,
             "standard image detail {detail} is accepted, and only low bounds the resolution"
@@ -3718,21 +3410,11 @@ fn image_count_and_byte_budget() {
             } else {
                 vec![message(vec![part.clone(); count])]
             };
-            let body = Value::object()
-                .with("model", "test-model")
-                .with("messages", messages);
+            let body = Value::object().with("model", "test-model").with("messages", messages);
             let response = chat(&backend, &body.dump().expect("dump"));
-            let observed: usize = backend
-                .last_request()
-                .messages
-                .iter()
-                .map(|m| m.images.len())
-                .sum();
-            assert_eq!(
-                (response.status, observed),
-                (200, count),
-                "count {count} split {split}"
-            );
+            let observed: usize =
+                backend.last_request().messages.iter().map(|m| m.images.len()).sum();
+            assert_eq!((response.status, observed), (200, count), "count {count} split {split}");
         }
     }
 }
@@ -3748,10 +3430,7 @@ const LITERAL_ARGUMENT: &str = concat!(
 
 /// One call to `f` carrying [`LITERAL_ARGUMENT`] in each native syntax.
 fn literal_calls() -> [String; 3] {
-    let arguments = json::Value::object()
-        .with("text", LITERAL_ARGUMENT)
-        .dump()
-        .expect("dump");
+    let arguments = json::Value::object().with("text", LITERAL_ARGUMENT).dump().expect("dump");
     [
         format!(
             "<tool_call>\n<function=f>\n<parameter=text>\n{LITERAL_ARGUMENT}\n</parameter>\n\
@@ -3771,10 +3450,7 @@ fn literal_calls() -> [String; 3] {
 /// non-strict tools are constrained too.
 #[test]
 fn native_tool_transports() {
-    let expected = json::Value::object()
-        .with("text", LITERAL_ARGUMENT)
-        .dump()
-        .expect("dump");
+    let expected = json::Value::object().with("text", LITERAL_ARGUMENT).dump().expect("dump");
     for call in literal_calls() {
         for thinking in [false, true] {
             for stream in [false, true] {
@@ -3828,11 +3504,8 @@ fn native_tool_transports() {
                                             "Responses argument completion names the function"
                                         );
                                     }
-                                    let result = if stream {
-                                        event.find("response")
-                                    } else {
-                                        Some(&event)
-                                    };
+                                    let result =
+                                        if stream { event.find("response") } else { Some(&event) };
                                     if let Some(result) =
                                         result.filter(|r| r.member_str("status", "") == "completed")
                                     {
@@ -3891,15 +3564,11 @@ fn native_tool_transports() {
 /// complete call with its full arguments is reported.
 #[test]
 fn native_tool_truncation_keeps_complete_arguments_only() {
-    let expected = json::Value::object()
-        .with("text", LITERAL_ARGUMENT)
-        .dump()
-        .expect("dump");
+    let expected = json::Value::object().with("text", LITERAL_ARGUMENT).dump().expect("dump");
     for call in literal_calls() {
         for finish in [FinishReason::Length, FinishReason::StopSequence] {
-            let boundaries: Vec<usize> = (0..call.len())
-                .filter(|&length| call.is_char_boundary(length))
-                .collect();
+            let boundaries: Vec<usize> =
+                (0..call.len()).filter(|&length| call.is_char_boundary(length)).collect();
             for length in boundaries {
                 let backend = FakeBackend::new();
                 backend.set_pieces(&[&call[..length]]);
@@ -3910,10 +3579,7 @@ fn native_tool_truncation_keeps_complete_arguments_only() {
                        "tool_choice":"required","tools":[{"type":"function","function":{
                          "name":"f","parameters":{}}}]}"#,
                 );
-                assert_eq!(
-                    response.status, 200,
-                    "tool truncation terminates successfully"
-                );
+                assert_eq!(response.status, 200, "tool truncation terminates successfully");
                 let output = json::parse(&response.body).expect("body");
                 let message = output.find("choices").expect("choices").items()[0]
                     .find("message")
@@ -3964,9 +3630,7 @@ fn native_referenced_argument_types() {
             }
             let mut definitions = schema.find("$defs").expect("defs").clone();
             definitions.set("Arguments", object);
-            json::Value::object()
-                .with("$ref", "#/$defs/Arguments")
-                .with("$defs", definitions)
+            json::Value::object().with("$ref", "#/$defs/Arguments").with("$defs", definitions)
         } else {
             schema.clone()
         };
@@ -3986,11 +3650,7 @@ fn native_referenced_argument_types() {
             .with("model", "test-model")
             .with(
                 "messages",
-                vec![
-                    json::Value::object()
-                        .with("role", "user")
-                        .with("content", "call f"),
-                ],
+                vec![json::Value::object().with("role", "user").with("content", "call f")],
             )
             .with(
                 "tools",
@@ -4040,10 +3700,7 @@ fn qwen_call_arguments(response: &mut HttpResponse, stream: bool) -> (String, St
             };
             content += &message.member_str("content", "");
             for call in message.find("tool_calls").map_or(&[][..], |c| c.items()) {
-                arguments += &call
-                    .find("function")
-                    .expect("function")
-                    .member_str("arguments", "");
+                arguments += &call.find("function").expect("function").member_str("arguments", "");
                 if !stream {
                     break;
                 }
@@ -4061,77 +3718,33 @@ fn qwen_call_arguments(response: &mut HttpResponse, stream: bool) -> (String, St
 fn native_argument_typing_matrix() {
     let cases: &[(&str, &str, &str)] = &[
         (r#"{"type":"string","pattern":"^[0-9]+$"}"#, "42", r#""42""#),
-        (
-            r#"{"type":"string","format":"uri"}"#,
-            "https://a.b",
-            r#""https://a.b""#,
-        ),
-        (
-            r#"{"type":"string","default":"x","examples":["y"]}"#,
-            "true",
-            r#""true""#,
-        ),
-        (
-            r#"{"oneOf":[{"type":"string"},{"type":"integer"}]}"#,
-            "42",
-            "42",
-        ),
-        (
-            r#"{"oneOf":[{"type":"string"},{"type":"integer"}]}"#,
-            "forty",
-            r#""forty""#,
-        ),
-        (
-            r#"{"allOf":[{"type":"string"},{"minLength":1}]}"#,
-            "42",
-            r#""42""#,
-        ),
-        (
-            r#"{"allOf":[{"type":"integer"},{"minimum":1}]}"#,
-            "42",
-            "42",
-        ),
+        (r#"{"type":"string","format":"uri"}"#, "https://a.b", r#""https://a.b""#),
+        (r#"{"type":"string","default":"x","examples":["y"]}"#, "true", r#""true""#),
+        (r#"{"oneOf":[{"type":"string"},{"type":"integer"}]}"#, "42", "42"),
+        (r#"{"oneOf":[{"type":"string"},{"type":"integer"}]}"#, "forty", r#""forty""#),
+        (r#"{"allOf":[{"type":"string"},{"minLength":1}]}"#, "42", r#""42""#),
+        (r#"{"allOf":[{"type":"integer"},{"minimum":1}]}"#, "42", "42"),
         (r#"{"const":"42"}"#, "42", r#""42""#),
         (r#"{"enum":["true","false"]}"#, "true", r#""true""#),
         (r#"{"enum":["null","42"]}"#, "null", r#""null""#),
-        (
-            r#"{"anyOf":[{"const":"42"},{"type":"null"}]}"#,
-            "42",
-            r#""42""#,
-        ),
+        (r#"{"anyOf":[{"const":"42"},{"type":"null"}]}"#, "42", r#""42""#),
         (r#"{"enum":["42",17]}"#, "17", "17"),
         (r#"{"type":"boolean"}"#, "True", "true"),
         (r#"{"minLength":1}"#, "42", r#""42""#),
         (r#"{"pattern":".*"}"#, "true", r#""true""#),
         (r#"{"not":{"type":"null"}}"#, "plain", r#""plain""#),
         (r#"{"type":["string","null"]}"#, "null", "null"),
-        (
-            r#"{"anyOf":[{"type":"integer"},{"type":"null"}]}"#,
-            "null",
-            "null",
-        ),
+        (r#"{"anyOf":[{"type":"integer"},{"type":"null"}]}"#, "null", "null"),
         (
             r#"{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991}"#,
             "240000",
             "240000",
         ),
-        (
-            r#"{"type":"object","properties":{"x":{"type":"integer"}}}"#,
-            r#"{"x": 1}"#,
-            r#"{"x":1}"#,
-        ),
-        (
-            r#"{"type":"array","items":{"type":"object"}}"#,
-            r#"[{"k": "v"}]"#,
-            r#"[{"k":"v"}]"#,
-        ),
+        (r#"{"type":"object","properties":{"x":{"type":"integer"}}}"#, r#"{"x": 1}"#, r#"{"x":1}"#),
+        (r#"{"type":"array","items":{"type":"object"}}"#, r#"[{"k": "v"}]"#, r#"[{"k":"v"}]"#),
         // A recursive schema the grammar cannot enforce keeps its JSON value.
         (r##"{"$ref":"#"}"##, "5", "5"),
-        (
-            r#"{"type":"string"}"#,
-            "line 1\n<b>\"q\"</b>",
-            r#""line 1\n<b>\"q\"</b>""#,
-        ),
+        (r#"{"type":"string"}"#, "line 1\n<b>\"q\"</b>", r#""line 1\n<b>\"q\"</b>""#),
         (
             r#"{"type":"string"}"#,
             "line\n</parameter> is literal\nend",
@@ -4156,11 +3769,7 @@ fn native_argument_typing_matrix() {
             r#""</parameter>\n</function>\n</tool_call></think><tool_call>\n<function=record>\n<parameter=other>\nalpha""#,
         ),
     ];
-    let canonical = |text: &str| {
-        json::parse_str(text)
-            .ok()
-            .and_then(|value| value.dump().ok())
-    };
+    let canonical = |text: &str| json::parse_str(text).ok().and_then(|value| value.dump().ok());
     for &(schema, raw, expected) in cases {
         for root in [
             r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}"#,
@@ -4174,9 +3783,8 @@ fn native_argument_typing_matrix() {
                         Value::object().with("v", json::parse_str(schema).expect("schema")),
                     )
                     .with("required", vec![Value::from("v")]);
-                let function = Value::object()
-                    .with("name", "record")
-                    .with("parameters", parameters);
+                let function =
+                    Value::object().with("name", "record").with("parameters", parameters);
                 let body = json::parse_str(
                     r#"{"model":"test-model","messages":[{"role":"user","content":"call record"}],
                     "tool_choice":"required"}"#,
@@ -4184,11 +3792,7 @@ fn native_argument_typing_matrix() {
                 .expect("json")
                 .with(
                     "tools",
-                    vec![
-                        Value::object()
-                            .with("type", "function")
-                            .with("function", function),
-                    ],
+                    vec![Value::object().with("type", "function").with("function", function)],
                 )
                 .with("stream", stream);
                 let backend = FakeBackend::new();
@@ -4198,11 +3802,7 @@ fn native_argument_typing_matrix() {
                      </function>\n</tool_call>"
                 );
                 // A stream arrives byte by byte, past every partial argument.
-                backend.config().pieces = if stream {
-                    bytewise(&call)
-                } else {
-                    whole(&call)
-                };
+                backend.config().pieces = if stream { bytewise(&call) } else { whole(&call) };
                 let mut response = chat(&backend, &body.dump().expect("dump"));
                 let label = format!("schema={schema} raw={raw:?} root={root} stream={stream}");
                 assert_eq!(
@@ -4237,25 +3837,13 @@ fn native_argument_typing_matrix() {
         let parameters =
             json::parse_str(r#"{"type":"object","required":["v"],"additionalProperties":false}"#)
                 .expect("json")
-                .with(
-                    "properties",
-                    Value::object().with("v", Value::object().with("type", kind)),
-                );
-        let function = Value::object()
-            .with("name", "record")
-            .with("parameters", parameters);
+                .with("properties", Value::object().with("v", Value::object().with("type", kind)));
+        let function = Value::object().with("name", "record").with("parameters", parameters);
         let body = json::parse_str(
             r#"{"model":"test-model","messages":[{"role":"user","content":"call record"}]}"#,
         )
         .expect("json")
-        .with(
-            "tools",
-            vec![
-                Value::object()
-                    .with("type", "function")
-                    .with("function", function),
-            ],
-        );
+        .with("tools", vec![Value::object().with("type", "function").with("function", function)]);
         let backend = FakeBackend::new();
         backend.config().tool_format = Some(ToolFormat::Qwen);
         backend.set_pieces(&[&format!(
@@ -4263,14 +3851,10 @@ fn native_argument_typing_matrix() {
              </function>\n</tool_call>"
         )]);
         let response = chat(&backend, &body.dump().expect("dump"));
-        assert_eq!(
-            response.status, 200,
-            "invalid native output is handled safely"
-        );
+        assert_eq!(response.status, 200, "invalid native output is handled safely");
         let output = json::parse(&response.body).expect("json");
-        let message = output.find("choices").expect("choices").items()[0]
-            .find("message")
-            .expect("message");
+        let message =
+            output.find("choices").expect("choices").items()[0].find("message").expect("message");
         assert!(
             !message.contains("tool_calls"),
             "a value with the wrong declared type is not invoked: {kind} {raw:?}: {}",
@@ -4361,10 +3945,7 @@ fn prose_about_the_dialect_is_not_a_call() {
                       "required":["text"]}}}}}}],"tool_choice":"auto","stream":{stream}}}"#
                 ),
             );
-            assert_eq!(
-                response.status, 200,
-                "an answer about the dialect is served"
-            );
+            assert_eq!(response.status, 200, "an answer about the dialect is served");
             let (content, calls) = if stream {
                 streamed_content(&drain(&mut response))
             } else {
@@ -4444,21 +4025,14 @@ fn less_than_prose_streams_before_completion() {
         let output = output.clone();
         std::thread::spawn(move || {
             body(&mut |chunk: &[u8]| {
-                output
-                    .0
-                    .lock()
-                    .expect("output")
-                    .push_str(&String::from_utf8_lossy(chunk));
+                output.0.lock().expect("output").push_str(&String::from_utf8_lossy(chunk));
                 output.1.notify_all();
                 true
             })
             .expect("stream");
         })
     };
-    assert!(
-        backend.wait_for_first_piece(),
-        "backend reaches the comparison prose"
-    );
+    assert!(backend.wait_for_first_piece(), "backend reaches the comparison prose");
     let arrived = {
         let text = output.0.lock().expect("output");
         let (_text, timeout) = output
@@ -4503,11 +4077,7 @@ fn initial_output_phases() {
             let pieces: Vec<String> = text.chars().map(String::from).collect();
             let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
             backend.set_pieces(&pieces);
-            let effort = if automatic {
-                ""
-            } else {
-                r#""reasoning_effort":"none","#
-            };
+            let effort = if automatic { "" } else { r#""reasoning_effort":"none","# };
             let mut response = chat(
                 &backend,
                 &format!(
@@ -4539,10 +4109,7 @@ fn initial_output_phases() {
                     .find("message")
                     .expect("message")
                     .clone();
-                (
-                    message.member_str("content", ""),
-                    message.member_str("reasoning_content", ""),
-                )
+                (message.member_str("content", ""), message.member_str("reasoning_content", ""))
             };
             if automatic {
                 assert_eq!(
@@ -4708,9 +4275,8 @@ fn line_break_separator_after_prompt_closed_reasoning() {
                 let mut content = String::new();
                 for event in events(&mut response, stream) {
                     for choice in event.find("choices").expect("choices").items() {
-                        let part = choice
-                            .find(if stream { "delta" } else { "message" })
-                            .expect("part");
+                        let part =
+                            choice.find(if stream { "delta" } else { "message" }).expect("part");
                         content += &part.member_str("content", "");
                     }
                 }
@@ -4756,9 +4322,8 @@ fn tool_call_after_prompt_closed_reasoning() {
                     (String::new(), String::new(), 0, false);
                 for event in events(&mut response, stream) {
                     for choice in event.find("choices").expect("choices").items() {
-                        let part = choice
-                            .find(if stream { "delta" } else { "message" })
-                            .expect("part");
+                        let part =
+                            choice.find(if stream { "delta" } else { "message" }).expect("part");
                         let text = part.member_str("content", "");
                         content_delta |= !text.is_empty();
                         content += &text;
@@ -4811,11 +4376,7 @@ fn tool_markers_inside_constrained_reasoning() {
         "<tool_call>\n<function=edit>\n<parameter=path>\n{}\n</parameter>\n<parameter=edits>\n{}\n\
          </parameter>\n</function>\n</tool_call>",
         arguments.member_str("path", ""),
-        arguments
-            .find("edits")
-            .expect("edits")
-            .dump()
-            .expect("dump")
+        arguments.find("edits").expect("edits").dump().expect("dump")
     );
     let prose = "\nVerify the file, then run mypy and tests.";
     // The reasoning separator is framing; newlines inside the edit and the
@@ -4853,11 +4414,8 @@ fn tool_markers_inside_constrained_reasoning() {
                         let raw = format!("{reasoning}{tail}");
                         {
                             let mut config = backend.config();
-                            config.finish_reason = if truncated {
-                                FinishReason::Length
-                            } else {
-                                FinishReason::Stop
-                            };
+                            config.finish_reason =
+                                if truncated { FinishReason::Length } else { FinishReason::Stop };
                             config.pieces = if bytewise {
                                 raw.bytes().map(|byte| vec![byte]).collect()
                             } else {
@@ -4888,11 +4446,8 @@ fn tool_markers_inside_constrained_reasoning() {
                                     _ => {}
                                 }
                                 // Terminal items are authoritative in both modes.
-                                let result = if stream {
-                                    event.find("response")
-                                } else {
-                                    Some(&event)
-                                };
+                                let result =
+                                    if stream { event.find("response") } else { Some(&event) };
                                 let status = if truncated { "incomplete" } else { "completed" };
                                 let Some(result) =
                                     result.filter(|r| r.member_str("status", "") == status)
@@ -5033,11 +4588,8 @@ fn native_tool_implicit_reasoning_end() {
                         };
                         // Responses reasoning is trimmed like the chat
                         // completion's (docs/development/PARITY.md, differences).
-                        let expected_thought = if over_responses {
-                            expected_thought.trim()
-                        } else {
-                            expected_thought
-                        };
+                        let expected_thought =
+                            if over_responses { expected_thought.trim() } else { expected_thought };
                         let mut body = json::parse_str(
                             r#"{"model":"test-model","messages":[{"role":"user","content":"read the file"}],
                             "reasoning_effort":"low","tool_choice":"required","parallel_tool_calls":false,
@@ -5051,11 +4603,8 @@ fn native_tool_implicit_reasoning_end() {
                         {
                             let mut config = backend.config();
                             config.tool_format = Some(format);
-                            config.finish_reason = if interrupted {
-                                FinishReason::Length
-                            } else {
-                                FinishReason::Stop
-                            };
+                            config.finish_reason =
+                                if interrupted { FinishReason::Length } else { FinishReason::Stop };
                             config.pieces = text.bytes().map(|byte| vec![byte]).collect();
                         }
                         let mut response = if over_responses {
@@ -5063,10 +4612,7 @@ fn native_tool_implicit_reasoning_end() {
                         } else {
                             chat(&backend, &body.dump().expect("dump"))
                         };
-                        assert_eq!(
-                            response.status, 200,
-                            "implicit native tool request succeeds"
-                        );
+                        assert_eq!(response.status, 200, "implicit native tool request succeeds");
                         let mut result = None;
                         let (mut streamed_reasoning, mut streamed_content) =
                             (String::new(), String::new());
@@ -5122,11 +4668,7 @@ fn native_tool_implicit_reasoning_end() {
                                 }
                                 // Reasoning items carry upstream's summary
                                 // parts by default, messages content parts.
-                                let parts = if kind == "reasoning" {
-                                    "summary"
-                                } else {
-                                    "content"
-                                };
+                                let parts = if kind == "reasoning" { "summary" } else { "content" };
                                 for part in item.find(parts).map_or(&[][..], |c| c.items()) {
                                     let target = if kind == "reasoning" {
                                         &mut reasoning
@@ -5143,9 +4685,8 @@ fn native_tool_implicit_reasoning_end() {
                                 .expect("message");
                             reasoning = message.member_str("reasoning_content", "");
                             content = message.member_str("content", "");
-                            calls = message
-                                .find("tool_calls")
-                                .map_or(0, |tools| tools.items().len());
+                            calls =
+                                message.find("tool_calls").map_or(0, |tools| tools.items().len());
                         } else {
                             reasoning = streamed_reasoning.clone();
                             content = streamed_content.clone();
@@ -5329,32 +4870,17 @@ fn tool_closing_framing() {
         </｜DSML｜invoke>\n</｜DSML｜tool_calls>";
     let deepseek_cases = vec![
         case(envelope.into(), 0, "", envelope.into()),
-        case(
-            format!("Planning.\n{envelope}"),
-            0,
-            "",
-            format!("Planning.\n{envelope}"),
-        ),
+        case(format!("Planning.\n{envelope}"), 0, "", format!("Planning.\n{envelope}")),
         case(
             r#"<invoke name="f"><parameter name="text">x"#.into(),
             0,
             "",
             r#"<invoke name="f"><parameter name="text">x"#.into(),
         ),
-        case(
-            "</invoke>\n</parameter>".into(),
-            0,
-            "",
-            "</invoke>\n</parameter>".into(),
-        ),
+        case("</invoke>\n</parameter>".into(), 0, "", "</invoke>\n</parameter>".into()),
         case(call.into(), 0, "", call.into()),
         case(format!("</invoke>{dsml}"), 1, arg, "</invoke>".into()),
-        case(
-            format!("Planning.\n{envelope}{dsml}"),
-            1,
-            arg,
-            format!("Planning.\n{envelope}"),
-        ),
+        case(format!("Planning.\n{envelope}{dsml}"), 1, arg, format!("Planning.\n{envelope}")),
     ];
     let mut body = json::parse_str(
         r#"{"model":"test-model","messages":[{"role":"user","content":"use f"}],
@@ -5363,10 +4889,9 @@ fn tool_closing_framing() {
           "required":["text"],"additionalProperties":false}}}],"tool_choice":"auto"}"#,
     )
     .expect("json");
-    for (format, cases) in [
-        (ToolFormat::Qwen, &qwen_cases),
-        (ToolFormat::DeepSeek, &deepseek_cases),
-    ] {
+    for (format, cases) in
+        [(ToolFormat::Qwen, &qwen_cases), (ToolFormat::DeepSeek, &deepseek_cases)]
+    {
         for (text, expected_calls, argument, expected_content) in cases {
             for stream in [false, true] {
                 for bytewise in [false, true] {
@@ -5410,19 +4935,12 @@ fn tool_closing_framing() {
                     );
                     assert_eq!(
                         finish,
-                        if *expected_calls > 0 {
-                            "tool_calls"
-                        } else {
-                            "stop"
-                        },
+                        if *expected_calls > 0 { "tool_calls" } else { "stop" },
                         "finish reason agrees with the calls: {label}"
                     );
                     if let Some(last) = calls.last() {
                         assert_eq!(
-                            &last
-                                .find("function")
-                                .expect("function")
-                                .member_str("arguments", ""),
+                            &last.find("function").expect("function").member_str("arguments", ""),
                             argument,
                             "literal arguments survive exactly: {label}"
                         );
@@ -5504,21 +5022,11 @@ fn native_tool_text_outside_envelopes() {
             suffix.into(),
             &["fixture.txt"],
         ),
-        fixture(
-            DeepSeek,
-            format!("{first}{suffix}"),
-            suffix.into(),
-            &["fixture.txt"],
-        ),
+        fixture(DeepSeek, format!("{first}{suffix}"), suffix.into(), &["fixture.txt"]),
         // Native framing may be part of the admitted opener.
         EnvelopeFixture {
             admitted_format: Some(DeepSeek),
-            ..fixture(
-                DeepSeek,
-                format!("\n\n{first}{suffix}"),
-                suffix.into(),
-                &["fixture.txt"],
-            )
+            ..fixture(DeepSeek, format!("\n\n{first}{suffix}"), suffix.into(), &["fixture.txt"])
         },
         fixture(
             DeepSeek,
@@ -5531,10 +5039,7 @@ fn native_tool_text_outside_envelopes() {
         ),
         fixture(
             DeepSeek,
-            format!(
-                "{first}\nBetween.\n{}{suffix}",
-                envelope(&invoke("second.txt"))
-            ),
+            format!("{first}\nBetween.\n{}{suffix}", envelope(&invoke("second.txt"))),
             format!("\nBetween.\n{suffix}"),
             &["fixture.txt", "second.txt"],
         ),
@@ -5550,10 +5055,7 @@ fn native_tool_text_outside_envelopes() {
             complete: false,
             ..fixture(
                 DeepSeek,
-                format!(
-                    "{first}\nBetween.\n<｜DSML｜tool_calls>{}",
-                    invoke("second.txt")
-                ),
+                format!("{first}\nBetween.\n<｜DSML｜tool_calls>{}", invoke("second.txt")),
                 "\nBetween.\n".into(),
                 &["fixture.txt", "second.txt"],
             )
@@ -5625,22 +5127,13 @@ fn native_tool_text_outside_envelopes() {
         ),
         fixture(
             DeepSeek,
-            format!(
-                "{first}{}{}{suffix}",
-                invoke("example.txt"),
-                envelope(&invoke("second.txt"))
-            ),
+            format!("{first}{}{}{suffix}", invoke("example.txt"), envelope(&invoke("second.txt"))),
             format!("{}{suffix}", invoke("example.txt")),
             &["fixture.txt", "second.txt"],
         ),
         EnvelopeFixture {
             admitted_format: Some(DeepSeek),
-            ..fixture(
-                DeepSeek,
-                format!("{first}{suffix}"),
-                suffix.into(),
-                &["fixture.txt"],
-            )
+            ..fixture(DeepSeek, format!("{first}{suffix}"), suffix.into(), &["fixture.txt"])
         },
         // A known native grammar owns only its canonical envelope: foreign
         // wrapper examples stay prose, native-looking invocations included.
@@ -5732,11 +5225,7 @@ fn native_tool_text_outside_envelopes() {
             let mut state = grammar.start().expect("start");
             for byte in admitted.bytes() {
                 state = grammar.advance(&state, byte).expect("advance");
-                assert!(
-                    !state.is_empty(),
-                    "the grammar admits the fixture: {:?}",
-                    fixture.raw
-                );
+                assert!(!state.is_empty(), "the grammar admits the fixture: {:?}", fixture.raw);
             }
             assert_eq!(
                 grammar.complete(&state),
@@ -5768,26 +5257,16 @@ fn native_tool_text_outside_envelopes() {
                     .expect("json");
                     body.set(
                         "tools",
-                        vec![
-                            Value::object()
-                                .with("type", "function")
-                                .with("function", function),
-                        ],
+                        vec![Value::object().with("type", "function").with("function", function)],
                     );
                     body.set("stream", stream);
-                    body.set(
-                        "tool_choice",
-                        if fixture.required { "required" } else { "auto" },
-                    );
+                    body.set("tool_choice", if fixture.required { "required" } else { "auto" });
                     let backend = FakeBackend::new();
                     {
                         let mut config = backend.config();
                         config.tool_format = fixture.admitted_format;
-                        config.finish_reason = if fixture.complete {
-                            fixture.finish
-                        } else {
-                            FinishReason::Length
-                        };
+                        config.finish_reason =
+                            if fixture.complete { fixture.finish } else { FinishReason::Length };
                         config.pieces = if fragmented {
                             fixture.raw.bytes().map(|byte| vec![byte]).collect()
                         } else {
@@ -5821,11 +5300,7 @@ fn native_tool_text_outside_envelopes() {
                             if kind == "response.output_text.delta" {
                                 deltas += &event.member_str("delta", "");
                             }
-                            let result = if stream {
-                                event.find("response")
-                            } else {
-                                Some(&event)
-                            };
+                            let result = if stream { event.find("response") } else { Some(&event) };
                             let Some(result) = result.filter(|_| {
                                 !stream
                                     || kind == "response.completed"
@@ -5959,10 +5434,7 @@ fn wildcard_tool_types() {
         for byte in call.bytes() {
             state = grammar.advance(&state, byte).expect("advance");
         }
-        assert!(
-            grammar.complete(&state),
-            "the round-trip call is admissible: {format:?}"
-        );
+        assert!(grammar.complete(&state), "the round-trip call is admissible: {format:?}");
         for over_responses in [false, true] {
             let mut body = json::parse_str(
                 r#"{"model":"test-model","messages":[{"role":"user","content":"call record"}],
@@ -5975,11 +5447,7 @@ fn wildcard_tool_types() {
                 .with("parameters", schema.clone());
             body.set(
                 "tools",
-                vec![
-                    Value::object()
-                        .with("type", "function")
-                        .with("function", function),
-                ],
+                vec![Value::object().with("type", "function").with("function", function)],
             );
             let backend = FakeBackend::new();
             backend.set_pieces(&[&call]);
@@ -6045,17 +5513,9 @@ fn validation_errors_name_the_field() {
     let base = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
     for (field, value, message) in [
         ("model", "5", "'model' must be a string"),
-        (
-            "reasoning_effort",
-            r#""bogus""#,
-            "reasoning_effort must be none, minimal",
-        ),
+        ("reasoning_effort", r#""bogus""#, "reasoning_effort must be none, minimal"),
         ("max_tokens", "0", "'max_tokens' must be a positive integer"),
-        (
-            "max_completion_tokens",
-            "0",
-            "'max_completion_tokens' must be a positive integer",
-        ),
+        ("max_completion_tokens", "0", "'max_completion_tokens' must be a positive integer"),
     ] {
         let backend = FakeBackend::new();
         let mut invalid = json::parse_str(base).expect("json");
@@ -6142,11 +5602,7 @@ fn tool_boundary_request_with(
     body.set("stream", stream);
     body.set(
         "reasoning_effort",
-        if initial == InitialOutputState::Content {
-            "none"
-        } else {
-            "low"
-        },
+        if initial == InitialOutputState::Content { "none" } else { "low" },
     );
     let mut response = match api {
         0 => chat(&backend, &body.dump().expect("dump")),
@@ -6159,10 +5615,7 @@ fn tool_boundary_request_with(
                 .items()
                 .iter()
                 .map(|tool| {
-                    tool.find("function")
-                        .expect("function")
-                        .clone()
-                        .with("type", "function")
+                    tool.find("function").expect("function").clone().with("type", "function")
                 })
                 .collect();
             flat.set("tools", tools);
@@ -6195,9 +5648,8 @@ fn tool_boundary_request_with(
         }
         if api == 0 {
             for choice in event.find("choices").map_or(&[][..], |c| c.items()) {
-                let message = choice
-                    .find(if stream { "delta" } else { "message" })
-                    .expect("message");
+                let message =
+                    choice.find(if stream { "delta" } else { "message" }).expect("message");
                 out.content += &message.member_str("content", "");
                 out.reasoning += &message.member_str("reasoning_content", "");
                 if let Some(calls) = message.find("tool_calls") {
@@ -6214,10 +5666,8 @@ fn tool_boundary_request_with(
             continue;
         }
         if !stream {
-            for value in event
-                .find(if api == 1 { "output" } else { "content" })
-                .expect("output")
-                .items()
+            for value in
+                event.find(if api == 1 { "output" } else { "content" }).expect("output").items()
             {
                 match value.member_str("type", "").as_str() {
                     "function_call" => {
@@ -6257,13 +5707,9 @@ fn tool_boundary_request_with(
                     "each output block starts exactly once: {event:?}"
                 );
                 open.insert(index, true);
-                let value = event
-                    .find(if api == 1 { "item" } else { "content_block" })
-                    .expect("block");
-                if matches!(
-                    value.member_str("type", "").as_str(),
-                    "function_call" | "tool_use"
-                ) {
+                let value =
+                    event.find(if api == 1 { "item" } else { "content_block" }).expect("block");
+                if matches!(value.member_str("type", "").as_str(), "function_call" | "tool_use") {
                     assert!(!tools.contains_key(&index), "tool header occurs once");
                     let id = value.member_str("call_id", &value.member_str("id", ""));
                     assert!(!id.is_empty(), "tool header has an ID");
@@ -6273,18 +5719,12 @@ fn tool_boundary_request_with(
                 }
             }
             "response.output_item.done" | "content_block_stop" => {
-                assert!(
-                    open.get(&index) == Some(&true),
-                    "each output block closes exactly once"
-                );
+                assert!(open.get(&index) == Some(&true), "each output block closes exactly once");
                 if api == 1
                     && let Some(&tool) = tools.get(&index)
                 {
                     assert_eq!(
-                        event
-                            .find("item")
-                            .expect("item")
-                            .member_str("arguments", ""),
+                        event.find("item").expect("item").member_str("arguments", ""),
                         out.arguments[tool],
                         "done tool item equals its accumulated deltas"
                     );
@@ -6298,9 +5738,7 @@ fn tool_boundary_request_with(
                 );
                 let delta = event.find("delta").expect("delta");
                 if api == 1 || delta.member_str("type", "") == "input_json_delta" {
-                    let tool = *tools
-                        .get(&index)
-                        .expect("arguments follow their tool header");
+                    let tool = *tools.get(&index).expect("arguments follow their tool header");
                     out.arguments[tool] += &if api == 1 {
                         event.member_str("delta", "")
                     } else {
@@ -6333,33 +5771,21 @@ fn tool_boundary_request_with(
                     "all blocks close before the terminal event"
                 );
                 out.finish = if api == 1 {
-                    event
-                        .find("response")
-                        .expect("response")
-                        .member_str("status", "")
+                    event.find("response").expect("response").member_str("status", "")
                 } else {
-                    event
-                        .find("delta")
-                        .expect("delta")
-                        .member_str("stop_reason", "")
+                    event.find("delta").expect("delta").member_str("stop_reason", "")
                 };
             }
             _ => {}
         }
     }
     for call in &chat_calls {
-        assert!(
-            !call.member_str("id", "").is_empty(),
-            "Chat tools have stable identities"
-        );
+        assert!(!call.member_str("id", "").is_empty(), "Chat tools have stable identities");
         let function = call.find("function").expect("function");
         out.names.push(function.member_str("name", ""));
         out.arguments.push(function.member_str("arguments", ""));
     }
-    assert!(
-        terminal || out.failed,
-        "stream terminates or reports its error"
-    );
+    assert!(terminal || out.failed, "stream terminates or reports its error");
     out
 }
 
@@ -6372,10 +5798,7 @@ fn bytewise(raw: &str) -> Vec<Vec<u8>> {
 }
 
 fn split_at(raw: &str, cut: usize) -> Vec<Vec<u8>> {
-    vec![
-        raw.as_bytes()[..cut].to_vec(),
-        raw.as_bytes()[cut..].to_vec(),
-    ]
+    vec![raw.as_bytes()[..cut].to_vec(), raw.as_bytes()[cut..].to_vec()]
 }
 
 fn is_json(text: &str) -> bool {
@@ -6443,14 +5866,8 @@ fn tool_tag_boundaries() {
                 let raw = format!("{opening}{value}{closing}");
                 let expected = Value::object().with("text", value).dump().expect("dump");
                 for api in 0..3 {
-                    let buffered = request(
-                        &whole(&raw),
-                        format,
-                        api,
-                        false,
-                        Initial::Content,
-                        Finish::Stop,
-                    );
+                    let buffered =
+                        request(&whole(&raw), format, api, false, Initial::Content, Finish::Stop);
                     assert!(
                         !buffered.failed
                             && buffered.arguments == [expected.clone()]
@@ -6464,11 +5881,8 @@ fn tool_tag_boundaries() {
                         if cut <= raw.len() && !raw.is_char_boundary(cut) {
                             continue;
                         }
-                        let pieces = if cut > raw.len() {
-                            bytewise(&raw)
-                        } else {
-                            split_at(&raw, cut)
-                        };
+                        let pieces =
+                            if cut > raw.len() { bytewise(&raw) } else { split_at(&raw, cut) };
                         let streamed =
                             request(&pieces, format, api, true, Initial::Content, Finish::Stop);
                         assert!(
@@ -6502,11 +5916,7 @@ fn tool_tag_boundaries() {
                     } else {
                         format!(
                             "{}Check tags.</think>\n",
-                            if initial == Initial::Auto {
-                                "<think>"
-                            } else {
-                                ""
-                            }
+                            if initial == Initial::Auto { "<think>" } else { "" }
                         )
                     };
                     let raw = format!("{prefix}{call}\n{noop}");
@@ -6547,11 +5957,7 @@ fn tool_tag_boundaries() {
             for api in 0..3 {
                 for enabled in [false, true] {
                     let raw = format!("<think>Check tags.</think>\n{call}");
-                    let initial = if enabled {
-                        Initial::Reasoning
-                    } else {
-                        Initial::Content
-                    };
+                    let initial = if enabled { Initial::Reasoning } else { Initial::Content };
                     for stream in [false, true] {
                         let output =
                             request(&bytewise(&raw), format, api, stream, initial, Finish::Stop);
@@ -6560,11 +5966,7 @@ fn tool_tag_boundaries() {
                                 && output.reasoning.trim()
                                     == if enabled { "Check tags." } else { "" }
                                 && output.content
-                                    == if enabled {
-                                        ""
-                                    } else {
-                                        "<think>Check tags.</think>\n"
-                                    }
+                                    == if enabled { "" } else { "<think>Check tags.</think>\n" }
                                 && output.arguments == [r#"{"text":"value"}"#],
                             "an opening think tag follows the admitted initial phase: \
                              api={api} enabled={enabled} stream={stream} {output:?}"
@@ -6580,14 +5982,8 @@ fn tool_tag_boundaries() {
                         let raw = format!("Check.</think>\n{noop}\n{}", &call[..cut]);
                         let buffered =
                             request(&whole(&raw), format, api, false, Initial::Reasoning, finish);
-                        let streamed = request(
-                            &bytewise(&raw),
-                            format,
-                            api,
-                            true,
-                            Initial::Reasoning,
-                            finish,
-                        );
+                        let streamed =
+                            request(&bytewise(&raw), format, api, true, Initial::Reasoning, finish);
                         assert!(
                             !streamed.failed
                                 && !buffered.failed
@@ -6655,13 +6051,7 @@ fn streaming_quoted_and_malformed_tools() {
                      </｜DSML｜parameter>\n{closing}"
                 )
             };
-            let output = request(
-                &bytewise(&raw),
-                format,
-                api,
-                true,
-                InitialOutputState::Content,
-            );
+            let output = request(&bytewise(&raw), format, api, true, InitialOutputState::Content);
             let expected = Value::object()
                 .with("data", json::parse_str(data).expect("json"))
                 .dump()
@@ -6680,13 +6070,8 @@ fn streaming_quoted_and_malformed_tools() {
                 parameter("later ` in data")
             );
             for stream in [false, true] {
-                let output = request(
-                    &bytewise(&raw),
-                    format,
-                    api,
-                    stream,
-                    InitialOutputState::Content,
-                );
+                let output =
+                    request(&bytewise(&raw), format, api, stream, InitialOutputState::Content);
                 assert!(
                     !output.failed
                         && output.content.trim().is_empty()
@@ -6703,10 +6088,8 @@ fn streaming_quoted_and_malformed_tools() {
             for quote in ["`", "```\n"] {
                 let example = format!("Example: {quote}{call}{quote}\n");
                 for reasoning in [false, true] {
-                    let raw = format!(
-                        "{example}{}{call}",
-                        if reasoning { "</think>\n" } else { "" }
-                    );
+                    let raw =
+                        format!("{example}{}{call}", if reasoning { "</think>\n" } else { "" });
                     let initial = if reasoning {
                         InitialOutputState::Reasoning
                     } else {
@@ -6735,13 +6118,8 @@ fn streaming_quoted_and_malformed_tools() {
                     parameter("value"),
                     parameter(if conflicting { "changed" } else { "value" })
                 );
-                let streamed = request(
-                    &bytewise(&raw),
-                    format,
-                    api,
-                    true,
-                    InitialOutputState::Content,
-                );
+                let streamed =
+                    request(&bytewise(&raw), format, api, true, InitialOutputState::Content);
                 if conflicting {
                     assert!(
                         streamed.failed
@@ -6787,10 +6165,7 @@ fn streaming_stops_at_rejected_parameter() {
                     InitialOutputState::Content,
                     FinishReason::Stop,
                 );
-                assert!(
-                    output.failed,
-                    "a rejected streamed call fails safely: {output:?}"
-                );
+                assert!(output.failed, "a rejected streamed call fails safely: {output:?}");
                 for arguments in &output.arguments {
                     assert!(
                         !arguments.contains("data") && !arguments.contains("later"),
@@ -6825,11 +6200,7 @@ fn deepseek_schema_checked_arguments() {
         // claim.
         (call("unknown", "false", "oops"), false, ""),
         (call("unknown", "false", "[1]"), true, r#"{"unknown":[1]}"#),
-        (
-            call("unknown", "true", "oops"),
-            true,
-            r#"{"unknown":"oops"}"#,
-        ),
+        (call("unknown", "true", "oops"), true, r#"{"unknown":"oops"}"#),
     ] {
         let backend = FakeBackend::new();
         backend.set_pieces(&[&text]);
@@ -6845,14 +6216,8 @@ fn deepseek_schema_checked_arguments() {
             .find("message")
             .expect("message")
             .clone();
-        let calls = message
-            .find("tool_calls")
-            .map_or(0, |calls| calls.items().len());
-        assert_eq!(
-            calls == 1,
-            accepted,
-            "declared DSML parameter types: {text}"
-        );
+        let calls = message.find("tool_calls").map_or(0, |calls| calls.items().len());
+        assert_eq!(calls == 1, accepted, "declared DSML parameter types: {text}");
         if accepted {
             let function = message.find("tool_calls").expect("calls").items()[0]
                 .find("function")
@@ -6940,21 +6305,13 @@ fn incremental_tool_arguments() {
                     let mut pieces = vec![
                         format!(
                             "{}{opening}{}",
-                            if reasoning {
-                                "Check briefly.</think>\n"
-                            } else {
-                                ""
-                            },
+                            if reasoning { "Check briefly.</think>\n" } else { "" },
                             &value[..10]
                         )
                         .into_bytes(),
                     ];
                     // Every byte boundary, UTF-8 and escaped JSON included.
-                    pieces.extend(
-                        format!("{}{closing}", &value[10..])
-                            .bytes()
-                            .map(|b| vec![b]),
-                    );
+                    pieces.extend(format!("{}{closing}", &value[10..]).bytes().map(|b| vec![b]));
                     config.pieces = pieces;
                 }
                 #[derive(Default)]
@@ -7075,10 +6432,7 @@ fn incremental_tool_arguments() {
                         .expect("stream");
                     })
                 };
-                assert!(
-                    backend.wait_for_first_piece(),
-                    "the model reaches the partial call"
-                );
+                assert!(backend.wait_for_first_piece(), "the model reaches the partial call");
                 let live = {
                     let (lock, condition) = &*seen;
                     let guard = lock.lock().expect("seen");
@@ -7097,33 +6451,19 @@ fn incremental_tool_arguments() {
                 writer.join().expect("writer");
                 let seen = seen.0.lock().expect("seen");
                 let label = format!("{format:?} api={api} reasoning={reasoning}");
-                assert!(
-                    live,
-                    "argument bytes arrive before generation completes: {label}"
-                );
-                assert!(
-                    !seen.failed,
-                    "the fragmented tool stream completes: {label}"
-                );
+                assert!(live, "argument bytes arrive before generation completes: {label}");
+                assert!(!seen.failed, "the fragmented tool stream completes: {label}");
                 assert!(
                     seen.headers == 1 && !seen.id.is_empty() && seen.name == "record",
                     "one stable tool header: {label}"
                 );
-                assert!(
-                    seen.fragments > 2,
-                    "arguments arrive incrementally: {label}"
-                );
+                assert!(seen.fragments > 2, "arguments arrive incrementally: {label}");
                 assert_eq!(
-                    json::parse_str(&seen.arguments)
-                        .expect("arguments")
-                        .member_str("text", ""),
+                    json::parse_str(&seen.arguments).expect("arguments").member_str("text", ""),
                     value,
                     "the fragments keep the literal bytes: {label}"
                 );
-                assert!(
-                    seen.content.is_empty(),
-                    "tool markup stays out of the content: {label}"
-                );
+                assert!(seen.content.is_empty(), "tool markup stays out of the content: {label}");
                 // A disconnect while the backend still writes arguments
                 // cancels it, through every serializer.
                 let backend = FakeBackend::new();
@@ -7132,11 +6472,7 @@ fn incremental_tool_arguments() {
                     config.tool_format = Some(format);
                     config.pieces = format!(
                         "{}{opening}{value}{closing}",
-                        if reasoning {
-                            "Check briefly.</think>\n"
-                        } else {
-                            ""
-                        }
+                        if reasoning { "Check briefly.</think>\n" } else { "" }
                     )
                     .bytes()
                     .map(|b| vec![b])
@@ -7155,9 +6491,8 @@ fn incremental_tool_arguments() {
                         }
                         let event = json::parse_str(data).expect("event");
                         for choice in event.find("choices").map_or(&[][..], |c| c.items()) {
-                            disconnected |= choice
-                                .find("delta")
-                                .is_some_and(|d| d.contains("tool_calls"));
+                            disconnected |=
+                                choice.find("delta").is_some_and(|d| d.contains("tool_calls"));
                         }
                         disconnected |= event.member_str("type", "")
                             == "response.function_call_arguments.delta";
@@ -7238,11 +6573,7 @@ fn tool_images_retain_order_and_identity() {
 /// The `logprobs` content entries of a Chat Completions response, buffered
 /// or streamed.
 fn chat_logprob_entries(response: &mut HttpResponse, stream: bool) -> (Vec<Value>, String) {
-    let wire = if stream {
-        drain(response)
-    } else {
-        body_text(response)
-    };
+    let wire = if stream { drain(response) } else { body_text(response) };
     let payloads: Vec<Value> = if stream {
         wire.split("\n\n")
             .filter_map(|chunk| chunk.strip_prefix("data: "))
@@ -7256,13 +6587,7 @@ fn chat_logprob_entries(response: &mut HttpResponse, stream: bool) -> (Vec<Value
     for payload in &payloads {
         for choice in payload.find("choices").expect("choices").items() {
             if let Some(probabilities) = choice.find("logprobs").filter(|v| !v.is_null()) {
-                entries.extend(
-                    probabilities
-                        .find("content")
-                        .expect("content")
-                        .items()
-                        .to_vec(),
-                );
+                entries.extend(probabilities.find("content").expect("content").items().to_vec());
             }
         }
     }
@@ -7273,11 +6598,7 @@ fn decoded(entries: &[(u32, &str, f64)]) -> DecodedLogprobs {
     DecodedLogprobs {
         entries: entries
             .iter()
-            .map(|&(id, token, logprob)| DecodedLogprob {
-                id,
-                token: token.into(),
-                logprob,
-            })
+            .map(|&(id, token, logprob)| DecodedLogprob { id, token: token.into(), logprob })
             .collect(),
     }
 }
@@ -7308,12 +6629,7 @@ fn logprobs() {
             assert_eq!(response.status, 200, "logprobs request accepted");
             let (entries, _) = chat_logprob_entries(&mut response, stream);
             assert_eq!(
-                backend
-                    .observed
-                    .lock()
-                    .expect("observed")
-                    .last_sampling
-                    .logprobs,
+                backend.observed.lock().expect("observed").last_sampling.logprobs,
                 Some(count),
                 "count reaches backend"
             );
@@ -7324,22 +6640,14 @@ fn logprobs() {
                 "selected probability remains independent of alternatives"
             );
             assert_eq!(
-                entries[1]
-                    .find("bytes")
-                    .expect("bytes")
-                    .dump()
-                    .expect("dump"),
+                entries[1].find("bytes").expect("bytes").dump().expect("dump"),
                 "[195,169]",
                 "UTF-8 byte arrays"
             );
             let top = entries[0].find("top_logprobs").expect("top").items();
             assert_eq!(top.len(), (count as usize).min(3), "chat candidate limit");
             if count > 0 {
-                assert_eq!(
-                    top[0].member_str("token", ""),
-                    "A",
-                    "vLLM sampled-first ordering"
-                );
+                assert_eq!(top[0].member_str("token", ""), "A", "vLLM sampled-first ordering");
             }
         }
     }
@@ -7366,10 +6674,7 @@ fn logprobs() {
             )
             .expect("json");
             body.set("stream", stream);
-            body.set(
-                "chat_template_kwargs",
-                Value::object().with("enable_thinking", !tools),
-            );
+            body.set("chat_template_kwargs", Value::object().with("enable_thinking", !tools));
             if tools {
                 body.set(
                     "tools",
@@ -7383,22 +6688,12 @@ fn logprobs() {
             assert_eq!(response.status, 200, "parsed logprob request accepted");
             let (entries, wire) = chat_logprob_entries(&mut response, stream);
             if stream {
-                assert!(
-                    wire.ends_with("data: [DONE]\n\n"),
-                    "logprob stream terminates"
-                );
+                assert!(wire.ends_with("data: [DONE]\n\n"), "logprob stream terminates");
             }
             let tokens: Vec<String> = entries.iter().map(|e| e.member_str("token", "")).collect();
-            assert_eq!(
-                tokens, pieces,
-                "reasoning and tool markers retain their token metadata"
-            );
+            assert_eq!(tokens, pieces, "reasoning and tool markers retain their token metadata");
             assert!(
-                wire.contains(if tools {
-                    "tool_calls"
-                } else {
-                    "reasoning_content"
-                }),
+                wire.contains(if tools { "tool_calls" } else { "reasoning_content" }),
                 "logprobs preserve parser output"
             );
         }
@@ -7454,9 +6749,7 @@ fn chat_usage_reports_reasoning_tokens() {
         );
         assert_eq!(response.status, 200, "Chat completion succeeds");
         let body = json::parse(&response.body).expect("json");
-        let details = body
-            .find("usage")
-            .and_then(|usage| usage.find("completion_tokens_details"));
+        let details = body.find("usage").and_then(|usage| usage.find("completion_tokens_details"));
         assert_eq!(
             details.map(|details| details.member_size("reasoning_tokens", usize::MAX)),
             Some(reasoning),
@@ -7484,22 +6777,8 @@ fn responses_logprobs() {
         fixture(&[b"Hel", b"lo", b""], &[0, 1], Content, false, false, false),
         // Separator-only tokens are hidden; a token spanning the boundary
         // still supplies the score for its visible answer text.
-        fixture(
-            &[b"\r", b"\n", b"answer"],
-            &[2],
-            ContentAfterReasoning,
-            false,
-            false,
-            false,
-        ),
-        fixture(
-            &[b"\nanswer"],
-            &[0],
-            ContentAfterReasoning,
-            false,
-            false,
-            false,
-        ),
+        fixture(&[b"\r", b"\n", b"answer"], &[2], ContentAfterReasoning, false, false, false),
+        fixture(&[b"\nanswer"], &[0], ContentAfterReasoning, false, false, false),
         fixture(
             &[b"\n", call.as_bytes(), b"\n", b"repeat"],
             &[2, 3],
@@ -7535,9 +6814,7 @@ fn responses_logprobs() {
             true,
         ),
         fixture(
-            &[
-                b"<think>", b"repeat", b"</thi", b"nk>", b"\n", b"repeat", b"!",
-            ],
+            &[b"<think>", b"repeat", b"</thi", b"nk>", b"\n", b"repeat", b"!"],
             &[5, 6],
             Reasoning,
             false,
@@ -7545,61 +6822,18 @@ fn responses_logprobs() {
             false,
         ),
         fixture(
-            &[
-                b" \n",
-                b"<thi",
-                b"nk>",
-                b"secret",
-                b"</think>",
-                b"\n",
-                b"answer",
-            ],
+            &[b" \n", b"<thi", b"nk>", b"secret", b"</think>", b"\n", b"answer"],
             &[6],
             Auto,
             false,
             false,
             false,
         ),
-        fixture(
-            &[b"secret</think>answer"],
-            &[0],
-            Reasoning,
-            false,
-            false,
-            false,
-        ),
-        fixture(
-            &[b"A", b"\xc3", b"\xa9", b"Z"],
-            &[0, 1, 2, 3],
-            Content,
-            false,
-            false,
-            false,
-        ),
-        fixture(
-            &[b"\xe2", b"A", b"\xe2"],
-            &[0, 1, 2],
-            Content,
-            false,
-            false,
-            false,
-        ),
-        fixture(
-            &[b"literal <", b"tool_call>", b"text"],
-            &[0, 1, 2],
-            Content,
-            false,
-            false,
-            false,
-        ),
-        fixture(
-            &[b"repeat", b" <", b"not-a-call>"],
-            &[0, 1, 2],
-            Content,
-            true,
-            false,
-            false,
-        ),
+        fixture(&[b"secret</think>answer"], &[0], Reasoning, false, false, false),
+        fixture(&[b"A", b"\xc3", b"\xa9", b"Z"], &[0, 1, 2, 3], Content, false, false, false),
+        fixture(&[b"\xe2", b"A", b"\xe2"], &[0, 1, 2], Content, false, false, false),
+        fixture(&[b"literal <", b"tool_call>", b"text"], &[0, 1, 2], Content, false, false, false),
+        fixture(&[b"repeat", b" <", b"not-a-call>"], &[0, 1, 2], Content, true, false, false),
         fixture(
             &[
                 b"repeat",
@@ -7616,14 +6850,7 @@ fn responses_logprobs() {
             false,
             false,
         ),
-        fixture(
-            &[call.as_bytes(), b"\n", b"repeat"],
-            &[1, 2],
-            Content,
-            true,
-            false,
-            false,
-        ),
+        fixture(&[call.as_bytes(), b"\n", b"repeat"], &[1, 2], Content, true, false, false),
         fixture(
             &[b"repeat", b"</think>\n", call.as_bytes(), b"\n", b"repeat"],
             &[3, 4],
@@ -7661,11 +6888,8 @@ fn responses_logprobs() {
                     let mut config = backend.config();
                     config.initial = Some(fixture.initial);
                     config.pieces = fixture.pieces.clone();
-                    config.finish_reason = if limited {
-                        FinishReason::Length
-                    } else {
-                        FinishReason::Stop
-                    };
+                    config.finish_reason =
+                        if limited { FinishReason::Length } else { FinishReason::Stop };
                     if fixture.tools {
                         config.tool_format = Some(if fixture.deepseek {
                             ToolFormat::DeepSeek
@@ -7727,10 +6951,8 @@ fn responses_logprobs() {
                 };
                 let baseline =
                     json::parse(&respond(&SamplingConfig::default(), false).body).expect("body");
-                let sampling = SamplingConfig {
-                    logprobs: Some(count),
-                    ..SamplingConfig::default()
-                };
+                let sampling =
+                    SamplingConfig { logprobs: Some(count), ..SamplingConfig::default() };
                 let body = json::parse(&respond(&sampling, false).body).expect("body");
                 assert_eq!(
                     visible_text(&body),
@@ -7852,11 +7074,8 @@ fn responses_logprobs() {
 /// reasoning delimiters), byte by byte and in token-like pieces.
 #[test]
 fn gemma4_reasoning_and_tool_calls() {
-    const GEMMA4: ReasoningMarkup = ReasoningMarkup {
-        start: "<|channel>thought\n",
-        end: "<channel|>",
-        model_opens: true,
-    };
+    const GEMMA4: ReasoningMarkup =
+        ReasoningMarkup { start: "<|channel>thought\n", end: "<channel|>", model_opens: true };
     let pieces = [
         "<|channel>",
         "thought\n",
@@ -7894,19 +7113,12 @@ fn gemma4_reasoning_and_tool_calls() {
             let mut response = chat(&backend, &body);
             let case = format!("bytewise {bytewise} stream {stream}");
             assert_eq!(response.status, 200, "{case}");
-            let (mut content, mut reasoning, mut names, mut arguments, mut finish) = (
-                String::new(),
-                String::new(),
-                Vec::new(),
-                String::new(),
-                String::new(),
-            );
+            let (mut content, mut reasoning, mut names, mut arguments, mut finish) =
+                (String::new(), String::new(), Vec::new(), String::new(), String::new());
             let mut null_content = false;
             for event in events(&mut response, stream) {
                 for choice in event.find("choices").expect("choices").items() {
-                    let part = choice
-                        .find(if stream { "delta" } else { "message" })
-                        .expect("part");
+                    let part = choice.find(if stream { "delta" } else { "message" }).expect("part");
                     if !stream {
                         null_content = part.find("content").is_some_and(Value::is_null);
                     }
@@ -7969,11 +7181,8 @@ fn gemma4_reasoning_and_tool_calls() {
 /// echoed closers never reach the client.
 #[test]
 fn gemma4_calls_through_every_api() {
-    const GEMMA4: ReasoningMarkup = ReasoningMarkup {
-        start: "<|channel>thought\n",
-        end: "<channel|>",
-        model_opens: true,
-    };
+    const GEMMA4: ReasoningMarkup =
+        ReasoningMarkup { start: "<|channel>thought\n", end: "<channel|>", model_opens: true };
     let raw = "<|channel>thought\nPlan.<channel|>Recording.\
                <|tool_call>call:record{text:<|\"|>a, \"b\"<|\"|>}<tool_call|></invoke>";
     for api in 0..3 {

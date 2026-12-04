@@ -69,18 +69,12 @@ pub fn content_parts(message: &ChatMessage) -> Value {
     for image in &message.images {
         text(&mut parts, image.offset.min(content.len()));
         let bytes = image.bytes.as_slice();
-        let mut url = Value::object().with(
-            "url",
-            format!("data:{};base64,{}", media_type(bytes), base64(bytes)),
-        );
+        let mut url = Value::object()
+            .with("url", format!("data:{};base64,{}", media_type(bytes), base64(bytes)));
         if image.detail == ImageDetail::Low {
             url.set("detail", "low");
         }
-        parts.push(
-            Value::object()
-                .with("type", "image_url")
-                .with("image_url", url),
-        );
+        parts.push(Value::object().with("type", "image_url").with("image_url", url));
     }
     text(&mut parts, content.len());
     parts
@@ -158,13 +152,8 @@ pub fn chat_body(model: &str, request: &ChatRequest, with_effort: bool) -> Strin
                 if !tool.description.is_empty() {
                     function.set("description", tool.description.as_str());
                 }
-                function.set(
-                    "parameters",
-                    parse_or(&tool.parameters_json, Value::object()),
-                );
-                definition = Value::object()
-                    .with("type", "function")
-                    .with("function", function);
+                function.set("parameters", parse_or(&tool.parameters_json, Value::object()));
+                definition = Value::object().with("type", "function").with("function", function);
             }
             // "strict" is Gufo's to enforce (the host grammar over the
             // returned logits); Loom's chat parser refuses strict=true
@@ -186,10 +175,7 @@ pub fn chat_body(model: &str, request: &ChatRequest, with_effort: bool) -> Strin
         // "auto" and "none", so the prompt is rendered with the default.
     }
     if let Some(enabled) = request.reasoning.enabled {
-        body.set(
-            "chat_template_kwargs",
-            Value::object().with("enable_thinking", enabled),
-        );
+        body.set("chat_template_kwargs", Value::object().with("enable_thinking", enabled));
     }
     if with_effort
         && let Some(effort) = request.reasoning.effort
@@ -244,10 +230,7 @@ pub fn tool_markup(calls_json: &str) -> String {
         let arguments = function.member_str("arguments", "");
         let block = Value::object()
             .with("name", function.member_str("name", ""))
-            .with(
-                "arguments",
-                parse_or(&arguments, Value::from(arguments.as_str())),
-            );
+            .with("arguments", parse_or(&arguments, Value::from(arguments.as_str())));
         markup.push_str("<tool_call>\n");
         markup.push_str(&block.dump().unwrap_or_default());
         markup.push_str("\n</tool_call>");
@@ -281,24 +264,13 @@ mod tests {
                     id: "c1".into(),
                     name: "f".into(),
                     arguments: vec![
-                        ToolArgument {
-                            name: "a".into(),
-                            value: "x".into(),
-                            is_string: true,
-                        },
-                        ToolArgument {
-                            name: "n".into(),
-                            value: "3".into(),
-                            is_string: false,
-                        },
+                        ToolArgument { name: "a".into(), value: "x".into(), is_string: true },
+                        ToolArgument { name: "n".into(), value: "3".into(), is_string: false },
                     ],
                 }],
                 ..ChatMessage::new(ChatRole::Assistant, "")
             },
-            ChatMessage {
-                tool_call_id: "c1".into(),
-                ..ChatMessage::new(ChatRole::Tool, "ok")
-            },
+            ChatMessage { tool_call_id: "c1".into(), ..ChatMessage::new(ChatRole::Tool, "ok") },
         ]);
         request.tools.push(ChatTool {
             name: "f".into(),

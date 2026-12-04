@@ -66,18 +66,12 @@ fn rows_before_the_budget_do_not_depend_on_the_chain() {
     let words = mask_words as usize;
     let mut lists = stream.alloc::<u32>((CHAIN * BUDGET) as usize).unwrap();
     let mut counts = stream.alloc::<u32>(CHAIN as usize).unwrap();
-    let mut partials = stream
-        .alloc::<f32>((CHAIN * HEADS * SPLITS * (DIM + 2)) as usize)
-        .unwrap();
+    let mut partials = stream.alloc::<f32>((CHAIN * HEADS * SPLITS * (DIM + 2)) as usize).unwrap();
     let mut out = stream.alloc::<f32>(q_count).unwrap();
     // One position buffer per launch width: the contract bounds the start
     // by the rows the launch attends.
-    let mut alone_pos = stream
-        .alloc_indices_with(1, IndexSpec::below(n_kv))
-        .unwrap();
-    let mut chain_pos = stream
-        .alloc_indices_with(1, IndexSpec::below(n_kv - CHAIN + 1))
-        .unwrap();
+    let mut alone_pos = stream.alloc_indices_with(1, IndexSpec::below(n_kv)).unwrap();
+    let mut chain_pos = stream.alloc_indices_with(1, IndexSpec::below(n_kv - CHAIN + 1)).unwrap();
     let mut state = seed ^ 0x7777_7777;
     let mut walk_differs = 0;
     for first in FIRST..TOP_K {
@@ -103,11 +97,7 @@ fn rows_before_the_budget_do_not_depend_on_the_chain() {
         }
         let mask = upload(&stream, &mask);
         let mut launch = |row: u32, rows: u32, masked: bool, dense_extent: u32| {
-            let position = if rows == 1 {
-                &mut alone_pos
-            } else {
-                &mut chain_pos
-            };
+            let position = if rows == 1 { &mut alone_pos } else { &mut chain_pos };
             stream.upload_indices(&[first + row], position).unwrap();
             let at = row as usize * Q_WIDTH;
             k::attention_split(
@@ -158,8 +148,5 @@ fn rows_before_the_budget_do_not_depend_on_the_chain() {
     }
     // Rows with an incomplete tail block before the budget take another tile
     // partition on the mask walk; the check must be able to see that.
-    assert!(
-        walk_differs > 0,
-        "the budget check cannot tell the routes apart"
-    );
+    assert!(walk_differs > 0, "the budget check cannot tell the routes apart");
 }

@@ -119,12 +119,7 @@ pub trait StateBackend: Send + Sync + 'static {
 pub enum PageFixup<'a, R> {
     /// Copies page `source_page` of `source` (a scratch alias of the shared
     /// page) to page `page` of `destination`.
-    Copy {
-        destination: &'a R,
-        page: usize,
-        source: &'a R,
-        source_page: usize,
-    },
+    Copy { destination: &'a R, page: usize, source: &'a R, source_page: usize },
     /// Zeroes page `page` of `destination`.
     Clear { destination: &'a R, page: usize },
 }

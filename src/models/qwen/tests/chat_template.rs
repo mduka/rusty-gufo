@@ -27,10 +27,7 @@ const GOLDENS: &str = include_str!("../../../../tests/fixtures/chat_template_hf_
 const REFERENCE_TEMPLATE: &str = include_str!("../reference/chat_template.jinja");
 
 fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn message(role: ChatRole, content: &str) -> ChatMessage {
@@ -38,10 +35,7 @@ fn message(role: ChatRole, content: &str) -> ChatMessage {
 }
 
 fn with_thought(role: ChatRole, content: &str, thought: &str) -> ChatMessage {
-    ChatMessage {
-        thought: thought.into(),
-        ..message(role, content)
-    }
+    ChatMessage { thought: thought.into(), ..message(role, content) }
 }
 
 fn render_text(messages: &[ChatMessage], options: &ChatTemplateOptions) -> String {
@@ -49,10 +43,7 @@ fn render_text(messages: &[ChatMessage], options: &ChatTemplateOptions) -> Strin
 }
 
 fn no_thinking() -> ChatTemplateOptions {
-    ChatTemplateOptions {
-        enable_thinking: false,
-        ..ChatTemplateOptions::default()
-    }
+    ChatTemplateOptions { enable_thinking: false, ..ChatTemplateOptions::default() }
 }
 
 /// A GGUF with string (type 8) and string-array (type 9) metadata.
@@ -124,11 +115,7 @@ fn thinking_framing() {
 fn historical_thinking_does_not_enable_new_thinking() {
     let messages = [
         message(ChatRole::User, "Name one color."),
-        with_thought(
-            ChatRole::Assistant,
-            "Red",
-            "I should answer with one color.",
-        ),
+        with_thought(ChatRole::Assistant, "Red", "I should answer with one color."),
         message(ChatRole::User, "Name another."),
     ];
     assert_eq!(
@@ -146,11 +133,7 @@ fn reasoning_effort_and_preservation() {
         message(ChatRole::System, "System rules."),
         message(ChatRole::Developer, "Developer rules."),
         message(ChatRole::User, "First question."),
-        with_thought(
-            ChatRole::Assistant,
-            "First answer.",
-            "Old private reasoning.",
-        ),
+        with_thought(ChatRole::Assistant, "First answer.", "Old private reasoning."),
         message(ChatRole::User, "Second question."),
     ];
     let options = ChatTemplateOptions {
@@ -169,10 +152,7 @@ fn reasoning_effort_and_preservation() {
 #[test]
 fn bounded_output_limit() {
     let messages = [message(ChatRole::User, &"A".repeat(2000))];
-    let options = ChatTemplateOptions {
-        max_output_bytes: 100,
-        ..ChatTemplateOptions::default()
-    };
+    let options = ChatTemplateOptions { max_output_bytes: 100, ..ChatTemplateOptions::default() };
     let error = render(&messages, &[], &options).unwrap_err();
     assert!(error.contains("exceeds maximum bound"), "{error}");
 }
@@ -181,25 +161,14 @@ fn bounded_output_limit() {
 fn rendered_prompt_bound_follows_the_context() {
     use gufo_qwen::chat_template::rendered_prompt_bound_bytes;
     const MIB: usize = 1 << 20;
-    assert_eq!(
-        rendered_prompt_bound_bytes(0),
-        MIB,
-        "zero context keeps 1 MiB"
-    );
-    assert_eq!(
-        rendered_prompt_bound_bytes(4096),
-        MIB,
-        "small contexts keep the floor"
-    );
+    assert_eq!(rendered_prompt_bound_bytes(0), MIB, "zero context keeps 1 MiB");
+    assert_eq!(rendered_prompt_bound_bytes(4096), MIB, "small contexts keep the floor");
     assert_eq!(rendered_prompt_bound_bytes(262_144), 262_144 * 128);
     assert_eq!(rendered_prompt_bound_bytes(409_600), 409_600 * 128);
     // Gufo #285: about 1.05 MB rendered, far below a 262,144-token context.
     let messages = [message(ChatRole::User, &"a".repeat(1_100_000))];
     let mut options = ChatTemplateOptions::default();
-    assert!(
-        render(&messages, &[], &options).is_err(),
-        "the 1 MiB default refuses"
-    );
+    assert!(render(&messages, &[], &options).is_err(), "the 1 MiB default refuses");
     options.max_output_bytes = rendered_prompt_bound_bytes(262_144);
     assert!(
         render(&messages, &[], &options).is_ok(),
@@ -209,14 +178,9 @@ fn rendered_prompt_bound_follows_the_context() {
 
 #[test]
 fn gguf_template_extraction() {
-    let reference = REFERENCE_TEMPLATE
-        .strip_suffix('\n')
-        .unwrap_or(REFERENCE_TEMPLATE);
+    let reference = REFERENCE_TEMPLATE.strip_suffix('\n').unwrap_or(REFERENCE_TEMPLATE);
     let bytes = gguf_image(
-        &[
-            ("general.name", b"Qwen3.8-27B"),
-            ("tokenizer.chat_template", reference.as_bytes()),
-        ],
+        &[("general.name", b"Qwen3.8-27B"), ("tokenizer.chat_template", reference.as_bytes())],
         &[],
     );
     let gguf = Gguf::parse(&bytes).unwrap();
@@ -285,11 +249,7 @@ fn base() -> Vec<ChatMessage> {
 fn history() -> Vec<ChatMessage> {
     vec![
         message(ChatRole::User, "Name one color."),
-        with_thought(
-            ChatRole::Assistant,
-            "Red",
-            "I should answer with one color.",
-        ),
+        with_thought(ChatRole::Assistant, "Red", "I should answer with one color."),
         message(ChatRole::User, "Name another."),
     ]
 }
@@ -318,11 +278,7 @@ fn weather_call(id: &str) -> ToolCall {
 }
 
 fn image_part(offset: usize) -> ImagePart {
-    ImagePart {
-        offset,
-        bytes: Arc::new(vec![0]),
-        detail: Default::default(),
-    }
+    ImagePart { offset, bytes: Arc::new(vec![0]), detail: Default::default() }
 }
 
 #[test]
@@ -351,18 +307,12 @@ fn hugging_face_rendered_goldens() {
         (ReasoningEffort::XHigh, QwenReasoningEffort::XHigh),
     ] {
         let resolved = resolve_options(
-            &ReasoningOptions {
-                effort: Some(effort),
-                ..ReasoningOptions::default()
-            },
+            &ReasoningOptions { effort: Some(effort), ..ReasoningOptions::default() },
             false,
         );
         options.reasoning_effort = expected;
         assert!(resolved.enable_thinking && resolved.preserve_thinking);
-        assert_eq!(
-            render(&base(), &[], &resolved),
-            render(&base(), &[], &options)
-        );
+        assert_eq!(render(&base(), &[], &resolved), render(&base(), &[], &options));
     }
     check_golden(
         &base(),
@@ -388,19 +338,9 @@ fn hugging_face_rendered_goldens() {
 
     let tools = [weather_tool("Get weather")];
     let mut system_tools = vec![message(ChatRole::System, "Be concise."), base().remove(0)];
-    check_golden(
-        &system_tools,
-        &tools,
-        &ChatTemplateOptions::default(),
-        "system_tools",
-    );
+    check_golden(&system_tools, &tools, &ChatTemplateOptions::default(), "system_tools");
     system_tools.insert(1, message(ChatRole::Developer, "Use metric units."));
-    check_golden(
-        &system_tools,
-        &tools,
-        &ChatTemplateOptions::default(),
-        "developer_tools",
-    );
+    check_golden(&system_tools, &tools, &ChatTemplateOptions::default(), "developer_tools");
 
     let mut vision = vec![
         message(ChatRole::User, "\u{2003} before  after \u{a0}"),
@@ -427,11 +367,7 @@ fn hugging_face_rendered_goldens() {
         ..ChatTemplateOptions::default()
     };
     check_golden(
-        &[
-            base().remove(0),
-            call,
-            message(ChatRole::User, "<tool_response>21 C</tool_response>"),
-        ],
+        &[base().remove(0), call, message(ChatRole::User, "<tool_response>21 C</tool_response>")],
         &[],
         &options,
         "tool_loop_preserve",
@@ -447,45 +383,26 @@ fn hugging_face_rendered_goldens() {
             message(role, "Late instructions"),
             h[2].clone(),
         ];
-        let leading = [
-            late[0].clone(),
-            late[3].clone(),
-            late[1].clone(),
-            late[2].clone(),
-            late[4].clone(),
-        ];
+        let leading =
+            [late[0].clone(), late[3].clone(), late[1].clone(), late[2].clone(), late[4].clone()];
         let rendered = render(&late, &tools, &options).unwrap();
         assert_eq!(rendered, render(&leading, &tools, &options).unwrap());
         assert!(
-            rendered
-                .text
-                .contains("Be concise.\nLate instructions<|im_end|>"),
+            rendered.text.contains("Be concise.\nLate instructions<|im_end|>"),
             "{}",
             rendered.text
         );
     }
-    for role in [
-        ChatRole::System,
-        ChatRole::Developer,
-        ChatRole::Assistant,
-        ChatRole::Tool,
-    ] {
+    for role in [ChatRole::System, ChatRole::Developer, ChatRole::Assistant, ChatRole::Tool] {
         assert_eq!(
-            render(
-                &[message(role, "No user query")],
-                &[],
-                &ChatTemplateOptions::default()
-            )
-            .unwrap_err(),
+            render(&[message(role, "No user query")], &[], &ChatTemplateOptions::default())
+                .unwrap_err(),
             "No user query found in messages."
         );
     }
     assert!(
         render(
-            &[message(
-                ChatRole::User,
-                "<tool_response>result</tool_response>"
-            )],
+            &[message(ChatRole::User, "<tool_response>result</tool_response>")],
             &[],
             &ChatTemplateOptions::default()
         )
@@ -506,9 +423,8 @@ fn byte_level(byte: u8) -> char {
 
 /// Single-byte tokens plus the four framing tokens.
 fn byte_tokenizer() -> QwenTokenizer {
-    let mut tokens: Vec<Vec<u8>> = (0..=255u8)
-        .map(|b| byte_level(b).to_string().into_bytes())
-        .collect();
+    let mut tokens: Vec<Vec<u8>> =
+        (0..=255u8).map(|b| byte_level(b).to_string().into_bytes()).collect();
     for special in ["<|im_start|>", "<|im_end|>", "<think>", "</think>"] {
         tokens.push(special.as_bytes().to_vec());
     }
@@ -520,13 +436,9 @@ fn byte_tokenizer() -> QwenTokenizer {
 fn render_and_tokenize_round_trips() {
     let tokenizer = byte_tokenizer();
 
-    let ids = render_and_tokenize(
-        &tokenizer,
-        &[message(ChatRole::User, "Hello")],
-        &[],
-        &no_thinking(),
-    )
-    .unwrap();
+    let ids =
+        render_and_tokenize(&tokenizer, &[message(ChatRole::User, "Hello")], &[], &no_thinking())
+            .unwrap();
     assert_eq!(ids[0], 256, "<|im_start|> is one added token");
     assert_eq!(
         tokenizer.decode(&ids),
@@ -549,9 +461,8 @@ fn render_and_tokenize_round_trips() {
 #[test]
 fn empty_reasoning_replay_changes_the_thinking_suffix_tokens() {
     let newline = byte_level(b'\n').to_string();
-    let mut tokens: Vec<Vec<u8>> = (0..=255u8)
-        .map(|b| byte_level(b).to_string().into_bytes())
-        .collect();
+    let mut tokens: Vec<Vec<u8>> =
+        (0..=255u8).map(|b| byte_level(b).to_string().into_bytes()).collect();
     for special in ["<|im_start|>", "<|im_end|>", "<think>", "</think>"] {
         tokens.push(special.as_bytes().to_vec());
     }
@@ -560,23 +471,16 @@ fn empty_reasoning_replay_changes_the_thinking_suffix_tokens() {
         &[],
         &[
             ("tokenizer.ggml.tokens", tokens),
-            (
-                "tokenizer.ggml.merges",
-                vec![format!("{newline} {newline}").into_bytes()],
-            ),
+            ("tokenizer.ggml.merges", vec![format!("{newline} {newline}").into_bytes()]),
         ],
     );
     let tokenizer = QwenTokenizer::from_gguf(&Gguf::parse(&bytes).unwrap()).unwrap();
     let options = ChatTemplateOptions::default();
     assert!(options.enable_thinking && options.preserve_thinking);
 
-    let prompt = render_and_tokenize(
-        &tokenizer,
-        &[message(ChatRole::User, "Hello")],
-        &[],
-        &options,
-    )
-    .unwrap();
+    let prompt =
+        render_and_tokenize(&tokenizer, &[message(ChatRole::User, "Hello")], &[], &options)
+            .unwrap();
     let suffix = tokenizer.encode(chat_template::generation_prompt(true));
     assert!(
         prompt.len() > suffix.len() && prompt.ends_with(&suffix),
@@ -593,10 +497,7 @@ fn empty_reasoning_replay_changes_the_thinking_suffix_tokens() {
     let stable = &prompt[..prompt.len() - suffix.len()];
 
     let dropped = next_turn("");
-    assert!(
-        !dropped.starts_with(&prompt),
-        "empty reasoning replay merges the suffix newline"
-    );
+    assert!(!dropped.starts_with(&prompt), "empty reasoning replay merges the suffix newline");
     assert!(
         dropped.starts_with(stable),
         "the prompt before the generation suffix survives empty reasoning"
@@ -626,9 +527,7 @@ fn png(shade: u8, width: u32, height: u32) -> Arc<Vec<u8>> {
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().unwrap();
-        writer
-            .write_image_data(&vec![shade; width as usize * height as usize * 3])
-            .unwrap();
+        writer.write_image_data(&vec![shade; width as usize * height as usize * 3]).unwrap();
     }
     Arc::new(bytes)
 }
@@ -638,33 +537,20 @@ fn png(shade: u8, width: u32, height: u32) -> Arc<Vec<u8>> {
 /// bound (`TestDetailPrompts`).
 #[test]
 fn low_detail_prompts_bound_large_images() {
-    let mut tokens: Vec<Vec<u8>> = (0..=255u8)
-        .map(|b| byte_level(b).to_string().into_bytes())
-        .collect();
-    for special in [
-        "<|im_start|>",
-        "<|im_end|>",
-        "<think>",
-        "</think>",
-        "<|vision_start|>",
-        "<|vision_end|>",
-    ] {
+    let mut tokens: Vec<Vec<u8>> =
+        (0..=255u8).map(|b| byte_level(b).to_string().into_bytes()).collect();
+    for special in
+        ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|vision_start|>", "<|vision_end|>"]
+    {
         tokens.push(special.as_bytes().to_vec());
     }
     let bytes = gguf_image(&[], &[("tokenizer.ggml.tokens", tokens)]);
     let tokenizer = QwenTokenizer::from_gguf(&Gguf::parse(&bytes).unwrap()).unwrap();
-    let options = ChatTemplateOptions {
-        enable_thinking: false,
-        ..ChatTemplateOptions::default()
-    };
+    let options = ChatTemplateOptions { enable_thinking: false, ..ChatTemplateOptions::default() };
     let cache = vision::ImageCache::default();
     let prepare = |image: &Arc<Vec<u8>>, detail, cache| {
         let mut user = message(ChatRole::User, "look");
-        user.images.push(ImagePart {
-            offset: 4,
-            bytes: Arc::clone(image),
-            detail,
-        });
+        user.images.push(ImagePart { offset: 4, bytes: Arc::clone(image), detail });
         vision::prepare(&tokenizer, &[user], &[], &options, "encoder", 8192, cache).unwrap()
     };
     let large = png(7, 1024, 768);
@@ -674,10 +560,7 @@ fn low_detail_prompts_bound_large_images() {
     assert_eq!(prepare(&large, ImageDetail::Auto, None), automatic);
     let (low_grid, auto_grid) = (low.images[0].grid, automatic.images[0].grid);
     assert_ne!(low_grid, auto_grid);
-    assert!(
-        low_grid.height <= 16 && low_grid.width <= 16,
-        "{low_grid:?}"
-    );
+    assert!(low_grid.height <= 16 && low_grid.width <= 16, "{low_grid:?}");
     assert!(low.tokens.len() < automatic.tokens.len());
     assert_ne!(low.cache_identity, automatic.cache_identity);
     // Images below the low limit resize the same for both details, so their
@@ -695,17 +578,11 @@ fn low_detail_prompts_bound_large_images() {
 /// next user turn in every thinking mode (`TestToolReasoningCheckpoint`).
 #[test]
 fn tool_reasoning_checkpoint_survives_the_next_user_turn() {
-    let mut tokens: Vec<Vec<u8>> = (0..=255u8)
-        .map(|b| byte_level(b).to_string().into_bytes())
-        .collect();
-    for special in [
-        "<|im_start|>",
-        "<|im_end|>",
-        "<think>",
-        "</think>",
-        "<|vision_start|>",
-        "<|vision_end|>",
-    ] {
+    let mut tokens: Vec<Vec<u8>> =
+        (0..=255u8).map(|b| byte_level(b).to_string().into_bytes()).collect();
+    for special in
+        ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|vision_start|>", "<|vision_end|>"]
+    {
         tokens.push(special.as_bytes().to_vec());
     }
     let bytes = gguf_image(&[], &[("tokenizer.ggml.tokens", tokens)]);
@@ -728,11 +605,8 @@ fn tool_reasoning_checkpoint_survives_the_next_user_turn() {
                         name: "read_fixture".into(),
                         arguments: Vec::new(),
                     });
-                    let mut messages = vec![
-                        user,
-                        assistant,
-                        message(ChatRole::Tool, "The fixture is ready."),
-                    ];
+                    let mut messages =
+                        vec![user, assistant, message(ChatRole::Tool, "The fixture is ready.")];
                     let options = ChatTemplateOptions {
                         enable_thinking: thinking,
                         preserve_thinking: preserve,
@@ -789,13 +663,8 @@ fn prepared_prompts_mark_the_stable_prefix() {
         reasoning,
         ..ChatRequest::new(vec![message(ChatRole::User, "Hi")])
     };
-    let no_thinking = ReasoningOptions {
-        enabled: Some(false),
-        ..ReasoningOptions::default()
-    };
-    let suffix = tokenizer
-        .encode(chat_template::generation_prompt(false))
-        .len();
+    let no_thinking = ReasoningOptions { enabled: Some(false), ..ReasoningOptions::default() };
+    let suffix = tokenizer.encode(chat_template::generation_prompt(false)).len();
     // With retained reasoning and no tools too: the next turn may replay
     // the assistant differently.
     for prepared in [
@@ -803,21 +672,14 @@ fn prepared_prompts_mark_the_stable_prefix() {
         prepare_prompt(
             &tokenizer,
             &request(
-                ReasoningOptions {
-                    preserve_thinking: Some(false),
-                    ..no_thinking
-                },
+                ReasoningOptions { preserve_thinking: Some(false), ..no_thinking },
                 Vec::new(),
             ),
             4096,
         )
         .unwrap(),
-        prepare_prompt(
-            &tokenizer,
-            &request(no_thinking, vec![weather_tool("Get weather")]),
-            4096,
-        )
-        .unwrap(),
+        prepare_prompt(&tokenizer, &request(no_thinking, vec![weather_tool("Get weather")]), 4096)
+            .unwrap(),
     ] {
         assert_eq!(prepared.cache_prefix_tokens, prepared.tokens.len() - suffix);
     }
@@ -833,16 +695,12 @@ fn prepared_prompts_mark_the_stable_prefix() {
     let mut image = request(no_thinking, Vec::new());
     image.messages[0].images.push(image_part(0));
     assert_eq!(
-        prepare_prompt(&tokenizer, &image, 4096)
-            .unwrap_err()
-            .message(),
+        prepare_prompt(&tokenizer, &image, 4096).unwrap_err().message(),
         "image input requires the model's matching mmproj"
     );
     image.messages[0].images[0].offset = 5;
     assert_eq!(
-        prepare_prompt(&tokenizer, &image, 4096)
-            .unwrap_err()
-            .message(),
+        prepare_prompt(&tokenizer, &image, 4096).unwrap_err().message(),
         "invalid user or tool image content"
     );
 }
@@ -851,10 +709,7 @@ fn prepared_prompts_mark_the_stable_prefix() {
 fn chat_corpus_conformance() {
     let generation = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     assert_eq!(
-        render_text(
-            &[message(ChatRole::User, "Hello, Strix Halo!")],
-            &no_thinking()
-        ),
+        render_text(&[message(ChatRole::User, "Hello, Strix Halo!")], &no_thinking()),
         format!("<|im_start|>user\nHello, Strix Halo!<|im_end|>\n{generation}")
     );
     assert_eq!(
@@ -919,10 +774,7 @@ fn tool_replay_preserves_generated_prefix() {
         ..ChatTemplateOptions::default()
     };
     assert_eq!(
-        render_text(
-            &[message(ChatRole::User, "Read the file."), assistant],
-            &options
-        ),
+        render_text(&[message(ChatRole::User, "Read the file."), assistant], &options),
         "<|im_start|>user\nRead the file.<|im_end|>\n<|im_start|>assistant\n\
          <think>\nI should read the requested file.\n</think>\n\n\
          <tool_call>\n<function=read>\n<parameter=path>\n/etc/hostname\n</parameter>\n\
@@ -938,10 +790,7 @@ fn image_offsets_off_a_character_boundary_are_rejected() {
         render(&[split], &[], &ChatTemplateOptions::default()).unwrap_err(),
         "invalid user or tool image content"
     );
-    assert_eq!(
-        chat_template::generation_prompt(true),
-        "<|im_start|>assistant\n<think>\n"
-    );
+    assert_eq!(chat_template::generation_prompt(true), "<|im_start|>assistant\n<think>\n");
 }
 
 #[cfg(feature = "models")]
@@ -951,14 +800,12 @@ mod hugging_face_tokens {
     use super::*;
 
     fn model() -> PathBuf {
-        std::env::var_os("GUFO_QWEN27B_MODEL")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").unwrap()).join(
-                    ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
+        std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join(
+                ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
                      ce331efc48d5722b4b8041f72793e530eae18d9b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-                )
-            })
+            )
+        })
     }
 
     fn token_sha256(ids: &[u32]) -> String {
@@ -976,11 +823,7 @@ mod hugging_face_tokens {
         check_golden(messages, tools, options, name);
         let ids = render_and_tokenize(tokenizer, messages, tools, options).unwrap();
         let expected = golden(name);
-        assert_eq!(
-            ids.len() as u64,
-            expected["token_count"].as_u64().unwrap(),
-            "{name}"
-        );
+        assert_eq!(ids.len() as u64, expected["token_count"].as_u64().unwrap(), "{name}");
         assert_eq!(
             token_sha256(&ids),
             expected["token_ids_le_u32_sha256"].as_str().unwrap(),
@@ -1002,11 +845,7 @@ mod hugging_face_tokens {
         for example in fixture["qwen"]["tokenization"].as_array().unwrap() {
             let ids = tokenizer.encode(example["text"].as_str().unwrap());
             let name = example["name"].as_str().unwrap();
-            assert_eq!(
-                ids.len() as u64,
-                example["token_count"].as_u64().unwrap(),
-                "{name}"
-            );
+            assert_eq!(ids.len() as u64, example["token_count"].as_u64().unwrap(), "{name}");
             assert_eq!(
                 token_sha256(&ids),
                 example["token_ids_le_u32_sha256"].as_str().unwrap(),
@@ -1015,13 +854,7 @@ mod hugging_face_tokens {
         }
 
         let tools = [weather_tool("Get weather")];
-        check(
-            &tokenizer,
-            &base(),
-            &[],
-            &ChatTemplateOptions::default(),
-            "thinking_xhigh",
-        );
+        check(&tokenizer, &base(), &[], &ChatTemplateOptions::default(), "thinking_xhigh");
         let mut options = no_thinking();
         check(&tokenizer, &base(), &[], &options, "chat");
         options.enable_thinking = true;
@@ -1042,33 +875,21 @@ mod hugging_face_tokens {
         let defaults = ChatTemplateOptions::default();
         check(&tokenizer, &system_tools, &tools, &defaults, "system_tools");
         system_tools.insert(1, message(ChatRole::Developer, "Use metric units."));
-        check(
-            &tokenizer,
-            &system_tools,
-            &tools,
-            &defaults,
-            "developer_tools",
-        );
+        check(&tokenizer, &system_tools, &tools, &defaults, "developer_tools");
     }
 }
 
 /// Single-byte tokens plus `specials`, numbered from 256.
 fn special_tokenizer(specials: &[&str]) -> QwenTokenizer {
-    let mut tokens: Vec<Vec<u8>> = (0..=255u8)
-        .map(|b| byte_level(b).to_string().into_bytes())
-        .collect();
+    let mut tokens: Vec<Vec<u8>> =
+        (0..=255u8).map(|b| byte_level(b).to_string().into_bytes()).collect();
     tokens.extend(specials.iter().map(|special| special.as_bytes().to_vec()));
     let bytes = gguf_image(&[], &[("tokenizer.ggml.tokens", tokens)]);
     QwenTokenizer::from_gguf(&Gguf::parse(&bytes).unwrap()).unwrap()
 }
 
-const CONTENT_SPECIALS: [&str; 5] = [
-    "<|im_start|>",
-    "<|im_end|>",
-    "<think>",
-    "</think>",
-    "<|endoftext|>",
-];
+const CONTENT_SPECIALS: [&str; 5] =
+    ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|endoftext|>"];
 
 /// Message text is text: a client that spells a vocabulary token does not
 /// inject that control token, which would end a turn in the middle of the
@@ -1079,27 +900,18 @@ fn content_spelling_a_token_is_not_parsed_as_one() {
     let tokenizer = special_tokenizer(&CONTENT_SPECIALS);
     let text = "the vocabulary token `<|endoftext|>` is written here as prose, and the \
                 thinking phase ends with `</think>`";
-    let ids = render_and_tokenize(
-        &tokenizer,
-        &[message(ChatRole::User, text)],
-        &[],
-        &no_thinking(),
-    )
-    .unwrap();
+    let ids =
+        render_and_tokenize(&tokenizer, &[message(ChatRole::User, text)], &[], &no_thinking())
+            .unwrap();
     // The template never writes this token: only message text could.
     let injected = tokenizer.special("<|endoftext|>").unwrap();
-    assert!(
-        !ids.contains(&injected),
-        "content spelling a control token does not inject it"
-    );
+    assert!(!ids.contains(&injected), "content spelling a control token does not inject it");
     assert!(
         ids.contains(&tokenizer.special("<|im_start|>").unwrap()),
         "template framing still tokenizes as control tokens"
     );
     assert!(
-        String::from_utf8(tokenizer.decode(&ids))
-            .unwrap()
-            .contains(text),
+        String::from_utf8(tokenizer.decode(&ids)).unwrap().contains(text),
         "the literal characters of the message reach the model"
     );
 }
@@ -1110,10 +922,7 @@ fn content_spelling_a_token_is_not_parsed_as_one() {
 fn tool_replay_arguments_are_content() {
     let tokenizer =
         special_tokenizer(&["<|im_start|>", "<|im_end|>", "<tool_call>", "</tool_call>"]);
-    let options = ChatTemplateOptions {
-        add_generation_prompt: false,
-        ..no_thinking()
-    };
+    let options = ChatTemplateOptions { add_generation_prompt: false, ..no_thinking() };
     for is_string in [true, false] {
         let value = if is_string {
             "EOS = \"<|im_end|>\""
@@ -1140,13 +949,7 @@ fn tool_replay_arguments_are_content() {
         let argument = text.find(value).unwrap();
         let result = argument + value.len() + text[argument + value.len()..].find(value).unwrap();
         let encode = |begin: usize| {
-            encode_rendered(
-                &tokenizer,
-                text,
-                begin,
-                begin + value.len(),
-                &rendered.content_spans,
-            )
+            encode_rendered(&tokenizer, text, begin, begin + value.len(), &rendered.content_spans)
         };
         assert_eq!(encode(argument), encode(result), "{value}");
         assert_eq!(
@@ -1185,23 +988,16 @@ fn vision_preparation_reads_content_as_text() {
     let messages = [message(ChatRole::User, text)];
     let injected = tokenizer.special("<|endoftext|>").unwrap();
     let direct = render_and_tokenize(&tokenizer, &messages, &[], &no_thinking()).unwrap();
-    assert!(
-        !direct.contains(&injected),
-        "the template path injects nothing"
-    );
+    assert!(!direct.contains(&injected), "the template path injects nothing");
     let prepared =
         vision::prepare(&tokenizer, &messages, &[], &no_thinking(), "", 512, None).unwrap();
     assert_eq!(prepared.tokens, direct, "both entry points agree");
     assert!(
-        String::from_utf8(tokenizer.decode(&prepared.tokens))
-            .unwrap()
-            .contains(text),
+        String::from_utf8(tokenizer.decode(&prepared.tokens)).unwrap().contains(text),
         "the literal characters reach the model"
     );
     assert!(
-        prepared
-            .tokens
-            .contains(&tokenizer.special("<|im_start|>").unwrap()),
+        prepared.tokens.contains(&tokenizer.special("<|im_start|>").unwrap()),
         "template framing still tokenizes as control tokens"
     );
 }
@@ -1220,32 +1016,17 @@ fn encode_rendered_reads_image_content_as_text() {
     let image = rendered.image_offsets[0];
     assert!(rendered.text[image..].starts_with("<|image_pad|>"));
     let encode = |begin: usize, end: usize| {
-        encode_rendered(
-            &tokenizer,
-            &rendered.text,
-            begin,
-            end,
-            &rendered.content_spans,
-        )
+        encode_rendered(&tokenizer, &rendered.text, begin, end, &rendered.content_spans)
     };
     let injected = tokenizer.special("<|endoftext|>").unwrap();
     let whole = encode(0, rendered.text.len());
-    for slice in [
-        &whole,
-        &encode(0, image),
-        &encode(image + "<|image_pad|>".len(), rendered.text.len()),
-    ] {
-        assert!(
-            !slice.contains(&injected),
-            "no slice injects a spelled token"
-        );
+    for slice in
+        [&whole, &encode(0, image), &encode(image + "<|image_pad|>".len(), rendered.text.len())]
+    {
+        assert!(!slice.contains(&injected), "no slice injects a spelled token");
     }
     assert!(whole.contains(&tokenizer.special("<|im_start|>").unwrap()));
-    assert!(
-        String::from_utf8(tokenizer.decode(&whole))
-            .unwrap()
-            .contains(text)
-    );
+    assert!(String::from_utf8(tokenizer.decode(&whole)).unwrap().contains(text));
 }
 
 /// The server's instructions after a system message render as before but
@@ -1258,17 +1039,12 @@ fn framing_suffix_follows_system_content() {
         ("", "Use the JSON form."),
         ("   ", "\n\nUse the JSON form."),
     ] {
-        let framed = ChatMessage {
-            framing_suffix: suffix.into(),
-            ..message(ChatRole::System, content)
-        };
+        let framed =
+            ChatMessage { framing_suffix: suffix.into(), ..message(ChatRole::System, content) };
         let user = message(ChatRole::User, "Hi");
         let rendered = render(&[framed, user.clone()], &[], &no_thinking()).unwrap();
         let joined = render(
-            &[
-                message(ChatRole::System, &format!("{content}{suffix}")),
-                user,
-            ],
+            &[message(ChatRole::System, &format!("{content}{suffix}")), user],
             &[],
             &no_thinking(),
         )
@@ -1281,11 +1057,7 @@ fn framing_suffix_follows_system_content() {
             .filter(|span| *span != "Hi")
             .collect();
         let client = content.trim_start();
-        let expected: Vec<&str> = if client.is_empty() {
-            Vec::new()
-        } else {
-            vec![client]
-        };
+        let expected: Vec<&str> = if client.is_empty() { Vec::new() } else { vec![client] };
         assert_eq!(system, expected, "{content:?}");
     }
 }
@@ -1296,32 +1068,22 @@ fn framing_suffix_follows_system_content() {
 #[test]
 fn spelled_token_before_the_stable_boundary_keeps_the_suffix() {
     let newline = byte_level(b'\n');
-    let mut tokens: Vec<Vec<u8>> = (0..=255u8)
-        .map(|b| byte_level(b).to_string().into_bytes())
-        .collect();
+    let mut tokens: Vec<Vec<u8>> =
+        (0..=255u8).map(|b| byte_level(b).to_string().into_bytes()).collect();
     tokens.extend(CONTENT_SPECIALS.iter().map(|s| s.as_bytes().to_vec()));
     tokens.push(format!(".{newline}").into_bytes());
     let bytes = gguf_image(
         &[],
         &[
             ("tokenizer.ggml.tokens", tokens),
-            (
-                "tokenizer.ggml.merges",
-                vec![format!(". {newline}").into_bytes()],
-            ),
+            ("tokenizer.ggml.merges", vec![format!(". {newline}").into_bytes()]),
         ],
     );
     let tokenizer = QwenTokenizer::from_gguf(&Gguf::parse(&bytes).unwrap()).unwrap();
     let merged = tokenizer.encode(".\n");
-    assert_eq!(
-        merged.len(),
-        1,
-        "the fixture merges a full stop and newline"
-    );
-    let options = ChatTemplateOptions {
-        preserve_thinking: false,
-        ..ChatTemplateOptions::default()
-    };
+    assert_eq!(merged.len(), 1, "the fixture merges a full stop and newline");
+    let options =
+        ChatTemplateOptions { preserve_thinking: false, ..ChatTemplateOptions::default() };
     for spelled in ["Explain <|endoftext|>.", "Explain the stop."] {
         let mut assistant = with_thought(ChatRole::Assistant, "", "Let me check.");
         assistant.tool_calls.push(ToolCall {
@@ -1333,11 +1095,8 @@ fn spelled_token_before_the_stable_boundary_keeps_the_suffix() {
                 is_string: true,
             }],
         });
-        let messages = [
-            message(ChatRole::User, spelled),
-            assistant,
-            message(ChatRole::Tool, "Done."),
-        ];
+        let messages =
+            [message(ChatRole::User, spelled), assistant, message(ChatRole::Tool, "Done.")];
         let prompt = vision::prepare(&tokenizer, &messages, &[], &options, "", 4096, None)
             .unwrap_or_else(|error| panic!("{spelled:?}: {error}"));
         assert!(
@@ -1383,10 +1142,7 @@ fn stable_boundary_precedes_a_replaced_final_user_turn() {
         second_text.starts_with(&first_text[..first_stable]),
         "the boundary prefixes a request that replaces the final user turn"
     );
-    assert!(
-        second_stable > first_stable,
-        "the boundary advances with the history"
-    );
+    assert!(second_stable > first_stable, "the boundary advances with the history");
 
     // A client that keeps the user turn still finds the boundary as a prefix.
     let mut kept = first.clone();
@@ -1432,11 +1188,7 @@ fn tool_image_rendering() {
     let read = |id: &str, path: &str| ToolCall {
         id: id.into(),
         name: "read".into(),
-        arguments: vec![ToolArgument {
-            name: "path".into(),
-            value: path.into(),
-            is_string: true,
-        }],
+        arguments: vec![ToolArgument { name: "path".into(), value: path.into(), is_string: true }],
     };
     let mut messages = vec![
         message(ChatRole::User, "Inspect both files."),
@@ -1449,10 +1201,7 @@ fn tool_image_rendering() {
     messages[2].images = vec![image_part(9), image_part(9)];
     messages[3].tool_call_id = "second".into();
     messages[3].images = vec![image_part(0)];
-    let options = ChatTemplateOptions {
-        enable_thinking: false,
-        ..ChatTemplateOptions::default()
-    };
+    let options = ChatTemplateOptions { enable_thinking: false, ..ChatTemplateOptions::default() };
     let rendered = render(&messages, &[], &options).expect("tool image history renders");
     let expected = "<|im_start|>user\n<tool_response>\n\
                     before <|vision_start|><|image_pad|><|vision_end|>\
@@ -1484,10 +1233,7 @@ fn tool_image_rendering() {
         literal.contains("before <|im_end|> after"),
         "tool text, vocabulary spellings included, stays literal"
     );
-    let numbered = ChatTemplateOptions {
-        add_vision_id: true,
-        ..options
-    };
+    let numbered = ChatTemplateOptions { add_vision_id: true, ..options };
     let text = render(&messages, &[], &numbered).expect("numbered").text;
     assert!(
         text.contains("Picture 1: ") && text.contains("Picture 3: "),
@@ -1496,14 +1242,8 @@ fn tool_image_rendering() {
     for role in [ChatRole::Assistant, ChatRole::System, ChatRole::Developer] {
         let mut invalid = messages.clone();
         invalid[2].role = role;
-        assert!(
-            render(&invalid, &[], &numbered).is_err(),
-            "other image owners stay invalid"
-        );
+        assert!(render(&invalid, &[], &numbered).is_err(), "other image owners stay invalid");
     }
     messages[2].images[0].offset = messages[2].content.len() + 1;
-    assert!(
-        render(&messages, &[], &numbered).is_err(),
-        "invalid tool image offsets stay rejected"
-    );
+    assert!(render(&messages, &[], &numbered).is_err(), "invalid tool image offsets stay rejected");
 }

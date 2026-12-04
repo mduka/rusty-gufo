@@ -161,10 +161,9 @@ pub(crate) fn prepare_speech(
     let model = body.find("model");
     let input = body.find("input");
     let voice = body.find("voice");
-    let (Some(model), Some(input)) = (
-        model.filter(|m| m.is_string()),
-        input.filter(|i| i.is_string()),
-    ) else {
+    let (Some(model), Some(input)) =
+        (model.filter(|m| m.is_string()), input.filter(|i| i.is_string()))
+    else {
         return Err(Box::new(invalid_types()));
     };
     if voice.is_some_and(|v| !v.is_string()) {
@@ -206,10 +205,7 @@ pub(crate) fn prepare_speech(
     }
     let fallback_voice =
         if conditioning.default_voice.is_empty() || !voices.contains(&conditioning.default_voice) {
-            voices
-                .first()
-                .cloned()
-                .unwrap_or_else(|| conditioning.default_voice.clone())
+            voices.first().cloned().unwrap_or_else(|| conditioning.default_voice.clone())
         } else {
             conditioning.default_voice.clone()
         };
@@ -339,12 +335,7 @@ pub(crate) fn prepare_speech(
             )));
         }
         reference_audio = tts_model::decode_base64_wav(encoded_audio.str()).map_err(|message| {
-            Box::new(error(
-                400,
-                "Bad Request",
-                &message,
-                "invalid_reference_audio",
-            ))
+            Box::new(error(400, "Bad Request", &message, "invalid_reference_audio"))
         })?;
         reference_text = clone_text.map(|t| t.str().to_owned()).unwrap_or_default();
     }
@@ -376,10 +367,7 @@ pub(crate) fn prepare_speech(
             "invalid_response_format",
         )));
     }
-    if body
-        .find("speed")
-        .is_some_and(|s| !s.is_number() || s.as_double(0.0) != 1.0)
-    {
+    if body.find("speed").is_some_and(|s| !s.is_number() || s.as_double(0.0) != 1.0) {
         return Err(Box::new(error(
             400,
             "Bad Request",
@@ -398,12 +386,7 @@ pub(crate) fn prepare_speech(
         )));
     };
     let Some(seed) = read_unsigned(&body, "seed", 42, u32::MAX as usize) else {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "'seed' must be a uint32",
-            "invalid_seed",
-        )));
+        return Err(Box::new(error(400, "Bad Request", "'seed' must be a uint32", "invalid_seed")));
     };
     let mut greedy = false;
     if let Some(value) = body.find("greedy") {
@@ -436,12 +419,7 @@ pub(crate) fn prepare_speech(
     }
     let top_k = read_unsigned(&body, "top_k", sampling.top_k, u32::MAX as usize);
     let predictor_top_k = top_k.and_then(|_| {
-        read_unsigned(
-            &body,
-            "subtalker_top_k",
-            sampling.predictor_top_k,
-            u32::MAX as usize,
-        )
+        read_unsigned(&body, "subtalker_top_k", sampling.predictor_top_k, u32::MAX as usize)
     });
     let valid = match (top_k, predictor_top_k) {
         (Some(top_k), Some(predictor_top_k)) => {
@@ -449,16 +427,8 @@ pub(crate) fn prepare_speech(
             sampling.predictor_top_k = predictor_top_k;
             read_float(&body, "temperature", &mut sampling.temperature)
                 && read_float(&body, "top_p", &mut sampling.top_p)
-                && read_float(
-                    &body,
-                    "repetition_penalty",
-                    &mut sampling.repetition_penalty,
-                )
-                && read_float(
-                    &body,
-                    "subtalker_temperature",
-                    &mut sampling.predictor_temperature,
-                )
+                && read_float(&body, "repetition_penalty", &mut sampling.repetition_penalty)
+                && read_float(&body, "subtalker_temperature", &mut sampling.predictor_temperature)
                 && read_float(&body, "subtalker_top_p", &mut sampling.predictor_top_p)
                 && tts_model::valid_sampling_options(&sampling)
         }
@@ -561,9 +531,7 @@ pub(crate) fn stream_speech(
                 message = "Qwen3-TTS produced invalid audio".into();
             }
             if sse && !check() {
-                let event = Value::object()
-                    .with("type", "error")
-                    .with("message", message);
+                let event = Value::object().with("type", "error").with("message", message);
                 log.error_event_sent =
                     write(format!("event: error\ndata: {}\n\n", dump(&event)).as_bytes());
             }
@@ -647,14 +615,7 @@ fn speech(request: &HttpRequest, service: &Arc<TtsService>) -> HttpResponse {
     let sse = prepared.sse;
     let log = Arc::new(Mutex::new(StreamLog::default()));
     let mut response = HttpResponse::new(200, "OK", Vec::new())
-        .with_header(
-            "Content-Type",
-            if sse {
-                "text/event-stream"
-            } else {
-                "audio/pcm"
-            },
-        )
+        .with_header("Content-Type", if sse { "text/event-stream" } else { "audio/pcm" })
         .with_header("Cache-Control", "no-cache")
         .with_header("X-Gufo-TTS-Backend", service.backend_name());
     response.stream_log = Some(log.clone());

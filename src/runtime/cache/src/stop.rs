@@ -21,9 +21,7 @@ impl StopSource {
     }
 
     pub fn token(&self) -> StopToken {
-        StopToken {
-            stopped: Some(self.stopped.clone()),
-        }
+        StopToken { stopped: Some(self.stopped.clone()) }
     }
 
     pub fn request_stop(&self) {
@@ -48,9 +46,7 @@ impl StopToken {
     }
 
     pub fn stop_requested(&self) -> bool {
-        self.stopped
-            .as_ref()
-            .is_some_and(|stopped| stopped.load(Ordering::Acquire))
+        self.stopped.as_ref().is_some_and(|stopped| stopped.load(Ordering::Acquire))
     }
 
     pub fn stop_possible(&self) -> bool {
@@ -75,10 +71,7 @@ pub fn wait_until<'a, T>(
             return (guard, false);
         }
         guard = if stop.stop_possible() {
-            condvar
-                .wait_timeout(guard, POLL)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0
+            condvar.wait_timeout(guard, POLL).unwrap_or_else(PoisonError::into_inner).0
         } else {
             condvar.wait(guard).unwrap_or_else(PoisonError::into_inner)
         };
@@ -131,17 +124,12 @@ pub fn wait_for<'a, T>(
     if stop.stop_requested() {
         return guard;
     }
-    let step = if stop.stop_possible() {
-        timeout.min(POLL.max(timeout / 8))
-    } else {
-        timeout
-    };
+    let step = if stop.stop_possible() { timeout.min(POLL.max(timeout / 8)) } else { timeout };
     let deadline = std::time::Instant::now() + timeout;
     let mut guard = guard;
     loop {
-        let (next, result) = condvar
-            .wait_timeout(guard, step)
-            .unwrap_or_else(PoisonError::into_inner);
+        let (next, result) =
+            condvar.wait_timeout(guard, step).unwrap_or_else(PoisonError::into_inner);
         guard = next;
         if !result.timed_out() || stop.stop_requested() || std::time::Instant::now() >= deadline {
             return guard;

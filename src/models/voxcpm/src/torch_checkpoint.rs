@@ -58,11 +58,7 @@ fn read_zip(file: Bytes<'_>) -> Result<BTreeMap<String, Entry>> {
     let size = file.data.len() as u64;
     require(size >= END_SIZE, || "not a zip archive".into())?;
     let mut end = size - END_SIZE;
-    let lowest = if size > END_SIZE + 0xFFFF {
-        size - END_SIZE - 0xFFFF
-    } else {
-        0
-    };
+    let lowest = if size > END_SIZE + 0xFFFF { size - END_SIZE - 0xFFFF } else { 0 };
     while file.read(end, 4)? != 0x0605_4b50 {
         require(end > lowest, || "not a zip archive".into())?;
         end -= 1;
@@ -74,18 +70,14 @@ fn read_zip(file: Bytes<'_>) -> Result<BTreeMap<String, Entry>> {
             "zip64 locator missing".into()
         })?;
         let record = file.read(end - 20 + 8, 8)?;
-        require(file.read(record, 4)? == 0x0606_4b50, || {
-            "zip64 record missing".into()
-        })?;
+        require(file.read(record, 4)? == 0x0606_4b50, || "zip64 record missing".into())?;
         count = file.read(record + 32, 8)?;
         directory = file.read(record + 48, 8)?;
     }
     let mut entries = BTreeMap::new();
     let mut at = directory;
     for _ in 0..count {
-        require(file.read(at, 4)? == 0x0201_4b50, || {
-            "bad zip directory entry".into()
-        })?;
+        require(file.read(at, 4)? == 0x0201_4b50, || "bad zip directory entry".into())?;
         let method = file.read(at + 10, 2)?;
         let mut compressed = file.read(at + 20, 4)?;
         let mut stored = file.read(at + 24, 4)?;
@@ -93,9 +85,7 @@ fn read_zip(file: Bytes<'_>) -> Result<BTreeMap<String, Entry>> {
         let extra_size = file.read(at + 30, 2)?;
         let comment_size = file.read(at + 32, 2)?;
         let mut local = file.read(at + 42, 4)?;
-        require(at + 46 + name_size <= size, || {
-            "zip name runs past the file".into()
-        })?;
+        require(at + 46 + name_size <= size, || "zip name runs past the file".into())?;
         let name_start = (at + 46) as usize;
         let name = String::from_utf8_lossy(&file.data[name_start..name_start + name_size as usize])
             .into_owned();
@@ -120,23 +110,13 @@ fn read_zip(file: Bytes<'_>) -> Result<BTreeMap<String, Entry>> {
             }
             extra += 4 + length;
         }
-        require(method == 0 && compressed == stored, || {
-            format!("zip entry {name} is compressed")
-        })?;
-        require(file.read(local, 4)? == 0x0403_4b50, || {
-            "bad zip local header".into()
-        })?;
+        require(method == 0 && compressed == stored, || format!("zip entry {name} is compressed"))?;
+        require(file.read(local, 4)? == 0x0403_4b50, || "bad zip local header".into())?;
         let data = local + 30 + file.read(local + 26, 2)? + file.read(local + 28, 2)?;
         require(data <= size && stored <= size - data, || {
             format!("zip entry {name} runs past the file")
         })?;
-        entries.insert(
-            name,
-            Entry {
-                offset: data,
-                size: stored,
-            },
-        );
+        entries.insert(name, Entry { offset: data, size: stored });
         at += 46 + name_size + extra_size + comment_size;
     }
     Ok(entries)
@@ -180,10 +160,7 @@ struct Object {
 }
 
 fn make(kind: Kind) -> Ref {
-    Rc::new(RefCell::new(Object {
-        kind,
-        ..Object::default()
-    }))
+    Rc::new(RefCell::new(Object { kind, ..Object::default() }))
 }
 
 fn make_int(value: i64) -> Ref {
@@ -210,9 +187,7 @@ fn storage_type(global: &str) -> Option<DType> {
 
 fn integers(tuple: &Ref, what: &str) -> Result<Vec<i64>> {
     let tuple = tuple.borrow();
-    require(tuple.kind == Kind::Tuple, || {
-        format!("tensor {what} is not a tuple")
-    })?;
+    require(tuple.kind == Kind::Tuple, || format!("tensor {what} is not a tuple"))?;
     tuple
         .items
         .iter()
@@ -238,13 +213,7 @@ struct Unpickler<'a> {
 
 impl<'a> Unpickler<'a> {
     fn new(bytes: Bytes<'a>) -> Self {
-        Self {
-            bytes,
-            position: 0,
-            stack: Vec::new(),
-            marks: Vec::new(),
-            memo: HashMap::new(),
-        }
+        Self { bytes, position: 0, stack: Vec::new(), marks: Vec::new(), memo: HashMap::new() }
     }
 
     fn load(&mut self) -> Result<Ref> {
@@ -257,9 +226,7 @@ impl<'a> Unpickler<'a> {
                 }
                 b'.' => {
                     // STOP
-                    require(self.stack.len() == 1, || {
-                        "pickle stack is unbalanced".into()
-                    })?;
+                    require(self.stack.len() == 1, || "pickle stack is unbalanced".into())?;
                     return Ok(self.stack[0].clone());
                 }
                 b'(' => self.marks.push(self.stack.len()), // MARK
@@ -340,9 +307,7 @@ impl<'a> Unpickler<'a> {
                 0x85..=0x87 => {
                     // TUPLE1, TUPLE2, TUPLE3
                     let count = usize::from(op - 0x84);
-                    require(self.stack.len() >= count, || {
-                        "pickle stack underflow".into()
-                    })?;
+                    require(self.stack.len() >= count, || "pickle stack underflow".into())?;
                     let tuple = make(Kind::Tuple);
                     let items = self.stack.split_off(self.stack.len() - count);
                     tuple.borrow_mut().items = items;
@@ -432,9 +397,7 @@ impl<'a> Unpickler<'a> {
     }
 
     fn byte(&mut self) -> Result<u8> {
-        require(self.position < self.bytes.data.len(), || {
-            "pickle ends early".into()
-        })?;
+        require(self.position < self.bytes.data.len(), || "pickle ends early".into())?;
         let byte = self.bytes.data[self.position];
         self.position += 1;
         Ok(byte)
@@ -477,21 +440,14 @@ impl<'a> Unpickler<'a> {
 
     fn pop(&mut self) -> Result<Ref> {
         require(
-            !self.stack.is_empty()
-                && self
-                    .marks
-                    .last()
-                    .is_none_or(|&mark| self.stack.len() > mark),
+            !self.stack.is_empty() && self.marks.last().is_none_or(|&mark| self.stack.len() > mark),
             || "pickle stack underflow".into(),
         )?;
         Ok(self.stack.pop().unwrap_or_else(|| make(Kind::None)))
     }
 
     fn top(&self) -> Result<Ref> {
-        self.stack
-            .last()
-            .cloned()
-            .ok_or_else(|| "pickle stack underflow".into())
+        self.stack.last().cloned().ok_or_else(|| "pickle stack underflow".into())
     }
 
     fn pop_mark(&mut self) -> Result<Vec<Ref>> {
@@ -501,33 +457,24 @@ impl<'a> Unpickler<'a> {
     }
 
     fn memo_get(&self, index: u32) -> Result<Ref> {
-        self.memo
-            .get(&index)
-            .cloned()
-            .ok_or_else(|| "pickle memo entry missing".into())
+        self.memo.get(&index).cloned().ok_or_else(|| "pickle memo entry missing".into())
     }
 }
 
 fn set_item(dict: &Ref, key: Ref, value: Ref) -> Result<()> {
     require(kind(dict) == Kind::Dict, || "SETITEM on a non-dict".into())?;
-    dict.try_borrow_mut()
-        .map_err(|_| "SETITEM on itself".to_owned())?
-        .members
-        .push((key, value));
+    dict.try_borrow_mut().map_err(|_| "SETITEM on itself".to_owned())?.members.push((key, value));
     Ok(())
 }
 
 fn reduce(callable: &Ref, arguments: &Ref) -> Result<Ref> {
     let callable = callable.borrow();
     let arguments = arguments.borrow();
-    require(
-        callable.kind == Kind::Global && arguments.kind == Kind::Tuple,
-        || "REDUCE of a non-global".into(),
-    )?;
+    require(callable.kind == Kind::Global && arguments.kind == Kind::Tuple, || {
+        "REDUCE of a non-global".into()
+    })?;
     if callable.text == "collections OrderedDict" {
-        require(arguments.items.is_empty(), || {
-            "OrderedDict with arguments".into()
-        })?;
+        require(arguments.items.is_empty(), || "OrderedDict with arguments".into())?;
         return Ok(make(Kind::Dict));
     }
     require(callable.text == "torch._utils _rebuild_tensor_v2", || {
@@ -609,9 +556,7 @@ impl TorchCheckpoint {
 }
 
 fn read_tensors(mapping: &Arc<MappedFile>) -> Result<Vec<Tensor>> {
-    let file = Bytes {
-        data: mapping.bytes(),
-    };
+    let file = Bytes { data: mapping.bytes() };
     let entries = read_zip(file)?;
     let prefix = entries
         .keys()
@@ -622,22 +567,15 @@ fn read_tensors(mapping: &Arc<MappedFile>) -> Result<Vec<Tensor>> {
         .ok_or("the archive lacks data.pkl")?;
     if let Some(order) = entries.get(&format!("{prefix}byteorder")) {
         let at = order.offset as usize;
-        require(
-            &file.data[at..at + order.size as usize] == b"little",
-            || "the checkpoint is not little endian".into(),
-        )?;
+        require(&file.data[at..at + order.size as usize] == b"little", || {
+            "the checkpoint is not little endian".into()
+        })?;
     }
-    let pickle = *entries
-        .get(&format!("{prefix}data.pkl"))
-        .ok_or("the archive lacks data.pkl")?;
+    let pickle = *entries.get(&format!("{prefix}data.pkl")).ok_or("the archive lacks data.pkl")?;
     let start = pickle.offset as usize;
-    let mut root = Unpickler::new(Bytes {
-        data: &file.data[start..start + pickle.size as usize],
-    })
-    .load()?;
-    require(kind(&root) == Kind::Dict, || {
-        "the checkpoint is not a dict".into()
-    })?;
+    let mut root =
+        Unpickler::new(Bytes { data: &file.data[start..start + pickle.size as usize] }).load()?;
+    require(kind(&root) == Kind::Dict, || "the checkpoint is not a dict".into())?;
     let unwrapped = root.borrow().members.iter().find_map(|(key, value)| {
         let key = key.borrow();
         (key.kind == Kind::String && key.text == "state_dict" && kind(value) == Kind::Dict)
@@ -650,10 +588,9 @@ fn read_tensors(mapping: &Arc<MappedFile>) -> Result<Vec<Tensor>> {
     for (key, value) in &root.borrow().members {
         let key = key.borrow();
         let value = value.borrow();
-        require(
-            key.kind == Kind::String && value.kind == Kind::Tensor,
-            || "the state dict holds a non-tensor entry".into(),
-        )?;
+        require(key.kind == Kind::String && value.kind == Kind::Tensor, || {
+            "the state dict holds a non-tensor entry".into()
+        })?;
         let storage_ref = value.storage.clone().ok_or("tensor without storage")?;
         let storage = storage_ref.borrow();
         let found = entries

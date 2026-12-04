@@ -77,12 +77,7 @@ struct Tensor {
 }
 
 fn tensor(name: &str, shape: &[usize], dtype: &'static str, fill: Fill) -> Tensor {
-    Tensor {
-        name: name.to_owned(),
-        shape: shape.to_vec(),
-        dtype,
-        fill,
-    }
+    Tensor { name: name.to_owned(), shape: shape.to_vec(), dtype, fill }
 }
 
 /// Element `i` of `tensor`, exactly representable in its dtype.
@@ -137,10 +132,7 @@ fn write_adapter(path: &Path, tensors: &[Tensor], seed: u64, metadata: &str) {
         let begin = payload.len();
         let count: usize = tensor.shape.iter().product();
         for i in 0..count {
-            payload.extend(encode(
-                value(tensor, seed ^ ((index as u64) << 32), i),
-                tensor.dtype,
-            ));
+            payload.extend(encode(value(tensor, seed ^ ((index as u64) << 32), i), tensor.dtype));
         }
         if header.len() > 1 {
             header.push(',');
@@ -173,62 +165,17 @@ fn write_synthetic(dir: &Path) -> [(&'static str, PathBuf); 2] {
         &paths,
         &[
             // PEFT pair, BF16, rank 16, alpha 8 (scale 0.5); packed target.
-            tensor(
-                &format!("{b}0.attn.to_q.lora_A.weight"),
-                &[16, 4096],
-                "BF16",
-                SMALL,
-            ),
-            tensor(
-                &format!("{b}0.attn.to_q.lora_B.weight"),
-                &[4096, 16],
-                "BF16",
-                SMALL,
-            ),
-            tensor(
-                &format!("{b}0.attn.to_q.alpha"),
-                &[],
-                "F32",
-                Fill::Constant(8.0),
-            ),
+            tensor(&format!("{b}0.attn.to_q.lora_A.weight"), &[16, 4096], "BF16", SMALL),
+            tensor(&format!("{b}0.attn.to_q.lora_B.weight"), &[4096, 16], "BF16", SMALL),
+            tensor(&format!("{b}0.attn.to_q.alpha"), &[], "F32", Fill::Constant(8.0)),
             // DoRA, F32, rank 4, metadata alpha 2 (scale 0.5).
-            tensor(
-                &format!("{b}1.attn.to_k.lora_A.weight"),
-                &[4, 4096],
-                "F32",
-                SMALL,
-            ),
-            tensor(
-                &format!("{b}1.attn.to_k.lora_B.weight"),
-                &[4096, 4],
-                "F32",
-                SMALL,
-            ),
-            tensor(
-                &format!("{b}1.attn.to_k.dora_scale"),
-                &[4096, 1],
-                "F32",
-                Fill::Magnitude,
-            ),
+            tensor(&format!("{b}1.attn.to_k.lora_A.weight"), &[4, 4096], "F32", SMALL),
+            tensor(&format!("{b}1.attn.to_k.lora_B.weight"), &[4096, 4], "F32", SMALL),
+            tensor(&format!("{b}1.attn.to_k.dora_scale"), &[4096, 1], "F32", Fill::Magnitude),
             // Fused gate_up with DoRA, F16, rank 8.
-            tensor(
-                &format!("{b}2.img_mlp.gate_up.lora_A.weight"),
-                &[8, 4096],
-                "F16",
-                SMALL,
-            ),
-            tensor(
-                &format!("{b}2.img_mlp.gate_up.lora_B.weight"),
-                &[24576, 8],
-                "F16",
-                SMALL,
-            ),
-            tensor(
-                &format!("{b}2.img_mlp.gate_up.dora_scale"),
-                &[24576],
-                "F16",
-                Fill::Magnitude,
-            ),
+            tensor(&format!("{b}2.img_mlp.gate_up.lora_A.weight"), &[8, 4096], "F16", SMALL),
+            tensor(&format!("{b}2.img_mlp.gate_up.lora_B.weight"), &[24576, 8], "F16", SMALL),
+            tensor(&format!("{b}2.img_mlp.gate_up.dora_scale"), &[24576], "F16", Fill::Magnitude),
             // kohya pair, BF16, rank 1, BF16 alpha 0.5.
             tensor(
                 "lora_unet_transformer_blocks_3_img_mlp_out.lora_down.weight",
@@ -279,30 +226,10 @@ fn write_synthetic(dir: &Path) -> [(&'static str, PathBuf); 2] {
     write_adapter(
         &overlap,
         &[
-            tensor(
-                &format!("{b}0.attn.to_q.lora_A.weight"),
-                &[4, 4096],
-                "BF16",
-                SMALL,
-            ),
-            tensor(
-                &format!("{b}0.attn.to_q.lora_B.weight"),
-                &[4096, 4],
-                "BF16",
-                SMALL,
-            ),
-            tensor(
-                &format!("{b}0.attn.to_v.lora_A.weight"),
-                &[4, 4096],
-                "BF16",
-                SMALL,
-            ),
-            tensor(
-                &format!("{b}0.attn.to_v.lora_B.weight"),
-                &[4096, 4],
-                "BF16",
-                SMALL,
-            ),
+            tensor(&format!("{b}0.attn.to_q.lora_A.weight"), &[4, 4096], "BF16", SMALL),
+            tensor(&format!("{b}0.attn.to_q.lora_B.weight"), &[4096, 4], "BF16", SMALL),
+            tensor(&format!("{b}0.attn.to_v.lora_A.weight"), &[4, 4096], "BF16", SMALL),
+            tensor(&format!("{b}0.attn.to_v.lora_B.weight"), &[4096, 4], "BF16", SMALL),
             tensor(&format!("{b}0.attn.norm_k.diff"), &[128], "F32", SMALL),
         ],
         2,
@@ -330,13 +257,8 @@ const TENSORS: [&str; 12] = [
 
 fn load(weights: &Weights, path: &Path) -> Arc<Adapter> {
     Arc::new(
-        load_adapter(path, |name| {
-            weights
-                .get(name)
-                .map(|w| w.shape.clone())
-                .unwrap_or_default()
-        })
-        .unwrap(),
+        load_adapter(path, |name| weights.get(name).map(|w| w.shape.clone()).unwrap_or_default())
+            .unwrap(),
     )
 }
 
@@ -431,12 +353,8 @@ fn record_cpp_fixture() {
         let mut tensors = Vec::new();
         for (name, shape) in index.members() {
             let bytes = std::fs::read(directory.join(format!("{name}.f32"))).unwrap();
-            let values: Vec<f32> = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect();
+            let values: Vec<f32> =
+                bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
             tensors.push(Value::from(vec![
                 Value::from(name.as_str()),
                 shape.items()[0].clone(),
@@ -469,10 +387,7 @@ fn merged_weights_match_cpp_lora_dump() {
     let dir = scratch("gufo-image-lora-merge");
     let adapters = write_synthetic(&dir);
     let paths = load(&weights, &adapters[0].1);
-    assert_eq!(
-        paths.format(),
-        "peft+kohya+down-up+alpha+scale+metadata-alpha+diff+dora+gate_up"
-    );
+    assert_eq!(paths.format(), "peft+kohya+down-up+alpha+scale+metadata-alpha+diff+dora+gate_up");
     let fixture = json::parse(&std::fs::read(fixture_path()).unwrap()).unwrap();
     for case in fixture.find("cases").unwrap().items() {
         assert_eq!(case.member_str("adapter", ""), "paths");
@@ -520,23 +435,15 @@ fn adapter_switches_rebuild_from_the_checkpoint() {
     let same = |actual: &BTreeMap<String, String>,
                 expected: &BTreeMap<String, String>,
                 set: &BTreeSet<String>| {
-        set.iter()
-            .filter(|name| actual[*name] != expected[*name])
-            .count()
+        set.iter().filter(|name| actual[*name] != expected[*name]).count()
     };
     let mut rt = Runtime::new().unwrap();
     // A cold runtime builds every adapter target during the switch.
-    assert_eq!(
-        switch(&mut rt, &weights, terms(&[(&a, strength)])),
-        targets_a.len()
-    );
+    assert_eq!(switch(&mut rt, &weights, terms(&[(&a, strength)])), targets_a.len());
     let with_a = hashes(&mut rt, &weights, &names);
     switch(&mut rt, &weights, terms(&[(&b, strength)]));
     let with_b = hashes(&mut rt, &weights, &names);
-    assert!(
-        targets_b.iter().all(|name| with_b[name] != base[name]),
-        "every target of B changes"
-    );
+    assert!(targets_b.iter().all(|name| with_b[name] != base[name]), "every target of B changes");
     switch(&mut rt, &weights, terms(&[(&a, strength)]));
     let again = hashes(&mut rt, &weights, &names);
     // Adding B to A rebuilds only B's targets; A-only weights stay.
@@ -548,22 +455,10 @@ fn adapter_switches_rebuild_from_the_checkpoint() {
     let with_ab = hashes(&mut rt, &weights, &names);
     switch(&mut rt, &weights, BTreeMap::new());
     let none = hashes(&mut rt, &weights, &names);
-    assert_eq!(
-        same(&with_b, &base, &only_a),
-        0,
-        "B restores A-only targets"
-    );
+    assert_eq!(same(&with_b, &base, &only_a), 0, "B restores A-only targets");
     assert_eq!(same(&again, &with_a, &names), 0, "A, B, A is identical");
-    assert_eq!(
-        same(&with_ab, &with_a, &only_a),
-        0,
-        "A+B keeps A-only targets"
-    );
-    assert_eq!(
-        same(&none, &base, &names),
-        0,
-        "none matches a fresh runtime"
-    );
+    assert_eq!(same(&with_ab, &with_a, &only_a), 0, "A+B keeps A-only targets");
+    assert_eq!(same(&none, &base, &names), 0, "none matches a fresh runtime");
     // The shared target merges both adapters' terms in order.
     let shared = "transformer.transformer_blocks.0.attn.to_q.weight";
     assert!(with_ab[shared] != with_a[shared] && with_ab[shared] != with_b[shared]);

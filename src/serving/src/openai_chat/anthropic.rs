@@ -39,20 +39,12 @@ pub(crate) fn parse_anthropic_tool_controls(
                 }
             }
             function.set("parameters", schema.clone());
-            functions.push(
-                Value::object()
-                    .with("type", "function")
-                    .with("function", function),
-            );
+            functions.push(Value::object().with("type", "function").with("function", function));
         }
         converted.set("tools", functions);
     }
     if let Some(choice) = choice {
-        let kind = if choice.is_object() {
-            choice.member_str("type", "")
-        } else {
-            String::new()
-        };
+        let kind = if choice.is_object() { choice.member_str("type", "") } else { String::new() };
         match kind.as_str() {
             "auto" | "none" => converted.set("tool_choice", kind.as_str()),
             "any" => converted.set("tool_choice", "required"),
@@ -63,9 +55,7 @@ pub(crate) fn parse_anthropic_tool_controls(
                 }
                 converted.set(
                     "tool_choice",
-                    Value::object()
-                        .with("type", "function")
-                        .with("function", function),
+                    Value::object().with("type", "function").with("function", function),
                 );
             }
             _ => {
@@ -98,10 +88,7 @@ pub(crate) fn parse_anthropic_image(
     budget: &mut ImageReadBudget,
 ) -> std::result::Result<(), String> {
     let source = block.find("source").filter(|source| source.is_object());
-    let url = match source
-        .map(|source| source.member_str("type", ""))
-        .as_deref()
-    {
+    let url = match source.map(|source| source.member_str("type", "")).as_deref() {
         Some("base64") => {
             let source = source.expect("an object source");
             let (Some(Value::String(media)), Some(Value::String(data))) =
@@ -157,11 +144,7 @@ pub(crate) fn parse_anthropic_tool_message(
     if role == "assistant" {
         let mut message = ChatMessage::new(ChatRole::Assistant, "");
         for part in content {
-            let kind = if part.is_object() {
-                part.member_str("type", "")
-            } else {
-                String::new()
-            };
+            let kind = if part.is_object() { part.member_str("type", "") } else { String::new() };
             match kind.as_str() {
                 "thinking" => {
                     let Some(Value::String(thinking)) = part.find("thinking") else {
@@ -184,10 +167,7 @@ pub(crate) fn parse_anthropic_tool_message(
                     if let Some(name) = part.find("name") {
                         function.set("name", name.clone());
                     }
-                    let mut call = ToolCall {
-                        id,
-                        ..ToolCall::default()
-                    };
+                    let mut call = ToolCall { id, ..ToolCall::default() };
                     parse_historical_function(&function, &mut call)?;
                     message.tool_calls.push(call);
                 }
@@ -215,11 +195,7 @@ pub(crate) fn parse_anthropic_tool_message(
         }
         messages.extend(text.take());
         let id = part.member_str("tool_use_id", "");
-        if id.is_empty()
-            || part
-                .find("is_error")
-                .is_some_and(|failed| !failed.is_bool())
-        {
+        if id.is_empty() || part.find("is_error").is_some_and(|failed| !failed.is_bool()) {
             return Err("tool_result blocks require a non-empty tool_use_id".into());
         }
         let mut result = ChatMessage::new(ChatRole::Tool, "");
@@ -280,12 +256,7 @@ impl<'w> AnthropicOutput<'w> {
             .with("content", Value::array())
             .with("stop_reason", Value::Null)
             .with("stop_sequence", Value::Null)
-            .with(
-                "usage",
-                Value::object()
-                    .with("input_tokens", 0)
-                    .with("output_tokens", 0),
-            );
+            .with("usage", Value::object().with("input_tokens", 0).with("output_tokens", 0));
         Self {
             writer,
             message,
@@ -308,28 +279,17 @@ impl<'w> AnthropicOutput<'w> {
     pub(super) fn block(&self) -> Value {
         let block = Value::object()
             .with("type", if self.reasoning { "thinking" } else { "text" })
-            .with(
-                if self.reasoning { "thinking" } else { "text" },
-                self.text.as_str(),
-            );
+            .with(if self.reasoning { "thinking" } else { "text" }, self.text.as_str());
         // Local reasoning is not signed; clients replay the block unchanged.
-        if self.reasoning {
-            block.with("signature", "")
-        } else {
-            block
-        }
+        if self.reasoning { block.with("signature", "") } else { block }
     }
 
     pub(super) fn block_start(&self, block: Value) -> Value {
-        Self::event("content_block_start")
-            .with("index", self.index)
-            .with("content_block", block)
+        Self::event("content_block_start").with("index", self.index).with("content_block", block)
     }
 
     pub(super) fn block_delta(&self, delta: Value) -> Value {
-        Self::event("content_block_delta")
-            .with("index", self.index)
-            .with("delta", delta)
+        Self::event("content_block_delta").with("index", self.index).with("delta", delta)
     }
 
     pub(super) fn block_stop(&mut self) -> bool {
@@ -432,13 +392,9 @@ impl CompatibilityOutput for AnthropicOutput<'_> {
         }
         self.text.push_str(text);
         let delta = if reasoning {
-            Value::object()
-                .with("type", "thinking_delta")
-                .with("thinking", text)
+            Value::object().with("type", "thinking_delta").with("thinking", text)
         } else {
-            Value::object()
-                .with("type", "text_delta")
-                .with("text", text)
+            Value::object().with("type", "text_delta").with("text", text)
         };
         let event = self.block_delta(delta);
         self.emit(event)
@@ -503,12 +459,7 @@ impl CompatibilityOutput for AnthropicOutput<'_> {
         // uncached prompt, so the three input fields add up to the prompt
         //.
         let usage = Value::object()
-            .with(
-                "input_tokens",
-                result
-                    .prompt_tokens
-                    .saturating_sub(result.cached_prompt_tokens),
-            )
+            .with("input_tokens", result.prompt_tokens.saturating_sub(result.cached_prompt_tokens))
             .with("output_tokens", result.completion_tokens)
             .with("cache_creation_input_tokens", 0)
             .with("cache_read_input_tokens", result.cached_prompt_tokens);
@@ -531,12 +482,8 @@ impl CompatibilityOutput for AnthropicOutput<'_> {
     }
 
     fn fail(&mut self, message: &str) -> bool {
-        let event = Self::event("error").with(
-            "error",
-            Value::object()
-                .with("type", "api_error")
-                .with("message", message),
-        );
+        let event = Self::event("error")
+            .with("error", Value::object().with("type", "api_error").with("message", message));
         self.emit(event)
     }
 

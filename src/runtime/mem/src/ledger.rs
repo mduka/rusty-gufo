@@ -222,11 +222,7 @@ impl StateLedger {
     /// Outstanding bytes the RAM cache may borrow: zero unless pages can be
     /// lent back to regions.
     pub fn borrowable_bytes(&self) -> usize {
-        if self.lending_enabled() {
-            self.outstanding_bytes()
-        } else {
-            0
-        }
+        if self.lending_enabled() { self.outstanding_bytes() } else { 0 }
     }
 
     pub fn outstanding_bytes(&self) -> usize {
@@ -236,18 +232,13 @@ impl StateLedger {
     /// Reserved bytes not mapped yet, pooled or not: what the pool may still
     /// create pages for without committing more than the regions promised.
     pub fn unmapped_bytes(&self) -> usize {
-        self.capped_reserved()
-            .saturating_sub(self.mapped.load(Ordering::Relaxed))
+        self.capped_reserved().saturating_sub(self.mapped.load(Ordering::Relaxed))
     }
 
     fn capped_reserved(&self) -> usize {
         let cap = self.cap.load(Ordering::Relaxed);
         let reserved = self.reserved.load(Ordering::Relaxed);
-        if cap != 0 {
-            reserved.min(cap)
-        } else {
-            reserved
-        }
+        if cap != 0 { reserved.min(cap) } else { reserved }
     }
 }
 
@@ -395,9 +386,7 @@ pub fn host_available_bytes() -> u64 {
 pub fn host_total_bytes() -> u64 {
     let info = rustix::system::sysinfo();
     let bytes = info.totalram.saturating_mul(u64::from(info.mem_unit));
-    let page = u64::try_from(rustix::param::page_size())
-        .unwrap_or(1)
-        .max(1);
+    let page = u64::try_from(rustix::param::page_size()).unwrap_or(1).max(1);
     bytes / page * page
 }
 

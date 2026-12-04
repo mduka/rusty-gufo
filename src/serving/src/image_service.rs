@@ -222,9 +222,7 @@ pub fn validate_lora_options(loras: &ImageLoraOptions) -> Result<()> {
     for (name, _) in &loras.files {
         if name.is_empty()
             || name.len() > 64
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
         {
             return Err(Error::invalid(format!(
                 "LoRA name '{name}' must be 1-64 of [A-Za-z0-9._-]"
@@ -292,9 +290,7 @@ pub fn validate_image_request(request: &ImageRequest) -> Result<()> {
         return Err(Error::invalid("image steps must be between 2 and 100"));
     }
     if request.images.len() > 10 {
-        return Err(Error::invalid(
-            "image edits accept at most 10 reference images",
-        ));
+        return Err(Error::invalid("image edits accept at most 10 reference images"));
     }
     let mut pixels = 0usize;
     for image in &request.images {
@@ -302,17 +298,12 @@ pub fn validate_image_request(request: &ImageRequest) -> Result<()> {
         pixels += image.width as usize * image.height as usize;
     }
     if pixels > MAX_IMAGE_PIXELS {
-        return Err(Error::invalid(
-            "reference images exceed 32 megapixels combined",
-        ));
+        return Err(Error::invalid("reference images exceed 32 megapixels combined"));
     }
     if request.negative_prompt.len() > 64 << 10 {
         return Err(Error::invalid("negative_prompt exceeds 64 KiB"));
     }
-    if request
-        .guidance_scale
-        .is_some_and(|scale| !(0.0..=100.0).contains(&scale))
-    {
+    if request.guidance_scale.is_some_and(|scale| !(0.0..=100.0).contains(&scale)) {
         return Err(Error::invalid("guidance_scale must be from 0 to 100"));
     }
     if !(0.01..=1.0).contains(&request.strength) {
@@ -340,9 +331,7 @@ fn validate_loras(loras: &[ImageLora]) -> Result<()> {
             return Err(Error::invalid(format!("duplicate LoRA {}", lora.name)));
         }
         if !lora.scale.is_finite() || lora.scale.abs() > 10.0 {
-            return Err(Error::invalid(
-                "LoRA scale must be finite and at most 10 in magnitude",
-            ));
+            return Err(Error::invalid("LoRA scale must be finite and at most 10 in magnitude"));
         }
     }
     Ok(())
@@ -478,10 +467,7 @@ impl ImageService {
             .map(|(name, path)| {
                 let file = file_name(path);
                 if shared[&file] == 1 {
-                    ImageLoraListing {
-                        path: file.clone(),
-                        display_path: file,
-                    }
+                    ImageLoraListing { path: file.clone(), display_path: file }
                 } else {
                     ImageLoraListing {
                         path: format!("{name}/{file}"),
@@ -503,10 +489,7 @@ impl ImageService {
 
     /// The adapters the model applies now; none without a model.
     pub fn active_loras(&self) -> Vec<ImageLora> {
-        self.adapters
-            .as_ref()
-            .map(|adapters| adapters.active_loras())
-            .unwrap_or_default()
+        self.adapters.as_ref().map(|adapters| adapters.active_loras()).unwrap_or_default()
     }
 
     /// Further IDs requests may name; the model ID stays primary in
@@ -702,18 +685,12 @@ fn lora_list(loras: &[ImageLora]) -> String {
         .filter(|lora| lora.scale != 0.0)
         .map(|lora| format!("{}:{}", lora.name, format_general(f64::from(lora.scale))))
         .collect();
-    if list.is_empty() {
-        "none".to_owned()
-    } else {
-        list.join(",")
-    }
+    if list.is_empty() { "none".to_owned() } else { list.join(",") }
 }
 
 /// `path.filename().string()`.
 fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// `Decimal(float)`: the double its shortest text spells, so 0.8f reads
@@ -760,11 +737,7 @@ mod tests {
             })
             .is_ok()
         );
-        let start = Image {
-            width: 1,
-            height: 1,
-            rgba: vec![0; 4],
-        };
+        let start = Image { width: 1, height: 1, rgba: vec![0; 4] };
         assert!(
             validate_image_request(&ImageRequest {
                 init_image: Some(start.clone()),
@@ -775,34 +748,22 @@ mod tests {
         );
         for (invalid, message) in [
             (
-                ImageRequest {
-                    width: 31,
-                    ..ImageRequest::default()
-                },
+                ImageRequest { width: 31, ..ImageRequest::default() },
                 "image size must be multiples of 32",
             ),
             (
-                ImageRequest {
-                    steps: 1,
-                    ..ImageRequest::default()
-                },
+                ImageRequest { steps: 1, ..ImageRequest::default() },
                 "image steps must be between 2 and 100",
             ),
             (
                 ImageRequest {
-                    loras: vec![ImageLora {
-                        name: "style".into(),
-                        scale: 10.5,
-                    }],
+                    loras: vec![ImageLora { name: "style".into(), scale: 10.5 }],
                     ..ImageRequest::default()
                 },
                 "LoRA scale must be finite",
             ),
             (
-                ImageRequest {
-                    height: 8192,
-                    ..ImageRequest::default()
-                },
+                ImageRequest { height: 8192, ..ImageRequest::default() },
                 "image size must be multiples of 32",
             ),
             (
@@ -813,17 +774,11 @@ mod tests {
                 "negative_prompt exceeds 64 KiB",
             ),
             (
-                ImageRequest {
-                    guidance_scale: Some(101.0),
-                    ..ImageRequest::default()
-                },
+                ImageRequest { guidance_scale: Some(101.0), ..ImageRequest::default() },
                 "guidance_scale must be from 0 to 100",
             ),
             (
-                ImageRequest {
-                    guidance_scale: Some(f32::NAN),
-                    ..ImageRequest::default()
-                },
+                ImageRequest { guidance_scale: Some(f32::NAN), ..ImageRequest::default() },
                 "guidance_scale must be from 0 to 100",
             ),
             (
@@ -835,10 +790,7 @@ mod tests {
                 "strength must be from 0.01 to 1",
             ),
             (
-                ImageRequest {
-                    strength: 0.5,
-                    ..ImageRequest::default()
-                },
+                ImageRequest { strength: 0.5, ..ImageRequest::default() },
                 "strength below 1 requires an input image",
             ),
             (

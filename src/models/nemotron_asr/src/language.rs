@@ -51,15 +51,7 @@ const NAMES: [(&str, &str); 40] = [
 
 /// ASCII lowercase with "_" as "-" (`Normalize`; bytes beyond ASCII stay).
 fn normalize(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c == '_' {
-                '-'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        })
-        .collect()
+    text.chars().map(|c| if c == '_' { '-' } else { c.to_ascii_lowercase() }).collect()
 }
 
 /// The part before the first "-" (`Base`).

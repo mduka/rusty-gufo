@@ -38,33 +38,23 @@ fn half_to_f32(bits: u16) -> f32 {
 fn host_bf16(tensor: &Tensor) -> Vec<u16> {
     let data = tensor.data();
     match tensor.dtype {
-        DType::Bf16 => data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| u16::from_le_bytes(b))
-            .collect(),
+        DType::Bf16 => data.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect(),
         DType::F16 => data
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&b| bf16_bits(half_to_f32(u16::from_le_bytes(b))))
             .collect(),
-        DType::F32 => data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| bf16_bits(f32::from_le_bytes(b)))
-            .collect(),
+        DType::F32 => {
+            data.as_chunks::<4>().0.iter().map(|&b| bf16_bits(f32::from_le_bytes(b))).collect()
+        }
         DType::Q8_0 => data
             .as_chunks::<34>()
             .0
             .iter()
             .flat_map(|block| {
                 let scale = half_to_f32(u16::from_le_bytes([block[0], block[1]]));
-                block[2..]
-                    .iter()
-                    .map(move |&q| bf16_bits(scale * f32::from(q as i8)))
+                block[2..].iter().map(move |&q| bf16_bits(scale * f32::from(q as i8)))
             })
             .collect(),
         other => panic!("{} has the unexpected type {}", tensor.name, other.name()),
@@ -76,9 +66,7 @@ fn device_rows(stream: &Stream, view: MatrixView<'_>, out: usize, input: usize) 
     let mut rows = stream.alloc::<Bf16>(out * input).unwrap();
     match view.format {
         WeightFormat::Bf16 => {
-            stream
-                .copy(view.data.cast::<Bf16>().unwrap(), rows.as_mut_slice())
-                .unwrap();
+            stream.copy(view.data.cast::<Bf16>().unwrap(), rows.as_mut_slice()).unwrap();
         }
         WeightFormat::Bf16Tiles => {
             k::bf16_tiles_to_rows(
@@ -113,19 +101,11 @@ fn check_matrix(
     for name in names {
         host.extend(host_bf16(files.model(name).unwrap()));
     }
-    let device = device_rows(
-        stream,
-        weights.matrix(projection.weight),
-        projection.output,
-        projection.input,
-    );
+    let device =
+        device_rows(stream, weights.matrix(projection.weight), projection.output, projection.input);
     assert_eq!(host.len(), device.len(), "{}", names[0]);
     let first = host.iter().zip(&device).position(|(a, b)| a != b);
-    assert!(
-        first.is_none(),
-        "{}: first difference at {first:?}",
-        names[0]
-    );
+    assert!(first.is_none(), "{}: first difference at {first:?}", names[0]);
 }
 
 fn check_file(path: PathBuf) {
@@ -134,21 +114,9 @@ fn check_file(path: PathBuf) {
     let stream = Stream::new().unwrap();
     let device = DeviceWeights::upload(&stream, &files, &config).unwrap();
     let w = device.weights();
-    let q8 = files
-        .model("base_lm.layers.0.self_attn.o_proj.weight")
-        .unwrap()
-        .dtype
-        == DType::Q8_0;
-    let rows_format = if q8 {
-        WeightFormat::Q8Tiles
-    } else {
-        WeightFormat::Bf16
-    };
-    let dit_format = if q8 {
-        WeightFormat::Q8Tiles
-    } else {
-        WeightFormat::Bf16Tiles
-    };
+    let q8 = files.model("base_lm.layers.0.self_attn.o_proj.weight").unwrap().dtype == DType::Q8_0;
+    let rows_format = if q8 { WeightFormat::Q8Tiles } else { WeightFormat::Bf16 };
+    let dit_format = if q8 { WeightFormat::Q8Tiles } else { WeightFormat::Bf16Tiles };
     println!(
         "{}: {} bytes on the device, {}",
         path.display(),
@@ -169,10 +137,7 @@ fn check_file(path: PathBuf) {
         &files,
         &device,
         &base.gate_up,
-        &[
-            "base_lm.layers.0.mlp.gate_proj.weight",
-            "base_lm.layers.0.mlp.up_proj.weight",
-        ],
+        &["base_lm.layers.0.mlp.gate_proj.weight", "base_lm.layers.0.mlp.up_proj.weight"],
         rows_format,
     );
     let dit = &w.dit.layers[11];
@@ -198,19 +163,9 @@ fn check_file(path: PathBuf) {
     );
     // The stop head's two rows don't fill a tile row; its columns do.
     let stop_head = files.model("stop_head.weight").unwrap();
-    let stop_format = if stop_head.dtype == DType::Q8_0 {
-        WeightFormat::Q8Tiles
-    } else {
-        WeightFormat::Bf16
-    };
-    check_matrix(
-        &stream,
-        &files,
-        &device,
-        &w.stop_head,
-        &["stop_head.weight"],
-        stop_format,
-    );
+    let stop_format =
+        if stop_head.dtype == DType::Q8_0 { WeightFormat::Q8Tiles } else { WeightFormat::Bf16 };
+    check_matrix(&stream, &files, &device, &w.stop_head, &["stop_head.weight"], stop_format);
     // Vectors and the embedding table are bfloat16.
     for (vector, name) in [
         (w.embed, "base_lm.embed_tokens.weight"),
@@ -227,19 +182,12 @@ fn check_file(path: PathBuf) {
 
 #[test]
 fn every_layout_uploads_its_tensors_exactly() {
-    let paths: Vec<PathBuf> = [
-        "GUFO_VOXCPM_MODEL",
-        "GUFO_VOXCPM_GGUF",
-        "GUFO_VOXCPM_Q8_GGUF",
-    ]
-    .into_iter()
-    .filter_map(std::env::var_os)
-    .map(PathBuf::from)
-    .collect();
-    assert!(
-        !paths.is_empty(),
-        "set GUFO_VOXCPM_MODEL, GUFO_VOXCPM_GGUF or GUFO_VOXCPM_Q8_GGUF"
-    );
+    let paths: Vec<PathBuf> = ["GUFO_VOXCPM_MODEL", "GUFO_VOXCPM_GGUF", "GUFO_VOXCPM_Q8_GGUF"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    assert!(!paths.is_empty(), "set GUFO_VOXCPM_MODEL, GUFO_VOXCPM_GGUF or GUFO_VOXCPM_Q8_GGUF");
     // One model on the device at a time.
     for path in paths {
         check_file(path);

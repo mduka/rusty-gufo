@@ -74,11 +74,7 @@ pub fn sample_video_frames(
     let kept = sampled.min(options.max_frames);
     // NumPy linspace multiplies by a double step, then floors for dtype=int.
     // Rational integer division differs at floating rounding boundaries.
-    let step = if kept > 1 {
-        (sampled - 1) as f64 / (kept - 1) as f64
-    } else {
-        0.0
-    };
+    let step = if kept > 1 { (sampled - 1) as f64 / (kept - 1) as f64 } else { 0.0 };
     let indices = (0..kept)
         .map(|j| {
             let i = if sampled <= kept || options.truncate_overflow {
@@ -88,11 +84,7 @@ pub fn sample_video_frames(
             } else {
                 (j as f64 * step) as usize
             };
-            if i == 0 {
-                0
-            } else {
-                (frames - 1).min((i as f64 * (fps / options.fps)) as usize)
-            }
+            if i == 0 { 0 } else { (frames - 1).min((i as f64 * (fps / options.fps)) as usize) }
         })
         .collect();
     Ok(indices)
@@ -107,8 +99,7 @@ pub fn validate_video_processor(model_dir: &Path) -> Result<(), String> {
             return false;
         };
         let flag = |name: &str, expected: bool| {
-            c.find(name)
-                .is_some_and(|v| v.is_bool() && v.as_bool(false) == expected)
+            c.find(name).is_some_and(|v| v.is_bool() && v.as_bool(false) == expected)
         };
         c.member_str("video_processor_type", "") == "EmbeddingGemma2VideoProcessor"
             && flag("do_convert_rgb", true)
@@ -153,9 +144,7 @@ pub fn process_video(
         return Err(invalid("embedding video is empty or exceeds 20 MiB"));
     }
     if !supported_image_soft_tokens(options.max_soft_tokens) {
-        return Err(invalid(
-            "video max_soft_tokens must be one of 70, 140, 280, 560, or 1120",
-        ));
+        return Err(invalid("video max_soft_tokens must be one of 70, 140, 280, 560, or 1120"));
     }
     let budget = Budget::new(is_cancelled);
     budget.check()?;
@@ -194,9 +183,7 @@ pub fn process_video(
             // Checked before each copy, so larger budgets cannot hold more
             // host memory than the request's soft-token budget.
             if patches.soft_tokens() > soft_token_budget - soft_tokens {
-                return Err(invalid(
-                    "embedding request video soft-token budget exhausted",
-                ));
+                return Err(invalid("embedding request video soft-token budget exhausted"));
             }
             soft_tokens += patches.soft_tokens();
             frames.push(VideoFrame {

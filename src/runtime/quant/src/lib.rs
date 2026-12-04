@@ -214,10 +214,6 @@ mod tests {
         assert_eq!(GgmlType::Q8_0.encoded_bytes(64), Some(68));
         assert_eq!(GgmlType::Q4K.encoded_bytes(100), None);
         assert_eq!(GgmlType::F32.encoded_bytes(3), Some(12));
-        assert_eq!(
-            GgmlType::Q8K.encoded_bytes(u64::MAX / 256 * 256),
-            None,
-            "overflow"
-        );
+        assert_eq!(GgmlType::Q8K.encoded_bytes(u64::MAX / 256 * 256), None, "overflow");
     }
 }

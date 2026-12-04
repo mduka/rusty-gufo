@@ -82,22 +82,10 @@ impl ArbiterClient {
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
-        let thread = std::thread::Builder::new()
-            .name("gufo-arbiter".into())
-            .spawn(move || {
-                Connection {
-                    address,
-                    identity,
-                    source,
-                    share,
-                    stop: thread_stop,
-                }
-                .run();
-            })?;
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-        })
+        let thread = std::thread::Builder::new().name("gufo-arbiter".into()).spawn(move || {
+            Connection { address, identity, source, share, stop: thread_stop }.run();
+        })?;
+        Ok(Self { stop, thread: Some(thread) })
     }
 }
 
@@ -166,11 +154,7 @@ impl Connection {
     fn session(&self) -> Result<(), (String, bool)> {
         let mut socket =
             WebSocketClient::connect(&self.address, CONNECT_PATH, POLL).map_err(|e| (e, false))?;
-        let hello = self
-            .identity
-            .hello()
-            .dump()
-            .map_err(|e| (e.to_string(), false))?;
+        let hello = self.identity.hello().dump().map_err(|e| (e.to_string(), false))?;
         socket.send_text(&hello).map_err(|e| (e, false))?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -191,11 +175,7 @@ impl Connection {
         }
         logging::info(
             "arbiter",
-            &format!(
-                "connected to the arbiter at {} as {}",
-                self.address,
-                self.identity.id()
-            ),
+            &format!("connected to the arbiter at {} as {}", self.address, self.identity.id()),
         );
         let mut next_status = Instant::now();
         let mut was_busy = false;

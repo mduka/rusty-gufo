@@ -174,9 +174,7 @@ pub fn speculative_step(
         let row = &rows[i * vocab..(i + 1) * vocab];
         let drawn = token(sample_with_head(sampler, row, &heads[i]).map_err(|e| e.to_string())?)?;
         if drawn != draft {
-            sampler
-                .defer_sample(drawn as u32)
-                .map_err(|e| e.to_string())?;
+            sampler.defer_sample(drawn as u32).map_err(|e| e.to_string())?;
             break;
         }
         out.tokens.push(drawn);
@@ -207,9 +205,7 @@ pub fn speculative_step(
         history.predicted = HISTORY_DECAY * history.predicted + f64::from(p);
     }
     session.commit(kept as u32)?;
-    frontier
-        .logits
-        .copy_from_slice(&rows[(kept - 1) * vocab..kept * vocab]);
+    frontier.logits.copy_from_slice(&rows[(kept - 1) * vocab..kept * vocab]);
     std::mem::swap(&mut frontier.head, &mut heads[kept - 1]);
     ROUND_ROWS.set((rows, heads));
     Ok(out)

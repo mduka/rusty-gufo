@@ -26,10 +26,7 @@ pub(crate) enum LexemeState {
 
 impl Default for LexemeState {
     fn default() -> Self {
-        Self::Inline {
-            len: 0,
-            bytes: [0; INLINE],
-        }
+        Self::Inline { len: 0, bytes: [0; INLINE] }
     }
 }
 
@@ -40,10 +37,7 @@ impl From<&[u8]> for LexemeState {
         }
         let mut bytes = [0; INLINE];
         bytes[..value.len()].copy_from_slice(value);
-        Self::Inline {
-            len: value.len() as u8,
-            bytes,
-        }
+        Self::Inline { len: value.len() as u8, bytes }
     }
 }
 
@@ -124,10 +118,7 @@ pub(crate) struct Match {
 }
 
 impl Match {
-    const REJECT: Self = Self {
-        prefix: false,
-        complete: false,
-    };
+    const REJECT: Self = Self { prefix: false, complete: false };
 
     fn new(prefix: bool, complete: bool) -> Self {
         Self { prefix, complete }
@@ -154,11 +145,7 @@ impl<'a> Keyword<'a> {
             None => Self::Absent,
             Some(value) if value.is_number() => {
                 let number = value.as_double(0.0);
-                let text = if number.is_finite() {
-                    dump(value)?
-                } else {
-                    String::new()
-                };
+                let text = if number.is_finite() { dump(value)? } else { String::new() };
                 Self::Number(number, text)
             }
             Some(value) if value.is_string() => Self::String(value.str()),
@@ -169,10 +156,9 @@ impl<'a> Keyword<'a> {
     fn value(&self) -> gufo_json_schema::Value<'_> {
         match self {
             Self::Absent => gufo_json_schema::Value::Absent,
-            Self::Number(value, text) => gufo_json_schema::Value::Number {
-                value: *value,
-                text: text.as_bytes(),
-            },
+            Self::Number(value, text) => {
+                gufo_json_schema::Value::Number { value: *value, text: text.as_bytes() }
+            }
             Self::String(text) => gufo_json_schema::Value::String(text.as_bytes()),
             Self::Other => gufo_json_schema::Value::Other,
         }
@@ -184,9 +170,7 @@ fn keywords<'a, const N: usize>(
     schema: &'a Value,
     keys: &[&str; N],
 ) -> Result<Vec<Keyword<'a>>, SchemaError> {
-    keys.iter()
-        .map(|key| Keyword::of(schema.find(key)))
-        .collect()
+    keys.iter().map(|key| Keyword::of(schema.find(key))).collect()
 }
 
 /// Bounded whitespace between tokens (`WhitespaceLexeme`): at most 32 bytes
@@ -294,18 +278,13 @@ impl StringLexeme {
         // same meaning as its UTF-8 spelling.
         let keywords = keywords(schema, &gufo_json_schema::STRING_KEYWORDS)?;
         let values = std::array::from_fn(|i| keywords[i].value());
-        let gufo_json_schema::StringPlan {
-            minimum,
-            maximum,
-            patterns,
-        } = gufo_json_schema::string_plan(&values)?;
+        let gufo_json_schema::StringPlan { minimum, maximum, patterns } =
+            gufo_json_schema::string_plan(&values)?;
         let scalar_only = patterns.is_empty();
         let regex = if scalar_only {
             static UNCONSTRAINED: OnceLock<Result<Arc<JsonSchemaRegex>, SchemaError>> =
                 OnceLock::new();
-            UNCONSTRAINED
-                .get_or_init(|| JsonSchemaRegex::compile(&[], u32::MAX))
-                .clone()?
+            UNCONSTRAINED.get_or_init(|| JsonSchemaRegex::compile(&[], u32::MAX)).clone()?
         } else {
             JsonSchemaRegex::compile(&patterns, maximum)?
         };
@@ -314,12 +293,7 @@ impl StringLexeme {
                 "JSON Schema: string predicates and lengths have no matching value",
             ));
         }
-        Ok(Self {
-            minimum,
-            maximum,
-            scalar_only,
-            regex,
-        })
+        Ok(Self { minimum, maximum, scalar_only, regex })
     }
 
     /// Makes the count part of a mask cache key canonical
@@ -556,19 +530,12 @@ impl StringLexeme {
         let count = state[COUNT] + 1;
         if !self.scalar_only {
             let next = self.regex.advance(state[DFA], code_point);
-            if !self
-                .regex
-                .can_finish(next, self.remaining_minimum(count), self.maximum - count)
-            {
+            if !self.regex.can_finish(next, self.remaining_minimum(count), self.maximum - count) {
                 return false;
             }
             state[DFA] = next;
         }
-        state[COUNT] = if self.maximum == u32::MAX {
-            count.min(self.minimum)
-        } else {
-            count
-        };
+        state[COUNT] = if self.maximum == u32::MAX { count.min(self.minimum) } else { count };
         state[VALUE] = 0;
         state[EXTRA] = 0;
         state[MODE] = phase::BODY;
@@ -665,16 +632,11 @@ impl RawStringLexeme {
         for (matched, close) in can_close.iter_mut().enumerate().skip(1) {
             let mut suffix = delimiter[..matched].to_vec();
             suffix.extend_from_slice(&delimiter);
-            *close = suffix
-                .windows(delimiter.len())
-                .position(|window| window == delimiter.as_slice())
-                == Some(matched);
+            *close =
+                suffix.windows(delimiter.len()).position(|window| window == delimiter.as_slice())
+                    == Some(matched);
         }
-        Self {
-            string,
-            delimiter,
-            can_close,
-        }
+        Self { string, delimiter, can_close }
     }
 
     fn canonical_mask_state(&self, state: &mut LexemeState, token_bytes: usize) {
@@ -719,22 +681,13 @@ impl RawStringLexeme {
         }
         let result = if byte == b'"' || byte == b'\\' {
             let escape = self.string.advance(&mut state, b'\\');
-            if escape.prefix {
-                self.string.advance(&mut state, byte)
-            } else {
-                escape
-            }
+            if escape.prefix { self.string.advance(&mut state, byte) } else { escape }
         } else if byte < 0x20 {
             const HEX: &[u8; 16] = b"0123456789abcdef";
             let mut result = Match::REJECT;
-            for part in [
-                b'\\',
-                b'u',
-                b'0',
-                b'0',
-                HEX[usize::from(byte >> 4)],
-                HEX[usize::from(byte & 15)],
-            ] {
+            for part in
+                [b'\\', b'u', b'0', b'0', HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]
+            {
                 result = self.string.advance(&mut state, part);
                 if !result.prefix {
                     return Match::REJECT;
@@ -955,11 +908,7 @@ impl ReasoningLexeme {
             while prefix != 0 && byte != marker[prefix] {
                 prefix = failure[prefix - 1] as usize;
             }
-            if byte == marker[prefix] {
-                prefix as u32 + 1
-            } else {
-                0
-            }
+            if byte == marker[prefix] { prefix as u32 + 1 } else { 0 }
         };
         state.explicit_prefix = step(state.explicit_prefix, &self.close, &self.close_failure);
         state.tool_prefix = if state.inline_quote != 0 || state.fence != 0 {
@@ -992,9 +941,7 @@ impl JsonSchemaLexeme {
     /// The shared whitespace lexeme (`JsonSchemaLexeme::Whitespace`).
     pub(crate) fn whitespace() -> Arc<Self> {
         static WHITESPACE: OnceLock<Arc<JsonSchemaLexeme>> = OnceLock::new();
-        WHITESPACE
-            .get_or_init(|| Arc::new(Self::Whitespace))
-            .clone()
+        WHITESPACE.get_or_init(|| Arc::new(Self::Whitespace)).clone()
     }
 
     pub(crate) fn string(schema: &Value) -> Result<Arc<Self>, SchemaError> {
@@ -1008,20 +955,13 @@ impl JsonSchemaLexeme {
     /// A native tool argument checked by the string predicate of `schema`,
     /// ending before `delimiter` (`JsonSchemaLexeme::RawString`).
     pub(crate) fn raw_string(schema: &Value, delimiter: &str) -> Result<Arc<Self>, SchemaError> {
-        Ok(Arc::new(Self::RawString(RawStringLexeme::new(
-            StringLexeme::new(schema)?,
-            delimiter,
-        ))))
+        Ok(Arc::new(Self::RawString(RawStringLexeme::new(StringLexeme::new(schema)?, delimiter))))
     }
 
     /// Native reasoning ending at `end`: at `close` or at a complete
     /// `tool_prefix` (`JsonSchemaLexeme::Reasoning`).
     pub(crate) fn reasoning(tool_prefix: &str, end: ReasoningEnd, close: &str) -> Arc<Self> {
-        Arc::new(Self::Reasoning(ReasoningLexeme::new(
-            tool_prefix,
-            end,
-            close,
-        )))
+        Arc::new(Self::Reasoning(ReasoningLexeme::new(tool_prefix, end, close)))
     }
 
     /// Whether native reasoning may take any nonempty token without '<'
@@ -1103,9 +1043,7 @@ impl JsonSchemaLexeme {
 /// `json::Value::dump`, whose only failure (a non-finite number) is an
 /// `std::invalid_argument` in C++.
 pub(crate) fn dump(value: &Value) -> Result<String, SchemaError> {
-    value
-        .dump()
-        .map_err(|error| SchemaError::Invalid(error.message().to_owned()))
+    value.dump().map_err(|error| SchemaError::Invalid(error.message().to_owned()))
 }
 
 /// The least common multiple of two `multipleOf` steps
@@ -1120,9 +1058,7 @@ pub(crate) fn intersect_multiple_of(a: &Value, b: &Value) -> Result<Value, Schem
         && result.as_double(0.0).is_finite()
         && gufo_json_schema::number_equal(dump(&result)?.as_bytes(), &common)?;
     if !equal {
-        return Err(invalid(
-            "combined multipleOf exceeds the exact schema-number range",
-        ));
+        return Err(invalid("combined multipleOf exceeds the exact schema-number range"));
     }
     Ok(result)
 }

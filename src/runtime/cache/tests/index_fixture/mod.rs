@@ -71,15 +71,8 @@ pub fn index_checkpoint_with(
     descriptors: &[ComponentDescriptor],
     private_boundary: Option<Rows>,
 ) -> Arc<Checkpoint> {
-    try_index_checkpoint(
-        ledger,
-        tokens,
-        compatibility,
-        input,
-        descriptors,
-        private_boundary,
-    )
-    .expect("capture")
+    try_index_checkpoint(ledger, tokens, compatibility, input, descriptors, private_boundary)
+        .expect("capture")
 }
 
 pub fn index_checkpoint(ledger: &ResourceLedger, tokens: &[Token]) -> Arc<Checkpoint> {
@@ -97,10 +90,7 @@ pub fn index_checkpoint_input(
 pub fn index_live(tokens: &[Token], slot: u64, input: &[u8]) -> LiveFrontier {
     let count = tokens.len() as Rows;
     LiveFrontier {
-        location: BorrowedLocation {
-            slot: SlotId(slot),
-            generation: 1,
-        },
+        location: BorrowedLocation { slot: SlotId(slot), generation: 1 },
         tokens: tokens.to_vec(),
         compatibility: vec![1],
         input: input.to_vec(),
@@ -141,19 +131,11 @@ pub struct Log {
 
 impl Log {
     pub fn events(&self) -> Vec<RetentionEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.events.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn last(&self) -> RetentionEvent {
-        *self
-            .events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .last()
-            .expect("an event")
+        *self.events.lock().unwrap_or_else(PoisonError::into_inner).last().expect("an event")
     }
 
     /// The event before the last.
@@ -165,9 +147,6 @@ impl Log {
 
 impl RetentionEventSink for Log {
     fn emit(&self, event: &RetentionEvent) {
-        self.events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(*event);
+        self.events.lock().unwrap_or_else(PoisonError::into_inner).push(*event);
     }
 }

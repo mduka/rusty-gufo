@@ -96,11 +96,7 @@ pub fn dequantize_row(ty: GgmlType, bytes: &[u8], out: &mut [f32]) -> Option<()>
             return Some(());
         }
         GgmlType::F16 | GgmlType::Bf16 => {
-            let convert = if ty == GgmlType::F16 {
-                f16_to_f32
-            } else {
-                bf16_to_f32
-            };
+            let convert = if ty == GgmlType::F16 { f16_to_f32 } else { bf16_to_f32 };
             for (value, b) in out.iter_mut().zip(bytes.get(..2 * k)?.as_chunks::<2>().0) {
                 *value = convert(u16::from_le_bytes(*b));
             }
@@ -122,10 +118,7 @@ pub fn dequantize_row(ty: GgmlType, bytes: &[u8], out: &mut [f32]) -> Option<()>
     if !k.is_multiple_of(elements) || bytes.len() < k / elements * block_bytes {
         return None;
     }
-    for (block, values) in bytes
-        .chunks_exact(block_bytes)
-        .zip(out.chunks_exact_mut(elements))
-    {
+    for (block, values) in bytes.chunks_exact(block_bytes).zip(out.chunks_exact_mut(elements)) {
         decode(block, values);
     }
     Some(())

@@ -41,9 +41,7 @@ pub fn find_image_framing(tokenizer: &Tokenizer) -> Result<ImageFraming, String>
     let single = |text: &str| {
         let ids = tokenizer.encode(text, true);
         if ids.len() != 1 {
-            return Err(format!(
-                "Nemotron vocabulary has no single token for {text}"
-            ));
+            return Err(format!("Nemotron vocabulary has no single token for {text}"));
         }
         Ok(ids[0])
     };
@@ -132,35 +130,20 @@ pub fn expand_images(
     let mut next = 0;
     for (k, input) in images.iter().enumerate() {
         let label = format!("image {}", k + 1);
-        let bytes = input
-            .bytes
-            .as_ref()
-            .ok_or_else(|| format!("{label} has no data"))?;
+        let bytes = input.bytes.as_ref().ok_or_else(|| format!("{label} has no data"))?;
         let image = decode_image(bytes).map_err(|e| format!("{label} cannot be decoded: {e}"))?;
-        let budget = if input.low_detail {
-            config.min_patches
-        } else {
-            0
-        };
+        let budget = if input.low_detail { config.min_patches } else { 0 };
         let grid = plan_grid(config, image.width, image.height, budget).ok_or_else(|| {
-            format!(
-                "{label} ({}x{}) is too elongated to encode",
-                image.width, image.height
-            )
+            format!("{label} ({}x{}) is too elongated to encode", image.width, image.height)
         })?;
         let at = prompt.placeholders[k];
         prompt.tokens.extend_from_slice(&rendered[next..at]);
         next = at + 1;
-        let mut out = PromptImage {
-            grid,
-            rows: image_tokens(config, &grid),
-            ..PromptImage::default()
-        };
+        let mut out =
+            PromptImage { grid, rows: image_tokens(config, &grid), ..PromptImage::default() };
         prompt.tokens.push(framing.start);
         out.offset = prompt.tokens.len() as u32;
-        prompt
-            .tokens
-            .extend(std::iter::repeat_n(framing.placeholder, out.rows as usize));
+        prompt.tokens.extend(std::iter::repeat_n(framing.placeholder, out.rows as usize));
         prompt.tokens.push(framing.end);
         if preprocess {
             out.patches = Some(Arc::new(preprocess_image(config, &image, &grid)?));
@@ -168,9 +151,7 @@ pub fn expand_images(
         if k == 0 {
             prompt.prefix_identities.push(Vec::new());
         } else {
-            prompt
-                .prefix_identities
-                .push(all.clone().finalize().to_vec());
+            prompt.prefix_identities.push(all.clone().finalize().to_vec());
         }
         let mut one = Sha256::new();
         add_text(&mut one, PREPROCESSING);

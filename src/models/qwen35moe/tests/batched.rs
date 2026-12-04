@@ -53,10 +53,7 @@ fn divergence(entry: &Value, ids: &[u32], digests: &[String]) -> Option<String> 
             return Some(format!("step {step}: token {id}, C++ {}", expected[step]));
         }
         if digest != expected_digests[step].as_str().unwrap() {
-            return Some(format!(
-                "step {step}: logits {digest}, C++ {}",
-                expected_digests[step]
-            ));
+            return Some(format!("step {step}: logits {digest}, C++ {}", expected_digests[step]));
         }
     }
     None
@@ -109,18 +106,15 @@ fn batched_steps(
 }
 
 fn batched_decode_matches(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefill = quant.fixture("prefill");
     let fixture = quant.fixture("batched");
     let max_context = u32::try_from(fixture["max_context"].as_u64().unwrap()).unwrap();
     let steps = fixture["steps"].as_u64().unwrap() as usize;
     let prompts = prompts(&prefill, &fixture);
     let mut model = Model::load(&quant.model(), max_context).unwrap();
-    let mut sessions: Vec<Session> = (0..prompts.len())
-        .map(|_| model.new_session().unwrap())
-        .collect();
+    let mut sessions: Vec<Session> =
+        (0..prompts.len()).map(|_| model.new_session().unwrap()).collect();
     let mut failures = Vec::new();
 
     // Each session alone on session 0, as the probe's main executor.
@@ -155,10 +149,7 @@ fn batched_decode_matches(quant: Quant) {
                 failures.push(format!("{}: width {width} {name}: {divergence}", quant.set));
             }
             if (&ids[index], &digests[index]) != (&serial[index].0, &serial[index].1) {
-                failures.push(format!(
-                    "{}: width {width} {name}: differs from serial",
-                    quant.set
-                ));
+                failures.push(format!("{}: width {width} {name}: differs from serial", quant.set));
             }
         }
     }

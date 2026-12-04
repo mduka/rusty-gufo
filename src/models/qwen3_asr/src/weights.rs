@@ -17,10 +17,8 @@ use gufo_qwen3_asr_kernels as k;
 use crate::config::ModelConfig;
 use crate::safetensors::Checkpoint;
 
-pub const SHARDS: [&str; 2] = [
-    "model-00001-of-00002.safetensors",
-    "model-00002-of-00002.safetensors",
-];
+pub const SHARDS: [&str; 2] =
+    ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"];
 
 pub const AUDIO_HIDDEN: usize = 1024;
 pub const AUDIO_FFN: usize = 4096;
@@ -106,11 +104,7 @@ impl Queue<'_, '_> {
     fn add(&mut self, name: &str, shape: &[u64]) -> Result<Pending<Bf16>, String> {
         let info = self.checkpoint.bf16(name, shape)?;
         self.loader
-            .add::<Bf16>(
-                self.checkpoint.file(info.file),
-                info.offset,
-                info.elements(),
-            )
+            .add::<Bf16>(self.checkpoint.file(info.file), info.offset, info.elements())
             .map_err(|e| format!("{name}: {e}"))
     }
 }
@@ -169,10 +163,7 @@ impl Weights {
             u64::from(text.intermediate_size),
         );
         let vocab = u64::from(text.vocab_size);
-        let mut q = Queue {
-            checkpoint,
-            loader: WeightLoader::new(stream, placement),
-        };
+        let mut q = Queue { checkpoint, loader: WeightLoader::new(stream, placement) };
         // The two largest tables first: small tensors queued last keep the
         // loader's final, unoverlapped copy short.
         let embedding = q.add("thinker.model.embed_tokens.weight", &[vocab, hidden])?;
@@ -223,22 +214,10 @@ impl Weights {
             let name = |suffix: &str| format!("thinker.model.layers.{layer}.{suffix}");
             decoder_layers.push(PendingDecoderLayer {
                 matrices: [
-                    q.add(
-                        &name("self_attn.q_proj.weight"),
-                        &[heads * head_dim, hidden],
-                    )?,
-                    q.add(
-                        &name("self_attn.k_proj.weight"),
-                        &[kv_heads * head_dim, hidden],
-                    )?,
-                    q.add(
-                        &name("self_attn.v_proj.weight"),
-                        &[kv_heads * head_dim, hidden],
-                    )?,
-                    q.add(
-                        &name("self_attn.o_proj.weight"),
-                        &[hidden, heads * head_dim],
-                    )?,
+                    q.add(&name("self_attn.q_proj.weight"), &[heads * head_dim, hidden])?,
+                    q.add(&name("self_attn.k_proj.weight"), &[kv_heads * head_dim, hidden])?,
+                    q.add(&name("self_attn.v_proj.weight"), &[kv_heads * head_dim, hidden])?,
+                    q.add(&name("self_attn.o_proj.weight"), &[hidden, heads * head_dim])?,
                     q.add(&name("mlp.gate_proj.weight"), &[ffn, hidden])?,
                     q.add(&name("mlp.up_proj.weight"), &[ffn, hidden])?,
                     q.add(&name("mlp.down_proj.weight"), &[hidden, ffn])?,
@@ -253,10 +232,7 @@ impl Weights {
         }
         let final_norm = q.add("thinker.model.norm.weight", &[hidden])?;
 
-        let loaded = q
-            .loader
-            .finish()
-            .map_err(|e| format!("Qwen3-ASR weight upload: {e}"))?;
+        let loaded = q.loader.finish().map_err(|e| format!("Qwen3-ASR weight upload: {e}"))?;
         Ok((
             loaded,
             PendingWeights {
@@ -292,24 +268,7 @@ impl Weights {
         let layers = encoder_layers
             .into_iter()
             .map(|PendingEncoderLayer(t)| {
-                let [
-                    qw,
-                    qb,
-                    kw,
-                    kb,
-                    vw,
-                    vb,
-                    ow,
-                    ob,
-                    anw,
-                    anb,
-                    f1w,
-                    f1b,
-                    f2w,
-                    f2b,
-                    fnw,
-                    fnb,
-                ] = t;
+                let [qw, qb, kw, kb, vw, vb, ow, ob, anw, anb, f1w, f1b, f2w, f2b, fnw, fnb] = t;
                 EncoderLayer {
                     q_weight: get(qw),
                     q_bias: get(qb),
@@ -372,16 +331,10 @@ fn pack_convolution(
     let error = |e: gufo_hip::HipError| format!("Qwen3-ASR convolution packing: {e}");
     let info = checkpoint.bf16(name, &[480, 480, 3, 3])?;
     let bytes = &checkpoint.file(info.file).bytes()[info.offset..info.offset + info.bytes];
-    let host: Vec<Bf16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| Bf16(u16::from_le_bytes(pair)))
-        .collect();
+    let host: Vec<Bf16> =
+        bytes.as_chunks::<2>().0.iter().map(|&pair| Bf16(u16::from_le_bytes(pair))).collect();
     let mut original = stream.alloc_persistent::<Bf16>(host.len()).map_err(error)?;
-    stream
-        .upload(&host, original.as_mut_slice())
-        .map_err(error)?;
+    stream.upload(&host, original.as_mut_slice()).map_err(error)?;
     let mut packed = stream.alloc_persistent::<Bf16>(host.len()).map_err(error)?;
     k::pack_convolution_weights(stream, original.as_slice(), packed.as_mut_slice())
         .map_err(launch)?;
@@ -430,27 +383,23 @@ fn widen_norms(
         )
         .map_err(launch)?;
     }
-    let norms = norms
-        .freeze(stream)
-        .map_err(|e| format!("Qwen3-ASR norm widening: {e}"))?;
+    let norms = norms.freeze(stream).map_err(|e| format!("Qwen3-ASR norm widening: {e}"))?;
     let layers = matrices
         .into_iter()
         .zip(ranges)
-        .map(
-            |([q, k, v, o, gate, up, down], [input, qn, kn, post])| DecoderLayer {
-                q: get(q),
-                k: get(k),
-                v: get(v),
-                o: get(o),
-                gate: get(gate),
-                up: get(up),
-                down: get(down),
-                input_norm: input,
-                q_norm: qn,
-                k_norm: kn,
-                post_norm: post,
-            },
-        )
+        .map(|([q, k, v, o, gate, up, down], [input, qn, kn, post])| DecoderLayer {
+            q: get(q),
+            k: get(k),
+            v: get(v),
+            o: get(o),
+            gate: get(gate),
+            up: get(up),
+            down: get(down),
+            input_norm: input,
+            q_norm: qn,
+            k_norm: kn,
+            post_norm: post,
+        })
         .collect();
     Ok((layers, norms, final_range))
 }

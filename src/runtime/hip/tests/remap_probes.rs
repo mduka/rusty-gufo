@@ -75,10 +75,7 @@ fn barrier_beside_kernels_it_cannot_see() {
     let _serial = serial();
     let counts = remap_batches(100, Wait::Barrier, Beside::Kernels, 0).unwrap();
     eprintln!("barrier, unbracketed kernels beside: {counts:?}");
-    assert!(
-        counts.all_new == counts.batches || counts.unquiet_barriers > 0,
-        "{counts:?}"
-    );
+    assert!(counts.all_new == counts.batches || counts.unquiet_barriers > 0, "{counts:?}");
 }
 
 /// The copy engine reaches a remapped address's new page only after the
@@ -94,21 +91,15 @@ fn engine_copies_after_the_barrier() {
         return;
     };
     eprintln!("engine, at once: {at_once:?}");
-    let barrier = engine_copies(400, Wait::Barrier, Beside::Nothing)
-        .unwrap()
-        .unwrap();
+    let barrier = engine_copies(400, Wait::Barrier, Beside::Nothing).unwrap().unwrap();
     eprintln!("engine, barrier: {barrier:?}");
     assert_eq!(barrier.new, barrier.copies, "{barrier:?}");
-    let bracketed = engine_copies(30, Wait::Barrier, Beside::BracketedKernels)
-        .unwrap()
-        .unwrap();
+    let bracketed = engine_copies(30, Wait::Barrier, Beside::BracketedKernels).unwrap().unwrap();
     eprintln!("engine, barrier, bracketed kernels beside: {bracketed:?}");
     assert_eq!(bracketed.new, bracketed.copies, "{bracketed:?}");
     // Whether the translation flush alone, without the idle time, also
     // reaches the engine's translations.
-    let flush = engine_copies(400, Wait::Flush, Beside::Nothing)
-        .unwrap()
-        .unwrap();
+    let flush = engine_copies(400, Wait::Flush, Beside::Nothing).unwrap().unwrap();
     eprintln!("engine, translation flush alone: {flush:?}");
     assert_eq!(flush.new, flush.copies, "{flush:?}");
 }
@@ -120,11 +111,7 @@ fn engine_copies_after_the_barrier() {
 fn barrier_beside_another_process() {
     let _serial = serial();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "kernel_load_of_a_child_process",
-            "--test-threads=1",
-        ])
+        .args(["--exact", "kernel_load_of_a_child_process", "--test-threads=1"])
         .env(CHILD_LOAD_MS, "120000")
         .stdout(Stdio::null())
         .spawn()
@@ -165,10 +152,9 @@ fn barrier_beside_another_process() {
 fn settle_cost() {
     let _serial = serial();
     let cost = gufo_hip::remap_probe::settle_cost(2000);
-    for (name, mut times) in [
-        ("barrier (drains + flush)", cost.barrier),
-        ("with Gufo's idle time", cost.with_idle),
-    ] {
+    for (name, mut times) in
+        [("barrier (drains + flush)", cost.barrier), ("with Gufo's idle time", cost.with_idle)]
+    {
         times.sort();
         let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize].as_secs_f64() * 1e6;
         let mean = times.iter().map(Duration::as_secs_f64).sum::<f64>() / times.len() as f64 * 1e6;
@@ -188,10 +174,7 @@ fn settle_cost() {
 /// environment variable.
 #[test]
 fn kernel_load_of_a_child_process() {
-    let Some(ms) = std::env::var(CHILD_LOAD_MS)
-        .ok()
-        .and_then(|ms| ms.parse().ok())
-    else {
+    let Some(ms) = std::env::var(CHILD_LOAD_MS).ok().and_then(|ms| ms.parse().ok()) else {
         return;
     };
     run_kernels_for(Duration::from_millis(ms)).unwrap();

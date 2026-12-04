@@ -99,14 +99,7 @@ fn parser(options: &mut Options) -> ArgParser<'_> {
             "Input",
             language,
         )
-        .add_option(
-            "",
-            "--prompt",
-            "TEXT",
-            "Optional transcription context",
-            "Input",
-            context,
-        )
+        .add_option("", "--prompt", "TEXT", "Optional transcription context", "Input", context)
         .add_option(
             "-n",
             "--max-tokens",
@@ -258,10 +251,7 @@ fn load(options: &Options) -> Result<Runtime, String> {
             live: Some(nemotron_asr::live_transcriber(model)),
         });
     }
-    Ok(Runtime {
-        runner: asr_runtime(&options.model, options.capacity)?,
-        live: None,
-    })
+    Ok(Runtime { runner: asr_runtime(&options.model, options.capacity)?, live: None })
 }
 
 /// The mean of each frame's channels in float64 (`ResampleMono` at the
@@ -349,14 +339,7 @@ fn run_live(
     let report = Value::object()
         .with("schema", "gufo.live-transcription.v1")
         .with("text", stream.text())
-        .with(
-            "audio_seconds",
-            if rate == 0 {
-                0.0
-            } else {
-                pcm.len() as f64 / f64::from(rate)
-            },
-        )
+        .with("audio_seconds", if rate == 0 { 0.0 } else { pcm.len() as f64 / f64::from(rate) })
         .with(
             "timings",
             Value::object()
@@ -423,11 +406,7 @@ pub fn run(args: &[String]) -> ExitCode {
             Ok(transcribed) => transcribed,
             Err(error) => {
                 eprintln!("Error transcribing audio: {error}");
-                return if cancelled() {
-                    ExitCode::from(130)
-                } else {
-                    ExitCode::FAILURE
-                };
+                return if cancelled() { ExitCode::from(130) } else { ExitCode::FAILURE };
             }
         };
         if run < options.warmup {
@@ -467,12 +446,7 @@ pub fn run(args: &[String]) -> ExitCode {
         .with("generated_ids", ids)
         .with("chunks", result.chunks)
         .with("timings", timings_json(&result.timings, load_ms))
-        .with(
-            "runs",
-            runs.iter()
-                .map(|t| timings_json(t, 0.0))
-                .collect::<Vec<_>>(),
-        )
+        .with("runs", runs.iter().map(|t| timings_json(t, 0.0)).collect::<Vec<_>>())
         .with(
             "benchmark",
             Value::object()

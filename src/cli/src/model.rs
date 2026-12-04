@@ -12,31 +12,16 @@ use gufo_model::{Builtins, Console, Context};
 fn builtins() -> Builtins {
     let mut builtins = Builtins::default();
     for (manifest, lock) in [
-        (
-            gufo_deepseek_v4_flash::MODEL_MANIFEST,
-            gufo_deepseek_v4_flash::MODEL_LOCK,
-        ),
-        (
-            gufo_embedding_gemma2::MODEL_MANIFEST,
-            gufo_embedding_gemma2::MODEL_LOCK,
-        ),
+        (gufo_deepseek_v4_flash::MODEL_MANIFEST, gufo_deepseek_v4_flash::MODEL_LOCK),
+        (gufo_embedding_gemma2::MODEL_MANIFEST, gufo_embedding_gemma2::MODEL_LOCK),
         (gufo_nemotron::MODEL_MANIFEST, gufo_nemotron::MODEL_LOCK),
-        (
-            gufo_nemotron_asr::MODEL_MANIFEST,
-            gufo_nemotron_asr::MODEL_LOCK,
-        ),
+        (gufo_nemotron_asr::MODEL_MANIFEST, gufo_nemotron_asr::MODEL_LOCK),
         (gufo_omnivoice::MODEL_MANIFEST, gufo_omnivoice::MODEL_LOCK),
         (gufo_qwen35::MODEL_MANIFEST, gufo_qwen35::MODEL_LOCK),
-        (
-            gufo_qwen38_flash_next::MODEL_MANIFEST,
-            gufo_qwen38_flash_next::MODEL_LOCK,
-        ),
+        (gufo_qwen38_flash_next::MODEL_MANIFEST, gufo_qwen38_flash_next::MODEL_LOCK),
         (gufo_qwen3_asr::MODEL_MANIFEST, gufo_qwen3_asr::MODEL_LOCK),
         (gufo_qwen3_tts::MODEL_MANIFEST, gufo_qwen3_tts::MODEL_LOCK),
-        (
-            gufo_qwen_image_21::MODEL_MANIFEST,
-            gufo_qwen_image_21::MODEL_LOCK,
-        ),
+        (gufo_qwen_image_21::MODEL_MANIFEST, gufo_qwen_image_21::MODEL_LOCK),
         (gufo_voxcpm::MODEL_MANIFEST, gufo_voxcpm::MODEL_LOCK),
     ] {
         builtins.add_catalog(manifest, lock);
@@ -53,11 +38,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
     let terminal = stderr.is_terminal();
     let (mut out, mut err) = (stdout.lock(), stderr.lock());
-    let status = gufo_model::run(
-        &context,
-        args,
-        &mut Console::new(&mut out, &mut err, terminal),
-    );
+    let status = gufo_model::run(&context, args, &mut Console::new(&mut out, &mut err, terminal));
     ExitCode::from(u8::try_from(status).unwrap_or(1))
 }
 
@@ -88,19 +69,12 @@ mod tests {
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let args = ["list".to_owned(), "--json".to_owned()];
-        let status = gufo_model::run(
-            &context,
-            &args,
-            &mut Console::new(&mut out, &mut err, false),
-        );
+        let status = gufo_model::run(&context, &args, &mut Console::new(&mut out, &mut err, false));
         assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
         let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(report["problems"], serde_json::json!([]));
         let models = report["models"].as_array().unwrap();
-        let ids: Vec<&str> = models
-            .iter()
-            .map(|model| model["id"].as_str().unwrap())
-            .collect();
+        let ids: Vec<&str> = models.iter().map(|model| model["id"].as_str().unwrap()).collect();
         assert_eq!(
             ids,
             [

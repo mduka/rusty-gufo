@@ -52,28 +52,15 @@ impl DFlash {
         let config = DraftConfig::for_model(&model, max_context, max_draft_tokens, policy)?;
         let mut scratch = DraftScratch::new(&stream, &model, max_context)?;
         let draft = Draft::new(
-            &DraftContext {
-                stream: &stream,
-                model: &model,
-                scratch: &mut scratch,
-            },
+            &DraftContext { stream: &stream, model: &model, scratch: &mut scratch },
             config,
         )?;
-        Ok(Self {
-            stream,
-            model,
-            scratch,
-            draft,
-        })
+        Ok(Self { stream, model, scratch, draft })
     }
 
     fn parts(&mut self) -> (DraftContext<'_>, &mut Draft) {
         (
-            DraftContext {
-                stream: &self.stream,
-                model: &self.model,
-                scratch: &mut self.scratch,
-            },
+            DraftContext { stream: &self.stream, model: &self.model, scratch: &mut self.scratch },
             &mut self.draft,
         )
     }
@@ -142,9 +129,7 @@ impl DFlash {
     }
 
     pub fn snapshot(&self) -> Result<DFlashState, String> {
-        Ok(DFlashState {
-            draft: self.draft.snapshot(&self.stream, &self.model)?,
-        })
+        Ok(DFlashState { draft: self.draft.snapshot(&self.stream, &self.model)? })
     }
 
     pub fn restore(&mut self, state: &DFlashState) -> Result<(), String> {

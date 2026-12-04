@@ -247,11 +247,7 @@ pub fn align_frame_count(requested_frames: i32) -> i32 {
 }
 
 fn video_latent_frame_count(frame_count: i32) -> i32 {
-    if frame_count <= 5 {
-        2
-    } else {
-        ((frame_count - 5) / 17) * 5 + 2
-    }
+    if frame_count <= 5 { 2 } else { ((frame_count - 5) / 17) * 5 + 2 }
 }
 
 /// `ResolveDurationFrames`: `1` selects the 22-frame diagnostic extension;
@@ -276,11 +272,9 @@ pub fn resolve_duration_frames(seconds: &str) -> Result<i32, String> {
             }
         }
     }
-    Err(
-        "MiniMax H3 seconds must be 1 (diagnostic) or 5..15 with 24-fps VAE alignment \
+    Err("MiniMax H3 seconds must be 1 (diagnostic) or 5..15 with 24-fps VAE alignment \
          fitting within 345 frames (14.375 seconds)"
-            .into(),
-    )
+        .into())
 }
 
 /// Spellings Rust parses but `std::from_chars` of a finite value does not.
@@ -329,11 +323,9 @@ pub fn resolve_generation_preset(name: &str) -> Result<GenerationParameters, Str
             ..square("development-256", 256, 256, 4, 50, 1)
         },
         _ => {
-            return Err(
-                "unknown MiniMax H3 preset; expected exact, exact-1344x768, fast, \
+            return Err("unknown MiniMax H3 preset; expected exact, exact-1344x768, fast, \
                         aggressive, or dev"
-                    .into(),
-            );
+                .into());
         }
     })
 }
@@ -478,11 +470,7 @@ pub fn generation_parameters_json(
     seed: u64,
     prompt_sha256: &str,
 ) -> String {
-    let selected: Vec<String> = parameters
-        .selected_frames
-        .iter()
-        .map(|f| f.to_string())
-        .collect();
+    let selected: Vec<String> = parameters.selected_frames.iter().map(|f| f.to_string()).collect();
     format!(
         "{{\n  \"schema\": \"{H3_GENERATION_SCHEMA}\",\n  \"backend\": \"rocm-hip-gfx1151\",\n  \
          \"precision\": \"bf16-f32\",\n  \"model_repository\": \"MiniMaxAI/MiniMax-H3\",\n  \
@@ -504,11 +492,7 @@ pub fn generation_parameters_json(
         parameters.evaluations,
         parameters.active_blocks,
         parameters.reuse_interval,
-        if parameters.row_parallel_attention {
-            "row_parallel"
-        } else {
-            "scalar"
-        },
+        if parameters.row_parallel_attention { "row_parallel" } else { "scalar" },
         parameters.decode_audio,
         parameters.mux,
         selected.join(", "),
@@ -516,11 +500,7 @@ pub fn generation_parameters_json(
 }
 
 fn fixed3(values: &[f64]) -> String {
-    values
-        .iter()
-        .map(|v| format!("{v:.3}"))
-        .collect::<Vec<_>>()
-        .join(", ")
+    values.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(", ")
 }
 
 /// `GenerationTelemetryJson`: floating-point values with three decimals.
@@ -619,11 +599,7 @@ pub fn generation_telemetry_json(t: &GenerationTelemetry) -> String {
         a.peak_live_bytes,
         t.prompt_encoder.total_dispatches,
         d.dispatches,
-        if d.row_parallel_attention {
-            "row_parallel"
-        } else {
-            "scalar"
-        },
+        if d.row_parallel_attention { "row_parallel" } else { "scalar" },
         v.dispatches,
         a.dispatches,
         m.video_bytes,
@@ -637,10 +613,7 @@ pub fn generation_telemetry_json(t: &GenerationTelemetry) -> String {
 
 /// Lowercase hex SHA-256 (`minimax_h3::Sha256`).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -649,18 +622,10 @@ mod tests {
 
     #[test]
     fn durations_align_to_the_vae_grid() {
-        for (seconds, frames) in [
-            ("1", 22),
-            ("5", 124),
-            ("8", 192),
-            ("10", 243),
-            ("14.375", 345),
-        ] {
+        for (seconds, frames) in [("1", 22), ("5", 124), ("8", 192), ("10", 243), ("14.375", 345)] {
             assert_eq!(resolve_duration_frames(seconds), Ok(frames), "{seconds}");
         }
-        for seconds in [
-            "0", "4", "14.376", "15", "16", "+5", " 5", "inf", "nan", "5x", "",
-        ] {
+        for seconds in ["0", "4", "14.376", "15", "16", "+5", " 5", "inf", "nan", "5x", ""] {
             assert!(resolve_duration_frames(seconds).is_err(), "{seconds}");
         }
     }
@@ -669,11 +634,7 @@ mod tests {
     fn presets_validate() {
         for name in ["exact", "exact-1344x768", "fast", "aggressive", "dev"] {
             let parameters = resolve_generation_preset(name).expect("preset");
-            assert_eq!(
-                validate_generation_parameters(&parameters),
-                Ok(()),
-                "{name}"
-            );
+            assert_eq!(validate_generation_parameters(&parameters), Ok(()), "{name}");
         }
         let mut short = resolve_generation_preset("dev").expect("preset");
         short.frames = 5;

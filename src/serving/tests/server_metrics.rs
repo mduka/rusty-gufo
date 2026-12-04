@@ -41,10 +41,7 @@ fn fallback_backend_metrics() {
     let _serial = serial();
     let server = RunningServer::new(HttpServerOptions::default());
     for (path, body) in [
-        (
-            "/v1/chat/completions",
-            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
-        ),
+        ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}]}"#),
         ("/v1/completions", r#"{"prompt":"hi"}"#),
         ("/v1/responses", r#"{"input":"hi"}"#),
     ] {
@@ -61,19 +58,10 @@ fn fallback_backend_metrics() {
             for (name, value) in [
                 ("prompt_tokens_total", before.prompt_tokens + 2),
                 ("tokens_predicted_total", before.generated_tokens + 1),
-                (
-                    "prompt_tokens_cached_total",
-                    before.cached_prompt_tokens + 8,
-                ),
+                ("prompt_tokens_cached_total", before.cached_prompt_tokens + 8),
                 ("spec_decode_num_drafts_total", before.draft_rounds + 2),
-                (
-                    "spec_decode_num_draft_tokens_total",
-                    before.draft_tokens + 8,
-                ),
-                (
-                    "spec_decode_num_accepted_tokens_total",
-                    before.draft_accepted_tokens + 4,
-                ),
+                ("spec_decode_num_draft_tokens_total", before.draft_tokens + 8),
+                ("spec_decode_num_accepted_tokens_total", before.draft_accepted_tokens + 4),
             ] {
                 assert!(
                     response.contains(&format!("llamacpp:{name} {value}\n")),
@@ -198,19 +186,13 @@ fn metrics_during_cache_admission() {
                 }
             }) as Arc<dyn Fn() + Send + Sync>
         };
-        let control = FakeControl::new(Config {
-            snapshot_callback: Some(callback),
-            ..Config::default()
-        });
+        let control =
+            FakeControl::new(Config { snapshot_callback: Some(callback), ..Config::default() });
         // Capture does not hold admission: only the full slot keeps the peer
         // queued.
         let scheduler = scheduler(&control, 1);
         let first = wait(&mut submit(&scheduler, &[1, 10], 1));
-        assert_eq!(
-            first.tokens,
-            expected_tokens(1, 1),
-            "first request completes"
-        );
+        assert_eq!(first.tokens, expected_tokens(1, 1), "first request completes");
         assert_eq!(
             metrics::snapshot().requests_processing,
             before.requests_processing,
@@ -270,18 +252,12 @@ fn request_totals_do_not_need_a_consumer() {
     let wait_terminal = |request: &SchedulerRequest| {
         let deadline = Instant::now() + Duration::from_secs(10);
         while request.phase() != TextRequestPhase::Terminal {
-            assert!(
-                Instant::now() < deadline,
-                "request reaches terminal without a consumer"
-            );
+            assert!(Instant::now() < deadline, "request reaches terminal without a consumer");
             std::thread::sleep(Duration::from_millis(1));
         }
     };
     {
-        let control = FakeControl::new(Config {
-            snapshots: true,
-            ..Config::default()
-        });
+        let control = FakeControl::new(Config { snapshots: true, ..Config::default() });
         let scheduler = scheduler(&control, 1);
         record_server_metrics(&wait(&mut submit(&scheduler, &[1, 10], 1)));
         let cached_before = metrics::snapshot().cached_prompt_tokens;
@@ -359,10 +335,7 @@ fn parked_followers_reserve_visible_sessions() {
     control.wait_for_prefill(1);
     let mut follower = submit(&scheduler, &prompt, 2);
     control.release_prefill();
-    assert!(
-        entered.try_acquire_for(TEST_TIMEOUT),
-        "shared checkpoint capture starts"
-    );
+    assert!(entered.try_acquire_for(TEST_TIMEOUT), "shared checkpoint capture starts");
     let mut third = submit(&scheduler, &[2, 20], 2);
     let mut exceeded_capacity = false;
     let deadline = Instant::now() + Duration::from_millis(100);

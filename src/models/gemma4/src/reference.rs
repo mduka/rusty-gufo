@@ -52,11 +52,7 @@ fn rms_norm(x: &[f32], w: &[f32], eps: f32, y: &mut [f32]) {
     let scale = 1.0 / (sum / n as f64 + f64::from(eps)).sqrt();
     for i in 0..n {
         let v = f64::from(x[i]) * scale;
-        y[i] = if w.is_empty() {
-            v as f32
-        } else {
-            (v * f64::from(w[i])) as f32
-        };
+        y[i] = if w.is_empty() { v as f32 } else { (v * f64::from(w[i])) as f32 };
     }
 }
 
@@ -106,10 +102,7 @@ fn round_q8(x: &[f32], y: &mut [f32]) {
 /// Runs `f(begin, end)` over `[0, count)` on all hardware threads; the
 /// results are returned in order.
 fn parallel<T: Send>(count: usize, f: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(count)
-        .max(1);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(count).max(1);
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|w| {
@@ -225,11 +218,7 @@ impl<'s, 'a> Reference<'s, 'a> {
             }
             Some(part)
         };
-        let parts = if threaded {
-            parallel(outputs, product)
-        } else {
-            vec![product(0, outputs)]
-        };
+        let parts = if threaded { parallel(outputs, product) } else { vec![product(0, outputs)] };
         let mut out = vec![0.0f32; rows * outputs];
         let mut o = 0;
         for part in parts {
@@ -269,11 +258,7 @@ impl<'s, 'a> Reference<'s, 'a> {
                 } else {
                     0
                 };
-                let hi = if ends.is_empty() {
-                    pos + 1
-                } else {
-                    (pos + 1).max(ends[r])
-                };
+                let hi = if ends.is_empty() { pos + 1 } else { (pos + 1).max(ends[r]) };
                 let qh = &q[(r * heads + h) * dim..][..dim];
                 let kvh = h / group;
                 let mut scores = vec![0.0f64; (hi - lo) as usize];
@@ -334,12 +319,7 @@ impl<'s, 'a> Reference<'s, 'a> {
         let pre_norm = self.vector(&w.pre_ffn_norm_2);
         let mut h = vec![0.0f32; rows * d];
         for r in 0..rows {
-            rms_norm(
-                &x[r * d..(r + 1) * d],
-                &pre_norm,
-                eps,
-                &mut h[r * d..(r + 1) * d],
-            );
+            rms_norm(&x[r * d..(r + 1) * d], &pre_norm, eps, &mut h[r * d..(r + 1) * d]);
         }
         let expert_scale = self.vector(&w.down_exps_scale);
         let mut out = vec![0.0f32; rows * d];
@@ -351,10 +331,7 @@ impl<'s, 'a> Reference<'s, 'a> {
             order.sort_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal));
             let top = f64::from(l[order[0]]);
             let used = c.experts_used as usize;
-            let total: f64 = order[..used]
-                .iter()
-                .map(|&e| (f64::from(l[e]) - top).exp())
-                .sum();
+            let total: f64 = order[..used].iter().map(|&e| (f64::from(l[e]) - top).exp()).sum();
             // The chosen experts run on their own threads; their outputs add
             // up in rank order, as in C++.
             let hr = &h[r * d..(r + 1) * d];
@@ -462,12 +439,7 @@ impl<'s, 'a> Reference<'s, 'a> {
 
             let attn_norm = self.vector(&w.attn_norm);
             for r in 0..n {
-                rms_norm(
-                    &x[r * d..(r + 1) * d],
-                    &attn_norm,
-                    eps,
-                    &mut h[r * d..(r + 1) * d],
-                );
+                rms_norm(&x[r * d..(r + 1) * d], &attn_norm, eps, &mut h[r * d..(r + 1) * d]);
             }
             let mut q = self.mat_mul(&w.attn_q, &h, n)?;
             let mut k = self.mat_mul(&w.attn_k, &h, n)?;
@@ -510,12 +482,7 @@ impl<'s, 'a> Reference<'s, 'a> {
                 for i in 0..d {
                     x[r * d + i] += row[i];
                 }
-                rms_norm(
-                    &x[r * d..(r + 1) * d],
-                    &ffn_norm,
-                    eps,
-                    &mut h[r * d..(r + 1) * d],
-                );
+                rms_norm(&x[r * d..(r + 1) * d], &ffn_norm, eps, &mut h[r * d..(r + 1) * d]);
             }
 
             let mut gate = self.mat_mul(&w.ffn_gate, &h, n)?;
@@ -556,12 +523,7 @@ impl<'s, 'a> Reference<'s, 'a> {
 
         let output_norm = self.vector(&weights.output_norm);
         for r in 0..n {
-            rms_norm(
-                &x[r * d..(r + 1) * d],
-                &output_norm,
-                eps,
-                &mut h[r * d..(r + 1) * d],
-            );
+            rms_norm(&x[r * d..(r + 1) * d], &output_norm, eps, &mut h[r * d..(r + 1) * d]);
         }
         let mut logits = Vec::new();
         if want_logits {

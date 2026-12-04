@@ -31,9 +31,7 @@ fn weights(format: GgmlType, rows: usize, columns: usize, seed: u32) -> Vec<u8> 
     let (block_elements, block_bytes) = format.block();
     assert_eq!(bytes, rows * columns / block_elements * block_bytes);
     let mut state = seed;
-    let mut out: Vec<u8> = (0..bytes)
-        .map(|_| (next_random(&mut state) & 0xFF) as u8)
-        .collect();
+    let mut out: Vec<u8> = (0..bytes).map(|_| (next_random(&mut state) & 0xFF) as u8).collect();
     let mut tame = |at: &mut [u8]| {
         let bits = (0x3800 | (next_random(&mut state) & 0x03FF)) as u16;
         at[..2].copy_from_slice(&bits.to_le_bytes());
@@ -93,10 +91,7 @@ fn exact(stream: &Stream, format: GgmlType, batch: usize, rows: usize, columns: 
     .unwrap();
     let mut got = vec![0f32; (batch + GUARD_ROWS) * rows];
     stream.download(batched.as_slice(), &mut got).unwrap();
-    let mut mismatches = got[batch * rows..]
-        .iter()
-        .filter(|v| v.to_bits() != 0xA5A5_A5A5)
-        .count();
+    let mut mismatches = got[batch * rows..].iter().filter(|v| v.to_bits() != 0xA5A5_A5A5).count();
     let mut expected = vec![0f32; rows];
     for token in 0..batch {
         k::gemv(
@@ -260,23 +255,14 @@ fn tuned_27b_geometries_match_the_generic_dispatch() {
             let mut got = vec![0f32; (8 + GUARD_ROWS) * rows];
             stream.download(output.as_slice(), &mut got).unwrap();
             let mut want = vec![0f32; batch * rows];
-            stream
-                .download(generic.slice(0..batch * rows), &mut want)
-                .unwrap();
+            stream.download(generic.slice(0..batch * rows), &mut want).unwrap();
             let differing = got[..batch * rows]
                 .iter()
                 .zip(&want)
                 .filter(|(a, b)| !a.is_finite() || a.to_bits() != b.to_bits())
                 .count();
-            let overrun = got[batch * rows..]
-                .iter()
-                .filter(|v| v.to_bits() != 0xA5A5_A5A5)
-                .count();
-            assert_eq!(
-                (differing, overrun),
-                (0, 0),
-                "{format:?} {rows}x{columns} batch {batch}"
-            );
+            let overrun = got[batch * rows..].iter().filter(|v| v.to_bits() != 0xA5A5_A5A5).count();
+            assert_eq!((differing, overrun), (0, 0), "{format:?} {rows}x{columns} batch {batch}");
         }
     }
     // Formats it does not tune decline.

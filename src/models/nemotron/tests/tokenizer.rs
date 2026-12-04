@@ -49,11 +49,7 @@ fn token_ids_match_hugging_face() {
         tokenizer.is_control(10) && !tokenizer.is_control(12),
         "<|im_start|> is a control token, <think> a plain added token"
     );
-    assert_eq!(
-        tokenizer.added_token("<tool_call>"),
-        Some(14),
-        "<tool_call> id"
-    );
+    assert_eq!(tokenizer.added_token("<tool_call>"), Some(14), "<tool_call> id");
 
     let fixture = common::golden("tokenizer_golden.json");
     for c in fixture.find("cases").unwrap().items() {
@@ -61,11 +57,7 @@ fn token_ids_match_hugging_face() {
         let with_control = tokenizer.encode(&text, true);
         let plain = tokenizer.encode(&text, false);
         assert_eq!(with_control, ids(c.find("ids").unwrap()), "IDs of {text:?}");
-        assert_eq!(
-            plain,
-            ids(c.find("ids_plain").unwrap()),
-            "plain IDs of {text:?}"
-        );
+        assert_eq!(plain, ids(c.find("ids_plain").unwrap()), "plain IDs of {text:?}");
         assert!(
             tokenizer.decode(&with_control) == text.as_bytes()
                 && tokenizer.decode(&plain) == text.as_bytes(),

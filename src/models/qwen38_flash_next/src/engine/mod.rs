@@ -128,11 +128,7 @@ impl PrefillSteps {
     /// The chunk that goes with a through capacity: the widest pass less
     /// its tail rows, or the narrow chunk.
     fn chunk_of(&self, through: usize) -> usize {
-        if through > self.through {
-            through - PREFILL_TAIL_TOKENS as usize
-        } else {
-            self.chunk
-        }
+        if through > self.through { through - PREFILL_TAIL_TOKENS as usize } else { self.chunk }
     }
 
     /// The widest single pass the next prompt step over `remaining` tokens
@@ -154,11 +150,7 @@ impl PrefillSteps {
     /// fits its through capacity, else its chunk.
     pub fn step_capacity(&self, remaining: usize, budget: usize) -> usize {
         let through = self.step_through(remaining, budget);
-        if remaining <= through {
-            through
-        } else {
-            self.chunk_of(through)
-        }
+        if remaining <= through { through } else { self.chunk_of(through) }
     }
 
     /// The pass widths the cache plans prompt captures around: the widest
@@ -174,9 +166,7 @@ impl PrefillSteps {
 
     /// The widest single pass at the current pass width (`PassThrough`).
     pub fn pass_through(&self) -> usize {
-        self.wide
-            .as_ref()
-            .map_or(self.through, |wide| wide.pass_rows() as usize)
+        self.wide.as_ref().map_or(self.through, |wide| wide.pass_rows() as usize)
     }
 
     /// The chunk a pass that does not finish its prompt takes at the current
@@ -390,10 +380,7 @@ fn wmma_context_limit(c: &Config) -> u32 {
 }
 
 fn open_all(paths: &[PathBuf]) -> Result<Vec<Arc<MappedFile>>, String> {
-    paths
-        .iter()
-        .map(|p| MappedFile::open(p).map_err(|e| format!("{}: {e}", p.display())))
-        .collect()
+    paths.iter().map(|p| MappedFile::open(p).map_err(|e| format!("{}: {e}", p.display()))).collect()
 }
 
 impl Model {
@@ -420,10 +407,7 @@ impl Model {
         }
         let c = &tensors.config;
         if options.max_context == 0 || options.max_context > c.max_context_length() {
-            return Err(format!(
-                "context exceeds the model's {} tokens",
-                c.max_context_length()
-            ));
+            return Err(format!("context exceeds the model's {} tokens", c.max_context_length()));
         }
         // Sessions' K/V take pages as their rows are written, where the
         // device supports it (Gufo's demand-mapped state).
@@ -458,11 +442,7 @@ impl Model {
             }
             None => None,
         };
-        let expanded_q8_0 = tensors
-            .layers
-            .iter()
-            .map(|l| l.expanded_q8_0_tensors())
-            .sum();
+        let expanded_q8_0 = tensors.layers.iter().map(|l| l.expanded_q8_0_tensors()).sum();
         let mapped = open_all(&files.paths)?;
         let stream = Stream::new().map_err(|e| format!("hipStreamCreate: {e}"))?;
         let device = match &mtp {
@@ -491,11 +471,8 @@ impl Model {
         }
         drop(stream);
         let max_batch = (WIDE_PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS).min(options.max_context);
-        let max_logit_rows = if mtp.is_some() {
-            max_batch.min(options.max_draft_tokens + 1)
-        } else {
-            1
-        };
+        let max_logit_rows =
+            if mtp.is_some() { max_batch.min(options.max_draft_tokens + 1) } else { 1 };
         let executor = Executor::new(
             Arc::new(device),
             ngram,
@@ -512,9 +489,7 @@ impl Model {
             vocab: executor.config().vocab_size,
             concurrency: options.decode_concurrency,
         };
-        code_objects
-            .wait()
-            .map_err(|e| format!("Flash-Next kernel code objects: {e}"))?;
+        code_objects.wait().map_err(|e| format!("Flash-Next kernel code objects: {e}"))?;
         Ok(Self {
             options,
             snapshots,
@@ -550,27 +525,20 @@ impl Model {
         prompt: Option<Arc<Prompt>>,
     ) -> Result<(), String> {
         let count = s.tokens.len();
-        let identity = prompt
-            .as_ref()
-            .map_or(&[][..], |p| p.identity_for_prefix(count));
+        let identity = prompt.as_ref().map_or(&[][..], |p| p.identity_for_prefix(count));
         if count != 0 && identity != s.image_identity(count) {
             self.reset(s);
         }
         let was_valid = s.valid;
         s.valid = false;
-        self.executor
-            .configure_vision(&mut s.native, prompt.clone(), self.vision.clone())?;
+        self.executor.configure_vision(&mut s.native, prompt.clone(), self.vision.clone())?;
         s.image_prompt = prompt;
         s.valid = was_valid;
         Ok(())
     }
 
     pub fn tokenize(&self, text: &str) -> Vec<i32> {
-        self.tokenizer
-            .encode(text)
-            .into_iter()
-            .map(|t| t as i32)
-            .collect()
+        self.tokenizer.encode(text).into_iter().map(|t| t as i32).collect()
     }
 
     pub fn decode(&self, tokens: &[i32]) -> Vec<u8> {
@@ -701,12 +669,7 @@ mod tests {
     /// one narrow pass wide), and the plans a wide executor makes for them.
     #[test]
     fn steps_cut_prompts_as_gufo_does() {
-        let narrow = PrefillSteps {
-            chunk: 4096,
-            through: 4224,
-            max_batch: 4224,
-            wide: None,
-        };
+        let narrow = PrefillSteps { chunk: 4096, through: 4224, max_batch: 4224, wide: None };
         // A remainder within the through capacity finishes in one pass.
         assert_eq!(narrow.step_capacity(4224, 100_000), 4224);
         assert_eq!(narrow.step_capacity(4225, 100_000), 4096);

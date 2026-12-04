@@ -25,11 +25,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc ^= u32::from(byte);
         for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                0xedb8_8320 ^ (crc >> 1)
-            } else {
-                crc >> 1
-            };
+            crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
         }
     }
     !crc
@@ -43,18 +39,11 @@ struct Chunk {
 }
 
 fn make(kind: &[u8; 4], data: &[u8]) -> Chunk {
-    Chunk {
-        kind: *kind,
-        data: data.to_vec(),
-        crc: None,
-    }
+    Chunk { kind: *kind, data: data.to_vec(), crc: None }
 }
 
 fn with_crc(chunk: Chunk, crc: u32) -> Chunk {
-    Chunk {
-        crc: Some(crc),
-        ..chunk
-    }
+    Chunk { crc: Some(crc), ..chunk }
 }
 
 fn serialize(chunks: &[Chunk]) -> Vec<u8> {
@@ -95,11 +84,8 @@ fn ihdr(width: u32, height: u32, depth: u8, color: u8, interlace: bool) -> Chunk
 /// compressor.
 fn stored_zlib(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
-    let blocks: Vec<&[u8]> = if data.is_empty() {
-        vec![&[]]
-    } else {
-        data.chunks(65_535).collect()
-    };
+    let blocks: Vec<&[u8]> =
+        if data.is_empty() { vec![&[]] } else { data.chunks(65_535).collect() };
     for (index, block) in blocks.iter().enumerate() {
         out.push(u8::from(index + 1 == blocks.len()));
         let len = block.len() as u16;
@@ -123,66 +109,21 @@ struct Format {
 }
 
 const FORMATS: [Format; 15] = [
-    Format {
-        color: GRAY,
-        depth: 1,
-    },
-    Format {
-        color: GRAY,
-        depth: 2,
-    },
-    Format {
-        color: GRAY,
-        depth: 4,
-    },
-    Format {
-        color: GRAY,
-        depth: 8,
-    },
-    Format {
-        color: GRAY,
-        depth: 16,
-    },
-    Format {
-        color: PALETTE,
-        depth: 1,
-    },
-    Format {
-        color: PALETTE,
-        depth: 2,
-    },
-    Format {
-        color: PALETTE,
-        depth: 4,
-    },
-    Format {
-        color: PALETTE,
-        depth: 8,
-    },
-    Format {
-        color: GRAY_ALPHA,
-        depth: 8,
-    },
-    Format {
-        color: GRAY_ALPHA,
-        depth: 16,
-    },
-    Format {
-        color: RGB,
-        depth: 8,
-    },
-    Format {
-        color: RGB,
-        depth: 16,
-    },
-    Format {
-        color: RGBA,
-        depth: 8,
-    },
-    Format {
-        color: RGBA,
-        depth: 16,
-    },
+    Format { color: GRAY, depth: 1 },
+    Format { color: GRAY, depth: 2 },
+    Format { color: GRAY, depth: 4 },
+    Format { color: GRAY, depth: 8 },
+    Format { color: GRAY, depth: 16 },
+    Format { color: PALETTE, depth: 1 },
+    Format { color: PALETTE, depth: 2 },
+    Format { color: PALETTE, depth: 4 },
+    Format { color: PALETTE, depth: 8 },
+    Format { color: GRAY_ALPHA, depth: 8 },
+    Format { color: GRAY_ALPHA, depth: 16 },
+    Format { color: RGB, depth: 8 },
+    Format { color: RGB, depth: 16 },
+    Format { color: RGBA, depth: 8 },
+    Format { color: RGBA, depth: 16 },
 ];
 
 /// Adam7 passes: first column and row, column and row steps.
@@ -277,18 +218,11 @@ fn write_png(
     interlace: bool,
     trns: bool,
 ) -> Vec<u8> {
-    let mut chunks = vec![ihdr(
-        width as u32,
-        height as u32,
-        format.depth,
-        format.color,
-        interlace,
-    )];
+    let mut chunks = vec![ihdr(width as u32, height as u32, format.depth, format.color, interlace)];
     if format.color == PALETTE {
         let entries = 1usize << format.depth;
-        let palette: Vec<u8> = (0..entries)
-            .flat_map(|i| [(i * 37) as u8, (i * 91) as u8, (255 - i) as u8])
-            .collect();
+        let palette: Vec<u8> =
+            (0..entries).flat_map(|i| [(i * 37) as u8, (i * 91) as u8, (255 - i) as u8]).collect();
         chunks.push(make(b"PLTE", &palette));
         if trns {
             let alpha: Vec<u8> = (0..entries.min(5)).map(|i| (i * 53) as u8).collect();
@@ -303,10 +237,7 @@ fn write_png(
             }
         };
         let key: Vec<u8> = if format.color == RGB {
-            [sample(0), sample(1), sample(2)]
-                .iter()
-                .flat_map(|value| value.to_be_bytes())
-                .collect()
+            [sample(0), sample(1), sample(2)].iter().flat_map(|value| value.to_be_bytes()).collect()
         } else {
             sample(0).to_be_bytes().to_vec()
         };
@@ -343,11 +274,7 @@ fn expected_pixels(format: Format, width: usize, height: usize, rows: &[u8]) -> 
                 continue;
             }
             for c in 0..3 {
-                let value = sample(if matches!(format.color, RGB | RGBA) {
-                    c
-                } else {
-                    0
-                });
+                let value = sample(if matches!(format.color, RGB | RGBA) { c } else { 0 });
                 // 16-bit gray saturates; other 16-bit samples keep the high
                 // byte.
                 let scaled = match depth {
@@ -376,16 +303,8 @@ fn formats_interlace_and_trns() {
                 let case = format!("{format:?} interlace {interlace} trns {trns}");
                 let image = decode_image(&write_png(format, width, height, &rows, interlace, trns))
                     .unwrap_or_else(|error| panic!("{case}: {}", error.message()));
-                assert_eq!(
-                    (image.width, image.height),
-                    (width as u32, height as u32),
-                    "{case}"
-                );
-                assert_eq!(
-                    image.pixels,
-                    expected_pixels(format, width, height, &rows),
-                    "{case}"
-                );
+                assert_eq!((image.width, image.height), (width as u32, height as u32), "{case}");
+                assert_eq!(image.pixels, expected_pixels(format, width, height, &rows), "{case}");
             }
         }
     }
@@ -401,9 +320,7 @@ fn largest_image_decodes() {
     encoder.set_color(png::ColorType::Grayscale);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().unwrap();
-    writer
-        .write_image_data(&vec![7u8; width as usize * height as usize])
-        .unwrap();
+    writer.write_image_data(&vec![7u8; width as usize * height as usize]).unwrap();
     writer.finish().unwrap();
     let image = decode_image(&png).unwrap();
     assert_eq!((image.width, image.height), (width, height));
@@ -438,11 +355,7 @@ fn good_idat() -> Vec<u8> {
 fn rgb8_chunks(idat: Vec<u8>, before: Vec<Chunk>, after: Vec<Chunk>) -> Vec<Chunk> {
     let mut chunks = vec![ihdr(8, 8, 8, RGB, false)];
     chunks.extend(before);
-    chunks.push(Chunk {
-        kind: *b"IDAT",
-        data: idat,
-        crc: None,
-    });
+    chunks.push(Chunk { kind: *b"IDAT", data: idat, crc: None });
     chunks.extend(after);
     chunks.push(make(b"IEND", &[]));
     chunks
@@ -464,18 +377,10 @@ fn framing() {
             assert_eq!(error.message(), "invalid PNG image", "{name}");
         }
     };
-    check(
-        "valid",
-        &serialize(&rgb8_chunks(good_idat(), vec![], vec![])),
-        true,
-    );
+    check("valid", &serialize(&rgb8_chunks(good_idat(), vec![], vec![])), true);
     let mut stream = good_idat();
     stream.truncate(stream.len() - 4);
-    check(
-        "missing Adler trailer",
-        &serialize(&rgb8_chunks(stream, vec![], vec![])),
-        true,
-    );
+    check("missing Adler trailer", &serialize(&rgb8_chunks(stream, vec![], vec![])), true);
     check(
         "unknown non-letter chunk",
         &serialize(&rgb8_chunks(good_idat(), vec![make(b"ab1d", &[])], vec![])),
@@ -487,11 +392,8 @@ fn framing() {
     check("IEND CRC", &serialize(&chunks), false);
     chunks[last] = make(b"IEND", &[0]);
     check("nonempty IEND", &serialize(&chunks), false);
-    let chunks = rgb8_chunks(
-        good_idat(),
-        vec![],
-        vec![make(b"tEXt", b"k\0v"), make(b"IDAT", &[0])],
-    );
+    let chunks =
+        rgb8_chunks(good_idat(), vec![], vec![make(b"tEXt", b"k\0v"), make(b"IDAT", &[0])]);
     check("stray IDAT after text", &serialize(&chunks), false);
     let mut chunks = rgb8_chunks(good_idat(), vec![], vec![]);
     let idat = std::mem::replace(&mut chunks[1], make(b"IEND", &[]));
@@ -523,10 +425,7 @@ fn framing() {
 #[test]
 fn exif_orientations() {
     let rows: Vec<u8> = (1..=18).collect();
-    let format = Format {
-        color: RGB,
-        depth: 8,
-    };
+    let format = Format { color: RGB, depth: 8 };
     let plain = parse(&write_png(format, 3, 2, &rows, false, false));
     // Pixel indices for EXIF orientations 1 to 8, in output row order.
     let order = [
@@ -540,10 +439,8 @@ fn exif_orientations() {
         [2, 5, 1, 4, 0, 3],
     ];
     for orientation in 1..=8u8 {
-        let mut chunks: Vec<Chunk> = plain
-            .iter()
-            .map(|chunk| make(&chunk.kind, &chunk.data))
-            .collect();
+        let mut chunks: Vec<Chunk> =
+            plain.iter().map(|chunk| make(&chunk.kind, &chunk.data)).collect();
         // A big-endian TIFF header and one IFD entry: Orientation (0x0112),
         // SHORT, one value.
         let mut exif = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();

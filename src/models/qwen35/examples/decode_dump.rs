@@ -18,12 +18,8 @@ fn main() -> Result<(), String> {
         None => 4096,
     };
     let bytes = std::fs::read(prompt).map_err(|e| format!("{prompt}: {e}"))?;
-    let prompt: Vec<u32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| u32::from_le_bytes(b))
-        .collect();
+    let prompt: Vec<u32> =
+        bytes.as_chunks::<4>().0.iter().map(|&b| u32::from_le_bytes(b)).collect();
     let out = PathBuf::from(out);
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let write = |name: String, bytes: Vec<u8>| {
@@ -53,20 +49,14 @@ fn main() -> Result<(), String> {
     for step in 0..=steps {
         ids.push(next);
         let logits = engine.logits()?;
-        write(
-            format!("logits_{step}.bin"),
-            logits.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        )?;
+        write(format!("logits_{step}.bin"), logits.iter().flat_map(|v| v.to_le_bytes()).collect())?;
         if step == steps {
             break;
         }
         next = engine.forward_token(next, pos, true)?.ok_or("no token")?;
         pos += 1;
     }
-    write(
-        "ids.bin".into(),
-        ids.iter().flat_map(|v| v.to_le_bytes()).collect(),
-    )?;
+    write("ids.bin".into(), ids.iter().flat_map(|v| v.to_le_bytes()).collect())?;
     let text: Vec<String> = ids.iter().map(u32::to_string).collect();
     println!("{}", text.join(" "));
     Ok(())

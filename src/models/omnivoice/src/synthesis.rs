@@ -100,12 +100,7 @@ impl Synthesizer {
         }
         let generator = Generator::load(&config, model_root)?;
         let codec = Codec::load(&config, model_root)?;
-        Ok(Self {
-            config,
-            tokenizer,
-            generator,
-            codec,
-        })
+        Ok(Self { config, tokenizer, generator, codec })
     }
 
     pub fn config(&self) -> &Config {
@@ -146,12 +141,7 @@ impl Synthesizer {
             self.config.codec.frame_samples,
         )?;
         let (codes, frames) = self.codec.encode(&prepared.samples)?;
-        Ok(ReferenceVoice {
-            codes,
-            frames,
-            text: add_punctuation(transcript),
-            rms: prepared.rms,
-        })
+        Ok(ReferenceVoice { codes, frames, text: add_punctuation(transcript), rms: prepared.rms })
     }
 
     /// One generation of `text` against an optional reference; returns the
@@ -189,9 +179,7 @@ impl Synthesizer {
             self.config.audio_codebooks,
             self.config.audio_mask_id,
         );
-        let result = self
-            .generator
-            .generate(&input, &options.decoding, options.seed, cancelled)?;
+        let result = self.generator.generate(&input, &options.decoding, options.seed, cancelled)?;
         Ok((result, frames))
     }
 
@@ -254,11 +242,7 @@ impl Synthesizer {
         }
         let level = reference.map(|r| r.rms);
         let rate = self.sample_rate();
-        let audio = post_process(
-            &cross_fade_chunks(&pieces, rate, CHUNK_GAP_SECONDS),
-            rate,
-            level,
-        );
+        let audio = post_process(&cross_fade_chunks(&pieces, rate, CHUNK_GAP_SECONDS), rate, level);
         Ok(Synthesis { audio, codes })
     }
 }

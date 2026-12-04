@@ -124,10 +124,7 @@ impl Layout {
             }
         }
         add(Part::Frontier, 0, FRONTIER_METADATA_BYTES + vocab, 0);
-        Ok(Self {
-            context,
-            components,
-        })
+        Ok(Self { context, components })
     }
 
     pub fn components(&self) -> &[Component] {
@@ -138,18 +135,12 @@ impl Layout {
     pub fn positions(&self, position: Rows) -> Vec<ComponentPosition> {
         self.components
             .iter()
-            .map(|c| ComponentPosition {
-                id: c.descriptor.id,
-                valid_rows: position,
-            })
+            .map(|c| ComponentPosition { id: c.descriptor.id, valid_rows: position })
             .collect()
     }
 
     pub fn private_bytes(&self) -> usize {
-        self.components
-            .iter()
-            .map(|c| c.descriptor.state_bytes)
-            .sum()
+        self.components.iter().map(|c| c.descriptor.state_bytes).sum()
     }
 
     pub fn bytes_per_token(&self) -> usize {
@@ -162,11 +153,7 @@ impl Layout {
         const PAGE: usize = 65536;
         const PER_BLOCK: usize = 1024;
         const HEADER: usize = 4096;
-        let budget = if ram > 4 << 20 {
-            (ram - (4 << 20)) / 10 * 9
-        } else {
-            0
-        };
+        let budget = if ram > 4 << 20 { (ram - (4 << 20)) / 10 * 9 } else { 0 };
         if budget <= HEADER {
             return Vec::new();
         }
@@ -266,10 +253,7 @@ pub(crate) fn decode_draft_metadata(bytes: &[u8]) -> (u32, u32, DraftComponentSt
     let lookup = if version == 1 {
         LookupState::default()
     } else {
-        LookupState {
-            resume: get_u32(bytes, 24),
-            request_start: get_u32(bytes, 28),
-        }
+        LookupState { resume: get_u32(bytes, 24), request_start: get_u32(bytes, 28) }
     };
     (
         version,
@@ -339,10 +323,8 @@ pub(crate) fn write_frontier(
     // The logits' part: whole values, then the partial ones at the edges.
     let (first, last) = (offset.max(FRONTIER_METADATA_BYTES), end.min(logits_end));
     if first < last {
-        let (lo, hi) = (
-            (first - FRONTIER_METADATA_BYTES) / 4,
-            (last - FRONTIER_METADATA_BYTES).div_ceil(4),
-        );
+        let (lo, hi) =
+            ((first - FRONTIER_METADATA_BYTES) / 4, (last - FRONTIER_METADATA_BYTES).div_ceil(4));
         for (i, value) in frontier.logits[lo..hi].iter().enumerate() {
             let at = FRONTIER_METADATA_BYTES + 4 * (lo + i);
             let bytes = value.to_le_bytes();
@@ -378,9 +360,7 @@ pub(crate) fn decode_frontier(bytes: &[u8], vocab: u32) -> Option<Frontier> {
     {
         return None;
     }
-    let pending: Vec<u32> = (0..pending as usize)
-        .map(|i| get_u32(bytes, 32 + 4 * i))
-        .collect();
+    let pending: Vec<u32> = (0..pending as usize).map(|i| get_u32(bytes, 32 + 4 * i)).collect();
     if pending.iter().any(|&t| t >= vocab) {
         return None;
     }
@@ -526,10 +506,7 @@ impl CaptureFence {
     /// Waits for the fenced work and proves the model stream settled for
     /// it; `None` while the fences do not hold.
     fn settle(&self) -> Option<Result<Settled, gufo_hip::HipError>> {
-        let model = self
-            .model
-            .as_ref()
-            .filter(|fence| fence.stream().is_some())?;
+        let model = self.model.as_ref().filter(|fence| fence.stream().is_some())?;
         let draft = self.draft.as_ref().filter(|fence| fence.stream().is_some());
         Some((|| {
             if let Some(draft) = draft {
@@ -562,9 +539,7 @@ pub(crate) struct SlotGuardHandle {
 
 impl std::fmt::Debug for SlotGuardHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SlotGuardHandle")
-            .field("rows", &self.rows.len())
-            .finish_non_exhaustive()
+        f.debug_struct("SlotGuardHandle").field("rows", &self.rows.len()).finish_non_exhaustive()
     }
 }
 
@@ -579,10 +554,7 @@ impl ComponentSlot {
 
     /// A capture holds the state and settled its streams.
     fn capture_settled(&self) -> bool {
-        self.capture
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        self.capture.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 }
 
@@ -598,18 +570,14 @@ pub(crate) fn guard_writes(
         return Ok(());
     };
     if state.component.pending() || state.at_boundary() {
-        return Err(gufo_core::text::Error::logic(
-            "Qwen slot is not ready for execution",
-        ));
+        return Err(gufo_core::text::Error::logic("Qwen slot is not ready for execution"));
     }
     let end = end.min(handle.context as usize);
     if first >= end {
         return Ok(());
     }
     for &id in handle.rows.iter() {
-        handle
-            .guard
-            .before_overwrite(state, id, first as Rows, end as Rows)?;
+        handle.guard.before_overwrite(state, id, first as Rows, end as Rows)?;
     }
     Ok(())
 }
@@ -630,9 +598,7 @@ pub(crate) fn release_rows(state: &QwenState) {
         return;
     };
     for &id in handle.rows.iter() {
-        handle
-            .guard
-            .before_release(state, id, 0, Rows::from(handle.context));
+        handle.guard.before_release(state, id, 0, Rows::from(handle.context));
     }
 }
 
@@ -651,9 +617,7 @@ fn runtime(error: String) -> CacheError {
 fn transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
     stream
         .downcast_mut::<TransferStream>()
-        .ok_or(CacheError::InvalidArgument(
-            "Qwen components need a HIP transfer stream",
-        ))
+        .ok_or(CacheError::InvalidArgument("Qwen components need a HIP transfer stream"))
 }
 
 /// A capture's copy in Gufo's order: the slot's stream is synchronized on
@@ -789,11 +753,7 @@ impl QwenAdapter {
                 add(Part::DraftKey, ring, layer);
                 add(Part::DraftValue, ring, layer);
             }
-            add(
-                Part::DraftFeatures,
-                8 * d.target_layer_ids.len() * d.hidden_size as usize * 4,
-                0,
-            );
+            add(Part::DraftFeatures, 8 * d.target_layer_ids.len() * d.hidden_size as usize * 4, 0);
             put(u64::from(max_draft_tokens));
             put(dflash.config.policy as u64);
             put(u64::from(d.sliding_window));
@@ -839,9 +799,8 @@ impl QwenAdapter {
 
     /// No pass, verification or proposal in progress (`Stable`).
     fn stable(&self, state: &QwenState) -> CacheResult<()> {
-        let proposing = state
-            .verifier_ref()
-            .is_some_and(|verifier| verifier.draft().proposal_active());
+        let proposing =
+            state.verifier_ref().is_some_and(|verifier| verifier.draft().proposal_active());
         if !self.is_valid(state) || state.paused_pass() || proposing {
             return Err(CacheError::Logic("Qwen capture requires a stable frontier"));
         }
@@ -859,25 +818,13 @@ impl QwenAdapter {
 
     /// Counts a transfer about to be submitted; [`Self::track`] settles it.
     fn begin_transfer(&self, state: &QwenState) {
-        state
-            .component
-            .tracking
-            .pending
-            .fetch_add(1, Ordering::AcqRel);
+        state.component.tracking.pending.fetch_add(1, Ordering::AcqRel);
     }
 
     fn abort_transfer(&self, state: &QwenState, load: bool) {
-        state
-            .component
-            .tracking
-            .pending
-            .fetch_sub(1, Ordering::AcqRel);
+        state.component.tracking.pending.fetch_sub(1, Ordering::AcqRel);
         if load {
-            state
-                .component
-                .tracking
-                .failed
-                .store(true, Ordering::Release);
+            state.component.tracking.failed.store(true, Ordering::Release);
         }
     }
 
@@ -924,15 +871,13 @@ impl QwenAdapter {
                 Some(metadata.encode().to_vec())
             }
             Part::DraftMetadata => {
-                let verifier = state
-                    .verifier_ref()
-                    .ok_or(CacheError::Logic("Qwen state has no draft"))?;
+                let verifier =
+                    state.verifier_ref().ok_or(CacheError::Logic("Qwen state has no draft"))?;
                 Some(encode_draft_metadata(&verifier.draft().component_state()).to_vec())
             }
             Part::DraftFeatures => {
-                let verifier = state
-                    .verifier_ref()
-                    .ok_or(CacheError::Logic("Qwen state has no draft"))?;
+                let verifier =
+                    state.verifier_ref().ok_or(CacheError::Logic("Qwen state has no draft"))?;
                 let pending = verifier.draft().pending_features();
                 if pending.len() * 4 > total {
                     return Err(CacheError::Logic(
@@ -971,9 +916,7 @@ impl QwenAdapter {
     ) -> CacheResult<Completion> {
         self.begin_transfer(state);
         let submitted = if state.component.capture_settled() {
-            transfer
-                .download_settled(&[(source, destination.clone())])
-                .map_err(hip)
+            transfer.download_settled(&[(source, destination.clone())]).map_err(hip)
         } else {
             let exec = lock(&self.exec);
             match home {
@@ -1009,11 +952,7 @@ impl Adapter for QwenAdapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            continuation: true,
-            persistent_encoding: true,
-            shared_restore: false,
-        }
+        Capabilities { continuation: true, persistent_encoding: true, shared_restore: false }
     }
 
     /// A fixed least-squares fit of the retained gfx1151 depth sweep (Gufo's
@@ -1056,10 +995,7 @@ impl Adapter for QwenAdapter {
         let position = state.position() as Rows;
         self.descriptors
             .iter()
-            .map(|d| ComponentPosition {
-                id: d.id,
-                valid_rows: position,
-            })
+            .map(|d| ComponentPosition { id: d.id, valid_rows: position })
             .collect()
     }
 
@@ -1079,10 +1015,7 @@ impl Adapter for QwenAdapter {
         }
         self.descriptors
             .iter()
-            .map(|d| ComponentPosition {
-                id: d.id,
-                valid_rows: boundary,
-            })
+            .map(|d| ComponentPosition { id: d.id, valid_rows: boundary })
             .collect()
     }
 
@@ -1114,9 +1047,7 @@ impl Adapter for QwenAdapter {
             match (matching.next(), matching.next()) {
                 (Some(p), None) => ordered.push(*p),
                 _ => {
-                    return Err(CacheError::InvalidArgument(
-                        "duplicate or missing Qwen frontier",
-                    ));
+                    return Err(CacheError::InvalidArgument("duplicate or missing Qwen frontier"));
                 }
             }
         }
@@ -1133,9 +1064,7 @@ impl Adapter for QwenAdapter {
         {
             let exec = lock(&self.exec);
             // Restores write K/V rows without a forward pass: backed first.
-            exec.model
-                .begin_component_restore(state.session_mut(), rows)
-                .map_err(runtime)?;
+            exec.model.begin_component_restore(state.session_mut(), rows).map_err(runtime)?;
             // The model stream is drained; the draft's may still run this
             // state's work. A fence that cannot be recorded stays clear, so
             // engine copies wait behind the lock instead.
@@ -1185,14 +1114,8 @@ impl Adapter for QwenAdapter {
                 Settled::new(exec.model.stream()).map_err(hip)?
             }
         };
-        *state
-            .component
-            .capture
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(settled);
-        Ok(CaptureScope::new(CaptureEnd(
-            state.component.capture.clone(),
-        )))
+        *state.component.capture.lock().unwrap_or_else(PoisonError::into_inner) = Some(settled);
+        Ok(CaptureScope::new(CaptureEnd(state.component.capture.clone())))
     }
 
     fn capture_private(
@@ -1234,9 +1157,7 @@ impl Adapter for QwenAdapter {
             if !frontier.logits.is_empty()
                 && frontier.logits.len() != self.config.vocab_size as usize
             {
-                return Err(CacheError::Logic(
-                    "Qwen frontier exceeds component capacity",
-                ));
+                return Err(CacheError::Logic("Qwen frontier exceeds component capacity"));
             }
             let mut written = Ok(());
             destination.write(&mut |bytes| {
@@ -1290,15 +1211,9 @@ impl Adapter for QwenAdapter {
                     * (session.injected().min(session.history_capacity()) as usize);
                 // The copy overwrites valid ring bytes; only the unused tail
                 // needs canonical zeros, also in a piece across the boundary.
-                let copied = if offset < valid {
-                    len.min(valid - offset)
-                } else {
-                    0
-                };
+                let copied = if offset < valid { len.min(valid - offset) } else { 0 };
                 if copied < len {
-                    destination
-                        .sub(copied, len - copied)?
-                        .write(&mut |b| b.fill(0))?;
+                    destination.sub(copied, len - copied)?.write(&mut |b| b.fill(0))?;
                 }
                 if copied == 0 {
                     return Ok(Completion::succeeded());
@@ -1319,13 +1234,7 @@ impl Adapter for QwenAdapter {
         if offset + len > source.len() {
             return Err(CacheError::InvalidArgument("invalid Qwen private piece"));
         }
-        self.download(
-            state,
-            transfer,
-            source.range(offset..offset + len),
-            home,
-            destination,
-        )
+        self.download(state, transfer, source.range(offset..offset + len), home, destination)
     }
 
     fn copy_rows_out(
@@ -1393,11 +1302,7 @@ impl Adapter for QwenAdapter {
                 end as usize,
             )
             .ok()?;
-        let capture = state
-            .component
-            .capture
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let capture = state.component.capture.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(settled) = capture.as_ref() {
             return DeviceRows::lend(rows, settled).ok();
         }
@@ -1544,9 +1449,7 @@ impl Adapter for QwenAdapter {
     ) -> CacheResult<bool> {
         state.component.fence.clear();
         let Some(restore) = state.component.restore.take() else {
-            return Err(CacheError::Logic(
-                "Qwen validation requires an active restore",
-            ));
+            return Err(CacheError::Logic("Qwen validation requires an active restore"));
         };
         let refused = |state: &mut QwenState, restore: Restore| {
             state.component.restore = Some(restore);
@@ -1591,9 +1494,7 @@ impl Adapter for QwenAdapter {
         let mut draft = None;
         if self.dflash.is_some() {
             let (version, primed, draft_state) = decode_draft_metadata(&restore.draft_metadata);
-            let width = state
-                .verifier_ref()
-                .map_or(0, |verifier| verifier.draft().feature_width());
+            let width = state.verifier_ref().map_or(0, |verifier| verifier.draft().feature_width());
             if (version != 1 && version != 2)
                 || primed > 1
                 || draft_state.injected > metadata.position
@@ -1647,15 +1548,10 @@ impl Adapter for QwenAdapter {
                 // verifier restore sets up (`RestoreSnapshot`).
                 if let Some(dflash) = &self.dflash {
                     let taps = dflash.model.config.target_layer_ids.clone();
-                    state
-                        .session_mut()
-                        .set_hidden_capture(&self.config, true, &taps)?;
+                    state.session_mut().set_hidden_capture(&self.config, true, &taps)?;
                 }
                 if let Some(draft) = &exec.draft {
-                    draft
-                        .stream
-                        .synchronize()
-                        .map_err(|e| format!("Qwen draft restore: {e}"))?;
+                    draft.stream.synchronize().map_err(|e| format!("Qwen draft restore: {e}"))?;
                 }
             }
             exec.model.finish_component_restore(
@@ -1691,11 +1587,7 @@ impl Adapter for QwenAdapter {
         state.reset_for_component();
         state.component.restore = None;
         state.component.failed = false;
-        state
-            .component
-            .tracking
-            .failed
-            .store(false, Ordering::Release);
+        state.component.tracking.failed.store(false, Ordering::Release);
         if let Some(handle) = state.component.guard.clone() {
             handle.guard.after_reset();
         }
@@ -1756,10 +1648,7 @@ impl QwenAdapter {
         let vocab = self.config.vocab_size as usize;
         let submitted = match component.part {
             Part::Logits => {
-                let target = state
-                    .session_mut()
-                    .logits_bytes_mut(vocab)
-                    .map_err(runtime)?;
+                let target = state.session_mut().logits_bytes_mut(vocab).map_err(runtime)?;
                 tracking.pending.fetch_add(1, Ordering::AcqRel);
                 restore_upload(transfer, source, target.range(offset..offset + len), model)
             }
@@ -1864,12 +1753,8 @@ mod tests {
         let vocab = 1000u32;
         let logits: Vec<f32> = (0..vocab).map(|i| i as f32 * 0.37 - 91.5).collect();
         let pending = [7, 3, 999];
-        let frontier = FrontierRef {
-            token: Some(42),
-            published: true,
-            pending: &pending,
-            logits: &logits,
-        };
+        let frontier =
+            FrontierRef { token: Some(42), published: true, pending: &pending, logits: &logits };
         let total = FRONTIER_METADATA_BYTES + vocab as usize * 4 + 13;
         let mut whole = vec![0xee; total];
         write_frontier(frontier, total, 0, &mut whole).unwrap();
@@ -1879,20 +1764,7 @@ mod tests {
         assert_eq!(decoded.pending, pending);
         assert_eq!(decoded.logits, logits);
         assert!(whole[total - 13..].iter().all(|&b| b == 0));
-        for cut in [
-            1,
-            5,
-            95,
-            96,
-            97,
-            98,
-            99,
-            100,
-            101,
-            2049,
-            total - 14,
-            total - 1,
-        ] {
+        for cut in [1, 5, 95, 96, 97, 98, 99, 100, 101, 2049, total - 14, total - 1] {
             let mut pieces = vec![0xee; total];
             let (head, tail) = pieces.split_at_mut(cut);
             write_frontier(frontier, total, 0, head).unwrap();
@@ -1912,12 +1784,7 @@ mod tests {
         }
         assert_eq!(pieces, whole);
         // No logits, and the capacity checks.
-        let empty = FrontierRef {
-            token: None,
-            published: false,
-            pending: &[],
-            logits: &[],
-        };
+        let empty = FrontierRef { token: None, published: false, pending: &[], logits: &[] };
         let mut bytes = vec![0xee; total];
         write_frontier(empty, total, 0, &mut bytes).unwrap();
         let decoded = decode_frontier(&bytes, vocab).unwrap();
@@ -1926,10 +1793,7 @@ mod tests {
         assert!(write_frontier(frontier, total, total - 3, &mut [0; 4]).is_err());
         assert!(write_frontier(frontier, total - 14, 0, &mut vec![0; total - 14]).is_err());
         let ten = [0; 10];
-        let long = FrontierRef {
-            pending: &ten,
-            ..empty
-        };
+        let long = FrontierRef { pending: &ten, ..empty };
         assert!(write_frontier(long, total, 0, &mut bytes).is_err());
     }
 }

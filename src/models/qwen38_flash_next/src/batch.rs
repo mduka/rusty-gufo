@@ -93,10 +93,7 @@ pub(crate) fn move_row(
         return Ok(());
     }
     let (low, high) = buffer.split_at(from * width);
-    stream.copy(
-        high.as_const().range(0..width),
-        low.range(to * width..(to + 1) * width),
-    )?;
+    stream.copy(high.as_const().range(0..width), low.range(to * width..(to + 1) * width))?;
     Ok(())
 }
 
@@ -173,8 +170,7 @@ impl Ctx<'_> {
                     ctx.stream,
                     w.view(),
                     ctx.stage.x_q8t.slice(a..b),
-                    out.reborrow()
-                        .range(first as usize * m..(first + count) as usize * m),
+                    out.reborrow().range(first as usize * m..(first + count) as usize * m),
                     w.rows,
                     count,
                     w.cols,
@@ -265,8 +261,7 @@ impl Pass<'_> {
             // The combine left the Q8_1 rows of the norm.
             Some(q) => self.ctx.dense_q(&m.down, &q, at_mut(&mut self.s.lo, 0))?,
             None => {
-                self.ctx
-                    .dense_batch(&m.down, at(&self.s.xn, 0), at_mut(&mut self.s.lo, 0), rows)?
+                self.ctx.dense_batch(&m.down, at(&self.s.xn, 0), at_mut(&mut self.s.lo, 0), rows)?
             }
         }
         let count = rows as usize * w.lo;
@@ -290,8 +285,7 @@ impl Pass<'_> {
                 .map_err(launch_error("mixer activation"))?;
                 if launch == gufo_hip::Launch::Launched {
                     let q = self.ctx.record_q8(slot, at(&self.s.lo, 0), rows, m.up.cols);
-                    self.ctx
-                        .dense_q(&m.up, &q, self.s.phase.slice_mut(self.s.hc_gate.at(0)))?;
+                    self.ctx.dense_q(&m.up, &q, self.s.phase.slice_mut(self.s.hc_gate.at(0)))?;
                     up_done = true;
                 }
             } else if self.ctx.q8_1_rows_fit(rows, m.up.cols) {
@@ -320,13 +314,8 @@ impl Pass<'_> {
             }
         }
         if !up_done {
-            k::silu_scale(
-                stream,
-                at_mut(&mut self.s.lo, 0).range(0..count),
-                scale,
-                count,
-            )
-            .map_err(launch_error("mixer activation"))?;
+            k::silu_scale(stream, at_mut(&mut self.s.lo, 0).range(0..count), scale, count)
+                .map_err(launch_error("mixer activation"))?;
             self.ctx.dense_batch(
                 &m.up,
                 at(&self.s.lo, 0),
@@ -397,14 +386,9 @@ impl Pass<'_> {
             }
             .map_err(launch_error("mixer epilogue"))?;
         }
-        self.ctx.route.inject_parts = if fused.is_some() {
-            k::inject_parts(hidden)
-        } else {
-            1
-        };
+        self.ctx.route.inject_parts = if fused.is_some() { k::inject_parts(hidden) } else { 1 };
         if let Some(iw) = inject_w.filter(|_| separate_inject) {
-            self.ctx
-                .dense_batch(iw, at(&self.s.xn, 0), at_mut(&mut self.s.inject, 0), rows)?;
+            self.ctx.dense_batch(iw, at(&self.s.xn, 0), at_mut(&mut self.s.inject, 0), rows)?;
         }
         Ok(())
     }
@@ -497,18 +481,15 @@ impl Pass<'_> {
             && up.cols == gate.cols;
         let cols = up.cols as usize;
         if q8 {
-            self.ctx
-                .quantize_batch(at(&self.s.mixed, 0), rows, up.cols)?;
+            self.ctx.quantize_batch(at(&self.s.mixed, 0), rows, up.cols)?;
         }
         let mut r = 0;
         while r < rows {
             let n = DECODE_ROWS.min(rows - r);
             let out_at = r as usize * up.rows as usize;
             if q8 {
-                let (a, b) = (
-                    k::q8_1_bytes(r as usize, cols),
-                    k::q8_1_bytes((r + n) as usize, cols),
-                );
+                let (a, b) =
+                    (k::q8_1_bytes(r as usize, cols), k::q8_1_bytes((r + n) as usize, cols));
                 launched(
                     k::mmq_q8_gated_dense_vec(
                         self.ctx.stream,
@@ -587,21 +568,14 @@ impl Pass<'_> {
             let mixed = at(&self.s.mixed, 0).range(0..rows as usize * hidden as usize);
             let staged = self.ctx.stage.q8t_src
                 == Some(Q8tKey::q8_1(mixed.address(), rows, hidden as usize));
-            let gate_e = self
-                .s
-                .phase
-                .slice_mut(self.s.gate_e.at(0))
-                .range(0..slots * ff as usize);
+            let gate_e = self.s.phase.slice_mut(self.s.gate_e.at(0)).range(0..slots * ff as usize);
             let ids = self.s.ids.slice(0..slots);
             let result = if staged {
                 k::mmq_q8_moe_gated_vec(
                     stream,
                     m.gate_exps.view(),
                     m.up_exps.view(),
-                    self.ctx
-                        .stage
-                        .x_q8t
-                        .slice(0..k::q8_1_bytes(rows as usize, hidden as usize)),
+                    self.ctx.stage.x_q8t.slice(0..k::q8_1_bytes(rows as usize, hidden as usize)),
                     ids,
                     gate_e,
                     ff,
@@ -630,10 +604,8 @@ impl Pass<'_> {
                 )
             };
             launched(result, "batched routed vector projection failed")?;
-            let ([gate_e], [down_e]) = self
-                .s
-                .phase
-                .views([self.s.gate_e.at(0)], [self.s.down_e.at(0)]);
+            let ([gate_e], [down_e]) =
+                self.s.phase.views([self.s.gate_e.at(0)], [self.s.down_e.at(0)]);
             launched(
                 k::mmq_moe_vec(
                     stream,
@@ -731,11 +703,7 @@ impl Executor {
             item.session.preserve(item.session.position, mtp_position)?;
         }
         let model = std::sync::Arc::clone(&self.core.model);
-        if model
-            .layers
-            .iter()
-            .any(|l| matches!(&l.block, Block::Attention(a) if a.qkv.is_none()))
-        {
+        if model.layers.iter().any(|l| matches!(&l.block, Block::Attention(a) if a.qkv.is_none())) {
             return Err("batched decoding needs the stacked attention projection".into());
         }
         let mut offsets = [0u32; BATCH_SESSIONS];
@@ -760,11 +728,7 @@ impl Executor {
                 _ => 0,
             };
             s.ensure_kv(s.position + n, mtp_end)?;
-            if item
-                .tokens
-                .iter()
-                .any(|&t| t < 0 || t as u32 >= c.vocab_size)
-            {
+            if item.tokens.iter().any(|&t| t < 0 || t as u32 >= c.vocab_size) {
                 return Err("token out of range".into());
             }
             offsets[i] = rows;
@@ -794,11 +758,7 @@ impl Executor {
                 end,
                 s.position,
                 s.blocks,
-                if end > c.indexer_top_k {
-                    end / c.compress_ratio
-                } else {
-                    s.blocks
-                },
+                if end > c.indexer_top_k { end / c.compress_ratio } else { s.blocks },
                 s.blocks,
             )?;
         }
@@ -816,14 +776,9 @@ impl Executor {
                 )?;
             }
         }
-        self.core
-            .ensure_batch_logits(&self.stream)
-            .map_err(|e| e.to_string())?;
+        self.core.ensure_batch_logits(&self.stream).map_err(|e| e.to_string())?;
         if self.core.ple_pending {
-            self.core
-                .pass(&self.stream, 0)
-                .wait_ple()
-                .map_err(|e| e.to_string())?;
+            self.core.pass(&self.stream, 0).wait_ple().map_err(|e| e.to_string())?;
         }
         if let Some(ngram) = &self.core.ngram {
             self.core.prefetch.finish(ngram);
@@ -833,12 +788,7 @@ impl Executor {
         // Each session's rows, in batch order, count for it.
         let mut owners = Vec::with_capacity(items.len());
         {
-            let host = self
-                .core
-                .host
-                .tokens
-                .host_mut()
-                .map_err(|e| e.to_string())?;
+            let host = self.core.host.tokens.host_mut().map_err(|e| e.to_string())?;
             for (i, item) in items.iter_mut().enumerate() {
                 let s = &mut *item.session;
                 owners.push(NgramGatherOwner {
@@ -847,11 +797,7 @@ impl Executor {
                 });
                 s.mutation_epoch += 1;
                 s.spec_base = s.position;
-                s.spec_tokens = if item.speculative {
-                    item.tokens.len() as u32
-                } else {
-                    0
-                };
+                s.spec_tokens = if item.speculative { item.tokens.len() as u32 } else { 0 };
                 let at = offsets[i] as usize;
                 for (slot, &t) in host[at..].iter_mut().zip(item.tokens) {
                     *slot = t as u32;
@@ -879,12 +825,7 @@ impl Executor {
             }
             self.core.ple_pending = true;
         }
-        let body = BatchBody {
-            offsets,
-            sparse,
-            complete,
-            rows,
-        };
+        let body = BatchBody { offsets, sparse, complete, rows };
         let result = self.core.forward_batch_body(&self.stream, items, &body);
         let drained = self.stream.synchronize();
         self.core.reset_route();
@@ -924,13 +865,7 @@ impl Executor {
         if let Some(logits) = logits {
             let vocab = self.config().vocab_size as usize;
             let count = rows as usize * vocab;
-            let Core {
-                s,
-                host,
-                selected,
-                batch_logits,
-                ..
-            } = &mut self.core;
+            let Core { s, host, selected, batch_logits, .. } = &mut self.core;
             let source =
                 verification_logits(*selected, batch_logits, &s.logits, vocab as u32, count);
             // The batch has completed: the download waits for nothing.
@@ -978,11 +913,7 @@ impl Executor {
                 return Err("invalid MTP body request".into());
             }
             s.ensure_kv(s.position, position + n)?;
-            if item
-                .tokens
-                .iter()
-                .any(|&t| t < 0 || t as u32 >= c.vocab_size)
-            {
+            if item.tokens.iter().any(|&t| t < 0 || t as u32 >= c.vocab_size) {
                 return Err("MTP token out of range".into());
             }
             offsets[i] = rows;
@@ -1001,10 +932,7 @@ impl Executor {
                 item.session,
                 item.tokens,
                 item.hidden_row,
-                MtpOutput {
-                    kv_only: item.kv_only,
-                    ..MtpOutput::default()
-                },
+                MtpOutput { kv_only: item.kv_only, ..MtpOutput::default() },
             );
         }
         // Pages of the draft rows the batch writes that a checkpoint shares
@@ -1022,30 +950,19 @@ impl Executor {
                 end,
                 position,
                 blocks,
-                if end > c.indexer_top_k {
-                    end / c.compress_ratio
-                } else {
-                    blocks
-                },
+                if end > c.indexer_top_k { end / c.compress_ratio } else { blocks },
                 blocks,
             )?;
         }
         {
-            let host = self
-                .core
-                .host
-                .tokens
-                .host_mut()
-                .map_err(|e| e.to_string())?;
+            let host = self.core.host.tokens.host_mut().map_err(|e| e.to_string())?;
             for (i, item) in items.iter().enumerate() {
                 for (slot, &t) in host[offsets[i] as usize..].iter_mut().zip(item.tokens) {
                     *slot = t as u32;
                 }
             }
         }
-        let result = self
-            .core
-            .mtp_batch_body(&self.stream, items, &offsets, &final_rows, rows);
+        let result = self.core.mtp_batch_body(&self.stream, items, &offsets, &final_rows, rows);
         let drained = self.stream.synchronize();
         self.core.reset_route();
         result.map_err(|e| e.to_string())?;
@@ -1082,9 +999,7 @@ impl Executor {
             let s = &item.session;
             if s.owner != self.id
                 || !s.mtp_enabled
-                || s.mtp
-                    .as_ref()
-                    .is_none_or(|m| m.position == 0 || !m.residual_valid)
+                || s.mtp.as_ref().is_none_or(|m| m.position == 0 || !m.residual_valid)
                 || item.output.kv_only
                 || (item.output.token.is_none() && item.output.candidates.is_none())
             {
@@ -1102,9 +1017,7 @@ impl Executor {
             .ok_or("MTP block without its projections")?
             .head;
         if items.len() > 1 {
-            self.core
-                .ensure_batch_logits(&self.stream)
-                .map_err(|e| e.to_string())?;
+            self.core.ensure_batch_logits(&self.stream).map_err(|e| e.to_string())?;
         }
         let n = items.len();
         let hc = c.hc_dim() as usize;
@@ -1138,11 +1051,7 @@ impl Executor {
         let mut slot = [0usize; BATCH_SESSIONS];
         let (mut a, mut b) = (0, subset_rows);
         for (i, slot) in slot.iter_mut().enumerate().take(n) {
-            let next = if subset_rows != 0 && uses[i] {
-                &mut a
-            } else {
-                &mut b
-            };
+            let next = if subset_rows != 0 && uses[i] { &mut a } else { &mut b };
             *slot = *next;
             *next += 1;
         }
@@ -1179,10 +1088,7 @@ impl Executor {
                 // One session keeps the single-row head (`MtpHead`).
                 let mut pass = core.pass(stream, 0);
                 pass.hc_mix(head, 0, true, false, 1, false, false)?;
-                match (
-                    draft,
-                    items[0].session.mtp.as_ref().and_then(|m| m.draft.as_ref()),
-                ) {
+                match (draft, items[0].session.mtp.as_ref().and_then(|m| m.draft.as_ref())) {
                     (Some(draft), Some(table)) if subset_rows == 1 => {
                         pass.draft_logits(draft, table, 0)?;
                     }
@@ -1247,16 +1153,13 @@ impl Executor {
                         subset_rows as u32,
                     )?;
                     // Out of the tail into rows of the small head's width.
-                    let (tail, rows) = (
-                        staged..staged + subset_rows * prefix,
-                        0..subset_rows * small,
-                    );
+                    let (tail, rows) =
+                        (staged..staged + subset_rows * prefix, 0..subset_rows * small);
                     let ([from], [to]) = logits.views([tail], [rows]);
                     stream.copy_2d(from, prefix, to, small, prefix, subset_rows)?;
                     for i in (0..n).filter(|&i| in_subset(i)) {
                         let q =
-                            pass.ctx
-                                .quantize(at(&pass.s.mixed, slot[i] * cols), 1, cols as u32)?;
+                            pass.ctx.quantize(at(&pass.s.mixed, slot[i] * cols), 1, cols as u32)?;
                         let at_row = logits_at(i) + prefix;
                         crate::forward::draft_table_logits(
                             &mut pass.ctx,
@@ -1366,18 +1269,14 @@ impl Executor {
                 continue;
             }
             if let Some(token) = item.output.token.as_deref_mut() {
-                let words = self.core.host.draft_tokens[i]
-                    .host()
-                    .map_err(|e| e.to_string())?;
+                let words = self.core.host.draft_tokens[i].host().map_err(|e| e.to_string())?;
                 *token = words[0];
                 if let Some(confidence) = item.output.confidence.as_deref_mut() {
                     *confidence = f32::from_bits(words[1] as u32);
                 }
             }
             if let Some(candidates) = item.output.candidates.as_deref_mut() {
-                let words = self.core.host.draft_candidates[i]
-                    .host()
-                    .map_err(|e| e.to_string())?;
+                let words = self.core.host.draft_candidates[i].host().map_err(|e| e.to_string())?;
                 candidates.size = count;
                 candidates.ids.copy_from_slice(&words[..MTP_CANDIDATES]);
                 for (logit, &bits) in candidates.logits.iter_mut().zip(&words[MTP_CANDIDATES..]) {
@@ -1468,10 +1367,7 @@ impl Core {
                     if s.cancelled() {
                         continue;
                     }
-                    let history = s
-                        .ple_history
-                        .as_mut()
-                        .ok_or("PLE layer without its history")?;
+                    let history = s.ple_history.as_mut().ok_or("PLE layer without its history")?;
                     let n = item.tokens.len() as u32;
                     self.use_scratch();
                     let mut pass = self.pass(stream, b.offsets[i] as usize);
@@ -1500,10 +1396,8 @@ impl Core {
                             .phase
                             .slice_mut(pass.s.qkvz.at(0))
                             .split_at(w.scratch_rows * w.channels);
-                        pass.ctx
-                            .dense_batch(qkv, at(&pass.s.mixed, 0), qkv_part, rows)?;
-                        pass.ctx
-                            .dense_batch(gate, at(&pass.s.mixed, 0), z_part, rows)?;
+                        pass.ctx.dense_batch(qkv, at(&pass.s.mixed, 0), qkv_part, rows)?;
+                        pass.ctx.dense_batch(gate, at(&pass.s.mixed, 0), z_part, rows)?;
                     }
                     pass.ctx.dense_batch(
                         &l.alpha_beta,
@@ -1577,15 +1471,9 @@ impl Core {
                         self.use_yarn(s);
                         let (max_context, index_capacity, start_pos) =
                             (s.max_context, s.index_capacity, s.position);
-                        let Session {
-                            attention,
-                            control,
-                            vision,
-                            ..
-                        } = s;
-                        let cache = attention[il]
-                            .as_mut()
-                            .ok_or("attention layer without caches")?;
+                        let Session { attention, control, vision, .. } = s;
+                        let cache =
+                            attention[il].as_mut().ok_or("attention layer without caches")?;
                         let position = control.position(n).ok_or("position not uploaded")?;
                         let attention_control = AttentionControl {
                             position: position.view(),
@@ -1632,13 +1520,7 @@ impl Core {
             {
                 pass.ctx.route.xn_q8 = None;
                 pass.ctx.route.mixed_q8 = None;
-                pass.combine(
-                    Some(&layer.hc_ffn.norm),
-                    Some(&layer.hc_ffn),
-                    rows,
-                    None,
-                    true,
-                )?;
+                pass.combine(Some(&layer.hc_ffn.norm), Some(&layer.hc_ffn), rows, None, true)?;
                 pass.hc_mix(&layer.hc_ffn, 0, true, true, rows, false, false)?;
             } else {
                 pass.combine_batch(Some(&layer.hc_ffn.norm), rows)?;
@@ -1676,16 +1558,14 @@ impl Core {
         let vocab = c.vocab_size as usize;
         let mut logits = self.batch_logits.take().ok_or("batch logits missing")?;
         let mut pass = self.pass(stream, 0);
-        let result = pass
-            .hc_mix_batch(&model.hc_head, false, false, rows)
-            .and_then(|()| {
-                pass.ctx.dense_batch(
-                    &model.output,
-                    at(&pass.s.mixed, 0),
-                    logits.slice_mut(0..rows as usize * vocab),
-                    rows,
-                )
-            });
+        let result = pass.hc_mix_batch(&model.hc_head, false, false, rows).and_then(|()| {
+            pass.ctx.dense_batch(
+                &model.output,
+                at(&pass.s.mixed, 0),
+                logits.slice_mut(0..rows as usize * vocab),
+                rows,
+            )
+        });
         self.batch_logits = Some(logits);
         result
     }
@@ -1709,10 +1589,7 @@ impl Core {
             let r = b.offsets[i] as usize;
             if item.session.check_cancelled() {
                 stream.fill_bytes(
-                    self.s
-                        .phase
-                        .slice_mut(self.s.gdn_out.at(r * value))
-                        .range(0..n * value),
+                    self.s.phase.slice_mut(self.s.gdn_out.at(r * value)).range(0..n * value),
                     0,
                 )?;
             } else {
@@ -1722,29 +1599,16 @@ impl Core {
         if active.is_empty() {
             return Ok(());
         }
-        let n_tokens: Vec<u32> = active
-            .iter()
-            .map(|&i| items[i].tokens.len() as u32)
-            .collect();
+        let n_tokens: Vec<u32> = active.iter().map(|&i| items[i].tokens.len() as u32).collect();
         let starts: Vec<usize> = active.iter().map(|&i| b.offsets[i] as usize).collect();
         let span = |width: usize| -> Vec<(usize, usize)> {
-            starts
-                .iter()
-                .zip(&n_tokens)
-                .map(|(&r, &n)| (r * width, n as usize * width))
-                .collect()
+            starts.iter().zip(&n_tokens).map(|(&r, &n)| (r * width, n as usize * width)).collect()
         };
         // The stacked projection interleaves [qkv | z] per row; separate
         // projections keep z behind the qkv rows of the whole batch.
         let (stride, qkv_stride, z_stride, z_at, z_width) = match &l.ssm_in {
             Some(ssm_in) => (w.qkvz, ssm_in.rows, ssm_in.rows, channels, w.qkvz),
-            None => (
-                channels,
-                channels as u32,
-                value as u32,
-                w.scratch_rows * channels,
-                value,
-            ),
+            None => (channels, channels as u32, value as u32, w.scratch_rows * channels, value),
         };
         let ([qkvz, alpha_beta], [conv_scratch, qn, kn, raw, out]) = self.s.phase.views(
             [self.s.qkvz.at(0), self.s.alpha_beta.at(0)],
@@ -1791,21 +1655,12 @@ impl Core {
             .filter(|(i, _)| active.contains(i))
             .map(|(_, item)| &mut *item.session);
         for (slot, s) in sessions.enumerate() {
-            let Session {
-                linear,
-                rollback,
-                spec_tokens,
-                ..
-            } = s;
+            let Session { linear, rollback, spec_tokens, .. } = s;
             let layer = linear[il].as_mut().ok_or("linear layer without state")?;
             conv_state.push(layer.conv_state.as_mut_slice());
             state.push(layer.state.as_mut_slice());
             // A verification forward keeps rows for its proper prefixes.
-            let saved = if *spec_tokens != 0 {
-                n_tokens[slot] as usize - 1
-            } else {
-                0
-            };
+            let saved = if *spec_tokens != 0 { n_tokens[slot] as usize - 1 } else { 0 };
             let mut rows = rollback.iter_mut();
             for r in 0..7 {
                 match rows.next().filter(|_| r < saved) {
@@ -1892,10 +1747,7 @@ impl Core {
         let c = self.model.config.clone();
         let model = std::sync::Arc::clone(&self.model);
         let l = model.mtp.as_ref().ok_or("no MTP block loaded")?;
-        let nextn = l
-            .nextn
-            .as_ref()
-            .ok_or("MTP block without its projections")?;
+        let nextn = l.nextn.as_ref().ok_or("MTP block without its projections")?;
         let Block::Attention(a) = &l.block else {
             return Err("the MTP block has no attention".into());
         };
@@ -1942,14 +1794,10 @@ impl Core {
             let s = &mut *item.session;
             let (position, blocks) = s.mtp.as_ref().map_or((0, 0), |m| (m.position, m.blocks));
             s.control.set_mtp_position(stream, n, position)?;
-            s.control
-                .set_hidden_row(stream, n, max_speculative, item.hidden_row)?;
+            s.control.set_hidden_row(stream, n, max_speculative, item.hidden_row)?;
             s.control.set_mtp_blocks(stream, blocks)?;
             let mtp = s.mtp.as_ref().ok_or("no MTP block loaded")?;
-            let row = s
-                .control
-                .hidden_row(n, max_speculative)
-                .ok_or("hidden row not uploaded")?;
+            let row = s.control.hidden_row(n, max_speculative).ok_or("hidden row not uploaded")?;
             let base = mtp.target_hidden.slice(0..max_speculative as usize * hc);
             let alt = if item.hidden_row < 0 {
                 mtp.h.slice(0..hc)
@@ -2042,17 +1890,10 @@ impl Core {
                 s.mutation_epoch += 1;
                 self.use_yarn(s);
                 let (max_context, index_capacity) = (s.max_context, s.index_capacity);
-                let Session {
-                    mtp,
-                    control,
-                    vision,
-                    ..
-                } = s;
+                let Session { mtp, control, vision, .. } = s;
                 let mtp = mtp.as_mut().ok_or("no MTP block loaded")?;
                 mtp.residual_valid = false;
-                let position = control
-                    .mtp_position(n)
-                    .ok_or("draft position not uploaded")?;
+                let position = control.mtp_position(n).ok_or("draft position not uploaded")?;
                 let ([qg], [q, gate]) = self.s.phase.views(
                     [self.s.qg.at(r * kv.rows as usize)],
                     [self.s.q.part(0..0), self.s.attn_gate.part(0..0)],
@@ -2136,10 +1977,7 @@ impl Core {
             let s = &mut *item.session;
             if s.check_cancelled() {
                 stream.fill_bytes(
-                    self.s
-                        .phase
-                        .slice_mut(self.s.ctx.at(r * w.q))
-                        .range(0..n as usize * w.q),
+                    self.s.phase.slice_mut(self.s.ctx.at(r * w.q)).range(0..n as usize * w.q),
                     0,
                 )?;
                 continue;
@@ -2147,24 +1985,13 @@ impl Core {
             s.mutation_epoch += 1;
             self.use_yarn(s);
             let (max_context, index_capacity) = (s.max_context, s.index_capacity);
-            let Session {
-                mtp,
-                control,
-                vision,
-                ..
-            } = s;
+            let Session { mtp, control, vision, .. } = s;
             let mtp = mtp.as_mut().ok_or("no MTP block loaded")?;
             mtp.residual_valid = false;
             let sparse = mtp.position + n > c.indexer_top_k;
             let complete = (mtp.position + n) / c.compress_ratio;
-            let pool = if sparse {
-                complete.saturating_sub(mtp.blocks)
-            } else {
-                0
-            };
-            let position = control
-                .mtp_position(n)
-                .ok_or("draft position not uploaded")?;
+            let pool = if sparse { complete.saturating_sub(mtp.blocks) } else { 0 };
+            let position = control.mtp_position(n).ok_or("draft position not uploaded")?;
             let attention_control = AttentionControl {
                 position: position.view(),
                 first_block: control.mtp_blocks().view(),
@@ -2177,15 +2004,7 @@ impl Core {
             };
             self.use_scratch();
             let mut pass = self.pass(stream, r);
-            pass.attention(
-                a,
-                &mut mtp.attention,
-                &attention_control,
-                n,
-                false,
-                true,
-                false,
-            )?;
+            pass.attention(a, &mut mtp.attention, &attention_control, n, false, true, false)?;
         }
         // Attention kept every catch-up row; only each final residual feeds
         // the next proposal, so those rows move to the front before the
@@ -2215,8 +2034,7 @@ impl Core {
             } else {
                 pass.s.phase.slice(pass.s.ctx.at(0))
             };
-            pass.ctx
-                .dense_batch(&a.out, source, at_mut(&mut pass.s.block_out, 0), tail_rows)?;
+            pass.ctx.dense_batch(&a.out, source, at_mut(&mut pass.s.block_out, 0), tail_rows)?;
             pass.combine_batch(Some(&l.hc_ffn.norm), tail_rows)?;
             pass.hc_mix_batch(&l.hc_ffn, true, true, tail_rows)?;
         }
@@ -2235,10 +2053,7 @@ impl Core {
             }
             let row = if compact { i } else { final_rows[i] as usize };
             let mtp = s.mtp.as_mut().ok_or("no MTP block loaded")?;
-            stream.copy(
-                self.s.res.slice(row * hc..(row + 1) * hc),
-                mtp.h.as_mut_slice(),
-            )?;
+            stream.copy(self.s.res.slice(row * hc..(row + 1) * hc), mtp.h.as_mut_slice())?;
         }
         Ok(())
     }

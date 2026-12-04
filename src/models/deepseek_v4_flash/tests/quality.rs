@@ -82,9 +82,7 @@ fn tokenize(engine: &Engine, text: &str) -> Vec<i32> {
 /// `Model::EncodeChat(system, prompt)`.
 fn chat(engine: &Engine, system: &str, prompt: &str) -> Vec<i32> {
     let mut tokens = Vec::new();
-    engine
-        .vocab
-        .encode_chat(system.as_bytes(), prompt.as_bytes(), &mut tokens);
+    engine.vocab.encode_chat(system.as_bytes(), prompt.as_bytes(), &mut tokens);
     tokens
 }
 
@@ -109,11 +107,7 @@ fn file_sha256(path: &Path) -> String {
         }
         hasher.update(&buffer[..read]);
     }
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The target quality limits apply only to the pinned target file.
@@ -127,10 +121,7 @@ fn require_pinned_model() {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn float_bytes(values: &[f32]) -> Vec<u8> {
@@ -179,11 +170,7 @@ fn compare(candidate: &[f32], reference: &[f32]) -> Comparison {
     Comparison {
         finite,
         rmse: (squared / candidate.len() as f64).sqrt(),
-        cosine: if denominator > f64::MIN_POSITIVE {
-            dot / denominator
-        } else {
-            0.0
-        },
+        cosine: if denominator > f64::MIN_POSITIVE { dot / denominator } else { 0.0 },
         max_error,
     }
 }
@@ -191,10 +178,7 @@ fn compare(candidate: &[f32], reference: &[f32]) -> Comparison {
 /// Disjoint mutable borrows of `sessions` in the order of `indices`.
 fn pick<'a>(sessions: &'a mut [Session], indices: &[usize]) -> Vec<&'a mut Session> {
     let mut slots: Vec<Option<&mut Session>> = sessions.iter_mut().map(Some).collect();
-    indices
-        .iter()
-        .map(|&i| slots[i].take().expect("distinct sessions"))
-        .collect()
+    indices.iter().map(|&i| slots[i].take().expect("distinct sessions")).collect()
 }
 
 /// One `DsparkStepBatch` over `(session, max_tokens)`, draft limit 7; the
@@ -222,19 +206,13 @@ fn dspark_step(
     max_tokens: usize,
     draft: u32,
 ) -> Vec<i32> {
-    session
-        .dspark_step(engine, max_tokens, draft, None, false)
-        .unwrap()
+    session.dspark_step(engine, max_tokens, draft, None, false).unwrap()
 }
 
 /// The session test of the C++ `main`: prefill, two greedy steps and a
 /// snapshot restored at the prompt frontier.
 fn session_round_trip(engine: &mut Engine) {
-    let prompt = chat(
-        engine,
-        "You are a concise assistant.",
-        "Reply with one word.",
-    );
+    let prompt = chat(engine, "You are a concise assistant.", "Reply with one word.");
     assert!(!prompt.is_empty(), "chat prompt tokenization");
     let mut s = session(engine, 4096);
     s.sync(engine, &prompt).unwrap();
@@ -244,10 +222,7 @@ fn session_round_trip(engine: &mut Engine) {
     let checkpoint = s.position();
     let first = s.argmax();
     assert!(first >= 0, "first greedy token");
-    assert!(
-        !engine.vocab.token_text(first).is_empty(),
-        "first token text"
-    );
+    assert!(!engine.vocab.token_text(first).is_empty(), "first token text");
     let snapshot = s.save_snapshot(engine).unwrap();
     assert!(!snapshot.is_empty(), "snapshot payload");
     s.eval(engine, first).unwrap();
@@ -273,10 +248,7 @@ fn session_bounds(engine: &mut Engine) {
         s.argmax() == -1 && s.logits().is_none(),
         "uninitialized checkpoint cannot expose logits"
     );
-    assert!(
-        s.eval(engine, 1).is_err(),
-        "decode requires initialized target state"
-    );
+    assert!(s.eval(engine, 1).is_err(), "decode requires initialized target state");
     if dspark {
         assert!(
             s.dspark_step(engine, 32, 5, None, false).is_err(),
@@ -293,10 +265,7 @@ fn session_bounds(engine: &mut Engine) {
         s.sync(engine, &invalid).is_err() && s.eval(engine, engine.vocab.len() as i32).is_err(),
         "invalid token IDs are rejected before GPU execution"
     );
-    assert!(
-        logits(&s) == frontier,
-        "argument rejection preserves the valid checkpoint"
-    );
+    assert!(logits(&s) == frontier, "argument rejection preserves the valid checkpoint");
     while s.position() < s.context_size() as usize {
         let token = s.argmax();
         s.eval(engine, token).unwrap();
@@ -322,10 +291,7 @@ fn wide_prefill(engine: &mut Engine) {
         for step in 0..4 {
             assert_eq!(s.position(), 2048 + step, "wide prefill frontier");
             let row = logits(&s);
-            assert!(
-                row.iter().all(|v| v.is_finite()),
-                "wide prefill finite logits"
-            );
+            assert!(row.iter().all(|v| v.is_finite()), "wide prefill finite logits");
             trajectory.extend_from_slice(&row);
             if step < 3 {
                 let token = s.argmax();
@@ -340,10 +306,7 @@ fn wide_prefill(engine: &mut Engine) {
         reference == wide,
         "2K prefill and continuation retain exact logits with a 262K capacity"
     );
-    println!(
-        "Wide prefill fingerprint {}",
-        sha256(&float_bytes(&reference))
-    );
+    println!("Wide prefill fingerprint {}", sha256(&float_bytes(&reference)));
 }
 
 /// The full-logit limits of a batched against a sequential prefill.
@@ -354,11 +317,7 @@ struct Envelope {
 }
 
 /// The limits of the 273-token prompt, also those of 64 and 96 tokens.
-const PREFILL_ENVELOPE: Envelope = Envelope {
-    max_rmse: 1.12,
-    min_cosine: 0.979,
-    max_error: 5.0,
-};
+const PREFILL_ENVELOPE: Envelope = Envelope { max_rmse: 1.12, min_cosine: 0.979, max_error: 5.0 };
 
 /// Batched prefill of `tokens` against a sequential one from `start`
 /// tokens, within `envelope`.
@@ -390,18 +349,9 @@ fn prefill_against_sequential(
         u8::from(top(&batched_logits) == sequential_top)
     );
     assert!(c.finite, "prefill finite logits");
-    assert!(
-        c.rmse <= envelope.max_rmse,
-        "prefill RMSE envelope: {report}"
-    );
-    assert!(
-        c.cosine >= envelope.min_cosine,
-        "prefill cosine envelope: {report}"
-    );
-    assert!(
-        c.max_error <= envelope.max_error,
-        "prefill maximum error envelope: {report}"
-    );
+    assert!(c.rmse <= envelope.max_rmse, "prefill RMSE envelope: {report}");
+    assert!(c.cosine >= envelope.min_cosine, "prefill cosine envelope: {report}");
+    assert!(c.max_error <= envelope.max_error, "prefill maximum error envelope: {report}");
     assert!(choice_rank <= 3, "prefill sequential choice rank: {report}");
     report
 }
@@ -413,26 +363,15 @@ fn batched_prefill(engine: &mut Engine) {
         tokens.extend_from_slice(&PINNED_TRAJECTORY);
     }
     let report = prefill_against_sequential(engine, &tokens, prompt.len(), 4096, &PREFILL_ENVELOPE);
-    println!(
-        "Batched prefill ({} tokens) vs sequential: {report}",
-        tokens.len()
-    );
+    println!("Batched prefill ({} tokens) vs sequential: {report}", tokens.len());
 }
 
 /// `CheckConversationalPrefill`: ROCm 10.1 needs wider limits at 32 tokens
 /// only (Gufo v0.34.0 `docs/internal/models/deepseek-v4-flash/QUALITY.md`).
 fn conversational_prefill(engine: &mut Engine) {
     let prompt = tokenize(engine, TRAJECTORY_PROMPT);
-    let narrow = Envelope {
-        max_rmse: 1.5,
-        min_cosine: 0.97,
-        max_error: 7.5,
-    };
-    for (width, envelope) in [
-        (32, &narrow),
-        (64, &PREFILL_ENVELOPE),
-        (96, &PREFILL_ENVELOPE),
-    ] {
+    let narrow = Envelope { max_rmse: 1.5, min_cosine: 0.97, max_error: 7.5 };
+    for (width, envelope) in [(32, &narrow), (64, &PREFILL_ENVELOPE), (96, &PREFILL_ENVELOPE)] {
         let mut tokens = prompt.clone();
         let mut index = 0;
         while tokens.len() < width {
@@ -562,10 +501,7 @@ fn session_batch(engine: &mut Engine) {
         "session batch preflight preserves positions"
     );
 
-    let mut quality = BatchQuality {
-        worst_cosine: 1.0,
-        ..BatchQuality::default()
-    };
+    let mut quality = BatchQuality { worst_cosine: 1.0, ..BatchQuality::default() };
     let mut advance = |engine: &mut Engine,
                        batched: &mut [Session],
                        sequential: &mut [Session],
@@ -596,12 +532,7 @@ fn session_batch(engine: &mut Engine) {
         advance(engine, &mut batched, &mut sequential, &[0, 1, 2, 3]);
     }
     advance(engine, &mut batched, &mut sequential, &[0, 2]);
-    advance(
-        engine,
-        &mut batched,
-        &mut sequential,
-        &[0, 1, 2, 3, 4, 5, 6, 7],
-    );
+    advance(engine, &mut batched, &mut sequential, &[0, 1, 2, 3, 4, 5, 6, 7]);
     let token = sequential[0].argmax();
     sequential[0].eval(engine, token).unwrap();
     batched[0].eval(engine, token).unwrap();
@@ -627,10 +558,7 @@ fn indexer_boundary(engine: &mut Engine, batched: bool) {
     let mut peer = batched.then(|| engine.create_session(133_760, false).unwrap());
     // HTTP's stable prompt checkpoint followed by its final three tokens.
     let prefix = &prompt[..prompt.len() - 3];
-    for s in [Some(&mut ar), Some(&mut spec), peer.as_mut()]
-        .into_iter()
-        .flatten()
-    {
+    for s in [Some(&mut ar), Some(&mut spec), peer.as_mut()].into_iter().flatten() {
         s.sync(engine, prefix).unwrap();
         s.sync(engine, &prompt).unwrap();
     }
@@ -682,10 +610,7 @@ fn indexer_boundary(engine: &mut Engine, batched: bool) {
         "Indexer boundary {}: mismatches={mismatches}/128 max_error={worst}",
         if batched { "AR C2" } else { "DSpark C1" }
     );
-    assert!(
-        exact && mismatches == 0,
-        "indexer boundary matches scalar tokens/logits"
-    );
+    assert!(exact && mismatches == 0, "indexer boundary matches scalar tokens/logits");
 }
 
 fn dspark_prompt_seed(engine: &mut Engine) {
@@ -697,10 +622,7 @@ fn dspark_prompt_seed(engine: &mut Engine) {
     let mut s = session(engine, 512);
     s.sync(engine, &prompt).unwrap();
     let seeded = s.dspark_stats().context_tokens as usize;
-    assert!(
-        seeded >= prompt.len(),
-        "DSpark prefill seeds the complete prompt"
-    );
+    assert!(seeded >= prompt.len(), "DSpark prefill seeds the complete prompt");
     let emitted = dspark_step(engine, &mut s, 32, 5);
     assert!(!emitted.is_empty(), "DSpark first step emitted tokens");
     let stats = s.dspark_stats();
@@ -708,19 +630,10 @@ fn dspark_prompt_seed(engine: &mut Engine) {
         stats.context_tokens as usize >= prompt.len(),
         "first DSpark cycle retains complete prompt coverage"
     );
-    assert_eq!(
-        stats.steps, 1,
-        "DSpark drafts on the first generation cycle"
-    );
+    assert_eq!(stats.steps, 1, "DSpark drafts on the first generation cycle");
     assert_eq!(stats.anchors, 1, "DSpark records one target-known anchor");
-    assert_eq!(
-        stats.support_drafted, 3,
-        "DSpark begins with three support rows"
-    );
-    assert_eq!(
-        stats.verifier_rows, 4,
-        "DSpark verifies anchor plus support rows"
-    );
+    assert_eq!(stats.support_drafted, 3, "DSpark begins with three support rows");
+    assert_eq!(stats.verifier_rows, 4, "DSpark verifies anchor plus support rows");
     let mut short_extension = prompt.clone();
     short_extension.push(emitted[0]);
     short_extension.push(s.argmax());
@@ -813,19 +726,11 @@ fn dspark_snapshots(engine: &mut Engine) {
             "prefix reuse resets request statistics and retains support coverage"
         );
         dspark_step(engine, &mut fork, 4, 7);
-        assert_eq!(
-            fork.dspark_stats().steps,
-            1,
-            "restored prefix drafts immediately"
-        );
-        assert!(
-            logits(&source) == source_logits,
-            "snapshot forks own independent caches"
-        );
+        assert_eq!(fork.dspark_stats().steps, 1, "restored prefix drafts immediately");
+        assert!(logits(&source) == source_logits, "snapshot forks own independent caches");
 
         assert!(
-            fork.restore_snapshot(engine, &snapshot[..snapshot.len() - 1])
-                .is_err(),
+            fork.restore_snapshot(engine, &snapshot[..snapshot.len() - 1]).is_err(),
             "truncated support state is rejected"
         );
         let mut corrupt = snapshot.clone();
@@ -914,9 +819,8 @@ fn dspark_scalar_quality(engine: &mut Engine) {
             let mut generated = vec![0usize; concurrency];
             let mut frontiers: Vec<Vec<(Vec<i32>, Vec<f32>)>> = vec![Vec::new(); concurrency];
             loop {
-                let active: Vec<usize> = (0..concurrency)
-                    .filter(|&i| generated[i] < budget)
-                    .collect();
+                let active: Vec<usize> =
+                    (0..concurrency).filter(|&i| generated[i] < budget).collect();
                 if active.is_empty() {
                     break;
                 }
@@ -936,9 +840,7 @@ fn dspark_scalar_quality(engine: &mut Engine) {
                 }
             }
             assert!(
-                speculative
-                    .iter()
-                    .any(|s| s.dspark_stats().support_drafted > 0),
+                speculative.iter().any(|s| s.dspark_stats().support_drafted > 0),
                 "scalar replay exercises support drafting"
             );
             // Every frontier is kept; the speculative KV goes before the
@@ -1002,10 +904,7 @@ fn dspark_scalar_quality(engine: &mut Engine) {
             );
         }
     }
-    assert!(
-        quality_ok,
-        "every scalar replay scenario matches scalar tokens and logits"
-    );
+    assert!(quality_ok, "every scalar replay scenario matches scalar tokens and logits");
 }
 
 type Observation = (Vec<i32>, Vec<f32>, DsparkStats, usize);
@@ -1026,10 +925,8 @@ fn concurrent_policy_snapshot(engine: &mut Engine) {
         for _ in 0..(if concurrency == 2 { 6 } else { 3 }) {
             dspark_batch(engine, sessions.iter_mut().map(|s| (s, 8)).collect());
         }
-        let snapshots: Vec<Vec<u8>> = sessions
-            .iter()
-            .map(|s| s.save_snapshot(engine).unwrap())
-            .collect();
+        let snapshots: Vec<Vec<u8>> =
+            sessions.iter().map(|s| s.save_snapshot(engine).unwrap()).collect();
         let continue_requests = |engine: &mut Engine, sessions: &mut [Session]| {
             let mut observations: Vec<Observation> = Vec::new();
             for _ in 0..8 {
@@ -1126,10 +1023,7 @@ fn dspark_changing_membership(engine: &mut Engine) {
             repeat[i].3
         );
     }
-    assert!(
-        first == repeat,
-        "changing concurrency repeats exact tokens, logits, and state"
-    );
+    assert!(first == repeat, "changing concurrency repeats exact tokens, logits, and state");
     println!("DSpark changing membership C1/C2/C4/C3: exact repeated continuation");
 }
 
@@ -1182,11 +1076,7 @@ fn dspark_reproducibility(engine: &mut Engine) {
     }
     for concurrency in [1usize, 2, 4, 6, 8] {
         let budget = |index: usize, cycle: usize| {
-            if cycle == 0 {
-                7
-            } else {
-                1 + (index + cycle) % 5
-            }
+            if cycle == 0 { 7 } else { 1 + (index + cycle) % 5 }
         };
         let mut run = || {
             let mut sessions: Vec<Session> = (0..concurrency)
@@ -1211,9 +1101,8 @@ fn dspark_reproducibility(engine: &mut Engine) {
             for cycle in 0..CYCLES {
                 // Rotated order and varied budgets: ragged rows,
                 // rejection and rollback, and one-token tails.
-                let order: Vec<usize> = (0..concurrency)
-                    .map(|slot| (slot + cycle) % concurrency)
-                    .collect();
+                let order: Vec<usize> =
+                    (0..concurrency).map(|slot| (slot + cycle) % concurrency).collect();
                 let members = pick(&mut sessions, &order)
                     .into_iter()
                     .zip(&order)
@@ -1231,10 +1120,7 @@ fn dspark_reproducibility(engine: &mut Engine) {
                         "finite concurrent DSpark frontier logits"
                     );
                     assert!(!tokens.is_empty(), "each DSpark request makes progress");
-                    assert!(
-                        tokens.len() <= budget(i, cycle),
-                        "DSpark respects request budget"
-                    );
+                    assert!(tokens.len() <= budget(i, cycle), "DSpark respects request budget");
                     observations.push((tokens, row, s.dspark_stats(), s.position()));
                 }
             }
@@ -1291,10 +1177,7 @@ fn dspark_reproducibility(engine: &mut Engine) {
                 "short-context C8 repeats without unprofitable probes"
             );
         } else {
-            assert!(
-                drafted > 0,
-                "DSpark repeat comparison exercised DSpark proposals"
-            );
+            assert!(drafted > 0, "DSpark repeat comparison exercised DSpark proposals");
         }
         println!(
             "DSpark repeat C{concurrency}: {} exact token/logit/state comparisons, drafted={drafted}",
@@ -1328,10 +1211,7 @@ fn dspark_part(engine: &mut Engine) {
 #[test]
 #[ignore = "QUALITY check on the DeepSeek V4 Flash artifact; loads the model twice"]
 fn quality_checks_pass() {
-    match std::env::var("GUFO_DS4_QUALITY")
-        .unwrap_or_default()
-        .as_str()
-    {
+    match std::env::var("GUFO_DS4_QUALITY").unwrap_or_default().as_str() {
         "" => {
             require_pinned_model();
             target_part(&mut load(false));

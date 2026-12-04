@@ -87,10 +87,7 @@ impl Shared {
     }
 
     fn since_send(&self) -> Duration {
-        Duration::from_micros(
-            self.now()
-                .saturating_sub(self.last_send.load(Ordering::SeqCst)),
-        )
+        Duration::from_micros(self.now().saturating_sub(self.last_send.load(Ordering::SeqCst)))
     }
 
     /// True for the call that closed the connection. Changing the flag
@@ -119,9 +116,7 @@ impl Shared {
             header.push(127);
             header.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
         }
-        let sent = stream
-            .write_all(&header)
-            .and_then(|()| stream.write_all(bytes));
+        let sent = stream.write_all(&header).and_then(|()| stream.write_all(bytes));
         if sent.is_err() {
             drop(stream);
             self.mark_closed();
@@ -161,18 +156,14 @@ impl WebSocket {
         let shared = Arc::new(Shared {
             closed: AtomicBool::new(false),
             send: Mutex::new(stream),
-            queue: Mutex::new(Queue {
-                messages: VecDeque::new(),
-                bytes: 0,
-            }),
+            queue: Mutex::new(Queue { messages: VecDeque::new(), bytes: 0 }),
             ready: Condvar::new(),
             opened: Instant::now(),
             last_send: AtomicU64::new(0),
         });
         let reader_shared = shared.clone();
-        let reader = std::thread::Builder::new()
-            .name("gufo-websocket".into())
-            .spawn(move || {
+        let reader =
+            std::thread::Builder::new().name("gufo-websocket".into()).spawn(move || {
                 let mut reader = FrameReader {
                     shared: reader_shared,
                     stream: reader_stream,
@@ -182,21 +173,14 @@ impl WebSocket {
                 reader.run();
                 reader.shared.mark_closed();
             })?;
-        Ok(Self {
-            shared,
-            reader: Some(reader),
-        })
+        Ok(Self { shared, reader: Some(reader) })
     }
 
     /// The next complete text message; `None` once the connection closed.
     pub fn receive(&self) -> Option<String> {
         let mut queue = self.shared.queue();
         while !self.shared.closed.load(Ordering::SeqCst) && queue.messages.is_empty() {
-            queue = self
-                .shared
-                .ready
-                .wait(queue)
-                .unwrap_or_else(|e| e.into_inner());
+            queue = self.shared.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
         if self.shared.closed.load(Ordering::SeqCst) {
             return None;

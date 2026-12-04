@@ -31,14 +31,7 @@ impl Candidates {
         if bytes.len() < 68 {
             return None;
         }
-        let word = |i: usize| {
-            [
-                bytes[4 * i],
-                bytes[4 * i + 1],
-                bytes[4 * i + 2],
-                bytes[4 * i + 3],
-            ]
-        };
+        let word = |i: usize| [bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]];
         let mut candidates = Self::default();
         for i in 0..CANDIDATES {
             candidates.ids[i] = i32::from_le_bytes(word(i));
@@ -265,10 +258,8 @@ impl DsparkSampler {
         let draw = (self.working.uniform() * f64::from(UNITS)) as u32;
         let mut cumulative = 0u32;
         let size = proposal.size;
-        for ((probability, &mass), &id) in proposal.probabilities[..size]
-            .iter_mut()
-            .zip(&masses)
-            .zip(&proposal.ids)
+        for ((probability, &mass), &id) in
+            proposal.probabilities[..size].iter_mut().zip(&masses).zip(&proposal.ids)
         {
             *probability = mass as f32 / UNITS as f32;
             cumulative += mass;
@@ -296,10 +287,7 @@ impl DsparkSampler {
         {
             return Err(Error::invalid("missing DSpark proposal distribution"));
         }
-        if proposal.ids[..proposal.size]
-            .iter()
-            .any(|&id| id as usize >= logits.len())
-        {
+        if proposal.ids[..proposal.size].iter().any(|&id| id as usize >= logits.len()) {
             return Err(Error::invalid("DSpark proposal exceeds target vocabulary"));
         }
         self.verifications += 1;
@@ -344,12 +332,8 @@ mod tests {
 
     /// The sampled request of the replay and malformed-row cases.
     fn seeded() -> SamplerState {
-        let config = SamplingConfig {
-            temperature: 0.7,
-            top_k: 10,
-            seed: 12,
-            ..SamplingConfig::default()
-        };
+        let config =
+            SamplingConfig { temperature: 0.7, top_k: 10, seed: 12, ..SamplingConfig::default() };
         SamplerState::new(config, &[]).unwrap()
     }
 
@@ -396,42 +380,22 @@ mod tests {
         }
         assert!(accepted <= TRIALS, "acceptance count");
         if target_mass_on_q < 1.0 {
-            assert!(
-                counts[8] + counts[9] > 0,
-                "residual samples outside sparse q"
-            );
+            assert!(counts[8] + counts[9] > 0, "residual samples outside sparse q");
         }
     }
 
     #[test]
     fn sharp_proposals_preserve_the_target() {
-        let config = SamplingConfig {
-            temperature: 1.0,
-            top_k: 10,
-            ..SamplingConfig::default()
-        };
+        let config = SamplingConfig { temperature: 1.0, top_k: 10, ..SamplingConfig::default() };
         check_distribution(config, true);
     }
 
     #[test]
     fn proposals_preserve_filtered_targets() {
         let configs = [
-            SamplingConfig {
-                temperature: 0.6,
-                top_k: 10,
-                ..SamplingConfig::default()
-            },
-            SamplingConfig {
-                temperature: 1.0,
-                top_k: 10,
-                ..SamplingConfig::default()
-            },
-            SamplingConfig {
-                temperature: 0.6,
-                top_k: 4,
-                top_p: 0.95,
-                ..SamplingConfig::default()
-            },
+            SamplingConfig { temperature: 0.6, top_k: 10, ..SamplingConfig::default() },
+            SamplingConfig { temperature: 1.0, top_k: 10, ..SamplingConfig::default() },
+            SamplingConfig { temperature: 0.6, top_k: 4, top_p: 0.95, ..SamplingConfig::default() },
             SamplingConfig {
                 temperature: 1.0,
                 top_p: 0.95,
@@ -442,12 +406,7 @@ mod tests {
                 presence_penalty: 0.1,
                 ..SamplingConfig::default()
             },
-            SamplingConfig {
-                temperature: 1.0,
-                top_k: 1,
-                min_keep: 2,
-                ..SamplingConfig::default()
-            },
+            SamplingConfig { temperature: 1.0, top_k: 1, min_keep: 2, ..SamplingConfig::default() },
         ];
         for config in configs {
             check_distribution(config, false);
@@ -579,10 +538,7 @@ mod tests {
 
     #[test]
     fn greedy_keeps_the_point_mass_path() {
-        let config = SamplingConfig {
-            repeat_penalty: 1.1,
-            ..SamplingConfig::default()
-        };
+        let config = SamplingConfig { repeat_penalty: 1.1, ..SamplingConfig::default() };
         let greedy = SamplerState::new(config, &[]).unwrap();
         assert!(!DsparkSampler::new(&greedy).stochastic());
     }
@@ -591,11 +547,7 @@ mod tests {
     /// sampled autoregressive seed trace.
     #[test]
     fn unfiltered_point_mass_preserves_the_seed_trace() {
-        let config = SamplingConfig {
-            temperature: 0.7,
-            seed: 12,
-            ..SamplingConfig::default()
-        };
+        let config = SamplingConfig { temperature: 0.7, seed: 12, ..SamplingConfig::default() };
         let mut unfiltered = SamplerState::new(config, &[]).unwrap();
         let mut delta = DsparkSampler::new(&unfiltered);
         assert!(!delta.stochastic());
@@ -610,11 +562,7 @@ mod tests {
     fn logprobs_preserve_draws_and_report_the_target() {
         let logits = [2.0f32, 1.0, -1.0];
         for temperature in [0.0, 0.8] {
-            let mut config = SamplingConfig {
-                temperature,
-                seed: 73,
-                ..SamplingConfig::default()
-            };
+            let mut config = SamplingConfig { temperature, seed: 73, ..SamplingConfig::default() };
             let mut plain = DsparkSampler::new(&SamplerState::new(config.clone(), &[]).unwrap());
             config.logprobs = Some(2);
             let mut observed = DsparkSampler::new(&SamplerState::new(config, &[]).unwrap());

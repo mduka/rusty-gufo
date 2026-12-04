@@ -27,9 +27,7 @@ fn last_error() -> String {
         return String::new();
     }
     // SAFETY: non-null, NUL-terminated (see above).
-    unsafe { CStr::from_ptr(message) }
-        .to_string_lossy()
-        .into_owned()
+    unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned()
 }
 
 impl Library {
@@ -41,9 +39,7 @@ impl Library {
             CString::new(name).map_err(|_| Error::new(format!("invalid library name {name:?}")))?;
         // SAFETY: `c_name` is NUL-terminated and outlives the call.
         let handle = unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        NonNull::new(handle)
-            .map(|handle| Self { handle })
-            .ok_or_else(|| Error::new(last_error()))
+        NonNull::new(handle).map(|handle| Self { handle }).ok_or_else(|| Error::new(last_error()))
     }
 
     /// The address of `name`, as the function pointer type `T`.
@@ -95,10 +91,6 @@ mod tests {
         assert_eq!(unsafe { strlen(c"gufo".as_ptr()) }, 4);
         // SAFETY: the type matches whatever the (absent) symbol would be.
         let missing = unsafe { library.symbol::<unsafe extern "C" fn()>(c"gufo_missing_symbol") };
-        assert!(
-            missing
-                .err()
-                .is_some_and(|error| error.message().contains("gufo_missing_symbol"))
-        );
+        assert!(missing.err().is_some_and(|error| error.message().contains("gufo_missing_symbol")));
     }
 }

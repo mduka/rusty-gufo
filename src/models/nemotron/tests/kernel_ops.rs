@@ -56,9 +56,7 @@ fn embed_and_norm() {
     let want: Vec<f32> = tokens
         .iter()
         .flat_map(|&t| {
-            expected_rows[t as usize * HIDDEN..(t as usize + 1) * HIDDEN]
-                .iter()
-                .copied()
+            expected_rows[t as usize * HIDDEN..(t as usize + 1) * HIDDEN].iter().copied()
         })
         .collect();
     assert_eq!(rel_err(&x, &want), 0.0, "Q8_0 embedding rows");
@@ -67,24 +65,14 @@ fn embed_and_norm() {
     let d_w = up(&s, &w);
     let mut d_out = zeros::<f32>(&s, x.len());
     ok(
-        k::rms_norm(
-            &s,
-            d_x.as_slice(),
-            d_w.as_slice(),
-            d_out.as_mut_slice(),
-            4,
-            HIDDEN,
-            1e-5,
-        ),
+        k::rms_norm(&s, d_x.as_slice(), d_w.as_slice(), d_out.as_mut_slice(), 4, HIDDEN, 1e-5),
         "rmsnorm",
     );
     let out = down(&s, &d_out, x.len());
     let mut reference = vec![0f32; x.len()];
     for t in 0..4 {
-        let ss: f64 = x[t * HIDDEN..(t + 1) * HIDDEN]
-            .iter()
-            .map(|&v| f64::from(v) * f64::from(v))
-            .sum();
+        let ss: f64 =
+            x[t * HIDDEN..(t + 1) * HIDDEN].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
         let scale = 1.0 / ((ss / HIDDEN as f64) as f32 + 1e-5).sqrt();
         for i in 0..HIDDEN {
             reference[t * HIDDEN + i] = x[t * HIDDEN + i] * scale * w[i];
@@ -263,11 +251,7 @@ fn mamba_chunks() {
         // The FP16 variant on a copy stores the F32 result rounded.
         let len = n * INNER;
         let mut y_copy = zeros::<f32>(&s, len);
-        s.copy(
-            d_y.slice(offset * INNER..offset * INNER + len),
-            y_copy.as_mut_slice(),
-        )
-        .unwrap();
+        s.copy(d_y.slice(offset * INNER..offset * INNER + len), y_copy.as_mut_slice()).unwrap();
         let mut y16 = zeros::<F16>(&s, len);
         ok(
             k::mamba_gate_norm_f16(
@@ -372,9 +356,7 @@ fn attention_chunks() {
                 denom += *x;
             }
             for dd in 0..HD {
-                let acc: f64 = (0..=p)
-                    .map(|j| sc[j] * f64::from(vh[j * KV + kvh * HD + dd]))
-                    .sum();
+                let acc: f64 = (0..=p).map(|j| sc[j] * f64::from(vh[j * KV + kvh * HD + dd])).sum();
                 want[(p * HEADS + h) * HD + dd] = (acc / denom) as f32;
             }
         }
@@ -473,14 +455,8 @@ fn attention_chunks() {
     let e = rel_err(&got, &want_kernel);
     let e_exact = rel_err(&got, &want);
     println!("attention rel err {e:.2e} (exact softmax {e_exact:.2e})");
-    assert!(
-        e < 3e-4,
-        "chunked causal GQA attention over the half KV cache"
-    );
-    assert!(
-        e_exact < 1e-3,
-        "FP16 query and probabilities stay near exact"
-    );
+    assert!(e < 3e-4, "chunked causal GQA attention over the half KV cache");
+    assert!(e_exact < 1e-3, "FP16 query and probabilities stay near exact");
 
     // Split short chunks ending at several depths, including fewer keys than
     // splits.
@@ -509,21 +485,10 @@ fn attention_chunks() {
         down(&s, d_short, n * HEADS * HD)
     };
     let mut worst = 0f64;
-    for (last, n) in [
-        (0, 1),
-        (5, 1),
-        (31, 3),
-        (64, 8),
-        (200, 5),
-        (total - 1, 1),
-        (total - 1, 8),
-    ] {
+    for (last, n) in [(0, 1), (5, 1), (31, 3), (64, 8), (200, 5), (total - 1, 1), (total - 1, 8)] {
         let first = last + 1 - n;
         let got_short = short(first, n, &mut d_short);
-        worst = worst.max(rel_err(
-            &got_short,
-            &want[first * HEADS * HD..(last + 1) * HEADS * HD],
-        ));
+        worst = worst.max(rel_err(&got_short, &want[first * HEADS * HD..(last + 1) * HEADS * HD]));
     }
     println!("split short attention rel err {worst:.2e}");
     assert!(worst < 1e-3, "split short-chunk attention");
@@ -531,14 +496,7 @@ fn attention_chunks() {
     // A verified block's rows equal one-token calls at their positions, bit
     // for bit.
     let mut differ = 0;
-    for (first, n) in [
-        (36, 2),
-        (36, 8),
-        (60, 8),
-        (100, 8),
-        (200, 4),
-        (total - 8, 8),
-    ] {
+    for (first, n) in [(36, 2), (36, 8), (60, 8), (100, 8), (200, 4), (total - 8, 8)] {
         let block = short(first, n, &mut d_short);
         for i in 0..n {
             let one = short(first + i, 1, &mut d_short);
@@ -550,10 +508,7 @@ fn attention_chunks() {
         }
     }
     println!("verified blocks vs one-token attention: {differ} values differ");
-    assert_eq!(
-        differ, 0,
-        "a verified block's rows equal one-token attention"
-    );
+    assert_eq!(differ, 0, "a verified block's rows equal one-token attention");
 }
 
 /// Verified blocks that cross 4,096 and 8,192 keys: each row equals a
@@ -565,16 +520,8 @@ fn attention_split_boundary() {
     const KEYS: usize = 8200;
     const BLOCK: usize = 8;
     let scale = 1.0 / (HD as f32).sqrt();
-    let kh: Vec<F16> = rng
-        .random(KEYS * KV, -1.0, 1.0)
-        .into_iter()
-        .map(half)
-        .collect();
-    let vh: Vec<F16> = rng
-        .random(KEYS * KV, -1.0, 1.0)
-        .into_iter()
-        .map(half)
-        .collect();
+    let kh: Vec<F16> = rng.random(KEYS * KV, -1.0, 1.0).into_iter().map(half).collect();
+    let vh: Vec<F16> = rng.random(KEYS * KV, -1.0, 1.0).into_iter().map(half).collect();
     let kc = up(&s, &kh);
     let vc = up(&s, &vh);
     let d_q = up(&s, &rng.random(BLOCK * HEADS * HD, -1.0, 1.0));
@@ -614,10 +561,7 @@ fn attention_split_boundary() {
         }
     }
     println!("verified blocks across split boundaries: {differ} values differ");
-    assert_eq!(
-        differ, 0,
-        "verified blocks across split boundaries equal one-token attention"
-    );
+    assert_eq!(differ, 0, "verified blocks across split boundaries equal one-token attention");
 }
 
 #[test]
@@ -677,10 +621,7 @@ fn routing() {
             let sel = |e: usize| sigmoid(logits[t * experts + e]) + bias[e];
             let mut order: Vec<usize> = (0..experts).collect();
             order.sort_by(|&x, &y| sel(y).partial_cmp(&sel(x)).unwrap());
-            let sum: f32 = order[..TOP]
-                .iter()
-                .map(|&e| sigmoid(logits[t * experts + e]))
-                .sum();
+            let sum: f32 = order[..TOP].iter().map(|&e| sigmoid(logits[t * experts + e])).sum();
             for &e in &order[..TOP] {
                 want_ids.push(e as i32);
                 want_w.push(sigmoid(logits[t * experts + e]) / sum.max(2f32.powi(-14)) * 5.0);
@@ -811,18 +752,11 @@ fn routing_nan_rows() {
         assert_eq!(&ids[..TOP], &[0; TOP], "a NaN row picks the lowest expert");
         let finite: Vec<i32> = top(1).iter().map(|&(e, _)| e).collect();
         assert_eq!(&ids[TOP..TOP + 3], &finite[..], "the finite experts first");
-        assert_eq!(
-            &ids[TOP + 3..2 * TOP],
-            &[0; TOP - 3],
-            "then the lowest expert"
-        );
+        assert_eq!(&ids[TOP + 3..2 * TOP], &[0; TOP - 3], "then the lowest expert");
         for t in [2, 3] {
             let (want_ids, want_w): (Vec<i32>, Vec<f32>) = top(t).into_iter().unzip();
             assert_eq!(&ids[t * TOP..(t + 1) * TOP], &want_ids[..], "row {t} ids");
-            assert!(
-                rel_err(&w[t * TOP..(t + 1) * TOP], &want_w) < 1e-6,
-                "row {t} weights"
-            );
+            assert!(rel_err(&w[t * TOP..(t + 1) * TOP], &want_w) < 1e-6, "row {t} weights");
         }
     }
 }
@@ -834,14 +768,7 @@ fn sampling(
     min_p: f32,
     min_keep: usize,
 ) -> SamplingConfig {
-    SamplingConfig {
-        temperature,
-        top_k,
-        top_p,
-        min_p,
-        min_keep,
-        ..SamplingConfig::default()
-    }
+    SamplingConfig { temperature, top_k, top_p, min_p, min_keep, ..SamplingConfig::default() }
 }
 
 /// Device logit heads against the host: the maximum, an F64 softmax sum,
@@ -967,10 +894,7 @@ fn logit_heads() {
                     continue;
                 }
                 assert_eq!(maximum_got, maximum, "{at}: maximum");
-                assert!(
-                    (softmax_sum - sum).abs() <= 1e-12 * sum,
-                    "{at}: softmax sum"
-                );
+                assert!((softmax_sum - sum).abs() <= 1e-12 * sum, "{at}: softmax sum");
                 let mut head = LogitHead {
                     maximum: maximum_got,
                     temperature: filter.temperature,
@@ -999,14 +923,8 @@ fn logit_heads() {
                     head.candidates.push(LogitCandidate { token, value });
                 }
                 assert!(valid, "{at}: unique candidates with their logits");
-                let above = row
-                    .iter()
-                    .filter(|v| v.is_finite() && **v >= smallest)
-                    .count();
-                assert_eq!(
-                    above, count as usize,
-                    "{at}: every token above the head's floor"
-                );
+                let above = row.iter().filter(|v| v.is_finite() && **v >= smallest).count();
+                assert_eq!(above, count as usize, "{at}: every token above the head's floor");
                 sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
                 let mass: f64 = sorted
                     .iter()
@@ -1022,10 +940,7 @@ fn logit_heads() {
                     continue;
                 }
                 for seed in 0..32 {
-                    let seeded = SamplingConfig {
-                        seed,
-                        ..config.clone()
-                    };
+                    let seeded = SamplingConfig { seed, ..config.clone() };
                     let mut a = SamplerState::new(seeded.clone(), &[]).unwrap();
                     let mut b = SamplerState::new(seeded, &[]).unwrap();
                     assert_eq!(
@@ -1215,25 +1130,15 @@ fn batch_rows() {
         let (d_q, d_k, d_v) = (up(&s, &q), up(&s, &k_new), up(&s, &v_new));
         let (mut seq_k, mut seq_v, mut row_k, mut row_v) = (vec![], vec![], vec![], vec![]);
         for _ in 0..ROWS {
-            let kc: Vec<F16> = rng
-                .random(CONTEXT * KV, -1.0, 1.0)
-                .into_iter()
-                .map(half)
-                .collect();
-            let vc: Vec<F16> = rng
-                .random(CONTEXT * KV, -1.0, 1.0)
-                .into_iter()
-                .map(half)
-                .collect();
+            let kc: Vec<F16> = rng.random(CONTEXT * KV, -1.0, 1.0).into_iter().map(half).collect();
+            let vc: Vec<F16> = rng.random(CONTEXT * KV, -1.0, 1.0).into_iter().map(half).collect();
             seq_k.push(up(&s, &kc));
             seq_v.push(up(&s, &vc));
             row_k.push(up(&s, &kc));
             row_v.push(up(&s, &vc));
         }
-        let mut partial = zeros::<f32>(
-            &s,
-            sizes::attention_short_partial(sizes::ATTENTION_SHORT_TOKENS, HEADS),
-        );
+        let mut partial =
+            zeros::<f32>(&s, sizes::attention_short_partial(sizes::ATTENTION_SHORT_TOKENS, HEADS));
         let mut seq_out = zeros::<f32>(&s, ROWS * HEADS * HD);
         for r in 0..ROWS {
             let pos = position(&s, positions[r], CONTEXT, 1);

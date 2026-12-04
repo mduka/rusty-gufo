@@ -81,11 +81,7 @@ impl Region {
     /// The whole memory.
     pub fn new(memory: Arc<dyn Memory>) -> Self {
         let len = memory.len();
-        Self {
-            memory,
-            offset: 0,
-            len,
-        }
+        Self { memory, offset: 0, len }
     }
 
     /// `[offset, offset + len)` of `memory`.
@@ -93,11 +89,7 @@ impl Region {
         if offset.checked_add(len).is_none_or(|end| end > memory.len()) {
             return Err(Error::InvalidArgument("region exceeds its memory"));
         }
-        Ok(Self {
-            memory,
-            offset,
-            len,
-        })
+        Ok(Self { memory, offset, len })
     }
 
     /// `[offset, offset + len)` relative to this region.
@@ -105,11 +97,7 @@ impl Region {
         if offset.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(Error::InvalidArgument("subregion exceeds its region"));
         }
-        Ok(Self {
-            memory: self.memory.clone(),
-            offset: self.offset + offset,
-            len,
-        })
+        Ok(Self { memory: self.memory.clone(), offset: self.offset + offset, len })
     }
 
     /// The first `len` bytes.
@@ -232,18 +220,12 @@ pub struct HostMemory {
 
 impl HostMemory {
     pub fn zeroed(len: usize) -> Arc<Self> {
-        Arc::new(Self {
-            bytes: Mutex::new(vec![0; len].into_boxed_slice()),
-            len,
-        })
+        Arc::new(Self { bytes: Mutex::new(vec![0; len].into_boxed_slice()), len })
     }
 
     pub fn from_vec(bytes: Vec<u8>) -> Arc<Self> {
         let len = bytes.len();
-        Arc::new(Self {
-            bytes: Mutex::new(bytes.into_boxed_slice()),
-            len,
-        })
+        Arc::new(Self { bytes: Mutex::new(bytes.into_boxed_slice()), len })
     }
 
     /// A region over all of new zeroed memory.
@@ -367,11 +349,7 @@ mod tests {
     }
 
     fn piece(identity: u64, address: usize, len: usize) -> Region {
-        Region::new(Arc::new(Piece {
-            identity,
-            address,
-            len,
-        }))
+        Region::new(Arc::new(Piece { identity, address, len }))
     }
 
     #[test]

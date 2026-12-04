@@ -25,8 +25,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         context: Option<&R::PromptContext>,
         checkpoint: Option<u64>,
     ) -> Option<PendingPublication> {
-        self.cache
-            .pending_publication(prompt, context, checkpoint.unwrap_or(0))
+        self.cache.pending_publication(prompt, context, checkpoint.unwrap_or(0))
     }
 
     /// Starts reading the disk-only checkpoint `prompt` would restore into
@@ -137,8 +136,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         // request's own stable checkpoint already.
         if reuse_prompt {
             let common =
-                self.cache
-                    .cached_prefix_tokens(request.prompt(), context.as_deref(), true);
+                self.cache.cached_prefix_tokens(request.prompt(), context.as_deref(), true);
             if common >= request.prefill_position() + SHARED_BRANCH_MIN_TOKENS
                 && (common + SHARED_CHECKPOINT_SLACK < request.prompt_tokens()
                     || (self.shared_prefix_max_boundaries != 0

@@ -59,8 +59,7 @@ fn ran(result: Result<Launch, LaunchError>, what: &str) -> Result<(), String> {
 }
 
 fn f32_of(w: &DeviceWeight) -> Result<DeviceSlice<'_, f32>, String> {
-    w.f32()
-        .ok_or_else(|| "drafter tensor is not F32".to_string())
+    w.f32().ok_or_else(|| "drafter tensor is not F32".to_string())
 }
 
 /// `count` elements (at least one) on `stream` for a session's lifetime:
@@ -90,9 +89,7 @@ fn rings(
         return Err(ring_view());
     }
     let k = state.slice(at..at + ring_bytes).cast::<F16>();
-    let v = state
-        .slice(at + ring_bytes..at + 2 * ring_bytes)
-        .cast::<F16>();
+    let v = state.slice(at + ring_bytes..at + 2 * ring_bytes).cast::<F16>();
     k.zip(v).ok_or_else(ring_view)
 }
 
@@ -105,9 +102,7 @@ fn rings_mut(
     if at + 2 * ring_bytes > state.len() {
         return Err(ring_view());
     }
-    let (k, v) = state
-        .slice_mut(at..at + 2 * ring_bytes)
-        .split_at(ring_bytes);
+    let (k, v) = state.slice_mut(at..at + 2 * ring_bytes).split_at(ring_bytes);
     k.cast::<F16>().zip(v.cast::<F16>()).ok_or_else(ring_view)
 }
 
@@ -122,10 +117,7 @@ fn anchors(
     if at > state.len() {
         return Err(ring_view());
     }
-    state
-        .slice(at..state.len())
-        .cast::<f32>()
-        .ok_or_else(ring_view)
+    state.slice(at..state.len()).cast::<f32>().ok_or_else(ring_view)
 }
 
 fn anchors_mut(
@@ -163,11 +155,7 @@ impl Drafter {
         let stream = Stream::new().map_err(hip)?;
         let device = DeviceDrafter::upload(&weights, std::slice::from_ref(&file), &stream)?;
         stream.synchronize().map_err(hip)?;
-        Ok(Self {
-            weights,
-            device: Arc::new(device),
-            _file: file,
-        })
+        Ok(Self { weights, device: Arc::new(device), _file: file })
     }
 
     pub fn config(&self) -> &DrafterConfig {
@@ -222,11 +210,7 @@ impl DraftLattice {
         let mut out = Vec::with_capacity(n);
         let mut prev = 0usize;
         for s in 0..n {
-            let start = if s == 0 {
-                0
-            } else {
-                top_k + ((s - 1) * top_k + prev) * top_k
-            };
+            let start = if s == 0 { 0 } else { top_k + ((s - 1) * top_k + prev) * top_k };
             let row = &self.scores[start..start + top_k];
             // std::max_element: the first of equal maxima.
             let mut best = 0usize;
@@ -391,22 +375,13 @@ fn dense_bf16(
     n: usize,
     x_bf16: Option<&mut DeviceBuffer<Bf16>>,
 ) -> Result<(), String> {
-    let wb = w
-        .bytes()
-        .cast::<Bf16>()
-        .ok_or_else(|| "drafter tensor is not BF16".to_string())?;
+    let wb = w.bytes().cast::<Bf16>().ok_or_else(|| "drafter tensor is not BF16".to_string())?;
     if n <= GEMV_MAX_TOKENS {
-        return ran(
-            k::gemv_bf16(stream, wb, x, out, w.rows, w.cols, n),
-            "gemv_bf16",
-        );
+        return ran(k::gemv_bf16(stream, wb, x, out, w.rows, w.cols, n), "gemv_bf16");
     }
     let x_bf16 = x_bf16.ok_or_else(|| "BF16 GEMM failed".to_string())?;
     let count = n * w.cols;
-    ran(
-        k::to_bf16(stream, x, x_bf16.slice_mut(0..count), count),
-        "to_bf16",
-    )?;
+    ran(k::to_bf16(stream, x, x_bf16.slice_mut(0..count), count), "to_bf16")?;
     blas.gemm(
         stream,
         Op::T,
@@ -437,13 +412,8 @@ fn rms_norm_in_place(
     eps: f32,
 ) -> Result<(), String> {
     let count = rows * width;
-    stream
-        .copy(x.as_const().range(0..count), scratch.slice_mut(0..count))
-        .map_err(hip)?;
-    ran(
-        k::rms_norm(stream, scratch.slice(0..count), w, x, rows, width, eps),
-        "rms_norm",
-    )
+    stream.copy(x.as_const().range(0..count), scratch.slice_mut(0..count)).map_err(hip)?;
+    ran(k::rms_norm(stream, scratch.slice(0..count), w, x, rows, width, eps), "rms_norm")
 }
 
 impl DraftContext {
@@ -603,11 +573,7 @@ impl DraftContext {
             return Err("feature rows must hold FeatureSize floats".into());
         }
         let n = features.len() / width;
-        if self
-            .features
-            .as_ref()
-            .is_none_or(|buffer| buffer.len() < features.len())
-        {
+        if self.features.as_ref().is_none_or(|buffer| buffer.len() < features.len()) {
             self.features = Some(
                 stream
                     .alloc::<f32>(features.len().max(1))
@@ -623,9 +589,7 @@ impl DraftContext {
                 .upload(features, buffer.slice_mut(0..features.len()))
                 .map_err(|_| "could not upload features".to_string())?;
             self.inject(stream, blas, buffer.slice(0..features.len()), first, n)?;
-            stream
-                .synchronize()
-                .map_err(|_| "drafter injection failed".to_string())
+            stream.synchronize().map_err(|_| "drafter injection failed".to_string())
         })();
         self.features = Some(buffer);
         result
@@ -670,14 +634,7 @@ impl DraftContext {
             .values()
             .cast::<i32>()
             .ok_or_else(|| "drafter position buffer".to_string())?;
-        quant(
-            stream,
-            &w.fc,
-            features,
-            self.context.slice_mut(0..n * hidden),
-            n,
-            "fc",
-        )?;
+        quant(stream, &w.fc, features, self.context.slice_mut(0..n * hidden), n, "fc")?;
         ran(
             k::scale_bias(
                 stream,
@@ -808,9 +765,7 @@ impl DraftContext {
             u32::try_from(anchor).map_err(|_| "anchor outside the vocabulary".to_string())?;
         self.tokens_host.host_mut().map_err(hip)?[0] = token;
         let t = self.config.block_size as usize;
-        stream
-            .upload_indices_async(&mut self.tokens_host, t, &mut self.tokens)
-            .map_err(hip)?;
+        stream.upload_indices_async(&mut self.tokens_host, t, &mut self.tokens).map_err(hip)?;
         self.upload_position(stream, pos0, false)?;
         let c = &self.config;
         let w = &*self.weights;
@@ -1020,14 +975,7 @@ impl DraftContext {
                 "dflash_conv",
             )?;
             ran(
-                k::add_scaled(
-                    stream,
-                    self.x.slice_mut(0..th),
-                    self.hc.slice(0..th),
-                    1.0,
-                    None,
-                    th,
-                ),
+                k::add_scaled(stream, self.x.slice_mut(0..th), self.hc.slice(0..th), 1.0, None, th),
                 "add_scaled",
             )?;
             // SiLU-gated FFN with the dynamic convolution around it.
@@ -1133,14 +1081,7 @@ impl DraftContext {
                 "dflash_conv",
             )?;
             ran(
-                k::add_scaled(
-                    stream,
-                    self.x.slice_mut(0..th),
-                    self.hc.slice(0..th),
-                    1.0,
-                    None,
-                    th,
-                ),
+                k::add_scaled(stream, self.x.slice_mut(0..th), self.hc.slice(0..th), 1.0, None, th),
                 "add_scaled",
             )?;
         }
@@ -1235,9 +1176,7 @@ impl DraftContext {
         // The candidates index the embedding: their IDs come back to the host
         // and return as checked indices (the C++ reads them on the device).
         let mut candidates = vec![0i32; n];
-        stream
-            .download_blocking(self.cand.slice(0..n), &mut candidates)
-            .map_err(hip)?;
+        stream.download_blocking(self.cand.slice(0..n), &mut candidates).map_err(hip)?;
         {
             let host = self.cand_host.host_mut().map_err(hip)?;
             for (slot, &id) in host.iter_mut().zip(&candidates) {
@@ -1609,17 +1548,10 @@ impl DraftContext {
             .download_blocking(self.scores.slice(0..self.scores_len), &mut scores)
             .map_err(hip)?;
         if let Some(logits) = logits {
-            stream
-                .download_blocking(self.logits.slice(0..s * vocab), logits)
-                .map_err(hip)?;
+            stream.download_blocking(self.logits.slice(0..s * vocab), logits).map_err(hip)?;
         }
         stream.synchronize().map_err(hip)?;
-        Ok(DraftLattice {
-            slots: s as u32,
-            top_k: top_k as u32,
-            candidates,
-            scores,
-        })
+        Ok(DraftLattice { slots: s as u32, top_k: top_k as u32, candidates, scores })
     }
 
     /// Ring and anchor contents, for session snapshots.
@@ -1654,9 +1586,7 @@ impl DraftContext {
         stream
             .download_bytes(self.state(), out)
             .map_err(|_| "could not save the drafter state".to_string())?;
-        stream
-            .synchronize()
-            .map_err(|_| "could not save the drafter state".to_string())
+        stream.synchronize().map_err(|_| "could not save the drafter state".to_string())
     }
 
     /// Replaces the state from the host (`RestoreState`).
@@ -1667,8 +1597,6 @@ impl DraftContext {
         stream
             .upload_bytes(input, self.state_mut())
             .map_err(|_| "could not restore the drafter state".to_string())?;
-        stream
-            .synchronize()
-            .map_err(|_| "could not restore the drafter state".to_string())
+        stream.synchronize().map_err(|_| "could not restore the drafter state".to_string())
     }
 }

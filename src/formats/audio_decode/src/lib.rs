@@ -118,18 +118,13 @@ pub fn decode_audio(
     let mut append = |info: &Info, samples: &[f32]| {
         if output.samples.is_empty() {
             output.sample_rate = info.sample_rate;
-            output.channels = if limits.downmix_mono {
-                1
-            } else {
-                info.channels
-            };
+            output.channels = if limits.downmix_mono { 1 } else { info.channels };
             // The declared length, within the caller's limits: a forged
             // header reserves address space that stays untouched. Decoding
             // goes on without the reservation if it cannot be had.
             let reserve = info.frames.saturating_mul(u64::from(output.channels));
-            let _ = output
-                .samples
-                .try_reserve_exact(usize::try_from(reserve).unwrap_or(usize::MAX));
+            let _ =
+                output.samples.try_reserve_exact(usize::try_from(reserve).unwrap_or(usize::MAX));
         }
         if limits.downmix_mono {
             // The decoder hands over whole frames.

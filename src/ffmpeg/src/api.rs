@@ -183,11 +183,7 @@ impl Api {
         // The shim reads struct fields at the header's offsets, which FFmpeg
         // keeps only within one major version.
         for (library, name, expected) in [
-            (
-                &avformat,
-                c"avformat_version",
-                gufo_libavformat_version_major,
-            ),
+            (&avformat, c"avformat_version", gufo_libavformat_version_major),
             (&avcodec, c"avcodec_version", gufo_libavcodec_version_major),
             (&avutil, c"avutil_version", gufo_libavutil_version_major),
             (&swscale, c"swscale_version", gufo_libswscale_version_major),

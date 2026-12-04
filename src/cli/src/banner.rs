@@ -16,9 +16,7 @@ fn supports_unicode() -> bool {
 /// `--json` keeps structured output machine-readable, and help pages read
 /// better without the banner above them.
 fn suppresses_banner(options: &[String]) -> bool {
-    options
-        .iter()
-        .any(|option| matches!(option.as_str(), "--json" | "--help" | "-h"))
+    options.iter().any(|option| matches!(option.as_str(), "--json" | "--help" | "-h"))
 }
 
 /// Writes the banner to stderr when it is a terminal and `options` do not
@@ -32,11 +30,8 @@ pub fn print_startup_banner(version: &str, options: &[String]) {
     let eyes = if unicode { "(◉,◉)" } else { "(o,o)" };
     let separator = if unicode { " · " } else { " - " };
     // The owl's eyes in orange.
-    let (tint, bold, reset) = if color {
-        ("\x1b[38;2;232;140;42m", "\x1b[1m", "\x1b[0m")
-    } else {
-        ("", "", "")
-    };
+    let (tint, bold, reset) =
+        if color { ("\x1b[38;2;232;140;42m", "\x1b[1m", "\x1b[0m") } else { ("", "", "") };
     let _ = write!(
         std::io::stderr().lock(),
         "  {tint},___,{reset}   {bold}gufo{reset} {version}\n  {tint}{eyes}{reset}   Fast LLM & \

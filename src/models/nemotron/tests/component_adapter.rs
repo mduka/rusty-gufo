@@ -42,19 +42,11 @@ const DECODED: usize = 24;
 fn prompt(runner: &NemotronRunner) -> Vec<Token> {
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..200 {
-        text += &format!(
-            "Entry {i} holds {} units of part {}.\n",
-            i * 7919 % 1009,
-            i * 31 % 97
-        );
+        text += &format!("Entry {i} holds {} units of part {}.\n", i * 7919 % 1009, i * 31 % 97);
     }
     text += "Which part does entry 42 hold? Answer briefly, then list the next three entries.";
     let tokens = runner.tokenize(&text).unwrap();
-    assert!(
-        tokens.len() > 2048 + 256,
-        "prompt of {} tokens",
-        tokens.len()
-    );
+    assert!(tokens.len() > 2048 + 256, "prompt of {} tokens", tokens.len());
     tokens
 }
 
@@ -81,12 +73,7 @@ fn cache(runner: &NemotronRunner) -> Cache {
         Some(device_copy_engine().expect("gfx1151 has an SDMA copy engine")),
     )
     .unwrap();
-    Cache {
-        resources,
-        ledger,
-        engine,
-        on_engine: std::cell::Cell::new(false),
-    }
+    Cache { resources, ledger, engine, on_engine: std::cell::Cell::new(false) }
 }
 
 impl Cache {
@@ -103,10 +90,7 @@ impl Cache {
         if !self.on_engine.get() {
             return self.stream();
         }
-        let stream = self
-            .engine
-            .try_acquire_engine()
-            .expect("a free restore lease");
+        let stream = self.engine.try_acquire_engine().expect("a free restore lease");
         assert!(stream.on_engine());
         Box::new(stream)
     }
@@ -130,14 +114,8 @@ impl Cache {
             device_idle: Arc::new(|| false),
             reassignment_batch_size: self.resources.reassignment_batch_size,
         };
-        LeasedSlot::new(
-            &self.ledger,
-            self.adapter(),
-            self.stream(),
-            SlotId(id),
-            Some(spill),
-        )
-        .unwrap()
+        LeasedSlot::new(&self.ledger, self.adapter(), self.stream(), SlotId(id), Some(spill))
+            .unwrap()
     }
 
     /// A checkpoint of the lease's frontier, every component copied: the
@@ -205,9 +183,7 @@ impl Cache {
     ) {
         let adapter = self.adapter();
         let positions: Vec<_> = checkpoint.components().iter().map(|c| c.position).collect();
-        adapter
-            .begin_restore(lease.execution().unwrap(), &positions)
-            .unwrap();
+        adapter.begin_restore(lease.execution().unwrap(), &positions).unwrap();
         for c in checkpoint.components() {
             let d = c.descriptor;
             if let Some(private) = &c.private_state {
@@ -244,23 +220,13 @@ impl Cache {
                 rows(first, c.position.valid_rows, tail);
             }
         }
-        assert!(
-            adapter
-                .validate(lease.execution().unwrap(), &positions)
-                .unwrap()
-        );
-        runner
-            .reconcile_state(lease.execution().unwrap(), checkpoint.boundary() as usize)
-            .unwrap();
+        assert!(adapter.validate(lease.execution().unwrap(), &positions).unwrap());
+        runner.reconcile_state(lease.execution().unwrap(), checkpoint.boundary() as usize).unwrap();
     }
 }
 
 fn greedy() -> SamplingConfig {
-    SamplingConfig {
-        temperature: 0.0,
-        logprobs: Some(5),
-        ..SamplingConfig::default()
-    }
+    SamplingConfig { temperature: 0.0, logprobs: Some(5), ..SamplingConfig::default() }
 }
 
 /// Tokens and log probabilities of a continuation.
@@ -277,9 +243,7 @@ fn continue_from(
     if offset != 0 {
         // As a restored state is: reconciled at the boundary, then reused.
         runner.reconcile_state(state, offset).unwrap();
-        runner
-            .prepare_prefix_reuse(state, &prompt[..offset])
-            .unwrap();
+        runner.prepare_prefix_reuse(state, &prompt[..offset]).unwrap();
     }
     let mut position = offset;
     while position < prompt.len() {
@@ -295,9 +259,7 @@ fn decode(runner: &NemotronRunner, state: &mut NemotronState, prompt: &[Token]) 
     let drafting = runner.descriptor().capabilities.multi_token_decode;
     while output.len() < DECODED {
         if drafting {
-            let step = runner
-                .decode_step(state, DECODED - output.len(), &mut sampler)
-                .unwrap();
+            let step = runner.decode_step(state, DECODED - output.len(), &mut sampler).unwrap();
             output.extend(step.selections.into_iter().map(|s| (s.token, s.logprobs)));
             if step.stop {
                 break;
@@ -345,12 +307,7 @@ fn conformance(name: &str, runner: &NemotronRunner) {
         let mut position = 0;
         while position < INNER {
             let step = runner
-                .prefill(
-                    lease.execution().unwrap(),
-                    &prompt,
-                    position,
-                    INNER - position,
-                )
+                .prefill(lease.execution().unwrap(), &prompt, position, INNER - position)
                 .unwrap();
             position += step.consumed_tokens;
         }
@@ -368,15 +325,11 @@ fn conformance(name: &str, runner: &NemotronRunner) {
         .unwrap();
         let mut position = 0;
         while position < prompt.len() {
-            let step = runner
-                .prefill(lease.execution().unwrap(), &prompt, position, 2048)
-                .unwrap();
+            let step = runner.prefill(lease.execution().unwrap(), &prompt, position, 2048).unwrap();
             position += step.consumed_tokens;
         }
         let end = cache.capture(&mut lease, &mut history, &prompt);
-        runner
-            .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-            .unwrap();
+        runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
         let end_expected = decode(runner, lease.execution().unwrap(), &prompt);
         lease.commit().unwrap();
         (inner_expected, inner, end_expected, end)
@@ -386,9 +339,7 @@ fn conformance(name: &str, runner: &NemotronRunner) {
     // then the prompt end again over the inner boundary's continuation.
     let mut lease = b.acquire(None, &stop).unwrap();
     cache.restore(runner, &mut lease, &end);
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} prompt end into a fresh slot"),
         &end_expected,
@@ -401,9 +352,7 @@ fn conformance(name: &str, runner: &NemotronRunner) {
         &continue_from(runner, lease.execution().unwrap(), &prompt, INNER),
     );
     cache.restore(runner, &mut lease, &end);
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} prompt end over a longer frontier"),
         &end_expected,
@@ -418,9 +367,7 @@ fn conformance(name: &str, runner: &NemotronRunner) {
         &continue_from(runner, lease.execution().unwrap(), &prompt, INNER),
     );
     cache.restore_on_engine(runner, &mut lease, &end);
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} prompt end on the copy engine"),
         &end_expected,
@@ -444,24 +391,13 @@ fn drafter_path(trunk: &std::path::Path) -> Option<PathBuf> {
 #[test]
 fn restores_continue_exactly() {
     let trunk = common::trunk_path();
-    let mut model = Arc::new(
-        Model::load(
-            &trunk,
-            ModelOptions {
-                max_context: CONTEXT,
-            },
-        )
-        .unwrap(),
-    );
+    let mut model = Arc::new(Model::load(&trunk, ModelOptions { max_context: CONTEXT }).unwrap());
     conformance(
         "nemotron-3.5-bolt",
         &NemotronRunner::new(Arc::clone(&model), CONTEXT, 0, None).unwrap(),
     );
     let path = drafter_path(&trunk).expect("NVIDIA's LiLiCorr drafter beside the trunk");
-    Arc::get_mut(&mut model)
-        .expect("no slot holds the model")
-        .load_drafter(&path)
-        .unwrap();
+    Arc::get_mut(&mut model).expect("no slot holds the model").load_drafter(&path).unwrap();
     conformance(
         "nemotron-3.5-bolt-lilicorr",
         &NemotronRunner::new(Arc::clone(&model), CONTEXT, 7, None).unwrap(),

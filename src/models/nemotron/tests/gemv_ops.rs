@@ -83,29 +83,20 @@ fn grid(s: &Stream) -> DeviceBuffer<u32> {
 /// `x` on the device as BF16, through the products' own conversion.
 fn to_bf16(s: &Stream, dx: &DeviceBuffer<f32>, n: usize) -> DeviceBuffer<Bf16> {
     let mut out = zeros::<Bf16>(s, n);
-    ok(
-        k::activations_to_bf16(s, dx.slice(0..n), out.as_mut_slice(), n),
-        "activations_to_bf16",
-    );
+    ok(k::activations_to_bf16(s, dx.slice(0..n), out.as_mut_slice(), n), "activations_to_bf16");
     out
 }
 
 /// Every stored BF16 value is the F32 result `got` rounded to nearest even.
 fn check_bf16_store(s: &Stream, stored: &DeviceBuffer<Bf16>, got: &[f32]) {
     let stored = down(s, stored, got.len());
-    let same = got
-        .iter()
-        .zip(&stored)
-        .all(|(&g, b)| b.0 == (bf16_round(g).to_bits() >> 16) as u16);
+    let same = got.iter().zip(&stored).all(|(&g, b)| b.0 == (bf16_round(g).to_bits() >> 16) as u16);
     assert!(same, "BF16 stores round the F32 results");
 }
 
 /// `got` equals the staged kernels' result bit for bit.
 fn check_same_as_staged(staged: &[f32], got: &[f32]) {
-    let same = staged
-        .iter()
-        .zip(got)
-        .all(|(a, b)| a.to_bits() == b.to_bits());
+    let same = staged.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits());
     assert!(same, "BF16 kernels equal the staged kernels bit for bit");
 }
 
@@ -229,17 +220,7 @@ fn dense_case(
         if relu2 { ", relu2" } else { "" },
         if bf16 { ", bf16" } else { "" }
     );
-    compare(
-        &label,
-        &got,
-        &w,
-        rows,
-        cols,
-        &x,
-        &vec![0; n],
-        &(0..n).collect::<Vec<_>>(),
-        relu2,
-    );
+    compare(&label, &got, &w, rows, cols, &x, &vec![0; n], &(0..n).collect::<Vec<_>>(), relu2);
 }
 
 /// Distinct experts per token, as top-k selects them; `skew` sends about a
@@ -249,11 +230,8 @@ fn distinct_experts(n: usize, used: usize, experts: usize, skew: bool, rng: &mut
     for t in 0..n {
         for sl in 0..used {
             let e = loop {
-                let e = if skew && rng.below(4) == 0 {
-                    0
-                } else {
-                    rng.below(experts as u32) as i32
-                };
+                let e =
+                    if skew && rng.below(4) == 0 { 0 } else { rng.below(experts as u32) as i32 };
                 if !ids[t * used..t * used + sl].contains(&e) {
                     break e;
                 }
@@ -287,11 +265,7 @@ fn routed_case(
     let dx = up(s, &x);
     let dids = indices(s, &ids, experts as u32);
     let mut out = zeros::<f32>(s, n * used * rows);
-    let launch = if per_slot {
-        k::iq2xxs_gemv_routed_per_slot
-    } else {
-        k::iq2xxs_gemv_routed
-    };
+    let launch = if per_slot { k::iq2xxs_gemv_routed_per_slot } else { k::iq2xxs_gemv_routed };
     ok(
         launch(
             s,
@@ -331,11 +305,7 @@ fn routed_case(
             "iq2xxs_route_short",
         );
         check_route(s, &order, &tiles, &num_tiles, &ids, experts);
-        let launch = if per_slot {
-            k::iq2xxs_gemv_tiles_per_slot
-        } else {
-            k::iq2xxs_gemv_tiles
-        };
+        let launch = if per_slot { k::iq2xxs_gemv_tiles_per_slot } else { k::iq2xxs_gemv_tiles };
         ok(
             launch(
                 s,
@@ -386,9 +356,8 @@ fn routed_case(
         }
     }
     let expert: Vec<usize> = ids.iter().map(|&e| e as usize).collect();
-    let x_row: Vec<usize> = (0..ids.len())
-        .map(|sl| if per_slot { sl } else { sl / used })
-        .collect();
+    let x_row: Vec<usize> =
+        (0..ids.len()).map(|sl| if per_slot { sl } else { sl / used }).collect();
     let label = format!(
         "routed {experts} experts {rows}x{cols}, {n}x{used}{}{}{}",
         if per_slot { ", per slot" } else { "" },
@@ -411,23 +380,13 @@ fn nvfp4_gemm_case(s: &Stream, rows: usize, cols: usize, n: usize, rng: &mut Rng
             *b = rng.next() as u8;
         }
     }
-    let x16: Vec<F16> = (0..n * cols)
-        .map(|_| half(rng.uniform(-3.0, 3.0)))
-        .collect();
+    let x16: Vec<F16> = (0..n * cols).map(|_| half(rng.uniform(-3.0, 3.0))).collect();
     let x: Vec<f32> = x16.iter().map(|h| h.to_f32()).collect();
     let dw = up(s, &w);
     let dx = up(s, &x16);
     let mut out = zeros::<f32>(s, n * rows);
     ok(
-        k::nvfp4_gemm(
-            s,
-            dw.as_slice(),
-            dx.as_slice(),
-            out.as_mut_slice(),
-            rows,
-            cols,
-            n,
-        ),
+        k::nvfp4_gemm(s, dw.as_slice(), dx.as_slice(), out.as_mut_slice(), rows, cols, n),
         "nvfp4 gemm",
     );
     let got = down(s, &out, n * rows);
@@ -505,11 +464,7 @@ fn iq2xxs_gemm_case(
         "route slots",
     );
     let mut out = zeros::<f32>(s, slots * rows);
-    let launch = if per_slot {
-        k::iq2xxs_routed_gemm_per_slot
-    } else {
-        k::iq2xxs_routed_gemm
-    };
+    let launch = if per_slot { k::iq2xxs_routed_gemm_per_slot } else { k::iq2xxs_routed_gemm };
     ok(
         launch(
             s,
@@ -553,17 +508,12 @@ fn iq2xxs_gemm_case(
         route_bound,
     );
     assert!(
-        matches!(
-            whole_order,
-            Err(LaunchError::Provenance { param: "order", .. })
-        ),
+        matches!(whole_order, Err(LaunchError::Provenance { param: "order", .. })),
         "a route view other than the written range is refused"
     );
     let got = down(s, &out, slots * rows);
     let expert: Vec<usize> = ids.iter().map(|&e| e as usize).collect();
-    let x_row: Vec<usize> = (0..slots)
-        .map(|sl| if per_slot { sl } else { sl / used })
-        .collect();
+    let x_row: Vec<usize> = (0..slots).map(|sl| if per_slot { sl } else { sl / used }).collect();
     let label = format!(
         "iq2 routed gemm {rows}x{cols}, {n}x{used}{}{}",
         if per_slot { ", per slot" } else { "" },

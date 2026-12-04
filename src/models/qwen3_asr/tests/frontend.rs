@@ -33,15 +33,8 @@ fn stages_are_bit_identical_to_the_cpp_frontend() {
 #[test]
 fn encoding_matches_the_cpp_tokenizer() {
     let tokenizer = Tokenizer::load(&common::model_root()).unwrap();
-    let ids = tokenizer
-        .encode("Hello, world! Grüße <|im_start|>x<asr_text>  y\n")
-        .unwrap();
-    assert_eq!(
-        ids,
-        [
-            9707, 11, 1879, 0, 94063, 23455, 220, 151_644, 87, 151_704, 256, 88, 198
-        ]
-    );
+    let ids = tokenizer.encode("Hello, world! Grüße <|im_start|>x<asr_text>  y\n").unwrap();
+    assert_eq!(ids, [9707, 11, 1879, 0, 94063, 23455, 220, 151_644, 87, 151_704, 256, 88, 198]);
     let text = tokenizer.decode(&ids, true);
     assert_eq!(text, "Hello, world! Grüße x<asr_text>  y\n".as_bytes());
     let forced = prompt::build_prompt(&tokenizer, "Names: Qwen", Some("English"), 2).unwrap();

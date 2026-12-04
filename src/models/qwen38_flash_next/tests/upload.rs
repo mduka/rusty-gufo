@@ -21,8 +21,7 @@ use gufo_qwen38_flash_next::weights::{GgufFiles, MixerKind, ModelTensors, MtpTen
 fn file_bytes(paths: &[PathBuf], t: &TensorRef, range: std::ops::Range<usize>) -> Vec<u8> {
     let file = std::fs::File::open(&paths[t.shard]).unwrap();
     let mut bytes = vec![0u8; range.len()];
-    file.read_exact_at(&mut bytes, (t.offset + range.start) as u64)
-        .unwrap();
+    file.read_exact_at(&mut bytes, (t.offset + range.start) as u64).unwrap();
     bytes
 }
 
@@ -32,9 +31,7 @@ fn device_bytes(
     range: std::ops::Range<usize>,
 ) -> Vec<u8> {
     let mut bytes = vec![0u8; range.len()];
-    stream
-        .download(weights.bytes().range(range), &mut bytes)
-        .unwrap();
+    stream.download(weights.bytes().range(range), &mut bytes).unwrap();
     bytes
 }
 
@@ -91,20 +88,10 @@ fn the_artifact_uploads_with_its_mtp_block() {
     ] {
         assert_eq!(weights.format(), t.ty);
         assert_eq!(weights.len(), t.bytes + TAIL);
-        assert_eq!(
-            device_bytes(&stream, weights, 0..4096),
-            file_bytes(&files.paths, t, 0..4096)
-        );
+        assert_eq!(device_bytes(&stream, weights, 0..4096), file_bytes(&files.paths, t, 0..4096));
         let end = t.bytes - 4096..t.bytes;
-        assert_eq!(
-            device_bytes(&stream, weights, end.clone()),
-            file_bytes(&files.paths, t, end)
-        );
-        assert!(
-            device_bytes(&stream, weights, t.bytes..t.bytes + TAIL)
-                .iter()
-                .all(|&b| b == 0)
-        );
+        assert_eq!(device_bytes(&stream, weights, end.clone()), file_bytes(&files.paths, t, end));
+        assert!(device_bytes(&stream, weights, t.bytes..t.bytes + TAIL).iter().all(|&b| b == 0));
     }
     // The stacked [q|gate ; k ; v]: v's first row right after q and k.
     let qkv = device_attention.qkv.as_ref().unwrap();
@@ -116,10 +103,7 @@ fn the_artifact_uploads_with_its_mtp_block() {
     );
     // The router, narrowed to F16, and the shared-expert gate row after it.
     let router = &device.layers[3].moe.router;
-    assert_eq!(
-        (router.format(), router.rows, router.cols),
-        (GgmlType::F16, 513, 2560)
-    );
+    assert_eq!((router.format(), router.rows, router.cols), (GgmlType::F16, 513, 2560));
     let halves = device_bytes(&stream, router.view(), 0..router.view().len());
     let as_f16 = |i: usize| f16_to_f32(u16::from_le_bytes([halves[2 * i], halves[2 * i + 1]]));
     let floats = |t: &TensorRef, n: usize| -> Vec<f32> {
@@ -129,17 +113,11 @@ fn the_artifact_uploads_with_its_mtp_block() {
             .collect()
     };
     for (i, x) in floats(&layer.moe.router, 64).into_iter().enumerate() {
-        assert!(
-            (as_f16(i) - x).abs() <= x.abs() / 1024.0 + 1e-7,
-            "router[{i}]"
-        );
+        assert!((as_f16(i) - x).abs() <= x.abs() / 1024.0 + 1e-7, "router[{i}]");
     }
     let gate = floats(&layer.moe.shexp_gate_inp, 8);
     for (i, x) in gate.into_iter().enumerate() {
-        assert!(
-            (as_f16(512 * 2560 + i) - x).abs() <= x.abs() / 1024.0 + 1e-7,
-            "shexp gate[{i}]"
-        );
+        assert!((as_f16(512 * 2560 + i) - x).abs() <= x.abs() / 1024.0 + 1e-7, "shexp gate[{i}]");
     }
     let _ = F16::default();
 
@@ -147,22 +125,12 @@ fn the_artifact_uploads_with_its_mtp_block() {
     let nextn = device.mtp.as_ref().unwrap().nextn.as_ref().unwrap();
     let eh = &mtp.block.nextn.as_ref().unwrap().eh_proj;
     let half = eh.row_bytes() / 2;
-    assert_eq!(
-        (nextn.fc_embedding.cols, nextn.fc_hidden.cols),
-        (2560, 2560)
-    );
+    assert_eq!((nextn.fc_embedding.cols, nextn.fc_hidden.cols), (2560, 2560));
     for row in [0usize, 1, 2559] {
         let source = file_bytes(&mtp_files.paths, eh, row * 2 * half..(row + 1) * 2 * half);
-        let embedding = device_bytes(
-            &stream,
-            nextn.fc_embedding.view(),
-            row * half..(row + 1) * half,
-        );
-        let hidden = device_bytes(
-            &stream,
-            nextn.fc_hidden.view(),
-            row * half..(row + 1) * half,
-        );
+        let embedding =
+            device_bytes(&stream, nextn.fc_embedding.view(), row * half..(row + 1) * half);
+        let hidden = device_bytes(&stream, nextn.fc_hidden.view(), row * half..(row + 1) * half);
         assert_eq!(embedding, source[..half]);
         assert_eq!(hidden, source[half..]);
     }

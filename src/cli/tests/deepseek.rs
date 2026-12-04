@@ -17,10 +17,7 @@ const PROMPT: &str =
 /// The artifact `variable` names; unset, the variable itself, so the failure
 /// says what to set.
 fn artifact(variable: &str) -> String {
-    std::env::var(variable)
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| format!("${variable}"))
+    std::env::var(variable).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| format!("${variable}"))
 }
 
 /// The `[TokenTrace]` lines of one run.
@@ -61,18 +58,10 @@ fn traces(chat: bool, dspark: bool) -> Vec<String> {
     let input = format!(
         "{PROMPT}\nExplain the rule in one short sentence.\nRepeat the rule again.\nexit\n"
     );
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let output = child.wait_with_output().unwrap();
     let diagnostics = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "CLI generation failed: {diagnostics}"
-    );
+    assert!(output.status.success(), "CLI generation failed: {diagnostics}");
     if dspark {
         assert!(
             diagnostics.contains("[Speculative]: acceptance="),

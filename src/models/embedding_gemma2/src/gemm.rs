@@ -54,10 +54,7 @@ impl AlgoPolicy for Fastest {
 /// 24%, at 257 rows, and at most 12% from 513 rows on.
 pub fn bucket(tokens: usize, capacity_tokens: usize) -> usize {
     let step = if tokens <= 256 { 32 } else { 64 };
-    tokens
-        .div_ceil(step)
-        .saturating_mul(step)
-        .min(capacity_tokens)
+    tokens.div_ceil(step).saturating_mul(step).min(capacity_tokens)
 }
 
 /// The BLAS handles of the encoder: the tuned hipBLASLt plans, and hipBLAS
@@ -93,11 +90,7 @@ impl Gemm {
                 None
             }
         };
-        Ok(Self {
-            lt,
-            blas,
-            reported: HashSet::new(),
-        })
+        Ok(Self { lt, blas, reported: HashSet::new() })
     }
 
     /// `Y[tokens, m] = X[tokens, k] · W[m, k]^T` through the tuned hipBLASLt
@@ -157,20 +150,7 @@ impl Gemm {
         k: usize,
     ) -> Result<(), LaunchError> {
         // Row-major Y[tokens, m] is column-major Y^T[m, tokens] = W^T X^T.
-        self.blas.gemm(
-            stream,
-            Op::T,
-            Op::N,
-            m,
-            tokens,
-            k,
-            weight,
-            k,
-            input,
-            k,
-            output,
-            m,
-        )
+        self.blas.gemm(stream, Op::T, Op::N, m, tokens, k, weight, k, input, k, output, m)
     }
 }
 

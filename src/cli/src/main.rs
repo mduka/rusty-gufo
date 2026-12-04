@@ -99,11 +99,8 @@ fn main() -> ExitCode {
         print_help("gufo");
         return ExitCode::from(2);
     };
-    let args: Vec<String> = raw
-        .iter()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    let args: Vec<String> =
+        raw.iter().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
     // `--model <ID>` names an installed model; commands receive its path.
     let args = match model::resolve_arguments(args) {
         Ok(args) => args,

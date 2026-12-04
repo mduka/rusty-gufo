@@ -148,9 +148,7 @@ impl Checkpoint {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &TensorInfo)> {
-        self.tensors
-            .iter()
-            .map(|(name, info)| (name.as_str(), info))
+        self.tensors.iter().map(|(name, info)| (name.as_str(), info))
     }
 
     /// A BF16 tensor of exactly `shape`.
@@ -206,15 +204,8 @@ mod tests {
         assert_eq!(tensors[0].0, "ok");
         let size = r#"{"size":{"dtype":"BF16","shape":[4],"data_offsets":[0,6]}}"#;
         let error = parse_header(&shard(size, 6), 0).unwrap_err();
-        assert!(
-            error.starts_with("invalid safetensors header: size: "),
-            "{error}"
-        );
-        assert!(
-            parse_header(&[1, 0], 0)
-                .unwrap_err()
-                .starts_with("invalid safetensors file: ")
-        );
+        assert!(error.starts_with("invalid safetensors header: size: "), "{error}");
+        assert!(parse_header(&[1, 0], 0).unwrap_err().starts_with("invalid safetensors file: "));
         assert!(parse_header(&shard("{", 0), 0).is_err());
         let mut long = shard("{}", 0);
         long[0] = 200;

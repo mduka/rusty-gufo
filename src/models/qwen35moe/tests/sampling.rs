@@ -21,9 +21,7 @@ use gufo_qwen35moe::Engine;
 use gufo_qwen35moe_kernels as k;
 
 fn sampled_generation_matches(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = quant.fixture("sampled");
     let prefill = quant.fixture("prefill");
     let max_context = u32::try_from(fixture["max_context"].as_u64().unwrap()).unwrap();
@@ -43,9 +41,7 @@ fn sampled_generation_matches(quant: Quant) {
         };
         let max_new = case["max_new_tokens"].as_u64().unwrap() as usize;
         let (model, session) = engine.parts_mut();
-        let generated = model
-            .generate(session, &prompt, max_new, &config, |_| true)
-            .unwrap();
+        let generated = model.generate(session, &prompt, max_new, &config, |_| true).unwrap();
         let expected = u32s(&case["ids"]);
         if generated != expected {
             let first = generated
@@ -77,9 +73,7 @@ fn qwen36_35b_a3b_q8_0() {
 fn upload<T: DeviceCopy>(stream: &Stream, values: &[T]) -> DeviceBuffer<T> {
     let mut buffer = stream.alloc::<T>(values.len().max(1)).unwrap();
     if !values.is_empty() {
-        stream
-            .upload(values, buffer.slice_mut(0..values.len()))
-            .unwrap();
+        stream.upload(values, buffer.slice_mut(0..values.len())).unwrap();
     }
     buffer
 }
@@ -140,11 +134,7 @@ fn bounded_candidates_match_the_full_sort() {
                 logits[size - 1] = f32::NEG_INFINITY;
             }
             let finite = |id: usize| {
-                if logits[id].is_finite() {
-                    logits[id]
-                } else {
-                    f32::NEG_INFINITY
-                }
+                if logits[id].is_finite() { logits[id] } else { f32::NEG_INFINITY }
             };
             let mut expected: Vec<usize> = (0..size).collect();
             // A stable sort keeps ascending IDs among equal (and signed-zero)
@@ -174,10 +164,7 @@ fn bounded_candidates_match_the_full_sort() {
             let reference = download(&stream, &sorted, 64);
             let reference_ids = download(&stream, &sorted_ids, 64);
             assert!(
-                reference_ids
-                    .iter()
-                    .zip(&expected)
-                    .all(|(&a, &b)| a as usize == b),
+                reference_ids.iter().zip(&expected).all(|(&a, &b)| a as usize == b),
                 "vocabulary {size}, fixture {fixture}: full sort differs from the CPU order"
             );
             for keep in [1usize, 20, 32, 33, 64] {
@@ -185,10 +172,7 @@ fn bounded_candidates_match_the_full_sort() {
                 let actual = download(&stream, &sorted, keep);
                 let actual_ids = download(&stream, &sorted_ids, keep);
                 assert!(
-                    actual
-                        .iter()
-                        .zip(&reference)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                    actual.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits())
                         && actual_ids[..] == reference_ids[..keep],
                     "vocabulary {size}, fixture {fixture}, keep {keep}: bounded candidates \
                      lost exact scores or tie order"

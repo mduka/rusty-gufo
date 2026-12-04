@@ -118,54 +118,20 @@ fn reference_pipeline_cases() {
         checks += 1;
     }
     for (index, entry) in golden.find("fade").unwrap().items().iter().enumerate() {
-        let got = fade_and_pad(
-            &generate_signal(entry.find("signal").unwrap()),
-            24000,
-            0.1,
-            0.1,
-        );
-        compare_samples(
-            &format!("fade {index}"),
-            &got,
-            entry,
-            stride,
-            1e-7,
-            &mut failures,
-        );
+        let got = fade_and_pad(&generate_signal(entry.find("signal").unwrap()), 24000, 0.1, 0.1);
+        compare_samples(&format!("fade {index}"), &got, entry, stride, 1e-7, &mut failures);
         checks += 1;
     }
-    for (index, entry) in golden
-        .find("postprocess")
-        .unwrap()
-        .items()
-        .iter()
-        .enumerate()
-    {
+    for (index, entry) in golden.find("postprocess").unwrap().items().iter().enumerate() {
         let rms = entry.find("rms").unwrap();
         let level = (!rms.is_null()).then(|| rms.as_double(0.0));
-        let got = post_process(
-            &generate_signal(entry.find("signal").unwrap()),
-            24000,
-            level,
-        );
-        compare_samples(
-            &format!("postprocess {index}"),
-            &got,
-            entry,
-            stride,
-            1e-6,
-            &mut failures,
-        );
+        let got = post_process(&generate_signal(entry.find("signal").unwrap()), 24000, level);
+        compare_samples(&format!("postprocess {index}"), &got, entry, stride, 1e-6, &mut failures);
         checks += 1;
     }
     for entry in golden.find("crossfade").unwrap().items() {
-        let chunks: Vec<Vec<f32>> = entry
-            .find("signals")
-            .unwrap()
-            .items()
-            .iter()
-            .map(generate_signal)
-            .collect();
+        let chunks: Vec<Vec<f32>> =
+            entry.find("signals").unwrap().items().iter().map(generate_signal).collect();
         let got = cross_fade_chunks(&chunks, 24000, 0.3);
         compare_samples("crossfade", &got, entry, stride, 1e-7, &mut failures);
         checks += 1;

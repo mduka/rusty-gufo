@@ -20,12 +20,8 @@ use gufo_serve::pool::TextRunnerDiskCacheOptions;
 use component_fixture::{FakeResources, FakeRunner, Hooks, lock};
 
 /// 1,024 tokens per page, 8 pages at full context.
-const SHAPE: RegionShape = RegionShape {
-    row_bytes: PAGE_BYTES / 1024,
-    rows: 8192,
-    segments: 1,
-    segment_stride: 0,
-};
+const SHAPE: RegionShape =
+    RegionShape { row_bytes: PAGE_BYTES / 1024, rows: 8192, segments: 1, segment_stride: 0 };
 
 /// Holds the first observed-row copy of a disk write until released.
 #[derive(Default)]
@@ -43,9 +39,7 @@ impl Gate {
         }
         state.0 = true;
         self.changed.notify_all();
-        let _ = self
-            .changed
-            .wait_timeout_while(state, Duration::from_secs(30), |state| !state.1);
+        let _ = self.changed.wait_timeout_while(state, Duration::from_secs(30), |state| !state.1);
     }
 
     fn wait_entered(&self, timeout: Duration) -> bool {
@@ -73,10 +67,7 @@ struct SharedHooks {
 
 impl Hooks for SharedHooks {
     fn descriptor(&self, _runner: &FakeRunner, base: TextRunnerDescriptor) -> TextRunnerDescriptor {
-        TextRunnerDescriptor {
-            max_context: 8192,
-            ..base
-        }
+        TextRunnerDescriptor { max_context: 8192, ..base }
     }
 
     fn resources(
@@ -110,10 +101,7 @@ impl Hooks for SharedHooks {
             Some(account)
         }));
         let gate = self.gate.clone();
-        let copy = resources
-            .copy_observed_rows
-            .clone()
-            .expect("fake observed-row copy");
+        let copy = resources.copy_observed_rows.clone().expect("fake observed-row copy");
         resources.copy_observed_rows = Some(Arc::new(
             move |source: &Region, destination: &Region, stream: &mut dyn gufo_cache::Stream| {
                 gate.enter();
@@ -151,11 +139,8 @@ fn shared_state_reclaim_waits_for_disk_writes() {
     let other = iota(3000, 20000);
     let hash;
     {
-        let hooks = SharedHooks {
-            gate: Arc::default(),
-            accounts: Arc::default(),
-            trims: Arc::default(),
-        };
+        let hooks =
+            SharedHooks { gate: Arc::default(), accounts: Arc::default(), trims: Arc::default() };
         let (gate, trims) = (hooks.gate.clone(), hooks.trims.clone());
         let runner = Arc::new(FakeRunner {
             rows_per_chunk: 64,
@@ -177,10 +162,7 @@ fn shared_state_reclaim_waits_for_disk_writes() {
                 true,
                 true,
                 None,
-                Some(StateClaim {
-                    tokens: prompt.len(),
-                    reservation: &mut reservation,
-                }),
+                Some(StateClaim { tokens: prompt.len(), reservation: &mut reservation }),
             )
             .expect("acquire")
             .expect("not cancelled");
@@ -190,9 +172,7 @@ fn shared_state_reclaim_waits_for_disk_writes() {
             .adapter()
             .append(lease.state_mut().expect("state"), &prompt, &prompt)
             .expect("append");
-        hash = runner
-            .adapter()
-            .recurrent_hash(lease.state().expect("state"));
+        hash = runner.adapter().recurrent_hash(lease.state().expect("state"));
         // The region maps its five pages and one ahead.
         assert!(account.on_map(6 * PAGE));
         let bytes = lease.capture_bytes().expect("capture bytes");
@@ -204,19 +184,12 @@ fn shared_state_reclaim_waits_for_disk_writes() {
             &prompt
         ));
         let snapshot = lease.capture().expect("capture");
-        assert_eq!(
-            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false),
-            0
-        );
+        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
         // The disk write reads the slot's rows in place and is held there.
         assert!(gate.wait_entered(Duration::from_secs(5)));
-        let pending = cache
-            .pending_publication(&prompt, None, 0)
-            .expect("a pending publication");
+        let pending = cache.pending_publication(&prompt, None, 0).expect("a pending publication");
         assert!(pending.checkpoint_id != 0);
-        lease
-            .commit(prompt.clone(), None, prompt.clone())
-            .expect("commit");
+        lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
         drop(lease);
         // As if a shorter request had since run on the session: its need is
         // below the rows the write still reads.
@@ -239,11 +212,7 @@ fn shared_state_reclaim_waits_for_disk_writes() {
         }
         assert_eq!(account.mapped_bytes(), 5 * PAGE);
         assert_eq!(ledger.chargeable_bytes(), 2 * PAGE);
-        assert!(
-            cache
-                .pending_publication(&prompt, None, pending.checkpoint_id)
-                .is_some()
-        );
+        assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id).is_some());
 
         // Once the write has published, the frontier goes too when the
         // whole budget is asked for.
@@ -262,11 +231,7 @@ fn shared_state_reclaim_waits_for_disk_writes() {
             }
         }
         assert!(reclaimed);
-        assert!(
-            cache
-                .pending_publication(&prompt, None, pending.checkpoint_id)
-                .is_none()
-        );
+        assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id).is_none());
         assert!(account.charged_bytes() == 0 && account.mapped_bytes() == 0);
         assert_eq!(ledger.chargeable_bytes(), 7 * PAGE);
     }
@@ -285,10 +250,5 @@ fn shared_state_reclaim_waits_for_disk_writes() {
         .expect("acquire")
         .expect("not cancelled");
     assert!(lease.restored_from_disk() && lease.cached_tokens() == prompt.len());
-    assert_eq!(
-        runner
-            .adapter()
-            .recurrent_hash(lease.state().expect("state")),
-        hash
-    );
+    assert_eq!(runner.adapter().recurrent_hash(lease.state().expect("state")), hash);
 }

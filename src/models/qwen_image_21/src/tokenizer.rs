@@ -49,9 +49,7 @@ fn read_tokenizer_file(path: &Path) -> Result<Vec<u8>> {
 /// `require_false`: the setting must be present and false.
 fn require_false(present: bool, value: bool, key: &str) -> Result<()> {
     if !present || value {
-        return Err(Error::runtime(format!(
-            "unsupported tokenizer setting: {key}"
-        )));
+        return Err(Error::runtime(format!("unsupported tokenizer setting: {key}")));
     }
     Ok(())
 }
@@ -89,11 +87,7 @@ impl Tokenizer {
             return Err(Error::runtime("unsupported Qwen-Image BPE configuration"));
         }
         require_false(meta.has_split_invert, meta.split_invert, "invert")?;
-        require_false(
-            meta.has_add_prefix_space,
-            meta.add_prefix_space,
-            "add_prefix_space",
-        )?;
+        require_false(meta.has_add_prefix_space, meta.add_prefix_space, "add_prefix_space")?;
         require_false(meta.has_use_regex, meta.use_regex, "use_regex")?;
         require_false(meta.has_byte_fallback, meta.byte_fallback, "byte_fallback")?;
         require_false(meta.has_ignore_merges, meta.ignore_merges, "ignore_merges")?;
@@ -106,9 +100,7 @@ impl Tokenizer {
             return Err(Error::runtime("unsupported Qwen-Image pre-tokenizer"));
         }
         if !meta.has_normalizer || meta.normalizer_type != "NFC" {
-            return Err(Error::runtime(
-                "unsupported Qwen-Image tokenizer normalizer",
-            ));
+            return Err(Error::runtime("unsupported Qwen-Image tokenizer normalizer"));
         }
         let mut tokens: Vec<Vec<u8>> = vec![Vec::new(); VOCABULARY];
         let mut install = |id: usize, word: &str| -> Result<()> {
@@ -130,24 +122,13 @@ impl Tokenizer {
         let mut specials: Vec<(Vec<u8>, TokenId)> = Vec::new();
         for entry in &parsed.added_tokens {
             let flags = entry.flags_valid;
-            require_false(
-                entry.has_single_word && flags,
-                entry.single_word,
-                "single_word",
-            )?;
+            require_false(entry.has_single_word && flags, entry.single_word, "single_word")?;
             require_false(entry.has_lstrip && flags, entry.lstrip, "lstrip")?;
             require_false(entry.has_rstrip && flags, entry.rstrip, "rstrip")?;
-            require_false(
-                entry.has_normalized && flags,
-                entry.normalized,
-                "normalized",
-            )?;
+            require_false(entry.has_normalized && flags, entry.normalized, "normalized")?;
             install(entry.id as usize, &entry.content)?;
             // `emplace` into a map in C++: the first entry of a name wins.
-            if !specials
-                .iter()
-                .any(|(name, _)| name == entry.content.as_bytes())
-            {
+            if !specials.iter().any(|(name, _)| name == entry.content.as_bytes()) {
                 specials.push((entry.content.as_bytes().to_vec(), entry.id));
             }
         }

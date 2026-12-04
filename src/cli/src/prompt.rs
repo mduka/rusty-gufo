@@ -165,14 +165,7 @@ fn register<'a>(
         prefill_weights,
         image_tokens,
     } = options;
-    parser.add_option(
-        "-m",
-        "--model",
-        "PATH",
-        "Path to GGUF model file",
-        "Model",
-        model_path,
-    );
+    parser.add_option("-m", "--model", "PATH", "Path to GGUF model file", "Model", model_path);
     // RegisterImageOptions
     parser
         .add_flag(
@@ -528,7 +521,7 @@ fn parse(args: &[String], command: &str) -> Result<Option<PromptOptions>, String
     }
     if o.reasoning_effort != "auto" && parse_effort(&o.reasoning_effort).is_none() {
         return Err(
-            "--reasoning-effort must be auto, minimal, low, medium, high, xhigh, or max".into(),
+            "--reasoning-effort must be auto, minimal, low, medium, high, xhigh, or max".into()
         );
     }
     if o.reasoning_mode == "off" && o.reasoning_effort != "auto" {
@@ -549,10 +542,7 @@ fn dense_backend(options: &PromptOptions) -> bool {
 
 /// `CreateQwenVerifier`'s message for another draft.
 fn unknown_backend(options: &PromptOptions) -> ExitCode {
-    eprintln!(
-        "Unknown speculative backend: {}",
-        options.speculative_backend
-    );
+    eprintln!("Unknown speculative backend: {}", options.speculative_backend);
     ExitCode::from(1)
 }
 
@@ -614,14 +604,10 @@ fn load_qwen_vision(
     }
     let width = gufo_qwen::vision::projection_width(architecture, hidden_size)
         .ok_or("image input supports Qwen3.8-27B, Qwen3.6-35B-A3B and Flash-Next".to_string())?;
-    Encoder::open(
-        Path::new(&options.model_path),
-        Path::new(&options.vision_model_path),
-        width,
-    )
-    .map_err(|e| e.message().to_string())?
-    .map(Some)
-    .ok_or_else(|| "image input requires a matching --mmproj BF16 sidecar".into())
+    Encoder::open(Path::new(&options.model_path), Path::new(&options.vision_model_path), width)
+        .map_err(|e| e.message().to_string())?
+        .map(Some)
+        .ok_or_else(|| "image input requires a matching --mmproj BF16 sidecar".into())
 }
 
 /// The CLI context of Flash-Next (`kDefaultContext`).
@@ -631,10 +617,7 @@ const FLASH_NEXT_CONTEXT: u32 = 4096;
 fn load_flash_next(
     options: &PromptOptions,
     load_start: Instant,
-) -> Option<(
-    gufo_qwen38_flash_next::engine::Model,
-    gufo_qwen38_flash_next::engine::Session,
-)> {
+) -> Option<(gufo_qwen38_flash_next::engine::Model, gufo_qwen38_flash_next::engine::Session)> {
     use gufo_qwen38_flash_next::engine::{Model, ModelOptions};
     use gufo_qwen38_flash_next::executor::SessionMode;
     let spec = options.speculative_backend.as_str();
@@ -670,11 +653,7 @@ fn load_flash_next(
             return None;
         }
     };
-    let mode = if spec.is_empty() {
-        SessionMode::Autoregressive
-    } else {
-        SessionMode::Speculative
-    };
+    let mode = if spec.is_empty() { SessionMode::Autoregressive } else { SessionMode::Speculative };
     match model.create_session(mode, FLASH_NEXT_CONTEXT) {
         Ok(session) => Some((model, session)),
         Err(error) => {
@@ -708,9 +687,7 @@ fn respond_flash_next(
         return Err("Flash-Next prompt and output exceed the 4096-token CLI context".into());
     }
     let input: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
-    model
-        .sync(session, &input)
-        .map_err(|e| format!("Flash-Next prefill failed: {e}"))?;
+    model.sync(session, &input).map_err(|e| format!("Flash-Next prefill failed: {e}"))?;
     let mut sampler = gufo_core::sampling::SamplerState::new(options.sampling.clone(), prompt)
         .map_err(|e| e.to_string())?;
     let mut generated: Vec<u32> = Vec::new();
@@ -718,13 +695,7 @@ fn respond_flash_next(
     let start = Instant::now();
     while generated.len() < options.max_tokens {
         let decoded = model
-            .decode_step(
-                session,
-                options.max_tokens - generated.len(),
-                &mut sampler,
-                true,
-                1,
-            )
+            .decode_step(session, options.max_tokens - generated.len(), &mut sampler, true, 1)
             .map_err(|e| format!("Flash-Next decode failed: {e}"))?;
         for &token in &decoded.tokens {
             let piece = model.decode(&[token]);
@@ -765,10 +736,7 @@ fn respond_flash_next(
 }
 
 fn load_time(start: Instant, success: bool) {
-    let text = format!(
-        "[Model Load]: {} s",
-        cpp_double(start.elapsed().as_secs_f64())
-    );
+    let text = format!("[Model Load]: {} s", cpp_double(start.elapsed().as_secs_f64()));
     if success {
         println!("{text}");
     } else {
@@ -779,10 +747,7 @@ fn load_time(start: Instant, success: bool) {
 /// `PrintTokenTrace`.
 fn token_trace(tokens: &[u32]) {
     let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-    let digest: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let digest: String = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
     eprintln!("[TokenTrace]: count={} sha256={digest}", tokens.len());
 }
 
@@ -807,10 +772,7 @@ struct DFlashDraft {
 
 impl Engine {
     fn load(path: &str) -> Result<Self, String> {
-        Ok(Self {
-            target: Target::load(Path::new(path), CONTEXT)?,
-            draft: None,
-        })
+        Ok(Self { target: Target::load(Path::new(path), CONTEXT)?, draft: None })
     }
 
     /// `CreateQwenVerifier`: the requested draft, if any.
@@ -827,12 +789,9 @@ impl Engine {
     fn attach_mtp(&mut self, options: &PromptOptions) -> Result<(), String> {
         let failed = |e: String| format!("Failed to initialize MTP backend: {e}");
         let stream = self.target.model().stream();
-        let model = MtpModel::load(
-            stream,
-            Path::new(&options.mtp_model_path),
-            self.target.weights(),
-        )
-        .map_err(failed)?;
+        let model =
+            MtpModel::load(stream, Path::new(&options.mtp_model_path), self.target.weights())
+                .map_err(failed)?;
         let draft = MtpDraft::new(stream, &model, CONTEXT, options.draft_tokens).map_err(failed)?;
         self.draft = Some(Draft::Mtp(Speculative::mtp(
             Arc::new(model),
@@ -859,23 +818,15 @@ impl Engine {
         let stream = Stream::new().map_err(|e| failed(format!("HIP stream: {e}")))?;
         let mut scratch = DraftScratch::new(&stream, &model, CONTEXT).map_err(failed)?;
         let mut verifier = Verifier::new(
-            &DraftContext {
-                stream: &stream,
-                model: &model,
-                scratch: &mut scratch,
-            },
+            &DraftContext { stream: &stream, model: &model, scratch: &mut scratch },
             config,
             options.min_draft_tokens,
             options.draft_tokens,
         )
         .map_err(failed)?;
         verifier.set_retain_frontier_logits(false);
-        self.draft = Some(Draft::DFlash(Box::new(DFlashDraft {
-            model,
-            scratch,
-            stream,
-            verifier,
-        })));
+        self.draft =
+            Some(Draft::DFlash(Box::new(DFlashDraft { model, scratch, stream, verifier })));
         Ok(())
     }
 
@@ -912,13 +863,7 @@ impl Engine {
             ),
             None => {
                 let (model, session) = self.target.parts_mut();
-                model.generate(
-                    session,
-                    prompt,
-                    options.max_tokens,
-                    &options.sampling,
-                    on_token,
-                )
+                model.generate(session, prompt, options.max_tokens, &options.sampling, on_token)
             }
         }
     }
@@ -953,12 +898,7 @@ fn respond(
         let stats = match &engine.draft {
             Some(Draft::DFlash(draft)) => {
                 let s = draft.verifier.stats();
-                Some((
-                    s.acceptance_rate(),
-                    s.draft_tokens,
-                    s.accepted_tokens,
-                    s.verification_steps,
-                ))
+                Some((s.acceptance_rate(), s.draft_tokens, s.accepted_tokens, s.verification_steps))
             }
             Some(Draft::Mtp(speculative)) => {
                 let s = speculative.stats();
@@ -977,11 +917,7 @@ fn respond(
                 cpp_double(f64::from(acceptance))
             );
         }
-        let rate = if seconds > 0.0 {
-            generated.len() as f64 / seconds
-        } else {
-            0.0
-        };
+        let rate = if seconds > 0.0 { generated.len() as f64 / seconds } else { 0.0 };
         println!(
             "Generated {} tokens on GPU in {}s ({} tok/s)",
             generated.len(),
@@ -1101,11 +1037,7 @@ pub fn run_prompt(args: &[String]) -> ExitCode {
     if o.use_chat_template {
         messages.extend(system_message(&o));
         messages.push(ChatMessage::new(ChatRole::User, o.prompt_text.clone()));
-        match render(
-            &messages,
-            &[],
-            &resolve_options(&reasoning(&o), o.add_vision_id),
-        ) {
+        match render(&messages, &[], &resolve_options(&reasoning(&o), o.add_vision_id)) {
             Ok(text) => {
                 rendered = text.text;
                 content_spans = text.content_spans;
@@ -1210,11 +1142,7 @@ pub fn run_prompt(args: &[String]) -> ExitCode {
             text.extend_from_slice(b"'] ");
         }
         text.extend_from_slice(
-            format!(
-                "\nMax tokens: {}\n--- Generation Output ---\n",
-                o.max_tokens
-            )
-            .as_bytes(),
+            format!("\nMax tokens: {}\n--- Generation Output ---\n", o.max_tokens).as_bytes(),
         );
         let _ = out.write_all(&text);
         let _ = out.flush();
@@ -1335,10 +1263,9 @@ pub fn run_chat(args: &[String]) -> ExitCode {
     // The C++ chat prints the load time once more after a Flash-Next load.
     load_time(load_start, true);
     let (architecture, tokenizer) = match &engine {
-        ChatEngine::Dense(engine) => (
-            engine.target.config().architecture.clone(),
-            engine.target.weights().tokenizer.clone(),
-        ),
+        ChatEngine::Dense(engine) => {
+            (engine.target.config().architecture.clone(), engine.target.weights().tokenizer.clone())
+        }
         ChatEngine::FlashNext(model, _) => ("qwen4exp".to_string(), model.tokenizer().clone()),
     };
     println!("=== Gufo Interactive Chat ({architecture}) ===\nType 'exit' or Ctrl+D to quit.\n");
@@ -1480,18 +1407,9 @@ mod tests {
     fn dspark_options_match_the_cpp_contract() {
         for (args, backend) in [
             (&["--dspark-model", "support.gguf"][..], "dspark"),
-            (
-                &["--speculative", "dspark", "--dspark-model", "support.gguf"],
-                "dspark",
-            ),
-            (
-                &["--speculative", "off", "--dspark-model", "support.gguf"],
-                "",
-            ),
-            (
-                &["--dspark-model", "support.gguf", "--speculative", "off"],
-                "",
-            ),
+            (&["--speculative", "dspark", "--dspark-model", "support.gguf"], "dspark"),
+            (&["--speculative", "off", "--dspark-model", "support.gguf"], ""),
+            (&["--dspark-model", "support.gguf", "--speculative", "off"], ""),
         ] {
             let o = parse_prompt(args);
             assert_eq!(o.speculative_backend, backend, "{args:?}");

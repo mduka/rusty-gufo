@@ -166,9 +166,7 @@ pub fn device_copy_engine() -> Option<CopyEngine> {
             // SAFETY: called once per process (the cell); the shim queries
             // HIP and ROCr and returns an engine it never frees, or null.
             let engine = NonNull::new(unsafe { ffi::gufo_hip_copy_engine_open() })?;
-            Some(CopyEngine {
-                engine: Arc::new(HsaEngine(engine)),
-            })
+            Some(CopyEngine { engine: Arc::new(HsaEngine(engine)) })
         })
         .clone()
 }
@@ -183,10 +181,7 @@ pub(crate) struct EngineFence {
 
 impl EngineFence {
     pub(crate) fn new(engine: &CopyEngine) -> Result<Self, HipError> {
-        Ok(Self {
-            handle: engine.engine.create_fence()?,
-            engine: engine.engine.clone(),
-        })
+        Ok(Self { handle: engine.engine.create_fence()?, engine: engine.engine.clone() })
     }
 
     /// Queues one copy that this fence counts (Gufo `CopyEngine::Copy`);
@@ -299,10 +294,7 @@ pub(crate) mod fake {
 
     impl FakeEngine {
         pub(crate) fn new(run: unsafe fn(usize, usize, usize)) -> Self {
-            Self {
-                state: Mutex::new(FakeState::default()),
-                run,
-            }
+            Self { state: Mutex::new(FakeState::default()), run }
         }
 
         pub(crate) fn state(&self) -> MutexGuard<'_, FakeState> {
@@ -404,9 +396,7 @@ mod host_tests {
     #[test]
     fn fences_count_their_copies() {
         let engine = Arc::new(FakeEngine::new(host_copy));
-        let copy_engine = CopyEngine {
-            engine: engine.clone(),
-        };
+        let copy_engine = CopyEngine { engine: engine.clone() };
         let fence = EngineFence::new(&copy_engine).expect("fence");
         let other = EngineFence::new(&copy_engine).expect("fence");
         assert_eq!(engine.live(), 2);
@@ -453,11 +443,7 @@ mod host_tests {
             let done = copy_reachable(
                 bytes,
                 |offset, left| {
-                    if offset >= end {
-                        0
-                    } else {
-                        left.min(limit).min(end - offset)
-                    }
+                    if offset >= end { 0 } else { left.min(limit).min(end - offset) }
                 },
                 |offset, run| {
                     runs.push((offset, run));
@@ -504,16 +490,12 @@ mod tests {
     use crate::cache_backing::PinnedPages;
 
     fn pattern(len: usize) -> Vec<u8> {
-        (0..len)
-            .map(|i| ((i * 37 + (i >> 11) + (i >> 19)) & 255) as u8)
-            .collect()
+        (0..len).map(|i| ((i * 37 + (i >> 11) + (i >> 19)) & 255) as u8).collect()
     }
 
     fn host_address(pages: &PinnedPages) -> usize {
         let mut address = 0;
-        pages
-            .read(0, 1, &mut |bytes| address = bytes.as_ptr() as usize)
-            .expect("read");
+        pages.read(0, 1, &mut |bytes| address = bytes.as_ptr() as usize).expect("read");
         address
     }
 
@@ -531,15 +513,11 @@ mod tests {
         let expected = pattern(BYTES);
         let stream = Stream::new().expect("stream");
         let mut source = stream.alloc::<u8>(BYTES).expect("source");
-        stream
-            .upload(&expected, source.as_mut_slice())
-            .expect("upload");
+        stream.upload(&expected, source.as_mut_slice()).expect("upload");
         let mut target = stream.alloc::<u8>(BYTES).expect("target");
         let pages = PinnedPages::commit(BYTES, true).expect("pages");
         assert!(pages.is_registered());
-        pages
-            .write(0, BYTES, &mut |bytes| bytes.copy_from_slice(&expected))
-            .expect("write");
+        pages.write(0, BYTES, &mut |bytes| bytes.copy_from_slice(&expected)).expect("write");
         let host = host_address(&pages);
         let device_source = source.as_slice().address();
         assert_eq!(engine_readable(host + 5, 1000), 1000);
@@ -556,10 +534,7 @@ mod tests {
                     stream.upload(&guard, target.as_mut_slice()).expect("guard");
                     stream.synchronize().expect("settle");
                     let from = if from_device { device_source } else { host } + offset;
-                    let to = target
-                        .as_mut_slice()
-                        .as_mut_ptr()
-                        .wrapping_add(BYTES - size - offset);
+                    let to = target.as_mut_slice().as_mut_ptr().wrapping_add(BYTES - size - offset);
                     // SAFETY: both ranges lie inside live allocations the
                     // engine reaches (checked above); nothing else touches
                     // them until the wait below.
@@ -567,9 +542,7 @@ mod tests {
                     fence.wait();
                     assert!(fence.done());
                     let mut actual = vec![0; BYTES];
-                    stream
-                        .download_blocking(target.as_slice(), &mut actual)
-                        .expect("download");
+                    stream.download_blocking(target.as_slice(), &mut actual).expect("download");
                     let first = BYTES - size - offset;
                     assert_eq!(
                         &actual[first..first + size],
@@ -599,9 +572,7 @@ mod tests {
         }
         fence.wait();
         let mut actual = vec![0; BYTES];
-        stream
-            .download_blocking(target.as_slice(), &mut actual)
-            .expect("download");
+        stream.download_blocking(target.as_slice(), &mut actual).expect("download");
         assert_eq!(actual, expected);
         drop(fence);
     }

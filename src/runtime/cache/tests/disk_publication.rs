@@ -41,10 +41,7 @@ fn component(
 ) -> DiskComponent {
     DiskComponent {
         descriptor,
-        position: ComponentPosition {
-            id: descriptor.id,
-            valid_rows: rows,
-        },
+        position: ComponentPosition { id: descriptor.id, valid_rows: rows },
         chunks,
         tail,
         private_state,
@@ -73,11 +70,7 @@ impl Fixture {
                 component(
                     ComponentDescriptor::append(1, 1, 4, 2),
                     3,
-                    vec![DiskPayload {
-                        file: id(1),
-                        bytes: 8,
-                        checksum: disk_checksum(&chunk, 0),
-                    }],
+                    vec![DiskPayload { file: id(1), bytes: 8, checksum: disk_checksum(&chunk, 0) }],
                     Some(DiskPayload {
                         file: id(10 + n),
                         bytes: 4,
@@ -114,36 +107,21 @@ impl Fixture {
         self.files
             .iter()
             .zip(data)
-            .map(|(&(private_file, file), bytes)| DiskWriteBuffer {
-                private_file,
-                file,
-                bytes,
-            })
+            .map(|(&(private_file, file), bytes)| DiskWriteBuffer { private_file, file, bytes })
             .collect()
     }
 
     /// Renames the fixture's three files (chunk, tail, state).
     fn rename(&mut self, chunk: u32, tail: u32, state: u32) {
         self.manifest.components[0].chunks[0].file = id(chunk);
-        self.manifest.components[0]
-            .tail
-            .as_mut()
-            .expect("tail")
-            .file = id(tail);
-        self.manifest.components[1]
-            .private_state
-            .as_mut()
-            .expect("state")
-            .file = id(state);
+        self.manifest.components[0].tail.as_mut().expect("tail").file = id(tail);
+        self.manifest.components[1].private_state.as_mut().expect("state").file = id(state);
         self.files = vec![(false, id(chunk)), (true, id(tail)), (true, id(state))];
     }
 }
 
 fn temp() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::Builder::new()
-        .prefix("gufo-publication-test-")
-        .tempdir()
-        .expect("tempdir");
+    let dir = tempfile::Builder::new().prefix("gufo-publication-test-").tempdir().expect("tempdir");
     let path = dir.path().canonicalize().expect("canonical path");
     (dir, path)
 }
@@ -223,18 +201,12 @@ fn crashes() {
                     }
                 }));
                 std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    store
-                        .publish(id(100), &f.manifest, &f.buffers())
-                        .expect("publish");
+                    store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
                 }))
                 .is_err()
             };
             let repeated = index <= 2;
-            assert_eq!(
-                crashed,
-                repeated || occurrence == 0,
-                "{step:?} {occurrence}"
-            );
+            assert_eq!(crashed, repeated || occurrence == 0, "{step:?} {occurrence}");
             let reopened = open(&ledger, &path, 100_000, &faults);
             check_published(&reopened, &path);
             if index < 8 && (repeated || occurrence == 0) {
@@ -265,26 +237,17 @@ fn sharing_and_pins() {
     let store = open(&ledger, &path, 100_000, &faults);
     let a = Fixture::new(1);
     let b = Fixture::new(2);
-    store
-        .publish(id(100), &a.manifest, &a.buffers())
-        .expect("publish");
+    store.publish(id(100), &a.manifest, &a.buffers()).expect("publish");
     let pin = store.pin(CheckpointId(1), 0);
     assert!(pin.is_active());
     std::thread::scope(|scope| {
         scope.spawn(|| assert!(!store.retire(CheckpointId(1)).expect("retire")));
     });
-    store
-        .publish(id(101), &b.manifest, &b.buffers()[1..])
-        .expect("publish");
+    store.publish(id(101), &b.manifest, &b.buffers()[1..]).expect("publish");
     drop(pin);
     assert!(store.retire(CheckpointId(1)).expect("retire"));
     assert!(path.join("v2/chunks").join(disk_file_name(id(1))).exists());
-    assert!(
-        !path
-            .join("v2/private")
-            .join(disk_file_name(id(11)))
-            .exists()
-    );
+    assert!(!path.join("v2/private").join(disk_file_name(id(11))).exists());
     check_published(&store, &path);
     assert!(store.retire(CheckpointId(2)).expect("retire"));
     assert_eq!(managed(&path), 0);
@@ -301,9 +264,7 @@ fn io_ordering_and_short_writes() {
     faults.interrupt_sync.store(true, Ordering::SeqCst);
     faults.take_events();
     faults.record.store(true, Ordering::SeqCst);
-    store
-        .publish(id(100), &f.manifest, &f.buffers())
-        .expect("publish");
+    store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
     faults.record.store(false, Ordering::SeqCst);
     faults.short_writes.store(false, Ordering::SeqCst);
     // Independently observe the actual fsync descriptors. Crash tests alone
@@ -331,11 +292,7 @@ fn io_ordering_and_short_writes() {
     let events = faults.take_events();
     assert_eq!(
         events[0],
-        format!(
-            "unlink:{}/{}",
-            path.join("v2/manifests").display(),
-            disk_file_name(id(100))
-        )
+        format!("unlink:{}/{}", path.join("v2/manifests").display(), disk_file_name(id(100)))
     );
     assert_eq!(events[1], sync("v2/manifests"));
     assert!(events[2].starts_with("unlink:"));
@@ -363,26 +320,14 @@ fn rejected_startup_barrier() {
     // exist but cannot be adopted by the new publication.
     let mut rejected = f.manifest.clone();
     rejected.components[0].tail.as_mut().expect("tail").file = id(31);
-    rejected.components[1]
-        .private_state
-        .as_mut()
-        .expect("state")
-        .file = id(41);
+    rejected.components[1].private_state.as_mut().expect("state").file = id(41);
     std::fs::write(
         path.join("v2/manifests").join(disk_file_name(id(100))),
         encode_manifest(&rejected).expect("encode"),
     )
     .expect("write");
-    std::fs::write(
-        path.join("v2/private").join(disk_file_name(id(31))),
-        &f.tail,
-    )
-    .expect("write");
-    std::fs::write(
-        path.join("v2/private").join(disk_file_name(id(41))),
-        &f.state,
-    )
-    .expect("write");
+    std::fs::write(path.join("v2/private").join(disk_file_name(id(31))), &f.tail).expect("write");
+    std::fs::write(path.join("v2/private").join(disk_file_name(id(41))), &f.state).expect("write");
     {
         let store = open(&ledger, &path, 100_000, &faults);
         assert!(store.entries().is_empty());
@@ -391,9 +336,7 @@ fn rejected_startup_barrier() {
         store.reclaim_orphans().expect("reclaim");
         store.wait_for_reclamation().expect("reclaimed");
         assert_eq!(managed(&path), 0);
-        store
-            .publish(id(101), &f.manifest, &f.buffers())
-            .expect("publish");
+        store.publish(id(101), &f.manifest, &f.buffers()).expect("publish");
     }
     let reopened = open(&ledger, &path, 100_000, &faults);
     assert_eq!(reopened.entries().len(), 1);
@@ -410,49 +353,29 @@ fn uncertain_manifest_barrier() {
     let b = Fixture::new(2);
     {
         let store = open(&ledger, &path, 100_000, &faults);
-        store
-            .publish(id(100), &a.manifest, &a.buffers())
-            .expect("publish");
+        store.publish(id(100), &a.manifest, &a.buffers()).expect("publish");
         // Two new private payloads: fail the final temporary-directory sync,
         // after B's manifest rename has become durable.
         faults.fail_sync.store(7, Ordering::SeqCst);
-        assert!(
-            store
-                .publish(id(101), &b.manifest, &b.buffers()[1..])
-                .is_err()
-        );
+        assert!(store.publish(id(101), &b.manifest, &b.buffers()[1..]).is_err());
         faults.fail_sync.store(-1, Ordering::SeqCst);
-        assert!(
-            path.join("v2/manifests")
-                .join(disk_file_name(id(101)))
-                .exists()
-        );
+        assert!(path.join("v2/manifests").join(disk_file_name(id(101))).exists());
         assert_eq!(store.entries().len(), 1);
         assert!(store.retire(CheckpointId(1)).is_err());
         assert!(path.join("v2/chunks").join(disk_file_name(id(1))).exists());
         let mut retry = Fixture::new(2);
         retry.rename(1, 32, 42);
-        assert!(
-            store
-                .publish(id(102), &retry.manifest, &retry.buffers())
-                .is_err()
-        );
+        assert!(store.publish(id(102), &retry.manifest, &retry.buffers()).is_err());
         // A failed recovery barrier keeps publication and retirement blocked.
         faults.fail_sync.store(0, Ordering::SeqCst);
         store.reclaim_orphans().expect("reclaim");
         assert!(store.wait_for_reclamation().is_err());
         faults.fail_sync.store(-1, Ordering::SeqCst);
         assert!(store.retire(CheckpointId(1)).is_err());
-        assert!(
-            store
-                .publish(id(102), &retry.manifest, &retry.buffers())
-                .is_err()
-        );
+        assert!(store.publish(id(102), &retry.manifest, &retry.buffers()).is_err());
         store.reclaim_orphans().expect("reclaim");
         store.wait_for_reclamation().expect("reclaimed");
-        store
-            .publish(id(102), &retry.manifest, &retry.buffers())
-            .expect("publish");
+        store.publish(id(102), &retry.manifest, &retry.buffers()).expect("publish");
         assert!(store.retire(CheckpointId(1)).expect("retire"));
         assert_eq!(store.entries().len(), 1);
         check_published(&store, &path);
@@ -472,9 +395,7 @@ fn retirement_failure() {
         let (_dir, path) = temp();
         let f = Fixture::new(1);
         let store = open(&ledger, &path, 100_000, &faults);
-        store
-            .publish(id(100), &f.manifest, &f.buffers())
-            .expect("publish");
+        store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
         faults.fail_sync.store(sync, Ordering::SeqCst);
         assert!(store.retire(CheckpointId(1)).is_err());
         faults.fail_sync.store(-1, Ordering::SeqCst);
@@ -483,26 +404,16 @@ fn retirement_failure() {
         assert_eq!(store.stats().managed_bytes, managed(&path));
         let mut retry = Fixture::new(1);
         retry.rename(51, 52, 53);
-        assert!(
-            store
-                .publish(id(101), &retry.manifest, &retry.buffers())
-                .is_err()
-        );
+        assert!(store.publish(id(101), &retry.manifest, &retry.buffers()).is_err());
         faults.fail_sync.store(0, Ordering::SeqCst);
         store.reclaim_orphans().expect("reclaim");
         assert!(store.wait_for_reclamation().is_err());
         faults.fail_sync.store(-1, Ordering::SeqCst);
-        assert!(
-            store
-                .publish(id(101), &retry.manifest, &retry.buffers())
-                .is_err()
-        );
+        assert!(store.publish(id(101), &retry.manifest, &retry.buffers()).is_err());
         store.reclaim_orphans().expect("reclaim");
         store.wait_for_reclamation().expect("reclaimed");
         assert_eq!(managed(&path), 0);
-        store
-            .publish(id(101), &retry.manifest, &retry.buffers())
-            .expect("publish");
+        store.publish(id(101), &retry.manifest, &retry.buffers()).expect("publish");
         check_published(&store, &path);
     }
 }
@@ -516,9 +427,7 @@ fn retirement_unlink_failure() {
         let a = Fixture::new(1);
         let b = Fixture::new(2);
         let store = open(&ledger, &path, 100_000, &faults);
-        store
-            .publish(id(100), &a.manifest, &a.buffers())
-            .expect("publish");
+        store.publish(id(100), &a.manifest, &a.buffers()).expect("publish");
         if applied {
             faults.unlink_effect_error.store(true, Ordering::SeqCst);
         } else {
@@ -532,9 +441,7 @@ fn retirement_unlink_failure() {
         store.wait_for_reclamation().expect("reclaimed");
         assert_eq!(managed(&path), 0);
         assert_eq!(store.stats().managed_bytes, 0);
-        store
-            .publish(id(101), &b.manifest, &b.buffers())
-            .expect("publish");
+        store.publish(id(101), &b.manifest, &b.buffers()).expect("publish");
         check_published(&store, &path);
     }
 }
@@ -559,18 +466,12 @@ fn reclamation_sync_failures() {
         assert!(store.wait_for_reclamation().is_err());
         faults.fail_sync.store(-1, Ordering::SeqCst);
         // Fresh IDs avoid incidental name collisions with the partial write.
-        assert!(
-            store
-                .publish(id(101), &fresh.manifest, &fresh.buffers())
-                .is_err()
-        );
+        assert!(store.publish(id(101), &fresh.manifest, &fresh.buffers()).is_err());
         store.reclaim_orphans().expect("reclaim");
         store.wait_for_reclamation().expect("reclaimed");
         assert_eq!(managed(&path), 0);
         assert_eq!(store.stats().managed_bytes, 0);
-        store
-            .publish(id(101), &fresh.manifest, &fresh.buffers())
-            .expect("publish");
+        store.publish(id(101), &fresh.manifest, &fresh.buffers()).expect("publish");
         check_published(&store, &path);
     }
 }
@@ -585,9 +486,7 @@ fn restart_deletion_credits() {
         let budget = encode_manifest(&f.manifest).expect("encode").len() as u64 + 28;
         {
             let store = open(&ledger, &path, budget, &faults);
-            store
-                .publish(id(100), &f.manifest, &f.buffers())
-                .expect("publish");
+            store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
             faults.fail_sync.store(retirement_sync, Ordering::SeqCst);
             assert!(store.retire(CheckpointId(1)).is_err());
             faults.fail_sync.store(-1, Ordering::SeqCst);
@@ -603,10 +502,7 @@ fn restart_deletion_credits() {
         let events = faults.take_events();
         let count = events.len();
         assert!(count >= 4);
-        for (i, directory) in ["manifests", "chunks", "private", "tmp"]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, directory) in ["manifests", "chunks", "private", "tmp"].into_iter().enumerate() {
             assert_eq!(
                 events[count - 4 + i],
                 format!("sync:{}", path.join("v2").join(directory).display())
@@ -622,9 +518,7 @@ fn restart_deletion_credits() {
         let reopened = open(&ledger, &path, budget, &faults);
         reopened.reclaim_orphans().expect("reclaim");
         reopened.wait_for_reclamation().expect("reclaimed");
-        reopened
-            .publish(id(101), &f.manifest, &f.buffers())
-            .expect("publish");
+        reopened.publish(id(101), &f.manifest, &f.buffers()).expect("publish");
         check_published(&reopened, &path);
     }
 }
@@ -637,9 +531,7 @@ fn recovery_and_unknowns() {
     let f = Fixture::new(1);
     {
         let store = open(&ledger, &path, 100_000, &faults);
-        store
-            .publish(id(100), &f.manifest, &f.buffers())
-            .expect("publish");
+        store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
     }
     let chunks = path.join("v2/chunks");
     std::fs::write(chunks.join("notes"), "unknown").expect("write");
@@ -647,21 +539,11 @@ fn recovery_and_unknowns() {
     std::os::unix::fs::symlink(chunks.join("notes"), chunks.join(disk_file_name(id(201))))
         .expect("symlink");
     std::fs::write(chunks.join(disk_file_name(id(202))), "hard link").expect("write");
-    std::fs::hard_link(
-        chunks.join(disk_file_name(id(202))),
-        chunks.join("hard-link"),
-    )
-    .expect("link");
-    std::fs::write(
-        path.join("v2/manifests").join(disk_file_name(id(203))),
-        "invalid",
-    )
-    .expect("write");
-    std::fs::write(
-        path.join("v2/tmp").join(disk_file_name(id(204))),
-        "temporary",
-    )
-    .expect("write");
+    std::fs::hard_link(chunks.join(disk_file_name(id(202))), chunks.join("hard-link"))
+        .expect("link");
+    std::fs::write(path.join("v2/manifests").join(disk_file_name(id(203))), "invalid")
+        .expect("write");
+    std::fs::write(path.join("v2/tmp").join(disk_file_name(id(204))), "temporary").expect("write");
     let store = open(&ledger, &path, 100_000, &faults);
     let pin = store.pin(CheckpointId(1), 0);
     assert!(pin.is_active());
@@ -672,12 +554,7 @@ fn recovery_and_unknowns() {
     assert!(chunks.join(disk_file_name(id(200))).is_dir());
     assert!(chunks.join(disk_file_name(id(201))).is_symlink());
     assert!(chunks.join(disk_file_name(id(202))).exists());
-    assert!(
-        !path
-            .join("v2/manifests")
-            .join(disk_file_name(id(203)))
-            .exists()
-    );
+    assert!(!path.join("v2/manifests").join(disk_file_name(id(203))).exists());
     assert!(is_empty_dir(&path.join("v2/tmp")));
 }
 
@@ -720,9 +597,7 @@ fn writer_eviction() {
     let store = open(&ledger, &path, 100_000, &faults);
     let a = Fixture::new(1);
     let b = Fixture::new(2);
-    store
-        .publish(id(100), &a.manifest, &a.buffers())
-        .expect("publish");
+    store.publish(id(100), &a.manifest, &a.buffers()).expect("publish");
     let reached = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
     let held = AtomicBool::new(false);
@@ -789,17 +664,11 @@ fn failures() {
     corrupt[0].bytes = &bad;
     assert!(store.publish(id(100), &f.manifest, &corrupt).is_err());
     assert_eq!(managed(&path), 0);
-    store
-        .publish(id(100), &f.manifest, &f.buffers())
-        .expect("publish");
+    store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
     assert!(store.publish(id(100), &f.manifest, &f.buffers()).is_err());
     let mut conflict = Fixture::new(2);
     conflict.manifest.lineage = LineageId(2);
-    assert!(
-        store
-            .publish(id(101), &conflict.manifest, &conflict.buffers())
-            .is_err()
-    );
+    assert!(store.publish(id(101), &conflict.manifest, &conflict.buffers()).is_err());
     assert_eq!(store.entries().len(), 1);
     check_published(&store, &path);
 }
@@ -864,12 +733,7 @@ impl ManyFixture {
             ],
             ..DiskManifest::default()
         };
-        Self {
-            chunks,
-            tail,
-            state,
-            manifest,
-        }
+        Self { chunks, tail, state, manifest }
     }
 
     fn buffers(&self) -> Vec<DiskWriteBuffer<'_>> {
@@ -883,16 +747,8 @@ impl ManyFixture {
                 bytes: chunk,
             })
             .collect();
-        buffers.push(DiskWriteBuffer {
-            private_file: true,
-            file: id(1000),
-            bytes: &self.tail,
-        });
-        buffers.push(DiskWriteBuffer {
-            private_file: true,
-            file: id(1001),
-            bytes: &self.state,
-        });
+        buffers.push(DiskWriteBuffer { private_file: true, file: id(1000), bytes: &self.tail });
+        buffers.push(DiskWriteBuffer { private_file: true, file: id(1001), bytes: &self.state });
         buffers
     }
 }
@@ -907,9 +763,7 @@ fn many_payloads() {
         let f = ManyFixture::new();
         faults.take_events();
         faults.record.store(true, Ordering::SeqCst);
-        store
-            .publish(id(2000), &f.manifest, &f.buffers())
-            .expect("publish");
+        store.publish(id(2000), &f.manifest, &f.buffers()).expect("publish");
         faults.record.store(false, Ordering::SeqCst);
         check_published(&store, &path);
         assert_eq!(store.entries().len(), 1);
@@ -921,10 +775,7 @@ fn many_payloads() {
         assert_eq!(events.len(), payloads + 6);
         let tmp = format!("sync:{}/", path.join("v2/tmp").display());
         assert!(events[..payloads].iter().all(|e| e.starts_with(&tmp)));
-        assert_eq!(
-            events[payloads],
-            format!("sync:{}", path.join("v2/tmp").display())
-        );
+        assert_eq!(events[payloads], format!("sync:{}", path.join("v2/tmp").display()));
     }
     // Crashes and sync failures in a later batch leave only reclaimable
     // orphans, including payloads an earlier batch already renamed into
@@ -945,9 +796,7 @@ fn many_payloads() {
                 }
             }));
             std::panic::catch_unwind(AssertUnwindSafe(|| {
-                store
-                    .publish(id(2000), &f.manifest, &f.buffers())
-                    .expect("publish");
+                store.publish(id(2000), &f.manifest, &f.buffers()).expect("publish");
             }))
             .is_err()
         };
@@ -974,8 +823,6 @@ fn many_payloads() {
     store.wait_for_reclamation().expect("reclaimed");
     assert_eq!(managed(&path), 0);
     let f = ManyFixture::new();
-    store
-        .publish(id(2000), &f.manifest, &f.buffers())
-        .expect("publish");
+    store.publish(id(2000), &f.manifest, &f.buffers()).expect("publish");
     check_published(&store, &path);
 }

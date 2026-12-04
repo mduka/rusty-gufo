@@ -85,11 +85,7 @@ impl SessionSnapshot {
     pub fn bytes(&self) -> usize {
         self.draft.len()
             + self.kv.iter().map(|rows| rows.len() * 2).sum::<usize>()
-            + self
-                .recurrent
-                .iter()
-                .map(|state| state.len() * 4)
-                .sum::<usize>()
+            + self.recurrent.iter().map(|state| state.len() * 4).sum::<usize>()
     }
 }
 
@@ -229,15 +225,10 @@ impl Model {
         // The C++ session handle keeps hipBLAS's default atomics mode, which
         // decides the kernels of the router and drafter products.
         let blas = Blas::with_default_atomics(&stream).map_err(hip)?;
-        supported(
-            k::mmq_bind_stream(&stream),
-            "quantized matrix kernels initialization",
-        )?;
+        supported(k::mmq_bind_stream(&stream), "quantized matrix kernels initialization")?;
         let device = DeviceModel::upload(&weights, &files, &stream)?;
         stream.synchronize().map_err(hip)?;
-        code_objects
-            .wait()
-            .map_err(|e| format!("Nemotron kernel code objects: {e}"))?;
+        code_objects.wait().map_err(|e| format!("Nemotron kernel code objects: {e}"))?;
         let experts = weights
             .config
             .blocks
@@ -356,13 +347,7 @@ impl Model {
         }
         let state = {
             let exec = self.exec();
-            State::new(
-                self,
-                &exec.stream,
-                &exec.blas,
-                Some(max_context),
-                PREFILL_CHUNK,
-            )?
+            State::new(self, &exec.stream, &exec.blas, Some(max_context), PREFILL_CHUNK)?
         };
         let mut session = Session {
             model: Arc::clone(self),
@@ -392,9 +377,7 @@ fn alloc<T: DeviceCopy>(stream: &Stream, n: usize) -> Result<DeviceBuffer<T>, St
 /// `n` zeroed indices (at least one) below `bound`, allocated as [`alloc`].
 fn alloc_indices(stream: &Stream, n: usize, bound: usize) -> Result<DeviceIndices, String> {
     let bound = u32::try_from(bound).map_err(|_| "index bound too large".to_string())?;
-    stream
-        .zeroed_indices(alloc::<u32>(stream, n)?, bound)
-        .map_err(hip)
+    stream.zeroed_indices(alloc::<u32>(stream, n)?, bound).map_err(hip)
 }
 
 /// The routing of a short chunk's expert slots by expert
@@ -563,16 +546,8 @@ impl State {
         for &block in &c.blocks {
             let attention = block == BlockType::Attention && max_context.is_some();
             let mamba = block == BlockType::Mamba && max_context.is_some();
-            k_cache.push(if attention {
-                Some(alloc(stream, kv)?)
-            } else {
-                None
-            });
-            v_cache.push(if attention {
-                Some(alloc(stream, kv)?)
-            } else {
-                None
-            });
+            k_cache.push(if attention { Some(alloc(stream, kv)?) } else { None });
+            v_cache.push(if attention { Some(alloc(stream, kv)?) } else { None });
             conv_state.push(if mamba {
                 Some(alloc(
                     stream,
@@ -751,10 +726,8 @@ impl State {
         if let Entry::Vacant(slot) = self.positions.entry(n) {
             slot.insert(stream.alloc_indices(1, bound).map_err(hip)?);
         }
-        let indices = self
-            .positions
-            .get_mut(&n)
-            .ok_or_else(|| "could not upload tokens".to_string())?;
+        let indices =
+            self.positions.get_mut(&n).ok_or_else(|| "could not upload tokens".to_string())?;
         stream
             .upload_indices(&[position], indices)
             .map_err(|_| "could not upload tokens".to_string())
@@ -777,14 +750,11 @@ fn mmq(result: Result<Launch, LaunchError>, what: &str) -> Result<(), String> {
 }
 
 fn f32s(w: &Option<DeviceWeight>) -> Result<DeviceSlice<'_, f32>, String> {
-    w.as_ref()
-        .and_then(DeviceWeight::f32)
-        .ok_or_else(|| "a block lacks an F32 tensor".to_string())
+    w.as_ref().and_then(DeviceWeight::f32).ok_or_else(|| "a block lacks an F32 tensor".to_string())
 }
 
 fn weight(w: &Option<DeviceWeight>) -> Result<&DeviceWeight, String> {
-    w.as_ref()
-        .ok_or_else(|| "a block lacks a tensor".to_string())
+    w.as_ref().ok_or_else(|| "a block lacks a tensor".to_string())
 }
 
 /// `out[n][rows] = W x` over F32 rows (`nb_mmq_dense`).
@@ -1109,14 +1079,7 @@ impl Forward<'_> {
                 what,
             );
         }
-        q8_dense(
-            self.s,
-            w,
-            st.xq.as_slice(),
-            st.out.slice_mut(0..n * w.rows),
-            n,
-            what,
-        )?;
+        q8_dense(self.s, w, st.xq.as_slice(), st.out.slice_mut(0..n * w.rows), n, what)?;
         supported(
             k::add_scaled(
                 self.s,
@@ -1151,23 +1114,14 @@ impl Forward<'_> {
         let s = self.s;
         let (proj, xbc) = if self.verify {
             (
-                st.verify_proj[il]
-                    .as_mut()
-                    .ok_or("no verification memory")?,
+                st.verify_proj[il].as_mut().ok_or("no verification memory")?,
                 st.verify_xbc[il].as_mut().ok_or("no verification memory")?,
             )
         } else {
             (&mut st.proj, &mut st.xbc)
         };
         if short {
-            q8_dense(
-                s,
-                ssm_in,
-                st.xq.as_slice(),
-                proj.slice_mut(0..n * stride),
-                n,
-                "ssm_in",
-            )?;
+            q8_dense(s, ssm_in, st.xq.as_slice(), proj.slice_mut(0..n * stride), n, "ssm_in")?;
         } else {
             supported(
                 k::nvfp4_gemm(
@@ -1370,55 +1324,13 @@ impl Forward<'_> {
         let s = self.s;
         let (wq, wk, wv) = (weight(&l.attn_q)?, weight(&l.attn_k)?, weight(&l.attn_v)?);
         if short {
-            q8_dense(
-                s,
-                wq,
-                st.xq.as_slice(),
-                st.q.slice_mut(0..n * qd),
-                n,
-                "attn_q",
-            )?;
-            q8_dense(
-                s,
-                wk,
-                st.xq.as_slice(),
-                st.k.slice_mut(0..n * kvd),
-                n,
-                "attn_k",
-            )?;
-            q8_dense(
-                s,
-                wv,
-                st.xq.as_slice(),
-                st.v.slice_mut(0..n * kvd),
-                n,
-                "attn_v",
-            )?;
+            q8_dense(s, wq, st.xq.as_slice(), st.q.slice_mut(0..n * qd), n, "attn_q")?;
+            q8_dense(s, wk, st.xq.as_slice(), st.k.slice_mut(0..n * kvd), n, "attn_k")?;
+            q8_dense(s, wv, st.xq.as_slice(), st.v.slice_mut(0..n * kvd), n, "attn_v")?;
         } else {
-            dense(
-                s,
-                wq,
-                st.h.slice(0..n * hd),
-                st.q.slice_mut(0..n * qd),
-                n,
-                "attn_q",
-            )?;
-            dense(
-                s,
-                wk,
-                st.h.slice(0..n * hd),
-                st.k.slice_mut(0..n * kvd),
-                n,
-                "attn_k",
-            )?;
-            dense(
-                s,
-                wv,
-                st.h.slice(0..n * hd),
-                st.v.slice_mut(0..n * kvd),
-                n,
-                "attn_v",
-            )?;
+            dense(s, wq, st.h.slice(0..n * hd), st.q.slice_mut(0..n * qd), n, "attn_q")?;
+            dense(s, wk, st.h.slice(0..n * hd), st.k.slice_mut(0..n * kvd), n, "attn_k")?;
+            dense(s, wv, st.h.slice(0..n * hd), st.v.slice_mut(0..n * kvd), n, "attn_v")?;
         }
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let heads = c.num_heads as usize;
@@ -1462,8 +1374,7 @@ impl Forward<'_> {
                     heads,
                     kv_heads,
                     scale,
-                    st.attention_partial
-                        .slice_mut(0..sizes::attention_short_partial(n, heads)),
+                    st.attention_partial.slice_mut(0..sizes::attention_short_partial(n, heads)),
                     capacity,
                 ),
                 "attention",
@@ -1499,8 +1410,7 @@ impl Forward<'_> {
                         heads,
                         kv_heads,
                         scale,
-                        st.attention_partial
-                            .slice_mut(0..sizes::attention_short_partial(n, heads)),
+                        st.attention_partial.slice_mut(0..sizes::attention_short_partial(n, heads)),
                         self.capacity,
                     ),
                     "attention",
@@ -1532,14 +1442,7 @@ impl Forward<'_> {
             )?;
             return self.q8_residual(st, out, 1.0, n, "attn_output");
         }
-        dense(
-            self.s,
-            out,
-            st.ctx.slice(0..n * qd),
-            st.out.slice_mut(0..n * hd),
-            n,
-            "attn_output",
-        )?;
+        dense(self.s, out, st.ctx.slice(0..n * qd), st.out.slice_mut(0..n * hd), n, "attn_output")?;
         supported(
             k::add_scaled(
                 self.s,
@@ -1759,10 +1662,8 @@ impl Forward<'_> {
                 ),
                 "activations_to_bf16",
             )?;
-            let route = st
-                .short_routes
-                .get_mut(&(slots, experts))
-                .ok_or("no short route for the chunk")?;
+            let route =
+                st.short_routes.get_mut(&(slots, experts)).ok_or("no short route for the chunk")?;
             supported(
                 k::iq2xxs_route_short(
                     s,
@@ -1876,10 +1777,7 @@ impl Forward<'_> {
         // Routed experts over the slots grouped by expert (the routed product
         // applies ReLU² as it stores), then the dense shared expert. The
         // route is the front of the session's prefill route.
-        let route = st
-            .prefill_route
-            .as_mut()
-            .ok_or("no prefill route for the chunk")?;
+        let route = st.prefill_route.as_mut().ok_or("no prefill route for the chunk")?;
         let tiles_len = sizes::iq2xxs_route_max_tiles(slots, experts) * 4;
         if slots > route.order.len() || tiles_len > route.tiles.len() {
             return Err("a chunk exceeds its prefill route".into());
@@ -1967,10 +1865,7 @@ impl Forward<'_> {
             n,
             "ffn_up_shexp",
         )?;
-        supported(
-            k::relu2(s, st.shared_up.slice_mut(0..n * shared_ff), n * shared_ff),
-            "relu2",
-        )?;
+        supported(k::relu2(s, st.shared_up.slice_mut(0..n * shared_ff), n * shared_ff), "relu2")?;
         dense(
             s,
             down_shexp,
@@ -2005,11 +1900,7 @@ impl Forward<'_> {
         } else {
             st.last_logits.slice_mut(0..vocab)
         };
-        let norm = self
-            .m
-            .output_norm
-            .f32()
-            .ok_or("the output norm is not F32")?;
+        let norm = self.m.output_norm.f32().ok_or("the output norm is not F32")?;
         if rows <= sizes::GEMV_MAX_TOKENS {
             supported(
                 k::rms_norm_q8(
@@ -2038,14 +1929,7 @@ impl Forward<'_> {
             ),
             "rms_norm",
         )?;
-        dense(
-            s,
-            &self.m.output,
-            st.h.slice(0..rows * hd),
-            target,
-            rows,
-            "output",
-        )
+        dense(s, &self.m.output, st.h.slice(0..rows * hd), target, rows, "output")
     }
 }
 
@@ -2109,11 +1993,8 @@ fn enqueue_heads(
     if filter.keep > sizes::LOGIT_HEAD_CANDIDATES || filter.minimum > sizes::LOGIT_HEAD_CANDIDATES {
         return Ok(false);
     }
-    let rows = if per_token {
-        st.logits.slice(0..n * vocab)
-    } else {
-        st.last_logits.slice(0..vocab)
-    };
+    let rows =
+        if per_token { st.logits.slice(0..n * vocab) } else { st.last_logits.slice(0..vocab) };
     supported(
         k::logit_heads(
             s,
@@ -2125,8 +2006,7 @@ fn enqueue_heads(
             filter.top_p,
             filter.minimum,
             st.head_scratch.as_mut_slice(),
-            st.head_records
-                .slice_mut(0..n * sizes::LOGIT_HEAD_RECORD_BYTES),
+            st.head_records.slice_mut(0..n * sizes::LOGIT_HEAD_RECORD_BYTES),
             st.head_candidates
                 .slice_mut(0..n * sizes::LOGIT_HEAD_CANDIDATES * sizes::LOGIT_HEAD_CANDIDATE_BYTES),
         ),
@@ -2135,11 +2015,8 @@ fn enqueue_heads(
     .map_err(|_| "could not summarize the logits".to_string())?;
     let records = n * sizes::LOGIT_HEAD_RECORD_BYTES;
     let candidates = n * sizes::LOGIT_HEAD_CANDIDATES * sizes::LOGIT_HEAD_CANDIDATE_BYTES;
-    s.download_blocking(
-        st.head_records.slice(0..records),
-        &mut st.host_head_records[..records],
-    )
-    .map_err(|_| "could not summarize the logits".to_string())?;
+    s.download_blocking(st.head_records.slice(0..records), &mut st.host_head_records[..records])
+        .map_err(|_| "could not summarize the logits".to_string())?;
     s.download_blocking(
         st.head_candidates.slice(0..candidates),
         &mut st.host_head_candidates[..candidates],
@@ -2213,9 +2090,7 @@ impl Session {
         let model = Arc::clone(&self.model);
         let exec = model.exec();
         match self.st.draft.as_mut() {
-            Some(draft) => draft
-                .draft(&exec.stream, &exec.blas, anchor, pos0, None)
-                .map(Some),
+            Some(draft) => draft.draft(&exec.stream, &exec.blas, anchor, pos0, None).map(Some),
             None => Ok(None),
         }
     }
@@ -2258,13 +2133,7 @@ impl Session {
         if logits.len() != self.model.config().vocab_size as usize {
             return Err("a summarized append returns one logits row".into());
         }
-        self.append_rows(
-            tokens,
-            logits,
-            Some(filter),
-            std::slice::from_mut(head),
-            &[],
-        )
+        self.append_rows(tokens, logits, Some(filter), std::slice::from_mut(head), &[])
     }
 
     fn fail<T>(&mut self, message: impl Into<String>) -> Result<T, String> {
@@ -2402,8 +2271,7 @@ impl Session {
                 if let (Some(filter), true) = (filter, last) {
                     summarized = enqueue_heads(s, st, false, 1, vocab, filter)?;
                 }
-                s.synchronize()
-                    .map_err(|e| format!("forward failed: {e}"))?;
+                s.synchronize().map_err(|e| format!("forward failed: {e}"))?;
                 self.position += n as u32;
                 done += n;
             }
@@ -2475,11 +2343,7 @@ impl Session {
         }
         // One token embedding a token is the C++ decode graph's case, which
         // runs whole.
-        let groups = if n == 1 && st.input_rows.is_empty() {
-            1
-        } else {
-            groups
-        };
+        let groups = if n == 1 && st.input_rows.is_empty() { 1 } else { groups };
         self.paused = Some(PausedPass {
             n,
             first,
@@ -2526,16 +2390,14 @@ impl Session {
                 if pass.yield_after[il] {
                     // Other sessions decode now; nothing of this chunk is in
                     // flight.
-                    s.synchronize()
-                        .map_err(|e| format!("forward failed: {e}"))?;
+                    s.synchronize().map_err(|e| format!("forward failed: {e}"))?;
                     return Ok(PassProgress::Paused);
                 }
             }
             // The last row's head always runs, so last_logits holds the
             // frontier for read_logits.
             forward.finish(st, pass.n, 1, false, pass.first)?;
-            s.synchronize()
-                .map_err(|e| format!("forward failed: {e}"))?;
+            s.synchronize().map_err(|e| format!("forward failed: {e}"))?;
             Ok(PassProgress::Done)
         })();
         match result {
@@ -2687,9 +2549,7 @@ impl Session {
                 }
                 let l = &device.layers[il];
                 let scale = weight(&l.ssm_in)?.scale;
-                let proj = st.verify_proj[il]
-                    .as_ref()
-                    .ok_or("no verification memory")?;
+                let proj = st.verify_proj[il].as_ref().ok_or("no verification memory")?;
                 let xbc = st.verify_xbc[il].as_ref().ok_or("no verification memory")?;
                 let conv_state = st.conv_state[il].as_mut().ok_or("no conv state")?;
                 supported(
@@ -2731,11 +2591,8 @@ impl Session {
                 )?;
             }
             // The verified row of the last kept token is the new frontier.
-            s.copy(
-                st.logits.slice((n - 1) * vocab..n * vocab),
-                st.last_logits.as_mut_slice(),
-            )
-            .map_err(hip)?;
+            s.copy(st.logits.slice((n - 1) * vocab..n * vocab), st.last_logits.as_mut_slice())
+                .map_err(hip)?;
             s.synchronize().map_err(hip)
         })();
         if result.is_err() {
@@ -2807,19 +2664,14 @@ impl Session {
                 positions: HashMap::new(),
             });
         }
-        let batch = exec
-            .batch
-            .as_mut()
-            .ok_or("could not allocate batch memory")?;
+        let batch = exec.batch.as_mut().ok_or("could not allocate batch memory")?;
         let result = (|| -> Result<Vec<bool>, String> {
             let bound = u32::try_from(capacity).map_err(|_| "context too large".to_string())?;
             if let Entry::Vacant(slot) = batch.positions.entry(bound) {
                 slot.insert(s.alloc_indices(MAX_BATCH, bound).map_err(hip)?);
             }
-            let row_positions = batch
-                .positions
-                .get_mut(&bound)
-                .ok_or("could not upload the batch")?;
+            let row_positions =
+                batch.positions.get_mut(&bound).ok_or("could not upload the batch")?;
             s.upload_indices(&positions, row_positions)
                 .map_err(|_| "could not upload the batch".to_string())?;
             let st = &mut batch.st;
@@ -2956,12 +2808,7 @@ impl Session {
         let s = &exec.stream;
         let st = &mut self.st;
         let result = (|| -> Result<(), HipError> {
-            for buffer in st
-                .conv_state
-                .iter_mut()
-                .chain(st.ssm_state.iter_mut())
-                .flatten()
-            {
+            for buffer in st.conv_state.iter_mut().chain(st.ssm_state.iter_mut()).flatten() {
                 s.fill_bytes(buffer.as_mut_slice(), 0)?;
             }
             s.synchronize()
@@ -3000,11 +2847,7 @@ impl Session {
     /// Mamba block `layer`'s convolution or (`ssm`) SSM state
     /// (`ContinuationData` kConv, kSsm).
     pub(crate) fn recurrent_bytes(&self, ssm: bool, layer: usize) -> Option<DeviceSlice<'_, u8>> {
-        let states = if ssm {
-            &self.st.ssm_state
-        } else {
-            &self.st.conv_state
-        };
+        let states = if ssm { &self.st.ssm_state } else { &self.st.conv_state };
         states.get(layer)?.as_ref()?.as_slice().cast::<u8>()
     }
 
@@ -3013,11 +2856,7 @@ impl Session {
         ssm: bool,
         layer: usize,
     ) -> Option<DeviceSliceMut<'_, u8>> {
-        let states = if ssm {
-            &mut self.st.ssm_state
-        } else {
-            &mut self.st.conv_state
-        };
+        let states = if ssm { &mut self.st.ssm_state } else { &mut self.st.conv_state };
         states.get_mut(layer)?.as_mut()?.as_mut_slice().cast::<u8>()
     }
 
@@ -3031,11 +2870,7 @@ impl Session {
         end: usize,
     ) -> Option<DeviceSlice<'_, u8>> {
         let kv = self.model.config().attention_kv_dim() as usize;
-        let cache = if value {
-            &self.st.v_cache
-        } else {
-            &self.st.k_cache
-        };
+        let cache = if value { &self.st.v_cache } else { &self.st.k_cache };
         let cache = cache.get(layer)?.as_ref()?;
         if first > end || end * kv > cache.len() {
             return None;
@@ -3051,11 +2886,7 @@ impl Session {
         end: usize,
     ) -> Option<DeviceSliceMut<'_, u8>> {
         let kv = self.model.config().attention_kv_dim() as usize;
-        let cache = if value {
-            &mut self.st.v_cache
-        } else {
-            &mut self.st.k_cache
-        };
+        let cache = if value { &mut self.st.v_cache } else { &mut self.st.k_cache };
         let cache = cache.get_mut(layer)?.as_mut()?;
         if first > end || end * kv > cache.len() {
             return None;
@@ -3126,10 +2957,7 @@ impl Session {
         let exec = self.model.exec();
         let s = &exec.stream;
         let kv_count = self.position as usize * c.attention_kv_dim() as usize;
-        let mut out = SessionSnapshot {
-            position: self.position,
-            ..SessionSnapshot::default()
-        };
+        let mut out = SessionSnapshot { position: self.position, ..SessionSnapshot::default() };
         let copy = || "could not copy the session state to the host".to_string();
         for (il, &block) in c.blocks.iter().enumerate() {
             match block {
@@ -3138,10 +2966,8 @@ impl Session {
                     let (k_rows, v_rows) = rows.split_at_mut(kv_count);
                     let k_cache = st.k_cache[il].as_ref().ok_or_else(copy)?;
                     let v_cache = st.v_cache[il].as_ref().ok_or_else(copy)?;
-                    s.download_blocking(k_cache.slice(0..kv_count), k_rows)
-                        .map_err(|_| copy())?;
-                    s.download_blocking(v_cache.slice(0..kv_count), v_rows)
-                        .map_err(|_| copy())?;
+                    s.download_blocking(k_cache.slice(0..kv_count), k_rows).map_err(|_| copy())?;
+                    s.download_blocking(v_cache.slice(0..kv_count), v_rows).map_err(|_| copy())?;
                     out.kv.push(rows.into_iter().map(|h| h.0).collect());
                 }
                 BlockType::Mamba => {
@@ -3149,10 +2975,8 @@ impl Session {
                     let ssm = st.ssm_state[il].as_ref().ok_or_else(copy)?;
                     let mut state = vec![0.0f32; conv.len() + ssm.len()];
                     let (conv_rows, ssm_rows) = state.split_at_mut(conv.len());
-                    s.download_blocking(conv.as_slice(), conv_rows)
-                        .map_err(|_| copy())?;
-                    s.download_blocking(ssm.as_slice(), ssm_rows)
-                        .map_err(|_| copy())?;
+                    s.download_blocking(conv.as_slice(), conv_rows).map_err(|_| copy())?;
+                    s.download_blocking(ssm.as_slice(), ssm_rows).map_err(|_| copy())?;
                     out.recurrent.push(state);
                 }
                 BlockType::Moe => {}
@@ -3207,11 +3031,9 @@ impl Session {
                         if state.len() != conv_len + ssm_len {
                             return Err(mismatch());
                         }
-                        s.upload(&state[..conv_len], conv.as_mut_slice())
-                            .map_err(|_| copy())?;
+                        s.upload(&state[..conv_len], conv.as_mut_slice()).map_err(|_| copy())?;
                         let ssm = st.ssm_state[il].as_mut().ok_or_else(mismatch)?;
-                        s.upload(&state[conv_len..], ssm.as_mut_slice())
-                            .map_err(|_| copy())?;
+                        s.upload(&state[conv_len..], ssm.as_mut_slice()).map_err(|_| copy())?;
                     }
                     BlockType::Moe => {}
                 }

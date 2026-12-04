@@ -40,14 +40,8 @@ fn run() -> Result<(), String> {
     }
     let (mut language, mut lookahead, mut repeat, mut push_ms) = (None, None, 1, 0);
     for pair in args[2..].chunks(2) {
-        let value = pair
-            .get(1)
-            .ok_or_else(|| format!("{} needs a value", pair[0]))?;
-        let number = || {
-            value
-                .parse::<usize>()
-                .map_err(|e| format!("{}: {e}", pair[0]))
-        };
+        let value = pair.get(1).ok_or_else(|| format!("{} needs a value", pair[0]))?;
+        let number = || value.parse::<usize>().map_err(|e| format!("{}: {e}", pair[0]));
         match pair[0].as_str() {
             "--language" => language = Some(value.clone()),
             "--lookahead" => lookahead = Some(number()?),
@@ -86,10 +80,7 @@ fn run() -> Result<(), String> {
             utterance.text().ids().len()
         );
         if run + 1 == repeat {
-            println!(
-                "language: {}",
-                utterance.text().language().unwrap_or("(none)")
-            );
+            println!("language: {}", utterance.text().language().unwrap_or("(none)"));
             println!("{}", utterance.text().text());
         }
     }

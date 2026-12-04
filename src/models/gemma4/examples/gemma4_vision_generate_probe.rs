@@ -26,9 +26,12 @@ fn argmax(logits: &[f32]) -> TokenId {
     logits
         .iter()
         .enumerate()
-        .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (j, &v)| {
-            if v > bv { (j, v) } else { (bi, bv) }
-        })
+        .fold(
+            (0usize, f32::NEG_INFINITY),
+            |(bi, bv), (j, &v)| {
+                if v > bv { (j, v) } else { (bi, bv) }
+            },
+        )
         .0 as TokenId
 }
 
@@ -62,20 +65,13 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let model = Model::load(
         Path::new(&model_path),
-        ModelOptions {
-            max_context: MAX_CONTEXT,
-            ..ModelOptions::default()
-        },
+        ModelOptions { max_context: MAX_CONTEXT, ..ModelOptions::default() },
     )?;
     let encoder = VisionEncoder::load(Path::new(&mmproj), model.config().hidden_size)?;
 
     let bytes = std::fs::read(&image_path).map_err(|e| format!("{image_path}: {e}"))?;
     let mut message = ChatMessage::new(ChatRole::User, question);
-    message.images.push(ImagePart {
-        offset: 0,
-        bytes: Arc::new(bytes),
-        detail: ImageDetail::Auto,
-    });
+    message.images.push(ImagePart { offset: 0, bytes: Arc::new(bytes), detail: ImageDetail::Auto });
     let prompt = prepare(
         model.tokenizer(),
         &[message],
@@ -104,12 +100,7 @@ fn run(args: &[String]) -> Result<(), String> {
             identity: image.prefix_identity,
         });
     }
-    let embed = |i: usize| {
-        embeddings
-            .get(i)
-            .cloned()
-            .ok_or_else(|| format!("no image {i}"))
-    };
+    let embed = |i: usize| embeddings.get(i).cloned().ok_or_else(|| format!("no image {i}"));
 
     let mut session = model.create_session(MAX_CONTEXT)?;
     let start = Instant::now();
@@ -149,12 +140,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let dir = PathBuf::from(&out_dir);
     let mut file = Vec::with_capacity(16 + positions.len() * 4 + logits.len() * 4);
-    for word in [
-        0x474C_3447u32,
-        1,
-        positions.len() as u32,
-        model.vocab_size(),
-    ] {
+    for word in [0x474C_3447u32, 1, positions.len() as u32, model.vocab_size()] {
         file.extend_from_slice(&word.to_le_bytes());
     }
     for p in &positions {
@@ -168,10 +154,7 @@ fn run(args: &[String]) -> Result<(), String> {
     write(&dir.join("tokens.i32"), &token_bytes)?;
     for (i, image) in prompt.images.iter().enumerate() {
         write(&dir.join(format!("image{i}.rgb")), &image.pixels.pixels)?;
-        eprintln!(
-            "image{i}.rgb {} {}",
-            image.pixels.width, image.pixels.height
-        );
+        eprintln!("image{i}.rgb {} {}", image.pixels.width, image.pixels.height);
     }
     Ok(())
 }

@@ -11,23 +11,11 @@ use gufo_voxcpm::safetensors::{DType, Tensor};
 use gufo_voxcpm::torch_checkpoint::TorchCheckpoint;
 
 fn f32s(tensor: &Tensor) -> Vec<f32> {
-    tensor
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|word| f32::from_le_bytes(*word))
-        .collect()
+    tensor.data().as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect()
 }
 
 fn i32s(tensor: &Tensor) -> Vec<i32> {
-    tensor
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|word| i32::from_le_bytes(*word))
-        .collect()
+    tensor.data().as_chunks::<4>().0.iter().map(|word| i32::from_le_bytes(*word)).collect()
 }
 
 fn bf16s(tensor: &Tensor) -> Vec<f32> {
@@ -52,15 +40,9 @@ fn samples() {
         "float32 matrix"
     );
     let bias = sample.find("layer.bias").unwrap();
-    assert!(
-        bias.dtype == DType::I32 && i32s(bias) == [7, -8, 9, 2147483647],
-        "int32 vector"
-    );
+    assert!(bias.dtype == DType::I32 && i32s(bias) == [7, -8, 9, 2147483647], "int32 vector");
     let half = sample.find("half").unwrap();
-    assert!(
-        half.dtype == DType::Bf16 && bf16s(half)[..2] == [1.0, -3.0],
-        "bfloat16 vector"
-    );
+    assert!(half.dtype == DType::Bf16 && bf16s(half)[..2] == [1.0, -3.0], "bfloat16 vector");
     let tail = sample.find("tail").unwrap();
     let head = sample.find("head").unwrap();
     assert!(
@@ -68,15 +50,9 @@ fn samples() {
         "views at offsets into a shared storage"
     );
     let scalar = sample.find("scalar").unwrap();
-    assert!(
-        scalar.shape.is_empty() && f32s(scalar) == [0.25],
-        "zero-dimensional tensor"
-    );
+    assert!(scalar.shape.is_empty() && f32s(scalar) == [0.25], "zero-dimensional tensor");
     let error = TorchCheckpoint::open(&fixture("view.pth")).err().unwrap();
-    assert!(
-        error.contains("not contiguous"),
-        "a transposed view is rejected: {error}"
-    );
+    assert!(error.contains("not contiguous"), "a transposed view is rejected: {error}");
     assert!(
         TorchCheckpoint::open(&fixture("tokenizer_golden.json")).is_err(),
         "a non-zip file is rejected"
@@ -94,27 +70,11 @@ fn released_model() {
     let model = SafetensorsFile::open(&root.join("model.safetensors")).unwrap();
     assert_eq!(model.tensors().len(), 577, "577 model tensors");
     let hidden = config.lm.hidden;
+    model.expect("base_lm.embed_tokens.weight", DType::Bf16, &[config.lm.vocab, hidden]).unwrap();
     model
-        .expect(
-            "base_lm.embed_tokens.weight",
-            DType::Bf16,
-            &[config.lm.vocab, hidden],
-        )
+        .expect("feat_encoder.special_token", DType::Bf16, &[1, 1, 1, config.encoder.hidden])
         .unwrap();
-    model
-        .expect(
-            "feat_encoder.special_token",
-            DType::Bf16,
-            &[1, 1, 1, config.encoder.hidden],
-        )
-        .unwrap();
-    model
-        .expect(
-            "fusion_concat_proj.weight",
-            DType::Bf16,
-            &[hidden, 2 * hidden],
-        )
-        .unwrap();
+    model.expect("fusion_concat_proj.weight", DType::Bf16, &[hidden, 2 * hidden]).unwrap();
 
     let vae = TorchCheckpoint::open(&root.join("audiovae.pth")).unwrap();
     assert_eq!(vae.tensors().len(), 312, "312 AudioVAE tensors");
@@ -184,23 +144,13 @@ fn gguf_tensor_index() {
                 // 34-byte blocks of 32 values along the rows.
                 assert_eq!(other.bytes, other.elements() / 32 * 34, "{}", tensor.name);
             } else {
-                assert_eq!(
-                    other.bytes,
-                    other.elements() * other.dtype.size(),
-                    "{}",
-                    tensor.name
-                );
+                assert_eq!(other.bytes, other.elements() * other.dtype.size(), "{}", tensor.name);
             }
         }
         assert!(files.vae("decoder.model.0.weight_v").is_some());
-        let quantized = files
-            .model_tensors()
-            .iter()
-            .filter(|tensor| tensor.dtype == DType::Q8_0)
-            .count();
-        let q8 = path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().contains("q8_0"));
+        let quantized =
+            files.model_tensors().iter().filter(|tensor| tensor.dtype == DType::Q8_0).count();
+        let q8 = path.file_name().is_some_and(|name| name.to_string_lossy().contains("q8_0"));
         assert_eq!(quantized > 0, q8, "{}: Q8_0 matrices", path.display());
     }
 }

@@ -144,15 +144,11 @@ impl FakeRunner {
 
     /// A 32K context (`LongSnapshotRunner`).
     fn long(stats: &Stats) -> Self {
-        Self {
-            max_context: 32768,
-            ..Self::new(stats)
-        }
+        Self { max_context: 32768, ..Self::new(stats) }
     }
 
     fn remember(&self, state: &FakeState) {
-        self.frontiers
-            .remember(state.recurrent_hash(), &state.fields.frontier);
+        self.frontiers.remember(state.recurrent_hash(), &state.fields.frontier);
     }
 
     fn recall(&self, state: &mut FakeState) {
@@ -211,19 +207,11 @@ impl TextModelRunner for FakeRunner {
     }
 
     fn render_and_tokenize(&self, request: &ChatRequest) -> Result<Option<Vec<Token>>> {
-        request
-            .messages
-            .first()
-            .map(|m| self.tokenize(&m.content))
-            .transpose()
+        request.messages.first().map(|m| self.tokenize(&m.content)).transpose()
     }
 
     fn decode(&self, tokens: &[Token]) -> Result<Vec<u8>> {
-        Ok(tokens
-            .iter()
-            .map(|t| t.to_string())
-            .collect::<String>()
-            .into_bytes())
+        Ok(tokens.iter().map(|t| t.to_string()).collect::<String>().into_bytes())
     }
 
     fn create_cache_resources(
@@ -235,10 +223,7 @@ impl TextModelRunner for FakeRunner {
         let adapter = ObservedAdapter::with_fields(
             FakeAdapter::new(16),
             Arc::new(StatsObserver(self.stats.clone())),
-            move || FakeFields {
-                stats: stats.clone(),
-                frontier: FakeFrontier::default(),
-            },
+            move || FakeFields { stats: stats.clone(), frontier: FakeFrontier::default() },
         );
         Ok(make_fake_cache_resources(
             ledger,
@@ -289,10 +274,7 @@ impl TextModelRunner for FakeRunner {
             fake.frontier = Some(90);
         }
         self.remember(state);
-        Ok(TextPrefillStep {
-            consumed_tokens: consumed,
-            decode_ready: ready,
-        })
+        Ok(TextPrefillStep { consumed_tokens: consumed, decode_ready: ready })
     }
 
     fn select_next(
@@ -301,14 +283,10 @@ impl TextModelRunner for FakeRunner {
         _sampler: &mut FakeSampler,
     ) -> Result<TextDecodeSelection> {
         let fake = &state.fields.frontier;
-        let frontier = fake
-            .frontier
-            .ok_or_else(|| Error::logic("fake state has no decode frontier"))?;
+        let frontier =
+            fake.frontier.ok_or_else(|| Error::logic("fake state has no decode frontier"))?;
         if fake.decode_count == 2 {
-            return Ok(TextDecodeSelection {
-                stop: true,
-                ..TextDecodeSelection::default()
-            });
+            return Ok(TextDecodeSelection { stop: true, ..TextDecodeSelection::default() });
         }
         let token = frontier + fake.decode_count as Token;
         Ok(TextDecodeSelection {
@@ -339,9 +317,7 @@ impl TextModelRunner for FakeRunner {
         &self,
         advances: &mut [TextRunnerAdvance<'_, FakeState>],
     ) -> Result<Vec<Result<()>>> {
-        lock(&self.stats)
-            .advanced_batches
-            .push(advances.iter().map(|a| a.token).collect());
+        lock(&self.stats).advanced_batches.push(advances.iter().map(|a| a.token).collect());
         for advance in advances.iter_mut() {
             self.advance(advance.state, advance.token)?;
         }
@@ -358,31 +334,20 @@ fn pool(runner: FakeRunner, states: usize) -> TextRunnerPool<FakeRunner> {
 }
 
 fn stable_prefix(tokens: usize) -> AcquireOptions<NoPromptContext> {
-    AcquireOptions {
-        cache_prefix_tokens: tokens,
-        ..AcquireOptions::default()
-    }
+    AcquireOptions { cache_prefix_tokens: tokens, ..AcquireOptions::default() }
 }
 
 #[test]
 fn bounded_prefill_decode_and_prefix_reuse() {
     let stats = stats();
     let pool = pool(FakeRunner::new(&stats), 1);
-    assert_eq!(
-        pool.descriptor().model_id,
-        "fake-model",
-        "pool exposes the validated runner"
-    );
+    assert_eq!(pool.descriptor().model_id, "fake-model", "pool exposes the validated runner");
     assert_eq!(pool.capacity(), 1, "pool exposes its bounded capacity");
     {
         let mut request = pool.acquire(vec![1, 2, 3, 4]).expect("acquire");
         assert!(request.is_active(), "cold request acquires state");
         assert!(!request.cache_hit(), "first request is a miss");
-        assert_eq!(
-            request.cached_prompt_tokens(),
-            0,
-            "cold request starts at token zero"
-        );
+        assert_eq!(request.cached_prompt_tokens(), 0, "cold request starts at token zero");
         let first = request.prefill(2).expect("prefill");
         assert!(
             first.consumed_tokens == 2 && !first.decode_ready,
@@ -394,16 +359,10 @@ fn bounded_prefill_decode_and_prefix_reuse() {
             "second prefill reaches the decode frontier"
         );
         let token = request.select_next().expect("select");
-        assert!(
-            !token.stop && token.token == 90,
-            "first frontier token is selected"
-        );
+        assert!(!token.stop && token.token == 90, "first frontier token is selected");
         request.advance().expect("advance");
         let token = request.select_next().expect("select");
-        assert!(
-            !token.stop && token.token == 91,
-            "second frontier token is selected"
-        );
+        assert!(!token.stop && token.token == 91, "second frontier token is selected");
         request.advance().expect("advance");
         assert!(
             request.select_next().expect("select").stop,
@@ -412,9 +371,7 @@ fn bounded_prefill_decode_and_prefix_reuse() {
         request.commit().expect("commit");
     }
     {
-        let mut extension = pool
-            .acquire(vec![1, 2, 3, 4, 90, 91, 7, 8])
-            .expect("acquire");
+        let mut extension = pool.acquire(vec![1, 2, 3, 4, 90, 91, 7, 8]).expect("acquire");
         assert!(extension.cache_hit(), "exact extension reuses opaque state");
         assert_eq!(
             extension.cached_prompt_tokens(),
@@ -471,10 +428,7 @@ fn request_binds_and_clears_cancellation() {
     let mut request = pool
         .acquire_with(
             vec![4, 5, 6],
-            AcquireOptions {
-                is_cancelled: Some(Arc::new(|| false)),
-                ..AcquireOptions::default()
-            },
+            AcquireOptions { is_cancelled: Some(Arc::new(|| false)), ..AcquireOptions::default() },
         )
         .expect("acquire");
     assert_eq!(
@@ -506,14 +460,8 @@ fn batched_advance_preserves_independent_requests() {
         "independent requests select their pending tokens"
     );
     let plan = pool.select_decode_plan(2).expect("plan");
-    assert_eq!(
-        plan,
-        TextExecutionPlan::batched(2),
-        "two ready requests select W=2"
-    );
-    let results = pool
-        .advance_batch(&mut [&mut first, &mut second], &plan)
-        .expect("advance batch");
+    assert_eq!(plan, TextExecutionPlan::batched(2), "two ready requests select W=2");
+    let results = pool.advance_batch(&mut [&mut first, &mut second], &plan).expect("advance batch");
     assert!(results.iter().all(|r| r.is_ok()));
     assert_eq!(
         lock(&stats).advanced_batches,
@@ -537,10 +485,7 @@ fn resource_claims_are_validated_before_allocation() {
         matches!(result, Err(ref e) if e.kind() == ErrorKind::InvalidArgument),
         "aggregate request-state claim must fit capacity"
     );
-    let message = result
-        .err()
-        .map(|e| e.message().to_owned())
-        .unwrap_or_default();
+    let message = result.err().map(|e| e.message().to_owned()).unwrap_or_default();
     assert!(
         message.contains("2 sessions at 64-token context")
             && message.contains("need 80 bytes")
@@ -599,9 +544,7 @@ fn concurrent_sessions_capture_checkpoints_on_a_worker() {
     let stats = stats();
     let pool = pool(FakeRunner::long(&stats), 2);
     let mut prompt = vec![1; 10000];
-    let mut original = pool
-        .acquire_with(prompt.clone(), stable_prefix(9900))
-        .expect("acquire");
+    let mut original = pool.acquire_with(prompt.clone(), stable_prefix(9900)).expect("acquire");
     while !original.prefill_complete() {
         original.prefill(32768).expect("prefill");
         // A parked lease resumes once its copy is done.
@@ -610,14 +553,9 @@ fn concurrent_sessions_capture_checkpoints_on_a_worker() {
         }
     }
     original.commit().expect("commit");
-    assert!(
-        lock(&stats).snapshot_captures >= 2,
-        "the intermediate checkpoints were captured"
-    );
+    assert!(lock(&stats).snapshot_captures >= 2, "the intermediate checkpoints were captured");
     prompt[9000] = 2;
-    let mut late_edit = pool
-        .acquire_with(prompt.clone(), stable_prefix(9900))
-        .expect("acquire");
+    let mut late_edit = pool.acquire_with(prompt.clone(), stable_prefix(9900)).expect("acquire");
     assert!(
         late_edit.cache_hit() && late_edit.cached_prompt_tokens() == 8192,
         "worker-captured checkpoints restore like synchronous ones: {}",
@@ -673,8 +611,5 @@ fn commit_reports_the_component_cache() {
     }
     let categories = json.find("global_categories").expect("categories");
     assert_eq!(categories.members().len(), 7);
-    assert!(
-        !json.contains("global_persistence"),
-        "no disk cache, no persistence queue"
-    );
+    assert!(!json.contains("global_persistence"), "no disk cache, no persistence queue");
 }

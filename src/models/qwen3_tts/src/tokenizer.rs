@@ -30,9 +30,8 @@ pub struct Tokenizer {
 }
 
 fn read_file(path: &Path, maximum_bytes: u64) -> Result<String, String> {
-    let size = std::fs::metadata(path)
-        .map_err(|_| format!("cannot open {}", path.display()))?
-        .len();
+    let size =
+        std::fs::metadata(path).map_err(|_| format!("cannot open {}", path.display()))?.len();
     if size > maximum_bytes {
         return Err(format!("unexpected file size for {}", path.display()));
     }
@@ -57,13 +56,9 @@ fn contraction_length(points: &[(char, usize, usize)], index: usize) -> usize {
         if length > points.len() - index {
             continue;
         }
-        let matches = candidate
-            .bytes()
-            .enumerate()
-            .skip(1)
-            .all(|(offset, expected)| {
-                points[index + offset].0.to_ascii_lowercase() == char::from(expected)
-            });
+        let matches = candidate.bytes().enumerate().skip(1).all(|(offset, expected)| {
+            points[index + offset].0.to_ascii_lowercase() == char::from(expected)
+        });
         if matches {
             return length;
         }
@@ -74,10 +69,8 @@ fn contraction_length(points: &[(char, usize, usize)], index: usize) -> usize {
 /// `Pretokenize`: NFC, then the Qwen2 pre-tokenizer pattern.
 fn pretokenize(input: &str) -> Result<Vec<String>, String> {
     let text: String = input.nfc().collect();
-    let points: Vec<(char, usize, usize)> = text
-        .char_indices()
-        .map(|(begin, c)| (c, begin, begin + c.len_utf8()))
-        .collect();
+    let points: Vec<(char, usize, usize)> =
+        text.char_indices().map(|(begin, c)| (c, begin, begin + c.len_utf8())).collect();
     let slice = |begin: usize, end: usize| text[points[begin].1..points[end - 1].2].to_owned();
     let mut pieces = Vec::new();
     let mut index = 0;
@@ -182,11 +175,9 @@ impl Tokenizer {
     }
 
     fn load_files(model_root: &Path) -> Result<Self, String> {
-        let vocabulary = json::parse_str(&read_file(
-            &model_root.join("vocab.json"),
-            MAXIMUM_VOCABULARY_BYTES,
-        )?)
-        .map_err(|e| e.message().to_owned())?;
+        let vocabulary =
+            json::parse_str(&read_file(&model_root.join("vocab.json"), MAXIMUM_VOCABULARY_BYTES)?)
+                .map_err(|e| e.message().to_owned())?;
         let tokenizer_config = json::parse_str(&read_file(
             &model_root.join("tokenizer_config.json"),
             MAXIMUM_TOKENIZER_CONFIG_BYTES,
@@ -225,10 +216,7 @@ impl Tokenizer {
             if separator == 0 || separator + 1 == line.len() {
                 return Err("invalid tokenizer merge entry".into());
             }
-            let key = (
-                line[..separator].to_owned(),
-                line[separator + 1..].to_owned(),
-            );
+            let key = (line[..separator].to_owned(), line[separator + 1..].to_owned());
             if merge_ranks.insert(key, rank).is_some() {
                 return Err("duplicate tokenizer merge entry".into());
             }
@@ -277,13 +265,7 @@ impl Tokenizer {
             };
             char::from_u32(code).unwrap_or_default().to_string()
         });
-        Ok(Self {
-            vocab,
-            merge_ranks,
-            added_tokens,
-            added_alternatives,
-            byte_encoder,
-        })
+        Ok(Self { vocab, merge_ranks, added_tokens, added_alternatives, byte_encoder })
     }
 
     pub fn vocabulary_size(&self) -> usize {
@@ -293,10 +275,8 @@ impl Tokenizer {
     /// `ApplyBpe`: repeatedly merges every occurrence of the lowest-ranked
     /// pair, left to right.
     fn apply_bpe(&self, piece: &str, ids: &mut Vec<u32>) -> Result<(), String> {
-        let encoded: String = piece
-            .bytes()
-            .map(|byte| self.byte_encoder[usize::from(byte)].as_str())
-            .collect();
+        let encoded: String =
+            piece.bytes().map(|byte| self.byte_encoder[usize::from(byte)].as_str()).collect();
         let mut symbols: Vec<String> = encoded.chars().map(String::from).collect();
         while symbols.len() > 1 {
             let mut best: Option<(u32, usize)> = None;
@@ -331,10 +311,8 @@ impl Tokenizer {
             symbols = merged;
         }
         for symbol in &symbols {
-            let id = self
-                .vocab
-                .get(symbol)
-                .ok_or("Qwen3-TTS BPE symbol is absent from vocabulary")?;
+            let id =
+                self.vocab.get(symbol).ok_or("Qwen3-TTS BPE symbol is absent from vocabulary")?;
             ids.push(*id);
         }
         Ok(())
@@ -383,9 +361,7 @@ impl Tokenizer {
 
     /// `EncodeAssistantPrompt`.
     pub fn encode_assistant_prompt(&self, text: &str) -> Result<Vec<u32>, String> {
-        self.encode(&format!(
-            "<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
-        ))
+        self.encode(&format!("<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"))
     }
 
     /// `EncodeInstructionPrompt`.
@@ -413,11 +389,7 @@ fn parse_stoul(text: &str) -> Option<u64> {
     }
     let value: u64 = digits.parse().ok()?;
     // `stoul` wraps a negative value; the result then exceeds u32 anyway.
-    Some(if negative {
-        value.wrapping_neg()
-    } else {
-        value
-    })
+    Some(if negative { value.wrapping_neg() } else { value })
 }
 
 #[cfg(test)]

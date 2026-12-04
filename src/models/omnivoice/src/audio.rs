@@ -26,11 +26,7 @@ impl Segment {
             total += value * value;
             squares.push(total);
         }
-        Self {
-            samples,
-            rate,
-            squares,
-        }
+        Self { samples, rate, squares }
     }
 
     /// `len(segment)`: milliseconds, rounded half to even.
@@ -229,9 +225,7 @@ fn to_pcm16(samples: &[f32]) -> Vec<i16> {
 }
 
 fn from_pcm16(pcm: &[i16]) -> Vec<f32> {
-    pcm.iter()
-        .map(|&value| f32::from(value) / 32768.0)
-        .collect()
+    pcm.iter().map(|&value| f32::from(value) / 32768.0).collect()
 }
 
 /// `np.linspace(start, stop, count, dtype=np.float32)[index]`.
@@ -239,11 +233,7 @@ fn linspace(start: f64, stop: f64, count: usize, index: usize) -> f32 {
     if count > 1 && index == count - 1 {
         return stop as f32;
     }
-    let step = if count > 1 {
-        (stop - start) / (count - 1) as f64
-    } else {
-        0.0
-    };
+    let step = if count > 1 { (stop - start) / (count - 1) as f64 } else { 0.0 };
     (index as f64 * step + start) as f32
 }
 
@@ -364,12 +354,7 @@ pub fn remove_silence(
             SEEK_MS,
         );
     }
-    from_pcm16(&trim_edges(
-        pcm,
-        rate,
-        i64::from(leading_ms),
-        i64::from(trailing_ms),
-    ))
+    from_pcm16(&trim_edges(pcm, rate, i64::from(leading_ms), i64::from(trailing_ms)))
 }
 
 /// `omnivoice.utils.audio.fade_and_pad_audio` (`FadeAndPad`; the
@@ -463,10 +448,7 @@ pub fn prepare_reference(
     if mono.is_empty() {
         return Err("reference audio is shorter than one codec frame after silence removal".into());
     }
-    Ok(ReferenceAudio {
-        samples: mono,
-        rms: level,
-    })
+    Ok(ReferenceAudio { samples: mono, rms: level })
 }
 
 /// `_post_process_audio`: removes long silences, matches a quiet

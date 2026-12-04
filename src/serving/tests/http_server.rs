@@ -43,10 +43,7 @@ fn authorization() {
         "/v1/video/generations",
         "/echo",
     ] {
-        expect_status(
-            &secured.send(&format!("POST {path} HTTP/1.1\r\n\r\n"), false),
-            401,
-        );
+        expect_status(&secured.send(&format!("POST {path} HTTP/1.1\r\n\r\n"), false), 401);
     }
     for header in [
         "",
@@ -61,16 +58,11 @@ fn authorization() {
     }
     assert_eq!(secured.backend.calls.load(Ordering::SeqCst), 0);
     expect_status(
-        &secured.send(
-            "GET /v1/models HTTP/1.1\r\naUtHoRiZaTiOn: bEaReR  test-secret\r\n\r\n",
-            false,
-        ),
+        &secured
+            .send("GET /v1/models HTTP/1.1\r\naUtHoRiZaTiOn: bEaReR  test-secret\r\n\r\n", false),
         200,
     );
-    expect_status(
-        &secured.send("OPTIONS /v1/chat/completions HTTP/1.1\r\n\r\n", false),
-        204,
-    );
+    expect_status(&secured.send("OPTIONS /v1/chat/completions HTTP/1.1\r\n\r\n", false), 204);
     let body = r#"{"prompt":"hi","max_tokens":1}"#;
     expect_status(
         &secured.send(
@@ -87,10 +79,7 @@ fn authorization() {
     // As in llama-server, the root and the health probes are public, so
     // llama-swap can preload and probe a server with a key.
     for path in ["/", "/health", "/v1/health", "/healthz"] {
-        expect_status(
-            &secured.send(&format!("GET {path} HTTP/1.1\r\n\r\n"), false),
-            200,
-        );
+        expect_status(&secured.send(&format!("GET {path} HTTP/1.1\r\n\r\n"), false), 200);
     }
     // Anthropic clients send the key as X-Api-Key; Authorization wins when
     // both are present, and either may appear only once.
@@ -100,14 +89,8 @@ fn authorization() {
         ("X-Api-Key: wrong\r\n", 401),
         ("X-Api-Key: Bearer test-secret\r\n", 401),
         ("X-Api-Key: test-secret\r\nX-Api-Key: test-secret\r\n", 401),
-        (
-            "Authorization: Bearer wrong\r\nX-Api-Key: test-secret\r\n",
-            401,
-        ),
-        (
-            "Authorization: Bearer test-secret\r\nX-Api-Key: wrong\r\n",
-            200,
-        ),
+        ("Authorization: Bearer wrong\r\nX-Api-Key: test-secret\r\n", 401),
+        ("Authorization: Bearer test-secret\r\nX-Api-Key: wrong\r\n", 200),
     ] {
         expect_status(
             &secured.send(&format!("GET /v1/models HTTP/1.1\r\n{header}\r\n"), false),
@@ -173,17 +156,11 @@ fn framing_and_metrics() {
         );
     }
     expect_status(&server.send("POST /echo\r\n\r\n", false), 400);
-    expect_status(
-        &server.send("POST /echo HTTP/1.1 extra\r\n\r\n", false),
-        400,
-    );
+    expect_status(&server.send("POST /echo HTTP/1.1 extra\r\n\r\n", false), 400);
     // RFC 9112 2.2: a bare LF ends a line and one empty line before the
     // request line is ignored; the request line needs single spaces and a
     // token method, and field values no control bytes.
-    expect_status(
-        &server.send("GET /health HTTP/1.1\nHost: a\n\n", false),
-        200,
-    );
+    expect_status(&server.send("GET /health HTTP/1.1\nHost: a\n\n", false), 200);
     expect_status(&server.send("\r\nGET /health HTTP/1.1\r\n\r\n", false), 200);
     for request in [
         "GET  /health HTTP/1.1\r\n\r\n",
@@ -197,24 +174,12 @@ fn framing_and_metrics() {
     }
     // At most 100 header fields; more get 431 (RFC 6585 5).
     let fields: String = (0..100).map(|i| format!("X-{i}: v\r\n")).collect();
-    expect_status(
-        &server.send(&format!("GET /health HTTP/1.1\r\n{fields}\r\n"), false),
-        200,
-    );
-    let too_many = server.send(
-        &format!("GET /health HTTP/1.1\r\n{fields}X: v\r\n\r\n"),
-        false,
-    );
+    expect_status(&server.send(&format!("GET /health HTTP/1.1\r\n{fields}\r\n"), false), 200);
+    let too_many = server.send(&format!("GET /health HTTP/1.1\r\n{fields}X: v\r\n\r\n"), false);
     expect_status(&too_many, 431);
     assert!(too_many.contains("request_header_fields_too_large"));
-    expect_status(
-        &server.send("POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nx", true),
-        400,
-    );
-    expect_status(
-        &server.send("POST /echo HTTP/1.1\r\nContent-Length: 8193\r\n\r\n", false),
-        413,
-    );
+    expect_status(&server.send("POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nx", true), 400);
+    expect_status(&server.send("POST /echo HTTP/1.1\r\nContent-Length: 8193\r\n\r\n", false), 413);
     let payload = "x".repeat(5000);
     let echo = server.send(
         &format!(
@@ -228,10 +193,7 @@ fn framing_and_metrics() {
 
     let body = r#"{"prompt":"hi","n_predict":1}"#;
     let response = server.send(
-        &format!(
-            "POST /completion HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        ),
+        &format!("POST /completion HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
         false,
     );
     expect_status(&response, 200);
@@ -291,11 +253,7 @@ fn compatibility_requests() {
     let endpoints = [
         ("/v1/completions", r#"{"prompt":"hi"}"#, "max_tokens"),
         ("/v1/responses", r#"{"input":"hi"}"#, "max_output_tokens"),
-        (
-            "/v1/messages",
-            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
-            "max_tokens",
-        ),
+        ("/v1/messages", r#"{"messages":[{"role":"user","content":"hi"}]}"#, "max_tokens"),
         ("/completion", r#"{"prompt":"hi"}"#, "n_predict"),
     ];
     for (path, input, limit) in endpoints {
@@ -345,16 +303,11 @@ fn compatibility_requests() {
                 );
                 let items = output.find("output").expect("output").items();
                 assert!(
-                    items
-                        .last()
-                        .is_some_and(|item| item.member_str("status", "") == "incomplete"),
+                    items.last().is_some_and(|item| item.member_str("status", "") == "incomplete"),
                     "the limit cuts the last item short"
                 );
                 assert_eq!(
-                    output
-                        .find("incomplete_details")
-                        .expect("details")
-                        .member_str("reason", ""),
+                    output.find("incomplete_details").expect("details").member_str("reason", ""),
                     "max_output_tokens"
                 );
                 let usage = output.find("usage").expect("usage");
@@ -427,10 +380,7 @@ fn compatibility_requests() {
         assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
     }
     let calls = server.backend.calls.load(Ordering::SeqCst);
-    expect_status(
-        &server.post("/v1/completions", r#"{"prompt":["one","two"]}"#),
-        400,
-    );
+    expect_status(&server.post("/v1/completions", r#"{"prompt":["one","two"]}"#), 400);
     expect_status(
         &server.post(
             "/v1/responses",
@@ -441,22 +391,14 @@ fn compatibility_requests() {
         400,
     );
     expect_status(
-        &server.post(
-            "/v1/messages",
-            r#"{"messages":[{"role":"tool","content":"hi"}]}"#,
-        ),
+        &server.post("/v1/messages", r#"{"messages":[{"role":"tool","content":"hi"}]}"#),
         400,
     );
     expect_status(&server.post("/v1/messages", r#"{"messages":[]}"#), 400);
+    expect_status(&server.post("/infill", r#"{"input_prefix":"one","input_suffix":"two"}"#), 501);
     expect_status(
-        &server.post("/infill", r#"{"input_prefix":"one","input_suffix":"two"}"#),
-        501,
-    );
-    expect_status(
-        &server.post(
-            "/v1/messages/count_tokens",
-            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
-        ),
+        &server
+            .post("/v1/messages/count_tokens", r#"{"messages":[{"role":"user","content":"hi"}]}"#),
         501,
     );
     assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
@@ -510,10 +452,7 @@ fn compatibility_requests() {
             {"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"low"}]}]}"#,
     ));
     let chat = server.backend.last_call().chat;
-    assert_eq!(
-        chat.messages.last().expect("message").images[0].detail,
-        ImageDetail::Low
-    );
+    assert_eq!(chat.messages.last().expect("message").images[0].detail, ImageDetail::Low);
     // Responses input_image.detail reaches the tool result's image part.
     let response = server.post(
         "/v1/responses",
@@ -527,10 +466,7 @@ fn compatibility_requests() {
     expect_status(&response, 200);
     let messages = server.backend.last_call().chat.messages;
     let images = &messages.last().expect("tool result").images;
-    assert!(
-        images.len() == 1 && images[0].detail == ImageDetail::Low,
-        "{messages:?}"
-    );
+    assert!(images.len() == 1 && images[0].detail == ImageDetail::Low, "{messages:?}");
 
     let response = response_body(&server.post(
         "/v1/responses",
@@ -552,10 +488,7 @@ fn compatibility_requests() {
             "max_tokens":2}"#,
     ));
     assert_eq!(anthropic.member_str("stop_reason", ""), "end_turn");
-    assert_eq!(
-        server.backend.last_call().chat.messages[0].content,
-        "Be concise."
-    );
+    assert_eq!(server.backend.last_call().chat.messages[0].content, "Be concise.");
 }
 
 /// The reasoning item `target` gives `text`: upstream's summary alone, or one
@@ -573,10 +506,7 @@ fn assert_reasoning_item(item: &json::Value, target: ResponsesReasoningTarget, t
     } else {
         assert!(summary.is_empty(), "{target:?}");
         assert_eq!(item.member_str("encrypted_content", "x"), "");
-        (
-            item.find("content").expect("content").items(),
-            "reasoning_text",
-        )
+        (item.find("content").expect("content").items(), "reasoning_text")
     };
     assert_eq!(parts.len(), 1, "{target:?}");
     assert_eq!(parts[0].member_str("type", ""), kind);
@@ -596,18 +526,12 @@ fn compatibility_reasoning() {
     let anthropic = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
     let responses = r#"{"input":"hi"}"#;
     let kinds = |items: &[json::Value]| -> Vec<String> {
-        items
-            .iter()
-            .map(|item| item.member_str("type", ""))
-            .collect()
+        items.iter().map(|item| item.member_str("type", "")).collect()
     };
 
     // A template that opens the reasoning block, and one the model opens.
     for (initial, output) in [
-        (
-            InitialOutputState::Reasoning,
-            &b"plan\n</think>\n\nanswer"[..],
-        ),
+        (InitialOutputState::Reasoning, &b"plan\n</think>\n\nanswer"[..]),
         (InitialOutputState::Auto, &b"<think>plan</think>answer"[..]),
     ] {
         server.backend.set_initial_output_state(initial);
@@ -625,33 +549,19 @@ fn compatibility_reasoning() {
         let text = &output[1].find("content").expect("content").items()[0];
         assert_eq!(text.member_str("text", ""), "answer");
         // Fields the OpenAI SDK's strict validation requires.
-        assert!(
-            output
-                .iter()
-                .all(|item| item.member_str("status", "") == "completed")
-        );
+        assert!(output.iter().all(|item| item.member_str("status", "") == "completed"));
         assert!(text.find("annotations").is_some_and(|a| a.is_empty()));
         let created = response.member_size("created_at", 0);
         assert!(created > 0 && response.member_size("completed_at", 0) >= created);
     }
     // A limit inside the reasoning leaves no answer block or message.
-    server
-        .backend
-        .set_initial_output_state(InitialOutputState::Reasoning);
+    server.backend.set_initial_output_state(InitialOutputState::Reasoning);
     server.backend.set_output(b"still thinking".to_vec());
     let message = response_body(&server.post("/v1/messages", anthropic));
-    assert_eq!(
-        kinds(message.find("content").expect("content").items()),
-        ["thinking"]
-    );
+    assert_eq!(kinds(message.find("content").expect("content").items()), ["thinking"]);
     let response = response_body(&server.post("/v1/responses", responses));
-    assert_eq!(
-        kinds(response.find("output").expect("output").items()),
-        ["reasoning"]
-    );
-    server
-        .backend
-        .set_initial_output_state(InitialOutputState::Auto);
+    assert_eq!(kinds(response.find("output").expect("output").items()), ["reasoning"]);
+    server.backend.set_initial_output_state(InitialOutputState::Auto);
     server.backend.set_output(b"ok".to_vec());
 
     let reasoning_of = |path: &str, body: &str| {
@@ -673,12 +583,7 @@ fn compatibility_reasoning() {
             Some(true),
             None,
         ),
-        (
-            "/v1/messages",
-            format!(r#"{{{messages},"thinking":{{"type":"adaptive"}}}}"#),
-            None,
-            None,
-        ),
+        ("/v1/messages", format!(r#"{{{messages},"thinking":{{"type":"adaptive"}}}}"#), None, None),
         // The fields Claude Code sends: adaptive keeps the server's default
         // and the effort applies while thinking is on.
         (
@@ -730,11 +635,7 @@ fn compatibility_reasoning() {
     ];
     for (path, body, enabled, effort) in cases {
         let reasoning = reasoning_of(path, &body);
-        assert_eq!(
-            (reasoning.enabled, reasoning.effort),
-            (enabled, effort),
-            "{body}"
-        );
+        assert_eq!((reasoning.enabled, reasoning.effort), (enabled, effort), "{body}");
     }
     assert_eq!(
         reasoning_of(
@@ -748,10 +649,7 @@ fn compatibility_reasoning() {
     let calls = server.backend.calls.load(Ordering::SeqCst);
     for (path, body) in [
         ("/v1/messages", format!(r#"{{{messages},"thinking":true}}"#)),
-        (
-            "/v1/messages",
-            format!(r#"{{{messages},"thinking":{{"type":"on"}}}}"#),
-        ),
+        ("/v1/messages", format!(r#"{{{messages},"thinking":{{"type":"on"}}}}"#)),
         (
             "/v1/messages",
             format!(r#"{{{messages},"thinking":{{"type":"enabled","budget_tokens":0}}}}"#),
@@ -767,30 +665,15 @@ fn compatibility_reasoning() {
                     "chat_template_kwargs":{{"enable_thinking":false}}}}"#
             ),
         ),
-        (
-            "/v1/messages",
-            format!(r#"{{{messages},"reasoning":{{"effort":"low"}}}}"#),
-        ),
-        (
-            "/v1/messages",
-            format!(r#"{{{messages},"reasoning_effort":"low"}}"#),
-        ),
+        ("/v1/messages", format!(r#"{{{messages},"reasoning":{{"effort":"low"}}}}"#)),
+        ("/v1/messages", format!(r#"{{{messages},"reasoning_effort":"low"}}"#)),
         (
             "/v1/messages",
             format!(r#"{{{messages},"thinking":{{"type":"adaptive","display":"full"}}}}"#),
         ),
-        (
-            "/v1/messages",
-            format!(r#"{{{messages},"output_config":{{"effort":"adaptive"}}}}"#),
-        ),
-        (
-            "/v1/messages",
-            format!(r#"{{{messages},"output_config":{{"effort":"minimal"}}}}"#),
-        ),
-        (
-            "/v1/messages",
-            format!(r#"{{{messages},"output_config":"high"}}"#),
-        ),
+        ("/v1/messages", format!(r#"{{{messages},"output_config":{{"effort":"adaptive"}}}}"#)),
+        ("/v1/messages", format!(r#"{{{messages},"output_config":{{"effort":"minimal"}}}}"#)),
+        ("/v1/messages", format!(r#"{{{messages},"output_config":"high"}}"#)),
         (
             "/v1/messages",
             format!(r#"{{{messages},"output_config":{{"format":{{"type":"json_schema"}}}}}}"#),
@@ -805,26 +688,14 @@ fn compatibility_reasoning() {
             "/v1/messages",
             r#"{"messages":[{"role":"assistant","content":[{"type":"thinking"}]}]}"#.to_owned(),
         ),
-        (
-            "/v1/responses",
-            r#"{"input":"hi","reasoning":"low"}"#.to_owned(),
-        ),
-        (
-            "/v1/responses",
-            r#"{"input":"hi","reasoning":{"effort":"bogus"}}"#.to_owned(),
-        ),
-        (
-            "/v1/responses",
-            r#"{"input":"hi","reasoning":{"effort":1}}"#.to_owned(),
-        ),
+        ("/v1/responses", r#"{"input":"hi","reasoning":"low"}"#.to_owned()),
+        ("/v1/responses", r#"{"input":"hi","reasoning":{"effort":"bogus"}}"#.to_owned()),
+        ("/v1/responses", r#"{"input":"hi","reasoning":{"effort":1}}"#.to_owned()),
         (
             "/v1/responses",
             r#"{"input":"hi","reasoning":{"effort":"low","verbosity":"high"}}"#.to_owned(),
         ),
-        (
-            "/v1/responses",
-            r#"{"input":"hi","thinking":{"type":"enabled"}}"#.to_owned(),
-        ),
+        ("/v1/responses", r#"{"input":"hi","thinking":{"type":"enabled"}}"#.to_owned()),
         (
             "/v1/responses",
             r#"{"input":"hi","chat_template_kwargs":{"enable_thinking":"no"}}"#.to_owned(),
@@ -852,10 +723,7 @@ fn compatibility_reasoning() {
     ));
     let history = server.backend.last_call().chat.messages;
     assert_eq!(history.len(), 3);
-    assert_eq!(
-        (history[1].thought.as_str(), history[1].content.as_str()),
-        ("plan", "answer")
-    );
+    assert_eq!((history[1].thought.as_str(), history[1].content.as_str()), ("plan", "answer"));
     // Gufo restores the summary it emits, and refuses encrypted reasoning
     // and reasoning content its target does not write.
     response_body(&server.post(
@@ -867,10 +735,7 @@ fn compatibility_reasoning() {
             {"role":"user","content":"more"}]}"#,
     ));
     let history = server.backend.last_call().chat.messages;
-    assert_eq!(
-        (history[1].thought.as_str(), history[1].content.as_str()),
-        ("brief", "reply")
-    );
+    assert_eq!((history[1].thought.as_str(), history[1].content.as_str()), ("brief", "reply"));
     let replay = r#"{"input":[{"role":"user","content":"hi"},
         {"type":"reasoning","id":"rs_1","summary":[],
          "content":[{"type":"reasoning_text","text":"plan"}]},
@@ -920,10 +785,8 @@ fn compatibility_reasoning() {
     });
     expect_status(&llama.post("/v1/responses", replay), 200);
     let history = llama.backend.last_call().chat.messages;
-    let turns: Vec<(ChatRole, &str, &str)> = history
-        .iter()
-        .map(|m| (m.role, m.thought.as_str(), m.content.as_str()))
-        .collect();
+    let turns: Vec<(ChatRole, &str, &str)> =
+        history.iter().map(|m| (m.role, m.thought.as_str(), m.content.as_str())).collect();
     assert_eq!(
         turns,
         [
@@ -935,10 +798,7 @@ fn compatibility_reasoning() {
         ]
     );
     expect_status(
-        &llama.post(
-            "/v1/responses",
-            r#"{"input":"hi","reasoning":{"summary":"long"}}"#,
-        ),
+        &llama.post("/v1/responses", r#"{"input":"hi","reasoning":{"summary":"long"}}"#),
         400,
     );
     expect_status(
@@ -950,10 +810,7 @@ fn compatibility_reasoning() {
     );
     // Gufo accepts any summary request: local reasoning is always returned.
     expect_status(
-        &server.post(
-            "/v1/responses",
-            r#"{"input":"hi","reasoning":{"summary":"long"}}"#,
-        ),
+        &server.post("/v1/responses", r#"{"input":"hi","reasoning":{"summary":"long"}}"#),
         200,
     );
 }
@@ -975,14 +832,8 @@ fn responses_system_items_keep_their_turns() {
               {"type":"input_text","text":"Compacted state"}]},
             {"role":"user","content":"second"}]}"#,
     ));
-    let turns: Vec<(ChatRole, String)> = server
-        .backend
-        .last_call()
-        .chat
-        .messages
-        .into_iter()
-        .map(|m| (m.role, m.content))
-        .collect();
+    let turns: Vec<(ChatRole, String)> =
+        server.backend.last_call().chat.messages.into_iter().map(|m| (m.role, m.content)).collect();
     assert_eq!(
         turns,
         [
@@ -1004,19 +855,14 @@ fn responses_system_items_keep_their_turns() {
     for position in [2, 3] {
         let mut input: Vec<&str> = items.to_vec();
         input.insert(position, developer);
-        response_body(&server.post(
-            "/v1/responses",
-            &format!(r#"{{"input":[{}]}}"#, input.join(",")),
-        ));
+        response_body(
+            &server.post("/v1/responses", &format!(r#"{{"input":[{}]}}"#, input.join(","))),
+        );
         let grouped = server.backend.last_call().chat.messages;
         assert_eq!(grouped.len(), 4, "{position}: {grouped:?}");
         assert_eq!(grouped[0].role, ChatRole::User);
         assert_eq!(
-            (
-                grouped[1].role,
-                grouped[1].content.as_str(),
-                grouped[1].thought.as_str()
-            ),
+            (grouped[1].role, grouped[1].content.as_str(), grouped[1].thought.as_str()),
             (ChatRole::Assistant, "", "I will inspect.")
         );
         assert_eq!(grouped[1].tool_calls.len(), 1);
@@ -1026,11 +872,7 @@ fn responses_system_items_keep_their_turns() {
             (ChatRole::Developer, "Follow policy.")
         );
         assert_eq!(
-            (
-                grouped[3].role,
-                grouped[3].tool_call_id.as_str(),
-                grouped[3].content.as_str()
-            ),
+            (grouped[3].role, grouped[3].tool_call_id.as_str(), grouped[3].content.as_str()),
             (ChatRole::Tool, "call_1", "OK")
         );
     }
@@ -1043,23 +885,9 @@ fn responses_system_items_keep_their_turns() {
             {"role":"developer","content":"compacted state"},
             {"role":"user","content":"second"}]}"#,
     ));
-    let roles: Vec<ChatRole> = server
-        .backend
-        .last_call()
-        .chat
-        .messages
-        .iter()
-        .map(|m| m.role)
-        .collect();
-    assert_eq!(
-        roles,
-        [
-            ChatRole::User,
-            ChatRole::Assistant,
-            ChatRole::Developer,
-            ChatRole::User
-        ]
-    );
+    let roles: Vec<ChatRole> =
+        server.backend.last_call().chat.messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [ChatRole::User, ChatRole::Assistant, ChatRole::Developer, ChatRole::User]);
 }
 
 /// Standard Responses fields with no native effect are accepted: hosted tool
@@ -1071,14 +899,7 @@ fn responses_client_compat_tolerances() {
     let server = RunningServer::new(HttpServerOptions::default());
     let post = |body: &str| server.post("/v1/responses", body);
     let tool_names = || -> Vec<String> {
-        server
-            .backend
-            .last_call()
-            .chat
-            .tools
-            .into_iter()
-            .map(|t| t.name)
-            .collect()
+        server.backend.last_call().chat.tools.into_iter().map(|t| t.name).collect()
     };
     expect_status(
         &post(
@@ -1115,10 +936,7 @@ fn responses_client_compat_tolerances() {
         r#"{"input":"hi","text":{"bogus":1}}"#,
     ] {
         let response = post(rejected);
-        assert!(
-            response.starts_with("HTTP/1.1 400"),
-            "{rejected}\n{response}"
-        );
+        assert!(response.starts_with("HTTP/1.1 400"), "{rejected}\n{response}");
     }
     // Gufo #820: no fixed function count. Claude Code with MCP servers sends
     // more than 128 tools; the request body size bounds the count.
@@ -1131,23 +949,11 @@ fn responses_client_compat_tolerances() {
     );
     let outside = r#"{"type":"function","name":"outside"}"#;
     for tools in [format!("{outside},{nested}"), format!("{nested},{outside}")] {
-        expect_status(
-            &post(&format!(r#"{{"input":"hi","tools":[{tools}]}}"#)),
-            200,
-        );
-        assert_eq!(
-            tool_names().len(),
-            129,
-            "Both orderings accept a 129th function"
-        );
+        expect_status(&post(&format!(r#"{{"input":"hi","tools":[{tools}]}}"#)), 200);
+        assert_eq!(tool_names().len(), 129, "Both orderings accept a 129th function");
     }
     let duplicate = r#"{"type":"function","name":"f127"}"#;
-    expect_status(
-        &post(&format!(
-            r#"{{"input":"hi","tools":[{nested},{duplicate}]}}"#
-        )),
-        400,
-    );
+    expect_status(&post(&format!(r#"{{"input":"hi","tools":[{nested},{duplicate}]}}"#)), 400);
     // The Messages tools of Claude Code with MCP servers (Gufo #820).
     let tools = (0..200)
         .map(|i| {
@@ -1173,14 +979,8 @@ fn responses_client_compat_tolerances() {
     );
     // reasoning.summary is ignored while effort applies; text.verbosity is
     // ignored while text.format applies.
-    expect_status(
-        &post(r#"{"input":"hi","reasoning":{"effort":"low","summary":"auto"}}"#),
-        200,
-    );
-    assert_eq!(
-        server.backend.last_call().chat.reasoning.effort,
-        Some(ReasoningEffort::Low)
-    );
+    expect_status(&post(r#"{"input":"hi","reasoning":{"effort":"low","summary":"auto"}}"#), 200);
+    assert_eq!(server.backend.last_call().chat.reasoning.effort, Some(ReasoningEffort::Low));
     expect_status(&post(r#"{"input":"hi","text":{"verbosity":"low"}}"#), 200);
     assert!(server.backend.last_call().chat.response_format.is_none());
     expect_status(
@@ -1217,12 +1017,8 @@ fn responses_client_compat_tolerances() {
     let call = server.backend.last_call();
     assert_eq!(tool_names(), ["exec_command", "close_agent"]);
     assert_eq!(call.chat.reasoning.effort, Some(ReasoningEffort::Medium));
-    let turns: Vec<(ChatRole, String)> = call
-        .chat
-        .messages
-        .into_iter()
-        .map(|m| (m.role, m.content))
-        .collect();
+    let turns: Vec<(ChatRole, String)> =
+        call.chat.messages.into_iter().map(|m| (m.role, m.content)).collect();
     assert_eq!(
         turns,
         [
@@ -1279,14 +1075,8 @@ fn responses_take_more_than_sixteen_images() {
     let message = r#"{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AQID"}]}"#;
     let body = format!(r#"{{"input":[{}]}}"#, vec![message; 17].join(","));
     expect_status(&server.post("/v1/responses", &body), 200);
-    let images: usize = server
-        .backend
-        .last_call()
-        .chat
-        .messages
-        .iter()
-        .map(|m| m.images.len())
-        .sum();
+    let images: usize =
+        server.backend.last_call().chat.messages.iter().map(|m| m.images.len()).sum();
     assert_eq!(images, 17);
 }
 
@@ -1298,10 +1088,7 @@ fn compatibility_sampling_presets() {
         ("/v1/completions", r#"{"prompt":"hi"}"#),
         ("/completion", r#"{"prompt":"hi"}"#),
         ("/v1/responses", r#"{"input":"hi"}"#),
-        (
-            "/v1/messages",
-            r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":8}"#,
-        ),
+        ("/v1/messages", r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":8}"#),
     ] {
         {
             let mut defaults = server.backend.defaults.lock().unwrap();
@@ -1362,29 +1149,18 @@ fn response_sampling_defaults() {
                 r#"{"input":"hello","max_output_tokens":1,"temperature":null,"top_p":null,"presence_penalty":null,"reasoning":{}}"#,
             )
             .expect("json");
-            body.member_mut("reasoning")
-                .set("effort", json::parse_str(effort).expect("json"));
-            let thinking = if effort == "null" {
-                server_thinking
-            } else {
-                effort != "\"none\""
-            };
+            body.member_mut("reasoning").set("effort", json::parse_str(effort).expect("json"));
+            let thinking = if effort == "null" { server_thinking } else { effort != "\"none\"" };
             {
                 let mut defaults = server.backend.defaults.lock().unwrap();
                 defaults.sampling = Default::default();
                 defaults.supplied = SamplingOverrides::default();
             }
-            expect_status(
-                &server.post("/v1/responses", &body.dump().expect("dump")),
-                200,
-            );
+            expect_status(&server.post("/v1/responses", &body.dump().expect("dump")), 200);
             let call = server.backend.last_call();
             assert_eq!(call.chat.reasoning.enabled, Some(thinking), "{effort}");
-            let (temperature, top_p, presence) = if thinking {
-                (1.0, 0.95, 0.0)
-            } else {
-                (0.7, 0.8, 1.5)
-            };
+            let (temperature, top_p, presence) =
+                if thinking { (1.0, 0.95, 0.0) } else { (0.7, 0.8, 1.5) };
             assert!(
                 call.sampling.temperature == temperature
                     && call.sampling.top_p == top_p
@@ -1404,10 +1180,7 @@ fn response_sampling_defaults() {
                     ..SamplingOverrides::default()
                 };
             }
-            expect_status(
-                &server.post("/v1/responses", &body.dump().expect("dump")),
-                200,
-            );
+            expect_status(&server.post("/v1/responses", &body.dump().expect("dump")), 200);
             let call = server.backend.last_call();
             assert!(
                 call.sampling.temperature == 0.25
@@ -1418,10 +1191,7 @@ fn response_sampling_defaults() {
             body.set("temperature", 0);
             body.set("presence_penalty", 0);
             body.set("top_k", 3);
-            expect_status(
-                &server.post("/v1/responses", &body.dump().expect("dump")),
-                200,
-            );
+            expect_status(&server.post("/v1/responses", &body.dump().expect("dump")), 200);
             let call = server.backend.last_call();
             assert!(
                 call.sampling.temperature == 0.0
@@ -1432,33 +1202,21 @@ fn response_sampling_defaults() {
     }
     // Responses keep the request-owned cache control of Chat Completions.
     let mut body = json::parse_str(r#"{"input":"hello","max_output_tokens":1}"#).expect("json");
-    expect_status(
-        &server.post("/v1/responses", &body.dump().expect("dump")),
-        200,
-    );
+    expect_status(&server.post("/v1/responses", &body.dump().expect("dump")), 200);
     assert!(server.backend.last_call().chat.cache_prompt);
     for cache in [false, true] {
         body.set("cache_prompt", cache);
-        expect_status(
-            &server.post("/v1/responses", &body.dump().expect("dump")),
-            200,
-        );
+        expect_status(&server.post("/v1/responses", &body.dump().expect("dump")), 200);
         assert_eq!(server.backend.last_call().chat.cache_prompt, cache);
     }
     // As in llama-server, null keeps the default.
     body.set("cache_prompt", json::Value::Null);
-    expect_status(
-        &server.post("/v1/responses", &body.dump().expect("dump")),
-        200,
-    );
+    expect_status(&server.post("/v1/responses", &body.dump().expect("dump")), 200);
     assert!(server.backend.last_call().chat.cache_prompt);
     for invalid in ["0", "\"false\""] {
         body.set("cache_prompt", json::parse_str(invalid).expect("json"));
         let calls = server.backend.calls.load(Ordering::SeqCst);
-        expect_status(
-            &server.post("/v1/responses", &body.dump().expect("dump")),
-            400,
-        );
+        expect_status(&server.post("/v1/responses", &body.dump().expect("dump")), 400);
         assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
     }
     body.set("cache_prompt", json::Value::Null);
@@ -1481,10 +1239,7 @@ fn response_sampling_defaults() {
         let calls = server.backend.calls.load(Ordering::SeqCst);
         let rejected = post(&body);
         expect_status(&rejected, 400);
-        assert!(
-            rejected.contains("'cache_persist' must be a boolean"),
-            "{rejected}"
-        );
+        assert!(rejected.contains("'cache_persist' must be a boolean"), "{rejected}");
         assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
     }
 }
@@ -1510,29 +1265,13 @@ fn served_model_names() {
     // Path, the request fields besides `model`, and whether the response
     // names the model.
     let endpoints = [
-        (
-            "/v1/chat/completions",
-            r#""messages":[{"role":"user","content":"hi"}]"#,
-            true,
-        ),
+        ("/v1/chat/completions", r#""messages":[{"role":"user","content":"hi"}]"#, true),
         ("/v1/completions", r#""prompt":"hi""#, true),
         ("/v1/responses", r#""input":"hi""#, true),
-        (
-            "/v1/messages",
-            r#""messages":[{"role":"user","content":"hi"}]"#,
-            true,
-        ),
-        (
-            "/v1/messages/count_tokens",
-            r#""messages":[{"role":"user","content":"hi"}]"#,
-            false,
-        ),
+        ("/v1/messages", r#""messages":[{"role":"user","content":"hi"}]"#, true),
+        ("/v1/messages/count_tokens", r#""messages":[{"role":"user","content":"hi"}]"#, false),
         ("/completion", r#""prompt":"hi""#, false),
-        (
-            "/apply-template",
-            r#""messages":[{"role":"user","content":"hi"}]"#,
-            false,
-        ),
+        ("/apply-template", r#""messages":[{"role":"user","content":"hi"}]"#, false),
     ];
     *server.backend.chat_token_count.lock().expect("count") = Some(1);
     *server.backend.rendered_prompt.lock().expect("prompt") = Some("p".into());
@@ -1540,10 +1279,7 @@ fn served_model_names() {
         server.post(path, &format!(r#"{{"model":"{model}",{fields}}}"#))
     };
     let model_of = |response: &str| {
-        json::parse_str(body_of(response))
-            .expect("json")
-            .member_str("model", "")
-            .to_owned()
+        json::parse_str(body_of(response)).expect("json").member_str("model", "").to_owned()
     };
     // One name serves as before: it alone is listed and accepted.
     assert_eq!(listed(), ["test"]);
@@ -1570,10 +1306,7 @@ fn served_model_names() {
         assert!(unknown.contains("model_not_found"), "{path}");
     }
     // Streamed events carry the additional name the request selected.
-    let streamed = server.post(
-        "/v1/responses",
-        r#"{"model":"books","input":"hi","stream":true}"#,
-    );
+    let streamed = server.post("/v1/responses", r#"{"model":"books","input":"hi","stream":true}"#);
     expect_status(&streamed, 200);
     assert!(
         streamed.contains("text/event-stream")
@@ -1581,10 +1314,7 @@ fn served_model_names() {
             && !streamed.contains(r#""model":"test""#)
     );
     // Without a model field the primary name answers.
-    assert_eq!(
-        model_of(&server.post("/v1/responses", r#"{"input":"hi"}"#)),
-        "test"
-    );
+    assert_eq!(model_of(&server.post("/v1/responses", r#"{"input":"hi"}"#)), "test");
 }
 
 /// llama-server's `/apply-template` (`TestApplyTemplate`).
@@ -1613,12 +1343,7 @@ fn apply_template() {
     let body = json::parse_str(body_of(&response)).expect("json");
     assert_eq!(body.member_str("prompt", ""), "<rendered>");
     assert!(body.find("model").is_none());
-    let rendered = server
-        .backend
-        .rendered_chat
-        .lock()
-        .expect("rendered")
-        .clone();
+    let rendered = server.backend.rendered_chat.lock().expect("rendered").clone();
     assert!(rendered.messages.len() == 2 && rendered.tools.len() == 1);
     // A request that sets no reasoning renders at the server's defaults,
     // which is what makes them observable; a request's own effort wins.
@@ -1634,13 +1359,7 @@ fn apply_template() {
         200,
     );
     assert_eq!(
-        server
-            .backend
-            .rendered_chat
-            .lock()
-            .expect("rendered")
-            .reasoning
-            .effort,
+        server.backend.rendered_chat.lock().expect("rendered").reasoning.effort,
         Some(ReasoningEffort::Low)
     );
 
@@ -1687,10 +1406,7 @@ fn llama_tokenize() {
     let response = server.post("/tokenize", r#"{"content":"<|im_start|>user hi"}"#);
     expect_status(&response, 200);
     assert_eq!(body_of(&response), r#"{"tokens":[151644,872,7]}"#);
-    assert_eq!(
-        *server.backend.tokenized_text.lock().expect("text"),
-        "<|im_start|>user hi"
-    );
+    assert_eq!(*server.backend.tokenized_text.lock().expect("text"), "<|im_start|>user hi");
     // llama-server's defaults are accepted when sent; other values change
     // the tokens and are refused rather than ignored.
     expect_status(
@@ -1716,10 +1432,7 @@ fn llama_tokenize() {
     *server.backend.token_ids.lock().expect("ids") = Some(vec![7, 255]);
     let pieces = server.post("/tokenize", r#"{"content":"x","with_pieces":true}"#);
     expect_status(&pieces, 200);
-    assert_eq!(
-        body_of(&pieces),
-        r#"{"tokens":[{"id":7,"piece":"<7>"},{"id":255,"piece":[255]}]}"#
-    );
+    assert_eq!(body_of(&pieces), r#"{"tokens":[{"id":7,"piece":"<7>"},{"id":255,"piece":[255]}]}"#);
     // Empty content is no tokens, as in llama-server.
     *server.backend.token_ids.lock().expect("ids") = Some(Vec::new());
     let empty = server.post("/tokenize", r#"{"content":""}"#);
@@ -1755,11 +1468,7 @@ fn openai_input_tokens() {
     let server = RunningServer::new(HttpServerOptions::default());
     let parse = |response: &str| json::parse_str(body_of(response)).expect("json");
     let error_code = |response: &str| {
-        parse(response)
-            .find("error")
-            .expect("error")
-            .member_str("code", "")
-            .to_string()
+        parse(response).find("error").expect("error").member_str("code", "").to_string()
     };
     let slots = || body_of(&server.send("GET /slots HTTP/1.1\r\n\r\n", false)).to_string();
     let endpoints = [
@@ -1769,11 +1478,7 @@ fn openai_input_tokens() {
                 {"role":"user","content":"café 東京"}]}"#,
             "messages",
         ),
-        (
-            "/v1/responses",
-            r#"{"model":"test","instructions":"sys","input":"café 東京"}"#,
-            "input",
-        ),
+        ("/v1/responses", r#"{"model":"test","instructions":"sys","input":"café 東京"}"#, "input"),
     ];
     *server.backend.reasoning.lock().expect("reasoning") = ReasoningOptions {
         enabled: Some(true),
@@ -1794,11 +1499,7 @@ fn openai_input_tokens() {
         // context.
         *server.backend.chat_token_count.lock().expect("count") = Some(65537);
         let slots_before = slots();
-        for stream in [
-            json::Value::Null,
-            json::Value::Bool(false),
-            json::Value::Bool(true),
-        ] {
+        for stream in [json::Value::Null, json::Value::Bool(false), json::Value::Bool(true)] {
             body.set("stream", stream);
             let response = server.post(&path, &body.dump().expect("dump"));
             expect_status(&response, 200);
@@ -1844,19 +1545,12 @@ fn openai_input_tokens() {
         invalid.set("model", json::Value::from("not-loaded"));
         expect_status(&server.post(&path, &invalid.dump().expect("dump")), 404);
         for failure in [1, 2] {
-            server
-                .backend
-                .count_failure
-                .store(failure, Ordering::SeqCst);
+            server.backend.count_failure.store(failure, Ordering::SeqCst);
             let rejected = server.post(&path, &body.dump().expect("dump"));
             expect_status(&rejected, 400);
             assert_eq!(
                 error_code(&rejected),
-                if failure == 1 {
-                    "invalid_prompt"
-                } else {
-                    "context_length_exceeded"
-                }
+                if failure == 1 { "invalid_prompt" } else { "context_length_exceeded" }
             );
         }
         server.backend.count_failure.store(0, Ordering::SeqCst);
@@ -1968,12 +1662,7 @@ fn raw_completion_streaming() {
     assert_eq!(content.member_str("object", ""), "text_completion");
     assert_eq!(choice(content).len(), 1);
     assert_eq!(choice(content)[0].member_str("text", ""), "ok");
-    assert!(
-        choice(content)[0]
-            .find("finish_reason")
-            .expect("finish")
-            .is_null()
-    );
+    assert!(choice(content)[0].find("finish_reason").expect("finish").is_null());
     assert!(content.find("usage").is_none());
     let terminal = &events[1];
     assert!(choice(terminal)[0].member_str("text", "x").is_empty());
@@ -1981,20 +1670,8 @@ fn raw_completion_streaming() {
     assert!(terminal.find("usage").is_none());
     let usage = &events[2];
     assert!(choice(usage).is_empty());
-    assert_eq!(
-        usage
-            .find("usage")
-            .expect("usage")
-            .member_size("completion_tokens", 0),
-        1
-    );
-    assert_eq!(
-        usage
-            .find("usage")
-            .expect("usage")
-            .member_size("cached_tokens", 0),
-        8
-    );
+    assert_eq!(usage.find("usage").expect("usage").member_size("completion_tokens", 0), 1);
+    assert_eq!(usage.find("usage").expect("usage").member_size("cached_tokens", 0), 8);
     assert!(response.contains("data: [DONE]\n\n"));
     assert!(server.backend.last_ignore_eos.load(Ordering::SeqCst));
     assert_eq!(server.backend.last_call().max_tokens, 256);
@@ -2009,11 +1686,7 @@ fn raw_completion_streaming() {
     // is a terminal SSE error. The failure's own message reaches the client.
     for failure in [1, 5, 6] {
         server.backend.failure.store(failure, Ordering::SeqCst);
-        let message = if failure == 5 {
-            "generation failed"
-        } else {
-            "context exceeded"
-        };
+        let message = if failure == 5 { "generation failed" } else { "context exceeded" };
         for (path, body) in [
             (
                 "/v1/completions",
@@ -2032,10 +1705,7 @@ fn raw_completion_streaming() {
                 "{path} {failure}: {failed}"
             );
             if failure != 6 {
-                assert!(
-                    failed.contains("Content-Type: application/json"),
-                    "{failed}"
-                );
+                assert!(failed.contains("Content-Type: application/json"), "{failed}");
                 assert!(!failed.contains("data: "), "{failed}");
                 assert!(failed.contains("\"code\":\"server_exception\""), "{failed}");
                 continue;
@@ -2099,11 +1769,8 @@ fn compatibility_stop_sequences() {
         let response = server.post(path, body);
         expect_status(&response, 200);
         let call = server.backend.last_call();
-        let sequences = if path == "/v1/messages" {
-            call.chat.stop_sequences
-        } else {
-            call.stop_sequences
-        };
+        let sequences =
+            if path == "/v1/messages" { call.chat.stop_sequences } else { call.stop_sequences };
         assert_eq!(sequences, ["END"], "{path}");
         let output = json::parse_str(body_of(&response)).expect("json");
         match path {
@@ -2131,24 +1798,15 @@ fn compatibility_stop_sequences() {
     for stop in ["null", "\"END\"", "[null]", "[\"\"]", "true"] {
         expect_status(&server.post("/v1/messages", &messages(stop, 32)), 400);
     }
-    expect_status(
-        &server.post("/v1/responses", r#"{"input":"hi","stop":"END"}"#),
-        400,
-    );
+    expect_status(&server.post("/v1/responses", r#"{"input":"hi","stop":"END"}"#), 400);
     let many: Vec<String> = (0..65).map(|i| format!("\"{i}\"")).collect();
     expect_status(
-        &server.post(
-            "/v1/messages",
-            &messages(&format!("[{}]", many.join(",")), 32),
-        ),
+        &server.post("/v1/messages", &messages(&format!("[{}]", many.join(",")), 32)),
         400,
     );
     let long = format!("\"{}\"", "x".repeat(4096));
     let long = vec![long; 5].join(",");
-    expect_status(
-        &server.post("/v1/messages", &messages(&format!("[{long}]"), 32)),
-        400,
-    );
+    expect_status(&server.post("/v1/messages", &messages(&format!("[{long}]"), 32)), 400);
     assert_eq!(server.backend.calls.load(Ordering::SeqCst), before);
     server.backend.forced_stop_sequence.lock().unwrap().clear();
     for limit in [1, 32] {
@@ -2176,17 +1834,10 @@ fn compatibility_thinking_defaults() {
         *server.backend.reasoning.lock().unwrap() = defaults;
         for (path, body) in [
             ("/v1/responses", r#"{"input":"hello"}"#),
-            (
-                "/v1/messages",
-                r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":32}"#,
-            ),
+            ("/v1/messages", r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":32}"#),
         ] {
             expect_status(&server.post(path, body), 200);
-            assert_eq!(
-                server.backend.last_call().chat.reasoning,
-                defaults,
-                "{path}"
-            );
+            assert_eq!(server.backend.last_call().chat.reasoning, defaults, "{path}");
         }
     }
 }
@@ -2236,11 +1887,7 @@ fn listen_addresses() {
             "GET",
             "/peer",
             Arc::new(|request, _| {
-                Ok(HttpResponse::new(
-                    200,
-                    "OK",
-                    request.client_id.clone().into_bytes(),
-                ))
+                Ok(HttpResponse::new(200, "OK", request.client_id.clone().into_bytes()))
             }),
         );
         clients
@@ -2249,9 +1896,7 @@ fn listen_addresses() {
                 let address: std::net::IpAddr = client.parse().expect("client address");
                 let mut stream =
                     std::net::TcpStream::connect((address, server.server.port())).expect("connect");
-                stream
-                    .write_all(b"GET /peer HTTP/1.1\r\n\r\n")
-                    .expect("send");
+                stream.write_all(b"GET /peer HTTP/1.1\r\n\r\n").expect("send");
                 let mut response = Vec::new();
                 let _ = stream.read_to_end(&mut response);
                 let response = String::from_utf8_lossy(&response).into_owned();
@@ -2275,9 +1920,7 @@ fn free_port() -> u16 {
 /// Sends `parts` with pauses between them and reads to EOF.
 fn send_parts(port: u16, parts: &[&str]) -> String {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("timeout");
+    stream.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
     for (index, part) in parts.iter().enumerate() {
         if index > 0 {
             std::thread::sleep(Duration::from_millis(50));
@@ -2320,20 +1963,10 @@ fn loading_responder() {
     let mut loading = LoadingResponder::start("127.0.0.1", i32::from(port));
     assert!(loading.listening());
     // Health and readiness included: a 200 would read as ready.
-    for path in [
-        "/",
-        "/health",
-        "/v1/health",
-        "/healthz",
-        "/ready",
-        "/v1/ready",
-        "/readyz",
-        "/v1/models",
-    ] {
-        expect_loading(&send_parts(
-            port,
-            &[&format!("GET {path} HTTP/1.1\r\n\r\n")],
-        ));
+    for path in
+        ["/", "/health", "/v1/health", "/healthz", "/ready", "/v1/ready", "/readyz", "/v1/models"]
+    {
+        expect_loading(&send_parts(port, &[&format!("GET {path} HTTP/1.1\r\n\r\n")]));
     }
     expect_loading(&send_parts(
         port,
@@ -2367,10 +2000,7 @@ fn loading_responder() {
     ));
     expect_loading(&send_parts(
         port,
-        &[
-            "POST /v1/completions HTTP/1.1\r\nContent-Length: 4096\r\n\r\n",
-            &"x".repeat(4096),
-        ],
+        &["POST /v1/completions HTTP/1.1\r\nContent-Length: 4096\r\n\r\n", &"x".repeat(4096)],
     ));
     // A body larger than the socket buffers is still being sent when the
     // answer is written; closing then breaks the client's send.
@@ -2453,17 +2083,12 @@ fn loading_responder() {
 #[test]
 fn compatibility_utf8() {
     let server = RunningServer::new(HttpServerOptions::default());
-    server
-        .backend
-        .set_output(b"\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80\xE2\x94!\xF0\x9F".to_vec());
+    server.backend.set_output(b"\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80\xE2\x94!\xF0\x9F".to_vec());
     let expected = "é中😀\u{FFFD}!\u{FFFD}";
     for (path, input) in [
         ("/v1/completions", r#"{"prompt":"hi"}"#),
         ("/v1/responses", r#"{"input":"hi"}"#),
-        (
-            "/v1/messages",
-            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
-        ),
+        ("/v1/messages", r#"{"messages":[{"role":"user","content":"hi"}]}"#),
         ("/completion", r#"{"prompt":"hi"}"#),
     ] {
         let response = server.post(path, input);
@@ -2490,10 +2115,7 @@ fn compatibility_utf8() {
 #[test]
 fn peer_disconnect() {
     let server = RunningServer::new(HttpServerOptions::default());
-    server
-        .backend
-        .wait_for_disconnect
-        .store(true, Ordering::SeqCst);
+    server.backend.wait_for_disconnect.store(true, Ordering::SeqCst);
     let mut stream = server.connect();
     let body = r#"{"prompt":"hi","max_tokens":128}"#;
     let request = format!(
@@ -2502,19 +2124,9 @@ fn peer_disconnect() {
         body.len()
     );
     stream.write_all(request.as_bytes()).expect("send");
-    assert!(
-        server
-            .backend
-            .entered
-            .try_acquire_for(Duration::from_secs(2))
-    );
+    assert!(server.backend.entered.try_acquire_for(Duration::from_secs(2)));
     drop(stream);
-    assert!(
-        server
-            .backend
-            .finished
-            .try_acquire_for(Duration::from_secs(2))
-    );
+    assert!(server.backend.finished.try_acquire_for(Duration::from_secs(2)));
     assert!(server.backend.disconnected.load(Ordering::SeqCst));
 }
 
@@ -2574,10 +2186,7 @@ fn signal_shutdown_child() {
     expect_status(&server.post("/echo", "ready"), 200);
     let mut client = None;
     if active == "true" {
-        server
-            .backend
-            .wait_for_disconnect
-            .store(true, Ordering::SeqCst);
+        server.backend.wait_for_disconnect.store(true, Ordering::SeqCst);
         let mut stream = server.connect();
         let body = r#"{"prompt":"hello"}"#;
         stream
@@ -2589,12 +2198,7 @@ fn signal_shutdown_child() {
                 .as_bytes(),
             )
             .expect("send");
-        assert!(
-            server
-                .backend
-                .entered
-                .try_acquire_for(Duration::from_secs(2))
-        );
+        assert!(server.backend.entered.try_acquire_for(Duration::from_secs(2)));
         client = Some(stream);
     }
     signal_hook::low_level::raise(signal).expect("raise");
@@ -2616,37 +2220,21 @@ fn connection_limit_answers_503() {
         max_connections: 1,
         ..HttpServerOptions::default()
     });
-    server
-        .backend
-        .wait_for_disconnect
-        .store(true, Ordering::SeqCst);
+    server.backend.wait_for_disconnect.store(true, Ordering::SeqCst);
     let mut held = server.connect();
     let body = r#"{"prompt":"hi","max_tokens":1}"#;
     held.write_all(
-        format!(
-            "POST /v1/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .as_bytes(),
+        format!("POST /v1/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+            .as_bytes(),
     )
     .expect("send");
-    assert!(
-        server
-            .backend
-            .entered
-            .try_acquire_for(Duration::from_secs(2))
-    );
+    assert!(server.backend.entered.try_acquire_for(Duration::from_secs(2)));
     let refused = server.send("GET /health HTTP/1.1\r\n\r\n", false);
     expect_status(&refused, 503);
     assert!(refused.contains("Retry-After: 1"));
     assert!(refused.contains("\"code\":\"overloaded\""));
     drop(held);
-    assert!(
-        server
-            .backend
-            .finished
-            .try_acquire_for(Duration::from_secs(2))
-    );
+    assert!(server.backend.finished.try_acquire_for(Duration::from_secs(2)));
 }
 
 /// Reads one Content-Length framed response. A read can return several
@@ -2739,9 +2327,7 @@ fn keep_alive_serves_sequential_requests() {
     }
     // A pipelined pair: bytes after the first head carry into the next
     // request instead of being dropped with the body.
-    stream
-        .write_all(format!("{HEALTH}{HEALTH}").as_bytes())
-        .expect("send");
+    stream.write_all(format!("{HEALTH}{HEALTH}").as_bytes()).expect("send");
     expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
     expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
     // A body is consumed exactly: bytes past Content-Length belong to the
@@ -2755,9 +2341,7 @@ fn keep_alive_serves_sequential_requests() {
     expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
     // A chunked stream ends at its zero-length chunk without closing the
     // connection.
-    stream
-        .write_all(b"POST /stream HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
-        .expect("send");
+    stream.write_all(b"POST /stream HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("send");
     let streamed = String::from_utf8_lossy(&read_until(&mut stream, b"0\r\n\r\n")).into_owned();
     expect_status(&streamed, 200);
     assert!(streamed.contains("Transfer-Encoding: chunked"));
@@ -2810,9 +2394,7 @@ fn keep_alive_parked_connection_yields_its_slot() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(admitted);
-    parked
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
+    parked.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
     let mut after = Vec::new();
     assert!(reads_to_close(&mut parked, &mut after));
     assert!(after.is_empty());
@@ -2826,9 +2408,7 @@ fn keep_alive_idle_timeout_closes() {
     let mut stream = server.connect();
     stream.write_all(HEALTH.as_bytes()).expect("send");
     expect_status(&read_one(&mut stream), 200);
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
     let mut after = Vec::new();
     assert!(reads_to_close(&mut stream, &mut after));
     assert!(after.is_empty());
@@ -2841,12 +2421,8 @@ fn keep_alive_idle_timeout_closes() {
 fn keep_alive_closes_an_unterminated_stream() {
     let server = RunningServer::new(keep_alive(Duration::from_secs(30)));
     let mut stream = server.connect();
-    stream
-        .write_all(b"POST /stream HTTP/1.1\r\nContent-Length: 1\r\n\r\nx")
-        .expect("send");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
+    stream.write_all(b"POST /stream HTTP/1.1\r\nContent-Length: 1\r\n\r\nx").expect("send");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
     let mut streamed = Vec::new();
     assert!(reads_to_close(&mut stream, &mut streamed));
     let streamed = String::from_utf8_lossy(&streamed).into_owned();
@@ -2864,18 +2440,14 @@ fn keep_alive_pipelined_connection_counts() {
         ..keep_alive(Duration::from_secs(30))
     });
     let mut stream = server.connect();
-    stream
-        .write_all(format!("{HEALTH}GET /hea").as_bytes())
-        .expect("send");
+    stream.write_all(format!("{HEALTH}GET /hea").as_bytes()).expect("send");
     let mut buffered = Vec::new();
     expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
     let mut next = server.connect();
     next.write_all(HEALTH.as_bytes()).expect("send");
     expect_status(&read_one(&mut next), 503);
     drop(next);
-    stream
-        .write_all(b"lth HTTP/1.1\r\nConnection: close\r\n\r\n")
-        .expect("send");
+    stream.write_all(b"lth HTTP/1.1\r\nConnection: close\r\n\r\n").expect("send");
     expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
 }
 
@@ -2903,9 +2475,7 @@ fn keep_alive_close_decisions() {
     let closes = |first: &str| {
         let mut stream = server.connect();
         stream.write_all(first.as_bytes()).expect("send");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
         let mut received = Vec::new();
         let closed = reads_to_close(&mut stream, &mut received);
         (closed, String::from_utf8_lossy(&received).into_owned())
@@ -2915,9 +2485,7 @@ fn keep_alive_close_decisions() {
     // starts cleanly instead of after a stray body.
     {
         let mut stream = server.connect();
-        stream
-            .write_all(b"HEAD /missing HTTP/1.1\r\n\r\n")
-            .expect("send");
+        stream.write_all(b"HEAD /missing HTTP/1.1\r\n\r\n").expect("send");
         let headers = String::from_utf8_lossy(&read_until(&mut stream, b"\r\n\r\n")).into_owned();
         // An unknown route answers with an error body; HEAD omits it.
         assert!(headers.starts_with("HTTP/1.1 4"), "{headers}");
@@ -2932,13 +2500,9 @@ fn keep_alive_close_decisions() {
     let (bad_closed, bad) = closes("POST /echo HTTP/1.1 extra\r\n\r\n");
     assert!(bad_closed);
     expect_status(&bad, 400);
-    assert!(reusable(
-        "POST /stream HTTP/1.1\r\nContent-Length: 8\r\n\r\nreported"
-    ));
+    assert!(reusable("POST /stream HTTP/1.1\r\nContent-Length: 8\r\n\r\nreported"));
     // HTTP/1.0 asks for reuse explicitly; its response is length-delimited.
-    assert!(reusable(
-        "GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
-    ));
+    assert!(reusable("GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"));
 }
 
 /// The response that reaches the per-connection request limit says close
@@ -3014,11 +2578,7 @@ fn responses_streaming() {
             "response.content_part",
             "response.reasoning_text",
         ),
-        (
-            ResponsesReasoningTarget::Reasoning,
-            "response.content_part",
-            "response.reasoning",
-        ),
+        (ResponsesReasoningTarget::Reasoning, "response.content_part", "response.reasoning"),
     ] {
         let server = RunningServer::new(HttpServerOptions {
             responses_reasoning_target: target,
@@ -3026,10 +2586,7 @@ fn responses_streaming() {
         });
         // The whole text arrives as one piece, the model's `<think>` included.
         for (initial, output) in [
-            (
-                InitialOutputState::Reasoning,
-                &b"plan\n</think>\n\nanswer"[..],
-            ),
+            (InitialOutputState::Reasoning, &b"plan\n</think>\n\nanswer"[..]),
             (InitialOutputState::Auto, &b"<think>plan</think>answer"[..]),
         ] {
             server.backend.set_initial_output_state(initial);
@@ -3111,17 +2668,11 @@ fn responses_streaming() {
     let response = last.find("response").expect("response");
     assert_eq!(response.member_str("status", ""), "incomplete");
     assert_eq!(
-        response
-            .find("incomplete_details")
-            .expect("details")
-            .member_str("reason", ""),
+        response.find("incomplete_details").expect("details").member_str("reason", ""),
         "max_output_tokens"
     );
     let output = response.find("output").expect("output").items();
-    assert_eq!(
-        output.last().expect("item").member_str("status", ""),
-        "incomplete"
-    );
+    assert_eq!(output.last().expect("item").member_str("status", ""), "incomplete");
 
     // A failure after the head ends the stream with response.failed.
     server.backend.failure.store(6, Ordering::SeqCst);
@@ -3131,21 +2682,11 @@ fn responses_streaming() {
     assert_eq!(kind, "response.failed");
     let response = last.find("response").expect("response");
     assert_eq!(response.member_str("status", ""), "failed");
-    assert_eq!(
-        response
-            .find("error")
-            .expect("error")
-            .member_str("code", ""),
-        "server_error"
-    );
+    assert_eq!(response.find("error").expect("error").member_str("code", ""), "server_error");
 
     // Chat streaming splits a piece that carries the model's `<think>`.
-    server
-        .backend
-        .set_initial_output_state(InitialOutputState::Auto);
-    server
-        .backend
-        .set_output(b"<think>plan</think>answer".to_vec());
+    server.backend.set_initial_output_state(InitialOutputState::Auto);
+    server.backend.set_output(b"<think>plan</think>answer".to_vec());
     let chat = server.post(
         "/v1/chat/completions",
         r#"{"model":"test","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
@@ -3166,15 +2707,8 @@ fn sse_heartbeat() {
     expect_status(&response, 200);
     let first = response.find("data: first\n\n").expect("first event");
     let ping = first + response[first..].find(": ping\n\n").expect("ping");
-    let second_ping = ping
-        + 1
-        + response[ping + 1..]
-            .find(": ping\n\n")
-            .expect("second ping");
-    let last = second_ping
-        + response[second_ping..]
-            .find("data: last\n\n")
-            .expect("last event");
+    let second_ping = ping + 1 + response[ping + 1..].find(": ping\n\n").expect("second ping");
+    let last = second_ping + response[second_ping..].find("data: last\n\n").expect("last event");
     assert!(response[last..].contains("data: [DONE]\n\n"));
     assert!(response.ends_with("0\r\n\r\n"), "{response}");
 
@@ -3236,9 +2770,7 @@ fn llama_props() {
     for absent in ["model_path", "build_info", "total_slots"] {
         assert!(bare.find(absent).is_none(), "{absent}");
     }
-    let generation = bare
-        .find("default_generation_settings")
-        .expect("generation");
+    let generation = bare.find("default_generation_settings").expect("generation");
     assert_eq!(generation.member_double("n_ctx", 0.0), 65536.0);
     let params = generation.find("params").expect("params");
     assert!(params.find("temperature").is_some());
@@ -3249,19 +2781,11 @@ fn llama_props() {
 
     *server.backend.served_path.lock().unwrap() = "/models/model-00001-of-00002.gguf".into();
     *server.backend.served_build.lock().unwrap() = "0.2.0 (abc1234)".into();
-    server
-        .backend
-        .sessions
-        .lock()
-        .unwrap()
-        .resize(2, SessionState::default());
+    server.backend.sessions.lock().unwrap().resize(2, SessionState::default());
     server.backend.image_support.store(true, Ordering::SeqCst);
     server.backend.defaults.lock().unwrap().max_tokens = 512;
     let full = props("/props");
-    assert_eq!(
-        full.member_str("model_path", ""),
-        "/models/model-00001-of-00002.gguf"
-    );
+    assert_eq!(full.member_str("model_path", ""), "/models/model-00001-of-00002.gguf");
     assert_eq!(full.member_str("build_info", ""), "0.2.0 (abc1234)");
     assert_eq!(full.member_double("total_slots", 0.0), 2.0);
     let params = full
@@ -3294,19 +2818,9 @@ fn llama_slots_and_metrics() {
         assert_eq!(slot.member_size("n_ctx", 0), 65536);
         assert!(field("speculative").is_bool());
         assert_eq!(field("is_processing").as_bool(!processing), processing);
-        assert_eq!(
-            field("state").as_double(-1.0),
-            f64::from(u8::from(processing))
-        );
-        assert_eq!(
-            field("task_id").as_double(0.0),
-            field("id_task").as_double(1.0)
-        );
-        for key in [
-            "n_prompt_tokens",
-            "n_prompt_tokens_cache",
-            "n_prompt_tokens_processed",
-        ] {
+        assert_eq!(field("state").as_double(-1.0), f64::from(u8::from(processing)));
+        assert_eq!(field("task_id").as_double(0.0), field("id_task").as_double(1.0));
+        for key in ["n_prompt_tokens", "n_prompt_tokens_cache", "n_prompt_tokens_processed"] {
             assert!(field(key).is_number(), "{key}");
         }
         assert!(field("prompt").is_string() && slot.member_str("prompt", "x").is_empty());
@@ -3314,10 +2828,7 @@ fn llama_slots_and_metrics() {
         let next = field("next_token");
         assert!(next.is_array() && next.len() == 1);
         let token = &next.items()[0];
-        assert_eq!(
-            token.find("has_next_token").map(|v| v.as_bool(!processing)),
-            Some(processing)
-        );
+        assert_eq!(token.find("has_next_token").map(|v| v.as_bool(!processing)), Some(processing));
         assert!(token.find("has_new_line").is_some_and(json::Value::is_bool));
         assert!(token.find("n_remain").is_some_and(json::Value::is_number));
         assert!(token.find("n_decoded").is_some_and(json::Value::is_number));
@@ -3369,10 +2880,7 @@ fn llama_slots_and_metrics() {
         .lines()
         .find_map(|line| line.strip_prefix("llamacpp:kv_cache_usage_ratio "))
         .expect("ratio");
-    assert_eq!(
-        ratio.parse::<f64>().expect("number"),
-        13.0 / (2.0 * 65536.0)
-    );
+    assert_eq!(ratio.parse::<f64>().expect("number"), 13.0 / (2.0 * 65536.0));
     for counter in [
         "prompt_tokens_total",
         "prompt_tokens_cached_total",
@@ -3384,14 +2892,8 @@ fn llama_slots_and_metrics() {
         "spec_decode_num_draft_tokens_total",
         "spec_decode_num_accepted_tokens_total",
     ] {
-        assert!(
-            metrics.contains(&format!("# HELP llamacpp:{counter} ")),
-            "{counter}"
-        );
-        assert!(
-            metrics.contains(&format!("# TYPE llamacpp:{counter} counter\n")),
-            "{counter}"
-        );
+        assert!(metrics.contains(&format!("# HELP llamacpp:{counter} ")), "{counter}");
+        assert!(metrics.contains(&format!("# TYPE llamacpp:{counter} counter\n")), "{counter}");
     }
     assert!(metrics.contains("# TYPE llamacpp:kv_cache_usage_ratio gauge\n"));
     assert!(metrics.contains("# HELP gufo_device_lost_total "));
@@ -3404,16 +2906,10 @@ fn llama_slots_and_metrics() {
 #[test]
 fn raw_completion_prompt_progress() {
     let server = RunningServer::new(HttpServerOptions::default());
-    *server.backend.progress.lock().expect("progress") = vec![PromptProgress {
-        total: 4,
-        cache: 1,
-        processed: 4,
-        time_ms: 2,
-    }];
-    let response = server.post(
-        "/v1/completions",
-        r#"{"prompt":"hello","stream":true,"return_progress":true}"#,
-    );
+    *server.backend.progress.lock().expect("progress") =
+        vec![PromptProgress { total: 4, cache: 1, processed: 4, time_ms: 2 }];
+    let response = server
+        .post("/v1/completions", r#"{"prompt":"hello","stream":true,"return_progress":true}"#);
     expect_status(&response, 200);
     let progress = response
         .find(concat!(
@@ -3433,10 +2929,7 @@ fn raw_completion_prompt_progress() {
         assert!(!response.contains("prompt_progress"), "{body}");
     }
     expect_status(
-        &server.post(
-            "/v1/completions",
-            r#"{"prompt":"hello","return_progress":1}"#,
-        ),
+        &server.post("/v1/completions", r#"{"prompt":"hello","return_progress":1}"#),
         400,
     );
 }
@@ -3445,18 +2938,8 @@ fn raw_completion_prompt_progress() {
 fn chat_prompt_progress() {
     let server = RunningServer::new(HttpServerOptions::default());
     *server.backend.progress.lock().expect("progress") = vec![
-        PromptProgress {
-            total: 7,
-            cache: 5,
-            processed: 5,
-            time_ms: 0,
-        },
-        PromptProgress {
-            total: 7,
-            cache: 5,
-            processed: 7,
-            time_ms: 3,
-        },
+        PromptProgress { total: 7, cache: 5, processed: 5, time_ms: 0 },
+        PromptProgress { total: 7, cache: 5, processed: 7, time_ms: 3 },
     ];
     let stream = |options: &str| {
         let response = server.post(
@@ -3482,15 +2965,8 @@ fn chat_prompt_progress() {
         matches!((first, last, content), (Some(first), Some(last), Some(content)) if first < last && last < content),
         "empty-delta prompt progress chunks precede streamed content: {output}"
     );
-    for options in [
-        "",
-        r#","return_progress":false"#,
-        r#","return_progress":null"#,
-    ] {
-        assert!(
-            !stream(options).contains("prompt_progress"),
-            "prompt progress is opt-in"
-        );
+    for options in ["", r#","return_progress":false"#, r#","return_progress":null"#] {
+        assert!(!stream(options).contains("prompt_progress"), "prompt progress is opt-in");
     }
     let invalid = server.post(
         "/v1/chat/completions",
@@ -3504,18 +2980,8 @@ fn chat_prompt_progress() {
 fn responses_prompt_progress() {
     let server = RunningServer::new(HttpServerOptions::default());
     *server.backend.progress.lock().expect("progress") = vec![
-        PromptProgress {
-            total: 7,
-            cache: 5,
-            processed: 5,
-            time_ms: 0,
-        },
-        PromptProgress {
-            total: 7,
-            cache: 5,
-            processed: 7,
-            time_ms: 3,
-        },
+        PromptProgress { total: 7, cache: 5, processed: 5, time_ms: 0 },
+        PromptProgress { total: 7, cache: 5, processed: 7, time_ms: 3 },
     ];
     for (setting, expected) in [("true", 2), ("false", 0), ("null", 0)] {
         let response = server.post(
@@ -3526,10 +2992,7 @@ fn responses_prompt_progress() {
         );
         expect_status(&response, 200);
         let (mut sequence, mut progress_count, mut content_seen) = (0, 0, false);
-        for data in body_of(&response)
-            .lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-        {
+        for data in body_of(&response).lines().filter_map(|line| line.strip_prefix("data: ")) {
             let event = json::parse_str(data).expect("event");
             assert_eq!(
                 event.member_size("sequence_number", usize::MAX),
@@ -3591,11 +3054,7 @@ fn model_input_modalities() {
             .expect("input_modalities");
         assert_eq!(
             modalities.dump().expect("dump"),
-            if images {
-                r#"["text","image"]"#
-            } else {
-                r#"["text"]"#
-            }
+            if images { r#"["text","image"]"# } else { r#"["text"]"# }
         );
     }
 }
@@ -3635,15 +3094,7 @@ fn device_loss() {
     assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
 
     server.backend.failure.store(0, Ordering::SeqCst);
-    for path in [
-        "/",
-        "/health",
-        "/v1/health",
-        "/healthz",
-        "/ready",
-        "/v1/ready",
-        "/readyz",
-    ] {
+    for path in ["/", "/health", "/v1/health", "/healthz", "/ready", "/v1/ready", "/readyz"] {
         let response = server.send(&format!("GET {path} HTTP/1.1\r\n\r\n"), false);
         expect_status(&response, 503);
         assert!(response.contains(r#""status":"device_lost""#), "{path}");
@@ -3671,10 +3122,9 @@ fn device_loss() {
     let first = RunningServer::new(HttpServerOptions::default());
     first.server.on_fatal_failure(counting(&first_hook_calls));
     first.backend.failure.store(3, Ordering::SeqCst);
-    for (path, body) in [
-        ("/v1/completions", r#"{"prompt":"hello"}"#),
-        ("/v1/chat/completions", chat),
-    ] {
+    for (path, body) in
+        [("/v1/completions", r#"{"prompt":"hello"}"#), ("/v1/chat/completions", chat)]
+    {
         let response = first.post(path, body);
         expect_status(&response, 503);
         assert!(response.contains(r#""code":"device_lost""#), "{path}");
@@ -3716,17 +3166,11 @@ fn scheduler_failure() {
         });
     }
     expect_status(&server.send("GET /health HTTP/1.1\r\n\r\n", false), 200);
-    server
-        .backend
-        .scheduler_failed
-        .store(true, Ordering::SeqCst);
+    server.backend.scheduler_failed.store(true, Ordering::SeqCst);
     for path in ["/health", "/ready"] {
         let response = server.send(&format!("GET {path} HTTP/1.1\r\n\r\n"), false);
         expect_status(&response, 503);
-        assert!(
-            response.contains(r#""status":"scheduler_failed""#),
-            "{path}"
-        );
+        assert!(response.contains(r#""status":"scheduler_failed""#), "{path}");
         assert!(response.contains(SCHEDULER_FAILED_MESSAGE), "{path}");
     }
     let calls = server.backend.calls.load(Ordering::SeqCst);
@@ -3735,16 +3179,10 @@ fn scheduler_failure() {
         r#"{"model":"test","messages":[{"role":"user","content":"hi"}]}"#,
     );
     expect_status(&response, 503);
-    assert!(
-        response.contains(r#""code":"scheduler_failed""#),
-        "{response}"
-    );
+    assert!(response.contains(r#""code":"scheduler_failed""#), "{response}");
     assert!(!response.contains("Retry-After"), "{response}");
     assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
-    assert_eq!(
-        *hook_codes.lock().expect("codes"),
-        [GenerationErrorCode::SchedulerFailed]
-    );
+    assert_eq!(*hook_codes.lock().expect("codes"), [GenerationErrorCode::SchedulerFailed]);
 }
 
 /// The listener observes a loss while a worker blocks writing to a client
@@ -3794,18 +3232,12 @@ fn device_loss_while_writer_blocked() {
     }
     let mut client = server.connect();
     rustix::net::sockopt::set_socket_recv_buffer_size(&client, 1024).expect("receive buffer");
-    client
-        .write_all(b"POST /blocked HTTP/1.1\r\n\r\n")
-        .expect("send");
-    write_started
-        .recv_timeout(Duration::from_secs(2))
-        .expect("the stream starts writing");
+    client.write_all(b"POST /blocked HTTP/1.1\r\n\r\n").expect("send");
+    write_started.recv_timeout(Duration::from_secs(2)).expect("the stream starts writing");
     // The peer never drains the response: no request completes to notice the
     // loss, so the listener has to.
     server.backend.lost.store(true, Ordering::SeqCst);
-    hook_seen
-        .recv_timeout(Duration::from_secs(2))
-        .expect("the listener reports the loss");
+    hook_seen.recv_timeout(Duration::from_secs(2)).expect("the listener reports the loss");
     assert!(hook_calls.load(Ordering::SeqCst) == 1 && !write_finished.load(Ordering::SeqCst));
     let _ = client.shutdown(std::net::Shutdown::Both);
 }
@@ -3854,36 +3286,22 @@ fn deferred_stream_headers() {
         assert!(empty.ends_with("0\r\n\r\n"), "{path}: {empty}");
     }
     // Opt-in progress starts the stream before any token exists.
-    *server.backend.progress.lock().expect("progress") = vec![PromptProgress {
-        total: 100,
-        processed: 10,
-        ..PromptProgress::default()
-    }];
+    *server.backend.progress.lock().expect("progress") =
+        vec![PromptProgress { total: 100, processed: 10, ..PromptProgress::default() }];
     server.backend.failure.store(4, Ordering::SeqCst);
-    let progress = server.post(
-        "/v1/completions",
-        r#"{"prompt":"hello","stream":true,"return_progress":true}"#,
-    );
+    let progress = server
+        .post("/v1/completions", r#"{"prompt":"hello","stream":true,"return_progress":true}"#);
     expect_status(&progress, 200);
     assert!(progress.contains("prompt_progress"), "{progress}");
-    assert!(
-        progress.contains(r#""code":"generation_failed""#),
-        "{progress}"
-    );
+    assert!(progress.contains(r#""code":"generation_failed""#), "{progress}");
     server.backend.progress.lock().expect("progress").clear();
     for (path, body) in [
-        (
-            "/v1/completions",
-            r#"{"prompt":"hello","stream":true,"return_progress":true}"#,
-        ),
+        ("/v1/completions", r#"{"prompt":"hello","stream":true,"return_progress":true}"#),
         (
             "/v1/chat/completions",
             r#"{"model":"test","messages":[{"role":"user","content":"hello"}],"stream":true,"return_progress":true}"#,
         ),
-        (
-            "/v1/responses",
-            r#"{"input":"hello","stream":true,"return_progress":true}"#,
-        ),
+        ("/v1/responses", r#"{"input":"hello","stream":true,"return_progress":true}"#),
     ] {
         let failure = server.post(path, body);
         expect_status(&failure, 200);
@@ -3978,10 +3396,7 @@ fn responses_calls(response: &str, stream: bool) -> (Vec<json::Value>, Vec<json:
 #[test]
 fn responses_native_tools() {
     let server = RunningServer::new(HttpServerOptions::default());
-    let expected = json::Value::object()
-        .with("text", LITERAL_ARGUMENT)
-        .dump()
-        .expect("dump");
+    let expected = json::Value::object().with("text", LITERAL_ARGUMENT).dump().expect("dump");
     let calls = [
         format!(
             "<tool_call>\n<function=f>\n<parameter=text>\n{LITERAL_ARGUMENT}\n</parameter>\n\
@@ -4108,16 +3523,8 @@ fn responses_tool_metadata_and_framing() {
                 choice.member_str("type", "") == "function" && choice.member_str("name", "") == "f",
                 "Responses echoes named function choices in every lifecycle event"
             );
-            assert!(
-                !result
-                    .find("parallel_tool_calls")
-                    .expect("parallel")
-                    .as_bool(true)
-            );
-            assert_eq!(
-                result.find("tools").expect("tools").items()[0].member_str("name", ""),
-                "f"
-            );
+            assert!(!result.find("parallel_tool_calls").expect("parallel").as_bool(true));
+            assert_eq!(result.find("tools").expect("tools").items()[0].member_str("name", ""), "f");
         }
         let arguments = json::parse_str(&items[0].member_str("arguments", "")).expect("arguments");
         assert_eq!(
@@ -4135,12 +3542,7 @@ fn responses_tool_metadata_and_framing() {
     );
     expect_status(&auto, 200);
     let result = json::parse_str(body_of(&auto)).expect("response");
-    assert!(
-        result
-            .find("parallel_tool_calls")
-            .expect("parallel")
-            .as_bool(false)
-    );
+    assert!(result.find("parallel_tool_calls").expect("parallel").as_bool(false));
     assert_eq!(result.member_str("tool_choice", ""), "auto");
     expect_status(
         &server.post(
@@ -4192,10 +3594,7 @@ fn responses_function_call_history() {
         r#"{"type":"function_call_output","call_id":"c","output":1}"#,
     ] {
         expect_status(
-            &server.post(
-                "/v1/responses",
-                &format!(r#"{{"model":"test","input":[{item}]}}"#),
-            ),
+            &server.post("/v1/responses", &format!(r#"{{"model":"test","input":[{item}]}}"#)),
             400,
         );
     }
@@ -4255,11 +3654,8 @@ fn responses_parts(response: &str, stream: bool) -> ResponsesParts {
             kind @ ("message" | "reasoning") => {
                 let parts_of = |field| item.find(field).map_or(&[][..], |p| p.items());
                 for part in parts_of("summary").iter().chain(parts_of("content")) {
-                    let target = if kind == "message" {
-                        &mut parts.content
-                    } else {
-                        &mut parts.reasoning
-                    };
+                    let target =
+                        if kind == "message" { &mut parts.content } else { &mut parts.reasoning };
                     *target += &part.member_str("text", "");
                 }
             }
@@ -4314,9 +3710,7 @@ fn direct_response(server: &RunningServer, chat: &ChatRequest, stream: bool) -> 
 #[test]
 fn unclosed_quote_fallback_checks_schema() {
     let server = RunningServer::new(HttpServerOptions::default());
-    server
-        .backend
-        .set_initial_output_state(InitialOutputState::Content);
+    server.backend.set_initial_output_state(InitialOutputState::Content);
     let prefix = "```python\nprint(1)\n";
     let valid =
         "<tool_call>\n<function=f>\n<parameter=text>42</parameter>\n</function>\n</tool_call>";
@@ -4324,61 +3718,17 @@ fn unclosed_quote_fallback_checks_schema() {
     let missing = "<tool_call><function=f></function></tool_call>";
     let cases = [
         (format!("{prefix}{valid}"), true, prefix.to_owned()),
-        (
-            format!("{prefix}{wrong}"),
-            false,
-            format!("{prefix}{wrong}"),
-        ),
-        (
-            format!("{prefix}{missing}"),
-            false,
-            format!("{prefix}{missing}"),
-        ),
-        (
-            format!("looks like `{valid}`"),
-            false,
-            format!("looks like `{valid}`"),
-        ),
-        (
-            format!("looks like ``{valid}``"),
-            false,
-            format!("looks like ``{valid}``"),
-        ),
-        (
-            format!("looks like `{valid}"),
-            true,
-            "looks like `".to_owned(),
-        ),
-        (
-            format!("I'll update `config.py\n{valid}"),
-            true,
-            "I'll update `config.py\n".to_owned(),
-        ),
-        (
-            format!("Let`s write it.\n{valid}"),
-            true,
-            "Let`s write it.\n".to_owned(),
-        ),
-        (
-            format!("looks like ``{valid}"),
-            true,
-            "looks like ``".to_owned(),
-        ),
-        (
-            format!("looks like `{wrong}"),
-            false,
-            format!("looks like `{wrong}"),
-        ),
-        (
-            format!("looks like `{missing}"),
-            false,
-            format!("looks like `{missing}"),
-        ),
-        (
-            format!("looks like `{wrong}\n\n"),
-            false,
-            format!("looks like `{wrong}\n\n"),
-        ),
+        (format!("{prefix}{wrong}"), false, format!("{prefix}{wrong}")),
+        (format!("{prefix}{missing}"), false, format!("{prefix}{missing}")),
+        (format!("looks like `{valid}`"), false, format!("looks like `{valid}`")),
+        (format!("looks like ``{valid}``"), false, format!("looks like ``{valid}``")),
+        (format!("looks like `{valid}"), true, "looks like `".to_owned()),
+        (format!("I'll update `config.py\n{valid}"), true, "I'll update `config.py\n".to_owned()),
+        (format!("Let`s write it.\n{valid}"), true, "Let`s write it.\n".to_owned()),
+        (format!("looks like ``{valid}"), true, "looks like ``".to_owned()),
+        (format!("looks like `{wrong}"), false, format!("looks like `{wrong}")),
+        (format!("looks like `{missing}"), false, format!("looks like `{missing}")),
+        (format!("looks like `{wrong}\n\n"), false, format!("looks like `{wrong}\n\n")),
     ];
     *server.backend.tool_format.lock().expect("tool format") = Some(ToolFormat::Qwen);
     for (text, call, content) in &cases {
@@ -4397,11 +3747,7 @@ fn unclosed_quote_fallback_checks_schema() {
                     );
                     assert_eq!(parts.calls.len(), usize::from(*call), "{label}");
                     for item in &parts.calls {
-                        assert_eq!(
-                            item.member_str("arguments", ""),
-                            r#"{"text":"42"}"#,
-                            "{label}"
-                        );
+                        assert_eq!(item.member_str("arguments", ""), r#"{"text":"42"}"#, "{label}");
                     }
                     assert_eq!(&parts.content, content, "{label}");
                     if stream {
@@ -4419,51 +3765,19 @@ fn unclosed_quote_fallback_checks_schema() {
 #[test]
 fn unfinished_inline_reasoning_fallback() {
     let server = RunningServer::new(HttpServerOptions::default());
-    server
-        .backend
-        .set_initial_output_state(InitialOutputState::Reasoning);
+    server.backend.set_initial_output_state(InitialOutputState::Reasoning);
     let prefix = "Check `foo then\n";
     let valid = "<tool_call><function=f><parameter=text>42</parameter></function></tool_call>";
     let wrong = "<tool_call><function=f><parameter=text>43</parameter></function></tool_call>";
     let missing = "<tool_call><function=f></function></tool_call>";
     let cases = [
         (format!("{prefix}{valid}"), true, prefix.to_owned(), ""),
-        (
-            format!("{prefix}{valid}</think>"),
-            true,
-            prefix.to_owned(),
-            "",
-        ),
-        (
-            format!("{prefix}{wrong}"),
-            false,
-            format!("{prefix}{wrong}"),
-            "",
-        ),
-        (
-            format!("{prefix}{missing}"),
-            false,
-            format!("{prefix}{missing}"),
-            "",
-        ),
-        (
-            format!("{prefix}{wrong}</think>Answer"),
-            false,
-            format!("{prefix}{wrong}"),
-            "Answer",
-        ),
-        (
-            format!("{prefix}{valid}`</think>Answer"),
-            false,
-            format!("{prefix}{valid}`"),
-            "Answer",
-        ),
-        (
-            format!("{prefix}{valid}`</think>{valid}"),
-            true,
-            format!("{prefix}{valid}`"),
-            "",
-        ),
+        (format!("{prefix}{valid}</think>"), true, prefix.to_owned(), ""),
+        (format!("{prefix}{wrong}"), false, format!("{prefix}{wrong}"), ""),
+        (format!("{prefix}{missing}"), false, format!("{prefix}{missing}"), ""),
+        (format!("{prefix}{wrong}</think>Answer"), false, format!("{prefix}{wrong}"), "Answer"),
+        (format!("{prefix}{valid}`</think>Answer"), false, format!("{prefix}{valid}`"), "Answer"),
+        (format!("{prefix}{valid}`</think>{valid}"), true, format!("{prefix}{valid}`"), ""),
     ];
     // The free-form parser's implicit transition before `</think>`:
     // constrained reasoning requires the explicit delimiter.
@@ -4484,11 +3798,7 @@ fn unfinished_inline_reasoning_fallback() {
                 assert_eq!(parts.reasoning.trim(), reasoning.trim(), "{label}");
                 if stream {
                     assert_eq!(parts.streamed_content, parts.content, "{label}");
-                    assert_eq!(
-                        parts.streamed_reasoning.trim(),
-                        parts.reasoning.trim(),
-                        "{label}"
-                    );
+                    assert_eq!(parts.streamed_reasoning.trim(), parts.reasoning.trim(), "{label}");
                 }
             }
         }
@@ -4505,12 +3815,8 @@ fn messages_return_thinking_for_every_display() {
         expect_status(response, 200);
         json::parse_str(body_of(response)).expect("body")
     };
-    server
-        .backend
-        .set_initial_output_state(InitialOutputState::Auto);
-    server
-        .backend
-        .set_output(b"<think>plan</think>answer".to_vec());
+    server.backend.set_initial_output_state(InitialOutputState::Auto);
+    server.backend.set_output(b"<think>plan</think>answer".to_vec());
     for server_thinking in [false, true] {
         *server.backend.reasoning.lock().expect("reasoning") = ReasoningOptions {
             enabled: Some(server_thinking),
@@ -4581,9 +3887,7 @@ fn responses_name_the_rejected_image() {
 #[test]
 fn messages_keep_literal_reasoning_tags_without_thinking() {
     let server = RunningServer::new(HttpServerOptions::default());
-    server
-        .backend
-        .set_initial_output_state(InitialOutputState::Content);
+    server.backend.set_initial_output_state(InitialOutputState::Content);
     let literal = "<think>literal example</think>";
     server.backend.set_output(literal.as_bytes().to_vec());
     let response = server.post(
@@ -4594,10 +3898,7 @@ fn messages_keep_literal_reasoning_tags_without_thinking() {
     );
     expect_status(&response, 200);
     let message = json::parse_str(body_of(&response)).expect("body");
-    assert_eq!(
-        server.backend.last_call().chat.reasoning.enabled,
-        Some(false)
-    );
+    assert_eq!(server.backend.last_call().chat.reasoning.enabled, Some(false));
     let blocks = message.find("content").expect("content").items();
     assert!(
         blocks.len() == 1
@@ -4626,10 +3927,7 @@ fn text_only_backend_refuses_images_before_reading() {
         );
         let rejected = server.post("/v1/responses", &body);
         expect_status(&rejected, 400);
-        assert!(
-            rejected.contains("does not support image input"),
-            "{rejected}"
-        );
+        assert!(rejected.contains("does not support image input"), "{rejected}");
     }
     assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
 }
@@ -4660,10 +3958,7 @@ fn cache_persist_echo() {
         let field = persist.map_or_else(String::new, |p| format!(r#","cache_persist":{p}"#));
         let plain = server.post("/v1/chat/completions", &format!("{{{chat}{field}}}"));
         expect_status(&plain, 200);
-        assert_eq!(
-            echoed(&json::parse_str(body_of(&plain)).expect("json")),
-            Some(expected)
-        );
+        assert_eq!(echoed(&json::parse_str(body_of(&plain)).expect("json")), Some(expected));
 
         let streamed = events(&server.post(
             "/v1/chat/completions",
@@ -4681,24 +3976,14 @@ fn cache_persist_echo() {
 
         let response = server.post("/v1/responses", &format!(r#"{{"input":"hello"{field}}}"#));
         expect_status(&response, 200);
-        assert_eq!(
-            echoed(&json::parse_str(body_of(&response)).expect("json")),
-            Some(expected)
+        assert_eq!(echoed(&json::parse_str(body_of(&response)).expect("json")), Some(expected));
+        let lifecycle = events(
+            &server.post("/v1/responses", &format!(r#"{{"input":"hello","stream":true{field}}}"#)),
         );
-        let lifecycle = events(&server.post(
-            "/v1/responses",
-            &format!(r#"{{"input":"hello","stream":true{field}}}"#),
-        ));
         let last = lifecycle.last().expect("events");
         assert_eq!(last.member_str("type", ""), "response.completed");
-        assert_eq!(
-            echoed(last.find("response").expect("response")),
-            Some(expected)
-        );
-        assert_eq!(
-            echoed(lifecycle[0].find("response").expect("response")),
-            None
-        );
+        assert_eq!(echoed(last.find("response").expect("response")), Some(expected));
+        assert_eq!(echoed(lifecycle[0].find("response").expect("response")), None);
 
         for path in ["/v1/completions", "/completion"] {
             let completion = server.post(path, &format!(r#"{{"prompt":"hello"{field}}}"#));
@@ -4731,34 +4016,20 @@ fn raw_completion_cache_persist() {
     let server = RunningServer::new(HttpServerOptions::default());
     for path in ["/v1/completions", "/completion"] {
         let persisted = || server.backend.last_cache_persist.load(Ordering::SeqCst);
-        expect_status(
-            &server.post(path, r#"{"prompt":"hello","cache_persist":false}"#),
-            200,
-        );
+        expect_status(&server.post(path, r#"{"prompt":"hello","cache_persist":false}"#), 200);
         assert!(!persisted());
         assert!(server.backend.last_cache_prompt.load(Ordering::SeqCst));
         expect_status(&server.post(path, r#"{"prompt":"hello"}"#), 200);
         assert!(persisted());
-        expect_status(
-            &server.post(path, r#"{"prompt":"hello","cache_persist":false}"#),
-            200,
-        );
-        expect_status(
-            &server.post(path, r#"{"prompt":"hello","cache_persist":null}"#),
-            200,
-        );
+        expect_status(&server.post(path, r#"{"prompt":"hello","cache_persist":false}"#), 200);
+        expect_status(&server.post(path, r#"{"prompt":"hello","cache_persist":null}"#), 200);
         assert!(persisted());
         let before = server.backend.calls.load(Ordering::SeqCst);
         for value in [r#""false""#, "0"] {
-            let rejected = server.post(
-                path,
-                &format!(r#"{{"prompt":"hello","cache_persist":{value}}}"#),
-            );
+            let rejected =
+                server.post(path, &format!(r#"{{"prompt":"hello","cache_persist":{value}}}"#));
             expect_status(&rejected, 400);
-            assert!(
-                rejected.contains("'cache_persist' must be a boolean"),
-                "{rejected}"
-            );
+            assert!(rejected.contains("'cache_persist' must be a boolean"), "{rejected}");
         }
         assert_eq!(server.backend.calls.load(Ordering::SeqCst), before);
     }
@@ -4770,10 +4041,9 @@ fn raw_completion_cache_persist() {
 #[test]
 fn raw_completions_honour_cache_prompt_and_null_stream() {
     let server = RunningServer::new(HttpServerOptions::default());
-    for (path, body) in [
-        ("/v1/completions", r#"{"prompt":"hello""#),
-        ("/completion", r#"{"prompt":"hello""#),
-    ] {
+    for (path, body) in
+        [("/v1/completions", r#"{"prompt":"hello""#), ("/completion", r#"{"prompt":"hello""#)]
+    {
         for (value, expected) in [("false", false), ("true", true), ("null", true)] {
             let request = format!(r#"{body},"cache_prompt":{value}}}"#);
             expect_status(&server.post(path, &request), 200);
@@ -4786,18 +4056,12 @@ fn raw_completions_honour_cache_prompt_and_null_stream() {
         let calls = server.backend.calls.load(Ordering::SeqCst);
         let rejected = server.post(path, &format!(r#"{body},"cache_prompt":"no"}}"#));
         expect_status(&rejected, 400);
-        assert!(
-            rejected.contains("'cache_prompt' must be a boolean"),
-            "{rejected}"
-        );
+        assert!(rejected.contains("'cache_prompt' must be a boolean"), "{rejected}");
         assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
     }
     let rejected = server.post("/v1/completions", r#"{"prompt":"hello","stream":"true"}"#);
     expect_status(&rejected, 400);
-    assert!(
-        rejected.contains("'stream' must be a boolean"),
-        "{rejected}"
-    );
+    assert!(rejected.contains("'stream' must be a boolean"), "{rejected}");
     let buffered = server.post("/v1/completions", r#"{"prompt":"hello","stream":null}"#);
     expect_status(&buffered, 200);
     assert!(!buffered.contains("text/event-stream"), "{buffered}");
@@ -4809,9 +4073,7 @@ fn sse_events(wire: &str) -> Vec<json::Value> {
     let mut cursor = 0;
     while let Some(found) = wire[cursor..].find("data: ") {
         let begin = cursor + found + 6;
-        let end = wire[begin..]
-            .find("\n\n")
-            .map_or(wire.len(), |end| begin + end);
+        let end = wire[begin..].find("\n\n").map_or(wire.len(), |end| begin + end);
         if !wire[begin..end].starts_with("[DONE]") {
             events.push(json::parse_str(&wire[begin..end]).expect("event"));
         }
@@ -4848,11 +4110,7 @@ fn messages_tools_and_streaming() {
             && blocks[0].member_str("type", "") == "tool_use"
             && !blocks[0].member_str("id", "").is_empty()
             && blocks[0].member_str("name", "") == "get_weather"
-            && blocks[0]
-                .find("input")
-                .expect("input")
-                .member_str("city", "")
-                == "Rome",
+            && blocks[0].find("input").expect("input").member_str("city", "") == "Rome",
         "{called:?}"
     );
     // input_tokens excludes cache reads: together they cover the prompt.
@@ -4990,9 +4248,7 @@ fn messages_tools_and_streaming() {
     );
 
     // Streamed Messages.
-    server
-        .backend
-        .set_output(b"<think>plan</think>answer".to_vec());
+    server.backend.set_output(b"<think>plan</think>answer".to_vec());
     let streamed = server.post(
         "/v1/messages",
         &format!(
@@ -5025,26 +4281,14 @@ fn messages_tools_and_streaming() {
     let usage = done.find("usage").expect("usage");
     assert!(
         done.member_str("type", "") == "message_delta"
-            && done
-                .find("delta")
-                .expect("delta")
-                .member_str("stop_reason", "")
-                == "end_turn"
+            && done.find("delta").expect("delta").member_str("stop_reason", "") == "end_turn"
             && usage.member_size("input_tokens", 0) == 2
             && usage.member_size("cache_read_input_tokens", 0) == 8
     );
-    assert_eq!(
-        types.iter().filter(|t| *t == "content_block_start").count(),
-        2
-    );
-    assert_eq!(
-        types.iter().filter(|t| *t == "content_block_stop").count(),
-        2
-    );
+    assert_eq!(types.iter().filter(|t| *t == "content_block_start").count(), 2);
+    assert_eq!(types.iter().filter(|t| *t == "content_block_stop").count(), 2);
     // Thinking blocks keep the trimmed reasoning, buffered and streamed.
-    server
-        .backend
-        .set_output(b"<think>\nplan\n\nmore\n</think>\n\nanswer".to_vec());
+    server.backend.set_output(b"<think>\nplan\n\nmore\n</think>\n\nanswer".to_vec());
     for stream in [false, true] {
         let framed = server.post(
             "/v1/messages",
@@ -5062,10 +4306,7 @@ fn messages_tools_and_streaming() {
                 .map(|delta| delta.member_str("thinking", ""))
                 .collect::<String>()
         } else {
-            response_body(&framed)
-                .find("content")
-                .expect("content")
-                .items()[0]
+            response_body(&framed).find("content").expect("content").items()[0]
                 .member_str("thinking", "")
         };
         assert_eq!(thought, "plan\n\nmore", "stream={stream}");
@@ -5098,10 +4339,7 @@ fn messages_tools_and_streaming() {
     assert!(
         started
             && stop_reason == "tool_use"
-            && json::parse_str(&partial_json)
-                .expect("arguments")
-                .member_str("city", "")
-                == "Rome"
+            && json::parse_str(&partial_json).expect("arguments").member_str("city", "") == "Rome"
     );
     // The fixture fails after the headers.
     server.backend.failure.store(6, Ordering::SeqCst);
@@ -5136,14 +4374,7 @@ fn messages_images_and_count_tokens() {
             {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"}},
             {"type":"text","text":"what is it?"}]}]}"#,
     ));
-    let sent = server
-        .backend
-        .last_call()
-        .chat
-        .messages
-        .last()
-        .cloned()
-        .expect("message");
+    let sent = server.backend.last_call().chat.messages.last().cloned().expect("message");
     assert!(
         sent.role == ChatRole::User
             && sent.content == "look: what is it?"
@@ -5183,14 +4414,7 @@ fn messages_images_and_count_tokens() {
     );
     expect_status(&streamed, 200);
     assert!(streamed.contains("event: message_start\n"));
-    let sent = server
-        .backend
-        .last_call()
-        .chat
-        .messages
-        .last()
-        .cloned()
-        .expect("message");
+    let sent = server.backend.last_call().chat.messages.last().cloned().expect("message");
     assert!(sent.content == "what is it?" && sent.images.len() == 1 && sent.images[0].offset == 0);
     // Unsupported spellings stay errors that name the problem.
     let calls = server.backend.calls.load(Ordering::SeqCst);
@@ -5219,10 +4443,7 @@ fn messages_images_and_count_tokens() {
         let rejected = server.post("/v1/messages", body);
         expect_status(&rejected, 400);
         let error = json::parse_str(body_of(&rejected)).expect("json");
-        let message = error
-            .find("error")
-            .expect("error")
-            .member_str("message", "");
+        let message = error.find("error").expect("error").member_str("message", "");
         assert!(message.contains(expected), "{message}");
     }
     assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
@@ -5278,9 +4499,7 @@ fn responses_tool_images() {
                 let mut parts = Vec::new();
                 if !image_only {
                     parts.push(
-                        json::Value::object()
-                            .with("type", "input_text")
-                            .with("text", "pixels:"),
+                        json::Value::object().with("type", "input_text").with("text", "pixels:"),
                     );
                 }
                 parts.push(
@@ -5291,11 +4510,7 @@ fn responses_tool_images() {
                 let output = json::Value::object()
                     .with(
                         "type",
-                        if custom {
-                            "custom_tool_call_output"
-                        } else {
-                            "function_call_output"
-                        },
+                        if custom { "custom_tool_call_output" } else { "function_call_output" },
                     )
                     .with("call_id", "picture")
                     .with("output", parts);
@@ -5377,20 +4592,14 @@ fn reasoning_budgets() {
         &format!(r#"{{{hi},"thinking":{{"type":"enabled","budget_tokens":1024}}}}"#),
     );
     assert_eq!(budget(), Some(1024));
-    ok(
-        "/v1/messages",
-        &format!(r#"{{{hi},"thinking":{{"type":"enabled"}}}}"#),
-    );
+    ok("/v1/messages", &format!(r#"{{{hi},"thinking":{{"type":"enabled"}}}}"#));
     assert_eq!(budget(), None, "the server's budget");
     let llama = RunningServer::new(HttpServerOptions {
         api_compat: ApiCompat::LlamaCpp,
         ..HttpServerOptions::default()
     });
     expect_status(
-        &llama.post(
-            "/v1/messages",
-            &format!(r#"{{{hi},"thinking":{{"type":"enabled"}}}}"#),
-        ),
+        &llama.post("/v1/messages", &format!(r#"{{{hi},"thinking":{{"type":"enabled"}}}}"#)),
         200,
     );
     assert_eq!(
@@ -5398,50 +4607,24 @@ fn reasoning_budgets() {
         Some(10_000),
         "llama.cpp's Anthropic default"
     );
-    ok(
-        "/v1/messages",
-        &format!(r#"{{{hi},"thinking":{{"type":"disabled"}}}}"#),
-    );
+    ok("/v1/messages", &format!(r#"{{{hi},"thinking":{{"type":"disabled"}}}}"#));
     assert_eq!(budget(), None);
 
-    server
-        .backend
-        .reasoning
-        .lock()
-        .expect("reasoning")
-        .budget_tokens = Some(50);
+    server.backend.reasoning.lock().expect("reasoning").budget_tokens = Some(50);
     ok("/v1/responses", r#"{"input":"hi"}"#);
     assert_eq!(budget(), Some(50));
-    ok(
-        "/v1/chat/completions",
-        &format!(r#"{{"model":"test",{hi}}}"#),
-    );
+    ok("/v1/chat/completions", &format!(r#"{{"model":"test",{hi}}}"#));
     assert_eq!(budget(), Some(50));
-    ok(
-        "/v1/messages",
-        &format!(r#"{{{hi},"thinking":{{"type":"enabled","budget_tokens":8}}}}"#),
-    );
+    ok("/v1/messages", &format!(r#"{{{hi},"thinking":{{"type":"enabled","budget_tokens":8}}}}"#));
     assert_eq!(budget(), Some(8));
     // As in llama.cpp, adaptive thinking takes no budget_tokens.
-    ok(
-        "/v1/messages",
-        &format!(r#"{{{hi},"thinking":{{"type":"adaptive","budget_tokens":8}}}}"#),
-    );
+    ok("/v1/messages", &format!(r#"{{{hi},"thinking":{{"type":"adaptive","budget_tokens":8}}}}"#));
     assert_eq!(budget(), Some(50));
-    ok(
-        "/v1/chat/completions",
-        &format!(r#"{{"model":"test",{hi},"thinking_budget_tokens":0}}"#),
-    );
+    ok("/v1/chat/completions", &format!(r#"{{"model":"test",{hi},"thinking_budget_tokens":0}}"#));
     assert_eq!(budget(), Some(0), "0 ends reasoning at once");
-    ok(
-        "/v1/chat/completions",
-        &format!(r#"{{"model":"test",{hi},"thinking_budget_tokens":-1}}"#),
-    );
+    ok("/v1/chat/completions", &format!(r#"{{"model":"test",{hi},"thinking_budget_tokens":-1}}"#));
     assert_eq!(budget(), Some(50), "-1 keeps the server default");
-    ok(
-        "/v1/responses",
-        r#"{"input":"hi","thinking_budget_tokens":12}"#,
-    );
+    ok("/v1/responses", r#"{"input":"hi","thinking_budget_tokens":12}"#);
     assert_eq!(budget(), Some(12));
     for path in ["/v1/chat/completions", "/v1/responses"] {
         let input = json::parse_str(if path == "/v1/responses" {
@@ -5451,55 +4634,31 @@ fn reasoning_budgets() {
         })
         .expect("json");
         for field in ["reasoning_budget_tokens", "thinking_budget_tokens"] {
-            for (value, expected) in [
-                ("-1", 50),
-                ("0", 0),
-                ("16", 16),
-                ("2147483647", 2_147_483_647),
-            ] {
-                let body = input
-                    .clone()
-                    .with(field, json::parse_str(value).expect("value"));
+            for (value, expected) in
+                [("-1", 50), ("0", 0), ("16", 16), ("2147483647", 2_147_483_647)]
+            {
+                let body = input.clone().with(field, json::parse_str(value).expect("value"));
                 ok(path, &body.dump().expect("dump"));
                 assert_eq!(budget(), Some(expected), "{path} {field}={value}");
             }
             for invalid in ["-2", "1.5", "\"8\"", "2147483648", "1e30"] {
-                let body = input
-                    .clone()
-                    .with(field, json::parse_str(invalid).expect("value"));
+                let body = input.clone().with(field, json::parse_str(invalid).expect("value"));
                 let rejected = server.post(path, &body.dump().expect("dump"));
                 expect_status(&rejected, 400);
                 assert!(rejected.contains(field), "{path} {field}={invalid}");
             }
         }
-        let body = input
-            .clone()
-            .with("reasoning_budget_tokens", 4)
-            .with("thinking_budget_tokens", 16);
+        let body =
+            input.clone().with("reasoning_budget_tokens", 4).with("thinking_budget_tokens", 16);
         ok(path, &body.dump().expect("dump"));
         assert_eq!(budget(), Some(4), "the canonical field takes precedence");
-        ok(
-            path,
-            &body
-                .clone()
-                .with("reasoning_budget_tokens", -1)
-                .dump()
-                .expect("dump"),
-        );
+        ok(path, &body.clone().with("reasoning_budget_tokens", -1).dump().expect("dump"));
         assert_eq!(budget(), Some(50));
         ok(
             path,
-            &body
-                .clone()
-                .with("reasoning_budget_tokens", json::Value::Null)
-                .dump()
-                .expect("dump"),
+            &body.clone().with("reasoning_budget_tokens", json::Value::Null).dump().expect("dump"),
         );
-        assert_eq!(
-            budget(),
-            Some(16),
-            "a null canonical field defers to the old spelling"
-        );
+        assert_eq!(budget(), Some(16), "a null canonical field defers to the old spelling");
     }
     for invalid in ["2147483648", "18446744073709551616", "1e30", "0"] {
         let rejected = server.post(
@@ -5509,12 +4668,7 @@ fn reasoning_budgets() {
         expect_status(&rejected, 400);
         assert!(rejected.contains("thinking.budget_tokens"), "{invalid}");
     }
-    server
-        .backend
-        .reasoning
-        .lock()
-        .expect("reasoning")
-        .budget_tokens = None;
+    server.backend.reasoning.lock().expect("reasoning").budget_tokens = None;
 }
 
 /// Responses `include: ["message.output_text.logprobs"]` and `top_logprobs`
@@ -5534,10 +4688,7 @@ fn responses_logprobs_options() {
             );
             expect_status(&response, 200);
             let requested = count.parse::<u32>().unwrap_or(0);
-            assert_eq!(
-                server.backend.last_call().sampling.logprobs,
-                Some(requested)
-            );
+            assert_eq!(server.backend.last_call().sampling.logprobs, Some(requested));
             assert!(response.contains(r#""token":"ok""#), "{response}");
             assert!(response.contains(r#""logprob":-3"#), "{response}");
             assert!(response.contains(r#""bytes":[111,107]"#), "{response}");
@@ -5555,17 +4706,10 @@ fn responses_logprobs_options() {
     ] {
         let before = server.backend.calls.load(Ordering::SeqCst);
         expect_status(
-            &server.post(
-                "/v1/responses",
-                &format!(r#"{{"input":"hello",{options}}}"#),
-            ),
+            &server.post("/v1/responses", &format!(r#"{{"input":"hello",{options}}}"#)),
             400,
         );
-        assert_eq!(
-            server.backend.calls.load(Ordering::SeqCst),
-            before,
-            "{options}"
-        );
+        assert_eq!(server.backend.calls.load(Ordering::SeqCst), before, "{options}");
     }
     for options in [
         r#""include":null"#,
@@ -5574,16 +4718,10 @@ fn responses_logprobs_options() {
         r#""include":["reasoning.encrypted_content"] "#,
     ] {
         expect_status(
-            &server.post(
-                "/v1/responses",
-                &format!(r#"{{"input":"hello",{options}}}"#),
-            ),
+            &server.post("/v1/responses", &format!(r#"{{"input":"hello",{options}}}"#)),
             200,
         );
-        assert!(
-            server.backend.last_call().sampling.logprobs.is_none(),
-            "{options}"
-        );
+        assert!(server.backend.last_call().sampling.logprobs.is_none(), "{options}");
     }
 }
 
@@ -5615,20 +4753,10 @@ fn raw_completion_logprobs() {
     for value in ["true", "false", "-1", "21", "1.5", r#""1""#] {
         let before = server.backend.calls.load(Ordering::SeqCst);
         expect_status(
-            &server.post(
-                "/v1/completions",
-                &format!(r#"{{"prompt":"hello","logprobs":{value}}}"#),
-            ),
+            &server.post("/v1/completions", &format!(r#"{{"prompt":"hello","logprobs":{value}}}"#)),
             400,
         );
-        assert_eq!(
-            server.backend.calls.load(Ordering::SeqCst),
-            before,
-            "{value}"
-        );
+        assert_eq!(server.backend.calls.load(Ordering::SeqCst), before, "{value}");
     }
-    expect_status(
-        &server.post("/v1/completions", r#"{"prompt":"hello","logprobs":null}"#),
-        200,
-    );
+    expect_status(&server.post("/v1/completions", r#"{"prompt":"hello","logprobs":null}"#), 200);
 }

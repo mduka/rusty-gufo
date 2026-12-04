@@ -20,11 +20,8 @@ impl SampleDirectory {
         std::fs::create_dir_all(root.join("audio_tokenizer")).unwrap();
         std::fs::write(root.join("config.json"), model_config).unwrap();
         std::fs::write(root.join("audio_tokenizer/config.json"), CODEC_CONFIG).unwrap();
-        std::fs::write(
-            root.join("audio_tokenizer/preprocessor_config.json"),
-            PREPROCESSOR_CONFIG,
-        )
-        .unwrap();
+        std::fs::write(root.join("audio_tokenizer/preprocessor_config.json"), PREPROCESSOR_CONFIG)
+            .unwrap();
         Self(root)
     }
 
@@ -43,33 +40,20 @@ impl Drop for SampleDirectory {
 fn sample_directories() {
     {
         let directory = SampleDirectory::new("released", MODEL_CONFIG);
-        assert!(
-            probe_omnivoice(directory.root()),
-            "probe rejects the released configuration"
-        );
+        assert!(probe_omnivoice(directory.root()), "probe rejects the released configuration");
         let error = resolve_omnivoice_artifacts(directory.root()).unwrap_err();
         assert!(
             error.contains("model.safetensors"),
             "resolve accepts a directory without weights: {error}"
         );
-        assert!(
-            !probe_omnivoice(&directory.root().join("config.json")),
-            "probe accepts a file"
-        );
+        assert!(!probe_omnivoice(&directory.root().join("config.json")), "probe accepts a file");
     }
     {
         let directory = SampleDirectory::new(
             "other",
-            &replace(
-                MODEL_CONFIG,
-                r#""model_type": "omnivoice""#,
-                r#""model_type": "qwen3_tts""#,
-            ),
+            &replace(MODEL_CONFIG, r#""model_type": "omnivoice""#, r#""model_type": "qwen3_tts""#),
         );
-        assert!(
-            !probe_omnivoice(directory.root()),
-            "probe accepts another model type"
-        );
+        assert!(!probe_omnivoice(directory.root()), "probe accepts another model type");
     }
     assert!(
         !probe_omnivoice(Path::new("/nonexistent/omnivoice")),

@@ -111,11 +111,7 @@ pub struct Tokenizer {
 }
 
 fn require(condition: bool, message: &str) -> Result<(), String> {
-    if condition {
-        Ok(())
-    } else {
-        Err(format!("tokenizer.json: {message}"))
-    }
+    if condition { Ok(()) } else { Err(format!("tokenizer.json: {message}")) }
 }
 
 /// `value[key]` as a string, empty when absent or not a string.
@@ -141,10 +137,7 @@ impl Tokenizer {
         require(model.is_some_and(Value::is_object), "lacks the model")?;
         let model = model.ok_or("tokenizer.json: lacks the model")?;
         let ty = model.find("type");
-        require(
-            ty.is_some_and(|ty| ty.is_string() && ty.str() == "BPE"),
-            "the model is not BPE",
-        )?;
+        require(ty.is_some_and(|ty| ty.is_string() && ty.str() == "BPE"), "the model is not BPE")?;
         let fallback = model.find("byte_fallback");
         require(
             fallback.is_some_and(|value| value.is_bool() && value.as_bool(false)),
@@ -156,10 +149,7 @@ impl Tokenizer {
         let pre = root.find("pre_tokenizer");
         require(pre.is_none_or(Value::is_null), "has a pre-tokenizer")?;
         let normalizer = root.find("normalizer");
-        require(
-            normalizer.is_some_and(Value::is_object),
-            "lacks the normalizer",
-        )?;
+        require(normalizer.is_some_and(Value::is_object), "lacks the normalizer")?;
         let steps = normalizer.and_then(|normalizer| normalizer.find("normalizers"));
         require(
             steps.is_some_and(|steps| steps.is_array() && steps.len() == 2),
@@ -179,10 +169,7 @@ impl Tokenizer {
         )?;
 
         let vocab_value = model.find("vocab");
-        require(
-            vocab_value.is_some_and(Value::is_object),
-            "lacks the vocabulary",
-        )?;
+        require(vocab_value.is_some_and(Value::is_object), "lacks the vocabulary")?;
         let mut vocab = HashMap::new();
         let mut size = 0usize;
         for (token, id) in vocab_value.map(Value::members).unwrap_or_default() {
@@ -204,32 +191,16 @@ impl Tokenizer {
         }
 
         let merges_value = model.find("merges");
-        require(
-            merges_value.is_some_and(Value::is_array),
-            "lacks the merges",
-        )?;
+        require(merges_value.is_some_and(Value::is_array), "lacks the merges")?;
         let mut merges = HashMap::new();
-        for (rank, merge) in merges_value
-            .map(Value::items)
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-        {
+        for (rank, merge) in merges_value.map(Value::items).unwrap_or_default().iter().enumerate() {
             let (left, right) = if merge.is_string() {
                 let pair = merge.str();
-                let space = pair
-                    .find(' ')
-                    .ok_or("tokenizer.json: has a malformed merge")?;
+                let space = pair.find(' ').ok_or("tokenizer.json: has a malformed merge")?;
                 (pair[..space].to_owned(), pair[space + 1..].to_owned())
             } else {
-                require(
-                    merge.is_array() && merge.len() == 2,
-                    "has a malformed merge",
-                )?;
-                (
-                    merge.items()[0].str().to_owned(),
-                    merge.items()[1].str().to_owned(),
-                )
+                require(merge.is_array() && merge.len() == 2, "has a malformed merge")?;
+                (merge.items()[0].str().to_owned(), merge.items()[1].str().to_owned())
             };
             let a = vocab.get(left.as_bytes());
             let b = vocab.get(right.as_bytes());
@@ -237,19 +208,14 @@ impl Tokenizer {
             let (Some(&a), Some(&b), Some(&merged)) = (a, b, merged) else {
                 return Err("tokenizer.json: merges tokens outside the vocabulary".into());
             };
-            merges.entry(pair_key(a, b)).or_insert(Merge {
-                rank: rank as u32,
-                id: merged,
-            });
+            merges.entry(pair_key(a, b)).or_insert(Merge { rank: rank as u32, id: merged });
         }
 
         let mut added = Vec::new();
         if let Some(tokens) = root.find("added_tokens").filter(|tokens| tokens.is_array()) {
             for token in tokens.items() {
                 let flag = |key: &str| {
-                    token
-                        .find(key)
-                        .is_some_and(|value| value.is_bool() && value.as_bool(false))
+                    token.find(key).is_some_and(|value| value.is_bool() && value.as_bool(false))
                 };
                 require(
                     !flag("single_word")
@@ -259,10 +225,7 @@ impl Tokenizer {
                     "has an added token with matching options",
                 )?;
                 let id = token.find("id").map_or(0, |id| id.as_size(0)) as u32;
-                added.push(Added {
-                    content: member_str(token, "content").as_bytes().to_vec(),
-                    id,
-                });
+                added.push(Added { content: member_str(token, "content").as_bytes().to_vec(), id });
                 size = size.max(id as usize + 1);
             }
         }
@@ -304,15 +267,7 @@ impl Tokenizer {
             }
         }
 
-        Ok(Self {
-            vocab,
-            merges,
-            added,
-            byte_ids,
-            unk_id,
-            splits,
-            size,
-        })
+        Ok(Self { vocab, merges, added, byte_ids, unk_id, splits, size })
     }
 
     /// The ID of a vocabulary or added token (`TokenId`).
@@ -320,10 +275,7 @@ impl Tokenizer {
         if let Some(&id) = self.vocab.get(token.as_bytes()) {
             return Some(id);
         }
-        self.added
-            .iter()
-            .find(|added| added.content == token.as_bytes())
-            .map(|added| added.id)
+        self.added.iter().find(|added| added.content == token.as_bytes()).map(|added| added.id)
     }
 
     /// One past the largest ID.
@@ -350,10 +302,7 @@ impl Tokenizer {
         let mut start = 0;
         let mut offset = 0;
         while offset < text.len() {
-            let found = self
-                .added
-                .iter()
-                .find(|added| text[offset..].starts_with(&added.content));
+            let found = self.added.iter().find(|added| text[offset..].starts_with(&added.content));
             let Some(found) = found else {
                 offset += sequence_length(text, offset);
                 continue;
@@ -397,12 +346,7 @@ impl Tokenizer {
         let mut symbols: Vec<Symbol> = Vec::new();
         let mut add = |id: u32| {
             let index = symbols.len() as isize;
-            symbols.push(Symbol {
-                id,
-                prev: index - 1,
-                next: index + 1,
-                alive: true,
-            });
+            symbols.push(Symbol { id, prev: index - 1, next: index + 1, alive: true });
         };
         // The segment came from valid UTF-8 split at sequence boundaries.
         for piece in characters(&normalized).unwrap_or_default() {
@@ -431,9 +375,8 @@ impl Tokenizer {
                 return;
             }
             let right = symbols[left as usize].next as usize;
-            if let Some(merge) = self
-                .merges
-                .get(&pair_key(symbols[left as usize].id, symbols[right].id))
+            if let Some(merge) =
+                self.merges.get(&pair_key(symbols[left as usize].id, symbols[right].id))
             {
                 queue.push(Reverse((merge.rank, left, merge.id)));
             }
@@ -447,10 +390,7 @@ impl Tokenizer {
                 continue;
             }
             let right = symbols[left].next as usize;
-            match self
-                .merges
-                .get(&pair_key(symbols[left].id, symbols[right].id))
-            {
+            match self.merges.get(&pair_key(symbols[left].id, symbols[right].id)) {
                 Some(merge) if merge.id == id => {}
                 _ => continue,
             }

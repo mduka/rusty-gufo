@@ -46,10 +46,7 @@ pub struct Step {
 
 enum Draft {
     DFlash(Box<DFlash>),
-    Mtp {
-        model: Arc<MtpModel>,
-        draft: Box<MtpDraft>,
-    },
+    Mtp { model: Arc<MtpModel>, draft: Box<MtpDraft> },
 }
 
 /// The adaptive draft length (`UpdateAdaptiveDraftLength` with
@@ -69,12 +66,7 @@ impl Adaptive {
     fn new(min: u32, max: u32, initial: u32) -> Self {
         let max = max.max(1);
         let min = min.clamp(1, max);
-        Self {
-            min,
-            max,
-            initial: initial.clamp(min, max),
-            rolling: VecDeque::new(),
-        }
+        Self { min, max, initial: initial.clamp(min, max), rolling: VecDeque::new() }
     }
 
     fn update(&mut self, length: &mut u32, accepted: usize, drafted: usize) {
@@ -131,10 +123,7 @@ impl Speculative {
     ) -> Self {
         let adaptive = Adaptive::new(min_draft_tokens, max_draft_tokens, max_draft_tokens);
         Self {
-            draft: Draft::Mtp {
-                model,
-                draft: Box::new(draft),
-            },
+            draft: Draft::Mtp { model, draft: Box::new(draft) },
             stats: Stats::default(),
             draft_length: adaptive.initial,
             adaptive: Some(adaptive),
@@ -196,9 +185,7 @@ impl Speculative {
         self.reset();
         target.reset()?;
         self.capture(target)?;
-        let first = target
-            .forward_prompt(prompt, 0, compute_logits)?
-            .unwrap_or(0);
+        let first = target.forward_prompt(prompt, 0, compute_logits)?.unwrap_or(0);
         match &mut self.draft {
             Draft::DFlash(draft) => draft.prime(target.prompt_hidden()?, prompt.len())?,
             Draft::Mtp { model, draft } => {
@@ -225,9 +212,7 @@ impl Speculative {
         compute_logits: bool,
     ) -> Result<u32, String> {
         self.capture(target)?;
-        let next = target
-            .forward_prompt(tokens, position, compute_logits)?
-            .unwrap_or(0);
+        let next = target.forward_prompt(tokens, position, compute_logits)?.unwrap_or(0);
         match &mut self.draft {
             Draft::DFlash(draft) => {
                 draft.append(target.prompt_hidden()?, tokens.len(), position)?
@@ -281,17 +266,12 @@ impl Speculative {
         is_stop: impl Fn(u32) -> bool,
         max_emitted: u32,
     ) -> Result<Step, String> {
-        let current = *sequence
-            .last()
-            .ok_or("speculative sequence must end with the current token")?;
+        let current =
+            *sequence.last().ok_or("speculative sequence must end with the current token")?;
         if max_emitted == 0 {
             return Err("speculative verification must emit at least one token".into());
         }
-        let max_draft = if max_emitted > 1 {
-            self.draft_length.min(max_emitted - 1)
-        } else {
-            0
-        };
+        let max_draft = if max_emitted > 1 { self.draft_length.min(max_emitted - 1) } else { 0 };
         let proposal = if max_draft == 0 {
             Vec::new()
         } else {
@@ -378,21 +358,14 @@ impl Speculative {
                 draft.accept(&ctx, &proposal[..accepted])?;
             }
         }
-        Ok(Step {
-            emitted,
-            accepted,
-            drafted: proposal.len(),
-            next_token: correction,
-            hit_eos,
-        })
+        Ok(Step { emitted, accepted, drafted: proposal.len(), next_token: correction, hit_eos })
     }
 
     /// A plain decode step whose features go straight to the draft
     /// (`AdvanceCommittedToken`).
     fn advance(&mut self, target: &mut Engine, current: u32, position: u32) -> Result<u32, String> {
-        let next = target
-            .forward_token(current, position, true)?
-            .ok_or("decode returned no token")?;
+        let next =
+            target.forward_token(current, position, true)?.ok_or("decode returned no token")?;
         match &mut self.draft {
             Draft::DFlash(draft) => draft.append(&target.last_hidden()?, 1, position)?,
             Draft::Mtp { model, draft } => {
@@ -402,12 +375,7 @@ impl Speculative {
                     vision: Some(target.vision()),
                 };
                 draft
-                    .append(
-                        &ctx,
-                        &[current],
-                        Rows::Device(target.final_row()?),
-                        position,
-                    )
+                    .append(&ctx, &[current], Rows::Device(target.final_row()?), position)
                     .map_err(|_| "draft failed to append committed target token".to_string())?;
             }
         }
@@ -519,10 +487,9 @@ impl Speculative {
 
     pub fn snapshot(&self) -> Result<SpeculativeState, String> {
         match &self.draft {
-            Draft::DFlash(draft) => Ok(SpeculativeState {
-                draft: draft.snapshot()?,
-                stats: self.stats,
-            }),
+            Draft::DFlash(draft) => {
+                Ok(SpeculativeState { draft: draft.snapshot()?, stats: self.stats })
+            }
             Draft::Mtp { .. } => Err("draft backend does not support snapshots".into()),
         }
     }

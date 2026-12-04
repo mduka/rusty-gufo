@@ -93,8 +93,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// `a + b` for metadata and payload sizes.
 pub(crate) fn add(a: usize, b: usize) -> Result<usize> {
-    a.checked_add(b)
-        .ok_or(Error::Overflow("cache metadata size overflow"))
+    a.checked_add(b).ok_or(Error::Overflow("cache metadata size overflow"))
 }
 
 /// `rows * size` for payload sizes.

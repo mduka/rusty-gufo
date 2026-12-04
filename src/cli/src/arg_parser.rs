@@ -222,15 +222,7 @@ fn scan_c_float(text: &str) -> Option<(Scanned, usize)> {
                     j = k;
                 }
             }
-            return Some((
-                Scanned::Hex {
-                    negative,
-                    mantissa,
-                    exponent,
-                    nonzero,
-                },
-                j,
-            ));
+            return Some((Scanned::Hex { negative, mantissa, exponent, nonzero }, j));
         }
         // "0x" without digits reads as the zero before the x.
     }
@@ -305,23 +297,16 @@ pub fn stof(text: &str) -> Option<f32> {
         return None;
     }
     match scanned {
-        Scanned::Infinity { negative } => Some(if negative {
-            f32::NEG_INFINITY
-        } else {
-            f32::INFINITY
-        }),
+        Scanned::Infinity { negative } => {
+            Some(if negative { f32::NEG_INFINITY } else { f32::INFINITY })
+        }
         Scanned::NaN => Some(f32::NAN),
         Scanned::Decimal { literal, nonzero } => {
             let value: f32 = literal.parse().ok()?;
             let wide: f64 = literal.parse().ok()?;
             float_in_range(value, wide, nonzero)
         }
-        Scanned::Hex {
-            negative,
-            mantissa,
-            exponent,
-            nonzero,
-        } => {
+        Scanned::Hex { negative, mantissa, exponent, nonzero } => {
             let wide = ldexp(mantissa, exponent);
             let wide = if negative { -wide } else { wide };
             float_in_range(wide as f32, wide, nonzero)
@@ -347,20 +332,11 @@ pub fn stod(text: &str) -> Option<f64> {
     }
     let (value, nonzero) = match scanned {
         Scanned::Infinity { negative } => {
-            return Some(if negative {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            });
+            return Some(if negative { f64::NEG_INFINITY } else { f64::INFINITY });
         }
         Scanned::NaN => return Some(f64::NAN),
         Scanned::Decimal { literal, nonzero } => (literal.parse::<f64>().ok()?, nonzero),
-        Scanned::Hex {
-            negative,
-            mantissa,
-            exponent,
-            nonzero,
-        } => {
+        Scanned::Hex { negative, mantissa, exponent, nonzero } => {
             let value = ldexp(mantissa, exponent);
             (if negative { -value } else { value }, nonzero)
         }
@@ -417,14 +393,7 @@ impl<'a> ArgParser<'a> {
             *target = true;
             Ok(())
         });
-        self.push(
-            (short_name, long_name),
-            "",
-            description,
-            group,
-            true,
-            parse_fn,
-        )
+        self.push((short_name, long_name), "", description, group, true, parse_fn)
     }
 
     /// A switch that clears `target` (`AddInverseFlag`).
@@ -440,14 +409,7 @@ impl<'a> ArgParser<'a> {
             *target = false;
             Ok(())
         });
-        self.push(
-            (short_name, long_name),
-            "",
-            description,
-            group,
-            true,
-            parse_fn,
-        )
+        self.push((short_name, long_name), "", description, group, true, parse_fn)
     }
 
     /// A typed option (`AddOption`).
@@ -461,14 +423,7 @@ impl<'a> ArgParser<'a> {
         target: &'a mut T,
     ) -> &mut Self {
         let parse_fn: ParseFn<'a> = Box::new(move |name, value| target.parse_option(value, name));
-        self.push(
-            (short_name, long_name),
-            value_hint,
-            description,
-            group,
-            false,
-            parse_fn,
-        )
+        self.push((short_name, long_name), value_hint, description, group, false, parse_fn)
     }
 
     /// An option with its own parser (`AddCustomOption`).
@@ -607,11 +562,7 @@ impl<'a> ArgParser<'a> {
         }
         let mut group_order: Vec<&str> = Vec::new();
         for option in &self.options {
-            let group = if option.group.is_empty() {
-                "Options"
-            } else {
-                option.group.as_str()
-            };
+            let group = if option.group.is_empty() { "Options" } else { option.group.as_str() };
             if !group_order.contains(&group) {
                 group_order.push(group);
             }
@@ -624,11 +575,8 @@ impl<'a> ArgParser<'a> {
         for group in &group_order {
             let _ = writeln!(out, "{group}:");
             for option in &self.options {
-                let option_group = if option.group.is_empty() {
-                    "Options"
-                } else {
-                    option.group.as_str()
-                };
+                let option_group =
+                    if option.group.is_empty() { "Options" } else { option.group.as_str() };
                 if option_group != *group {
                     continue;
                 }
@@ -672,9 +620,13 @@ mod tests {
     fn supplied_options_are_tracked_per_parse() {
         let (mut text, mut verbose) = (String::new(), false);
         let mut parser = ArgParser::new("demo", "Demo.");
-        parser
-            .add_option("", "--text", "T", "Text", "Main", &mut text)
-            .add_flag("-v", "--verbose", "Say more", "General", &mut verbose);
+        parser.add_option("", "--text", "T", "Text", "Main", &mut text).add_flag(
+            "-v",
+            "--verbose",
+            "Say more",
+            "General",
+            &mut verbose,
+        );
         parser.parse(&["--text=x"]).expect("parse");
         assert!(parser.was_supplied("--text") && !parser.was_supplied("-v"));
         parser.parse(&["--text", "y", "-v"]).expect("parse");
@@ -716,10 +668,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{e}"));
             assert!(!parser.is_help_requested());
         }
-        assert_eq!(
-            (count, name.as_str(), verbose, color),
-            (5, "-v", true, false)
-        );
+        assert_eq!((count, name.as_str(), verbose, color), (5, "-v", true, false));
         assert_eq!(path, PathBuf::from("a b"));
         assert_eq!(list, [1, 2]);
         assert_eq!(rest, ["x", "-"]);
@@ -749,10 +698,7 @@ mod tests {
     #[test]
     fn lists_and_floats_follow_the_cpp_parsers() {
         let mut list: Vec<i64> = Vec::new();
-        assert_eq!(
-            list.parse_option("1,,2", "--l"),
-            Err("Empty element in list for --l".into())
-        );
+        assert_eq!(list.parse_option("1,,2", "--l"), Err("Empty element in list for --l".into()));
         assert_eq!(
             list.parse_option("1,x", "--l"),
             Err("Invalid integer in list for --l: x".into())

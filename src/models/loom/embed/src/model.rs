@@ -39,12 +39,7 @@ impl Loom {
         // lives in `Loom` beside the library, which it never outlives.
         let api = unsafe { Api::resolve(&library) }
             .map_err(|error| Error::new(format!("{error} (the library is from another build)")))?;
-        Ok(Self {
-            api,
-            path: name.to_owned(),
-            gpu: Mutex::new(()),
-            _library: library,
-        })
+        Ok(Self { api, path: name.to_owned(), gpu: Mutex::new(()), _library: library })
     }
 
     /// The path or name the library was opened from.
@@ -55,11 +50,8 @@ impl Loom {
 
 /// A NUL-terminated buffer's text, up to its first NUL.
 fn c_text(bytes: &[c_char]) -> String {
-    let bytes: Vec<u8> = bytes
-        .iter()
-        .take_while(|&&byte| byte != 0)
-        .map(|&byte| byte.to_ne_bytes()[0])
-        .collect();
+    let bytes: Vec<u8> =
+        bytes.iter().take_while(|&&byte| byte != 0).map(|&byte| byte.to_ne_bytes()[0]).collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -72,20 +64,14 @@ impl Runtime for &'static Loom {
 
     fn query_gpu(&self) -> Result<Gpu> {
         let _serial = self.gpu.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut gpu = sys::Gpu {
-            target: [0; 32],
-            memory_bytes: 0,
-        };
+        let mut gpu = sys::Gpu { target: [0; 32], memory_bytes: 0 };
         let mut error = [0 as c_char; 512];
         // SAFETY: valid out-pointers; the error buffer's size is passed.
         let status = unsafe { (self.api.query_gpu)(&mut gpu, error.as_mut_ptr(), error.len()) };
         if status != 0 {
             return Err(Error::new(c_text(&error)));
         }
-        Ok(Gpu {
-            target: c_text(&gpu.target),
-            memory_bytes: gpu.memory_bytes,
-        })
+        Ok(Gpu { target: c_text(&gpu.target), memory_bytes: gpu.memory_bytes })
     }
 
     fn open(&self, options: &OpenOptions) -> Result<Model> {
@@ -249,12 +235,7 @@ impl Model {
             return;
         }
         let dead = std::mem::take(
-            &mut self
-                .owner
-                .dead
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .handles,
+            &mut self.owner.dead.lock().unwrap_or_else(PoisonError::into_inner).handles,
         );
         self.free(dead);
     }
@@ -288,11 +269,7 @@ impl Model {
 
     /// `Ok` on zero, else the model's error.
     fn status(&self, status: c_int) -> Result<()> {
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(self.error())
-        }
+        if status == 0 { Ok(()) } else { Err(self.error()) }
     }
 
     /// `Ok(true)` on zero, `Ok(false)` on one (no capacity), else the error.
@@ -308,10 +285,7 @@ impl Model {
         if row < self.info.rows {
             Ok(())
         } else {
-            Err(Error::new(format!(
-                "row {row} is outside the model's {} rows",
-                self.info.rows
-            )))
+            Err(Error::new(format!("row {row} is outside the model's {} rows", self.info.rows)))
         }
     }
 
@@ -351,11 +325,7 @@ impl Model {
 impl Drop for Model {
     fn drop(&mut self) {
         let dead = {
-            let mut graveyard = self
-                .owner
-                .dead
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut graveyard = self.owner.dead.lock().unwrap_or_else(PoisonError::into_inner);
             graveyard.closed = true;
             std::mem::take(&mut graveyard.handles)
         };
@@ -435,11 +405,7 @@ impl TextEmbed for Model {
     ) -> Result<Prepared<Request>> {
         self.drain();
         let mut tokens = vec![0i32; capacity.unwrap_or(0)];
-        let tokens_ptr = if capacity.is_some() {
-            tokens.as_mut_ptr()
-        } else {
-            ptr::null_mut()
-        };
+        let tokens_ptr = if capacity.is_some() { tokens.as_mut_ptr() } else { ptr::null_mut() };
         let mut count = 0;
         let mut raw = ptr::null_mut();
         let raw_ptr: *mut *mut sys::Request = if request { &mut raw } else { ptr::null_mut() };
@@ -458,19 +424,12 @@ impl TextEmbed for Model {
         };
         // A handle written by a failed call is left alone, as Gufo does.
         self.status(status)?;
-        let prepared = NonNull::new(raw).map(|raw| Request {
-            raw,
-            owner: self.owner.clone(),
-        });
+        let prepared = NonNull::new(raw).map(|raw| Request { raw, owner: self.owner.clone() });
         if request && prepared.is_none() {
             return Err(Error::new("the runtime returned no request"));
         }
         tokens.truncate(count.min(tokens.len()));
-        Ok(Prepared {
-            tokens,
-            count,
-            request: prepared,
-        })
+        Ok(Prepared { tokens, count, request: prepared })
     }
 
     fn request_media(&mut self, request: &Request) -> Vec<(u32, u32)> {
@@ -495,11 +454,7 @@ impl TextEmbed for Model {
                 count,
             )
         };
-        offsets
-            .into_iter()
-            .zip(counts)
-            .take(written.min(count))
-            .collect()
+        offsets.into_iter().zip(counts).take(written.min(count)).collect()
     }
 
     fn request_project(&mut self, request: &Request) -> Result<()> {
@@ -631,14 +586,7 @@ impl TextEmbed for Model {
             // SAFETY: an open model; the token and text buffers are valid for
             // their lengths.
             unsafe {
-                (api.detokenize)(
-                    raw.as_ptr(),
-                    tokens.as_ptr(),
-                    tokens.len(),
-                    out,
-                    capacity,
-                    size,
-                )
+                (api.detokenize)(raw.as_ptr(), tokens.as_ptr(), tokens.len(), out, capacity, size)
             }
         })
     }
@@ -650,10 +598,7 @@ impl TextEmbed for Model {
         let status = unsafe { (self.api.decoder_open)(self.raw.as_ptr(), &mut raw) };
         self.status(status)?;
         NonNull::new(raw)
-            .map(|raw| Decoder {
-                raw,
-                owner: self.owner.clone(),
-            })
+            .map(|raw| Decoder { raw, owner: self.owner.clone() })
             .ok_or_else(|| Error::new("the runtime returned no decoder"))
     }
 
@@ -809,13 +754,7 @@ impl TextEmbed for Model {
         let mut count = 0;
         // SAFETY: an open model, a valid row and `out.len()` floats.
         let status = unsafe {
-            (self.api.row_logits)(
-                self.raw.as_ptr(),
-                row,
-                out.as_mut_ptr(),
-                out.len(),
-                &mut count,
-            )
+            (self.api.row_logits)(self.raw.as_ptr(), row, out.as_mut_ptr(), out.len(), &mut count)
         };
         self.status(status)?;
         Ok(count.min(out.len()))
@@ -892,12 +831,7 @@ impl TextEmbed for Model {
             return Ok(None);
         }
         NonNull::new(raw)
-            .map(|raw| {
-                Some(Checkpoint {
-                    raw,
-                    owner: self.owner.clone(),
-                })
-            })
+            .map(|raw| Some(Checkpoint { raw, owner: self.owner.clone() }))
             .ok_or_else(|| Error::new("the runtime returned no checkpoint"))
     }
 
@@ -909,12 +843,7 @@ impl TextEmbed for Model {
         // SAFETY: an open model, a valid row, a live checkpoint of it and a
         // valid out-pointer.
         let status = unsafe {
-            (self.api.row_restore)(
-                self.raw.as_ptr(),
-                row,
-                checkpoint.raw.as_ptr(),
-                &mut restored,
-            )
+            (self.api.row_restore)(self.raw.as_ptr(), row, checkpoint.raw.as_ptr(), &mut restored)
         };
         self.status(status)?;
         Ok(restored != 0)
@@ -995,12 +924,7 @@ impl TextEmbed for Model {
             return Ok(None);
         }
         NonNull::new(raw)
-            .map(|raw| {
-                Some(Checkpoint {
-                    raw,
-                    owner: self.owner.clone(),
-                })
-            })
+            .map(|raw| Some(Checkpoint { raw, owner: self.owner.clone() }))
             .ok_or_else(|| Error::new("the runtime returned no checkpoint"))
     }
 }

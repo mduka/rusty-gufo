@@ -42,10 +42,8 @@ impl PrefillRate {
     /// Milliseconds to prefill `tokens` at the recent rate; `None` until
     /// calibrated.
     pub fn estimate_ms(&self, tokens: usize) -> Option<f64> {
-        let (observed, milliseconds) = self
-            .samples
-            .iter()
-            .fold((0.0, 0.0), |(t, m), &(tokens, ms)| (t + tokens, m + ms));
+        let (observed, milliseconds) =
+            self.samples.iter().fold((0.0, 0.0), |(t, m), &(tokens, ms)| (t + tokens, m + ms));
         if observed == 0.0 {
             return None;
         }
@@ -102,11 +100,7 @@ impl PrefillRate {
         let count = self.context_count;
         if pairs == 0 {
             let measured = median(&mut rest[..count]);
-            return Some(if at < deepest {
-                measured * at / deepest
-            } else {
-                measured
-            });
+            return Some(if at < deepest { measured * at / deepest } else { measured });
         }
         let slope = median(&mut slopes[..pairs]).max(0.0);
         for (value, &(depth, _)) in rest.iter_mut().zip(samples) {
@@ -117,8 +111,7 @@ impl PrefillRate {
 
     /// [`estimate_ms`](Self::estimate_ms) as a duration.
     pub fn estimate(&self, tokens: usize) -> Option<Duration> {
-        self.estimate_ms(tokens)
-            .map(|milliseconds| Duration::from_secs_f64(milliseconds / 1e3))
+        self.estimate_ms(tokens).map(|milliseconds| Duration::from_secs_f64(milliseconds / 1e3))
     }
 }
 

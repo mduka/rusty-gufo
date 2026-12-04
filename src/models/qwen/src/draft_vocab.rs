@@ -90,10 +90,7 @@ pub struct DraftVocab {
 impl DraftVocab {
     /// `rare_rows`: table rows left after the special tokens.
     pub fn new(rare_rows: u32) -> Self {
-        Self {
-            capacity: rare_rows as usize,
-            ..Self::default()
-        }
+        Self { capacity: rare_rows as usize, ..Self::default() }
     }
 
     pub fn reset(&mut self) {
@@ -143,8 +140,7 @@ impl DraftVocab {
     /// Whether the window allows the small head; [`fits`](Self::fits) also
     /// needs the anchor.
     pub fn quiet(&self) -> bool {
-        self.prior_miss
-            .is_none_or(|miss| miss + DRAFT_VOCAB_WINDOW < self.scanned)
+        self.prior_miss.is_none_or(|miss| miss + DRAFT_VOCAB_WINDOW < self.scanned)
     }
 
     pub fn scanned(&self) -> usize {
@@ -199,10 +195,7 @@ mod tests {
         let tokens = vec![1i32; DRAFT_VOCAB_WINDOW + 10];
         let mut added = Vec::new();
         vocab.catch_up(&tokens, common, Some(&mut added));
-        assert!(
-            added.is_empty() && vocab.rare().is_empty(),
-            "common tokens were tabled"
-        );
+        assert!(added.is_empty() && vocab.rare().is_empty(), "common tokens were tabled");
         assert!(vocab.fits(2, common), "common text left the small head");
         assert!(DraftVocab::new(8).fits(2, common), "empty history");
     }
@@ -223,10 +216,7 @@ mod tests {
         tokens.extend([700, 500]);
         vocab.catch_up(&tokens, common, Some(&mut added));
         assert_eq!(added, [500, 700], "tabled order");
-        assert!(
-            !vocab.fits(1, common),
-            "small head right after a second miss"
-        );
+        assert!(!vocab.fits(1, common), "small head right after a second miss");
         // The earlier miss (500, index 1) stays in the window for W more
         // tokens.
         tokens.resize(1 + DRAFT_VOCAB_WINDOW, 500);
@@ -252,10 +242,7 @@ mod tests {
         let mut added = Vec::new();
         vocab.catch_up(&tokens, common, Some(&mut added));
         assert_eq!(added, [500, 600], "table overfilled");
-        assert!(
-            vocab.fits(600, common) && !vocab.fits(700, common),
-            "untabled token proposed"
-        );
+        assert!(vocab.fits(600, common) && !vocab.fits(700, common), "untabled token proposed");
         tokens.extend([700, 700]);
         vocab.catch_up(&tokens, common, Some(&mut added));
         assert!(!vocab.fits(1, common), "overflow token is not a miss");

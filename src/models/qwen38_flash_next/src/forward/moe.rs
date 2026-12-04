@@ -62,12 +62,7 @@ impl Pass<'_> {
         let decode = !self.ctx.route.expert_matrix_rows(n);
         let shared_rows = if decode {
             self.ctx
-                .held_q8(
-                    self.ctx.route.mixed_q8,
-                    at(&self.s.mixed, r * w.hidden),
-                    n,
-                    c.hidden_size,
-                )
+                .held_q8(self.ctx.route.mixed_q8, at(&self.s.mixed, r * w.hidden), n, c.hidden_size)
                 .and_then(|q| q.slot)
                 .filter(|&slot| self.ctx.stage.q8_slot != slot)
         } else {
@@ -277,18 +272,17 @@ impl Pass<'_> {
             .map_err(launch_error("routed compaction"))?;
             // The router's F16 GEMM (or the mixer) usually left the rows in
             // x_half already.
-            self.ctx
-                .prepare_half(at(&self.s.mixed, r * w.hidden), n, w.hidden)?;
+            self.ctx.prepare_half(at(&self.s.mixed, r * w.hidden), n, w.hidden)?;
             let h = self.ctx.route.hints;
             let hidden = w.hidden;
             let ff = w.expert_ff;
             let x_rows = w.scratch_rows;
             let (gated_ok, down_rows) = {
                 let x_half = self.ctx.stage.x_half.slice(0..x_rows * hidden);
-                let ([], [mut gate_e, up_half]) = self.s.phase.views(
-                    [],
-                    [self.s.gate_e.part(0..max_slots * ff), self.s.up_e.at(0)],
-                );
+                let ([], [mut gate_e, up_half]) = self
+                    .s
+                    .phase
+                    .views([], [self.s.gate_e.part(0..max_slots * ff), self.s.up_e.at(0)]);
                 let up_half = up_half.cast::<F16>().ok_or("misaligned F16 view")?;
                 let bounds = self.s.routed_bounds.view();
                 let rows_token = self.s.rows_token.slice(0..compact);
@@ -377,10 +371,8 @@ impl Pass<'_> {
             } else {
                 (0, h.n_tiles, h.tile_rows)
             };
-            let ([up_half], [down]) = self
-                .s
-                .phase
-                .views([self.s.up_e.at(0)], [self.s.down_e.at(0)]);
+            let ([up_half], [down]) =
+                self.s.phase.views([self.s.up_e.at(0)], [self.s.down_e.at(0)]);
             let up_half = up_half.cast::<F16>().ok_or("misaligned F16 view")?;
             let down = down.cast::<F16>().ok_or("misaligned F16 view")?;
             launched(
@@ -455,13 +447,9 @@ impl Pass<'_> {
         }
         let down = self.s.phase.slice(self.s.down_e.at(r * w.used * w.hidden));
         if self.ctx.matrix_rows(n) {
-            k::moe_epilogue_vec4(
-                stream, down, weights, shared, gate, e1, out, n, used, hidden,
-            )
+            k::moe_epilogue_vec4(stream, down, weights, shared, gate, e1, out, n, used, hidden)
         } else {
-            k::moe_epilogue(
-                stream, down, weights, shared, gate, e1, out, n, used, hidden,
-            )
+            k::moe_epilogue(stream, down, weights, shared, gate, e1, out, n, used, hidden)
         }
         .map_err(launch_error("MoE epilogue"))
     }

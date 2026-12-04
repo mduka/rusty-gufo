@@ -51,13 +51,7 @@ pub struct FeatureConfig {
 
 impl Default for FeatureConfig {
     fn default() -> Self {
-        Self {
-            sample_rate: 16000,
-            n_fft: 512,
-            window: 400,
-            hop: 160,
-            preemphasis: 0.97,
-        }
+        Self { sample_rate: 16000, n_fft: 512, window: 400, hop: 160, preemphasis: 0.97 }
     }
 }
 
@@ -90,10 +84,7 @@ impl<'a> Fields<'a> {
         if !object.is_object() {
             return Err(format!("{where_} is not a JSON object"));
         }
-        Ok(Self {
-            object,
-            where_: where_.to_owned(),
-        })
+        Ok(Self { object, where_: where_.to_owned() })
     }
 
     fn find(&self, key: &str) -> Option<&'a Value> {
@@ -101,8 +92,7 @@ impl<'a> Fields<'a> {
     }
 
     fn get(&self, key: &str) -> Result<&'a Value, String> {
-        self.find(key)
-            .ok_or_else(|| format!("{} lacks \"{key}\"", self.where_))
+        self.find(key).ok_or_else(|| format!("{} lacks \"{key}\"", self.where_))
     }
 
     fn index(&self, value: &Value, what: &str) -> Result<usize, String> {
@@ -162,11 +152,7 @@ impl<'a> Fields<'a> {
         if !value.is_array() || value.items().is_empty() {
             return Err(format!("{}.{key} is not a non-empty array", self.where_));
         }
-        value
-            .items()
-            .iter()
-            .map(|item| self.index(item, key))
-            .collect()
+        value.items().iter().map(|item| self.index(item, key)).collect()
     }
 }
 
@@ -234,10 +220,8 @@ pub fn parse_config(config_json: &str, processor_json: &str) -> Result<Config, S
 
     let processor = parse_json(processor_json, "processor_config.json")?;
     let p = Fields::new(&processor, "processor_config.json")?;
-    let features = Fields::new(
-        p.get("feature_extractor")?,
-        "processor_config.json.feature_extractor",
-    )?;
+    let features =
+        Fields::new(p.get("feature_extractor")?, "processor_config.json.feature_extractor")?;
     config.features.sample_rate = features.size("sampling_rate")?;
     config.features.n_fft = features.size("n_fft")?;
     config.features.window = features.size("win_length")?;
@@ -250,14 +234,10 @@ pub fn parse_config(config_json: &str, processor_json: &str) -> Result<Config, S
     if p.find("default_num_lookahead_tokens").is_some() {
         config.encoder.default_lookahead = p.natural("default_num_lookahead_tokens", 0)?;
     }
-    let dictionary = Fields::new(
-        p.get("prompt_dictionary")?,
-        "processor_config.json.prompt_dictionary",
-    )?;
+    let dictionary =
+        Fields::new(p.get("prompt_dictionary")?, "processor_config.json.prompt_dictionary")?;
     for (key, value) in dictionary.object.members() {
-        config
-            .prompt_dictionary
-            .push((key.clone(), dictionary.index(value, key)?));
+        config.prompt_dictionary.push((key.clone(), dictionary.index(value, key)?));
     }
     Ok(config)
 }
@@ -307,9 +287,7 @@ pub fn is_supported(config: &Config) -> Result<(), String> {
             return fail("the left context must hold whole chunks");
         }
         if e.left_context() + lookahead + 1 > MAX_ATTENDED_FRAMES {
-            return fail(&format!(
-                "a query may attend to at most {MAX_ATTENDED_FRAMES} frames"
-            ));
+            return fail(&format!("a query may attend to at most {MAX_ATTENDED_FRAMES} frames"));
         }
     }
     if !e.lookaheads.contains(&e.default_lookahead) {

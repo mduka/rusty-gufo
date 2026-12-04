@@ -52,11 +52,8 @@ impl FakeRunner {
         {
             let mut state = self.state.lock().expect("runner");
             while !state.release && !cancellation.is_cancelled() {
-                state = self
-                    .condition
-                    .wait_timeout(state, Duration::from_millis(5))
-                    .expect("runner")
-                    .0;
+                state =
+                    self.condition.wait_timeout(state, Duration::from_millis(5)).expect("runner").0;
             }
         }
         if cancellation.is_cancelled() {
@@ -70,9 +67,7 @@ impl FakeRunner {
             fs::create_dir_all(&request.frames_directory).map_err(|e| e.to_string())?;
             let frame = request.parameters.selected_frames[0];
             fs::write(
-                request
-                    .frames_directory
-                    .join(format!("frame-{frame:04}.ppm")),
+                request.frames_directory.join(format!("frame-{frame:04}.ppm")),
                 "P6\n1 1\n255\nabc",
             )
             .map_err(|e| e.to_string())?;
@@ -88,10 +83,7 @@ impl FakeRunner {
             .condition
             .wait_timeout_while(state, Duration::from_secs(5), |s| s.calls < expected)
             .expect("runner");
-        assert!(
-            !timeout.timed_out(),
-            "timed out waiting for fake video runner"
-        );
+        assert!(!timeout.timed_out(), "timed out waiting for fake video runner");
     }
 
     fn release(&self) {
@@ -213,11 +205,7 @@ fn queue_lifecycle_and_recovery() {
             "first job did not publish expected progress",
         );
         let running = service.get(&first_id).job.expect("job");
-        assert_eq!(
-            running.status,
-            VideoJobStatus::InProgress,
-            "first job enters in_progress"
-        );
+        assert_eq!(running.status, VideoJobStatus::InProgress, "first job enters in_progress");
         assert!(
             running.progress >= 80 && running.progress < 100,
             "progress is monotonic and bounded before completion"
@@ -300,11 +288,7 @@ fn queue_lifecycle_and_recovery() {
                 && !parameters.contains("/private/"),
             "persisted job data excludes prompts and private paths"
         );
-        fs::write(
-            directory.join("job.json.gufo-partial-injected"),
-            "incomplete",
-        )
-        .expect("partial");
+        fs::write(directory.join("job.json.gufo-partial-injected"), "incomplete").expect("partial");
     }
     {
         let recovered = VideoJobService::new(make_options());
@@ -356,15 +340,10 @@ fn ppm_and_expiry() {
         seed: 7,
     });
     let id = created.job.expect("single-frame PPM job admitted").id;
-    wait_until(
-        || status_is(&service, &id, VideoJobStatus::Completed),
-        "PPM job did not complete",
-    );
+    wait_until(|| status_is(&service, &id, VideoJobStatus::Completed), "PPM job did not complete");
     let content = service.content(&id);
     assert!(
-        content
-            .content
-            .is_some_and(|c| c.media_type == "image/x-portable-pixmap"),
+        content.content.is_some_and(|c| c.media_type == "image/x-portable-pixmap"),
         "diagnostic PPM content type"
     );
     now.fetch_add(6, Ordering::Relaxed);
@@ -395,10 +374,7 @@ fn validation() {
         runner: None,
         inventory_check: None,
     });
-    assert!(
-        !unavailable.ready(),
-        "invalid checkpoint fails before video request admission"
-    );
+    assert!(!unavailable.ready(), "invalid checkpoint fails before video request admission");
 
     let service = VideoJobService::new(VideoJobServiceOptions {
         now: None,
@@ -466,17 +442,9 @@ fn validation() {
         now: None,
         ..options(&collision_root, 0, failing_runner())
     });
-    assert!(
-        collision_service.ready(),
-        "{}",
-        collision_service.initialization_error()
-    );
+    assert!(collision_service.ready(), "{}", collision_service.initialization_error());
     fs::create_dir_all(collision_root.join(collision_id)).expect("collision");
-    fs::write(
-        collision_root.join(collision_id).join("sentinel"),
-        "preserve",
-    )
-    .expect("sentinel");
+    fs::write(collision_root.join(collision_id).join("sentinel"), "preserve").expect("sentinel");
     assert_eq!(
         collision_service.create(&mp4_request("A red fox")).result,
         VideoJobResult::Invalid,

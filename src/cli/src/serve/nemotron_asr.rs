@@ -112,11 +112,7 @@ fn transcribe(
     // streams arrives pass by pass, in short passes; otherwise full passes,
     // the rest split evenly at the end, are fastest.
     let streamed = on_text.is_some();
-    let pass_frames = if streamed {
-        SHORT_PASS_FRAMES
-    } else {
-        MAX_PASS_FRAMES
-    };
+    let pass_frames = if streamed { SHORT_PASS_FRAMES } else { MAX_PASS_FRAMES };
     let mut utterance =
         Utterance::new(model, model.max_lookahead(), prompt, pass_frames).map_err(message)?;
     utterance.set_cancellation(Box::new(is_cancelled));

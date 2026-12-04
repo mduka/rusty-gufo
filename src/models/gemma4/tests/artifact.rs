@@ -20,16 +20,11 @@ fn map(path: &std::path::Path) -> std::sync::Arc<MappedFile> {
 }
 
 fn from_hex(hex: &str) -> Vec<u8> {
-    (0..hex.len() / 2)
-        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
-        .collect()
+    (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect()
 }
 
 fn ids_sha256(ids: &[TokenId]) -> String {
-    let bytes: Vec<u8> = ids
-        .iter()
-        .flat_map(|&id| (id as u32).to_le_bytes())
-        .collect();
+    let bytes: Vec<u8> = ids.iter().flat_map(|&id| (id as u32).to_le_bytes()).collect();
     sha256_hex(&bytes)
 }
 
@@ -41,10 +36,7 @@ fn check_target(gguf: &Gguf<'_>, w: &ModelWeights) {
             c.num_layers == 30 && c.hidden_size == 2816 && c.ffn_size == 2112,
             "26B-A4B dimensions"
         );
-        assert!(
-            c.num_experts == 128 && c.expert_ffn_size == 704,
-            "26B-A4B experts"
-        );
+        assert!(c.num_experts == 128 && c.expert_ffn_size == 704, "26B-A4B experts");
     } else {
         assert!(
             c.num_layers == 60 && c.hidden_size == 5376 && c.ffn_size == 21504,
@@ -66,11 +58,7 @@ fn check_target(gguf: &Gguf<'_>, w: &ModelWeights) {
             (false, false) => 16,
         };
         assert_eq!(c.kv_heads[l as usize], kv, "KV heads");
-        assert_eq!(
-            w.layers[l as usize].attn_v.is_empty(),
-            global,
-            "K=V on global layers"
-        );
+        assert_eq!(w.layers[l as usize].attn_v.is_empty(), global, "K=V on global layers");
     }
     assert!(
         c.head_dim_global == 512
@@ -79,10 +67,7 @@ fn check_target(gguf: &Gguf<'_>, w: &ModelWeights) {
             && c.final_logit_softcap == 30.0,
         "attention constants"
     );
-    assert!(
-        w.vocab_size == 262_144 && w.tied_output(),
-        "tied 262144 vocabulary"
-    );
+    assert!(w.vocab_size == 262_144 && w.tied_output(), "tied 262144 vocabulary");
     let rotating = w.rope_factors.values.iter().filter(|&&f| f == 1.0).count();
     assert_eq!(rotating, 64, "64 rotating global rope pairs");
     assert!(
@@ -96,10 +81,7 @@ fn check_tokenizer(tokenizer: &Tokenizer) {
     assert_eq!(tokenizer.vocab_size(), 262_144, "vocabulary size");
     // Unsloth stores <turn|> as EOS; the QAT files store <eos>, with <turn|>
     // as EOT. Both end generation, which the set below checks.
-    assert!(
-        tokenizer.bos_token() == 2 && matches!(tokenizer.eos_token(), 106 | 1),
-        "BOS/EOS ids"
-    );
+    assert!(tokenizer.bos_token() == 2 && matches!(tokenizer.eos_token(), 106 | 1), "BOS/EOS ids");
     assert_eq!(
         tokenizer.end_of_generation_tokens(),
         [1, 50, 106],
@@ -112,11 +94,8 @@ fn check_tokenizer(tokenizer: &Tokenizer) {
         let text = from_hex(&entry.member_str("text_hex", ""));
         let ids = tokenizer.encode(&text, false, true);
         if let Some(expected) = entry.find("llama_cpp_ids") {
-            let want: Vec<TokenId> = expected
-                .items()
-                .iter()
-                .map(|id| id.as_double(-1.0) as TokenId)
-                .collect();
+            let want: Vec<TokenId> =
+                expected.items().iter().map(|id| id.as_double(-1.0) as TokenId).collect();
             assert_eq!(ids, want, "token ids differ from llama.cpp: {name}");
         } else {
             assert!(
@@ -127,11 +106,7 @@ fn check_tokenizer(tokenizer: &Tokenizer) {
         }
         // Valid text round-trips through decoding with special tokens shown.
         if entry.member_str("hf", "") == "agrees" {
-            assert_eq!(
-                tokenizer.decode(&ids, true),
-                text,
-                "decode does not round-trip: {name}"
-            );
+            assert_eq!(tokenizer.decode(&ids, true), text, "decode does not round-trip: {name}");
         }
         checked += 1;
     }

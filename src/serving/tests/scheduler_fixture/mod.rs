@@ -190,10 +190,7 @@ pub struct FakeControl {
 
 impl FakeControl {
     pub fn new(config: Config) -> Arc<Self> {
-        Arc::new(Self {
-            config,
-            ..Self::default()
-        })
+        Arc::new(Self { config, ..Self::default() })
     }
 
     pub fn with_gate(config: Config, setup: impl FnOnce(&mut Gate)) -> Arc<Self> {
@@ -214,10 +211,7 @@ impl FakeControl {
                 !(g.advance_gate_entered && g.advance_gate_label == label)
             })
             .expect("gate");
-        assert!(
-            !timeout.timed_out(),
-            "timed out waiting for blocked decode advance"
-        );
+        assert!(!timeout.timed_out(), "timed out waiting for blocked decode advance");
     }
 
     pub fn wait_for_prefill(&self, label: Token) {
@@ -228,10 +222,7 @@ impl FakeControl {
                 !(g.prefill_gate_entered && g.prefill_gate_label == label)
             })
             .expect("gate");
-        assert!(
-            !timeout.timed_out(),
-            "timed out waiting for blocked prefill"
-        );
+        assert!(!timeout.timed_out(), "timed out waiting for blocked prefill");
     }
 
     pub fn release_advance(&self) {
@@ -250,10 +241,7 @@ impl FakeControl {
             .condition
             .wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.yield_gate_entered)
             .expect("gate");
-        assert!(
-            !timeout.timed_out(),
-            "timed out waiting for a blocked yield"
-        );
+        assert!(!timeout.timed_out(), "timed out waiting for a blocked yield");
     }
 
     pub fn release_yield(&self) {
@@ -275,10 +263,7 @@ impl FakeControl {
                 self.invalidations.load(Ordering::Relaxed) < count
             })
             .expect("gate");
-        assert!(
-            !timeout.timed_out(),
-            "timed out waiting for state invalidation"
-        );
+        assert!(!timeout.timed_out(), "timed out waiting for state invalidation");
     }
 
     pub fn events(&self) -> Vec<Event> {
@@ -312,10 +297,7 @@ impl FakeControl {
                 }
             })),
         );
-        self.accounts
-            .lock()
-            .expect("accounts")
-            .push(account.clone());
+        self.accounts.lock().expect("accounts").push(account.clone());
         Some(account)
     }
 }
@@ -341,12 +323,7 @@ pub struct FakeFields {
 
 impl Default for FakeFields {
     fn default() -> Self {
-        Self {
-            frontier: FakeFrontier::default(),
-            stop_at_eos: true,
-            pass: None,
-            account: None,
-        }
+        Self { frontier: FakeFrontier::default(), stop_at_eos: true, pass: None, account: None }
     }
 }
 
@@ -447,15 +424,11 @@ pub struct FakeRunner {
 
 impl FakeRunner {
     pub fn new(control: Arc<FakeControl>) -> Self {
-        Self {
-            control,
-            frontiers: Frontiers::default(),
-        }
+        Self { control, frontiers: Frontiers::default() }
     }
 
     fn remember(&self, state: &FakeState) {
-        self.frontiers
-            .remember(state.recurrent_hash(), &state.fields.frontier);
+        self.frontiers.remember(state.recurrent_hash(), &state.fields.frontier);
     }
 
     fn recall(&self, state: &mut FakeState) {
@@ -479,16 +452,11 @@ impl FakeRunner {
         }
         let label = prompt[0];
         state.fields.frontier.label = label;
-        let consumed = max_input_tokens
-            .min(prompt.len() - offset)
-            .min(self.control.config.prefill_capacity);
+        let consumed =
+            max_input_tokens.min(prompt.len() - offset).min(self.control.config.prefill_capacity);
         {
             let mut gate = self.control.gate();
-            gate.events.push(Event {
-                kind: EventKind::Prefill,
-                label,
-                count: consumed,
-            });
+            gate.events.push(Event { kind: EventKind::Prefill, label, count: consumed });
             if gate.block_prefill_label == Some(label) && !gate.prefill_gate_entered {
                 gate.prefill_gate_entered = true;
                 gate.prefill_gate_label = label;
@@ -525,10 +493,7 @@ impl FakeRunner {
         }
         map_rows(state)?;
         self.remember(state);
-        Ok(TextPrefillStep {
-            consumed_tokens: rows.len(),
-            decode_ready: ready,
-        })
+        Ok(TextPrefillStep { consumed_tokens: rows.len(), decode_ready: ready })
     }
 
     /// Stops a layered pass before its next group, or ends it.
@@ -551,10 +516,8 @@ impl FakeRunner {
         if gate.block_yield_label == Some(state.fields.frontier.label) && !gate.yield_gate_entered {
             gate.yield_gate_entered = true;
             self.control.condition.notify_all();
-            let _ = self
-                .control
-                .condition
-                .wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.release_yield);
+            let _ =
+                self.control.condition.wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.release_yield);
         }
         self.control.yielding.store(true, Ordering::Relaxed);
         Ok(TextPrefillProgress::Paused)
@@ -633,12 +596,7 @@ impl TextModelRunner for FakeRunner {
 
     fn decode(&self, tokens: &[Token]) -> Result<Vec<u8>> {
         self.control.decode_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(tokens
-            .iter()
-            .map(|t| t.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-            .into_bytes())
+        Ok(tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",").into_bytes())
     }
 
     fn create_cache_resources(
@@ -650,10 +608,7 @@ impl TextModelRunner for FakeRunner {
         let adapter = ObservedAdapter::<FakeFields>::with_fields(
             FakeAdapter::new(64),
             Arc::new(ControlObserver(self.control.clone())),
-            move || FakeFields {
-                account: control.new_account(),
-                ..FakeFields::default()
-            },
+            move || FakeFields { account: control.new_account(), ..FakeFields::default() },
         );
         Ok(make_fake_cache_resources(
             ledger,
@@ -674,15 +629,11 @@ impl TextModelRunner for FakeRunner {
     }
 
     fn create_sampler(&self, config: &SamplingConfig, _prompt: &[Token]) -> Result<FakeSampler> {
-        Ok(FakeSampler {
-            logprobs: config.logprobs,
-        })
+        Ok(FakeSampler { logprobs: config.logprobs })
     }
 
     fn prepare_batch_execution(&self, _state: &mut FakeState) -> Result<()> {
-        self.control
-            .batch_preparations
-            .fetch_add(1, Ordering::Relaxed);
+        self.control.batch_preparations.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -751,25 +702,17 @@ impl TextModelRunner for FakeRunner {
         sampler: &mut FakeSampler,
     ) -> Result<TextDecodeSelection> {
         let fake = &state.fields.frontier;
-        let frontier = fake
-            .frontier
-            .ok_or_else(|| Error::logic("scheduler fake has no frontier"))?;
+        let frontier =
+            fake.frontier.ok_or_else(|| Error::logic("scheduler fake has no frontier"))?;
         let logprobs = sampler.logprobs.map(|_| TokenLogprobs {
-            selected: TokenLogprob {
-                token: frontier,
-                logprob: -0.25,
-            },
+            selected: TokenLogprob { token: frontier, logprob: -0.25 },
             top: Vec::new(),
         });
         let config = &self.control.config;
-        let stop = config
-            .stop_after
-            .is_some_and(|count| fake.decode_count >= count);
+        let stop = config.stop_after.is_some_and(|count| fake.decode_count >= count);
         if stop
             || (state.fields.stop_at_eos
-                && config
-                    .eos_after
-                    .is_some_and(|count| fake.decode_count >= count))
+                && config.eos_after.is_some_and(|count| fake.decode_count >= count))
         {
             return Ok(TextDecodeSelection {
                 stop: true,
@@ -788,12 +731,9 @@ impl TextModelRunner for FakeRunner {
                     piece: piece.as_bytes().to_vec(),
                     logprobs,
                 },
-                None => TextDecodeSelection {
-                    stop: true,
-                    token: 0,
-                    piece: Vec::new(),
-                    logprobs: None,
-                },
+                None => {
+                    TextDecodeSelection { stop: true, token: 0, piece: Vec::new(), logprobs: None }
+                }
             });
         }
         Ok(TextDecodeSelection {
@@ -878,11 +818,7 @@ impl TextModelRunner for FakeRunner {
                 drop(gate);
                 panic!("injected scheduler runner panic");
             }
-            gate.events.push(Event {
-                kind: EventKind::Advance,
-                label,
-                count: 1,
-            });
+            gate.events.push(Event { kind: EventKind::Advance, label, count: 1 });
         }
         state.append(&[token])?;
         let frontier = &mut state.fields.frontier;
@@ -949,10 +885,7 @@ impl TextModelRunner for FakeRunner {
         &self,
         advances: &mut [TextRunnerAdvance<'_, FakeState>],
     ) -> Result<Vec<Result<()>>> {
-        let labels = advances
-            .iter()
-            .map(|a| a.state.fields.frontier.label)
-            .collect();
+        let labels = advances.iter().map(|a| a.state.fields.frontier.label).collect();
         self.control.gate().advance_batches.push(labels);
         Ok(default_advance_batch(self, advances))
     }
@@ -1006,9 +939,7 @@ pub fn chunked(control: &Arc<FakeControl>, capacity: usize, unit: usize) -> Sche
 }
 
 pub fn submit(scheduler: &Scheduler, prompt: &[Token], max_tokens: usize) -> SchedulerRequest {
-    scheduler
-        .submit_simple(prompt.to_vec(), max_tokens, 0.0)
-        .expect("submit")
+    scheduler.submit_simple(prompt.to_vec(), max_tokens, 0.0).expect("submit")
 }
 
 pub fn submit_streaming(
@@ -1040,10 +971,7 @@ pub fn submit_for(
         &SamplingConfig::default(),
         None,
         false,
-        RequestMetadata {
-            client_id: client.into(),
-            ..RequestMetadata::default()
-        },
+        RequestMetadata { client_id: client.into(), ..RequestMetadata::default() },
     )
 }
 

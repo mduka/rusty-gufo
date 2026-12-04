@@ -33,9 +33,7 @@ fn hip(operation: &str) -> impl Fn(gufo_hip::HipError) -> String + '_ {
 }
 
 fn alloc(stream: &Stream, len: usize) -> Result<DeviceBuffer<f32>, String> {
-    stream
-        .alloc_persistent::<f32>(len)
-        .map_err(hip("hipMalloc Qwen3-TTS encoder"))
+    stream.alloc_persistent::<f32>(len).map_err(hip("hipMalloc Qwen3-TTS encoder"))
 }
 
 /// `ReadEncoderTensor`: f32 or widened BF16 values.
@@ -86,10 +84,8 @@ impl EncoderWeights<'_> {
         let elements = tensor
             .elements()
             .ok_or_else(|| format!("invalid Qwen3-TTS encoder tensor size: {name}"))?;
-        let host: Vec<f32> = read_tensor(self.checkpoint, tensor, elements)
-            .into_iter()
-            .map(round_bf16)
-            .collect();
+        let host: Vec<f32> =
+            read_tensor(self.checkpoint, tensor, elements).into_iter().map(round_bf16).collect();
         self.upload(&host)
     }
 
@@ -107,9 +103,7 @@ impl EncoderWeights<'_> {
             self.checkpoint
                 .find(embedding_sum_name)
                 .filter(|t| valid(t, &[CODEBOOK_SIZE as u64, QUANTIZER_DIMENSION as u64])),
-            self.checkpoint
-                .find(cluster_usage_name)
-                .filter(|t| valid(t, &[CODEBOOK_SIZE as u64])),
+            self.checkpoint.find(cluster_usage_name).filter(|t| valid(t, &[CODEBOOK_SIZE as u64])),
         ) else {
             return Err("unexpected Qwen3-TTS encoder codebook tensors".into());
         };
@@ -285,10 +279,7 @@ impl SpeechEncoder {
             return Err("Qwen3-TTS speech encoding requires a Base model".into());
         }
         let stream = Stream::new().map_err(hip("hipStreamCreate Qwen3-TTS speech encoder"))?;
-        let weights = EncoderWeights {
-            stream: &stream,
-            checkpoint,
-        };
+        let weights = EncoderWeights { stream: &stream, checkpoint };
         let conv = |prefix: &str,
                     input_channels: usize,
                     output_channels: usize,
@@ -397,15 +388,7 @@ impl SpeechEncoder {
                 fc2: linear(&format!("{prefix}.mlp.fc2"), 2048, 512)?,
             });
         }
-        let downsample = conv(
-            "encoder.downsample.conv",
-            512,
-            512,
-            4,
-            2,
-            false,
-            PADDING_REPLICATE,
-        )?;
+        let downsample = conv("encoder.downsample.conv", 512, 512, 4, 2, false, PADDING_REPLICATE)?;
         let semantic_projection = conv(
             "encoder.quantizer.semantic_residual_vector_quantizer.input_proj",
             512,
@@ -433,10 +416,10 @@ impl SpeechEncoder {
             let prefix = format!(
                 "encoder.quantizer.acoustic_residual_vector_quantizer.layers.{layer}.codebook."
             );
-            acoustic_codebooks.push(weights.codebook(
-                &format!("{prefix}embed_sum"),
-                &format!("{prefix}cluster_usage"),
-            )?);
+            acoustic_codebooks.push(
+                weights
+                    .codebook(&format!("{prefix}embed_sum"), &format!("{prefix}cluster_usage"))?,
+            );
         }
         let tokenizer = &checkpoint.config.speech_tokenizer;
         let gemm = RocBlas::new(&stream).map_err(hip("rocblas_create_handle"))?;
@@ -548,12 +531,7 @@ impl SpeechEncoder {
             *main = (*main).max(output_length * conv.output_channels);
             *length = output_length;
         };
-        include(
-            &self.convolutions[0],
-            &mut length,
-            &mut maximum_main,
-            &mut maximum_columns,
-        );
+        include(&self.convolutions[0], &mut length, &mut maximum_main, &mut maximum_columns);
         for (index, residual) in self.residuals.iter().enumerate() {
             maximum_columns =
                 maximum_columns.max(length * residual.first.input_channels * residual.first.kernel);
@@ -574,12 +552,7 @@ impl SpeechEncoder {
             &mut maximum_columns,
         );
         let transformer_frames = length;
-        include(
-            &self.downsample,
-            &mut length,
-            &mut maximum_main,
-            &mut maximum_columns,
-        );
+        include(&self.downsample, &mut length, &mut maximum_main, &mut maximum_columns);
         let output_frames = length;
         maximum_columns = maximum_columns.max(output_frames * 512);
         let stream = &self.stream;
@@ -617,11 +590,7 @@ impl SpeechEncoder {
         self.stream
             .download(values.slice(0..host.len()), &mut host)
             .map_err(hip("copy Qwen3-TTS speech encoder layer trace"))?;
-        trace.layers.push(SpeechEncoderLayerTrace {
-            values: host,
-            channels,
-            frames,
-        });
+        trace.layers.push(SpeechEncoderLayerTrace { values: host, channels, frames });
         Ok(())
     }
 
@@ -669,10 +638,7 @@ impl SpeechEncoder {
         for (index, residual) in self.residuals.iter().enumerate() {
             let input_elements = length * residual.first.input_channels;
             stream
-                .copy(
-                    w.second.slice(0..input_elements),
-                    w.third.slice_mut(0..input_elements),
-                )
+                .copy(w.second.slice(0..input_elements), w.third.slice_mut(0..input_elements))
                 .map_err(hip("copy Qwen3-TTS speech residual"))?;
             k::elu(stream, w.third.slice_mut(0..input_elements), input_elements).map_err(launch)?;
             round(stream, w.third.as_mut_slice(), input_elements)?;
@@ -709,12 +675,8 @@ impl SpeechEncoder {
                 length,
                 trace.as_deref_mut(),
             )?;
-            k::elu(
-                stream,
-                w.first.slice_mut(0..output_elements),
-                output_elements,
-            )
-            .map_err(launch)?;
+            k::elu(stream, w.first.slice_mut(0..output_elements), output_elements)
+                .map_err(launch)?;
             round(stream, w.first.as_mut_slice(), output_elements)?;
             self.capture_layer(
                 &w.first,
@@ -730,12 +692,7 @@ impl SpeechEncoder {
                 w.second.as_mut_slice(),
                 &mut w.columns,
             )?;
-            self.capture_layer(
-                &w.second,
-                next.output_channels,
-                length,
-                trace.as_deref_mut(),
-            )?;
+            self.capture_layer(&w.second, next.output_channels, length, trace.as_deref_mut())?;
         }
         k::elu(stream, w.second.slice_mut(0..length * 1024), length * 1024).map_err(launch)?;
         round(stream, w.second.as_mut_slice(), length * 1024)?;
@@ -771,24 +728,9 @@ impl SpeechEncoder {
             )
             .map_err(launch)?;
             round(stream, w.normalized.as_mut_slice(), elements)?;
-            self.run_linear(
-                &layer.query,
-                w.normalized.as_slice(),
-                w.query.as_mut_slice(),
-                length,
-            )?;
-            self.run_linear(
-                &layer.key,
-                w.normalized.as_slice(),
-                w.key.as_mut_slice(),
-                length,
-            )?;
-            self.run_linear(
-                &layer.value,
-                w.normalized.as_slice(),
-                w.value.as_mut_slice(),
-                length,
-            )?;
+            self.run_linear(&layer.query, w.normalized.as_slice(), w.query.as_mut_slice(), length)?;
+            self.run_linear(&layer.key, w.normalized.as_slice(), w.key.as_mut_slice(), length)?;
+            self.run_linear(&layer.value, w.normalized.as_slice(), w.value.as_mut_slice(), length)?;
             k::rope(
                 stream,
                 w.query.slice_mut(0..length * heads * head_dim),
@@ -846,20 +788,10 @@ impl SpeechEncoder {
             )
             .map_err(launch)?;
             round(stream, w.normalized.as_mut_slice(), elements)?;
-            self.run_linear(
-                &layer.fc1,
-                w.normalized.as_slice(),
-                w.ffn.as_mut_slice(),
-                length,
-            )?;
+            self.run_linear(&layer.fc1, w.normalized.as_slice(), w.ffn.as_mut_slice(), length)?;
             k::gelu(stream, w.ffn.slice_mut(0..length * 2048), length * 2048).map_err(launch)?;
             round(stream, w.ffn.as_mut_slice(), length * 2048)?;
-            self.run_linear(
-                &layer.fc2,
-                w.ffn.as_slice(),
-                w.second.as_mut_slice(),
-                length,
-            )?;
+            self.run_linear(&layer.fc2, w.ffn.as_slice(), w.second.as_mut_slice(), length)?;
             k::add_scaled_channels(
                 stream,
                 w.first.slice_mut(0..elements),
@@ -926,18 +858,9 @@ impl SpeechEncoder {
             )
             .map_err(launch)
         };
-        quantize(
-            &mut w.projected,
-            &self.semantic_codebook,
-            &mut w.codes,
-            0,
-            false,
-        )?;
+        quantize(&mut w.projected, &self.semantic_codebook, &mut w.codes, 0, false)?;
         stream
-            .copy(
-                w.acoustic.slice(0..projected),
-                w.projected.slice_mut(0..projected),
-            )
+            .copy(w.acoustic.slice(0..projected), w.projected.slice_mut(0..projected))
             .map_err(hip("copy Qwen3-TTS acoustic residual"))?;
         for group in 1..CODE_GROUPS {
             quantize(
@@ -952,11 +875,7 @@ impl SpeechEncoder {
         stream
             .download(w.codes.slice(0..codes.len()), &mut codes)
             .map_err(hip("copy Qwen3-TTS speech codes"))?;
-        Ok(SpeechEncoderOutput {
-            codes,
-            frames: length,
-            code_groups: CODE_GROUPS,
-        })
+        Ok(SpeechEncoderOutput { codes, frames: length, code_groups: CODE_GROUPS })
     }
 }
 
@@ -1026,10 +945,7 @@ impl SpeakerEncoder {
             return Err("Qwen3-TTS speaker encoding requires a Base model".into());
         }
         let stream = Stream::new().map_err(hip("hipStreamCreate Qwen3-TTS speaker encoder"))?;
-        let weights = EncoderWeights {
-            stream: &stream,
-            checkpoint,
-        };
+        let weights = EncoderWeights { stream: &stream, checkpoint };
         let conv = |suffix: &str,
                     input_channels: usize,
                     output_channels: usize,
@@ -1069,13 +985,7 @@ impl SpeakerEncoder {
                     block + 1,
                 )?);
             }
-            blocks.push(Res2Net {
-                tdnn1,
-                blocks: res2net_blocks,
-                tdnn2,
-                se1,
-                se2,
-            });
+            blocks.push(Res2Net { tdnn1, blocks: res2net_blocks, tdnn2, se1, se2 });
         }
         let mfa = conv("mfa.conv", 1536, 1536, 1, 1)?;
         let asp_tdnn = conv("asp.tdnn.conv", 4608, 128, 1, 1)?;
@@ -1084,16 +994,7 @@ impl SpeakerEncoder {
         let gemm = RocBlas::new(&stream).map_err(hip("rocblas_create_handle"))?;
         // Weights were converted into owned device buffers.
         checkpoint.release_host_pages();
-        Ok(Self {
-            gemm,
-            block0,
-            blocks,
-            mfa,
-            asp_tdnn,
-            asp_conv,
-            fc,
-            stream,
-        })
+        Ok(Self { gemm, block0, blocks, mfa, asp_tdnn, asp_conv, fc, stream })
     }
 
     /// `RunConv`: reflected same-length convolution, bias, BF16.
@@ -1171,13 +1072,7 @@ impl SpeakerEncoder {
         w: &mut SpeakerWorkspace,
     ) -> Result<(), String> {
         let stream = &self.stream;
-        self.tdnn(
-            &block.tdnn1,
-            input.as_slice(),
-            rows,
-            w.first.as_mut_slice(),
-            &mut w.columns,
-        )?;
+        self.tdnn(&block.tdnn1, input.as_slice(), rows, w.first.as_mut_slice(), &mut w.columns)?;
         for split in 0..SCALE {
             k::extract_channels(
                 stream,
@@ -1212,26 +1107,16 @@ impl SpeakerEncoder {
                     &mut w.columns,
                 )?;
                 stream
-                    .copy(
-                        w.second.slice(0..rows * WIDTH),
-                        w.previous.slice_mut(0..rows * WIDTH),
-                    )
+                    .copy(w.second.slice(0..rows * WIDTH), w.previous.slice_mut(0..rows * WIDTH))
                     .map_err(hip("copy Qwen3-TTS Res2Net state"))?;
                 true
             } else {
                 stream
-                    .copy(
-                        w.chunk.slice(0..rows * WIDTH),
-                        w.previous.slice_mut(0..rows * WIDTH),
-                    )
+                    .copy(w.chunk.slice(0..rows * WIDTH), w.previous.slice_mut(0..rows * WIDTH))
                     .map_err(hip("copy Qwen3-TTS Res2Net first state"))?;
                 false
             };
-            let branch = if branch_is_second {
-                &w.second
-            } else {
-                &w.chunk
-            };
+            let branch = if branch_is_second { &w.second } else { &w.chunk };
             k::insert_channels(
                 stream,
                 branch.slice(0..rows * WIDTH),
@@ -1243,13 +1128,7 @@ impl SpeakerEncoder {
             )
             .map_err(launch)?;
         }
-        self.tdnn(
-            &block.tdnn2,
-            w.third.as_slice(),
-            rows,
-            w.first.as_mut_slice(),
-            &mut w.columns,
-        )?;
+        self.tdnn(&block.tdnn2, w.third.as_slice(), rows, w.first.as_mut_slice(), &mut w.columns)?;
         k::channel_mean(
             stream,
             w.first.slice(0..rows * CHANNELS),
@@ -1328,10 +1207,7 @@ impl SpeakerEncoder {
         let mut hidden2 = alloc(stream, frames * 512)?;
         let mut hidden3 = alloc(stream, frames * 512)?;
         stream
-            .upload(
-                &features.values,
-                w.first.slice_mut(0..features.values.len()),
-            )
+            .upload(&features.values, w.first.slice_mut(0..features.values.len()))
             .map_err(hip("copy Qwen3-TTS speaker features"))?;
         round(stream, w.first.as_mut_slice(), features.values.len())?;
         self.tdnn(
@@ -1364,13 +1240,7 @@ impl SpeakerEncoder {
             CHANNELS,
         )
         .map_err(launch)?;
-        self.tdnn(
-            &self.mfa,
-            w.first.as_slice(),
-            frames,
-            w.second.as_mut_slice(),
-            &mut w.columns,
-        )?;
+        self.tdnn(&self.mfa, w.first.as_slice(), frames, w.second.as_mut_slice(), &mut w.columns)?;
         if let Some(trace) = trace.as_deref_mut() {
             trace.aggregate = self.download(&w.second, frames * 1536)?;
         }

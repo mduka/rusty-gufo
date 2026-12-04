@@ -28,10 +28,7 @@ fn log_level_changes_startup_output() {
         );
     }
     for level in ["info", "warn", "error"] {
-        assert!(
-            !failed_load(&["--log-level", level]).contains("event=options"),
-            "{level}"
-        );
+        assert!(!failed_load(&["--log-level", level]).contains("event=options"), "{level}");
     }
     // The queue budget is the first startup line, logged after the level is
     // armed, so the quiet tiers drop it with the rest of the boot sequence.
@@ -42,11 +39,7 @@ fn log_level_changes_startup_output() {
         (&["--log-level", "warn"], false),
         (&["--log-level", "error"], false),
     ] {
-        assert_eq!(
-            failed_load(extra).contains("event=queue_budget kind=llm"),
-            shown,
-            "{extra:?}"
-        );
+        assert_eq!(failed_load(extra).contains("event=queue_budget kind=llm"), shown, "{extra:?}");
     }
     // Debug lines report the API key as set without leaking it.
     let keyed = failed_load(&["-v", "--api-key", "super-secret-value"]);

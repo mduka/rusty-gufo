@@ -231,10 +231,7 @@ fn upload_half_padded(
             rows,
         )
         .map_err(hip)?;
-    launched(
-        k::vision_bf16_to_half(stream, buffer.as_mut_slice(), count),
-        "weight conversion",
-    )?;
+    launched(k::vision_bf16_to_half(stream, buffer.as_mut_slice(), count), "weight conversion")?;
     *total += count * 2;
     Ok(buffer)
 }
@@ -248,10 +245,7 @@ fn upload_weights(
     let mut total = 0;
     let t = &mut total;
     let pinned = || PinnedBuffer::<u8>::zeroed(STAGING_BYTES).map_err(hip);
-    let mut source = Source {
-        file,
-        staging: [pinned()?, pinned()?],
-    };
+    let mut source = Source { file, staging: [pinned()?, pinned()?] };
     let src = &mut source;
     let patch = upload_raw(stream, src, &[&w.patch], t)?;
     let position = upload_raw(stream, src, &[&w.position], t)?;
@@ -282,17 +276,7 @@ fn upload_weights(
         });
     }
     stream.synchronize().map_err(hip)?;
-    Ok((
-        Uploaded {
-            patch,
-            position,
-            std_bias,
-            std_scale,
-            projection,
-            layers,
-        },
-        total,
-    ))
+    Ok((Uploaded { patch, position, std_bias, std_scale, projection, layers }, total))
 }
 
 /// `y[rows][out] = x[rows][in] W[out][in]^T` with binary16 inputs and FP32
@@ -373,9 +357,7 @@ impl VisionEncoder {
         explicit: Option<&Path>,
         output_width: u32,
     ) -> Result<Option<Self>, String> {
-        sidecar_path(target, explicit)
-            .map(|path| Self::load(&path, output_width))
-            .transpose()
+        sidecar_path(target, explicit).map(|path| Self::load(&path, output_width)).transpose()
     }
 
     /// Opens and validates the sidecar at `path`; weights upload in
@@ -421,9 +403,7 @@ impl VisionEncoder {
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<Device>>, String> {
-        self.device
-            .lock()
-            .map_err(|_| "Gemma 4 vision encoder poisoned".to_string())
+        self.device.lock().map_err(|_| "Gemma 4 vision encoder poisoned".to_string())
     }
 
     fn ensure_uploaded<'d>(
@@ -433,11 +413,7 @@ impl VisionEncoder {
         if device.is_none() {
             let stream = Stream::new().map_err(hip)?;
             let blas = Blas::with_default_atomics(&stream).map_err(hip)?;
-            *device = Some(Device {
-                stream,
-                blas,
-                uploaded: None,
-            });
+            *device = Some(Device { stream, blas, uploaded: None });
         }
         let Some(device) = device.as_mut() else {
             return Err("Gemma 4 vision: no device".into());
@@ -486,11 +462,7 @@ impl VisionEncoder {
         }
         let mut guard = self.lock()?;
         let device = self.ensure_uploaded(&mut guard)?;
-        let Device {
-            stream,
-            blas: handle,
-            uploaded,
-        } = device;
+        let Device { stream, blas: handle, uploaded } = device;
         let Some(u) = uploaded.as_ref() else {
             return Err("Gemma 4 vision: weights not uploaded".into());
         };
@@ -515,9 +487,8 @@ impl VisionEncoder {
         let mut pixels = stream.alloc::<u8>(image.pixels.len()).map_err(hip)?;
         let mut rope = stream.alloc::<f32>(table.len()).map_err(hip)?;
         let mut hidden = stream.alloc::<f32>(hidden_n).map_err(hip)?;
-        let mut work = stream
-            .alloc::<f32>(n * GATE_UP.max(QKV).max(PATCH_VALUES) as usize)
-            .map_err(hip)?;
+        let mut work =
+            stream.alloc::<f32>(n * GATE_UP.max(QKV).max(PATCH_VALUES) as usize).map_err(hip)?;
         let mut normed = stream.alloc::<F16>(n * FFN_PADDED as usize).map_err(hip)?;
         // Q, K and transposed V; the padding stays zero.
         let mut q = stream.alloc::<F16>(head_values).map_err(hip)?;
@@ -527,12 +498,8 @@ impl VisionEncoder {
         stream.fill_bytes(kk.as_mut_slice(), 0).map_err(hip)?;
         stream.fill_bytes(vt.as_mut_slice(), 0).map_err(hip)?;
         let mut attention = stream.alloc::<F16>(hidden_n).map_err(hip)?;
-        let mut pooled = stream
-            .alloc::<f32>(rows as usize * HIDDEN as usize)
-            .map_err(hip)?;
-        stream
-            .upload(&image.pixels, pixels.as_mut_slice())
-            .map_err(hip)?;
+        let mut pooled = stream.alloc::<f32>(rows as usize * HIDDEN as usize).map_err(hip)?;
+        stream.upload(&image.pixels, pixels.as_mut_slice()).map_err(hip)?;
         stream.upload(&table, rope.as_mut_slice()).map_err(hip)?;
 
         let mut observe = |stage: &str, data: DeviceSlice<'_, f32>| -> Result<(), String> {
@@ -605,16 +572,7 @@ impl VisionEncoder {
                 ),
                 "norm",
             )?;
-            gemm(
-                stream,
-                handle,
-                &layer.qkv,
-                &normed,
-                &mut work,
-                n,
-                QKV as usize,
-                HIDDEN as usize,
-            )?;
+            gemm(stream, handle, &layer.qkv, &normed, &mut work, n, QKV as usize, HIDDEN as usize)?;
             launched(
                 k::vision_qkv_post(
                     stream,
@@ -786,10 +744,7 @@ mod tests {
         std::fs::write(root.join(SIDECAR_FILE_NAME), b"").expect("sidecar");
         assert_eq!(sidecar_path(&target, None), None);
         let explicit = Path::new("/elsewhere/mmproj.gguf");
-        assert_eq!(
-            sidecar_path(&target, Some(explicit)),
-            Some(explicit.to_path_buf())
-        );
+        assert_eq!(sidecar_path(&target, Some(explicit)), Some(explicit.to_path_buf()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

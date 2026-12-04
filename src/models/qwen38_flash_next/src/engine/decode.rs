@@ -25,9 +25,7 @@ impl PendingDecode {
             return false;
         }
         if self.sampled {
-            self.proposals
-                .last()
-                .is_some_and(|p| p.probability < policy::SAMPLED_GATE_PROBABILITY)
+            self.proposals.last().is_some_and(|p| p.probability < policy::SAMPLED_GATE_PROBABILITY)
         } else {
             self.draft_confidence < policy::GATE_PROBABILITY
         }
@@ -89,11 +87,7 @@ impl Model {
                 drafts = (cap - 1).min(self.options.max_draft_tokens as usize);
             }
         }
-        let width = if s.mtp_enabled() && cap > 1 {
-            1 + drafts
-        } else {
-            cap
-        };
+        let width = if s.mtp_enabled() && cap > 1 { 1 + drafts } else { cap };
         if width == 0 {
             result.stop = true;
             return Ok(());
@@ -105,9 +99,7 @@ impl Model {
             .take()
             .filter(|&(_, at, tokens)| at == epoch && tokens == s.tokens.len())
             .map(|(token, ..)| token);
-        let anchor = sampler
-            .sample_with_argmax(&s.logits, hint)
-            .map_err(|e| e.to_string())? as i32;
+        let anchor = sampler.sample_with_argmax(&s.logits, hint).map_err(|e| e.to_string())? as i32;
         let anchor_logprobs =
             sampling::collect_logprobs(&s.logits, anchor as TokenId, sampler.config().logprobs)
                 .map_err(|e| e.to_string())?;
@@ -150,17 +142,12 @@ impl Model {
         );
         // A cycle-local proposal stream keeps pending RNG state out of
         // snapshots; target verification keeps its own draws.
-        pending.draft_rng = if sampled {
-            sampling::next_random(sampler.mutable_rng_state())
-        } else {
-            0
-        };
+        pending.draft_rng =
+            if sampled { sampling::next_random(sampler.mutable_rng_state()) } else { 0 };
         // The draft proposes without the grammar; target verification keeps
         // it.
         let mut draft_sampler = sampler.without_constraint();
-        draft_sampler
-            .accept(anchor as TokenId)
-            .map_err(|e| e.to_string())?;
+        draft_sampler.accept(anchor as TokenId).map_err(|e| e.to_string())?;
         pending.draft_sampler = Some(draft_sampler);
         pending.chain = vec![anchor];
         pending.width = width;
@@ -252,8 +239,7 @@ impl Model {
                             draft_subset: pending.draft_subset,
                         }
                     };
-                    self.executor
-                        .mtp_forward(&mut s.native, &[draft], -1, output)?;
+                    self.executor.mtp_forward(&mut s.native, &[draft], -1, output)?;
                     if !sampled {
                         pending.draft = token;
                     }
@@ -284,14 +270,8 @@ impl Model {
         if pending.chain.len() >= cap || (stop_at_eos && self.is_stop_token(last)) {
             return false;
         }
-        let min_match = if pending.sampled {
-            lookup::SAMPLED_MIN_MATCH
-        } else {
-            lookup::MIN_MATCH
-        };
-        let found = s
-            .lookup
-            .find(&s.tokens, &pending.chain, min_match, require_resume);
+        let min_match = if pending.sampled { lookup::SAMPLED_MIN_MATCH } else { lookup::MIN_MATCH };
+        let found = s.lookup.find(&s.tokens, &pending.chain, min_match, require_resume);
         if found.length == 0 {
             return false;
         }
@@ -348,15 +328,11 @@ impl Model {
             s.draft_length.observe_ar_token();
             s.hidden_base = pending.base;
             s.tokens.push(anchor);
-            sampler
-                .accept(anchor as TokenId)
-                .map_err(|e| e.to_string())?;
+            sampler.accept(anchor as TokenId).map_err(|e| e.to_string())?;
             result.tokens.push(anchor);
             return Ok(());
         }
-        sampler
-            .accept(anchor as TokenId)
-            .map_err(|e| e.to_string())?;
+        sampler.accept(anchor as TokenId).map_err(|e| e.to_string())?;
         // Every row's argmax: the kept row's is the next anchor. Under
         // penalties the selection takes at most seven rows (C++ verifies only
         // the drafts' rows); without the kept row there is no anchor hint.
@@ -396,8 +372,7 @@ impl Model {
             // those keep the complete rows.
             if mtp::can_compact_mtp_verification(sampler) {
                 candidates =
-                    self.executor
-                        .sampled_mtp_candidates(k as usize - 1, sampler, &chain[1..])?;
+                    self.executor.sampled_mtp_candidates(k as usize - 1, sampler, &chain[1..])?;
             } else {
                 download_remaining(&self.executor, s, 0)?;
                 cpu_rows = true;
@@ -429,9 +404,7 @@ impl Model {
                 if prediction.index != chain[keep as usize] {
                     break;
                 }
-                sampler
-                    .accept(prediction.index as TokenId)
-                    .map_err(|e| e.to_string())?;
+                sampler.accept(prediction.index as TokenId).map_err(|e| e.to_string())?;
                 keep += 1;
                 continue;
             }
@@ -510,11 +483,8 @@ impl Model {
                         .map_err(|e| e.to_string())?;
             }
         }
-        let logits = if pending.gpu_verification && !cpu_rows {
-            Some(&mut s.logits[..])
-        } else {
-            None
-        };
+        let logits =
+            if pending.gpu_verification && !cpu_rows { Some(&mut s.logits[..]) } else { None };
         self.executor.rollback(&mut s.native, keep, logits)?;
         if !pending.gpu_verification || cpu_rows {
             let at = (keep - 1) as usize * vocab;
@@ -547,11 +517,7 @@ impl Model {
         let observed = if mtp_all { keep - 1 } else { mtp_accepted };
         // A target stop ends the request without failing the remaining
         // proposals.
-        let drafted = if result.stop || mtp_all {
-            observed
-        } else {
-            mtp_drafts
-        };
+        let drafted = if result.stop || mtp_all { observed } else { mtp_drafts };
         s.draft_length.observe(
             observed as usize,
             drafted as usize,
@@ -572,9 +538,7 @@ impl Model {
         if let Some(token) = correction {
             // The residual draw becomes the next anchor; resampling p would
             // bias it.
-            sampler
-                .defer_sample(token as TokenId)
-                .map_err(|e| e.to_string())?;
+            sampler.defer_sample(token as TokenId).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -634,8 +598,7 @@ impl Model {
         } else {
             Some(&mut s.verify_logits[..])
         };
-        self.executor
-            .forward(&mut s.native, &pending.chain, rows, logits, mode)?;
+        self.executor.forward(&mut s.native, &pending.chain, rows, logits, mode)?;
         self.finish_decode(s, sampler, stop_at_eos, &pending, &mut result)?;
         s.valid = true;
         Ok(result)

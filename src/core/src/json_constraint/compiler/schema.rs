@@ -56,9 +56,9 @@ impl<'a> Compiler<'a> {
         }
         for key in ["anyOf", "oneOf"] {
             if let Some(Value::Array(choices)) = schema.find(key) {
-                return choices.iter().fold(0, |types, choice| {
-                    types | self.value_types(choice, depth + 1)
-                });
+                return choices
+                    .iter()
+                    .fold(0, |types, choice| types | self.value_types(choice, depth + 1));
             }
         }
         // Untyped schemas imply a kind through their keywords.
@@ -70,9 +70,9 @@ impl<'a> Compiler<'a> {
             return 1 << 5;
         }
         if let Some(Value::Array(parts)) = schema.find("allOf") {
-            return parts.iter().fold(ALL_VALUE_TYPES, |types, part| {
-                types & self.value_types(part, depth + 1)
-            });
+            return parts
+                .iter()
+                .fold(ALL_VALUE_TYPES, |types, part| types & self.value_types(part, depth + 1));
         }
         if schema.contains("items") || schema.contains("prefixItems") {
             return 1 << 4;
@@ -158,9 +158,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             if branches.is_empty() {
-                return Err(SchemaError::empty(
-                    "JSON Schema: schema intersection is empty",
-                ));
+                return Err(SchemaError::empty("JSON Schema: schema intersection is empty"));
             }
             let mut result = Value::object();
             result.set("anyOf", branches);
@@ -237,27 +235,17 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     if common.is_empty() {
-                        return Err(SchemaError::empty(
-                            "JSON Schema: enum intersection is empty",
-                        ));
+                        return Err(SchemaError::empty("JSON Schema: enum intersection is empty"));
                     }
                     result.set(key, common);
                 }
                 "type" => {
                     let types = |t: &Value| {
-                        if t.is_array() {
-                            t.items().to_vec()
-                        } else {
-                            vec![t.clone()]
-                        }
+                        if t.is_array() { t.items().to_vec() } else { vec![t.clone()] }
                     };
                     let mut common = Value::array();
                     let mut add = |name: Value| {
-                        if !common
-                            .items()
-                            .iter()
-                            .any(|existing| equal_value(existing, &name))
-                        {
+                        if !common.items().iter().any(|existing| equal_value(existing, &name)) {
                             common.push(name);
                         }
                     };
@@ -277,11 +265,7 @@ impl<'a> Compiler<'a> {
                             "JSON Schema: schema constraints have no common type",
                         ));
                     }
-                    let common = if common.len() == 1 {
-                        common.items()[0].clone()
-                    } else {
-                        common
-                    };
+                    let common = if common.len() == 1 { common.items()[0].clone() } else { common };
                     result.set(key, common);
                 }
                 "items" => result.set(key, self.conjoin(previous, value, depth + 1)?),
@@ -290,11 +274,9 @@ impl<'a> Compiler<'a> {
                         return Err(invalid("properties must be an object"));
                     }
                     let closed = |schema: &Value| {
-                        schema
-                            .find("additionalProperties")
-                            .is_some_and(|additional| {
-                                additional.is_bool() && !additional.as_bool(true)
-                            })
+                        schema.find("additionalProperties").is_some_and(|additional| {
+                            additional.is_bool() && !additional.as_bool(true)
+                        })
                     };
                     let (left_closed, right_closed) = (closed(left), closed(right));
                     let mut properties = Value::object();
@@ -319,13 +301,9 @@ impl<'a> Compiler<'a> {
                 }
                 _ => {
                     if key == "const" {
-                        return Err(SchemaError::empty(
-                            "JSON Schema: const intersection is empty",
-                        ));
+                        return Err(SchemaError::empty("JSON Schema: const intersection is empty"));
                     }
-                    return Err(invalid(&format!(
-                        "incompatible schema constraints for {key}"
-                    )));
+                    return Err(invalid(&format!("incompatible schema constraints for {key}")));
                 }
             }
         }

@@ -50,10 +50,7 @@ fn release_after_refusal() {
     let mut slot = adapter.create_slot(guard.clone()).unwrap();
     adapter.append(&mut slot, &TOKENS, &TOKENS).unwrap();
     guard.reject.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        adapter.append(&mut slot, &TOKENS, &TOKENS),
-        Err(Error::Runtime(_))
-    ));
+    assert!(matches!(adapter.append(&mut slot, &TOKENS, &TOKENS), Err(Error::Runtime(_))));
     assert!(slot.is_valid());
     assert!(adapter.invalidate(&mut slot));
     assert!(slot.is_valid());
@@ -75,27 +72,17 @@ fn capture_pins_and_destruction() {
     let before = adapter.positions(&slot);
     let mut stream = FakeStream::delayed();
     let state = HostMemory::region(adapter.components().last().unwrap().state_bytes);
-    let mut capture = adapter
-        .capture_private(&slot, RECURRENT, &state, &mut stream)
-        .unwrap();
+    let mut capture = adapter.capture_private(&slot, RECURRENT, &state, &mut stream).unwrap();
     assert!(!capture.ready());
-    assert!(matches!(
-        adapter.append(&mut slot, &TOKENS, &TOKENS),
-        Err(Error::Logic(_))
-    ));
+    assert!(matches!(adapter.append(&mut slot, &TOKENS, &TOKENS), Err(Error::Logic(_))));
     assert_eq!(adapter.positions(&slot), before);
     assert!(!adapter.invalidate(&mut slot));
     assert_eq!(adapter.positions(&slot), before);
-    assert!(matches!(
-        adapter.begin_restore(&mut slot, &before),
-        Err(Error::Logic(_))
-    ));
+    assert!(matches!(adapter.begin_restore(&mut slot, &before), Err(Error::Logic(_))));
     assert_eq!(adapter.positions(&slot), before);
     assert_eq!(capture.wait(), TransferResult::Succeeded);
     let rows = HostMemory::region(8);
-    let mut read = adapter
-        .copy_rows_out(&slot, TARGET, 0, 2, &rows, &mut stream)
-        .unwrap();
+    let mut read = adapter.copy_rows_out(&slot, TARGET, 0, 2, &rows, &mut stream).unwrap();
     assert!(!adapter.invalidate(&mut slot));
     // Destruction drains reads before freeing the rows.
     drop(slot);
@@ -110,45 +97,28 @@ fn host_preservation(delayed: bool) {
     let mut slot = adapter.create_slot(guard.clone()).unwrap();
     adapter.append(&mut slot, &[7, 8], &[7, 8]).unwrap();
     let positions = adapter.positions(&slot);
-    let mut stream = if delayed {
-        FakeStream::delayed()
-    } else {
-        FakeStream::new()
-    };
+    let mut stream = if delayed { FakeStream::delayed() } else { FakeStream::new() };
     let preserve_stream = Arc::new(Mutex::new(FakeStream::delayed()));
     let rows = HostMemory::region(8);
     let state = HostMemory::region(adapter.components().last().unwrap().state_bytes);
     assert_eq!(
-        adapter
-            .copy_rows_out(&slot, TARGET, 0, 2, &rows, &mut stream)
-            .unwrap()
-            .wait(),
+        adapter.copy_rows_out(&slot, TARGET, 0, 2, &rows, &mut stream).unwrap().wait(),
         TransferResult::Succeeded
     );
     assert_eq!(
-        adapter
-            .capture_private(&slot, RECURRENT, &state, &mut stream)
-            .unwrap()
-            .wait(),
+        adapter.capture_private(&slot, RECURRENT, &state, &mut stream).unwrap().wait(),
         TransferResult::Succeeded
     );
     let preserved = Arc::new(AtomicUsize::new(0));
     {
-        let (adapter, stream, rows, preserved) = (
-            adapter.clone(),
-            preserve_stream.clone(),
-            rows.clone(),
-            preserved.clone(),
-        );
+        let (adapter, stream, rows, preserved) =
+            (adapter.clone(), preserve_stream.clone(), rows.clone(), preserved.clone());
         *guard.preserve.lock().unwrap() = Some(Box::new(move |slot: &FakeSlot| {
             assert!(slot.is_valid());
             let saved = HostMemory::region(8);
             let mut stream = stream.lock().unwrap();
             assert_eq!(
-                adapter
-                    .copy_rows_out(slot, TARGET, 0, 2, &saved, &mut *stream)
-                    .unwrap()
-                    .wait(),
+                adapter.copy_rows_out(slot, TARGET, 0, 2, &saved, &mut *stream).unwrap().wait(),
                 TransferResult::Succeeded
             );
             assert_eq!(saved.to_vec().unwrap(), rows.to_vec().unwrap());
@@ -158,15 +128,9 @@ fn host_preservation(delayed: bool) {
     adapter.begin_restore(&mut slot, &positions).unwrap();
     assert_eq!(preserved.load(Ordering::SeqCst), 2);
     *guard.preserve.lock().unwrap() = None;
-    let mut a = adapter
-        .copy_rows_in(&mut slot, TARGET, 0, 2, &rows, &mut stream)
-        .unwrap();
-    let mut b = adapter
-        .copy_rows_in(&mut slot, DRAFT, 0, 2, &rows, &mut stream)
-        .unwrap();
-    let mut c = adapter
-        .load_private(&mut slot, RECURRENT, &state, &mut stream)
-        .unwrap();
+    let mut a = adapter.copy_rows_in(&mut slot, TARGET, 0, 2, &rows, &mut stream).unwrap();
+    let mut b = adapter.copy_rows_in(&mut slot, DRAFT, 0, 2, &rows, &mut stream).unwrap();
+    let mut c = adapter.load_private(&mut slot, RECURRENT, &state, &mut stream).unwrap();
     assert_eq!(c.wait(), TransferResult::Succeeded);
     assert_eq!(a.wait(), TransferResult::Succeeded);
     assert_eq!(b.wait(), TransferResult::Succeeded);
@@ -185,10 +149,7 @@ fn host_preservation_delayed() {
 
 #[test]
 fn identity_bounds() {
-    let prefix = |token_count, identity: Vec<u8>| InputPrefix {
-        token_count,
-        identity,
-    };
+    let prefix = |token_count, identity: Vec<u8>| InputPrefix { token_count, identity };
     let input =
         InputIdentity::new(8, vec![9], vec![prefix(3, vec![]), prefix(3, vec![1])]).unwrap();
     // Equal boundaries keep the first match.
@@ -210,24 +171,15 @@ fn guard_must_settle_preservation() {
     let saved = HostMemory::region(8);
     let copies: Arc<Mutex<Vec<Completion>>> = Arc::default();
     {
-        let (adapter, stream, saved, copies) = (
-            adapter.clone(),
-            stream.clone(),
-            saved.clone(),
-            copies.clone(),
-        );
+        let (adapter, stream, saved, copies) =
+            (adapter.clone(), stream.clone(), saved.clone(), copies.clone());
         *guard.preserve.lock().unwrap() = Some(Box::new(move |slot: &FakeSlot| {
             let mut stream = stream.lock().unwrap();
-            let copy = adapter
-                .copy_rows_out(slot, TARGET, 0, 2, &saved, &mut *stream)
-                .unwrap();
+            let copy = adapter.copy_rows_out(slot, TARGET, 0, 2, &saved, &mut *stream).unwrap();
             copies.lock().unwrap().push(copy);
         }));
     }
-    assert!(matches!(
-        adapter.begin_restore(&mut slot, &positions),
-        Err(Error::Logic(_))
-    ));
+    assert!(matches!(adapter.begin_restore(&mut slot, &positions), Err(Error::Logic(_))));
     assert!(slot.is_valid());
     assert_eq!(adapter.positions(&slot), positions);
     *guard.preserve.lock().unwrap() = None;

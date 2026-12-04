@@ -52,13 +52,12 @@ impl<R: TextModelRunner> Worker<R> {
                     remaining_tokens: work.prefill_remaining(),
                     position: work.runner()?.prefill_position(),
                 };
-                layer_groups = self
-                    .policy
-                    .layer_groups(self.publication_estimate.rate(), &request);
+                layer_groups = self.policy.layer_groups(self.publication_estimate.rate(), &request);
             } else {
-                max_tokens = Some(max_tokens.map_or(options.unit_tokens, |tokens| {
-                    tokens.min(options.unit_tokens)
-                }));
+                max_tokens = Some(
+                    max_tokens
+                        .map_or(options.unit_tokens, |tokens| tokens.min(options.unit_tokens)),
+                );
             }
         }
         let budget = match max_tokens {
@@ -83,8 +82,7 @@ impl<R: TextModelRunner> Worker<R> {
                     self.pause_between_groups();
                 }
             };
-            work.runner()?
-                .prefill_layered(budget, layer_groups, &mut between_groups)?
+            work.runner()?.prefill_layered(budget, layer_groups, &mut between_groups)?
         } else {
             work.runner()?.prefill(budget)?
         };
@@ -99,19 +97,15 @@ impl<R: TextModelRunner> Worker<R> {
         let step_ms = elapsed_ms(start) - (self.yield_ms - yield_ms_before);
         // Only a step that ran alone measures the cost a wait saves.
         if !decoder_runnable && !peer_waiting {
-            self.publication_estimate
-                .observe(step.consumed_tokens, step_ms);
+            self.publication_estimate.observe(step.consumed_tokens, step_ms);
         }
         // A pass costs the same beside decoders, whose rounds between its
         // groups are not counted in it.
-        self.publication_estimate
-            .observe_context(step.consumed_tokens, depth, step_ms);
+        self.publication_estimate.observe_context(step.consumed_tokens, depth, step_ms);
         let result = &mut work.result;
         result.prefill_ms += step_ms;
         result.prefill_tokens += step.consumed_tokens;
-        work.shared
-            .live_prefill_tokens
-            .store(result.prefill_tokens, Ordering::Relaxed);
+        work.shared.live_prefill_tokens.store(result.prefill_tokens, Ordering::Relaxed);
         metrics::add_prompt_tokens(step.consumed_tokens);
         result.prefill_chunks += 1;
         result.max_prefill_chunk_tokens = result.max_prefill_chunk_tokens.max(step.consumed_tokens);
@@ -192,10 +186,8 @@ impl<R: TextModelRunner> Worker<R> {
             Some(previous) => {
                 let inter_token = now - previous;
                 work.inter_token_total += inter_token;
-                work.result.max_inter_token_ms = work
-                    .result
-                    .max_inter_token_ms
-                    .max(inter_token.as_secs_f64() * 1e3);
+                work.result.max_inter_token_ms =
+                    work.result.max_inter_token_ms.max(inter_token.as_secs_f64() * 1e3);
                 work.inter_token_samples += 1;
             }
         }
@@ -223,9 +215,7 @@ impl<R: TextModelRunner> Worker<R> {
             let ends = &mut work.result.piece_ends;
             ends.push(ends.last().copied().unwrap_or(0) + selection.piece.len());
         }
-        work.shared
-            .live_generated_tokens
-            .store(work.result.tokens.len(), Ordering::Relaxed);
+        work.shared.live_generated_tokens.store(work.result.tokens.len(), Ordering::Relaxed);
         metrics::add_generated_tokens(1);
         let piece = if work.stop_filter.enabled() {
             work.stop_filter.push(&selection.piece)
@@ -274,14 +264,13 @@ impl<R: TextModelRunner> Worker<R> {
         let runner = self.pool.runner();
         let mut failure = None;
         let decoded =
-            work.logprob_decoder
-                .decode_token(values, |token| match runner.decode(&[token]) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                        Vec::new()
-                    }
-                });
+            work.logprob_decoder.decode_token(values, |token| match runner.decode(&[token]) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    Vec::new()
+                }
+            });
         if let Some(failure) = failure {
             return Err(failure);
         }
@@ -299,10 +288,7 @@ impl<R: TextModelRunner> Worker<R> {
         let Some(index) = self.retain_logprobs(work, values)? else {
             return Ok(());
         };
-        if !work
-            .shared
-            .publish_piece(Vec::new(), work.result.logprobs.get(index))
-        {
+        if !work.shared.publish_piece(Vec::new(), work.result.logprobs.get(index)) {
             return Err(Error::generation(
                 GenerationErrorCode::OutputBackpressure,
                 "logprobs exceed buffered output limit",

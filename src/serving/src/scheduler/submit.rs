@@ -22,11 +22,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             return Err(Error::invalid("invalid text scheduler limits"));
         }
         let shared = Arc::new(SchedulerShared {
-            queue: Mutex::new(Queue {
-                clients: VecDeque::new(),
-                count: 0,
-                stopping: false,
-            }),
+            queue: Mutex::new(Queue { clients: VecDeque::new(), count: 0, stopping: false }),
             sessions: Arc::new(Mutex::new(vec![None; pool.capacity()])),
             queue_condition: Condvar::new(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -146,10 +142,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             .iter()
             .map(|request| {
                 let Some(request) = request else {
-                    return SessionState {
-                        speculative,
-                        ..SessionState::default()
-                    };
+                    return SessionState { speculative, ..SessionState::default() };
                 };
                 // Identity, prompt size and limit are fixed before admission.
                 let generated = request.live_generated_tokens.load(Ordering::Relaxed);
@@ -197,9 +190,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
     }
 
     pub fn max_buffered_output_bytes(&self) -> usize {
-        self.output_budget
-            .max_buffered_bytes
-            .load(Ordering::Relaxed)
+        self.output_budget.max_buffered_bytes.load(Ordering::Relaxed)
     }
 
     /// Queues a request or rejects it (queue limits, stopping) before any
@@ -226,11 +217,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
         }
         // Zero generates until EOS or the context is full.
         let available = context - prompt.len();
-        let mut token_limit = if max_tokens > 0 {
-            max_tokens.min(available)
-        } else {
-            available
-        };
+        let mut token_limit = if max_tokens > 0 { max_tokens.min(available) } else { available };
         // Shared session state (Gufo #715): a request ends where the shared
         // state ends, as at the context; one that cannot hold its prompt is
         // refused for good.
@@ -252,23 +239,14 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
         validate_stop_sequences(&metadata.stop_sequences, MAX_STOP_SEQUENCES)
             .map_err(Error::invalid)?;
         if !metadata.stop_sequences.is_empty()
-            && !self
-                .pool
-                .descriptor()
-                .capabilities
-                .incremental_text_is_exact
+            && !self.pool.descriptor().capabilities.incremental_text_is_exact
         {
-            return Err(Error::invalid(
-                "stop sequences require exact incremental token decoding",
-            ));
+            return Err(Error::invalid("stop sequences require exact incremental token decoding"));
         }
         let stop_filter =
             StopSequenceFilter::new(metadata.stop_sequences).map_err(Error::invalid)?;
-        let client_id = if metadata.client_id.is_empty() {
-            "anonymous".to_owned()
-        } else {
-            metadata.client_id
-        };
+        let client_id =
+            if metadata.client_id.is_empty() { "anonymous".to_owned() } else { metadata.client_id };
         let deadline = metadata.deadline.or_else(|| {
             (!self.policy.request_timeout.is_zero())
                 .then(|| metadata.request_start + self.policy.request_timeout)
@@ -308,12 +286,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             client_id: client_id.clone(),
             token_metrics_recorded: true,
             requested_logical_concurrency: capacity,
-            execution_plan: if capacity == 1 {
-                "serial-c1"
-            } else {
-                "serial-fallback"
-            }
-            .into(),
+            execution_plan: if capacity == 1 { "serial-c1" } else { "serial-fallback" }.into(),
             ..GenerationResult::default()
         };
         // A client replays the previous answer as text, and the next
@@ -321,11 +294,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
         // (#1154). Comparing that text needs exact per-token decoding.
         let align_frontier = (metadata.cache_prompt
             && metadata.prompt_context.is_none()
-            && self
-                .pool
-                .descriptor()
-                .capabilities
-                .incremental_text_is_exact)
+            && self.pool.descriptor().capabilities.incremental_text_is_exact)
             .then_some(metadata.chat_template);
         let mut work = Box::new(Work {
             shared: shared.clone(),
@@ -393,20 +362,15 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
                 return Err(scheduler_failed_error());
             }
             let count = queue.count;
-            let client = queue
-                .clients
-                .iter()
-                .position(|c| c.client_id == work.client_id);
+            let client = queue.clients.iter().position(|c| c.client_id == work.client_id);
             let client_queued = client.map_or(0, |index| queue.clients[index].requests.len());
             // Queued requests first claim the free sessions; only the rest
             // wait, so only they count against the pending limits.
             // `--max-pending 0` thus admits work for a free session and
             // refuses everything else (Gufo #1206). Lock order: queue, then
             // sessions, as in `pop_queued`.
-            let free_sessions = lock(&self.shared.sessions)
-                .iter()
-                .filter(|session| session.is_none())
-                .count();
+            let free_sessions =
+                lock(&self.shared.sessions).iter().filter(|session| session.is_none()).count();
             if count >= policy.max_pending_requests + free_sessions {
                 Err(("queue_full", count, None))
             } else if client_queued >= policy.max_pending_requests_per_client + free_sessions {
@@ -493,10 +457,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
                 ),
             );
         }
-        Ok(SchedulerRequest {
-            shared,
-            waited: false,
-        })
+        Ok(SchedulerRequest { shared, waited: false })
     }
 
     /// `submit` with greedy sampling at `temperature` and default metadata.

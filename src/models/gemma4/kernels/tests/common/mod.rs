@@ -63,8 +63,7 @@ pub fn stream() -> Stream {
 pub fn up<T: DeviceCopy>(s: &Stream, host: &[T]) -> DeviceBuffer<T> {
     let mut buffer = s.alloc::<T>(host.len().max(1)).expect("alloc");
     if !host.is_empty() {
-        s.upload(host, buffer.slice_mut(0..host.len()))
-            .expect("upload");
+        s.upload(host, buffer.slice_mut(0..host.len())).expect("upload");
     }
     buffer
 }
@@ -88,22 +87,18 @@ pub fn down<T: DeviceCopy + Default + Clone>(
 ) -> Vec<T> {
     s.synchronize().expect("sync");
     let mut host = vec![T::default(); n];
-    s.download_blocking(buffer.slice(0..n), &mut host)
-        .expect("download");
+    s.download_blocking(buffer.slice(0..n), &mut host).expect("download");
     host
 }
 
 /// Device indices holding `values` under `spec`.
 pub fn indices_with(s: &Stream, values: &[u32], spec: IndexSpec) -> DeviceIndices {
-    let mut buffer = s
-        .alloc_indices_with(values.len().max(1), spec)
-        .expect("indices");
+    let mut buffer = s.alloc_indices_with(values.len().max(1), spec).expect("indices");
     let mut host = values.to_vec();
     if host.is_empty() {
         host.push(0);
     }
-    s.upload_indices(&host, &mut buffer)
-        .expect("upload indices");
+    s.upload_indices(&host, &mut buffer).expect("upload indices");
     buffer
 }
 
@@ -121,8 +116,7 @@ pub fn index_out(s: &Stream, n: usize, spec: IndexSpec) -> DeviceIndices {
 pub fn down_indices(s: &Stream, buffer: &DeviceIndices, n: usize) -> Vec<u32> {
     s.synchronize().expect("sync");
     let mut host = vec![0u32; n];
-    s.download_blocking(buffer.view().values().range(0..n), &mut host)
-        .expect("download indices");
+    s.download_blocking(buffer.view().values().range(0..n), &mut host).expect("download indices");
     host
 }
 
@@ -200,63 +194,23 @@ pub struct Format {
     pub name: &'static str,
 }
 
-pub const Q4_K: Format = Format {
-    ty: GgmlType::Q4K,
-    block: 256,
-    bytes: 144,
-    half_offsets: &[0, 2],
-    name: "Q4_K",
-};
-pub const Q5_K: Format = Format {
-    ty: GgmlType::Q5K,
-    block: 256,
-    bytes: 176,
-    half_offsets: &[0, 2],
-    name: "Q5_K",
-};
-pub const Q6_K: Format = Format {
-    ty: GgmlType::Q6K,
-    block: 256,
-    bytes: 210,
-    half_offsets: &[208],
-    name: "Q6_K",
-};
-pub const Q8_0: Format = Format {
-    ty: GgmlType::Q8_0,
-    block: 32,
-    bytes: 34,
-    half_offsets: &[0],
-    name: "Q8_0",
-};
-pub const Q5_1: Format = Format {
-    ty: GgmlType::Q5_1,
-    block: 32,
-    bytes: 24,
-    half_offsets: &[0, 2],
-    name: "Q5_1",
-};
-pub const Q4_0: Format = Format {
-    ty: GgmlType::Q4_0,
-    block: 32,
-    bytes: 18,
-    half_offsets: &[0],
-    name: "Q4_0",
-};
-pub const Q5_0: Format = Format {
-    ty: GgmlType::Q5_0,
-    block: 32,
-    bytes: 22,
-    half_offsets: &[0],
-    name: "Q5_0",
-};
+pub const Q4_K: Format =
+    Format { ty: GgmlType::Q4K, block: 256, bytes: 144, half_offsets: &[0, 2], name: "Q4_K" };
+pub const Q5_K: Format =
+    Format { ty: GgmlType::Q5K, block: 256, bytes: 176, half_offsets: &[0, 2], name: "Q5_K" };
+pub const Q6_K: Format =
+    Format { ty: GgmlType::Q6K, block: 256, bytes: 210, half_offsets: &[208], name: "Q6_K" };
+pub const Q8_0: Format =
+    Format { ty: GgmlType::Q8_0, block: 32, bytes: 34, half_offsets: &[0], name: "Q8_0" };
+pub const Q5_1: Format =
+    Format { ty: GgmlType::Q5_1, block: 32, bytes: 24, half_offsets: &[0, 2], name: "Q5_1" };
+pub const Q4_0: Format =
+    Format { ty: GgmlType::Q4_0, block: 32, bytes: 18, half_offsets: &[0], name: "Q4_0" };
+pub const Q5_0: Format =
+    Format { ty: GgmlType::Q5_0, block: 32, bytes: 22, half_offsets: &[0], name: "Q5_0" };
 /// Binary16 weights, two bytes per value.
-pub const F16_FORMAT: Format = Format {
-    ty: GgmlType::F16,
-    block: 1,
-    bytes: 2,
-    half_offsets: &[],
-    name: "F16",
-};
+pub const F16_FORMAT: Format =
+    Format { ty: GgmlType::F16, block: 1, bytes: 2, half_offsets: &[], name: "F16" };
 
 impl Format {
     pub fn row_bytes(&self, cols: usize) -> usize {
@@ -297,10 +251,7 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
-        (
-            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
-            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
-        )
+        ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
     }
 }
 
@@ -327,11 +278,8 @@ pub fn dequantize_row(f: &Format, src: &[u8], out: &mut [f32]) {
             }
             GgmlType::Q5_0 | GgmlType::Q5_1 => {
                 let d = f16_at(x, 0);
-                let (m, qh_at, qs_at) = if f.ty == GgmlType::Q5_1 {
-                    (f16_at(x, 2), 4, 8)
-                } else {
-                    (0.0, 2, 6)
-                };
+                let (m, qh_at, qs_at) =
+                    if f.ty == GgmlType::Q5_1 { (f16_at(x, 2), 4, 8) } else { (0.0, 2, 6) };
                 let qh = u32::from_le_bytes([x[qh_at], x[qh_at + 1], x[qh_at + 2], x[qh_at + 3]]);
                 let bias = if f.ty == GgmlType::Q5_1 { 0 } else { 16 };
                 for j in 0..16 {

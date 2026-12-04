@@ -33,9 +33,7 @@ fn accepts(grammar: &JsonConstraint, text: impl AsRef<[u8]>) -> bool {
 }
 
 fn parameters(schema: &Value, strict: bool) -> Arc<JsonConstraint> {
-    JsonConstraint::tool_parameters(schema, strict, ToolFormat::Gemma4)
-        .unwrap()
-        .unwrap()
+    JsonConstraint::tool_parameters(schema, strict, ToolFormat::Gemma4).unwrap().unwrap()
 }
 
 fn calls(
@@ -103,10 +101,7 @@ fn gemma4_calls_follow_the_template_spelling() {
         call("edit", &format!("edits:[],path:{}", quoted("x"))),
         call(
             "edit",
-            &format!(
-                "count:0,edits:[{{newText:{empty},oldText:{empty}}}],path:{}",
-                quoted("x")
-            ),
+            &format!("count:0,edits:[{{newText:{empty},oldText:{empty}}}],path:{}", quoted("x")),
         ),
         call(
             "edit",
@@ -117,13 +112,7 @@ fn gemma4_calls_follow_the_template_spelling() {
             ),
         ),
         // Unsorted keys, JSON spelling, an undeclared tool and prose.
-        call(
-            "edit",
-            &format!(
-                "path:{},edits:[{{newText:{empty},oldText:{empty}}}]",
-                quoted("x")
-            ),
-        ),
+        call("edit", &format!("path:{},edits:[{{newText:{empty},oldText:{empty}}}]", quoted("x"))),
         call("edit", r#""edits":[],"path":"x""#),
         call("other", ""),
         "ordinary text".to_owned(),
@@ -137,18 +126,9 @@ fn gemma4_calls_follow_the_template_spelling() {
     // A required call admits llama.cpp's bounded space before its marker,
     // never a stream of whitespace in place of the call.
     assert!(accepts(&required, format!("\n{rendered}")));
-    assert!(accepts(
-        &required,
-        format!("\n\n{}{rendered}", " ".repeat(20))
-    ));
-    assert!(!accepts(
-        &required,
-        format!("{}{rendered}", "\n".repeat(21))
-    ));
-    assert!(!accepts(
-        &required,
-        format!("{}{rendered}", " ".repeat(100))
-    ));
+    assert!(accepts(&required, format!("\n\n{}{rendered}", " ".repeat(20))));
+    assert!(!accepts(&required, format!("{}{rendered}", "\n".repeat(21))));
+    assert!(!accepts(&required, format!("{}{rendered}", " ".repeat(100))));
     let automatic = calls("edit", parameters, false, true);
     assert!(
         accepts(&automatic, format!("Let me fix it. {rendered}{rendered}")),
@@ -218,11 +198,7 @@ fn gemma4_untyped_arrays_keep_their_siblings() {
     let record = calls("record", parameters(&untyped, false), true, false);
     let valid = call(
         "record",
-        &format!(
-            "text:{},values:[true,null,{{key:{}}},1]",
-            quoted("a\\, b"),
-            quoted("value")
-        ),
+        &format!("text:{},values:[true,null,{{key:{}}},1]", quoted("a\\, b"), quoted("value")),
     );
     assert!(accepts(&record, &valid), "untyped array holds any values");
     for invalid in [
@@ -269,10 +245,7 @@ fn reasoning_with_model_delimiters() {
     let optional =
         JsonConstraint::with_reasoning_markup(plain.clone(), THOUGHT_END, THOUGHT_START).unwrap();
     assert!(accepts(&optional, "{\"x\":1}"));
-    assert!(accepts(
-        &optional,
-        format!("{THOUGHT_START}plan{THOUGHT_END}{{\"x\":1}}")
-    ));
+    assert!(accepts(&optional, format!("{THOUGHT_START}plan{THOUGHT_END}{{\"x\":1}}")));
     assert!(!accepts(&optional, format!("plan{THOUGHT_END}{{\"x\":1}}")));
     assert!(JsonConstraint::with_reasoning_markup(plain, "", "").is_err());
 }

@@ -287,18 +287,13 @@ pub struct ComponentTransferPlan {
 /// shared stream, and the leases bound outstanding completions.
 pub fn plan_component_transfers(sessions: usize) -> Result<ComponentTransferPlan> {
     if sessions == 0 {
-        return Err(Error::InvalidArgument(
-            "cache transfer plan requires sessions",
-        ));
+        return Err(Error::InvalidArgument("cache transfer plan requires sessions"));
     }
     let leases = sessions
         .checked_mul(18)
         .and_then(|leases| leases.checked_add(1))
         .ok_or(Error::Overflow("cache transfer plan overflows"))?;
-    Ok(ComponentTransferPlan {
-        native_streams: sessions + 1,
-        leases,
-    })
+    Ok(ComponentTransferPlan { native_streams: sessions + 1, leases })
 }
 
 impl ComponentCacheHooks {
@@ -307,11 +302,7 @@ impl ComponentCacheHooks {
     /// The leases these hooks ask for (`transfer_leases`, else one per
     /// stream).
     pub fn leases(&self) -> usize {
-        if self.transfer_leases == 0 {
-            self.transfer_streams
-        } else {
-            self.transfer_leases
-        }
+        if self.transfer_leases == 0 { self.transfer_streams } else { self.transfer_leases }
     }
 
     pub fn new(
@@ -360,10 +351,7 @@ struct Counted {
 impl Counted {
     fn new(shared_bytes: &Arc<AtomicUsize>, bytes: usize) -> Self {
         shared_bytes.fetch_add(bytes, Ordering::Relaxed);
-        Self {
-            shared_bytes: shared_bytes.clone(),
-            bytes,
-        }
+        Self { shared_bytes: shared_bytes.clone(), bytes }
     }
 }
 
@@ -445,9 +433,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
     backing: BackingProvider,
 ) -> Result<ComponentCacheResources<A>> {
     if hooks.transfer_streams == 0 {
-        return Err(Error::InvalidArgument(
-            "component cache needs at least one transfer stream",
-        ));
+        return Err(Error::InvalidArgument("component cache needs at least one transfer stream"));
     }
     let rounded = |bytes: usize| bytes.div_ceil(4096) * 4096;
     let classes: HashMap<u32, usize> = adapter
@@ -520,9 +506,8 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
             // back, when the state backend can lend them. The pages are
             // device heap pages, so the heap reserve applies from the first
             // segment.
-            let lendable = state_pages
-                .as_ref()
-                .and_then(|create| create(allocation.blocks * block));
+            let lendable =
+                state_pages.as_ref().and_then(|create| create(allocation.blocks * block));
             let lends = lendable.is_some();
             if lends {
                 lock(&limited).charged = true;
@@ -560,9 +545,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                     };
                     // Read before the refusal state: the pool's lock is
                     // never taken under it.
-                    let committed = lock(&pool)
-                        .as_ref()
-                        .map_or(0, |pool| pool.committed_bytes());
+                    let committed = lock(&pool).as_ref().map_or(0, |pool| pool.committed_bytes());
                     // Payloads that share session pages hold this part of
                     // the budget. The capture evicts and asks again, so no
                     // latch: the answer changes with the next eviction.
@@ -722,11 +705,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                 created.committed_bytes(),
                 created.long_term_pinned_bytes(),
                 allocation.blocks * allocation.block_bytes,
-                if created.lends() {
-                    "state_pages"
-                } else {
-                    "host_pages"
-                }
+                if created.lends() { "state_pages" } else { "host_pages" }
             ));
             *lock(&pool) = Some(Arc::new(created));
             Ok(())
@@ -743,55 +722,50 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         let classes = classes.clone();
         let info = hooks.info.clone();
         let shared_rows = shared.as_ref().map(|shared| shared.rows.clone());
-        Arc::new(
-            move |request: &PayloadRequest| -> Result<CaptureBuffer<A>> {
-                // Bound the logical capture, then assign whole backing blocks.
-                let capacity = classes
-                    .get(&request.component.0)
-                    .copied()
-                    .ok_or(Error::InvalidArgument("capture of an unknown component"))?;
-                if request.bytes > capacity {
-                    return Err(Error::Logic("component capture exceeds its backing class"));
-                }
-                let pool = current().ok_or(Error::Exhausted)?;
-                let commits = pool.segment_commits();
-                let started = Instant::now();
-                let block = pool.try_acquire(request.category, request.bytes)?;
-                // Backing committed where a page was given back to the host
-                // reaches the device only after the remap barrier; two
-                // atomic reads otherwise. Without it (its flush failed, or
-                // this thread captures a graph) the block cannot be used.
-                // That is no lack of room, so the capture fails without
-                // evicting anything (gufo-org/gufo#1429). With shared pages
-                // the state pool's settle runs the barrier, as Gufo's.
-                let settled = match &shared_rows {
-                    Some(rows) => rows.settle_remaps(),
-                    None => !RemapBarrier::pending() || RemapBarrier::settle(),
-                };
-                if pool.segment_commits() != commits {
-                    info(&format!(
-                        "{SCHEMA} event=backing_grown committed_bytes={} segments={} long_term_pinned_bytes={} acquire_ms={:.6}",
-                        pool.committed_bytes(),
-                        pool.page_commit_allocations(),
-                        pool.long_term_pinned_bytes(),
-                        started.elapsed().as_secs_f64() * 1e3
-                    ));
-                }
-                let block = block.ok_or(Error::Exhausted)?;
-                if !settled {
-                    return Err(Error::Runtime(
-                        "component backing not settled: the remap barrier failed".into(),
-                    ));
-                }
-                Ok(CaptureBuffer::new(
-                    block.bytes().clone(),
-                    Box::new(BlockStorage {
-                        block,
-                        request: *request,
-                    }),
-                ))
-            },
-        )
+        Arc::new(move |request: &PayloadRequest| -> Result<CaptureBuffer<A>> {
+            // Bound the logical capture, then assign whole backing blocks.
+            let capacity = classes
+                .get(&request.component.0)
+                .copied()
+                .ok_or(Error::InvalidArgument("capture of an unknown component"))?;
+            if request.bytes > capacity {
+                return Err(Error::Logic("component capture exceeds its backing class"));
+            }
+            let pool = current().ok_or(Error::Exhausted)?;
+            let commits = pool.segment_commits();
+            let started = Instant::now();
+            let block = pool.try_acquire(request.category, request.bytes)?;
+            // Backing committed where a page was given back to the host
+            // reaches the device only after the remap barrier; two
+            // atomic reads otherwise. Without it (its flush failed, or
+            // this thread captures a graph) the block cannot be used.
+            // That is no lack of room, so the capture fails without
+            // evicting anything (gufo-org/gufo#1429). With shared pages
+            // the state pool's settle runs the barrier, as Gufo's.
+            let settled = match &shared_rows {
+                Some(rows) => rows.settle_remaps(),
+                None => !RemapBarrier::pending() || RemapBarrier::settle(),
+            };
+            if pool.segment_commits() != commits {
+                info(&format!(
+                    "{SCHEMA} event=backing_grown committed_bytes={} segments={} long_term_pinned_bytes={} acquire_ms={:.6}",
+                    pool.committed_bytes(),
+                    pool.page_commit_allocations(),
+                    pool.long_term_pinned_bytes(),
+                    started.elapsed().as_secs_f64() * 1e3
+                ));
+            }
+            let block = block.ok_or(Error::Exhausted)?;
+            if !settled {
+                return Err(Error::Runtime(
+                    "component backing not settled: the remap barrier failed".into(),
+                ));
+            }
+            Ok(CaptureBuffer::new(
+                block.bytes().clone(),
+                Box::new(BlockStorage { block, request: *request }),
+            ))
+        })
     };
 
     // Prepare after any fallback capture, alongside the prefill's work.
@@ -890,11 +864,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
 
     (hooks.info)(&format!(
         "{SCHEMA} event=row_storage mode={}",
-        if shared.is_some() {
-            "shared_pages"
-        } else {
-            "backing"
-        }
+        if shared.is_some() { "shared_pages" } else { "backing" }
     ));
     // Completed rows in a session's own pages: the checkpoint keeps the
     // pages, mapped a second time in the park, instead of a copy. The
@@ -906,30 +876,28 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         let shared_bytes = shared_bytes.clone();
         let payload_capacity = payload_capacity.clone();
         let view_share = shared.share.clone();
-        Arc::new(
-            move |request: &PayloadRequest, view: &Region| -> Option<Payload> {
-                if view.len() != request.bytes {
-                    return None;
-                }
-                // Within the part of the budget the pool has not committed. Past
-                // it the budget is in pool blocks, free or not: the rows go
-                // there.
-                let committed = current().map_or(0, |pool| pool.committed_bytes());
-                if committed
-                    .saturating_add(shared_bytes.load(Ordering::Relaxed))
-                    .saturating_add(request.bytes)
-                    > payload_capacity.load(Ordering::Relaxed)
-                {
-                    return None;
-                }
-                // The payload's owner holds the shared page, counted until it
-                // drops.
-                let rows = view_share(view, Box::new(Counted::new(&shared_bytes, request.bytes)))?;
-                let mut reservation = ledger.reserve_shared(request.bytes).ok()?;
-                let charge = reservation.convert().ok()?;
-                Payload::committed(charge, rows).ok()
-            },
-        ) as ShareRows
+        Arc::new(move |request: &PayloadRequest, view: &Region| -> Option<Payload> {
+            if view.len() != request.bytes {
+                return None;
+            }
+            // Within the part of the budget the pool has not committed. Past
+            // it the budget is in pool blocks, free or not: the rows go
+            // there.
+            let committed = current().map_or(0, |pool| pool.committed_bytes());
+            if committed
+                .saturating_add(shared_bytes.load(Ordering::Relaxed))
+                .saturating_add(request.bytes)
+                > payload_capacity.load(Ordering::Relaxed)
+            {
+                return None;
+            }
+            // The payload's owner holds the shared page, counted until it
+            // drops.
+            let rows = view_share(view, Box::new(Counted::new(&shared_bytes, request.bytes)))?;
+            let mut reservation = ledger.reserve_shared(request.bytes).ok()?;
+            let charge = reservation.convert().ok()?;
+            Payload::committed(charge, rows).ok()
+        }) as ShareRows
     });
     let settle: Option<Settle> = shared.as_ref().map(|shared| {
         let rows = shared.rows.clone();
@@ -960,9 +928,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         })
     };
 
-    let report = BarrierReport {
-        info: hooks.info.clone(),
-    };
+    let report = BarrierReport { info: hooks.info.clone() };
     let owner: Arc<dyn Any + Send + Sync> = Arc::new((pool, backing.owner, report));
     Ok(ComponentCacheResources {
         owner: Some(owner),
@@ -992,9 +958,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         start_serving: Some(start_serving),
         share,
         device_only: shared.as_ref().map(|shared| shared.device_only.clone()),
-        copy_device_only: shared
-            .as_ref()
-            .and_then(|shared| shared.copy_device_only.clone()),
+        copy_device_only: shared.as_ref().and_then(|shared| shared.copy_device_only.clone()),
         settle,
     })
 }

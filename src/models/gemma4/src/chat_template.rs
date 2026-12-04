@@ -102,19 +102,14 @@ pub fn validate_gguf_template(gguf: &Gguf<'_>) -> Result<(), String> {
         .ok_or("gemma4 GGUF has no tokenizer.chat_template")?;
     let digest = sha256_hex(source);
     if digest != UNSLOTH_TEMPLATE_SHA256 {
-        return Err(format!(
-            "unqualified gemma4 chat template (sha256 {digest})"
-        ));
+        return Err(format!("unqualified gemma4 chat template (sha256 {digest})"));
     }
     Ok(())
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -203,11 +198,7 @@ fn py_number(v: &Value) -> String {
 }
 
 fn py_str_repr(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
+    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
     let mut out = String::with_capacity(s.len() + 2);
     out.push(quote);
     for c in s.chars() {
@@ -272,26 +263,19 @@ fn upper(v: Option<&Value>) -> String {
 
 /// Jinja `dictsort`: stable, case-insensitive key order.
 fn dict_sort(object: &Value) -> Vec<(&String, &Value)> {
-    let mut items: Vec<(String, &String, &Value)> = object
-        .members()
-        .iter()
-        .map(|(key, value)| (key.to_lowercase(), key, value))
-        .collect();
+    let mut items: Vec<(String, &String, &Value)> =
+        object.members().iter().map(|(key, value)| (key.to_lowercase(), key, value)).collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    items
-        .into_iter()
-        .map(|(_, key, value)| (key, value))
-        .collect()
+    items.into_iter().map(|(_, key, value)| (key, value)).collect()
 }
 
 /// Iteration of a Jinja value: list items, mapping keys or string chars.
 fn iterate(v: &Value) -> Vec<Value> {
     match v {
         Value::Array(items) => items.clone(),
-        Value::Object(members) => members
-            .iter()
-            .map(|(key, _)| Value::String(key.clone()))
-            .collect(),
+        Value::Object(members) => {
+            members.iter().map(|(key, _)| Value::String(key.clone())).collect()
+        }
         Value::String(s) => s.chars().map(|c| Value::String(c.to_string())).collect(),
         _ => Vec::new(),
     }
@@ -704,11 +688,8 @@ pub fn render(
         if tool.name.contains('{') {
             return Err(BRACE_NAME.into());
         }
-        let definition = if tool.definition_json.is_empty() {
-            "{}"
-        } else {
-            tool.definition_json.as_str()
-        };
+        let definition =
+            if tool.definition_json.is_empty() { "{}" } else { tool.definition_json.as_str() };
         let mut data = json::parse_str(definition)
             .map_err(|e| format!("invalid tool definition: {}", e.message()))?;
         if !data.is_object() {
@@ -724,9 +705,8 @@ pub fn render(
     let mut out = String::from("<bos>");
     let mut prev_type = MessageType::None;
     let mut prev_non_tool_role = "";
-    let first_is_system = messages
-        .first()
-        .is_some_and(|m| matches!(m.role, ChatRole::System | ChatRole::Developer));
+    let first_is_system =
+        messages.first().is_some_and(|m| matches!(m.role, ChatRole::System | ChatRole::Developer));
     let mut lp = messages;
     if options.enable_thinking || !tools.is_empty() || first_is_system {
         out.push_str("<|turn>system\n");
@@ -771,19 +751,12 @@ pub fn render(
         if message.role == ChatRole::Assistant {
             seen_assistant = true;
         } else if final_user_turn && seen_assistant && Some(index) == last_user {
-            final_user_start = Some(if lp[index - 1].role == ChatRole::Tool {
-                turn_end
-            } else {
-                out.len()
-            });
+            final_user_start =
+                Some(if lp[index - 1].role == ChatRole::Tool { turn_end } else { out.len() });
         }
         prev_type = MessageType::None;
         let raw_role = role_name(message.role);
-        let role = if message.role == ChatRole::Assistant {
-            "model"
-        } else {
-            raw_role
-        };
+        let role = if message.role == ChatRole::Assistant { "model" } else { raw_role };
         let continue_turn = role == "model" && prev_non_tool_role == "assistant";
         if !continue_turn {
             out.push_str("<|turn>");
@@ -822,15 +795,9 @@ pub fn render(
 
         let mut tool_responses = false;
         if !message.tool_calls.is_empty() {
-            for follow in lp[index + 1..]
-                .iter()
-                .take_while(|m| m.role == ChatRole::Tool)
-            {
-                let mut name = if follow.name.is_empty() {
-                    "unknown"
-                } else {
-                    follow.name.as_str()
-                };
+            for follow in lp[index + 1..].iter().take_while(|m| m.role == ChatRole::Tool) {
+                let mut name =
+                    if follow.name.is_empty() { "unknown" } else { follow.name.as_str() };
                 for call in &message.tool_calls {
                     if call.id == follow.tool_call_id {
                         name = &call.name;
@@ -838,10 +805,7 @@ pub fn render(
                 }
                 // The text parts form the response; its images follow it in
                 // order.
-                out.push_str(&tool_response_block(
-                    name,
-                    &Value::String(follow.content.clone()),
-                ));
+                out.push_str(&tool_response_block(name, &Value::String(follow.content.clone())));
                 for _ in &follow.images {
                     if let Some(offsets) = image_offsets.as_deref_mut() {
                         offsets.push(out.len());
@@ -910,9 +874,5 @@ pub fn render(
             }
         }
     }
-    Ok(RenderedPrompt {
-        text: out,
-        generation_prompt_offset,
-        stable_prefix_offset,
-    })
+    Ok(RenderedPrompt { text: out, generation_prompt_offset, stable_prefix_offset })
 }

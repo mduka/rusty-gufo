@@ -69,10 +69,7 @@ pub enum GenerateError {
     /// fill, and per step for large requests); it may fit later or with
     /// fewer inputs. The model stays usable; a server answers 503. `events`
     /// are the request's memory log lines, in order.
-    InsufficientMemory {
-        message: String,
-        events: Vec<MemoryEvent>,
-    },
+    InsufficientMemory { message: String, events: Vec<MemoryEvent> },
 }
 
 impl GenerateError {
@@ -150,8 +147,7 @@ impl Context<'_, '_> {
         if self.prefix.is_empty() || observer.is_none() {
             return self.rt.observe(observer, name, matrix);
         }
-        self.rt
-            .observe(observer, &format!("{}{name}", self.prefix), matrix)
+        self.rt.observe(observer, &format!("{}{name}", self.prefix), matrix)
     }
 
     fn linear(&mut self, x: &Matrix, name: &str) -> Result<Matrix> {
@@ -159,14 +155,12 @@ impl Context<'_, '_> {
     }
 
     fn normalize(&mut self, x: &Matrix, kind: Norm, weight: &str) -> Result<Matrix> {
-        self.rt
-            .normalize(self.weights, x, kind, Some(weight), 1e-6, false)
+        self.rt.normalize(self.weights, x, kind, Some(weight), 1e-6, false)
     }
 
     /// The VAE's channel RMSNorm followed by SiLU.
     fn normalize_silu(&mut self, x: &Matrix, weight: &str) -> Result<Matrix> {
-        self.rt
-            .normalize(self.weights, x, Norm::Vae, Some(weight), 1e-6, true)
+        self.rt.normalize(self.weights, x, Norm::Vae, Some(weight), 1e-6, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -180,16 +174,7 @@ impl Context<'_, '_> {
         padding: i32,
         upscale: usize,
     ) -> Result<Matrix> {
-        self.rt.conv(
-            self.weights,
-            x,
-            height,
-            width,
-            name,
-            stride,
-            padding,
-            upscale,
-        )
+        self.rt.conv(self.weights, x, height, width, name, stride, padding, upscale)
     }
 }
 
@@ -207,11 +192,7 @@ fn vision_merge(
     name: &str,
     postshuffle: bool,
 ) -> Result<Matrix> {
-    let input = if postshuffle {
-        x.reshape(x.rows / 4, x.cols * 4)?
-    } else {
-        x.clone()
-    };
+    let input = if postshuffle { x.reshape(x.rows / 4, x.cols * 4)? } else { x.clone() };
     let norm = cx.normalize(&input, Norm::Layer, &format!("{name}.norm"))?;
     let flat = norm.reshape(x.rows / 4, x.cols * 4)?;
     let hidden = cx.linear(&flat, &format!("{name}.linear_fc1"))?;
@@ -352,27 +333,18 @@ fn encode_prompt(
         if i > 0 {
             text.push(' ');
         }
-        text.push_str(&format!(
-            "<image{}><|vision_start|><|image_pad|><|vision_end|>",
-            i + 1
-        ));
+        text.push_str(&format!("<image{}><|vision_start|><|image_pad|><|vision_end|>", i + 1));
         let ratio = f64::from(image.width) / f64::from(image.height);
         let width = (1024.0 * 1024.0 * ratio).sqrt();
         let height = width / ratio;
         let rw = (width / 32.0).round_ties_even() as i32 * 32;
         let rh = (height / 32.0).round_ties_even() as i32 * 32;
         if !(32..=8192).contains(&rw) || !(32..=8192).contains(&rh) {
-            return Err(Error::invalid(
-                "reference image aspect ratio exceeds limits",
-            ));
+            return Err(Error::invalid("reference image aspect ratio exceeds limits"));
         }
         images.push(resize_image(image, rw, rh)?);
     }
-    text.push_str(if request.prompt.is_empty() {
-        " "
-    } else {
-        &request.prompt
-    });
+    text.push_str(if request.prompt.is_empty() { " " } else { &request.prompt });
     text.push_str("<|im_end|>\n<|im_start|>assistant\n");
     let raw_ids = tokenizer.encode(&text);
     let mut ids = Vec::with_capacity(raw_ids.len());
@@ -412,9 +384,7 @@ fn encode_prompt(
     let drop = tokenizer.encode(SYSTEM).len();
     let prefix = "text_encoder.model.language_model.";
     let mut x = {
-        let table = cx
-            .rt
-            .weight(cx.weights, &format!("{prefix}embed_tokens.weight"))?;
+        let table = cx.rt.weight(cx.weights, &format!("{prefix}embed_tokens.weight"))?;
         cx.rt.embed(&table, &ids)?
     };
     let mut deep: Vec<Matrix> = Vec::new();
@@ -427,11 +397,7 @@ fn encode_prompt(
         for i in 0..3 {
             let embeds = visuals
                 .iter()
-                .map(|v| {
-                    v.deep[i]
-                        .as_ref()
-                        .ok_or_else(|| Error::logic("missing DeepStack tap"))
-                })
+                .map(|v| v.deep[i].as_ref().ok_or_else(|| Error::logic("missing DeepStack tap")))
                 .collect::<Result<Vec<_>>>()?;
             deep.push(cx.rt.concat(&embeds)?);
         }
@@ -440,12 +406,7 @@ fn encode_prompt(
     let divisors: [f32; 64] = std::array::from_fn(|pair| 5_000_000.0f32.powf(pair as f32 / 64.0));
     let mut frequencies = vec![0.0f32; rows * 128];
     fill_rows(&mut frequencies, 128, |first, table| {
-        for (row, position) in table
-            .as_chunks_mut::<128>()
-            .0
-            .iter_mut()
-            .zip(&positions[first..])
-        {
+        for (row, position) in table.as_chunks_mut::<128>().0.iter_mut().zip(&positions[first..]) {
             for pair in 0..64 {
                 let axis = if pair < 60 { pair % 3 } else { 0 };
                 let angle = position[axis] as f32 / divisors[pair];
@@ -469,8 +430,7 @@ fn encode_prompt(
                 Norm::Rms,
                 &format!("{p}.self_attn.q_norm"),
             )?;
-            cx.rt
-                .rope(&normed.reshape(rows, 4096)?, 32, 128, &rope, 2)?
+            cx.rt.rope(&normed.reshape(rows, 4096)?, 32, 128, &rope, 2)?
         };
         let k = {
             let projected = cx.linear(&norm, &format!("{p}.self_attn.k_proj"))?;
@@ -506,12 +466,7 @@ fn encode_prompt(
     // The diffusion checkpoint expects pre-final-norm hidden states.
     let hidden = x.slice(drop, x.rows - drop)?;
     cx.observe("text.output", &hidden)?;
-    Ok(EncodedPrompt {
-        hidden,
-        ids,
-        images,
-        drop,
-    })
+    Ok(EncodedPrompt { hidden, ids, images, drop })
 }
 
 // ---- VAE ----
@@ -559,15 +514,7 @@ fn vae_mid(
             1e-6,
             false,
         )?;
-        cx.conv(
-            &norm,
-            height,
-            width,
-            &format!("{p}.attentions.0.to_qkv"),
-            1,
-            0,
-            1,
-        )?
+        cx.conv(&norm, height, width, &format!("{p}.attentions.0.to_qkv"), 1, 0, 1)?
     };
     let attention = {
         // GCC evaluates the C++ call's arguments right to left.
@@ -577,15 +524,8 @@ fn vae_mid(
         cx.rt.attention(&q, &k, &v, 1, 1, channels, &[])?
     };
     {
-        let projected = cx.conv(
-            &attention,
-            height,
-            width,
-            &format!("{p}.attentions.0.proj"),
-            1,
-            0,
-            1,
-        )?;
+        let projected =
+            cx.conv(&attention, height, width, &format!("{p}.attentions.0.proj"), 1, 0, 1)?;
         h = cx.rt.add(&h, &projected)?;
     }
     vae_residual(cx, &h, height, width, &format!("{p}.resnets.1"))
@@ -596,23 +536,13 @@ fn vae_constants(weights: &Weights, key: &str) -> Vec<f32> {
     weights
         .vae_config()
         .find(key)
-        .map(|values| {
-            values
-                .items()
-                .iter()
-                .map(|v| v.as_double(0.0) as f32)
-                .collect()
-        })
+        .map(|values| values.items().iter().map(|v| v.as_double(0.0) as f32).collect())
         .unwrap_or_default()
 }
 
 /// `EncodeVae`: a reference image's normalised posterior mean.
 fn encode_vae(cx: &mut Context<'_, '_>, image: &Image) -> Result<Matrix> {
-    let input: Vec<f32> = image
-        .rgba
-        .iter()
-        .map(|&v| f32::from(v) / 255.0 * 2.0 - 1.0)
-        .collect();
+    let input: Vec<f32> = image.rgba.iter().map(|&v| f32::from(v) / 255.0 * 2.0 - 1.0).collect();
     let (mut height, mut width) = (image.height as usize, image.width as usize);
     let mut x = {
         let uploaded = cx.rt.upload(&input, height * width, 4)?;
@@ -625,24 +555,14 @@ fn encode_vae(cx: &mut Context<'_, '_>, image: &Image) -> Result<Matrix> {
         let p = format!("vae.encoder.down_blocks.{block}");
         let temporal = if block > 0 && block < 4 { 2 } else { 1 };
         let spatial = if block < 4 { 2 } else { 1 };
-        let skip = cx
-            .rt
-            .down_shortcut(&x, height, width, channels, temporal, spatial)?;
+        let skip = cx.rt.down_shortcut(&x, height, width, channels, temporal, spatial)?;
         for layer in 0..2 {
             x = vae_residual(cx, &x, height, width, &format!("{p}.resnets.{layer}"))?;
         }
         if block < 4 {
             // ZeroPad2d((0, 1, 0, 1)) and a valid stride-2 convolution: the
             // output is exactly half the size.
-            x = cx.conv(
-                &x,
-                height,
-                width,
-                &format!("{p}.downsampler.resample.1"),
-                2,
-                -1,
-                1,
-            )?;
+            x = cx.conv(&x, height, width, &format!("{p}.downsampler.resample.1"), 2, -1, 1)?;
             height /= 2;
             width /= 2;
         }
@@ -682,10 +602,7 @@ fn decode_vae(
         cx.cancel()?;
         let p = format!("vae.decoder.up_blocks.{block}");
         let skip = if block < 4 {
-            Some(
-                cx.rt
-                    .up_shortcut(&x, height, width, channels, if block < 3 { 2 } else { 1 })?,
-            )
+            Some(cx.rt.up_shortcut(&x, height, width, channels, if block < 3 { 2 } else { 1 })?)
         } else {
             None
         };
@@ -694,15 +611,7 @@ fn decode_vae(
         }
         if let Some(skip) = skip {
             // The first and only image frame skips all temporal convolutions.
-            x = cx.conv(
-                &x,
-                height,
-                width,
-                &format!("{p}.upsampler.resample.1"),
-                1,
-                1,
-                2,
-            )?;
+            x = cx.conv(&x, height, width, &format!("{p}.upsampler.resample.1"), 1, 1, 2)?;
             height *= 2;
             width *= 2;
             x = cx.rt.add(&x, &skip)?;
@@ -731,11 +640,7 @@ fn decode_vae(
             round_byte(v * 255.0)
         })
         .collect();
-    Ok(Image {
-        width: width as i32,
-        height: height as i32,
-        rgba,
-    })
+    Ok(Image { width: width as i32, height: height as i32, rgba })
 }
 
 // ---- Diffusion ----
@@ -887,12 +792,7 @@ fn prepare_diffusion(
     });
     let mut rope = vec![0.0f32; positions.len() * 128];
     fill_rows(&mut rope, 128, |first, table| {
-        for (row, position) in table
-            .as_chunks_mut::<128>()
-            .0
-            .iter_mut()
-            .zip(&positions[first..])
-        {
+        for (row, position) in table.as_chunks_mut::<128>().0.iter_mut().zip(&positions[first..]) {
             for pair in 0..64 {
                 let angle = position[axis(pair)] as f32 / divisors[pair];
                 row[pair * 2] = angle.cos();
@@ -986,15 +886,10 @@ fn time_embedding(cx: &mut Context<'_, '_>, sigma: f32) -> Result<Matrix> {
         }
     }
     let uploaded = cx.rt.upload(&time, 2, 256)?;
-    let projected = cx.linear(
-        &uploaded,
-        "transformer.time_text_embed.timestep_embedder.linear_1",
-    )?;
+    let projected =
+        cx.linear(&uploaded, "transformer.time_text_embed.timestep_embedder.linear_1")?;
     let activated = cx.rt.activate(&projected, Activation::Silu)?;
-    cx.linear(
-        &activated,
-        "transformer.time_text_embed.timestep_embedder.linear_2",
-    )
+    cx.linear(&activated, "transformer.time_text_embed.timestep_embedder.linear_2")
 }
 
 /// `Prefill`: the condition K/V caches before the first step, without the
@@ -1011,10 +906,8 @@ fn prefill(
 ) -> Result<()> {
     const CHUNK: usize = 4096;
     let rows = context.prefix.rows;
-    let mut chunks: Vec<(usize, usize)> = (0..rows)
-        .step_by(CHUNK)
-        .map(|start| (start, CHUNK.min(rows - start)))
-        .collect();
+    let mut chunks: Vec<(usize, usize)> =
+        (0..rows).step_by(CHUNK).map(|start| (start, CHUNK.min(rows - start))).collect();
     // The fused attention kernel needs at least 128 query rows.
     if chunks.len() > 1 && chunks[chunks.len() - 1].1 < 128 {
         let (_, last) = chunks.pop().unwrap_or_default();
@@ -1046,9 +939,7 @@ fn prefill(
             let rope = context.rope.slice(start, count)?;
             // Every row is a condition row: modulation part with timestep
             // zero.
-            let norm = cx
-                .rt
-                .normalize_modulate(&x.slice(start, count)?, &factors, 0, count)?;
+            let norm = cx.rt.normalize_modulate(&x.slice(start, count)?, &factors, 0, count)?;
             let q = {
                 let projected = cx.linear(&norm, &format!("{p}.attn.to_q"))?;
                 cx.rt.normalize_rope(
@@ -1094,22 +985,15 @@ fn prefill(
                     rows: shared,
                 });
             }
-            segments.push(HeadKeys {
-                keys: &head_keys,
-                values: &head_values,
-                rows: span,
-            });
+            segments.push(HeadKeys { keys: &head_keys, values: &head_values, rows: span });
             let attention = {
                 let attended =
-                    cx.rt
-                        .segmented_attention(&queries.slice(start, count)?, &segments, limits)?;
+                    cx.rt.segmented_attention(&queries.slice(start, count)?, &segments, limits)?;
                 cx.linear(&attended, &format!("{p}.attn.to_out.0"))?
             };
             let out = {
                 let chunk = x.slice(start, count)?;
-                let out = cx
-                    .rt
-                    .modulate(&attention, &factors, 1, count, Some(&chunk))?;
+                let out = cx.rt.modulate(&attention, &factors, 1, count, Some(&chunk))?;
                 let norm2 = cx.rt.normalize_modulate(&out, &factors, 2, count)?;
                 let mlp = {
                     let gated = cx.rt.gated_linear(
@@ -1149,11 +1033,7 @@ fn denoise(
         None if shared > 0 => return Err(Error::logic("missing shared condition rows")),
         _ => None,
     };
-    let prefix = if step == 0 && !context.prefilled {
-        context.prefix.rows
-    } else {
-        0
-    };
+    let prefix = if step == 0 && !context.prefilled { context.prefix.rows } else { 0 };
     let mut x = cx.linear(latent, "transformer.img_in")?;
     if prefix > 0 {
         x = cx.rt.concat(&[&context.prefix, &x])?;
@@ -1175,23 +1055,11 @@ fn denoise(
         let norm = cx.rt.normalize_modulate(&x, &factors, 0, prefix)?;
         let q = {
             let projected = cx.linear(&norm, &format!("{p}.attn.to_q"))?;
-            cx.rt.normalize_rope(
-                cx.weights,
-                &projected,
-                &format!("{p}.attn.norm_q"),
-                32,
-                &rope,
-            )?
+            cx.rt.normalize_rope(cx.weights, &projected, &format!("{p}.attn.norm_q"), 32, &rope)?
         };
         let mut k = {
             let projected = cx.linear(&norm, &format!("{p}.attn.to_k"))?;
-            cx.rt.normalize_rope(
-                cx.weights,
-                &projected,
-                &format!("{p}.attn.norm_k"),
-                32,
-                &rope,
-            )?
+            cx.rt.normalize_rope(cx.weights, &projected, &format!("{p}.attn.norm_k"), 32, &rope)?
         };
         let mut v = cx.linear(&norm, &format!("{p}.attn.to_v"))?;
         let missing = || Error::logic("missing condition K/V");
@@ -1209,22 +1077,14 @@ fn denoise(
             let (step_keys, step_values) = (cx.rt.head_layout(&k)?, cx.rt.head_layout(&v)?);
             let mut segments = Vec::with_capacity(3);
             if let (Some(keys), Some(values)) = (&base_keys, &base_values) {
-                segments.push(HeadKeys {
-                    keys,
-                    values,
-                    rows: shared,
-                });
+                segments.push(HeadKeys { keys, values, rows: shared });
             }
             segments.push(HeadKeys {
                 keys: &own_keys,
                 values: &own_values,
                 rows: context.prefix.rows,
             });
-            segments.push(HeadKeys {
-                keys: &step_keys,
-                values: &step_values,
-                rows: latent.rows,
-            });
+            segments.push(HeadKeys { keys: &step_keys, values: &step_values, rows: latent.rows });
             cx.rt.segmented_attention(&q, &segments, &[])?
         } else {
             if prefix > 0 {
@@ -1237,12 +1097,8 @@ fn denoise(
                     v = cx.rt.concat(&[&shared_slice(&base.values)?, &v])?;
                 }
             } else if let Some(base) = base {
-                k = cx
-                    .rt
-                    .concat(&[&shared_slice(&base.keys)?, &cached(&context.keys)?, &k])?;
-                v = cx
-                    .rt
-                    .concat(&[&shared_slice(&base.values)?, &cached(&context.values)?, &v])?;
+                k = cx.rt.concat(&[&shared_slice(&base.keys)?, &cached(&context.keys)?, &k])?;
+                v = cx.rt.concat(&[&shared_slice(&base.values)?, &cached(&context.values)?, &v])?;
             } else {
                 k = cx.rt.concat(&[&cached(&context.keys)?, &k])?;
                 v = cx.rt.concat(&[&cached(&context.values)?, &v])?;
@@ -1336,10 +1192,7 @@ impl Model {
         }
         let weights = &self.weights;
         let adapter = crate::lora::load_adapter(path, |tensor| {
-            weights
-                .get(tensor)
-                .map(|weight| weight.shape.clone())
-                .unwrap_or_default()
+            weights.get(tensor).map(|weight| weight.shape.clone()).unwrap_or_default()
         })?;
         let info = LoraInfo {
             format: adapter.format().to_owned(),
@@ -1355,10 +1208,7 @@ impl Model {
     /// weights now (does not wait for a generation); empty while a switch
     /// is in progress or after one failed.
     pub fn active_loras(&self) -> Vec<Lora> {
-        self.active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.active.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// `Model::Generate`. Requests have independent noise and caches.
@@ -1391,14 +1241,8 @@ impl Model {
             &self.active,
             &request.loras,
         )?;
-        let result = generate(
-            &mut cx,
-            &self.tokenizer,
-            self.sampling(),
-            request,
-            steps,
-            total_start,
-        );
+        let result =
+            generate(&mut cx, &self.tokenizer, self.sampling(), request, steps, total_start);
         // Every launch of the request must finish before its buffers return
         // to the pool and the next request starts.
         let finished = cx.rt.finish_request();
@@ -1439,11 +1283,7 @@ fn select_loras(
     active: &Mutex<Vec<Lora>>,
     requested: &[Lora],
 ) -> Result<f64> {
-    let selected: Vec<Lora> = requested
-        .iter()
-        .filter(|lora| lora.scale != 0.0)
-        .cloned()
-        .collect();
+    let selected: Vec<Lora> = requested.iter().filter(|lora| lora.scale != 0.0).cloned().collect();
     if installed.as_ref() == Some(&selected) {
         return Ok(0.0);
     }
@@ -1461,10 +1301,7 @@ fn select_loras(
             });
         }
     }
-    active
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
+    active.lock().unwrap_or_else(PoisonError::into_inner).clear();
     *installed = None;
     let switched = (|| -> Result<()> {
         let rebuild = cx.rt.set_loras(terms);
@@ -1534,20 +1371,11 @@ fn generate(
         // Refuse before the caches fill instead of failing inside a kernel:
         // an exhausted shared segment ends in a launch failure or a driver
         // reset, not in an allocation error.
-        let need = large_request_bytes(
-            cx.rt,
-            cx.weights,
-            &prompt,
-            negative.as_ref(),
-            height * width,
-        );
+        let need =
+            large_request_bytes(cx.rt, cx.weights, &prompt, negative.as_ref(), height * width);
         let memory = DeviceMemory::query();
         let available = memory.available();
-        let check = MemoryEvent::Check {
-            need,
-            available,
-            memory,
-        };
+        let check = MemoryEvent::Check { need, available, memory };
         if need > available {
             return Err(GenerateError::InsufficientMemory {
                 message: format!(
@@ -1568,23 +1396,13 @@ fn generate(
         // positive pass; only the negative text rows get their own cache.
         let shared = shared_condition_tokens(&prompt, &negative);
         cx.prefix = "negative.";
-        negative_context = Some(prepare_diffusion(
-            cx,
-            &negative,
-            height,
-            width,
-            Some(&context),
-            shared,
-        )?);
+        negative_context =
+            Some(prepare_diffusion(cx, &negative, height, width, Some(&context), shared)?);
         cx.prefix = "";
     }
     let mut init_image = None;
     let mut init_latent = None;
-    if let Some(image) = request
-        .init_image
-        .as_ref()
-        .filter(|_| request.strength < 1.0)
-    {
+    if let Some(image) = request.init_image.as_ref().filter(|_| request.strength < 1.0) {
         let resized = resize_image(image, request.width, request.height)?;
         cx.prefix = "init.";
         init_latent = Some(encode_vae(cx, &resized)?);
@@ -1599,15 +1417,10 @@ fn generate(
     // admission order, wall time or another request. An edit's references
     // and an image to image start image join the seed, so a generated
     // source is never edited with its own noise.
-    let mut rng = Mt19937_64::new(initial_noise_seed(
-        request.seed,
-        &prompt.images,
-        init_image.as_ref(),
-    )?);
+    let mut rng =
+        Mt19937_64::new(initial_noise_seed(request.seed, &prompt.images, init_image.as_ref())?);
     let mut normal = Normal::default();
-    let noise: Vec<f32> = (0..height * width * 64)
-        .map(|_| normal.sample(&mut rng))
-        .collect();
+    let noise: Vec<f32> = (0..height * width * 64).map(|_| normal.sample(&mut rng)).collect();
     let mut latent = cx.rt.upload(&noise, height * width, 64)?;
     cx.observe("noise", &latent)?;
     let denoise_start = Instant::now();
@@ -1652,21 +1465,13 @@ fn generate(
         let mut velocity = denoise(cx, &mut context, None, &latent, sigmas[step], step)?;
         if let Some(negative_context) = negative_context.as_mut() {
             cx.prefix = "negative.";
-            let negative = denoise(
-                cx,
-                negative_context,
-                Some(&context),
-                &latent,
-                sigmas[step],
-                step,
-            )?;
+            let negative =
+                denoise(cx, negative_context, Some(&context), &latent, sigmas[step], step)?;
             cx.prefix = "";
             velocity = cx.rt.guidance(&velocity, &negative, guidance)?;
             cx.observe(&format!("dit.{step}.guided"), &velocity)?;
         }
-        latent = cx
-            .rt
-            .euler(&latent, &velocity, sigmas[step + 1] - sigmas[step])?;
+        latent = cx.rt.euler(&latent, &velocity, sigmas[step + 1] - sigmas[step])?;
         cx.rt.synchronize()?;
         cx.observe(&format!("latent.{step}"), &latent)?;
     }
@@ -1696,11 +1501,9 @@ mod tests {
         // Every float in [0, 255] at quarter steps and around each half.
         let mut x = 0.0f32;
         while x <= 255.0 {
-            for value in [
-                x,
-                f32::from_bits(x.to_bits().saturating_sub(1)),
-                f32::from_bits(x.to_bits() + 1),
-            ] {
+            for value in
+                [x, f32::from_bits(x.to_bits().saturating_sub(1)), f32::from_bits(x.to_bits() + 1)]
+            {
                 if (0.0..=255.0).contains(&value) {
                     assert_eq!(round_byte(value), value.round_ties_even() as u8, "{value}");
                 }

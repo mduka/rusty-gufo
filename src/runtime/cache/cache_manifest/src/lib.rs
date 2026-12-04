@@ -69,11 +69,7 @@ mod tests {
     }
 
     fn payload(n: u8, bytes: u64) -> Payload {
-        Payload {
-            file: [n; 16],
-            bytes,
-            checksum: u64::from(n),
-        }
+        Payload { file: [n; 16], bytes, checksum: u64::from(n) }
     }
 
     #[test]
@@ -110,13 +106,8 @@ mod tests {
                 private_state: Some(payload(4, 8)),
             },
         ];
-        let header = Header {
-            checkpoint: 5,
-            lineage: 6,
-            compatibility: [7; 32],
-            purpose: 1,
-            rank: 2,
-        };
+        let header =
+            Header { checkpoint: 5, lineage: 6, compatibility: [7; 32], purpose: 1, rank: 2 };
         let input = b"identity";
         let mut out = Vec::new();
         encode(&header, input, &token_list, &components, |len| {
@@ -127,13 +118,7 @@ mod tests {
         assert_eq!(&out[..8], &MAGIC);
         assert_eq!(
             plan(&out).unwrap(),
-            Plan {
-                input_bytes: 8,
-                tokens: 40,
-                components: 2,
-                chunks: 2,
-                references: 4,
-            }
+            Plan { input_bytes: 8, tokens: 40, components: 2, chunks: 2, references: 4 }
         );
         let mut seen = Seen::default();
         decode(&out, &mut seen).unwrap();
@@ -146,19 +131,13 @@ mod tests {
         assert_eq!(seen.components[0].tail, Some(payload(3, 32)));
         assert_eq!(seen.components[1].private_state, Some(payload(4, 8)));
 
-        let mut stopped = Seen {
-            stop: true,
-            ..Seen::default()
-        };
+        let mut stopped = Seen { stop: true, ..Seen::default() };
         assert_eq!(decode(&out, &mut stopped), Err(Failure::Stopped));
         assert_eq!(
             encode(&header, input, &token_list, &components, |_| Err(Stopped)),
             Err(Failure::Stopped)
         );
-        assert_eq!(
-            decode(&out[..out.len() - 1], &mut Seen::default()),
-            Err(Failure::Rejected)
-        );
+        assert_eq!(decode(&out[..out.len() - 1], &mut Seen::default()), Err(Failure::Rejected));
     }
 
     #[test]

@@ -11,11 +11,7 @@
 //! cargo test --profile gpu-test -p gufo-gemma4-kernels --features gpu --test projection_ops
 
 #![cfg(feature = "gpu")]
-#![allow(
-    clippy::unwrap_used,
-    clippy::needless_range_loop,
-    clippy::too_many_lines
-)]
+#![allow(clippy::unwrap_used, clippy::needless_range_loop, clippy::too_many_lines)]
 
 mod common;
 
@@ -68,10 +64,7 @@ fn check_shape(f: &Format, m: usize, kk: usize, rng: &mut Rng) {
             kk,
         )
     };
-    let staged = matches!(
-        f.ty,
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4_0
-    );
+    let staged = matches!(f.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4_0);
     if staged {
         fill(&mut dy);
         ok(double_stage(&mut dy, 1), &name);
@@ -231,14 +224,8 @@ fn quantized_shapes() {
         }
     }
     // The MTP drafters' remaining one-row shapes, Q8_0 and Q4_0 (QAT).
-    let draft_shapes = [
-        (1024, 8192),
-        (1024, 4096),
-        (1024, 5632),
-        (4096, 1024),
-        (16384, 1024),
-        (2816, 1024),
-    ];
+    let draft_shapes =
+        [(1024, 8192), (1024, 4096), (1024, 5632), (4096, 1024), (16384, 1024), (2816, 1024)];
     for f in [&Q8_0, &Q4_0] {
         for &(m, kk) in &draft_shapes {
             check_shape(f, m, kk, &mut rng);
@@ -386,19 +373,14 @@ fn group_weights(
         GgmlType::Q6K => k::group_weights_210,
         _ => k::group_weights_272,
     };
-    ok(
-        group(s, quant(dw, f.ty), dg.as_mut_slice(), m as u32, kk as u32),
-        "group weights",
-    );
+    ok(group(s, quant(dw, f.ty), dg.as_mut_slice(), m as u32, kk as u32), "group weights");
     dg
 }
 
 fn grouped_supported(f: &Format, m: usize, kk: usize) -> bool {
     kk.is_multiple_of(256)
-        && (matches!(
-            f.ty,
-            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4_0
-        ) || (f.ty == GgmlType::Q8_0 && m >= 2048 && kk >= 4096))
+        && (matches!(f.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4_0)
+            || (f.ty == GgmlType::Q8_0 && m >= 2048 && kk >= 4096))
 }
 
 /// The WMMA projections: every width from 1 to 16 rounds a row identically,
@@ -464,10 +446,7 @@ fn check_wmma_shape(f: &Format, m: usize, kk: usize, rng: &mut Rng) {
         let dg = group_weights(&s, f, &dw, m, kk);
         for width in 1..=ROWS {
             let part = launch(&dg, 0, width, true, &mut dy);
-            assert!(
-                same_bits(&part, &full[..width * m]),
-                "{name}: grouped width {width} differs"
-            );
+            assert!(same_bits(&part, &full[..width * m]), "{name}: grouped width {width} differs");
         }
         println!("{name}: grouped layout identical at every width");
     }
@@ -480,10 +459,7 @@ fn check_wmma_shape(f: &Format, m: usize, kk: usize, rng: &mut Rng) {
         (0..ROWS).step_by(5).map(|r| (r, 0)),
         (0..m).step_by((m / 61).max(1)),
     );
-    assert!(
-        full.iter().all(|v| v.is_finite()),
-        "{name}: non-finite output"
-    );
+    assert!(full.iter().all(|v| v.is_finite()), "{name}: non-finite output");
     println!("{name}: width-invariant, error {worst}");
     assert!(worst < 1e-6, "{name}: error {worst}");
 }
@@ -606,10 +582,7 @@ fn check_grouped_half_gemm(m: usize, kk: usize, rng: &mut Rng) {
         for batch in [BATCH, 40] {
             let want = gemm(&dw, batch, plan, false);
             let got = gemm(&dg, batch, plan, true);
-            assert!(
-                same_bits(&want, &got),
-                "{name}: plan {plan}, {batch} rows differ"
-            );
+            assert!(same_bits(&want, &got), "{name}: plan {plan}, {batch} rows differ");
         }
     }
     if m == 2816 {
@@ -643,13 +616,7 @@ fn check_grouped_half_gemm(m: usize, kk: usize, rng: &mut Rng) {
 #[test]
 fn grouped_half_gemm() {
     let mut rng = Rng(14);
-    for (m, kk) in [
-        (5376, 8192),
-        (16384, 5376),
-        (4100, 5376),
-        (2816, 8192),
-        (2816, 4096),
-    ] {
+    for (m, kk) in [(5376, 8192), (16384, 5376), (4100, 5376), (2816, 8192), (2816, 4096)] {
         check_grouped_half_gemm(m, kk, &mut rng);
     }
 }
@@ -782,9 +749,7 @@ fn bf16_conversion() {
     let mut rng = Rng(16);
     let mut bf16: Vec<u16> = (0..100_000).map(|_| rng.below(0x1_0000) as u16).collect();
     // 65280 (largest BF16 below the binary16 limit), 65536, and tiny values.
-    bf16.extend([
-        0x477F, 0xC77F, 0x4780, 0x3780, 0x3700, 0x0001, 0x0000, 0x8000,
-    ]);
+    bf16.extend([0x477F, 0xC77F, 0x4780, 0x3780, 0x3700, 0x0001, 0x0000, 0x8000]);
     let mut outside = 0u32;
     let want: Vec<u16> = bf16
         .iter()
@@ -794,11 +759,7 @@ fn bf16_conversion() {
             if !h.to_f32().is_finite() {
                 outside += 1;
             } else if value.abs() >= 2f32.powi(-17) || value == 0.0 {
-                assert_eq!(
-                    h.to_f32(),
-                    value,
-                    "BF16 value {value} is not a binary16 value"
-                );
+                assert_eq!(h.to_f32(), value, "BF16 value {value} is not a binary16 value");
             }
             h.0
         })
@@ -815,10 +776,7 @@ fn bf16_conversion() {
     for i in 0..bf16.len() {
         let g = u16::from_le_bytes([got[2 * i], got[2 * i + 1]]);
         let nan = F16(g).to_f32().is_nan() && F16(want[i]).to_f32().is_nan();
-        assert!(
-            nan || g == want[i],
-            "BF16 conversion differs at element {i}"
-        );
+        assert!(nan || g == want[i], "BF16 conversion differs at element {i}");
     }
     assert_eq!(
         counted, outside,

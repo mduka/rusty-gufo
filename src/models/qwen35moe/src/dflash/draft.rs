@@ -78,10 +78,7 @@ impl DraftConfig {
     /// Copies of a request verified alone may grow to `rows` verification
     /// rows (the serve runner passes the target's widest verification).
     pub fn with_max_copy_rows(self, rows: u32) -> Self {
-        Self {
-            max_copy_rows: rows,
-            ..self
-        }
+        Self { max_copy_rows: rows, ..self }
     }
 
     /// The configuration a snapshot must share to be restored: the copy
@@ -400,9 +397,7 @@ impl Draft {
     ) -> Option<Proposal> {
         self.lookup_wide = false;
         let limits = self.lookup_limits(model, copy_limit);
-        let proposal = self
-            .lookup
-            .propose(tokens, position, limit, sampled, &limits)?;
+        let proposal = self.lookup.propose(tokens, position, limit, sampled, &limits)?;
         self.proposed = proposal.tokens.clone();
         self.proposal_active = true;
         Some(proposal)
@@ -434,10 +429,8 @@ impl Draft {
         let common = |token: i32| token >= 0 && model.in_draft_subset(token as u32);
         let tabled = self.draft_vocab.rare().len() as u32;
         self.draft_added.clear();
-        self.draft_vocab
-            .catch_up(committed, common, Some(&mut self.draft_added));
-        self.session
-            .append_draft_rows(stream, model, specials + tabled, &self.draft_added)?;
+        self.draft_vocab.catch_up(committed, common, Some(&mut self.draft_added));
+        self.session.append_draft_rows(stream, model, specials + tabled, &self.draft_added)?;
         let anchor = tokens[position as usize] as i32;
         let fits = self.draft_vocab.fits(anchor, common);
         self.draft_subset_blocks += u64::from(fits);
@@ -530,17 +523,13 @@ impl Draft {
         }
         self.proposed.clear();
         let (temperature, uniforms) = match sampling {
-            Some((temperature, rng)) => (
-                temperature,
-                (0..count).map(|_| sampling::uniform(rng) as f32).collect(),
-            ),
+            Some((temperature, rng)) => {
+                (temperature, (0..count).map(|_| sampling::uniform(rng) as f32).collect())
+            }
             None => (0.0, Vec::new()),
         };
         let selection = if temperature > 0.0 {
-            Selection::Sampled {
-                temperature,
-                uniforms: &uniforms,
-            }
+            Selection::Sampled { temperature, uniforms: &uniforms }
         } else {
             Selection::Greedy
         };
@@ -619,9 +608,7 @@ impl Draft {
             }
         }
         let sessions = requests.len() as u32;
-        let greedy = requests
-            .iter()
-            .all(|r| r.sampling.as_ref().is_none_or(|(t, _)| *t == 0.0));
+        let greedy = requests.iter().all(|r| r.sampling.as_ref().is_none_or(|(t, _)| *t == 0.0));
         let greedy_batch_size = if greedy { requests.len() } else { 1 };
         let budgets: Vec<u32> = requests
             .iter()
@@ -701,16 +688,13 @@ impl Draft {
                 continue;
             };
             let selection = match request.sampling.as_ref() {
-                Some((temperature, _)) if *temperature > 0.0 => Selection::Sampled {
-                    temperature: *temperature,
-                    uniforms: &uniforms[index],
-                },
+                Some((temperature, _)) if *temperature > 0.0 => {
+                    Selection::Sampled { temperature: *temperature, uniforms: &uniforms[index] }
+                }
                 _ => Selection::Greedy,
             };
-            let anchor = *request
-                .tokens
-                .last()
-                .ok_or("DFlash2 proposal batch has an invalid request")?;
+            let anchor =
+                *request.tokens.last().ok_or("DFlash2 proposal batch has an invalid request")?;
             blocks.push(BlockRequest {
                 session: &mut request.draft.session,
                 anchor,
@@ -925,17 +909,10 @@ impl DraftSnapshot {
         let gpu_bytes = &mut destination[range];
         gpu.write(gpu_bytes)?;
         let error = |e| format!("DFlash GPU persistent: {e}");
-        transfer
-            .download_bytes(self.gpu.k().view(), &mut gpu_bytes[gpu.k()])
-            .map_err(error)?;
-        transfer
-            .download_bytes(self.gpu.v().view(), &mut gpu_bytes[gpu.v()])
-            .map_err(error)?;
-        for (chunk, value) in destination[header.pending()]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(&self.pending)
+        transfer.download_bytes(self.gpu.k().view(), &mut gpu_bytes[gpu.k()]).map_err(error)?;
+        transfer.download_bytes(self.gpu.v().view(), &mut gpu_bytes[gpu.v()]).map_err(error)?;
+        for (chunk, value) in
+            destination[header.pending()].as_chunks_mut::<4>().0.iter_mut().zip(&self.pending)
         {
             *chunk = value.to_le_bytes();
         }

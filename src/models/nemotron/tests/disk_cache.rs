@@ -84,28 +84,16 @@ fn drafter_path(trunk: &Path) -> PathBuf {
 #[test]
 fn disk_checkpoints_survive_a_restart() {
     let trunk = common::trunk_path();
-    let mut model = Model::load(
-        &trunk,
-        ModelOptions {
-            max_context: CONTEXT,
-        },
-    )
-    .unwrap();
+    let mut model = Model::load(&trunk, ModelOptions { max_context: CONTEXT }).unwrap();
     model.load_drafter(&drafter_path(&trunk)).unwrap();
     let mut runner = NemotronRunner::new(Arc::new(model), CONTEXT, 7, None).unwrap();
     // Fingerprints stand for the files' digests: the identity only has to
     // stay the same across the restart.
-    runner
-        .set_persistent_identity(&"c".repeat(64), Some(&"d".repeat(64)))
-        .unwrap();
+    runner.set_persistent_identity(&"c".repeat(64), Some(&"d".repeat(64))).unwrap();
     let runner = Arc::new(runner);
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..200 {
-        text += &format!(
-            "Entry {i} holds {} units of part {}.\n",
-            i * 7919 % 1009,
-            i * 31 % 97
-        );
+        text += &format!("Entry {i} holds {} units of part {}.\n", i * 7919 % 1009, i * 31 % 97);
     }
     text += "Which part does entry 42 hold? Answer briefly, then list the next three entries.";
     let prompt = runner.tokenize(&text).unwrap();
@@ -127,10 +115,7 @@ fn disk_checkpoints_survive_a_restart() {
         prompt.len()
     );
     let _ = std::fs::remove_dir_all(&directory);
-    assert!(
-        disk && cached > 0,
-        "the restarted pool did not restore from disk"
-    );
+    assert!(disk && cached > 0, "the restarted pool did not restore from disk");
     assert_eq!(
         first.iter().map(|o| o.0).collect::<Vec<_>>(),
         second.iter().map(|o| o.0).collect::<Vec<_>>(),

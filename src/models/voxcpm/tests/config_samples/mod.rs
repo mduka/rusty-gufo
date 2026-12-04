@@ -229,9 +229,7 @@ pub fn replace(text: &str, from: &str, to: &str) -> String {
 
 /// `tests/fixtures/<name>`.
 pub fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 /// A golden fixture's JSON.
@@ -251,16 +249,12 @@ pub fn model_root() -> PathBuf {
 
 /// `GUFO_VOXCPM_GGUF`, an audio.cpp VoxCPM2 GGUF, when set.
 pub fn gguf_path() -> Option<PathBuf> {
-    std::env::var_os("GUFO_VOXCPM_GGUF")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+    std::env::var_os("GUFO_VOXCPM_GGUF").filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
 /// `GUFO_VOXCPM_Q8_GGUF`, audio.cpp's `voxcpm2-q8_0.gguf`, when set.
 pub fn q8_gguf_path() -> Option<PathBuf> {
-    std::env::var_os("GUFO_VOXCPM_Q8_GGUF")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+    std::env::var_os("GUFO_VOXCPM_Q8_GGUF").filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
 /// The audio.cpp GGUFs the environment names (bfloat16, then Q8_0).

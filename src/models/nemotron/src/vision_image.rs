@@ -33,10 +33,7 @@ fn aa_filter(x: f32) -> f32 {
         return ((A + 2.0).mul_add(x, -(A + 3.0)) * x).mul_add(x, 1.0);
     }
     if x < 2.0 {
-        return A
-            .mul_add(x, -(5.0 * A))
-            .mul_add(x, 8.0 * A)
-            .mul_add(x, -(4.0 * A));
+        return A.mul_add(x, -(5.0 * A)).mul_add(x, 8.0 * A).mul_add(x, -(4.0 * A));
     }
     0.0
 }
@@ -62,11 +59,7 @@ fn compute_taps(input_size: i64, output_size: i64) -> Taps {
     } else {
         (INTERP_SIZE * 0.5) as f32
     };
-    let invscale: f32 = if f64::from(scale) >= 1.0 {
-        (1.0 / f64::from(scale)) as f32
-    } else {
-        1.0
-    };
+    let invscale: f32 = if f64::from(scale) >= 1.0 { (1.0 / f64::from(scale)) as f32 } else { 1.0 };
     let stride = (support.ceil() * 2.0 + 1.0) as i64;
     let outputs = output_size as usize;
     let mut taps = Taps {
@@ -178,10 +171,7 @@ pub fn plan_grid(
     if h < 1.0 || w < 1.0 || h * w > budget {
         return None;
     }
-    Some(ImageGrid {
-        rows: h as u32,
-        cols: w as u32,
-    })
+    Some(ImageGrid { rows: h as u32, cols: w as u32 })
 }
 
 /// Trunk tokens of one image: one per merge x merge patches (`ImageTokens`).

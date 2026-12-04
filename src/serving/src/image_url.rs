@@ -89,10 +89,7 @@ impl Resolver for PublicAddresses {
         config: &Config,
         timeout: NextTimeout,
     ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
-        if uri
-            .authority()
-            .is_some_and(|authority| authority.as_str().contains('@'))
-        {
+        if uri.authority().is_some_and(|authority| authority.as_str().contains('@')) {
             return Err(ureq::Error::BadUri("user name in an image URL".into()));
         }
         let mut public = self.empty();
@@ -101,11 +98,7 @@ impl Resolver for PublicAddresses {
                 public.push(*address);
             }
         }
-        if public.is_empty() {
-            Err(ureq::Error::HostNotFound)
-        } else {
-            Ok(public)
-        }
+        if public.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(public) }
     }
 }
 
@@ -121,11 +114,7 @@ static IMAGE_AGENT: LazyLock<Agent> = LazyLock::new(|| {
         .max_idle_connections(0)
         .max_idle_connections_per_host(0)
         .user_agent(AutoHeaderValue::None)
-        .tls_config(
-            TlsConfig::builder()
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
+        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
         .build();
     Agent::with_parts(config, DefaultConnector::new(), PublicAddresses::default())
 });
@@ -149,10 +138,7 @@ fn download(url: &str, remaining: Duration, budget: &mut ImageReadBudget) -> Res
         .call()
         .map_err(|_| failed())?;
     // `CURLOPT_MAXFILESIZE`: a declared size beyond the budget fails first.
-    if response
-        .body()
-        .content_length()
-        .is_some_and(|length| length > budget.remaining_bytes as u64)
+    if response.body().content_length().is_some_and(|length| length > budget.remaining_bytes as u64)
     {
         return Err(failed());
     }
@@ -217,11 +203,7 @@ pub fn read_audio_url(url: &str, budget: &mut ImageReadBudget) -> Result<Vec<u8>
     if has_scheme(url) {
         return read_media_url(url, budget, MediaKind::Audio);
     }
-    read_media_url(
-        &format!("data:audio/wav;base64,{url}"),
-        budget,
-        MediaKind::Audio,
-    )
+    read_media_url(&format!("data:audio/wav;base64,{url}"), budget, MediaKind::Audio)
 }
 
 /// Embedding video (`ReadVideoUrl`): the same shared byte/deadline budget and
@@ -230,17 +212,11 @@ pub fn read_video_url(url: &str, budget: &mut ImageReadBudget) -> Result<Vec<u8>
     if has_scheme(url) {
         return read_media_url(url, budget, MediaKind::Video);
     }
-    read_media_url(
-        &format!("data:video/mp4;base64,{url}"),
-        budget,
-        MediaKind::Video,
-    )
+    read_media_url(&format!("data:video/mp4;base64,{url}"), budget, MediaKind::Video)
 }
 
 fn has_scheme(url: &str) -> bool {
-    ["data:", "https://", "http://", "file:"]
-        .iter()
-        .any(|scheme| url.starts_with(scheme))
+    ["data:", "https://", "http://", "file:"].iter().any(|scheme| url.starts_with(scheme))
 }
 
 /// `ReadMediaUrl`: the bytes of an image, audio or video data URL or HTTPS
@@ -251,13 +227,8 @@ fn read_media_url(url: &str, budget: &mut ImageReadBudget, kind: MediaKind) -> R
     }
     // Whole milliseconds, which also bound the download.
     let remaining = Duration::from_millis(
-        u64::try_from(
-            budget
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX),
+        u64::try_from(budget.deadline.saturating_duration_since(Instant::now()).as_millis())
+            .unwrap_or(u64::MAX),
     );
     if budget.remaining_bytes == 0 || remaining.is_zero() {
         return Err(Error::invalid("request image byte or time budget exceeded"));
@@ -276,10 +247,9 @@ fn read_media_url(url: &str, budget: &mut ImageReadBudget, kind: MediaKind) -> R
         }
         let media = header.split(';').next().unwrap_or_default();
         let supported = match kind {
-            MediaKind::Video => matches!(
-                media,
-                "video/mp4" | "video/webm" | "video/x-matroska" | "video/quicktime"
-            ),
+            MediaKind::Video => {
+                matches!(media, "video/mp4" | "video/webm" | "video/x-matroska" | "video/quicktime")
+            }
             MediaKind::Audio => matches!(
                 media,
                 "audio/wav"
@@ -289,10 +259,9 @@ fn read_media_url(url: &str, budget: &mut ImageReadBudget, kind: MediaKind) -> R
                     | "audio/flac"
                     | "audio/ogg"
             ),
-            MediaKind::Image => matches!(
-                media,
-                "image/png" | "image/jpeg" | "image/jpg" | "image/webp"
-            ),
+            MediaKind::Image => {
+                matches!(media, "image/png" | "image/jpeg" | "image/jpg" | "image/webp")
+            }
         };
         if !supported {
             return Err(Error::invalid(if kind == MediaKind::Image {
@@ -319,9 +288,7 @@ fn read_media_url(url: &str, budget: &mut ImageReadBudget, kind: MediaKind) -> R
         return Ok(bytes);
     }
     if !url.starts_with("https://") || url.len() > 8192 {
-        return Err(Error::invalid(
-            "image URL must use HTTPS or a base64 data URL",
-        ));
+        return Err(Error::invalid("image URL must use HTTPS or a base64 data URL"));
     }
     download(url, remaining, budget)
 }
@@ -338,11 +305,9 @@ mod tests {
             [0, 1, 2]
         );
         assert_eq!(budget.remaining_bytes, MAX_ENCODED_IMAGE_BYTES - 3);
-        for bad in [
-            "data:image/gif;base64,AAEC",
-            "data:image/png;base64,AA=C",
-            "http://example.com/a.png",
-        ] {
+        for bad in
+            ["data:image/gif;base64,AAEC", "data:image/png;base64,AA=C", "http://example.com/a.png"]
+        {
             assert!(read_image_url(bad, &mut budget).is_err(), "{bad}");
         }
         // No image count: more than sixteen fit, until the bytes run out
@@ -373,18 +338,13 @@ mod tests {
             );
         }
         for (rejected, message) in [
-            (
-                "data:image/gif;base64,AA==",
-                "\"image/gif\" is not supported",
-            ),
+            ("data:image/gif;base64,AA==", "\"image/gif\" is not supported"),
             ("data:image/png,AA==", "base64"),
             ("data:image/png;base64", "no data"),
             ("data:image/png;base64,A===", "base64"),
         ] {
             let mut budget = ImageReadBudget::default();
-            let error = read_image_url(rejected, &mut budget)
-                .expect_err(rejected)
-                .to_string();
+            let error = read_image_url(rejected, &mut budget).expect_err(rejected).to_string();
             assert!(error.contains(message), "{rejected}: {error}");
         }
     }
@@ -442,16 +402,8 @@ mod tests {
                 ..ImageReadBudget::default()
             };
             let error = read_image_url(url, &mut budget).expect_err(url);
-            assert_eq!(
-                error.kind(),
-                gufo_core::text::ErrorKind::InvalidArgument,
-                "{url}"
-            );
-            assert_eq!(
-                error.message(),
-                "cannot download image within size/time limits",
-                "{url}"
-            );
+            assert_eq!(error.kind(), gufo_core::text::ErrorKind::InvalidArgument, "{url}");
+            assert_eq!(error.message(), "cannot download image within size/time limits", "{url}");
             assert_eq!(budget.remaining_bytes, MAX_ENCODED_IMAGE_BYTES, "{url}");
         }
     }
@@ -464,12 +416,7 @@ mod tests {
             let text = gufo_base64::encode_to_string(data);
             assert_eq!(decode_base64(text.as_bytes()).expect("decode"), data);
         }
-        let error = |text: &str| {
-            decode_base64(text.as_bytes())
-                .unwrap_err()
-                .message()
-                .to_owned()
-        };
+        let error = |text: &str| decode_base64(text.as_bytes()).unwrap_err().message().to_owned();
         assert_eq!(error("AA=AAAAA"), "invalid base64 image padding");
         assert_eq!(error("A@=AAAAA"), "invalid base64 image character");
         assert_eq!(error("AAAAA==="), "invalid base64 image padding");

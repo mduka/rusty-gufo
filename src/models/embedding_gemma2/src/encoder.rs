@@ -163,10 +163,7 @@ pub(crate) fn upload_concatenated(
     for tensor in tensors {
         let elements = tensor.byte_count / 2;
         stream
-            .upload_bytes(
-                store.bytes(tensor),
-                buffer.slice_mut(offset..offset + elements),
-            )
+            .upload_bytes(store.bytes(tensor), buffer.slice_mut(offset..offset + elements))
             .map_err(hip)?;
         offset += elements;
     }
@@ -196,12 +193,7 @@ fn build_rope_table(
     let mut sin = stream.alloc_persistent::<f32>(sines.len()).map_err(hip)?;
     stream.upload(&cosines, cos.as_mut_slice()).map_err(hip)?;
     stream.upload(&sines, sin.as_mut_slice()).map_err(hip)?;
-    Ok(RopeTable {
-        head_dim,
-        theta,
-        cos,
-        sin,
-    })
+    Ok(RopeTable { head_dim, theta, cos, sin })
 }
 
 fn indices(stream: &Stream, len: usize, bound: usize) -> Result<Indices, String> {
@@ -401,9 +393,7 @@ impl Device {
             (&mut self.sequence_end, tokens),
             (&mut self.offsets, count + 1),
         ] {
-            stream
-                .upload_indices_async(&mut table.host, len, &mut table.device)
-                .map_err(hip)?;
+            stream.upload_indices_async(&mut table.host, len, &mut table.device).map_err(hip)?;
         }
 
         let launch = |error: LaunchError| error.to_string();
@@ -441,11 +431,7 @@ impl Device {
                 .map_err(launch)?;
             }
             for image in &sequence.images {
-                if sequence
-                    .is_cancelled
-                    .as_ref()
-                    .is_some_and(|cancelled| cancelled())
-                {
+                if sequence.is_cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
                     return Err(CANCELLED_MESSAGE.into());
                 }
                 if self.vision.is_none() {
@@ -512,8 +498,7 @@ impl Device {
                     self.qkv_f32.as_slice(),
                     layer.query_norm.as_slice(),
                     layer.key_norm.as_slice(),
-                    self.query_bf16
-                        .slice_mut(row * query_width..n * query_width),
+                    self.query_bf16.slice_mut(row * query_width..n * query_width),
                     self.key_bf16.slice_mut(row * key_width..n * key_width),
                     self.value_bf16.slice_mut(row * key_width..n * key_width),
                     self.positions.device.slice(row..n),
@@ -532,8 +517,7 @@ impl Device {
             k::transpose_values(
                 stream,
                 self.value_bf16.slice(0..tokens * key_width),
-                self.value_t_bf16
-                    .slice_mut(0..tokens.div_ceil(32) * 32 * key_width),
+                self.value_t_bf16.slice_mut(0..tokens.div_ceil(32) * 32 * key_width),
                 tokens,
                 key_width as u32,
             )
@@ -542,8 +526,7 @@ impl Device {
                 stream,
                 self.query_bf16.as_slice(),
                 self.key_bf16.as_slice(),
-                self.value_t_bf16
-                    .slice(0..key_rows.div_ceil(32) * 32 * key_width),
+                self.value_t_bf16.slice(0..key_rows.div_ceil(32) * 32 * key_width),
                 self.context_bf16.as_mut_slice(),
                 self.sequence_begin.device.view(),
                 self.sequence_end.device.view(),
@@ -611,8 +594,7 @@ impl Device {
                 k::geglu(
                     stream,
                     self.gate_up_f32.as_slice(),
-                    self.act_bf16
-                        .slice_mut(row * intermediate..n * intermediate),
+                    self.act_bf16.slice_mut(row * intermediate..n * intermediate),
                     rows,
                     intermediate,
                 )
@@ -745,8 +727,7 @@ impl Device {
                     stream,
                     self.embedding_projection.as_slice(),
                     self.normed_bf16.slice(row * hidden..n * hidden),
-                    self.projected_f32
-                        .slice_mut(row * embedding_dim..n * embedding_dim),
+                    self.projected_f32.slice_mut(row * embedding_dim..n * embedding_dim),
                     rows,
                     embedding_dim,
                     hidden,
@@ -768,13 +749,8 @@ impl Device {
             return Err("EmbeddingGemma 2 pooling width".into());
         }
         let mut host = vec![0f32; count * embedding_dim];
-        stream
-            .download(self.pooled_f32.slice(0..host.len()), &mut host)
-            .map_err(hip)?;
-        Ok(host
-            .chunks_exact(embedding_dim)
-            .map(<[f32]>::to_vec)
-            .collect())
+        stream.download(self.pooled_f32.slice(0..host.len()), &mut host).map_err(hip)?;
+        Ok(host.chunks_exact(embedding_dim).map(<[f32]>::to_vec).collect())
     }
 }
 
@@ -826,10 +802,7 @@ impl EncoderRuntime {
         sequences: &[Vec<u32>],
         is_cancelled: Option<CancelCheck>,
     ) -> Result<Vec<Vec<f32>>, String> {
-        let inputs = sequences
-            .iter()
-            .map(|tokens| EncoderSequence::text(tokens.clone()))
-            .collect();
+        let inputs = sequences.iter().map(|tokens| EncoderSequence::text(tokens.clone())).collect();
         self.embed_multimodal(inputs, is_cancelled)
     }
 
@@ -870,9 +843,7 @@ impl EncoderRuntime {
                     return Err("embedding_gemma2: invalid image patches or token offset".into());
                 }
                 if (image.token_id != IMAGE_TOKEN_ID && image.token_id != VIDEO_TOKEN_ID)
-                    || tokens[image.offset..image.offset + n]
-                        .iter()
-                        .any(|&id| id != image.token_id)
+                    || tokens[image.offset..image.offset + n].iter().any(|&id| id != image.token_id)
                 {
                     return Err("embedding_gemma2: image placeholder mismatch".into());
                 }
@@ -900,10 +871,7 @@ impl EncoderRuntime {
                 {
                     return Err("embedding_gemma2: invalid audio features or token offset".into());
                 }
-                if tokens[clip.offset..clip.offset + n]
-                    .iter()
-                    .any(|&id| id != AUDIO_TOKEN_ID)
-                {
+                if tokens[clip.offset..clip.offset + n].iter().any(|&id| id != AUDIO_TOKEN_ID) {
                     return Err("embedding_gemma2: audio placeholder mismatch".into());
                 }
                 previous_end = clip.offset + n;
@@ -912,11 +880,7 @@ impl EncoderRuntime {
                 return Err("embedding_gemma2: token id out of range".into());
             }
         }
-        match self
-            .scheduler
-            .run(sequences.into(), is_cancelled, &|batch| {
-                self.on_device(batch)
-            }) {
+        match self.scheduler.run(sequences.into(), is_cancelled, &|batch| self.on_device(batch)) {
             Outcome::Ok(embeddings) => Ok(embeddings),
             Outcome::Cancelled => Err(CANCELLED_MESSAGE.into()),
             Outcome::Failed(error) => Err(error),
@@ -930,19 +894,17 @@ impl EncoderRuntime {
             return Err(DEVICE_LOST_MESSAGE.into());
         }
         let mut device = self.device.lock().unwrap_or_else(|e| e.into_inner());
-        device
-            .run_batch(&self.config, sequences)
-            .map_err(|failure| {
-                // Kernels from the failed work may still be queued. They read the
-                // index buffers the next batch overwrites, so drain the stream
-                // before the next batch starts.
-                let _ = device.stream.synchronize();
-                if device.usable() {
-                    format!("embedding_gemma2: {failure}")
-                } else {
-                    self.lost.store(true, Ordering::Release);
-                    format!("{DEVICE_LOST_MESSAGE}: {failure}")
-                }
-            })
+        device.run_batch(&self.config, sequences).map_err(|failure| {
+            // Kernels from the failed work may still be queued. They read the
+            // index buffers the next batch overwrites, so drain the stream
+            // before the next batch starts.
+            let _ = device.stream.synchronize();
+            if device.usable() {
+                format!("embedding_gemma2: {failure}")
+            } else {
+                self.lost.store(true, Ordering::Release);
+                format!("{DEVICE_LOST_MESSAGE}: {failure}")
+            }
+        })
     }
 }

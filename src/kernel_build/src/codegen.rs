@@ -16,11 +16,7 @@ fn cpp_param_type(p: &Param, format_type: &str, f16_type: &str, bf16_type: &str)
         Elem::Bf16 => bf16_type,
         _ => e.cpp(),
     };
-    let index = if p.signed {
-        "std::int32_t"
-    } else {
-        "std::uint32_t"
-    };
+    let index = if p.signed { "std::int32_t" } else { "std::uint32_t" };
     match (p.kind, p.elem, p.scalar) {
         // Lists are host arrays, of device pointers for buffers.
         (Kind::Scalar, _, Some(s)) if list => format!("const {}*", s.cpp()),
@@ -98,16 +94,11 @@ pub fn cpp_shim(m: &Manifest) -> String {
         let f16_type = m.library.f16_type.as_deref().unwrap_or("void");
         let bf16_type = m.library.bf16_type.as_deref().unwrap_or("void");
         let passed: Vec<&Param> = l.params.iter().filter(|p| !p.contract_only).collect();
-        let types: Vec<String> = passed
-            .iter()
-            .map(|p| cpp_param_type(p, format_type, f16_type, bf16_type))
-            .collect();
+        let types: Vec<String> =
+            passed.iter().map(|p| cpp_param_type(p, format_type, f16_type, bf16_type)).collect();
         let explicit_stream = passed.iter().any(|p| p.kind == Kind::Stream);
-        let signature = if explicit_stream {
-            types.join(", ")
-        } else {
-            with_last(&types, "hipStream_t")
-        };
+        let signature =
+            if explicit_stream { types.join(", ") } else { with_last(&types, "hipStream_t") };
         let ret = match l.returns {
             Returns::Void => "void",
             Returns::Supported => "bool",
@@ -156,11 +147,7 @@ pub fn cpp_shim(m: &Manifest) -> String {
             .zip(&types)
             .filter(|(p, _)| !matches!(p.kind, Kind::Const | Kind::Stream))
             .map(|(p, t)| {
-                let t = if p.kind == Kind::Format {
-                    "std::uint16_t"
-                } else {
-                    t.as_str()
-                };
+                let t = if p.kind == Kind::Format { "std::uint16_t" } else { t.as_str() };
                 format!("{t} {}", p.name)
             })
             .collect();
@@ -229,20 +216,12 @@ pub fn anchored_unit(m: &Manifest, index: usize, source: &Path) -> Result<String
 
 /// `items` and then `last`, comma-separated (only `last` for none).
 fn with_last(items: &[String], last: &str) -> String {
-    if items.is_empty() {
-        last.to_string()
-    } else {
-        format!("{}, {last}", items.join(", "))
-    }
+    if items.is_empty() { last.to_string() } else { format!("{}, {last}", items.join(", ")) }
 }
 
 /// `first` and then `items`, comma-separated (only `first` for none).
 fn with_first(first: &str, items: &[String]) -> String {
-    if items.is_empty() {
-        first.to_string()
-    } else {
-        format!("{first}, {}", items.join(", "))
-    }
+    if items.is_empty() { first.to_string() } else { format!("{first}, {}", items.join(", ")) }
 }
 
 /// Safe Rust wrappers plus their raw `extern "C"` declarations.
@@ -267,14 +246,10 @@ pub fn rust_bindings(m: &Manifest) -> String {
         );
     }
     // The anchors' accessors only return an address: safe to call.
-    let anchors: Vec<String> = (0..m.sources.len())
-        .map(|index| format!("{}_handle", anchor_name(m, index)))
-        .collect();
+    let anchors: Vec<String> =
+        (0..m.sources.len()).map(|index| format!("{}_handle", anchor_name(m, index))).collect();
     for anchor in &anchors {
-        let _ = writeln!(
-            s,
-            "        pub safe fn {anchor}() -> *const ::std::ffi::c_void;"
-        );
+        let _ = writeln!(s, "        pub safe fn {anchor}() -> *const ::std::ffi::c_void;");
     }
     s.push_str("    }\n}\n");
     for l in &m.launchers {
@@ -288,11 +263,7 @@ pub fn rust_bindings(m: &Manifest) -> String {
          /// their load (`gufo_hip::CodeObjectLoad`).\n\
          pub fn load_code_objects() -> Result<(), ::gufo_hip::HipError> {{\n    \
          ::gufo_hip::load_code_objects(&[{}])\n}}\n",
-        anchors
-            .iter()
-            .map(|anchor| format!("ffi::{anchor}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+        anchors.iter().map(|anchor| format!("ffi::{anchor}")).collect::<Vec<_>>().join(", ")
     );
     s.push_str(&probe_module(m));
     s
@@ -400,10 +371,8 @@ fn probe_function(l: &Launcher) -> String {
                     // The largest valid index reaches the furthest access (unless
                     // the probe chooses a value); kernel-written indices must
                     // leave it in the guard.
-                    let value = probe
-                        .fills
-                        .get(n)
-                        .map_or(format!("below_{n} - 1"), |v| format!("{v}u32"));
+                    let value =
+                        probe.fills.get(n).map_or(format!("below_{n} - 1"), |v| format!("{v}u32"));
                     let _ = writeln!(
                         body,
                         "            let len_{n} = {expr};\n            \
@@ -447,11 +416,7 @@ fn probe_function(l: &Launcher) -> String {
                          stream.fill_bytes(buffer_{n}.as_mut_slice(), 0)?;",
                         expr(&p.rows),
                         expr(&p.cols),
-                        if p.tail.is_some() {
-                            expr(&p.tail)
-                        } else {
-                            "0usize".into()
-                        },
+                        if p.tail.is_some() { expr(&p.tail) } else { "0usize".into() },
                     );
                     args.push(format!(
                         "::gufo_hip::QuantSlice::new(buffer_{n}.slice(0..len_{n}), format_{n})"
@@ -517,11 +482,7 @@ fn probe_function(l: &Launcher) -> String {
                         .unwrap_or_default();
                     let fill = if kind == Kind::In { "0" } else { "PATTERN" };
                     // Managed memory is host-visible at the device address.
-                    let alloc = if p.host_visible {
-                        "alloc_managed"
-                    } else {
-                        "alloc"
-                    };
+                    let alloc = if p.host_visible { "alloc_managed" } else { "alloc" };
                     let _ = writeln!(
                         body,
                         "            let len_{n} = {expr};\n            \
@@ -541,11 +502,7 @@ fn probe_function(l: &Launcher) -> String {
                         guarded.push(n.clone());
                         format!("buffer_{n}.slice_mut(0..len_{n})")
                     };
-                    args.push(if p.optional {
-                        format!("Some({view})")
-                    } else {
-                        view
-                    });
+                    args.push(if p.optional { format!("Some({view})") } else { view });
                 }
                 _ => args.push("None".into()),
             }
@@ -596,11 +553,7 @@ fn probe_function(l: &Launcher) -> String {
 /// `let x_<name>: usize` of element `i` for every list scalar.
 fn element_conversions(l: &Launcher, indent: &str) -> String {
     let mut s = String::new();
-    for p in l
-        .params
-        .iter()
-        .filter(|p| p.kind == Kind::Scalar && p.list.is_some())
-    {
+    for p in l.params.iter().filter(|p| p.kind == Kind::Scalar && p.list.is_some()) {
         let n = &p.name;
         if p.scalar == Some(Scalar::Usize) {
             let _ = writeln!(s, "{indent}let x_{n} = {n}[i];");
@@ -618,10 +571,7 @@ fn element_conversions(l: &Launcher, indent: &str) -> String {
 /// Whether a requirement holds per list element.
 fn per_element(l: &Launcher, relation: &Relation) -> bool {
     let lists = l.list_scalars();
-    relation
-        .idents()
-        .iter()
-        .any(|name| lists.contains(name.as_str()))
+    relation.idents().iter().any(|name| lists.contains(name.as_str()))
 }
 
 /// `let x_<name>: usize` for every integer scalar an extent, index bound or
@@ -643,17 +593,11 @@ fn extent_conversions(l: &Launcher, indent: &str) -> String {
         .flat_map(|text| Expr::parse(text).map(|e| e.idents()).unwrap_or_default())
         .collect();
     used.extend(
-        l.requires
-            .iter()
-            .flat_map(|r| Relation::parse(r).map(|r| r.idents()).unwrap_or_default()),
+        l.requires.iter().flat_map(|r| Relation::parse(r).map(|r| r.idents()).unwrap_or_default()),
     );
     used.extend(l.list_count().map(String::from));
     let mut s = String::new();
-    for p in l
-        .params
-        .iter()
-        .filter(|p| used.contains(&p.name) && p.list.is_none())
-    {
+    for p in l.params.iter().filter(|p| used.contains(&p.name) && p.list.is_none()) {
         let n = &p.name;
         if p.scalar == Some(Scalar::Usize) {
             let _ = writeln!(s, "{indent}let x_{n} = {n};");
@@ -685,12 +629,8 @@ fn tag_expr(p: &Param) -> String {
 fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
     // Buffers another parameter aliases: their pointer is bound once and
     // passed for both.
-    let aliased: BTreeSet<&str> = l
-        .params
-        .iter()
-        .filter(|p| p.kind == Kind::Alias)
-        .filter_map(|p| p.of.as_deref())
-        .collect();
+    let aliased: BTreeSet<&str> =
+        l.params.iter().filter(|p| p.kind == Kind::Alias).filter_map(|p| p.of.as_deref()).collect();
     let mut bindings = String::new();
     let mut signature = vec!["stream: &::gufo_hip::Stream".to_string()];
     let conversions = extent_conversions(l, "    ");
@@ -717,11 +657,7 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
                     lists,
                     "    if {n}.len() != x_{count} {{\n        return Err(::gufo_hip::LaunchError::InvalidArgument {{ param: \"{n}\", reason: \"list length differs from `{count}`\" }});\n    }}"
                 );
-                let bits = if sc == Scalar::Usize {
-                    "v as u64"
-                } else {
-                    "u64::from(v)"
-                };
+                let bits = if sc == Scalar::Usize { "v as u64" } else { "u64::from(v)" };
                 let _ = writeln!(
                     listed,
                     "        args.extend({n}.iter().map(|&v| l::Arg::scalar(\"{n}\", {bits})));"
@@ -754,11 +690,7 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
                     .filter_map(|f| gufo_formats::GgmlType::from_name(f))
                     .map(|f| format!("::gufo_hip::GgmlType::{f:?}"))
                     .collect();
-                let tail = if p.tail.is_some() {
-                    expr(&p.tail)
-                } else {
-                    "0usize".into()
-                };
+                let tail = if p.tail.is_some() { expr(&p.tail) } else { "0usize".into() };
                 let _ = writeln!(
                     checks,
                     "    l::require_format(\"{n}\", &{n}, &[{}])?;\n    \
@@ -777,9 +709,7 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
                 recorded.push(format!(
                     "l::Arg::buffer(\"{n}\", Some({n}.bytes().allocation()), {n}.bytes().address(), {n}.len())"
                 ));
-                recorded.push(format!(
-                    "l::Arg::scalar(\"{n}\", u64::from({n}.format().id()))"
-                ));
+                recorded.push(format!("l::Arg::scalar(\"{n}\", u64::from({n}.format().id()))"));
             }
             (Kind::Format, _, _) => {
                 let of = p.of.as_deref().unwrap_or_default();
@@ -787,9 +717,8 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
             }
             (Kind::Const | Kind::Stream, _, _) => {}
             (Kind::CopyRuns, _, _) => {
-                signature.push(format!(
-                    "{n}: Option<&::gufo_hip::cache_backing::PreparedRuns<'_>>"
-                ));
+                signature
+                    .push(format!("{n}: Option<&::gufo_hip::cache_backing::PreparedRuns<'_>>"));
                 let _ = writeln!(
                     checks,
                     "    if {n}.is_some() && stream.is_recording() {{
@@ -802,11 +731,7 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
                 args.push(format!("{n}.map_or(::std::ptr::null(), |r| r.header())"));
             }
             (Kind::SideStream | Kind::Event, _, _) => {
-                let ty = if p.kind == Kind::SideStream {
-                    "Stream"
-                } else {
-                    "Event"
-                };
+                let ty = if p.kind == Kind::SideStream { "Stream" } else { "Event" };
                 signature.push(format!("{n}: Option<&::gufo_hip::{ty}>"));
                 let _ = writeln!(
                     checks,
@@ -822,16 +747,12 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
     }}"
                     );
                 }
-                args.push(format!(
-                    "{n}.map_or(::std::ptr::null_mut(), |h| h.as_raw().cast())"
-                ));
+                args.push(format!("{n}.map_or(::std::ptr::null_mut(), |h| h.as_raw().cast())"));
             }
             (Kind::Table, Some(e), _) => {
                 let width = p.width.unwrap_or(1);
-                signature.push(format!(
-                    "{n}: Option<&::gufo_hip::RowTable<{}, {width}>>",
-                    e.rust()
-                ));
+                signature
+                    .push(format!("{n}: Option<&::gufo_hip::RowTable<{}, {width}>>", e.rust()));
                 let _ = writeln!(
                     checks,
                     "    if let Some(table) = {n} {{\n        l::require_in(stream, \"{n}\", &table.header(), 2)?;\n        if let Some(rows) = table.rows() {{\n            l::require_in(stream, \"{n}\", &rows, 0)?;\n        }}\n    }}"
@@ -851,11 +772,7 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
             }
             (Kind::Alias, _, _) => {
                 let of = p.of.as_deref().unwrap_or_default();
-                let cast = if p.read_only {
-                    "cast_const()"
-                } else {
-                    "cast()"
-                };
+                let cast = if p.read_only { "cast_const()" } else { "cast()" };
                 args.push(format!("{of}_ptr.{cast}"));
             }
             (Kind::Indices, _, _) => {
@@ -908,23 +825,14 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
                     p.padded,
                     p.signed
                 );
-                let derived = p
-                    .derived_from
-                    .as_ref()
-                    .map_or("None".to_string(), |source| {
-                        format!("Some({source}.derivation({} as u64))", tag_expr(p))
-                    });
+                let derived = p.derived_from.as_ref().map_or("None".to_string(), |source| {
+                    format!("Some({source}.derivation({} as u64))", tag_expr(p))
+                });
                 let from_output = p.derived_from.as_ref().is_some_and(|source| {
-                    l.params
-                        .iter()
-                        .any(|q| q.name == *source && q.kind == Kind::IndicesOut)
+                    l.params.iter().any(|q| q.name == *source && q.kind == Kind::IndicesOut)
                 });
                 let _ = writeln!(
-                    if from_output {
-                        &mut derived_commits
-                    } else {
-                        &mut commits
-                    },
+                    if from_output { &mut derived_commits } else { &mut commits },
                     "    // SAFETY: the kernel writes `{n}` in this launch, from the\n    \
                      // source launch.toml names (`derived_from`).\n    \
                      unsafe {{ l::commit(&mut {n}, {derived}) }};"
@@ -958,11 +866,7 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
                 };
                 let pointer = if input { "*const" } else { "*mut" };
                 let element = format!("::gufo_hip::{view}<'_, {}>", e.rust());
-                let element = if p.optional {
-                    format!("Option<{element}>")
-                } else {
-                    element
-                };
+                let element = if p.optional { format!("Option<{element}>") } else { element };
                 let slice = if input { "&" } else { "&mut " };
                 signature.push(format!("{n}: {slice}[{element}]"));
                 let expr = Expr::parse(p.len.as_deref().unwrap_or_default())
@@ -1005,13 +909,7 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
             }
             (kind, Some(e), _) => {
                 let (view, require, ptr, null, access) = if kind == Kind::In {
-                    (
-                        "DeviceSlice",
-                        "require_in",
-                        "as_ptr()",
-                        "::std::ptr::null()",
-                        "as_ref",
-                    )
+                    ("DeviceSlice", "require_in", "as_ptr()", "::std::ptr::null()", "as_ref")
                 } else {
                     (
                         "DeviceSliceMut",
@@ -1073,10 +971,7 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
         l.name,
         signature.join(",\n    ")
     );
-    let _ = writeln!(
-        s,
-        "    use ::gufo_hip::launch as l;\n    l::begin(stream)?;"
-    );
+    let _ = writeln!(s, "    use ::gufo_hip::launch as l;\n    l::begin(stream)?;");
     s.push_str(&conversions);
     let mut element_requirements = String::new();
     for requirement in &l.requires {
@@ -1124,17 +1019,11 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
             if recorded.is_empty() {
                 String::new()
             } else {
-                format!(
-                    "\n                {},\n            ",
-                    recorded.join(",\n                ")
-                )
+                format!("\n                {},\n            ", recorded.join(",\n                "))
             }
         );
     } else {
-        let items: String = recorded
-            .iter()
-            .map(|r| format!("            {r},\n"))
-            .collect();
+        let items: String = recorded.iter().map(|r| format!("            {r},\n")).collect();
         let replayed = match l.returns {
             Returns::Void => format!("l::record(stream, \"{}\", &args)?.is_some()", l.cpp),
             Returns::Supported => {
@@ -1244,9 +1133,7 @@ mod tests {
         let unit = anchored_unit(&m, 1, Path::new("/src/b.hip.cpp")).unwrap();
         // The source comes first, unchanged; the anchor follows it.
         let include = unit.find("#include \"/src/b.hip.cpp\"").unwrap();
-        let anchor = unit
-            .find("extern \"C\" __global__ void gufo_demo_anchor_1() {}")
-            .unwrap();
+        let anchor = unit.find("extern \"C\" __global__ void gufo_demo_anchor_1() {}").unwrap();
         assert!(include < anchor);
         assert!(!unit[..include].contains("#include"));
         assert!(unit.contains(
@@ -1329,20 +1216,12 @@ mod tests {
         );
         let header = "std::remove_cv_t<std::remove_pointer_t<const ns::RunsHeader*>>";
         assert!(shim.contains(&format!("sizeof({header}) == 24")));
-        for field in [
-            "runs) == 0",
-            "count) == 8",
-            "reserved) == 12",
-            "longest) == 16",
-        ] {
-            assert!(
-                shim.contains(&format!("offsetof({header}, {field}")),
-                "{field}"
-            );
+        for field in ["runs) == 0", "count) == 8", "reserved) == 12", "longest) == 16"] {
+            assert!(shim.contains(&format!("offsetof({header}, {field}")), "{field}");
         }
-        assert!(shim.contains(&format!(
-            "std::is_same_v<decltype({header}::longest), std::uint64_t>"
-        )));
+        assert!(
+            shim.contains(&format!("std::is_same_v<decltype({header}::longest), std::uint64_t>"))
+        );
         let rust = rust_bindings(&m);
         assert!(rust.contains("runs: Option<&::gufo_hip::cache_backing::PreparedRuns<'_>>"));
         assert!(rust.contains("copy runs cannot join a graph capture"));
@@ -1417,10 +1296,7 @@ mod tests {
         assert!(shim.contains("gufo_demo_residual_add(const float* a, const float* b, float* out"));
         let rust = rust_bindings(&m);
         let wrapper = &rust[rust.find("pub fn residual_add(").unwrap()..];
-        assert!(
-            !wrapper.contains("a: ::gufo_hip"),
-            "no Rust parameter for the alias"
-        );
+        assert!(!wrapper.contains("a: ::gufo_hip"), "no Rust parameter for the alias");
         assert!(wrapper.contains("let out_ptr = out.as_mut_ptr();"));
         assert!(
             wrapper
@@ -1447,12 +1323,7 @@ mod tests {
             ]
             probes = [{}]
             "#;
-        assert!(
-            Manifest::parse(bad)
-                .err()
-                .unwrap()
-                .contains("written buffer")
-        );
+        assert!(Manifest::parse(bad).err().unwrap().contains("written buffer"));
     }
 
     #[test]
@@ -1472,10 +1343,7 @@ mod tests {
         ));
         let rust = rust_bindings(&m);
         assert!(rust.contains("a: ::gufo_hip::QuantSlice<'_>"));
-        assert!(
-            !rust.contains("a_type: u16,\n    "),
-            "the format comes from the slice"
-        );
+        assert!(!rust.contains("a_type: u16,\n    "), "the format comes from the slice");
         assert!(rust.contains(r#"l::require_quant(stream, "a", &a, x_m, x_k, 0usize)?;"#));
         assert!(rust.contains(
             r#"l::require_format("a", &a, &[::gufo_hip::GgmlType::Q4K, ::gufo_hip::GgmlType::Q8_0])?;"#
@@ -1487,19 +1355,9 @@ mod tests {
             "probes = [{ a = \"Q4_K\", m = 3, k = 512 }, { a = \"Q8_0\", m = 2, k = 64 }]",
             "probes = [{ a = \"Q4\", m = 3, k = 512 }]",
         );
-        assert!(
-            Manifest::parse(&bad)
-                .err()
-                .unwrap()
-                .contains("must name a GGML format")
-        );
+        assert!(Manifest::parse(&bad).err().unwrap().contains("must name a GGML format"));
         let no_type = QUANT.replace("format_type = \"ns::GgmlType\"", "");
-        assert!(
-            Manifest::parse(&no_type)
-                .err()
-                .unwrap()
-                .contains("format_type")
-        );
+        assert!(Manifest::parse(&no_type).err().unwrap().contains("format_type"));
     }
 
     #[test]
@@ -1525,12 +1383,7 @@ mod tests {
             r#"{ name = "stream", kind = "stream" },"#,
             r#"{ name = "stream", kind = "stream" }, { name = "again", kind = "stream" },"#,
         );
-        assert!(
-            Manifest::parse(&twice)
-                .err()
-                .unwrap()
-                .contains("named `stream`")
-        );
+        assert!(Manifest::parse(&twice).err().unwrap().contains("named `stream`"));
     }
 
     #[test]
@@ -1574,10 +1427,7 @@ mod tests {
                 "LaunchGather(table, ids, output, count, start, capacity, width, stream)"
             )
         );
-        assert!(
-            gather.contains("rows: usize"),
-            "contract scalars stay in the Rust signature"
-        );
+        assert!(gather.contains("rows: usize"), "contract scalars stay in the Rust signature");
         assert!(rust.contains("pub fn gufo_demo_gather(table: *const ::gufo_hip::Bf16, ids: *const u32, output: *mut f32, count: usize"));
     }
 
@@ -1594,19 +1444,13 @@ mod tests {
         ))
         .err()
         .unwrap();
-        assert!(
-            error.contains("violates `start + count <= capacity`"),
-            "{error}"
-        );
+        assert!(error.contains("violates `start + count <= capacity`"), "{error}");
         let error = Manifest::parse(&with(
             "probes = [{ rows = 0, count = 3, start = 2, capacity = 5, width = 8 }]",
         ))
         .err()
         .unwrap();
-        assert!(
-            error.contains("`below` of `ids` must be at least 1"),
-            "{error}"
-        );
+        assert!(error.contains("`below` of `ids` must be at least 1"), "{error}");
         let error =
             Manifest::parse(&MANIFEST.replace("\"width % 4 == 0\"", "\"width % 4 == factor\""))
                 .err();
@@ -1621,10 +1465,7 @@ mod tests {
         let declared = probe.find("let cols: u32").unwrap();
         let converted = probe.find("let x_cols = usize::try_from(cols)").unwrap();
         let sized = probe.find("let len_input").unwrap();
-        assert!(
-            declared < converted && converted < sized,
-            "scalars, conversions, buffers"
-        );
+        assert!(declared < converted && converted < sized, "scalars, conversions, buffers");
         assert!(probe.contains("let factor: f32 = 0.5_f32;"));
         assert!(probe.contains(
             "let len_cache = l::mul(l::add(x_layer, 1usize, \"cache\")?, x_cols, \"cache\")?;"
@@ -1634,10 +1475,7 @@ mod tests {
         assert!(probe.contains("super::scale(stream, buffer_input.slice(0..len_input), buffer_output.slice_mut(0..len_output), Some(buffer_cache.slice_mut(0..len_cache)), rows, cols, layer, factor)?"));
         assert!(probe.contains("guard_intact(stream, &buffer_output, len_output)"));
         assert!(probe.contains("guard_intact(stream, &buffer_cache, len_cache)"));
-        assert!(
-            !probe.contains("guard_intact(stream, &buffer_input"),
-            "inputs are not guarded"
-        );
+        assert!(!probe.contains("guard_intact(stream, &buffer_input"), "inputs are not guarded");
         assert!(probe.contains("the launcher declined the probe geometry"));
         assert!(probe.contains("violations.extend(scale(stream)?);"));
     }
@@ -1656,10 +1494,7 @@ mod tests {
         assert!(shim.contains("catch (...)"));
         let cleared = shim.find("(void)hipGetLastError();").unwrap();
         let launched = shim.find("if (!ns::hip::LaunchScale(").unwrap();
-        assert!(
-            cleared < launched,
-            "stale errors are cleared before the launch"
-        );
+        assert!(cleared < launched, "stale errors are cleared before the launch");
     }
 
     const LISTS: &str = r#"
@@ -1745,26 +1580,13 @@ mod tests {
                 .contains("uses the list scalar `rows` outside a list")
         );
         let short = LISTS.replace("offset = [0, 3]", "offset = [0]");
-        assert!(
-            Manifest::parse(&short)
-                .err()
-                .unwrap()
-                .contains("needs 2 valid u32 values")
-        );
+        assert!(Manifest::parse(&short).err().unwrap().contains("needs 2 valid u32 values"));
         let violated = LISTS.replace("offset = [0, 3]", "offset = [0, 4]");
         assert!(
-            Manifest::parse(&violated)
-                .err()
-                .unwrap()
-                .contains("violates `offset + rows <= total`")
+            Manifest::parse(&violated).err().unwrap().contains("violates `offset + rows <= total`")
         );
         let counted = LISTS.replace(r#"list = "count", optional"#, r#"list = "width", optional"#);
-        assert!(
-            Manifest::parse(&counted)
-                .err()
-                .unwrap()
-                .contains("share one count")
-        );
+        assert!(Manifest::parse(&counted).err().unwrap().contains("share one count"));
     }
 
     #[test]
@@ -1775,19 +1597,13 @@ mod tests {
         let check = rust.find("l::require_in(stream, \"input\"").unwrap();
         assert!(begin < convert && convert < check, "{rust}");
         assert!(rust.contains("let x_rows = rows;"));
-        assert!(
-            !rust.contains("x_factor"),
-            "unused scalars are not converted"
-        );
+        assert!(!rust.contains("x_factor"), "unused scalars are not converted");
         assert!(rust.contains("mut cache: Option<::gufo_hip::DeviceSliceMut<'_, f32>>"));
         assert!(rust.contains("cache.as_mut().map_or(::std::ptr::null_mut(), |v| v.as_mut_ptr())"));
         assert!(rust.contains("-> Result<::gufo_hip::Launch, ::gufo_hip::LaunchError>"));
         let record = rust.find("if stream.is_recording()").unwrap();
         let launch = rust.find("let raw = unsafe").unwrap();
-        assert!(
-            check < record && record < launch,
-            "record after checks, before launch"
-        );
+        assert!(check < record && record < launch, "record after checks, before launch");
         assert!(rust.contains(
             r#"l::Arg::buffer("input", Some(input.allocation()), input.address(), input.len())"#
         ));
@@ -1855,29 +1671,14 @@ mod tests {
         assert!(probe.contains(r#", 4096usize, "gate")?;"#));
 
         let mixed = text.replace(r#"up = "Q4_K", m"#, r#"up = "Q5_K", m"#);
-        assert!(
-            Manifest::parse(&mixed)
-                .err()
-                .unwrap()
-                .contains("must use the format of `gate`")
-        );
+        assert!(Manifest::parse(&mixed).err().unwrap().contains("must use the format of `gate`"));
         let misplaced = text.replace(
             r#"{ name = "x", kind = "in", elem = "f16", len = "k" }"#,
             r#"{ name = "x", kind = "in", elem = "f16", len = "k", signed = true }"#,
         );
-        assert!(
-            Manifest::parse(&misplaced)
-                .err()
-                .unwrap()
-                .contains("belong to indices")
-        );
+        assert!(Manifest::parse(&misplaced).err().unwrap().contains("belong to indices"));
         let lonely = text.replace(r#"same_format = "gate""#, r#"same_format = "up""#);
-        assert!(
-            Manifest::parse(&lonely)
-                .err()
-                .unwrap()
-                .contains("another quant parameter")
-        );
+        assert!(Manifest::parse(&lonely).err().unwrap().contains("another quant parameter"));
     }
 
     #[test]
@@ -1936,9 +1737,7 @@ mod tests {
         let rust = rust_bindings(&m);
         let route = &rust[rust.find("pub fn route_grouped(").unwrap()..];
         let ids = route.find("unsafe { l::commit(&mut ids, None) };").unwrap();
-        let groups = route
-            .find("unsafe { l::commit(&mut groups, Some(ids.derivation(")
-            .unwrap();
+        let groups = route.find("unsafe { l::commit(&mut groups, Some(ids.derivation(").unwrap();
         assert!(ids < groups);
         assert!(route[..ids].contains("l::require_indices_out(stream, \"ids\""));
     }
@@ -2001,12 +1800,7 @@ mod tests {
         let commit = route
             .find("unsafe { l::commit(&mut counts, Some(ids.derivation((x_slots) as u64))) };")
             .unwrap();
-        assert!(
-            route
-                .find("l::require_indices_out(stream, \"rows\"")
-                .unwrap()
-                < commit
-        );
+        assert!(route.find("l::require_indices_out(stream, \"rows\"").unwrap() < commit);
         assert!(route.contains("unsafe { l::commit(&mut rows, None) };"));
         assert!(route.contains("counts.as_mut_ptr()"));
         let compact = &rust[rust.find("pub fn compact(").unwrap()..];

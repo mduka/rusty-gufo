@@ -17,9 +17,5 @@ fn eval_passes_the_http_fixture_suite() {
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()
         .expect("python3 runs the fixture suite");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }

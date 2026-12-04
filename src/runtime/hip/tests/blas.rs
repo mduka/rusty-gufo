@@ -53,15 +53,7 @@ impl Projection {
     fn new(stream: &Stream, batch: usize, m: usize, k: usize) -> Self {
         let (a, x) = (bf16_values(m * k, 1), bf16_values(batch * k, 7));
         let (weights, input) = (device(stream, &a), device(stream, &x));
-        Self {
-            batch,
-            m,
-            k,
-            a,
-            x,
-            weights,
-            input,
-        }
+        Self { batch, m, k, a, x, weights, input }
     }
 
     /// Replaces the input on the device and in the reference.
@@ -154,9 +146,8 @@ fn scaled_product(a: &[f32], x: &[f32], m: usize, n: usize, k: usize, alpha: f32
     (0..n * m)
         .map(|index| {
             let (col, row) = (index / m, index % m);
-            let dot: f64 = (0..k)
-                .map(|i| f64::from(a[row * k + i]) * f64::from(x[col * k + i]))
-                .sum();
+            let dot: f64 =
+                (0..k).map(|i| f64::from(a[row * k + i]) * f64::from(x[col * k + i])).sum();
             f64::from(alpha) * dot
         })
         .collect()
@@ -195,10 +186,7 @@ fn sgemm_and_strided_sgemm_scale_the_product() {
         m,
     )
     .unwrap();
-    assert_close(
-        &host(&stream, &out),
-        &scaled_product(&a, &x, m, n, k, alpha),
-    );
+    assert_close(&host(&stream, &out), &scaled_product(&a, &x, m, n, k, alpha));
 
     // Three problems share A (stride 0), each with its own X and C.
     let batches = 3;
@@ -219,12 +207,7 @@ fn sgemm_and_strided_sgemm_scale_the_product() {
         k,
         outs.as_mut_slice(),
         m,
-        Strides {
-            count: batches,
-            a: 0,
-            b: n * k,
-            c: m * n,
-        },
+        Strides { count: batches, a: 0, b: n * k, c: m * n },
     )
     .unwrap();
     let got = host(&stream, &outs);
@@ -241,8 +224,7 @@ fn saxpy_and_accumulating_sgemm_without_atomics() {
     let (x, y) = (f32_values(1000, 7), f32_values(1200, 13));
     let x_dev = device(&stream, &x);
     let mut y_dev = device(&stream, &y);
-    blas.saxpy(&stream, -0.75, x_dev.as_slice(), y_dev.as_mut_slice())
-        .unwrap();
+    blas.saxpy(&stream, -0.75, x_dev.as_slice(), y_dev.as_mut_slice()).unwrap();
     let got = host(&stream, &y_dev);
     let want: Vec<f64> = (0..y.len())
         .map(|i| f64::from(y[i]) + x.get(i).map_or(0.0, |&v| -0.75 * f64::from(v)))
@@ -250,10 +232,7 @@ fn saxpy_and_accumulating_sgemm_without_atomics() {
     assert_close(&got, &want);
     // y shorter than x is refused.
     let mut short = stream.alloc::<f32>(999).unwrap();
-    assert!(
-        blas.saxpy(&stream, 1.0, x_dev.as_slice(), short.as_mut_slice())
-            .is_err()
-    );
+    assert!(blas.saxpy(&stream, 1.0, x_dev.as_slice(), short.as_mut_slice()).is_err());
 
     // C += alpha · op(A) · op(B) inside the scope, twice: both runs see the
     // same reduction order, and the scope returns the calls' result.
@@ -288,11 +267,7 @@ fn saxpy_and_accumulating_sgemm_without_atomics() {
     let first = run();
     assert_eq!(run(), first);
     let product = scaled_product(&a, &b, m, n, k, alpha);
-    let want: Vec<f64> = product
-        .iter()
-        .zip(&c)
-        .map(|(p, &c)| p + f64::from(c))
-        .collect();
+    let want: Vec<f64> = product.iter().zip(&c).map(|(p, &c)| p + f64::from(c)).collect();
     assert_close(&first, &want);
 }
 
@@ -307,12 +282,7 @@ fn interleaved_strided_outputs_are_disjoint() {
     let (a_dev, x_dev) = (device(&stream, &a), device(&stream, &x));
     let ldc = count * m;
     let mut out = stream.alloc::<f32>(n * ldc).unwrap();
-    let strides = Strides {
-        count,
-        a: m * k,
-        b: n * k,
-        c: m,
-    };
+    let strides = Strides { count, a: m * k, b: n * k, c: m };
     blas.sgemm_strided_batched(
         &stream,
         Op::T,
@@ -390,10 +360,7 @@ fn a_trial_policy_installs_the_first_candidate_that_launches() {
     let stream = Stream::new().unwrap();
     let p = Projection::new(&stream, 6, 128, 256);
     let mut lt = BlasLt::new(&stream, 0).unwrap();
-    assert!(
-        lt.prepare::<Bf16, Bf16, f32>(&stream, &p.shape(), &TrialFrom(0))
-            .is_err()
-    );
+    assert!(lt.prepare::<Bf16, Bf16, f32>(&stream, &p.shape(), &TrialFrom(0)).is_err());
     assert_eq!(lt.plans(), 0);
     let mut output = stream.alloc::<f32>(p.batch * p.m).unwrap();
     for _ in 0..2 {
@@ -441,8 +408,7 @@ fn a_timed_policy_installs_a_usable_candidate_and_returns_its_result() {
     let p = Projection::new(&stream, 32, 256, 512);
     let mut lt = BlasLt::new(&stream, 0).unwrap();
     assert!(
-        lt.prepare::<Bf16, Bf16, f32>(&stream, &p.shape(), &Fastest)
-            .is_err(),
+        lt.prepare::<Bf16, Bf16, f32>(&stream, &p.shape(), &Fastest).is_err(),
         "a timed policy plans on its first matmul"
     );
     assert_eq!(lt.plans(), 0);
@@ -518,10 +484,7 @@ fn extents_layouts_and_streams_are_checked() {
             p.m,
         )
         .unwrap_err();
-    assert!(
-        matches!(error, LaunchError::ExtentTooShort { param: "c", .. }),
-        "{error}"
-    );
+    assert!(matches!(error, LaunchError::ExtentTooShort { param: "c", .. }), "{error}");
     let mut output = stream.alloc::<f32>(p.batch * p.m).unwrap();
     let error = blas
         .gemm(
@@ -539,10 +502,7 @@ fn extents_layouts_and_streams_are_checked() {
             p.m,
         )
         .unwrap_err();
-    assert!(
-        matches!(error, LaunchError::InvalidArgument { param: "a", .. }),
-        "{error}"
-    );
+    assert!(matches!(error, LaunchError::InvalidArgument { param: "a", .. }), "{error}");
     let other = Stream::new().unwrap();
     let error = blas
         .gemm(
@@ -561,13 +521,7 @@ fn extents_layouts_and_streams_are_checked() {
         )
         .unwrap_err();
     assert!(
-        matches!(
-            error,
-            LaunchError::Hip(HipError {
-                kind: ErrorKind::Refused,
-                ..
-            })
-        ),
+        matches!(error, LaunchError::Hip(HipError { kind: ErrorKind::Refused, .. })),
         "{error}"
     );
 }
@@ -638,9 +592,7 @@ fn pre_launch_order(policy: MismatchPolicy, replay: [&str; 2]) {
     let stream = Stream::new().unwrap();
     let blas = Blas::new(&stream).unwrap();
     let mut out = stream.alloc::<f32>(5 * 64).unwrap();
-    let mut graphs = GraphCache::new()
-        .with_validation(true)
-        .with_mismatch_policy(policy);
+    let mut graphs = GraphCache::new().with_validation(true).with_mismatch_policy(policy);
     let mut context = (Projection::new(&stream, 5, 64, 128), Vec::new());
     let mut runs = Vec::new();
     for step in 0..4 {
@@ -683,12 +635,7 @@ fn pre_launch_order(policy: MismatchPolicy, replay: [&str; 2]) {
     let order: Vec<_> = context.1.chunks(2).map(|pair| pair.to_vec()).collect();
     assert_eq!(
         order,
-        [
-            vec!["before", "body"],
-            vec!["before", "body"],
-            replay.to_vec(),
-            replay.to_vec()
-        ],
+        [vec!["before", "body"], vec!["before", "body"], replay.to_vec(), replay.to_vec()],
         "{policy:?}"
     );
 }
@@ -781,10 +728,7 @@ fn a_blaslt_handle_waits_for_a_capture_on_another_thread() {
     let created = Instant::now();
     let (captured, body_end) = capturer.join().unwrap();
     assert!(captured);
-    assert!(
-        created > body_end,
-        "the handle was created during the capture"
-    );
+    assert!(created > body_end, "the handle was created during the capture");
     drop(lt);
 }
 
@@ -799,13 +743,7 @@ fn a_blaslt_handle_is_refused_inside_a_capture() {
     .err()
     .unwrap();
     assert!(
-        matches!(
-            error,
-            LaunchError::Hip(HipError {
-                kind: ErrorKind::CaptureViolation,
-                ..
-            })
-        ),
+        matches!(error, LaunchError::Hip(HipError { kind: ErrorKind::CaptureViolation, .. })),
         "{error}"
     );
 }
@@ -830,13 +768,7 @@ fn planning_is_refused_while_a_graph_is_recorded() {
     .err()
     .unwrap();
     assert!(
-        matches!(
-            error,
-            LaunchError::Hip(HipError {
-                kind: ErrorKind::CaptureViolation,
-                ..
-            })
-        ),
+        matches!(error, LaunchError::Hip(HipError { kind: ErrorKind::CaptureViolation, .. })),
         "{error}"
     );
 }
@@ -860,12 +792,9 @@ fn the_asr_rank_policy_serves_asr_shapes() {
     let stream = Stream::new().unwrap();
     let mut lt = BlasLt::new(&stream, 0).unwrap();
     // Text decoder projections at a 211-token prompt (hidden 2048).
-    for (batch, m, k) in [
-        (211, 2048, 2048),
-        (211, 1024, 2048),
-        (211, 6144, 2048),
-        (211, 2048, 6144),
-    ] {
+    for (batch, m, k) in
+        [(211, 2048, 2048), (211, 1024, 2048), (211, 6144, 2048), (211, 2048, 6144)]
+    {
         let p = Projection::new(&stream, batch, m, k);
         let mut output = stream.alloc::<f32>(batch * m).unwrap();
         let launched = lt
@@ -881,13 +810,13 @@ fn the_asr_rank_policy_serves_asr_shapes() {
         assert_eq!(launched, Launch::Launched, "{batch}x{m}x{k}");
         p.check(&host(&stream, &output));
         // FNV-1a over the output bits, comparable with the C++ GemmLt.
-        let hash = host(&stream, &output)
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325u64, |h, value| {
-                value.to_bits().to_le_bytes().iter().fold(h, |h, &byte| {
-                    (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-                })
-            });
+        let hash = host(&stream, &output).iter().fold(0xcbf2_9ce4_8422_2325u64, |h, value| {
+            value
+                .to_bits()
+                .to_le_bytes()
+                .iter()
+                .fold(h, |h, &byte| (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+        });
         println!(
             "{batch}x{m}x{k}: solution {:?} hash={hash:016x}",
             lt.installed_index::<Bf16, Bf16, f32>(&p.shape())

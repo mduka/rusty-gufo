@@ -52,11 +52,8 @@ pub fn huge_page_buffer(len: usize) -> Vec<u8> {
             // SAFETY: `[address + skip, + whole)` lies inside `buffer`'s
             // allocation; the advice changes only how pages are backed.
             unsafe {
-                let _ = libc::madvise(
-                    buffer.as_mut_ptr().add(skip).cast(),
-                    whole,
-                    libc::MADV_HUGEPAGE,
-                );
+                let _ =
+                    libc::madvise(buffer.as_mut_ptr().add(skip).cast(), whole, libc::MADV_HUGEPAGE);
             }
         }
     }
@@ -88,10 +85,7 @@ impl MappedFile {
         let len = usize::try_from(file.metadata()?.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large"))?;
         if len == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "empty weight file",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "empty weight file"));
         }
         // SAFETY: a fresh private read-only mapping of an open descriptor.
         let raw = unsafe {
@@ -108,12 +102,7 @@ impl MappedFile {
             return Err(io::Error::last_os_error());
         }
         let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(io::Error::last_os_error)?;
-        Ok(Arc::new(Self {
-            ptr,
-            len,
-            file,
-            registration: Mutex::new(Weak::new()),
-        }))
+        Ok(Arc::new(Self { ptr, len, file, registration: Mutex::new(Weak::new()) }))
     }
 
     pub fn len(&self) -> usize {
@@ -141,11 +130,7 @@ impl MappedFile {
     /// Best effort; a mapping registered with HIP, which reads it as weight
     /// memory, keeps its pages.
     pub fn release_pages(&self) {
-        if self
-            .registration
-            .lock()
-            .is_ok_and(|registration| registration.strong_count() != 0)
-        {
+        if self.registration.lock().is_ok_and(|registration| registration.strong_count() != 0) {
             return;
         }
         // SAFETY: the whole private read-only mapping, page-aligned by mmap;
@@ -358,10 +343,8 @@ impl MappedFile {
     /// The whole mapping registered with HIP as read-only, mapped host memory:
     /// one registration per file, shared while any tensor uses it.
     pub(crate) fn register(self: &Arc<Self>, stream: &Stream) -> Result<Arc<Owner>, HipError> {
-        let mut registration = self
-            .registration
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut registration =
+            self.registration.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(owner) = registration.upgrade() {
             return Ok(owner);
         }
@@ -431,24 +414,14 @@ mod host_tests {
         let address = address as usize;
         let mut inside = false;
         for line in smaps.lines() {
-            let range = line
-                .split_whitespace()
-                .next()
-                .and_then(|r| r.split_once('-'));
+            let range = line.split_whitespace().next().and_then(|r| r.split_once('-'));
             if let Some((begin, end)) = range
-                && let (Ok(begin), Ok(end)) = (
-                    usize::from_str_radix(begin, 16),
-                    usize::from_str_radix(end, 16),
-                )
+                && let (Ok(begin), Ok(end)) =
+                    (usize::from_str_radix(begin, 16), usize::from_str_radix(end, 16))
             {
                 inside = (begin..end).contains(&address);
             } else if inside && let Some(rss) = line.strip_prefix("Rss:") {
-                return rss
-                    .trim()
-                    .trim_end_matches("kB")
-                    .trim()
-                    .parse()
-                    .expect("Rss");
+                return rss.trim().trim_end_matches("kB").trim().parse().expect("Rss");
             }
         }
         panic!("mapping missing from smaps");
@@ -478,12 +451,7 @@ mod host_tests {
         })
         .expect("visit");
         assert!(copy.into_inner().expect("copy") == bytes);
-        assert!(
-            seen.into_inner()
-                .expect("seen")
-                .iter()
-                .all(|&count| count == 1)
-        );
+        assert!(seen.into_inner().expect("seen").iter().all(|&count| count == 1));
         let visited = AtomicUsize::new(0);
         file.visit_chunks(chunk, 1, |_, _, _| {
             visited.fetch_add(1, Ordering::Relaxed);

@@ -65,18 +65,12 @@ impl Session {
 
     /// The image identity of the first `token_count` tokens (`ImageIdentity`).
     pub(super) fn image_identity(&self, token_count: usize) -> &[u8] {
-        self.image_prompt
-            .as_ref()
-            .map_or(&[], |prompt| prompt.identity_for_prefix(token_count))
+        self.image_prompt.as_ref().map_or(&[], |prompt| prompt.identity_for_prefix(token_count))
     }
 
     /// Trunk rows the draft block may still read: `hidden_base..len`.
     pub(super) fn kept_hidden_rows(&self) -> u32 {
-        if self.mtp_enabled() {
-            self.tokens.len() as u32 - self.hidden_base
-        } else {
-            0
-        }
+        if self.mtp_enabled() { self.tokens.len() as u32 - self.hidden_base } else { 0 }
     }
 }
 
@@ -115,10 +109,7 @@ impl Model {
     pub(super) fn in_draft_subset(&self, token: i32) -> bool {
         token >= 0
             && ((token as u32) < DRAFT_VOCAB_PREFIX
-                || self
-                    .draft_specials
-                    .as_ref()
-                    .is_some_and(|s| s.binary_search(&token).is_ok()))
+                || self.draft_specials.as_ref().is_some_and(|s| s.binary_search(&token).is_ok()))
     }
 
     /// Brings the session's draft table up to its committed tokens
@@ -138,13 +129,11 @@ impl Model {
         }
         let tabled = s.draft_vocab.rare().len() as u32;
         let mut added = Vec::new();
-        s.draft_vocab
-            .catch_up(&s.tokens, |t| self.in_draft_subset(t), Some(&mut added));
+        s.draft_vocab.catch_up(&s.tokens, |t| self.in_draft_subset(t), Some(&mut added));
         if added.is_empty() && !stale {
             return Ok(());
         }
-        self.executor
-            .write_draft_rows(&mut s.native, first + tabled, &added, stale)
+        self.executor.write_draft_rows(&mut s.native, first + tabled, &added, stale)
     }
 
     /// Drops every token; the next sync starts at position 0.
@@ -218,8 +207,7 @@ impl Model {
             kv_only: !propose,
             draft_subset,
         };
-        self.executor
-            .mtp_forward(&mut s.native, &replay, hidden_row, output)?;
+        self.executor.mtp_forward(&mut s.native, &replay, hidden_row, output)?;
         s.draft_token = token;
         s.draft_confidence = confidence;
         Ok(())
@@ -266,21 +254,11 @@ impl Model {
         }
         loop {
             if let Some(mut pass) = feed.pass.take() {
-                if !self
-                    .executor
-                    .run_layered(&mut s.native, &mut pass.layered)?
-                {
+                if !self.executor.run_layered(&mut s.native, &mut pass.layered)? {
                     feed.pass = Some(pass);
                     return Ok(false);
                 }
-                let FeedPass {
-                    n,
-                    mut checkpoints,
-                    first,
-                    last,
-                    live,
-                    layered,
-                } = pass;
+                let FeedPass { n, mut checkpoints, first, last, live, layered } = pass;
                 self.executor.finish_layered(
                     &mut s.native,
                     layered,
@@ -298,11 +276,7 @@ impl Model {
             }
             let remaining = feed.tokens.len() - feed.off;
             let pass_rows = self.pass_through();
-            let capacity = if remaining <= pass_rows {
-                pass_rows
-            } else {
-                self.pass_chunk()
-            };
+            let capacity = if remaining <= pass_rows { pass_rows } else { self.pass_chunk() };
             let mut n = capacity.min(remaining);
             let frontier = s.tokens.len();
             // A following pass starts on a selection block
@@ -378,27 +352,12 @@ impl Model {
                 checkpoints.push(checkpoint);
             }
             let chunk = &feed.tokens[off..off + n];
-            let mode = if feed.prefill {
-                ForwardMode::Prefill
-            } else {
-                ForwardMode::Decode
-            };
+            let mode = if feed.prefill { ForwardMode::Prefill } else { ForwardMode::Decode };
             // The chunk this loop, or the following sync, takes next.
-            let rest = if off + n < feed.tokens.len() {
-                &feed.tokens[off + n..]
-            } else {
-                &feed.after
-            };
-            let next_len = if rest.len() <= pass_rows {
-                pass_rows
-            } else {
-                self.pass_chunk()
-            };
-            let next = if feed.prefill {
-                &rest[..next_len.min(rest.len())]
-            } else {
-                &[]
-            };
+            let rest =
+                if off + n < feed.tokens.len() { &feed.tokens[off + n..] } else { &feed.after };
+            let next_len = if rest.len() <= pass_rows { pass_rows } else { self.pass_chunk() };
+            let next = if feed.prefill { &rest[..next_len.min(rest.len())] } else { &[] };
             if feed.prefill && feed.groups > 1 {
                 let layered = self.executor.begin_layered(
                     &mut s.native,
@@ -408,14 +367,7 @@ impl Model {
                     next,
                     feed.groups,
                 )?;
-                feed.pass = Some(FeedPass {
-                    n,
-                    checkpoints,
-                    first,
-                    last,
-                    live,
-                    layered,
-                });
+                feed.pass = Some(FeedPass { n, checkpoints, first, last, live, layered });
                 continue;
             }
             self.executor.forward_checkpoint(
@@ -453,8 +405,7 @@ impl Model {
             _ => n,
         };
         s.hidden_base = (s.tokens.len() + n - kept.min(max_speculative)) as u32;
-        s.tokens
-            .extend_from_slice(&feed.tokens[feed.off..feed.off + n]);
+        s.tokens.extend_from_slice(&feed.tokens[feed.off..feed.off + n]);
         feed.off += n;
         feed.next_boundary = captured.end;
         if let Captures::Pause = feed.captures {
@@ -477,10 +428,7 @@ impl Model {
                     None
                 } else {
                     let checkpoint = &checkpoints[i - captured.start];
-                    Some((
-                        checkpoint,
-                        self.executor.checkpoint_storage(checkpoint.slot)?,
-                    ))
+                    Some((checkpoint, self.executor.checkpoint_storage(checkpoint.slot)?))
                 };
                 let boundary = feed.boundaries[i];
                 match &mut feed.captures {
@@ -545,9 +493,7 @@ impl Model {
         boundary: usize,
     ) -> Result<(SessionSnapshot, f64), String> {
         let (mut snapshots, capture_ms) = self.sync_through_all(s, prompt, &[boundary])?;
-        let snapshot = snapshots
-            .pop()
-            .ok_or("the prefill did not cross its checkpoint")?;
+        let snapshot = snapshots.pop().ok_or("the prefill did not cross its checkpoint")?;
         Ok((snapshot, capture_ms))
     }
 
@@ -587,7 +533,7 @@ impl Model {
     ) -> Result<(), String> {
         if boundaries.is_empty() {
             return Err(
-                "component checkpoints must ascend beyond the frontier in the prompt".into(),
+                "component checkpoints must ascend beyond the frontier in the prompt".into()
             );
         }
         match self.begin_sync_with(s, prompt, next, boundaries, 1, consume)? {
@@ -647,14 +593,7 @@ impl Model {
         groups: usize,
         consume: InPassConsumer,
     ) -> Result<SyncProgress, String> {
-        self.start_sync(
-            s,
-            prompt,
-            next,
-            boundaries,
-            groups,
-            Captures::Consume(consume),
-        )
+        self.start_sync(s, prompt, next, boundaries, groups, Captures::Consume(consume))
     }
 
     fn start_sync(
@@ -683,12 +622,7 @@ impl Model {
         if !s.valid {
             self.reset(s);
         }
-        let common = s
-            .tokens
-            .iter()
-            .zip(prompt)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let common = s.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         if boundaries.is_empty() && common == prompt.len() && common == s.tokens.len() {
             return Ok(SyncProgress::Done(Vec::new()));
         }
@@ -699,14 +633,7 @@ impl Model {
             common
         };
         s.valid = false;
-        let feed = Feed::new(
-            &prompt[common..],
-            true,
-            boundaries.to_vec(),
-            next,
-            groups,
-            captures,
-        );
+        let feed = Feed::new(&prompt[common..], true, boundaries.to_vec(), next, groups, captures);
         self.continue_sync(s, feed)
     }
 
@@ -721,9 +648,7 @@ impl Model {
 
     fn continue_sync(&mut self, s: &mut Session, mut feed: Feed) -> Result<SyncProgress, String> {
         if !self.run_feed(s, &mut feed)? {
-            return Ok(SyncProgress::Paused(PausedSync {
-                feed: Box::new(feed),
-            }));
+            return Ok(SyncProgress::Paused(PausedSync { feed: Box::new(feed) }));
         }
         s.valid = true;
         Ok(SyncProgress::Done(match feed.captures {
@@ -829,8 +754,7 @@ impl InPassCheckpoint<'_> {
     pub fn snapshot(&self) -> Result<SessionSnapshot, String> {
         match self.view {
             Some((checkpoint, storage)) => {
-                self.snapshots
-                    .capture_checkpoint(self.session, checkpoint, storage)
+                self.snapshots.capture_checkpoint(self.session, checkpoint, storage)
             }
             None => self.snapshots.capture_frontier(self.session),
         }

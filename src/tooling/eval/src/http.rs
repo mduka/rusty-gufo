@@ -53,19 +53,10 @@ impl HttpClient {
             .proxy(environment_proxy(&base_url))
             .user_agent(USER_AGENT)
             .timeout_connect(Some(CONNECT_TIMEOUT))
-            .tls_config(
-                TlsConfig::builder()
-                    .root_certs(RootCerts::PlatformVerifier)
-                    .build(),
-            )
+            .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
             .build()
             .new_agent();
-        Self {
-            base_url,
-            bearer_token: bearer_token.to_owned(),
-            request_timeout,
-            agent,
-        }
+        Self { base_url, bearer_token: bearer_token.to_owned(), request_timeout, agent }
     }
 
     pub fn base_url(&self) -> &str {
@@ -88,16 +79,12 @@ impl HttpClient {
         url.push_str(relative_path);
         let started = Instant::now();
         let mut result = match self.send(post, &url, body) {
-            Ok((status_code, body)) => HttpResult {
-                transport_ok: true,
-                status_code,
-                body,
-                ..HttpResult::default()
-            },
-            Err(error) => HttpResult {
-                transport_code: transport_code(&error),
-                ..HttpResult::default()
-            },
+            Ok((status_code, body)) => {
+                HttpResult { transport_ok: true, status_code, body, ..HttpResult::default() }
+            }
+            Err(error) => {
+                HttpResult { transport_code: transport_code(&error), ..HttpResult::default() }
+            }
         };
         result.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         result
@@ -133,11 +120,7 @@ impl HttpClient {
             request.call()?
         };
         let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(MAXIMUM_RESPONSE_BYTES)
-            .read_to_vec()?;
+        let body = response.body_mut().with_config().limit(MAXIMUM_RESPONSE_BYTES).read_to_vec()?;
         Ok((status, body))
     }
 }
@@ -171,10 +154,7 @@ fn environment_proxy(base_url: &str) -> Option<Proxy> {
     } else {
         &["http_proxy"]
     };
-    let url = scheme
-        .iter()
-        .chain(&["ALL_PROXY", "all_proxy"])
-        .find_map(|name| variable(name))?;
+    let url = scheme.iter().chain(&["ALL_PROXY", "all_proxy"]).find_map(|name| variable(name))?;
     let no_proxy = variable("NO_PROXY").or_else(|| variable("no_proxy"));
     if no_proxy.is_some_and(|list| bypasses_proxy(&list, url_host(base_url))) {
         return None;
@@ -186,9 +166,7 @@ fn environment_proxy(base_url: &str) -> Option<Proxy> {
 fn url_host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     match authority.strip_prefix('[') {
         Some(bracketed) => &bracketed[..bracketed.find(']').unwrap_or(bracketed.len())],
         None => &authority[..authority.find(':').unwrap_or(authority.len())],
@@ -200,43 +178,40 @@ fn url_host(url: &str) -> &str {
 /// matches itself or, with `/bits`, its network.
 fn bypasses_proxy(list: &str, host: &str) -> bool {
     let address = host.parse::<std::net::IpAddr>().ok();
-    list.split([',', ' '])
-        .filter(|entry| !entry.is_empty())
-        .any(|entry| {
-            if entry == "*" {
-                return true;
-            }
-            if let Some(address) = address {
-                let (network, bits) = entry.split_once('/').unwrap_or((entry, ""));
-                let network = network.trim_start_matches('[').trim_end_matches(']');
-                let Ok(network) = network.parse::<std::net::IpAddr>() else {
-                    return false;
-                };
-                let prefix = |a: &[u8], b: &[u8], bits: usize| {
-                    let bytes = bits / 8;
-                    let rest = bits % 8;
-                    a[..bytes] == b[..bytes]
-                        && (rest == 0 || (a[bytes] ^ b[bytes]) >> (8 - rest) == 0)
-                };
-                return match (address, network) {
-                    (std::net::IpAddr::V4(a), std::net::IpAddr::V4(n)) => match bits.parse() {
-                        Ok(bits @ 0..=32) => prefix(&a.octets(), &n.octets(), bits),
-                        _ => bits.is_empty() && a == n,
-                    },
-                    (std::net::IpAddr::V6(a), std::net::IpAddr::V6(n)) => match bits.parse() {
-                        Ok(bits @ 0..=128) => prefix(&a.octets(), &n.octets(), bits),
-                        _ => bits.is_empty() && a == n,
-                    },
-                    _ => false,
-                };
-            }
-            let name = entry.strip_prefix('.').unwrap_or(entry);
-            let host = host.strip_suffix('.').unwrap_or(host);
-            host.eq_ignore_ascii_case(name)
-                || host.len() > name.len()
-                    && host.as_bytes()[host.len() - name.len() - 1] == b'.'
-                    && host[host.len() - name.len()..].eq_ignore_ascii_case(name)
-        })
+    list.split([',', ' ']).filter(|entry| !entry.is_empty()).any(|entry| {
+        if entry == "*" {
+            return true;
+        }
+        if let Some(address) = address {
+            let (network, bits) = entry.split_once('/').unwrap_or((entry, ""));
+            let network = network.trim_start_matches('[').trim_end_matches(']');
+            let Ok(network) = network.parse::<std::net::IpAddr>() else {
+                return false;
+            };
+            let prefix = |a: &[u8], b: &[u8], bits: usize| {
+                let bytes = bits / 8;
+                let rest = bits % 8;
+                a[..bytes] == b[..bytes] && (rest == 0 || (a[bytes] ^ b[bytes]) >> (8 - rest) == 0)
+            };
+            return match (address, network) {
+                (std::net::IpAddr::V4(a), std::net::IpAddr::V4(n)) => match bits.parse() {
+                    Ok(bits @ 0..=32) => prefix(&a.octets(), &n.octets(), bits),
+                    _ => bits.is_empty() && a == n,
+                },
+                (std::net::IpAddr::V6(a), std::net::IpAddr::V6(n)) => match bits.parse() {
+                    Ok(bits @ 0..=128) => prefix(&a.octets(), &n.octets(), bits),
+                    _ => bits.is_empty() && a == n,
+                },
+                _ => false,
+            };
+        }
+        let name = entry.strip_prefix('.').unwrap_or(entry);
+        let host = host.strip_suffix('.').unwrap_or(host);
+        host.eq_ignore_ascii_case(name)
+            || host.len() > name.len()
+                && host.as_bytes()[host.len() - name.len() - 1] == b'.'
+                && host[host.len() - name.len()..].eq_ignore_ascii_case(name)
+    })
 }
 
 /// `ValidateBaseUrl`.

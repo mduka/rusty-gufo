@@ -76,13 +76,8 @@ pub(super) fn run(cli: &CliOptions) -> ExitCode {
                 cli.draft_tokens,
             )
         }),
-        mtp: (cli.speculative_backend == "mtp").then(|| {
-            (
-                cli.mtp_model_path.clone(),
-                cli.draft_tokens,
-                cli.min_draft_tokens,
-            )
-        }),
+        mtp: (cli.speculative_backend == "mtp")
+            .then(|| (cli.mtp_model_path.clone(), cli.draft_tokens, cli.min_draft_tokens)),
     };
     match bench(&options) {
         Ok(()) => ExitCode::SUCCESS,
@@ -99,10 +94,7 @@ pub(super) fn run(cli: &CliOptions) -> ExitCode {
 fn bench(o: &Options) -> Result<(), String> {
     let load_start = Instant::now();
     let failed = |error: String| {
-        eprintln!(
-            "[Model Load]: {} s (failed)",
-            cpp_double(load_start.elapsed().as_secs_f64())
-        );
+        eprintln!("[Model Load]: {} s (failed)", cpp_double(load_start.elapsed().as_secs_f64()));
         error
     };
     let load_failed = |error: String| {
@@ -125,21 +117,12 @@ fn bench(o: &Options) -> Result<(), String> {
         device.name, device.arch_name, device.warp_size
     );
     let max_depth = o.depths.iter().copied().max().unwrap_or(0);
-    let max_test = o
-        .prompts
-        .iter()
-        .chain(&o.gens)
-        .copied()
-        .max()
-        .unwrap_or(0)
-        .max(o.validate_prefill);
+    let max_test =
+        o.prompts.iter().chain(&o.gens).copied().max().unwrap_or(0).max(o.validate_prefill);
     let required = u32::try_from(4096.max(max_depth + max_test))
         .map_err(|_| failed("requested benchmark context is too large.".into()))?;
     let mut engine = Engine::load(&o.model, required).map_err(failed)?;
-    println!(
-        "[Model Load]: {} s",
-        cpp_double(load_start.elapsed().as_secs_f64())
-    );
+    println!("[Model Load]: {} s", cpp_double(load_start.elapsed().as_secs_f64()));
     // The MTP head is packed once; each tg repetition gets a fresh draft.
     let mtp = match &o.mtp {
         Some((path, _, _)) => Some(load_mtp(&engine, path, o.verbose)?),
@@ -156,11 +139,7 @@ fn bench(o: &Options) -> Result<(), String> {
 
     let parameters: u64 = gguf.tensors().iter().map(|t| t.elements()).sum();
     let table = Table {
-        model: format!(
-            "{} {}",
-            engine.config().model_name,
-            quantization_label(&gguf)
-        ),
+        model: format!("{} {}", engine.config().model_name, quantization_label(&gguf)),
         size: format!("{:.2} GiB", file.len() as f64 / (1u64 << 30) as f64),
         params: format!("{:.2} B", parameters as f64 / 1e9),
     };
@@ -218,10 +197,7 @@ fn bench(o: &Options) -> Result<(), String> {
             let prepare_seconds = prepare_started.elapsed().as_secs_f64();
             let cache_started = Instant::now();
             let snapshot = engine.save_snapshot(depth as u32)?;
-            let state = speculative
-                .as_ref()
-                .map(Speculative::snapshot)
-                .transpose()?;
+            let state = speculative.as_ref().map(Speculative::snapshot).transpose()?;
             if o.verbose {
                 let mut line = format!(
                     "Prepared {} new tokens in {prepare_seconds:.3} s; cached depth {depth} in {:.2} ms",
@@ -249,11 +225,7 @@ fn bench(o: &Options) -> Result<(), String> {
                     }
                     (None, _) => return Err("benchmark depth was not prepared".into()),
                 }
-                engine
-                    .model()
-                    .stream()
-                    .synchronize()
-                    .map_err(|e| format!("benchmark restore: {e}"))
+                engine.model().stream().synchronize().map_err(|e| format!("benchmark restore: {e}"))
             };
 
         for &length in &o.prompts {
@@ -263,12 +235,10 @@ fn bench(o: &Options) -> Result<(), String> {
              -> Result<(), String> {
                 match speculative.as_mut() {
                     Some(spec) if depth == 0 => spec.prime(engine, &prompt, true).map(|_| ()),
-                    Some(spec) => spec
-                        .extend_prompt(engine, &prompt, depth as u32, true)
-                        .map(|_| ()),
-                    None => engine
-                        .forward_prompt(&prompt, depth as u32, true)
-                        .map(|_| ()),
+                    Some(spec) => {
+                        spec.extend_prompt(engine, &prompt, depth as u32, true).map(|_| ())
+                    }
+                    None => engine.forward_prompt(&prompt, depth as u32, true).map(|_| ()),
                 }
             };
             restore(&mut engine, &mut speculative)?;
@@ -300,10 +270,7 @@ fn bench(o: &Options) -> Result<(), String> {
                     // A fresh MTP verifier per repetition, primed over the
                     // whole sequence even at a prepared depth, as in C++.
                     let (model_ref, session) = engine.parts_mut();
-                    let mut exec = MtpExec {
-                        model: model_ref,
-                        mtp: model,
-                    };
+                    let mut exec = MtpExec { model: model_ref, mtp: model };
                     let backend = MtpBackend::new(
                         exec.model.stream(),
                         model,
@@ -479,9 +446,7 @@ fn load_mtp(engine: &Engine, path: &str, verbose: bool) -> Result<Arc<MtpModel>,
 fn validate_prefill(engine: &mut Engine, length: usize) -> Result<(), String> {
     let limit = engine.model().max_prompt_batch() as usize;
     if length > limit {
-        return Err(format!(
-            "--validate-prefill must be between 1 and {limit} tokens."
-        ));
+        return Err(format!("--validate-prefill must be between 1 and {limit} tokens."));
     }
     let prompt = tokens(length, 0);
     engine.reset()?;
@@ -507,9 +472,5 @@ fn validate_prefill(engine: &mut Engine, length: usize) -> Result<(), String> {
         c.root_mean_square_error,
         c.cosine_similarity
     );
-    if c.finite && top1 && sequential == batched {
-        Ok(())
-    } else {
-        Err(String::new())
-    }
+    if c.finite && top1 && sequential == batched { Ok(()) } else { Err(String::new()) }
 }

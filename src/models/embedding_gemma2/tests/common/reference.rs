@@ -11,16 +11,9 @@ fn bf16_to_f32(bytes: &[u8]) -> f32 {
 }
 
 fn weight(store: &TensorStore, name: &str) -> Vec<f32> {
-    let tensor = store
-        .find(name)
-        .unwrap_or_else(|| panic!("embedding_gemma2 reference: missing {name}"));
-    store
-        .bytes(tensor)
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| bf16_to_f32(pair))
-        .collect()
+    let tensor =
+        store.find(name).unwrap_or_else(|| panic!("embedding_gemma2 reference: missing {name}"));
+    store.bytes(tensor).as_chunks::<2>().0.iter().map(|pair| bf16_to_f32(pair)).collect()
 }
 
 fn gelu_tanh(x: f32) -> f32 {
@@ -64,9 +57,8 @@ fn rms_norm(x: &mut [f32], width: usize, weight: Option<&[f32]>, eps: f32) {
 /// Rotates the two halves of each head (rotate_half convention).
 fn rope(x: &mut [f32], tokens: usize, heads: usize, head_dim: usize, theta: f32) {
     let half = head_dim / 2;
-    let inverse: Vec<f32> = (0..half)
-        .map(|i| 1.0 / theta.powf((2 * i) as f32 / head_dim as f32))
-        .collect();
+    let inverse: Vec<f32> =
+        (0..half).map(|i| 1.0 / theta.powf((2 * i) as f32 / head_dim as f32)).collect();
     for t in 0..tokens {
         for h in 0..heads {
             let head = &mut x[(t * heads + h) * head_dim..(t * heads + h + 1) * head_dim];
@@ -123,10 +115,7 @@ impl<'a> CpuEncoder<'a> {
             &state,
             tokens,
             hidden,
-            &weight(
-                store,
-                &format!("{prefix}ple.per_layer_model_projection.weight"),
-            ),
+            &weight(store, &format!("{prefix}ple.per_layer_model_projection.weight")),
             layers * per_layer,
         );
         let ple_scale = 1.0f32 / (hidden as f32).sqrt();
@@ -136,10 +125,7 @@ impl<'a> CpuEncoder<'a> {
         rms_norm(
             &mut ple,
             per_layer,
-            Some(&weight(
-                store,
-                &format!("{prefix}ple.per_layer_projection_norm.weight"),
-            )),
+            Some(&weight(store, &format!("{prefix}ple.per_layer_projection_norm.weight"))),
             eps,
         );
 
@@ -153,27 +139,12 @@ impl<'a> CpuEncoder<'a> {
             // Attention block.
             let mut normed = state.clone();
             rms_norm(&mut normed, hidden, Some(&w("input_layernorm.weight")), eps);
-            let mut q = linear(
-                &normed,
-                tokens,
-                hidden,
-                &w("self_attn.q_proj.weight"),
-                heads * head_dim,
-            );
-            let mut k = linear(
-                &normed,
-                tokens,
-                hidden,
-                &w("self_attn.k_proj.weight"),
-                kv_heads * head_dim,
-            );
-            let mut v = linear(
-                &normed,
-                tokens,
-                hidden,
-                &w("self_attn.v_proj.weight"),
-                kv_heads * head_dim,
-            );
+            let mut q =
+                linear(&normed, tokens, hidden, &w("self_attn.q_proj.weight"), heads * head_dim);
+            let mut k =
+                linear(&normed, tokens, hidden, &w("self_attn.k_proj.weight"), kv_heads * head_dim);
+            let mut v =
+                linear(&normed, tokens, hidden, &w("self_attn.v_proj.weight"), kv_heads * head_dim);
             rms_norm(&mut q, head_dim, Some(&w("self_attn.q_norm.weight")), eps);
             rms_norm(&mut k, head_dim, Some(&w("self_attn.k_norm.weight")), eps);
             rms_norm(&mut v, head_dim, None, eps);
@@ -208,11 +179,7 @@ impl<'a> CpuEncoder<'a> {
                     }
                     let mut total = 0f32;
                     for score in scores.iter_mut() {
-                        *score = if score.is_infinite() {
-                            0.0
-                        } else {
-                            (*score - maximum).exp()
-                        };
+                        *score = if score.is_infinite() { 0.0 } else { (*score - maximum).exp() };
                         total += *score;
                     }
                     let out =
@@ -230,31 +197,16 @@ impl<'a> CpuEncoder<'a> {
                     }
                 }
             }
-            let mut attended = linear(
-                &context,
-                tokens,
-                heads * head_dim,
-                &w("self_attn.o_proj.weight"),
-                hidden,
-            );
-            rms_norm(
-                &mut attended,
-                hidden,
-                Some(&w("post_attention_layernorm.weight")),
-                eps,
-            );
+            let mut attended =
+                linear(&context, tokens, heads * head_dim, &w("self_attn.o_proj.weight"), hidden);
+            rms_norm(&mut attended, hidden, Some(&w("post_attention_layernorm.weight")), eps);
             for (s, a) in state.iter_mut().zip(&attended) {
                 *s += a;
             }
 
             // Feed-forward block.
             let mut normed = state.clone();
-            rms_norm(
-                &mut normed,
-                hidden,
-                Some(&w("pre_feedforward_layernorm.weight")),
-                eps,
-            );
+            rms_norm(&mut normed, hidden, Some(&w("pre_feedforward_layernorm.weight")), eps);
             let inner = c.intermediate_size as usize;
             let mut gate = linear(&normed, tokens, hidden, &w("mlp.gate_proj.weight"), inner);
             let up = linear(&normed, tokens, hidden, &w("mlp.up_proj.weight"), inner);
@@ -262,12 +214,7 @@ impl<'a> CpuEncoder<'a> {
                 *g = gelu_tanh(*g) * u;
             }
             let mut down = linear(&gate, tokens, inner, &w("mlp.down_proj.weight"), hidden);
-            rms_norm(
-                &mut down,
-                hidden,
-                Some(&w("post_feedforward_layernorm.weight")),
-                eps,
-            );
+            rms_norm(&mut down, hidden, Some(&w("post_feedforward_layernorm.weight")), eps);
             for (s, d) in state.iter_mut().zip(&down) {
                 *s += d;
             }
@@ -306,12 +253,7 @@ impl<'a> CpuEncoder<'a> {
             }
         }
 
-        rms_norm(
-            &mut state,
-            hidden,
-            Some(&weight(store, &format!("{prefix}norm.weight"))),
-            eps,
-        );
+        rms_norm(&mut state, hidden, Some(&weight(store, &format!("{prefix}norm.weight"))), eps);
         linear(
             &state,
             tokens,

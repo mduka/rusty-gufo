@@ -126,11 +126,7 @@ fn load_qkv(
     let mut weight = Vec::with_capacity(3 * width * width);
     let mut bias = Vec::with_capacity(3 * width);
     for name in ["q_proj", "k_proj", "v_proj"] {
-        weight.extend(require(
-            file,
-            &format!("{prefix}{name}.weight"),
-            &[width, width],
-        )?);
+        weight.extend(require(file, &format!("{prefix}{name}.weight"), &[width, width])?);
         bias.extend(require(file, &format!("{prefix}{name}.bias"), &[width])?);
     }
     Ok(Dense {
@@ -155,19 +151,9 @@ fn load_strided_conv(
     bias: bool,
 ) -> Result<StridedConv, String> {
     Ok(StridedConv {
-        weight: upload_tensor(
-            stream,
-            file,
-            &format!("{prefix}.weight"),
-            &[output, input, kernel],
-        )?,
+        weight: upload_tensor(stream, file, &format!("{prefix}.weight"), &[output, input, kernel])?,
         bias: if bias {
-            Some(upload_tensor(
-                stream,
-                file,
-                &format!("{prefix}.bias"),
-                &[output],
-            )?)
+            Some(upload_tensor(stream, file, &format!("{prefix}.bias"), &[output])?)
         } else {
             None
         },
@@ -290,18 +276,10 @@ impl Encoder {
                 upload_tensor(stream, file, &format!("{prefix}bias"), &[width])?,
             )
         };
-        let encoder_norm_weight = upload_tensor(
-            stream,
-            file,
-            "semantic_model.encoder.layer_norm.weight",
-            &[width],
-        )?;
-        let encoder_norm_bias = upload_tensor(
-            stream,
-            file,
-            "semantic_model.encoder.layer_norm.bias",
-            &[width],
-        )?;
+        let encoder_norm_weight =
+            upload_tensor(stream, file, "semantic_model.encoder.layer_norm.weight", &[width])?;
+        let encoder_norm_bias =
+            upload_tensor(stream, file, "semantic_model.encoder.layer_norm.bias", &[width])?;
         let mut layers = Vec::with_capacity(semantic.layers);
         for l in 0..semantic.layers {
             let prefix = format!("semantic_model.encoder.layers.{l}.");
@@ -493,12 +471,8 @@ impl Encoder {
             });
             channels *= 2;
         }
-        let acoustic_alpha = upload_tensor(
-            stream,
-            file,
-            "acoustic_encoder.snake1.alpha",
-            &[1, channels, 1],
-        )?;
+        let acoustic_alpha =
+            upload_tensor(stream, file, "acoustic_encoder.snake1.alpha", &[1, channels, 1])?;
         let acoustic_output = load_strided_conv(
             stream,
             file,
@@ -531,9 +505,7 @@ impl Encoder {
                 &format!("{prefix}.codebook.embed"),
                 &[codec.codebook_size, codec.codebook_dim],
             )?;
-            let mut norms = stream
-                .alloc::<f32>(codec.codebook_size.max(1))
-                .map_err(hip)?;
+            let mut norms = stream.alloc::<f32>(codec.codebook_size.max(1)).map_err(hip)?;
             k::squared_norms(
                 stream,
                 entries.slice(0..codec.codebook_size * codec.codebook_dim),
@@ -681,8 +653,7 @@ impl Codec {
     /// `samples` is 24 kHz mono, a whole number of frames; returns
     /// `[codebook][frame]` codes and the frame count.
     pub fn encode(&mut self, samples: &[f32]) -> Result<(Vec<i32>, usize), String> {
-        self.encode_inner(samples)
-            .map_err(|e| format!("OmniVoice encode: {e}"))
+        self.encode_inner(samples).map_err(|e| format!("OmniVoice encode: {e}"))
     }
 
     fn encode_inner(&mut self, samples: &[f32]) -> Result<(Vec<i32>, usize), String> {
@@ -716,8 +687,7 @@ impl Codec {
         let steps = feature_length; // HuBERT frames
         let mut a = alloc(largest.max(length * acoustic.encoder_channels))?;
         let mut b = alloc(a.len())?;
-        s.upload(&resampled, a.slice_mut(0..resampled.len()))
-            .map_err(hip)?;
+        s.upload(&resampled, a.slice_mut(0..resampled.len())).map_err(hip)?;
         let mut current = resampled.len();
         for i in 0..e.features.len() {
             let conv = &e.features[i];
@@ -734,12 +704,8 @@ impl Codec {
                 )
                 .map_err(launch)?;
             } else {
-                k::gelu(
-                    s,
-                    b.slice_mut(0..conv.output * current),
-                    conv.output * current,
-                )
-                .map_err(launch)?;
+                k::gelu(s, b.slice_mut(0..conv.output * current), conv.output * current)
+                    .map_err(launch)?;
             }
             std::mem::swap(&mut a, &mut b);
         }
@@ -766,14 +732,7 @@ impl Codec {
         )
         .map_err(launch)?;
         let mut state_rows = alloc(steps * width)?;
-        linear(
-            ops,
-            &e.projection,
-            rows.as_slice(),
-            steps,
-            &mut state_rows,
-            false,
-        )?;
+        linear(ops, &e.projection, rows.as_slice(), steps, &mut state_rows, false)?;
         // Positional convolution over the channel-major, zero-padded states.
         let kernel = semantic.position_kernel;
         let pad = kernel / 2;
@@ -781,8 +740,7 @@ impl Codec {
         let groups = semantic.position_groups;
         let group_width = width / groups;
         let mut padded = alloc(width * padded_steps)?;
-        s.fill_bytes(padded.slice_mut(0..width * padded_steps), 0)
-            .map_err(hip)?;
+        s.fill_bytes(padded.slice_mut(0..width * padded_steps), 0).map_err(hip)?;
         k::transpose(
             s,
             state_rows.slice(0..steps * width),
@@ -806,8 +764,7 @@ impl Codec {
                     1.0,
                     padded.slice(t..width * padded_steps),
                     padded_steps,
-                    e.position_weight
-                        .slice(weight..weight + groups * group_width * group_width),
+                    e.position_weight.slice(weight..weight + groups * group_width * group_width),
                     group_width,
                     if t == 0 { 0.0 } else { 1.0 },
                     position.slice_mut(0..width * steps),
@@ -859,11 +816,8 @@ impl Codec {
         .map_err(launch)?;
         // Layers; the features average the layer input and every layer output.
         let mut mean = alloc(steps * width)?;
-        s.copy(
-            state_rows.slice(0..steps * width),
-            mean.slice_mut(0..steps * width),
-        )
-        .map_err(hip)?;
+        s.copy(state_rows.slice(0..steps * width), mean.slice_mut(0..steps * width))
+            .map_err(hip)?;
         let heads = semantic.heads;
         let head_dim = width / heads;
         let mut qkv = alloc(steps * 3 * width)?;
@@ -871,14 +825,7 @@ impl Codec {
         let mut attention = alloc(steps * width)?;
         let scale = 1.0 / (head_dim as f32).sqrt();
         for layer in &e.layers {
-            linear(
-                ops,
-                &layer.qkv,
-                state_rows.as_slice(),
-                steps,
-                &mut qkv,
-                false,
-            )?;
+            linear(ops, &layer.qkv, state_rows.as_slice(), steps, &mut qkv, false)?;
             let qkv_len = steps * 3 * width;
             ops.blas
                 .sgemm_strided_batched(
@@ -895,12 +842,7 @@ impl Codec {
                     3 * width,
                     scores.slice_mut(0..heads * steps * steps),
                     steps,
-                    Strides {
-                        count: heads,
-                        a: head_dim,
-                        b: head_dim,
-                        c: steps * steps,
-                    },
+                    Strides { count: heads, a: head_dim, b: head_dim, c: steps * steps },
                 )
                 .map_err(launch)?;
             k::softmax_in_place(
@@ -926,22 +868,10 @@ impl Codec {
                     steps,
                     attention.slice_mut(0..steps * width),
                     width,
-                    Strides {
-                        count: heads,
-                        a: head_dim,
-                        b: steps * steps,
-                        c: head_dim,
-                    },
+                    Strides { count: heads, a: head_dim, b: steps * steps, c: head_dim },
                 )
                 .map_err(launch)?;
-            linear(
-                ops,
-                &layer.output,
-                attention.as_slice(),
-                steps,
-                &mut state_rows,
-                true,
-            )?;
+            linear(ops, &layer.output, attention.as_slice(), steps, &mut state_rows, true)?;
             k::layer_norm_in_place(
                 s,
                 layer.norm_weight.as_slice(),
@@ -952,28 +882,14 @@ impl Codec {
                 semantic.layer_norm_eps,
             )
             .map_err(launch)?;
-            linear(
-                ops,
-                &layer.intermediate,
-                state_rows.as_slice(),
-                steps,
-                &mut rows,
-                false,
-            )?;
+            linear(ops, &layer.intermediate, state_rows.as_slice(), steps, &mut rows, false)?;
             k::gelu(
                 s,
                 rows.slice_mut(0..steps * semantic.intermediate_size),
                 steps * semantic.intermediate_size,
             )
             .map_err(launch)?;
-            linear(
-                ops,
-                &layer.final_dense,
-                rows.as_slice(),
-                steps,
-                &mut state_rows,
-                true,
-            )?;
+            linear(ops, &layer.final_dense, rows.as_slice(), steps, &mut state_rows, true)?;
             k::layer_norm_in_place(
                 s,
                 layer.final_norm_weight.as_slice(),
@@ -1003,9 +919,7 @@ impl Codec {
         if steps < count * codec.semantic_stride {
             return Err("reference audio is too short for the semantic encoder".to_string());
         }
-        let picks: Vec<u32> = (0..count)
-            .map(|f| (f * codec.semantic_stride) as u32)
-            .collect();
+        let picks: Vec<u32> = (0..count).map(|f| (f * codec.semantic_stride) as u32).collect();
         let bound = u32::try_from(steps).map_err(|_| "too many HuBERT frames".to_string())?;
         let mut pick_rows = s.alloc_indices(count.max(1), bound).map_err(hip)?;
         s.upload_indices(&picks, &mut pick_rows).map_err(hip)?;
@@ -1088,27 +1002,16 @@ impl Codec {
         // ---- DAC encoder into the first latent rows of the joint embedding.
         let mut joint = alloc(hidden * count)?;
         let latent = acoustic.latent_channels * count;
-        s.copy(
-            semantic_b.slice(0..width * count),
-            joint.slice_mut(latent..latent + width * count),
-        )
-        .map_err(hip)?;
+        s.copy(semantic_b.slice(0..width * count), joint.slice_mut(latent..latent + width * count))
+            .map_err(hip)?;
         s.upload(samples, b.slice_mut(0..length)).map_err(hip)?;
-        current = convolve(
-            ops,
-            &mut e.columns,
-            &e.acoustic_input,
-            b.as_slice(),
-            length,
-            &mut a,
-        )?;
+        current = convolve(ops, &mut e.columns, &e.acoustic_input, b.as_slice(), length, &mut a)?;
         let mut channels = acoustic.encoder_channels;
         reserve(s, &mut scratch.y, channels * current).map_err(hip)?;
         reserve(s, &mut scratch.padded, channels * (current + 2 * 27)).map_err(hip)?;
         for block in &e.acoustic_blocks {
             for unit in &block.units {
-                ops.residual(scratch, unit, &mut a, channels, current)
-                    .map_err(launch)?;
+                ops.residual(scratch, unit, &mut a, channels, current).map_err(launch)?;
             }
             k::snake(
                 s,
@@ -1170,18 +1073,10 @@ impl Codec {
         let mut dots = alloc(count * codec.codebook_size)?;
         let entries =
             u32::try_from(codec.codebook_size).map_err(|_| "codebook too large".to_string())?;
-        let mut indices = s
-            .alloc_indices((codec.codebooks * count).max(1), entries)
-            .map_err(hip)?;
+        let mut indices =
+            s.alloc_indices((codec.codebooks * count).max(1), entries).map_err(hip)?;
         for c in 0..codec.codebooks {
-            linear(
-                ops,
-                &e.project_in[c],
-                residual.as_slice(),
-                count,
-                &mut projected,
-                false,
-            )?;
+            linear(ops, &e.project_in[c], residual.as_slice(), count, &mut projected, false)?;
             ops.blas
                 .sgemm(
                     s,
@@ -1214,8 +1109,7 @@ impl Codec {
             k::subtract_entries(
                 s,
                 residual.slice_mut(0..count * hidden),
-                self.tables
-                    .slice(table..table + codec.codebook_size * hidden),
+                self.tables.slice(table..table + codec.codebook_size * hidden),
                 indices.slice(c * count..(c + 1) * count),
                 count,
                 hidden,

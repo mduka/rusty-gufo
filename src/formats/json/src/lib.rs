@@ -75,26 +75,11 @@ mod tests {
     #[test]
     fn events_in_document_order() {
         let mut seen = Seen::default();
-        assert_eq!(
-            parse(br#"{"a":[1.5,"",true,false,null,"\n"]}"#, &mut seen),
-            Ok(())
-        );
+        assert_eq!(parse(br#"{"a":[1.5,"",true,false,null,"\n"]}"#, &mut seen), Ok(()));
         use Kind::*;
         assert_eq!(
             seen.kinds,
-            [
-                BeginObject,
-                Key,
-                BeginArray,
-                Number,
-                String,
-                True,
-                False,
-                Null,
-                String,
-                End,
-                End
-            ]
+            [BeginObject, Key, BeginArray, Number, String, True, False, Null, String, End, End]
         );
         assert_eq!(seen.texts, [b"a".to_vec(), b"1.5".to_vec(), b"\n".to_vec()]);
         assert_eq!(seen.numbers[3], 1.5);
@@ -103,14 +88,8 @@ mod tests {
     #[test]
     fn rejection_reason_and_stop() {
         let mut seen = Seen::default();
-        assert_eq!(
-            parse(b"[1,]", &mut seen),
-            Err(Failure::Rejected("bad number"))
-        );
-        let mut seen = Seen {
-            stop_at: Some(1),
-            ..Seen::default()
-        };
+        assert_eq!(parse(b"[1,]", &mut seen), Err(Failure::Rejected("bad number")));
+        let mut seen = Seen { stop_at: Some(1), ..Seen::default() };
         assert_eq!(parse(b"[1]", &mut seen), Err(Failure::Stopped));
         assert_eq!(seen.kinds, [Kind::BeginArray]);
         // An empty text is not JSON.
@@ -142,11 +121,8 @@ mod tests {
         text.push(']');
         let mut seen = Seen::default();
         assert_eq!(parse(text.as_bytes(), &mut seen), Ok(()));
-        let texts: Vec<String> = seen
-            .texts
-            .iter()
-            .map(|t| String::from_utf8(t.clone()).expect("UTF-8"))
-            .collect();
+        let texts: Vec<String> =
+            seen.texts.iter().map(|t| String::from_utf8(t.clone()).expect("UTF-8")).collect();
         assert_eq!(texts, expected);
     }
 }

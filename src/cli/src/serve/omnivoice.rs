@@ -42,9 +42,7 @@ pub fn conditioning() -> ConditioningCapabilities {
 /// The output sample rate the directory's audio tokenizer declares.
 pub fn sample_rate(model_root: &Path) -> Result<u32, String> {
     gufo_omnivoice::probe::resolve_omnivoice_artifacts(model_root)?;
-    Ok(gufo_omnivoice::config::load_config(model_root)?
-        .codec
-        .sample_rate)
+    Ok(gufo_omnivoice::config::load_config(model_root)?.codec.sample_rate)
 }
 
 /// FNV-1a over a reference recording and its transcript.
@@ -96,18 +94,14 @@ impl State {
 /// The OmniVoice runtime, created once the service has validated its
 /// options; requests run one at a time.
 pub fn runtime(model_root: &Path) -> Result<TtsRunner, String> {
-    let state = Mutex::new(State {
-        synthesizer: Synthesizer::load(model_root)?,
-        cache: VecDeque::new(),
-    });
+    let state =
+        Mutex::new(State { synthesizer: Synthesizer::load(model_root)?, cache: VecDeque::new() });
     Ok(Box::new(move |request, on_audio, is_cancelled| {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         if request.speaker_embedding_only {
-            return Err(
-                "OmniVoice clones a voice from its recording and transcript; \
+            return Err("OmniVoice clones a voice from its recording and transcript; \
                         send reference_text instead of speaker_embedding_only"
-                    .into(),
-            );
+                .into());
         }
         let reference = if request.reference_audio.samples.is_empty() {
             None

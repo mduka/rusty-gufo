@@ -18,12 +18,7 @@ pub struct RopeScaling {
 
 impl Default for RopeScaling {
     fn default() -> Self {
-        Self {
-            factor: 1.0,
-            original_context: 0,
-            beta_fast: 32.0,
-            beta_slow: 1.0,
-        }
+        Self { factor: 1.0, original_context: 0, beta_fast: 32.0, beta_slow: 1.0 }
     }
 }
 
@@ -36,11 +31,7 @@ impl RopeScaling {
     /// carries, so two off configurations compare equal
     /// (`NormalizedRopeScaling`).
     pub fn normalized(self) -> Self {
-        if self.enabled() {
-            self
-        } else {
-            Self::default()
-        }
+        if self.enabled() { self } else { Self::default() }
     }
 }
 
@@ -59,13 +50,7 @@ pub struct YarnRope {
 
 impl Default for YarnRope {
     fn default() -> Self {
-        Self {
-            enabled: 0,
-            low: 0.0,
-            high: 0.0,
-            inv_factor: 1.0,
-            mscale: 1.0,
-        }
+        Self { enabled: 0, low: 0.0, high: 0.0, inv_factor: 1.0, mscale: 1.0 }
     }
 }
 
@@ -189,9 +174,7 @@ pub fn make_yarn_rope(scaling: &RopeScaling, rotary_dim: u32, theta: f32) -> Yar
             / (2.0 * f64::from(theta).ln())
     };
     let mut low = dim(f64::from(scaling.beta_fast)).floor().max(0.0);
-    let mut high = dim(f64::from(scaling.beta_slow))
-        .ceil()
-        .min(f64::from(rotary_dim) - 1.0);
+    let mut high = dim(f64::from(scaling.beta_slow)).ceil().min(f64::from(rotary_dim) - 1.0);
     if high < low {
         // HF's ramp clamps every pair to 0 for a negative range, so no pair
         // interpolates: both bounds past the last pair do the same here.
@@ -227,30 +210,18 @@ pub fn rope_position_policy(scaling: &RopeScaling) -> String {
 fn hexfloat(value: f32) -> String {
     let value = f64::from(value);
     if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0x0p+0".into()
-        } else {
-            "0x0p+0".into()
-        };
+        return if value.is_sign_negative() { "-0x0p+0".into() } else { "0x0p+0".into() };
     }
     let bits = value.to_bits();
     let sign = if bits >> 63 != 0 { "-" } else { "" };
     let exponent = ((bits >> 52) & 0x7ff) as i64;
     let mantissa = bits & ((1u64 << 52) - 1);
-    let (lead, exponent) = if exponent == 0 {
-        (0, -1022)
-    } else {
-        (1, exponent - 1023)
-    };
+    let (lead, exponent) = if exponent == 0 { (0, -1022) } else { (1, exponent - 1023) };
     let mut digits = format!("{mantissa:013x}");
     while digits.ends_with('0') {
         digits.pop();
     }
-    let fraction = if digits.is_empty() {
-        String::new()
-    } else {
-        format!(".{digits}")
-    };
+    let fraction = if digits.is_empty() { String::new() } else { format!(".{digits}") };
     format!("{sign}0x{lead}{fraction}p{exponent:+}")
 }
 
@@ -263,19 +234,13 @@ mod tests {
     #[test]
     fn contexts_resolve_as_upstream() {
         assert_eq!(resolve_rope_scaling(NATIVE, NATIVE, false), Ok(None));
-        assert!(
-            resolve_rope_scaling(NATIVE, NATIVE, true)
-                .unwrap_err()
-                .contains("no effect")
-        );
+        assert!(resolve_rope_scaling(NATIVE, NATIVE, true).unwrap_err().contains("no effect"));
         assert_eq!(
             resolve_rope_scaling(409_600, NATIVE, false).unwrap_err(),
             "context above the native 262144 tokens needs YaRN, which scales each session \
              that grows past it; pass --enable-yarn (requested 409600)"
         );
-        let scaling = resolve_rope_scaling(409_600, NATIVE, true)
-            .unwrap()
-            .unwrap();
+        let scaling = resolve_rope_scaling(409_600, NATIVE, true).unwrap().unwrap();
         assert_eq!(scaling.factor, 1.5625);
         assert_eq!(scaled_context_length(&scaling, NATIVE), 409_600);
         assert!(validate_rope_scaling(&scaling, NATIVE).is_ok());
@@ -288,56 +253,26 @@ mod tests {
 
     #[test]
     fn invalid_scalings_are_rejected() {
-        let enabled = RopeScaling {
-            factor: 2.0,
-            original_context: NATIVE,
-            ..RopeScaling::default()
-        };
+        let enabled =
+            RopeScaling { factor: 2.0, original_context: NATIVE, ..RopeScaling::default() };
         for invalid in [
-            RopeScaling {
-                factor: 0.5,
-                ..enabled
-            },
-            RopeScaling {
-                factor: f32::NAN,
-                ..enabled
-            },
-            RopeScaling {
-                original_context: 0,
-                ..enabled
-            },
-            RopeScaling {
-                original_context: NATIVE + 1,
-                ..enabled
-            },
-            RopeScaling {
-                beta_slow: 40.0,
-                ..enabled
-            },
-            RopeScaling {
-                factor: 128.0,
-                ..enabled
-            },
+            RopeScaling { factor: 0.5, ..enabled },
+            RopeScaling { factor: f32::NAN, ..enabled },
+            RopeScaling { original_context: 0, ..enabled },
+            RopeScaling { original_context: NATIVE + 1, ..enabled },
+            RopeScaling { beta_slow: 40.0, ..enabled },
+            RopeScaling { factor: 128.0, ..enabled },
         ] {
-            assert!(
-                validate_rope_scaling(&invalid, NATIVE).is_err(),
-                "{invalid:?}"
-            );
+            assert!(validate_rope_scaling(&invalid, NATIVE).is_err(), "{invalid:?}");
         }
         assert!(validate_rope_scaling(&RopeScaling::default(), NATIVE).is_ok());
     }
 
     #[test]
     fn yarn_constants_and_policy() {
-        assert_eq!(
-            make_yarn_rope(&RopeScaling::default(), 64, 1e7),
-            YarnRope::default()
-        );
-        let scaling = RopeScaling {
-            factor: 1.5625,
-            original_context: NATIVE,
-            ..RopeScaling::default()
-        };
+        assert_eq!(make_yarn_rope(&RopeScaling::default(), 64, 1e7), YarnRope::default());
+        let scaling =
+            RopeScaling { factor: 1.5625, original_context: NATIVE, ..RopeScaling::default() };
         let yarn = make_yarn_rope(&scaling, 64, 1e7);
         assert_eq!(yarn.enabled, 1);
         assert!(yarn.low <= yarn.high && yarn.high <= 63.0);
@@ -351,11 +286,7 @@ mod tests {
             "absolute-yarn-v1;factor=0x1.9p+0;original=262144;beta_fast=0x1p+5;beta_slow=0x1p+0"
         );
         assert_eq!(
-            RopeScaling {
-                original_context: 7,
-                ..RopeScaling::default()
-            }
-            .normalized(),
+            RopeScaling { original_context: 7, ..RopeScaling::default() }.normalized(),
             RopeScaling::default()
         );
     }

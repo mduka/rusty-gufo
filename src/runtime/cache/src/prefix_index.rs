@@ -21,8 +21,7 @@ use crate::types::{
 };
 
 fn add(a: usize, b: usize) -> Result<usize> {
-    a.checked_add(b)
-        .ok_or(Error::Overflow("prefix index size overflow"))
+    a.checked_add(b).ok_or(Error::Overflow("prefix index size overflow"))
 }
 
 fn bytes(rows: u64, size: usize) -> Result<usize> {
@@ -80,11 +79,7 @@ pub struct ComponentAvailability {
 
 impl ComponentAvailability {
     pub const fn new(id: u32, resident: bool, durable: bool) -> Self {
-        Self {
-            id: ComponentId(id),
-            resident,
-            durable,
-        }
+        Self { id: ComponentId(id), resident, durable }
     }
 }
 
@@ -144,10 +139,7 @@ impl std::fmt::Debug for PrefixCandidate {
             .field("checkpoint", &self.checkpoint.as_ref().map(|c| c.id()))
             .field("live", &self.live)
             .field("transfer_bytes", &self.transfer_bytes)
-            .field(
-                "durable",
-                &self.durable.as_ref().map(|d| d.manifest().checkpoint),
-            )
+            .field("durable", &self.durable.as_ref().map(|d| d.manifest().checkpoint))
             .finish_non_exhaustive()
     }
 }
@@ -224,9 +216,7 @@ impl Record {
         if let Some(live) = &self.live {
             return live.tokens.len() as Rows;
         }
-        self.durable
-            .as_ref()
-            .map_or(0, |durable| durable.manifest().tokens.len() as Rows)
+        self.durable.as_ref().map_or(0, |durable| durable.manifest().tokens.len() as Rows)
     }
 
     fn input(&self) -> &[u8] {
@@ -236,9 +226,7 @@ impl Record {
         if let Some(live) = &self.live {
             return &live.input;
         }
-        self.durable
-            .as_ref()
-            .map_or(&[], |durable| &durable.manifest().input)
+        self.durable.as_ref().map_or(&[], |durable| &durable.manifest().input)
     }
 }
 
@@ -357,9 +345,7 @@ impl PrefixIndex {
         self.identities
             .get(identity)
             .copied()
-            .ok_or(Error::InvalidArgument(
-                "unregistered compatibility identity",
-            ))
+            .ok_or(Error::InvalidArgument("unregistered compatibility identity"))
     }
 
     fn record(&self, id: IndexEntryId) -> Result<&Record> {
@@ -367,10 +353,7 @@ impl PrefixIndex {
             .directory
             .get(&id.0)
             .ok_or(Error::InvalidArgument("unknown prefix index entry"))?;
-        self.node(*node)
-            .records
-            .get(&id.0)
-            .ok_or(Error::Logic("prefix index directory is stale"))
+        self.node(*node).records.get(&id.0).ok_or(Error::Logic("prefix index directory is stale"))
     }
 
     fn record_mut(&mut self, id: IndexEntryId) -> Result<&mut Record> {
@@ -405,9 +388,7 @@ impl PrefixIndex {
             let split = self.make_node(&tokens[..common], Some(node))?;
             let remainder = self.node(old).edge[common..].to_vec();
             let narrowed_bytes = node_bytes(remainder.len())?;
-            let mut narrowed = self
-                .ledger
-                .reserve(ResourceCategory::Metadata, narrowed_bytes)?;
+            let mut narrowed = self.ledger.reserve(ResourceCategory::Metadata, narrowed_bytes)?;
             let suffix = edge(&remainder)?;
             let narrowed_charge = narrowed.convert()?;
             let fresh = if common < tokens.len() {
@@ -421,9 +402,7 @@ impl PrefixIndex {
             if let Some(mut fresh) = fresh {
                 fresh.parent = Some(split_id);
                 let fresh_id = self.insert_node(fresh);
-                self.node_mut(split_id)
-                    .children
-                    .insert(tokens[common], fresh_id);
+                self.node_mut(split_id).children.insert(tokens[common], fresh_id);
                 result = fresh_id;
             }
             let old_key = suffix[0];
@@ -449,12 +428,7 @@ impl PrefixIndex {
         loop {
             let (parent, empty_records, children, key) = {
                 let n = self.node(node);
-                (
-                    n.parent,
-                    n.records.is_empty(),
-                    n.children.len(),
-                    n.edge.first().copied(),
-                )
+                (n.parent, n.records.is_empty(), n.children.len(), n.edge.first().copied())
             };
             let Some(parent) = parent else {
                 return;
@@ -527,18 +501,12 @@ impl PrefixIndex {
     fn record_bytes(record: &Record) -> Result<usize> {
         let mut size = std::mem::size_of::<(u64, NodeId)>() + std::mem::size_of::<(u64, Record)>();
         if let Some(live) = &record.live {
-            size = add(
-                size,
-                bytes(live.tokens.capacity() as u64, std::mem::size_of::<Token>())?,
-            )?;
+            size = add(size, bytes(live.tokens.capacity() as u64, std::mem::size_of::<Token>())?)?;
             size = add(size, live.compatibility.capacity())?;
             size = add(size, live.input.capacity())?;
             size = add(
                 size,
-                bytes(
-                    live.positions.capacity() as u64,
-                    std::mem::size_of::<ComponentPosition>(),
-                )?,
+                bytes(live.positions.capacity() as u64, std::mem::size_of::<ComponentPosition>())?,
             )?;
         }
         Ok(size)
@@ -549,14 +517,10 @@ impl PrefixIndex {
             return false;
         }
         tree.descriptors.iter().all(|d| {
-            checkpoint
-                .components()
-                .iter()
-                .find(|c| same(d, &c.descriptor))
-                .is_some_and(|c| {
-                    d.kind != ComponentKind::PrivateState
-                        || c.position.valid_rows == checkpoint.boundary()
-                })
+            checkpoint.components().iter().find(|c| same(d, &c.descriptor)).is_some_and(|c| {
+                d.kind != ComponentKind::PrivateState
+                    || c.position.valid_rows == checkpoint.boundary()
+            })
         })
     }
 
@@ -575,15 +539,11 @@ impl PrefixIndex {
         &self,
         components: Vec<ComponentAvailability>,
     ) -> Result<Arc<CandidateAvailability>> {
-        let mut reservation = self.ledger.reserve(
-            ResourceCategory::Metadata,
-            Self::availability_size(components.capacity())?,
-        )?;
+        let mut reservation = self
+            .ledger
+            .reserve(ResourceCategory::Metadata, Self::availability_size(components.capacity())?)?;
         let metadata = reservation.convert()?;
-        Ok(Arc::new(CandidateAvailability {
-            metadata,
-            components,
-        }))
+        Ok(Arc::new(CandidateAvailability { metadata, components }))
     }
 
     fn durable_availability(
@@ -603,17 +563,10 @@ impl PrefixIndex {
             let resident = existing
                 .and_then(|e| e.components.iter().find(|c| c.id == descriptor.id))
                 .is_some_and(|c| c.resident);
-            components.push(ComponentAvailability {
-                id: descriptor.id,
-                resident,
-                durable: true,
-            });
+            components.push(ComponentAvailability { id: descriptor.id, resident, durable: true });
         }
         let metadata = reservation.convert()?;
-        Ok(Arc::new(CandidateAvailability {
-            metadata,
-            components,
-        }))
+        Ok(Arc::new(CandidateAvailability { metadata, components }))
     }
 
     fn durable_coherent(tree: &Tree, description: &DiskDescription) -> bool {
@@ -638,12 +591,9 @@ impl PrefixIndex {
                 return false;
             }
             return tree.descriptors.iter().all(|d| {
-                live.positions
-                    .iter()
-                    .find(|p| p.id == d.id)
-                    .is_some_and(|p| {
-                        d.kind != ComponentKind::PrivateState || p.valid_rows == r.boundary()
-                    })
+                live.positions.iter().find(|p| p.id == d.id).is_some_and(|p| {
+                    d.kind != ComponentKind::PrivateState || p.valid_rows == r.boundary()
+                })
             });
         }
         let Some(checkpoint) = &r.checkpoint else {
@@ -656,20 +606,13 @@ impl PrefixIndex {
             return false;
         };
         tree.descriptors.iter().all(|d| {
-            availability
-                .components
-                .iter()
-                .find(|a| a.id == d.id)
-                .is_some_and(|a| a.resident)
+            availability.components.iter().find(|a| a.id == d.id).is_some_and(|a| a.resident)
         })
     }
 
     fn candidate(&self, tree: &Tree, r: &Record) -> Result<Option<PrefixCandidate>> {
-        let mut result = PrefixCandidate {
-            entry: r.id,
-            boundary: r.boundary(),
-            ..PrefixCandidate::default()
-        };
+        let mut result =
+            PrefixCandidate { entry: r.id, boundary: r.boundary(), ..PrefixCandidate::default() };
         if let Some(live) = &r.live {
             if !Self::resident(tree, r) {
                 return Ok(None);
@@ -683,16 +626,11 @@ impl PrefixIndex {
         let Some(availability) = &r.availability else {
             return Ok(None);
         };
-        let ram_checkpoint = r
-            .checkpoint
-            .as_ref()
-            .filter(|checkpoint| Self::checkpoint_coherent(tree, checkpoint));
+        let ram_checkpoint =
+            r.checkpoint.as_ref().filter(|checkpoint| Self::checkpoint_coherent(tree, checkpoint));
         let (mut need_disk, mut use_ram, mut resolve_plan) = (false, false, false);
         for descriptor in &tree.descriptors {
-            let Some(available) = availability
-                .components
-                .iter()
-                .find(|a| a.id == descriptor.id)
+            let Some(available) = availability.components.iter().find(|a| a.id == descriptor.id)
             else {
                 return Ok(None);
             };
@@ -726,10 +664,7 @@ impl PrefixIndex {
         }
         result.availability = Some(availability.clone());
         if resolve_plan && use_ram {
-            let checkpoint = r
-                .checkpoint
-                .as_ref()
-                .ok_or(Error::Logic("resident record"))?;
+            let checkpoint = r.checkpoint.as_ref().ok_or(Error::Logic("resident record"))?;
             let mut admission = self.ledger.reserve(
                 ResourceCategory::Metadata,
                 Self::availability_size(availability.components.len())?,
@@ -746,10 +681,7 @@ impl PrefixIndex {
                 component.resident = component.resident && valid;
                 components.push(component);
             }
-            result.availability = Some(Arc::new(CandidateAvailability {
-                metadata,
-                components,
-            }));
+            result.availability = Some(Arc::new(CandidateAvailability { metadata, components }));
         }
         for descriptor in &tree.descriptors {
             let from_checkpoint = r.checkpoint.as_ref().and_then(|checkpoint| {
@@ -777,10 +709,7 @@ impl PrefixIndex {
             let transfer = if descriptor.kind == ComponentKind::PrivateState {
                 descriptor.state_bytes
             } else {
-                bytes(
-                    rows - first_chunk_row(descriptor, rows),
-                    descriptor.row_bytes,
-                )?
+                bytes(rows - first_chunk_row(descriptor, rows), descriptor.row_bytes)?
             };
             result.transfer_bytes = add(result.transfer_bytes, transfer)?;
         }
@@ -820,9 +749,7 @@ impl PrefixIndex {
         digest: Option<CompatibilityDigest>,
     ) -> Result<()> {
         if descriptors.is_empty() {
-            return Err(Error::InvalidArgument(
-                "prefix index has no required components",
-            ));
+            return Err(Error::InvalidArgument("prefix index has no required components"));
         }
         for (i, d) in descriptors.iter().enumerate() {
             let invalid = match d.kind {
@@ -840,9 +767,7 @@ impl PrefixIndex {
                 }
             };
             if invalid {
-                return Err(Error::InvalidArgument(
-                    "invalid prefix index component geometry",
-                ));
+                return Err(Error::InvalidArgument("invalid prefix index component geometry"));
             }
             if descriptors[..i].iter().any(|other| other.id == d.id) {
                 return Err(Error::InvalidArgument("duplicate prefix index component"));
@@ -860,9 +785,7 @@ impl PrefixIndex {
             if let (Some(old), Some(new)) = (existing.digest, digest)
                 && old != new
             {
-                return Err(Error::InvalidArgument(
-                    "persistent compatibility digest changed",
-                ));
+                return Err(Error::InvalidArgument("persistent compatibility digest changed"));
             }
             if digest.is_some() {
                 existing.digest = digest;
@@ -873,10 +796,7 @@ impl PrefixIndex {
             std::mem::size_of::<(Identity, usize)>() + std::mem::size_of::<Tree>(),
             add(
                 identity.capacity(),
-                bytes(
-                    descriptors.len() as u64,
-                    std::mem::size_of::<ComponentDescriptor>(),
-                )?,
+                bytes(descriptors.len() as u64, std::mem::size_of::<ComponentDescriptor>())?,
             )?,
         )?;
         let mut reservation = self.ledger.reserve(ResourceCategory::Metadata, size)?;
@@ -887,13 +807,7 @@ impl PrefixIndex {
         let root = self.make_node(&[], None)?;
         let metadata = reservation.convert()?;
         let root = self.insert_node(root);
-        self.trees.push(Tree {
-            descriptors,
-            digest,
-            root,
-            bytes: size,
-            _metadata: metadata,
-        });
+        self.trees.push(Tree { descriptors, digest, root, bytes: size, _metadata: metadata });
         self.identities.insert(identity, self.trees.len() - 1);
         Ok(())
     }
@@ -926,10 +840,7 @@ impl PrefixIndex {
         };
         record.bytes = Self::record_bytes(&record)?;
         record._metadata = charge(&self.ledger, record.bytes)?;
-        let tokens = record
-            .checkpoint
-            .clone()
-            .ok_or(Error::Logic("checkpoint record"))?;
+        let tokens = record.checkpoint.clone().ok_or(Error::Logic("checkpoint record"))?;
         self.publish(tree, tokens.tokens(), record)
     }
 
@@ -965,9 +876,7 @@ impl PrefixIndex {
             || !Self::durable_coherent(&self.trees[tree], &durable)
             || !description_pin(&durable).is_active()
         {
-            return Err(Error::InvalidArgument(
-                "invalid durable checkpoint description",
-            ));
+            return Err(Error::InvalidArgument("invalid durable checkpoint description"));
         }
         let availability = self.durable_availability(&self.trees[tree], None)?;
         let mut record = Record {
@@ -999,9 +908,7 @@ impl PrefixIndex {
             || !Self::durable_coherent(tree, &durable)
             || !description_pin(&durable).is_active()
         {
-            return Err(Error::InvalidArgument(
-                "invalid durable checkpoint attachment",
-            ));
+            return Err(Error::InvalidArgument("invalid durable checkpoint attachment"));
         }
         let manifest = durable.manifest();
         if let Some(checkpoint) = &record.checkpoint {
@@ -1011,19 +918,13 @@ impl PrefixIndex {
                 || checkpoint.tokens() != &manifest.tokens[..]
                 || checkpoint.components().len() != manifest.components.len()
             {
-                return Err(Error::InvalidArgument(
-                    "durable checkpoint identity mismatch",
-                ));
+                return Err(Error::InvalidArgument("durable checkpoint identity mismatch"));
             }
             for component in checkpoint.components() {
-                let other = manifest
-                    .components
-                    .iter()
-                    .find(|c| same(&component.descriptor, &c.descriptor));
+                let other =
+                    manifest.components.iter().find(|c| same(&component.descriptor, &c.descriptor));
                 if other.is_none_or(|other| other.position != component.position) {
-                    return Err(Error::InvalidArgument(
-                        "durable component position mismatch",
-                    ));
+                    return Err(Error::InvalidArgument("durable component position mismatch"));
                 }
             }
         } else if record.durable.as_ref().is_none_or(|old| {
@@ -1031,9 +932,7 @@ impl PrefixIndex {
                 || !old.same_store(&durable)
                 || old.manifest().checkpoint != manifest.checkpoint
         }) {
-            return Err(Error::InvalidArgument(
-                "durable publication identity mismatch",
-            ));
+            return Err(Error::InvalidArgument("durable publication identity mismatch"));
         }
         let admitted = self.durable_availability(tree, record.availability.as_deref())?;
         let record = self.record_mut(id)?;
@@ -1061,8 +960,7 @@ impl PrefixIndex {
 
     /// True only while a complete published copy can still be pinned.
     pub fn is_durable(&self, id: IndexEntryId) -> bool {
-        self.record(id)
-            .is_ok_and(|record| self.record_durable(record))
+        self.record(id).is_ok_and(|record| self.record_durable(record))
     }
 
     /// Visits the usable generated frontiers of `compatibility` that carry
@@ -1142,9 +1040,7 @@ impl PrefixIndex {
     ) -> Result<()> {
         let record = self.record(id)?;
         if record.live.is_some() {
-            return Err(Error::InvalidArgument(
-                "live frontier has no checkpoint availability",
-            ));
+            return Err(Error::InvalidArgument("live frontier has no checkpoint availability"));
         }
         validate_availability(&availability, &self.trees[record.tree].descriptors)?;
         let availability = self.availability(availability)?;
@@ -1156,10 +1052,8 @@ impl PrefixIndex {
     /// it after the owner changes its generation.
     pub fn set_live_available(&mut self, id: IndexEntryId, available: bool) -> Result<()> {
         let record = self.record_mut(id)?;
-        let live = record
-            .live
-            .as_mut()
-            .ok_or(Error::InvalidArgument("entry is not a live frontier"))?;
+        let live =
+            record.live.as_mut().ok_or(Error::InvalidArgument("entry is not a live frontier"))?;
         live.available = available;
         Ok(())
     }
@@ -1249,13 +1143,7 @@ impl PrefixIndex {
             } else {
                 c.durable.as_ref().map_or(0, |d| d.manifest().checkpoint.0)
             };
-            (
-                Rows::MAX - c.boundary,
-                kind,
-                id,
-                c.live.map_or(0, |live| live.generation),
-                c.entry.0,
-            )
+            (Rows::MAX - c.boundary, kind, id, c.live.map_or(0, |live| live.generation), c.entry.0)
         });
         result.candidates = candidates;
         let Some(selected) = result.candidates.first().cloned() else {
@@ -1355,12 +1243,8 @@ impl PrefixIndex {
             common: Rows,
             diverged: bool,
         }
-        let mut pending = vec![Pending {
-            node: self.trees[tree].root,
-            depth: 0,
-            common: 0,
-            diverged: false,
-        }];
+        let mut pending =
+            vec![Pending { node: self.trees[tree].root, depth: 0, common: 0, diverged: false }];
         while let Some(current) = pending.pop() {
             let node = self.node(current.node);
             for r in node.records.values() {

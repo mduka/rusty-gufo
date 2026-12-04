@@ -63,26 +63,11 @@ impl Projector {
             c: Layout::new(m, batch, m),
             batch: None,
         };
-        if self
-            .lt
-            .matmul(stream, &shape, weight, input, output.reborrow(), &AsrRank)?
+        if self.lt.matmul(stream, &shape, weight, input, output.reborrow(), &AsrRank)?
             == Launch::Launched
         {
             return Ok(());
         }
-        self.blas.gemm(
-            stream,
-            Op::T,
-            Op::N,
-            m,
-            batch,
-            k,
-            weight,
-            k,
-            input,
-            k,
-            output,
-            m,
-        )
+        self.blas.gemm(stream, Op::T, Op::N, m, batch, k, weight, k, input, k, output, m)
     }
 }

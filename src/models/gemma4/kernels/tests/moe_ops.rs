@@ -47,19 +47,10 @@ fn groups_spec(experts: usize, slots: usize) -> IndexSpec {
 
 /// The group table of `ids` (expert_groups).
 fn device_groups(s: &Stream, ids: &DeviceIndices, slots: usize, experts: usize) -> DeviceIndices {
-    let mut groups = index_out(
-        s,
-        sizes::expert_group_table_len(experts),
-        groups_spec(experts, slots),
-    );
+    let mut groups =
+        index_out(s, sizes::expert_group_table_len(experts), groups_spec(experts, slots));
     ok(
-        k::expert_groups(
-            s,
-            ids.slice(0..slots),
-            groups.view_mut(),
-            slots as u32,
-            experts as u32,
-        ),
+        k::expert_groups(s, ids.slice(0..slots), groups.view_mut(), slots as u32, experts as u32),
         "expert_groups",
     );
     groups
@@ -126,11 +117,8 @@ fn route_grouped(
     let mut logits = zeros::<f32>(s, rows * EXPERTS);
     let mut ids = index_out(s, slots, ids_spec(EXPERTS));
     let mut weights = zeros::<f32>(s, slots);
-    let mut groups = index_out(
-        s,
-        sizes::expert_group_table_len(EXPERTS),
-        groups_spec(EXPERTS, slots),
-    );
+    let mut groups =
+        index_out(s, sizes::expert_group_table_len(EXPERTS), groups_spec(EXPERTS, slots));
     ok(
         k::moe_route_grouped(
             s,
@@ -152,10 +140,7 @@ fn route_grouped(
     );
     assert_eq!(
         groups.derived(),
-        Some(
-            ids.slice(0..slots)
-                .derivation((slots * 1024 + EXPERTS) as u64)
-        ),
+        Some(ids.slice(0..slots).derivation((slots * 1024 + EXPERTS) as u64)),
         "the group table records other IDs than routed_gemv requires"
     );
     assert_eq!(down(s, sync, 1), [0], "the routing counter stays set");
@@ -176,16 +161,8 @@ fn routing() {
     let mut rng = Rng(26);
     const ROWS: usize = 16;
     let router = rng.normals(EXPERTS * HIDDEN, 0.05);
-    let scale: Vec<f32> = rng
-        .normals(HIDDEN, 1.0)
-        .into_iter()
-        .map(|v| 30.0 + v)
-        .collect();
-    let expert_scale: Vec<f32> = rng
-        .normals(EXPERTS, 0.01)
-        .into_iter()
-        .map(|v| v + 1.0)
-        .collect();
+    let scale: Vec<f32> = rng.normals(HIDDEN, 1.0).into_iter().map(|v| 30.0 + v).collect();
+    let expert_scale: Vec<f32> = rng.normals(EXPERTS, 0.01).into_iter().map(|v| v + 1.0).collect();
     let x = rng.normals(ROWS * HIDDEN, 3.0);
     let mut d_router = up(&s, &router);
     let d_scale = up(&s, &scale);
@@ -220,28 +197,17 @@ fn routing() {
             .collect();
         for e in 0..EXPERTS {
             let got = f64::from(all.logits[r * EXPERTS + e]);
-            assert!(
-                (got - logits[e]).abs() < 1e-4 * (1.0 + logits[e].abs()),
-                "router logit error"
-            );
+            assert!((got - logits[e]).abs() < 1e-4 * (1.0 + logits[e].abs()), "router logit error");
         }
         let mut order: Vec<usize> = (0..EXPERTS).collect();
         order.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
-        let total: f64 = (0..USED)
-            .map(|j| (logits[order[j]] - logits[order[0]]).exp())
-            .sum();
+        let total: f64 = (0..USED).map(|j| (logits[order[j]] - logits[order[0]]).exp()).sum();
         for j in 0..USED {
             let slot = r * USED + j;
-            assert_eq!(
-                all.ids[slot] as usize, order[j],
-                "top-k expert differs from the reference"
-            );
+            assert_eq!(all.ids[slot] as usize, order[j], "top-k expert differs from the reference");
             let want = (logits[order[j]] - logits[order[0]]).exp() / total
                 * f64::from(expert_scale[order[j]]);
-            assert!(
-                (f64::from(all.weights[slot]) - want).abs() < 1e-5,
-                "mixture weight error"
-            );
+            assert!((f64::from(all.weights[slot]) - want).abs() < 1e-5, "mixture weight error");
         }
     }
     // Group table: every selected expert once, ascending, slots ascending.
@@ -264,13 +230,7 @@ fn routing() {
 
     // Batch invariance: each row routed alone gives identical bits.
     for r in (0..ROWS).step_by(5) {
-        let one = route(
-            &s,
-            d_x.slice(r * HIDDEN..(r + 1) * HIDDEN),
-            &d_router,
-            &d_es,
-            1,
-        );
+        let one = route(&s, d_x.slice(r * HIDDEN..(r + 1) * HIDDEN), &d_router, &d_es, 1);
         assert!(
             same_bits(&one.logits, &all.logits[r * EXPERTS..(r + 1) * EXPERTS])
                 && same_bits(&one.weights, &all.weights[r * USED..(r + 1) * USED])
@@ -283,14 +243,7 @@ fn routing() {
     let mut sync = zeros::<u32>(&s, 1);
     for rows in [ROWS, 1, 3, ROWS] {
         let three = route(&s, d_x.slice(0..rows * HIDDEN), &d_router, &d_es, rows);
-        let one = route_grouped(
-            &s,
-            d_x.slice(0..rows * HIDDEN),
-            &d_router,
-            &d_es,
-            &mut sync,
-            rows,
-        );
+        let one = route_grouped(&s, d_x.slice(0..rows * HIDDEN), &d_router, &d_es, &mut sync, rows);
         assert!(
             same_bits(&one.logits, &three.logits)
                 && same_bits(&one.weights, &three.weights)
@@ -339,21 +292,12 @@ fn routing() {
     );
     let w = down(&s, &weights, ROWS * USED);
     for i in 0..w.len() {
-        assert!(
-            (w[i] - all.weights[i]).abs() < 1e-5,
-            "raw-logit mixture weights"
-        );
+        assert!((w[i] - all.weights[i]).abs() < 1e-5, "raw-logit mixture weights");
     }
     // Expert counts derive from the IDs.
     let mut counts = index_out(&s, EXPERTS, IndexSpec::below((ROWS * USED + 1) as u32));
     ok(
-        k::expert_counts(
-            &s,
-            ids.view(),
-            counts.view_mut(),
-            (ROWS * USED) as u32,
-            EXPERTS as u32,
-        ),
+        k::expert_counts(&s, ids.view(), counts.view_mut(), (ROWS * USED) as u32, EXPERTS as u32),
         "expert_counts",
     );
     let counts = down_indices(&s, &counts, EXPERTS);
@@ -390,11 +334,8 @@ fn routing_nan_rows() {
                 raw[2 * experts + e] = f32::NAN;
             }
         }
-        let expert_scale: Vec<f32> = rng
-            .normals(experts, 0.01)
-            .into_iter()
-            .map(|v| v + 1.0)
-            .collect();
+        let expert_scale: Vec<f32> =
+            rng.normals(experts, 0.01).into_iter().map(|v| v + 1.0).collect();
         let d_es = up(&s, &expert_scale);
         let mut d_raw = up(&s, &raw);
         let mut ids = index_out(&s, ROWS * USED, ids_spec(experts));
@@ -430,20 +371,16 @@ fn routing_nan_rows() {
             order.truncate(USED);
             let finite = order.len();
             order.resize(USED, 0);
-            let ids_r: Vec<usize> = got[r * USED..(r + 1) * USED]
-                .iter()
-                .map(|&id| id as usize)
-                .collect();
+            let ids_r: Vec<usize> =
+                got[r * USED..(r + 1) * USED].iter().map(|&id| id as usize).collect();
             assert_eq!(ids_r, order, "{experts} experts, row {r}: experts");
             if finite == 0 {
                 continue;
             }
             // The kernel scales the raw products as it loads them by the
             // row's rms(x) / sqrt(hidden); the buffer keeps them raw.
-            let ss: f64 = x[r * HID..(r + 1) * HID]
-                .iter()
-                .map(|&v| f64::from(v) * f64::from(v))
-                .sum();
+            let ss: f64 =
+                x[r * HID..(r + 1) * HID].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
             let hid = HID as f64;
             let row_scale = 1.0 / (ss / hid + f64::from(EPS)).sqrt() / hid.sqrt();
             let logit = |e: usize| f64::from(row[e]) * row_scale;
@@ -483,11 +420,7 @@ fn routing_nan_rows() {
     // The decode form: a row of NaN activations (every logit NaN) routes to
     // expert 0 in one launch as in three, with a group table in range.
     let router = rng.normals(EXPERTS * HIDDEN, 0.05);
-    let expert_scale: Vec<f32> = rng
-        .normals(EXPERTS, 0.01)
-        .into_iter()
-        .map(|v| v + 1.0)
-        .collect();
+    let expert_scale: Vec<f32> = rng.normals(EXPERTS, 0.01).into_iter().map(|v| v + 1.0).collect();
     let mut x = rng.normals(ROWS * HIDDEN, 3.0);
     x[HIDDEN..2 * HIDDEN].fill(f32::NAN);
     let d_router = up(&s, &router);
@@ -496,23 +429,13 @@ fn routing_nan_rows() {
     let mut sync = zeros::<u32>(&s, 1);
     let three = route(&s, d_x.as_slice(), &d_router, &d_es, ROWS);
     let one = route_grouped(&s, d_x.as_slice(), &d_router, &d_es, &mut sync, ROWS);
-    assert_eq!(
-        three.ids[USED..2 * USED],
-        [0; USED],
-        "the NaN row's experts"
-    );
+    assert_eq!(three.ids[USED..2 * USED], [0; USED], "the NaN row's experts");
     assert!(
         one.ids == three.ids && one.groups == three.groups,
         "one-launch routing of a NaN row differs from three launches"
     );
     for r in [0, 2, 3] {
-        let alone = route(
-            &s,
-            d_x.slice(r * HIDDEN..(r + 1) * HIDDEN),
-            &d_router,
-            &d_es,
-            1,
-        );
+        let alone = route(&s, d_x.slice(r * HIDDEN..(r + 1) * HIDDEN), &d_router, &d_es, 1);
         assert!(
             alone.ids == three.ids[r * USED..(r + 1) * USED]
                 && same_bits(&alone.weights, &three.weights[r * USED..(r + 1) * USED]),
@@ -538,11 +461,7 @@ fn check_projection(f: &Format, m: usize, kk: usize, row_div: usize, rng: &mut R
     for r in 0..ROWS {
         let mut row: Vec<u32> = Vec::new();
         while row.len() < USED {
-            let e = if r % 3 == 0 {
-                rng.below(24)
-            } else {
-                rng.below(24) * 5
-            };
+            let e = if r % 3 == 0 { rng.below(24) } else { rng.below(24) * 5 };
             if !row.contains(&e) {
                 row.push(e);
             }
@@ -559,21 +478,14 @@ fn check_projection(f: &Format, m: usize, kk: usize, row_div: usize, rng: &mut R
 
     let run = |first_row: usize, rows: usize, single: bool, geglu: bool| -> Vec<f32> {
         let slots = rows * USED;
-        let sub = indices_with(
-            &s,
-            &ids[first_row * USED..(first_row + rows) * USED],
-            ids_spec(experts),
-        );
+        let sub =
+            indices_with(&s, &ids[first_row * USED..(first_row + rows) * USED], ids_spec(experts));
         let groups = device_groups(&s, &sub, slots, experts);
         let width = out_width(geglu);
         let mut dy = filled::<f32>(&s, slots * width, 0xFF);
         let x0 = first_row * USED / row_div * kk;
         let xin = dx.slice(x0..x0 + slots.div_ceil(row_div) * kk);
-        let launch = if geglu {
-            k::routed_gemv_geglu
-        } else {
-            k::routed_gemv
-        };
+        let launch = if geglu { k::routed_gemv_geglu } else { k::routed_gemv };
         ok(
             launch(
                 &s,
@@ -603,9 +515,7 @@ fn check_projection(f: &Format, m: usize, kk: usize, row_div: usize, rng: &mut R
         kk,
         |slot| x[slot / row_div * kk..(slot / row_div + 1) * kk].to_vec(),
         |slot, o| all[slot * m + o],
-        (0..ROWS * USED)
-            .step_by(7)
-            .map(|slot| (slot, ids[slot] as usize * m)),
+        (0..ROWS * USED).step_by(7).map(|slot| (slot, ids[slot] as usize * m)),
         (0..m).step_by((m / 61).max(1)),
     );
     assert!(worst < 2e-6, "{name}: error {worst}");
@@ -721,9 +631,7 @@ fn feed_forward_residual() {
     };
     let mut worst = 0f64;
     for r in 0..ROWS {
-        let d: Vec<f64> = (0..HIDDEN)
-            .map(|i| f64::from(dense[r * HIDDEN + i]))
-            .collect();
+        let d: Vec<f64> = (0..HIDDEN).map(|i| f64::from(dense[r * HIDDEN + i])).collect();
         let mix: Vec<f64> = (0..HIDDEN)
             .map(|i| {
                 (0..USED)
@@ -782,27 +690,13 @@ fn prefill_routing(
     let d_ids = indices_with(s, ids, ids_spec(experts));
     let mut counts = index_out(s, experts, IndexSpec::below((slots + 1) as u32));
     ok(
-        k::expert_counts(
-            s,
-            d_ids.view(),
-            counts.view_mut(),
-            slots as u32,
-            experts as u32,
-        ),
+        k::expert_counts(s, d_ids.view(), counts.view_mut(), slots as u32, experts as u32),
         "expert_counts",
     );
     let compact = sizes::routed_compact_rows(slots, experts);
-    let mut bounds = index_out(
-        s,
-        experts + 1,
-        IndexSpec::below((compact + 1) as u32).signed(),
-    );
+    let mut bounds = index_out(s, experts + 1, IndexSpec::below((compact + 1) as u32).signed());
     let mut cursors = zeros::<i32>(s, experts);
-    let mut rows_token = index_out(
-        s,
-        compact,
-        IndexSpec::below(tokens as u32).signed().padded(),
-    );
+    let mut rows_token = index_out(s, compact, IndexSpec::below(tokens as u32).signed().padded());
     let mut rows_slot = index_out(s, compact, IndexSpec::below(slots as u32).signed().padded());
     ok(
         k::routed_compact(
@@ -977,13 +871,7 @@ fn check_routed_prefill(f: &Format, m: usize, kk: usize, gate_up: bool, rng: &mu
             k::pack_prefill_weights_compact_112
         };
         ok(
-            pack(
-                &s,
-                quant(&dw, f.ty),
-                packed.as_mut_slice(),
-                rows as u32,
-                kk as u32,
-            ),
+            pack(&s, quant(&dw, f.ty), packed.as_mut_slice(), rows as u32, kk as u32),
             "pack compact",
         );
         let mut want = zeros::<F16>(&s, slots * m / 2);
@@ -1017,10 +905,7 @@ fn check_routed_prefill(f: &Format, m: usize, kk: usize, gate_up: bool, rng: &mu
             "compact routed GeGLU",
         );
         assert!(
-            same_halves(
-                &down(&s, &want, slots * m / 2),
-                &down(&s, &halfo, slots * m / 2)
-            ),
+            same_halves(&down(&s, &want, slots * m / 2), &down(&s, &halfo, slots * m / 2)),
             "{}: compact routed GeGLU differs",
             f.name
         );
@@ -1097,18 +982,12 @@ fn check_routed_prefill(f: &Format, m: usize, kk: usize, gate_up: bool, rng: &mu
         );
         geglu(quant(&dw, f.ty), &mut fused);
         assert!(
-            same_halves(
-                &down(&s, &want, slots * width),
-                &down(&s, &fused, slots * width)
-            ),
+            same_halves(&down(&s, &want, slots * width), &down(&s, &fused, slots * width)),
             "{}: fused GeGLU differs from the separate pass",
             f.name
         );
     }
-    if !matches!(
-        f.ty,
-        GgmlType::Q6K | GgmlType::F16 | GgmlType::Q4_0 | GgmlType::Q5_0
-    ) {
+    if !matches!(f.ty, GgmlType::Q6K | GgmlType::F16 | GgmlType::Q4_0 | GgmlType::Q5_0) {
         // RoutedF16Gemm's widest tile per format: 48 rows (K-quants), 64
         // (Q5_1, Q8_0).
         let mut flash = zeros::<f32>(&s, slots * m);
@@ -1148,9 +1027,7 @@ fn check_routed_prefill(f: &Format, m: usize, kk: usize, gate_up: bool, rng: &mu
         kk,
         |slot| xh_f32[slot / USED * kk..(slot / USED + 1) * kk].to_vec(),
         |slot, o| got[slot * m + o],
-        (0..slots)
-            .step_by(13)
-            .map(|slot| (slot, ids[slot] as usize * m)),
+        (0..slots).step_by(13).map(|slot| (slot, ids[slot] as usize * m)),
         (0..m).step_by(37),
     );
     println!("routed prefill {}: error {worst}", f.name);
@@ -1182,10 +1059,7 @@ fn check_copies(
     kk: usize,
 ) {
     let compare = |out: &DeviceBuffer<f32>, out_half: &DeviceBuffer<F16>, what: &str| {
-        assert!(
-            same_bits(&down(s, out, rows * m), want),
-            "{what}: differs from the dense GEMM"
-        );
+        assert!(same_bits(&down(s, out, rows * m), want), "{what}: differs from the dense GEMM");
         assert!(
             same_halves(&down(s, out_half, rows * m / 2), want_half),
             "{what}: GeGLU differs from the dense GEMM"
@@ -1326,10 +1200,8 @@ fn check_copies(
         compare(&out, &out_half, &format!("{name} decoded"));
     }
     // The grouped layout (MTP targets), as WmmaGemvSupports admits it.
-    let grouped = matches!(
-        f.ty,
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4_0
-    ) || (f.ty == GgmlType::Q8_0 && m >= 2048 && kk >= 4096);
+    let grouped = matches!(f.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4_0)
+        || (f.ty == GgmlType::Q8_0 && m >= 2048 && kk >= 4096);
     if grouped && kk.is_multiple_of(256) {
         let mut dg = zeros::<u8>(s, m * f.row_bytes(kk));
         let group = match f.ty {
@@ -1338,10 +1210,7 @@ fn check_copies(
             GgmlType::Q6K => k::group_weights_210,
             _ => k::group_weights_272,
         };
-        ok(
-            group(s, quant(dw, f.ty), dg.as_mut_slice(), m as u32, kk as u32),
-            "group",
-        );
+        ok(group(s, quant(dw, f.ty), dg.as_mut_slice(), m as u32, kk as u32), "group");
         let mut out = zeros::<f32>(s, rows * m);
         let mut out_half = zeros::<F16>(s, rows * m / 2);
         ok(
@@ -1468,11 +1337,7 @@ fn check_dense_prefill(f: &Format, m: usize, kk: usize, rng: &mut Rng) {
         );
         let a = down(&s, &routed, rows * m);
         let b = down(&s, &dense, rows * m);
-        assert!(
-            same_bits(&a, &b),
-            "{}: dense prefill differs from routed at {rows} rows",
-            f.name
-        );
+        assert!(same_bits(&a, &b), "{}: dense prefill differs from routed at {rows} rows", f.name);
         let ah = down(&s, &routed_half, rows * m / 2);
         let bh = down(&s, &dense_half, rows * m / 2);
         assert!(
@@ -1552,13 +1417,7 @@ fn check_dense_blockwise(f: &Format, m: usize, kk: usize, rng: &mut Rng) {
         let gu = up(&s, &rounded);
         let mut want = zeros::<F16>(&s, rows * width);
         ok(
-            k::geglu_packed_half(
-                &s,
-                gu.as_slice(),
-                want.as_mut_slice(),
-                rows as u32,
-                width as u32,
-            ),
+            k::geglu_packed_half(&s, gu.as_slice(), want.as_mut_slice(), rows as u32, width as u32),
             "geglu_packed_half",
         );
         let b = down(&s, &fused, rows * width);

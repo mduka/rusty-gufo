@@ -88,11 +88,7 @@ impl Relation {
     pub fn parse(text: &str) -> Result<Self, String> {
         for op in ["<=", ">=", "==", "!=", "<", ">"] {
             if let Some((lhs, rhs)) = text.split_once(op) {
-                return Ok(Self {
-                    lhs: Expr::parse(lhs)?,
-                    op,
-                    rhs: Expr::parse(rhs)?,
-                });
+                return Ok(Self { lhs: Expr::parse(lhs)?, op, rhs: Expr::parse(rhs)? });
             }
         }
         Err(format!("`{text}` is not a relation (<=, <, >=, >, ==, !=)"))
@@ -117,12 +113,7 @@ impl Relation {
 
     /// Rust `bool` expression; `?` reports overflow against `label`.
     pub fn rust(&self, label: &str) -> String {
-        format!(
-            "{} {} {}",
-            self.lhs.rust(label),
-            self.op,
-            self.rhs.rust(label)
-        )
+        format!("{} {} {}", self.lhs.rust(label), self.op, self.rhs.rust(label))
     }
 }
 
@@ -144,10 +135,7 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
             tokens.push(Token::Int(value));
         } else if c.is_ascii_alphabetic() || c == '_' {
             let mut name = String::new();
-            while let Some(&c) = chars
-                .peek()
-                .filter(|c| c.is_ascii_alphanumeric() || **c == '_')
-            {
+            while let Some(&c) = chars.peek().filter(|c| c.is_ascii_alphanumeric() || **c == '_') {
                 name.push(c);
                 chars.next();
             }
@@ -228,10 +216,7 @@ mod tests {
         let relation = Relation::parse("a + b <= 13").unwrap();
         assert_eq!(relation.op, "<=");
         assert_eq!(relation.eval(&values), Some(true));
-        assert_eq!(
-            Relation::parse("a % b != 1").unwrap().eval(&values),
-            Some(false)
-        );
+        assert_eq!(Relation::parse("a % b != 1").unwrap().eval(&values), Some(false));
         assert_eq!(Relation::parse("b < a").unwrap().rust("f"), "x_b < x_a");
         assert!(Relation::parse("a + b").is_err());
         assert!(Relation::parse("a <= ").is_err());

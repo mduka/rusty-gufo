@@ -83,11 +83,8 @@ fn load_vision(options: &PromptOptions, model: &Model) -> Result<Option<VisionEn
     }
     let explicit = (!options.vision_model_path.is_empty())
         .then(|| Path::new(options.vision_model_path.as_str()));
-    match VisionEncoder::open(
-        Path::new(&options.model_path),
-        explicit,
-        model.config().hidden_size,
-    )? {
+    match VisionEncoder::open(Path::new(&options.model_path), explicit, model.config().hidden_size)?
+    {
         Some(encoder) => Ok(Some(encoder)),
         None => Err("image input requires a matching --mmproj BF16 sidecar".into()),
     }
@@ -127,11 +124,7 @@ fn render_prompt(
             identity: image.prefix_identity,
         })
         .collect();
-    Ok(Prompt {
-        tokens: prepared.tokens.clone(),
-        spans,
-        vision: Some(prepared),
-    })
+    Ok(Prompt { tokens: prepared.tokens.clone(), spans, vision: Some(prepared) })
 }
 
 /// Generates one reply after `input` (`Generate`); `reply` receives the
@@ -168,9 +161,7 @@ fn generate(
             .and_then(|prompt| prompt.images.get(index))
             .ok_or("Gemma 4 image index outside the prompt")?;
         let embedding = encoder.encode(&image.pixels)?;
-        embeddings
-            .borrow_mut()
-            .insert(index, Arc::clone(&embedding));
+        embeddings.borrow_mut().insert(index, Arc::clone(&embedding));
         Ok(embedding)
     };
     session
@@ -223,11 +214,8 @@ fn generate(
         );
         if model.has_mtp() {
             let stats = session.statistics();
-            let acceptance = if stats.drafted != 0 {
-                stats.accepted as f64 / stats.drafted as f64
-            } else {
-                0.0
-            };
+            let acceptance =
+                if stats.drafted != 0 { stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
             println!(
                 "[Speculative]: cycles={} drafted={} accepted={} acceptance={} \
                  lookup_proposed={} lookup_accepted={} siblings={} siblings_accepted={}",
@@ -248,17 +236,13 @@ fn generate(
 /// `RunGemma4Prompt`.
 fn run_once(options: &PromptOptions, load_start: Instant) -> Result<(), String> {
     let model = load_model(options, load_start)?;
-    let mut session = model
-        .create_session(CLI_CONTEXT)
-        .map_err(|e| format!("session creation failed: {e}"))?;
+    let mut session =
+        model.create_session(CLI_CONTEXT).map_err(|e| format!("session creation failed: {e}"))?;
     let encoder = load_vision(options, &model)?;
     let prompt = if options.use_chat_template {
         let mut messages = Vec::new();
         if !options.system_prompt.is_empty() {
-            messages.push(ChatMessage::new(
-                ChatRole::System,
-                options.system_prompt.clone(),
-            ));
+            messages.push(ChatMessage::new(ChatRole::System, options.system_prompt.clone()));
         }
         let mut user = ChatMessage::new(ChatRole::User, options.prompt_text.clone());
         attach_images(options, &mut user)?;
@@ -274,21 +258,12 @@ fn run_once(options: &PromptOptions, load_start: Instant) -> Result<(), String> 
         return Err("--image requires chat framing".into());
     } else {
         Prompt {
-            tokens: model
-                .tokenizer()
-                .encode(options.prompt_text.as_bytes(), true, true),
+            tokens: model.tokenizer().encode(options.prompt_text.as_bytes(), true, true),
             spans: Vec::new(),
             vision: None,
         }
     };
-    generate(
-        options,
-        &model,
-        &mut session,
-        encoder.as_ref(),
-        &prompt,
-        None,
-    )
+    generate(options, &model, &mut session, encoder.as_ref(), &prompt, None)
 }
 
 /// `RunGemma4Chat`: the conversation is re-rendered every turn.
@@ -297,18 +272,14 @@ fn run_interactive(options: &PromptOptions, load_start: Instant) -> Result<(), S
         return Err("interactive chat requires chat framing; use prompt --raw for raw text".into());
     }
     let model = load_model(options, load_start)?;
-    let mut session = model
-        .create_session(CLI_CONTEXT)
-        .map_err(|e| format!("session creation failed: {e}"))?;
+    let mut session =
+        model.create_session(CLI_CONTEXT).map_err(|e| format!("session creation failed: {e}"))?;
     let encoder = load_vision(options, &model)?;
     let chat_options = resolve_chat_options(&reasoning(options));
     let budget = image_tokens(options.image_tokens)?;
     let mut history = Vec::new();
     if !options.system_prompt.is_empty() {
-        history.push(ChatMessage::new(
-            ChatRole::System,
-            options.system_prompt.clone(),
-        ));
+        history.push(ChatMessage::new(ChatRole::System, options.system_prompt.clone()));
     }
     println!("=== Gufo Interactive Chat (Gemma 4) ===\nType 'exit' or Ctrl+D to quit.\n");
     let stdin = std::io::stdin();
@@ -333,10 +304,7 @@ fn run_interactive(options: &PromptOptions, load_start: Instant) -> Result<(), S
         }
         let mut user = ChatMessage::new(ChatRole::User, text);
         // The images open the first user turn.
-        if !history
-            .iter()
-            .any(|m: &ChatMessage| m.role == ChatRole::User)
-        {
+        if !history.iter().any(|m: &ChatMessage| m.role == ChatRole::User) {
             attach_images(options, &mut user)?;
         }
         history.push(user);
@@ -344,14 +312,7 @@ fn run_interactive(options: &PromptOptions, load_start: Instant) -> Result<(), S
         print!("<<< Assistant: ");
         let _ = std::io::stdout().flush();
         let mut reply = Vec::new();
-        generate(
-            options,
-            &model,
-            &mut session,
-            encoder.as_ref(),
-            &prompt,
-            Some(&mut reply),
-        )?;
+        generate(options, &model, &mut session, encoder.as_ref(), &prompt, Some(&mut reply))?;
         // The template drops thinking channels from model history itself.
         history.push(ChatMessage::new(
             ChatRole::Assistant,
@@ -387,11 +348,7 @@ mod tests {
     use super::*;
 
     fn options(args: &[&str]) -> PromptOptions {
-        PromptOptions {
-            speculative_backend: String::new(),
-            ..PromptOptions::default()
-        }
-        .with(args)
+        PromptOptions { speculative_backend: String::new(), ..PromptOptions::default() }.with(args)
     }
 
     impl PromptOptions {

@@ -17,11 +17,8 @@ pub(crate) const CHECKPOINTS: usize = 64;
 /// The manifest of a package path: `<dir>/model.json`, or the path itself
 /// when it names a model.json.
 pub(crate) fn manifest_path(model_root: &Path) -> Option<PathBuf> {
-    let path = if model_root.is_dir() {
-        model_root.join("model.json")
-    } else {
-        model_root.to_path_buf()
-    };
+    let path =
+        if model_root.is_dir() { model_root.join("model.json") } else { model_root.to_path_buf() };
     (path.file_name().is_some_and(|name| name == "model.json") && path.is_file()).then_some(path)
 }
 
@@ -34,10 +31,7 @@ pub fn probe(model_root: &Path) -> bool {
     if std::fs::metadata(&manifest).map_or(true, |m| m.len() > 4 << 20) {
         return false;
     }
-    let Some(card) = std::fs::read(&manifest)
-        .ok()
-        .and_then(|text| json::parse(&text).ok())
-    else {
+    let Some(card) = std::fs::read(&manifest).ok().and_then(|text| json::parse(&text).ok()) else {
         return false;
     };
     let Some(services) = card.find("services").filter(|s| s.is_object()) else {
@@ -136,10 +130,7 @@ pub(crate) struct Releases(Mutex<Vec<u64>>);
 
 impl Releases {
     pub fn push(&self, id: u64) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(id);
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(id);
     }
 
     fn take(&self) -> Vec<u64> {
@@ -174,33 +165,21 @@ impl<E: TextEmbed> LoomModel<E> {
         if let Some(vision) = &options.vision_model_path {
             overrides.insert(
                 "vision".to_owned(),
-                Override {
-                    file: vision.clone(),
-                    option: "--mmproj".into(),
-                },
+                Override { file: vision.clone(), option: "--mmproj".into() },
             );
         }
         if let Some((draft, option)) = &options.draft_model {
             overrides.insert(
                 "draft".to_owned(),
-                Override {
-                    file: draft.clone(),
-                    option: option.clone(),
-                },
+                Override { file: draft.clone(), option: option.clone() },
             );
         }
         // The preset follows the GPU Loom opens by default, as its driver
         // reports it.
         let gpu = match runtime.query_gpu() {
-            Ok(gpu) => Gpu {
-                target: gpu.target,
-                memory_bytes: gpu.memory_bytes,
-            },
+            Ok(gpu) => Gpu { target: gpu.target, memory_bytes: gpu.memory_bytes },
             Err(error) => {
-                warn(&format!(
-                    "cannot read the GPU from the Loom driver ({})",
-                    error.message()
-                ));
+                warn(&format!("cannot read the GPU from the Loom driver ({})", error.message()));
                 Gpu::default()
             }
         };
@@ -329,11 +308,7 @@ fn package_fingerprint(path: &Path, preset: &str) -> String {
     let root = package::package_root(path);
     let mut programs: Vec<PathBuf> = std::fs::read_dir(root.join("program"))
         .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_file())
-                .collect()
+            entries.flatten().map(|entry| entry.path()).filter(|path| path.is_file()).collect()
         })
         .unwrap_or_default();
     programs.sort();
@@ -342,9 +317,5 @@ fn package_fingerprint(path: &Path, preset: &str) -> String {
     for file in std::iter::once(root.join("model.json")).chain(programs) {
         hasher.update(std::fs::read(file).unwrap_or_default());
     }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }

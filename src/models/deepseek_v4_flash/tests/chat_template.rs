@@ -41,15 +41,11 @@ const HF_GOLDENS: &[u8] =
 const ARTIFACT_TEMPLATE: &[u8] = include_bytes!("../reference/artifact_chat_template.jinja");
 
 fn member(value: &json::Value, key: &str) -> String {
-    value
-        .find(key)
-        .map_or(String::new(), |v| v.str().to_owned())
+    value.find(key).map_or(String::new(), |v| v.str().to_owned())
 }
 
 fn flag(value: Option<&json::Value>, key: &str) -> bool {
-    value
-        .and_then(|v| v.find(key))
-        .is_some_and(|v| matches!(v, json::Value::Bool(true)))
+    value.and_then(|v| v.find(key)).is_some_and(|v| matches!(v, json::Value::Bool(true)))
 }
 
 /// The conversation of a fixture case, as `ds4_ref_dump render` builds it.
@@ -93,9 +89,7 @@ fn conversation(case: &json::Value) -> (Vec<ChatMessage>, Vec<ChatTool>, ChatTem
         .map(|t| ChatTool {
             name: member(t, "name"),
             description: member(t, "description"),
-            parameters_json: t
-                .find("parameters")
-                .map_or("{}".to_owned(), |v| v.str().to_owned()),
+            parameters_json: t.find("parameters").map_or("{}".to_owned(), |v| v.str().to_owned()),
             definition_json: member(t, "definition"),
         })
         .collect();
@@ -145,11 +139,7 @@ fn chat_tokens_match_the_cpp_engine() {
         let (messages, tools, options) = conversation(case);
         let tokens = encode_chat(&vocab, &messages, &tools, &options);
         let name = member(case, "name");
-        assert_eq!(
-            tokens.len(),
-            case.member_size("token_count", 0),
-            "{name}: token count"
-        );
+        assert_eq!(tokens.len(), case.member_size("token_count", 0), "{name}: token count");
         assert_eq!(
             common::fnv(&common::token_bytes(&tokens)),
             member(case, "tokens"),
@@ -174,10 +164,7 @@ fn requests_default_to_thinking_at_high_effort() {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `GoldenCase(fixture, "deepseek", name)` of the Hugging Face goldens.
@@ -192,34 +179,20 @@ fn hf_golden(name: &str) -> json::Value {
 }
 
 fn message(role: &str, content: &str) -> ChatMessage {
-    ChatMessage {
-        role: role.into(),
-        content: content.into(),
-        ..ChatMessage::default()
-    }
+    ChatMessage { role: role.into(), content: content.into(), ..ChatMessage::default() }
 }
 
 fn with_reasoning(role: &str, content: &str, reasoning: &str) -> ChatMessage {
-    ChatMessage {
-        reasoning_content: reasoning.into(),
-        ..message(role, content)
-    }
+    ChatMessage { reasoning_content: reasoning.into(), ..message(role, content) }
 }
 
 fn tool_result(content: &str, tool_call_id: &str) -> ChatMessage {
-    ChatMessage {
-        tool_call_id: tool_call_id.into(),
-        ..message("tool", content)
-    }
+    ChatMessage { tool_call_id: tool_call_id.into(), ..message("tool", content) }
 }
 
 /// A string argument, the C++ default.
 fn argument(name: &str, value: &str) -> ToolArgument {
-    ToolArgument {
-        name: name.into(),
-        value: value.into(),
-        is_string: true,
-    }
+    ToolArgument { name: name.into(), value: value.into(), is_string: true }
 }
 
 fn thinking(effort: ReasoningEffort) -> ChatTemplateOptions {
@@ -271,10 +244,7 @@ fn parallel_conversation() -> Vec<ChatMessage> {
     };
     vec![
         message("user", "Read A and B."),
-        ChatMessage {
-            tool_calls: vec![read("A"), read("B")],
-            ..message("assistant", "")
-        },
+        ChatMessage { tool_calls: vec![read("A"), read("B")], ..message("assistant", "") },
         tool_result("Result B", "call_B"),
         message("user", "Compare them."),
         tool_result("Result A", "call_A"),
@@ -291,12 +261,7 @@ struct HfCase {
 
 /// The Hugging Face golden conversations, as `token_goldens.cpp` builds them.
 fn hf_cases() -> Vec<HfCase> {
-    let base = || {
-        vec![
-            message("system", "Be concise."),
-            message("user", "Name one color."),
-        ]
-    };
+    let base = || vec![message("system", "Be concise."), message("user", "Name one color.")];
     let history = || {
         vec![
             message("user", "Name one color."),
@@ -309,46 +274,16 @@ fn hf_cases() -> Vec<HfCase> {
         ..thinking(ReasoningEffort::Low)
     };
     let (weather, weather_tools) = weather_conversation();
-    let case = |name, messages, tools, options| HfCase {
-        name,
-        messages,
-        tools,
-        options,
-    };
+    let case = |name, messages, tools, options| HfCase { name, messages, tools, options };
     vec![
         case("chat", base(), vec![], ChatTemplateOptions::default()),
-        case(
-            "thinking_low",
-            base(),
-            vec![],
-            thinking(ReasoningEffort::Low),
-        ),
-        case(
-            "thinking_high",
-            base(),
-            vec![],
-            thinking(ReasoningEffort::High),
-        ),
-        case(
-            "thinking_max",
-            base(),
-            vec![],
-            thinking(ReasoningEffort::Max),
-        ),
+        case("thinking_low", base(), vec![], thinking(ReasoningEffort::Low)),
+        case("thinking_high", base(), vec![], thinking(ReasoningEffort::High)),
+        case("thinking_max", base(), vec![], thinking(ReasoningEffort::Max)),
         case("history_drop", history(), vec![], preserve(false)),
         case("history_preserve", history(), vec![], preserve(true)),
-        case(
-            "tools",
-            weather,
-            weather_tools,
-            thinking(ReasoningEffort::Low),
-        ),
-        case(
-            "parallel_tools",
-            parallel_conversation(),
-            vec![],
-            ChatTemplateOptions::default(),
-        ),
+        case("tools", weather, weather_tools, thinking(ReasoningEffort::Low)),
+        case("parallel_tools", parallel_conversation(), vec![], ChatTemplateOptions::default()),
     ]
 }
 
@@ -414,10 +349,7 @@ fn historical_thinking_policy() {
     ];
     let mut options = thinking(ReasoningEffort::Low);
     let dropped = render(&messages, &options);
-    assert!(
-        !dropped.contains("Private reasoning."),
-        "DeepSeek drops old thinking by default"
-    );
+    assert!(!dropped.contains("Private reasoning."), "DeepSeek drops old thinking by default");
     assert!(
         dropped.contains("<｜Assistant｜></think>Visible answer."),
         "Dropping thought preserves visible assistant content"
@@ -502,10 +434,7 @@ fn official_dsml_tool_loop() {
             .contains("<｜DSML｜parameter name=\"city\" string=\"true\">Rome</｜DSML｜parameter>"),
         "DeepSeek uses official typed DSML parameters"
     );
-    assert!(
-        !rendered.contains("<｜DS｜"),
-        "Legacy nonstandard DS tool markers are absent"
-    );
+    assert!(!rendered.contains("<｜DS｜"), "Legacy nonstandard DS tool markers are absent");
     assert_eq!(
         sha256(rendered.as_bytes()),
         "cd89794650716ce13bac7ac2392db6a06231ce9927ceb1d712f7c399a0a2fde6",
@@ -557,11 +486,8 @@ fn complete_function_definitions_survive() {
         parameters_json: "{}".into(),
         definition_json: r#"{"name":"emit","strict":true,"parameters":{"type":"object","additionalProperties":false},"vendor":2}"#.into(),
     }];
-    let rendered = render_chat(
-        &[message("user", "Emit.")],
-        &tools,
-        &ChatTemplateOptions::default(),
-    );
+    let rendered =
+        render_chat(&[message("user", "Emit.")], &tools, &ChatTemplateOptions::default());
     assert!(
         rendered.contains(r#"{"name": "emit", "strict": true, "parameters": {"type": "object", "additionalProperties": false}, "vendor": 2}"#),
         "complete function definition survives DeepSeek rendering"
@@ -573,30 +499,12 @@ fn complete_function_definitions_survive() {
 #[test]
 fn rendering_matches_the_hugging_face_goldens() {
     let pinned = [
-        (
-            "chat",
-            "d3953e69808de7acaa73269d1fbd13a930a4ee743b65ec2883b91d206ceb4121",
-        ),
-        (
-            "thinking_low",
-            "302d80db67339dedc8489476bde608f250f13f2b7bb89d6c4467538e057e0dba",
-        ),
-        (
-            "thinking_high",
-            "4e0a1a55cd4c39b593c49f3ec8384e32cde119bff97416a611d7ab459624aaa9",
-        ),
-        (
-            "thinking_max",
-            "b61a0552e96f0458cada39d46bd11a15adc206f0cd3a1dfea096687fe3fb4968",
-        ),
-        (
-            "history_drop",
-            "df3c2370812a2f993fca67aee691ccf730d57f24f9207cb8e5b1be38ba916e88",
-        ),
-        (
-            "history_preserve",
-            "2fc631d9339a08cd4fffd643eae2b58426fb0d709e69daaaffb978d55b6906d3",
-        ),
+        ("chat", "d3953e69808de7acaa73269d1fbd13a930a4ee743b65ec2883b91d206ceb4121"),
+        ("thinking_low", "302d80db67339dedc8489476bde608f250f13f2b7bb89d6c4467538e057e0dba"),
+        ("thinking_high", "4e0a1a55cd4c39b593c49f3ec8384e32cde119bff97416a611d7ab459624aaa9"),
+        ("thinking_max", "b61a0552e96f0458cada39d46bd11a15adc206f0cd3a1dfea096687fe3fb4968"),
+        ("history_drop", "df3c2370812a2f993fca67aee691ccf730d57f24f9207cb8e5b1be38ba916e88"),
+        ("history_preserve", "2fc631d9339a08cd4fffd643eae2b58426fb0d709e69daaaffb978d55b6906d3"),
     ];
     let cases = hf_cases();
     for (name, digest) in pinned {
@@ -631,10 +539,8 @@ fn gguf_image(strings: &[(&str, &[u8])]) -> Vec<u8> {
 /// Validates the template of a DeepSeek V4 Flash GGUF holding `template`;
 /// the reader maps files, so the image goes through a temporary file.
 fn validate_template(label: &str, template: &[u8]) -> Result<(), String> {
-    let path = std::env::temp_dir().join(format!(
-        "gufo-ds4-chat-template-{label}-{}.gguf",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir()
+        .join(format!("gufo-ds4-chat-template-{label}-{}.gguf", std::process::id()));
     std::fs::write(
         &path,
         gguf_image(&[
@@ -653,10 +559,7 @@ fn validate_template(label: &str, template: &[u8]) -> Result<(), String> {
 /// `TestPinnedArtifactTemplateValidation`.
 #[test]
 fn pinned_artifact_template_validation() {
-    assert!(
-        !ARTIFACT_TEMPLATE.is_empty(),
-        "Pinned DeepSeek artifact template is readable"
-    );
+    assert!(!ARTIFACT_TEMPLATE.is_empty(), "Pinned DeepSeek artifact template is readable");
     assert_eq!(
         sha256(ARTIFACT_TEMPLATE),
         ARTIFACT_TEMPLATE_SHA256,
@@ -758,10 +661,7 @@ fn conversation_carrying(suffix: &str) -> (Vec<ChatMessage>, Vec<ChatTool>) {
 /// `RenderWithSpans`, with thinking enabled.
 fn render_with_spans(suffix: &str) -> (String, Vec<ContentSpan>) {
     let (messages, tools) = conversation_carrying(suffix);
-    let options = ChatTemplateOptions {
-        enable_thinking: true,
-        ..ChatTemplateOptions::default()
-    };
+    let options = ChatTemplateOptions { enable_thinking: true, ..ChatTemplateOptions::default() };
     let rendered = render_chat_with_spans(&messages, &tools, &options);
     assert_eq!(
         rendered.0,
@@ -853,12 +753,7 @@ fn split_matches_full_scan_without_literals() {
         split_control_tokens(&rendered, &[]),
         "prompts without literals tokenize unchanged"
     );
-    let count = |wanted| {
-        controls(&pieces)
-            .into_iter()
-            .filter(|&c| c == wanted)
-            .count()
-    };
+    let count = |wanted| controls(&pieces).into_iter().filter(|&c| c == wanted).count();
     // The tool prompt teaches <think> and the DSML block as framing tokens.
     assert!(
         count(ControlToken::Dsml) > 6 && count(ControlToken::ThinkStart) > 2,
@@ -874,27 +769,15 @@ fn split_span_boundaries() {
     assert_eq!(
         framing,
         [
-            PromptPiece {
-                text: "a",
-                control: None
-            },
-            PromptPiece {
-                text: "</think>",
-                control: Some(ControlToken::ThinkEnd)
-            },
-            PromptPiece {
-                text: "b",
-                control: None
-            },
+            PromptPiece { text: "a", control: None },
+            PromptPiece { text: "</think>", control: Some(ControlToken::ThinkEnd) },
+            PromptPiece { text: "b", control: None },
         ],
         "framing spellings split into control pieces"
     );
     assert_eq!(
         split_control_tokens("a</think>b", &[span(1, 8)]),
-        [PromptPiece {
-            text: "a</think>b",
-            control: None
-        }],
+        [PromptPiece { text: "a</think>b", control: None }],
         "a spelling inside content is one text run with its neighbors"
     );
     assert!(

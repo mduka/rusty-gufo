@@ -33,12 +33,7 @@ fn main() {
     let version = fs::read_to_string(&header)
         .ok()
         .and_then(|text| hip_version(&text))
-        .unwrap_or_else(|| {
-            panic!(
-                "gufo-hip: cannot read HIP version from {}",
-                header.display()
-            )
-        });
+        .unwrap_or_else(|| panic!("gufo-hip: cannot read HIP version from {}", header.display()));
 
     let lib = library_dir(&root);
     println!("cargo:rustc-link-search=native={}", lib.display());
@@ -48,12 +43,7 @@ fn main() {
     // loaded, so it links nothing more).
     gufo_kernel_build::compile_host_cpp(
         "gufo_hip_shim",
-        &[
-            "shim/blas.cpp",
-            "shim/device.cpp",
-            "shim/snapshot_copy.hip",
-            "shim/copy_engine.cpp",
-        ],
+        &["shim/blas.cpp", "shim/device.cpp", "shim/snapshot_copy.hip", "shim/copy_engine.cpp"],
         &root,
     );
     // The remap barrier's probe kernels, for its GPU tests (feature `gpu`).

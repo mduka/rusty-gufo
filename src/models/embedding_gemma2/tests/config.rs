@@ -113,10 +113,7 @@ fn replace(text: &str, from: &str, to: &str) -> String {
 fn the_released_configuration_is_supported() {
     let config =
         ModelConfig::parse(CONFIG.as_bytes()).expect("the released configuration must parse");
-    assert!(
-        config.is_supported(),
-        "the released configuration must be supported"
-    );
+    assert!(config.is_supported(), "the released configuration must be supported");
     let text = &config.text;
     assert_eq!(text.layers.len(), 24, "24 layers");
     assert_eq!(text.sliding_window, 512, "sliding window radius is 512");
@@ -165,21 +162,10 @@ fn the_released_vision_geometry_is_supported() {
          }"#,
     );
     let vision = ModelConfig::parse(vision_config.as_bytes()).unwrap();
-    assert!(
-        vision.supported_vision,
-        "released vision geometry is supported"
-    );
-    assert!(
-        vision.supported_video,
-        "released video placeholder is supported"
-    );
+    assert!(vision.supported_vision, "released vision geometry is supported");
+    assert!(vision.supported_video, "released video placeholder is supported");
     let wrong_video = ModelConfig::parse(
-        replace(
-            &vision_config,
-            "\"video_token_id\": 258884",
-            "\"video_token_id\": 42",
-        )
-        .as_bytes(),
+        replace(&vision_config, "\"video_token_id\": 258884", "\"video_token_id\": 42").as_bytes(),
     )
     .unwrap();
     assert!(
@@ -188,21 +174,9 @@ fn the_released_vision_geometry_is_supported() {
     );
     for changed in [
         replace(&vision_config, "\"head_dim\": 64", "\"head_dim\": 128"),
-        replace(
-            &vision_config,
-            "\"pooling_kernel_size\": 3",
-            "\"pooling_kernel_size\": 2",
-        ),
-        replace(
-            &vision_config,
-            "\"standardize\": false",
-            "\"standardize\": true",
-        ),
-        replace(
-            &vision_config,
-            "\"image_token_id\": 258880",
-            "\"image_token_id\": 42",
-        ),
+        replace(&vision_config, "\"pooling_kernel_size\": 3", "\"pooling_kernel_size\": 2"),
+        replace(&vision_config, "\"standardize\": false", "\"standardize\": true"),
+        replace(&vision_config, "\"image_token_id\": 258880", "\"image_token_id\": 42"),
     ] {
         let unsupported = ModelConfig::parse(changed.as_bytes()).unwrap();
         assert!(
@@ -214,28 +188,14 @@ fn the_released_vision_geometry_is_supported() {
 
 #[test]
 fn unsupported_or_inconsistent_configurations_are_refused() {
-    assert!(
-        ModelConfig::parse(b"{}").is_none(),
-        "a config without a text backbone is rejected"
-    );
+    assert!(ModelConfig::parse(b"{}").is_none(), "a config without a text backbone is rejected");
     let wrong_width = ModelConfig::parse(
         replace(CONFIG, "\"hidden_size\": 512", "\"hidden_size\": 768").as_bytes(),
     )
     .unwrap();
-    assert!(
-        !wrong_width.is_supported(),
-        "a different width is unsupported"
-    );
+    assert!(!wrong_width.is_supported(), "a different width is unsupported");
     let short_layers = ModelConfig::parse(
-        replace(
-            CONFIG,
-            "\"num_hidden_layers\": 24",
-            "\"num_hidden_layers\": 23",
-        )
-        .as_bytes(),
+        replace(CONFIG, "\"num_hidden_layers\": 24", "\"num_hidden_layers\": 23").as_bytes(),
     );
-    assert!(
-        short_layers.is_none(),
-        "layer_types must match num_hidden_layers"
-    );
+    assert!(short_layers.is_none(), "layer_types must match num_hidden_layers");
 }

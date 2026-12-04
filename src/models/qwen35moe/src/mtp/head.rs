@@ -217,11 +217,7 @@ impl HeadSnapshot {
         put_u32(destination, 28, self.max_context);
         put_u32(destination, 32, self.valid_context);
         put_u32(destination, 36, 0);
-        put_u64(
-            destination,
-            40,
-            u64::from(self.valid_context) * u64::from(self.head_dim),
-        );
+        put_u64(destination, 40, u64::from(self.valid_context) * u64::from(self.head_dim));
         put_u64(destination, 48, payload as u64);
         put_u64(destination, 56, expected as u64);
         if let Some(planes) = &self.planes {
@@ -301,9 +297,7 @@ impl MtpHead {
             let error = |e| format!("Qwen device buffer: {e}");
             head.prime = Some(PrimeScratch {
                 rows,
-                tokens: s
-                    .zeroed_indices(alloc::<u32>(s, rows)?, c.vocab_size)
-                    .map_err(error)?,
+                tokens: s.zeroed_indices(alloc::<u32>(s, rows)?, c.vocab_size).map_err(error)?,
                 hidden: alloc(s, rows * hidden)?,
                 embed: alloc(s, rows * hidden)?,
                 fusion: alloc(s, rows * 2 * hidden)?,
@@ -355,19 +349,11 @@ impl MtpHead {
     /// The whole FP32 K (or V) cache plane, `[kv head][max_context][head_dim]`
     /// (`d_kv_cache_`), for the component cache.
     pub(crate) fn kv_plane(&self, value: bool) -> DeviceSlice<'_, f32> {
-        if value {
-            self.v_cache.as_slice()
-        } else {
-            self.k_cache.as_slice()
-        }
+        if value { self.v_cache.as_slice() } else { self.k_cache.as_slice() }
     }
 
     pub(crate) fn kv_plane_mut(&mut self, value: bool) -> DeviceSliceMut<'_, f32> {
-        if value {
-            self.v_cache.as_mut_slice()
-        } else {
-            self.k_cache.as_mut_slice()
-        }
+        if value { self.v_cache.as_mut_slice() } else { self.k_cache.as_mut_slice() }
     }
 
     /// Sets the cursor after a component restore loaded the cache rows
@@ -414,14 +400,7 @@ impl MtpHead {
         if target_hidden.len() != ctx.model.config.hidden_size as usize {
             return Err("MTP target hidden width is invalid".into());
         }
-        self.run(
-            ctx,
-            token,
-            Input::Host(target_hidden),
-            position,
-            compute_logits,
-            small_head,
-        )
+        self.run(ctx, token, Input::Host(target_hidden), position, compute_logits, small_head)
     }
 
     /// [`MtpHead::forward_target_hidden`] on a row already on the device.
@@ -437,14 +416,7 @@ impl MtpHead {
         if row.len() != ctx.model.config.hidden_size as usize {
             return Err("MTP target hidden width is invalid".into());
         }
-        self.run(
-            ctx,
-            token,
-            Input::Device(row),
-            position,
-            compute_logits,
-            small_head,
-        )
+        self.run(ctx, token, Input::Device(row), position, compute_logits, small_head)
     }
 
     /// The K/V cache row of one step on a device row and nothing else: what
@@ -461,14 +433,7 @@ impl MtpHead {
         if row.len() != ctx.model.config.hidden_size as usize {
             return Err("MTP target hidden width is invalid".into());
         }
-        self.step(
-            ctx,
-            token,
-            Input::Device(row),
-            position,
-            Output::KvOnly,
-            false,
-        )
+        self.step(ctx, token, Input::Device(row), position, Output::KvOnly, false)
     }
 
     /// One step on the head's previous output (`ForwardFeedback`).
@@ -480,14 +445,7 @@ impl MtpHead {
         compute_logits: bool,
         small_head: bool,
     ) -> Result<u32, String> {
-        self.run(
-            ctx,
-            token,
-            Input::Feedback,
-            position,
-            compute_logits,
-            small_head,
-        )
+        self.run(ctx, token, Input::Feedback, position, compute_logits, small_head)
     }
 
     /// The logits of the last step that computed them (`CopyLastLogits`); a
@@ -554,11 +512,7 @@ impl MtpHead {
         if position != self.next_position || position >= self.max_context {
             return Err("MTP GPU position is not sequential".into());
         }
-        let output = if compute_logits {
-            Output::Token
-        } else {
-            Output::None
-        };
+        let output = if compute_logits { Output::Token } else { Output::None };
         self.step(ctx, token, input, position, output, small_head)?;
         if !compute_logits {
             return Ok(0);
@@ -611,8 +565,7 @@ impl MtpHead {
         let kv = c.kv_size() as usize;
         let vocab = c.vocab_size as usize;
         if let Input::Host(row) = input {
-            s.upload(row, self.target_hidden.as_mut_slice())
-                .map_err(copy_error)?;
+            s.upload(row, self.target_hidden.as_mut_slice()).map_err(copy_error)?;
         }
 
         k::embedding_lookup_token(
@@ -626,14 +579,7 @@ impl MtpHead {
         .map_err(launch)?;
         if let Some(vision) = vision {
             vision
-                .inject(
-                    s,
-                    self.embedding.as_mut_slice(),
-                    position + 1,
-                    1,
-                    hidden as u32,
-                    1,
-                )
+                .inject(s, self.embedding.as_mut_slice(), position + 1, 1, hidden as u32, 1)
                 .map_err(launch)?;
         }
         k::rms_norm(
@@ -763,13 +709,8 @@ impl MtpHead {
             attention,
         )
         .map_err(launch)?;
-        k::residual_add(
-            s,
-            self.attn_out.as_slice(),
-            self.hidden.as_mut_slice(),
-            hidden,
-        )
-        .map_err(launch)?;
+        k::residual_add(s, self.attn_out.as_slice(), self.hidden.as_mut_slice(), hidden)
+            .map_err(launch)?;
 
         k::rms_norm(
             s,
@@ -791,13 +732,8 @@ impl MtpHead {
             Some(self.ffn_out.as_mut_slice()),
         )
         .map_err(launch)?;
-        k::residual_add(
-            s,
-            self.ffn_out.as_slice(),
-            self.hidden.as_mut_slice(),
-            hidden,
-        )
-        .map_err(launch)?;
+        k::residual_add(s, self.ffn_out.as_slice(), self.hidden.as_mut_slice(), hidden)
+            .map_err(launch)?;
         k::rms_norm(
             s,
             self.hidden.as_slice(),
@@ -853,21 +789,10 @@ impl MtpHead {
             .map_err(launch)?;
         }
         let mut out_token = out_token;
-        k::argmax(
-            s,
-            self.logits.slice(0..prefix + rows),
-            out_token.reborrow(),
-            prefix + rows,
-        )
-        .map_err(launch)?;
-        k::remap_draft_token(
-            s,
-            out_token,
-            DRAFT_VOCAB,
-            draft.ids.slice(0..rows),
-            rows as u32,
-        )
-        .map_err(launch)
+        k::argmax(s, self.logits.slice(0..prefix + rows), out_token.reborrow(), prefix + rows)
+            .map_err(launch)?;
+        k::remap_draft_token(s, out_token, DRAFT_VOCAB, draft.ids.slice(0..rows), rows as u32)
+            .map_err(launch)
     }
 
     /// Draft-table rows in use: the model's special tokens, then the rows
@@ -1081,18 +1006,10 @@ impl MtpHead {
         if hidden_rows.len() != successor_tokens.len() * width {
             return Err("MTP prime hidden rows are the wrong shape".into());
         }
-        self.prime_rows(
-            ctx,
-            start_position,
-            successor_tokens,
-            |s, offset, rows, staging| {
-                s.upload(
-                    &hidden_rows[offset * width..(offset + rows) * width],
-                    staging,
-                )
+        self.prime_rows(ctx, start_position, successor_tokens, |s, offset, rows, staging| {
+            s.upload(&hidden_rows[offset * width..(offset + rows) * width], staging)
                 .map_err(copy_error)
-            },
-        )
+        })
     }
 
     /// Captures the committed cache prefix, packed per head (`SaveSnapshot`),
@@ -1200,9 +1117,7 @@ impl MtpHead {
         let (kv_width, head_dim, heads) = (field(16)?, field(20)?, field(24)?);
         let (max_context, valid_context) = (field(28)?, field(32)?);
         let wide = |offset| {
-            get_u64(payload, offset)
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(invalid)
+            get_u64(payload, offset).and_then(|v| usize::try_from(v).ok()).ok_or_else(invalid)
         };
         let (per_head, payload_bytes, total) = (wide(40)?, wide(48)?, wide(56)?);
         let c = &ctx.model.config;

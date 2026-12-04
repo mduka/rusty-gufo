@@ -86,10 +86,7 @@ impl SpecState {
                 .transpose()?;
             let index = (r == 4)
                 .then(|| {
-                    frontier(
-                        b,
-                        coff * u64::from(N_INDEXER_HEAD_DIM) * coff * u64::from(r) * F32,
-                    )
+                    frontier(b, coff * u64::from(N_INDEXER_HEAD_DIM) * coff * u64::from(r) * F32)
                 })
                 .transpose()?;
             state.attn.push(attn);
@@ -108,11 +105,8 @@ pub struct BatchItem<'a> {
 }
 
 fn rows_view(t: &impl Input, row0: u32, rows: u32, row_floats: u64) -> Result<TensorView<'_>> {
-    t.view(
-        u64::from(row0) * row_floats * F32,
-        u64::from(rows) * row_floats * F32,
-    )
-    .ok_or(Error { op: "batch view" })
+    t.view(u64::from(row0) * row_floats * F32, u64::from(rows) * row_floats * F32)
+        .ok_or(Error { op: "batch view" })
 }
 
 impl Graph {
@@ -149,13 +143,9 @@ impl Graph {
         n_tokens: u32,
     ) -> Result<()> {
         let b = t.b;
-        let spec = self.spec.as_mut().ok_or(Error {
-            op: "output head batch",
-        })?;
+        let spec = self.spec.as_mut().ok_or(Error { op: "output head batch" })?;
         if n_tokens == 0 || n_tokens > self.prefill_cap || n_tokens > spec.rows_cap {
-            return Err(Error {
-                op: "output head batch",
-            });
+            return Err(Error { op: "output head batch" });
         }
         let weights = t.weights;
         let hc = u64::from(N_HC);
@@ -220,9 +210,7 @@ fn encode_sessions_attention_batch(
         || n_tokens > coordinator.prefill_cap
         || items.iter().any(|i| i.graph.raw_cap == 0)
     {
-        return Err(Error {
-            op: "sessions attention batch",
-        });
+        return Err(Error { op: "sessions attention batch" });
     }
     b.clear_f16_input();
     let cur = coordinator.batch_cur_index;
@@ -237,14 +225,7 @@ fn encode_sessions_attention_batch(
 
     let mut flat_hc = ws.stage.flat_hc();
     b.rms_norm_plain_rows(&mut flat_hc, cur_hc, HC_DIM as u32, n_tokens, RMS_EPS)?;
-    b.matmul_f16(
-        &mut hc_mix,
-        w(&layer.hc_attn_fn),
-        HC_DIM,
-        MIX_HC,
-        &flat_hc,
-        n,
-    )?;
+    b.matmul_f16(&mut hc_mix, w(&layer.hc_attn_fn), HC_DIM, MIX_HC, &flat_hc, n)?;
     // The decode fusion maps one independent block to each row, so the
     // wider grid keeps the one-row reduction order.
     b.hc_split_weighted_sum_norm(
@@ -264,14 +245,7 @@ fn encode_sessions_attention_batch(
         HC_EPS,
         RMS_EPS,
     )?;
-    b.matmul_q8_0(
-        &mut ws.qr,
-        w(&layer.attn_q_a),
-        embd,
-        q_rank,
-        &ws.attn_norm,
-        n,
-    )?;
+    b.matmul_q8_0(&mut ws.qr, w(&layer.attn_q_a), embd, q_rank, &ws.attn_norm, n)?;
     b.matmul_q8_0(
         &mut ws.kv_raw,
         w(&layer.attn_kv),
@@ -329,8 +303,7 @@ fn encode_sessions_attention_batch(
             heads: rows_mut(&mut heads, row, 1, Q_DIM)?,
             comp,
         };
-        item.graph
-            .attention_core(t, il, item.position, Some(rows))?;
+        item.graph.attention_core(t, il, item.position, Some(rows))?;
     }
     b.attention_output_q8_batch(
         &mut ws.attn_out,
@@ -345,14 +318,7 @@ fn encode_sessions_attention_batch(
         n_tokens,
     )?;
     let mut after_attn_hc = rows_mut(&mut ws.after_attn_hc, 0, n_tokens, HC_DIM)?;
-    b.hc_expand_split(
-        &mut after_attn_hc,
-        &ws.attn_out,
-        cur_hc,
-        &hc_split,
-        N_EMBD,
-        N_HC,
-    )
+    b.hc_expand_split(&mut after_attn_hc, &ws.attn_out, cur_hc, &hc_split, N_EMBD, N_HC)
 }
 
 /// `rocm_graph_eval_sessions_batch`: one token for each of two to eight
@@ -370,18 +336,14 @@ pub fn eval_sessions_batch(
         || count as u32 > items[0].graph.prefill_cap
         || items.iter().any(|i| i.graph.raw_cap == 0)
     {
-        return Err(Error {
-            op: "sessions batch",
-        });
+        return Err(Error { op: "sessions batch" });
     }
     let coordinator = lent(workspaces, &items[0].graph.workspace)?;
     let ws = &mut workspaces[coordinator];
     let n_tokens = count as u32;
     // The decode workspace of a stopped prompt pass holds fewer rows.
     if n_tokens > ws.prefill_cap {
-        return Err(Error {
-            op: "sessions batch",
-        });
+        return Err(Error { op: "sessions batch" });
     }
     items[0].graph.spec_prepare(b, t.weights, n_tokens)?;
     for item in items.iter_mut() {
@@ -425,19 +387,11 @@ pub fn eval_sessions_batch(
         items[0].graph.encode_output_head_batch(t, ws, n_tokens)?;
         let cur = items[0].graph.batch_cur_index;
         for (row, item) in (0..n_tokens).zip(items.iter_mut()) {
-            b.copy(
-                &mut item.graph.d.cur_hc,
-                0,
-                &ws.hc[cur],
-                u64::from(row) * hc_row,
-                hc_row,
-            )?;
+            b.copy(&mut item.graph.d.cur_hc, 0, &ws.hc[cur], u64::from(row) * hc_row, hc_row)?;
         }
         // The logits rows go to the items, the coordinator's among them; the
         // copies follow the step in stream order, so one wait covers both.
-        let spec = items[0].graph.spec.take().ok_or(Error {
-            op: "sessions batch",
-        })?;
+        let spec = items[0].graph.spec.take().ok_or(Error { op: "sessions batch" })?;
         let read = (0..n_tokens)
             .zip(items.iter_mut())
             .try_for_each(|(row, item)| read_logits(b, &spec.logits, row, item.logits));

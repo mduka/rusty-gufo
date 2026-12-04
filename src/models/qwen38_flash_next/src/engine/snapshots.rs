@@ -34,15 +34,9 @@ impl Snapshotter {
         let identity = s.image_identity(s.tokens.len());
         let hidden_rows = s.kept_hidden_rows();
         let executor_bytes = self.saver.bytes(&s.native, hidden_rows);
-        self.write(
-            s,
-            &s.tokens,
-            &s.logits,
-            identity,
-            hidden_rows,
-            executor_bytes,
-            |out| self.saver.save(&s.native, hidden_rows, out),
-        )
+        self.write(s, &s.tokens, &s.logits, identity, hidden_rows, executor_bytes, |out| {
+            self.saver.save(&s.native, hidden_rows, out)
+        })
     }
 
     /// Payload bytes of the checkpoint a pass from the session's frontier
@@ -110,19 +104,8 @@ impl Snapshotter {
         let identity = s.image_identity(s.tokens.len());
         let hidden_rows = s.kept_hidden_rows();
         let executor_bytes = self.saver.bytes(&s.native, hidden_rows);
-        let head = self.head(
-            s,
-            &s.tokens,
-            &s.logits,
-            identity,
-            hidden_rows,
-            executor_bytes,
-        );
-        let borrowed = if borrow {
-            self.saver.borrow(&s.native, hidden_rows)?
-        } else {
-            None
-        };
+        let head = self.head(s, &s.tokens, &s.logits, identity, hidden_rows, executor_bytes);
+        let borrowed = if borrow { self.saver.borrow(&s.native, hidden_rows)? } else { None };
         let executor = match borrowed {
             Some(handle) => Part::Borrowed(handle),
             None => {
@@ -155,15 +138,11 @@ impl Snapshotter {
             hidden_rows,
             executor_bytes,
         );
-        let executor = match self
-            .saver
-            .borrow_checkpoint(&s.native, checkpoint, storage)?
-        {
+        let executor = match self.saver.borrow_checkpoint(&s.native, checkpoint, storage)? {
             Some(handle) => Part::Borrowed(handle),
             None => {
                 let mut bytes = gufo_hip::huge_page_buffer(executor_bytes as usize);
-                self.saver
-                    .save_checkpoint(&s.native, checkpoint, storage, &mut bytes)?;
+                self.saver.save_checkpoint(&s.native, checkpoint, storage, &mut bytes)?;
                 Part::Host(bytes)
             }
         };
@@ -183,15 +162,7 @@ impl Snapshotter {
     ) -> Vec<u8> {
         let host_bytes = session_host_bytes(tokens.len() as u32, self.vocab, identity.len());
         let mut out = vec![0u8; host_bytes as usize];
-        self.write_head(
-            &mut out,
-            s,
-            tokens,
-            logits,
-            identity,
-            hidden_rows,
-            executor_bytes,
-        );
+        self.write_head(&mut out, s, tokens, logits, identity, hidden_rows, executor_bytes);
         out
     }
 
@@ -215,15 +186,7 @@ impl Snapshotter {
         // sessions decode.
         let mut out = gufo_hip::huge_page_buffer((host_bytes + executor_bytes) as usize);
         let at = host_bytes as usize;
-        self.write_head(
-            &mut out[..at],
-            s,
-            tokens,
-            logits,
-            identity,
-            hidden_rows,
-            executor_bytes,
-        );
+        self.write_head(&mut out[..at], s, tokens, logits, identity, hidden_rows, executor_bytes);
         executor(&mut out[at..])?;
         Ok(out)
     }
@@ -247,9 +210,7 @@ impl Snapshotter {
         h[16..20].copy_from_slice(&token_count.to_le_bytes());
         h[20..24].copy_from_slice(&hidden_rows.to_le_bytes());
         h[24..32].copy_from_slice(&executor_bytes.to_le_bytes());
-        s.draft_length
-            .state()
-            .write(&mut h[32..32 + LengthState::BYTES]);
+        s.draft_length.state().write(&mut h[32..32 + LengthState::BYTES]);
         h[108..112].copy_from_slice(&(identity.len() as u32).to_le_bytes());
         h[112..116].copy_from_slice(&self.concurrency.to_le_bytes());
         // The dynamic YaRN factor the saved keys are rotated with (1:
@@ -370,9 +331,7 @@ pub(super) fn session_host_bytes(token_count: u32, vocab: u32, image_bytes: usiz
 pub(super) fn executor_part_len(payload: &[u8]) -> usize {
     payload
         .get(24..32)
-        .map_or(0, |b| {
-            u64::from_le_bytes(b.try_into().unwrap_or_default()) as usize
-        })
+        .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
         .min(payload.len())
 }
 
@@ -477,17 +436,10 @@ impl Model {
         payload: &[u8],
         reuse_mtp: bool,
     ) -> Result<(), String> {
-        self.restore_with(
-            s,
-            payload,
-            payload.len(),
-            0,
-            reuse_mtp,
-            |executor, native, next| {
-                let at = payload.len() - executor_part_len(payload);
-                executor.restore_snapshot(native, &payload[at..], next)
-            },
-        )
+        self.restore_with(s, payload, payload.len(), 0, reuse_mtp, |executor, native, next| {
+            let at = payload.len() - executor_part_len(payload);
+            executor.restore_snapshot(native, &payload[at..], next)
+        })
     }
 
     /// Restores the session part `payload` (at least the head of a
@@ -570,11 +522,8 @@ impl Model {
         s.valid = false;
         let remaining = s.context_size() - token_count;
         let budget = remaining.saturating_sub(1);
-        let mut next_drafts = if s.mtp_enabled() {
-            restored_policy.choose(budget, token_count, 0, false)
-        } else {
-            0
-        };
+        let mut next_drafts =
+            if s.mtp_enabled() { restored_policy.choose(budget, token_count, 0, false) } else { 0 };
         if s.mtp_enabled() && self.draft_specials.is_some() {
             // The next request's sampler and head are not known yet: keep the
             // scratch either eligible policy can use after the restore.

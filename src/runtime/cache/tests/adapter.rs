@@ -61,15 +61,11 @@ fn save(adapter: &FakeAdapter, slot: &FakeSlot, stream: &mut FakeStream) -> Save
         HostMemory::region(positions[0].valid_rows as usize * std::mem::size_of::<Token>());
     let draft = HostMemory::region(positions[1].valid_rows as usize * std::mem::size_of::<Token>());
     let state = HostMemory::region(adapter.components().last().unwrap().state_bytes);
-    let mut a = adapter
-        .copy_rows_out(slot, TARGET, 0, positions[0].valid_rows, &target, stream)
-        .unwrap();
-    let mut b = adapter
-        .copy_rows_out(slot, DRAFT, 0, positions[1].valid_rows, &draft, stream)
-        .unwrap();
-    let mut c = adapter
-        .capture_private(slot, RECURRENT, &state, stream)
-        .unwrap();
+    let mut a =
+        adapter.copy_rows_out(slot, TARGET, 0, positions[0].valid_rows, &target, stream).unwrap();
+    let mut b =
+        adapter.copy_rows_out(slot, DRAFT, 0, positions[1].valid_rows, &draft, stream).unwrap();
+    let mut c = adapter.capture_private(slot, RECURRENT, &state, stream).unwrap();
     assert_eq!(c.wait(), TransferResult::Succeeded);
     assert_eq!(a.wait(), TransferResult::Succeeded);
     assert_eq!(b.wait(), TransferResult::Succeeded);
@@ -94,18 +90,9 @@ fn load(adapter: &FakeAdapter, slot: &mut FakeSlot, saved: &Saved, stream: &mut 
         )
         .unwrap();
     let mut b = adapter
-        .copy_rows_in(
-            slot,
-            DRAFT,
-            0,
-            saved.positions[1].valid_rows,
-            &region(&saved.draft),
-            stream,
-        )
+        .copy_rows_in(slot, DRAFT, 0, saved.positions[1].valid_rows, &region(&saved.draft), stream)
         .unwrap();
-    let mut c = adapter
-        .load_private(slot, RECURRENT, &region(&saved.state), stream)
-        .unwrap();
+    let mut c = adapter.load_private(slot, RECURRENT, &region(&saved.state), stream).unwrap();
     assert_eq!(c.wait(), TransferResult::Succeeded);
     assert_eq!(a.wait(), TransferResult::Succeeded);
     assert_eq!(b.wait(), TransferResult::Succeeded);
@@ -124,24 +111,13 @@ fn round_trip_and_content_oracle() {
     let adapter = FakeAdapter::new(4);
     let guard = Arc::new(Guard::default());
     let mut source = new_slot(&adapter, &guard);
-    adapter
-        .append(&mut source, &TARGET_TOKENS, &DRAFT_TOKENS)
-        .unwrap();
+    adapter.append(&mut source, &TARGET_TOKENS, &DRAFT_TOKENS).unwrap();
     assert_eq!(
         adapter.positions(&source),
         vec![
-            ComponentPosition {
-                id: TARGET,
-                valid_rows: 5
-            },
-            ComponentPosition {
-                id: DRAFT,
-                valid_rows: 3
-            },
-            ComponentPosition {
-                id: RECURRENT,
-                valid_rows: 5
-            },
+            ComponentPosition { id: TARGET, valid_rows: 5 },
+            ComponentPosition { id: DRAFT, valid_rows: 3 },
+            ComponentPosition { id: RECURRENT, valid_rows: 5 },
         ]
     );
     assert!(adapter.capabilities().continuation);
@@ -176,9 +152,7 @@ fn round_trip_and_content_oracle() {
     }
     // A shorter checkpoint restores directly into the longer frontier.
     assert!(adapter.invalidate(&mut restored));
-    adapter
-        .append(&mut restored, &TARGET_TOKENS, &DRAFT_TOKENS)
-        .unwrap();
+    adapter.append(&mut restored, &TARGET_TOKENS, &DRAFT_TOKENS).unwrap();
     adapter.append(&mut restored, &SUFFIX, &SUFFIX).unwrap();
     load(&adapter, &mut restored, &saved, &mut stream);
     assert!(adapter.validate(&mut restored, &saved.positions).unwrap());
@@ -193,9 +167,7 @@ fn validation_misuse_preserves_live_state() {
     let guard = Arc::new(Guard::default());
     let mut stream = FakeStream::delayed();
     let mut source = new_slot(&adapter, &guard);
-    adapter
-        .append(&mut source, &TARGET_TOKENS, &DRAFT_TOKENS)
-        .unwrap();
+    adapter.append(&mut source, &TARGET_TOKENS, &DRAFT_TOKENS).unwrap();
     let saved = save(&adapter, &source, &mut stream);
     let before = adapter.recurrent_hash(&source);
     adapter.append(&mut source, &SUFFIX, &SUFFIX).unwrap();
@@ -206,14 +178,9 @@ fn validation_misuse_preserves_live_state() {
             load(&adapter, &mut slot, &saved, &mut stream);
             assert!(adapter.validate(&mut slot, &saved.positions).unwrap());
         } else {
-            adapter
-                .append(&mut slot, &TARGET_TOKENS, &DRAFT_TOKENS)
-                .unwrap();
+            adapter.append(&mut slot, &TARGET_TOKENS, &DRAFT_TOKENS).unwrap();
         }
-        assert!(matches!(
-            adapter.validate(&mut slot, &saved.positions),
-            Err(Error::Logic(_))
-        ));
+        assert!(matches!(adapter.validate(&mut slot, &saved.positions), Err(Error::Logic(_))));
         assert!(slot.is_valid());
         assert_eq!(adapter.recurrent_hash(&slot), before);
         let after = save(&adapter, &slot, &mut stream);
@@ -231,52 +198,31 @@ fn out_of_order_pieces() {
     let adapter = FakeAdapter::new(4);
     let guard = Arc::new(Guard::default());
     let mut source = new_slot(&adapter, &guard);
-    adapter
-        .append(&mut source, &TARGET_TOKENS, &DRAFT_TOKENS)
-        .unwrap();
+    adapter.append(&mut source, &TARGET_TOKENS, &DRAFT_TOKENS).unwrap();
     let (mut first, mut second) = (FakeStream::delayed(), FakeStream::delayed());
     let saved = save(&adapter, &source, &mut first);
     let mut slot = new_slot(&adapter, &guard);
     adapter.begin_restore(&mut slot, &saved.positions).unwrap();
     let mut suffix = adapter
-        .copy_rows_in(
-            &mut slot,
-            TARGET,
-            2,
-            5,
-            &region(&saved.target[8..]),
-            &mut first,
-        )
+        .copy_rows_in(&mut slot, TARGET, 2, 5, &region(&saved.target[8..]), &mut first)
         .unwrap();
     let mut prefix = adapter
-        .copy_rows_in(
-            &mut slot,
-            TARGET,
-            0,
-            2,
-            &region(&saved.target[..8]),
-            &mut second,
-        )
+        .copy_rows_in(&mut slot, TARGET, 0, 2, &region(&saved.target[..8]), &mut second)
         .unwrap();
     assert_eq!(suffix.wait(), TransferResult::Succeeded);
     assert_eq!(adapter.positions(&slot)[0].valid_rows, 0);
     assert!(!adapter.invalidate(&mut slot));
-    let mut draft = adapter
-        .copy_rows_in(&mut slot, DRAFT, 0, 3, &region(&saved.draft), &mut first)
-        .unwrap();
-    let mut state = adapter
-        .load_private(&mut slot, RECURRENT, &region(&saved.state), &mut first)
-        .unwrap();
+    let mut draft =
+        adapter.copy_rows_in(&mut slot, DRAFT, 0, 3, &region(&saved.draft), &mut first).unwrap();
+    let mut state =
+        adapter.load_private(&mut slot, RECURRENT, &region(&saved.state), &mut first).unwrap();
     assert_eq!(state.wait(), TransferResult::Succeeded);
     assert_eq!(draft.wait(), TransferResult::Succeeded);
     assert_eq!(prefix.wait(), TransferResult::Succeeded);
     assert!(adapter.validate(&mut slot, &saved.positions).unwrap());
     adapter.append(&mut slot, &SUFFIX, &SUFFIX).unwrap();
     adapter.append(&mut source, &SUFFIX, &SUFFIX).unwrap();
-    assert_eq!(
-        adapter.recurrent_hash(&slot),
-        adapter.recurrent_hash(&source)
-    );
+    assert_eq!(adapter.recurrent_hash(&slot), adapter.recurrent_hash(&source));
 }
 
 #[test]
@@ -284,23 +230,18 @@ fn failed_validation_needs_reset() {
     let adapter = FakeAdapter::new(4);
     let guard = Arc::new(Guard::default());
     let mut source = new_slot(&adapter, &guard);
-    adapter
-        .append(&mut source, &TARGET_TOKENS, &DRAFT_TOKENS)
-        .unwrap();
+    adapter.append(&mut source, &TARGET_TOKENS, &DRAFT_TOKENS).unwrap();
     let mut stream = FakeStream::delayed();
     let saved = save(&adapter, &source, &mut stream);
     let mut slot = new_slot(&adapter, &guard);
     // A validation attempted with pending loads poisons this restore.
     adapter.begin_restore(&mut slot, &saved.positions).unwrap();
-    let mut a = adapter
-        .copy_rows_in(&mut slot, TARGET, 0, 5, &region(&saved.target), &mut stream)
-        .unwrap();
-    let mut b = adapter
-        .copy_rows_in(&mut slot, DRAFT, 0, 3, &region(&saved.draft), &mut stream)
-        .unwrap();
-    let mut c = adapter
-        .load_private(&mut slot, RECURRENT, &region(&saved.state), &mut stream)
-        .unwrap();
+    let mut a =
+        adapter.copy_rows_in(&mut slot, TARGET, 0, 5, &region(&saved.target), &mut stream).unwrap();
+    let mut b =
+        adapter.copy_rows_in(&mut slot, DRAFT, 0, 3, &region(&saved.draft), &mut stream).unwrap();
+    let mut c =
+        adapter.load_private(&mut slot, RECURRENT, &region(&saved.state), &mut stream).unwrap();
     assert!(!adapter.validate(&mut slot, &saved.positions).unwrap());
     assert!(!adapter.invalidate(&mut slot));
     assert_eq!(c.wait(), TransferResult::Succeeded);
@@ -356,9 +297,7 @@ fn discarded_load_failures() {
         let adapter = FakeAdapter::new(4);
         let guard = Arc::new(Guard::default());
         let mut source = new_slot(&adapter, &guard);
-        adapter
-            .append(&mut source, &TARGET_TOKENS, &DRAFT_TOKENS)
-            .unwrap();
+        adapter.append(&mut source, &TARGET_TOKENS, &DRAFT_TOKENS).unwrap();
         let mut stream = FakeStream::delayed();
         let saved = save(&adapter, &source, &mut stream);
         let mut slot = new_slot(&adapter, &guard);
@@ -382,9 +321,7 @@ fn discarded_load_failures() {
         assert!(!slot.is_valid());
         assert!(!adapter.validate(&mut slot, &saved.positions).unwrap());
         assert!(adapter.invalidate(&mut slot));
-        adapter
-            .append(&mut slot, &TARGET_TOKENS, &DRAFT_TOKENS)
-            .unwrap();
+        adapter.append(&mut slot, &TARGET_TOKENS, &DRAFT_TOKENS).unwrap();
     }
 }
 
@@ -401,29 +338,18 @@ fn injection_survives_submission_failure() {
     let adapter = FakeAdapter::new(4);
     let guard = Arc::new(Guard::default());
     adapter.fail_next_allocation();
-    assert!(matches!(
-        adapter.create_slot(guard.clone()),
-        Err(Error::Alloc)
-    ));
+    assert!(matches!(adapter.create_slot(guard.clone()), Err(Error::Alloc)));
     let mut slot = new_slot(&adapter, &guard);
-    adapter
-        .append(&mut slot, &TARGET_TOKENS, &DRAFT_TOKENS)
-        .unwrap();
+    adapter.append(&mut slot, &TARGET_TOKENS, &DRAFT_TOKENS).unwrap();
     let mut stream = FakeStream::delayed();
     let mut foreign = ForeignStream;
     let saved = save(&adapter, &slot, &mut stream);
     let before = adapter.recurrent_hash(&slot);
     adapter.fail_next_allocation();
-    assert!(matches!(
-        adapter.begin_restore(&mut slot, &saved.positions),
-        Err(Error::Alloc)
-    ));
+    assert!(matches!(adapter.begin_restore(&mut slot, &saved.positions), Err(Error::Alloc)));
     assert!(slot.is_valid());
     guard.reject.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        adapter.begin_restore(&mut slot, &saved.positions),
-        Err(Error::Runtime(_))
-    ));
+    assert!(matches!(adapter.begin_restore(&mut slot, &saved.positions), Err(Error::Runtime(_))));
     assert_eq!(adapter.recurrent_hash(&slot), before);
     guard.reject.store(false, Ordering::SeqCst);
     let bytes = HostMemory::region(saved.state.len());
@@ -439,10 +365,7 @@ fn injection_survives_submission_failure() {
         Err(Error::Alloc)
     ));
     assert_eq!(
-        adapter
-            .capture_private(&slot, RECURRENT, &bytes, &mut stream)
-            .unwrap()
-            .wait(),
+        adapter.capture_private(&slot, RECURRENT, &bytes, &mut stream).unwrap().wait(),
         TransferResult::Failed
     );
     adapter.begin_restore(&mut slot, &saved.positions).unwrap();
@@ -455,10 +378,7 @@ fn injection_survives_submission_failure() {
     assert!(!adapter.validate(&mut slot, &saved.positions).unwrap());
     assert!(adapter.invalidate(&mut slot));
     assert_eq!(
-        adapter
-            .capture_private(&slot, RECURRENT, &bytes, &mut stream)
-            .unwrap()
-            .wait(),
+        adapter.capture_private(&slot, RECURRENT, &bytes, &mut stream).unwrap().wait(),
         TransferResult::Failed
     );
 }
@@ -515,10 +435,8 @@ fn reentrant_wait_fails_immediately() {
 fn input_boundaries() {
     let image_a: Identity = vec![1, 2, 3];
     let image_b: Identity = vec![4, 5, 6];
-    let prefix = |token_count, identity: &[u8]| InputPrefix {
-        token_count,
-        identity: identity.to_vec(),
-    };
+    let prefix =
+        |token_count, identity: &[u8]| InputPrefix { token_count, identity: identity.to_vec() };
     let first = InputIdentity::new(8, image_a.clone(), vec![prefix(3, &[])]).unwrap();
     let changed = InputIdentity::new(8, image_b, vec![prefix(3, &[])]).unwrap();
     assert!(first.at(3).unwrap().is_empty());
@@ -531,11 +449,7 @@ fn input_boundaries() {
     assert!(first.matches(&appended, 5).unwrap());
     assert!(!first.matches(&appended, 6).unwrap());
     assert!(matches!(
-        InputIdentity::new(
-            8,
-            image_a.clone(),
-            vec![prefix(5, &[]), prefix(3, &image_a)]
-        ),
+        InputIdentity::new(8, image_a.clone(), vec![prefix(5, &[]), prefix(3, &image_a)]),
         Err(Error::InvalidArgument(_))
     ));
     assert!(matches!(first.at(9), Err(Error::InvalidArgument(_))));

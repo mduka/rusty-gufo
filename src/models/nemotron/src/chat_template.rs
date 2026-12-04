@@ -49,11 +49,7 @@ pub struct ChatToolArgument {
 
 impl Default for ChatToolArgument {
     fn default() -> Self {
-        Self {
-            name: String::new(),
-            value: String::new(),
-            is_string: true,
-        }
+        Self { name: String::new(), value: String::new(), is_string: true }
     }
 }
 
@@ -163,22 +159,14 @@ fn python_float(value: f64) -> String {
         None => (false, mantissa),
     };
     let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
-    let mut out = if negative {
-        "-".to_string()
-    } else {
-        String::new()
-    };
+    let mut out = if negative { "-".to_string() } else { String::new() };
     if !(-4..16).contains(&exponent) {
         out.push_str(&digits[..1]);
         if digits.len() > 1 {
             out.push('.');
             out.push_str(&digits[1..]);
         }
-        out.push_str(&format!(
-            "e{}{:02}",
-            if exponent < 0 { '-' } else { '+' },
-            exponent.abs()
-        ));
+        out.push_str(&format!("e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs()));
         return out;
     }
     let point = exponent + 1; // Digits before the decimal point.
@@ -212,11 +200,7 @@ fn python_number(value: f64) -> String {
 fn python_quote(s: &str) -> String {
     let has_single = s.contains('\'');
     let has_double = s.contains('"');
-    let quote = if has_single && !has_double {
-        b'"'
-    } else {
-        b'\''
-    };
+    let quote = if has_single && !has_double { b'"' } else { b'\'' };
     let mut out = vec![quote];
     for &c in s.as_bytes() {
         match c {
@@ -286,11 +270,7 @@ fn render_extra_keys(out: &mut String, dict: &Value, handled: &[&str]) -> Result
             continue;
         }
         out.push_str(&format!("\n<{key}>"));
-        out.push_str(&if is_container(value) {
-            tojson(value)?
-        } else {
-            python_str(value)
-        });
+        out.push_str(&if is_container(value) { tojson(value)? } else { python_str(value) });
         out.push_str(&format!("</{key}>"));
     }
     Ok(())
@@ -313,11 +293,7 @@ fn tool_function(tool: &ChatTool) -> Result<Value, String> {
     }
     function.set(
         "parameters",
-        parse(if tool.parameters_json.is_empty() {
-            "{}"
-        } else {
-            &tool.parameters_json
-        })?,
+        parse(if tool.parameters_json.is_empty() { "{}" } else { &tool.parameters_json })?,
     );
     Ok(function)
 }
@@ -379,11 +355,7 @@ fn argument_text(argument: &ChatToolArgument) -> Result<String, String> {
         return Ok(argument.value.clone());
     }
     let value = parse(&argument.value)?;
-    if is_container(&value) {
-        tojson(&value)
-    } else {
-        Ok(python_str(&value))
-    }
+    if is_container(&value) { tojson(&value) } else { Ok(python_str(&value)) }
 }
 
 /// The range of `text` after the last `token`, or all of it.
@@ -424,10 +396,7 @@ impl Rendered {
 
     fn content(&mut self, s: &str) {
         if !s.is_empty() {
-            self.spans.push(ContentSpan {
-                offset: self.text.len(),
-                size: s.len(),
-            });
+            self.spans.push(ContentSpan { offset: self.text.len(), size: s.len() });
         }
         self.text.push_str(s);
     }
@@ -439,10 +408,8 @@ impl Rendered {
             let from = span.offset.max(begin);
             let to = (span.offset + span.size).min(end);
             if from < to {
-                self.spans.push(ContentSpan {
-                    offset: self.text.len() + from - begin,
-                    size: to - from,
-                });
+                self.spans
+                    .push(ContentSpan { offset: self.text.len() + from - begin, size: to - from });
             }
         }
         self.text.push_str(&source.text[slice]);

@@ -72,12 +72,7 @@ fn wait_for_notified_ignores_notifications_until_stop_or_timeout() {
         })
     };
     let guard = shared.ready.lock().unwrap();
-    drop(wait_for_notified(
-        &shared.changed,
-        guard,
-        &token,
-        Duration::from_millis(100),
-    ));
+    drop(wait_for_notified(&shared.changed, guard, &token, Duration::from_millis(100)));
     assert!(start.elapsed() >= Duration::from_millis(100));
     notifier.join().unwrap();
 
@@ -88,12 +83,7 @@ fn wait_for_notified_ignores_notifications_until_stop_or_timeout() {
         thread::spawn(move || {
             let start = Instant::now();
             let guard = shared.ready.lock().unwrap();
-            drop(wait_for_notified(
-                &shared.changed,
-                guard,
-                &token,
-                Duration::from_secs(60),
-            ));
+            drop(wait_for_notified(&shared.changed, guard, &token, Duration::from_secs(60)));
             start.elapsed()
         })
     };

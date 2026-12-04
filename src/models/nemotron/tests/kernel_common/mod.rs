@@ -54,8 +54,7 @@ pub fn stream() -> Stream {
 pub fn up<T: DeviceCopy>(s: &Stream, host: &[T]) -> DeviceBuffer<T> {
     let mut buffer = s.alloc::<T>(host.len().max(1)).expect("alloc");
     if !host.is_empty() {
-        s.upload(host, buffer.slice_mut(0..host.len()))
-            .expect("upload");
+        s.upload(host, buffer.slice_mut(0..host.len())).expect("upload");
     }
     buffer
 }
@@ -74,19 +73,15 @@ pub fn down<T: DeviceCopy + Default + Clone>(
 ) -> Vec<T> {
     s.synchronize().expect("sync");
     let mut host = vec![T::default(); n];
-    s.download_blocking(buffer.slice(0..n), &mut host)
-        .expect("download");
+    s.download_blocking(buffer.slice(0..n), &mut host).expect("download");
     host
 }
 
 /// Device indices below `bound` holding `values`.
 pub fn indices(s: &Stream, values: &[i32], bound: u32) -> DeviceIndices {
-    let mut buffer = s
-        .alloc_indices(values.len().max(1), bound)
-        .expect("indices");
+    let mut buffer = s.alloc_indices(values.len().max(1), bound).expect("indices");
     let host: Vec<u32> = values.iter().map(|&v| v as u32).collect();
-    s.upload_indices(&host, &mut buffer)
-        .expect("upload indices");
+    s.upload_indices(&host, &mut buffer).expect("upload indices");
     buffer
 }
 
@@ -98,8 +93,7 @@ pub fn index_out(s: &Stream, n: usize, bound: u32) -> DeviceIndices {
 pub fn down_indices(s: &Stream, buffer: &DeviceIndices, n: usize) -> Vec<i32> {
     s.synchronize().expect("sync");
     let mut host = vec![0u32; n];
-    s.download_blocking(buffer.view().values().range(0..n), &mut host)
-        .expect("download indices");
+    s.download_blocking(buffer.view().values().range(0..n), &mut host).expect("download indices");
     host.into_iter().map(|v| v as i32).collect()
 }
 

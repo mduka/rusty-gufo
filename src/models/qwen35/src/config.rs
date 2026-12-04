@@ -111,7 +111,7 @@ impl ModelConfig {
             n.starts_with("model.visual") || n.starts_with("visual.") || n.starts_with("v.")
         }) {
             return Err(
-                "Model contains vision encoder tensors; text-only contract violation".into(),
+                "Model contains vision encoder tensors; text-only contract violation".into()
             );
         }
         if let Some(name) = gguf.string("general.name") {
@@ -119,9 +119,7 @@ impl ModelConfig {
         }
         if let Some(embedding) = gguf.tensor("token_embd.weight")
             && c.hidden_size > 0
-            && embedding
-                .elements()
-                .is_multiple_of(u64::from(c.hidden_size))
+            && embedding.elements().is_multiple_of(u64::from(c.hidden_size))
         {
             c.vocab_size = (embedding.elements() / u64::from(c.hidden_size)) as u32;
         }

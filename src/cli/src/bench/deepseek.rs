@@ -58,10 +58,7 @@ fn sampler(config: &SamplingConfig, prefix: &[i32]) -> Result<SamplerState, Stri
 /// `output_sha256` of a request's token IDs (`int`, little endian).
 fn sha256(tokens: &[i32]) -> String {
     let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-    Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The next autoregressive token: greedy (`SelectNext(0)`), or the request
@@ -72,9 +69,7 @@ fn next_token(session: &mut Session, sampler: Option<&mut SamplerState>) -> Resu
     };
     let mut token = session.take_pending_dspark_token();
     if token < 0 {
-        let logits = session
-            .logits()
-            .ok_or("failed to copy DeepSeek V4 Flash logits")?;
+        let logits = session.logits().ok_or("failed to copy DeepSeek V4 Flash logits")?;
         token = sampler.sample(logits).map_err(|e| e.to_string())? as i32;
     }
     sampler.accept(token as u32).map_err(|e| e.to_string())?;
@@ -147,9 +142,7 @@ fn bench(o: &CliOptions) -> Result<(), String> {
     load_time(load_start, true);
     let tokens = benchmark_tokens(&engine, required)?;
     let session = |engine: &mut Engine| {
-        engine
-            .create_session(context, speculative)
-            .map_err(|e| e.to_string())
+        engine.create_session(context, speculative).map_err(|e| e.to_string())
     };
 
     if o.validate_prefill_tokens != 0 {
@@ -157,12 +150,8 @@ fn bench(o: &CliOptions) -> Result<(), String> {
         let failed = |e: String| format!("DeepSeek prefill validation failed: {e}");
         let mut sequential = session(&mut engine).map_err(failed)?;
         let mut batched = session(&mut engine).map_err(failed)?;
-        sequential
-            .sync(&mut engine, &prefix[..1])
-            .map_err(|e| failed(e.to_string()))?;
-        batched
-            .sync(&mut engine, prefix)
-            .map_err(|e| failed(e.to_string()))?;
+        sequential.sync(&mut engine, &prefix[..1]).map_err(|e| failed(e.to_string()))?;
+        batched.sync(&mut engine, prefix).map_err(|e| failed(e.to_string()))?;
         for &token in &prefix[1..] {
             sequential
                 .eval(&mut engine, token)
@@ -347,10 +336,7 @@ fn bench(o: &CliOptions) -> Result<(), String> {
                             }
                         }
                         let kind = if generate { "tg" } else { "pp" };
-                        result(
-                            &format!("{} C{concurrency}", test_name(kind, count, depth)),
-                            &runs,
-                        );
+                        result(&format!("{} C{concurrency}", test_name(kind, count, depth)), &runs);
                     }
                 }
             }
@@ -368,17 +354,13 @@ fn bench(o: &CliOptions) -> Result<(), String> {
                     prepared = Some(session(&mut engine).map_err(failed)?);
                 }
                 let base = prepared.as_mut().ok_or_else(|| failed(String::new()))?;
-                base.sync(&mut engine, &tokens[..depth])
-                    .map_err(|e| failed(e.to_string()))?;
+                base.sync(&mut engine, &tokens[..depth]).map_err(|e| failed(e.to_string()))?;
                 prepared_depth = depth;
                 let payload = base
                     .save_snapshot(&engine)
                     .map_err(|e| format!("Error snapshotting DeepSeek depth {depth}: {e}"))?;
                 if o.verbose {
-                    eprintln!(
-                        "Prepared DeepSeek depth {depth} snapshot_bytes={}",
-                        payload.len()
-                    );
+                    eprintln!("Prepared DeepSeek depth {depth} snapshot_bytes={}", payload.len());
                 }
                 snapshot = Some(payload);
             }
@@ -406,10 +388,7 @@ fn bench(o: &CliOptions) -> Result<(), String> {
                         .map_err(|e| format!("Error running DeepSeek prefill: {e}"))?;
                     runs.push(prompt as f64 / start.elapsed().as_secs_f64());
                     if o.verbose {
-                        eprintln!(
-                            "DeepSeek pp depth={depth} payload_bytes={}",
-                            s.payload_bytes()
-                        );
+                        eprintln!("DeepSeek pp depth={depth} payload_bytes={}", s.payload_bytes());
                     }
                 }
                 result(&test_name("pp", prompt, depth), &runs);
@@ -469,8 +448,7 @@ fn bench(o: &CliOptions) -> Result<(), String> {
                             if token < 0 {
                                 return Err(failed(String::new()));
                             }
-                            s.eval(&mut engine, token)
-                                .map_err(|e| failed(e.to_string()))?;
+                            s.eval(&mut engine, token).map_err(|e| failed(e.to_string()))?;
                             generated.push(token);
                         }
                     }

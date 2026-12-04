@@ -62,10 +62,7 @@ pub fn native_context(path: &Path) -> u32 {
     let Ok(file) = gufo_hip::MappedFile::open(path) else {
         return 0;
     };
-    Gguf::parse(file.bytes())
-        .ok()
-        .and_then(|gguf| gguf.u32("qwen4exp.context_length"))
-        .unwrap_or(0)
+    Gguf::parse(file.bytes()).ok().and_then(|gguf| gguf.u32("qwen4exp.context_length")).unwrap_or(0)
 }
 
 /// MTP speculation (`TextSpeculativeConfig` with the MTP backend).
@@ -226,9 +223,7 @@ struct PrefillStep {
 /// Refuses work on a state whose prefill step waits between layer groups.
 fn check_running(state: &FlashNextState) -> Result<()> {
     match state.paused {
-        Some(_) => Err(Error::logic(
-            "Qwen3.8-Flash-Next state has a paused prefill pass",
-        )),
+        Some(_) => Err(Error::logic("Qwen3.8-Flash-Next state has a paused prefill pass")),
         None => Ok(()),
     }
 }
@@ -306,9 +301,7 @@ impl FlashNextRunner {
             hooks.transfer_streams = plan.native_streams;
             hooks.transfer_leases = plan.leases;
         }
-        Ok(gufo_hip::cache_backing::component_cache_resources(
-            adapter, ledger, hooks,
-        )?)
+        Ok(gufo_hip::cache_backing::component_cache_resources(adapter, ledger, hooks)?)
     }
 
     /// The committed tokens of an engine step with their log probabilities
@@ -409,11 +402,7 @@ impl FlashNextRunner {
             )
             .map_err(Error::invalid)?;
         }
-        let mode = if use_mtp {
-            SessionMode::Speculative
-        } else {
-            SessionMode::Autoregressive
-        };
+        let mode = if use_mtp { SessionMode::Speculative } else { SessionMode::Autoregressive };
         Ok(Self {
             device_probe: DeviceProbe::new().map_err(|e| engine(format!("device probe: {e}")))?,
             snapshots: model.snapshotter().map_err(engine)?,
@@ -428,9 +417,7 @@ impl FlashNextRunner {
             prefill_alignment: model.config().compress_ratio.max(1) as usize,
             resident_bytes: model.resident_bytes(),
             state_bytes: model.session_bytes(mode, options.max_context),
-            demand_mapped_bytes: model
-                .executor()
-                .demand_mapped_bytes(mode, options.max_context),
+            demand_mapped_bytes: model.executor().demand_mapped_bytes(mode, options.max_context),
             deferred_bytes: model.deferred_scratch_bytes(),
             expanded_q8_0: model.expanded_q8_0_tensors(),
             component_identity,
@@ -543,9 +530,7 @@ impl FlashNextRunner {
         }
         let remaining = prompt.len().saturating_sub(offset);
         if remaining == 0 {
-            return Err(Error::logic(
-                "Qwen3.8-Flash-Next prefill has no remaining input",
-            ));
+            return Err(Error::logic("Qwen3.8-Flash-Next prefill has no remaining input"));
         }
         // A wide pass when the budget allows one and the host can spare its
         // scratch (`StepCapacity`, `StepThrough` for an in-pass step).
@@ -563,18 +548,10 @@ impl FlashNextRunner {
         // are read during this one and used only if it does. A step ending
         // at a cache frontier continues into the host's lookahead.
         let next = offset + consumed;
-        let rest = if next == prompt.len() {
-            lookahead
-        } else {
-            &prompt[next..]
-        };
+        let rest = if next == prompt.len() { lookahead } else { &prompt[next..] };
         let following = engine_tokens(&rest[..self.prefill_budget(max_input_tokens, rest.len())])?;
         let prefix = engine_tokens(&prompt[..next])?;
-        let step = PrefillStep {
-            consumed,
-            next,
-            decode_ready: next == prompt.len(),
-        };
+        let step = PrefillStep { consumed, next, decode_ready: next == prompt.len() };
         self.guard_step(state, Step::Prefill(&prefix))?;
         let groups = layer_groups.max(1);
         let progress = {
@@ -613,9 +590,7 @@ impl FlashNextRunner {
     /// `remaining`, whose n-gram rows this one reads: a remainder that fits
     /// the step's through capacity finishes in one pass.
     fn prefill_budget(&self, max_input_tokens: usize, remaining: usize) -> usize {
-        max_input_tokens
-            .min(remaining)
-            .min(self.steps.step_capacity(remaining, max_input_tokens))
+        max_input_tokens.min(remaining).min(self.steps.step_capacity(remaining, max_input_tokens))
     }
 
     /// Ends the exposure of the reached boundary the cache captured
@@ -631,9 +606,7 @@ impl FlashNextRunner {
         if pending {
             state.paused = None;
             state.position = 0;
-            return Err(Error::logic(
-                "in-pass capture returned with pending transfers",
-            ));
+            return Err(Error::logic("in-pass capture returned with pending transfers"));
         }
         let next = state
             .paused
@@ -762,9 +735,7 @@ impl TextModelRunner for FlashNextRunner {
     }
 
     fn render_prompt(&self, request: &ChatRequest) -> Result<Option<String>> {
-        render_request(request, self.max_context)
-            .map(Some)
-            .map_err(Error::invalid)
+        render_request(request, self.max_context).map(Some).map_err(Error::invalid)
     }
 
     fn prepare_prompt(
@@ -786,12 +757,7 @@ impl TextModelRunner for FlashNextRunner {
     }
 
     fn count_prompt_tokens(&self, request: &ChatRequest) -> Result<Option<usize>> {
-        count_request_tokens(
-            &self.tokenizer,
-            request,
-            self.vision.as_deref(),
-            self.max_context,
-        )
+        count_request_tokens(&self.tokenizer, request, self.vision.as_deref(), self.max_context)
     }
 
     fn set_prompt_context(
@@ -857,9 +823,7 @@ impl TextModelRunner for FlashNextRunner {
 
     fn prepare_prefix_reuse(&self, state: &mut FlashNextState, prefix: &[Token]) -> Result<()> {
         if state.position != prefix.len() {
-            return Err(Error::logic(
-                "Qwen3.8-Flash-Next reused prefix does not match checkpoint",
-            ));
+            return Err(Error::logic("Qwen3.8-Flash-Next reused prefix does not match checkpoint"));
         }
         state.session.reset_draft_policy();
         Ok(())
@@ -881,9 +845,7 @@ impl TextModelRunner for FlashNextRunner {
         };
         match self.start_prefill(state, pass)? {
             TextPrefillProgress::Done(step) => Ok(step),
-            _ => Err(Error::logic(
-                "Qwen3.8-Flash-Next prefill stopped without layer groups",
-            )),
+            _ => Err(Error::logic("Qwen3.8-Flash-Next prefill stopped without layer groups")),
         }
     }
 
@@ -907,15 +869,10 @@ impl TextModelRunner for FlashNextRunner {
         if boundary <= offset + 1 || boundary >= offset + consumed {
             return Ok(None);
         }
-        Ok(
-            match self
-                .snapshots
-                .checkpoint_bytes(&state.session, boundary as u32)
-            {
-                0 => None,
-                bytes => usize::try_from(bytes).ok(),
-            },
-        )
+        Ok(match self.snapshots.checkpoint_bytes(&state.session, boundary as u32) {
+            0 => None,
+            bytes => usize::try_from(bytes).ok(),
+        })
     }
 
     /// The pass of a running request may be split into layer groups that
@@ -964,16 +921,11 @@ impl TextModelRunner for FlashNextRunner {
     ) -> Result<TextDecodeSelection> {
         check_running(state)?;
         if state.position >= self.max_context as usize {
-            return Ok(TextDecodeSelection {
-                stop: true,
-                ..TextDecodeSelection::default()
-            });
+            return Ok(TextDecodeSelection { stop: true, ..TextDecodeSelection::default() });
         }
         let logits = state.session.logits();
         if logits.is_empty() {
-            return Err(engine(
-                "Qwen3.8-Flash-Next token selection has no logits".into(),
-            ));
+            return Err(engine("Qwen3.8-Flash-Next token selection has no logits".into()));
         }
         let token = sampler.sample(logits)? as i32;
         let logprobs = collect_logprobs(logits, token as Token, sampler.config().logprobs)?;
@@ -1013,10 +965,7 @@ impl TextModelRunner for FlashNextRunner {
             ));
         }
         if state.position >= self.max_context as usize {
-            return Ok(TextDecodeStep {
-                stop: true,
-                ..TextDecodeStep::default()
-            });
+            return Ok(TextDecodeStep { stop: true, ..TextDecodeStep::default() });
         }
         let before = state.session.statistics();
         let mut working = sampler.clone();
@@ -1065,10 +1014,7 @@ impl TextModelRunner for FlashNextRunner {
             return Ok(text::default_decode_batch(self, decodes));
         }
         let mut samplers: Vec<SamplerState> = decodes.iter().map(|d| d.sampler.clone()).collect();
-        let before: Vec<_> = decodes
-            .iter()
-            .map(|d| d.state.session.statistics())
-            .collect();
+        let before: Vec<_> = decodes.iter().map(|d| d.state.session.statistics()).collect();
         for d in decodes.iter() {
             self.guard_step(d.state, Step::Decode(d.max_tokens))?;
         }
@@ -1089,10 +1035,8 @@ impl TextModelRunner for FlashNextRunner {
                 .collect();
             model.decode_batch(&mut requests)
         };
-        let active = results
-            .iter()
-            .filter(|r| r.as_ref().is_ok_and(|d| !d.tokens.is_empty()))
-            .count();
+        let active =
+            results.iter().filter(|r| r.as_ref().is_ok_and(|d| !d.tokens.is_empty())).count();
         Ok(decodes
             .iter_mut()
             .zip(results)
@@ -1130,10 +1074,7 @@ impl TextModelRunner for FlashNextRunner {
         if advances.len() < 2 {
             return Ok(text::default_advance_batch(self, advances));
         }
-        let tokens = advances
-            .iter()
-            .map(|a| engine_token(a.token))
-            .collect::<Result<Vec<_>>>()?;
+        let tokens = advances.iter().map(|a| engine_token(a.token)).collect::<Result<Vec<_>>>()?;
         for a in advances.iter() {
             self.guard_step(a.state, Step::Advance)?;
         }
@@ -1145,10 +1086,7 @@ impl TextModelRunner for FlashNextRunner {
             let mut requests: Vec<AdvanceRequest<'_>> = advances
                 .iter_mut()
                 .zip(&tokens)
-                .map(|(a, &token)| AdvanceRequest {
-                    session: &mut a.state.session,
-                    token,
-                })
+                .map(|(a, &token)| AdvanceRequest { session: &mut a.state.session, token })
                 .collect();
             model.evaluate_batch(&mut requests)
         };

@@ -105,10 +105,7 @@ impl StateDeclaration {
     /// `margin_tokens`: tokens the model backs past a frontier (a tile of
     /// rows read past the last written one), charged with every need.
     pub fn new(margin_tokens: usize) -> Self {
-        Self {
-            margin_tokens,
-            buffers: Vec::new(),
-        }
+        Self { margin_tokens, buffers: Vec::new() }
     }
 
     /// A [`StateKind::Context`] buffer of `shape.rows` rows of
@@ -129,11 +126,7 @@ impl StateDeclaration {
     /// A [`StateKind::Whole`] buffer.
     pub fn whole(&mut self, shape: RegionShape) -> Result<StateBufferId, ShapeError> {
         check_shape(&shape)?;
-        Ok(self.push(StateBuffer {
-            kind: StateKind::Whole,
-            shape,
-            tokens_per_row: 1,
-        }))
+        Ok(self.push(StateBuffer { kind: StateKind::Whole, shape, tokens_per_row: 1 }))
     }
 
     /// A [`StateKind::Fixed`] buffer of `bytes`, at least one.
@@ -190,9 +183,7 @@ impl StateDeclaration {
         self.buffers
             .iter()
             .filter(|b| filter(b))
-            .fold(0usize, |bytes, b| {
-                bytes.saturating_add(buffer_bytes(b, count))
-            })
+            .fold(0usize, |bytes, b| bytes.saturating_add(buffer_bytes(b, count)))
     }
 }
 

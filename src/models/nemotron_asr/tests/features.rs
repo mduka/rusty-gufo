@@ -55,10 +55,7 @@ fn clips_against_the_reference() {
             match &whole {
                 None => whole = Some(frames),
                 Some(whole) => assert!(
-                    whole
-                        .iter()
-                        .map(|v| v.to_bits())
-                        .eq(frames.iter().map(|v| v.to_bits())),
+                    whole.iter().map(|v| v.to_bits()).eq(frames.iter().map(|v| v.to_bits())),
                     "{clip}: split {split} changes the frames"
                 ),
             }

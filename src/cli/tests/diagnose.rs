@@ -5,10 +5,7 @@
 use std::process::{Command, Output};
 
 fn gufo(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gufo"))
-        .args(args)
-        .output()
-        .unwrap()
+    Command::new(env!("CARGO_BIN_EXE_gufo")).args(args).output().unwrap()
 }
 
 #[test]
@@ -54,10 +51,7 @@ fn every_allocation_path_completes_with_verified_checksums() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["summary"]["status"], "completed");
     let paths = report["paths"].as_array().unwrap();
-    let names: Vec<&str> = paths
-        .iter()
-        .map(|p| p["pathName"].as_str().unwrap())
-        .collect();
+    let names: Vec<&str> = paths.iter().map(|p| p["pathName"].as_str().unwrap()).collect();
     assert_eq!(
         names,
         [
@@ -79,12 +73,7 @@ fn every_allocation_path_completes_with_verified_checksums() {
             .iter()
             .map(|p| p["name"].as_str().unwrap())
             .collect();
-        for name in [
-            "allocation",
-            "first_gpu_touch_read",
-            "warm_gpu_write",
-            "teardown",
-        ] {
+        for name in ["allocation", "first_gpu_touch_read", "warm_gpu_write", "teardown"] {
             assert!(phases.contains(&name), "{phases:?}");
         }
         // Two repetitions: one sample resource beside the measured one.

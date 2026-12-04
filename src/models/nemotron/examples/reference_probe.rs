@@ -127,11 +127,7 @@ fn main() -> ExitCode {
     let mut logits = vec![0.0f32; vocab];
     let mut next = tokens[0];
     for pos in 0..tokens.len() + generate {
-        let token = if pos < tokens.len() {
-            tokens[pos]
-        } else {
-            next
-        };
+        let token = if pos < tokens.len() { tokens[pos] } else { next };
         let start = Instant::now();
         if let Err(error) = reference.step(token, &mut logits) {
             eprintln!("step {pos}: {error}");

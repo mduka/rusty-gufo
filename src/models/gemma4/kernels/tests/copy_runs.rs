@@ -75,11 +75,7 @@ fn gathers_copy_every_run_and_refuse_what_the_kernel_cannot_touch() {
     ];
     for (i, (from, to)) in refusals.into_iter().enumerate() {
         let accepted = i == 0;
-        assert_eq!(
-            runs.download(vec![(from, to)]),
-            accepted,
-            "refusal case {i}"
-        );
+        assert_eq!(runs.download(vec![(from, to)]), accepted, "refusal case {i}");
         if accepted {
             launch(&stream, &mut runs).wait();
         }
@@ -89,9 +85,8 @@ fn gathers_copy_every_run_and_refuse_what_the_kernel_cannot_touch() {
     let other = Stream::new().unwrap();
     let foreign = other.alloc::<u8>(4096).unwrap();
     assert!(!runs.download(vec![(foreign.slice(0..4096), host.sub(0, 4096).unwrap())]));
-    let too_many: Vec<_> = (0..5)
-        .map(|i| (source.slice(0..16), host.sub(16 * i, 16).unwrap()))
-        .collect();
+    let too_many: Vec<_> =
+        (0..5).map(|i| (source.slice(0..16), host.sub(16 * i, 16).unwrap())).collect();
     assert!(!runs.download(too_many));
     assert!(!runs.download(vec![
         (source.slice(0..16), host.sub(0, 16).unwrap()),
@@ -110,15 +105,12 @@ fn gathers_copy_every_run_and_refuse_what_the_kernel_cannot_touch() {
 fn descriptor_regions_wait_for_the_gather_that_read_them() {
     let stream = Stream::new().unwrap();
     let n = 1 << 20;
-    let patterns: Vec<Vec<u8>> = (0..3u8)
-        .map(|seed| (0..n).map(|i| (i as u8).wrapping_mul(13) ^ seed).collect())
-        .collect();
+    let patterns: Vec<Vec<u8>> =
+        (0..3u8).map(|seed| (0..n).map(|i| (i as u8).wrapping_mul(13) ^ seed).collect()).collect();
     let sources: Vec<Region> = patterns
         .iter()
         .map(|pattern| {
-            let region = Region::new(PinnedPages::commit(n, true).unwrap())
-                .prefix(n)
-                .unwrap();
+            let region = Region::new(PinnedPages::commit(n, true).unwrap()).prefix(n).unwrap();
             region.copy_from(pattern).unwrap();
             region
         })

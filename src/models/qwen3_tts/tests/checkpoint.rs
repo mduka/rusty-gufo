@@ -30,10 +30,7 @@ fn checkpoint_loads_and_selects_component_regions() {
         (2048, 28, 16, 8, 6144, 2150)
     );
     assert_eq!(
-        (
-            config.code_predictor.num_hidden_layers,
-            config.code_predictor.hidden_size
-        ),
+        (config.code_predictor.num_hidden_layers, config.code_predictor.hidden_size),
         (5, 1024)
     );
     let speech = &config.speech_tokenizer;
@@ -55,14 +52,9 @@ fn checkpoint_loads_and_selects_component_regions() {
     assert_eq!(speech.upsample_rates, [8, 5, 4, 3]);
     assert_eq!(speech.upsampling_ratios, [2, 2]);
     assert_eq!(talker.spk_id["vivian"], 3065);
-    assert_eq!(
-        talker.spk_dialect["eric"].as_deref(),
-        Some("sichuan_dialect")
-    );
+    assert_eq!(talker.spk_dialect["eric"].as_deref(), Some("sichuan_dialect"));
 
-    let text_embedding = checkpoint
-        .find("talker.model.text_embedding.weight")
-        .unwrap();
+    let text_embedding = checkpoint.find("talker.model.text_embedding.weight").unwrap();
     assert_eq!(text_embedding.shape[0], 151_936);
     let waveform = checkpoint.find("decoder.decoder.6.conv.weight").unwrap();
     assert_eq!(waveform.shape.len(), 3);
@@ -77,9 +69,7 @@ fn checkpoint_loads_and_selects_component_regions() {
     };
     assert!(talker_regions.len() == 1 && decoder_regions.len() == 1);
     assert!(contains(&talker_regions, text_embedding) && contains(&decoder_regions, waveform));
-    let encoder = checkpoint
-        .find("encoder.encoder.layers.0.conv.weight")
-        .unwrap();
+    let encoder = checkpoint.find("encoder.encoder.layers.0.conv.weight").unwrap();
     assert!(
         !contains(&decoder_regions, encoder) && !contains(&talker_regions, waveform),
         "synthesis uploads exclude unused component weights"
@@ -108,8 +98,5 @@ fn tokenizer_matches_the_official_assistant_prompt() {
         20959, 304, 432, 11, 1036, 437, 1128, 374, 279, 990, 315, 264, 2311, 2419, 3381, 29405,
         1036, 28996, 9185, 476, 20959, 12390, 151645, 198, 151644, 77091, 198,
     ];
-    assert_eq!(
-        ids, expected,
-        "assistant prompt differs from the official tokenizer"
-    );
+    assert_eq!(ids, expected, "assistant prompt differs from the official tokenizer");
 }

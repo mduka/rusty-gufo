@@ -10,11 +10,7 @@
 //! cargo test --profile gpu-test -p gufo-gemma4-kernels --features gpu --test kernel_ops
 
 #![cfg(feature = "gpu")]
-#![allow(
-    clippy::unwrap_used,
-    clippy::needless_range_loop,
-    clippy::too_many_lines
-)]
+#![allow(clippy::unwrap_used, clippy::needless_range_loop, clippy::too_many_lines)]
 
 mod common;
 
@@ -295,16 +291,7 @@ fn elementwise() {
     let dg = up(&s, &g);
     let du = up(&s, &u);
     let mut dout = up(&s, &g);
-    ok(
-        k::geglu(
-            &s,
-            dg.as_slice(),
-            du.as_slice(),
-            dout.as_mut_slice(),
-            g.len(),
-        ),
-        "geglu",
-    );
+    ok(k::geglu(&s, dg.as_slice(), du.as_slice(), dout.as_mut_slice(), g.len()), "geglu");
     let out = down(&s, &dout, g.len());
     let worst = (0..g.len())
         .map(|i| (f64::from(out[i]) - gelu_tanh(f64::from(g[i])) * f64::from(u[i])).abs())
@@ -312,21 +299,12 @@ fn elementwise() {
     assert!(worst < 2e-6, "GeGLU error {worst}");
     // In place over the gate rows, the same values.
     let mut dgate = up(&s, &g);
-    ok(
-        k::geglu_in_place(&s, du.as_slice(), dgate.as_mut_slice(), g.len()),
-        "geglu_in_place",
-    );
-    assert!(
-        same_bits(&down(&s, &dgate, g.len()), &out),
-        "in-place GeGLU differs"
-    );
+    ok(k::geglu_in_place(&s, du.as_slice(), dgate.as_mut_slice(), g.len()), "geglu_in_place");
+    assert!(same_bits(&down(&s, &dgate, g.len()), &out), "in-place GeGLU differs");
 
     let logits: Vec<f32> = (-500..=500).map(|i| i as f32 * 0.3).collect();
     let mut dl = up(&s, &logits);
-    ok(
-        k::softcap(&s, dl.as_mut_slice(), logits.len(), 30.0),
-        "softcap",
-    );
+    ok(k::softcap(&s, dl.as_mut_slice(), logits.len(), 30.0), "softcap");
     let out = down(&s, &dl, logits.len());
     let worst = (0..logits.len())
         .map(|i| (f64::from(out[i]) - 30.0 * (f64::from(logits[i]) / 30.0).tanh()).abs())
@@ -398,16 +376,7 @@ fn fused_quantize() {
         let gate = up(&s, &rng.normals(rows * FFN, 1.5));
         let upv = up(&s, &rng.normals(rows * FFN, 1.0));
         let mut act = zeros::<f32>(&s, rows * FFN);
-        ok(
-            k::geglu(
-                &s,
-                gate.as_slice(),
-                upv.as_slice(),
-                act.as_mut_slice(),
-                rows * FFN,
-            ),
-            "geglu",
-        );
+        ok(k::geglu(&s, gate.as_slice(), upv.as_slice(), act.as_mut_slice(), rows * FFN), "geglu");
         ok(
             k::quantize_q8_1_from_f32(
                 &s,
@@ -487,19 +456,12 @@ fn fused_quantize() {
                 "quantize",
             );
             s.upload(&x0, x.as_mut_slice()).unwrap();
-            ok(
-                norm(&mut x, None, Some(got.slice_mut(0..q8_bytes))),
-                "fused norm",
-            );
+            ok(norm(&mut x, None, Some(got.slice_mut(0..q8_bytes))), "fused norm");
             compare(
                 &want,
                 &got,
                 DIM,
-                if kind == 0 {
-                    "PostAttentionNorm"
-                } else {
-                    "PostFeedForwardNorm"
-                },
+                if kind == 0 { "PostAttentionNorm" } else { "PostFeedForwardNorm" },
             );
         }
     }
@@ -597,22 +559,16 @@ fn logit_candidates() {
         let x = &logits[r * VOCAB..(r + 1) * VOCAB];
         let name = format!("candidates row {r}");
         if r == 4 {
-            assert_eq!(
-                counts[r],
-                sizes::CANDIDATE_OVERFLOW,
-                "{name} did not overflow"
-            );
+            assert_eq!(counts[r], sizes::CANDIDATE_OVERFLOW, "{name} did not overflow");
             continue;
         }
         let mut finite: Vec<usize> = (0..VOCAB).filter(|&i| x[i].is_finite()).collect();
         let want_count = top.min(finite.len());
-        finite.sort_by(|&a, &b| {
-            if x[a] == x[b] {
-                a.cmp(&b)
-            } else {
-                x[b].partial_cmp(&x[a]).unwrap()
-            }
-        });
+        finite.sort_by(
+            |&a, &b| {
+                if x[a] == x[b] { a.cmp(&b) } else { x[b].partial_cmp(&x[a]).unwrap() }
+            },
+        );
         let mut want: Vec<u32> = finite[..want_count].iter().map(|&i| i as u32).collect();
         assert_eq!(counts[r] as usize, want_count, "{name} count");
         let mut got = Vec::new();
@@ -626,10 +582,7 @@ fn logit_candidates() {
         assert_eq!(got, want, "{name} top set");
         for (i, &e) in extra.iter().enumerate() {
             let (token, value) = record(r, top + i);
-            assert!(
-                token == e && value.to_bits() == x[e as usize].to_bits(),
-                "{name} extra"
-            );
+            assert!(token == e && value.to_bits() == x[e as usize].to_bits(), "{name} extra");
         }
     }
 }

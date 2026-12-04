@@ -46,11 +46,7 @@ struct Parser<'t> {
 
 impl<'t> Parser<'t> {
     fn new(text: &'t str) -> Self {
-        Self {
-            text,
-            pos: 0,
-            error: String::new(),
-        }
+        Self { text, pos: 0, error: String::new() }
     }
 
     fn fail(&mut self, message: &str) -> bool {
@@ -441,10 +437,7 @@ mod tests {
             arguments_of("call:f{a:[1,<|\"|>two<|\"|>,[]],o:{k:{deep:1}}}"),
             r#"{"a":[1,"two",[]],"o":{"k":{"deep":1}}}"#
         );
-        assert_eq!(
-            arguments_of("call:f{<|\"|>quoted key<|\"|>:1}"),
-            r#"{"quoted key":1}"#
-        );
+        assert_eq!(arguments_of("call:f{<|\"|>quoted key<|\"|>:1}"), r#"{"quoted key":1}"#);
         // Strings are raw between delimiters: quotes, braces, commas,
         // newlines.
         assert_eq!(
@@ -452,10 +445,7 @@ mod tests {
             r#"{"s":"a \"b\" {c}, d\n"}"#
         );
         assert_eq!(arguments_of("call:f{mode:fast}"), r#"{"mode":"fast"}"#);
-        assert_eq!(
-            arguments_of("call:f{ a : 1 , b : <|\"|>x<|\"|> }"),
-            r#"{"a":1,"b":"x"}"#
-        );
+        assert_eq!(arguments_of("call:f{ a : 1 , b : <|\"|>x<|\"|> }"), r#"{"a":1,"b":"x"}"#);
         // What std::from_chars does not read whole stays a string.
         assert_eq!(
             arguments_of("call:f{a:+1,b:inf,c:1e999,d:0x10,e:.5}"),
@@ -508,11 +498,7 @@ mod tests {
         assert_eq!(partial("call:f{a:<|\"|>x<|\""), "f{}|a=x");
         assert_eq!(partial("call:f{a:<|\"|>x<|\"|>"), "f{}");
         assert_eq!(partial("call:f{a:<|\"|>x<|\"|>,b:1"), r#"f{"a":"x"}"#);
-        assert_eq!(
-            partial("call:f{n:12"),
-            "f{}",
-            "a bare scalar may still grow"
-        );
+        assert_eq!(partial("call:f{n:12"), "f{}", "a bare scalar may still grow");
         assert_eq!(partial("call:f{n:12,"), r#"f{"n":12}"#);
         assert_eq!(partial("call:f{o:{k:[1,2],s:<|\"|>}"), "f{}");
         assert_eq!(partial("call:f{o:{k:[1,2]}}"), r#"f{"o":{"k":[1,2]}}"#);
@@ -521,10 +507,7 @@ mod tests {
             r#"f{"a":1}"#,
             "a repeated key ends the settled members"
         );
-        assert_eq!(
-            partial("call:f{<|\"|>quoted key<|\"|>:<|\"|>v"),
-            "f{}|quoted key=v"
-        );
+        assert_eq!(partial("call:f{<|\"|>quoted key<|\"|>:<|\"|>v"), "f{}|quoted key=v");
         // Every byte prefix of a full call settles a prefix of its
         // arguments.
         let body = "call:edit{count:3,edits:[{newText:<|\"|><|\"|>,oldText:<|\"|>a, \
@@ -538,11 +521,7 @@ mod tests {
             settled.pop();
             assert!(full.starts_with(&settled), "prefix at {size}");
         }
-        assert_eq!(
-            partial(body),
-            format!("edit{full}"),
-            "the full body settles"
-        );
+        assert_eq!(partial(body), format!("edit{full}"), "the full body settles");
     }
 
     fn scan(text: &str, partial: bool) -> (Vec<ParsedToolCall>, Vec<(usize, usize)>) {
@@ -582,10 +561,8 @@ mod tests {
             "spans cover each call block"
         );
         // Numbers keep the model's spelling, nested ones too.
-        let (numbers, _) = scan(
-            "<|tool_call>call:tag{id:9007199254740993,w:1.0,v:[2.50]}<tool_call|>",
-            false,
-        );
+        let (numbers, _) =
+            scan("<|tool_call>call:tag{id:9007199254740993,w:1.0,v:[2.50]}<tool_call|>", false);
         assert_eq!(numbers.len(), 1, "number call");
         assert_eq!(argument(&numbers[0], "id").value, "9007199254740993");
         assert_eq!(argument(&numbers[0], "w").value, "1.0");
@@ -619,10 +596,7 @@ mod tests {
             };
             named = true;
             assert_eq!(call.name, "write", "partial call name");
-            assert!(
-                call.arguments.len() >= settled,
-                "settled arguments only grow"
-            );
+            assert!(call.arguments.len() >= settled, "settled arguments only grow");
             for (argument, last) in call.arguments.iter().zip(full) {
                 assert_eq!(argument, last, "a settled argument never changes");
             }
@@ -645,14 +619,8 @@ mod tests {
                 }
             }
         }
-        assert!(
-            named && settled == 3,
-            "every argument settled while streaming"
-        );
-        assert_eq!(
-            arguments_json(full),
-            r#"{"path":"a.txt","mode":1,"body":"hello, world"}"#
-        );
+        assert!(named && settled == 3, "every argument settled while streaming");
+        assert_eq!(arguments_json(full), r#"{"path":"a.txt","mode":1,"body":"hello, world"}"#);
     }
 
     #[test]

@@ -93,13 +93,7 @@ impl ConditionalInput {
                 &reference_codes[c * reference_frames..(c + 1) * reference_frames],
             );
         }
-        Self {
-            codebooks,
-            length,
-            audio_start: text_ids.len(),
-            target_frames,
-            ids,
-        }
+        Self { codebooks, length, audio_start: text_ids.len(), target_frames, ids }
     }
 }
 
@@ -134,10 +128,7 @@ impl Mt19937_64 {
                 .wrapping_mul(previous ^ (previous >> 62))
                 .wrapping_add(i as u64);
         }
-        Self {
-            state,
-            index: Self::N,
-        }
+        Self { state, index: Self::N }
     }
 
     fn twist(&mut self) {
@@ -225,9 +216,7 @@ impl PositionSelector {
         // Higher scores first, ties by position; a NaN score ranks last.
         let order_of = |left: &usize, right: &usize| {
             let (a, b) = (scores[*left], scores[*right]);
-            b.partial_cmp(&a)
-                .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
-                .then(left.cmp(right))
+            b.partial_cmp(&a).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())).then(left.cmp(right))
         };
         let mut order: Vec<usize> = (0..total).collect();
         if count < total && count > 0 {

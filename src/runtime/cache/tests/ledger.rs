@@ -68,11 +68,7 @@ fn empty(ledger: &ResourceLedger) {
 }
 
 fn charge(ledger: &ResourceLedger, category: ResourceCategory, bytes: usize) -> ResourceCharge {
-    ledger
-        .reserve(category, bytes)
-        .expect("reserve")
-        .convert()
-        .expect("convert")
+    ledger.reserve(category, bytes).expect("reserve").convert().expect("convert")
 }
 
 #[test]
@@ -260,40 +256,18 @@ fn free_backing_search() {
     }
     let mut reservation = pages[0].reserve_backing(SPILL).unwrap();
     let pin = reservation.pin_persistence().unwrap();
-    assert_eq!(
-        ResourceCharge::find_free_backing(&pages, COUNT, false).unwrap(),
-        COUNT
-    );
-    assert_eq!(
-        ResourceCharge::find_free_backing(&pages, COUNT, true).unwrap(),
-        COUNT
-    );
+    assert_eq!(ResourceCharge::find_free_backing(&pages, COUNT, false).unwrap(), COUNT);
+    assert_eq!(ResourceCharge::find_free_backing(&pages, COUNT, true).unwrap(), COUNT);
     reservation = ResourceReservation::default();
-    assert_eq!(
-        ResourceCharge::find_free_backing(&pages, COUNT, false).unwrap(),
-        COUNT
-    );
-    assert_eq!(
-        ResourceCharge::find_free_backing(&pages, COUNT, true).unwrap(),
-        COUNT
-    );
+    assert_eq!(ResourceCharge::find_free_backing(&pages, COUNT, false).unwrap(), COUNT);
+    assert_eq!(ResourceCharge::find_free_backing(&pages, COUNT, true).unwrap(), COUNT);
     drop(pin);
-    assert_eq!(
-        ResourceCharge::find_free_backing(&pages, COUNT, false).unwrap(),
-        0
-    );
-    assert_eq!(
-        ResourceCharge::find_free_backing(&pages, COUNT, true).unwrap(),
-        0
-    );
+    assert_eq!(ResourceCharge::find_free_backing(&pages, COUNT, false).unwrap(), 0);
+    assert_eq!(ResourceCharge::find_free_backing(&pages, COUNT, true).unwrap(), 0);
     invalid(ResourceCharge::find_free_backing(&pages, 0, false));
     let mut empty_handles = vec![ResourceCharge::default()];
     logic(ResourceCharge::find_free_backing(&empty_handles, 1, false));
-    let owner = pages[0]
-        .reserve_backing(PRIVATE)
-        .unwrap()
-        .convert()
-        .unwrap();
+    let owner = pages[0].reserve_backing(PRIVATE).unwrap().convert().unwrap();
     empty_handles[0] = owner;
     logic(ResourceCharge::find_free_backing(&empty_handles, 1, false));
     let foreign = ResourceLedger::new(limits(64, 64, 0, 0));
@@ -368,10 +342,7 @@ fn limits_and_faults() {
         let info = shared.info().unwrap();
         assert!(info.category == CHUNK && info.reserved && !info.pool_backing);
         let mut charge = shared.convert().unwrap();
-        assert_eq!(
-            ledger.snapshot().bytes[CHUNK.index()],
-            before.bytes[CHUNK.index()] + 8
-        );
+        assert_eq!(ledger.snapshot().bytes[CHUNK.index()], before.bytes[CHUNK.index()] + 8);
         assert_eq!(ledger.snapshot().ram_bytes, before.ram_bytes + 8);
         {
             let _pin = charge.pin_persistence().unwrap();
@@ -443,11 +414,7 @@ fn constrained_startup_limits() {
     let _pin = assigned.pin_persistence().unwrap();
     let snapshot = ledger.snapshot();
     invalid(ledger.constrain_limits(limits(257, 192, 64, 128)));
-    for constrained in [
-        limits(95, 96, 64, 64),
-        limits(160, 95, 64, 64),
-        limits(160, 96, 64, 63),
-    ] {
+    for constrained in [limits(95, 96, 64, 64), limits(160, 95, 64, 64), limits(160, 96, 64, 63)] {
         exhausted(ledger.constrain_limits(constrained));
     }
     assert_eq!(ledger.limits().total_bytes, 256);
@@ -776,11 +743,7 @@ fn peak_windows() {
 fn admission_race() {
     for spill in [false, true] {
         let ledger = ResourceLedger::new(limits(64, 64, 0, 0));
-        let pool = if spill {
-            charge(&ledger, FREE, 64)
-        } else {
-            ResourceCharge::default()
-        };
+        let pool = if spill { charge(&ledger, FREE, 64) } else { ResourceCharge::default() };
         let start = Arc::new(Barrier::new(8));
         let admitted = Arc::new(Barrier::new(8));
         let successes = Arc::new(AtomicUsize::new(0));
@@ -821,10 +784,7 @@ fn admission_race() {
                     assert_eq!(successes.load(Ordering::SeqCst), 1);
                     let snapshot = ledger.snapshot();
                     assert_eq!(snapshot.total_bytes, 64);
-                    assert_eq!(
-                        snapshot.bytes[if spill { SPILL } else { PRIVATE }.index()],
-                        64
-                    );
+                    assert_eq!(snapshot.bytes[if spill { SPILL } else { PRIVATE }.index()], 64);
                     // Keep the winner alive through every check.
                     admitted.wait();
                 })
@@ -833,10 +793,7 @@ fn admission_race() {
         for thread in threads {
             thread.join().unwrap();
         }
-        assert_eq!(
-            ledger.snapshot().bytes[FREE.index()],
-            if spill { 64 } else { 0 }
-        );
+        assert_eq!(ledger.snapshot().bytes[FREE.index()], if spill { 64 } else { 0 });
         drop(pool);
         empty(&ledger);
     }

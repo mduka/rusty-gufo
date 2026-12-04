@@ -113,11 +113,7 @@ pub const fn window_first_row(d: &ComponentDescriptor, rows: Rows) -> Rows {
 /// First row of the first chunk a checkpoint at `rows` retains.
 pub const fn first_chunk_row(d: &ComponentDescriptor, rows: Rows) -> Rows {
     let first = window_first_row(d, rows);
-    if d.rows_per_chunk != 0 {
-        first - first % d.rows_per_chunk
-    } else {
-        0
-    }
+    if d.rows_per_chunk != 0 { first - first % d.rows_per_chunk } else { 0 }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -130,10 +126,7 @@ pub struct ComponentPosition {
 
 impl ComponentPosition {
     pub const fn new(id: u32, valid_rows: Rows) -> Self {
-        Self {
-            id: ComponentId(id),
-            valid_rows,
-        }
+        Self { id: ComponentId(id), valid_rows }
     }
 }
 

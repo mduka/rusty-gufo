@@ -55,10 +55,7 @@ mod random {
                     .wrapping_mul(previous ^ (previous >> 62))
                     .wrapping_add(i as u64);
             }
-            Self {
-                state,
-                index: Self::N,
-            }
+            Self { state, index: Self::N }
         }
 
         fn twist(&mut self) {
@@ -90,11 +87,7 @@ mod random {
         /// with a result that rounds up to 1 replaced by the float below 1.
         fn canonical(&mut self) -> f32 {
             let value = self.next_u64() as f32 / 18_446_744_073_709_551_616.0f32;
-            if value >= 1.0 {
-                1.0 - f32::EPSILON / 2.0
-            } else {
-                value
-            }
+            if value >= 1.0 { 1.0 - f32::EPSILON / 2.0 } else { value }
         }
     }
 
@@ -232,15 +225,8 @@ impl Synthesizer {
         let tokenizer = Tokenizer::parse(files.tokenizer())?;
         let generator = Generator::create(&config, &files)?;
         let vae = AudioVae::create(&config, &files)?;
-        let mut synthesizer = Self {
-            config,
-            tokenizer,
-            generator,
-            vae,
-        };
-        synthesizer
-            .warmup()
-            .map_err(|e| format!("VoxCPM2 warm-up failed: {e}"))?;
+        let mut synthesizer = Self { config, tokenizer, generator, vae };
+        synthesizer.warmup().map_err(|e| format!("VoxCPM2 warm-up failed: {e}"))?;
         Ok(synthesizer)
     }
 
@@ -278,8 +264,7 @@ impl Synthesizer {
         let noise = vec![0.0f32; patch_values];
         let mut stop = [0.0f32; 2];
         let defaults = SynthesisOptions::default();
-        self.generator
-            .step(&noise, defaults.timesteps, defaults.cfg, None, &mut stop)?;
+        self.generator.step(&noise, defaults.timesteps, defaults.cfg, None, &mut stop)?;
         let mut audio = Vec::new();
         self.vae.reset()?;
         self.vae.enqueue(
@@ -300,12 +285,13 @@ impl Synthesizer {
         sample_rate: u32,
         transcript: &str,
     ) -> Result<ReferenceVoice, String> {
-        self.encode_voice(samples, channels, sample_rate, transcript)
-            .map_err(|failure| match failure {
+        self.encode_voice(samples, channels, sample_rate, transcript).map_err(|failure| {
+            match failure {
                 Failure::Error(error) => format!("cannot encode the reference: {error}"),
                 Failure::Plain(error) => error,
                 Failure::Cancelled => CANCELLED.to_string(),
-            })
+            }
+        })
     }
 
     fn encode_voice(
@@ -373,9 +359,9 @@ impl Synthesizer {
         let mut ids = Vec::new();
         let mut target_ids = Vec::new();
         match voice {
-            Some(voice) if continuation => self
-                .tokenizer
-                .encode(&format!("{}{target}", voice.transcript), &mut ids)?,
+            Some(voice) if continuation => {
+                self.tokenizer.encode(&format!("{}{target}", voice.transcript), &mut ids)?
+            }
             _ => self.tokenizer.encode(&target, &mut ids)?,
         }
         self.tokenizer.encode(&target, &mut target_ids)?;
@@ -416,21 +402,20 @@ impl Synthesizer {
         let rows = built.prompt.tokens.len();
         let capacity = self.generator.capacity();
         if rows + 1 >= capacity {
-            return Err(format!(
-                "the text and reference exceed VoxCPM2's {capacity} positions"
-            ));
+            return Err(format!("the text and reference exceed VoxCPM2's {capacity} positions"));
         }
         let mut limit = options
             .max_patches
             .min((built.target_tokens as f64 * PATCHES_PER_TOKEN + 10.0) as usize);
         limit = limit.min(capacity - rows);
 
-        self.generate(options, &built, limit, cancelled, &mut sink, &mut audio)
-            .map_err(|failure| match failure {
+        self.generate(options, &built, limit, cancelled, &mut sink, &mut audio).map_err(|failure| {
+            match failure {
                 Failure::Cancelled => CANCELLED.to_string(),
                 Failure::Error(error) => format!("VoxCPM2 synthesis failed: {error}"),
                 Failure::Plain(error) => error,
-            })
+            }
+        })
     }
 
     /// The attempts of [`Synthesizer::synthesize`] (its `try` block).
@@ -471,8 +456,7 @@ impl Synthesizer {
                 for value in &mut noise {
                     *value = normal.sample(&mut random);
                 }
-                self.generator
-                    .step(&noise, options.timesteps, options.cfg, None, &mut stop)?;
+                self.generator.step(&noise, options.timesteps, options.cfg, None, &mut stop)?;
                 patches += 1;
                 if !self.deliver(&mut pending, &mut decoded, sink, audio)? {
                     return Err(Failure::Cancelled);
@@ -568,10 +552,7 @@ mod tests {
 
     #[test]
     fn downmix_averages_in_channel_order() {
-        assert_eq!(
-            downmix_mono(&[1.0, 3.0, -2.0, 0.5], 2).unwrap(),
-            vec![2.0, -0.75]
-        );
+        assert_eq!(downmix_mono(&[1.0, 3.0, -2.0, 0.5], 2).unwrap(), vec![2.0, -0.75]);
         // A float sum from zero: -0 becomes +0 as in the C++ loop.
         assert_eq!(downmix_mono(&[-0.0], 1).unwrap()[0].to_bits(), 0);
         assert!(downmix_mono(&[1.0, 2.0, 3.0], 2).is_err());

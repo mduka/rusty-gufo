@@ -17,9 +17,7 @@ use gufo_gemma4::chat_template::ChatOptions;
 
 /// `tests/fixtures/<name>`.
 pub fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 /// A fixture's JSON.
@@ -39,9 +37,7 @@ pub fn env_path(name: &str) -> PathBuf {
 
 /// A path from the environment, when set.
 pub fn optional_env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+    std::env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -209,12 +205,7 @@ pub fn load_template_cases() -> Vec<TemplateCase> {
         }
         let case_tools = c
             .find("tools")
-            .map(|list| {
-                list.items()
-                    .iter()
-                    .map(|tool| tools[tool.str()].clone())
-                    .collect()
-            })
+            .map(|list| list.items().iter().map(|tool| tools[tool.str()].clone()).collect())
             .unwrap_or_default();
         let mut messages = Vec::new();
         for m in c.find("messages").expect("messages").items() {
@@ -265,12 +256,7 @@ pub fn load_template_cases() -> Vec<TemplateCase> {
             }
             messages.push(message);
         }
-        cases.push(TemplateCase {
-            name: name.clone(),
-            messages,
-            tools: case_tools,
-            options,
-        });
+        cases.push(TemplateCase { name: name.clone(), messages, tools: case_tools, options });
     }
     cases
 }

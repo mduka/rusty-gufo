@@ -45,27 +45,16 @@ fn cxx() -> &'static SafetensorsFile {
 }
 
 fn cxx_ids(name: &str) -> Vec<u32> {
-    let tensor = cxx()
-        .find(name)
-        .unwrap_or_else(|| panic!("cxx_reference lacks {name}"));
+    let tensor = cxx().find(name).unwrap_or_else(|| panic!("cxx_reference lacks {name}"));
     assert_eq!(tensor.dtype, DType::I32);
-    tensor
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| i32::from_le_bytes(b) as u32)
-        .collect()
+    tensor.data().as_chunks::<4>().0.iter().map(|&b| i32::from_le_bytes(b) as u32).collect()
 }
 
 /// Bit equality with the C++ output `name`.
 fn assert_bits(name: &str, actual: &[f32]) {
     let expected = support::floats(cxx(), name);
     assert_eq!(actual.len(), expected.len(), "{name}: length");
-    let first = actual
-        .iter()
-        .zip(&expected)
-        .position(|(a, e)| a.to_bits() != e.to_bits());
+    let first = actual.iter().zip(&expected).position(|(a, e)| a.to_bits() != e.to_bits());
     if let Some(index) = first {
         let d = support::compare(actual, &expected);
         panic!(
@@ -153,15 +142,8 @@ fn transcriptions_match_transformers_in_any_split() {
                 at += n;
             }
             utterance.finish().unwrap();
-            let label = format!(
-                "{clip} {} lookahead {lookahead}",
-                run.member_str("language", "")
-            );
-            assert_eq!(
-                utterance.chunks(),
-                run.member_size("chunks", 0),
-                "{label}: chunk count"
-            );
+            let label = format!("{clip} {} lookahead {lookahead}", run.member_str("language", ""));
+            assert_eq!(utterance.chunks(), run.member_size("chunks", 0), "{label}: chunk count");
             assert_eq!(
                 utterance.encoder_frames(),
                 run.member_size("encoder_frames", 0),
@@ -172,11 +154,7 @@ fn transcriptions_match_transformers_in_any_split() {
                 support::ids(run.find("ids").unwrap()),
                 "{label}: token IDs"
             );
-            assert_eq!(
-                utterance.text().text(),
-                run.member_str("text", ""),
-                "{label}: transcript"
-            );
+            assert_eq!(utterance.text().text(), run.member_str("text", ""), "{label}: transcript");
             println!(
                 "{label}: {} (encoder {:.1} ms, decoder {:.1} ms)",
                 utterance.text().text(),
@@ -208,10 +186,7 @@ fn transcriptions_match_cxx_bit_for_bit() {
                 cxx_ids(&format!("{name}.ids")),
                 "{name}: token IDs"
             );
-            assert_bits(
-                &format!("{name}.decoder.end"),
-                &utterance.decoder_output().unwrap(),
-            );
+            assert_bits(&format!("{name}.decoder.end"), &utterance.decoder_output().unwrap());
         }
     }
 }
@@ -219,13 +194,7 @@ fn transcriptions_match_cxx_bit_for_bit() {
 /// The text a golden run of `clip` transcribed.
 fn golden_text(clip: &str, language: &str, lookahead: usize) -> String {
     let golden = support::golden_json();
-    let runs = golden
-        .find("clips")
-        .unwrap()
-        .find(clip)
-        .unwrap()
-        .find("runs")
-        .unwrap();
+    let runs = golden.find("clips").unwrap().find(clip).unwrap().find("runs").unwrap();
     runs.items()
         .iter()
         .find(|run| {
@@ -342,10 +311,6 @@ fn live_deltas_match_cxx() {
             .collect();
         let label = format!("{clip} in pieces of {piece} samples");
         assert_eq!(deltas, expected, "{label}: deltas by push");
-        assert_eq!(
-            live.text(),
-            run.member_str("transcript", ""),
-            "{label}: transcript"
-        );
+        assert_eq!(live.text(), run.member_str("transcript", ""), "{label}: transcript");
     }
 }

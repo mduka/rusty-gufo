@@ -255,21 +255,16 @@ pub fn parse_model_config(contents: &[u8]) -> Option<ModelConfig> {
         tts_model_type,
         ..ModelConfig::default()
     };
-    if let Some(Value::Object(members)) = root
-        .find("talker_config")
-        .and_then(|talker| talker.find("spk_id"))
+    if let Some(Value::Object(members)) =
+        root.find("talker_config").and_then(|talker| talker.find("spk_id"))
     {
         for (name, value) in members {
             if value.is_number() {
-                config
-                    .speakers
-                    .insert(name.clone(), value.as_size(0) as u32);
+                config.speakers.insert(name.clone(), value.as_size(0) as u32);
             }
         }
     }
-    config.has_speaker_encoder = root
-        .find("speaker_encoder_config")
-        .is_some_and(Value::is_object);
+    config.has_speaker_encoder = root.find("speaker_encoder_config").is_some_and(Value::is_object);
     Some(config)
 }
 
@@ -284,10 +279,7 @@ const MAXIMUM_ENCODED_BYTES: usize = 12 << 20;
 /// at the end, and nonzero bits under it accepted (`DecodeBase64` of
 /// `audio_buffer.cpp`).
 fn decode_base64(encoded: &str) -> Result<Vec<u8>, String> {
-    let encoded = encoded
-        .strip_prefix("data:audio/wav;base64,")
-        .unwrap_or(encoded)
-        .as_bytes();
+    let encoded = encoded.strip_prefix("data:audio/wav;base64,").unwrap_or(encoded).as_bytes();
     let invalid = || "reference audio base64 is invalid".to_owned();
     if encoded.is_empty()
         || encoded.len() > MAXIMUM_ENCODED_BYTES
@@ -330,11 +322,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioBuffer, String> {
     let limits = gufo_audio_decode::AudioLimits::default();
     let wav = gufo_audio_decode::decode_audio(bytes, &limits, &mut || false)
         .map_err(|error| wav_message(error).to_string())?;
-    Ok(AudioBuffer {
-        sample_rate: wav.sample_rate,
-        channels: wav.channels,
-        samples: wav.samples,
-    })
+    Ok(AudioBuffer { sample_rate: wav.sample_rate, channels: wav.channels, samples: wav.samples })
 }
 
 /// `DecodeBase64Wav`.
@@ -410,15 +398,10 @@ mod tests {
             "talker_config":{"spk_id":{"vivian":3,"ryan":"x","aiden":1}}}"#;
         let config = parse_model_config(custom).expect("config");
         assert!(is_supported_model_config(&config));
-        assert_eq!(
-            config.speakers.keys().collect::<Vec<_>>(),
-            ["aiden", "vivian"]
-        );
+        assert_eq!(config.speakers.keys().collect::<Vec<_>>(), ["aiden", "vivian"]);
         let small = br#"{"model_type":"qwen3_tts","tokenizer_type":"qwen3_tts_tokenizer_12hz",
             "tts_model_size":"0b6","tts_model_type":"base","speaker_encoder_config":{}}"#;
-        assert!(!is_supported_model_config(
-            &parse_model_config(small).expect("config")
-        ));
+        assert!(!is_supported_model_config(&parse_model_config(small).expect("config")));
         assert!(parse_model_config(b"[]").is_none());
     }
 

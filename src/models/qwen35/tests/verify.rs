@@ -18,33 +18,24 @@ use gufo_qwen35::{Engine, Snapshot};
 use serde_json::Value;
 
 fn model() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap()).join(
-                ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap()).join(
+            ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
                  ce331efc48d5722b4b8041f72793e530eae18d9b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-            )
-        })
+        )
+    })
 }
 
 fn fnv1a64(values: &[f32]) -> String {
     let hash = values
         .iter()
         .flat_map(|v| v.to_le_bytes())
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")
 }
 
 fn u32s(value: &Value) -> Vec<u32> {
-    value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| u32::try_from(v.as_u64().unwrap()).unwrap())
-        .collect()
+    value.as_array().unwrap().iter().map(|v| u32::try_from(v.as_u64().unwrap()).unwrap()).collect()
 }
 
 #[test]
@@ -55,17 +46,14 @@ fn rolled_back_verification_is_lossless() {
     let ids = u32s(&fixture["decode"]["ids"]);
     let digests = fixture["decode"]["logits_fnv1a64"].as_array().unwrap();
     let mut engine = Engine::load(&model(), 4096).unwrap();
-    engine
-        .set_hidden_capture(true, &[5, 19, 33, 47, 61])
-        .unwrap();
+    engine.set_hidden_capture(true, &[5, 19, 33, 47, 61]).unwrap();
 
     // The prompt token by token, as in the fixture, then speculative steps.
     engine.reset().unwrap();
     let mut current = 0;
     for (pos, &token) in (0u32..).zip(&prompt) {
-        if let Some(next) = engine
-            .forward_token(token, pos, pos as usize + 1 == prompt.len())
-            .unwrap()
+        if let Some(next) =
+            engine.forward_token(token, pos, pos as usize + 1 == prompt.len()).unwrap()
         {
             current = next;
         }
@@ -90,11 +78,7 @@ fn rolled_back_verification_is_lossless() {
         engine.save_state(pos).unwrap();
         let predictions = engine.verify(&inputs, pos).unwrap();
         assert_eq!(engine.verification_hidden().len(), inputs.len() * 5 * 5120);
-        let accepted = predictions
-            .iter()
-            .zip(&proposal)
-            .take_while(|(p, d)| p == d)
-            .count();
+        let accepted = predictions.iter().zip(&proposal).take_while(|(p, d)| p == d).count();
         let correction = predictions[accepted];
         engine.finish_verification().unwrap();
         if accepted + 1 < inputs.len() {
@@ -112,10 +96,7 @@ fn rolled_back_verification_is_lossless() {
     let step = emitted - 1;
     let next = engine.forward_token(current, pos, true).unwrap();
     assert_eq!(next, Some(ids[step + 1]));
-    assert_eq!(
-        fnv1a64(&engine.logits().unwrap()),
-        digests[step + 1].as_str().unwrap()
-    );
+    assert_eq!(fnv1a64(&engine.logits().unwrap()), digests[step + 1].as_str().unwrap());
     assert_eq!(engine.last_hidden().unwrap().len(), 5 * 5120);
     assert_eq!(engine.graph_mismatches(), 0);
 }
@@ -163,17 +144,14 @@ fn verify_rows(
     if let Some(rows) = rows {
         let (model, session) = engine.parts_mut();
         for row in 0..predictions.len() {
-            rows.logits
-                .extend(model.verification_logits(session, row).unwrap());
+            rows.logits.extend(model.verification_logits(session, row).unwrap());
         }
         rows.hidden.extend_from_slice(engine.verification_hidden());
         rows.predictions.extend(predictions);
     }
     if keep < end - begin {
         engine.restore_state().unwrap();
-        engine
-            .commit_verified(&chain[begin..begin + keep], start)
-            .unwrap();
+        engine.commit_verified(&chain[begin..begin + keep], start).unwrap();
     }
     engine.finish_verification().unwrap();
 }
@@ -184,14 +162,7 @@ fn reference(engine: &mut Engine, chain: &[u32], position: u32, kept: usize) -> 
     let mut rows = Rows::default();
     for begin in (0..kept).step_by(SEGMENT) {
         let end = (begin + SEGMENT).min(chain.len());
-        verify_rows(
-            engine,
-            chain,
-            position,
-            (begin, end),
-            end.min(kept) - begin,
-            Some(&mut rows),
-        );
+        verify_rows(engine, chain, position, (begin, end), end.min(kept) - begin, Some(&mut rows));
     }
     rows
 }
@@ -273,9 +244,7 @@ fn check_chain(engine: &mut Engine, prompt_state: &Snapshot, position: u32, widt
 fn wide_verification_equals_consecutive_ordinary_ones() {
     let mut engine = Engine::load(&model(), 4096).unwrap();
     // Taps like DFlash2's, so verification also captures target features.
-    engine
-        .set_hidden_capture(true, &[1, 16, 31, 46, 61])
-        .unwrap();
+    engine.set_hidden_capture(true, &[1, 16, 31, 46, 61]).unwrap();
     for prompt_size in [100u32, 2000] {
         let prompt = tokens(prompt_size as usize, u64::from(prompt_size));
         engine.reset().unwrap();

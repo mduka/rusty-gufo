@@ -239,10 +239,7 @@ pub struct SpeakerEncoderConfig {
 
 impl Default for SpeakerEncoderConfig {
     fn default() -> Self {
-        Self {
-            embedding_dim: 2048,
-            sample_rate: 24000,
-        }
+        Self { embedding_dim: 2048, sample_rate: 24000 }
     }
 }
 
@@ -320,10 +317,8 @@ impl ModelConfig {
         parse_u32(&root, "tts_eos_token_id", &mut config.tts_eos_token_id);
         if let Some(talker) = root.find("talker_config") {
             parse_talker(&mut config.talker, talker);
-            if let Some(predictor) = talker
-                .is_object()
-                .then(|| talker.find("code_predictor_config"))
-                .flatten()
+            if let Some(predictor) =
+                talker.is_object().then(|| talker.find("code_predictor_config")).flatten()
             {
                 parse_code_predictor(&mut config.code_predictor, predictor);
             }
@@ -364,21 +359,9 @@ pub fn load_speech_tokenizer_config(model_dir: &Path, config: &mut SpeechTokeniz
     config.model_type = root.member_str("model_type", "");
     parse_u32(&root, "input_sample_rate", &mut config.input_sample_rate);
     parse_u32(&root, "output_sample_rate", &mut config.output_sample_rate);
-    parse_u32(
-        &root,
-        "decode_upsample_rate",
-        &mut config.decode_upsample_rate,
-    );
-    parse_u32(
-        &root,
-        "encode_downsample_rate",
-        &mut config.encode_downsample_rate,
-    );
-    parse_u32(
-        &root,
-        "encoder_valid_num_quantizers",
-        &mut config.encoder_valid_num_quantizers,
-    );
+    parse_u32(&root, "decode_upsample_rate", &mut config.decode_upsample_rate);
+    parse_u32(&root, "encode_downsample_rate", &mut config.encode_downsample_rate);
+    parse_u32(&root, "encoder_valid_num_quantizers", &mut config.encoder_valid_num_quantizers);
     if let Some(decoder) = root.find("decoder_config")
         && decoder.is_object()
     {
@@ -389,29 +372,13 @@ pub fn load_speech_tokenizer_config(model_dir: &Path, config: &mut SpeechTokeniz
         parse_u32(decoder, "hidden_size", &mut config.hidden_size);
         parse_u32(decoder, "intermediate_size", &mut config.intermediate_size);
         parse_u32(decoder, "head_dim", &mut config.head_dim);
-        parse_u32(
-            decoder,
-            "num_attention_heads",
-            &mut config.num_attention_heads,
-        );
+        parse_u32(decoder, "num_attention_heads", &mut config.num_attention_heads);
         parse_u32(decoder, "num_hidden_layers", &mut config.num_hidden_layers);
-        parse_u32(
-            decoder,
-            "num_key_value_heads",
-            &mut config.num_key_value_heads,
-        );
+        parse_u32(decoder, "num_key_value_heads", &mut config.num_key_value_heads);
         parse_u32(decoder, "num_quantizers", &mut config.num_quantizers);
-        parse_u32(
-            decoder,
-            "num_semantic_quantizers",
-            &mut config.num_semantic_quantizers,
-        );
+        parse_u32(decoder, "num_semantic_quantizers", &mut config.num_semantic_quantizers);
         parse_u32(decoder, "sliding_window", &mut config.sliding_window);
-        parse_f32(
-            decoder,
-            "layer_scale_initial_scale",
-            &mut config.layer_scale_initial_scale,
-        );
+        parse_f32(decoder, "layer_scale_initial_scale", &mut config.layer_scale_initial_scale);
         parse_f32(decoder, "rms_norm_eps", &mut config.rms_norm_eps);
         parse_f32(decoder, "rope_theta", &mut config.rope_theta);
         parse_u32_array(decoder, "upsample_rates", &mut config.upsample_rates);
@@ -493,8 +460,7 @@ fn speaker_dialects(value: &Value) -> BTreeMap<String, Option<String>> {
                 out.entry(key.clone()).or_insert(None);
             }
         } else if member.is_string() {
-            out.entry(key.clone())
-                .or_insert_with(|| Some(member.str().to_owned()));
+            out.entry(key.clone()).or_insert_with(|| Some(member.str().to_owned()));
         }
     }
     out
@@ -511,11 +477,7 @@ fn parse_talker(out: &mut TalkerConfig, talker: &Value) {
     parse_u32(talker, "head_dim", &mut out.head_dim);
     parse_u32(talker, "num_code_groups", &mut out.num_code_groups);
     parse_u32(talker, "text_hidden_size", &mut out.text_hidden_size);
-    parse_u32(
-        talker,
-        "max_position_embeddings",
-        &mut out.max_position_embeddings,
-    );
+    parse_u32(talker, "max_position_embeddings", &mut out.max_position_embeddings);
     parse_u32(talker, "codec_eos_token_id", &mut out.codec_eos_token_id);
     parse_u32(talker, "codec_bos_id", &mut out.codec_bos_id);
     parse_u32(talker, "codec_pad_id", &mut out.codec_pad_id);
@@ -558,11 +520,7 @@ fn parse_code_predictor(out: &mut CodePredictorConfig, config: &Value) {
     parse_u32(config, "num_key_value_heads", &mut out.num_key_value_heads);
     parse_u32(config, "head_dim", &mut out.head_dim);
     parse_u32(config, "num_code_groups", &mut out.num_code_groups);
-    parse_u32(
-        config,
-        "max_position_embeddings",
-        &mut out.max_position_embeddings,
-    );
+    parse_u32(config, "max_position_embeddings", &mut out.max_position_embeddings);
     if !config.is_object() {
         return;
     }
@@ -575,67 +533,23 @@ fn parse_speech_encoder(out: &mut SpeechTokenizerConfig, encoder: &Value) {
     parse_u32(encoder, "codebook_dim", &mut out.encoder_codebook_dim);
     parse_u32(encoder, "codebook_size", &mut out.encoder_codebook_size);
     parse_u32(encoder, "hidden_size", &mut out.encoder_hidden_size);
-    parse_u32(
-        encoder,
-        "intermediate_size",
-        &mut out.encoder_intermediate_size,
-    );
+    parse_u32(encoder, "intermediate_size", &mut out.encoder_intermediate_size);
     parse_u32(encoder, "head_dim", &mut out.encoder_head_dim);
-    parse_u32(
-        encoder,
-        "num_attention_heads",
-        &mut out.encoder_num_attention_heads,
-    );
-    parse_u32(
-        encoder,
-        "num_hidden_layers",
-        &mut out.encoder_num_hidden_layers,
-    );
-    parse_u32(
-        encoder,
-        "num_key_value_heads",
-        &mut out.encoder_num_key_value_heads,
-    );
+    parse_u32(encoder, "num_attention_heads", &mut out.encoder_num_attention_heads);
+    parse_u32(encoder, "num_hidden_layers", &mut out.encoder_num_hidden_layers);
+    parse_u32(encoder, "num_key_value_heads", &mut out.encoder_num_key_value_heads);
     parse_u32(encoder, "num_quantizers", &mut out.encoder_num_quantizers);
-    parse_u32(
-        encoder,
-        "num_semantic_quantizers",
-        &mut out.encoder_num_semantic_quantizers,
-    );
+    parse_u32(encoder, "num_semantic_quantizers", &mut out.encoder_num_semantic_quantizers);
     parse_u32(encoder, "num_filters", &mut out.encoder_num_filters);
-    parse_u32(
-        encoder,
-        "num_residual_layers",
-        &mut out.encoder_num_residual_layers,
-    );
+    parse_u32(encoder, "num_residual_layers", &mut out.encoder_num_residual_layers);
     parse_u32(encoder, "kernel_size", &mut out.encoder_kernel_size);
-    parse_u32(
-        encoder,
-        "last_kernel_size",
-        &mut out.encoder_last_kernel_size,
-    );
-    parse_u32(
-        encoder,
-        "residual_kernel_size",
-        &mut out.encoder_residual_kernel_size,
-    );
+    parse_u32(encoder, "last_kernel_size", &mut out.encoder_last_kernel_size);
+    parse_u32(encoder, "residual_kernel_size", &mut out.encoder_residual_kernel_size);
     parse_u32(encoder, "compress", &mut out.encoder_compress);
-    parse_u32(
-        encoder,
-        "dilation_growth_rate",
-        &mut out.encoder_dilation_growth_rate,
-    );
+    parse_u32(encoder, "dilation_growth_rate", &mut out.encoder_dilation_growth_rate);
     parse_u32(encoder, "sliding_window", &mut out.encoder_sliding_window);
-    parse_f32(
-        encoder,
-        "layer_scale_initial_scale",
-        &mut out.encoder_layer_scale_initial_scale,
-    );
+    parse_f32(encoder, "layer_scale_initial_scale", &mut out.encoder_layer_scale_initial_scale);
     parse_f32(encoder, "norm_eps", &mut out.encoder_norm_eps);
     parse_f32(encoder, "rope_theta", &mut out.encoder_rope_theta);
-    parse_u32_array(
-        encoder,
-        "upsampling_ratios",
-        &mut out.encoder_upsampling_ratios,
-    );
+    parse_u32_array(encoder, "upsampling_ratios", &mut out.encoder_upsampling_ratios);
 }

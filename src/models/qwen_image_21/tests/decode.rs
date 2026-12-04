@@ -20,10 +20,7 @@ use png::{BitDepth, ColorType, ScaledFloat, SrgbRenderingIntent};
 use sha2::{Digest, Sha256};
 
 fn hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Deterministic sample bytes.
@@ -42,11 +39,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc ^= u32::from(byte);
         for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
         }
     }
     !crc
@@ -103,10 +96,7 @@ impl Spec {
         };
         let bits = self.depth as usize * channels;
         let row = (self.width as usize * bits).div_ceil(8);
-        let mut data = samples(
-            row * self.height as usize,
-            self.name.len() as u32 * 7 + self.width,
-        );
+        let mut data = samples(row * self.height as usize, self.name.len() as u32 * 7 + self.width);
         if self.color == ColorType::Indexed && self.depth == BitDepth::Eight {
             // Indices within the palette; low bit depths use full palettes.
             let entries = (self.palette.as_ref().unwrap().len() / 3) as u8;
@@ -168,14 +158,8 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
     specs.push(indexed("palette4", Four, 16));
     specs.push(indexed("palette2", Two, 4));
     specs.push(indexed("palette1", One, 2));
-    specs.push(Spec {
-        trns: Some(vec![0, 5]),
-        ..Spec::new("gray4-trns", Grayscale, Four)
-    });
-    specs.push(Spec {
-        trns: Some(vec![0, 77]),
-        ..Spec::new("gray8-trns", Grayscale, Eight)
-    });
+    specs.push(Spec { trns: Some(vec![0, 5]), ..Spec::new("gray4-trns", Grayscale, Four) });
+    specs.push(Spec { trns: Some(vec![0, 77]), ..Spec::new("gray8-trns", Grayscale, Eight) });
     let rgb8 = samples(3, 5);
     specs.push(Spec {
         trns: Some(vec![0, rgb8[0], 0, rgb8[1], 0, rgb8[2]]),
@@ -200,23 +184,11 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
         ("rgba16-gamma80000", Rgba, Sixteen, 80_000),
         ("gray2-linear", Grayscale, Two, 100_000),
     ] {
-        specs.push(Spec {
-            gamma: Some(gamma),
-            ..Spec::new(name, color, depth)
-        });
+        specs.push(Spec { gamma: Some(gamma), ..Spec::new(name, color, depth) });
     }
-    specs.push(Spec {
-        gamma: Some(100_000),
-        ..indexed("palette8-linear", Eight, 20)
-    });
-    specs.push(Spec {
-        srgb: true,
-        ..Spec::new("rgb16-srgb", Rgb, Sixteen)
-    });
-    specs.push(Spec {
-        srgb: true,
-        ..Spec::new("rgba8-srgb", Rgba, Eight)
-    });
+    specs.push(Spec { gamma: Some(100_000), ..indexed("palette8-linear", Eight, 20) });
+    specs.push(Spec { srgb: true, ..Spec::new("rgb16-srgb", Rgb, Sixteen) });
+    specs.push(Spec { srgb: true, ..Spec::new("rgba8-srgb", Rgba, Eight) });
     for (name, color, bits) in [
         ("rgb16-sbit10", Rgb, vec![10, 10, 10]),
         ("rgb16-sbit8", Rgb, vec![8, 12, 8]),
@@ -224,44 +196,25 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
         ("grayalpha16-sbit12", GrayscaleAlpha, vec![12, 16]),
         ("rgba16-sbit16", Rgba, vec![16, 16, 16, 16]),
     ] {
-        specs.push(Spec {
-            chunks: vec![(b"sBIT", bits)],
-            ..Spec::new(name, color, Sixteen)
-        });
+        specs.push(Spec { chunks: vec![(b"sBIT", bits)], ..Spec::new(name, color, Sixteen) });
     }
     // sRGB wins over gAMA in either order.
     specs.push(Spec {
-        chunks: vec![
-            (b"sRGB", vec![0]),
-            (b"gAMA", 100_000u32.to_be_bytes().to_vec()),
-        ],
+        chunks: vec![(b"sRGB", vec![0]), (b"gAMA", 100_000u32.to_be_bytes().to_vec())],
         ..Spec::new("rgb8-srgb-then-linear", Rgb, Eight)
     });
     specs.push(Spec {
-        chunks: vec![
-            (b"gAMA", 100_000u32.to_be_bytes().to_vec()),
-            (b"sRGB", vec![0]),
-        ],
+        chunks: vec![(b"gAMA", 100_000u32.to_be_bytes().to_vec()), (b"sRGB", vec![0])],
         ..Spec::new("rgb8-linear-then-srgb", Rgb, Eight)
     });
     specs.push(Spec {
         chunks: vec![(b"gAMA", 0u32.to_be_bytes().to_vec())],
         ..Spec::new("rgb8-gamma0", Rgb, Eight)
     });
-    specs.push(Spec {
-        width: 1,
-        height: 1,
-        ..Spec::new("rgba8-1x1", Rgba, Eight)
-    });
-    specs.push(Spec {
-        width: 301,
-        height: 3,
-        ..Spec::new("rgba8-wide", Rgba, Eight)
-    });
-    let mut files: Vec<(String, Vec<u8>)> = specs
-        .iter()
-        .map(|spec| (format!("{}.png", spec.name), spec.encode()))
-        .collect();
+    specs.push(Spec { width: 1, height: 1, ..Spec::new("rgba8-1x1", Rgba, Eight) });
+    specs.push(Spec { width: 301, height: 3, ..Spec::new("rgba8-wide", Rgba, Eight) });
+    let mut files: Vec<(String, Vec<u8>)> =
+        specs.iter().map(|spec| (format!("{}.png", spec.name), spec.encode())).collect();
     // Damaged files.
     let good = Spec::new("rgb8-damaged", Rgb, Eight).encode();
     files.push(("truncated.png".into(), good[..good.len() - 30].to_vec()));
@@ -276,11 +229,9 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
 }
 
 fn corpus_directory() -> PathBuf {
-    std::env::var_os("QWEN_IMAGE_PNG_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/image-ref/png")
-        })
+    std::env::var_os("QWEN_IMAGE_PNG_CORPUS").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/image-ref/png")
+    })
 }
 
 #[test]
@@ -326,11 +277,8 @@ fn png_decoding_matches_libpng_simplified_reads() {
     assert_eq!(files.len(), fixture.len());
     let mut failures = Vec::new();
     for (name, bytes) in &files {
-        let want = fixture
-            .items()
-            .iter()
-            .find(|entry| entry.member_str("name", "") == *name)
-            .unwrap();
+        let want =
+            fixture.items().iter().find(|entry| entry.member_str("name", "") == *name).unwrap();
         let outcome = match decode_image(bytes) {
             Ok(image) => format!("{} {} {}", image.width, image.height, hex(&image.rgba)),
             Err(error) => format!("error {}", error.message()),

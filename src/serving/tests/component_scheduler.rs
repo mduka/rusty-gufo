@@ -32,9 +32,7 @@ fn scheduler(runner: FakeRunner, sessions: usize) -> (Arc<FakeRunner>, Scheduler
 }
 
 fn submit(scheduler: &Scheduler, prompt: &[Token], max_tokens: usize) -> SchedulerRequest {
-    scheduler
-        .submit_simple(prompt.to_vec(), max_tokens, 0.0)
-        .expect("submit")
+    scheduler.submit_simple(prompt.to_vec(), max_tokens, 0.0).expect("submit")
 }
 
 fn wait(request: &mut SchedulerRequest) -> GenerationResult {
@@ -44,10 +42,7 @@ fn wait(request: &mut SchedulerRequest) -> GenerationResult {
 /// `shared` tokens common to every prompt, then `tail` tokens from
 /// `tail_start`.
 fn shared_prompt(shared: usize, tail_start: Token, tail: usize) -> Vec<Token> {
-    (0..shared as Token)
-        .map(|t| t + 1)
-        .chain((0..tail as Token).map(|t| tail_start + t))
-        .collect()
+    (0..shared as Token).map(|t| t + 1).chain((0..tail as Token).map(|t| tail_start + t)).collect()
 }
 
 /// The first prefill step blocks until released; every step prefills at
@@ -126,10 +121,7 @@ fn concurrent_shared_prefixes_prefill_once() {
     let b = wait(&mut identical);
     let d = wait(&mut diverging);
     let e = wait(&mut unrelated);
-    assert_eq!(
-        b.tokens, a.tokens,
-        "an identical prompt continues identically"
-    );
+    assert_eq!(b.tokens, a.tokens, "an identical prompt continues identically");
     assert!(
         a.prefill_tokens == 1300 && a.shared_prefix_wait_ms == 0.0,
         "the leader prefills its prompt without waiting"
@@ -246,14 +238,7 @@ fn retokenized_answer_continues_the_live_frontier() {
     replay.push(first.tokens[2]);
     replay.extend_from_slice(&[600, 601, 602]);
     let request = scheduler
-        .submit(
-            replay,
-            2,
-            &SamplingConfig::default(),
-            None,
-            false,
-            RequestMetadata::default(),
-        )
+        .submit(replay, 2, &SamplingConfig::default(), None, false, RequestMetadata::default())
         .expect("submit");
     let mut request = request;
     let second = wait(&mut request);
@@ -262,8 +247,5 @@ fn retokenized_answer_continues_the_live_frontier() {
         second.cached_prompt_tokens, 43,
         "the replayed answer continues the live frontier, not the prompt checkpoint"
     );
-    assert_eq!(
-        second.prompt_tokens, 46,
-        "the replay took the frontier's two tokens for its one"
-    );
+    assert_eq!(second.prompt_tokens, 46, "the replay took the frontier's two tokens for its one");
 }

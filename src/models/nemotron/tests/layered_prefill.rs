@@ -48,11 +48,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 fn ledger(entries: usize) -> String {
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..entries {
-        text += &format!(
-            "Entry {i} holds {} units of part {}.\n",
-            i * 7919 % 1009,
-            i * 31 % 97
-        );
+        text += &format!("Entry {i} holds {} units of part {}.\n", i * 7919 % 1009, i * 31 % 97);
     }
     text + "Which part does entry 42 hold? Answer briefly."
 }
@@ -66,10 +62,7 @@ fn check(name: &str, runner: &Arc<NemotronRunner>, test: &LayeredPrefillCase) ->
     for failure in &failures {
         eprintln!("{name}: {failure}");
     }
-    println!(
-        "{name},{}",
-        if failures.is_empty() { "PASS" } else { "FAIL" }
-    );
+    println!("{name},{}", if failures.is_empty() { "PASS" } else { "FAIL" });
     failures.is_empty()
 }
 
@@ -90,21 +83,13 @@ fn conformance(mode: &str, runner: &Arc<NemotronRunner>) -> bool {
         ],
         ..LayeredPrefillCase::default()
     };
-    assert!(
-        test.prompt.len() > 2 * 2048,
-        "prompt of {} tokens",
-        test.prompt.len()
-    );
+    assert!(test.prompt.len() > 2 * 2048, "prompt of {} tokens", test.prompt.len());
     let mut ok = check(&format!("{mode} three decoders"), runner, &test);
     test.more_decoder_prompts.clear();
     for (groups, cache_prompt) in [(8, false), (3, false), (8, true)] {
         test.layer_groups = groups;
         test.cache_prompt = cache_prompt;
-        ok &= check(
-            &format!("{mode} {groups} groups, cache {cache_prompt}"),
-            runner,
-            &test,
-        );
+        ok &= check(&format!("{mode} {groups} groups, cache {cache_prompt}"), runner, &test);
     }
     ok
 }
@@ -129,11 +114,7 @@ type Output = Vec<(Token, Option<TokenLogprobs>)>;
 
 fn greedy(prompt: &[Token]) -> SamplerState {
     SamplerState::new(
-        SamplingConfig {
-            temperature: 0.0,
-            logprobs: Some(8),
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { temperature: 0.0, logprobs: Some(8), ..SamplingConfig::default() },
         prompt,
     )
     .unwrap()
@@ -171,24 +152,14 @@ impl MutationGuard<NemotronState> for NoGuard {
 
 fn check_image(runner: &NemotronRunner) -> bool {
     // States as the component cache creates its slots.
-    let adapter = NemotronAdapter::new(
-        Arc::clone(runner.model()),
-        CONTEXT,
-        b"layered-prefill".to_vec(),
-    )
-    .unwrap();
+    let adapter =
+        NemotronAdapter::new(Arc::clone(runner.model()), CONTEXT, b"layered-prefill".to_vec())
+            .unwrap();
     let create_state = || adapter.create_slot(Arc::new(NoGuard)).unwrap();
     let png = common::encode_png(&common::synthetic(1280, 960));
     let mut message = ChatMessage::new(ChatRole::User, "Describe the picture in one sentence.");
-    message.images.push(ImagePart {
-        offset: 0,
-        bytes: Arc::new(png),
-        detail: ImageDetail::Auto,
-    });
-    let request = ChatRequest {
-        messages: vec![message],
-        ..ChatRequest::default()
-    };
+    message.images.push(ImagePart { offset: 0, bytes: Arc::new(png), detail: ImageDetail::Auto });
+    let request = ChatRequest { messages: vec![message], ..ChatRequest::default() };
     let prepared = runner.prepare_prompt(&request).unwrap().unwrap();
     let prompt = prepared.tokens.clone();
     let context = prepared.context.clone();
@@ -229,30 +200,22 @@ fn check_image(runner: &NemotronRunner) -> bool {
         let mut state = create_state();
         let mut offset = 0;
         while offset < other_prompt.len() {
-            offset += runner
-                .prefill(&mut state, &other_prompt, offset, 2048)
-                .unwrap()
-                .consumed_tokens;
+            offset +=
+                runner.prefill(&mut state, &other_prompt, offset, 2048).unwrap().consumed_tokens;
         }
         state
     };
 
     let mut whole = create_state();
-    assert_eq!(
-        prefill(&mut whole, 1, &mut || {}),
-        0,
-        "an unsplit pass paused"
-    );
+    assert_eq!(prefill(&mut whole, 1, &mut || {}), 0, "an unsplit pass paused");
     let mut sampler = greedy(&prompt);
-    let whole_output: Output = (0..OUTPUT)
-        .flat_map(|_| decode(runner, &mut whole, &mut sampler))
-        .collect();
+    let whole_output: Output =
+        (0..OUTPUT).flat_map(|_| decode(runner, &mut whole, &mut sampler)).collect();
     drop(whole);
     let mut alone = prefilled_other();
     let mut sampler = greedy(&other_prompt);
-    let alone_output: Output = (0..64)
-        .flat_map(|_| decode(runner, &mut alone, &mut sampler))
-        .collect();
+    let alone_output: Output =
+        (0..64).flat_map(|_| decode(runner, &mut alone, &mut sampler)).collect();
     drop(alone);
 
     let mut other = prefilled_other();
@@ -265,9 +228,8 @@ fn check_image(runner: &NemotronRunner) -> bool {
         }
     });
     let mut sampler = greedy(&prompt);
-    let split_output: Output = (0..OUTPUT)
-        .flat_map(|_| decode(runner, &mut split, &mut sampler))
-        .collect();
+    let split_output: Output =
+        (0..OUTPUT).flat_map(|_| decode(runner, &mut split, &mut sampler)).collect();
     let decoded = other_output.len();
     println!(
         "image prompt of {} tokens: {pauses} pauses, {decoded} tokens decoded beside it",
@@ -296,15 +258,7 @@ fn drafter_path(trunk: &std::path::Path) -> PathBuf {
 fn cancelled_prefill_keeps_completed_steps() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let trunk = common::trunk_path();
-    let mut model = Arc::new(
-        Model::load(
-            &trunk,
-            ModelOptions {
-                max_context: CONTEXT,
-            },
-        )
-        .unwrap(),
-    );
+    let mut model = Arc::new(Model::load(&trunk, ModelOptions { max_context: CONTEXT }).unwrap());
     let mut ok = true;
     for (mode, draft_tokens) in [("autoregressive", 0), ("lilicorr", 7)] {
         if draft_tokens != 0 {
@@ -331,10 +285,7 @@ fn cancelled_prefill_keeps_completed_steps() {
         );
         ok &= failures.is_empty();
     }
-    assert!(
-        ok,
-        "a cancelled prefill lost a completed step or changed an output"
-    );
+    assert!(ok, "a cancelled prefill lost a completed step or changed an output");
 }
 
 #[test]
@@ -344,24 +295,13 @@ fn layered_prefill() {
     let file = trunk.file_name().unwrap().to_string_lossy().into_owned();
     let drafter = drafter_path(&trunk);
     let projector = sibling(&trunk, format!("mmproj-{file}"));
-    let mut model = Arc::new(
-        Model::load(
-            &trunk,
-            ModelOptions {
-                max_context: CONTEXT,
-            },
-        )
-        .unwrap(),
-    );
+    let mut model = Arc::new(Model::load(&trunk, ModelOptions { max_context: CONTEXT }).unwrap());
     let mut ok = check_yield_points(&model);
     ok &= conformance(
         "autoregressive",
         &Arc::new(NemotronRunner::new(Arc::clone(&model), CONTEXT, 0, None).unwrap()),
     );
-    Arc::get_mut(&mut model)
-        .expect("no runner holds the model")
-        .load_drafter(&drafter)
-        .unwrap();
+    Arc::get_mut(&mut model).expect("no runner holds the model").load_drafter(&drafter).unwrap();
     ok &= conformance(
         "lilicorr",
         &Arc::new(NemotronRunner::new(Arc::clone(&model), CONTEXT, 7, None).unwrap()),

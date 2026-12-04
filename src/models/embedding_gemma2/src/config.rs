@@ -140,18 +140,10 @@ fn parse_layer_index(key: &str) -> Option<u32> {
 fn parse_text_config(value: &Value, output: &mut TextConfig) -> bool {
     parse_u32(value, "vocab_size", &mut output.vocab_size);
     parse_u32(value, "hidden_size", &mut output.hidden_size);
-    parse_u32(
-        value,
-        "hidden_size_per_layer_input",
-        &mut output.hidden_size_per_layer_input,
-    );
+    parse_u32(value, "hidden_size_per_layer_input", &mut output.hidden_size_per_layer_input);
     parse_u32(value, "intermediate_size", &mut output.intermediate_size);
     parse_u32(value, "num_hidden_layers", &mut output.num_hidden_layers);
-    parse_u32(
-        value,
-        "num_attention_heads",
-        &mut output.num_attention_heads,
-    );
+    parse_u32(value, "num_attention_heads", &mut output.num_attention_heads);
     parse_u32(value, "embedding_dim", &mut output.embedding_dim);
     parse_u32(value, "sliding_window", &mut output.sliding_window);
     parse_f32(value, "rms_norm_eps", &mut output.rms_norm_eps);
@@ -169,10 +161,7 @@ fn parse_text_config(value: &Value, output: &mut TextConfig) -> bool {
     };
     output.layers = vec![LayerGeometry::default(); output.num_hidden_layers as usize];
     for (layer, name) in output.layers.iter_mut().zip(types.items()) {
-        let Some(layer_type) = name
-            .is_string()
-            .then(|| LayerType::parse(name.str()))
-            .flatten()
+        let Some(layer_type) = name.is_string().then(|| LayerType::parse(name.str())).flatten()
         else {
             return false;
         };
@@ -191,11 +180,7 @@ fn parse_text_config(value: &Value, output: &mut TextConfig) -> bool {
             };
             let geometry = &mut output.layers[index as usize];
             parse_u32(layer, "head_dim", &mut geometry.head_dim);
-            parse_u32(
-                layer,
-                "num_key_value_heads",
-                &mut geometry.num_key_value_heads,
-            );
+            parse_u32(layer, "num_key_value_heads", &mut geometry.num_key_value_heads);
         }
     }
 

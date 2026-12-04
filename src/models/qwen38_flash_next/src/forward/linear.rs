@@ -49,10 +49,7 @@ impl Pass<'_> {
         // Until the gated DeltaNet queues its wait for the Z rows, every exit
         // orders the main stream after them: the side stream still writes
         // them (`ZJoin`).
-        let mut z_join = ZJoin {
-            stream,
-            event: None,
-        };
+        let mut z_join = ZJoin { stream, event: None };
         if let Some(ssm_in) = &l.ssm_in {
             // Wide prefill convolves q|k|v in the projection's LDS tile; the
             // raw boundary rows stay available for the rolling history.
@@ -62,17 +59,10 @@ impl Pass<'_> {
                 && n <= self.ctx.max_batch
                 && self.ctx.dense_f16_route(ssm_in, n)
             {
-                self.ctx
-                    .prepare_half(at(&self.s.mixed, r * w.hidden), n, ssm_in.cols as usize)?;
-                let half = self
-                    .ctx
-                    .stage
-                    .x_half
-                    .slice(0..n as usize * ssm_in.cols as usize);
-                let ([], [qkvz, conv_scratch]) = self
-                    .s
-                    .phase
-                    .views([], [self.s.qkvz.at(r * w.qkvz), self.s.conv_scratch.at(0)]);
+                self.ctx.prepare_half(at(&self.s.mixed, r * w.hidden), n, ssm_in.cols as usize)?;
+                let half = self.ctx.stage.x_half.slice(0..n as usize * ssm_in.cols as usize);
+                let ([], [qkvz, conv_scratch]) =
+                    self.s.phase.views([], [self.s.qkvz.at(r * w.qkvz), self.s.conv_scratch.at(0)]);
                 // The Z rows feed only the output norm: the side stream
                 // computes them beside the convolution boundary, the
                 // alpha/beta GEMM and the recurrence; the epilogue waits for
@@ -128,27 +118,21 @@ impl Pass<'_> {
             );
             let x = at(&self.s.mixed, r * w.hidden);
             let q = self.ctx.quantize(x, n, c.hidden_size)?;
-            let (qkv_part, z_part) = self
-                .s
-                .phase
-                .slice_mut(self.s.qkvz.at(0))
-                .split_at(w.scratch_rows * w.channels);
+            let (qkv_part, z_part) =
+                self.s.phase.slice_mut(self.s.qkvz.at(0)).split_at(w.scratch_rows * w.channels);
             self.ctx.dense_q(
                 qkv,
                 &q,
                 qkv_part.range(r * w.channels..w.scratch_rows * w.channels),
             )?;
             let z_len = z_part.len();
-            self.ctx
-                .dense_q(gate, &q, z_part.range(r * w.value..z_len))?;
+            self.ctx.dense_q(gate, &q, z_part.range(r * w.value..z_len))?;
         }
         if !projections_ready {
             self.ctx.dense(
                 &l.alpha_beta,
                 at(&self.s.mixed, r * w.hidden),
-                self.s
-                    .phase
-                    .slice_mut(self.s.alpha_beta.at(r * w.alpha_beta)),
+                self.s.phase.slice_mut(self.s.alpha_beta.at(r * w.alpha_beta)),
                 n,
             )?;
         }
@@ -158,20 +142,11 @@ impl Pass<'_> {
         let half_output = tiled && l.out.rows == 2560 && l.out.cols == 6144;
         // Wide prefill shifts successive F16 rows off the 12 KiB pitch; the
         // F32 scratch has room for the slightly padded rows.
-        let half_stride = if half_output && n >= 1024 {
-            l.out.cols + 32
-        } else {
-            0
-        };
+        let half_stride = if half_output && n >= 1024 { l.out.cols + 32 } else { 0 };
         let row_split = self.ctx.matrix_rows(n) && !speculative;
-        let saved = if speculative {
-            n.saturating_sub(1) as usize
-        } else {
-            0
-        };
-        let (first, rest) = rows[..saved]
-            .split_first_mut()
-            .map_or((None, &mut [][..]), |(f, r)| (Some(f), r));
+        let saved = if speculative { n.saturating_sub(1) as usize } else { 0 };
+        let (first, rest) =
+            rows[..saved].split_first_mut().map_or((None, &mut [][..]), |(f, r)| (Some(f), r));
         fn slices(
             row: &mut RollbackRow,
             layer: usize,
@@ -199,10 +174,8 @@ impl Pass<'_> {
         // leaves.
         let mut states = [None, None, None, None];
         let mut histories = [None, None, None, None];
-        for ((state_slot, history_slot), checkpoint) in states
-            .iter_mut()
-            .zip(histories.iter_mut())
-            .zip(&mut self.checkpoints)
+        for ((state_slot, history_slot), checkpoint) in
+            states.iter_mut().zip(histories.iter_mut()).zip(&mut self.checkpoints)
         {
             let (history, state) = checkpoint
                 .storage
@@ -214,11 +187,7 @@ impl Pass<'_> {
         let [s0, s1, s2, s3] = states;
         let [h0, h1, h2, h3] = histories;
         let ([qkv, z, alpha_beta], [conv_scratch, qn, kn, raw, gdn_out]) = self.s.phase.views(
-            [
-                self.s.qkvz.at(qkv_at),
-                self.s.qkvz.at(z_at),
-                self.s.alpha_beta.at(r * w.alpha_beta),
-            ],
+            [self.s.qkvz.at(qkv_at), self.s.qkvz.at(z_at), self.s.alpha_beta.at(r * w.alpha_beta)],
             [
                 self.s.conv_scratch.at(0),
                 self.s.qn.at(r * w.key),
@@ -227,12 +196,8 @@ impl Pass<'_> {
                 self.s.gdn_out.at(r * w.value),
             ],
         );
-        let (kh, vh, kernel, eps) = (
-            c.ssm_num_k_heads,
-            c.ssm_num_v_heads,
-            c.ssm_conv_kernel,
-            c.rms_eps,
-        );
+        let (kh, vh, kernel, eps) =
+            (c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_conv_kernel, c.rms_eps);
         let q8_bytes = k::q8_tiled_bytes(n as usize, w.value);
         // The decode output projection reads the epilogue's Q8_1 rows.
         let rows = project_output
@@ -554,11 +519,6 @@ impl Pass<'_> {
             );
             return self.ctx.dense_q(&l.out, &q, out);
         }
-        self.ctx.dense(
-            &l.out,
-            self.s.phase.slice(self.s.gdn_out.at(r * w.value)),
-            out,
-            n,
-        )
+        self.ctx.dense(&l.out, self.s.phase.slice(self.s.gdn_out.at(r * w.value)), out, n)
     }
 }

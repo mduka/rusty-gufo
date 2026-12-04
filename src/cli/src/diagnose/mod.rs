@@ -76,15 +76,9 @@ fn stoul_u32(text: &str) -> Option<u32> {
         Some(b'+') => (false, &text[1..]),
         _ => (false, text),
     };
-    let end = digits
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(digits.len());
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
     let value: u64 = digits[..end].parse().ok()?;
-    Some(if negative {
-        value.wrapping_neg()
-    } else {
-        value
-    } as u32)
+    Some(if negative { value.wrapping_neg() } else { value } as u32)
 }
 
 /// The report of `section`: inventory, compatibility, fingerprint and the
@@ -97,12 +91,8 @@ fn collect_diagnostics(sysfs: &LinuxSysfs, section: &str) -> DiagnosticReport {
 
     if matches!(section, "all" | "platform" | "inventory") {
         let check = if inventory.cpu.architecture == "x86_64" {
-            Check::new(
-                "platform",
-                Status::Pass,
-                "Supported architecture: Linux x86-64",
-            )
-            .detail("targetArchitecture", "x86_64-linux")
+            Check::new("platform", Status::Pass, "Supported architecture: Linux x86-64")
+                .detail("targetArchitecture", "x86_64-linux")
         } else {
             report.add_error("Unsupported platform architecture detected");
             Check::new(
@@ -115,12 +105,8 @@ fn collect_diagnostics(sysfs: &LinuxSysfs, section: &str) -> DiagnosticReport {
     }
     if matches!(section, "all" | "inventory") {
         report.add_check(
-            Check::new(
-                "system",
-                Status::Pass,
-                "Host operating system and kernel identified",
-            )
-            .detail("kernelRelease", &inventory.toolchain.kernel_release),
+            Check::new("system", Status::Pass, "Host operating system and kernel identified")
+                .detail("kernelRelease", &inventory.toolchain.kernel_release),
         );
         report.add_check(
             Check::new("cpu", Status::Pass, "CPU processor topology queried")
@@ -143,15 +129,9 @@ fn collect_diagnostics(sysfs: &LinuxSysfs, section: &str) -> DiagnosticReport {
     if matches!(section, "all" | "gpu" | "inventory") {
         let gpu = &inventory.gpu;
         let (status, message) = if gpu.architecture == "gfx1151" {
-            (
-                Status::Pass,
-                "Detected AMD Strix Halo GPU (gfx1151)".to_string(),
-            )
+            (Status::Pass, "Detected AMD Strix Halo GPU (gfx1151)".to_string())
         } else {
-            report.add_error(format!(
-                "Unsupported GPU architecture: {}",
-                gpu.architecture
-            ));
+            report.add_error(format!("Unsupported GPU architecture: {}", gpu.architecture));
             (
                 Status::Fail,
                 format!(
@@ -174,10 +154,7 @@ fn collect_diagnostics(sysfs: &LinuxSysfs, section: &str) -> DiagnosticReport {
         let toolchain = &inventory.toolchain;
         let (status, message) = if matches!(toolchain.amdgpu_status.as_str(), "loaded" | "built-in")
         {
-            (
-                Status::Pass,
-                "Toolchain and driver stack verified".to_string(),
-            )
+            (Status::Pass, "Toolchain and driver stack verified".to_string())
         } else {
             let message = format!("amdgpu kernel driver: {}", toolchain.amdgpu_status);
             report.add_error(message.clone());
@@ -214,16 +191,10 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut working_set_mib = "64".to_string();
 
     let mut start = 0;
-    if args
-        .first()
-        .is_some_and(|first| first == "gufo" || first.ends_with("/gufo"))
-    {
+    if args.first().is_some_and(|first| first == "gufo" || first.ends_with("/gufo")) {
         start = 1;
     }
-    if args
-        .get(start)
-        .is_some_and(|command| command == "diagnose" || command == "probe")
-    {
+    if args.get(start).is_some_and(|command| command == "diagnose" || command == "probe") {
         start += 1;
     }
     let mut index = start;
@@ -233,16 +204,9 @@ pub fn run(args: &[String]) -> ExitCode {
         let mut value = |name: &str, missing: &str| -> Result<Option<String>, ExitCode> {
             if arg == name {
                 index += 1;
-                return args
-                    .get(index)
-                    .cloned()
-                    .map(Some)
-                    .ok_or_else(|| usage_error(missing));
+                return args.get(index).cloned().map(Some).ok_or_else(|| usage_error(missing));
             }
-            Ok(arg
-                .strip_prefix(name)
-                .and_then(|rest| rest.strip_prefix('='))
-                .map(str::to_string))
+            Ok(arg.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')).map(str::to_string))
         };
         let integer =
             |text: String, missing: &str| stoul_u32(&text).ok_or_else(|| usage_error(missing));
@@ -251,10 +215,9 @@ pub fn run(args: &[String]) -> ExitCode {
                 json = true;
             } else if arg == "--fingerprint" {
                 fingerprint_mode = true;
-            } else if let Some(path) = value(
-                "--validate-artifact",
-                "--validate-artifact requires a path argument",
-            )? {
+            } else if let Some(path) =
+                value("--validate-artifact", "--validate-artifact requires a path argument")?
+            {
                 validate_artifact = path;
             } else if let Some(name) = value("--benchmark", "--benchmark requires an argument")? {
                 benchmark = name;
@@ -262,15 +225,13 @@ pub fn run(args: &[String]) -> ExitCode {
                 backends = csv;
             } else if let Some(text) = value("--warmup", "--warmup requires an integer argument")? {
                 warmup = integer(text, "--warmup requires an integer argument")?;
-            } else if let Some(text) = value(
-                "--repetitions",
-                "--repetitions requires an integer argument",
-            )? {
+            } else if let Some(text) =
+                value("--repetitions", "--repetitions requires an integer argument")?
+            {
                 repetitions = integer(text, "--repetitions requires an integer argument")?;
-            } else if let Some(text) = value(
-                "--duration-ms",
-                "--duration-ms requires an integer argument",
-            )? {
+            } else if let Some(text) =
+                value("--duration-ms", "--duration-ms requires an integer argument")?
+            {
                 duration_ms = integer(text, "--duration-ms requires an integer argument")?;
             } else if let Some(csv) = value(
                 "--working-set-mib",
@@ -308,18 +269,11 @@ pub fn run(args: &[String]) -> ExitCode {
     if !validate_artifact.is_empty() {
         let result = validator::validate_file(Path::new(&validate_artifact));
         output_content(&render(result.to_json(), result.to_human()), &output);
-        return if result.is_valid {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(1)
-        };
+        return if result.is_valid { ExitCode::SUCCESS } else { ExitCode::from(1) };
     }
 
     if !benchmark.is_empty() {
-        if !matches!(
-            benchmark.as_str(),
-            "bandwidth" | "allocation" | "hip-allocation"
-        ) {
+        if !matches!(benchmark.as_str(), "bandwidth" | "allocation" | "hip-allocation") {
             eprintln!(
                 "Error: unsupported benchmark '{benchmark}'. Supported: bandwidth, allocation"
             );
@@ -359,20 +313,13 @@ pub fn run(args: &[String]) -> ExitCode {
 
     if fingerprint_mode {
         let fingerprint = fingerprint::generate(&inventory::collect(&LinuxSysfs::default()));
-        output_content(
-            &render(fingerprint.to_json(), fingerprint.to_human()),
-            &output,
-        );
+        output_content(&render(fingerprint.to_json(), fingerprint.to_human()), &output);
         return ExitCode::SUCCESS;
     }
 
     let report = collect_diagnostics(&LinuxSysfs::default(), &section);
     output_content(&render(report.to_json(), report.to_human()), &output);
-    if report.status() == Status::Fail {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    }
+    if report.status() == Status::Fail { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }
 
 /// `gufo diagnose --benchmark allocation`: exit status 1 when a path fails.
@@ -403,49 +350,29 @@ fn run_allocation(
         ..allocation::AllocationOptions::default()
     };
     let report = allocation::run(&options, &inventory, &fingerprint, crate::REVISION);
-    let content = if json {
-        report.to_json()
-    } else {
-        report.to_human()
-    };
+    let content = if json { report.to_json() } else { report.to_human() };
     output_content(&content, output);
-    if report.success() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
+    if report.success() { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
 /// `GUFO_REQUIRE_HIP`, else `GUFO_REQUIRE_GPU`, else `GUFO_REQUIRE_GFX1151`,
 /// set to anything but `0` or `false`.
 fn hip_required() -> bool {
-    [
-        "GUFO_REQUIRE_HIP",
-        "GUFO_REQUIRE_GPU",
-        "GUFO_REQUIRE_GFX1151",
-    ]
-    .iter()
-    .find_map(std::env::var_os)
-    .is_some_and(|value| value != "0" && value != "false")
+    ["GUFO_REQUIRE_HIP", "GUFO_REQUIRE_GPU", "GUFO_REQUIRE_GFX1151"]
+        .iter()
+        .find_map(std::env::var_os)
+        .is_some_and(|value| value != "0" && value != "false")
 }
 
 /// Prints the HIP devices; `false` when a required device is missing.
 fn check_gpu() -> bool {
     println!("ROCm version: {}", gufo_hip::BUILD_ROCM_VERSION);
     let hip = gufo_hip::runtime_version().unwrap_or(gufo_hip::BUILD_HIP_VERSION);
-    println!(
-        "HIP version: {}.{}.{}",
-        hip / 10_000_000,
-        hip / 100_000 % 100,
-        hip % 100_000
-    );
+    println!("HIP version: {}.{}.{}", hip / 10_000_000, hip / 100_000 % 100, hip % 100_000);
     let count = match gufo_hip::device_count() {
         Ok(count) => count,
         Err(error) => {
-            eprintln!(
-                "HIP error on hipGetDeviceCount: {}",
-                gufo_hip::error_name(error.code)
-            );
+            eprintln!("HIP error on hipGetDeviceCount: {}", gufo_hip::error_name(error.code));
             if hip_required() {
                 return false;
             }
@@ -485,10 +412,7 @@ pub fn run_probe(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     println!("Hello, Strix Halo!");
-    println!(
-        "Build: Cargo, {}, ROCm/HIP enabled",
-        inventory::LANGUAGE_STANDARD
-    );
+    println!("Build: Cargo, {}, ROCm/HIP enabled", inventory::LANGUAGE_STANDARD);
     if !check_gpu() {
         return ExitCode::from(1);
     }

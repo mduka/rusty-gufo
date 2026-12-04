@@ -52,10 +52,7 @@ fn runner(mtp: bool) -> FlashNextRunner {
         model_path: trunk_path(),
         max_context: CONTEXT,
         persistence: false,
-        mtp: mtp.then(|| MtpOptions {
-            model_path: mtp_path(),
-            max_draft_tokens: 7,
-        }),
+        mtp: mtp.then(|| MtpOptions { model_path: mtp_path(), max_draft_tokens: 7 }),
         sessions: 2,
         vision_model_path: None,
         enable_yarn: false,
@@ -91,9 +88,7 @@ struct Checkpoint {
 }
 
 fn pages(len: usize) -> Region {
-    Region::new(PinnedPages::commit(len.max(1), true).unwrap())
-        .sub(0, len)
-        .unwrap()
+    Region::new(PinnedPages::commit(len.max(1), true).unwrap()).sub(0, len).unwrap()
 }
 
 fn wait(mut done: gufo_cache::Completion) {
@@ -106,28 +101,17 @@ fn capture(adapter: &FlashAdapter, state: &FlashNextState, streams: &TransferPoo
     let mut bytes = Vec::new();
     for d in adapter.components() {
         let rows = positions[d.id.0 as usize - 1].valid_rows;
-        let len = if d.row_bytes != 0 {
-            rows as usize * d.row_bytes
-        } else {
-            d.state_bytes
-        };
+        let len = if d.row_bytes != 0 { rows as usize * d.row_bytes } else { d.state_bytes };
         let region = pages(len);
         if d.row_bytes != 0 {
             let mut first = 0;
             while first < rows {
                 let end = rows.min(first + ROWS);
                 let part = region
-                    .sub(
-                        first as usize * d.row_bytes,
-                        (end - first) as usize * d.row_bytes,
-                    )
+                    .sub(first as usize * d.row_bytes, (end - first) as usize * d.row_bytes)
                     .unwrap();
                 let mut stream = streams.try_acquire().unwrap();
-                wait(
-                    adapter
-                        .copy_rows_out(state, d.id, first, end, &part, &mut stream)
-                        .unwrap(),
-                );
+                wait(adapter.copy_rows_out(state, d.id, first, end, &part, &mut stream).unwrap());
                 first = end;
             }
         } else {
@@ -137,9 +121,7 @@ fn capture(adapter: &FlashAdapter, state: &FlashNextState, streams: &TransferPoo
                 let part = region.sub(offset, count).unwrap();
                 let mut stream = streams.try_acquire().unwrap();
                 wait(
-                    adapter
-                        .capture_private_piece(state, d.id, offset, &part, &mut stream)
-                        .unwrap(),
+                    adapter.capture_private_piece(state, d.id, offset, &part, &mut stream).unwrap(),
                 );
                 offset += count;
             }
@@ -161,10 +143,7 @@ fn load(
     omit_last: bool,
 ) {
     adapter.begin_restore(state, &checkpoint.positions).unwrap();
-    assert!(
-        !adapter.is_valid(state),
-        "a restore exposed executable state"
-    );
+    assert!(!adapter.is_valid(state), "a restore exposed executable state");
     for (i, d) in adapter.components().iter().enumerate().rev() {
         let bytes = &checkpoint.bytes[i];
         let source = pages(bytes.len());
@@ -176,17 +155,10 @@ fn load(
             while end != 0 {
                 let first = end.saturating_sub(ROWS);
                 let part = source
-                    .sub(
-                        first as usize * d.row_bytes,
-                        (end - first) as usize * d.row_bytes,
-                    )
+                    .sub(first as usize * d.row_bytes, (end - first) as usize * d.row_bytes)
                     .unwrap();
                 let mut stream = streams.try_acquire_engine().unwrap();
-                wait(
-                    adapter
-                        .copy_rows_in(state, d.id, first, end, &part, &mut stream)
-                        .unwrap(),
-                );
+                wait(adapter.copy_rows_in(state, d.id, first, end, &part, &mut stream).unwrap());
                 end = first;
             }
         } else {
@@ -199,11 +171,7 @@ fn load(
                 }
                 let part = source.sub(first, count).unwrap();
                 let mut stream = streams.try_acquire_engine().unwrap();
-                wait(
-                    adapter
-                        .load_private_piece(state, d.id, first, &part, &mut stream)
-                        .unwrap(),
-                );
+                wait(adapter.load_private_piece(state, d.id, first, &part, &mut stream).unwrap());
                 end = first;
             }
         }
@@ -262,11 +230,7 @@ impl Guard {
         let region = pages(rows as usize * d.row_bytes);
         let streams = self.streams.lock().unwrap();
         let mut stream = streams.as_ref().unwrap().try_acquire().unwrap();
-        wait(
-            adapter
-                .copy_rows_out(slot, id, 0, rows, &region, &mut stream)
-                .unwrap(),
-        );
+        wait(adapter.copy_rows_out(slot, id, 0, rows, &region, &mut stream).unwrap());
         assert!(
             region.to_vec().unwrap() == borrowed.bytes[i],
             "borrowed rows of component {} overwritten before preservation",
@@ -329,12 +293,7 @@ impl Fixture {
         let runner = runner(mtp);
         let ledger = ResourceLedger::new(ResourceLimits::UNLIMITED);
         let resources = runner.create_cache_resources(&ledger, 8 << 30).unwrap();
-        Self {
-            runner,
-            adapter: resources.adapter.clone(),
-            streams,
-            _ledger: ledger,
-        }
+        Self { runner, adapter: resources.adapter.clone(), streams, _ledger: ledger }
     }
 
     fn slot(&self) -> (FlashNextState, Arc<Guard>) {
@@ -351,13 +310,7 @@ impl Fixture {
 
     /// Restores `checkpoint` and reconciles the runner's position.
     fn restore(&self, state: &mut FlashNextState, checkpoint: &Checkpoint) {
-        load(
-            self.adapter.as_ref(),
-            state,
-            checkpoint,
-            &self.streams,
-            false,
-        );
+        load(self.adapter.as_ref(), state, checkpoint, &self.streams, false);
         assert!(
             self.adapter.validate(state, &checkpoint.positions).unwrap(),
             "complete restore rejected"
@@ -370,22 +323,15 @@ impl Fixture {
     fn sync(&self, state: &mut FlashNextState, prompt: &[Token], from: usize) {
         let mut position = from;
         while position < prompt.len() {
-            let step = self
-                .runner
-                .prefill(state, prompt, position, prompt.len() - position)
-                .unwrap();
+            let step =
+                self.runner.prefill(state, prompt, position, prompt.len() - position).unwrap();
             position += step.consumed_tokens;
         }
     }
 
     /// `count` decoded tokens, greedy or sampled (`Decode`).
     fn decode(&self, state: &mut FlashNextState, count: usize, sampled: bool) -> Vec<Token> {
-        let history: Vec<Token> = state
-            .session()
-            .tokens()
-            .iter()
-            .map(|&t| t as Token)
-            .collect();
+        let history: Vec<Token> = state.session().tokens().iter().map(|&t| t as Token).collect();
         let config = SamplingConfig {
             temperature: if sampled { 0.8 } else { 0.0 },
             top_k: 20,
@@ -396,10 +342,7 @@ impl Fixture {
         let mut sampler = SamplerState::new(config, &history).unwrap();
         let mut tokens = Vec::new();
         while tokens.len() < count {
-            let step = self
-                .runner
-                .decode_step(state, count - tokens.len(), &mut sampler)
-                .unwrap();
+            let step = self.runner.decode_step(state, count - tokens.len(), &mut sampler).unwrap();
             tokens.extend(step.selections.iter().map(|s| s.token));
             if step.stop {
                 break;
@@ -427,27 +370,14 @@ fn check(mtp: bool) {
     // Plans assume the widest passes, which stay below this 16,384 context.
     let (capacity, through) = {
         let model = f.runner.model().lock().unwrap();
-        (
-            model.planned_chunk() as Rows,
-            model.planned_through() as Rows,
-        )
+        (model.planned_chunk() as Rows, model.planned_through() as Rows)
     };
     assert!(through < 16384, "widest pass reaches the test context");
     assert_eq!(adapter.plan_prefill(&a, 0, through), vec![through]);
-    assert_eq!(
-        adapter.plan_prefill(&a, 0, through + 1),
-        vec![capacity, through + 1]
-    );
-    assert_eq!(
-        adapter.plan_prefill(&a, 17, 17 + through),
-        vec![17 + through]
-    );
+    assert_eq!(adapter.plan_prefill(&a, 0, through + 1), vec![capacity, through + 1]);
+    assert_eq!(adapter.plan_prefill(&a, 17, 17 + through), vec![17 + through]);
     assert!(adapter.plan_prefill(&a, 2, 1).is_empty());
-    assert!(
-        adapter
-            .plan_prefill(&a, 0, Rows::from(CONTEXT) + 1)
-            .is_empty()
-    );
+    assert!(adapter.plan_prefill(&a, 0, Rows::from(CONTEXT) + 1).is_empty());
 
     let empty = f.capture(&a);
     f.restore(&mut b, &empty);
@@ -485,17 +415,11 @@ fn check(mtp: bool) {
         if mtp {
             assert!(sa.drafted > 0, "MTP ran no drafts");
         }
-        assert!(
-            guard_a.lock().overwrites > before,
-            "{name}: decode did not guard its writes"
-        );
+        assert!(guard_a.lock().overwrites > before, "{name}: decode did not guard its writes");
         // The carried draft residual and the trained length policy.
         let mid_decode = f.capture(&a);
         f.restore(&mut b, &mid_decode);
-        assert!(
-            f.capture(&b) == mid_decode,
-            "{name}: mid-decode state changed during restore"
-        );
+        assert!(f.capture(&b) == mid_decode, "{name}: mid-decode state changed during restore");
         assert_eq!(
             f.decode(&mut a, 16, sampled),
             f.decode(&mut b, 16, sampled),
@@ -505,20 +429,14 @@ fn check(mtp: bool) {
         // A shorter checkpoint replaces every recurrent component; an edit
         // then restarts from it rather than truncating recurrence.
         f.restore(&mut a, &checkpoint);
-        assert!(
-            f.capture(&a) == checkpoint,
-            "{name}: earlier recurrent boundary was truncated"
-        );
+        assert!(f.capture(&a) == checkpoint, "{name}: earlier recurrent boundary was truncated");
         // A step from the boundary whose prompt differs before it: the
         // session restarts and the guard sees every row.
         let mut edited = prompt[..boundary + 5].to_vec();
         edited[boundary / 2] = if edited[boundary / 2] == 1 { 2 } else { 1 };
         let before = guard_a.lock().overwrites;
         f.sync(&mut a, &edited, boundary);
-        assert!(
-            guard_a.lock().overwrites > before,
-            "{name}: edited prefill skipped guards"
-        );
+        assert!(guard_a.lock().overwrites > before, "{name}: edited prefill skipped guards");
         assert!(guard_a.lock().detached.iter().any(|&d| d));
         guard_a.forget();
         assert!(adapter.invalidate(&mut a) && adapter.is_valid(&a));
@@ -552,13 +470,8 @@ fn check(mtp: bool) {
     f.restore(&mut b, &checkpoint);
     let mut stream = f.streams.try_acquire().unwrap();
     let region = pages(checkpoint.bytes[3].len());
-    let pending = adapter
-        .capture_private(&a, ComponentId(4), &region, &mut stream)
-        .unwrap();
-    assert!(
-        f.runner.advance(&mut a, prompt[0]).is_err(),
-        "a pending read allowed execution"
-    );
+    let pending = adapter.capture_private(&a, ComponentId(4), &region, &mut stream).unwrap();
+    assert!(f.runner.advance(&mut a, prompt[0]).is_err(), "a pending read allowed execution");
     assert!(!adapter.invalidate(&mut a), "reset ignored a pending read");
     wait(pending);
     drop(stream);
@@ -572,15 +485,10 @@ fn check(mtp: bool) {
         !adapter.validate(&mut b, &checkpoint.positions).unwrap(),
         "a validation failure was not latched"
     );
-    assert!(
-        adapter.invalidate(&mut b),
-        "a failed restore could not be invalidated"
-    );
+    assert!(adapter.invalidate(&mut b), "a failed restore could not be invalidated");
     // A load on a stream that is not a HIP transfer stream fails before
     // submission and latches.
-    adapter
-        .begin_restore(&mut b, &checkpoint.positions)
-        .unwrap();
+    adapter.begin_restore(&mut b, &checkpoint.positions).unwrap();
     struct Foreign;
     impl gufo_cache::Stream for Foreign {
         fn synchronize(&mut self) -> gufo_cache::TransferResult {
@@ -588,11 +496,7 @@ fn check(mtp: bool) {
         }
     }
     let one = pages(1);
-    assert!(
-        adapter
-            .load_private_piece(&mut b, ComponentId(4), 0, &one, &mut Foreign)
-            .is_err()
-    );
+    assert!(adapter.load_private_piece(&mut b, ComponentId(4), 0, &one, &mut Foreign).is_err());
     assert!(!adapter.validate(&mut b, &checkpoint.positions).unwrap());
     assert!(adapter.invalidate(&mut b));
 
@@ -604,20 +508,14 @@ fn check(mtp: bool) {
         let state = guard_a.lock();
         for (i, d) in adapter.components().iter().enumerate() {
             if d.row_bytes != 0 && reset.positions[i].valid_rows != 0 {
-                assert!(
-                    state.detached[i],
-                    "{name}: reset dropped borrowed component {i}"
-                );
+                assert!(state.detached[i], "{name}: reset dropped borrowed component {i}");
             }
         }
     }
     guard_a.forget();
     let empty_state = f.capture(&a);
     f.restore(&mut b, &empty_state);
-    assert!(
-        f.capture(&b) == empty_state,
-        "{name}: reset state was captured before its zero fills"
-    );
+    assert!(f.capture(&b) == empty_state, "{name}: reset state was captured before its zero fills");
     // So does the slot's end.
     f.sync(&mut a, &prompt[..8203], 0);
     let destroyed = f.capture(&a);
@@ -628,10 +526,7 @@ fn check(mtp: bool) {
         assert!(state.releases > 0);
         for (i, d) in adapter.components().iter().enumerate() {
             if d.row_bytes != 0 && destroyed.positions[i].valid_rows != 0 {
-                assert!(
-                    state.detached[i],
-                    "{name}: release dropped borrowed component {i}"
-                );
+                assert!(state.detached[i], "{name}: release dropped borrowed component {i}");
             }
         }
     }
@@ -718,10 +613,7 @@ fn check_in_pass(mtp: bool) {
         let end = boundary + 5;
         let offset = prefill_before(&f, &mut a, &prompt, end);
         let predicted = adapter.prefill_checkpoint_positions(&a, boundary as Rows);
-        assert!(
-            !predicted.is_empty(),
-            "{name}: boundary {boundary} not admitted"
-        );
+        assert!(!predicted.is_empty(), "{name}: boundary {boundary} not admitted");
         let mut frozen = None;
         let step = prefill_through_components(
             &f.runner,
@@ -753,11 +645,7 @@ fn check_in_pass(mtp: bool) {
             .sync_through(engine.unguarded_session(&mut b).unwrap(), &tokens, boundary)
             .unwrap();
         same_logits(&a, &b);
-        model
-            .lock()
-            .unwrap()
-            .restore(engine.unguarded_session(&mut b).unwrap(), &native)
-            .unwrap();
+        model.lock().unwrap().restore(engine.unguarded_session(&mut b).unwrap(), &native).unwrap();
         f.runner.reconcile_state(&mut b, boundary).unwrap();
         assert!(
             frozen == f.capture(&b),
@@ -793,26 +681,16 @@ fn check_in_pass(mtp: bool) {
                         .capture_private_piece(state, ComponentId(4), 0, &region, &mut stream)
                         .unwrap(),
                 );
-                if fail {
-                    Err(Error::runtime("rejected in-pass consumer"))
-                } else {
-                    Ok(())
-                }
+                if fail { Err(Error::runtime("rejected in-pass consumer")) } else { Ok(()) }
             },
         );
-        assert!(
-            result.is_err(),
-            "{name}: an in-pass step kept a pending capture"
-        );
+        assert!(result.is_err(), "{name}: an in-pass step kept a pending capture");
         let mut pending = pending.unwrap();
         assert!(
             pending.ready() && pending.succeeded_after_wait(),
             "{name}: a failed consumer left a transfer reading retired storage"
         );
-        assert!(
-            adapter.invalidate(&mut a),
-            "{name}: failed in-pass step did not drain"
-        );
+        assert!(adapter.invalidate(&mut a), "{name}: failed in-pass step did not drain");
     }
     println!("{name},in_pass,PASS");
 }
@@ -826,11 +704,7 @@ fn split_plan(end: usize, boundaries: &[usize], per_pass: usize) -> (Vec<usize>,
     let mut pos = 0;
     while pos < end {
         let remaining = end - pos;
-        let mut n = if remaining <= THROUGH {
-            remaining
-        } else {
-            4096.min(remaining)
-        };
+        let mut n = if remaining <= THROUGH { remaining } else { 4096.min(remaining) };
         let over = (pos + n) % 4;
         if pos + n < end && over != 0 && n > over {
             n -= over;
@@ -872,15 +746,10 @@ fn check_in_pass_many(mtp: bool) {
     let mut order = Vec::new();
     let mut offset = 0;
     for &pass_end in &passes {
-        let inside: Vec<usize> = points
-            .iter()
-            .copied()
-            .filter(|&p| p > offset && p <= pass_end)
-            .collect();
+        let inside: Vec<usize> =
+            points.iter().copied().filter(|&p| p > offset && p <= pass_end).collect();
         let step = if inside.is_empty() {
-            f.runner
-                .prefill(&mut a, &prompt[..END], offset, pass_end - offset)
-                .unwrap()
+            f.runner.prefill(&mut a, &prompt[..END], offset, pass_end - offset).unwrap()
         } else {
             let first = points.iter().position(|&p| p == inside[0]).unwrap();
             prefill_through_components(
@@ -932,9 +801,7 @@ fn check_in_pass_many(mtp: bool) {
     // The unaligned checkpoint resumes as the split does.
     let unaligned = frozen[3].take().unwrap();
     f.restore(&mut a, &unaligned);
-    f.runner
-        .prefill(&mut a, &prompt[..END], 9001, END - 9001)
-        .unwrap();
+    f.runner.prefill(&mut a, &prompt[..END], 9001, END - 9001).unwrap();
     same_logits(&a, &b);
     assert_eq!(
         f.decode(&mut a, 24, mtp),
@@ -953,10 +820,7 @@ fn check_slot_reuse(mtp: bool) {
     let adapter = f.adapter.as_ref();
     let (mut reused, _guard) = f.slot();
     let empty_bytes = reused.session().allocated_bytes();
-    let first = f
-        .runner
-        .tokenize("Continue: red, blue, red, blue,")
-        .unwrap();
+    let first = f.runner.tokenize("Continue: red, blue, red, blue,").unwrap();
     let next = f
         .runner
         .tokenize("Write a Python function that retries a failed request three times.")
@@ -1070,33 +934,20 @@ fn check_dynamic_yarn(mtp: bool) {
     let mut worst = 0f64;
     for &token in &prompt[..16] {
         let mut m = model.lock().unwrap();
-        m.evaluate(adapter.unguarded_session(&mut slot).unwrap(), token)
-            .unwrap();
-        m.evaluate(adapter.unguarded_session(&mut restored).unwrap(), token)
-            .unwrap();
+        m.evaluate(adapter.unguarded_session(&mut slot).unwrap(), token).unwrap();
+        m.evaluate(adapter.unguarded_session(&mut restored).unwrap(), token).unwrap();
         let (a, b) = (slot.session().logits(), restored.session().logits());
-        let total: f64 = a
-            .iter()
-            .zip(b)
-            .map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs())
-            .sum();
+        let total: f64 = a.iter().zip(b).map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs()).sum();
         worst = worst.max(total / a.len() as f64);
     }
     println!("{name},dynamic YaRN restore: mean logit distance {worst}");
-    assert!(
-        worst < YARN_LOGIT_BOUND,
-        "{name}: the restored session left its factor"
-    );
+    assert!(worst < YARN_LOGIT_BOUND, "{name}: the restored session left its factor");
 }
 
 /// A prompt of one 2x2 image (red or blue pixels) and a text token.
 fn image_prompt(blue: bool) -> gufo_qwen::vision::Prompt {
     use gufo_qwen::vision::{IMAGE_TOKEN, ImageGrid, PreparedImage, Prompt};
-    let grid = ImageGrid {
-        offset: 0,
-        height: 2,
-        width: 2,
-    };
+    let grid = ImageGrid { offset: 0, height: 2, width: 2 };
     let mut pixels = vec![0u8; 64 * 64 * 3];
     for i in (usize::from(blue) * 2..pixels.len()).step_by(3) {
         pixels[i] = 255;
@@ -1108,11 +959,7 @@ fn image_prompt(blue: bool) -> gufo_qwen::vision::Prompt {
     };
     prompt.rope.images.push(grid);
     prompt.images.push(Arc::new(PreparedImage {
-        pixels: Arc::new(gufo_core::image::Image {
-            width: 64,
-            height: 64,
-            pixels,
-        }),
+        pixels: Arc::new(gufo_core::image::Image { width: 64, height: 64, pixels }),
         grid,
         prefix_identity: [if blue { 2 } else { 1 }; 32],
     }));
@@ -1150,9 +997,7 @@ fn check_images(mtp: bool) {
             step(&mut model.lock().unwrap(), session);
         };
     let attach = |slot: &mut FlashNextState, prompt: Option<Arc<gufo_qwen::vision::Prompt>>| {
-        run(slot, &mut |m, s| {
-            m.configure_vision(s, prompt.clone()).unwrap()
-        });
+        run(slot, &mut |m, s| m.configure_vision(s, prompt.clone()).unwrap());
     };
     let sync = |slot: &mut FlashNextState, tokens: &[i32]| {
         run(slot, &mut |m, s| m.sync(s, tokens).unwrap());
@@ -1162,27 +1007,21 @@ fn check_images(mtp: bool) {
     let checkpoint = capture(&adapter, &first, &streams);
     load(&adapter, &mut second, &checkpoint, &streams, false);
     assert!(
-        !adapter
-            .validate(&mut second, &checkpoint.positions)
-            .unwrap(),
+        !adapter.validate(&mut second, &checkpoint.positions).unwrap(),
         "{name}: an image restored without its attachment"
     );
     assert!(adapter.invalidate(&mut second));
     attach(&mut second, Some(blue.clone()));
     load(&adapter, &mut second, &checkpoint, &streams, false);
     assert!(
-        !adapter
-            .validate(&mut second, &checkpoint.positions)
-            .unwrap(),
+        !adapter.validate(&mut second, &checkpoint.positions).unwrap(),
         "{name}: different pixels accepted at the boundary"
     );
     assert!(adapter.invalidate(&mut second));
     attach(&mut second, Some(red.clone()));
     load(&adapter, &mut second, &checkpoint, &streams, false);
     assert!(
-        adapter
-            .validate(&mut second, &checkpoint.positions)
-            .unwrap(),
+        adapter.validate(&mut second, &checkpoint.positions).unwrap(),
         "{name}: the matching image restore was rejected"
     );
     sync(&mut first, &tokens);
@@ -1228,25 +1067,17 @@ fn check_images(mtp: bool) {
             step(&mut model.lock().unwrap(), session);
         };
         for slot in [&mut source, &mut destination] {
-            run(slot, &mut |m, s| {
-                m.configure_vision(s, Some(suffix.clone())).unwrap()
-            });
+            run(slot, &mut |m, s| m.configure_vision(s, Some(suffix.clone())).unwrap());
         }
-        run(&mut source, &mut |m, s| {
-            m.sync(s, &suffix_tokens[..boundary]).unwrap()
-        });
+        run(&mut source, &mut |m, s| m.sync(s, &suffix_tokens[..boundary]).unwrap());
         let saved = capture(&adapter, &source, &streams);
         load(&adapter, &mut destination, &saved, &streams, false);
         assert!(
-            adapter
-                .validate(&mut destination, &saved.positions)
-                .unwrap(),
+            adapter.validate(&mut destination, &saved.positions).unwrap(),
             "{name}: a checkpoint before future images was rejected"
         );
         run(&mut source, &mut |m, s| m.sync(s, &suffix_tokens).unwrap());
-        run(&mut destination, &mut |m, s| {
-            m.sync(s, &suffix_tokens).unwrap()
-        });
+        run(&mut destination, &mut |m, s| m.sync(s, &suffix_tokens).unwrap());
         same_logits(&source, &destination);
         assert!(
             capture(&adapter, &source, &streams).bytes
@@ -1282,11 +1113,7 @@ impl Cache {
         if let Some(commit) = &resources.commit_backing {
             commit(budget).unwrap();
         }
-        Self {
-            runner,
-            resources,
-            ledger,
-        }
+        Self { runner, resources, ledger }
     }
 
     fn adapter(&self) -> Arc<FlashAdapter> {
@@ -1306,14 +1133,8 @@ impl Cache {
             device_idle: Arc::new(|| false),
             reassignment_batch_size: self.resources.reassignment_batch_size,
         };
-        LeasedSlot::new(
-            &self.ledger,
-            self.adapter(),
-            self.stream(),
-            SlotId(id),
-            Some(spill),
-        )
-        .unwrap()
+        LeasedSlot::new(&self.ledger, self.adapter(), self.stream(), SlotId(id), Some(spill))
+            .unwrap()
     }
 
     /// A checkpoint of the lease's frontier: private state copied, rows
@@ -1382,9 +1203,7 @@ impl Cache {
     fn restore(&self, lease: &mut SlotLease<FlashAdapter>, checkpoint: &gufo_cache::Checkpoint) {
         let adapter = self.adapter();
         let positions: Vec<_> = checkpoint.components().iter().map(|c| c.position).collect();
-        adapter
-            .begin_restore(lease.execution().unwrap(), &positions)
-            .unwrap();
+        adapter.begin_restore(lease.execution().unwrap(), &positions).unwrap();
         for c in checkpoint.components() {
             let d = c.descriptor;
             if let Some(private) = &c.private_state {
@@ -1413,11 +1232,7 @@ impl Cache {
                 .collect();
             let view = |j: usize| {
                 let (first, end, _) = pieces[j];
-                pins[j]
-                    .bytes()
-                    .unwrap()
-                    .prefix((end - first) as usize * d.row_bytes)
-                    .unwrap()
+                pins[j].bytes().unwrap().prefix((end - first) as usize * d.row_bytes).unwrap()
             };
             let mut i = 0;
             while i < pieces.len() {
@@ -1444,11 +1259,7 @@ impl Cache {
                 i = next;
             }
         }
-        assert!(
-            adapter
-                .validate(lease.execution().unwrap(), &positions)
-                .unwrap()
-        );
+        assert!(adapter.validate(lease.execution().unwrap(), &positions).unwrap());
         self.runner
             .reconcile_state(lease.execution().unwrap(), checkpoint.boundary() as usize)
             .unwrap();
@@ -1459,34 +1270,25 @@ impl Cache {
     fn continue_from(&self, state: &mut FlashNextState, prompt: &[Token], offset: usize) -> Output {
         if offset != 0 {
             self.runner.reconcile_state(state, offset).unwrap();
-            self.runner
-                .prepare_prefix_reuse(state, &prompt[..offset])
-                .unwrap();
+            self.runner.prepare_prefix_reuse(state, &prompt[..offset]).unwrap();
         }
         let mut position = offset;
         while position < prompt.len() {
-            let step = self
-                .runner
-                .prefill(state, prompt, position, prompt.len() - position)
-                .unwrap();
+            let step =
+                self.runner.prefill(state, prompt, position, prompt.len() - position).unwrap();
             position += step.consumed_tokens;
         }
         self.decode(state, prompt)
     }
 
     fn decode(&self, state: &mut FlashNextState, prompt: &[Token]) -> Output {
-        let config = SamplingConfig {
-            temperature: 0.0,
-            logprobs: Some(5),
-            ..SamplingConfig::default()
-        };
+        let config =
+            SamplingConfig { temperature: 0.0, logprobs: Some(5), ..SamplingConfig::default() };
         let mut sampler = SamplerState::new(config, prompt).unwrap();
         let mut output = Output::new();
         while output.len() < DECODED {
-            let step = self
-                .runner
-                .decode_step(state, DECODED - output.len(), &mut sampler)
-                .unwrap();
+            let step =
+                self.runner.decode_step(state, DECODED - output.len(), &mut sampler).unwrap();
             output.extend(step.selections.into_iter().map(|s| (s.token, s.logprobs)));
             if step.stop {
                 break;
@@ -1533,12 +1335,7 @@ fn conformance(mtp: bool) {
         while position < INNER {
             let step = cache
                 .runner
-                .prefill(
-                    lease.execution().unwrap(),
-                    &prompt,
-                    position,
-                    INNER - position,
-                )
+                .prefill(lease.execution().unwrap(), &prompt, position, INNER - position)
                 .unwrap();
             position += step.consumed_tokens;
         }
@@ -1560,29 +1357,18 @@ fn conformance(mtp: bool) {
         while position < prompt.len() {
             let step = cache
                 .runner
-                .prefill(
-                    lease.execution().unwrap(),
-                    &prompt,
-                    position,
-                    prompt.len() - position,
-                )
+                .prefill(lease.execution().unwrap(), &prompt, position, prompt.len() - position)
                 .unwrap();
             position += step.consumed_tokens;
         }
         let end = cache.capture(&mut lease, &mut h, &prompt, true);
-        cache
-            .runner
-            .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-            .unwrap();
+        cache.runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
         let end_expected = cache.decode(lease.execution().unwrap(), &prompt);
         lease.commit().unwrap();
         (inner_expected, inner, end_expected, end, borrowed)
     };
     let reuse = |lease: &mut SlotLease<FlashAdapter>| {
-        cache
-            .runner
-            .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-            .unwrap();
+        cache.runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     };
     let mut lease = b.acquire(None, &stop).unwrap();
     cache.restore(&mut lease, &end);
@@ -1682,10 +1468,7 @@ fn check_engine(mtp: bool) {
     f.sync(&mut a, &prompt[..2047], 0);
     let checkpoint = f.capture(&a);
     f.restore(&mut b, &checkpoint);
-    assert!(
-        f.capture(&b) == checkpoint,
-        "{name}: engine restore round trip differs"
-    );
+    assert!(f.capture(&b) == checkpoint, "{name}: engine restore round trip differs");
     same_logits(&a, &b);
     assert_eq!(
         f.decode(&mut a, 24, false),

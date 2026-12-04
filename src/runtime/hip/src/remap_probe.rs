@@ -131,12 +131,7 @@ impl Space {
         install_remap_drain();
         let stream = Stream::new()?;
         let out = stream.alloc_persistent::<u32>(64)?;
-        Ok(Self {
-            stream,
-            out,
-            handles: Vec::new(),
-            mapped: HashMap::new(),
-        })
+        Ok(Self { stream, out, handles: Vec::new(), mapped: HashMap::new() })
     }
 
     /// `pages` pages of new addresses, kept reserved for the process.
@@ -168,11 +163,7 @@ impl Space {
     }
 
     fn handle(&self, page: usize) -> Result<NonNull<c_void>, HipError> {
-        self.handles
-            .get(page)
-            .copied()
-            .flatten()
-            .ok_or(HipError::refused("released probe page"))
+        self.handles.get(page).copied().flatten().ok_or(HipError::refused("released probe page"))
     }
 
     /// Maps `pages[i]` at page `i` from `address`, then makes the run
@@ -231,9 +222,7 @@ impl Space {
 
     fn covers(&self, address: usize, bytes: usize) -> bool {
         let first = address - address % PAGE_BYTES;
-        (first..address + bytes)
-            .step_by(PAGE_BYTES)
-            .all(|page| self.mapped.contains_key(&page))
+        (first..address + bytes).step_by(PAGE_BYTES).all(|page| self.mapped.contains_key(&page))
     }
 
     /// Writes `value` into `words` words from `address` with a kernel and
@@ -423,9 +412,7 @@ pub fn kernel_fill(
 ) -> Result<(), HipError> {
     let slots = range.locked();
     if !offset.is_multiple_of(4)
-        || !words
-            .checked_mul(4)
-            .is_some_and(|bytes| slots.reaches(offset, bytes))
+        || !words.checked_mul(4).is_some_and(|bytes| slots.reaches(offset, bytes))
     {
         return Err(HipError::refused("kernel fill outside mapped pages"));
     }
@@ -501,9 +488,7 @@ pub fn run_kernels_for(time: Duration) -> Result<(), HipError> {
     };
     std::thread::sleep(time);
     stop.store(true, Ordering::Release);
-    thread
-        .join()
-        .unwrap_or(Err(HipError::refused("probe kernel thread panicked")))
+    thread.join().unwrap_or(Err(HipError::refused("probe kernel thread panicked")))
 }
 
 /// Times of [`settle_cost`], one per settle.
@@ -573,11 +558,7 @@ pub fn remap_batches(
         }
     }
     let pressure = if pressure_pages > 0 {
-        Some(
-            space
-                .stream
-                .alloc_persistent::<u32>(pressure_pages * WORDS)?,
-        )
+        Some(space.stream.alloc_persistent::<u32>(pressure_pages * WORDS)?)
     } else {
         None
     };
@@ -585,10 +566,7 @@ pub fn remap_batches(
     space.map_run(x, &pages[0])?;
     let background = Background::start(beside);
     let unquiet_before = RemapBarrier::stats().unquiet;
-    let mut counts = BatchCounts {
-        batches: reps,
-        ..BatchCounts::default()
-    };
+    let mut counts = BatchCounts { batches: reps, ..BatchCounts::default() };
     let mut set = 0;
     for _ in 0..reps {
         space.read(x, WORDS, K + 1)?;
@@ -662,9 +640,7 @@ fn touch(
 /// the driver had freed (upstream: 0 of 50 reached the new page).
 pub fn released_page_writes(reps: usize, how: Wait) -> Result<(usize, usize), HipError> {
     if how == Wait::AtOnce {
-        return Err(HipError::refused(
-            "writes after a release without a wait reach freed memory",
-        ));
+        return Err(HipError::refused("writes after a release without a wait reach freed memory"));
     }
     let mut space = Space::new()?;
     let x = space.reserve(1)?;
@@ -713,10 +689,7 @@ pub fn engine_copies(
     };
     let mut space = Space::new()?;
     let page = |value: u32| std::iter::repeat_n(value, WORDS).collect::<Vec<u32>>();
-    let sources = [
-        PinnedBuffer::from_slice(&page(0xA0))?,
-        PinnedBuffer::from_slice(&page(0xA1))?,
-    ];
+    let sources = [PinnedBuffer::from_slice(&page(0xA0))?, PinnedBuffer::from_slice(&page(0xA1))?];
     let source =
         |i: usize| -> Result<*const u8, HipError> { Ok(sources[i].host()?.as_ptr().cast::<u8>()) };
     for i in 0..2 {
@@ -735,17 +708,10 @@ pub fn engine_copies(
         // stay allocated and untouched until the fence's wait below.
         let queued = unsafe { fence.copy(destination as *mut u8, source(i)?, PAGE_BYTES) };
         fence.wait();
-        if queued {
-            Ok(())
-        } else {
-            Err(HipError::refused("copy engine refused the copy"))
-        }
+        if queued { Ok(()) } else { Err(HipError::refused("copy engine refused the copy")) }
     };
     let background = Background::start(beside);
-    let mut counts = EngineCounts {
-        copies: reps,
-        ..EngineCounts::default()
-    };
+    let mut counts = EngineCounts { copies: reps, ..EngineCounts::default() };
     for _ in 0..reps {
         let x = space.reserve(1)?;
         let (first, second) = (space.create()?, space.create()?);

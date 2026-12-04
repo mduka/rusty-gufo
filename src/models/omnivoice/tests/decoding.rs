@@ -28,13 +28,8 @@ fn schedule_and_conditional_input() {
     assert!(!entries.is_empty());
     for entry in entries {
         let frames = entry.find("target").unwrap().as_size(0);
-        let expected: Vec<usize> = entry
-            .find("schedule")
-            .unwrap()
-            .items()
-            .iter()
-            .map(|count| count.as_size(0))
-            .collect();
+        let expected: Vec<usize> =
+            entry.find("schedule").unwrap().items().iter().map(|count| count.as_size(0)).collect();
         assert_eq!(
             unmask_schedule(8 * frames, steps, t_shift),
             expected,
@@ -46,11 +41,8 @@ fn schedule_and_conditional_input() {
         let audio_start = entry.find("audio_start").unwrap().as_size(0);
         let text: Vec<u32> = ids[..audio_start].iter().map(|&id| id as u32).collect();
         let reference_value = entry.find("reference_codes").unwrap();
-        let reference = if reference_value.is_null() {
-            Vec::new()
-        } else {
-            flatten(reference_value)
-        };
+        let reference =
+            if reference_value.is_null() { Vec::new() } else { flatten(reference_value) };
         let input =
             ConditionalInput::build(&text, &reference, reference.len() / 8, frames, 8, 1024);
         assert!(
@@ -64,10 +56,7 @@ fn schedule_and_conditional_input() {
 #[test]
 fn greedy_position_choice() {
     // The best masked scores after the layer penalty.
-    let decoding = DecodingConfig {
-        position_temperature: 0.0,
-        ..DecodingConfig::default()
-    };
+    let decoding = DecodingConfig { position_temperature: 0.0, ..DecodingConfig::default() };
     let mut selector = PositionSelector::new(&decoding, 0);
     let mut codes = vec![1024, 7, 1024, 1024, 1024, 1024];
     let prediction = [10, 11, 12, 13, 14, 15];

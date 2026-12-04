@@ -83,18 +83,13 @@ const PREFILL_STAGE_K: u32 = 128;
 
 /// `PrefillLayoutSupports`.
 pub fn prefill_layout_supports(format: ExpertFormat, layout: PrefillLayout, k: u32) -> bool {
-    let kquant = matches!(
-        format,
-        ExpertFormat::Q4K | ExpertFormat::Q5K | ExpertFormat::Q6K
-    );
+    let kquant = matches!(format, ExpertFormat::Q4K | ExpertFormat::Q5K | ExpertFormat::Q6K);
     match layout {
         PrefillLayout::Compact => kquant && k.is_multiple_of(256),
         PrefillLayout::Decoded => {
             (kquant && k.is_multiple_of(256))
-                || (matches!(
-                    format,
-                    ExpertFormat::Q4_0 | ExpertFormat::Q5_0 | ExpertFormat::Q8_0
-                ) && k.is_multiple_of(PREFILL_STAGE_K))
+                || (matches!(format, ExpertFormat::Q4_0 | ExpertFormat::Q5_0 | ExpertFormat::Q8_0)
+                    && k.is_multiple_of(PREFILL_STAGE_K))
         }
         PrefillLayout::None => false,
     }
@@ -116,10 +111,8 @@ pub fn prefill_weight_bytes(format: ExpertFormat, layout: PrefillLayout, m: u32,
 
 /// `WmmaGemvSupports` (and `GroupedLayoutSupports`, the same predicate).
 pub fn wmma_gemv_supports(ty: GgmlType, m: u32, k: u32) -> bool {
-    matches!(
-        ty,
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4_0 | GgmlType::Q8_0
-    ) && m > 0
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4_0 | GgmlType::Q8_0)
+        && m > 0
         && k > 0
         && k.is_multiple_of(256)
         && (ty != GgmlType::Q8_0 || (m >= 2048 && k >= 4096))
@@ -187,10 +180,7 @@ impl Weight {
     }
 
     pub fn bytes(&self) -> Result<DeviceSlice<'_, u8>, String> {
-        self.data
-            .as_ref()
-            .map(DeviceTensor::view)
-            .ok_or_else(absent)
+        self.data.as_ref().map(DeviceTensor::view).ok_or_else(absent)
     }
 
     /// The weight in its block format.
@@ -200,23 +190,16 @@ impl Weight {
 
     /// The tensor as F32 values (norms, routers, scales).
     pub fn f32(&self) -> Result<DeviceSlice<'_, f32>, String> {
-        self.bytes()?
-            .cast::<f32>()
-            .ok_or_else(|| "gemma4 weight is not F32".to_string())
+        self.bytes()?.cast::<f32>().ok_or_else(|| "gemma4 weight is not F32".to_string())
     }
 
     /// Binary16 weights.
     pub fn f16(&self) -> Result<DeviceSlice<'_, F16>, String> {
-        self.bytes()?
-            .cast::<F16>()
-            .ok_or_else(|| "gemma4 weight is not binary16".to_string())
+        self.bytes()?.cast::<F16>().ok_or_else(|| "gemma4 weight is not binary16".to_string())
     }
 
     pub fn prefill_bytes(&self) -> Result<DeviceSlice<'_, u8>, String> {
-        self.prefill
-            .as_ref()
-            .map(DeviceTensor::view)
-            .ok_or_else(absent)
+        self.prefill.as_ref().map(DeviceTensor::view).ok_or_else(absent)
     }
 
     fn size_bytes(&self) -> usize {
@@ -393,9 +376,7 @@ impl Memory<'_> {
     /// `bytes` plus a zeroed tail.
     fn weight(&self, bytes: usize) -> Result<DeviceBuffer<u8>, String> {
         let mut buffer = self.alloc::<u8>(bytes + TAIL_MARGIN)?;
-        self.stream
-            .fill_bytes(buffer.slice_mut(bytes..bytes + TAIL_MARGIN), 0)
-            .map_err(hip)?;
+        self.stream.fill_bytes(buffer.slice_mut(bytes..bytes + TAIL_MARGIN), 0).map_err(hip)?;
         Ok(buffer)
     }
 
@@ -403,16 +384,12 @@ impl Memory<'_> {
     fn floats(&self, values: &[f32]) -> Result<DeviceTensor<f32>, String> {
         let tail = TAIL_MARGIN / 4;
         let mut buffer = self.alloc::<f32>(values.len() + tail)?;
-        self.stream
-            .upload(values, buffer.slice_mut(0..values.len()))
-            .map_err(hip)?;
+        self.stream.upload(values, buffer.slice_mut(0..values.len())).map_err(hip)?;
         self.stream
             .fill_bytes(buffer.slice_mut(values.len()..values.len() + tail), 0)
             .map_err(hip)?;
         let tensor = buffer.freeze(self.stream).map_err(hip)?;
-        tensor
-            .head(values.len())
-            .ok_or_else(|| "rope factor upload".to_string())
+        tensor.head(values.len()).ok_or_else(|| "rope factor upload".to_string())
     }
 }
 
@@ -448,12 +425,7 @@ impl<'s> Uploader<'s> {
         let pending = self
             .loader
             .add_parts::<u8>(&[(file, offset, size)], TAIL_MARGIN)
-            .map_err(|e| {
-                format!(
-                    "device allocation failed for {} ({size} bytes): {e}",
-                    t.name
-                )
-            })?;
+            .map_err(|e| format!("device allocation failed for {} ({size} bytes): {e}", t.name))?;
         self.pending.push(pending);
         self.bytes += size + TAIL_MARGIN;
         if t.ty != GgmlType::F32 {
@@ -464,11 +436,7 @@ impl<'s> Uploader<'s> {
             cols: t.cols as u32,
             rows: t.rows as u32,
             experts: t.experts as u32,
-            slot: Some(Slot {
-                index: self.pending.len() - 1,
-                offset: 0,
-                len: size,
-            }),
+            slot: Some(Slot { index: self.pending.len() - 1, offset: 0, len: size }),
             ..Weight::default()
         })
     }
@@ -510,11 +478,7 @@ impl<'s> Uploader<'s> {
                 ty: t.ty,
                 cols: t.cols as u32,
                 rows: t.rows as u32,
-                slot: Some(Slot {
-                    index,
-                    offset: at,
-                    len: t.size_bytes(),
-                }),
+                slot: Some(Slot { index, offset: at, len: t.size_bytes() }),
                 ..Weight::default()
             };
             at += t.size_bytes();
@@ -524,20 +488,13 @@ impl<'s> Uploader<'s> {
             ty: first.ty,
             cols: first.cols as u32,
             rows: rows as u32,
-            slot: Some(Slot {
-                index,
-                offset: 0,
-                len: size,
-            }),
+            slot: Some(Slot { index, offset: 0, len: size }),
             ..Weight::default()
         })
     }
 
     fn layer(&mut self, l: &LayerWeights) -> Result<DeviceLayer, String> {
-        let mut d = DeviceLayer {
-            attn_norm: self.copy(&l.attn_norm)?,
-            ..DeviceLayer::default()
-        };
+        let mut d = DeviceLayer { attn_norm: self.copy(&l.attn_norm)?, ..DeviceLayer::default() };
         // Fused projections share one launch in decode and one GEMM in
         // prefill.
         if !l.attn_k.is_empty() {
@@ -567,10 +524,8 @@ impl<'s> Uploader<'s> {
         d.attn_output = self.copy(&l.attn_output)?;
         d.post_attn_norm = self.copy(&l.post_attn_norm)?;
         d.ffn_norm = self.copy(&l.ffn_norm)?;
-        d.ffn_gate_up = self.fuse(
-            &[&l.ffn_gate, &l.ffn_up],
-            &mut [&mut d.ffn_gate, &mut d.ffn_up],
-        )?;
+        d.ffn_gate_up =
+            self.fuse(&[&l.ffn_gate, &l.ffn_up], &mut [&mut d.ffn_gate, &mut d.ffn_up])?;
         if d.ffn_gate_up.slot.is_none() {
             d.ffn_gate = self.copy(&l.ffn_gate)?;
             d.ffn_up = self.copy(&l.ffn_up)?;
@@ -655,10 +610,7 @@ fn replace_with_views(
 fn duplicate(memory: &Memory<'_>, t: &Weight) -> Result<DeviceBuffer<u8>, String> {
     let bytes = t.bytes()?;
     let mut buffer = memory.weight(bytes.len())?;
-    memory
-        .stream
-        .copy(bytes, buffer.slice_mut(0..bytes.len()))
-        .map_err(hip)?;
+    memory.stream.copy(bytes, buffer.slice_mut(0..bytes.len())).map_err(hip)?;
     Ok(buffer)
 }
 
@@ -696,10 +648,7 @@ fn pack_prefill(
     let what = "prefill weight packing";
     match (layout, format) {
         (PrefillLayout::Decoded, _) => {
-            let out = packed
-                .slice_mut(0..bytes)
-                .cast::<F16>()
-                .ok_or("prefill copy alignment")?;
+            let out = packed.slice_mut(0..bytes).cast::<F16>().ok_or("prefill copy alignment")?;
             launched(k::pack_prefill_weights_decoded(s, w, out, m, k_), what)?;
         }
         (PrefillLayout::Compact, ExpertFormat::Q4K) => {
@@ -794,11 +743,8 @@ impl DeviceModel {
             max_half_cols: 0,
         };
         let mut token_embd = up.copy(&weights.token_embd)?;
-        let mut output = if weights.tied_output() {
-            Weight::default()
-        } else {
-            up.copy(&weights.output)?
-        };
+        let mut output =
+            if weights.tied_output() { Weight::default() } else { up.copy(&weights.output)? };
         let mut output_norm = up.copy(&weights.output_norm)?;
         let mut layers = Vec::with_capacity(weights.layers.len());
         for l in &weights.layers {
@@ -825,9 +771,7 @@ impl DeviceModel {
             max_half_cols: mut max_half,
             ..
         } = up;
-        let loaded = loader
-            .finish()
-            .map_err(|e| format!("weight upload failed: {e}"))?;
+        let loaded = loader.finish().map_err(|e| format!("weight upload failed: {e}"))?;
         let loaded: Vec<DeviceTensor<u8>> = pending.into_iter().map(|p| loaded.get(p)).collect();
         resolve(&mut token_embd, &loaded)?;
         resolve(&mut output, &loaded)?;
@@ -946,9 +890,7 @@ impl DeviceModel {
                         pack_prefill(&memory, e, format, PrefillLayout::Compact, rows)?;
                 }
             }
-            stream
-                .synchronize()
-                .map_err(|_| "prefill weight packing failed".to_string())?;
+            stream.synchronize().map_err(|_| "prefill weight packing failed".to_string())?;
         }
         // With a drafter every decode width runs the WMMA projections, which
         // read the grouped layout faster; only projections WmmaProjection
@@ -1004,9 +946,7 @@ impl DeviceModel {
                 }
                 regroup(ffn_down, &mut [])?;
             }
-            stream
-                .synchronize()
-                .map_err(|_| "grouping weights failed".to_string())?;
+            stream.synchronize().map_err(|_| "grouping weights failed".to_string())?;
         }
         // Every BF16 weight from 2^-17 to 65504 in magnitude is a binary16
         // value; one past the binary16 range would become infinite.
@@ -1022,9 +962,7 @@ impl DeviceModel {
                 convert_halves(&memory, l, w)?;
             }
         }
-        stream
-            .synchronize()
-            .map_err(|e| format!("weight upload failed: {e}"))?;
+        stream.synchronize().map_err(|e| format!("weight upload failed: {e}"))?;
         // Routing reads the router with its input scale folded in.
         for l in &mut layers {
             if l.router.is_empty() {
@@ -1032,18 +970,9 @@ impl DeviceModel {
             }
             let mut scaled = duplicate(&memory, &l.router)?;
             let n = l.router.rows as usize * l.router.cols as usize;
-            let out = scaled
-                .slice_mut(0..n * 4)
-                .cast::<f32>()
-                .ok_or("router alignment")?;
-            k::scale_router(
-                stream,
-                out,
-                l.router_scale.f32()?,
-                l.router.rows,
-                l.router.cols,
-            )
-            .map_err(launch)?;
+            let out = scaled.slice_mut(0..n * 4).cast::<f32>().ok_or("router alignment")?;
+            k::scale_router(stream, out, l.router_scale.f32()?, l.router.rows, l.router.cols)
+                .map_err(launch)?;
             let tensor = scaled.freeze(stream).map_err(hip)?;
             l.router.data = Some(tensor.head(n * 4).ok_or("router")?);
         }
@@ -1096,10 +1025,7 @@ impl DeviceModel {
                 stream.upload_indices(&order, &mut index).map_err(hip)?;
                 let dim = (row_bytes / 4) as u32;
                 let src = head.bytes()?.cast::<f32>().ok_or("draft head alignment")?;
-                let dst = ordered
-                    .slice_mut(0..size)
-                    .cast::<f32>()
-                    .ok_or("draft head alignment")?;
+                let dst = ordered.slice_mut(0..size).cast::<f32>().ok_or("draft head alignment")?;
                 k::gather_rows(stream, src, index.view(), dst, head.rows, dim, head.rows)
                     .map_err(launch)?;
                 let tensor = ordered.freeze(stream).map_err(hip)?;
@@ -1109,9 +1035,7 @@ impl DeviceModel {
                 draft_row_bytes = row_bytes;
             }
         }
-        stream
-            .synchronize()
-            .map_err(|_| "router scaling failed".to_string())?;
+        stream.synchronize().map_err(|_| "router scaling failed".to_string())?;
         Ok(DeviceModel {
             vocab_size: weights.vocab_size,
             config,
@@ -1169,13 +1093,8 @@ fn convert_halves(
         let mut buffer = duplicate(memory, t)?;
         let mut overflow = s.alloc::<u32>(1).map_err(hip)?;
         s.fill_bytes(overflow.as_mut_slice(), 0).map_err(hip)?;
-        k::convert_bf16_to_half(
-            s,
-            buffer.slice_mut(0..count * 2),
-            count,
-            overflow.as_mut_slice(),
-        )
-        .map_err(launch)?;
+        k::convert_bf16_to_half(s, buffer.slice_mut(0..count * 2), count, overflow.as_mut_slice())
+            .map_err(launch)?;
         let mut counted = [0u32];
         s.download(overflow.as_slice(), &mut counted).map_err(hip)?;
         if counted[0] != 0 {
@@ -1190,32 +1109,20 @@ fn convert_halves(
     };
     // A fused tensor of BF16 parts was retyped at upload.
     if !attn_qkv.is_empty() && bf16(&l.attn_q) {
-        convert(
-            attn_qkv,
-            &mut [&mut *attn_q, &mut *attn_k, &mut *attn_v],
-            &l.attn_q.name,
-        )?;
+        convert(attn_qkv, &mut [&mut *attn_q, &mut *attn_k, &mut *attn_v], &l.attn_q.name)?;
         // A separate V of a fused [q | k] converts on its own.
         if attn_qkv.rows == attn_q.rows + attn_k.rows && bf16(&l.attn_v) {
             convert(attn_v, &mut [], &l.attn_v.name)?;
         }
     } else {
-        for (t, source) in [
-            (attn_q, &l.attn_q),
-            (attn_k, &l.attn_k),
-            (attn_v, &l.attn_v),
-        ] {
+        for (t, source) in [(attn_q, &l.attn_q), (attn_k, &l.attn_k), (attn_v, &l.attn_v)] {
             if bf16(source) {
                 convert(t, &mut [], &source.name)?;
             }
         }
     }
     if !ffn_gate_up.is_empty() && bf16(&l.ffn_gate) {
-        convert(
-            ffn_gate_up,
-            &mut [&mut *ffn_gate, &mut *ffn_up],
-            &l.ffn_gate.name,
-        )?;
+        convert(ffn_gate_up, &mut [&mut *ffn_gate, &mut *ffn_up], &l.ffn_gate.name)?;
     } else {
         for (t, source) in [(ffn_gate, &l.ffn_gate), (ffn_up, &l.ffn_up)] {
             if bf16(source) {

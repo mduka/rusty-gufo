@@ -61,10 +61,7 @@ impl ImageCache {
     pub const DEFAULT_CAPACITY_BYTES: usize = 128 << 20;
 
     pub fn new(capacity_bytes: usize) -> Self {
-        Self {
-            capacity_bytes,
-            inner: Mutex::new(Inner::default()),
-        }
+        Self { capacity_bytes, inner: Mutex::new(Inner::default()) }
     }
 
     /// The resized RGB image of `encoded` at `detail`, decoded at most once
@@ -117,10 +114,7 @@ impl ImageCache {
 
     pub fn stats(&self) -> ImageCacheStats {
         let inner = self.lock();
-        ImageCacheStats {
-            entries: inner.entries.len(),
-            ..inner.stats
-        }
+        ImageCacheStats { entries: inner.entries.len(), ..inner.stats }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -158,9 +152,7 @@ mod tests {
             encoder.set_color(png::ColorType::Rgb);
             encoder.set_depth(png::BitDepth::Eight);
             let mut writer = encoder.write_header().unwrap();
-            writer
-                .write_image_data(&vec![shade; width as usize * height as usize * 3])
-                .unwrap();
+            writer.write_image_data(&vec![shade; width as usize * height as usize * 3]).unwrap();
         }
         Arc::new(bytes)
     }
@@ -175,10 +167,7 @@ mod tests {
         let first = cache.get(&red, Auto).unwrap();
         let again = cache.get(&Arc::new(red.as_ref().clone()), Auto).unwrap();
         assert!(Arc::ptr_eq(&first, &again), "equal bytes decoded twice");
-        assert_eq!(
-            *first,
-            resize_image(&decode_image(&red).unwrap(), Auto).unwrap()
-        );
+        assert_eq!(*first, resize_image(&decode_image(&red).unwrap(), Auto).unwrap());
         let other = cache.get(&blue, Auto).unwrap();
         assert!(!Arc::ptr_eq(&first, &other), "other bytes shared an entry");
         let stats = cache.stats();

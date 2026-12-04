@@ -8,11 +8,7 @@
 //! cargo test --profile gpu-test -p gufo-gemma4-kernels --features gpu --test attention_ops
 
 #![cfg(feature = "gpu")]
-#![allow(
-    clippy::unwrap_used,
-    clippy::needless_range_loop,
-    clippy::too_many_lines
-)]
+#![allow(clippy::unwrap_used, clippy::needless_range_loop, clippy::too_many_lines)]
 
 mod common;
 
@@ -81,24 +77,13 @@ impl Case {
         Self { row_stride, ..self }
     }
     const fn derived(self) -> Self {
-        Self {
-            derived: true,
-            ..self
-        }
+        Self { derived: true, ..self }
     }
     const fn image(self, image_row: u32, image_count: u32) -> Self {
-        Self {
-            image_row,
-            image_count,
-            ..self
-        }
+        Self { image_row, image_count, ..self }
     }
     fn position(&self, row: u32) -> u32 {
-        if self.shared_position {
-            self.first_position
-        } else {
-            self.first_position + row
-        }
+        if self.shared_position { self.first_position } else { self.first_position + row }
     }
     /// A row's exclusive key end: its image's end for image rows.
     fn key_end(&self, row: u32) -> u32 {
@@ -299,16 +284,10 @@ fn check(c: &Case, rng: &mut Rng) {
     let max_keys = (c.position(c.rows - 1) + 1).min(c.key_limit);
     // Linear caches cover the rows' own positions (the launch contract's
     // `first_position + rows <= slots`), as the trunk's max_context caches do.
-    let slots = if c.ring != 0 {
-        c.ring
-    } else {
-        max_keys.max(last + 1)
-    };
+    let slots = if c.ring != 0 { c.ring } else { max_keys.max(last + 1) };
     let kv = c.kv_heads as usize;
     let mut q: Vec<f32> = rng.normals((c.rows * c.heads) as usize * d, 0.35);
-    let mut kc: Vec<F16> = (0..slots as usize * kv * d)
-        .map(|_| half(rng.normal()))
-        .collect();
+    let mut kc: Vec<F16> = (0..slots as usize * kv * d).map(|_| half(rng.normal())).collect();
     let vc: Vec<F16> = (0..kc.len()).map(|_| half(rng.normal())).collect();
     // Reference keys (FP32 copies of the binary16 cache).
     let mut kref: Vec<f32> = kc.iter().map(|h| h.to_f32()).collect();
@@ -349,28 +328,15 @@ fn check(c: &Case, rng: &mut Rng) {
             }
         }
     }
-    let caches = Caches {
-        q,
-        k: kc,
-        v: vc,
-        slots,
-    };
+    let caches = Caches { q, k: kc, v: vc, slots };
     let out = run(c, &caches);
     // Repeated launches produce the same bits.
-    assert!(
-        same_bits(&run(c, &caches), &out),
-        "{}: output differs between launches",
-        c.name
-    );
+    assert!(same_bits(&run(c, &caches), &out), "{}: output differs between launches", c.name);
     let mut worst = 0f64;
     for r in (0..c.rows).step_by(c.row_stride as usize) {
         let pos = c.position(r);
         let hi = c.key_end(r).min(c.key_limit);
-        let lo = if c.window != 0 && pos + 1 > c.window {
-            pos + 1 - c.window
-        } else {
-            0
-        };
+        let lo = if c.window != 0 && pos + 1 > c.window { pos + 1 - c.window } else { 0 };
         for h in 0..c.heads as usize {
             let kvh = h / (c.heads / c.kv_heads) as usize;
             let qh = &caches.q[(r as usize * c.heads as usize + h) * d..][..d];
@@ -379,9 +345,7 @@ fn check(c: &Case, rng: &mut Rng) {
             let mut m = f64::NEG_INFINITY;
             for key in lo..hi {
                 let at = (slot_of(key) * kv + kvh) * d;
-                let s: f64 = (0..d)
-                    .map(|i| f64::from(qh[i]) * f64::from(kref[at + i]))
-                    .sum();
+                let s: f64 = (0..d).map(|i| f64::from(qh[i]) * f64::from(kref[at + i])).sum();
                 scores.push(s);
                 m = m.max(s);
             }
@@ -413,11 +377,7 @@ fn check(c: &Case, rng: &mut Rng) {
     if c.rows > 1 && c.split() && !c.shared_position && c.image_count == 0 {
         let hd = c.heads as usize * d;
         for r in 0..c.rows {
-            let single = Case {
-                rows: 1,
-                first_position: c.first_position + r,
-                ..*c
-            };
+            let single = Case { rows: 1, first_position: c.first_position + r, ..*c };
             let one_caches = Caches {
                 q: caches.q[r as usize * hd..(r as usize + 1) * hd].to_vec(),
                 k: caches.k.clone(),
@@ -438,114 +398,15 @@ fn check(c: &Case, rng: &mut Rng) {
 fn attention() {
     let mut rng = Rng(20_260_926);
     let cases = [
-        case(
-            256,
-            32,
-            16,
-            1,
-            0,
-            1024,
-            3072,
-            false,
-            NO_LIMIT,
-            "sliding first token",
-        ),
-        case(
-            256,
-            32,
-            16,
-            1,
-            1023,
-            1024,
-            3072,
-            false,
-            NO_LIMIT,
-            "sliding full window",
-        ),
-        case(
-            256,
-            32,
-            16,
-            1,
-            5000,
-            1024,
-            3072,
-            false,
-            NO_LIMIT,
-            "sliding ring wrap",
-        ),
-        case(
-            256,
-            8,
-            4,
-            5,
-            1020,
-            1024,
-            1280,
-            false,
-            NO_LIMIT,
-            "sliding verify window edge",
-        ),
-        case(
-            256,
-            8,
-            4,
-            8,
-            3070,
-            1024,
-            1280,
-            false,
-            NO_LIMIT,
-            "sliding verify wrap",
-        ),
-        case(
-            256,
-            8,
-            4,
-            6,
-            2000,
-            1024,
-            1280,
-            false,
-            NO_LIMIT,
-            "sliding verify six rows",
-        ),
-        case(
-            256,
-            8,
-            4,
-            40,
-            1000,
-            1024,
-            1280,
-            false,
-            NO_LIMIT,
-            "sliding prefill",
-        ),
-        case(
-            256,
-            8,
-            4,
-            70,
-            3000,
-            1024,
-            1280,
-            false,
-            NO_LIMIT,
-            "sliding prefill ring wrap",
-        ),
-        case(
-            256,
-            32,
-            16,
-            37,
-            2,
-            1024,
-            3072,
-            false,
-            NO_LIMIT,
-            "sliding prefill start",
-        ),
+        case(256, 32, 16, 1, 0, 1024, 3072, false, NO_LIMIT, "sliding first token"),
+        case(256, 32, 16, 1, 1023, 1024, 3072, false, NO_LIMIT, "sliding full window"),
+        case(256, 32, 16, 1, 5000, 1024, 3072, false, NO_LIMIT, "sliding ring wrap"),
+        case(256, 8, 4, 5, 1020, 1024, 1280, false, NO_LIMIT, "sliding verify window edge"),
+        case(256, 8, 4, 8, 3070, 1024, 1280, false, NO_LIMIT, "sliding verify wrap"),
+        case(256, 8, 4, 6, 2000, 1024, 1280, false, NO_LIMIT, "sliding verify six rows"),
+        case(256, 8, 4, 40, 1000, 1024, 1280, false, NO_LIMIT, "sliding prefill"),
+        case(256, 8, 4, 70, 3000, 1024, 1280, false, NO_LIMIT, "sliding prefill ring wrap"),
+        case(256, 32, 16, 37, 2, 1024, 3072, false, NO_LIMIT, "sliding prefill start"),
         // Image rows attend forward to the end of their image.
         case(
             256,
@@ -560,277 +421,39 @@ fn attention() {
             "sliding prefill image across the window",
         )
         .image(20, 280),
-        case(
-            256,
-            8,
-            4,
-            70,
-            3000,
-            1024,
-            1280,
-            false,
-            NO_LIMIT,
-            "sliding prefill image ring wrap",
-        )
-        .image(10, 50),
-        case(
-            256,
-            32,
-            16,
-            40,
-            0,
-            1024,
-            3072,
-            false,
-            NO_LIMIT,
-            "sliding prefill image at start",
-        )
-        .image(0, 40),
-        case(
-            256,
-            8,
-            4,
-            12,
-            2000,
-            1024,
-            1280,
-            false,
-            NO_LIMIT,
-            "sliding split image",
-        )
-        .image(3, 7),
-        case(
-            512,
-            32,
-            4,
-            1,
-            0,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "global first token",
-        ),
-        case(
-            512,
-            32,
-            4,
-            1,
-            2999,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "global multi-split",
-        ),
+        case(256, 8, 4, 70, 3000, 1024, 1280, false, NO_LIMIT, "sliding prefill image ring wrap")
+            .image(10, 50),
+        case(256, 32, 16, 40, 0, 1024, 3072, false, NO_LIMIT, "sliding prefill image at start")
+            .image(0, 40),
+        case(256, 8, 4, 12, 2000, 1024, 1280, false, NO_LIMIT, "sliding split image").image(3, 7),
+        case(512, 32, 4, 1, 0, 0, 0, false, NO_LIMIT, "global first token"),
+        case(512, 32, 4, 1, 2999, 0, 0, false, NO_LIMIT, "global multi-split"),
         case(512, 8, 1, 7, 1500, 0, 0, false, NO_LIMIT, "global verify"),
         case(512, 8, 1, 33, 600, 0, 0, false, NO_LIMIT, "global prefill"),
-        case(
-            512,
-            32,
-            4,
-            47,
-            0,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "global prefill from zero",
-        ),
-        case(
-            512,
-            8,
-            1,
-            3,
-            1500,
-            0,
-            0,
-            true,
-            1500,
-            "draft global frontier",
-        ),
-        case(
-            256,
-            8,
-            4,
-            3,
-            2000,
-            1024,
-            3072,
-            true,
-            2000,
-            "draft sliding frontier",
-        ),
+        case(512, 32, 4, 47, 0, 0, 0, false, NO_LIMIT, "global prefill from zero"),
+        case(512, 8, 1, 3, 1500, 0, 0, true, 1500, "draft global frontier"),
+        case(256, 8, 4, 3, 2000, 1024, 3072, true, 2000, "draft sliding frontier"),
         // Production global layers derive K from V.
-        case(
-            512,
-            32,
-            4,
-            1,
-            2999,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "derived global multi-split",
-        )
-        .derived(),
-        case(
-            512,
-            8,
-            1,
-            7,
-            1500,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "derived global verify",
-        )
-        .derived(),
-        case(
-            512,
-            8,
-            1,
-            8,
-            2100,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "derived global verify eight rows",
-        )
-        .derived(),
-        case(
-            512,
-            8,
-            1,
-            33,
-            600,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "derived global prefill",
-        )
-        .derived(),
-        case(
-            512,
-            32,
-            4,
-            47,
-            0,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "derived global prefill from zero",
-        )
-        .derived(),
-        case(
-            512,
-            8,
-            1,
-            3,
-            1500,
-            0,
-            0,
-            true,
-            1500,
-            "derived draft global frontier",
-        )
-        .derived(),
-        case(
-            512,
-            32,
-            4,
-            1,
-            32767,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "global decode 32K",
-        )
-        .derived(),
-        case(
-            512,
-            32,
-            4,
-            5,
-            32763,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "global verify 32K",
-        )
-        .derived(),
-        case(
-            256,
-            32,
-            16,
-            1,
-            32767,
-            1024,
-            3072,
-            false,
-            NO_LIMIT,
-            "sliding decode 32K",
-        ),
-        case(
-            256,
-            32,
-            16,
-            5,
-            32763,
-            1024,
-            3072,
-            false,
-            NO_LIMIT,
-            "sliding verify 32K",
-        ),
-        case(
-            512,
-            32,
-            4,
-            512,
-            32768,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "global prefill 32K",
-        )
-        .stride(97)
-        .derived(),
-        case(
-            512,
-            32,
-            4,
-            2048,
-            32768,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "global prefill 2048 rows at 32K",
-        )
-        .stride(389)
-        .derived(),
-        case(
-            256,
-            32,
-            16,
-            512,
-            32768,
-            1024,
-            1536,
-            false,
-            NO_LIMIT,
-            "sliding prefill 32K",
-        )
-        .stride(97),
+        case(512, 32, 4, 1, 2999, 0, 0, false, NO_LIMIT, "derived global multi-split").derived(),
+        case(512, 8, 1, 7, 1500, 0, 0, false, NO_LIMIT, "derived global verify").derived(),
+        case(512, 8, 1, 8, 2100, 0, 0, false, NO_LIMIT, "derived global verify eight rows")
+            .derived(),
+        case(512, 8, 1, 33, 600, 0, 0, false, NO_LIMIT, "derived global prefill").derived(),
+        case(512, 32, 4, 47, 0, 0, 0, false, NO_LIMIT, "derived global prefill from zero")
+            .derived(),
+        case(512, 8, 1, 3, 1500, 0, 0, true, 1500, "derived draft global frontier").derived(),
+        case(512, 32, 4, 1, 32767, 0, 0, false, NO_LIMIT, "global decode 32K").derived(),
+        case(512, 32, 4, 5, 32763, 0, 0, false, NO_LIMIT, "global verify 32K").derived(),
+        case(256, 32, 16, 1, 32767, 1024, 3072, false, NO_LIMIT, "sliding decode 32K"),
+        case(256, 32, 16, 5, 32763, 1024, 3072, false, NO_LIMIT, "sliding verify 32K"),
+        case(512, 32, 4, 512, 32768, 0, 0, false, NO_LIMIT, "global prefill 32K")
+            .stride(97)
+            .derived(),
+        case(512, 32, 4, 2048, 32768, 0, 0, false, NO_LIMIT, "global prefill 2048 rows at 32K")
+            .stride(389)
+            .derived(),
+        case(256, 32, 16, 512, 32768, 1024, 1536, false, NO_LIMIT, "sliding prefill 32K")
+            .stride(97),
         // The 26B-A4B's sliding layers: 16 query heads over 8 KV heads.
         case(
             256,
@@ -846,20 +469,9 @@ fn attention() {
         )
         .stride(389),
         // The 26B-A4B's global layers: 16 query heads over 2 KV heads.
-        case(
-            512,
-            16,
-            2,
-            2048,
-            32768,
-            0,
-            0,
-            false,
-            NO_LIMIT,
-            "26B global prefill 2048 rows at 32K",
-        )
-        .stride(389)
-        .derived(),
+        case(512, 16, 2, 2048, 32768, 0, 0, false, NO_LIMIT, "26B global prefill 2048 rows at 32K")
+            .stride(389)
+            .derived(),
     ];
     for c in &cases {
         check(c, &mut rng);

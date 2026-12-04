@@ -126,11 +126,8 @@ fn regex_literal(text: &str) -> String {
 
 /// Every name of `properties` excluded, ahead of `pattern` without its `^`.
 fn exclude_names(properties: &Value, pattern: &str) -> String {
-    let names: Vec<String> = properties
-        .members()
-        .iter()
-        .map(|(name, _)| regex_literal(name))
-        .collect();
+    let names: Vec<String> =
+        properties.members().iter().map(|(name, _)| regex_literal(name)).collect();
     format!("^(?!(?:{})$){}", names.join("|"), pattern)
 }
 
@@ -330,11 +327,7 @@ impl<'a> Compiler<'a> {
         };
         let continuation = c.range(0x80, 0xbf);
         let character = {
-            let mut choices = vec![
-                c.range(0x20, 0x21),
-                c.range(0x23, 0x5b),
-                c.range(0x5d, 0x7f),
-            ];
+            let mut choices = vec![c.range(0x20, 0x21), c.range(0x23, 0x5b), c.range(0x5d, 0x7f)];
             let lead = c.range(0xc2, 0xdf);
             choices.push(c.seq(vec![lead, continuation])?);
             let second = c.range(0xa0, 0xbf);
@@ -398,9 +391,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn with_values(mut self, values: &ValueSyntax) -> Result<Self, SchemaError> {
         self.values = values.clone();
         if values.string_open.is_empty() != values.string_close.is_empty() {
-            return Err(invalid(
-                "string delimiters must both be set or both be empty",
-            ));
+            return Err(invalid("string delimiters must both be set or both be empty"));
         }
         if !values.whitespace {
             self.ws = self.seq(vec![])?;
@@ -508,12 +499,8 @@ impl<'a> Compiler<'a> {
             changed = false;
             for id in 0..rules.len() {
                 for sequence in &rules[id] {
-                    let p = sequence
-                        .iter()
-                        .all(|&symbol| is_productive(&productive, symbol));
-                    let n = sequence
-                        .iter()
-                        .all(|&symbol| is_nullable(&nullable, symbol));
+                    let p = sequence.iter().all(|&symbol| is_productive(&productive, symbol));
+                    let n = sequence.iter().all(|&symbol| is_nullable(&nullable, symbol));
                     changed |= (p && !productive[id]) || (n && !nullable[id]);
                     productive[id] |= p;
                     nullable[id] |= n;
@@ -522,22 +509,16 @@ impl<'a> Compiler<'a> {
         }
         check_left_recursion(rules, sets, &nullable)?;
         if !productive[self.grammar.root as usize] {
-            return Err(SchemaError::empty(
-                "JSON Schema: schema has no finite value",
-            ));
+            return Err(SchemaError::empty("JSON Schema: schema has no finite value"));
         }
         // Discard impossible alternatives before they can admit dead
         // prefixes.
         for rule in rules.iter_mut() {
             rule.retain(|sequence| {
-                sequence
-                    .iter()
-                    .all(|&symbol| is_productive(&productive, symbol))
+                sequence.iter().all(|&symbol| is_productive(&productive, symbol))
             });
         }
-        self.grammar
-            .start()
-            .map_err(|error| SchemaError::runtime(error.message()))?;
+        self.grammar.start().map_err(|error| SchemaError::runtime(error.message()))?;
         Ok(self.grammar)
     }
 }

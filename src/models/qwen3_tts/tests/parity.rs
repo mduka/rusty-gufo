@@ -45,27 +45,17 @@ fn run_rust(variant: ModelVariant, requests: &[(SynthesisRequest, bool)]) -> Vec
                 true
             };
             let result = if *streamed {
-                synthesizer
-                    .generate(request, &|| false, Some(&mut sink))
-                    .unwrap()
+                synthesizer.generate(request, &|| false, Some(&mut sink)).unwrap()
             } else {
                 synthesizer.generate(request, &|| false, None).unwrap()
             };
-            Outcome {
-                codes: result.codes,
-                samples: bits(&result.samples),
-                chunks,
-            }
+            Outcome { codes: result.codes, samples: bits(&result.samples), chunks }
         })
         .collect()
 }
 
 fn greedy() -> SamplingOptions {
-    SamplingOptions {
-        sample: false,
-        predictor_sample: false,
-        ..SamplingOptions::default()
-    }
+    SamplingOptions { sample: false, predictor_sample: false, ..SamplingOptions::default() }
 }
 
 /// A named request of one variant; `streamed` passes an audio sink.
@@ -102,36 +92,19 @@ fn cases() -> Vec<Case> {
         max_new_tokens: 40,
         ..SynthesisRequest::default()
     };
-    let case = |name, variant, request, streamed| Case {
-        name,
-        variant,
-        request,
-        streamed,
-    };
+    let case = |name, variant, request, streamed| Case { name, variant, request, streamed };
     vec![
         case(
             "custom_greedy",
             ModelVariant::CustomVoice,
-            SynthesisRequest {
-                sampling: greedy(),
-                ..custom.clone()
-            },
+            SynthesisRequest { sampling: greedy(), ..custom.clone() },
             false,
         ),
-        case(
-            "custom_sampled",
-            ModelVariant::CustomVoice,
-            custom.clone(),
-            false,
-        ),
+        case("custom_sampled", ModelVariant::CustomVoice, custom.clone(), false),
         case(
             "custom_auto_300",
             ModelVariant::CustomVoice,
-            SynthesisRequest {
-                max_new_tokens: 300,
-                language: "auto".into(),
-                ..custom.clone()
-            },
+            SynthesisRequest { max_new_tokens: 300, language: "auto".into(), ..custom.clone() },
             false,
         ),
         case(
@@ -155,18 +128,8 @@ fn cases() -> Vec<Case> {
         ),
         // More than 300 frames: the offline decoder's chunk restart with 25
         // frames of context, and the incremental decoder's rebuild of it.
-        case(
-            "custom_long",
-            ModelVariant::CustomVoice,
-            long.clone(),
-            false,
-        ),
-        case(
-            "custom_long_streamed",
-            ModelVariant::CustomVoice,
-            long,
-            true,
-        ),
+        case("custom_long", ModelVariant::CustomVoice, long.clone(), false),
+        case("custom_long_streamed", ModelVariant::CustomVoice, long, true),
         case(
             "voice_design_streamed",
             ModelVariant::VoiceDesign,
@@ -185,10 +148,7 @@ fn cases() -> Vec<Case> {
         case(
             "base_speaker_only",
             ModelVariant::Base,
-            SynthesisRequest {
-                speaker_embedding_only: true,
-                ..base
-            },
+            SynthesisRequest { speaker_embedding_only: true, ..base },
             false,
         ),
     ]
@@ -198,9 +158,7 @@ fn fnv(words: &[u32]) -> u64 {
     words
         .iter()
         .flat_map(|w| w.to_le_bytes())
-        .fold(0xcbf2_9ce4_8422_2325, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        })
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// The comparable digest of an outcome.
@@ -227,26 +185,14 @@ fn fixture_path() -> std::path::PathBuf {
 
 /// Runs every case of `variant` on the Rust engine.
 fn run(variant: ModelVariant) -> Vec<(&'static str, Outcome)> {
-    let cases: Vec<Case> = cases()
-        .into_iter()
-        .filter(|c| c.variant == variant)
-        .collect();
-    let requests: Vec<(SynthesisRequest, bool)> = cases
-        .iter()
-        .map(|c| (c.request.clone(), c.streamed))
-        .collect();
-    cases
-        .iter()
-        .map(|c| c.name)
-        .zip(run_rust(variant, &requests))
-        .collect()
+    let cases: Vec<Case> = cases().into_iter().filter(|c| c.variant == variant).collect();
+    let requests: Vec<(SynthesisRequest, bool)> =
+        cases.iter().map(|c| (c.request.clone(), c.streamed)).collect();
+    cases.iter().map(|c| c.name).zip(run_rust(variant, &requests)).collect()
 }
 
-const VARIANTS: [ModelVariant; 3] = [
-    ModelVariant::CustomVoice,
-    ModelVariant::VoiceDesign,
-    ModelVariant::Base,
-];
+const VARIANTS: [ModelVariant; 3] =
+    [ModelVariant::CustomVoice, ModelVariant::VoiceDesign, ModelVariant::Base];
 
 /// Writes the fixture from this engine (see the module documentation).
 #[test]
@@ -272,9 +218,7 @@ fn every_case_matches_the_cpp_engine() {
     let fixture = json::parse_str(&std::fs::read_to_string(fixture_path()).unwrap()).unwrap();
     for variant in VARIANTS {
         for (name, outcome) in run(variant) {
-            let expected = fixture
-                .find(name)
-                .unwrap_or_else(|| panic!("{name}: no fixture"));
+            let expected = fixture.find(name).unwrap_or_else(|| panic!("{name}: no fixture"));
             assert_eq!(&digest(&outcome), expected, "{name}");
             assert!(outcome.codes.len() >= 16, "{name}: no codes");
             if name == "custom_long" {

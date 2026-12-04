@@ -39,12 +39,7 @@ fn f16_bits(value: f32) -> u16 {
 fn floats(b: &Backend, t: &impl Input, count: usize) -> Vec<f32> {
     let mut bytes = vec![0u8; count * 4];
     b.read(t, 0, &mut bytes).unwrap();
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect()
+    bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
 }
 
 fn tensor(b: &Backend, values: &[f32]) -> DeviceTensor {
@@ -55,10 +50,7 @@ fn tensor(b: &Backend, values: &[f32]) -> DeviceTensor {
 }
 
 fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
-    let w = CompressorWeights {
-        ape: Weight::support(0),
-        norm: Weight::support(NORM_OFFSET),
-    };
+    let w = CompressorWeights { ape: Weight::support(0), norm: Weight::support(NORM_OFFSET) };
     let rope = Rope {
         n_rot: 16,
         pos0: 0,
@@ -78,9 +70,8 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
     let kv: Vec<f32> = (0..rows as usize * width)
         .map(|i| (((i * 19) % 521) as i32 - 260) as f32 / 256.0)
         .collect();
-    let scores: Vec<f32> = (0..kv.len())
-        .map(|i| (((i * 13) % 257) as i32 - 128) as f32 / 32.0)
-        .collect();
+    let scores: Vec<f32> =
+        (0..kv.len()).map(|i| (((i * 13) % 257) as i32 - 128) as f32 / 32.0).collect();
     let (whole_kv, whole_sc) = (tensor(b, &kv), tensor(b, &scores));
     let mut sequential = Vec::new();
     // Mode 0 stores one row at a time, mode 1 spans up to each boundary, and
@@ -147,14 +138,7 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
                 )
                 .unwrap();
                 let bytes = new_rows * u64::from(dim) * 4;
-                b.copy(
-                    &mut output,
-                    u64::from(produced * dim) * 4,
-                    &rows_out,
-                    0,
-                    bytes,
-                )
-                .unwrap();
+                b.copy(&mut output, u64::from(produced * dim) * 4, &rows_out, 0, bytes).unwrap();
             } else if grouped {
                 b.compressor_store_batch(
                     &k,
@@ -189,11 +173,7 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
             }
             for row in t..t + count {
                 let slot = ((start + row) % ratio) as usize;
-                let dst = if ratio == 4 {
-                    ratio as usize + slot
-                } else {
-                    slot
-                };
+                let dst = if ratio == 4 { ratio as usize + slot } else { slot };
                 for d in 0..width {
                     expected_kv[dst * width + d] = kv[row as usize * width + d];
                     expected_score[dst * width + d] =
@@ -219,10 +199,8 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
             t += count;
         }
         assert_eq!(produced, outputs, "all compression boundaries emitted");
-        let result: Vec<u32> = floats(b, &output, (outputs * dim) as usize)
-            .iter()
-            .map(|v| v.to_bits())
-            .collect();
+        let result: Vec<u32> =
+            floats(b, &output, (outputs * dim) as usize).iter().map(|v| v.to_bits()).collect();
         if grouped {
             assert_eq!(
                 result, sequential,
@@ -237,21 +215,14 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
 #[test]
 fn spans_up_to_a_pool_boundary_keep_single_position_states() {
     let mut b = Backend::init().unwrap();
-    let mut model: Vec<u8> = (0..APE_VALUES)
-        .flat_map(|i| f16_bits(ape(i)).to_le_bytes())
-        .collect();
+    let mut model: Vec<u8> = (0..APE_VALUES).flat_map(|i| f16_bits(ape(i)).to_le_bytes()).collect();
     model.extend((0..512).flat_map(|_| 1.0f32.to_le_bytes()));
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(&model).unwrap();
     file.flush().unwrap();
     let map = MappedFile::open(file.path()).unwrap();
     let len = model.len() as u64;
-    b.set_support(
-        map,
-        len.next_multiple_of(256),
-        &[(0, len, "compressor fixture")],
-    )
-    .unwrap();
+    b.set_support(map, len.next_multiple_of(256), &[(0, len, "compressor fixture")]).unwrap();
     for ratio in [4u32, 128] {
         for dim in [17u32, 128, 512] {
             for phase in [0, 1, ratio - 1] {

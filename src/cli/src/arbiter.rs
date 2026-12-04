@@ -33,13 +33,7 @@ impl Default for Options {
 }
 
 fn parser(options: &mut Options) -> ArgParser<'_> {
-    let Options {
-        host,
-        port,
-        config,
-        log_level,
-        verbose,
-    } = options;
+    let Options { host, port, config, log_level, verbose } = options;
     let mut parser = ArgParser::new(
         "gufo arbiter",
         "Share the GPU between gufo serve processes started with --arbiter: text generation \
@@ -70,13 +64,7 @@ fn parser(options: &mut Options) -> ArgParser<'_> {
                 Ok(())
             },
         )
-        .add_flag(
-            "-v",
-            "--verbose",
-            "Shorthand for --log-level=debug",
-            "Logging",
-            verbose,
-        );
+        .add_flag("-v", "--verbose", "Shorthand for --log-level=debug", "Logging", verbose);
     parser
 }
 
@@ -132,10 +120,7 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let services = HttpServices {
-        arbiter: Some(service),
-        ..HttpServices::default()
-    };
+    let services = HttpServices { arbiter: Some(service), ..HttpServices::default() };
     let server = match HttpServer::new(
         &options.host,
         options.port,
@@ -155,11 +140,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     logging::info(
         "arbiter",
-        &format!(
-            "event=arbiter_started address={}:{} {rules}",
-            options.host,
-            server.port()
-        ),
+        &format!("event=arbiter_started address={}:{} {rules}", options.host, server.port()),
     );
     server.run(true);
     ExitCode::SUCCESS

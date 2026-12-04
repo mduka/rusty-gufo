@@ -517,13 +517,8 @@ impl Session {
         }
         let b = &self.buffers;
         let state = b.recurrent.live();
-        let mut kv = transfer
-            .alloc_persistent(2 * layers * valid * width)
-            .map_err(error)?;
-        let RecurrentCapture {
-            mut conv,
-            mut deltanet,
-        } = match recurrent {
+        let mut kv = transfer.alloc_persistent(2 * layers * valid * width).map_err(error)?;
+        let RecurrentCapture { mut conv, mut deltanet } = match recurrent {
             Some(r) if r.fits(transfer, self.recurrent_lens()) => r,
             _ => RecurrentCapture::allocate(transfer, self.recurrent_lens())?,
         };
@@ -538,19 +533,13 @@ impl Session {
         )
         .map_err(|e| format!("Qwen snapshot: {e}"))?;
         if across {
-            transfer
-                .copy_across(state.conv.as_slice(), conv.as_mut_slice())
-                .map_err(error)?;
+            transfer.copy_across(state.conv.as_slice(), conv.as_mut_slice()).map_err(error)?;
             transfer
                 .copy_across(state.deltanet.as_slice(), deltanet.as_mut_slice())
                 .map_err(error)?;
         } else {
-            transfer
-                .copy(state.conv.as_slice(), conv.as_mut_slice())
-                .map_err(error)?;
-            transfer
-                .copy(state.deltanet.as_slice(), deltanet.as_mut_slice())
-                .map_err(error)?;
+            transfer.copy(state.conv.as_slice(), conv.as_mut_slice()).map_err(error)?;
+            transfer.copy(state.deltanet.as_slice(), deltanet.as_mut_slice()).map_err(error)?;
         }
         Ok(Snapshot {
             valid_context,
@@ -575,12 +564,8 @@ impl Session {
         } else {
             self.settled.synchronize().map_err(error)?;
             let mut copy = transfer.alloc::<f32>(vocab).map_err(error)?;
-            transfer
-                .copy_across(source, copy.as_mut_slice())
-                .map_err(error)?;
-            transfer
-                .download(copy.as_slice(), &mut logits)
-                .map_err(error)?;
+            transfer.copy_across(source, copy.as_mut_slice()).map_err(error)?;
+            transfer.download(copy.as_slice(), &mut logits).map_err(error)?;
         }
         Ok(logits)
     }
@@ -712,9 +697,7 @@ impl Model {
         let stream = Stream::new().map_err(|e| format!("HIP stream: {e}"))?;
         let weights = Weights::load(&stream, path)?;
         let model = Self::new(stream, weights, max_context)?;
-        code_objects
-            .wait()
-            .map_err(|e| format!("Qwen kernel code objects: {e}"))?;
+        code_objects.wait().map_err(|e| format!("Qwen kernel code objects: {e}"))?;
         Ok(model)
     }
 
@@ -807,12 +790,8 @@ impl Model {
         self.forget_sequence(st)?;
         let error = |e| format!("Qwen state reset: {e}");
         let state = st.buffers.recurrent.live_mut();
-        self.stream
-            .fill_bytes(state.conv.as_mut_slice(), 0)
-            .map_err(error)?;
-        self.stream
-            .fill_bytes(state.deltanet.as_mut_slice(), 0)
-            .map_err(error)?;
+        self.stream.fill_bytes(state.conv.as_mut_slice(), 0).map_err(error)?;
+        self.stream.fill_bytes(state.deltanet.as_mut_slice(), 0).map_err(error)?;
         Ok(())
     }
 
@@ -861,19 +840,11 @@ impl Model {
         }
         st.mark_replay_position(pos);
         st.last_hidden_offset = 0;
-        st.buffers
-            .vision
-            .prepare(pos, 1, None)
-            .map_err(|e| e.message().to_string())?;
+        st.buffers.vision.prepare(pos, 1, None).map_err(|e| e.message().to_string())?;
         let error = |e| format!("Qwen decode input: {e}");
-        self.scratch
-            .stage_decode_input(&self.stream, token, pos)
-            .map_err(error)?;
-        let f = Forward {
-            stream: &self.stream,
-            weights: &self.weights,
-            max_context: self.max_context,
-        };
+        self.scratch.stage_decode_input(&self.stream, token, pos).map_err(error)?;
+        let f =
+            Forward { stream: &self.stream, weights: &self.weights, max_context: self.max_context };
         let (s, x) = (&self.stream, &mut self.scratch);
         let (b, taps) = (&mut st.buffers, &st.taps);
         // Image rows inject their embeddings: only later positions replay
@@ -948,9 +919,7 @@ impl Model {
     ) -> Result<PromptPass, PromptError> {
         st.check(self)?;
         if layers.windows(2).any(|pair| pair[0] >= pair[1])
-            || layers
-                .last()
-                .is_some_and(|&last| last >= self.weights.config.num_layers)
+            || layers.last().is_some_and(|&last| last >= self.weights.config.num_layers)
         {
             return Err("prefill yield layers must ascend in range".into());
         }
@@ -1011,10 +980,7 @@ impl Model {
         // A stopped pass resumes before the layer it stopped at.
         let mut resumed = false;
         if let Some(parked) = pass.parked.take() {
-            let rows = pass
-                .chunk
-                .as_ref()
-                .map_or(0, |(_, chunk)| chunk.rows().min(PARKED_ROWS));
+            let rows = pass.chunk.as_ref().map_or(0, |(_, chunk)| chunk.rows().min(PARKED_ROWS));
             self.stream
                 .copy(
                     parked.slice(0..rows * hidden),
@@ -1030,11 +996,8 @@ impl Model {
             }
             _ => None,
         };
-        let f = Forward {
-            stream: &self.stream,
-            weights: &self.weights,
-            max_context: self.max_context,
-        };
+        let f =
+            Forward { stream: &self.stream, weights: &self.weights, max_context: self.max_context };
         while pass.chunk.is_some() || pass.next < pass.tokens.len() {
             if pass.chunk.is_none() {
                 if st.buffers.cancelled() {
@@ -1043,8 +1006,7 @@ impl Model {
                 let first = pass.next;
                 let rows = (pass.tokens.len() - first).min(max_batch);
                 let last = first + rows == pass.tokens.len();
-                st.buffers
-                    .ensure_kv_rows(pass.start_pos + (first + rows) as u32)?;
+                st.buffers.ensure_kv_rows(pass.start_pos + (first + rows) as u32)?;
                 let cancel = st.buffers.cancel.clone();
                 st.buffers
                     .vision
@@ -1071,9 +1033,8 @@ impl Model {
             let Some((first, chunk)) = pass.chunk.as_mut() else {
                 break;
             };
-            let mut capture = download
-                .as_mut()
-                .map(|download| (st.taps.as_slice(), download, *first * features));
+            let mut capture =
+                download.as_mut().map(|download| (st.taps.as_slice(), download, *first * features));
             while !chunk.layers_done(f) {
                 if !std::mem::take(&mut resumed)
                     && pass.yield_layers.binary_search(&chunk.layer()).is_ok()
@@ -1099,34 +1060,23 @@ impl Model {
                     return Ok(PromptProgress::Stopped);
                 }
                 chunk
-                    .run_layer(
-                        f,
-                        &mut self.scratch,
-                        &mut st.buffers,
-                        reborrow(&mut capture),
-                    )
+                    .run_layer(f, &mut self.scratch, &mut st.buffers, reborrow(&mut capture))
                     .map_err(prefill_error)?;
             }
             let Some((first, chunk)) = pass.chunk.take() else {
                 break;
             };
             let rows = chunk.rows();
-            let capture = download
-                .as_mut()
-                .map(|download| (st.taps.as_slice(), download, first * features));
-            chunk
-                .finish(f, &mut self.scratch, &mut st.buffers, capture)
-                .map_err(prefill_error)?;
+            let capture =
+                download.as_mut().map(|download| (st.taps.as_slice(), download, first * features));
+            chunk.finish(f, &mut self.scratch, &mut st.buffers, capture).map_err(prefill_error)?;
             if download.is_some() {
                 self.prompt_hidden_len = (first + rows) * features;
             }
             st.last_hidden_offset = (rows - 1) * hidden;
             pass.next = first + rows;
         }
-        download
-            .map(|download| download.finish())
-            .transpose()
-            .map_err(error)?;
+        download.map(|download| download.finish()).transpose().map_err(error)?;
         // The last chunk computed the logits.
         Ok(PromptProgress::Done(if pass.compute_logits {
             Some(self.sampled_tokens(1, "sampled")?[0])
@@ -1162,10 +1112,7 @@ impl Model {
             }
             capture_replay |= st.replay.active;
             st.mark_replay_position(*position);
-            st.buffers
-                .vision
-                .prepare(*position, 1, None)
-                .map_err(|e| e.message().to_string())?;
+            st.buffers.vision.prepare(*position, 1, None).map_err(|e| e.message().to_string())?;
         }
         for (st, _, position) in items.iter() {
             st.buffers.ensure_kv_rows(*position + 1)?;
@@ -1179,27 +1126,17 @@ impl Model {
             x.stage_positions(s, &positions).map_err(error)?;
         }
         if x.verification_logits.is_none() {
-            x.verification_logits = Some(alloc(
-                s,
-                MAX_VERIFY_ROWS * MAX_VERIFY_ROWS * w.config.vocab_size as usize,
-            )?);
+            x.verification_logits =
+                Some(alloc(s, MAX_VERIFY_ROWS * MAX_VERIFY_ROWS * w.config.vocab_size as usize)?);
         }
         let mut rows: Vec<Row<'_>> = items
             .iter_mut()
             .map(|(st, _, position)| {
                 let st = &mut **st;
-                Row {
-                    buffers: &mut st.buffers,
-                    position: *position,
-                    taps: &st.taps,
-                }
+                Row { buffers: &mut st.buffers, position: *position, taps: &st.taps }
             })
             .collect();
-        let f = Forward {
-            stream: s,
-            weights: w,
-            max_context: self.max_context,
-        };
+        let f = Forward { stream: s, weights: w, max_context: self.max_context };
         decode_rows(f, s, x, &mut rows).map_err(launch)?;
         drop(rows);
         self.sampled_tokens(n, "sampled")
@@ -1216,11 +1153,8 @@ impl Model {
     /// pass reads all weights once, about 120 ms, and each row then costs
     /// about 2.25 ms, or 1.80 ms on the FP16 route of a large low-bit pass.
     pub fn prefill_pass_cost(&self, rows: usize) -> f64 {
-        let per_row = if crate::routes::use_fp16_prefill(&self.weights, rows) {
-            1.80
-        } else {
-            2.25
-        };
+        let per_row =
+            if crate::routes::use_fp16_prefill(&self.weights, rows) { 1.80 } else { 2.25 };
         120.0 + rows as f64 * per_row
     }
 
@@ -1260,13 +1194,9 @@ impl Model {
         )
         .map_err(|e| format!("Qwen snapshot restore: {e}"))?;
         let state = b.recurrent.live_mut();
-        s.copy(snapshot.conv.view(), state.conv.as_mut_slice())
-            .map_err(error)?;
-        s.copy(snapshot.deltanet.view(), state.deltanet.as_mut_slice())
-            .map_err(error)?;
-        b.vision
-            .restore_layout(&snapshot.vision_layout, s)
-            .map_err(|e| e.message().to_string())?;
+        s.copy(snapshot.conv.view(), state.conv.as_mut_slice()).map_err(error)?;
+        s.copy(snapshot.deltanet.view(), state.deltanet.as_mut_slice()).map_err(error)?;
+        b.vision.restore_layout(&snapshot.vision_layout, s).map_err(|e| e.message().to_string())?;
         s.synchronize().map_err(error)
     }
 
@@ -1280,10 +1210,7 @@ impl Model {
     ) -> Result<(), String> {
         st.check(self)?;
         if let Some(prompt) = &prompt {
-            prompt
-                .rope
-                .validate(self.max_context)
-                .map_err(|e| e.message().to_string())?;
+            prompt.rope.validate(self.max_context).map_err(|e| e.message().to_string())?;
         }
         st.buffers
             .vision
@@ -1333,21 +1260,11 @@ impl Model {
         }
         let unaddressable = "Qwen recurrent state is not byte addressable";
         let state = b.recurrent.live_mut();
-        let conv_bytes = state
-            .conv
-            .as_mut_slice()
-            .cast::<u8>()
-            .ok_or(unaddressable)?;
+        let conv_bytes = state.conv.as_mut_slice().cast::<u8>().ok_or(unaddressable)?;
         s.upload(conv, conv_bytes).map_err(error)?;
-        let deltanet_bytes = state
-            .deltanet
-            .as_mut_slice()
-            .cast::<u8>()
-            .ok_or(unaddressable)?;
+        let deltanet_bytes = state.deltanet.as_mut_slice().cast::<u8>().ok_or(unaddressable)?;
         s.upload(deltanet, deltanet_bytes).map_err(error)?;
-        b.vision
-            .restore_layout(vision_layout, s)
-            .map_err(|e| e.message().to_string())
+        b.vision.restore_layout(vision_layout, s).map_err(|e| e.message().to_string())
     }
 
     /// The first `rows` tokens the last argmax wrote, checked against the
@@ -1374,10 +1291,7 @@ impl Model {
         }
         let hidden = self.weights.config.hidden_size as usize;
         let start = st.verification_offset * hidden;
-        Ok(self
-            .scratch
-            .hidden
-            .slice(start..start + st.last_verification_rows * hidden))
+        Ok(self.scratch.hidden.slice(start..start + st.last_verification_rows * hidden))
     }
 
     /// The final hidden row of the last forward, on the device; like the
@@ -1443,15 +1357,11 @@ impl Model {
         // Begin the replay capture (`BeginSsmReplayCapture`); the flag word is
         // 0x01010101 as in C++.
         if b.replay.is_none() {
-            b.replay = Some(ReplayRing::with_capacity(
-                s,
-                &self.weights.config,
-                st.replay_capacity,
-            )?);
+            b.replay =
+                Some(ReplayRing::with_capacity(s, &self.weights.config, st.replay_capacity)?);
         }
         if let Some(ring) = b.replay.as_mut() {
-            s.fill_bytes(ring.enabled.as_mut_slice(), 1)
-                .map_err(error)?;
+            s.fill_bytes(ring.enabled.as_mut_slice(), 1).map_err(error)?;
         }
         st.replay.active = true;
         Ok(())
@@ -1516,9 +1426,7 @@ impl Model {
     /// follows them. No device work, no host wait.
     pub fn rollback_prefill(&mut self, st: &mut Session) -> Result<u32, String> {
         st.check(self)?;
-        let position = st
-            .prefill_pin
-            .ok_or("Qwen prefill has no rollback frontier")?;
+        let position = st.prefill_pin.ok_or("Qwen prefill has no rollback frontier")?;
         st.buffers.recurrent.restore();
         self.prompt_hidden_len = 0;
         self.unpin_prefill(st);
@@ -1542,12 +1450,8 @@ impl Model {
         tokens: &[u32],
         start_pos: u32,
     ) -> Result<Vec<u32>, String> {
-        let mut requests = [VerifyRequest {
-            session: st,
-            tokens,
-            position: start_pos,
-            capture_logits: false,
-        }];
+        let mut requests =
+            [VerifyRequest { session: st, tokens, position: start_pos, capture_logits: false }];
         let mut verified = self.verify_batch(&mut requests)?;
         Ok(std::mem::take(&mut verified[0].tokens))
     }
@@ -1561,20 +1465,14 @@ impl Model {
         &mut self,
         requests: &mut [VerifyRequest<'_>],
     ) -> Result<Vec<Verification>, String> {
-        let first = requests
-            .first()
-            .ok_or("Qwen verification requires one to eight sessions")?;
+        let first = requests.first().ok_or("Qwen verification requires one to eight sessions")?;
         let (capture, taps) = (first.session.capture_hidden, first.session.taps.clone());
         if requests.len() > MAX_VERIFY_ROWS {
             return Err("Qwen verification requires one to eight sessions".into());
         }
         // One session may verify a wide chain; batched sessions keep eight
         // rows.
-        let max_rows = if requests.len() == 1 {
-            MAX_WIDE_VERIFY_ROWS
-        } else {
-            MAX_VERIFY_ROWS
-        };
+        let max_rows = if requests.len() == 1 { MAX_WIDE_VERIFY_ROWS } else { MAX_VERIFY_ROWS };
         for request in requests.iter() {
             request.session.check(self)?;
             let rows = request.tokens.len();
@@ -1675,11 +1573,7 @@ impl Model {
                 }
             })
             .collect();
-        let f = Forward {
-            stream: s,
-            weights: w,
-            max_context: self.max_context,
-        };
+        let f = Forward { stream: s, weights: w, max_context: self.max_context };
         verify_batch(f, x, &mut items, &taps, capture).map_err(launch)?;
         drop(items);
         let predictions = self.sampled_tokens(tokens.len(), "verified")?;
@@ -1690,10 +1584,7 @@ impl Model {
             .map(|(request, logits)| {
                 let rows = request.tokens.len();
                 offset += rows;
-                Verification {
-                    tokens: predictions[offset - rows..offset].to_vec(),
-                    logits,
-                }
+                Verification { tokens: predictions[offset - rows..offset].to_vec(), logits }
             })
             .collect())
     }
@@ -1711,10 +1602,7 @@ impl Model {
         if row >= st.last_verification_rows || st.buffers.verification_logits.is_none() {
             return Err("Qwen verification logit row is unavailable".into());
         }
-        if sampler
-            .needs_constraint_mask()
-            .map_err(|e| e.message().to_string())?
-        {
+        if sampler.needs_constraint_mask().map_err(|e| e.message().to_string())? {
             return host_sample(sampler, &self.verification_logits(st, row)?);
         }
         self.sample_logits(st, LogitsRow::Verification(row * vocab), sampler)
@@ -1751,9 +1639,7 @@ impl Model {
             return Ok(());
         }
         let committed = self.commit_rows(st, tokens, start_pos);
-        self.stream
-            .record(&st.settled)
-            .map_err(|e| format!("Qwen replay: {e}"))?;
+        self.stream.record(&st.settled).map_err(|e| format!("Qwen replay: {e}"))?;
         committed
     }
 
@@ -1785,8 +1671,7 @@ impl Model {
         // Unrecorded rows use the decode arithmetic, without hidden capture.
         let capture = std::mem::replace(&mut st.capture_hidden, false);
         let result = (replayed..tokens.len()).try_for_each(|row| {
-            self.forward_token(st, tokens[row], start_pos + row as u32, false)
-                .map(|_| ())
+            self.forward_token(st, tokens[row], start_pos + row as u32, false).map(|_| ())
         });
         st.capture_hidden = capture;
         result
@@ -1812,18 +1697,10 @@ impl Model {
         count: u32,
     ) -> Result<(), String> {
         let c = &self.weights.config;
-        let (qkv, rank, inner) = (
-            c.ssm_qkv_size() as usize,
-            c.ssm_time_step_rank as usize,
-            c.ssm_inner_size as usize,
-        );
+        let (qkv, rank, inner) =
+            (c.ssm_qkv_size() as usize, c.ssm_time_step_rank as usize, c.ssm_inner_size as usize);
         let max_batch = self.max_prompt_batch();
-        let (s, w, x, b) = (
-            &self.stream,
-            &self.weights,
-            &mut self.scratch,
-            &mut st.buffers,
-        );
+        let (s, w, x, b) = (&self.stream, &self.weights, &mut self.scratch, &mut st.buffers);
         let ring = b.replay.as_ref().ok_or("SSM replay has no recorded rows")?;
         // One pass: it reads the restored (pinned) state and leaves it intact
         // for a second restore.
@@ -1837,16 +1714,10 @@ impl Model {
             while offset < count {
                 // A layer's later splits continue from what its first launch
                 // wrote.
-                let io = if offset == 0 {
-                    b.recurrent.io()
-                } else {
-                    b.recurrent.continued()
-                };
+                let io = if offset == 0 { b.recurrent.io() } else { b.recurrent.continued() };
                 let start = position + offset;
                 let slot = start as usize % ring.capacity;
-                let rows = (count - offset)
-                    .min((ring.capacity - slot) as u32)
-                    .min(max_batch);
+                let rows = (count - offset).min((ring.capacity - slot) as u32).min(max_batch);
                 let base = ssm_layer * ring.capacity + slot;
                 let n = rows as usize;
                 k::ssm_conv_recurrence_rows(
@@ -1898,10 +1769,7 @@ impl Model {
         cached: Option<&[f32]>,
         sampler: &mut SamplerState,
     ) -> Result<u32, String> {
-        if sampler
-            .needs_constraint_mask()
-            .map_err(|e| e.message().to_string())?
-        {
+        if sampler.needs_constraint_mask().map_err(|e| e.message().to_string())? {
             if let Some(logits) = cached {
                 if logits.len() != self.weights.config.vocab_size as usize {
                     return Err("cached Qwen frontier has the wrong vocabulary".into());
@@ -1973,15 +1841,11 @@ impl Model {
         {
             return Err("Qwen sampled verification proposal is malformed".into());
         }
-        if sampler
-            .needs_constraint_mask()
-            .map_err(|e| e.message().to_string())?
-        {
+        if sampler.needs_constraint_mask().map_err(|e| e.message().to_string())? {
             // The target p follows the grammar; the draft's q may not.
             let message = |e: gufo_core::text::Error| e.message().to_string();
-            let target = sampler
-                .distribution(&self.verification_logits(st, row)?)
-                .map_err(message)?;
+            let target =
+                sampler.distribution(&self.verification_logits(st, row)?).map_err(message)?;
             if sampler.uniform() * draft_token_probability < target.probability(draft_token) {
                 sampler.accept(draft_token).map_err(message)?;
                 return Ok((draft_token, true));
@@ -2014,16 +1878,11 @@ impl Model {
         if count > w.candidate_ids.len() || penalties.len() > w.penalties.len() {
             return Err("speculative sampling input exceeds the workspace".into());
         }
-        s.upload(candidate_ids, w.candidate_ids.slice_mut(0..count))
+        s.upload(candidate_ids, w.candidate_ids.slice_mut(0..count)).map_err(error)?;
+        s.upload(candidate_probabilities, w.candidate_probabilities.slice_mut(0..count))
             .map_err(error)?;
-        s.upload(
-            candidate_probabilities,
-            w.candidate_probabilities.slice_mut(0..count),
-        )
-        .map_err(error)?;
         if !penalties.is_empty() {
-            s.upload(&penalties, w.penalties.slice_mut(0..penalties.len()))
-                .map_err(error)?;
+            s.upload(&penalties, w.penalties.slice_mut(0..penalties.len())).map_err(error)?;
         }
         let logits = st
             .buffers
@@ -2064,17 +1923,14 @@ impl Model {
         .map_err(launch)?;
         let (mut token, mut accepted) = ([0u32], [0u32]);
         s.download(w.token.as_slice(), &mut token).map_err(error)?;
-        s.download(w.accepted.as_slice(), &mut accepted)
-            .map_err(error)?;
+        s.download(w.accepted.as_slice(), &mut accepted).map_err(error)?;
         if token[0] as usize >= vocab || accepted[0] > 1 {
             return Err("target logit distribution contains no finite values".into());
         }
         let accepted = accepted[0] != 0;
         if accepted {
             sampler.set_rng_state(residual_checkpoint);
-            sampler
-                .accept(draft_token)
-                .map_err(|e| e.message().to_string())?;
+            sampler.accept(draft_token).map_err(|e| e.message().to_string())?;
         }
         Ok((token[0], accepted))
     }
@@ -2102,15 +1958,10 @@ impl Model {
             return Err("sampling penalties exceed the workspace".into());
         }
         if !penalties.is_empty() {
-            s.upload(&penalties, w.penalties.slice_mut(0..penalties.len()))
-                .map_err(error)?;
+            s.upload(&penalties, w.penalties.slice_mut(0..penalties.len())).map_err(error)?;
         }
         let config = sampler.config().clone();
-        let uniform = if config.uses_random_sampling() {
-            sampler.uniform()
-        } else {
-            0.0
-        };
+        let uniform = if config.uses_random_sampling() { sampler.uniform() } else { 0.0 };
         let logits = match row {
             LogitsRow::Last => st.buffers.logits.as_slice(),
             LogitsRow::Verification(offset) => st
@@ -2147,10 +1998,7 @@ impl Model {
         let mut token = [0u32];
         s.download(w.token.as_slice(), &mut token).map_err(error)?;
         if token[0] as usize >= vocab {
-            return Err(format!(
-                "sampled token {} is outside the vocabulary",
-                token[0]
-            ));
+            return Err(format!("sampled token {} is outside the vocabulary", token[0]));
         }
         Ok(token[0])
     }
@@ -2197,8 +2045,7 @@ impl Model {
             self.forward_prompt(st, &prompt[cached..], start, true)?
                 .ok_or("prefill returned no token")?
         } else {
-            st.next_token
-                .ok_or("Qwen retained prefix has no next-token frontier")?
+            st.next_token.ok_or("Qwen retained prefix has no next-token frontier")?
         };
         let greedy = sampling.can_use_unmodified_argmax();
         let mut sampler = SamplerState::new(sampling.clone(), prompt).map_err(|e| e.to_string())?;
@@ -2217,9 +2064,8 @@ impl Model {
                 break;
             }
             let position = u32::try_from(pos).map_err(|_| "position exceeds u32")?;
-            next = self
-                .forward_token(st, next, position, true)?
-                .ok_or("decode returned no token")?;
+            next =
+                self.forward_token(st, next, position, true)?.ok_or("decode returned no token")?;
             if !greedy {
                 next = self.sample(st, None, &mut sampler)?;
             }
@@ -2296,8 +2142,7 @@ impl Engine {
         pos: u32,
         compute_logits: bool,
     ) -> Result<Option<u32>, String> {
-        self.model
-            .forward_token(&mut self.session, token, pos, compute_logits)
+        self.model.forward_token(&mut self.session, token, pos, compute_logits)
     }
 
     /// See [`Model::forward_prompt`].
@@ -2307,8 +2152,7 @@ impl Engine {
         start_pos: u32,
         compute_logits: bool,
     ) -> Result<Option<u32>, String> {
-        self.model
-            .forward_prompt(&mut self.session, tokens, start_pos, compute_logits)
+        self.model.forward_prompt(&mut self.session, tokens, start_pos, compute_logits)
     }
 
     /// Greedy generation from a fresh state (`QwenGpuExecutor::Generate`
@@ -2403,8 +2247,7 @@ impl Engine {
 
     /// See [`Model::commit_verified`].
     pub fn commit_verified(&mut self, tokens: &[u32], start_pos: u32) -> Result<(), String> {
-        self.model
-            .commit_verified(&mut self.session, tokens, start_pos)
+        self.model.commit_verified(&mut self.session, tokens, start_pos)
     }
 
     pub fn graph_mismatches(&self) -> u64 {
@@ -2504,11 +2347,7 @@ impl Session {
         index: usize,
     ) -> Result<DeviceSlice<'_, u8>, String> {
         let state = self.buffers.recurrent.live();
-        let buffer = if deltanet {
-            &state.deltanet
-        } else {
-            &state.conv
-        };
+        let buffer = if deltanet { &state.deltanet } else { &state.conv };
         let per = buffer.len() / self.layers_ssm()?;
         if index >= self.layers_ssm()? {
             return Err("Qwen recurrent component is out of bounds".into());
@@ -2529,11 +2368,7 @@ impl Session {
             return Err("Qwen recurrent component is out of bounds".into());
         }
         let state = self.buffers.recurrent.live_mut();
-        let buffer = if deltanet {
-            &mut state.deltanet
-        } else {
-            &mut state.conv
-        };
+        let buffer = if deltanet { &mut state.deltanet } else { &mut state.conv };
         let per = buffer.len() / layers;
         buffer
             .slice_mut(index * per..(index + 1) * per)
@@ -2609,9 +2444,7 @@ impl Model {
             return Err("Qwen component restore exceeds the context length".into());
         }
         self.forget_sequence(st)?;
-        self.stream
-            .synchronize()
-            .map_err(|e| format!("Qwen component restore: {e}"))?;
+        self.stream.synchronize().map_err(|e| format!("Qwen component restore: {e}"))?;
         st.buffers.ensure_kv_rows(rows)
     }
 
@@ -2646,8 +2479,6 @@ impl Model {
         st.verification_hidden.clear();
         st.last_verification_rows = 0;
         st.last_hidden_offset = 0;
-        self.stream
-            .synchronize()
-            .map_err(|e| format!("Qwen component restore: {e}"))
+        self.stream.synchronize().map_err(|e| format!("Qwen component restore: {e}"))
     }
 }

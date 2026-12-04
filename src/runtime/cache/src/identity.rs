@@ -39,35 +39,23 @@ impl InputIdentity {
         let mut previous = 0;
         for prefix in &prefixes {
             if prefix.token_count < previous || prefix.token_count > token_count {
-                return Err(Error::InvalidArgument(
-                    "input identity boundaries are invalid",
-                ));
+                return Err(Error::InvalidArgument("input identity boundaries are invalid"));
             }
             previous = prefix.token_count;
         }
-        Ok(Self {
-            token_count,
-            complete,
-            prefixes,
-        })
+        Ok(Self { token_count, complete, prefixes })
     }
 
     /// The complete identity of a prompt of `token_count` tokens.
     pub fn plain(token_count: Rows, complete: Identity) -> Self {
-        Self {
-            token_count,
-            complete,
-            prefixes: Vec::new(),
-        }
+        Self { token_count, complete, prefixes: Vec::new() }
     }
 
     /// The identity of the first `count` tokens; refuses counts beyond the
     /// prompt.
     pub fn at(&self, count: Rows) -> Result<&[u8]> {
         if count > self.token_count {
-            return Err(Error::InvalidArgument(
-                "input identity query exceeds prompt length",
-            ));
+            return Err(Error::InvalidArgument("input identity query exceeds prompt length"));
         }
         Ok(prefix_identity(&self.complete, &self.prefixes, count))
     }

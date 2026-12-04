@@ -30,27 +30,13 @@ const MAX_ROWS: usize = 2048;
 fn read_f32(input: &mut impl Read, count: usize) -> Option<Vec<f32>> {
     let mut bytes = vec![0u8; count * 4];
     input.read_exact(&mut bytes).ok()?;
-    Some(
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|raw| f32::from_le_bytes(*raw))
-            .collect(),
-    )
+    Some(bytes.as_chunks::<4>().0.iter().map(|raw| f32::from_le_bytes(*raw)).collect())
 }
 
 fn read_u32(input: &mut impl Read, count: usize) -> Option<Vec<u32>> {
     let mut bytes = vec![0u8; count * 4];
     input.read_exact(&mut bytes).ok()?;
-    Some(
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|raw| u32::from_le_bytes(*raw))
-            .collect(),
-    )
+    Some(bytes.as_chunks::<4>().0.iter().map(|raw| u32::from_le_bytes(*raw)).collect())
 }
 
 fn kl(p_logits: &[f32], q_logits: &[f32]) -> f64 {
@@ -189,13 +175,7 @@ fn run(model_path: &str, drafter_path: &str, dump: &str) -> Result<(), String> {
             injected = anchor;
         }
         let lattice = draft
-            .draft(
-                &stream,
-                &blas,
-                meta[1] as i32,
-                anchor as u32,
-                Some(&mut logits),
-            )
+            .draft(&stream, &blas, meta[1] as i32, anchor as u32, Some(&mut logits))
             .map_err(|e| format!("draft: {e}"))?;
         // llama.cpp's lattice row s + 1 holds slot s: candidates, then scores.
         let mut reference = DraftLattice {
@@ -217,11 +197,8 @@ fn run(model_path: &str, drafter_path: &str, dump: &str) -> Result<(), String> {
             mine.sort_unstable();
             theirs.sort_unstable();
             slot_sets += usize::from(mine == theirs);
-            let (count, base) = if s == 0 {
-                (top_k, 0)
-            } else {
-                (top_k * top_k, top_k + (s - 1) * top_k * top_k)
-            };
+            let (count, base) =
+                if s == 0 { (top_k, 0) } else { (top_k * top_k, top_k + (s - 1) * top_k * top_k) };
             reference.scores[base..base + count].copy_from_slice(&row[top_k..top_k + count]);
             let ours = &logits[s * vocab..(s + 1) * vocab];
             let theirs = &llama_logits[(s + 1) * vocab..(s + 2) * vocab];
@@ -238,11 +215,8 @@ fn run(model_path: &str, drafter_path: &str, dump: &str) -> Result<(), String> {
             if !same {
                 continue;
             }
-            let (count, base) = if s == 0 {
-                (top_k, 0)
-            } else {
-                (top_k * top_k, top_k + (s - 1) * top_k * top_k)
-            };
+            let (count, base) =
+                if s == 0 { (top_k, 0) } else { (top_k * top_k, top_k + (s - 1) * top_k * top_k) };
             for j in base..base + count {
                 score_diffs.push(f64::from((lattice.scores[j] - reference.scores[j]).abs()));
             }
@@ -263,11 +237,7 @@ fn run(model_path: &str, drafter_path: &str, dump: &str) -> Result<(), String> {
             .collect();
         println!(
             "anchor {anchor:4}:{walk}{}",
-            if same_candidates {
-                ""
-            } else {
-                "  (candidates differ)"
-            }
+            if same_candidates { "" } else { "  (candidates differ)" }
         );
     }
     kls.sort_by(f64::total_cmp);

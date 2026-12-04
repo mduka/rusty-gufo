@@ -43,10 +43,7 @@ fn capture_traffic(level: LogLevel) -> (String, String) {
                 response.find("X-Request-ID: ").expect("request ID") + "X-Request-ID: ".len();
             let end = begin + response[begin..].find("\r\n").expect("header end");
             let request_id = response[begin..end].to_owned();
-            expect_status(
-                &server.send("GET /not-a-route HTTP/1.1\r\n\r\n", false),
-                404,
-            );
+            expect_status(&server.send("GET /not-a-route HTTP/1.1\r\n\r\n", false), 404);
             let failed = server.post("/stream-error", "");
             expect_status(&failed, 200);
             assert!(failed.contains("first chunk"));
@@ -64,14 +61,8 @@ fn capture_traffic(level: LogLevel) -> (String, String) {
 fn request_logging() {
     let _serial = serial();
     let (request_id, log) = capture_traffic(LogLevel::Info);
-    assert!(
-        log.contains(&format!("request={request_id} event=received")),
-        "{log}"
-    );
-    assert!(
-        log.contains(&format!("request={request_id} event=completed")),
-        "{log}"
-    );
+    assert!(log.contains(&format!("request={request_id} event=received")), "{log}");
+    assert!(log.contains(&format!("request={request_id} event=completed")), "{log}");
     assert!(log.contains("cache=memory"), "{log}");
     assert!(log.contains("acceptance_pct=50.0"), "{log}");
     assert!(log.contains("rss_mib="), "{log}");
@@ -93,17 +84,9 @@ fn debug_tier_shows_polls() {
     let _serial = serial();
     let (request_id, log) = capture_traffic(LogLevel::Debug);
     assert!(log.contains("[DEBUG]"), "{log}");
-    assert!(
-        log.contains("event=received method=GET path=/health"),
-        "{log}"
-    );
+    assert!(log.contains("event=received method=GET path=/health"), "{log}");
     assert!(log.contains("path=/health status=200"), "{log}");
-    assert!(
-        log.contains(&format!(
-            "[INFO] [http] request={request_id} event=completed"
-        )),
-        "{log}"
-    );
+    assert!(log.contains(&format!("[INFO] [http] request={request_id} event=completed")), "{log}");
     assert!(log.contains("path=/not-a-route status=404"), "{log}");
     assert!(!log.contains("private-query"), "{log}");
     assert!(!log.contains("private-prompt"), "{log}");
@@ -135,10 +118,7 @@ fn generation_failure_logs_cause() {
     let ((), log) = logging::capture_all(|| {
         let server = RunningServer::new(HttpServerOptions::default());
         for failure in [1, 6] {
-            server
-                .backend
-                .failure
-                .store(failure, std::sync::atomic::Ordering::SeqCst);
+            server.backend.failure.store(failure, std::sync::atomic::Ordering::SeqCst);
             for (path, body) in [
                 ("/v1/completions", r#"{"prompt":"hello","stream":true}"#),
                 (
@@ -147,26 +127,14 @@ fn generation_failure_logs_cause() {
                 ),
                 ("/v1/responses", r#"{"input":"hello","stream":true}"#),
             ] {
-                expect_status(
-                    &server.post(path, body),
-                    if failure == 6 { 200 } else { 500 },
-                );
+                expect_status(&server.post(path, body), if failure == 6 { 200 } else { 500 });
             }
         }
     });
     // Before streaming, the HTTP handler logs the cause with the request ID.
-    assert_eq!(
-        log.matches("event=server_exception reason=context exceeded")
-            .count(),
-        3,
-        "{log}"
-    );
+    assert_eq!(log.matches("event=server_exception reason=context exceeded").count(), 3, "{log}");
     // After streaming starts, each endpoint logs it once beside its stable code.
-    assert_eq!(
-        log.matches("[ERROR] [chat] context exceeded").count(),
-        3,
-        "{log}"
-    );
+    assert_eq!(log.matches("[ERROR] [chat] context exceeded").count(), 3, "{log}");
 }
 
 /// Stops the thread that writes a request's completion record, which the
@@ -209,13 +177,9 @@ fn read_framed_response(stream: &mut TcpStream) -> String {
             && let Some(head) = response.windows(4).position(|w| w == b"\r\n\r\n")
         {
             let text = String::from_utf8_lossy(&response[..head]).into_owned();
-            let length = text
-                .find("Content-Length: ")
-                .expect("Content-Length before the body");
-            let digits: String = text[length + 16..]
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
+            let length = text.find("Content-Length: ").expect("Content-Length before the body");
+            let digits: String =
+                text[length + 16..].chars().take_while(char::is_ascii_digit).collect();
             total = Some(head + 4 + digits.parse::<usize>().expect("length"));
         }
         if total.is_some_and(|total| response.len() >= total) {
@@ -262,8 +226,7 @@ fn connection_limit_ignores_closing_connections() {
             // A client that reads its response and reconnects at once must
             // be served.
             let mut next = server.connect();
-            next.write_all(b"GET /health HTTP/1.1\r\n\r\n")
-                .expect("send");
+            next.write_all(b"GET /health HTTP/1.1\r\n\r\n").expect("send");
             expect_status(&read_framed_response(&mut next), 200);
 
             gate.release();

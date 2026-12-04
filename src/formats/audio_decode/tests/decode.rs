@@ -34,9 +34,7 @@ const MULAW: u16 = 7;
 const GSM: u16 = 0x31;
 
 fn fixture(name: &str) -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
     std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
@@ -58,11 +56,7 @@ fn wav_sized(
     let extended = format != PCM;
     let align = channels * bits / 8;
     let mut wav = b"RIFF".to_vec();
-    put(
-        &mut wav,
-        (4 + 8 + if extended { 18 } else { 16 } + 8 + data.len()) as u64,
-        4,
-    );
+    put(&mut wav, (4 + 8 + if extended { 18 } else { 16 } + 8 + data.len()) as u64, 4);
     wav.extend_from_slice(b"WAVEfmt ");
     put(&mut wav, if extended { 18 } else { 16 }, 4);
     put(&mut wav, u64::from(format), 2);
@@ -116,16 +110,9 @@ fn alaw(byte: u8) -> i16 {
     let value = i32::from(byte ^ 0x55);
     let exponent = (value >> 4) & 7;
     let mantissa = value & 0x0f;
-    let magnitude = if exponent == 0 {
-        mantissa * 16 + 8
-    } else {
-        (mantissa * 16 + 0x108) << (exponent - 1)
-    };
-    (if value & 0x80 != 0 {
-        magnitude
-    } else {
-        -magnitude
-    }) as i16
+    let magnitude =
+        if exponent == 0 { mantissa * 16 + 8 } else { (mantissa * 16 + 0x108) << (exponent - 1) };
+    (if value & 0x80 != 0 { magnitude } else { -magnitude }) as i16
 }
 
 fn mulaw(byte: u8) -> i16 {
@@ -133,11 +120,7 @@ fn mulaw(byte: u8) -> i16 {
     let exponent = (value >> 4) & 7;
     let mantissa = value & 0x0f;
     let magnitude = ((mantissa * 8 + 0x84) << exponent) - 0x84;
-    (if value & 0x80 != 0 {
-        -magnitude
-    } else {
-        magnitude
-    }) as i16
+    (if value & 0x80 != 0 { -magnitude } else { magnitude }) as i16
 }
 
 fn float32(samples: &[f32]) -> Vec<u8> {
@@ -151,11 +134,7 @@ fn decode(bytes: &[u8], limits: &AudioLimits) -> Result<DecodedAudio, Error> {
 fn expect_equal(name: &str, actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "{name}: length");
     for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-        assert_eq!(
-            a.to_bits(),
-            e.to_bits(),
-            "{name}: sample {i} is {a}, expected {e}"
-        );
+        assert_eq!(a.to_bits(), e.to_bits(), "{name}: sample {i} is {a}, expected {e}");
     }
 }
 
@@ -181,20 +160,9 @@ fn encodings() {
     for v in [0i16, 1, -1, 32767, -32768, 12345] {
         put(&mut pcm16, u64::from(v as u16), 2);
     }
-    let pcm16_expected = [
-        0.0f32,
-        1.0 / 32768.0,
-        -1.0 / 32768.0,
-        32767.0 / 32768.0,
-        -1.0,
-        12345.0 / 32768.0,
-    ];
-    expect_samples(
-        "PCM16",
-        &wav(PCM, 1, 16000, 16, &pcm16),
-        &pcm16_expected,
-        &ALL,
-    );
+    let pcm16_expected =
+        [0.0f32, 1.0 / 32768.0, -1.0 / 32768.0, 32767.0 / 32768.0, -1.0, 12345.0 / 32768.0];
+    expect_samples("PCM16", &wav(PCM, 1, 16000, 16, &pcm16), &pcm16_expected, &ALL);
     expect_samples(
         "PCM8",
         &wav(PCM, 1, 16000, 8, &[128, 0, 255, 129]),
@@ -205,41 +173,18 @@ fn encodings() {
     for v in [1i32, 8388607, -8388608, -2] {
         put(&mut pcm24, u64::from(v as u32), 3);
     }
-    let pcm24_expected = [
-        1.0f32 / 8388608.0,
-        8388607.0 / 8388608.0,
-        -1.0,
-        -2.0 / 8388608.0,
-    ];
-    expect_samples(
-        "PCM24",
-        &wav(PCM, 1, 16000, 24, &pcm24),
-        &pcm24_expected,
-        &ALL,
-    );
+    let pcm24_expected = [1.0f32 / 8388608.0, 8388607.0 / 8388608.0, -1.0, -2.0 / 8388608.0];
+    expect_samples("PCM24", &wav(PCM, 1, 16000, 24, &pcm24), &pcm24_expected, &ALL);
     let mut pcm32 = Vec::new();
     let mut pcm32_expected = Vec::new();
     for v in [1i32, i32::MAX, i32::MIN] {
         put(&mut pcm32, u64::from(v as u32), 4);
         pcm32_expected.push(v as f32 / 2147483648.0);
     }
-    expect_samples(
-        "PCM32",
-        &wav(PCM, 1, 16000, 32, &pcm32),
-        &pcm32_expected,
-        &ALL,
-    );
+    expect_samples("PCM32", &wav(PCM, 1, 16000, 32, &pcm32), &pcm32_expected, &ALL);
     let floats = float32(&[0.5, -0.25, 1.5]);
-    expect_samples(
-        "float32",
-        &wav(FLOAT, 1, 16000, 32, &floats),
-        &[0.5, -0.25, 1.5],
-        &ALL,
-    );
-    let float64: Vec<u8> = [0.1f64, -0.7]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
+    expect_samples("float32", &wav(FLOAT, 1, 16000, 32, &floats), &[0.5, -0.25, 1.5], &ALL);
+    let float64: Vec<u8> = [0.1f64, -0.7].iter().flat_map(|v| v.to_le_bytes()).collect();
     expect_samples(
         "float64",
         &wav(FLOAT, 1, 16000, 64, &float64),
@@ -255,12 +200,7 @@ fn encodings() {
     expect_samples(
         "A-law",
         &wav(ALAW, 1, 16000, 8, &[0x55, 0xd5, 0x2a, 0xaa]),
-        &[
-            -8.0 / 32768.0,
-            8.0 / 32768.0,
-            -32256.0 / 32768.0,
-            32256.0 / 32768.0,
-        ],
+        &[-8.0 / 32768.0, 8.0 / 32768.0, -32256.0 / 32768.0, 32256.0 / 32768.0],
         &ALL,
     );
 
@@ -278,20 +218,11 @@ fn encodings() {
         &ALL,
     );
     let every_byte: Vec<u8> = (0..=u8::MAX).collect();
-    let alaw_expected: Vec<f32> = every_byte
-        .iter()
-        .map(|&b| f32::from(alaw(b)) / 32768.0)
-        .collect();
-    let mulaw_expected: Vec<f32> = every_byte
-        .iter()
-        .map(|&b| f32::from(mulaw(b)) / 32768.0)
-        .collect();
-    expect_samples(
-        "every A-law value",
-        &wav(ALAW, 1, 16000, 8, &every_byte),
-        &alaw_expected,
-        &ALL,
-    );
+    let alaw_expected: Vec<f32> =
+        every_byte.iter().map(|&b| f32::from(alaw(b)) / 32768.0).collect();
+    let mulaw_expected: Vec<f32> =
+        every_byte.iter().map(|&b| f32::from(mulaw(b)) / 32768.0).collect();
+    expect_samples("every A-law value", &wav(ALAW, 1, 16000, 8, &every_byte), &alaw_expected, &ALL);
     expect_samples(
         "every mu-law value",
         &wav(MULAW, 1, 16000, 8, &every_byte),
@@ -323,22 +254,9 @@ fn encodings() {
     // The strict path decodes the same integers, clamps floats to [-1, 1] and
     // takes PCM24 only when max_pcm_bits allows it.
     let pcm_wav = AudioLimits::default();
-    expect_samples(
-        "strict PCM16",
-        &wav(PCM, 1, 16000, 16, &pcm16),
-        &pcm16_expected,
-        &pcm_wav,
-    );
-    let pcm_wav_24 = AudioLimits {
-        max_pcm_bits: 24,
-        ..pcm_wav
-    };
-    expect_samples(
-        "strict PCM24",
-        &wav(PCM, 1, 16000, 24, &pcm24),
-        &pcm24_expected,
-        &pcm_wav_24,
-    );
+    expect_samples("strict PCM16", &wav(PCM, 1, 16000, 16, &pcm16), &pcm16_expected, &pcm_wav);
+    let pcm_wav_24 = AudioLimits { max_pcm_bits: 24, ..pcm_wav };
+    expect_samples("strict PCM24", &wav(PCM, 1, 16000, 24, &pcm24), &pcm24_expected, &pcm_wav_24);
     expect_samples(
         "strict float32",
         &wav(FLOAT, 1, 16000, 32, &floats),
@@ -357,19 +275,11 @@ fn channels() {
     }
     for limits in [ALL, AudioLimits::default()] {
         let audio = decode(&wav(PCM, 2, 16000, 16, &stereo), &limits).unwrap();
-        assert!(
-            audio.sample_rate == 16000 && audio.channels == 2,
-            "stereo info"
-        );
+        assert!(audio.sample_rate == 16000 && audio.channels == 2, "stereo info");
         expect_equal(
             "stereo",
             &audio.samples,
-            &[
-                1000.0 / 32768.0,
-                -200.0 / 32768.0,
-                -3.0 / 32768.0,
-                7.0 / 32768.0,
-            ],
+            &[1000.0 / 32768.0, -200.0 / 32768.0, -3.0 / 32768.0, 7.0 / 32768.0],
         );
         expect_equal(
             "stereo mean",
@@ -413,15 +323,9 @@ fn downmix_while_decoding() {
         ("strict long stereo", long_stereo, pcm_wav),
     ] {
         let whole = decode(&bytes, &limits).unwrap();
-        let mono_limits = AudioLimits {
-            downmix_mono: true,
-            ..limits
-        };
+        let mono_limits = AudioLimits { downmix_mono: true, ..limits };
         let mono = decode(&bytes, &mono_limits).unwrap();
-        assert!(
-            mono.sample_rate == whole.sample_rate && mono.channels == 1,
-            "{name}: mono info"
-        );
+        assert!(mono.sample_rate == whole.sample_rate && mono.channels == 1, "{name}: mono info");
         expect_equal(
             &format!("{name}: mono"),
             &mono.samples,
@@ -432,9 +336,7 @@ fn downmix_while_decoding() {
 
 fn sine(rate: u32, frequency: f64, seconds: f64) -> Vec<f32> {
     let count = (f64::from(rate) * seconds) as usize;
-    (0..count)
-        .map(|n| (2.0 * PI * frequency * n as f64 / f64::from(rate)).sin() as f32)
-        .collect()
+    (0..count).map(|n| (2.0 * PI * frequency * n as f64 / f64::from(rate)).sin() as f32).collect()
 }
 
 /// Sines through the resampler: flat and in phase up to 0.85 of the lower
@@ -442,9 +344,7 @@ fn sine(rate: u32, frequency: f64, seconds: f64) -> Vec<f32> {
 /// zeros around the input and are left out.
 #[test]
 fn resampler() {
-    for rate in [
-        8000u32, 11025, 22050, 24000, 32000, 44100, 48000, 96000, 192000,
-    ] {
+    for rate in [8000u32, 11025, 22050, 24000, 32000, 44100, 48000, 96000, 192000] {
         for out_rate in [16000u32, 48000] {
             if rate == out_rate {
                 continue;
@@ -470,10 +370,7 @@ fn resampler() {
             if rate <= out_rate {
                 continue;
             }
-            for frequency in [
-                1.02 * f64::from(out_rate) / 2.0,
-                0.98 * f64::from(rate) / 2.0,
-            ] {
+            for frequency in [1.02 * f64::from(out_rate) / 2.0, 0.98 * f64::from(rate) / 2.0] {
                 let output = resample(&sine(rate, frequency, 0.25), rate, out_rate).unwrap();
                 let margin = output.len() / 8;
                 let energy: f64 = output[margin..output.len() - margin]
@@ -489,15 +386,8 @@ fn resampler() {
         }
     }
     let few = [0.25f32, -0.5, 0.75];
-    expect_equal(
-        "equal rates copy",
-        &resample(&few, 16000, 16000).unwrap(),
-        &few,
-    );
-    assert!(
-        resample(&[], 44100, 16000).unwrap().is_empty(),
-        "empty input"
-    );
+    expect_equal("equal rates copy", &resample(&few, 16000, 16000).unwrap(), &few);
+    assert!(resample(&[], 44100, 16000).unwrap().is_empty(), "empty input");
     assert!(resample(&few, 0, 16000).is_err(), "rate 0");
     assert!(resample(&few, 16000 * 65, 16000).is_err(), "ratio above 64");
 }
@@ -517,15 +407,8 @@ fn mp3() {
         2 * audio.samples.len(),
         "MP3 doubles to 16 kHz"
     );
-    let limits = AudioLimits {
-        max_seconds: 1,
-        ..ALL
-    };
-    expect_status(
-        "MP3 past max_seconds",
-        decode(&mp3, &limits),
-        Error::TooLong,
-    );
+    let limits = AudioLimits { max_seconds: 1, ..ALL };
+    expect_status("MP3 past max_seconds", decode(&mp3, &limits), Error::TooLong);
 }
 
 /// Gufo decodes Ogg Opus with libopus; this build refuses it.
@@ -563,20 +446,12 @@ fn chained_vorbis() {
         actual.sample_rate == expected.sample_rate && actual.channels == expected.channels,
         "chained Vorbis: first stream info"
     );
-    expect_equal(
-        "chained Vorbis: first stream samples",
-        &actual.samples,
-        &expected.samples,
-    );
+    expect_equal("chained Vorbis: first stream samples", &actual.samples, &expected.samples);
 
     // Damage the middle audio page while retaining its final EOS page and
     // declared frame count. A subsequent valid stream must not hide the loss.
     chained[first.len() * 3 / 4] ^= 1;
-    expect_status(
-        "damaged first Vorbis stream",
-        decode(&chained, &ALL),
-        Error::Truncated,
-    );
+    expect_status("damaged first Vorbis stream", decode(&chained, &ALL), Error::Truncated);
 }
 
 #[test]
@@ -595,16 +470,8 @@ fn rejections() {
         decode(&wav(PCM, 9, 16000, 16, &[0; 9 * 2 * 10]), &ALL),
         Error::OutOfBounds,
     );
-    expect_status(
-        "7999 Hz",
-        decode(&wav(PCM, 1, 7999, 16, &pcm16), &ALL),
-        Error::OutOfBounds,
-    );
-    expect_status(
-        "192001 Hz",
-        decode(&wav(PCM, 1, 192001, 16, &pcm16), &ALL),
-        Error::OutOfBounds,
-    );
+    expect_status("7999 Hz", decode(&wav(PCM, 1, 7999, 16, &pcm16), &ALL), Error::OutOfBounds);
+    expect_status("192001 Hz", decode(&wav(PCM, 1, 192001, 16, &pcm16), &ALL), Error::OutOfBounds);
     expect_status(
         "31 seconds",
         decode(&wav(PCM, 1, 8000, 16, &vec![0; 8000 * 31 * 2]), &ALL),
@@ -647,11 +514,7 @@ fn pcm_wav_rejections() {
     let limits = AudioLimits::default();
     let mut not_riff = wav(PCM, 1, 16000, 16, &pcm16);
     not_riff[0] = b'f';
-    expect_status(
-        "strict: not RIFF",
-        decode(&not_riff, &limits),
-        Error::Unrecognized,
-    );
+    expect_status("strict: not RIFF", decode(&not_riff, &limits), Error::Unrecognized);
     expect_status(
         "strict: mu-law",
         decode(&wav(MULAW, 1, 16000, 8, &pcm16), &limits),
@@ -667,27 +530,16 @@ fn pcm_wav_rejections() {
         decode(&wav(PCM, 9, 16000, 16, &[0; 9 * 2 * 10]), &limits),
         Error::OutOfBounds,
     );
-    let min_8000 = AudioLimits {
-        min_sample_rate: 8000,
-        ..limits
-    };
+    let min_8000 = AudioLimits { min_sample_rate: 8000, ..limits };
     expect_status(
         "strict: below min_sample_rate",
         decode(&wav(PCM, 1, 7999, 16, &pcm16), &min_8000),
         Error::OutOfBounds,
     );
-    expect_status(
-        "strict: no data",
-        decode(&wav(PCM, 1, 16000, 16, &[]), &limits),
-        Error::NoAudio,
-    );
+    expect_status("strict: no data", decode(&wav(PCM, 1, 16000, 16, &[]), &limits), Error::NoAudio);
     let mut short_fmt = wav(PCM, 1, 16000, 16, &pcm16);
     short_fmt[16] = 14; // fmt chunk size
-    expect_status(
-        "strict: short fmt chunk",
-        decode(&short_fmt, &limits),
-        Error::MalformedHeader,
-    );
+    expect_status("strict: short fmt chunk", decode(&short_fmt, &limits), Error::MalformedHeader);
     expect_status(
         "strict: 31 seconds",
         decode(&wav(PCM, 1, 8000, 16, &vec![0; 8000 * 31 * 2]), &limits),
@@ -697,14 +549,10 @@ fn pcm_wav_rejections() {
     let mut calls = 0;
     expect_status(
         "strict: stopped while decoding",
-        decode_audio(
-            &wav(PCM, 1, 16000, 16, &[0; 20000 * 2]),
-            &limits,
-            &mut || {
-                calls += 1;
-                calls > 2
-            },
-        ),
+        decode_audio(&wav(PCM, 1, 16000, 16, &[0; 20000 * 2]), &limits, &mut || {
+            calls += 1;
+            calls > 2
+        }),
         Error::Stopped,
     );
 }

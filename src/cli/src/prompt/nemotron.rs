@@ -60,13 +60,9 @@ fn load(options: &PromptOptions) -> Result<Arc<Model>, String> {
     if backend == "dflash2" && options.dflash_model_path.is_empty() {
         return Err("--speculative dflash2 needs --dflash-model".into());
     }
-    let mut model = Model::load(
-        Path::new(&options.model_path),
-        ModelOptions {
-            max_context: CLI_CONTEXT,
-        },
-    )
-    .map_err(|e| format!("load failed: {e}"))?;
+    let mut model =
+        Model::load(Path::new(&options.model_path), ModelOptions { max_context: CLI_CONTEXT })
+            .map_err(|e| format!("load failed: {e}"))?;
     if backend == "dflash2" {
         model
             .load_drafter(Path::new(&options.dflash_model_path))
@@ -119,25 +115,14 @@ fn expand_prompt(
     }
     let ids: Vec<TokenId> = rendered.iter().map(|&t| t as TokenId).collect();
     let encode = images.embeddings.is_empty();
-    let prompt = expand_images(
-        encoder.config(),
-        framing,
-        &ids,
-        &images.inputs,
-        encoder.identity(),
-        encode,
-    )?;
+    let prompt =
+        expand_images(encoder.config(), framing, &ids, &images.inputs, encoder.identity(), encode)?;
     if encode {
         let start = Instant::now();
         let mut tokens = 0usize;
         for image in &prompt.images {
-            let patches = image
-                .patches
-                .as_ref()
-                .ok_or("an image has no preprocessed pixels")?;
-            images
-                .embeddings
-                .push(encoder.encode(patches, &image.grid, None)?);
+            let patches = image.patches.as_ref().ok_or("an image has no preprocessed pixels")?;
+            images.embeddings.push(encoder.encode(patches, &image.grid, None)?);
             tokens += image.rows as usize;
         }
         if verbose {
@@ -188,23 +173,16 @@ fn generate(
     }
     let continues = executed.len() < prompt.len() && prompt.starts_with(executed);
     if !continues {
-        session
-            .reset()
-            .map_err(|e| format!("session reset failed: {e}"))?;
+        session.reset().map_err(|e| format!("session reset failed: {e}"))?;
         executed.clear();
     }
-    let mut frontier = Frontier {
-        logits: vec![0.0; model.config().vocab_size as usize],
-        ..Frontier::default()
-    };
+    let mut frontier =
+        Frontier { logits: vec![0.0; model.config().vocab_size as usize], ..Frontier::default() };
     let prefill_start = Instant::now();
     let suffix = &prompt[executed.len()..];
     let input_rows: Vec<InputRows<'_>> = rows
         .iter()
-        .map(|(position, embedding)| InputRows {
-            position: *position,
-            rows: embedding.data(),
-        })
+        .map(|(position, embedding)| InputRows { position: *position, rows: embedding.data() })
         .collect();
     session
         .append_with_rows(suffix, &mut frontier.logits, &input_rows)
@@ -224,9 +202,7 @@ fn generate(
     let mut sampler = SamplerState::new(options.sampling.clone(), &history)
         .map_err(|e| e.message().to_string())?;
     let generation_start = Instant::now();
-    let draft_tokens = model
-        .drafter()
-        .map_or(0, |d| options.draft_tokens.min(d.config().slots()));
+    let draft_tokens = model.drafter().map_or(0, |d| options.draft_tokens.min(d.config().slots()));
     let is_stop = |token: i32| u32::try_from(token).is_ok_and(|t| tokenizer.is_stop(t));
     let (mut generated, mut rounds, mut drafted, mut accepted) = (0usize, 0usize, 0usize, 0usize);
     let mut stdout = std::io::stdout();
@@ -294,16 +270,9 @@ fn run(options: &PromptOptions, interactive: bool, load_start: Instant) -> Resul
         return Err("interactive chat needs chat framing; use prompt --raw for raw text".into());
     }
     let model = load(options)?;
-    eprintln!(
-        "[ModelLoad]: {} s",
-        cpp_double(load_start.elapsed().as_secs_f64())
-    );
-    let mut images = Images {
-        encoder: None,
-        framing: None,
-        inputs: Vec::new(),
-        embeddings: Vec::new(),
-    };
+    eprintln!("[ModelLoad]: {} s", cpp_double(load_start.elapsed().as_secs_f64()));
+    let mut images =
+        Images { encoder: None, framing: None, inputs: Vec::new(), embeddings: Vec::new() };
     if !options.vision_model_path.is_empty() {
         images.encoder = Some(VisionEncoder::load(
             Path::new(&options.vision_model_path),
@@ -314,17 +283,13 @@ fn run(options: &PromptOptions, interactive: bool, load_start: Instant) -> Resul
         for path in &options.image_paths {
             let bytes = gufo_core::image::read_image_file(Path::new(path))
                 .map_err(|e| e.message().to_string())?;
-            images.inputs.push(VisionInput {
-                bytes: Some(Arc::new(bytes)),
-                low_detail: false,
-            });
+            images.inputs.push(VisionInput { bytes: Some(Arc::new(bytes)), low_detail: false });
         }
     }
     // The images open the first user turn.
     let image_offsets = vec![0usize; images.inputs.len()];
-    let mut session = model
-        .create_session(CLI_CONTEXT)
-        .map_err(|e| format!("session creation failed: {e}"))?;
+    let mut session =
+        model.create_session(CLI_CONTEXT).map_err(|e| format!("session creation failed: {e}"))?;
     let mut history = Vec::new();
     if !options.system_prompt.is_empty() {
         history.push(ChatMessage {
@@ -341,20 +306,9 @@ fn run(options: &PromptOptions, interactive: bool, load_start: Instant) -> Resul
             image_offsets: image_offsets.clone(),
             ..ChatMessage::default()
         });
-        let (prompt, rows) = expand_prompt(
-            prompt_tokens(&model, options, &history)?,
-            &mut images,
-            options.verbose,
-        )?;
-        return generate(
-            options,
-            &model,
-            &mut session,
-            &mut executed,
-            &prompt,
-            None,
-            &rows,
-        );
+        let (prompt, rows) =
+            expand_prompt(prompt_tokens(&model, options, &history)?, &mut images, options.verbose)?;
+        return generate(options, &model, &mut session, &mut executed, &prompt, None, &rows);
     }
     let thinking = resolve_chat_options(&reasoning(options)).enable_thinking;
     println!("=== Gufo Interactive Chat (Nemotron 3.5 Bolt) ===\nType 'exit' or Ctrl+D to quit.\n");
@@ -382,35 +336,17 @@ fn run(options: &PromptOptions, interactive: bool, load_start: Instant) -> Resul
         history.push(ChatMessage {
             role: ChatRole::User,
             content: user,
-            image_offsets: if first_turn {
-                image_offsets.clone()
-            } else {
-                Vec::new()
-            },
+            image_offsets: if first_turn { image_offsets.clone() } else { Vec::new() },
             ..ChatMessage::default()
         });
         print!("<<< Assistant: ");
         let _ = std::io::stdout().flush();
         let mut reply = Vec::new();
-        let (prompt, rows) = expand_prompt(
-            prompt_tokens(&model, options, &history)?,
-            &mut images,
-            options.verbose,
-        )?;
-        generate(
-            options,
-            &model,
-            &mut session,
-            &mut executed,
-            &prompt,
-            Some(&mut reply),
-            &rows,
-        )?;
+        let (prompt, rows) =
+            expand_prompt(prompt_tokens(&model, options, &history)?, &mut images, options.verbose)?;
+        generate(options, &model, &mut session, &mut executed, &prompt, Some(&mut reply), &rows)?;
         let reply = String::from_utf8_lossy(&reply).into_owned();
-        let mut response = ChatMessage {
-            role: ChatRole::Assistant,
-            ..ChatMessage::default()
-        };
+        let mut response = ChatMessage { role: ChatRole::Assistant, ..ChatMessage::default() };
         const END: &str = "</think>";
         match reply.find(END) {
             Some(boundary) if thinking => {

@@ -254,10 +254,7 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("imbabura highland quichua", "qvi"),
     ("indonesian", "id"),
     ("indus kohistani", "mvy"),
-    (
-        "interlingua (international auxiliary language association)",
-        "ia",
-    ),
+    ("interlingua (international auxiliary language association)", "ia"),
     ("inupiaq", "ik"),
     ("irish", "ga"),
     ("iron ossetic", "os"),

@@ -54,9 +54,7 @@ fn kl(p_logits: &[f32], q_logits: &[f32]) -> f64 {
     let log_softmax = |v: &[f32]| -> Vec<f64> {
         let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let z: f64 = v.iter().map(|&x| (f64::from(x) - f64::from(m)).exp()).sum();
-        v.iter()
-            .map(|&x| f64::from(x) - f64::from(m) - z.ln())
-            .collect()
+        v.iter().map(|&x| f64::from(x) - f64::from(m) - z.ln()).collect()
     };
     let p = log_softmax(p_logits);
     let q = log_softmax(q_logits);
@@ -107,32 +105,17 @@ fn check_heads(checks: &mut Checks, model: &Arc<Model>, prompt: &[i32], block: &
     let mut session = session(model);
     let mut logits = vec![0.0f32; vocab];
     session.append(prompt, &mut logits).unwrap();
-    let nucleus = SamplingConfig {
-        temperature: 1.0,
-        top_k: 40,
-        top_p: 0.95,
-        ..SamplingConfig::default()
-    };
-    let narrow = SamplingConfig {
-        temperature: 0.6,
-        top_k: 20,
-        ..SamplingConfig::default()
-    };
+    let nucleus =
+        SamplingConfig { temperature: 1.0, top_k: 40, top_p: 0.95, ..SamplingConfig::default() };
+    let narrow = SamplingConfig { temperature: 0.6, top_k: 20, ..SamplingConfig::default() };
     for config in [nucleus, narrow] {
         let filter = head_filter_for(&config).unwrap();
         let mut rows = vec![0.0f32; block.len() * vocab];
         let mut heads = vec![LogitHead::default(); block.len()];
-        session
-            .verify_with_heads(block, &mut rows, &filter, &mut heads)
-            .unwrap();
+        session.verify_with_heads(block, &mut rows, &filter, &mut heads).unwrap();
         session.commit(0).unwrap();
-        let mut step = Frontier {
-            logits: vec![0.0; vocab],
-            ..Frontier::default()
-        };
-        session
-            .append_with_head(&block[..1], &mut step.logits, &filter, &mut step.head)
-            .unwrap();
+        let mut step = Frontier { logits: vec![0.0; vocab], ..Frontier::default() };
+        session.append_with_head(&block[..1], &mut step.logits, &filter, &mut step.head).unwrap();
         heads.push(step.head);
         rows.extend_from_slice(&step.logits);
         let mut summarized = 0;
@@ -141,10 +124,7 @@ fn check_heads(checks: &mut Checks, model: &Arc<Model>, prompt: &[i32], block: &
             summarized += usize::from(!head.candidates.is_empty());
             let row = &rows[r * vocab..(r + 1) * vocab];
             for seed in 0..16 {
-                let seeded = SamplingConfig {
-                    seed,
-                    ..config.clone()
-                };
+                let seeded = SamplingConfig { seed, ..config.clone() };
                 let mut a = SamplerState::new(seeded.clone(), &[]).unwrap();
                 let mut b = SamplerState::new(seeded, &[]).unwrap();
                 same = same
@@ -185,12 +165,7 @@ fn check_batch(checks: &mut Checks, model: &Arc<Model>, prompt: &[i32], rows: us
         batched.push(b);
         serial.push(s);
     }
-    let filter = LogitHeadFilter {
-        temperature: 1.0,
-        keep: 0,
-        top_p: 0.95,
-        minimum: 1,
-    };
+    let filter = LogitHeadFilter { temperature: 1.0, keep: 0, top_p: 0.95, minimum: 1 };
     let mut filters = vec![None; rows];
     filters[1] = Some(filter);
     let mut heads = vec![LogitHead::default(); rows];
@@ -218,11 +193,7 @@ fn check_batch(checks: &mut Checks, model: &Arc<Model>, prompt: &[i32], rows: us
     }
     println!(
         "{rows} batched vs serial rows: worst KL {worst:.2e}, {}",
-        if exact {
-            "bit-identical"
-        } else {
-            "rows differ"
-        }
+        if exact { "bit-identical" } else { "rows differ" }
     );
     checks.check(exact && same_tokens, "batched rows equal serial rows");
     for r in 0..rows {
@@ -261,24 +232,15 @@ fn check_drafter(checks: &mut Checks, model: &Arc<Model>, prompt: &[i32], prompt
     let mut rows = vec![0.0f32; 4 * vocab];
     a.verify(&greedy6[..4], &mut rows).unwrap();
     a.commit(2).unwrap();
-    checks.check(
-        a.position() as usize == prompt.len() + 2,
-        "commit advances by the kept part",
-    );
+    checks.check(a.position() as usize == prompt.len() + 2, "commit advances by the kept part");
     b.append(&greedy6[..2], &mut []).unwrap();
     let mut after_a = vec![0.0f32; vocab];
     let mut after_b = vec![0.0f32; vocab];
     let next = [greedy6[2]];
     a.append(&next, &mut after_a).unwrap();
     b.append(&next, &mut after_b).unwrap();
-    println!(
-        "commit 2 of 4 vs append 2: KL {:.2e}",
-        kl(&after_b, &after_a)
-    );
-    checks.check(
-        after_a == after_b,
-        "a partly committed block matches appending its kept part",
-    );
+    println!("commit 2 of 4 vs append 2: KL {:.2e}", kl(&after_b, &after_a));
+    checks.check(after_a == after_b, "a partly committed block matches appending its kept part");
     // The verify rows are the next-token rows of the block's prefixes.
     checks.check(
         argmax(&rows[..vocab]) == greedy6[1] as usize,
@@ -299,10 +261,7 @@ fn check_drafter(checks: &mut Checks, model: &Arc<Model>, prompt: &[i32], prompt
     c.reset().unwrap();
     c.append(prompt, &mut logits).unwrap();
     let saved = c.save().unwrap();
-    checks.check(
-        !saved.draft.is_empty(),
-        "snapshots carry the drafter context",
-    );
+    checks.check(!saved.draft.is_empty(), "snapshots carry the drafter context");
     let mut d = session(model);
     d.restore(&saved).unwrap();
     let anchor = greedy6[0];
@@ -323,10 +282,7 @@ fn check_drafter(checks: &mut Checks, model: &Arc<Model>, prompt: &[i32], prompt
     b.append(prompt, &mut logits).unwrap();
     let reference = greedy(&mut b, prompt_logits.to_vec(), TOKENS);
     let mut e = session(model);
-    let mut frontier = Frontier {
-        logits: vec![0.0; vocab],
-        ..Frontier::default()
-    };
+    let mut frontier = Frontier { logits: vec![0.0; vocab], ..Frontier::default() };
     e.append(prompt, &mut frontier.logits).unwrap();
     let mut sampler = SamplerState::new(SamplingConfig::default(), &[]).unwrap();
     let mut spec = Vec::new();
@@ -348,11 +304,7 @@ fn check_drafter(checks: &mut Checks, model: &Arc<Model>, prompt: &[i32], prompt
         accepted += round.accepted as usize;
         rounds += 1;
     }
-    let same = spec
-        .iter()
-        .zip(&reference)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let same = spec.iter().zip(&reference).take_while(|(a, b)| a == b).count();
     println!(
         "draft rounds: {rounds} for {} tokens, {accepted} accepted; same as plain greedy for {same} tokens",
         spec.len()
@@ -361,14 +313,8 @@ fn check_drafter(checks: &mut Checks, model: &Arc<Model>, prompt: &[i32], prompt
         e.position() as usize == prompt.len() + spec.len(),
         "rounds run every emitted token",
     );
-    checks.check(
-        same == TOKENS,
-        "draft-and-verify follows plain greedy decoding",
-    );
-    checks.check(
-        accepted >= TOKENS / 4,
-        "the drafter's proposals are accepted",
-    );
+    checks.check(same == TOKENS, "draft-and-verify follows plain greedy decoding");
+    checks.check(accepted >= TOKENS / 4, "the drafter's proposals are accepted");
 }
 
 /// A prompt pass split into layer groups, with another session decoding
@@ -401,24 +347,11 @@ fn check_layer_groups(
     split.read_logits(&mut logits).unwrap();
     println!(
         "pass in 4 layer groups: {yields} yields, {}",
-        if logits == whole {
-            "bit-identical"
-        } else {
-            "rows differ"
-        }
+        if logits == whole { "bit-identical" } else { "rows differ" }
     );
-    checks.check(
-        yields == 3,
-        "a pass in four layer groups yields three times",
-    );
-    checks.check(
-        logits == whole,
-        "a pass split into layer groups equals a whole pass",
-    );
-    checks.check(
-        other_exact,
-        "a session decoding between layer groups is unaffected",
-    );
+    checks.check(yields == 3, "a pass in four layer groups yields three times");
+    checks.check(logits == whole, "a pass split into layer groups equals a whole pass");
+    checks.check(other_exact, "a session decoding between layer groups is unaffected");
 }
 
 /// Lets every write through: these states serve no cache.
@@ -444,9 +377,7 @@ fn prefilled(runner: &NemotronRunner, adapter: &NemotronAdapter, prompt: &[u32])
     let mut state = adapter.create_slot(Arc::new(NoGuard)).unwrap();
     let mut offset = 0;
     loop {
-        let step = runner
-            .prefill(&mut state, prompt, offset, prompt.len())
-            .unwrap();
+        let step = runner.prefill(&mut state, prompt, offset, prompt.len()).unwrap();
         offset += step.consumed_tokens;
         if step.decode_ready {
             return state;
@@ -477,14 +408,10 @@ fn check_runner(checks: &mut Checks, model: &Arc<Model>, prompt: &[u32], continu
         tokens.push(selection.token as i32);
         runner.advance(&mut state, selection.token).unwrap();
     }
-    checks.check(
-        tokens == continuation,
-        "the runner decodes the engine's greedy tokens",
-    );
+    checks.check(tokens == continuation, "the runner decodes the engine's greedy tokens");
 
-    let mut states: Vec<NemotronState> = (0..3)
-        .map(|_| prefilled(&runner, &adapter, prompt))
-        .collect();
+    let mut states: Vec<NemotronState> =
+        (0..3).map(|_| prefilled(&runner, &adapter, prompt)).collect();
     let mut samplers: Vec<SamplerState> = (0..3).map(|_| greedy_sampler(prompt)).collect();
     let mut emitted = vec![Vec::new(); 3];
     let mut batched = true;
@@ -492,11 +419,7 @@ fn check_runner(checks: &mut Checks, model: &Arc<Model>, prompt: &[u32], continu
         let mut decodes: Vec<TextRunnerDecode<'_, NemotronState, SamplerState>> = states
             .iter_mut()
             .zip(samplers.iter_mut())
-            .map(|(state, sampler)| TextRunnerDecode {
-                state,
-                max_tokens: 1,
-                sampler,
-            })
+            .map(|(state, sampler)| TextRunnerDecode { state, max_tokens: 1, sampler })
             .collect();
         let steps = runner.decode_batch(&mut decodes).unwrap();
         for (out, step) in emitted.iter_mut().zip(steps) {
@@ -530,26 +453,21 @@ fn check_drafting_runner(
     let mut tokens = Vec::new();
     let (mut rounds, mut accepted) = (0usize, 0usize);
     while tokens.len() < reference.len() {
-        let step = runner
-            .decode_step(&mut state, reference.len() - tokens.len(), &mut sampler)
-            .unwrap();
+        let step =
+            runner.decode_step(&mut state, reference.len() - tokens.len(), &mut sampler).unwrap();
         assert!(!step.stop, "greedy decoding stopped early");
         tokens.extend(step.selections.iter().map(|s| s.token as i32));
         rounds += step.draft_rounds;
         accepted += step.draft_accepted_tokens;
     }
     println!("runner draft rounds: {rounds}, {accepted} accepted");
-    checks.check(
-        tokens == reference,
-        "the drafting runner follows plain greedy decoding",
-    );
+    checks.check(tokens == reference, "the drafting runner follows plain greedy decoding");
 
     // Two requests decoding together share passes for the first 16 tokens
     // of their answers, then draft one round each in turn while that is
     // faster; greedy output stays the same either way.
-    let mut states: Vec<NemotronState> = (0..2)
-        .map(|_| prefilled(&runner, &adapter, prompt))
-        .collect();
+    let mut states: Vec<NemotronState> =
+        (0..2).map(|_| prefilled(&runner, &adapter, prompt)).collect();
     let mut samplers: Vec<SamplerState> = (0..2).map(|_| greedy_sampler(prompt)).collect();
     let mut emitted: Vec<Vec<i32>> = vec![Vec::new(); 2];
     let (mut shared, mut in_turn) = (0usize, 0usize);
@@ -595,15 +513,7 @@ fn check_drafting_runner(
 #[test]
 fn runtime() {
     let trunk = common::trunk_path();
-    let mut model = Arc::new(
-        Model::load(
-            &trunk,
-            ModelOptions {
-                max_context: CONTEXT,
-            },
-        )
-        .unwrap(),
-    );
+    let mut model = Arc::new(Model::load(&trunk, ModelOptions { max_context: CONTEXT }).unwrap());
     let vocab = model.config().vocab_size as usize;
     let mut checks = Checks::default();
 
@@ -636,10 +546,7 @@ fn runtime() {
         argmax(&bulk_logits) == argmax(&step_logits) && divergence < 2e-2,
         "incremental decode matches the bulk prefill",
     );
-    checks.check(
-        step.position() as usize == prompt.len(),
-        "position counts every token",
-    );
+    checks.check(step.position() as usize == prompt.len(), "position counts every token");
     drop(step);
 
     // Snapshot after the prompt, continue greedily, then replay from the
@@ -658,38 +565,22 @@ fn runtime() {
     drop(bulk);
     let mut restored = session(&model);
     restored.restore(&saved).unwrap();
-    checks.check(
-        restored.position() as usize == prompt.len(),
-        "restored position",
-    );
+    checks.check(restored.position() as usize == prompt.len(), "restored position");
     let mut identical = true;
     for (token, expected) in continuation.iter().zip(&first_run) {
         restored.append(&[*token], &mut logits).unwrap();
         identical = identical && logits == *expected;
     }
-    checks.check(
-        identical,
-        "restored session reproduces the continuation exactly",
-    );
+    checks.check(identical, "restored session reproduces the continuation exactly");
 
     // Invalidation empties the session before its next append.
     restored.invalidate();
     checks.check(restored.position() == 0, "invalidate resets the position");
     restored.append(&prompt, &mut logits).unwrap();
-    checks.check(
-        logits == bulk_logits,
-        "invalidated session restarts from scratch",
-    );
+    checks.check(logits == bulk_logits, "invalidated session restarts from scratch");
     drop(restored);
 
-    check_layer_groups(
-        &mut checks,
-        &model,
-        &prompt,
-        &bulk_logits,
-        &continuation,
-        &first_run,
-    );
+    check_layer_groups(&mut checks, &model, &prompt, &bulk_logits, &continuation, &first_run);
 
     check_heads(&mut checks, &model, &prompt, &prompt[prompt.len() - 8..]);
     for rows in 2..=8 {
@@ -708,9 +599,7 @@ fn runtime() {
             check_batch(&mut checks, &model, &prompt, 3);
             let mut reference_session = session(&model);
             let mut reference_logits = vec![0.0f32; vocab];
-            reference_session
-                .append(&prompt, &mut reference_logits)
-                .unwrap();
+            reference_session.append(&prompt, &mut reference_logits).unwrap();
             let reference = greedy(&mut reference_session, reference_logits, 48);
             drop(reference_session);
             check_drafting_runner(&mut checks, &model, &ids, &reference);

@@ -94,10 +94,7 @@ impl AsrService {
             ready: false,
         };
         if validate_model && !model_validator.is_some_and(|valid| valid(&model_root)) {
-            return unready(
-                model_id,
-                "Qwen3-ASR service requires the supported 1.7B model",
-            );
+            return unready(model_id, "Qwen3-ASR service requires the supported 1.7B model");
         }
         if model_id.is_empty() {
             model_id = "qwen3-asr-1.7b".into();

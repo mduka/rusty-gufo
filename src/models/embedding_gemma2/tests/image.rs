@@ -16,37 +16,22 @@ use sha2::{Digest, Sha256};
 
 #[test]
 fn patches_match_the_reference_processor() {
-    let path = format!(
-        "{}/tests/fixtures/image_golden.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = format!("{}/tests/fixtures/image_golden.json", env!("CARGO_MANIFEST_DIR"));
     let fixture = json::parse(&std::fs::read(path).unwrap()).unwrap();
     for case in fixture.find("cases").unwrap().items() {
         let name = case.member_str("name", "");
         let budget = case.member_size("max_soft_tokens", DEFAULT_IMAGE_SOFT_TOKENS as usize) as u32;
         for specification in case.find("images").unwrap().items() {
             let patches = process_image(&make_image(specification), budget).unwrap();
-            assert!(
-                patches.soft_tokens() <= budget as usize,
-                "{name} soft-token budget"
-            );
+            assert!(patches.soft_tokens() <= budget as usize, "{name} soft-token budget");
             assert_eq!(
                 (patches.rows as usize, patches.columns as usize),
-                (
-                    specification.member_size("rows", 0),
-                    specification.member_size("columns", 0)
-                ),
+                (specification.member_size("rows", 0), specification.member_size("columns", 0)),
                 "{name} patch grid"
             );
-            let bytes: Vec<u8> = patches
-                .pixels
-                .iter()
-                .map(|&pixel| (pixel * 255.0).round() as u8)
-                .collect();
-            let hash: String = Sha256::digest(&bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let bytes: Vec<u8> =
+                patches.pixels.iter().map(|&pixel| (pixel * 255.0).round() as u8).collect();
+            let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(
                 hash,
                 specification.member_str("patch_sha256", ""),

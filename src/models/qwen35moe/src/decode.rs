@@ -64,8 +64,7 @@ pub(crate) fn decode_step(
         hidden,
         vocab,
     )?;
-    st.vision
-        .inject(s, x.hidden.slice_mut(0..hidden), pos, 1, hidden as u32, 1)?;
+    st.vision.inject(s, x.hidden.slice_mut(0..hidden), pos, 1, hidden as u32, 1)?;
 
     for (l, layer) in (0u32..).zip(&w.layers) {
         // Later layers get their attention norm from the previous layer's
@@ -262,12 +261,7 @@ pub(crate) fn decode_step(
                 NORM_EPS,
             )?;
         } else {
-            k::residual_add(
-                s,
-                x.attn_out.slice(0..hidden),
-                x.hidden.slice_mut(0..hidden),
-                hidden,
-            )?;
+            k::residual_add(s, x.attn_out.slice(0..hidden), x.hidden.slice_mut(0..hidden), hidden)?;
             k::rms_norm(
                 s,
                 x.hidden.slice(0..hidden),
@@ -321,8 +315,7 @@ pub(crate) fn decode_step(
             // The C++ tap memcpy (a graph node where a step is captured).
             s.graph_copy(
                 x.hidden.slice(0..hidden),
-                st.target_features
-                    .slice_mut(tap * hidden..(tap + 1) * hidden),
+                st.target_features.slice_mut(tap * hidden..(tap + 1) * hidden),
             )?;
         }
     }

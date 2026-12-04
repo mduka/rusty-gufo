@@ -116,20 +116,12 @@ impl<B: LendBackend> LendingRange<B> {
 
     /// Pages committed and not lent now.
     pub fn committed_pages(&self) -> usize {
-        self.lock()
-            .state
-            .iter()
-            .filter(|&&state| state == PageState::Committed)
-            .count()
+        self.lock().state.iter().filter(|&&state| state == PageState::Committed).count()
     }
 
     /// Pages lent to regions now.
     pub fn lent_pages(&self) -> usize {
-        self.lock()
-            .state
-            .iter()
-            .filter(|&&state| state == PageState::Lent)
-            .count()
+        self.lock().state.iter().filter(|&&state| state == PageState::Lent).count()
     }
 
     fn lock(&self) -> MutexGuard<'_, Pages> {
@@ -139,16 +131,11 @@ impl<B: LendBackend> LendingRange<B> {
     /// Calls into the owner hold no lock here: an eviction may wait for the
     /// cache's lock while that holder returns a page to this range.
     fn owner(&self) -> Option<Arc<Owner>> {
-        self.owner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.owner.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn lender(&self) -> Option<Arc<dyn PageLender<B::Page>>> {
-        self.me
-            .upgrade()
-            .map(|me| me as Arc<dyn PageLender<B::Page>>)
+        self.me.upgrade().map(|me| me as Arc<dyn PageLender<B::Page>>)
     }
 }
 
@@ -406,11 +393,7 @@ impl<B: LendBackend> Drop for LendingRange<B> {
         // them after. Committed pages go back to the pool once unmapped.
         let backend = self.pool.backend();
         let pages = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let committed = pages
-            .state
-            .iter()
-            .filter(|&&state| state == PageState::Committed)
-            .count();
+        let committed = pages.state.iter().filter(|&&state| state == PageState::Committed).count();
         StateLedger::process().remove_lendable(committed * PAGE_BYTES);
         // The backend unmaps once the device is idle and no capture runs,
         // possibly later on another thread; the pages then go to the pool.
@@ -443,14 +426,9 @@ pub fn maps_cover(maps: &str, address: usize, bytes: usize) -> bool {
             break;
         }
         let mut fields = line.split_whitespace();
-        let Some((lo, hi)) = fields
-            .next()
-            .and_then(|range| range.split_once('-'))
-            .and_then(|(lo, hi)| {
-                Some((
-                    usize::from_str_radix(lo, 16).ok()?,
-                    usize::from_str_radix(hi, 16).ok()?,
-                ))
+        let Some((lo, hi)) =
+            fields.next().and_then(|range| range.split_once('-')).and_then(|(lo, hi)| {
+                Some((usize::from_str_radix(lo, 16).ok()?, usize::from_str_radix(hi, 16).ok()?))
             })
         else {
             return false;

@@ -78,18 +78,16 @@ impl ArbiterService {
             stop: AtomicBool::new(false),
         });
         let weak: Weak<Self> = Arc::downgrade(&service);
-        std::thread::Builder::new()
-            .name("gufo-arbiter-policy".into())
-            .spawn(move || {
-                while let Some(service) = weak.upgrade() {
-                    if service.stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    service.tick(Instant::now());
-                    drop(service);
-                    std::thread::sleep(TICK);
+        std::thread::Builder::new().name("gufo-arbiter-policy".into()).spawn(move || {
+            while let Some(service) = weak.upgrade() {
+                if service.stop.load(Ordering::Acquire) {
+                    break;
                 }
-            })?;
+                service.tick(Instant::now());
+                drop(service);
+                std::thread::sleep(TICK);
+            }
+        })?;
         Ok(service)
     }
 
@@ -236,10 +234,7 @@ impl ArbiterService {
             }
         };
         let source = body.member_str("source", "");
-        let pressure = body
-            .find("pressure")
-            .filter(|v| v.is_number())
-            .map(|v| v.as_double(0.0));
+        let pressure = body.find("pressure").filter(|v| v.is_number()).map(|v| v.as_double(0.0));
         let Some(ttl) = ttl(&body) else {
             return error_response(
                 400,
@@ -265,9 +260,7 @@ impl ArbiterService {
             );
         }
         let mut state = self.state();
-        state
-            .external
-            .insert(source, (pressure as f32, Instant::now() + ttl));
+        state.external.insert(source, (pressure as f32, Instant::now() + ttl));
         state.event_due = true;
         json_response(&Value::object().with("status", "ok"))
     }
@@ -307,11 +300,7 @@ impl ArbiterService {
                 );
             }
         };
-        let ttl = if share.is_some() {
-            ttl(&body)
-        } else {
-            Some(Duration::ZERO)
-        };
+        let ttl = if share.is_some() { ttl(&body) } else { Some(Duration::ZERO) };
         let Some(ttl) = ttl else {
             return error_response(
                 400,
@@ -347,11 +336,8 @@ impl ArbiterService {
     fn tick(&self, now: Instant) {
         let mut state = self.state();
         state.external.retain(|_, (_, expires)| *expires > now);
-        let mut pressure = state
-            .external
-            .values()
-            .map(|(pressure, _)| *pressure)
-            .fold(0.0f32, f32::max);
+        let mut pressure =
+            state.external.values().map(|(pressure, _)| *pressure).fold(0.0f32, f32::max);
         for instance in state.instances.values() {
             if instance.role == Role::Realtime {
                 pressure = pressure.max(self.realtime_pressure(instance, now));
@@ -405,9 +391,7 @@ impl ArbiterService {
         if due && !state.subscribers.is_empty() {
             let snapshot = snapshot_of(&state, now, &self.config);
             if let Ok(text) = snapshot.dump() {
-                state
-                    .subscribers
-                    .retain(|subscriber| subscriber.send(text.clone()).is_ok());
+                state.subscribers.retain(|subscriber| subscriber.send(text.clone()).is_ok());
             }
             state.last_event = Some(now);
             state.event_due = false;
@@ -419,15 +403,9 @@ impl ArbiterService {
     /// A streamed TTS presses while it synthesizes and its playback buffer
     /// holds less than the target.
     fn realtime_pressure(&self, instance: &Instance, now: Instant) -> f32 {
-        let fresh = instance
-            .status_at
-            .is_some_and(|at| now.saturating_duration_since(at) <= STALE_STATUS);
-        if !fresh
-            || !instance
-                .status
-                .find("active")
-                .is_some_and(|a| a.as_bool(false))
-        {
+        let fresh =
+            instance.status_at.is_some_and(|at| now.saturating_duration_since(at) <= STALE_STATUS);
+        if !fresh || !instance.status.find("active").is_some_and(|a| a.as_bool(false)) {
             return 0.0;
         }
         let buffer = instance.status.member_double("buffer_s", 0.0).max(0.0);
@@ -451,11 +429,7 @@ impl ArbiterService {
         let _ = writeln!(out, "# TYPE gufo_arbiter_instances gauge");
         for role in [Role::Realtime, Role::Background, Role::Observed] {
             let count = state.instances.values().filter(|i| i.role == role).count();
-            let _ = writeln!(
-                out,
-                "gufo_arbiter_instances{{role=\"{}\"}} {count}",
-                role.name()
-            );
+            let _ = writeln!(out, "gufo_arbiter_instances{{role=\"{}\"}} {count}", role.name());
         }
         let _ = writeln!(
             out,
@@ -502,10 +476,8 @@ impl ArbiterService {
                 );
             }
         }
-        let _ = writeln!(
-            out,
-            "# HELP gufo_arbiter_tts_audio_seconds_total Audio a streamed TTS sent."
-        );
+        let _ =
+            writeln!(out, "# HELP gufo_arbiter_tts_audio_seconds_total Audio a streamed TTS sent.");
         let _ = writeln!(out, "# TYPE gufo_arbiter_tts_audio_seconds_total counter");
         for (id, instance) in &state.instances {
             if let Some(audio) = instance.status.find("audio_s") {
@@ -552,24 +524,16 @@ fn snapshot_of(state: &State, now: Instant, config: &ArbiterConfig) -> Value {
             .with("address", instance.identity.address.as_str())
             .with("pid", instance.identity.pid)
             .with("role", instance.role.name())
-            .with(
-                "connected_s",
-                now.saturating_duration_since(instance.connected)
-                    .as_secs_f64(),
-            );
+            .with("connected_s", now.saturating_duration_since(instance.connected).as_secs_f64());
         if instance.role == Role::Background {
             entry.set("share", f64::from(instance.share));
-            entry.set(
-                "min_share",
-                f64::from(config.min_share_for(&instance.identity)),
-            );
+            entry.set("min_share", f64::from(config.min_share_for(&instance.identity)));
             if let Some((share, expires)) = instance.manual {
                 entry.set(
                     "manual",
-                    Value::object().with("share", f64::from(share)).with(
-                        "ttl_ms",
-                        expires.saturating_duration_since(now).as_millis() as u64,
-                    ),
+                    Value::object()
+                        .with("share", f64::from(share))
+                        .with("ttl_ms", expires.saturating_duration_since(now).as_millis() as u64),
                 );
             }
         }
@@ -581,10 +545,7 @@ fn snapshot_of(state: &State, now: Instant, config: &ArbiterConfig) -> Value {
         }
         entry.set("status", status);
         if let Some(at) = instance.status_at {
-            entry.set(
-                "status_age_ms",
-                now.saturating_duration_since(at).as_millis() as u64,
-            );
+            entry.set("status_age_ms", now.saturating_duration_since(at).as_millis() as u64);
         }
         instances.push(entry);
     }
@@ -594,10 +555,7 @@ fn snapshot_of(state: &State, now: Instant, config: &ArbiterConfig) -> Value {
             Value::object()
                 .with("source", source.as_str())
                 .with("pressure", f64::from(*pressure))
-                .with(
-                    "ttl_ms",
-                    expires.saturating_duration_since(now).as_millis() as u64,
-                ),
+                .with("ttl_ms", expires.saturating_duration_since(now).as_millis() as u64),
         );
     }
     Value::object()
@@ -644,10 +602,7 @@ fn labels(id: &str, instance: &Instance) -> String {
 }
 
 fn escape_label(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+    value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
 fn json_response(value: &Value) -> HttpResponse {

@@ -27,10 +27,7 @@ const WMMA_ROWS: usize = 32;
 const WORKSPACE_BYTES: usize = 32 << 20;
 /// hipBLASLt results timed per representative shape, and timed launches
 /// per result (`kCandidates`, `kRepeats`).
-const TUNING: Tuning = Tuning {
-    candidates: 32,
-    runs: 3,
-};
+const TUNING: Tuning = Tuning { candidates: 32, runs: 3 };
 /// Fewest 32-column blocks per wave when splitting (`kMinBlocks` of
 /// `wmma_products.hip`).
 const MIN_BLOCKS: usize = 4;
@@ -48,12 +45,7 @@ pub struct WmmaPlan {
 
 impl Default for WmmaPlan {
     fn default() -> Self {
-        Self {
-            splits: 1,
-            blocks_per_split: 0,
-            partial_floats: 0,
-            counters: 0,
-        }
+        Self { splits: 1, blocks_per_split: 0, partial_floats: 0, counters: 0 }
     }
 }
 
@@ -132,16 +124,10 @@ impl MatmulShape {
     /// when it transposes, and batch attributes only for more than one
     /// product (as the C++ descriptors, `State::Describe`).
     fn blaslt(&self) -> blas::MatmulShape {
-        let (a_rows, a_columns) = if self.transpose_a {
-            (self.k, self.m)
-        } else {
-            (self.m, self.k)
-        };
-        let (b_rows, b_columns) = if self.transpose_b {
-            (self.n, self.k)
-        } else {
-            (self.k, self.n)
-        };
+        let (a_rows, a_columns) =
+            if self.transpose_a { (self.k, self.m) } else { (self.m, self.k) };
+        let (b_rows, b_columns) =
+            if self.transpose_b { (self.n, self.k) } else { (self.k, self.n) };
         blas::MatmulShape {
             trans_a: Some(op(self.transpose_a)),
             trans_b: self.transpose_b.then_some(Op::T),
@@ -203,10 +189,7 @@ impl RowProducts {
             accumulate,
             ..MatmulShape::default()
         };
-        let representative = MatmulShape {
-            n: tuning_bucket(rows),
-            ..shape
-        };
+        let representative = MatmulShape { n: tuning_bucket(rows), ..shape };
         self.matmul(stream, &shape, &representative, w, x, y)
     }
 
@@ -249,12 +232,7 @@ impl RowProducts {
             if shape.accumulate { 1.0 } else { 0.0 },
             c,
             shape.ldc,
-            Strides {
-                count: shape.batch,
-                a: shape.stride_a,
-                b: shape.stride_b,
-                c: shape.stride_c,
-            },
+            Strides { count: shape.batch, a: shape.stride_a, b: shape.stride_b, c: shape.stride_c },
         )
     }
 }
@@ -275,8 +253,7 @@ fn reserve<T: DeviceCopy>(
 
 /// `rows * width`, or the error of an extent that does not fit.
 fn extent(rows: usize, width: usize, param: &'static str) -> Result<usize, LaunchError> {
-    rows.checked_mul(width)
-        .ok_or(LaunchError::ExtentOverflow { param })
+    rows.checked_mul(width).ok_or(LaunchError::ExtentOverflow { param })
 }
 
 /// Products of bfloat16 activations with the generator's weights on one
@@ -326,9 +303,7 @@ impl Bf16Gemm {
                     param: "w",
                     reason: "bfloat16 rows of odd size or alignment",
                 })?;
-                return self
-                    .products
-                    .linear_rows(stream, x, w, y, rows, input, output, accumulate);
+                return self.products.linear_rows(stream, x, w, y, rows, input, output, accumulate);
             }
             WeightFormat::Q8Tiles => true,
             WeightFormat::Bf16Tiles => false,
@@ -438,8 +413,7 @@ impl Bf16Gemm {
             k::bf16_tiles_to_rows(stream, tiles, output, input, unpacked.as_mut_slice())?;
         }
         let rows_w = unpacked.slice(0..output * input);
-        self.products
-            .linear_rows(stream, x, rows_w, y, rows, input, output, accumulate)
+        self.products.linear_rows(stream, x, rows_w, y, rows, input, output, accumulate)
     }
 
     /// `shape` with the algorithm tuned for `representative`, a shape of the
@@ -476,12 +450,7 @@ mod tests {
         let plan = plan_wmma(4, 2048, 12288, 0);
         assert_eq!(
             plan,
-            WmmaPlan {
-                splits: 1,
-                blocks_per_split: 64,
-                partial_floats: 0,
-                counters: 0,
-            }
+            WmmaPlan { splits: 1, blocks_per_split: 64, partial_floats: 0, counters: 0 }
         );
         // No whole block of the reduction or no output: an empty plan.
         assert_eq!(plan_wmma(1, 16, 8, 0), WmmaPlan::default());

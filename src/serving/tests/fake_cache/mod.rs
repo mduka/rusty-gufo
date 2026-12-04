@@ -92,11 +92,7 @@ impl<S: Send + 'static> CaptureStorage<DynAdapter<S>> for BlockStorage {
             self.request.component,
             self.request.first,
             self.request.end,
-            AssignedBacking {
-                reservation: self.reservation,
-                owner: self.owner,
-                bytes,
-            },
+            AssignedBacking { reservation: self.reservation, owner: self.owner, bytes },
             source,
         )?;
         Payload::borrowed(rows)
@@ -120,14 +116,9 @@ pub fn make_fake_cache_resources<A: Adapter>(
     for i in 0..row_blocks + options.private_blocks {
         let private_state = i >= row_blocks;
         let size = if private_state { 64 } else { row_bytes };
-        let offset = if private_state {
-            row_backing + (i - row_blocks) * 64
-        } else {
-            i * row_bytes
-        };
-        let pool = ledger
-            .reserve(ResourceCategory::BackingFree, size)?
-            .convert()?;
+        let offset =
+            if private_state { row_backing + (i - row_blocks) * 64 } else { i * row_bytes };
+        let pool = ledger.reserve(ResourceCategory::BackingFree, size)?.convert()?;
         blocks.push(Block {
             pool,
             region: Region::of(memory.clone(), offset, size)?,
@@ -159,25 +150,21 @@ pub fn make_fake_cache_resources<A: Adapter>(
         }) as CanCapture
     });
     let copy_observed_rows: CopyRows =
-        Arc::new(
-            |source: &Region, destination: &Region, stream: &mut dyn Stream| {
-                let fake = stream.downcast_mut::<FakeStream>().ok_or(
-                    gufo_cache::Error::InvalidArgument("fake copy needs a fake stream"),
-                )?;
-                let (source, destination) = (source.clone(), destination.clone());
-                fake.submit(move || match source.to_vec() {
-                    Ok(bytes) if destination.copy_from(&bytes).is_ok() => TransferResult::Succeeded,
-                    _ => TransferResult::Failed,
-                })
-            },
-        );
+        Arc::new(|source: &Region, destination: &Region, stream: &mut dyn Stream| {
+            let fake = stream
+                .downcast_mut::<FakeStream>()
+                .ok_or(gufo_cache::Error::InvalidArgument("fake copy needs a fake stream"))?;
+            let (source, destination) = (source.clone(), destination.clone());
+            fake.submit(move || match source.to_vec() {
+                Ok(bytes) if destination.copy_from(&bytes).is_ok() => TransferResult::Succeeded,
+                _ => TransferResult::Failed,
+            })
+        });
     Ok(ComponentCacheResources {
         owner: Some(blocks.clone()),
         adapter: adapter as Arc<DynAdapter<A::Slot>>,
         stream: Arc::new(move || {
-            if defer_idle
-                .as_ref()
-                .is_some_and(|defer| defer.load(Ordering::Relaxed))
+            if defer_idle.as_ref().is_some_and(|defer| defer.load(Ordering::Relaxed))
                 && std::thread::current().id() != foreground
             {
                 return None;
@@ -296,10 +283,7 @@ impl MutationGuard<FakeSlot> for NoGuard {
 }
 
 fn rows_of(positions: &[ComponentPosition], id: ComponentId) -> Rows {
-    positions
-        .iter()
-        .find(|p| p.id == id)
-        .map_or(0, |p| p.valid_rows)
+    positions.iter().find(|p| p.id == id).map_or(0, |p| p.valid_rows)
 }
 
 impl<F: SlotFields> ObservedSlot<F> {
@@ -387,11 +371,7 @@ impl<F: SlotFields> ObservedAdapter<F> {
         observer: Arc<dyn Observer>,
         fields: impl Fn() -> F + Send + Sync + 'static,
     ) -> Self {
-        Self {
-            inner: Arc::new(inner),
-            observer,
-            fields: Box::new(fields),
-        }
+        Self { inner: Arc::new(inner), observer, fields: Box::new(fields) }
     }
 
     pub fn inner(&self) -> &FakeAdapter {
@@ -451,8 +431,7 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         slot: &Self::Slot,
         boundary: Rows,
     ) -> Vec<ComponentPosition> {
-        self.inner
-            .prefill_checkpoint_positions(&slot.slot, boundary)
+        self.inner.prefill_checkpoint_positions(&slot.slot, boundary)
     }
 
     fn begin_restore(
@@ -480,8 +459,7 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         let (target, draft) = slot.rows();
         guard.before_overwrite(slot, TARGET, 0, target.max(rows_of(positions, TARGET)))?;
         guard.before_overwrite(slot, DRAFT, 0, draft.max(rows_of(positions, DRAFT)))?;
-        self.inner
-            .begin_shared_restore(&mut slot.slot, positions, sources)
+        self.inner.begin_shared_restore(&mut slot.slot, positions, sources)
     }
 
     fn capture_private(
@@ -492,8 +470,7 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         stream: &mut dyn Stream,
     ) -> gufo_cache::Result<Completion> {
         self.observer.private_captured();
-        self.inner
-            .capture_private(&slot.slot, id, destination, stream)
+        self.inner.capture_private(&slot.slot, id, destination, stream)
     }
 
     fn capture_private_piece(
@@ -507,8 +484,7 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         if offset == 0 {
             self.observer.private_captured();
         }
-        self.inner
-            .capture_private_piece(&slot.slot, id, offset, destination, stream)
+        self.inner.capture_private_piece(&slot.slot, id, offset, destination, stream)
     }
 
     fn copy_rows_out(
@@ -520,8 +496,7 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         destination: &Region,
         stream: &mut dyn Stream,
     ) -> gufo_cache::Result<Completion> {
-        self.inner
-            .copy_rows_out(&slot.slot, id, first, end, destination, stream)
+        self.inner.copy_rows_out(&slot.slot, id, first, end, destination, stream)
     }
 
     fn borrow_rows_view(
@@ -544,8 +519,7 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         stream: &mut dyn Stream,
     ) -> gufo_cache::Result<Completion> {
         self.observer.rows_copied_in(first);
-        self.inner
-            .copy_rows_in(&mut slot.slot, id, first, end, source, stream)
+        self.inner.copy_rows_in(&mut slot.slot, id, first, end, source, stream)
     }
 
     fn load_private(
@@ -566,8 +540,7 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         source: &Region,
         stream: &mut dyn Stream,
     ) -> gufo_cache::Result<Completion> {
-        self.inner
-            .load_private_piece(&mut slot.slot, id, offset, source, stream)
+        self.inner.load_private_piece(&mut slot.slot, id, offset, source, stream)
     }
 
     fn validate(
@@ -592,9 +565,7 @@ pub struct Frontiers<T> {
 
 impl<T> Default for Frontiers<T> {
     fn default() -> Self {
-        Self {
-            by_hash: Mutex::new(HashMap::new()),
-        }
+        Self { by_hash: Mutex::new(HashMap::new()) }
     }
 }
 

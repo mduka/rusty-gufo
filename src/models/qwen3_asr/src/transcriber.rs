@@ -74,10 +74,7 @@ pub struct TranscribeError {
 
 impl From<String> for TranscribeError {
     fn from(message: String) -> Self {
-        Self {
-            message,
-            invalid_audio: false,
-        }
+        Self { message, invalid_audio: false }
     }
 }
 
@@ -230,12 +227,7 @@ impl Transcriber {
                 capacity,
                 frontend_gate,
                 device_gate: CancellableGate::default(),
-                device: Mutex::new(Device {
-                    weights,
-                    encoder,
-                    decoder,
-                    stream,
-                }),
+                device: Mutex::new(Device { weights, encoder, decoder, stream }),
                 _checkpoint: checkpoint,
             })
         })
@@ -265,11 +257,7 @@ impl Transcriber {
         let total = Instant::now();
         let _admission = self.frontend_gate.acquire(cancelled)?;
         let check = || {
-            if cancelled() {
-                Err("Qwen3-ASR transcription cancelled".to_string())
-            } else {
-                Ok(())
-            }
+            if cancelled() { Err("Qwen3-ASR transcription cancelled".to_string()) } else { Ok(()) }
         };
         if request.max_new_tokens == 0 {
             return Err("Qwen3-ASR max_new_tokens must be positive".into());
@@ -282,11 +270,8 @@ impl Transcriber {
         let decoded_waveform;
         let waveform: &[f32] = match request.audio {
             Audio::Wav(bytes) => {
-                let decoded =
-                    audio::decode_recording(bytes).map_err(|message| TranscribeError {
-                        message,
-                        invalid_audio: true,
-                    })?;
+                let decoded = audio::decode_recording(bytes)
+                    .map_err(|message| TranscribeError { message, invalid_audio: true })?;
                 decoded_waveform = audio::resample_mono_16k(&decoded)?;
                 &decoded_waveform
             }
@@ -301,12 +286,7 @@ impl Transcriber {
 
         let capacity = self.capacity;
         let make_prompt = |tokens: usize| {
-            build_prompt(
-                &self.tokenizer,
-                request.context,
-                language.as_deref(),
-                tokens,
-            )
+            build_prompt(&self.tokenizer, request.context, language.as_deref(), tokens)
         };
         let overhead = make_prompt(1)?.len() - 1;
         if overhead >= capacity || request.max_new_tokens >= capacity - overhead {
@@ -345,12 +325,7 @@ impl Transcriber {
 
             let _lease = self.device_gate.acquire(cancelled)?;
             let mut device = self.device();
-            let Device {
-                weights,
-                encoder,
-                decoder,
-                stream,
-            } = &mut *device;
+            let Device { weights, encoder, decoder, stream } = &mut *device;
             let begin = Instant::now();
             let layer_check = || check();
             let (audio, tokens) = encoder.encode(
@@ -439,12 +414,7 @@ impl Transcriber {
         let mut decoder_trace = DecoderTrace::default();
         let never = || Ok(());
         let mut device = self.device();
-        let Device {
-            weights,
-            encoder,
-            decoder,
-            stream,
-        } = &mut *device;
+        let Device { weights, encoder, decoder, stream } = &mut *device;
         let (audio, tokens) = encoder.encode(
             stream,
             &weights.encoder,
@@ -523,14 +493,8 @@ mod tests {
         assert_eq!(normalize_language(None, &supported), Ok(None));
         assert_eq!(normalize_language(Some("AUTO"), &supported), Ok(None));
         assert_eq!(normalize_language(Some(""), &supported), Ok(None));
-        assert_eq!(
-            normalize_language(Some("de"), &supported),
-            Ok(Some("German".into()))
-        );
-        assert_eq!(
-            normalize_language(Some("english"), &supported),
-            Ok(Some("English".into()))
-        );
+        assert_eq!(normalize_language(Some("de"), &supported), Ok(Some("German".into())));
+        assert_eq!(normalize_language(Some("english"), &supported), Ok(Some("English".into())));
         assert!(normalize_language(Some("klingon"), &supported).is_err());
     }
 }

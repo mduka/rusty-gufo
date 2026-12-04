@@ -99,10 +99,7 @@ impl Part {
 
     /// Keys a dynamic YaRN factor rotates.
     fn rotated_keys(self) -> bool {
-        matches!(
-            self,
-            Part::Key | Part::PooledKeys | Part::DraftKey | Part::DraftPooledKeys
-        )
+        matches!(self, Part::Key | Part::PooledKeys | Part::DraftKey | Part::DraftPooledKeys)
     }
 }
 
@@ -154,11 +151,7 @@ impl Layout {
             } else {
                 ComponentDescriptor::private(id, 1, state)
             };
-            components.push(Component {
-                descriptor,
-                part,
-                layer,
-            });
+            components.push(Component { descriptor, part, layer });
         };
         let kv_row = c.attention_kv_dim() as usize * 2;
         let pool_row = c.indexer_head_dim as usize * 2;
@@ -188,12 +181,7 @@ impl Layout {
             }
         }
         if c.ple_layer.is_some() {
-            add(
-                Part::PleHistory,
-                0,
-                c.ple_conv_history() as usize * c.hc_dim() as usize * 4,
-                0,
-            );
+            add(Part::PleHistory, 0, c.ple_conv_history() as usize * c.hc_dim() as usize * 4, 0);
         }
         if mtp {
             add(Part::DraftKey, kv_row, 0, 0);
@@ -201,20 +189,9 @@ impl Layout {
             add(Part::DraftPooledKeys, pool_row, 0, 0);
             add(Part::DraftRawKeys, 0, raw, 0);
             add(Part::DraftResidual, 0, c.hc_dim() as usize * 4, 0);
-            add(
-                Part::KeptHidden,
-                0,
-                kept_rows as usize * c.hc_dim() as usize * 4,
-                0,
-            );
+            add(Part::KeptHidden, 0, kept_rows as usize * c.hc_dim() as usize * 4, 0);
         }
-        Ok(Self {
-            context,
-            ratio,
-            raw_capacity,
-            mtp,
-            components,
-        })
+        Ok(Self { context, ratio, raw_capacity, mtp, components })
     }
 
     pub fn components(&self) -> &[Component] {
@@ -265,20 +242,14 @@ impl Layout {
                 } else {
                     target
                 };
-                ComponentPosition {
-                    id: c.descriptor.id,
-                    valid_rows: Rows::from(rows),
-                }
+                ComponentPosition { id: c.descriptor.id, valid_rows: Rows::from(rows) }
             })
             .collect())
     }
 
     /// Bytes of all private components.
     pub fn private_bytes(&self) -> usize {
-        self.components
-            .iter()
-            .map(|c| c.descriptor.state_bytes)
-            .sum()
+        self.components.iter().map(|c| c.descriptor.state_bytes).sum()
     }
 
     /// Row bytes at a frontier: completed pools count one indexer row per
@@ -309,11 +280,7 @@ impl Layout {
         if !(1..=8).contains(&concurrency) {
             return Err("invalid continuation backing concurrency".into());
         }
-        let budget = if ram > 4 << 20 {
-            (ram - (4 << 20)) / 10 * 9
-        } else {
-            0
-        };
+        let budget = if ram > 4 << 20 { (ram - (4 << 20)) / 10 * 9 } else { 0 };
         if budget <= HEADER {
             return Ok(Vec::new());
         }
@@ -334,10 +301,7 @@ pub const STATE_ABI: &str = "qwen38-flash-next-rocm-session-v1";
 
 /// A lowercase SHA-256 hex digest (`IsSha256Hex`).
 fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// `QwenFlashNextCompatibilityIdentity`: what a persisted continuation
@@ -357,7 +321,7 @@ pub fn compatibility_identity(
     }
     if has_mtp && !is_sha256_hex(mtp_fingerprint) {
         return Err(
-            "Qwen3.8-Flash-Next MTP disk cache requires a draft artifact fingerprint".into(),
+            "Qwen3.8-Flash-Next MTP disk cache requires a draft artifact fingerprint".into()
         );
     }
     let scheme = gufo_core::gguf_identity::SCHEME;
@@ -449,10 +413,8 @@ pub(crate) fn encode_metadata(f: &Frontier, image: &[u8]) -> Result<[u8; METADAT
     for (i, &token) in f.ngram.prev.iter().enumerate() {
         put_u32(&mut bytes, NGRAM_AT + 4 * i, token as u32);
     }
-    f.policy
-        .write(&mut bytes[POLICY_AT..POLICY_AT + LengthState::BYTES]);
-    f.lookup
-        .write(&mut bytes[LOOKUP_AT..LOOKUP_AT + LookupState::BYTES]);
+    f.policy.write(&mut bytes[POLICY_AT..POLICY_AT + LengthState::BYTES]);
+    f.lookup.write(&mut bytes[LOOKUP_AT..LOOKUP_AT + LookupState::BYTES]);
     bytes[IMAGE_AT..IMAGE_AT + image.len()].copy_from_slice(image);
     Ok(bytes)
 }
@@ -497,25 +459,12 @@ pub(crate) struct WriteFloor {
 
 impl WriteFloor {
     /// Every row: a reset, a restore or a release.
-    pub const ALL: Self = Self {
-        target: 0,
-        blocks: 0,
-        draft: 0,
-        draft_blocks: 0,
-    };
+    pub const ALL: Self = Self { target: 0, blocks: 0, draft: 0, draft_blocks: 0 };
 
     /// The session's frontier: a step that only appends.
     pub fn frontier(native: &state::Session) -> Self {
-        let (draft, draft_blocks) = native
-            .mtp
-            .as_ref()
-            .map_or((0, 0), |m| (m.position, m.blocks));
-        Self {
-            target: native.position,
-            blocks: native.blocks,
-            draft,
-            draft_blocks,
-        }
+        let (draft, draft_blocks) = native.mtp.as_ref().map_or((0, 0), |m| (m.position, m.blocks));
+        Self { target: native.position, blocks: native.blocks, draft, draft_blocks }
     }
 }
 
@@ -560,10 +509,7 @@ impl Job {
         if let Some(result) = state.result {
             return result;
         }
-        let result = state
-            .completion
-            .take()
-            .map_or(TransferResult::Failed, |mut c| c.wait());
+        let result = state.completion.take().map_or(TransferResult::Failed, |mut c| c.wait());
         state.result = Some(result);
         if self.load && result == TransferResult::Failed {
             self.tracking.failed.store(true, Ordering::Release);
@@ -705,10 +651,7 @@ struct Guarding<'a> {
 
 impl<'a> Guarding<'a> {
     fn new(flag: &'a Cell<bool>) -> Self {
-        Self {
-            previous: flag.replace(true),
-            flag,
-        }
+        Self { previous: flag.replace(true), flag }
     }
 }
 
@@ -729,9 +672,7 @@ pub(crate) fn guard_writes(
         return Ok(());
     };
     if slot.restore.is_some() || slot.failed() || slot.pending() || slot.boundary.is_some() {
-        return Err(gufo_core::text::Error::logic(
-            "Flash-Next slot is not ready for mutation",
-        ));
+        return Err(gufo_core::text::Error::logic("Flash-Next slot is not ready for mutation"));
     }
     let _guarding = Guarding::new(&slot.guarding);
     for &(id, draft, pool) in handle.rows.iter() {
@@ -743,9 +684,7 @@ pub(crate) fn guard_writes(
         };
         let end = if pool { handle.blocks } else { handle.context };
         if first < end {
-            handle
-                .guard
-                .before_overwrite(state, id, Rows::from(first), Rows::from(end))?;
+            handle.guard.before_overwrite(state, id, Rows::from(first), Rows::from(end))?;
         }
     }
     Ok(())
@@ -791,9 +730,7 @@ fn runtime(error: String) -> CacheError {
 fn transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
     stream
         .downcast_mut::<TransferStream>()
-        .ok_or(CacheError::InvalidArgument(
-            "Flash-Next components need a HIP transfer stream",
-        ))
+        .ok_or(CacheError::InvalidArgument("Flash-Next components need a HIP transfer stream"))
 }
 
 /// Covered when the sorted ranges reach `end` without a gap (`Covered`).
@@ -877,24 +814,16 @@ impl Buffer {
 
     fn of_mut<'a>(self, native: &'a mut state::Session) -> Option<DeviceSliceMut<'a, u8>> {
         let f32s = match self {
-            Buffer::Convolution(layer) => native
-                .linear
-                .get_mut(layer)?
-                .as_mut()?
-                .conv_state
-                .as_mut_slice(),
+            Buffer::Convolution(layer) => {
+                native.linear.get_mut(layer)?.as_mut()?.conv_state.as_mut_slice()
+            }
             Buffer::Recurrent(layer) => {
                 native.linear.get_mut(layer)?.as_mut()?.state.as_mut_slice()
             }
             Buffer::Ple => native.ple_history.as_mut()?.as_mut_slice(),
             Buffer::Residual => native.mtp.as_mut()?.h.as_mut_slice(),
             Buffer::Hidden => native.mtp.as_mut()?.target_hidden.as_mut_slice(),
-            Buffer::Raw(layer) => native
-                .attention
-                .get_mut(layer)?
-                .as_mut()?
-                .index_k
-                .as_mut_slice(),
+            Buffer::Raw(layer) => native.attention.get_mut(layer)?.as_mut()?.index_k.as_mut_slice(),
             Buffer::DraftRaw => native.mtp.as_mut()?.attention.index_k.as_mut_slice(),
         };
         f32s.cast::<u8>()
@@ -1008,11 +937,7 @@ impl FlashNextAdapter {
             planned_through: m.planned_through(),
             decode_concurrency: m.decode_concurrency(),
             config,
-            mode: if mtp {
-                SessionMode::Speculative
-            } else {
-                SessionMode::Autoregressive
-            },
+            mode: if mtp { SessionMode::Speculative } else { SessionMode::Autoregressive },
             context,
             layout,
             descriptors,
@@ -1043,17 +968,12 @@ impl FlashNextAdapter {
 
     fn component(&self, id: ComponentId) -> CacheResult<&Component> {
         match id.0 {
-            0 => Err(CacheError::InvalidArgument(
-                "invalid Flash-Next component ID",
-            )),
-            value => {
-                self.layout
-                    .components()
-                    .get(value as usize - 1)
-                    .ok_or(CacheError::InvalidArgument(
-                        "invalid Flash-Next component ID",
-                    ))
-            }
+            0 => Err(CacheError::InvalidArgument("invalid Flash-Next component ID")),
+            value => self
+                .layout
+                .components()
+                .get(value as usize - 1)
+                .ok_or(CacheError::InvalidArgument("invalid Flash-Next component ID")),
         }
     }
 
@@ -1066,28 +986,20 @@ impl FlashNextAdapter {
                 checkpoint: Some(checkpoint),
                 hidden_rows: checkpoint.frontier.hidden_rows,
             },
-            None => View {
-                native,
-                checkpoint: None,
-                hidden_rows: state.session.kept_rows(),
-            },
+            None => View { native, checkpoint: None, hidden_rows: state.session.kept_rows() },
         }
     }
 
     fn view_positions(&self, view: &View<'_>) -> Vec<ComponentPosition> {
         let f = view.floor();
-        self.layout
-            .positions(f.target, f.draft, f.blocks, f.draft_blocks)
-            .unwrap_or_default()
+        self.layout.positions(f.target, f.draft, f.blocks, f.draft_blocks).unwrap_or_default()
     }
 
     /// A frontier that execution may continue: no pass or verification in
     /// progress, no transfer or restore pending (`BeforeExecution`).
     fn ready(&self, state: &FlashNextState) -> CacheResult<()> {
         if !self.is_valid(state) || state.component.pending() || state.paused_pass() {
-            return Err(CacheError::Logic(
-                "Flash-Next slot is not ready for execution",
-            ));
+            return Err(CacheError::Logic("Flash-Next slot is not ready for execution"));
         }
         Ok(())
     }
@@ -1115,10 +1027,7 @@ impl FlashNextAdapter {
         let job = Arc::new(Job {
             tracking,
             load,
-            state: Mutex::new(JobState {
-                completion: Some(completion),
-                result: None,
-            }),
+            state: Mutex::new(JobState { completion: Some(completion), result: None }),
         });
         {
             let mut jobs = slot.jobs.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1141,12 +1050,7 @@ impl FlashNextAdapter {
         let hidden_rows = capture.map(|view| view.hidden_rows);
         let bytes = component.descriptor.state_bytes;
         let layer = component.layer as usize;
-        let whole = |buffer| {
-            Ok(Some(Private {
-                buffer,
-                pieces: vec![(0, 0..bytes)],
-            }))
-        };
+        let whole = |buffer| Ok(Some(Private { buffer, pieces: vec![(0, 0..bytes)] }));
         match component.part {
             Part::Logits | Part::Metadata => Ok(None),
             Part::Convolution => whole(Buffer::Convolution(layer)),
@@ -1156,16 +1060,12 @@ impl FlashNextAdapter {
                 if capture.is_none_or(View::residual_valid) {
                     whole(Buffer::Residual)
                 } else {
-                    Ok(Some(Private {
-                        buffer: Buffer::Residual,
-                        pieces: Vec::new(),
-                    }))
+                    Ok(Some(Private { buffer: Buffer::Residual, pieces: Vec::new() }))
                 }
             }
             Part::KeptHidden => {
-                let len = hidden_rows.map_or(bytes, |rows| {
-                    rows as usize * self.config.hc_dim() as usize * 4
-                });
+                let len = hidden_rows
+                    .map_or(bytes, |rows| rows as usize * self.config.hc_dim() as usize * 4);
                 if len > bytes {
                     return Err(CacheError::Logic(
                         "Flash-Next kept rows exceed component capacity",
@@ -1173,11 +1073,7 @@ impl FlashNextAdapter {
                 }
                 Ok(Some(Private {
                     buffer: Buffer::Hidden,
-                    pieces: if len == 0 {
-                        Vec::new()
-                    } else {
-                        vec![(0, 0..len)]
-                    },
+                    pieces: if len == 0 { Vec::new() } else { vec![(0, 0..len)] },
                 }))
             }
             Part::RawKeys | Part::DraftRawKeys => {
@@ -1188,13 +1084,7 @@ impl FlashNextAdapter {
                     if c.part == (if draft { Part::DraftKey } else { Part::Tokens }) {
                         position = p.valid_rows as usize;
                     }
-                    if c.part
-                        == (if draft {
-                            Part::DraftPooledKeys
-                        } else {
-                            Part::PooledKeys
-                        })
-                    {
+                    if c.part == (if draft { Part::DraftPooledKeys } else { Part::PooledKeys }) {
                         blocks = p.valid_rows as usize;
                     }
                 }
@@ -1216,17 +1106,11 @@ impl FlashNextAdapter {
                     pieces.push((0, physical * width..(physical + tail) * width));
                 }
                 Ok(Some(Private {
-                    buffer: if draft {
-                        Buffer::DraftRaw
-                    } else {
-                        Buffer::Raw(layer)
-                    },
+                    buffer: if draft { Buffer::DraftRaw } else { Buffer::Raw(layer) },
                     pieces,
                 }))
             }
-            _ => Err(CacheError::InvalidArgument(
-                "component is not private state",
-            )),
+            _ => Err(CacheError::InvalidArgument("component is not private state")),
         }
     }
 
@@ -1235,9 +1119,8 @@ impl FlashNextAdapter {
         match part {
             Part::Logits => {
                 let view = self.view(state);
-                let logits = view
-                    .checkpoint
-                    .map_or(state.session.frontier_logits(), |c| &c.logits[..]);
+                let logits =
+                    view.checkpoint.map_or(state.session.frontier_logits(), |c| &c.logits[..]);
                 let mut bytes = vec![0; self.vocab * 4];
                 if logits.len() == self.vocab {
                     for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(logits) {
@@ -1287,10 +1170,7 @@ impl FlashNextAdapter {
         let attention = if component.part.draft() {
             native.mtp.as_ref().map(|m| &m.attention)
         } else {
-            native
-                .attention
-                .get(component.layer as usize)
-                .and_then(Option::as_ref)
+            native.attention.get(component.layer as usize).and_then(Option::as_ref)
         }
         .ok_or(CacheError::InvalidArgument("component has no append rows"))?;
         Ok(match component.part {
@@ -1311,10 +1191,7 @@ impl FlashNextAdapter {
         let attention = if component.part.draft() {
             native.mtp.as_ref().map(|m| &m.attention)
         } else {
-            native
-                .attention
-                .get(component.layer as usize)
-                .and_then(Option::as_ref)
+            native.attention.get(component.layer as usize).and_then(Option::as_ref)
         }?;
         let buffer = match component.part {
             Part::Key | Part::DraftKey => &attention.k_cache,
@@ -1337,10 +1214,7 @@ impl FlashNextAdapter {
         let attention = if component.part.draft() {
             native.mtp.as_ref().map(|m| &m.attention)
         } else {
-            native
-                .attention
-                .get(component.layer as usize)
-                .and_then(Option::as_ref)
+            native.attention.get(component.layer as usize).and_then(Option::as_ref)
         }
         .ok_or(CacheError::InvalidArgument("component has no append rows"))?;
         let buffer = match component.part {
@@ -1351,13 +1225,12 @@ impl FlashNextAdapter {
         };
         let row = component.descriptor.row_bytes;
         let backed = crate::state::backed_len(buffer) * size_of::<F16>();
-        let bytes = buffer.as_slice().cast::<u8>().ok_or(CacheError::Logic(
-            "Flash-Next rows are not byte addressable",
-        ))?;
+        let bytes = buffer
+            .as_slice()
+            .cast::<u8>()
+            .ok_or(CacheError::Logic("Flash-Next rows are not byte addressable"))?;
         if end as usize * row > backed {
-            return Err(CacheError::InvalidArgument(
-                "Flash-Next rows exceed the session",
-            ));
+            return Err(CacheError::InvalidArgument("Flash-Next rows exceed the session"));
         }
         Ok(bytes.range(first as usize * row..end as usize * row))
     }
@@ -1372,10 +1245,7 @@ impl FlashNextAdapter {
         let attention = if component.part.draft() {
             native.mtp.as_mut().map(|m| &mut m.attention)
         } else {
-            native
-                .attention
-                .get_mut(component.layer as usize)
-                .and_then(Option::as_mut)
+            native.attention.get_mut(component.layer as usize).and_then(Option::as_mut)
         }
         .ok_or(CacheError::InvalidArgument("component has no append rows"))?;
         let buffer = match component.part {
@@ -1386,13 +1256,12 @@ impl FlashNextAdapter {
         };
         let row = component.descriptor.row_bytes;
         let backed = crate::state::backed_len(buffer) * size_of::<F16>();
-        let bytes = buffer.as_mut_slice().cast::<u8>().ok_or(CacheError::Logic(
-            "Flash-Next rows are not byte addressable",
-        ))?;
+        let bytes = buffer
+            .as_mut_slice()
+            .cast::<u8>()
+            .ok_or(CacheError::Logic("Flash-Next rows are not byte addressable"))?;
         if end as usize * row > backed {
-            return Err(CacheError::InvalidArgument(
-                "Flash-Next rows exceed the session",
-            ));
+            return Err(CacheError::InvalidArgument("Flash-Next rows exceed the session"));
         }
         Ok(bytes.range(first as usize * row..end as usize * row))
     }
@@ -1412,14 +1281,10 @@ impl FlashNextAdapter {
             || offset > total
             || len > total - offset
         {
-            return Err(CacheError::InvalidArgument(
-                "invalid Flash-Next private piece",
-            ));
+            return Err(CacheError::InvalidArgument("invalid Flash-Next private piece"));
         }
         let Some(restore) = state.component.restore.as_mut() else {
-            return Err(CacheError::Logic(
-                "Flash-Next load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Flash-Next load requires an unfailed restore"));
         };
         restore.coverage[id.0 as usize - 1].push((offset, offset + len));
         if len == 0 {
@@ -1439,9 +1304,7 @@ impl FlashNextAdapter {
         let expected = restore.expected.clone();
         let private = self
             .private(state.session.native(), &component, &expected, None)?
-            .ok_or(CacheError::InvalidArgument(
-                "invalid Flash-Next private piece",
-            ))?;
+            .ok_or(CacheError::InvalidArgument("invalid Flash-Next private piece"))?;
         let mut sources = Vec::new();
         let mut ranges = Vec::new();
         for (at, range) in &private.pieces {
@@ -1458,13 +1321,8 @@ impl FlashNextAdapter {
         let buffer = private
             .buffer
             .of_mut(state.session.native_mut())
-            .ok_or(CacheError::Logic(
-                "Flash-Next session lacks a component buffer",
-            ))?;
-        let pieces = sources
-            .into_iter()
-            .zip(split_ranges(buffer, &ranges))
-            .collect::<Vec<_>>();
+            .ok_or(CacheError::Logic("Flash-Next session lacks a component buffer"))?;
+        let pieces = sources.into_iter().zip(split_ranges(buffer, &ranges)).collect::<Vec<_>>();
         tracking.pending.fetch_add(1, Ordering::AcqRel);
         let submitted = transfer.upload_settled(pieces);
         self.track(state, true, submitted)
@@ -1482,9 +1340,7 @@ impl Adapter for FlashNextAdapter {
     }
 
     fn backing_plan(&self, ram_bytes: usize) -> Vec<BackingClass> {
-        self.layout
-            .backing_plan(ram_bytes, self.decode_concurrency)
-            .unwrap_or_default()
+        self.layout.backing_plan(ram_bytes, self.decode_concurrency).unwrap_or_default()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1521,9 +1377,7 @@ impl Adapter for FlashNextAdapter {
     }
 
     fn create_slot(&self, guard: SlotGuard<FlashNextState>) -> CacheResult<FlashNextState> {
-        let session = lock(&self.model)
-            .create_session(self.mode, self.context)
-            .map_err(runtime)?;
+        let session = lock(&self.model).create_session(self.mode, self.context).map_err(runtime)?;
         let mut state = FlashNextState::new(session);
         state.component.model = Some(self.model.clone());
         state.component.guard = Some(SlotGuardHandle {
@@ -1578,24 +1432,15 @@ impl Adapter for FlashNextAdapter {
         }
         let native = state.session.native();
         let c = &self.config;
-        let draft = if self.mode == SessionMode::Speculative {
-            boundary - 1
-        } else {
-            0
-        };
-        let blocks = if boundary > c.indexer_top_k {
-            boundary / c.compress_ratio
-        } else {
-            native.blocks
-        };
+        let draft = if self.mode == SessionMode::Speculative { boundary - 1 } else { 0 };
+        let blocks =
+            if boundary > c.indexer_top_k { boundary / c.compress_ratio } else { native.blocks };
         let draft_blocks = if draft > c.indexer_top_k {
             draft / c.compress_ratio
         } else {
             native.mtp.as_ref().map_or(0, |m| m.blocks)
         };
-        self.layout
-            .positions(boundary, draft, blocks, draft_blocks)
-            .unwrap_or_default()
+        self.layout.positions(boundary, draft, blocks, draft_blocks).unwrap_or_default()
     }
 
     fn begin_restore(
@@ -1617,9 +1462,7 @@ impl Adapter for FlashNextAdapter {
     ) -> CacheResult<Vec<RestoredRows>> {
         self.ready(state)?;
         if positions.len() != self.descriptors.len() {
-            return Err(CacheError::InvalidArgument(
-                "incomplete Flash-Next restore positions",
-            ));
+            return Err(CacheError::InvalidArgument("incomplete Flash-Next restore positions"));
         }
         let mut ordered = Vec::with_capacity(self.descriptors.len());
         for d in &self.descriptors {
@@ -1634,16 +1477,10 @@ impl Adapter for FlashNextAdapter {
             }
         }
         let frontier = |part: Part| -> CacheResult<u32> {
-            match self
-                .layout
-                .components()
-                .iter()
-                .zip(&ordered)
-                .find(|(c, _)| c.part == part)
-            {
-                Some((_, p)) if p.valid_rows > Rows::from(self.context) => Err(
-                    CacheError::InvalidArgument("Flash-Next frontier exceeds context"),
-                ),
+            match self.layout.components().iter().zip(&ordered).find(|(c, _)| c.part == part) {
+                Some((_, p)) if p.valid_rows > Rows::from(self.context) => {
+                    Err(CacheError::InvalidArgument("Flash-Next frontier exceeds context"))
+                }
                 Some((_, p)) => Ok(p.valid_rows as u32),
                 None => Ok(0),
             }
@@ -1652,25 +1489,16 @@ impl Adapter for FlashNextAdapter {
         let draft = frontier(Part::DraftKey)?;
         let expected = self
             .layout
-            .positions(
-                target,
-                draft,
-                frontier(Part::PooledKeys)?,
-                frontier(Part::DraftPooledKeys)?,
-            )
+            .positions(target, draft, frontier(Part::PooledKeys)?, frontier(Part::DraftPooledKeys)?)
             .map_err(|_| {
                 CacheError::InvalidArgument("inconsistent Flash-Next component frontiers")
             })?;
         if ordered != expected {
-            return Err(CacheError::InvalidArgument(
-                "inconsistent Flash-Next component frontiers",
-            ));
+            return Err(CacheError::InvalidArgument("inconsistent Flash-Next component frontiers"));
         }
         // Preserve borrowers while the old rows are still readable.
         guard_all(state).map_err(|e| CacheError::Runtime(e.to_string()))?;
-        lock(&self.model)
-            .begin_component_restore(&mut state.session, target)
-            .map_err(runtime)?;
+        lock(&self.model).begin_component_restore(&mut state.session, target).map_err(runtime)?;
         // Pages the checkpoint's rows already live in are mapped into the
         // session as they are; pages others share that the restore rewrites
         // are released. Every K/V region goes through this, sources or not:
@@ -1713,11 +1541,7 @@ impl Adapter for FlashNextAdapter {
                     let (first, end) = ((p * page_rows) as Rows, ((p + 1) * page_rows) as Rows);
                     match taken.last_mut() {
                         Some(last) if last.component == id && last.end == first => last.end = end,
-                        _ => taken.push(RestoredRows {
-                            component: id,
-                            first,
-                            end,
-                        }),
+                        _ => taken.push(RestoredRows { component: id, first, end }),
                     }
                     coverage[id.0 as usize - 1].push((p * PAGE_BYTES, (p + 1) * PAGE_BYTES));
                 }
@@ -1752,14 +1576,8 @@ impl Adapter for FlashNextAdapter {
     /// slot until it drops the scope, so no work for it is queued meanwhile.
     fn begin_capture(&self, state: &FlashNextState) -> CacheResult<CaptureScope> {
         let settled = Settled::new(lock(&self.model).stream()).map_err(hip)?;
-        *state
-            .component
-            .capture
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(settled);
-        Ok(CaptureScope::new(CaptureEnd(
-            state.component.capture.clone(),
-        )))
+        *state.component.capture.lock().unwrap_or_else(PoisonError::into_inner) = Some(settled);
+        Ok(CaptureScope::new(CaptureEnd(state.component.capture.clone())))
     }
 
     fn capture_private(
@@ -1770,9 +1588,7 @@ impl Adapter for FlashNextAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if destination.len() != self.component(id)?.descriptor.state_bytes {
-            return Err(CacheError::InvalidArgument(
-                "incorrect Flash-Next private buffer size",
-            ));
+            return Err(CacheError::InvalidArgument("incorrect Flash-Next private buffer size"));
         }
         self.capture_private_piece(state, id, 0, destination, stream)
     }
@@ -1801,9 +1617,7 @@ impl Adapter for FlashNextAdapter {
             || offset > total
             || len > total - offset
         {
-            return Err(CacheError::InvalidArgument(
-                "invalid Flash-Next private piece",
-            ));
+            return Err(CacheError::InvalidArgument("invalid Flash-Next private piece"));
         }
         if len == 0 {
             return Ok(Completion::succeeded());
@@ -1828,9 +1642,7 @@ impl Adapter for FlashNextAdapter {
         let mut cleared = 0;
         for &(first, end) in covered.iter().chain([&(len, len)]) {
             if first > cleared {
-                destination
-                    .sub(cleared, first - cleared)?
-                    .write(&mut |bytes| bytes.fill(0))?;
+                destination.sub(cleared, first - cleared)?.write(&mut |bytes| bytes.fill(0))?;
             }
             cleared = cleared.max(end);
         }
@@ -1842,10 +1654,7 @@ impl Adapter for FlashNextAdapter {
         let mut send = |buffer: DeviceSlice<'_, u8>| -> CacheResult<_> {
             let mut pieces = Vec::with_capacity(copies.len());
             for (range, at) in &copies {
-                pieces.push((
-                    buffer.range(range.clone()),
-                    destination.sub(*at, range.len())?,
-                ));
+                pieces.push((buffer.range(range.clone()), destination.sub(*at, range.len())?));
             }
             tracking.pending.fetch_add(1, Ordering::AcqRel);
             Ok(transfer.download_settled(&pieces))
@@ -1882,21 +1691,16 @@ impl Adapter for FlashNextAdapter {
             || end > rows
             || destination.len() != (end - first) as usize * row
         {
-            return Err(CacheError::InvalidArgument(
-                "invalid Flash-Next row capture",
-            ));
+            return Err(CacheError::InvalidArgument("invalid Flash-Next row capture"));
         }
         if first == end {
             return Ok(Completion::succeeded());
         }
         if component.part == Part::Tokens {
-            let tokens = state
-                .session
-                .history()
-                .get(first as usize..end as usize)
-                .ok_or(CacheError::Logic(
-                    "Flash-Next token history is shorter than its rows",
-                ))?;
+            let tokens =
+                state.session.history().get(first as usize..end as usize).ok_or(
+                    CacheError::Logic("Flash-Next token history is shorter than its rows"),
+                )?;
             let mut bytes = vec![0; tokens.len() * 4];
             for (chunk, token) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(tokens) {
                 *chunk = token.to_le_bytes();
@@ -1913,10 +1717,8 @@ impl Adapter for FlashNextAdapter {
             let submitted = {
                 let model = lock(&self.model);
                 let staged = (|| {
-                    let mut staging = model
-                        .stream()
-                        .alloc::<F16>(destination.len() / 2)
-                        .map_err(hip)?;
+                    let mut staging =
+                        model.stream().alloc::<F16>(destination.len() / 2).map_err(hip)?;
                     model
                         .copy_native_keys(
                             view.native,
@@ -1929,9 +1731,10 @@ impl Adapter for FlashNextAdapter {
                         .map_err(runtime)?;
                     Ok::<_, CacheError>(staging)
                 })()?;
-                let bytes = staged.as_slice().cast::<u8>().ok_or(CacheError::Logic(
-                    "Flash-Next keys are not byte addressable",
-                ))?;
+                let bytes = staged
+                    .as_slice()
+                    .cast::<u8>()
+                    .ok_or(CacheError::Logic("Flash-Next keys are not byte addressable"))?;
                 tracking.pending.fetch_add(1, Ordering::AcqRel);
                 // Gufo synchronizes the model stream and converts on the
                 // transfer stream; here the conversion ran on the model
@@ -1944,11 +1747,7 @@ impl Adapter for FlashNextAdapter {
             return self.track(state, false, submitted);
         }
         let source = self.rows(view.native, &component, first, end)?;
-        state
-            .component
-            .tracking
-            .pending
-            .fetch_add(1, Ordering::AcqRel);
+        state.component.tracking.pending.fetch_add(1, Ordering::AcqRel);
         let submitted = transfer.download_settled(&[(source, destination.clone())]);
         self.track(state, false, submitted)
     }
@@ -1980,11 +1779,7 @@ impl Adapter for FlashNextAdapter {
         let rows = self.rows(view.native, component, first, end).ok()?;
         // Lent rows are settled: inside a capture by its proof, otherwise
         // by a synchronization of the model stream for this borrow.
-        let capture = state
-            .component
-            .capture
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let capture = state.component.capture.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(settled) = capture.as_ref() {
             return DeviceRows::lend(rows, settled).ok();
         }
@@ -2004,9 +1799,7 @@ impl Adapter for FlashNextAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if state.component.restore.is_none() || state.component.failed() {
-            return Err(CacheError::Logic(
-                "Flash-Next load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Flash-Next load requires an unfailed restore"));
         }
         let result = (|| {
             let component = *self.component(id)?;
@@ -2021,9 +1814,7 @@ impl Adapter for FlashNextAdapter {
                 || end > expected
                 || source.len() != (end - first) as usize * row
             {
-                return Err(CacheError::InvalidArgument(
-                    "invalid Flash-Next row restore",
-                ));
+                return Err(CacheError::InvalidArgument("invalid Flash-Next row restore"));
             }
             if let Some(restore) = state.component.restore.as_mut() {
                 restore.coverage[id.0 as usize - 1]
@@ -2079,15 +1870,11 @@ impl Adapter for FlashNextAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if state.component.restore.is_none() || state.component.failed() {
-            return Err(CacheError::Logic(
-                "Flash-Next load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Flash-Next load requires an unfailed restore"));
         }
         if source.len() != self.component(id)?.descriptor.state_bytes {
             state.component.failed = true;
-            return Err(CacheError::InvalidArgument(
-                "incorrect Flash-Next private buffer size",
-            ));
+            return Err(CacheError::InvalidArgument("incorrect Flash-Next private buffer size"));
         }
         self.load_private_piece(state, id, 0, source, stream)
     }
@@ -2101,9 +1888,7 @@ impl Adapter for FlashNextAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if state.component.restore.is_none() || state.component.failed() {
-            return Err(CacheError::Logic(
-                "Flash-Next load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Flash-Next load requires an unfailed restore"));
         }
         let result = self.load_piece(state, id, offset, source, stream);
         if result.is_err() {
@@ -2118,9 +1903,7 @@ impl Adapter for FlashNextAdapter {
         positions: &[ComponentPosition],
     ) -> CacheResult<bool> {
         let Some(restore) = state.component.restore.take() else {
-            return Err(CacheError::Logic(
-                "Flash-Next validation requires an active restore",
-            ));
+            return Err(CacheError::Logic("Flash-Next validation requires an active restore"));
         };
         let refuse = |state: &mut FlashNextState, restore: Restore| {
             state.component.restore = Some(restore);
@@ -2160,12 +1943,7 @@ impl Adapter for FlashNextAdapter {
             _ => return refuse(state, restore),
         }
         // Every row and the tile past the frontier that attention reads.
-        if state
-            .session
-            .native()
-            .ensure_kv(frontier.target, frontier.draft)
-            .is_err()
-        {
+        if state.session.native().ensure_kv(frontier.target, frontier.draft).is_err() {
             return refuse(state, restore);
         }
         let applied =
@@ -2205,11 +1983,7 @@ pub(crate) fn invalidate_slot(state: &mut FlashNextState) -> bool {
         return false;
     }
     state.component.failed = false;
-    state
-        .component
-        .tracking
-        .failed
-        .store(false, Ordering::Release);
+    state.component.tracking.failed.store(false, Ordering::Release);
     state.component.restore = None;
     if let Some(handle) = &state.component.guard {
         handle.guard.after_reset();
@@ -2287,33 +2061,21 @@ mod tests {
                 Part::KeptHidden,
             ]
         );
-        let ids: Vec<u32> = layout
-            .components()
-            .iter()
-            .map(|c| c.descriptor.id.0)
-            .collect();
+        let ids: Vec<u32> = layout.components().iter().map(|c| c.descriptor.id.0).collect();
         assert_eq!(ids, (1..=20).collect::<Vec<_>>());
         let tokens = layout.components()[0].descriptor;
         assert_eq!(
             (tokens.kind, tokens.row_bytes, tokens.rows_per_chunk),
             (ComponentKind::AppendRows, 4, 256)
         );
-        assert_eq!(
-            layout.components()[12].descriptor.state_bytes,
-            2048 * 128 * 4
-        );
-        assert_eq!(
-            layout.components()[19].descriptor.state_bytes,
-            7 * 4 * 2560 * 4
-        );
+        assert_eq!(layout.components()[12].descriptor.state_bytes, 2048 * 128 * 4);
+        assert_eq!(layout.components()[19].descriptor.state_bytes, 7 * 4 * 2560 * 4);
         assert_eq!(layout.raw_capacity(), 2048);
         let positions = layout.positions(40, 39, 10, 9).unwrap();
         let rows: Vec<Rows> = positions.iter().map(|p| p.valid_rows).collect();
         assert_eq!(
             rows,
-            [
-                40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 10, 40, 40, 39, 39, 9, 40, 40, 40
-            ]
+            [40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 10, 40, 40, 39, 39, 9, 40, 40, 40]
         );
         // Raw rows past the last complete block exceed the ring tail.
         assert!(layout.positions(3000, 2999, 0, 0).is_err());
@@ -2342,31 +2104,17 @@ mod tests {
         let c = flash_next();
         let layout = Layout::new(&c, mtp, 100_000, 8).unwrap();
         assert_eq!(layout.components().len(), if mtp { 130 } else { 124 });
-        assert_eq!(
-            layout.private_bytes(),
-            if mtp { 133_032_096 } else { 131_614_880 }
-        );
+        assert_eq!(layout.private_bytes(), if mtp { 133_032_096 } else { 131_614_880 });
         assert_eq!(layout.raw_capacity(), 2048);
         for target in [32768u32, 100_000] {
             let draft = if mtp { target - 1 } else { 0 };
-            let positions = layout
-                .positions(target, draft, target / 4, draft / 4)
-                .unwrap();
+            let positions = layout.positions(target, draft, target / 4, draft / 4).unwrap();
             // Twelve target attention layers, thirteen with the predictor:
             // two 512-element f16 KV rows each, one 128-element f16 pool per
             // four tokens, four bytes of token history per target token.
             let expected = target as usize * 25348
-                + if mtp {
-                    draft as usize * 2048 + (draft / 4) as usize * 256
-                } else {
-                    0
-                };
-            assert_eq!(
-                layout
-                    .row_bytes(target, draft, target / 4, draft / 4)
-                    .unwrap(),
-                expected
-            );
+                + if mtp { draft as usize * 2048 + (draft / 4) as usize * 256 } else { 0 };
+            assert_eq!(layout.row_bytes(target, draft, target / 4, draft / 4).unwrap(), expected);
             for (i, (component, position)) in layout.components().iter().zip(&positions).enumerate()
             {
                 assert_eq!(component.descriptor.id.0 as usize, i + 1);
@@ -2383,17 +2131,8 @@ mod tests {
         }
         // Before sparse attention every raw row is private; afterwards a
         // checkpoint holds an unfinished pool and a lagging predictor.
-        layout
-            .positions(2048, if mtp { 2047 } else { 0 }, 0, 0)
-            .unwrap();
-        layout
-            .positions(
-                2051,
-                if mtp { 2049 } else { 0 },
-                512,
-                if mtp { 512 } else { 0 },
-            )
-            .unwrap();
+        layout.positions(2048, if mtp { 2047 } else { 0 }, 0, 0).unwrap();
+        layout.positions(2051, if mtp { 2049 } else { 0 }, 512, if mtp { 512 } else { 0 }).unwrap();
         assert!(layout.positions(2049, 0, 0, 0).is_err());
         assert!(layout.positions(100_001, 0, 25000, 0).is_err());
         assert!(layout.positions(10, 11, 2, 2).is_err());
@@ -2426,15 +2165,9 @@ mod tests {
                 // bytes per complete block, four history bytes per token.
                 let expected = target as usize * 24580
                     + (target / 4) as usize * 3072
-                    + if mtp {
-                        draft as usize * 2048 + (draft / 4) as usize * 256
-                    } else {
-                        0
-                    };
+                    + if mtp { draft as usize * 2048 + (draft / 4) as usize * 256 } else { 0 };
                 assert_eq!(
-                    layout
-                        .row_bytes(target, draft, target / 4, draft / 4)
-                        .unwrap(),
+                    layout.row_bytes(target, draft, target / 4, draft / 4).unwrap(),
                     expected
                 );
             }
@@ -2484,12 +2217,7 @@ mod tests {
         // Independent physical demands, a partial tail per checkpoint
         // included, fit the committed pages.
         assert!(available >= required);
-        assert!(
-            layout
-                .backing_plan(1 << 20, concurrency)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(layout.backing_plan(1 << 20, concurrency).unwrap().is_empty());
         assert!(layout.backing_plan(ram, 0).is_err());
         assert!(layout.backing_plan(ram, 9).is_err());
     }

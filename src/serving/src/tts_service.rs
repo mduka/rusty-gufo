@@ -314,10 +314,8 @@ impl TtsService {
                 let mut report = |chunk: &[f32]| {
                     let sent = on_audio(chunk);
                     if sent {
-                        playback.add(
-                            chunk.len() as f64 / f64::from(self.sample_rate),
-                            Instant::now(),
-                        );
+                        playback
+                            .add(chunk.len() as f64 / f64::from(self.sample_rate), Instant::now());
                     }
                     sent
                 };

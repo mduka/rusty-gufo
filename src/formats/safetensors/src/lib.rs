@@ -95,19 +95,11 @@ impl Error {
             message.push_str(": ");
         }
         message.push_str(&rejection.message);
-        Self {
-            reason: Some(rejection.reason),
-            name: rejection.name,
-            message,
-        }
+        Self { reason: Some(rejection.reason), name: rejection.name, message }
     }
 
     fn failed(message: &str) -> Self {
-        Self {
-            reason: None,
-            name: String::new(),
-            message: message.to_string(),
-        }
+        Self { reason: None, name: String::new(), message: message.to_string() }
     }
 }
 
@@ -125,11 +117,7 @@ impl std::error::Error for Error {}
 pub fn parse_file(file: &[u8]) -> Result<(Header, u64), Error> {
     let size = file.len() as u64;
     let length = header_length(file, size).map_err(|(reason, message)| {
-        Error::rejected(Rejection {
-            reason,
-            name: String::new(),
-            message: message.to_string(),
-        })
+        Error::rejected(Rejection { reason, name: String::new(), message: message.to_string() })
     })?;
     // `header_length` checked that the header lies within the file.
     let header = file

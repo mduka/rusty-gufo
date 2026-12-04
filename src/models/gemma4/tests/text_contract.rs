@@ -28,15 +28,8 @@ fn sampling_defaults() {
             && resolved.presence_penalty == base.presence_penalty,
         "no other defaults"
     );
-    let configured = SamplingConfig {
-        top_k: 5,
-        min_p: 0.2,
-        ..SamplingConfig::default()
-    };
-    let supplied = SamplingOverrides {
-        top_k: true,
-        ..SamplingOverrides::default()
-    };
+    let configured = SamplingConfig { top_k: 5, min_p: 0.2, ..SamplingConfig::default() };
+    let supplied = SamplingOverrides { top_k: true, ..SamplingOverrides::default() };
     let resolved = defaults.resolve(&configured, &supplied);
     assert!(
         resolved.top_k == 5 && resolved.temperature == 1.0 && resolved.min_p == base.min_p,

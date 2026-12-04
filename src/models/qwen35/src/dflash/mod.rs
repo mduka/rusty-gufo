@@ -68,9 +68,8 @@ impl DFlash {
         if max_draft_tokens == 0 || model.config.block_size < 2 {
             return Err("DFlash2 needs a positive draft length and a block of two".into());
         }
-        let max_draft_tokens = max_draft_tokens
-            .min(model.config.block_size - 1)
-            .min(MAX_DRAFT_TOKENS);
+        let max_draft_tokens =
+            max_draft_tokens.min(model.config.block_size - 1).min(MAX_DRAFT_TOKENS);
         // The Q8 cost model applies to a Q8_0 LM head.
         let q8_target = model.output.format() == GgmlType::Q8_0;
         let executor = DFlashExecutor::new(&model, max_context)?;
@@ -145,8 +144,7 @@ impl DFlash {
             return Err("DFlash2 cannot append target context now".into());
         }
         self.inject_pending(position)?;
-        self.executor
-            .inject(&self.model, features, position, rows as u32)
+        self.executor.inject(&self.model, features, position, rows as u32)
     }
 
     /// Queues the features of one committed row (`UpdateTargetHidden`).
@@ -176,8 +174,7 @@ impl DFlash {
         if count > 0 {
             let pending = std::mem::take(&mut self.pending);
             let injected = self.executor.injected();
-            self.executor
-                .inject(&self.model, &pending, injected, count)?;
+            self.executor.inject(&self.model, &pending, injected, count)?;
         }
         Ok(())
     }
@@ -198,11 +195,7 @@ impl DFlash {
             return Err("DFlash2 cannot propose now".into());
         }
         self.inject_pending(position)?;
-        let budget = if position < self.max_context {
-            self.max_context - position - 1
-        } else {
-            0
-        };
+        let budget = if position < self.max_context { self.max_context - position - 1 } else { 0 };
         let limits = LookupLimits {
             neural_mean: self.controller.state().0,
             max_draft_tokens: self.max_draft_tokens,
@@ -211,8 +204,7 @@ impl DFlash {
             boundaries: &self.model.message_boundaries,
         };
         if let Some(copy) =
-            self.lookup
-                .propose(tokens, position, max_tokens.min(budget), false, &limits)
+            self.lookup.propose(tokens, position, max_tokens.min(budget), false, &limits)
         {
             self.proposed = copy.tokens.clone();
             self.proposal_active = true;
@@ -225,11 +217,9 @@ impl DFlash {
         // This request decodes alone: the draft vocabulary is allowed.
         let (stream, session) = self.executor.session_mut();
         let draft_subset =
-            self.vocab
-                .use_subset(stream, &self.model, session, tokens, position, true)?;
+            self.vocab.use_subset(stream, &self.model, session, tokens, position, true)?;
         let tokens =
-            self.executor
-                .forward_block(&self.model, anchor, position, count, draft_subset)?;
+            self.executor.forward_block(&self.model, anchor, position, count, draft_subset)?;
         self.proposed = tokens.clone();
         self.proposal_active = !tokens.is_empty();
         Ok(tokens)
@@ -273,8 +263,7 @@ impl DFlash {
             return Err("DFlash lookup snapshot has invalid positions".into());
         }
         self.controller.restore(state.controller)?;
-        self.executor
-            .restore_snapshot(&self.model, &state.executor)?;
+        self.executor.restore_snapshot(&self.model, &state.executor)?;
         self.lookup.restore(state.lookup);
         self.pending = state.pending.clone();
         self.proposed.clear();

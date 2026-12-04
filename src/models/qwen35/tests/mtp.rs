@@ -24,49 +24,36 @@ use serde_json::Value;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn model() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap()).join(
-                ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap()).join(
+            ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
                  ce331efc48d5722b4b8041f72793e530eae18d9b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-            )
-        })
+        )
+    })
 }
 
 fn head() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_MTP")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../target/qwen-mtp/qwen36-mtp-head.gguf")
-        })
+    std::env::var_os("GUFO_QWEN27B_MTP").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../target/qwen-mtp/qwen36-mtp-head.gguf")
+    })
 }
 
 fn fnv1a64(values: &[f32]) -> String {
     let hash = values
         .iter()
         .flat_map(|v| v.to_le_bytes())
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")
 }
 
 fn u32s(value: &Value) -> Vec<u32> {
-    value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| u32::try_from(v.as_u64().unwrap()).unwrap())
-        .collect()
+    value.as_array().unwrap().iter().map(|v| u32::try_from(v.as_u64().unwrap()).unwrap()).collect()
 }
 
 #[test]
 fn head_steps_match_the_cpp_engine() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/qwen3.8-27b-mtp.json")).unwrap();
     let decode: Value =
@@ -127,9 +114,7 @@ fn head_steps_match_the_cpp_engine() {
 
 #[test]
 fn speculative_steps_match_the_cpp_engine() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/qwen3.8-27b-mtp.json")).unwrap();
     let decode: Value =

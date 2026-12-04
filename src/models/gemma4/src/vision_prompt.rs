@@ -60,10 +60,7 @@ pub fn resized_size(width: u32, height: u32, soft_tokens: u32) -> Result<ImageSi
     if (target_height * target_width) as f64 > target_pixels {
         return Err(Error::invalid("image resize exceeds its patch budget"));
     }
-    Ok(ImageSize {
-        width: target_width as u32,
-        height: target_height as u32,
-    })
+    Ok(ImageSize { width: target_width as u32, height: target_height as u32 })
 }
 
 /// [`resized_size`] applied with the bicubic resize (`ResizeImage`).
@@ -153,9 +150,7 @@ pub fn prepare(
     }
     let has_images = messages.iter().any(|m| !m.images.is_empty());
     if has_images && encoder_identity.is_empty() {
-        return Err(Error::invalid(
-            "image input requires the model's matching --mmproj sidecar",
-        ));
+        return Err(Error::invalid("image input requires the model's matching --mmproj sidecar"));
     }
     let mut offsets = Vec::new();
     let rendered = render(messages, tools, options, Some(&mut offsets))
@@ -179,11 +174,7 @@ pub fn prepare(
     identity.update(b"gemma4-image-bicubic-rgb8-bf16-v1");
     identity.update(encoder_identity.as_bytes());
     hash_u32(&mut identity, soft_tokens);
-    let image_tokens = if has_images {
-        Some(find_image_tokens(tokenizer)?)
-    } else {
-        None
-    };
+    let image_tokens = if has_images { Some(find_image_tokens(tokenizer)?) } else { None };
     let mut cursor = 0;
     let mut index = 0;
     for message in messages {
@@ -198,24 +189,15 @@ pub fn prepare(
                 return Err(Error::length("image tokens exceed model context"));
             }
             prompt.tokens.push(tokens.start);
-            let span = ImageSpan {
-                offset: prompt.tokens.len() as u32,
-                rows,
-            };
-            prompt
-                .tokens
-                .extend(std::iter::repeat_n(tokens.soft, rows as usize));
+            let span = ImageSpan { offset: prompt.tokens.len() as u32, rows };
+            prompt.tokens.extend(std::iter::repeat_n(tokens.soft, rows as usize));
             prompt.tokens.push(tokens.end);
             hash_u32(&mut identity, span.offset);
             hash_u32(&mut identity, pixels.width);
             hash_u32(&mut identity, pixels.height);
             identity.update(&pixels.pixels);
             let prefix_identity: [u8; 32] = identity.clone().finalize().into();
-            prompt.images.push(PreparedImage {
-                pixels,
-                span,
-                prefix_identity,
-            });
+            prompt.images.push(PreparedImage { pixels, span, prefix_identity });
             cursor = offset + IMAGE_PLACEHOLDER.len();
             index += 1;
         }
@@ -227,11 +209,8 @@ pub fn prepare(
 
     // The stable prefix ends before a special token, after every image.
     if rendered.stable_prefix_offset < text.len() {
-        let suffix = tokenizer.encode(
-            &text.as_bytes()[rendered.stable_prefix_offset..],
-            false,
-            true,
-        );
+        let suffix =
+            tokenizer.encode(&text.as_bytes()[rendered.stable_prefix_offset..], false, true);
         if suffix.len() < prompt.tokens.len() && prompt.tokens.ends_with(&suffix) {
             prompt.stable_prefix_tokens = prompt.tokens.len() - suffix.len();
         }

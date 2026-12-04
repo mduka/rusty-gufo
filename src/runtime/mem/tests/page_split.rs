@@ -24,11 +24,7 @@ fn check(destination: usize, dp: usize, source: usize, sp: usize, width: usize, 
                 assert!(one_page(to, to + (count - 1) * dp + width));
                 row += count;
             }
-            PagePiece::Part {
-                row: at,
-                offset: start,
-                bytes,
-            } => {
+            PagePiece::Part { row: at, offset: start, bytes } => {
                 assert_eq!((at, start), (row, offset), "{pieces:?}");
                 assert!(bytes > 0 && start + bytes <= width);
                 let (from, to) = (source + at * sp + start, destination + at * dp + start);
@@ -65,28 +61,13 @@ fn rows_across_page_edges_split_at_both_operands() {
     assert_eq!(
         &pieces[..2],
         [
-            PagePiece::Part {
-                row: 0,
-                offset: 0,
-                bytes: 2 * float
-            },
-            PagePiece::Part {
-                row: 0,
-                offset: 2 * float,
-                bytes: 3 * float
-            },
+            PagePiece::Part { row: 0, offset: 0, bytes: 2 * float },
+            PagePiece::Part { row: 0, offset: 2 * float, bytes: 3 * float },
         ]
     );
     // Row 1 starts in the destination's first page, two floats before
     // its end.
-    assert_eq!(
-        pieces[2],
-        PagePiece::Part {
-            row: 1,
-            offset: 0,
-            bytes: 2 * float
-        }
-    );
+    assert_eq!(pieces[2], PagePiece::Part { row: 1, offset: 0, bytes: 2 * float });
     // Both directions.
     check(source, sp, destination, dp, width, rows);
 }
@@ -100,10 +81,7 @@ fn small_pitches_take_whole_rows_per_page() {
     let snapshot = BASE + 7 * PAGE_BYTES;
     assert_eq!(
         page_pieces(snapshot, width, BASE, pitch, width, 16),
-        [
-            PagePiece::Rows { row: 0, count: 8 },
-            PagePiece::Rows { row: 8, count: 8 }
-        ]
+        [PagePiece::Rows { row: 0, count: 8 }, PagePiece::Rows { row: 8, count: 8 }]
     );
     check(snapshot, width, BASE, pitch, width, 16);
 }

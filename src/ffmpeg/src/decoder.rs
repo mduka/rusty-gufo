@@ -36,11 +36,7 @@ pub struct Budget<'a> {
 
 impl<'a> Budget<'a> {
     pub fn new(cancelled: Option<&'a dyn Fn() -> bool>) -> Self {
-        Self {
-            cancelled,
-            deadline: Instant::now() + DEADLINE,
-            pixels: Cell::new(0),
-        }
+        Self { cancelled, deadline: Instant::now() + DEADLINE, pixels: Cell::new(0) }
     }
 
     fn stop(&self) -> bool {
@@ -122,10 +118,7 @@ struct Dictionary<'a> {
 
 impl<'a> Dictionary<'a> {
     fn new(api: &'a Api, entries: &[(&std::ffi::CStr, &std::ffi::CStr)]) -> Self {
-        let mut dictionary = Self {
-            api,
-            raw: ptr::null_mut(),
-        };
+        let mut dictionary = Self { api, raw: ptr::null_mut() };
         for (key, value) in entries {
             // SAFETY: NUL-terminated strings, copied by FFmpeg (flags 0).
             unsafe { (api.av_dict_set)(&mut dictionary.raw, key.as_ptr(), value.as_ptr(), 0) };
@@ -187,12 +180,7 @@ impl Frame<'_> {
         // The decoder bounded the dimensions to positive values.
         let mut pixels = vec![0u8; width as usize * height as usize * 3];
         // swscale reads four plane pointers and strides; RGB24 uses one.
-        let output = [
-            pixels.as_mut_ptr(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-        ];
+        let output = [pixels.as_mut_ptr(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
         let stride = [width * 3, 0, 0, 0];
         // SAFETY: the frame's planes and strides describe `height` rows of
         // its format; the output holds `height` rows of `width * 3` bytes.
@@ -241,11 +229,7 @@ impl<'a> Decoder<'a> {
         let mut decoder = Self {
             api,
             budget,
-            source: NonNull::from(Box::leak(Box::new(Source {
-                bytes,
-                position: 0,
-                budget,
-            }))),
+            source: NonNull::from(Box::leak(Box::new(Source { bytes, position: 0, budget }))),
             io: ptr::null_mut(),
             format: ptr::null_mut(),
             codec: ptr::null_mut(),
@@ -446,18 +430,13 @@ impl<'a> Decoder<'a> {
                 if status < 0 {
                     return Err(invalid("embedding video frame decoding failed"));
                 }
-                let frame = Frame {
-                    api,
-                    raw: decoder.frame,
-                };
+                let frame = Frame { api, raw: decoder.frame };
                 let (w, h) = (frame.width(), frame.height());
                 if count == 0 {
                     (width, height) = (w, h);
                 }
                 if w != width || h != height {
-                    return Err(invalid(
-                        "embedding video frame dimensions change within clip",
-                    ));
+                    return Err(invalid("embedding video frame dimensions change within clip"));
                 }
                 // `static_cast<std::size_t>(width) * height`.
                 let pixels = (w as usize).wrapping_mul(h as usize);

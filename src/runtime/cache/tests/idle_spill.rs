@@ -38,9 +38,7 @@ impl Gate {
         let guard = self.state.lock().unwrap();
         let (guard, timeout) = self
             .changed
-            .wait_timeout_while(guard, Duration::from_secs(5), |state| {
-                state.ranges.len() < n
-            })
+            .wait_timeout_while(guard, Duration::from_secs(5), |state| state.ranges.len() < n)
             .unwrap();
         assert!(!timeout.timed_out(), "{} of {n} ranges", guard.ranges.len());
     }
@@ -68,11 +66,8 @@ impl CompletionSignal for Signal {
     fn wait(&mut self) -> TransferResult {
         {
             let guard = self.gate.state.lock().unwrap();
-            let mut guard = self
-                .gate
-                .changed
-                .wait_while(guard, |state| state.permits == 0)
-                .unwrap();
+            let mut guard =
+                self.gate.changed.wait_while(guard, |state| state.permits == 0).unwrap();
             guard.permits -= 1;
         }
         self.copy.wait()
@@ -87,10 +82,7 @@ struct Gated {
 
 impl Gated {
     fn new() -> Self {
-        Self {
-            fake: FakeAdapter::new(4),
-            gate: Arc::default(),
-        }
+        Self { fake: FakeAdapter::new(4), gate: Arc::default() }
     }
 }
 
@@ -152,15 +144,10 @@ impl Adapter for Gated {
         destination: &Region,
         stream: &mut dyn Stream,
     ) -> gufo_cache::Result<Completion> {
-        let copy = self
-            .fake
-            .copy_rows_out(slot, id, first, end, destination, stream)?;
+        let copy = self.fake.copy_rows_out(slot, id, first, end, destination, stream)?;
         self.gate.state.lock().unwrap().ranges.push((first, end));
         self.gate.changed.notify_all();
-        Ok(Completion::new(Box::new(Signal {
-            gate: self.gate.clone(),
-            copy,
-        })))
+        Ok(Completion::new(Box::new(Signal { gate: self.gate.clone(), copy })))
     }
 
     fn borrow_rows_view(
@@ -275,15 +262,8 @@ impl Fixture {
             .unwrap(),
         );
         let mut lease = slot.acquire(None, &none()).unwrap();
-        adapter
-            .fake
-            .append(lease.execution().unwrap(), &TOKENS, &TOKENS)
-            .unwrap();
-        let pool = ledger
-            .reserve(ResourceCategory::BackingFree, BYTES)
-            .unwrap()
-            .convert()
-            .unwrap();
+        adapter.fake.append(lease.execution().unwrap(), &TOKENS, &TOKENS).unwrap();
+        let pool = ledger.reserve(ResourceCategory::BackingFree, BYTES).unwrap().convert().unwrap();
         let buffer = HostMemory::region(BYTES);
         let rows = lease
             .borrow(
@@ -291,25 +271,14 @@ impl Fixture {
                 0,
                 TOKENS.len() as Rows,
                 AssignedBacking {
-                    reservation: pool
-                        .reserve_backing(ResourceCategory::BackingAssigned)
-                        .unwrap(),
+                    reservation: pool.reserve_backing(ResourceCategory::BackingAssigned).unwrap(),
                     owner: buffer.clone(),
                     bytes: buffer.clone(),
                 },
                 None,
             )
             .unwrap();
-        Self {
-            rows: Some(rows),
-            lease: Some(lease),
-            slot,
-            pool,
-            buffer,
-            adapter,
-            flags,
-            ledger,
-        }
+        Self { rows: Some(rows), lease: Some(lease), slot, pool, buffer, adapter, flags, ledger }
     }
 
     fn rows(&self) -> &Arc<BorrowedRows> {
@@ -325,9 +294,7 @@ impl Fixture {
     }
 
     fn set_streams(&self, available: bool) {
-        self.flags
-            .streams_available
-            .store(available, Ordering::SeqCst);
+        self.flags.streams_available.store(available, Ordering::SeqCst);
     }
 
     fn verify(&self) {
@@ -509,10 +476,7 @@ fn deferred_polling_backs_off() {
     f.commit();
     std::thread::sleep(Duration::from_millis(300));
     let queries = f.flags.idle_queries.load(Ordering::SeqCst);
-    assert!(
-        (1..=40).contains(&queries),
-        "{queries} scheduler queries in 300 ms"
-    );
+    assert!((1..=40).contains(&queries), "{queries} scheduler queries in 300 ms");
     assert_eq!(f.flags.stream_attempts.load(Ordering::SeqCst), attempts);
     assert_eq!(f.slot.metrics().idle_failures, 0);
     // Once the device is idle, preservation completes.
@@ -558,20 +522,14 @@ fn borrow(
 ) -> Kept {
     let bytes = (end - first) as usize * std::mem::size_of::<Token>();
     let buffer = HostMemory::region(bytes);
-    let pool = ledger
-        .reserve(ResourceCategory::BackingFree, bytes)
-        .unwrap()
-        .convert()
-        .unwrap();
+    let pool = ledger.reserve(ResourceCategory::BackingFree, bytes).unwrap().convert().unwrap();
     let rows = lease
         .borrow(
             TARGET,
             first,
             end,
             AssignedBacking {
-                reservation: pool
-                    .reserve_backing(ResourceCategory::BackingAssigned)
-                    .unwrap(),
+                reservation: pool.reserve_backing(ResourceCategory::BackingAssigned).unwrap(),
                 owner: buffer.clone(),
                 bytes: buffer.clone(),
             },
@@ -579,12 +537,7 @@ fn borrow(
         )
         .unwrap();
     pools.push(pool);
-    Kept {
-        first,
-        end,
-        rows: Some(rows),
-        buffer,
-    }
+    Kept { first, end, rows: Some(rows), buffer }
 }
 
 #[test]
@@ -610,10 +563,7 @@ fn many_ranges_and_foreground_edits() {
         .unwrap();
         let mut lease = slot.acquire(None, &none()).unwrap();
         let tokens: Vec<Token> = (1..=(2 * COUNT + 5) as Token).collect();
-        adapter
-            .fake
-            .append(lease.execution().unwrap(), &tokens, &tokens)
-            .unwrap();
+        adapter.fake.append(lease.execution().unwrap(), &tokens, &tokens).unwrap();
         let mut pools = Vec::new();
         let mut kept = Vec::new();
         for i in 0..COUNT as Rows {
@@ -625,13 +575,7 @@ fn many_ranges_and_foreground_edits() {
         }
         // This last range needs three pieces; advancing after its first piece
         // would leave an incomplete copy even though later ones finish.
-        kept.push(borrow(
-            &ledger,
-            &mut lease,
-            &mut pools,
-            2 * COUNT as Rows,
-            tokens.len() as Rows,
-        ));
+        kept.push(borrow(&ledger, &mut lease, &mut pools, 2 * COUNT as Rows, tokens.len() as Rows));
         let reader = kept[0].rows.as_ref().unwrap().pin(&none()).unwrap();
         let live = lease.location().unwrap();
         adapter.gate.allow(COUNT + 3);
@@ -652,10 +596,7 @@ fn many_ranges_and_foreground_edits() {
                 token_bytes(&tokens[item.first as usize..item.end as usize])
             );
         }
-        assert_eq!(
-            slot.metrics().idle_bytes,
-            tokens.len() * std::mem::size_of::<Token>()
-        );
+        assert_eq!(slot.metrics().idle_bytes, tokens.len() * std::mem::size_of::<Token>());
         // A reader admitted before materialization still prevents overwrite.
         // Foreground erasure can invalidate the parked idle cursor or leave
         // it at the end; releasing this lease must find the new registration.
@@ -664,10 +605,7 @@ fn many_ranges_and_foreground_edits() {
         kept.last_mut().unwrap().rows = None;
         let (adapter_guard, total) = (adapter.clone(), tokens.len() as Rows);
         let guard = std::thread::spawn(move || {
-            adapter_guard
-                .fake
-                .guard_rows(lease.execution().unwrap(), TARGET, 0, total)
-                .unwrap();
+            adapter_guard.fake.guard_rows(lease.execution().unwrap(), TARGET, 0, total).unwrap();
             lease
         });
         assert!(pending(&guard, MS20));
@@ -680,10 +618,7 @@ fn many_ranges_and_foreground_edits() {
         wait_until(|| slot.preservation_complete());
         assert!(next.rows.as_ref().unwrap().location().is_none());
         assert_eq!(next.buffer.to_vec().unwrap(), token_bytes(&tokens[..3]));
-        assert_eq!(
-            slot.metrics().idle_bytes,
-            (tokens.len() + 3) * std::mem::size_of::<Token>()
-        );
+        assert_eq!(slot.metrics().idle_bytes, (tokens.len() + 3) * std::mem::size_of::<Token>());
         assert_eq!(slot.metrics().foreground_bytes, 0);
         slot.stop_idle_spill();
         drop(kept);
@@ -724,9 +659,7 @@ fn cancel_foreground_stream_wait() {
     f.set_streams(false);
     let adapter = f.adapter.clone();
     let mutation = std::thread::spawn(move || {
-        let result = adapter
-            .fake
-            .guard_rows(lease.execution().unwrap(), TARGET, 0, 5);
+        let result = adapter.fake.guard_rows(lease.execution().unwrap(), TARGET, 0, 5);
         (lease, result)
     });
     assert!(pending(&mutation, MS20));
@@ -798,14 +731,9 @@ fn slot_preference() {
     let mut f = Fixture::new();
     f.set_idle(false);
     f.commit();
-    let complete = LeasedSlot::new(
-        &f.ledger,
-        f.adapter.clone(),
-        FakeStream::boxed(),
-        SlotId(2),
-        None,
-    )
-    .unwrap();
+    let complete =
+        LeasedSlot::new(&f.ledger, f.adapter.clone(), FakeStream::boxed(), SlotId(2), None)
+            .unwrap();
     let slots = [&*f.slot, &complete];
     let mut chosen = acquire_slot(&slots, &none()).unwrap();
     assert_eq!(chosen.location().unwrap().slot, SlotId(2));
@@ -829,9 +757,7 @@ fn retained_checkpoints() {
         )
         .unwrap();
         let mut pools = Vec::new();
-        let positions = f
-            .adapter
-            .positions(f.lease.as_ref().unwrap().slot().unwrap());
+        let positions = f.adapter.positions(f.lease.as_ref().unwrap().slot().unwrap());
         let request = CheckpointRequest {
             tokens: &TOKENS,
             input: InputIdentity::plain(TOKENS.len() as Rows, Vec::new()),
@@ -847,9 +773,7 @@ fn retained_checkpoints() {
                 &request,
                 &mut |r| {
                     let buffer = HostMemory::region(r.bytes);
-                    let pool = ledger
-                        .reserve(ResourceCategory::BackingFree, r.bytes)?
-                        .convert()?;
+                    let pool = ledger.reserve(ResourceCategory::BackingFree, r.bytes)?.convert()?;
                     let mut reservation = pool.reserve_backing(r.category)?;
                     pools.push(pool);
                     if r.category == ResourceCategory::PrivateState {
@@ -866,11 +790,7 @@ fn retained_checkpoints() {
                         r.component,
                         r.first,
                         r.end,
-                        AssignedBacking {
-                            reservation,
-                            owner: buffer.clone(),
-                            bytes: buffer,
-                        },
+                        AssignedBacking { reservation, owner: buffer.clone(), bytes: buffer },
                         None,
                     )?)
                 },
@@ -963,19 +883,12 @@ fn batched_reassignment() {
             );
             let mut lease = slot.acquire(None, &none()).unwrap();
             let tokens: Vec<Token> = (1..=13).collect();
-            adapter
-                .fake
-                .append(lease.execution().unwrap(), &tokens, &tokens)
-                .unwrap();
+            adapter.fake.append(lease.execution().unwrap(), &tokens, &tokens).unwrap();
             let mut pools = Vec::new();
             let mut kept = Vec::new();
             let mut first = 0;
             while first < tokens.len() as Rows {
-                let end = if first < 8 {
-                    first + 2
-                } else {
-                    tokens.len() as Rows
-                };
+                let end = if first < 8 { first + 2 } else { tokens.len() as Rows };
                 kept.push(borrow(&ledger, &mut lease, &mut pools, first, end));
                 first = end;
             }

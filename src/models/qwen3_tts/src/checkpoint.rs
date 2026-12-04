@@ -73,9 +73,7 @@ impl Tensor {
 
 fn elements(shape: &[u64]) -> Option<usize> {
     shape.iter().try_fold(1usize, |count, &dimension| {
-        usize::try_from(dimension)
-            .ok()
-            .and_then(|d| count.checked_mul(d))
+        usize::try_from(dimension).ok().and_then(|d| count.checked_mul(d))
     })
 }
 
@@ -108,22 +106,15 @@ impl Checkpoint {
     /// `LoadModelDirectory`, with its error messages.
     pub fn load(model_dir: &Path) -> Result<Self, String> {
         let config = ModelConfig::load(model_dir).ok_or_else(|| {
-            format!(
-                "qwen3_tts: cannot parse {}/config.json",
-                model_dir.display()
-            )
+            format!("qwen3_tts: cannot parse {}/config.json", model_dir.display())
         })?;
         if !config.is_supported() {
             return Err("qwen3_tts: expected a supported 12Hz 1.7B CustomVoice, \
                         VoiceDesign, or Base model configuration"
                 .into());
         }
-        let mut checkpoint = Self {
-            config,
-            files: Vec::new(),
-            tensors: Vec::new(),
-            by_name: HashMap::new(),
-        };
+        let mut checkpoint =
+            Self { config, files: Vec::new(), tensors: Vec::new(), by_name: HashMap::new() };
         for path in [
             model_dir.join("model.safetensors"),
             model_dir.join("speech_tokenizer").join("model.safetensors"),
@@ -156,9 +147,7 @@ impl Checkpoint {
                 continue;
             }
             // gufo-safetensors checked that the range lies in the file.
-            self.by_name
-                .entry(name.to_string())
-                .or_insert(self.tensors.len());
+            self.by_name.entry(name.to_string()).or_insert(self.tensors.len());
             self.tensors.push(Tensor {
                 name: name.to_string(),
                 dtype,
@@ -171,10 +160,7 @@ impl Checkpoint {
         if self.tensors.len() == before {
             return Err(String::new());
         }
-        self.files.push(MappedSafetensors {
-            file,
-            payload_offset,
-        });
+        self.files.push(MappedSafetensors { file, payload_offset });
         Ok(())
     }
 
@@ -211,10 +197,8 @@ impl Checkpoint {
         let mut result = Vec::new();
         for (index, mapped) in self.files.iter().enumerate() {
             let (mut begin, mut end) = (mapped.file.len(), 0usize);
-            for tensor in self
-                .tensors
-                .iter()
-                .filter(|t| t.file == index && t.name.starts_with(prefix))
+            for tensor in
+                self.tensors.iter().filter(|t| t.file == index && t.name.starts_with(prefix))
             {
                 if tensor.bytes > mapped.file.len() - tensor.offset {
                     return Err("TTS tensor exceeds its mapped shard".into());

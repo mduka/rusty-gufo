@@ -34,11 +34,7 @@ fn an_image_after_text_decodes_as_on_a_fresh_session() {
         },
     )
     .unwrap();
-    let grid = ImageGrid {
-        offset: 0,
-        height: 2,
-        width: 2,
-    };
+    let grid = ImageGrid { offset: 0, height: 2, width: 2 };
     let mut pixels = vec![0u8; 64 * 64 * 3];
     for value in pixels.iter_mut().step_by(3) {
         *value = 255;
@@ -57,29 +53,20 @@ fn an_image_after_text_decodes_as_on_a_fresh_session() {
     });
     let tokens: Vec<i32> = red.tokens.iter().map(|&t| t as i32).collect();
 
-    let mut reused = model
-        .create_session(SessionMode::Autoregressive, CONTEXT)
-        .unwrap();
+    let mut reused = model.create_session(SessionMode::Autoregressive, CONTEXT).unwrap();
     model.sync(&mut reused, &[42, 43]).unwrap();
     for token in 44..48 {
         model.evaluate(&mut reused, token).unwrap();
     }
-    model
-        .configure_vision(&mut reused, Some(Arc::clone(&red)))
-        .unwrap();
+    model.configure_vision(&mut reused, Some(Arc::clone(&red))).unwrap();
     model.sync(&mut reused, &tokens).unwrap();
 
-    let mut fresh = model
-        .create_session(SessionMode::Autoregressive, CONTEXT)
-        .unwrap();
+    let mut fresh = model.create_session(SessionMode::Autoregressive, CONTEXT).unwrap();
     model.configure_vision(&mut fresh, Some(red)).unwrap();
     model.sync(&mut fresh, &tokens).unwrap();
     for token in 44..48 {
         model.evaluate(&mut reused, token).unwrap();
         model.evaluate(&mut fresh, token).unwrap();
-        assert!(
-            reused.logits() == fresh.logits(),
-            "logits differ after token {token}"
-        );
+        assert!(reused.logits() == fresh.logits(), "logits differ after token {token}");
     }
 }

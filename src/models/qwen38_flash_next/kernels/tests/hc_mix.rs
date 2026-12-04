@@ -103,19 +103,11 @@ impl Outputs {
     /// residual and the combine's inject partials.
     fn reset(&mut self, stream: &Stream, poison: u8, res: &[f32], inject: &[f32]) {
         stream.fill_bytes(self.xn.as_mut_slice(), poison).unwrap();
-        stream
-            .fill_bytes(self.xn_q8.as_mut_slice(), poison)
-            .unwrap();
+        stream.fill_bytes(self.xn_q8.as_mut_slice(), poison).unwrap();
         stream.fill_bytes(self.lo.as_mut_slice(), poison).unwrap();
-        stream
-            .fill_bytes(self.lo_q8.as_mut_slice(), poison)
-            .unwrap();
-        stream
-            .fill_bytes(self.mixed.as_mut_slice(), poison)
-            .unwrap();
-        stream
-            .fill_bytes(self.mixed_q8.as_mut_slice(), poison)
-            .unwrap();
+        stream.fill_bytes(self.lo_q8.as_mut_slice(), poison).unwrap();
+        stream.fill_bytes(self.mixed.as_mut_slice(), poison).unwrap();
+        stream.fill_bytes(self.mixed_q8.as_mut_slice(), poison).unwrap();
         stream.upload(res, self.res.as_mut_slice()).unwrap();
         stream.upload(inject, self.inject.as_mut_slice()).unwrap();
     }
@@ -137,31 +129,17 @@ fn check_fused_decode_mixer(n: u32, with_inject: bool, input_scale: f32, referen
     let parts = k::inject_parts(HIDDEN);
     let mixed_count = rows * HIDDEN as usize;
     let inject_count = rows * (STREAMS * parts) as usize;
-    let down = upload(
-        &stream,
-        &make_q8_0((RANK * DIM / 32) as usize, 0x5EED_0001 + n),
-    );
-    let up = upload(
-        &stream,
-        &make_q8_0((DIM * RANK / 32) as usize, 0x5EED_0002 + n),
-    );
+    let down = upload(&stream, &make_q8_0((RANK * DIM / 32) as usize, 0x5EED_0001 + n));
+    let up = upload(&stream, &make_q8_0((DIM * RANK / 32) as usize, 0x5EED_0002 + n));
     let down = || QuantSlice::new(down.as_slice(), GgmlType::Q8_0);
     let up = || QuantSlice::new(up.as_slice(), GgmlType::Q8_0);
     let res = make_values(rows * DIM as usize, 0x0123_ABCD + n, input_scale);
-    let block_out = upload(
-        &stream,
-        &make_values(mixed_count, 0x0BAD_F00D + n, 0.25 * input_scale),
-    );
+    let block_out = upload(&stream, &make_values(mixed_count, 0x0BAD_F00D + n, 0.25 * input_scale));
     let inject = make_values(inject_count, 0xC0FF_EE00 + n, 0.05);
-    let gamma: Vec<f32> = make_values(DIM as usize, 0x6A6A_6A6A, 0.25)
-        .into_iter()
-        .map(|g| g + 1.0)
-        .collect();
+    let gamma: Vec<f32> =
+        make_values(DIM as usize, 0x6A6A_6A6A, 0.25).into_iter().map(|g| g + 1.0).collect();
     let gamma = upload(&stream, &gamma);
-    let inject_w = upload(
-        &stream,
-        &make_values((STREAMS * DIM) as usize, 0x1F1F_1F1F, 0.02),
-    );
+    let inject_w = upload(&stream, &make_values((STREAMS * DIM) as usize, 0x1F1F_1F1F, 0.02));
     let inject_w = || with_inject.then(|| inject_w.as_slice());
     let scale = 1.0 / STREAMS as f32;
 
@@ -363,11 +341,7 @@ fn check_fused_decode_mixer(n: u32, with_inject: bool, input_scale: f32, referen
         let r = &reference_out;
         same(&bytes(&stream, &r.res), &bytes(&stream, &out.res), "res");
         same(&bytes(&stream, &r.xn), &bytes(&stream, &out.xn), "xn");
-        same(
-            &bytes(&stream, &r.xn_q8),
-            &bytes(&stream, &out.xn_q8),
-            "xn Q8_1",
-        );
+        same(&bytes(&stream, &r.xn_q8), &bytes(&stream, &out.xn_q8), "xn Q8_1");
         same(&bytes(&stream, &r.lo), &bytes(&stream, &out.lo), "lo");
         // Only each row's ten blocks are written; its padding keeps the
         // poison.
@@ -377,29 +351,14 @@ fn check_fused_decode_mixer(n: u32, with_inject: bool, input_scale: f32, referen
             let blocks = row..row + RANK as usize / 32 * 36;
             same(&lo_ref[blocks.clone()], &lo_out[blocks], "lo Q8_1");
         }
-        same(
-            &bytes(&stream, &r.mixed),
-            &bytes(&stream, &out.mixed),
-            "mixed",
-        );
-        same(
-            &bytes(&stream, &r.mixed_q8),
-            &bytes(&stream, &out.mixed_q8),
-            "mixed Q8_1",
-        );
-        same(
-            &bytes(&stream, &r.inject),
-            &bytes(&stream, &out.inject),
-            "inject partials",
-        );
+        same(&bytes(&stream, &r.mixed), &bytes(&stream, &out.mixed), "mixed");
+        same(&bytes(&stream, &r.mixed_q8), &bytes(&stream, &out.mixed_q8), "mixed Q8_1");
+        same(&bytes(&stream, &r.inject), &bytes(&stream, &out.inject), "inject partials");
     };
     // Eager launches, then a captured graph replayed from poisoned outputs.
     for launch in 0..3u8 {
         out.reset(&stream, 0xA5 + launch, &res, &inject);
-        assert_eq!(
-            fused(&stream, &mut out, &mut state).unwrap(),
-            Launch::Launched
-        );
+        assert_eq!(fused(&stream, &mut out, &mut state).unwrap(), Launch::Launched);
         compare(&out, "eager");
     }
     let mut graphs = GraphCache::new().with_validation(true);

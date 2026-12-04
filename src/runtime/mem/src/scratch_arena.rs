@@ -251,10 +251,7 @@ impl<B: ScratchBackend> ScratchArena<B> {
             while q < end && !state.resident[q] {
                 q += 1;
             }
-            let run = self
-                .backend
-                .map_run(range, p, q - p)
-                .ok_or(ScratchError::MapFailed)?;
+            let run = self.backend.map_run(range, p, q - p).ok_or(ScratchError::MapFailed)?;
             state.resident_runs.push(run);
             state.resident[p..q].fill(true);
             state.resident_pages += q - p;
@@ -376,9 +373,7 @@ impl<B: ScratchBackend> ScratchArena<B> {
             return None;
         }
         state.holds += 1;
-        Some(TransientHold {
-            arena: Arc::clone(self),
-        })
+        Some(TransientHold { arena: Arc::clone(self) })
     }
 
     /// Holds that exist now.
@@ -411,9 +406,7 @@ impl<B: ScratchBackend> TransientHold<B> {
 
 impl<B: ScratchBackend> std::fmt::Debug for TransientHold<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TransientHold")
-            .field("arena", &self.arena)
-            .finish()
+        f.debug_struct("TransientHold").field("arena", &self.arena).finish()
     }
 }
 

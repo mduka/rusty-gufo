@@ -26,14 +26,8 @@ pub(crate) fn draft_table_logits(
         ),
         "draft table GEMV failed",
     )?;
-    k::mask_draft_logits(
-        ctx.stream,
-        out,
-        table.ids.view(),
-        DRAFT_VOCAB_EXTRA_ROWS,
-        vocab,
-    )
-    .map_err(launch_error("draft table mask"))
+    k::mask_draft_logits(ctx.stream, out, table.ids.view(), DRAFT_VOCAB_EXTRA_ROWS, vocab)
+        .map_err(launch_error("draft table mask"))
 }
 
 /// A mixer's F32 inject weights, which its combine can apply
@@ -75,13 +69,8 @@ impl Pass<'_> {
         let (streams, eps) = (c.hc_count, c.rms_eps);
         let emb = at(&self.s.ple_emb, r * w.ple);
         let q = self.ctx.quantize(emb, n, c.ple_embedding_dim())?;
-        self.ctx.dense_q(
-            &p.key,
-            &q,
-            self.s.phase.slice_mut(self.s.hc_gate.at(r * w.hc)),
-        )?;
-        self.ctx
-            .dense_q(&p.value, &q, at_mut(&mut self.s.block_out, r * w.hidden))?;
+        self.ctx.dense_q(&p.key, &q, self.s.phase.slice_mut(self.s.hc_gate.at(r * w.hc)))?;
+        self.ctx.dense_q(&p.value, &q, at_mut(&mut self.s.block_out, r * w.hidden))?;
         let norm = |e| launch_error("PLE norm")(e);
         k::rms_norm_rows_in_place(
             stream,
@@ -104,10 +93,8 @@ impl Pass<'_> {
             eps,
         )
         .map_err(norm)?;
-        let ([key], [gated]) = self
-            .s
-            .phase
-            .views([self.s.hc_gate.at(r * w.hc)], [self.s.qkvz.at(r * w.qkvz)]);
+        let ([key], [gated]) =
+            self.s.phase.views([self.s.hc_gate.at(r * w.hc)], [self.s.qkvz.at(r * w.qkvz)]);
         k::ple_gate(
             stream,
             key,
@@ -119,27 +106,12 @@ impl Pass<'_> {
             streams,
         )
         .map_err(launch_error("PLE gate"))?;
-        let ([gated], [conv]) = self
-            .s
-            .phase
-            .views([self.s.qkvz.at(r * w.qkvz)], [self.s.hc_gate.at(r * w.hc)]);
-        k::rms_norm_rows(
-            stream,
-            gated,
-            p.norm_conv.view(),
-            conv,
-            n,
-            hc_dim,
-            streams,
-            eps,
-        )
-        .map_err(norm)?;
+        let ([gated], [conv]) =
+            self.s.phase.views([self.s.qkvz.at(r * w.qkvz)], [self.s.hc_gate.at(r * w.hc)]);
+        k::rms_norm_rows(stream, gated, p.norm_conv.view(), conv, n, hc_dim, streams, eps)
+            .map_err(norm)?;
         // Rows for the proper prefixes of a speculative batch only.
-        let saved = if speculative {
-            n.saturating_sub(1) as usize
-        } else {
-            0
-        };
+        let saved = if speculative { n.saturating_sub(1) as usize } else { 0 };
         let mut snapshots: Vec<DeviceSliceMut<'_, f32>> = rows[..saved]
             .iter_mut()
             .map(|row| {
@@ -151,10 +123,8 @@ impl Pass<'_> {
         // Each checkpoint's history, before the convolution advances it.
         for checkpoint in &mut self.checkpoints {
             let tokens = checkpoint.tokens;
-            let destination = checkpoint
-                .storage
-                .ple_mut()
-                .ok_or("checkpoint storage without PLE history")?;
+            let destination =
+                checkpoint.storage.ple_mut().ok_or("checkpoint storage without PLE history")?;
             k::history_prefix(
                 stream,
                 self.s.phase.slice(self.s.hc_gate.at(r * w.hc)),
@@ -188,10 +158,7 @@ impl Pass<'_> {
         k::ple_inject(
             stream,
             at_mut(&mut self.s.res, r * w.hc).range(0..count),
-            self.s
-                .phase
-                .slice(self.s.qkvz.at(r * w.qkvz))
-                .range(0..count),
+            self.s.phase.slice(self.s.qkvz.at(r * w.qkvz)).range(0..count),
             at(&self.s.xn, r * w.hc).range(0..count),
             count,
         )
@@ -242,11 +209,7 @@ impl Pass<'_> {
     pub fn wait_ple(&mut self) -> Result<()> {
         let pending = std::mem::replace(self.ple_pending, false);
         let ngram = self.ngram.ok_or("n-gram table is not open")?;
-        let ple = self
-            .host
-            .ple
-            .as_mut()
-            .ok_or("n-gram rows without a PLE layer")?;
+        let ple = self.host.ple.as_mut().ok_or("n-gram rows without a PLE layer")?;
         let prefetch = &mut *self.prefetch;
         let ok = if pending && std::mem::take(&mut prefetch.claimed) {
             // Prefetched rows: still in the table, or complete beside it.
@@ -273,11 +236,7 @@ impl Pass<'_> {
     pub fn upload_ple(&mut self, n: u32) -> Result<()> {
         let count = n as usize * self.w.ple;
         let at = self.row * self.w.ple;
-        let ple = self
-            .host
-            .ple
-            .as_mut()
-            .ok_or("n-gram rows without a PLE layer")?;
+        let ple = self.host.ple.as_mut().ok_or("n-gram rows without a PLE layer")?;
         self.ctx
             .stream
             .upload_async_front(ple, count, self.s.ple_emb.slice_mut(at..at + count))

@@ -423,9 +423,7 @@ fn validate_tool_schema(
         }
     };
     let preserve_root = grammar.is_some()
-        && ["const", "enum", "anyOf", "$ref"]
-            .iter()
-            .any(|key| schema.contains(key));
+        && ["const", "enum", "anyOf", "$ref"].iter().any(|key| schema.contains(key));
     let open = additional.is_some_and(|additional| additional.as_bool(false));
     // Both routes take the same untyped decision: a JSON-only neighbour must
     // not turn a best-effort tool into an empty-arguments grammar.
@@ -434,12 +432,7 @@ fn validate_tool_schema(
         && !preserve_root
         && !compiler::closed_properties(schema, best_effort)
         && (best_effort || open);
-    Ok(ToolSchemaValidation {
-        normalized,
-        grammar,
-        best_effort,
-        open_untyped,
-    })
+    Ok(ToolSchemaValidation { normalized, grammar, best_effort, open_untyped })
 }
 
 /// A compiled byte grammar (`JsonConstraint`).
@@ -585,11 +578,7 @@ impl JsonConstraint {
             dump(schema)?,
             strict,
             syntax.tagged.clone(),
-            if syntax.tagged.is_some() {
-                ValueSyntax::default()
-            } else {
-                syntax.values.clone()
-            },
+            if syntax.tagged.is_some() { ValueSyntax::default() } else { syntax.values.clone() },
         );
         if key.0.len() > MAX_SCHEMA_BYTES {
             return Err(SchemaError::invalid("maximum schema size is 2 MiB"));
@@ -701,11 +690,7 @@ impl JsonConstraint {
         static CACHE: Mutex<BTreeMap<Key, Arc<JsonConstraint>>> = Mutex::new(BTreeMap::new());
         let key: Key = (
             syntax.tagged.clone(),
-            if syntax.tagged.is_some() {
-                ValueSyntax::default()
-            } else {
-                syntax.values.clone()
-            },
+            if syntax.tagged.is_some() { ValueSyntax::default() } else { syntax.values.clone() },
         );
         if let Some(found) = lock(&CACHE).get(&key) {
             return Ok(found.clone());
@@ -716,10 +701,7 @@ impl JsonConstraint {
                 .with_values(&syntax.values)?
                 .compile(true, false)?,
         };
-        Ok(lock(&CACHE)
-            .entry(key)
-            .or_insert_with(|| Arc::new(grammar))
-            .clone())
+        Ok(lock(&CACHE).entry(key).or_insert_with(|| Arc::new(grammar)).clone())
     }
 
     /// Compiles `schema` (`Compile`); `strict` requires every property.
@@ -778,9 +760,7 @@ impl JsonConstraint {
             OnceLock::new();
         OBJECT
             .get_or_init(|| {
-                Ok(Arc::new(
-                    Compiler::new(&Value::Null, false, false)?.compile(true, false)?,
-                ))
+                Ok(Arc::new(Compiler::new(&Value::Null, false, false)?.compile(true, false)?))
             })
             .clone()
     }
@@ -835,10 +815,8 @@ impl JsonConstraint {
             };
             let explicit = lexeme(&mut grammar, ReasoningEnd::Explicit);
             let tool = lexeme(&mut grammar, ReasoningEnd::Tool);
-            let mut roots: Rule = vec![
-                vec![explicit, answer.root],
-                vec![tool, answer.reasoning_tool_root],
-            ];
+            let mut roots: Rule =
+                vec![vec![explicit, answer.root], vec![tool, answer.reasoning_tool_root]];
             if grammar.automatic_tools {
                 roots.push(Vec::new());
                 roots.push(vec![lexeme(&mut grammar, ReasoningEnd::Unfinished)]);
@@ -848,9 +826,7 @@ impl JsonConstraint {
         } else {
             let end = end.as_bytes();
             let base = grammar.rules.len() as u32;
-            grammar
-                .rules
-                .resize(grammar.rules.len() + end.len(), Vec::new());
+            grammar.rules.resize(grammar.rules.len() + end.len(), Vec::new());
             for prefix in 0..end.len() {
                 // Optional calls must not turn a natural stop after the
                 // reasoning into a mandatory call; the request's output cap
@@ -866,11 +842,8 @@ impl JsonConstraint {
                     }
                     let terminal = TERMINAL | grammar.classes.len() as u32;
                     grammar.classes.push(transitions);
-                    let next = if matched == end.len() {
-                        answer.root
-                    } else {
-                        base + matched as u32
-                    };
+                    let next =
+                        if matched == end.len() { answer.root } else { base + matched as u32 };
                     grammar.rules[base as usize + prefix].push(vec![terminal, next]);
                 }
             }
@@ -922,9 +895,7 @@ impl JsonConstraint {
         syntax: &ToolSyntax,
     ) -> std::result::Result<Option<Arc<Self>>, SchemaError> {
         if syntax.open.is_empty() || syntax.close.is_empty() {
-            return Err(SchemaError::invalid(
-                "a tool syntax needs open and close literals",
-            ));
+            return Err(SchemaError::invalid("a tool syntax needs open and close literals"));
         }
         Self::cached_tools(answer, tools, required, parallel, Some(syntax))
     }
@@ -944,10 +915,7 @@ impl JsonConstraint {
         static CACHE: Mutex<BTreeMap<Key, Entry>> = Mutex::new(BTreeMap::new());
         let key: Key = (
             answer.as_ref().map_or(0, address),
-            tools
-                .iter()
-                .map(|(name, grammar)| (name.clone(), address(grammar)))
-                .collect(),
+            tools.iter().map(|(name, grammar)| (name.clone(), address(grammar))).collect(),
             required,
             parallel,
             syntax.cloned(),
@@ -1003,11 +971,7 @@ impl JsonConstraint {
         // canonical call marker. The small prefix automaton is carried by the
         // request grammar, across tokens, speculative rollback and sampler
         // copies.
-        let prose = if plain_answer {
-            grammar.tool_text(marker, Some(calls))?
-        } else {
-            u32::MAX
-        };
+        let prose = if plain_answer { grammar.tool_text(marker, Some(calls))? } else { u32::MAX };
         // As in llama.cpp's DeepSeek V4 and Qwen3-Coder parsers, calls end
         // the output: parallel calls share one DeepSeek block, Qwen calls may
         // follow each other, and no text may follow them.
@@ -1078,18 +1042,12 @@ impl JsonConstraint {
                             format!("{}{name}{}", syntax.repeat_prefix, syntax.repeat_suffix)
                         };
                     (
-                        format!(
-                            "{}{name}{}{repeated}",
-                            syntax.name_prefix, syntax.name_suffix
-                        ),
+                        format!("{}{name}{}{repeated}", syntax.name_prefix, syntax.name_suffix),
                         format!("{name}{}{repeated}", syntax.name_suffix),
                     )
                 }
                 None => (
-                    format!(
-                        "{{\"name\":{},\"arguments\":",
-                        dump(&Value::from(name.as_str()))?
-                    ),
+                    format!("{{\"name\":{},\"arguments\":", dump(&Value::from(name.as_str()))?),
                     name.clone(),
                 ),
             };
@@ -1179,9 +1137,7 @@ impl JsonConstraint {
             || !fits(self.lexemes.len(), lexemes)
             || !fits(self.argument_sets.len(), argument_sets)
         {
-            return Err(SchemaError::invalid(
-                "combined tool grammar exceeds its resource budget",
-            ));
+            return Err(SchemaError::invalid("combined tool grammar exceeds its resource budget"));
         }
         Ok(())
     }
@@ -1218,9 +1174,7 @@ impl JsonConstraint {
     fn tool_literal(&mut self, text: &[u8]) -> std::result::Result<u32, SchemaError> {
         self.check_capacity(1, 0, 0, 0)?;
         let id = self.rules.len() as u32;
-        self.rules.push(vec![
-            text.iter().map(|&b| TERMINAL | u32::from(b)).collect(),
-        ]);
+        self.rules.push(vec![text.iter().map(|&b| TERMINAL | u32::from(b)).collect()]);
         Ok(id)
     }
 
@@ -1233,8 +1187,7 @@ impl JsonConstraint {
     ) -> std::result::Result<u32, SchemaError> {
         self.check_capacity(marker.len(), marker.len() * 256, 0, 0)?;
         let base = self.rules.len() as u32;
-        self.rules
-            .resize(self.rules.len() + marker.len(), Vec::new());
+        self.rules.resize(self.rules.len() + marker.len(), Vec::new());
         for prefix in 0..marker.len() {
             self.rules[base as usize + prefix].push(Vec::new());
             for (matched, transitions) in prefix_transitions(marker, prefix).into_iter().enumerate()
@@ -1495,11 +1448,7 @@ struct CachedState {
 
 impl CachedState {
     fn new(grammar: &JsonConstraint, state: State) -> Self {
-        Self {
-            uncacheable: grammar.uncacheable(&state),
-            state,
-            next: Box::new([u32::MAX; 256]),
-        }
+        Self { uncacheable: grammar.uncacheable(&state), state, next: Box::new([u32::MAX; 256]) }
     }
 }
 
@@ -1531,9 +1480,7 @@ impl ConstraintVocabulary {
             }
             if !piece.stop && !piece.text.is_empty() {
                 if piece.text.len() > 4096 {
-                    return Err(Error::invalid(
-                        "constraint vocabulary token exceeds 4096 bytes",
-                    ));
+                    return Err(Error::invalid("constraint vocabulary token exceeds 4096 bytes"));
                 }
                 max_token_bytes = max_token_bytes.max(piece.text.len());
                 let mut node = 0usize;
@@ -1546,9 +1493,7 @@ impl ConstraintVocabulary {
                     }
                     edges.push((child as u32, byte));
                     if child >= 4_000_000 {
-                        return Err(Error::invalid(
-                            "constraint token trie exceeds its node limit",
-                        ));
+                        return Err(Error::invalid("constraint token trie exceeds its node limit"));
                     }
                     nodes.push(Node::default());
                     node = child;
@@ -1557,12 +1502,7 @@ impl ConstraintVocabulary {
             }
             pieces.push(piece);
         }
-        Ok(Self {
-            trie: Trie::new(nodes),
-            pieces,
-            max_token_bytes,
-            reasoning_boundary_tokens,
-        })
+        Ok(Self { trie: Trie::new(nodes), pieces, max_token_bytes, reasoning_boundary_tokens })
     }
 
     pub fn len(&self) -> usize {
@@ -1608,10 +1548,7 @@ impl ConstraintVocabulary {
             .iter()
             .map(|piece| {
                 !piece.text.is_empty()
-                    && piece
-                        .text
-                        .iter()
-                        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+                    && piece.text.iter().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
             })
             .collect()
     }
@@ -1829,10 +1766,7 @@ pub struct TokenBitmask {
 
 impl TokenBitmask {
     fn new(mask: &[bool]) -> Self {
-        let mut bits = Self {
-            words: vec![0; mask.len().div_ceil(32)],
-            restricts: false,
-        };
+        let mut bits = Self { words: vec![0; mask.len().div_ceil(32)], restricts: false };
         for (token, &allowed) in mask.iter().enumerate() {
             if allowed {
                 bits.words[token / 32] |= 1 << (token % 32);
@@ -1919,12 +1853,7 @@ impl TokenConstraint {
             .start()
             .map(|start| grammar.canonical_mask_state(&start, vocabulary.max_token_bytes))
             .unwrap_or_default();
-        Self {
-            grammar,
-            vocabulary,
-            masks: Mutex::new(MaskCache::default()),
-            initial,
-        }
+        Self { grammar, vocabulary, masks: Mutex::new(MaskCache::default()), initial }
     }
 
     pub fn grammar(&self) -> &Arc<JsonConstraint> {
@@ -1944,26 +1873,19 @@ impl TokenConstraint {
     /// The packed mask of `state` if its mask is cached already, without
     /// building one (`LookupCachedBitmask`).
     pub fn lookup_cached_bitmask(&self, state: &State) -> Option<Arc<TokenBitmask>> {
-        let canonical = self
-            .grammar
-            .canonical_mask_state(state, self.vocabulary.max_token_bytes);
+        let canonical = self.grammar.canonical_mask_state(state, self.vocabulary.max_token_bytes);
         lock(&self.masks).touch(&canonical).map(|entry| entry.bits)
     }
 
     /// The cached masks of `state`, built on a miss (`LookupOrBuild`).
     fn lookup_or_build(&self, state: &State) -> Result<MaskEntry> {
-        let canonical = self
-            .grammar
-            .canonical_mask_state(state, self.vocabulary.max_token_bytes);
+        let canonical = self.grammar.canonical_mask_state(state, self.vocabulary.max_token_bytes);
         if let Some(found) = lock(&self.masks).touch(&canonical) {
             return Ok(found);
         }
         let bytes = self.vocabulary.allowed(&self.grammar, &canonical)?;
         let bits = Arc::new(TokenBitmask::new(&bytes));
-        let entry = MaskEntry {
-            bytes: Arc::new(bytes),
-            bits,
-        };
+        let entry = MaskEntry { bytes: Arc::new(bytes), bits };
         let mut masks = lock(&self.masks);
         if let Some(found) = masks.touch(&canonical) {
             return Ok(found);

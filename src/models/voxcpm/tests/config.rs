@@ -109,14 +109,8 @@ fn defaults_and_errors() {
         .is_err(),
         "noise blocks are rejected"
     );
-    let other_heads = parse_config(&replace(
-        MODEL_CONFIG,
-        "\"kv_channels\": 128",
-        "\"kv_channels\": 64",
-    ))
-    .unwrap();
-    assert!(
-        is_supported(&other_heads).is_err(),
-        "head sizes other than 128 are unsupported"
-    );
+    let other_heads =
+        parse_config(&replace(MODEL_CONFIG, "\"kv_channels\": 128", "\"kv_channels\": 64"))
+            .unwrap();
+    assert!(is_supported(&other_heads).is_err(), "head sizes other than 128 are unsupported");
 }

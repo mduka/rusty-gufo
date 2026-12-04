@@ -86,10 +86,7 @@ pub struct TranscriptionError {
 
 impl From<String> for TranscriptionError {
     fn from(message: String) -> Self {
-        Self {
-            message,
-            invalid_audio: false,
-        }
+        Self { message, invalid_audio: false }
     }
 }
 
@@ -175,11 +172,7 @@ fn reflect_index(mut index: i64, length: i64) -> i64 {
         return 0;
     }
     while index < 0 || index >= length {
-        index = if index < 0 {
-            -index
-        } else {
-            2 * length - index - 2
-        };
+        index = if index < 0 { -index } else { 2 * length - index - 2 };
     }
     index
 }
@@ -219,11 +212,8 @@ pub fn resample_mono_16k(audio: &AudioBuffer) -> Result<Vec<f32>, String> {
         let center = position.floor() as i64;
         let fraction = position - center as f64;
         let phase_taps = phases.entry(fraction.to_bits()).or_insert_with(|| {
-            let mut phase = ResamplerPhase {
-                weights: Vec::new(),
-                offsets: Vec::new(),
-                normalization: 0.0,
-            };
+            let mut phase =
+                ResamplerPhase { weights: Vec::new(), offsets: Vec::new(), normalization: 0.0 };
             for tap in (-RESAMPLER_RADIUS + 1)..=RESAMPLER_RADIUS {
                 let distance = position - (center + tap) as f64;
                 let window_position = distance.abs() / RESAMPLER_RADIUS as f64;
@@ -231,11 +221,7 @@ pub fn resample_mono_16k(audio: &AudioBuffer) -> Result<Vec<f32>, String> {
                     continue;
                 }
                 let angle = std::f64::consts::PI * cutoff * distance;
-                let sinc = if angle == 0.0 {
-                    1.0
-                } else {
-                    angle.sin() / angle
-                };
+                let sinc = if angle == 0.0 { 1.0 } else { angle.sin() / angle };
                 let window = 0.5 + 0.5 * (std::f64::consts::PI * window_position).cos();
                 let weight = cutoff * sinc * window;
                 phase.offsets.push(tap);
@@ -264,17 +250,10 @@ mod tests {
 
     #[test]
     fn resampling_keeps_16k_and_converts_24k() {
-        let same = AudioBuffer {
-            sample_rate: 16_000,
-            channels: 2,
-            samples: vec![1.0, 0.0, 0.5, 0.5],
-        };
+        let same =
+            AudioBuffer { sample_rate: 16_000, channels: 2, samples: vec![1.0, 0.0, 0.5, 0.5] };
         assert_eq!(resample_mono_16k(&same).expect("resample"), [0.5, 0.5]);
-        let constant = AudioBuffer {
-            sample_rate: 24_000,
-            channels: 1,
-            samples: vec![0.25; 2400],
-        };
+        let constant = AudioBuffer { sample_rate: 24_000, channels: 1, samples: vec![0.25; 2400] };
         let output = resample_mono_16k(&constant).expect("resample");
         assert_eq!(output.len(), 1600);
         assert!(output.iter().all(|&s| (s - 0.25).abs() < 1e-6));

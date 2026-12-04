@@ -68,14 +68,9 @@ fn check_decode_grouping(m: usize, k: usize) {
     let mut dx = stream.alloc::<f32>(x.len()).unwrap();
     stream.upload(&x, dx.as_mut_slice()).unwrap();
     let mut q = stream.alloc::<u8>(k::q8_1_bytes(tokens, k)).unwrap();
-    let quantized = k::mmq_quantize_q8_1(
-        &stream,
-        dx.as_slice(),
-        q.as_mut_slice(),
-        tokens as u32,
-        k as u32,
-    )
-    .unwrap();
+    let quantized =
+        k::mmq_quantize_q8_1(&stream, dx.as_slice(), q.as_mut_slice(), tokens as u32, k as u32)
+            .unwrap();
     assert_eq!(quantized, gufo_hip::Launch::Launched);
     let weights = || QuantSlice::new(w.as_slice(), GgmlType::Q8_0);
     let row = |t: usize| k::q8_1_bytes(t, k);
@@ -120,14 +115,9 @@ fn check_decode_grouping(m: usize, k: usize) {
         let mut host = vec![0f32; n * m + 4];
         stream.download(batch.as_slice(), &mut host).unwrap();
         let expected = &single[(tokens - n) * m..];
-        let first = host[..n * m]
-            .iter()
-            .zip(expected)
-            .position(|(a, b)| a.to_bits() != b.to_bits());
-        assert!(
-            first.is_none(),
-            "Q8 dense grouping differs: M={m} K={k} N={n} at {first:?}"
-        );
+        let first =
+            host[..n * m].iter().zip(expected).position(|(a, b)| a.to_bits() != b.to_bits());
+        assert!(first.is_none(), "Q8 dense grouping differs: M={m} K={k} N={n} at {first:?}");
         assert!(
             host[n * m..].iter().all(|v| v.to_bits() == GUARD),
             "Q8 batch projection overwrote its guard: M={m} K={k} N={n}"
@@ -162,19 +152,10 @@ fn check_expand_q8_0(m: usize, k: usize, seed: u32) {
     stream.upload(&host_w, w.as_mut_slice()).unwrap();
     let mut out = stream.alloc::<f32>(count + 64).unwrap();
     stream.fill_bytes(out.as_mut_slice(), 0x7F).unwrap();
-    k::expand_q8_0(
-        &stream,
-        w.slice(0..count / 32 * 34),
-        out.slice_mut(0..count),
-        count,
-    )
-    .unwrap();
+    k::expand_q8_0(&stream, w.slice(0..count / 32 * 34), out.slice_mut(0..count), count).unwrap();
     let mut back = vec![0f32; count + 64];
     stream.download(out.as_slice(), &mut back).unwrap();
-    for (block, values) in host_w[..count / 32 * 34]
-        .chunks(34)
-        .zip(back[..count].chunks(32))
-    {
+    for (block, values) in host_w[..count / 32 * 34].chunks(34).zip(back[..count].chunks(32)) {
         let bits = u16::from_le_bytes([block[0], block[1]]);
         let e = i32::from((bits >> 10) & 0x1f) - 15;
         let scale = (1.0 + f32::from(bits & 0x3ff) / 1024.0) * 2f32.powi(e);
@@ -221,14 +202,8 @@ fn check_w8a8_pass_widths(m: usize, k: usize, wide: usize, seed: u32) {
     let tiled_bytes = |rows: usize| rows.div_ceil(128) * 8 * (k / 32) * 576;
     let mut tiled = stream.alloc::<u8>(tiled_bytes(wide)).unwrap();
     let mut out = stream.alloc::<f32>(wide * m).unwrap();
-    k::quantize_q8_tiled(
-        &stream,
-        input.as_slice(),
-        tiled.slice_mut(0..tiled_bytes(wide)),
-        wide,
-        k,
-    )
-    .unwrap();
+    k::quantize_q8_tiled(&stream, input.as_slice(), tiled.slice_mut(0..tiled_bytes(wide)), wide, k)
+        .unwrap();
     let launched = k::w8a8_gemm(
         &stream,
         w(),
@@ -239,28 +214,12 @@ fn check_w8a8_pass_widths(m: usize, k: usize, wide: usize, seed: u32) {
         k,
     )
     .unwrap();
-    assert_eq!(
-        launched,
-        gufo_hip::Launch::Launched,
-        "W8A8 wide pass rejected"
-    );
+    assert_eq!(launched, gufo_hip::Launch::Launched, "W8A8 wide pass rejected");
     let mut reference = vec![0f32; wide * m];
     stream.download(out.as_slice(), &mut reference).unwrap();
-    let launched = k::dense_f16_gemm(
-        &stream,
-        w(),
-        half.as_slice(),
-        out.as_mut_slice(),
-        wide,
-        m,
-        k,
-    )
-    .unwrap();
-    assert_eq!(
-        launched,
-        gufo_hip::Launch::Launched,
-        "F16 wide pass rejected"
-    );
+    let launched =
+        k::dense_f16_gemm(&stream, w(), half.as_slice(), out.as_mut_slice(), wide, m, k).unwrap();
+    assert_eq!(launched, gufo_hip::Launch::Launched, "F16 wide pass rejected");
     let mut reference_f16 = vec![0f32; wide * m];
     stream.download(out.as_slice(), &mut reference_f16).unwrap();
     // Rows ending each 4,096-row launch group and starting the next, too.
@@ -270,11 +229,7 @@ fn check_w8a8_pass_widths(m: usize, k: usize, wide: usize, seed: u32) {
     for f16 in [false, true] {
         let expected = if f16 { &reference_f16 } else { &reference };
         // F16 short passes keep the wide pass's tile plan (from 1,024 rows).
-        let widths: &[usize] = if f16 {
-            &[1031, 4096]
-        } else {
-            &[1, 7, 9, 95, 96, 1031, 4096]
-        };
+        let widths: &[usize] = if f16 { &[1031, 4096] } else { &[1, 7, 9, 95, 96, 1031, 4096] };
         for &rows in widths.iter().filter(|&&rows| rows <= wide) {
             for first in [0, (wide - rows) / 2, across.min(wide - rows), wide - rows] {
                 let launched = if f16 {
@@ -310,9 +265,7 @@ fn check_w8a8_pass_widths(m: usize, k: usize, wide: usize, seed: u32) {
                 };
                 assert_eq!(launched, gufo_hip::Launch::Launched, "short pass rejected");
                 let mut actual = vec![0f32; rows * m];
-                stream
-                    .download(out.slice(0..rows * m), &mut actual)
-                    .unwrap();
+                stream.download(out.slice(0..rows * m), &mut actual).unwrap();
                 let differ = (0..rows)
                     .filter(|&r| {
                         actual[r * m..(r + 1) * m]

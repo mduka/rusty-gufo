@@ -131,10 +131,8 @@ fn check(format: GgmlType, tokens: &[usize]) {
             expected.iter().all(|v| v.is_finite()) && expected.iter().any(|&v| v != 0.0),
             "{format:?} n {n}"
         );
-        let first = host[..count]
-            .iter()
-            .zip(&expected)
-            .position(|(a, b)| a.to_bits() != b.to_bits());
+        let first =
+            host[..count].iter().zip(&expected).position(|(a, b)| a.to_bits() != b.to_bits());
         assert_eq!(first, None, "{format:?} n {n}: the outputs differ");
         assert!(
             host[count..].iter().all(|v| v.to_bits() == GUARD),
@@ -195,10 +193,7 @@ fn batch_rows_equal_their_single_row_projection() {
         stream.upload(&x, dx.as_mut_slice()).unwrap();
         let host_ids = batch_ids(n, 1000 + n as u32);
         let mut ids = stream
-            .alloc_indices_with(
-                host_ids.len(),
-                IndexSpec::below(EXPERTS as u32).signed().padded(),
-            )
+            .alloc_indices_with(host_ids.len(), IndexSpec::below(EXPERTS as u32).signed().padded())
             .unwrap();
         stream.upload_indices(&host_ids, &mut ids).unwrap();
         let count = n * USED * M;
@@ -278,9 +273,7 @@ fn batch_rows_equal_their_single_row_projection() {
         let mut expected = vec![0f32; count];
         stream.download(alone.as_slice(), &mut expected).unwrap();
         let mut reused = vec![0f32; count];
-        stream
-            .download(prequantized.as_slice(), &mut reused)
-            .unwrap();
+        stream.download(prequantized.as_slice(), &mut reused).unwrap();
         assert!(
             expected.iter().all(|v| v.is_finite()) && expected.iter().any(|&v| v != 0.0),
             "n {n}"
@@ -292,23 +285,14 @@ fn batch_rows_equal_their_single_row_projection() {
                     .iter()
                     .zip(&expected[at..at + M])
                     .position(|(a, b)| a.to_bits() != b.to_bits());
-                assert_eq!(
-                    first, None,
-                    "n {n} row {t} slot {s} (expert {id}): batch vs alone"
-                );
+                assert_eq!(first, None, "n {n} row {t} slot {s} (expert {id}): batch vs alone");
                 let first = reused[at..at + M]
                     .iter()
                     .zip(&expected[at..at + M])
                     .position(|(a, b)| a.to_bits() != b.to_bits());
-                assert_eq!(
-                    first, None,
-                    "n {n} row {t} slot {s} (expert {id}): prequantized"
-                );
+                assert_eq!(first, None, "n {n} row {t} slot {s} (expert {id}): prequantized");
                 if id == u32::MAX {
-                    assert!(
-                        expected[at..at + M].iter().all(|&v| v == 0.0),
-                        "n {n} padding"
-                    );
+                    assert!(expected[at..at + M].iter().all(|&v| v == 0.0), "n {n} padding");
                 }
             }
         }

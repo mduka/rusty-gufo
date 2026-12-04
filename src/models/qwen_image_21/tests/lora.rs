@@ -22,20 +22,11 @@ struct Tensor {
 }
 
 fn tensor(name: &str, shape: &[usize]) -> Tensor {
-    Tensor {
-        name: name.to_owned(),
-        shape: shape.to_vec(),
-        dtype: "BF16",
-        fill: 0.25,
-    }
+    Tensor { name: name.to_owned(), shape: shape.to_vec(), dtype: "BF16", fill: 0.25 }
 }
 
 fn typed(name: &str, shape: &[usize], dtype: &'static str, fill: f32) -> Tensor {
-    Tensor {
-        dtype,
-        fill,
-        ..tensor(name, shape)
-    }
+    Tensor { dtype, fill, ..tensor(name, shape) }
 }
 
 fn value(tensor: &Tensor, i: usize) -> f32 {
@@ -48,11 +39,7 @@ fn from_half(bits: u16) -> f32 {
     let mantissa = f64::from(bits & 0x3ff);
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     if exponent == 0x1f {
-        return if mantissa != 0.0 {
-            f32::NAN
-        } else {
-            (sign * f64::INFINITY) as f32
-        };
+        return if mantissa != 0.0 { f32::NAN } else { (sign * f64::INFINITY) as f32 };
     }
     let magnitude = if exponent != 0 {
         (1024.0 + mantissa) * 2f64.powi(exponent - 25)
@@ -130,11 +117,7 @@ impl Directory {
             );
         }
         header.push('}');
-        let size = if header_size != 0 {
-            header_size
-        } else {
-            header.len() as u64
-        };
+        let size = if header_size != 0 { header_size } else { header.len() as u64 };
         let mut out = size.to_le_bytes().to_vec();
         out.extend_from_slice(header.as_bytes());
         out.extend_from_slice(&payload[..payload.len() - trim]);
@@ -209,10 +192,7 @@ fn pair_typed(
     input: usize,
     dtype: &'static str,
 ) -> Vec<Tensor> {
-    pair(module, down, up, rank, out, input)
-        .into_iter()
-        .map(|t| Tensor { dtype, ..t })
-        .collect()
+    pair(module, down, up, rank, out, input).into_iter().map(|t| Tensor { dtype, ..t }).collect()
 }
 
 fn join(parts: &[Vec<Tensor>]) -> Vec<Tensor> {
@@ -268,14 +248,7 @@ fn layouts_prefixes_and_scales() {
     ] {
         let adapter = load(&dir.write(
             "peft.safetensors",
-            &pair(
-                &format!("{prefix}{Q}"),
-                ".lora_A.weight",
-                ".lora_B.weight",
-                2,
-                8,
-                8,
-            ),
+            &pair(&format!("{prefix}{Q}"), ".lora_A.weight", ".lora_B.weight", 2, 8, 8),
         ));
         assert_eq!(adapter.format(), "peft");
         assert_eq!(adapter.patches().len(), 1);
@@ -295,39 +268,23 @@ fn layouts_prefixes_and_scales() {
 
     // Other layouts, one per file.
     for (down, up, format) in [
-        (
-            ".lora_A.default.weight",
-            ".lora_B.default.weight",
-            "peft-default",
-        ),
+        (".lora_A.default.weight", ".lora_B.default.weight", "peft-default"),
         (".lora_A", ".lora_B", "peft-bare"),
         (".lora_down", ".lora_up", "down-up-bare"),
         (".lora.down.weight", ".lora.up.weight", "diffusers-legacy"),
         (".lora_down.weight", ".lora_up.weight", "down-up"),
     ] {
-        let adapter = load(&dir.write(
-            "layout.safetensors",
-            &pair_typed(Q, down, up, 3, 8, 8, "F32"),
-        ));
+        let adapter =
+            load(&dir.write("layout.safetensors", &pair_typed(Q, down, up, 3, 8, 8, "F32")));
         assert_eq!(adapter.format(), format);
         assert_eq!(adapter.patches().len(), 1);
         assert_eq!(adapter.patches()[0].rank, 3);
-        assert_eq!(
-            adapter.patches()[0].down.as_ref().unwrap().dtype,
-            Dtype::F32
-        );
+        assert_eq!(adapter.patches()[0].down.as_ref().unwrap().dtype, Dtype::F32);
     }
 
     // Dotted lora_down/up + alpha (BF16 and F32 scalars).
     let mut tensors = join(&[
-        pair(
-            &format!("diffusion_model.{Q}"),
-            ".lora_down.weight",
-            ".lora_up.weight",
-            4,
-            8,
-            8,
-        ),
+        pair(&format!("diffusion_model.{Q}"), ".lora_down.weight", ".lora_up.weight", 4, 8, 8),
         pair(
             "diffusion_model.transformer_blocks.1.attn.to_k",
             ".lora_down.weight",
@@ -337,27 +294,13 @@ fn layouts_prefixes_and_scales() {
             8,
         ),
     ]);
-    tensors.push(typed(
-        &format!("diffusion_model.{Q}.alpha"),
-        &[],
-        "BF16",
-        -2.0,
-    ));
-    tensors.push(typed(
-        "diffusion_model.transformer_blocks.1.attn.to_k.alpha",
-        &[1],
-        "F32",
-        -1.0,
-    ));
+    tensors.push(typed(&format!("diffusion_model.{Q}.alpha"), &[], "BF16", -2.0));
+    tensors.push(typed("diffusion_model.transformer_blocks.1.attn.to_k.alpha", &[1], "F32", -1.0));
     let adapter = load(&dir.write("alpha.safetensors", &tensors));
     assert_eq!(adapter.format(), "down-up+alpha");
     assert_eq!(find(&adapter, Q_TARGET).scale, 6.0 / 4.0);
     assert_eq!(
-        find(
-            &adapter,
-            "transformer.transformer_blocks.1.attn.to_k.weight"
-        )
-        .scale,
+        find(&adapter, "transformer.transformer_blocks.1.attn.to_k.weight").scale,
         3.0 / 2.0
     );
     assert_eq!((adapter.min_rank(), adapter.max_rank()), (2, 4));
@@ -392,38 +335,21 @@ fn kohya_fused_gate_up_and_global_modules() {
             6,
         ),
     ]);
-    tensors.push(typed(
-        "lora_unet_transformer_blocks_1_img_mlp_gate_up.alpha",
-        &[],
-        "F32",
-        -1.0,
-    ));
+    tensors.push(typed("lora_unet_transformer_blocks_1_img_mlp_gate_up.alpha", &[], "F32", -1.0));
     let adapter = load(&dir.write("kohya.safetensors", &tensors));
     assert_eq!(adapter.format(), "kohya+alpha+gate_up");
     assert_eq!(adapter.patches().len(), 4);
-    let out = find(
-        &adapter,
-        "transformer.transformer_blocks.0.attn.to_out.0.weight",
-    );
+    let out = find(&adapter, "transformer.transformer_blocks.0.attn.to_out.0.weight");
     assert_eq!((out.rank, out.scale), (2, 1.0));
-    let gate = find(
-        &adapter,
-        "transformer.transformer_blocks.1.img_mlp.gate_layer.weight",
-    );
-    let proj = find(
-        &adapter,
-        "transformer.transformer_blocks.1.img_mlp.proj.weight",
-    );
+    let gate = find(&adapter, "transformer.transformer_blocks.1.img_mlp.gate_layer.weight");
+    let proj = find(&adapter, "transformer.transformer_blocks.1.img_mlp.proj.weight");
     assert_eq!((gate.rows, gate.cols, gate.first_row), (12, 8, 0));
     assert_eq!((proj.rows, proj.cols, proj.first_row), (12, 8, 12));
     assert_eq!((gate.scale, proj.scale), (1.5, 1.5));
     let (gate_up, proj_up) = (gate.up.as_ref().unwrap(), proj.up.as_ref().unwrap());
     assert!(gate_up.same_data(proj_up));
     assert_eq!(gate_up.shape, [24, 2]);
-    let time = find(
-        &adapter,
-        "transformer.time_text_embed.timestep_embedder.linear_1.weight",
-    );
+    let time = find(&adapter, "transformer.time_text_embed.timestep_embedder.linear_1.weight");
     assert_eq!((time.rows, time.cols), (8, 6));
 }
 
@@ -451,19 +377,9 @@ fn diffs_dora_and_metadata() {
             "F16",
         ),
     ]);
-    tensors.push(typed(
-        "diffusion_model.modulation.1.alpha",
-        &[],
-        "F16",
-        -1.0,
-    ));
+    tensors.push(typed("diffusion_model.modulation.1.alpha", &[], "F16", -1.0));
     tensors.push(typed("diffusion_model.img_in.diff", &[8, 4], "F16", 0.25));
-    tensors.push(typed(
-        "diffusion_model.transformer_blocks.0.attn.norm_q.diff",
-        &[4],
-        "F16",
-        0.25,
-    ));
+    tensors.push(typed("diffusion_model.transformer_blocks.0.attn.norm_q.diff", &[4], "F16", 0.25));
     tensors.push(tensor("diffusion_model.txt_in.text_norm.diff", &[8]));
     let adapter = load(&dir.write("diff.safetensors", &tensors));
     assert_eq!(adapter.format(), "down-up+alpha+diff");
@@ -473,10 +389,7 @@ fn diffs_dora_and_metadata() {
     let img = find(&adapter, "transformer.img_in.weight");
     assert!(img.rank == 0 && img.diff.is_some() && img.down.is_none());
     assert_eq!((img.rows, img.cols, img.scale), (8, 4, 1.0));
-    let norm = find(
-        &adapter,
-        "transformer.transformer_blocks.0.attn.norm_q.weight",
-    );
+    let norm = find(&adapter, "transformer.transformer_blocks.0.attn.norm_q.weight");
     assert_eq!((norm.rows, norm.cols), (4, 1));
     let diff = norm.diff.as_ref().unwrap();
     assert_eq!(diff.shape.len(), 1);
@@ -487,30 +400,14 @@ fn diffs_dora_and_metadata() {
     // DoRA [out,1], including gate_up.
     let mut tensors = join(&[
         pair(Q, ".lora_A.weight", ".lora_B.weight", 2, 8, 8),
-        pair(
-            "transformer_blocks.0.img_mlp.gate_up",
-            ".lora_A.weight",
-            ".lora_B.weight",
-            2,
-            24,
-            8,
-        ),
+        pair("transformer_blocks.0.img_mlp.gate_up", ".lora_A.weight", ".lora_B.weight", 2, 24, 8),
     ]);
     tensors.push(tensor(&format!("{Q}.dora_scale"), &[8, 1]));
-    tensors.push(tensor(
-        "transformer_blocks.0.img_mlp.gate_up.dora_scale",
-        &[24],
-    ));
+    tensors.push(tensor("transformer_blocks.0.img_mlp.gate_up.dora_scale", &[24]));
     let adapter = load(&dir.write("dora.safetensors", &tensors));
     assert_eq!(adapter.format(), "peft+dora+gate_up");
-    assert_eq!(
-        find(&adapter, Q_TARGET).magnitude.as_ref().unwrap().shape,
-        [8, 1]
-    );
-    let proj = find(
-        &adapter,
-        "transformer.transformer_blocks.0.img_mlp.proj.weight",
-    );
+    assert_eq!(find(&adapter, Q_TARGET).magnitude.as_ref().unwrap().shape, [8, 1]);
+    let proj = find(&adapter, "transformer.transformer_blocks.0.img_mlp.proj.weight");
     assert!(proj.magnitude.is_some() && proj.first_row == 12);
 
     // diffusers metadata alpha, and rslora.
@@ -555,18 +452,12 @@ fn rejections_name_the_offending_key() {
     // A file shorter than the header length prefix maps but is rejected.
     let short = dir.0.join("short.safetensors");
     std::fs::write(&short, b"abcd").unwrap();
-    rejects(
-        &short,
-        "invalid safetensors file: shorter than the 8-byte header length",
-    );
+    rejects(&short, "invalid safetensors file: shorter than the 8-byte header length");
 
     let q = pair(Q, ".lora_A.weight", ".lora_B.weight", 2, 8, 8);
     let file = |tensors: &[Tensor]| dir.write("r.safetensors", tensors);
     let with_q = |extra: Vec<Tensor>| file(&join(&[q.clone(), extra]));
-    rejects(
-        &with_q(vec![tensor("lora_unet_x.lokr_w1", &[2, 2])]),
-        "lora_unet_x.lokr_w1: LyCORIS",
-    );
+    rejects(&with_q(vec![tensor("lora_unet_x.lokr_w1", &[2, 2])]), "lora_unet_x.lokr_w1: LyCORIS");
     rejects(
         &file(&pair(
             "lora_te1_text_model_encoder_layers_0_mlp_fc1",
@@ -579,14 +470,7 @@ fn rejections_name_the_offending_key() {
         "lora_te1_text_model_encoder_layers_0_mlp_fc1.lora_down.weight: text-encoder",
     );
     rejects(
-        &file(&pair(
-            "transformer_blocks.2.attn.to_q",
-            ".lora_A.weight",
-            ".lora_B.weight",
-            2,
-            8,
-            8,
-        )),
+        &file(&pair("transformer_blocks.2.attn.to_q", ".lora_A.weight", ".lora_B.weight", 2, 8, 8)),
         "transformer_blocks.2.attn.to_q.lora_A.weight: block 2 does not exist",
     );
     rejects(
@@ -601,14 +485,7 @@ fn rejections_name_the_offending_key() {
         "block 59 does not exist",
     );
     rejects(
-        &file(&pair(
-            "transformer_blocks.0.img_mod.1",
-            ".lora_A.weight",
-            ".lora_B.weight",
-            2,
-            8,
-            8,
-        )),
+        &file(&pair("transformer_blocks.0.img_mod.1", ".lora_A.weight", ".lora_B.weight", 2, 8, 8)),
         "img_mod.1.lora_A.weight: not a Qwen-Image-2.1 transformer module",
     );
     rejects(
@@ -623,10 +500,7 @@ fn rejections_name_the_offending_key() {
         "double_blocks.0.img_attn.qkv.lora_A.weight: not a Qwen-Image-2.1",
     );
     rejects(
-        &with_q(vec![tensor(
-            "transformer_blocks.0.attn.norm_q.weight",
-            &[4],
-        )]),
+        &with_q(vec![tensor("transformer_blocks.0.attn.norm_q.weight", &[4])]),
         "transformer_blocks.0.attn.norm_q.weight: unsupported adapter tensor (full replacement",
     );
     rejects(
@@ -668,12 +542,7 @@ fn rejections_name_the_offending_key() {
         "to_q.dora_scale: input-axis dora_scale is unsupported",
     );
     rejects(
-        &with_q(vec![typed(
-            "transformer_blocks.0.attn.to_k.diff",
-            &[8, 8],
-            "F32",
-            f32::NAN,
-        )]),
+        &with_q(vec![typed("transformer_blocks.0.attn.to_k.diff", &[8, 8], "F32", f32::NAN)]),
         "to_k.diff: non-finite value",
     );
     rejects(
@@ -689,16 +558,10 @@ fn rejections_name_the_offending_key() {
     );
     // The reader accepts a tensor without elements; an adapter rejects it.
     rejects(
-        &with_q(vec![tensor(
-            "transformer_blocks.0.attn.to_k.lora_A.weight",
-            &[0, 8],
-        )]),
+        &with_q(vec![tensor("transformer_blocks.0.attn.to_k.lora_A.weight", &[0, 8])]),
         "to_k.lora_A.weight: tensor has no elements",
     );
-    rejects(
-        &dir.write_with("r.safetensors", &q, "", 2, 0),
-        "data_offsets end past the payload",
-    );
+    rejects(&dir.write_with("r.safetensors", &q, "", 2, 0), "data_offsets end past the payload");
     rejects(
         &dir.write_with("r.safetensors", &q, "", 0, 1 << 40),
         "invalid safetensors header: length is above 32 MiB",
@@ -716,14 +579,7 @@ fn rejections_name_the_offending_key() {
          needs 2x rows)",
     );
     rejects(
-        &with_q(pair(
-            &format!("transformer.{Q}"),
-            ".lora_A",
-            ".lora_B",
-            2,
-            8,
-            8,
-        )),
+        &with_q(pair(&format!("transformer.{Q}"), ".lora_A", ".lora_B", 2, 8, 8)),
         "transformer.transformer_blocks.0.attn.to_q.lora_A: duplicate adapter tensor",
     );
     rejects(
@@ -736,14 +592,7 @@ fn rejections_name_the_offending_key() {
                 24,
                 8,
             ),
-            pair(
-                "transformer_blocks.0.img_mlp.proj",
-                ".lora_A.weight",
-                ".lora_B.weight",
-                2,
-                12,
-                8,
-            ),
+            pair("transformer_blocks.0.img_mlp.proj", ".lora_A.weight", ".lora_B.weight", 2, 12, 8),
         ])),
         "img_mlp.proj.weight is patched by several modules",
     );
@@ -782,11 +631,7 @@ fn rejections_name_the_offending_key() {
 #[test]
 fn fused_base_schema() {
     let dir = Directory::new("fused");
-    let slice = |target: &str, base_row, rows| Slice {
-        target: target.to_owned(),
-        base_row,
-        rows,
-    };
+    let slice = |target: &str, base_row, rows| Slice { target: target.to_owned(), base_row, rows };
     let schema = |modules: BTreeMap<String, Vec<Slice>>| Schema {
         base: Box::new(|name: &str| match name {
             "blocks.0.attn.qkv_proj.weight" => vec![24, 8],
@@ -812,45 +657,22 @@ fn fused_base_schema() {
     );
     modules.insert(
         "blocks.0.ff.net.0.proj".to_owned(),
-        vec![
-            slice("blocks.0.mlp.fc1.weight", 8, 8),
-            slice("blocks.0.mlp.fc1.weight", 0, 8),
-        ],
+        vec![slice("blocks.0.mlp.fc1.weight", 8, 8), slice("blocks.0.mlp.fc1.weight", 0, 8)],
     );
     let mut tensors = join(&[
-        pair(
-            "diffusion_model.blocks.0.attn.to_k",
-            ".lora_A.weight",
-            ".lora_B.weight",
-            2,
-            8,
-            8,
-        ),
-        pair(
-            "blocks.0.ff.net.0.proj",
-            ".lora_A.weight",
-            ".lora_B.weight",
-            2,
-            16,
-            8,
-        ),
+        pair("diffusion_model.blocks.0.attn.to_k", ".lora_A.weight", ".lora_B.weight", 2, 8, 8),
+        pair("blocks.0.ff.net.0.proj", ".lora_A.weight", ".lora_B.weight", 2, 16, 8),
     ]);
     tensors.push(tensor("blocks.0.attn.to_v.diff", &[8, 8]));
     tensors.push(tensor("blocks.0.ff.net.0.proj.dora_scale", &[16, 1]));
-    let adapter = Adapter::load(
-        &dir.write("fused.safetensors", &tensors),
-        &schema(modules.clone()),
-    )
-    .unwrap();
+    let adapter =
+        Adapter::load(&dir.write("fused.safetensors", &tensors), &schema(modules.clone())).unwrap();
     assert_eq!(adapter.format(), "peft+diff+dora+proj");
     let p = adapter.patches();
     assert_eq!(p.len(), 4);
     // Sorted by target, then base row.
     assert_eq!(p[0].target, "blocks.0.attn.qkv_proj.weight");
-    assert_eq!(
-        (p[0].base_row, p[0].rows, p[0].first_row, p[0].rank),
-        (8, 8, 0, 2)
-    );
+    assert_eq!((p[0].base_row, p[0].rows, p[0].first_row, p[0].rank), (8, 8, 0, 2));
     assert!(p[1].base_row == 16 && p[1].diff.is_some() && p[1].first_row == 0);
     assert_eq!(p[2].target, "blocks.0.mlp.fc1.weight");
     assert!(p[2].base_row == 0 && p[2].first_row == 8 && p[2].magnitude.is_some());
@@ -858,11 +680,7 @@ fn fused_base_schema() {
 
     let rejects = |path: PathBuf, modules: BTreeMap<String, Vec<Slice>>, expected: &str| {
         let error = Adapter::load(&path, &schema(modules)).unwrap_err();
-        assert!(
-            error.message().contains(expected),
-            "{} (expected {expected})",
-            error.message()
-        );
+        assert!(error.message().contains(expected), "{} (expected {expected})", error.message());
     };
     let mut overlap = modules.clone();
     overlap.insert(

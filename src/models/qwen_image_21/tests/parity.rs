@@ -24,10 +24,7 @@ use gufo_qwen_image_21::{Model, Observer};
 use sha2::{Digest, Sha256};
 
 fn hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -48,16 +45,9 @@ impl Observer for Recorder {
     fn write(&mut self, name: &str, values: &[f32], rows: usize, cols: usize) {
         // As tests/reference/cpp_reference.cpp names them: `vision.output~2` for the
         // second reference image.
-        let occurrence = 1 + self
-            .tensors
-            .iter()
-            .filter(|t| t.0.split('~').next() == Some(name))
-            .count();
-        let name = if occurrence == 1 {
-            name.to_owned()
-        } else {
-            format!("{name}~{occurrence}")
-        };
+        let occurrence =
+            1 + self.tensors.iter().filter(|t| t.0.split('~').next() == Some(name)).count();
+        let name = if occurrence == 1 { name.to_owned() } else { format!("{name}~{occurrence}") };
         self.tensors.push((name, rows, cols, values.to_vec()));
     }
 }
@@ -70,13 +60,8 @@ struct Outcome {
 }
 
 fn run_rust(model: &Model, case: &common::Case) -> (Outcome, Recorder) {
-    let mut recorder = Recorder {
-        all: case.all,
-        tensors: Vec::new(),
-    };
-    let generation = model
-        .generate(&case.request, None, Some(&mut recorder))
-        .unwrap();
+    let mut recorder = Recorder { all: case.all, tensors: Vec::new() };
+    let generation = model.generate(&case.request, None, Some(&mut recorder)).unwrap();
     let outcome = Outcome {
         tensors: recorder
             .tensors
@@ -90,11 +75,9 @@ fn run_rust(model: &Model, case: &common::Case) -> (Outcome, Recorder) {
 }
 
 fn cpp_dumps() -> PathBuf {
-    std::env::var_os("QWEN_IMAGE_CPP_DUMPS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/image-ref/cpp")
-        })
+    std::env::var_os("QWEN_IMAGE_CPP_DUMPS").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/image-ref/cpp")
+    })
 }
 
 #[test]
@@ -138,11 +121,8 @@ fn record_cpp_fixture() {
     let fixture = Value::object()
         .with("tokens", Value::from(tokens))
         .with("generations", Value::from(generations));
-    std::fs::write(
-        common::fixture("qwen-image-parity.json"),
-        fixture.dump().unwrap() + "\n",
-    )
-    .unwrap();
+    std::fs::write(common::fixture("qwen-image-parity.json"), fixture.dump().unwrap() + "\n")
+        .unwrap();
 }
 
 #[test]
@@ -155,16 +135,8 @@ fn every_case_matches_the_cpp_engine() {
     let expected_tokens = fixture.find("tokens").unwrap().items();
     assert_eq!(texts.len(), expected_tokens.len());
     for (text, expected) in texts.iter().zip(expected_tokens) {
-        let ids: Vec<f64> = model
-            .tokenize(text.str())
-            .iter()
-            .map(|&id| f64::from(id))
-            .collect();
-        let want: Vec<f64> = expected
-            .items()
-            .iter()
-            .map(|id| id.as_double(-1.0))
-            .collect();
+        let ids: Vec<f64> = model.tokenize(text.str()).iter().map(|&id| f64::from(id)).collect();
+        let want: Vec<f64> = expected.items().iter().map(|id| id.as_double(-1.0)).collect();
         assert_eq!(ids, want, "tokens of {:?}", text.str());
     }
     let expected = fixture.find("generations").unwrap().items();
@@ -175,10 +147,8 @@ fn every_case_matches_the_cpp_engine() {
         assert_eq!(outcome.size, (case.request.width, case.request.height));
         let want_tensors = want.find("tensors").unwrap().items();
         let names: Vec<String> = outcome.tensors.iter().map(|t| t.0.clone()).collect();
-        let want_names: Vec<String> = want_tensors
-            .iter()
-            .map(|t| t.items()[0].str().to_owned())
-            .collect();
+        let want_names: Vec<String> =
+            want_tensors.iter().map(|t| t.items()[0].str().to_owned()).collect();
         assert_eq!(names, want_names, "observed tensors of {}", case.name);
         for (got, want) in outcome.tensors.iter().zip(want_tensors) {
             let w = want.items();
@@ -218,11 +188,8 @@ fn compare_with_cpp_dumps() {
                 .iter()
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
-            let differing = values
-                .iter()
-                .zip(&reference)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
+            let differing =
+                values.iter().zip(&reference).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
             if differing > 0 && reported < 8 {
                 let max = values
                     .iter()
@@ -246,10 +213,6 @@ fn compare_with_cpp_dumps() {
         }
         let image = std::fs::read(directory.join("image.rgba")).unwrap();
         let same = outcome.image == hex(&image);
-        eprintln!(
-            "{}: image {}",
-            case.name,
-            if same { "identical" } else { "differs" }
-        );
+        eprintln!("{}: image {}", case.name, if same { "identical" } else { "differs" });
     }
 }

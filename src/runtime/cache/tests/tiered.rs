@@ -68,12 +68,9 @@ impl Tiered {
             .expect("temporary directory");
         let adapter = Arc::new(FakeAdapter::new(4));
         let slot = adapter.create_slot(guard()).expect("slot");
-        let history = ExecutionHistory::cold(
-            &ledger,
-            adapter.components(),
-            adapter.compatibility_identity(),
-        )
-        .expect("history");
+        let history =
+            ExecutionHistory::cold(&ledger, adapter.components(), adapter.compatibility_identity())
+                .expect("history");
         let mut digest = [0; 32];
         digest[0] = 42;
         let disk =
@@ -85,11 +82,7 @@ impl Tiered {
             StreamedStore::new(&ledger, disk.clone(), 16, allocate(), lease()).expect("streams"),
         );
         index
-            .register(
-                adapter.compatibility_identity(),
-                adapter.components(),
-                Some(digest),
-            )
+            .register(adapter.compatibility_identity(), adapter.components(), Some(digest))
             .expect("register");
         Self {
             streams,
@@ -123,9 +116,7 @@ impl Tiered {
     fn append(&mut self, target: usize, draft: usize) {
         let base = self.tokens.len() as Token + 7;
         let suffix: Vec<Token> = (base..base + target as Token).collect();
-        self.adapter
-            .append(&mut self.slot, &suffix, &suffix[..draft])
-            .expect("append");
+        self.adapter.append(&mut self.slot, &suffix, &suffix[..draft]).expect("append");
         self.tokens.extend_from_slice(&suffix);
         self.drafts.extend_from_slice(&suffix[..draft]);
     }
@@ -200,12 +191,7 @@ impl Tiered {
                        first: Rows,
                        end: Rows| {
             let bytes = if payload.borrowed_from().is_none() {
-                payload
-                    .owner()
-                    .expect("owner")
-                    .expect("committed")
-                    .to_vec()
-                    .expect("host bytes")
+                payload.owner().expect("owner").expect("committed").to_vec().expect("host bytes")
             } else {
                 let source = borrowed_source.expect("borrowed source slot");
                 let pin = payload.pin_rows(&StopToken::none()).expect("pin");
@@ -217,11 +203,8 @@ impl Tiered {
                 assert!(completion.succeeded_after_wait());
                 copy.to_vec().expect("host bytes")
             };
-            let payload = DiskPayload {
-                file,
-                bytes: bytes.len() as u64,
-                checksum: disk_checksum(&bytes, 0),
-            };
+            let payload =
+                DiskPayload { file, bytes: bytes.len() as u64, checksum: disk_checksum(&bytes, 0) };
             owned.push((private_file, file, bytes));
             payload
         };
@@ -282,21 +265,14 @@ impl Tiered {
             catalog.track(checkpoint.id(), &mut index).expect("track");
             return catalog.find(checkpoint.id()).expect("tracked description");
         }
-        self.disk
-            .describe(checkpoint.id())
-            .expect("describe")
-            .expect("description")
+        self.disk.describe(checkpoint.id()).expect("describe").expect("description")
     }
 
     fn resident(&self) -> Vec<ComponentAvailability> {
         self.adapter
             .components()
             .iter()
-            .map(|d| ComponentAvailability {
-                id: d.id,
-                resident: true,
-                durable: false,
-            })
+            .map(|d| ComponentAvailability { id: d.id, resident: true, durable: false })
             .collect()
     }
 
@@ -305,10 +281,7 @@ impl Tiered {
     }
 
     fn chunk_path(&self, file: DiskFileId) -> PathBuf {
-        self.directory
-            .path()
-            .join("v2/chunks")
-            .join(disk_file_name(file))
+        self.directory.path().join("v2/chunks").join(disk_file_name(file))
     }
 
     fn restore(&self, id: CheckpointId, destination: &mut FakeSlot) -> bool {
@@ -328,10 +301,7 @@ impl Tiered {
     }
 
     fn open(&self, id: CheckpointId) -> bool {
-        self.disk
-            .open_snapshot(id)
-            .expect("open snapshot")
-            .is_some()
+        self.disk.open_snapshot(id).expect("open snapshot").is_some()
     }
 }
 
@@ -355,9 +325,7 @@ fn capture_checkpoint(
         .capture(
             &request,
             &mut |r: &PayloadRequest| {
-                let pool = ledger
-                    .reserve(ResourceCategory::BackingFree, r.bytes)?
-                    .convert()?;
+                let pool = ledger.reserve(ResourceCategory::BackingFree, r.bytes)?.convert()?;
                 let mut assigned = pool.reserve_backing(r.category)?;
                 let bytes = HostMemory::region(r.bytes);
                 let mut completion = if r.category == ResourceCategory::PrivateState {
@@ -398,8 +366,7 @@ fn component_bytes(f: &Tiered, slot: &FakeSlot) -> Vec<Vec<u8>> {
             let mut completion = if d.kind == ComponentKind::PrivateState {
                 f.adapter.capture_private(slot, d.id, &buffer, &mut stream)
             } else {
-                f.adapter
-                    .copy_rows_out(slot, d.id, 0, rows, &buffer, &mut stream)
+                f.adapter.copy_rows_out(slot, d.id, 0, rows, &buffer, &mut stream)
             }
             .expect("capture");
             assert!(completion.succeeded_after_wait());
@@ -414,17 +381,13 @@ fn deeper_disk_and_ram_eviction() {
     f.append(3, 0);
     let short = f.capture();
     let resident = f.resident();
-    f.index()
-        .insert_checkpoint(short, resident, 0)
-        .expect("insert");
+    f.index().insert_checkpoint(short, resident, 0).expect("insert");
     f.append(37, 36);
     let deep = f.capture();
     let id = deep.id();
     let durable = f.publish(&deep, true, None);
-    let durable_entry = f
-        .index()
-        .insert_durable(&f.compatibility(), durable.clone(), 0)
-        .expect("insert durable");
+    let durable_entry =
+        f.index().insert_durable(&f.compatibility(), durable.clone(), 0).expect("insert durable");
     {
         let index = f.index();
         let lookup = index.lookup(&f.query()).expect("lookup");
@@ -450,10 +413,7 @@ fn deeper_disk_and_ram_eviction() {
             let lookup = retention.index().lookup(&f.query()).expect("lookup");
             lookup.selected.as_ref().expect("selected").entry
         };
-        retention
-            .index_mut()
-            .attach_durable(entry, durable.clone())
-            .expect("attach");
+        retention.index_mut().attach_durable(entry, durable.clone()).expect("attach");
     }
     let weak = Arc::downgrade(&deep);
     drop(deep);
@@ -464,37 +424,18 @@ fn deeper_disk_and_ram_eviction() {
         let selected = lookup.selected.as_ref().expect("selected");
         assert!(selected.boundary == 40 && selected.checkpoint.is_none());
         assert!(same(&selected.durable, &durable));
-        assert!(
-            retention
-                .index()
-                .has_checkpoint(&f.query(), 40)
-                .expect("query")
-        );
+        assert!(retention.index().has_checkpoint(&f.query(), 40).expect("query"));
     }
     let mut destination = f.adapter.create_slot(guard()).expect("slot");
     assert!(f.restore(id, &mut destination));
-    assert_eq!(
-        f.adapter.positions(&destination),
-        f.adapter.positions(&f.slot)
-    );
-    assert_eq!(
-        f.adapter.recurrent_hash(&destination),
-        f.adapter.recurrent_hash(&f.slot)
-    );
-    assert_eq!(
-        component_bytes(&f, &destination),
-        component_bytes(&f, &f.slot)
-    );
+    assert_eq!(f.adapter.positions(&destination), f.adapter.positions(&f.slot));
+    assert_eq!(f.adapter.recurrent_hash(&destination), f.adapter.recurrent_hash(&f.slot));
+    assert_eq!(component_bytes(&f, &destination), component_bytes(&f, &f.slot));
     let next = [88, 91];
-    f.adapter
-        .append(&mut destination, &next, &next)
-        .expect("append");
+    f.adapter.append(&mut destination, &next, &next).expect("append");
     let adapter = f.adapter.clone();
     adapter.append(&mut f.slot, &next, &next).expect("append");
-    assert_eq!(
-        f.adapter.recurrent_hash(&destination),
-        f.adapter.recurrent_hash(&f.slot)
-    );
+    assert_eq!(f.adapter.recurrent_hash(&destination), f.adapter.recurrent_hash(&f.slot));
 }
 
 #[test]
@@ -503,25 +444,16 @@ fn corruption_invalidates_all_dependents() {
     f.append(3, 0);
     let short = f.capture();
     let resident = f.resident();
-    f.index()
-        .insert_checkpoint(short.clone(), resident.clone(), 0)
-        .expect("insert");
+    f.index().insert_checkpoint(short.clone(), resident.clone(), 0).expect("insert");
     f.append(37, 36);
     let middle = f.capture();
     let first = f.publish(&middle, true, None);
-    f.index()
-        .insert_durable(&f.compatibility(), first.clone(), 0)
-        .expect("insert");
+    f.index().insert_durable(&f.compatibility(), first.clone(), 0).expect("insert");
     f.append(8, 8);
     let deep = f.capture();
     let second = f.publish(&deep, true, None);
-    let second_entry = f
-        .index()
-        .insert_checkpoint(deep.clone(), resident, 0)
-        .expect("insert");
-    f.index()
-        .attach_durable(second_entry, second.clone())
-        .expect("attach");
+    let second_entry = f.index().insert_checkpoint(deep.clone(), resident, 0).expect("insert");
+    f.index().attach_durable(second_entry, second.clone()).expect("attach");
     let chunk = first.manifest().components[0].chunks[0];
     assert_eq!(chunk, second.manifest().components[0].chunks[0]);
     let path = f.chunk_path(chunk.file);
@@ -547,12 +479,7 @@ fn corruption_invalidates_all_dependents() {
                 let query = PrefixQuery::new(compatibility.clone(), &tokens, Vec::new());
                 let lookup = lock(&index).lookup(&query).expect("lookup");
                 let selected = lookup.selected.as_ref().expect("selected");
-                assert!(
-                    selected
-                        .checkpoint
-                        .as_ref()
-                        .is_some_and(|c| Arc::ptr_eq(c, &short))
-                );
+                assert!(selected.checkpoint.as_ref().is_some_and(|c| Arc::ptr_eq(c, &short)));
             }),
             Some(&mut |private_file, file| {
                 lock(&catalog).invalidate(private_file, file, &mut lock(&index));
@@ -582,11 +509,7 @@ fn evict_one(f: &Tiered) -> bool {
 
 /// The checkpoint one eviction retired.
 fn evicted(f: &Tiered) -> CheckpointId {
-    eviction(f)
-        .expect("an eviction")
-        .description
-        .manifest()
-        .checkpoint
+    eviction(f).expect("an eviction").description.manifest().checkpoint
 }
 
 #[test]
@@ -595,15 +518,11 @@ fn global_lru_and_shared_files() {
     f.append(8, 4);
     let first = f.capture();
     let a = f.publish(&first, true, None);
-    f.index()
-        .insert_durable(&f.compatibility(), a.clone(), 0)
-        .expect("insert");
+    f.index().insert_durable(&f.compatibility(), a.clone(), 0).expect("insert");
     f.append(8, 8);
     let second = f.capture();
     let b = f.publish(&second, true, None);
-    f.index()
-        .insert_durable(&f.compatibility(), b.clone(), 0)
-        .expect("insert");
+    f.index().insert_durable(&f.compatibility(), b.clone(), 0).expect("insert");
     let shared = a.manifest().components[0].chunks[0];
     let path = f.chunk_path(shared.file);
     assert_eq!(shared, b.manifest().components[0].chunks[0]);
@@ -616,9 +535,7 @@ fn global_lru_and_shared_files() {
     // A retired ID can be republished, but its former description cannot
     // pin it.
     let replacement = f.publish(&second, true, None);
-    f.index()
-        .insert_durable(&f.compatibility(), replacement.clone(), 0)
-        .expect("insert");
+    f.index().insert_durable(&f.compatibility(), replacement.clone(), 0).expect("insert");
     assert!(replacement.epoch() != b.epoch() && !pinned(&b));
     f.catalog().touch(first.id()).expect("touch");
     assert!(evict_one(&f));
@@ -641,9 +558,7 @@ fn superseded_disk_turns_leave_before_another_conversation() {
     let mut f = Tiered::new();
     // An unrelated conversation is older than every active-run checkpoint.
     let idle_tokens = vec![99; 8];
-    f.adapter
-        .append(&mut f.slot, &idle_tokens, &idle_tokens)
-        .expect("append");
+    f.adapter.append(&mut f.slot, &idle_tokens, &idle_tokens).expect("append");
     let (_idle_history, idle) = f.capture_cold(&idle_tokens, CheckpointPurpose::Generated);
     f.publish(&idle, true, None);
     assert!(f.adapter.invalidate(&mut f.slot));
@@ -706,9 +621,7 @@ fn prompt_anchor_outlives_covered_and_leaf_generated_frontiers() {
 /// Appends `tokens` to the fixture slot, captures them as an independent
 /// conversation and leaves the slot fresh again.
 fn capture_cold_turn(f: &mut Tiered, tokens: &[Token]) -> (ExecutionHistory, Arc<Checkpoint>) {
-    f.adapter
-        .append(&mut f.slot, tokens, tokens)
-        .expect("append");
+    f.adapter.append(&mut f.slot, tokens, tokens).expect("append");
     let captured = f.capture_cold(tokens, CheckpointPurpose::Prompt);
     assert!(f.adapter.invalidate(&mut f.slot));
     captured
@@ -792,19 +705,9 @@ fn disk_use_history_survives_catalog_restart() {
     assert!(f.disk.last_use(first.id()) > f.disk.last_use(second.id()));
     let mut recovered =
         DiskCatalog::new(&f.ledger, f.disk.clone(), &mut f.index(), u64::MAX).expect("catalog");
-    assert!(
-        recovered
-            .evict_one(&mut f.index())
-            .expect("evict")
-            .is_some()
-    );
+    assert!(recovered.evict_one(&mut f.index()).expect("evict").is_some());
     assert!(f.open(first.id()) && !f.open(second.id()));
-    assert!(
-        recovered
-            .evict_one(&mut f.index())
-            .expect("evict")
-            .is_some()
-    );
+    assert!(recovered.evict_one(&mut f.index()).expect("evict").is_some());
     assert_eq!(f.disk.stats().managed_bytes, 0);
 }
 
@@ -834,20 +737,11 @@ fn disk_reuse_expires_after_a_byte_turnover_and_survives_restart() {
             catalog.track(second, &mut f.index()).expect("track");
             catalog.flush_uses();
             let history = f.disk.use_history(first);
-            assert!(
-                history
-                    .reused_at
-                    .is_some_and(|at| history.admitted_bytes > at)
-            );
+            assert!(history.reused_at.is_some_and(|at| history.admitted_bytes > at));
         }
         let mut recovered =
             DiskCatalog::new(&f.ledger, f.disk.clone(), &mut f.index(), turnover).expect("catalog");
-        assert!(
-            recovered
-                .evict_one(&mut f.index())
-                .expect("evict")
-                .is_some()
-        );
+        assert!(recovered.evict_one(&mut f.index()).expect("evict").is_some());
         // A recently reused conversation outlives newer untouched
         // admissions, but loses that protection after one budget of newly
         // admitted unique bytes.
@@ -916,41 +810,17 @@ fn record_pressure_drops_unused_frontier_before_retry() {
             checkpoint
         };
     f.append(8, 4);
-    admit(
-        &mut f,
-        CheckpointPurpose::Prompt,
-        RetentionPurpose::Continuation,
-        0,
-    );
+    admit(&mut f, CheckpointPurpose::Prompt, RetentionPurpose::Continuation, 0);
     f.append(4, 4);
-    let retry = admit(
-        &mut f,
-        CheckpointPurpose::Prompt,
-        RetentionPurpose::Retry,
-        8,
-    );
+    let retry = admit(&mut f, CheckpointPurpose::Prompt, RetentionPurpose::Retry, 8);
     f.append(4, 4);
-    admit(
-        &mut f,
-        CheckpointPurpose::Generated,
-        RetentionPurpose::Continuation,
-        8,
-    );
+    admit(&mut f, CheckpointPurpose::Generated, RetentionPurpose::Continuation, 8);
     f.append(4, 4);
-    admit(
-        &mut f,
-        CheckpointPurpose::Prompt,
-        RetentionPurpose::Retry,
-        8,
-    );
+    admit(&mut f, CheckpointPurpose::Prompt, RetentionPurpose::Retry, 8);
     assert_eq!(
         policy
             .index()
-            .cached_prefix_tokens(&PrefixQuery::new(
-                f.compatibility(),
-                retry.tokens(),
-                Vec::new()
-            ))
+            .cached_prefix_tokens(&PrefixQuery::new(f.compatibility(), retry.tokens(), Vec::new()))
             .expect("cached"),
         retry.boundary()
     );
@@ -983,9 +853,7 @@ fn durable_checkpoint_evicted_ahead_of_non_durable_under_pressure() {
     // An independent second conversation with distinct tokens.
     assert!(f.adapter.invalidate(&mut f.slot));
     let durable_tokens: Vec<Token> = (200..216).collect();
-    f.adapter
-        .append(&mut f.slot, &durable_tokens, &[])
-        .expect("append");
+    f.adapter.append(&mut f.slot, &durable_tokens, &[]).expect("append");
     let (_history, durable) = f.capture_cold(&durable_tokens, CheckpointPurpose::Prompt);
     assert!(retention.admit(
         &RetentionRequest::new(&durable_tokens, compatibility.clone(), Vec::new()),
@@ -993,10 +861,7 @@ fn durable_checkpoint_evicted_ahead_of_non_durable_under_pressure() {
     ));
     let durable_entry = lookup(&retention, &durable_tokens).entry;
     let description = f.publish(&durable, true, None);
-    retention
-        .index_mut()
-        .attach_durable(durable_entry, description.clone())
-        .expect("attach");
+    retention.index_mut().attach_durable(durable_entry, description.clone()).expect("attach");
     assert!(retention.index().is_durable(durable_entry));
     // Pure LRU would remove the older non-durable checkpoint first; the
     // pressure order gives up RAM copies with a durable copy first.
@@ -1020,13 +885,8 @@ fn mixed_sources_and_compatibility() {
     let checkpoint = f.capture();
     let description = f.publish(&checkpoint, true, None);
     let resident = f.resident();
-    let entry = f
-        .index()
-        .insert_checkpoint(checkpoint.clone(), resident, 0)
-        .expect("insert");
-    f.index()
-        .attach_durable(entry, description.clone())
-        .expect("attach");
+    let entry = f.index().insert_checkpoint(checkpoint.clone(), resident, 0).expect("insert");
+    f.index().attach_durable(entry, description.clone()).expect("attach");
     f.index()
         .set_availability(
             entry,
@@ -1043,47 +903,24 @@ fn mixed_sources_and_compatibility() {
         let selected = lookup.selected.as_ref().expect("selected");
         assert!(!selected.uses_disk(ComponentId(1)) && selected.uses_disk(ComponentId(2)));
         assert!(!selected.uses_disk(ComponentId(3)));
-        assert!(
-            selected
-                .checkpoint
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(c, &checkpoint))
-        );
+        assert!(selected.checkpoint.as_ref().is_some_and(|c| Arc::ptr_eq(c, &checkpoint)));
         assert!(same(&selected.durable, &description));
-        assert!(
-            f.index()
-                .has_checkpoint(&f.query(), checkpoint.boundary())
-                .expect("query")
-        );
+        assert!(f.index().has_checkpoint(&f.query(), checkpoint.boundary()).expect("query"));
         let resident = f.resident();
-        f.index()
-            .set_availability(entry, resident)
-            .expect("availability");
+        f.index().set_availability(entry, resident).expect("availability");
         // The retained source plan survives a later availability change.
         assert!(selected.uses_disk(ComponentId(2)));
     }
     let mut digest = f.digest;
     digest[1] = 1;
-    f.index()
-        .register(vec![99], f.adapter.components(), Some(digest))
-        .expect("register");
+    f.index().register(vec![99], f.adapter.components(), Some(digest)).expect("register");
     let rejected = f.index().insert_durable(&[99], description.clone(), 0);
-    assert!(
-        matches!(rejected, Err(Error::InvalidArgument(_))),
-        "{:?}",
-        rejected.err()
-    );
+    assert!(matches!(rejected, Err(Error::InvalidArgument(_))), "{:?}", rejected.err());
     let mut components = f.adapter.components().to_vec();
     components[1].layout_version += 1;
-    f.index()
-        .register(vec![98], &components, Some(f.digest))
-        .expect("register");
+    f.index().register(vec![98], &components, Some(f.digest)).expect("register");
     let rejected = f.index().insert_durable(&[98], description.clone(), 0);
-    assert!(
-        matches!(rejected, Err(Error::InvalidArgument(_))),
-        "{:?}",
-        rejected.err()
-    );
+    assert!(matches!(rejected, Err(Error::InvalidArgument(_))), "{:?}", rejected.err());
 }
 
 fn small_queue(
@@ -1104,14 +941,7 @@ fn write_without_sources(
     manifest: &DiskManifest,
 ) -> gufo_cache::Result<()> {
     let mut timing = TransferTiming::default();
-    f.streams.write(
-        file,
-        manifest,
-        &mut [],
-        &mut timing,
-        &StopToken::none(),
-        None,
-    )
+    f.streams.write(file, manifest, &mut [], &mut timing, &StopToken::none(), None)
 }
 
 fn reclaim_invalid(f: &Tiered) -> usize {
@@ -1127,19 +957,12 @@ fn publication_corruption_quarantines_immediately() {
         let checkpoint = f.capture();
         let description = f.publish(&checkpoint, true, None);
         let resident = f.resident();
-        let entry = f
-            .index()
-            .insert_checkpoint(checkpoint.clone(), resident, 0)
-            .expect("insert");
-        f.index()
-            .attach_durable(entry, description.clone())
-            .expect("attach");
+        let entry = f.index().insert_checkpoint(checkpoint.clone(), resident, 0).expect("insert");
+        f.index().attach_durable(entry, description.clone()).expect("attach");
         f.append(8, 8);
         let second = f.capture();
         let other = f.publish(&second, true, None);
-        f.index()
-            .insert_durable(&f.compatibility(), other.clone(), 0)
-            .expect("insert");
+        f.index().insert_durable(&f.compatibility(), other.clone(), 0).expect("insert");
         let mut manifest = description.manifest().clone();
         manifest.checkpoint = CheckpointId(999);
         manifest.components.truncate(1);
@@ -1147,18 +970,11 @@ fn publication_corruption_quarantines_immediately() {
         let mut conflicting = manifest.clone();
         conflicting.components[0].chunks[0].checksum ^= 1;
         let rejected = write_without_sources(&f, tiered_file(4, 999, 0), &conflicting);
-        assert!(
-            matches!(rejected, Err(Error::InvalidArgument(_))),
-            "{rejected:?}"
-        );
+        assert!(matches!(rejected, Err(Error::InvalidArgument(_))), "{rejected:?}");
         assert!(!description.quarantined());
         assert!(
             pinned(&description)
-                && f.index()
-                    .lookup(&f.query())
-                    .expect("lookup")
-                    .selected
-                    .is_some()
+                && f.index().lookup(&f.query()).expect("lookup").selected.is_some()
         );
         corrupt(&f.chunk_path(chunk.file), 0xff);
         if queued {
@@ -1182,13 +998,7 @@ fn publication_corruption_quarantines_immediately() {
         assert!(!pinned(&description) && !pinned(&other));
         assert!(!f.open(checkpoint.id()) && !f.open(second.id()));
         assert!(f.catalog().find(checkpoint.id()).is_none());
-        assert!(
-            f.index()
-                .lookup(&f.query())
-                .expect("lookup")
-                .selected
-                .is_none()
-        );
+        assert!(f.index().lookup(&f.query()).expect("lookup").selected.is_none());
         assert!(!f.index().has_checkpoint(&f.query(), 0).expect("query"));
         // No worker mutates the caller-serialized index or catalog; cleanup
         // reconciles retained descriptions after disk-layer invalidation.
@@ -1210,93 +1020,49 @@ fn republished_quarantine_cannot_rehabilitate_old_ram() {
         let checkpoint = f.capture();
         let old = f.publish(&checkpoint, true, None);
         let resident = f.resident();
-        let entry = f
-            .index()
-            .insert_checkpoint(checkpoint.clone(), resident, 0)
-            .expect("insert");
-        f.index()
-            .attach_durable(entry, old.clone())
-            .expect("attach");
+        let entry = f.index().insert_checkpoint(checkpoint.clone(), resident, 0).expect("insert");
+        f.index().attach_durable(entry, old.clone()).expect("attach");
         let mut manifest = old.manifest().clone();
         manifest.checkpoint = CheckpointId(999);
         manifest.components.truncate(1);
         let chunk = manifest.components[0].chunks[0];
         corrupt(&f.chunk_path(chunk.file), 0xff);
         let failed = write_without_sources(&f, tiered_file(4, 999, 0), &manifest);
-        assert!(
-            matches!(failed, Err(Error::DiskDependency { .. })),
-            "{failed:?}"
-        );
+        assert!(matches!(failed, Err(Error::DiskDependency { .. })), "{failed:?}");
         assert!(old.quarantined());
-        assert!(
-            f.index()
-                .lookup(&f.query())
-                .expect("lookup")
-                .selected
-                .is_none()
-        );
+        assert!(f.index().lookup(&f.query()).expect("lookup").selected.is_none());
         // Direct retirement or republication may precede reconciliation.
         // Tracking erases the poisoned RAM record before dropping its marker.
         if direct_removal {
             f.index().remove_durable(&old, false);
-            assert!(
-                f.index()
-                    .lookup(&f.query())
-                    .expect("lookup")
-                    .selected
-                    .is_none()
-            );
+            assert!(f.index().lookup(&f.query()).expect("lookup").selected.is_none());
         }
         assert!(f.disk.retire(checkpoint.id()).expect("retire"));
         let replacement = f.publish(&checkpoint, true, None);
         assert!(replacement.epoch() != old.epoch());
         assert!(!replacement.quarantined() && old.quarantined());
-        assert!(
-            f.index()
-                .lookup(&f.query())
-                .expect("lookup")
-                .selected
-                .is_none()
-        );
+        assert!(f.index().lookup(&f.query()).expect("lookup").selected.is_none());
         {
             let mut index = lock(&f.index);
             f.catalog().reconcile(&mut index);
         }
-        assert!(
-            f.index()
-                .lookup(&f.query())
-                .expect("lookup")
-                .selected
-                .is_none()
-        );
-        f.index()
-            .insert_durable(&f.compatibility(), replacement.clone(), 0)
-            .expect("insert");
+        assert!(f.index().lookup(&f.query()).expect("lookup").selected.is_none());
+        f.index().insert_durable(&f.compatibility(), replacement.clone(), 0).expect("insert");
         let lookup = f.index().lookup(&f.query()).expect("lookup");
-        assert!(same(
-            &lookup.selected.as_ref().expect("selected").durable,
-            &replacement
-        ));
+        assert!(same(&lookup.selected.as_ref().expect("selected").durable, &replacement));
     }
 }
 
 #[test]
 fn invalid_unused_ram_component_still_selects_mixed() {
     let mut f = Tiered::new();
-    let local = LeasedSlot::new(
-        &f.ledger,
-        f.adapter.clone(),
-        FakeStream::boxed(),
-        SlotId(55),
-        None,
-    )
-    .expect("slot");
+    let local =
+        LeasedSlot::new(&f.ledger, f.adapter.clone(), FakeStream::boxed(), SlotId(55), None)
+            .expect("slot");
     let mut lease = local.acquire(None, &StopToken::none()).expect("lease");
     f.tokens = vec![1, 2, 3, 4, 5, 6, 7, 8];
     f.drafts = vec![1, 2, 3, 4];
-    f.adapter
-        .append(lease.execution().expect("execution"), &f.tokens, &f.drafts)
-        .expect("append");
+    f.adapter.append(lease.execution().expect("execution"), &f.tokens, &f.drafts).expect("append");
     let tokens = f.tokens.clone();
     let request = CheckpointRequest {
         tokens: &tokens,
@@ -1312,9 +1078,7 @@ fn invalid_unused_ram_component_still_selects_mixed() {
             .capture(
                 &request,
                 &mut |r: &PayloadRequest| {
-                    let pool = ledger
-                        .reserve(ResourceCategory::BackingFree, r.bytes)?
-                        .convert()?;
+                    let pool = ledger.reserve(ResourceCategory::BackingFree, r.bytes)?.convert()?;
                     let mut assigned = pool.reserve_backing(r.category)?;
                     let bytes = HostMemory::region(r.bytes);
                     if r.component == TARGET {
@@ -1322,11 +1086,7 @@ fn invalid_unused_ram_component_still_selects_mixed() {
                             r.component,
                             r.first,
                             r.end,
-                            AssignedBacking {
-                                reservation: assigned,
-                                owner: bytes.clone(),
-                                bytes,
-                            },
+                            AssignedBacking { reservation: assigned, owner: bytes.clone(), bytes },
                             None,
                         )?;
                         return Payload::borrowed(rows);
@@ -1346,13 +1106,8 @@ fn invalid_unused_ram_component_still_selects_mixed() {
     };
     let description = f.publish(&checkpoint, true, Some(lease.slot().expect("slot")));
     let resident = f.resident();
-    let entry = f
-        .index()
-        .insert_checkpoint(checkpoint.clone(), resident, 0)
-        .expect("insert");
-    f.index()
-        .attach_durable(entry, description)
-        .expect("attach");
+    let entry = f.index().insert_checkpoint(checkpoint.clone(), resident, 0).expect("insert");
+    f.index().attach_durable(entry, description).expect("attach");
     f.index()
         .set_availability(
             entry,
@@ -1363,13 +1118,7 @@ fn invalid_unused_ram_component_still_selects_mixed() {
             ],
         )
         .expect("availability");
-    assert!(
-        f.index()
-            .lookup(&f.query())
-            .expect("lookup")
-            .selected
-            .is_some()
-    );
+    assert!(f.index().lookup(&f.query()).expect("lookup").selected.is_some());
     f.adapter.fail_next_transfer();
     lease.reset().expect("reset");
     assert!(!checkpoint.is_valid());
@@ -1413,9 +1162,7 @@ fn durable_availability_admission_order() {
             let compatibility = f.compatibility();
             let resident = f.resident();
             let entry = if attach {
-                f.index()
-                    .insert_checkpoint(checkpoint.clone(), resident, 0)
-                    .expect("insert")
+                f.index().insert_checkpoint(checkpoint.clone(), resident, 0).expect("insert")
             } else {
                 IndexEntryId::default()
             };
@@ -1425,9 +1172,7 @@ fn durable_availability_admission_order() {
             let result = if attach {
                 index.attach_durable(entry, description.clone())
             } else {
-                index
-                    .insert_durable(&compatibility, description.clone(), 0)
-                    .map(|_| ())
+                index.insert_durable(&compatibility, description.clone(), 0).map(|_| ())
             };
             f.ledger.clear_faults();
             assert!(result.as_ref().is_err_and(Error::is_alloc), "{result:?}");
@@ -1511,10 +1256,7 @@ fn eviction_does_not_wait_for_yielding_writer() {
         let (index, catalog) = (f.index.clone(), f.catalog.clone());
         within(Duration::from_secs(2), move || {
             let mut index = lock(&index);
-            lock(&catalog)
-                .evict_one(&mut index)
-                .expect("evict")
-                .is_some()
+            lock(&catalog).evict_one(&mut index).expect("evict").is_some()
         })
     };
     assert_eq!(eviction, Some(false));

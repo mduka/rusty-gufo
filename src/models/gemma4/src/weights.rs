@@ -20,10 +20,7 @@ pub struct GgufShard<'a> {
 impl<'a> GgufShard<'a> {
     /// Parses the header of a whole mapped file.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, String> {
-        Ok(Self {
-            gguf: Gguf::parse(bytes)?,
-            bytes,
-        })
+        Ok(Self { gguf: Gguf::parse(bytes)?, bytes })
     }
 }
 
@@ -32,10 +29,7 @@ pub fn find_tensor<'s, 'a>(
     shards: &'s [GgufShard<'a>],
     name: &str,
 ) -> Option<(u32, &'s Tensor<'a>)> {
-    shards
-        .iter()
-        .enumerate()
-        .find_map(|(i, shard)| shard.gguf.tensor(name).map(|t| (i as u32, t)))
+    shards.iter().enumerate().find_map(|(i, shard)| shard.gguf.tensor(name).map(|t| (i as u32, t)))
 }
 
 /// Storage geometry of the formats this runtime decodes, as (elements,
@@ -70,14 +64,8 @@ pub const PROJECTION: &[GgmlType] = &[
 ];
 /// Embedding rows are decoded one token at a time; the tied LM head also
 /// needs a GEMV, which every listed format has.
-pub const EMBEDDING: &[GgmlType] = &[
-    GgmlType::Bf16,
-    GgmlType::Q8_0,
-    GgmlType::Q4_0,
-    GgmlType::Q4K,
-    GgmlType::Q5K,
-    GgmlType::Q6K,
-];
+pub const EMBEDDING: &[GgmlType] =
+    &[GgmlType::Bf16, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K];
 const VECTOR: &[GgmlType] = &[GgmlType::F32];
 /// Routed expert formats with decode, verification and prefill kernels: the
 /// fused gate/up projection reduces over the hidden width, the down
@@ -184,12 +172,7 @@ impl TensorRef {
 
     /// The payload as F32 values (F32 tensors only).
     pub fn f32_values(&self, shards: &[GgufShard<'_>]) -> Vec<f32> {
-        self.bytes(shards)
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect()
+        self.bytes(shards).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
     }
 }
 
@@ -279,43 +262,20 @@ impl ModelWeights {
         let first = shards.first().ok_or("gemma4 GGUF has no shards")?;
         let config = Config::from_gguf(&first.gguf)?;
         let mut b = Binder::new(shards);
-        let mut w = ModelWeights {
-            config,
-            ..ModelWeights::default()
-        };
+        let mut w = ModelWeights { config, ..ModelWeights::default() };
         let vocab = vocab_rows(shards);
         if vocab == 0 || vocab > 0x7fff_ffff {
             return Err("token_embd.weight must be a [hidden, vocab] matrix".into());
         }
         let c = &w.config;
         w.vocab_size = vocab as u32;
-        w.token_embd = b.get(
-            "token_embd.weight",
-            u64::from(c.hidden_size),
-            vocab,
-            EMBEDDING,
-            true,
-            1,
-        );
-        w.output = b.get(
-            "output.weight",
-            u64::from(c.hidden_size),
-            vocab,
-            EMBEDDING,
-            false,
-            1,
-        );
+        w.token_embd =
+            b.get("token_embd.weight", u64::from(c.hidden_size), vocab, EMBEDDING, true, 1);
+        w.output = b.get("output.weight", u64::from(c.hidden_size), vocab, EMBEDDING, false, 1);
         if w.output.is_empty() {
             w.output = w.token_embd.clone();
         }
-        w.output_norm = b.get(
-            "output_norm.weight",
-            u64::from(c.hidden_size),
-            1,
-            VECTOR,
-            true,
-            1,
-        );
+        w.output_norm = b.get("output_norm.weight", u64::from(c.hidden_size), 1, VECTOR, true, 1);
         w.rope_factors = b.factors(c);
         let mut layers = Vec::with_capacity(c.num_layers as usize);
         for l in 0..c.num_layers {
@@ -355,9 +315,7 @@ pub struct DraftWeights {
 
 impl DraftWeights {
     pub fn bind(shards: &[GgufShard<'_>], target: &ModelWeights) -> Result<Self, String> {
-        let first = shards
-            .first()
-            .ok_or("gemma4-assistant GGUF has no shards")?;
+        let first = shards.first().ok_or("gemma4-assistant GGUF has no shards")?;
         let config = Config::draft_from_gguf(&first.gguf, &target.config)?;
         if vocab_rows(shards) != u64::from(target.vocab_size) {
             return Err("gemma4-assistant vocabulary differs from the target".into());
@@ -366,30 +324,12 @@ impl DraftWeights {
         let c = &config;
         let target_hidden = u64::from(c.target_hidden_size);
         let hidden = u64::from(c.hidden_size);
-        let pre_projection = b.get(
-            "nextn.pre_projection.weight",
-            2 * target_hidden,
-            hidden,
-            PROJECTION,
-            true,
-            1,
-        );
-        let post_projection = b.get(
-            "nextn.post_projection.weight",
-            hidden,
-            target_hidden,
-            PROJECTION,
-            true,
-            1,
-        );
-        let token_embd = b.get(
-            "token_embd.weight",
-            hidden,
-            u64::from(target.vocab_size),
-            EMBEDDING,
-            true,
-            1,
-        );
+        let pre_projection =
+            b.get("nextn.pre_projection.weight", 2 * target_hidden, hidden, PROJECTION, true, 1);
+        let post_projection =
+            b.get("nextn.post_projection.weight", hidden, target_hidden, PROJECTION, true, 1);
+        let token_embd =
+            b.get("token_embd.weight", hidden, u64::from(target.vocab_size), EMBEDDING, true, 1);
         let output_norm = b.get("output_norm.weight", hidden, 1, VECTOR, true, 1);
         let rope_factors = b.factors(c);
         let mut layers = Vec::with_capacity(c.num_layers as usize);
@@ -428,10 +368,7 @@ struct Binder<'s, 'a> {
 
 impl<'s, 'a> Binder<'s, 'a> {
     fn new(shards: &'s [GgufShard<'a>]) -> Self {
-        Self {
-            shards,
-            error: None,
-        }
+        Self { shards, error: None }
     }
 
     fn ok(&self) -> bool {
@@ -485,10 +422,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         }
         let (block, _) = format_of(info.ty);
         if !types.contains(&info.ty) || block == 0 || !cols.is_multiple_of(block) {
-            self.fail(format!(
-                "tensor {name} has unsupported format {}",
-                info.ty.name()
-            ));
+            self.fail(format!("tensor {name} has unsupported format {}", info.ty.name()));
             return TensorRef::default();
         }
         let t = TensorRef {
@@ -525,14 +459,7 @@ impl<'s, 'a> Binder<'s, 'a> {
     }
 
     fn factors(&mut self, c: &Config) -> RopeFactors {
-        let t = self.get(
-            "rope_freqs.weight",
-            u64::from(c.head_dim_global / 2),
-            1,
-            VECTOR,
-            true,
-            1,
-        );
+        let t = self.get("rope_freqs.weight", u64::from(c.head_dim_global / 2), 1, VECTOR, true, 1);
         if !self.ok() {
             return RopeFactors::default();
         }
@@ -551,10 +478,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         let p = format!("blk.{l}.");
         let hidden = u64::from(c.hidden_size);
         let head_dim = u64::from(c.head_dim(l));
-        let mut w = LayerWeights {
-            output_scale: 1.0,
-            ..LayerWeights::default()
-        };
+        let mut w = LayerWeights { output_scale: 1.0, ..LayerWeights::default() };
         w.attn_norm = self.get(&format!("{p}attn_norm.weight"), hidden, 1, VECTOR, true, 1);
         w.attn_q = self.get(
             &format!("{p}attn_q.weight"),
@@ -564,14 +488,7 @@ impl<'s, 'a> Binder<'s, 'a> {
             true,
             1,
         );
-        w.attn_q_norm = self.get(
-            &format!("{p}attn_q_norm.weight"),
-            head_dim,
-            1,
-            VECTOR,
-            true,
-            1,
-        );
+        w.attn_q_norm = self.get(&format!("{p}attn_q_norm.weight"), head_dim, 1, VECTOR, true, 1);
         if with_kv {
             w.attn_k = self.get(
                 &format!("{p}attn_k.weight"),
@@ -589,18 +506,10 @@ impl<'s, 'a> Binder<'s, 'a> {
                 false,
                 1,
             );
-            w.attn_k_norm = self.get(
-                &format!("{p}attn_k_norm.weight"),
-                head_dim,
-                1,
-                VECTOR,
-                true,
-                1,
-            );
+            w.attn_k_norm =
+                self.get(&format!("{p}attn_k_norm.weight"), head_dim, 1, VECTOR, true, 1);
         } else if self.has(&format!("{p}attn_k.weight")) || self.has(&format!("{p}attn_v.weight")) {
-            self.fail(format!(
-                "shared-KV draft layer {l} must not carry K/V projections"
-            ));
+            self.fail(format!("shared-KV draft layer {l} must not carry K/V projections"));
         }
         w.attn_output = self.get(
             &format!("{p}attn_output.weight"),
@@ -610,48 +519,14 @@ impl<'s, 'a> Binder<'s, 'a> {
             true,
             1,
         );
-        w.post_attn_norm = self.get(
-            &format!("{p}post_attention_norm.weight"),
-            hidden,
-            1,
-            VECTOR,
-            true,
-            1,
-        );
+        w.post_attn_norm =
+            self.get(&format!("{p}post_attention_norm.weight"), hidden, 1, VECTOR, true, 1);
         w.ffn_norm = self.get(&format!("{p}ffn_norm.weight"), hidden, 1, VECTOR, true, 1);
         let ffn = u64::from(c.ffn_size);
-        w.ffn_gate = self.get(
-            &format!("{p}ffn_gate.weight"),
-            hidden,
-            ffn,
-            PROJECTION,
-            true,
-            1,
-        );
-        w.ffn_up = self.get(
-            &format!("{p}ffn_up.weight"),
-            hidden,
-            ffn,
-            PROJECTION,
-            true,
-            1,
-        );
-        w.ffn_down = self.get(
-            &format!("{p}ffn_down.weight"),
-            ffn,
-            hidden,
-            PROJECTION,
-            true,
-            1,
-        );
-        w.post_ffn_norm = self.get(
-            &format!("{p}post_ffw_norm.weight"),
-            hidden,
-            1,
-            VECTOR,
-            true,
-            1,
-        );
+        w.ffn_gate = self.get(&format!("{p}ffn_gate.weight"), hidden, ffn, PROJECTION, true, 1);
+        w.ffn_up = self.get(&format!("{p}ffn_up.weight"), hidden, ffn, PROJECTION, true, 1);
+        w.ffn_down = self.get(&format!("{p}ffn_down.weight"), ffn, hidden, PROJECTION, true, 1);
+        w.post_ffn_norm = self.get(&format!("{p}post_ffw_norm.weight"), hidden, 1, VECTOR, true, 1);
         let scale = format!("{p}layer_output_scale.weight");
         if self.has(&scale) {
             w.output_scale = self.scalar(&scale);
@@ -670,46 +545,14 @@ impl<'s, 'a> Binder<'s, 'a> {
         let hidden = u64::from(c.hidden_size);
         let experts = u64::from(c.num_experts);
         let width = u64::from(c.expert_ffn_size);
-        w.router = self.get(
-            &format!("{p}ffn_gate_inp.weight"),
-            hidden,
-            experts,
-            VECTOR,
-            true,
-            1,
-        );
-        w.router_scale = self.get(
-            &format!("{p}ffn_gate_inp.scale"),
-            hidden,
-            1,
-            VECTOR,
-            true,
-            1,
-        );
-        w.pre_ffn_norm_2 = self.get(
-            &format!("{p}pre_ffw_norm_2.weight"),
-            hidden,
-            1,
-            VECTOR,
-            true,
-            1,
-        );
-        w.post_ffn_norm_1 = self.get(
-            &format!("{p}post_ffw_norm_1.weight"),
-            hidden,
-            1,
-            VECTOR,
-            true,
-            1,
-        );
-        w.post_ffn_norm_2 = self.get(
-            &format!("{p}post_ffw_norm_2.weight"),
-            hidden,
-            1,
-            VECTOR,
-            true,
-            1,
-        );
+        w.router = self.get(&format!("{p}ffn_gate_inp.weight"), hidden, experts, VECTOR, true, 1);
+        w.router_scale = self.get(&format!("{p}ffn_gate_inp.scale"), hidden, 1, VECTOR, true, 1);
+        w.pre_ffn_norm_2 =
+            self.get(&format!("{p}pre_ffw_norm_2.weight"), hidden, 1, VECTOR, true, 1);
+        w.post_ffn_norm_1 =
+            self.get(&format!("{p}post_ffw_norm_1.weight"), hidden, 1, VECTOR, true, 1);
+        w.post_ffn_norm_2 =
+            self.get(&format!("{p}post_ffw_norm_2.weight"), hidden, 1, VECTOR, true, 1);
         if self.ok() && !self.has(&format!("{p}ffn_gate_up_exps.weight")) {
             self.fail(format!(
                 "tensor {p}ffn_gate_up_exps.weight is missing; separate gate and up experts \
@@ -733,13 +576,7 @@ impl<'s, 'a> Binder<'s, 'a> {
             true,
             experts,
         );
-        w.down_exps_scale = self.get(
-            &format!("{p}ffn_down_exps.scale"),
-            experts,
-            1,
-            VECTOR,
-            true,
-            1,
-        );
+        w.down_exps_scale =
+            self.get(&format!("{p}ffn_down_exps.scale"), experts, 1, VECTOR, true, 1);
     }
 }

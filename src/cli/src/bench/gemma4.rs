@@ -32,10 +32,7 @@ pub(super) fn run(o: &CliOptions) -> ExitCode {
 }
 
 fn load_time(start: Instant, success: bool) {
-    let text = format!(
-        "[Model Load]: {} s",
-        super::cpp_double(start.elapsed().as_secs_f64())
-    );
+    let text = format!("[Model Load]: {} s", super::cpp_double(start.elapsed().as_secs_f64()));
     if success {
         println!("{text}");
     } else {
@@ -50,8 +47,7 @@ fn required_context(o: &CliOptions) -> usize {
         values.iter().copied().max().unwrap_or(0)
     }
     let depth = largest(&o.n_depths);
-    4096.max(depth + largest(&o.n_prompts) + 1)
-        .max(depth.max(16) + largest(&o.n_gens) + 1)
+    4096.max(depth + largest(&o.n_prompts) + 1).max(depth.max(16) + largest(&o.n_gens) + 1)
 }
 
 /// The engine options of `o` with Gemma's defaults for whatever was not
@@ -67,11 +63,7 @@ fn model_options(o: &CliOptions, context: u32) -> Result<ModelOptions, String> {
     Ok(ModelOptions {
         max_context: context,
         mtp_model_path: mtp.then(|| o.mtp_model_path.clone().into()),
-        draft_tokens: if o.draft_tokens_supplied {
-            o.draft_tokens
-        } else {
-            DEFAULT_DRAFT_TOKENS
-        },
+        draft_tokens: if o.draft_tokens_supplied { o.draft_tokens } else { DEFAULT_DRAFT_TOKENS },
         min_draft_tokens: o.min_draft_tokens,
         draft_policy: DraftPolicy::parse(&o.draft_policy)?,
         draft_calibration: DraftCalibrationScope::parse(&o.draft_calibration)?,
@@ -84,7 +76,7 @@ fn model_options(o: &CliOptions, context: u32) -> Result<ModelOptions, String> {
 fn bench(o: &CliOptions, load_start: Instant) -> Result<(), String> {
     if o.concurrency != [1] || o.validate_prefill_tokens != 0 {
         return Err(
-            "Gemma 4 bench supports C1; use the serving benchmark for concurrent requests".into(),
+            "Gemma 4 bench supports C1; use the serving benchmark for concurrent requests".into()
         );
     }
     let required = required_context(o);
@@ -181,10 +173,8 @@ fn bench(o: &CliOptions, load_start: Instant) -> Result<(), String> {
                 session
                     .sync(&tokens[..prefix])
                     .map_err(|e| format!("preparing generation failed: {e}"))?;
-                let history: Vec<SamplerToken> = tokens[..prefix]
-                    .iter()
-                    .map(|&t| t as SamplerToken)
-                    .collect();
+                let history: Vec<SamplerToken> =
+                    tokens[..prefix].iter().map(|&t| t as SamplerToken).collect();
                 let mut sampler = SamplerState::new(o.sampling.clone(), &history)
                     .map_err(|e| e.message().to_string())?;
                 let mut generated: Vec<TokenId> = Vec::new();

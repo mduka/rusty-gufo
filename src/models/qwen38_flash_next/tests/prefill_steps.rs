@@ -89,10 +89,8 @@ fn unaligned_continuation_steps_end_on_the_selection_block() {
         // holds the whole continuation where the host can spare its scratch.
         let budget = runner.scheduling_profile().pass_tokens;
         while position < tokens.len() {
-            position += runner
-                .prefill(&mut state, &tokens, position, budget)
-                .unwrap()
-                .consumed_tokens;
+            position +=
+                runner.prefill(&mut state, &tokens, position, budget).unwrap().consumed_tokens;
             assert!(
                 position == tokens.len() || position.is_multiple_of(ratio),
                 "capacity-limited prefill step ended off the selection block: {position}"
@@ -100,31 +98,19 @@ fn unaligned_continuation_steps_end_on_the_selection_block() {
             ends.push(position);
         }
         assert!(ends.len() > 1, "continuation fit one prefill pass");
-        cases.push(Case {
-            head,
-            prompt,
-            frontier,
-            ends,
-        });
+        cases.push(Case { head, prompt, frontier, ends });
     }
     assert!(unaligned > 0, "fixture never reused an unaligned frontier");
     drop(runner);
 
     let mut model = Model::load(
         &trunk_path(),
-        ModelOptions {
-            max_context: CONTEXT,
-            ..ModelOptions::default()
-        },
+        ModelOptions { max_context: CONTEXT, ..ModelOptions::default() },
     )
     .unwrap();
     for case in &cases {
-        let mut bulk = model
-            .create_session(SessionMode::Autoregressive, CONTEXT)
-            .unwrap();
-        let mut split = model
-            .create_session(SessionMode::Autoregressive, CONTEXT)
-            .unwrap();
+        let mut bulk = model.create_session(SessionMode::Autoregressive, CONTEXT).unwrap();
+        let mut split = model.create_session(SessionMode::Autoregressive, CONTEXT).unwrap();
         for session in [&mut bulk, &mut split] {
             model.sync(session, &case.head).unwrap();
             for &token in &case.prompt[case.head.len()..case.frontier] {

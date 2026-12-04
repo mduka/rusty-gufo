@@ -37,20 +37,11 @@ mod tests {
     fn base64_round_trip_and_strictness() {
         for input in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"] {
             let encoded = encode_audio_base64(input);
-            assert_eq!(
-                decode_audio_base64(encoded.as_bytes(), 16).as_deref(),
-                Some(input)
-            );
+            assert_eq!(decode_audio_base64(encoded.as_bytes(), 16).as_deref(), Some(input));
         }
         assert_eq!(encode_audio_base64(b"foobar"), "Zm9vYmFy");
-        assert!(
-            decode_audio_base64(b"Zm9=", 16).is_none(),
-            "nonzero pad bits"
-        );
-        assert!(
-            decode_audio_base64(b"Zg==Zg==", 16).is_none(),
-            "inner padding"
-        );
+        assert!(decode_audio_base64(b"Zm9=", 16).is_none(), "nonzero pad bits");
+        assert!(decode_audio_base64(b"Zg==Zg==", 16).is_none(), "inner padding");
         assert!(decode_audio_base64(b"Zm9v", 2).is_none(), "limit");
         assert!(decode_audio_base64(b"Zm9", 16).is_none(), "length");
     }
@@ -70,10 +61,7 @@ mod tests {
 
     #[test]
     fn pcm16_clamps_and_rejects_non_finite() {
-        assert_eq!(
-            encode_pcm16(&[0.0, 1.0, -2.0]),
-            [0, 0, 0xff, 0x7f, 0x01, 0x80]
-        );
+        assert_eq!(encode_pcm16(&[0.0, 1.0, -2.0]), [0, 0, 0xff, 0x7f, 0x01, 0x80]);
         assert!(encode_pcm16(&[0.0, f32::NAN]).is_empty());
     }
 }

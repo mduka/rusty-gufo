@@ -18,10 +18,6 @@ pub fn probe_gemma4(model_root: &Path) -> bool {
     }
     gufo_hip::MappedFile::open(model_root)
         .ok()
-        .and_then(|file| {
-            Gguf::parse(file.bytes())
-                .ok()
-                .map(|gguf| probe_gemma4_gguf(&gguf))
-        })
+        .and_then(|file| Gguf::parse(file.bytes()).ok().map(|gguf| probe_gemma4_gguf(&gguf)))
         .unwrap_or(false)
 }

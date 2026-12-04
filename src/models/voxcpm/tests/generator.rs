@@ -35,19 +35,12 @@ fn golden() -> SafetensorsFile {
 }
 
 fn get(golden: &SafetensorsFile, name: &str) -> Vec<f32> {
-    golden
-        .find(name)
-        .unwrap_or_else(|| panic!("golden lacks {name}"))
-        .f32_values()
-        .unwrap()
+    golden.find(name).unwrap_or_else(|| panic!("golden lacks {name}")).f32_values().unwrap()
 }
 
 fn ints(golden: &SafetensorsFile, name: &str) -> Vec<i32> {
     // std::lround: halves away from zero.
-    get(golden, name)
-        .into_iter()
-        .map(|value| value.round() as i32)
-        .collect()
+    get(golden, name).into_iter().map(|value| value.round() as i32).collect()
 }
 
 /// `[rows][columns]` to `[columns][rows]` for each of `batch` matrices.
@@ -97,8 +90,7 @@ impl Checker {
             if ok { "ok  " } else { "FAIL" }
         );
         if !ok {
-            self.failures
-                .push(format!("{name}: rel {relative:.2e} above {limit:.2e}"));
+            self.failures.push(format!("{name}: rel {relative:.2e} above {limit:.2e}"));
         }
     }
 }
@@ -141,17 +133,10 @@ fn run_case(
         // carry the earlier patches' deviations (bf16 GEMM operands against
         // the float32 reference) through the autoregressive state.
         let limit = if step == 0 { 1e-2 } else { 1e-1 };
-        let noise = transpose(
-            &get(golden, &format!("{prefix}.noise.{step}")),
-            feat,
-            patch,
-            1,
-        );
+        let noise = transpose(&get(golden, &format!("{prefix}.noise.{step}")), feat, patch, 1);
         let mut latent = vec![0.0f32; patch * feat];
         let mut stop = [0.0f32; 2];
-        generator
-            .step(&noise, 10, 2.0, Some(&mut latent), &mut stop)
-            .unwrap();
+        generator.step(&noise, 10, 2.0, Some(&mut latent), &mut stop).unwrap();
         let trace = generator.trace().unwrap();
         checker.compare(
             &format!("{prefix} mu {step}"),
@@ -168,12 +153,7 @@ fn run_case(
         checker.compare(
             &format!("{prefix} latent {step}"),
             &latent,
-            &transpose(
-                &get(golden, &format!("{prefix}.feat.{step}")),
-                feat,
-                patch,
-                1,
-            ),
+            &transpose(&get(golden, &format!("{prefix}.feat.{step}")), feat, patch, 1),
             2.0 * limit,
         );
         // The LM steps take this patch's latent, so they already carry its
@@ -204,10 +184,7 @@ fn check(variable: &str) {
     let q8 = files
         .model("base_lm.layers.0.mlp.down_proj.weight")
         .is_some_and(|tensor| tensor.dtype == DType::Q8_0);
-    let mut checker = Checker {
-        tolerance: if q8 { 5.0 } else { 1.0 },
-        failures: Vec::new(),
-    };
+    let mut checker = Checker { tolerance: if q8 { 5.0 } else { 1.0 }, failures: Vec::new() };
     let golden = golden();
     let mut generator = Generator::create(&config, &files).unwrap();
     let patch = config.patch_size;
@@ -217,9 +194,7 @@ fn check(variable: &str) {
     let x = transpose(&get(&golden, "dit.x"), feat, patch, 1);
     let cond = transpose(&get(&golden, "dit.cond"), feat, patch, 1);
     let mut velocity = vec![0.0f32; 2 * patch * feat];
-    generator
-        .velocity(&mu, &cond, &x, get(&golden, "dit.t")[0], &mut velocity)
-        .unwrap();
+    generator.velocity(&mu, &cond, &x, get(&golden, "dit.t")[0], &mut velocity).unwrap();
     checker.compare(
         "dit velocity",
         &velocity,
@@ -228,11 +203,7 @@ fn check(variable: &str) {
     );
     run_case(&mut generator, &golden, "zs", 3, &mut checker);
     run_case(&mut generator, &golden, "ref", 1, &mut checker);
-    assert!(
-        checker.failures.is_empty(),
-        "{variable}: {:#?}",
-        checker.failures
-    );
+    assert!(checker.failures.is_empty(), "{variable}: {:#?}", checker.failures);
 }
 
 /// `openbmb/VoxCPM2`, the Hugging Face directory.

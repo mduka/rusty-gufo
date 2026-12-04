@@ -121,12 +121,9 @@ impl Pass<'_> {
                     ),
                     "W8A8 mixer down projection failed",
                 )?;
-            } else if let Some(q) = self.ctx.held_q8(
-                xn_q8.filter(|_| normed),
-                at(&self.s.xn, r * w.hc),
-                n,
-                m.down.cols,
-            ) {
+            } else if let Some(q) =
+                self.ctx.held_q8(xn_q8.filter(|_| normed), at(&self.s.xn, r * w.hc), n, m.down.cols)
+            {
                 // The combine left the Q8_1 rows of the norm.
                 self.ctx.dense_q(&m.down, &q, lo)?;
             } else {
@@ -152,14 +149,8 @@ impl Pass<'_> {
                 None
             };
             if let Some(slot) = rows {
-                let q = self
-                    .ctx
-                    .record_q8(slot, at(&self.s.lo, r * w.lo), n, m.up.cols);
-                self.ctx.dense_q(
-                    &m.up,
-                    &q,
-                    self.s.phase.slice_mut(self.s.hc_gate.at(r * w.hc)),
-                )?;
+                let q = self.ctx.record_q8(slot, at(&self.s.lo, r * w.lo), n, m.up.cols);
+                self.ctx.dense_q(&m.up, &q, self.s.phase.slice_mut(self.s.hc_gate.at(r * w.hc)))?;
             } else {
                 k::silu_scale(
                     self.ctx.stream,
@@ -266,11 +257,7 @@ impl Pass<'_> {
                 .map_err(launch_error("mixer epilogue"))?;
             }
             if extras {
-                let address = self
-                    .s
-                    .mixed
-                    .slice(r * w.hidden..self.s.mixed.len())
-                    .address();
+                let address = self.s.mixed.slice(r * w.hidden..self.s.mixed.len()).address();
                 self.ctx.stage.half_src = Some((address, n, w.hidden, false));
                 if !half_only {
                     self.ctx.stage.q8t_src = Some(Q8tKey::tiled(address, n, w.hidden));
@@ -366,11 +353,7 @@ impl Pass<'_> {
         self.ctx.stage.q8_slot ^= 1;
         self.ctx.stage.q8_src[mixed_slot] = None;
         let [first, second] = &mut self.ctx.stage.x_q8;
-        let (xn_q8, mixed_q8) = if p.xn_slot == 0 {
-            (first, second)
-        } else {
-            (second, first)
-        };
+        let (xn_q8, mixed_q8) = if p.xn_slot == 0 { (first, second) } else { (second, first) };
         let lo_q8_cols = (k::q8_1_bytes(1, c.hc_low_rank as usize) / 36 * 32) as u32;
         let inject_len = p.n as usize
             * c.hc_count as usize
@@ -408,14 +391,10 @@ impl Pass<'_> {
         self.ctx.route.inject_fused = None;
         self.ctx.stage.q8t_src = None;
         self.ctx.stage.half_src = None;
-        self.ctx
-            .record_q8(mixed_slot, at(&self.s.mixed, r * w.hidden), p.n, hidden);
+        self.ctx.record_q8(mixed_slot, at(&self.s.mixed, r * w.hidden), p.n, hidden);
         self.ctx.route.mixed_q8 = Some(mixed_slot);
-        self.ctx.route.inject_parts = if fused_inject.is_some() {
-            k::inject_parts(hidden)
-        } else {
-            1
-        };
+        self.ctx.route.inject_parts =
+            if fused_inject.is_some() { k::inject_parts(hidden) } else { 1 };
         if let Some(inject_w) = inject_w.filter(|_| fused_inject.is_none()) {
             self.ctx.dense(
                 inject_w,
@@ -462,8 +441,7 @@ impl Pass<'_> {
         if result != gufo_hip::Launch::Launched {
             return Ok(None);
         }
-        self.ctx
-            .record_q8(slot, at(&self.s.mixed, r * w.hidden), n, hidden);
+        self.ctx.record_q8(slot, at(&self.s.mixed, r * w.hidden), n, hidden);
         Ok(Some(slot))
     }
 
@@ -673,8 +651,7 @@ impl Pass<'_> {
             && self.fused_mixer(next, n)
         {
             let (slot, _) = self.ctx.claim_q8(n, next.down.cols);
-            self.ctx
-                .record_q8(slot, at(&self.s.xn, r * w.hc), n, next.down.cols);
+            self.ctx.record_q8(slot, at(&self.s.xn, r * w.hc), n, next.down.cols);
             self.ctx.route.xn_q8 = Some(slot);
             self.ctx.route.pending_combine = Some(PendingCombine {
                 norm: gamma.view().address(),
@@ -709,8 +686,7 @@ impl Pass<'_> {
             )
             .map_err(launch_error("combine"))?;
             if fused == gufo_hip::Launch::Launched {
-                self.ctx
-                    .record_q8(slot, at(&self.s.xn, r * w.hc), n, down.cols);
+                self.ctx.record_q8(slot, at(&self.s.xn, r * w.hc), n, down.cols);
                 self.ctx.route.xn_q8 = Some(slot);
                 return Ok(());
             }

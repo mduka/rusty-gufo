@@ -73,13 +73,7 @@ impl Vision {
     /// `LoadVision`: validates the image processor and uploads the tower.
     pub fn load(model_dir: &Path, stream: &Stream) -> Result<Self, String> {
         validate_image_processor(model_dir)?;
-        let weights = load_model_directory(
-            model_dir,
-            Towers {
-                vision: true,
-                audio: false,
-            },
-        )?;
+        let weights = load_model_directory(model_dir, Towers { vision: true, audio: false })?;
         let store = &weights.store;
         let one = |name: &str| upload(stream, store, name);
         let mut layers = Vec::with_capacity(16);
@@ -126,10 +120,7 @@ impl Scratch {
         stream: &Stream,
         soft_tokens: usize,
     ) -> Result<&'s mut Scratch, String> {
-        if scratch
-            .as_ref()
-            .is_some_and(|reserved| soft_tokens <= reserved.capacity)
-        {
+        if scratch.as_ref().is_some_and(|reserved| soft_tokens <= reserved.capacity) {
             return Ok(scratch.as_mut().expect("reserved scratch"));
         }
         // Validation caps an image at the largest budget.
@@ -179,26 +170,13 @@ impl Vision {
         embeddings: DeviceSliceMut<'_, Bf16>,
     ) -> Result<(), String> {
         let tokens = image.soft_tokens();
-        let Self {
-            input,
-            position_table,
-            projection,
-            layers,
-            scratch,
-        } = self;
+        let Self { input, position_table, projection, layers, scratch } = self;
         let s = Scratch::reserve(scratch, stream, tokens)?;
         let n = image.rows as usize * image.columns as usize;
         let epsilon = 1e-6f32;
-        stream
-            .upload(&image.pixels, s.pixels.slice_mut(0..image.pixels.len()))
-            .map_err(hip)?;
-        k::vision_pixels(
-            stream,
-            s.pixels.as_slice(),
-            s.pixels_bf16.as_mut_slice(),
-            n * HIDDEN,
-        )
-        .map_err(launch)?;
+        stream.upload(&image.pixels, s.pixels.slice_mut(0..image.pixels.len())).map_err(hip)?;
+        k::vision_pixels(stream, s.pixels.as_slice(), s.pixels_bf16.as_mut_slice(), n * HIDDEN)
+            .map_err(launch)?;
         gemm.blas_gemm(
             stream,
             input.as_slice(),

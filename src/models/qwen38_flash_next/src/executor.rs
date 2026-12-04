@@ -65,11 +65,7 @@ impl WidePasses {
     /// Rows one pass may take now: `max_batch` while the wide set is mapped,
     /// otherwise the narrow width (`pass_rows`).
     pub fn pass_rows(&self) -> u32 {
-        if self.mapped() {
-            self.max_batch
-        } else {
-            self.narrow
-        }
+        if self.mapped() { self.max_batch } else { self.narrow }
     }
 
     /// Bytes the wide set maps beyond the narrow rows (`WidePassBytes`).
@@ -311,10 +307,7 @@ impl PlePrefetch {
         let Some(next) = self.next.take() else {
             return;
         };
-        let owner = NgramGatherOwner {
-            rows: next.rows.len(),
-            counters: next.counters,
-        };
+        let owner = NgramGatherOwner { rows: next.rows.len(), counters: next.counters };
         if !self.pending && ngram.start_read(&next.rows, std::slice::from_ref(&owner)) {
             self.pending = true;
             self.ready = false;
@@ -532,35 +525,20 @@ fn parked_spans(core: &Core, xn_half: bool, deferred: bool) -> Vec<ParkedSpan> {
     let rows = PARKED_ROWS.min(core.options.max_batch as usize);
     let f32s = |count: usize| count * size_of::<f32>();
     let mut spans = vec![
-        ParkedSpan {
-            rows: ScratchRows::Res,
-            bytes: f32s(rows * w.hc),
-        },
-        ParkedSpan {
-            rows: ScratchRows::Inject,
-            bytes: f32s(rows * w.inject),
-        },
+        ParkedSpan { rows: ScratchRows::Res, bytes: f32s(rows * w.hc) },
+        ParkedSpan { rows: ScratchRows::Inject, bytes: f32s(rows * w.inject) },
     ];
     if xn_half {
         spans.push(ParkedSpan {
             rows: ScratchRows::XnHalf,
             bytes: rows * w.hc * size_of::<gufo_hip::F16>(),
         });
-        spans.push(ParkedSpan {
-            rows: ScratchRows::XnQ8t,
-            bytes: k::q8_tiled_bytes(rows, w.hc),
-        });
+        spans.push(ParkedSpan { rows: ScratchRows::XnQ8t, bytes: k::q8_tiled_bytes(rows, w.hc) });
     } else {
-        spans.push(ParkedSpan {
-            rows: ScratchRows::Xn,
-            bytes: f32s(rows * w.hc),
-        });
+        spans.push(ParkedSpan { rows: ScratchRows::Xn, bytes: f32s(rows * w.hc) });
     }
     if deferred {
-        spans.push(ParkedSpan {
-            rows: ScratchRows::BlockOut,
-            bytes: f32s(rows * w.hidden),
-        });
+        spans.push(ParkedSpan { rows: ScratchRows::BlockOut, bytes: f32s(rows * w.hidden) });
         spans.push(ParkedSpan {
             rows: ScratchRows::DeferW,
             bytes: f32s(rows * core.model.config.hc_count as usize),
@@ -574,10 +552,7 @@ fn parked_capacity(core: &Core) -> usize {
     [(false, true), (true, true)]
         .iter()
         .map(|&(xn_half, deferred)| {
-            parked_spans(core, xn_half, deferred)
-                .iter()
-                .map(|span| span.bytes)
-                .sum::<usize>()
+            parked_spans(core, xn_half, deferred).iter().map(|span| span.bytes).sum::<usize>()
         })
         .max()
         .unwrap_or(0)
@@ -667,15 +642,9 @@ impl Executor {
             return Err("MTP argmax preparation failed".into());
         }
         let blaslt = BlasLt::new(&stream, 0).map_err(|e| format!("hipblasLtCreate failed: {e}"))?;
-        let (s, stage, host, mask_words) = Scratch::new(
-            &stream,
-            &model,
-            max_batch,
-            narrow,
-            max_logit_rows,
-            context_capacity,
-        )
-        .map_err(|e| format!("executor scratch: {e}"))?;
+        let (s, stage, host, mask_words) =
+            Scratch::new(&stream, &model, max_batch, narrow, max_logit_rows, context_capacity)
+                .map_err(|e| format!("executor scratch: {e}"))?;
         // Wide passes run on a second set of the row buffers, whose pages
         // are mapped only while such passes run; every other buffer is
         // shared.
@@ -688,18 +657,12 @@ impl Executor {
                     mask_words,
                 )
                 .map_err(|e| format!("wide pass scratch: {e}"))?,
-                passes: Arc::new(WidePasses {
-                    arena,
-                    max_batch,
-                    narrow,
-                }),
+                passes: Arc::new(WidePasses { arena, max_batch, narrow }),
                 active: false,
             }),
             None => None,
         };
-        stream
-            .synchronize()
-            .map_err(|e| format!("executor scratch: {e}"))?;
+        stream.synchronize().map_err(|e| format!("executor scratch: {e}"))?;
         let c = &model.config;
         let wide_mixer = c.hc_count == 4
             && c.hidden_size.is_multiple_of(32)
@@ -710,11 +673,7 @@ impl Executor {
         let widths = Widths::new(c, mask_words, narrow);
         let id = NEXT_EXECUTOR.fetch_add(1, Ordering::Relaxed);
         // Admission reserved the lazy scratch: snapshots must not take it.
-        let pool = Pool::new(lazy_scratch_bytes(
-            &model.config,
-            options,
-            model.mtp.is_some(),
-        ))?;
+        let pool = Pool::new(lazy_scratch_bytes(&model.config, options, model.mtp.is_some()))?;
         let saver = crate::snapshot::Saver::new(
             id,
             model.config.clone(),
@@ -787,9 +746,7 @@ impl Executor {
         // as they do in decode instead of being reread from cache.
         let hidden = core.model.config.hidden_size as usize;
         let row: Vec<f32> = (0..hidden).map(|i| 0.1 * (i as f32 * 0.13).sin()).collect();
-        self.stream
-            .upload(&row, core.s.mixed.slice_mut(0..hidden))
-            .map_err(|e| error(&e))?;
+        self.stream.upload(&row, core.s.mixed.slice_mut(0..hidden)).map_err(|e| error(&e))?;
         // Eager passes, not graph replays: the fork and join cost shows in
         // eager passes too, so they rank the layouts the same way. Alternate
         // the layouts and keep each one's fastest pass; the first round is
@@ -811,9 +768,7 @@ impl Executor {
                     core.route.pending_combine = None;
                     core.stage.q8t_src = None;
                     core.stage.half_src = None;
-                    core.pass(&self.stream, 0)
-                        .moe(&layer.moe, 1, false)
-                        .map_err(|e| error(&e))?;
+                    core.pass(&self.stream, 0).moe(&layer.moe, 1, false).map_err(|e| error(&e))?;
                 }
                 self.stream.synchronize().map_err(|e| error(&e))?;
                 if round > 0 {
@@ -853,18 +808,13 @@ impl Executor {
         self.core
             .wide
             .as_ref()
-            .map_or(self.core.options.narrow_batch, |wide| {
-                wide.passes.pass_rows()
-            })
+            .map_or(self.core.options.narrow_batch, |wide| wide.passes.pass_rows())
     }
 
     /// Bytes the wide set maps beyond the narrow rows; zero when wide
     /// passes are unavailable (`WidePassBytes`).
     pub fn wide_pass_bytes(&self) -> usize {
-        self.core
-            .wide
-            .as_ref()
-            .map_or(0, |wide| wide.passes.bytes())
+        self.core.wide.as_ref().map_or(0, |wide| wide.passes.bytes())
     }
 
     /// The wide passes' state, shared with whoever plans steps or releases
@@ -876,10 +826,7 @@ impl Executor {
     /// Maps the wide set when the host can spare it
     /// ([`WidePasses::acquire`]); true when wide passes may run.
     pub fn acquire_wide_passes(&self) -> bool {
-        self.core
-            .wide
-            .as_ref()
-            .is_some_and(|wide| wide.passes.acquire())
+        self.core.wide.as_ref().is_some_and(|wide| wide.passes.acquire())
     }
 
     /// Returns the wide set's pages to the driver (`ReleaseWidePasses`).
@@ -981,9 +928,7 @@ impl Executor {
         // empty.
         if let Some(draft) = draft {
             self.write_draft_rows(&mut session, 0, &draft.specials, true)?;
-            self.stream
-                .synchronize()
-                .map_err(|e| format!("draft table init: {e}"))?;
+            self.stream.synchronize().map_err(|e| format!("draft table init: {e}"))?;
         }
         Ok(session)
     }
@@ -999,12 +944,8 @@ impl Executor {
         ids: &[i32],
         clear: bool,
     ) -> Result<(), String> {
-        let head = self
-            .core
-            .model
-            .draft
-            .as_ref()
-            .ok_or("the model drafts over its full vocabulary")?;
+        let head =
+            self.core.model.draft.as_ref().ok_or("the model drafts over its full vocabulary")?;
         let table = session
             .mtp
             .as_mut()
@@ -1058,12 +999,7 @@ impl Executor {
             self.core.options.max_batch,
             self.core.options.max_speculative,
             speculative,
-            self.core
-                .model
-                .draft
-                .as_ref()
-                .filter(|_| speculative)
-                .map(|d| d.row_bytes),
+            self.core.model.draft.as_ref().filter(|_| speculative).map(|d| d.row_bytes),
         )
     }
 
@@ -1071,12 +1007,11 @@ impl Executor {
     /// (`SessionBytes`): its declared state, Gufo's control block and the
     /// rollback rows. A context no session can have counts as unbounded.
     pub fn session_bytes(&self, mode: SessionMode, max_context: u32, rollback_depth: u32) -> usize {
-        self.declare_session_state(mode, max_context)
-            .map_or(usize::MAX, |layout| {
-                layout.declaration.bytes(StateBytes::Size)
-                    + crate::state::CONTROL_BYTES
-                    + self.rollback_bytes(rollback_depth)
-            })
+        self.declare_session_state(mode, max_context).map_or(usize::MAX, |layout| {
+            layout.declaration.bytes(StateBytes::Size)
+                + crate::state::CONTROL_BYTES
+                + self.rollback_bytes(rollback_depth)
+        })
     }
 
     /// Bytes of `depth` rollback rows of a session (`RollbackBytes`).
@@ -1106,9 +1041,7 @@ impl Executor {
             return 0;
         }
         self.declare_session_state(mode, max_context)
-            .map_or(0, |layout| {
-                layout.declaration.context_bytes(StateBytes::Size)
-            })
+            .map_or(0, |layout| layout.declaration.context_bytes(StateBytes::Size))
     }
 
     /// Installs a request's image prompt and encoder on the session
@@ -1120,15 +1053,9 @@ impl Executor {
         encoder: Option<Arc<Encoder>>,
     ) -> Result<(), String> {
         if let Some(prompt) = &prompt {
-            prompt
-                .rope
-                .validate(session.max_context)
-                .map_err(|e| e.message().to_string())?;
+            prompt.rope.validate(session.max_context).map_err(|e| e.message().to_string())?;
         }
-        session
-            .vision
-            .configure(prompt, encoder, &self.stream)
-            .map_err(|e| e.message().to_string())
+        session.vision.configure(prompt, encoder, &self.stream).map_err(|e| e.message().to_string())
     }
 
     /// Appends `tokens` (at most `pass_rows`) to the session and returns the
@@ -1232,10 +1159,7 @@ impl Executor {
             return YarnRope::default();
         }
         let c = self.config();
-        let scaling = RopeScaling {
-            factor,
-            ..self.core.yarn_max
-        };
+        let scaling = RopeScaling { factor, ..self.core.yarn_max };
         make_yarn_rope(&scaling, c.rotary_dim, c.rope_theta)
     }
 
@@ -1275,9 +1199,7 @@ impl Executor {
             if position != 0 {
                 rerotate(
                     &self.stream,
-                    cache
-                        .k_cache
-                        .slice_mut(0..position as usize * c.attention_kv_dim() as usize),
+                    cache.k_cache.slice_mut(0..position as usize * c.attention_kv_dim() as usize),
                     0,
                     position,
                     c.num_kv_heads,
@@ -1293,9 +1215,7 @@ impl Executor {
             if blocks != 0 && c.compress_ratio != 0 {
                 rerotate(
                     &self.stream,
-                    cache
-                        .block_k
-                        .slice_mut(0..blocks as usize * c.indexer_head_dim as usize),
+                    cache.block_k.slice_mut(0..blocks as usize * c.indexer_head_dim as usize),
                     0,
                     blocks,
                     1,
@@ -1347,9 +1267,7 @@ impl Executor {
                 .map_err(error)?;
             }
         }
-        self.stream
-            .synchronize()
-            .map_err(|e| format!("dynamic YaRN re-rotation failed: {e}"))?;
+        self.stream.synchronize().map_err(|e| format!("dynamic YaRN re-rotation failed: {e}"))?;
         // Captured graphs carry the old constants by value.
         session.graphs = gufo_hip::GraphCache::new();
         session.yarn_factor = factor;
@@ -1404,11 +1322,8 @@ impl Executor {
         stream: &Stream,
     ) -> Result<(), String> {
         let c = self.config();
-        let (heads, dim) = if pooled {
-            (1, c.indexer_head_dim)
-        } else {
-            (c.num_kv_heads, c.head_dim)
-        };
+        let (heads, dim) =
+            if pooled { (1, c.indexer_head_dim) } else { (c.num_kv_heads, c.head_dim) };
         let width = (heads * dim) as usize;
         let range = first as usize * width..(first + count) as usize * width;
         if range.end > rows.len() {
@@ -1540,11 +1455,7 @@ impl Executor {
                 // The wait comes right before the suffix's launch; a replay
                 // validates after it, while the suffix runs.
                 let embeddings_ready = graph && c.ple_layer.is_some();
-                let body = Body {
-                    first_layer,
-                    embeddings_ready,
-                    ..plan.body
-                };
+                let body = Body { first_layer, embeddings_ready, ..plan.body };
                 self.run_with(
                     session,
                     key,
@@ -1619,10 +1530,7 @@ impl Executor {
         {
             return Err("prefill checkpoint does not match this pass".into());
         }
-        if self.core.checkpoints[..checkpoints.len()]
-            .iter()
-            .any(Option::is_none)
-        {
+        if self.core.checkpoints[..checkpoints.len()].iter().any(Option::is_none) {
             return Err("prefill checkpoint arena is not reserved".into());
         }
         session.prepare_vision(n)?;
@@ -1630,10 +1538,7 @@ impl Executor {
         let prefill = mode == ForwardMode::Prefill;
         if session.mtp_enabled
             && prefill
-            && session
-                .mtp
-                .as_ref()
-                .is_some_and(|m| m.position != start_pos)
+            && session.mtp.as_ref().is_some_and(|m| m.position != start_pos)
         {
             return Err("MTP must consume the preceding frontier before prefill".into());
         }
@@ -1654,11 +1559,7 @@ impl Executor {
             end,
             start_pos,
             session.blocks,
-            if end > c.indexer_top_k {
-                end / c.compress_ratio
-            } else {
-                session.blocks
-            },
+            if end > c.indexer_top_k { end / c.compress_ratio } else { session.blocks },
             session.blocks,
         )?;
         session.mutation_epoch += 1;
@@ -1668,8 +1569,7 @@ impl Executor {
             if self.core.ngram.is_none() {
                 return Err("n-gram table is not open".into());
             }
-            self.core
-                .ple_fetch(&self.stream, session, tokens, speculative)?;
+            self.core.ple_fetch(&self.stream, session, tokens, speculative)?;
             if prefill && !next.is_empty() && next.len() <= self.core.options.max_batch as usize {
                 let mut after = session.ngram;
                 let mut rows = vec![0; next.len() * c.ple_heads as usize];
@@ -1687,11 +1587,8 @@ impl Executor {
         // token budget; every layer shares one ratio.
         let sparse = start_pos + n > c.indexer_top_k;
         let complete = (start_pos + n) / c.compress_ratio;
-        let pool_grid = if sparse && complete > session.blocks {
-            complete - session.blocks
-        } else {
-            0
-        };
+        let pool_grid =
+            if sparse && complete > session.blocks { complete - session.blocks } else { 0 };
         // Decode-sized batches replay as graphs; a pooling backlog (the
         // first batch past the budget) needs the wider eager grid.
         let graph_pool_grid = n / c.compress_ratio + 1;
@@ -1757,9 +1654,7 @@ impl Executor {
             download_logits(&self.stream, s.logits.slice(0..count), host, logits)
                 .map_err(|e| format!("logits download: {e}"))?;
         } else {
-            self.stream
-                .synchronize()
-                .map_err(|e| format!("forward: {e}"))?;
+            self.stream.synchronize().map_err(|e| format!("forward: {e}"))?;
         }
         session.position += n;
         if plan.body.sparse {
@@ -1773,10 +1668,7 @@ impl Executor {
                 session,
                 &tokens[1..],
                 0,
-                MtpOutput {
-                    kv_only: true,
-                    ..MtpOutput::default()
-                },
+                MtpOutput { kv_only: true, ..MtpOutput::default() },
                 HiddenSource::Trunk,
             )?;
         }
@@ -1822,9 +1714,8 @@ impl Executor {
         // A pass whose n-gram rows were not prefetched (a prompt's first)
         // waits for the table read at the PLE layer: it stops right after it
         // as well.
-        let ple_stop = (groups > 1 && self.core.ple_cold)
-            .then_some(self.config().ple_layer)
-            .flatten();
+        let ple_stop =
+            (groups > 1 && self.core.ple_cold).then_some(self.config().ple_layer).flatten();
         let pass = LayeredPass {
             plan,
             tokens: tokens.to_vec(),
@@ -1917,8 +1808,7 @@ impl Executor {
             )
             .and_then(|()| {
                 if end == num_layers {
-                    self.core
-                        .body_finish(&self.stream, session, body, &mut storage)
+                    self.core.body_finish(&self.stream, session, body, &mut storage)
                 } else {
                     Ok(())
                 }
@@ -1971,8 +1861,7 @@ impl Executor {
         };
         let mut at = 0;
         for span in &spans {
-            self.stream
-                .copy(span.view(&core.s)?, rows.slice_mut(at..at + span.bytes))?;
+            self.stream.copy(span.view(&core.s)?, rows.slice_mut(at..at + span.bytes))?;
             at += span.bytes;
         }
         let parked = Parked {
@@ -2063,10 +1952,7 @@ impl Executor {
             Error::Launch(error, _) => error,
             Error::Other(text) => {
                 *message.borrow_mut() = Some(text);
-                LaunchError::InvalidArgument {
-                    param: "forward",
-                    reason: "the forward failed",
-                }
+                LaunchError::InvalidArgument { param: "forward", reason: "the forward failed" }
             }
         };
         let mut graphs = std::mem::take(&mut session.graphs);
@@ -2138,10 +2024,8 @@ impl Executor {
             let rest_len = gdn_rollback_row_floats(1, &c);
             for (il, layer) in session.linear.iter_mut().enumerate() {
                 let Some(layer) = layer else { continue };
-                let (first, rest) = session
-                    .rollback
-                    .split_first()
-                    .ok_or("missing rollback rows")?;
+                let (first, rest) =
+                    session.rollback.split_first().ok_or("missing rollback rows")?;
                 let (_, state_first) = first.layers[il].ok_or("rollback row of a linear layer")?;
                 let rest: Vec<_> = rest[..slot]
                     .iter()
@@ -2190,13 +2074,7 @@ impl Executor {
         match logits {
             Some(logits) => {
                 let at = (keep - 1) as usize * vocab;
-                let Core {
-                    s,
-                    host,
-                    selected,
-                    batch_logits,
-                    ..
-                } = &mut self.core;
+                let Core { s, host, selected, batch_logits, .. } = &mut self.core;
                 let rows = verification_logits(
                     *selected,
                     batch_logits,
@@ -2207,10 +2085,7 @@ impl Executor {
                 download_logits(&self.stream, rows.range(at..at + vocab), host, logits)
                     .map_err(|e| format!("frontier download: {e}"))
             }
-            None => self
-                .stream
-                .synchronize()
-                .map_err(|e| format!("rollback: {e}")),
+            None => self.stream.synchronize().map_err(|e| format!("rollback: {e}")),
         }
     }
 
@@ -2310,10 +2185,8 @@ impl Core {
         } else {
             hash_ngram_rows(&c, &mut session.ngram, tokens, rows);
         }
-        let owner = NgramGatherOwner {
-            rows: rows.len(),
-            counters: Arc::clone(&session.ngram_counters),
-        };
+        let owner =
+            NgramGatherOwner { rows: rows.len(), counters: Arc::clone(&session.ngram_counters) };
         self.ple_pending = ngram.start_read(rows, std::slice::from_ref(&owner));
         if !self.ple_pending {
             return Err("n-gram table read could not start".into());
@@ -2374,8 +2247,7 @@ impl Core {
         if let Some(wide) = self.wide.as_mut()
             && !wide.active
         {
-            wide.idle
-                .swap(&mut self.s, &mut self.stage, &mut self.widths.scratch_rows);
+            wide.idle.swap(&mut self.s, &mut self.stage, &mut self.widths.scratch_rows);
             wide.active = true;
             self.use_scratch();
         }
@@ -2386,8 +2258,7 @@ impl Core {
         if let Some(wide) = self.wide.as_mut()
             && wide.active
         {
-            wide.idle
-                .swap(&mut self.s, &mut self.stage, &mut self.widths.scratch_rows);
+            wide.idle.swap(&mut self.s, &mut self.stage, &mut self.widths.scratch_rows);
             wide.active = false;
             self.use_scratch();
         }
@@ -2466,14 +2337,7 @@ impl Core {
     ) -> Result<(), Error> {
         self.body_start(stream, session, b)?;
         let mut normed = false;
-        self.body_layers(
-            stream,
-            session,
-            b,
-            b.first_layer..b.end_layer,
-            &mut normed,
-            storage,
-        )?;
+        self.body_layers(stream, session, b, b.first_layer..b.end_layer, &mut normed, storage)?;
         if b.end_layer < self.model.config.num_layers {
             return Ok(());
         }
@@ -2550,15 +2414,7 @@ impl Core {
                 return Err("generation cancelled".into());
             }
             let layer: &Layer = &model.layers[il as usize];
-            let Session {
-                linear,
-                attention,
-                ple_history,
-                rollback,
-                control,
-                vision,
-                ..
-            } = session;
+            let Session { linear, attention, ple_history, rollback, control, vision, .. } = session;
             let mut pass = self.pass(stream, 0);
             pass.checkpoints = storage
                 .iter_mut()
@@ -2567,9 +2423,7 @@ impl Core {
                 .collect();
             if c.is_ple_layer(il) {
                 let p = layer.ple.as_ref().ok_or("PLE layer without its weights")?;
-                let history = ple_history
-                    .as_mut()
-                    .ok_or("PLE layer without its history")?;
+                let history = ple_history.as_mut().ok_or("PLE layer without its history")?;
                 pass.ple(p, history, rollback, n, b.speculative, b.embeddings_ready)?;
             }
             // Both stacked SSM projections of a wide linear layer read the
@@ -2589,24 +2443,12 @@ impl Core {
             pass.hc_mix(&layer.hc_attn, 0, *normed, true, n, half_only, false)?;
             match &layer.block {
                 Block::Linear(l) => {
-                    let state = linear[il as usize]
-                        .as_mut()
-                        .ok_or("linear layer without state")?;
-                    pass.linear(
-                        l,
-                        state,
-                        rollback,
-                        il as usize,
-                        n,
-                        b.speculative,
-                        false,
-                        true,
-                    )?;
+                    let state = linear[il as usize].as_mut().ok_or("linear layer without state")?;
+                    pass.linear(l, state, rollback, il as usize, n, b.speculative, false, true)?;
                 }
                 Block::Attention(a) => {
-                    let cache = attention[il as usize]
-                        .as_mut()
-                        .ok_or("attention layer without caches")?;
+                    let cache =
+                        attention[il as usize].as_mut().ok_or("attention layer without caches")?;
                     let position = control.position(n).ok_or("position not uploaded")?;
                     let attention_control = AttentionControl {
                         position: position.view(),
@@ -2629,11 +2471,8 @@ impl Core {
             // Without the draft block, only requested head rows and each
             // checkpoint's frontier row consume the final layer's residual.
             let needed = 96.max(b.n_logits);
-            let skipped = if prune_last && last && n > needed {
-                (n - needed) / 128 * 128
-            } else {
-                0
-            };
+            let skipped =
+                if prune_last && last && n > needed { (n - needed) / 128 * 128 } else { 0 };
             // The head mixer norms its rows itself: the last combine needs no
             // norm.
             let next_norm: Option<&DeviceTensor<f32>> = if last || c.is_ple_layer(il + 1) {
@@ -2641,9 +2480,7 @@ impl Core {
             } else {
                 Some(&model.layers[il as usize + 1].hc_attn.norm)
             };
-            let next_mixer = next_norm
-                .is_some()
-                .then(|| &model.layers[il as usize + 1].hc_attn);
+            let next_mixer = next_norm.is_some().then(|| &model.layers[il as usize + 1].hc_attn);
             let next_inject = next_mixer.and_then(inject_weights);
             for (first, end) in finish_windows(n, skipped, &b.checkpoints) {
                 if skipped != 0 {
@@ -2689,13 +2526,7 @@ impl Core {
                 pass.moe(&layer.moe, rows, false)?;
                 // The next layer's mixer follows in this pass (without a PLE
                 // step: next_norm is None before a PLE layer).
-                pass.combine(
-                    next_norm,
-                    next_mixer,
-                    rows,
-                    next_inject,
-                    il + 1 < b.end_layer,
-                )?;
+                pass.combine(next_norm, next_mixer, rows, next_inject, il + 1 < b.end_layer)?;
             }
             *normed = next_norm.is_some();
         }
@@ -2730,18 +2561,9 @@ impl Core {
             let prefill = std::mem::replace(&mut self.route.prefill, false);
             let mut pass = self.pass(stream, 0);
             let result = pass
-                .hc_mix(
-                    &model.hc_head,
-                    (tokens - 1) * hc_dim,
-                    false,
-                    false,
-                    1,
-                    false,
-                    false,
-                )
+                .hc_mix(&model.hc_head, (tokens - 1) * hc_dim, false, false, 1, false, false)
                 .and_then(|()| {
-                    pass.ctx
-                        .dense(&model.output, at(&pass.s.mixed, 0), storage.logits_mut(), 1)
+                    pass.ctx.dense(&model.output, at(&pass.s.mixed, 0), storage.logits_mut(), 1)
                 });
             self.route.prefill = prefill;
             result?;
@@ -2768,15 +2590,7 @@ impl Core {
             let skip = (n - b.n_logits) as usize;
             let mut pass = self.pass(stream, 0);
             let result = pass
-                .hc_mix(
-                    &model.hc_head,
-                    skip * hc_dim,
-                    false,
-                    false,
-                    b.n_logits,
-                    false,
-                    false,
-                )
+                .hc_mix(&model.hc_head, skip * hc_dim, false, false, b.n_logits, false, false)
                 .and_then(|()| {
                     pass.ctx.dense(
                         &model.output,

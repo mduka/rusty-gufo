@@ -40,13 +40,10 @@ pub(crate) fn decode_rows(
     for row in rows.iter_mut() {
         row.buffers.recurrent.begin_write();
     }
-    let mut buffer = x
-        .verification_logits
-        .take()
-        .ok_or(LaunchError::InvalidArgument {
-            param: "verification_logits",
-            reason: "allocated before the first batched step",
-        })?;
+    let mut buffer = x.verification_logits.take().ok_or(LaunchError::InvalidArgument {
+        param: "verification_logits",
+        reason: "allocated before the first batched step",
+    })?;
     let result = run(f, s, x, &mut buffer, rows);
     x.verification_logits = Some(buffer);
     result
@@ -192,24 +189,8 @@ fn run(
             }
             Mixer::Recurrent(r) => {
                 let input = x.normed.slice(0..n * hidden);
-                project(
-                    s,
-                    &r.qkv,
-                    input,
-                    x.ssm_qkv.slice_mut(0..n * qkv),
-                    n,
-                    qkv,
-                    hidden,
-                )?;
-                project(
-                    s,
-                    &r.gate,
-                    input,
-                    x.ssm_gate.slice_mut(0..n * inner),
-                    n,
-                    inner,
-                    hidden,
-                )?;
+                project(s, &r.qkv, input, x.ssm_qkv.slice_mut(0..n * qkv), n, qkv, hidden)?;
+                project(s, &r.gate, input, x.ssm_gate.slice_mut(0..n * inner), n, inner, hidden)?;
                 // Adjacent Q8_0 alpha and beta form one 96-row matrix whose
                 // rows interleave `[alpha | beta]` (`LaunchSsmControls`).
                 let packed_controls = (rank == 48
@@ -230,24 +211,8 @@ fn run(
                     )?;
                     2 * rank
                 } else {
-                    project(
-                        s,
-                        &r.alpha,
-                        input,
-                        x.alpha.slice_mut(0..n * rank),
-                        n,
-                        rank,
-                        hidden,
-                    )?;
-                    project(
-                        s,
-                        &r.beta,
-                        input,
-                        x.beta.slice_mut(0..n * rank),
-                        n,
-                        rank,
-                        hidden,
-                    )?;
+                    project(s, &r.alpha, input, x.alpha.slice_mut(0..n * rank), n, rank, hidden)?;
+                    project(s, &r.beta, input, x.beta.slice_mut(0..n * rank), n, rank, hidden)?;
                     rank
                 };
                 if n > 1 {
@@ -263,16 +228,10 @@ fn run(
                     let mut deltanet = Vec::with_capacity(n);
                     let mut conv_in = Vec::with_capacity(n);
                     let mut deltanet_in = Vec::with_capacity(n);
-                    let (mut replay_qkv, mut replay_alpha, mut replay_beta) = (
-                        Vec::with_capacity(n),
-                        Vec::with_capacity(n),
-                        Vec::with_capacity(n),
-                    );
-                    let (mut replay_position, mut replay_enabled, mut capacity) = (
-                        Vec::with_capacity(n),
-                        Vec::with_capacity(n),
-                        Vec::with_capacity(n),
-                    );
+                    let (mut replay_qkv, mut replay_alpha, mut replay_beta) =
+                        (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+                    let (mut replay_position, mut replay_enabled, mut capacity) =
+                        (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
                     for (index, row) in rows.iter_mut().enumerate() {
                         let b = &mut *row.buffers;
                         capacity.push(replay_capacity(b.replay.as_ref()));
@@ -449,9 +408,7 @@ fn run(
             if let Some(tap) = row.taps.iter().position(|&t| t == l) {
                 s.copy(
                     x.hidden.slice(index * hidden..(index + 1) * hidden),
-                    row.buffers
-                        .target_features
-                        .slice_mut(tap * hidden..(tap + 1) * hidden),
+                    row.buffers.target_features.slice_mut(tap * hidden..(tap + 1) * hidden),
                 )?;
             }
         }

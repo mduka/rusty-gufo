@@ -171,21 +171,7 @@ fn sgemm_linear(
     if rows == 0 {
         return Ok(());
     }
-    blas.sgemm(
-        stream,
-        Op::T,
-        Op::N,
-        out,
-        rows,
-        input,
-        1.0,
-        w,
-        ldw,
-        x,
-        ldx,
-        y,
-        ldy,
-    )?;
+    blas.sgemm(stream, Op::T, Op::N, out, rows, input, 1.0, w, ldw, x, ldx, y, ldy)?;
     Ok(())
 }
 
@@ -221,19 +207,7 @@ fn wmma_linear_bias(
     out: usize,
     bias: DeviceSlice<'_, f32>,
 ) -> Result<()> {
-    supported(k::wmma_linear(
-        stream,
-        x,
-        tiles,
-        y,
-        rows,
-        input,
-        out,
-        false,
-        1.0,
-        Some(bias),
-        false,
-    )?)
+    supported(k::wmma_linear(stream, x, tiles, y, rows, input, out, false, 1.0, Some(bias), false)?)
 }
 
 /// `y = x Wᵀ + bias`, ReLU when `relu`, as float16 (`LinearHalf`).
@@ -249,17 +223,7 @@ fn wmma_linear_half(
     bias: DeviceSlice<'_, f32>,
     relu: bool,
 ) -> Result<()> {
-    supported(k::wmma_linear_half(
-        stream,
-        x,
-        tiles,
-        y,
-        rows,
-        input,
-        out,
-        Some(bias),
-        relu,
-    )?)
+    supported(k::wmma_linear_half(stream, x, tiles, y, rows, input, out, Some(bias), relu)?)
 }
 
 fn supported(launch: Launch) -> Result<()> {
@@ -286,11 +250,7 @@ struct Loader<'a> {
 impl<'a> Loader<'a> {
     fn get(&self, name: &str, shape: &[usize]) -> Result<&'a Tensor> {
         self.file.expect(name, DType::F32, shape).map_err(|error| {
-            if error.is_empty() {
-                failed(format!("model lacks {name}"))
-            } else {
-                failed(error)
-            }
+            if error.is_empty() { failed(format!("model lacks {name}")) } else { failed(error) }
         })
     }
 
@@ -300,8 +260,7 @@ impl<'a> Loader<'a> {
 
     fn upload_values(&self, values: &[f32]) -> Result<DeviceTensor<f32>> {
         let mut buffer = alloc::<f32>(self.stream, values.len())?;
-        self.stream
-            .upload(values, buffer.slice_mut(0..values.len()))?;
+        self.stream.upload(values, buffer.slice_mut(0..values.len()))?;
         Ok(buffer.freeze(self.stream)?)
     }
 
@@ -309,8 +268,7 @@ impl<'a> Loader<'a> {
         let tensor = self.get(name, shape)?;
         let count = tensor.elements();
         let mut buffer = alloc::<f32>(self.stream, count)?;
-        self.stream
-            .upload_bytes(tensor.data(), buffer.slice_mut(0..count))?;
+        self.stream.upload_bytes(tensor.data(), buffer.slice_mut(0..count))?;
         Ok(buffer.freeze(self.stream)?)
     }
 
@@ -334,12 +292,7 @@ impl<'a> Loader<'a> {
         let stream = self.stream;
         let staging = Self::stage(stream, &mut self.staging, bytes, count)?;
         let mut buffer = alloc::<F16>(stream, count)?;
-        k::to_half(
-            stream,
-            staging.slice(0..count),
-            buffer.slice_mut(0..count),
-            count,
-        )?;
+        k::to_half(stream, staging.slice(0..count), buffer.slice_mut(0..count), count)?;
         stream.synchronize()?;
         Ok(buffer.freeze(stream)?)
     }
@@ -363,19 +316,10 @@ impl<'a> Loader<'a> {
             self.half_staging = Some(alloc(stream, count)?);
         }
         let staging = Self::stage(stream, &mut self.staging, bytes, count)?.slice(0..count);
-        let half = self
-            .half_staging
-            .as_mut()
-            .ok_or_else(|| failed("staging buffer"))?;
+        let half = self.half_staging.as_mut().ok_or_else(|| failed("staging buffer"))?;
         k::to_half(stream, staging, half.slice_mut(0..count), count)?;
         let mut buffer = alloc::<F16>(stream, count)?;
-        k::half_to_tiles(
-            stream,
-            half.slice(0..count),
-            rows,
-            input,
-            buffer.slice_mut(0..count),
-        )?;
+        k::half_to_tiles(stream, half.slice(0..count), rows, input, buffer.slice_mut(0..count))?;
         stream.synchronize()?;
         Ok(buffer.freeze(stream)?)
     }
@@ -428,12 +372,7 @@ fn load_weights(
 ) -> Result<Weights> {
     let file = SafetensorsFile::open(&root.join("model.safetensors"))?;
     file.prefault()?;
-    let mut load = Loader {
-        file: &file,
-        stream,
-        staging: None,
-        half_staging: None,
-    };
+    let mut load = Loader { file: &file, stream, staging: None, half_staging: None };
     let e = &config.encoder;
     let h = e.hidden;
     let c = e.subsampling_channels;
@@ -458,10 +397,7 @@ fn load_weights(
         stage(&load, 1, "depthwise_conv.bias", &[c])?,
     ];
     let mut pointwise = |s: usize| -> Result<DeviceTensor<F16>> {
-        let tensor = load.get(
-            &format!("{sub}layers.{s}.pointwise_conv.weight"),
-            &[c, c, 1, 1],
-        )?;
+        let tensor = load.get(&format!("{sub}layers.{s}.pointwise_conv.weight"), &[c, c, 1, 1])?;
         load.upload_tiles_bytes(tensor.data(), c, c)
     };
     let stage_pw_w = [pointwise(0)?, pointwise(1)?];
@@ -501,16 +437,10 @@ fn load_weights(
         let p = format!("encoder.layers.{i}.");
         let ff1_norm_w = load.upload(&format!("{p}norm_feed_forward1.weight"), &[h])?;
         let ff1_norm_b = load.upload(&format!("{p}norm_feed_forward1.bias"), &[h])?;
-        let ff1_up = load.upload_tiles(
-            &format!("{p}feed_forward1.linear1.weight"),
-            e.intermediate,
-            h,
-        )?;
-        let ff1_down = load.upload_tiles(
-            &format!("{p}feed_forward1.linear2.weight"),
-            h,
-            e.intermediate,
-        )?;
+        let ff1_up =
+            load.upload_tiles(&format!("{p}feed_forward1.linear1.weight"), e.intermediate, h)?;
+        let ff1_down =
+            load.upload_tiles(&format!("{p}feed_forward1.linear2.weight"), h, e.intermediate)?;
         let att_norm_w = load.upload(&format!("{p}norm_self_att.weight"), &[h])?;
         let att_norm_b = load.upload(&format!("{p}norm_self_att.bias"), &[h])?;
         let qkv = {
@@ -548,25 +478,17 @@ fn load_weights(
         let conv_norm_b = load.upload(&format!("{p}norm_conv.bias"), &[h])?;
         let pointwise1 =
             load.upload_tiles_1x1(&format!("{p}conv.pointwise_conv1.weight"), 2 * h, h)?;
-        let depthwise = load.upload(
-            &format!("{p}conv.depthwise_conv.weight"),
-            &[h, 1, e.conv_kernel],
-        )?;
+        let depthwise =
+            load.upload(&format!("{p}conv.depthwise_conv.weight"), &[h, 1, e.conv_kernel])?;
         let conv_inner_norm_w = load.upload(&format!("{p}conv.norm.weight"), &[h])?;
         let conv_inner_norm_b = load.upload(&format!("{p}conv.norm.bias"), &[h])?;
         let pointwise2 = load.upload_tiles_1x1(&format!("{p}conv.pointwise_conv2.weight"), h, h)?;
         let ff2_norm_w = load.upload(&format!("{p}norm_feed_forward2.weight"), &[h])?;
         let ff2_norm_b = load.upload(&format!("{p}norm_feed_forward2.bias"), &[h])?;
-        let ff2_up = load.upload_tiles(
-            &format!("{p}feed_forward2.linear1.weight"),
-            e.intermediate,
-            h,
-        )?;
-        let ff2_down = load.upload_tiles(
-            &format!("{p}feed_forward2.linear2.weight"),
-            h,
-            e.intermediate,
-        )?;
+        let ff2_up =
+            load.upload_tiles(&format!("{p}feed_forward2.linear1.weight"), e.intermediate, h)?;
+        let ff2_down =
+            load.upload_tiles(&format!("{p}feed_forward2.linear2.weight"), h, e.intermediate)?;
         let out_norm_w = load.upload(&format!("{p}norm_out.weight"), &[h])?;
         let out_norm_b = load.upload(&format!("{p}norm_out.bias"), &[h])?;
         layers.push(LayerWeights {
@@ -992,9 +914,7 @@ impl<'m> Utterance<'m> {
     }
 
     fn device(&self) -> Result<&StreamDevice> {
-        self.device
-            .as_ref()
-            .ok_or_else(|| failed("the utterance has no device"))
+        self.device.as_ref().ok_or_else(|| failed("the utterance has no device"))
     }
 
     /// Polled between passes, while waiting for the GPU and between
@@ -1049,11 +969,7 @@ impl<'m> Utterance<'m> {
     }
 
     fn check_cancelled(&self) -> Result<()> {
-        if self.is_cancelled() {
-            Err(Error::Cancelled)
-        } else {
-            Ok(())
-        }
+        if self.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) }
     }
 
     /// Appends samples and transcribes every completed chunk. With `eager`
@@ -1121,11 +1037,7 @@ impl<'m> Utterance<'m> {
                 }
             };
             let whole = if first {
-                if available < first_mel {
-                    0
-                } else {
-                    1 + (available - first_mel) / chunk_mel
-                }
+                if available < first_mel { 0 } else { 1 + (available - first_mel) / chunk_mel }
             } else {
                 available / chunk_mel
             };
@@ -1200,11 +1112,7 @@ impl<'m> Utterance<'m> {
             let _lease = match lease {
                 Ok(lease) => lease,
                 Err(error) => {
-                    return Err(if self.is_cancelled() {
-                        Error::Cancelled
-                    } else {
-                        failed(error)
-                    });
+                    return Err(if self.is_cancelled() { Error::Cancelled } else { failed(error) });
                 }
             };
             self.encode(mel, frames, trace, last)?;
@@ -1267,10 +1175,7 @@ impl<'m> Utterance<'m> {
         // convolutions' right padding when they see the whole utterance.
         let tail = usize::from(last);
 
-        let d = self
-            .device
-            .as_mut()
-            .ok_or_else(|| failed("the utterance has no device"))?;
+        let d = self.device.as_mut().ok_or_else(|| failed("the utterance has no device"))?;
         let s = &d.stream;
         // Stem input: the history rows, then the frames (and the tail).
         let rows_in = pre + frames + tail;
@@ -1281,8 +1186,7 @@ impl<'m> Utterance<'m> {
             }
             input[pre * bins..(pre + frames) * bins].copy_from_slice(&mel[..frames * bins]);
             self.last_mel.clear();
-            self.last_mel
-                .extend_from_slice(&mel[(frames - 1) * bins..frames * bins]);
+            self.last_mel.extend_from_slice(&mel[(frames - 1) * bins..frames * bins]);
             s.upload(&input, d.mel.slice_mut(0..input.len()))?;
         }
         let [f1, f2, f3] = [w.frequencies[1], w.frequencies[2], w.frequencies[3]];
@@ -1303,12 +1207,7 @@ impl<'m> Utterance<'m> {
         }
 
         // Two depthwise-separable stages, each with its cached input row.
-        let stage = StageWeights {
-            channels: ch,
-            pre,
-            tail,
-            first,
-        };
+        let stage = StageWeights { channels: ch, pre, tail, first };
         let t2 = stage.run(
             s,
             [&w.stage_dw_w[0], &w.stage_dw_b[0]],
@@ -1578,12 +1477,7 @@ impl<'m> Utterance<'m> {
         // Language prompt and projection to the joint's width.
         let ph = config.prompt_hidden;
         let width = config.decoder_hidden;
-        k::to_half(
-            s,
-            d.x.slice(0..t * h),
-            d.norm_half.slice_mut(0..t * h),
-            t * h,
-        )?;
+        k::to_half(s, d.x.slice(0..t * h), d.norm_half.slice_mut(0..t * h), t * h)?;
         wmma_linear_half(
             s,
             d.norm_half.slice(0..t * h),
@@ -1592,8 +1486,7 @@ impl<'m> Utterance<'m> {
             t,
             h,
             ph,
-            w.prompt_bias
-                .slice(self.prompt * ph..(self.prompt + 1) * ph),
+            w.prompt_bias.slice(self.prompt * ph..(self.prompt + 1) * ph),
             true,
         )?;
         wmma_linear_half(
@@ -1634,10 +1527,7 @@ impl<'m> Utterance<'m> {
         let config = &self.model.config;
         let w = &self.model.weights;
         let width = config.decoder_hidden;
-        let d = self
-            .device
-            .as_mut()
-            .ok_or_else(|| failed("the utterance has no device"))?;
+        let d = self.device.as_mut().ok_or_else(|| failed("the utterance has no device"))?;
         let token = token as usize;
         if token >= config.vocab {
             return Err(failed("token outside the vocabulary"));
@@ -1695,10 +1585,7 @@ impl<'m> Utterance<'m> {
         let w = &self.model.weights;
         let width = config.decoder_hidden;
         let vocab = config.vocab;
-        let d = self
-            .device
-            .as_mut()
-            .ok_or_else(|| failed("the utterance has no device"))?;
+        let d = self.device.as_mut().ok_or_else(|| failed("the utterance has no device"))?;
         let s = &d.stream;
         k::joint_input(
             s,
@@ -1747,10 +1634,7 @@ impl<'m> Utterance<'m> {
             self.check_cancelled()?;
             let count = MAX_JOINT_FRAMES.min(frames - frame);
             let best = self.joint(frame, count)?;
-            let first = best
-                .iter()
-                .take_while(|&&packed| argmax_token(packed) == blank)
-                .count();
+            let first = best.iter().take_while(|&&packed| argmax_token(packed) == blank).count();
             if first == count {
                 frame += count;
                 symbols = 0;
@@ -1777,8 +1661,7 @@ impl<'m> Utterance<'m> {
     pub fn decoder_output(&self) -> Result<Vec<f32>> {
         let d = self.device()?;
         let mut out = vec![0.0f32; self.model.config.decoder_hidden];
-        d.stream
-            .download(d.decoder_out.slice(0..out.len()), &mut out)?;
+        d.stream.download(d.decoder_out.slice(0..out.len()), &mut out)?;
         Ok(out)
     }
 
@@ -1792,10 +1675,7 @@ impl<'m> Utterance<'m> {
         if frame >= self.last_pass_frames {
             return Err(failed("frame outside the last pass"));
         }
-        let d = self
-            .device
-            .as_mut()
-            .ok_or_else(|| failed("the utterance has no device"))?;
+        let d = self.device.as_mut().ok_or_else(|| failed("the utterance has no device"))?;
         let s = &d.stream;
         k::joint_input(
             s,
@@ -1874,8 +1754,7 @@ impl StageWeights {
         let rows_out = strided(self.pre + b.rows + self.tail);
         k::subsample_depthwise(
             s,
-            b.input
-                .slice(start..start + (self.pre + b.rows + self.tail) * row),
+            b.input.slice(start..start + (self.pre + b.rows + self.tail) * row),
             int(b.freq)?,
             dw_w.view(),
             dw_b.view(),

@@ -153,10 +153,7 @@ impl ScratchBackend for HipScratchBackend {
         Some(ScratchSpace {
             base: NonNull::new(base)?,
             pages,
-            state: Mutex::new(SpaceState {
-                mapped: vec![false; pages],
-                carved: 0,
-            }),
+            state: Mutex::new(SpaceState { mapped: vec![false; pages], carved: 0 }),
         })
     }
 
@@ -191,12 +188,7 @@ impl ScratchBackend for HipScratchBackend {
             return None;
         }
         state.mapped[first..end].fill(true);
-        let run = ScratchRun {
-            handle,
-            space: range.base.as_ptr() as usize,
-            first,
-            pages,
-        };
+        let run = ScratchRun { handle, space: range.base.as_ptr() as usize, first, pages };
         let desc = crate::vmm::access();
         // SAFETY: the run lies inside the reservation and is mapped; one
         // descriptor.
@@ -283,12 +275,9 @@ pub fn take<T: DeviceCopy>(
     home: &Stream,
     len: usize,
 ) -> Result<DeviceBuffer<T>, HipError> {
-    let bytes = len
-        .checked_mul(size_of::<T>())
-        .ok_or(HipError::refused("scratch buffer size overflow"))?;
-    let address = arena
-        .take(bytes, 0)
-        .map_err(|_| HipError::refused("scratch arena exhausted"))?;
+    let bytes =
+        len.checked_mul(size_of::<T>()).ok_or(HipError::refused("scratch buffer size overflow"))?;
+    let address = arena.take(bytes, 0).map_err(|_| HipError::refused("scratch arena exhausted"))?;
     arena
         .range()
         .ok_or(HipError::refused("scratch arena without addresses"))?

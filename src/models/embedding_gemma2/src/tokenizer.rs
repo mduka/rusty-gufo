@@ -231,12 +231,7 @@ impl Tokenizer {
             if let Some(last) = symbols.last_mut() {
                 last.next = index;
             }
-            symbols.push(Symbol {
-                id,
-                prev: index - 1,
-                next: -1,
-                alive: true,
-            });
+            symbols.push(Symbol { id, prev: index - 1, next: -1, alive: true });
         };
         let mut i = 0;
         while i < word.len() {
@@ -355,9 +350,8 @@ impl Tokenizer {
 
 /// `ReadFile`: the whole file, at most 512 MiB.
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    let size = std::fs::metadata(path)
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
-        .len();
+    let size =
+        std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?.len();
     if size > MAXIMUM_TOKENIZER_BYTES {
         return Err(format!("unexpectedly large {}", path.display()));
     }
@@ -466,10 +460,7 @@ fn load(model_dir: &Path) -> Result<Tokenizer, String> {
                 item.content, item.id
             ));
         }
-        t.added.push(AddedToken {
-            content: content.to_vec(),
-            id: item.id,
-        });
+        t.added.push(AddedToken { content: content.to_vec(), id: item.id });
     }
     // Stable: tokens of equal length keep their file order.
     t.added.sort_by_key(|token| Reverse(token.content.len()));
@@ -523,10 +514,8 @@ fn load(model_dir: &Path) -> Result<Tokenizer, String> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for byte in 0..256usize {
         let name = [b'<', b'0', b'x', HEX[byte >> 4], HEX[byte & 0xF], b'>'];
-        t.byte_tokens[byte] = *t
-            .ids
-            .get(&name[..])
-            .ok_or("the vocabulary lacks the <0xXX> byte-fallback tokens")?;
+        t.byte_tokens[byte] =
+            *t.ids.get(&name[..]).ok_or("the vocabulary lacks the <0xXX> byte-fallback tokens")?;
     }
 
     if !meta.has_merges {
@@ -536,9 +525,7 @@ fn load(model_dir: &Path) -> Result<Tokenizer, String> {
     let mut joined = Vec::new();
     for (rank, entry) in parsed.merges.iter().enumerate() {
         if entry.was_string {
-            return Err(format!(
-                "invalid model.merges: entry {rank} is not a pair of strings"
-            ));
+            return Err(format!("invalid model.merges: entry {rank} is not a pair of strings"));
         }
         joined.clear();
         joined.extend_from_slice(entry.left.as_bytes());
@@ -553,23 +540,16 @@ fn load(model_dir: &Path) -> Result<Tokenizer, String> {
             ));
         };
         // A repeated pair keeps its last rank, as in Hugging Face.
-        t.merges.insert(
-            pair_key(left, right),
-            Merge {
-                rank: rank as u32,
-                new_id: joined,
-            },
-        );
+        t.merges.insert(pair_key(left, right), Merge { rank: rank as u32, new_id: joined });
     }
 
     if meta.has_post_processor {
         if !meta.post_processor_valid {
             return Err(meta.post_processor_error.clone());
         }
-        for (ids, target) in [
-            (&parsed.prefix_ids, &mut t.prefix_ids),
-            (&parsed.suffix_ids, &mut t.suffix_ids),
-        ] {
+        for (ids, target) in
+            [(&parsed.prefix_ids, &mut t.prefix_ids), (&parsed.suffix_ids, &mut t.suffix_ids)]
+        {
             for &id in ids {
                 if id as usize >= t.vocab_size {
                     return Err("post_processor special token id out of range".into());

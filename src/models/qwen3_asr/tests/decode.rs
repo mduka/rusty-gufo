@@ -70,10 +70,7 @@ fn wav_is_unchanged() {
         "PCM16 scaling"
     );
 
-    let floats: Vec<u8> = [1.5f32, -2.0, 0.25]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
+    let floats: Vec<u8> = [1.5f32, -2.0, 0.25].iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
         decode(&wav(3, 1, 48_000, 32, &floats)).samples,
         [1.0, -1.0, 0.25],
@@ -136,9 +133,8 @@ fn encoded_uploads_decode() {
     }
     assert!(best > 0.99, "MP3 waveform matches the WAV: {best}");
 
-    let vorbis = decode(&read(
-        workspace().join("src/formats/audio_decode/tests/fixtures/vorbis-first.ogg"),
-    ));
+    let vorbis =
+        decode(&read(workspace().join("src/formats/audio_decode/tests/fixtures/vorbis-first.ogg")));
     assert!(
         vorbis.sample_rate == 48_000 && vorbis.channels == 1 && vorbis.samples.len() > 48_000 * 2,
         "Ogg Vorbis layout"

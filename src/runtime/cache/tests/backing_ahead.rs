@@ -100,12 +100,7 @@ fn fixture(idle: Duration) -> Fixture {
         },
     )
     .expect("pool");
-    Fixture {
-        ledger,
-        pages,
-        events,
-        pool,
-    }
+    Fixture { ledger, pages, events, pool }
 }
 
 fn free(ledger: &ResourceLedger) -> usize {
@@ -119,14 +114,8 @@ fn targets() {
     assert_eq!(GROW_AHEAD_LONG_BYTES, 2 << 30);
     assert_eq!(GROW_AHEAD_SHORT_BYTES, 512 << 20);
     assert_eq!(IDLE_RELEASE, Duration::from_secs(30));
-    assert_eq!(
-        grow_ahead_target(LONG_PREFILL_TOKENS - 1),
-        GROW_AHEAD_SHORT_BYTES
-    );
-    assert_eq!(
-        grow_ahead_target(LONG_PREFILL_TOKENS),
-        GROW_AHEAD_LONG_BYTES
-    );
+    assert_eq!(grow_ahead_target(LONG_PREFILL_TOKENS - 1), GROW_AHEAD_SHORT_BYTES);
+    assert_eq!(grow_ahead_target(LONG_PREFILL_TOKENS), GROW_AHEAD_LONG_BYTES);
 }
 
 /// C++ `GrowAhead` startup case without the startup commit: nothing is
@@ -141,16 +130,9 @@ fn ahead_of_prefill() {
     f.pool.wait_for_growth();
     assert_eq!(f.pool.committed_bytes(), 3 * SEGMENT);
     assert!(free(&f.ledger) >= 3 * SEGMENT);
-    let block = f
-        .pool
-        .try_acquire(Category::PrivateState, SEGMENT)
-        .expect("acquire");
+    let block = f.pool.try_acquire(Category::PrivateState, SEGMENT).expect("acquire");
     assert!(block.is_some());
-    assert_eq!(
-        f.pages.commits.load(Ordering::SeqCst),
-        3,
-        "no commit on the capture path"
-    );
+    assert_eq!(f.pages.commits.load(Ordering::SeqCst), 3, "no commit on the capture path");
     assert!(f.events.lock().expect("events").iter().any(|line| {
         line.starts_with("schema=component-cache-v1 event=backing_prepared committed_bytes=")
     }));
@@ -166,18 +148,10 @@ fn exact_and_bounded() {
     assert_eq!(f.pages.commits.load(Ordering::SeqCst), 2);
     f.pool.grow_ahead(2 * SEGMENT);
     f.pool.wait_for_growth();
-    assert_eq!(
-        f.pages.commits.load(Ordering::SeqCst),
-        2,
-        "a met target grows nothing"
-    );
+    assert_eq!(f.pages.commits.load(Ordering::SeqCst), 2, "a met target grows nothing");
     f.pool.grow_ahead(usize::MAX);
     f.pool.wait_for_growth();
-    assert_eq!(
-        f.pool.committed_bytes(),
-        SEGMENTS * SEGMENT,
-        "bounded by capacity"
-    );
+    assert_eq!(f.pool.committed_bytes(), SEGMENTS * SEGMENT, "bounded by capacity");
     assert_eq!(f.pages.commits.load(Ordering::SeqCst), SEGMENTS);
 }
 
@@ -194,18 +168,11 @@ fn one_grower() {
     let started = Instant::now();
     f.pool.grow_ahead(6 * SEGMENT);
     f.pool.grow_ahead(6 * SEGMENT);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a second grower waited"
-    );
+    assert!(started.elapsed() < Duration::from_secs(2), "a second grower waited");
     f.pages.open();
     f.pool.wait_for_growth();
     assert_eq!(f.pages.max_active.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        f.pool.committed_bytes(),
-        6 * SEGMENT,
-        "the larger target was followed"
-    );
+    assert_eq!(f.pool.committed_bytes(), 6 * SEGMENT, "the larger target was followed");
     f.pool.grow_ahead(4 * SEGMENT);
     f.pool.wait_for_growth();
     assert_eq!(f.pool.committed_bytes(), 6 * SEGMENT);
@@ -247,12 +214,8 @@ fn capture_during_growth() {
     f.pool.grow_ahead(2 * SEGMENT);
     f.pages.wait_entered(1);
     std::thread::scope(|scope| {
-        let capture = scope.spawn(|| {
-            f.pool
-                .try_acquire(Category::PrivateTail, BLOCK)
-                .expect("acquire")
-                .is_some()
-        });
+        let capture = scope
+            .spawn(|| f.pool.try_acquire(Category::PrivateTail, BLOCK).expect("acquire").is_some());
         std::thread::sleep(Duration::from_millis(50));
         f.pages.open();
         assert!(capture.join().expect("capture"));
@@ -274,21 +237,15 @@ fn kept_until_idle() {
     // Fill four segments: two grown ahead, two committed by captures.
     let held: Vec<_> = (0..4)
         .map(|_| {
-            f.pool
-                .try_acquire(Category::PrivateState, SEGMENT)
-                .expect("acquire")
-                .expect("block")
+            f.pool.try_acquire(Category::PrivateState, SEGMENT).expect("acquire").expect("block")
         })
         .collect();
     assert_eq!(f.pool.committed_bytes(), 4 * SEGMENT);
     drop(held);
     // Four free segments beyond a two-segment target: a capture and the
     // next prefill keep them all and commit nothing.
-    let block = f
-        .pool
-        .try_acquire(Category::PrivateState, SEGMENT)
-        .expect("acquire")
-        .expect("block");
+    let block =
+        f.pool.try_acquire(Category::PrivateState, SEGMENT).expect("acquire").expect("block");
     drop(block);
     f.pool.grow_ahead(2 * SEGMENT);
     f.pool.wait_for_growth();
@@ -315,11 +272,7 @@ fn idle_release() {
     let f = fixture(Duration::from_millis(60));
     f.pool.grow_ahead(3 * SEGMENT);
     f.pool.wait_for_growth();
-    let held = f
-        .pool
-        .try_acquire(Category::PrivateState, BLOCK)
-        .expect("acquire")
-        .expect("block");
+    let held = f.pool.try_acquire(Category::PrivateState, BLOCK).expect("acquire").expect("block");
     // The committed size drops when the segments leave the pool; their
     // ledger charges and the event follow when the release completes.
     let released = |f: &Fixture| {
@@ -364,11 +317,7 @@ fn reserve_survives_idle_release() {
     f.pool.grow_ahead(5 * SEGMENT);
     f.pool.wait_for_growth();
     assert_eq!(f.pool.committed_bytes(), 5 * SEGMENT);
-    let held = f
-        .pool
-        .try_acquire(Category::PrivateState, BLOCK)
-        .expect("acquire")
-        .expect("block");
+    let held = f.pool.try_acquire(Category::PrivateState, BLOCK).expect("acquire").expect("block");
     // Four free segments, but releasing a third would leave less than the
     // reserve free.
     assert_eq!(f.pool.release_free(), 2 * SEGMENT);
@@ -392,11 +341,7 @@ fn surrender_releases_free_segments() {
     f.pool.grow_ahead(4 * SEGMENT);
     f.pool.wait_for_growth();
     assert_eq!(f.pool.committed_bytes(), 4 * SEGMENT);
-    let held = f
-        .pool
-        .try_acquire(Category::PrivateState, BLOCK)
-        .expect("acquire")
-        .expect("block");
+    let held = f.pool.try_acquire(Category::PrivateState, BLOCK).expect("acquire").expect("block");
     assert_eq!(f.pool.surrender(0), 0, "nothing asked, nothing released");
     // A little more than one segment asked: whole segments go.
     assert_eq!(f.pool.surrender(SEGMENT + 1), 2 * SEGMENT);
@@ -416,11 +361,7 @@ fn surrender_releases_free_segments() {
     assert_eq!(f.pool.surrender(usize::MAX), SEGMENT);
     assert_eq!(f.pool.committed_bytes(), 0);
     // Captures grow it back.
-    let block = f
-        .pool
-        .try_acquire(Category::PrivateState, BLOCK)
-        .expect("acquire")
-        .expect("block");
+    let block = f.pool.try_acquire(Category::PrivateState, BLOCK).expect("acquire").expect("block");
     assert_eq!(f.pool.committed_bytes(), SEGMENT);
     drop(block);
 }

@@ -31,9 +31,7 @@ fn values(
     scale: f32,
     offset: f32,
 ) -> DeviceBuffer<f32> {
-    let host: Vec<f32> = (0..count)
-        .map(|_| offset + uniform(&mut seed, scale))
-        .collect();
+    let host: Vec<f32> = (0..count).map(|_| offset + uniform(&mut seed, scale)).collect();
     let mut buffer = stream.alloc::<f32>(count).unwrap();
     stream.upload(&host, buffer.as_mut_slice()).unwrap();
     buffer
@@ -95,11 +93,7 @@ fn check_fused_inject_partials(stream: &Stream, tokens: usize) {
     )
     .unwrap();
     let fused = bits(stream, &fused);
-    let differ = fused
-        .iter()
-        .zip(bits(stream, &epilogue))
-        .filter(|(a, b)| **a != *b)
-        .count();
+    let differ = fused.iter().zip(bits(stream, &epilogue)).filter(|(a, b)| **a != *b).count();
     assert_eq!(
         differ, 0,
         "{tokens} tokens: {differ} of {inject_count} inject partials differ between the fused combine and the mixer epilogue"

@@ -36,12 +36,7 @@ fn tensor(b: &Backend, bytes: &[u8]) -> DeviceTensor {
 fn indices(b: &Backend, t: &impl Input, count: usize) -> Vec<i32> {
     let mut bytes = vec![0u8; count * 4];
     b.read(t, 0, &mut bytes).unwrap();
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| i32::from_le_bytes(c))
-        .collect()
+    bytes.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect()
 }
 
 fn run(b: &Backend, model: &[u8], f: &Fixture) {
@@ -77,10 +72,7 @@ fn run(b: &Backend, model: &[u8], f: &Fixture) {
             "reject invalid counts, anchors and model ranges"
         );
         if rows < 8 {
-            assert!(
-                select(rows + 1, anchor, w2).is_err(),
-                "reject short input/output buffers"
-            );
+            assert!(select(rows + 1, anchor, w2).is_err(), "reject short input/output buffers");
         }
         select(rows, anchor, w2).unwrap();
         let actual = indices(b, &output, rows as usize);
@@ -103,10 +95,7 @@ fn run(b: &Backend, model: &[u8], f: &Fixture) {
             expected.push(chosen as i32);
             previous = chosen;
         }
-        assert_eq!(
-            actual, expected,
-            "chain matches independent FP64 formula and ties"
-        );
+        assert_eq!(actual, expected, "chain matches independent FP64 formula and ties");
 
         // Single-row chains replay the old host-mediated dependency on the
         // same rows; the full chain must choose identical IDs.
@@ -176,12 +165,7 @@ fn chained_selection_matches_an_fp64_oracle_and_its_scalar_replay() {
     file.flush().unwrap();
     let map = MappedFile::open(file.path()).unwrap();
     let len = model.len() as u64;
-    b.set_support(
-        map,
-        len.next_multiple_of(256),
-        &[(0, len, "Markov fixture")],
-    )
-    .unwrap();
+    b.set_support(map, len.next_multiple_of(256), &[(0, len, "Markov fixture")]).unwrap();
     for fixture in &fixtures {
         run(&b, &model, fixture);
     }

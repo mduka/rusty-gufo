@@ -121,23 +121,18 @@ impl Environment {
 
     /// The text of `name`, empty when it is unset.
     pub(crate) fn text(&self, name: &str) -> String {
-        self.path(name)
-            .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        self.path(name).map(|value| value.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
     /// XDG_DATA_HOME, else $HOME/.local/share (`UserDataDirectory`).
     pub(crate) fn user_data_directory(&self) -> Option<PathBuf> {
-        self.path("XDG_DATA_HOME").or_else(|| {
-            self.path("HOME")
-                .map(|home| home.join(".local").join("share"))
-        })
+        self.path("XDG_DATA_HOME")
+            .or_else(|| self.path("HOME").map(|home| home.join(".local").join("share")))
     }
 
     /// XDG_CACHE_HOME, else $HOME/.cache (`UserCacheDirectory`).
     pub(crate) fn user_cache_directory(&self) -> Option<PathBuf> {
-        self.path("XDG_CACHE_HOME")
-            .or_else(|| self.path("HOME").map(|home| home.join(".cache")))
+        self.path("XDG_CACHE_HOME").or_else(|| self.path("HOME").map(|home| home.join(".cache")))
     }
 }
 
@@ -187,20 +182,13 @@ impl Builtins {
         manifest: impl Into<Cow<'static, str>>,
         lock: impl Into<Cow<'static, str>>,
     ) {
-        self.catalogs.push(catalog::Builtin {
-            manifest: manifest.into(),
-            lock: lock.into(),
-        });
+        self.catalogs.push(catalog::Builtin { manifest: manifest.into(), lock: lock.into() });
     }
 
     /// Registers the source of a Hugging Face owner; it replaces an earlier
     /// one of the same owner (`Registry::AddModelSource`).
     pub fn add_source(&mut self, source: source::ModelSource) {
-        match self
-            .sources
-            .iter_mut()
-            .find(|existing| existing.owner == source.owner)
-        {
+        match self.sources.iter_mut().find(|existing| existing.owner == source.owner) {
             Some(existing) => *existing = source,
             None => self.sources.push(source),
         }

@@ -23,9 +23,8 @@ const WIDTH: usize = 768;
 
 /// FNV-1a, a deterministic stand-in for `std::hash<std::string>`.
 fn hash(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
+    text.bytes()
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// A deterministic unit vector per text. Components differ in magnitude so a
@@ -58,11 +57,7 @@ struct FakeRunner {
 
 /// The text of an input: its parts joined, as the service tokenizes them.
 fn joined(input: &EmbeddingInput) -> String {
-    input
-        .content
-        .iter()
-        .map(|part| part.value.as_str())
-        .collect()
+    input.content.iter().map(|part| part.value.as_str()).collect()
 }
 
 impl FakeRunner {
@@ -77,8 +72,7 @@ impl FakeRunner {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last_texts.lock().unwrap() = texts.clone();
         self.last_truncate.store(request.truncate, Ordering::SeqCst);
-        self.last_image_soft_tokens
-            .store(request.image_soft_tokens, Ordering::SeqCst);
+        self.last_image_soft_tokens.store(request.image_soft_tokens, Ordering::SeqCst);
         for (i, text) in texts.iter().enumerate() {
             if text.starts_with("TOOLONG") {
                 if request.truncate {
@@ -159,11 +153,7 @@ fn send_to(service: &Arc<EmbeddingService>, path: &str, body: &str) -> HttpRespo
 }
 
 /// A service whose runner records the inputs it receives.
-fn capturing_service() -> (
-    Arc<EmbeddingService>,
-    Arc<Mutex<Vec<EmbeddingInput>>>,
-    Arc<AtomicI32>,
-) {
+fn capturing_service() -> (Arc<EmbeddingService>, Arc<Mutex<Vec<EmbeddingInput>>>, Arc<AtomicI32>) {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let calls = Arc::new(AtomicI32::new(0));
     let (c, n) = (captured.clone(), calls.clone());
@@ -182,34 +172,19 @@ fn capturing_service() -> (
 
 fn parse(response: &HttpResponse) -> Value {
     json::parse(&response.body).unwrap_or_else(|e| {
-        panic!(
-            "response is not JSON: {}: {}",
-            e.message(),
-            String::from_utf8_lossy(&response.body)
-        )
+        panic!("response is not JSON: {}: {}", e.message(), String::from_utf8_lossy(&response.body))
     })
 }
 
 fn error_code(response: &HttpResponse) -> String {
     let body = parse(response);
-    let error = body
-        .find("error")
-        .filter(|e| e.is_object())
-        .expect("error object present");
-    assert!(
-        error.contains("message") && error.contains("type"),
-        "error carries message and type"
-    );
+    let error = body.find("error").filter(|e| e.is_object()).expect("error object present");
+    assert!(error.contains("message") && error.contains("type"), "error carries message and type");
     error.member_str("code", "")
 }
 
 fn expect_error(response: &HttpResponse, status: u16, code: &str, what: &str) {
-    assert_eq!(
-        response.status,
-        status,
-        "{what}: body {}",
-        String::from_utf8_lossy(&response.body)
-    );
+    assert_eq!(response.status, status, "{what}: body {}", String::from_utf8_lossy(&response.body));
     assert_eq!(error_code(response), code, "{what}");
 }
 
@@ -226,11 +201,7 @@ fn floats_of(embedding: &Value) -> Vec<f32> {
 }
 
 fn norm(values: &[f32]) -> f64 {
-    values
-        .iter()
-        .map(|&v| f64::from(v) * f64::from(v))
-        .sum::<f64>()
-        .sqrt()
+    values.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt()
 }
 
 fn decode_base64(text: &str) -> Vec<u8> {
@@ -238,41 +209,25 @@ fn decode_base64(text: &str) -> Vec<u8> {
 }
 
 fn embedding_of(body: &Value, index: usize) -> &Value {
-    body.find("data").unwrap().items()[index]
-        .find("embedding")
-        .unwrap()
+    body.find("data").unwrap().items()[index].find("embedding").unwrap()
 }
 
 #[test]
 fn string_input() {
     let runner = Arc::new(FakeRunner::default());
     let service = make_service(&runner);
-    let response = send(
-        &service,
-        r#"{"model":"embeddinggemma-2","input":"hello world"}"#,
-    );
+    let response = send(&service, r#"{"model":"embeddinggemma-2","input":"hello world"}"#);
     assert_eq!(response.status, 200, "string input succeeds");
     assert!(
-        response
-            .headers
-            .iter()
-            .any(|(n, v)| n == "Content-Type" && v == "application/json"),
+        response.headers.iter().any(|(n, v)| n == "Content-Type" && v == "application/json"),
         "response is JSON"
     );
     let body = parse(&response);
     assert_eq!(body.member_str("object", ""), "list", "list object");
-    assert_eq!(
-        body.member_str("model", ""),
-        "embeddinggemma-2",
-        "model echoes id"
-    );
+    assert_eq!(body.member_str("model", ""), "embeddinggemma-2", "model echoes id");
     let data = body.find("data").unwrap().items();
     assert_eq!(data.len(), 1, "one embedding");
-    assert_eq!(
-        data[0].member_str("object", ""),
-        "embedding",
-        "embedding object"
-    );
+    assert_eq!(data[0].member_str("object", ""), "embedding", "embedding object");
     assert_eq!(data[0].member_size("index", 99), 0, "index zero");
     let values = floats_of(data[0].find("embedding").unwrap());
     assert_eq!(
@@ -280,10 +235,7 @@ fn string_input() {
         fake_embedding("hello world"),
         "floats round-trip exactly through the JSON text"
     );
-    assert!(
-        (norm(&values) - 1.0).abs() < 1e-5,
-        "full vector is unit length"
-    );
+    assert!((norm(&values) - 1.0).abs() < 1e-5, "full vector is unit length");
     let usage = body.find("usage").unwrap();
     assert!(
         usage.member_size("prompt_tokens", 0) == fake_tokens("hello world")
@@ -301,33 +253,21 @@ fn string_input() {
 fn array_input_and_order() {
     let runner = Arc::new(FakeRunner::default());
     let service = make_service(&runner);
-    let inputs: Vec<String> = ["alpha", "b", "gamma gamma", "δελτα \"quoted\"\n"]
-        .map(String::from)
-        .to_vec();
+    let inputs: Vec<String> =
+        ["alpha", "b", "gamma gamma", "δελτα \"quoted\"\n"].map(String::from).to_vec();
     // Omitting `model` is accepted.
     let request = Value::object()
-        .with(
-            "input",
-            Value::from(inputs.iter().map(Value::from).collect::<Vec<_>>()),
-        )
+        .with("input", Value::from(inputs.iter().map(Value::from).collect::<Vec<_>>()))
         .with("user", "someone");
     let response = send(&service, &request.dump().unwrap());
     assert_eq!(response.status, 200, "array input succeeds");
-    assert_eq!(
-        *runner.last_texts.lock().unwrap(),
-        inputs,
-        "texts reach the service in order"
-    );
+    assert_eq!(*runner.last_texts.lock().unwrap(), inputs, "texts reach the service in order");
     let body = parse(&response);
     let data = body.find("data").unwrap().items();
     assert_eq!(data.len(), inputs.len(), "one embedding per input");
     let mut tokens = 0;
     for (i, input) in inputs.iter().enumerate() {
-        assert_eq!(
-            data[i].member_size("index", 99),
-            i,
-            "index follows input order"
-        );
+        assert_eq!(data[i].member_size("index", 99), i, "index follows input order");
         assert_eq!(
             floats_of(data[i].find("embedding").unwrap()),
             fake_embedding(input),
@@ -349,17 +289,12 @@ fn dimensions() {
     let service = make_service(&runner);
     let full = fake_embedding("matryoshka");
     for dimensions in [128usize, 256, 512, 768] {
-        let response = send(
-            &service,
-            &format!(r#"{{"input":"matryoshka","dimensions":{dimensions}}}"#),
-        );
+        let response =
+            send(&service, &format!(r#"{{"input":"matryoshka","dimensions":{dimensions}}}"#));
         assert_eq!(response.status, 200, "dimensions accepted");
         let values = floats_of(embedding_of(&parse(&response), 0));
         assert_eq!(values.len(), dimensions, "dimension count honored");
-        assert!(
-            (norm(&values) - 1.0).abs() < 1e-5,
-            "truncated vector is renormalized"
-        );
+        assert!((norm(&values) - 1.0).abs() < 1e-5, "truncated vector is renormalized");
         if dimensions == WIDTH {
             assert_eq!(values, full, "768 leaves the vector untouched");
             continue;
@@ -374,9 +309,7 @@ fn dimensions() {
             );
         }
     }
-    for bad in [
-        "100", "0", "1024", "-128", "128.5", "\"256\"", "true", "[128]",
-    ] {
+    for bad in ["100", "0", "1024", "-128", "128.5", "\"256\"", "true", "[128]"] {
         expect_error(
             &send(&service, &format!(r#"{{"input":"x","dimensions":{bad}}}"#)),
             400,
@@ -396,10 +329,8 @@ fn dimensions() {
 fn base64_encoding() {
     let runner = Arc::new(FakeRunner::default());
     let service = make_service(&runner);
-    let response = send(
-        &service,
-        r#"{"input":["one","two"],"encoding_format":"base64","dimensions":256}"#,
-    );
+    let response =
+        send(&service, r#"{"input":["one","two"],"encoding_format":"base64","dimensions":256}"#);
     assert_eq!(response.status, 200, "base64 succeeds");
     let body = parse(&response);
     let data = body.find("data").unwrap().items();
@@ -409,17 +340,10 @@ fn base64_encoding() {
         assert!(embedding.is_string(), "base64 embedding is a string");
         let bytes = decode_base64(embedding.str());
         assert_eq!(bytes.len(), 256 * 4, "256 little-endian floats");
-        let decoded: Vec<f32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect();
+        let decoded: Vec<f32> =
+            bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
         let full = fake_embedding(input);
-        assert!(
-            (norm(&decoded) - 1.0).abs() < 1e-5,
-            "decoded vector is unit"
-        );
+        assert!((norm(&decoded) - 1.0).abs() < 1e-5, "decoded vector is unit");
         let scale = f64::from(decoded[0]) / f64::from(full[0]);
         for j in 0..decoded.len() {
             assert!(
@@ -429,17 +353,12 @@ fn base64_encoding() {
         }
     }
     // The same request in float form must agree bit for bit.
-    let floats = send(
-        &service,
-        r#"{"input":["one","two"],"encoding_format":"float","dimensions":256}"#,
-    );
+    let floats =
+        send(&service, r#"{"input":["one","two"],"encoding_format":"float","dimensions":256}"#);
     let from_float = floats_of(embedding_of(&parse(&floats), 0));
     let bytes = decode_base64(data[0].find("embedding").unwrap().str());
     let from_base64: Vec<u8> = from_float.iter().flat_map(|v| v.to_le_bytes()).collect();
-    assert_eq!(
-        from_base64, bytes,
-        "float and base64 encodings are the same numbers"
-    );
+    assert_eq!(from_base64, bytes, "float and base64 encodings are the same numbers");
     expect_error(
         &send(&service, r#"{"input":"x","encoding_format":"hex"}"#),
         400,
@@ -461,80 +380,33 @@ fn input_validation() {
     for (body, status, code, what) in [
         (r#"{"input":""}"#, 400, "empty_input", "empty string"),
         (r#"{"input":[]}"#, 400, "empty_input", "empty array"),
-        (
-            r#"{"input":["fine",""]}"#,
-            400,
-            "empty_input",
-            "empty array item",
-        ),
-        (
-            r#"{"model":"embeddinggemma-2"}"#,
-            400,
-            "missing_input",
-            "missing input",
-        ),
+        (r#"{"input":["fine",""]}"#, 400, "empty_input", "empty array item"),
+        (r#"{"model":"embeddinggemma-2"}"#, 400, "missing_input", "missing input"),
         (r#"{"input":null}"#, 400, "missing_input", "null input"),
-        (
-            r#"{"input":[[1,2],[3]]}"#,
-            400,
-            "unsupported_input",
-            "nested token arrays",
-        ),
-        (
-            r#"{"input":["text",7]}"#,
-            400,
-            "unsupported_input",
-            "mixed array",
-        ),
-        (
-            r#"{"input":{"a":1}}"#,
-            400,
-            "invalid_parameter_type",
-            "object input",
-        ),
-        (
-            r#"{"input":[true]}"#,
-            400,
-            "invalid_parameter_type",
-            "boolean item",
-        ),
-        (
-            r#"{"input":"x","user":3}"#,
-            400,
-            "invalid_parameter_type",
-            "non-string user",
-        ),
+        (r#"{"input":[[1,2],[3]]}"#, 400, "unsupported_input", "nested token arrays"),
+        (r#"{"input":["text",7]}"#, 400, "unsupported_input", "mixed array"),
+        (r#"{"input":{"a":1}}"#, 400, "invalid_parameter_type", "object input"),
+        (r#"{"input":[true]}"#, 400, "invalid_parameter_type", "boolean item"),
+        (r#"{"input":"x","user":3}"#, 400, "invalid_parameter_type", "non-string user"),
     ] {
         expect_error(&send(&service, body), status, code, what);
     }
     let tokens = send(&service, r#"{"input":[1,2,3]}"#);
     expect_error(&tokens, 400, "unsupported_input", "token array");
     assert_eq!(
-        parse(&tokens)
-            .find("error")
-            .unwrap()
-            .member_str("message", ""),
+        parse(&tokens).find("error").unwrap().member_str("message", ""),
         "token-array input is not supported; send strings",
         "token-array message is explicit"
     );
 
     let items = |count: usize| format!(r#"{{"input":[{}]}}"#, vec![r#""a""#; count].join(","));
-    expect_error(
-        &send(&service, &items(2049)),
-        400,
-        "too_many_inputs",
-        "2049 inputs",
-    );
+    expect_error(&send(&service, &items(2049)), 400, "too_many_inputs", "2049 inputs");
     let accepted = send(&service, &items(2048));
     assert!(
         accepted.status == 200 && parse(&accepted).find("data").unwrap().items().len() == 2048,
         "2048 inputs are accepted"
     );
-    assert_eq!(
-        runner.calls.load(Ordering::SeqCst),
-        1,
-        "rejected requests never reach the encoder"
-    );
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 1, "rejected requests never reach the encoder");
     assert_eq!(
         send(&service, r#"{"input":"x","normalize":true}"#).status,
         200,
@@ -553,11 +425,7 @@ fn model_and_json() {
         "wrong model",
     );
     for (body, code, what) in [
-        (
-            r#"{"model":7,"input":"x"}"#,
-            "invalid_parameter_type",
-            "non-string model",
-        ),
+        (r#"{"model":7,"input":"x"}"#, "invalid_parameter_type", "non-string model"),
         ("", "parse_error", "empty body"),
         ("{\"input\":", "parse_error", "truncated JSON"),
         ("not json", "parse_error", "not JSON"),
@@ -572,11 +440,7 @@ fn model_and_json() {
         "method_not_allowed",
         "GET",
     );
-    assert_eq!(
-        runner.calls.load(Ordering::SeqCst),
-        0,
-        "invalid requests never reach the encoder"
-    );
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 0, "invalid requests never reach the encoder");
     assert!(
         is_embeddings_api_path("/v1/embeddings")
             && !is_embeddings_api_path("/v1/embeddings/")
@@ -590,16 +454,8 @@ fn limits_and_failures() {
     let runner = Arc::new(FakeRunner::default());
     let service = make_service(&runner);
     let long_input = send(&service, r#"{"input":["short","TOOLONG input"]}"#);
-    expect_error(
-        &long_input,
-        400,
-        "context_length_exceeded",
-        "over-length input",
-    );
-    let message = parse(&long_input)
-        .find("error")
-        .unwrap()
-        .member_str("message", "");
+    expect_error(&long_input, 400, "context_length_exceeded", "over-length input");
+    let message = parse(&long_input).find("error").unwrap().member_str("message", "");
     assert!(
         message.contains("index 1") && message.contains("8192"),
         "message names the input index and the limit: {message}"
@@ -613,15 +469,8 @@ fn limits_and_failures() {
         "device exploded",
         "runtime error text is returned"
     );
-    assert_eq!(
-        error.member_str("type", ""),
-        "server_error",
-        "runtime failures are server errors"
-    );
-    assert!(
-        !service.device_lost(),
-        "an ordinary failure keeps the device"
-    );
+    assert_eq!(error.member_str("type", ""), "server_error", "runtime failures are server errors");
+    assert!(!service.device_lost(), "an ordinary failure keeps the device");
 
     let lost = send(&service, r#"{"input":"LOST"}"#);
     expect_error(&lost, 503, "device_lost", "lost device");
@@ -630,10 +479,7 @@ fn limits_and_failures() {
         "server_error",
         "a lost device is a server error"
     );
-    assert!(
-        service.device_lost(),
-        "the service remembers the lost device"
-    );
+    assert!(service.device_lost(), "the service remembers the lost device");
 
     // A runner that returns fewer vectors than inputs is a server bug.
     let short_service = service_with(Box::new(|_, _, batch, _| {
@@ -654,12 +500,7 @@ fn cancellation() {
     let runner = Arc::new(FakeRunner::default());
     let service = make_service(&runner);
     expect_error(
-        &send_with(
-            &service,
-            r#"{"input":"x"}"#,
-            "POST",
-            Some(Arc::new(|| true)),
-        ),
+        &send_with(&service, r#"{"input":"x"}"#, "POST", Some(Arc::new(|| true))),
         499,
         "cancelled",
         "cancelled before encoding",
@@ -698,10 +539,7 @@ fn service_lifecycle() {
     // An injected runner needs no model files.
     let runner = Arc::new(FakeRunner::default());
     let service = make_service(&runner);
-    assert!(
-        service.ready() && service.initialization_error().is_empty(),
-        "fake service is ready"
-    );
+    assert!(service.ready() && service.initialization_error().is_empty(), "fake service is ready");
     assert_eq!(service.model_id(), "embeddinggemma-2", "model id kept");
     let defaulted = EmbeddingService::new(EmbeddingServiceOptions {
         validate_model: false,
@@ -778,11 +616,7 @@ fn service_lifecycle() {
     for thread in threads {
         thread.join().unwrap();
     }
-    assert_eq!(
-        overlapped.load(Ordering::SeqCst),
-        0,
-        "the encoder never runs concurrently"
-    );
+    assert_eq!(overlapped.load(Ordering::SeqCst), 0, "the encoder never runs concurrently");
 }
 
 /// The native engine: tokenizing before the device, the byte and token
@@ -853,10 +687,7 @@ impl EmbeddingEngine for FakeEngine {
         _: usize,
         _: usize,
     ) -> Result<EngineVideo, EngineVideoError> {
-        Err(self
-            .video
-            .clone()
-            .unwrap_or_else(|| EngineVideoError::Invalid("no video".into())))
+        Err(self.video.clone().unwrap_or_else(|| EngineVideoError::Invalid("no video".into())))
     }
 
     fn process_audio(
@@ -942,13 +773,7 @@ fn native_service_with(
             frame_budget: usize,
             soft_token_budget: usize,
         ) -> Result<EngineVideo, EngineVideoError> {
-            self.0.process_video(
-                bytes,
-                options,
-                is_cancelled,
-                frame_budget,
-                soft_token_budget,
-            )
+            self.0.process_video(bytes, options, is_cancelled, frame_budget, soft_token_budget)
         }
         fn process_audio(
             &self,
@@ -999,10 +824,7 @@ fn the_native_engine_tokenizes_limits_and_reports_device_loss() {
         ..EmbeddingServiceOptions::default()
     });
     assert!(!failing.ready());
-    assert_eq!(
-        failing.initialization_error(),
-        "embedding encoder failed to load: no device"
-    );
+    assert_eq!(failing.initialization_error(), "embedding encoder failed to load: no device");
 
     let (service, engine) = native_service(false);
     assert!(service.ready());
@@ -1014,10 +836,7 @@ fn the_native_engine_tokenizes_limits_and_reports_device_loss() {
         "texts are tokenized with their markers"
     );
     let body = parse(&response);
-    assert_eq!(
-        body.find("usage").unwrap().member_size("prompt_tokens", 0),
-        7
-    );
+    assert_eq!(body.find("usage").unwrap().member_size("prompt_tokens", 0), 7);
 
     // Longer than 8,192 tokens of at most four bytes: refused untokenized.
     let oversized = "x".repeat(8192 * 4 + 1);
@@ -1028,26 +847,13 @@ fn the_native_engine_tokenizes_limits_and_reports_device_loss() {
     let response = send(&service, &format!(r#"{{"input":["{words}"]}}"#));
     expect_error(&response, 400, "context_length_exceeded", "token limit");
     let words = vec!["y"; 8190].join(" ");
-    assert_eq!(
-        send(&service, &format!(r#"{{"input":["{words}"]}}"#)).status,
-        200
-    );
+    assert_eq!(send(&service, &format!(r#"{{"input":["{words}"]}}"#)).status, 200);
 
-    let cancelled = send_with(
-        &service,
-        r#"{"input":"x"}"#,
-        "POST",
-        Some(Arc::new(|| true)),
-    );
+    let cancelled = send_with(&service, r#"{"input":"x"}"#, "POST", Some(Arc::new(|| true)));
     expect_error(&cancelled, 499, "cancelled", "cancelled on the device");
 
     let (lost, _) = native_service(true);
-    expect_error(
-        &send(&lost, r#"{"input":"x"}"#),
-        503,
-        "device_lost",
-        "lost device",
-    );
+    expect_error(&send(&lost, r#"{"input":"x"}"#), 503, "device_lost", "lost device");
     assert!(lost.device_lost());
 }
 
@@ -1075,16 +881,10 @@ fn typed_input() {
             "typed inputs preserve order and image URL"
         );
     }
-    for body in [
-        r#"{"input":[{"content":[]}]}"#,
-        r#"{"input":[{"content":[{"type":"text","text":""}]}]}"#,
-    ] {
-        expect_error(
-            &send(&service, body),
-            400,
-            "empty_input",
-            "empty typed input",
-        );
+    for body in
+        [r#"{"input":[{"content":[]}]}"#, r#"{"input":[{"content":[{"type":"text","text":""}]}]}"#]
+    {
+        expect_error(&send(&service, body), 400, "empty_input", "empty typed input");
     }
     for body in [
         r#"{"input":[{"content":"x"}]}"#,
@@ -1094,18 +894,10 @@ fn typed_input() {
         r#"{"input":[{"content":[{"type":"image_url","image_url":{"url":""}}]}]}"#,
         r#"{"input":[{"content":[{"type":"image_url","image_url":{"url":"x","detail":"low"}}]}]}"#,
     ] {
-        expect_error(
-            &send(&service, body),
-            400,
-            "invalid_parameter_type",
-            "malformed typed input",
-        );
+        expect_error(&send(&service, body), 400, "invalid_parameter_type", "malformed typed input");
     }
     expect_error(
-        &send(
-            &service,
-            r#"{"input":[{"content":[{"type":"input_audio","input_audio":{}}]}]}"#,
-        ),
+        &send(&service, r#"{"input":[{"content":[{"type":"input_audio","input_audio":{}}]}]}"#),
         400,
         "invalid_parameter_type",
         "audio source is required",
@@ -1137,24 +929,12 @@ fn typed_input() {
         r#"{"input":[{"content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":7}}]}]}"#,
         r#"{"input":[{"content":[{"type":"input_audio","input_audio":{"data":"AAAA","other":"x"}}]}]}"#,
     ] {
-        expect_error(
-            &send(&service, body),
-            400,
-            "invalid_parameter_type",
-            "malformed audio part",
-        );
+        expect_error(&send(&service, body), 400, "invalid_parameter_type", "malformed audio part");
     }
-    let many = |part: &str| {
-        format!(
-            r#"{{"input":[{{"content":[{}]}}]}}"#,
-            vec![part; 33].join(",")
-        )
-    };
+    let many =
+        |part: &str| format!(r#"{{"input":[{{"content":[{}]}}]}}"#, vec![part; 33].join(","));
     expect_error(
-        &send(
-            &service,
-            &many(r#"{"type":"input_audio","input_audio":{"data":"AAAA"}}"#),
-        ),
+        &send(&service, &many(r#"{"type":"input_audio","input_audio":{"data":"AAAA"}}"#)),
         400,
         "too_many_audio",
         "audio count bounded before decoding",
@@ -1189,20 +969,14 @@ fn native_embeddings() {
     );
     assert_eq!(text.status, 200, "native text request succeeds");
     let body = parse(&text);
-    assert!(
-        body.is_array() && body.len() == 2,
-        "native response is a bare array"
-    );
+    assert!(body.is_array() && body.len() == 2, "native response is a bare array");
     for (i, item) in body.items().iter().enumerate() {
         assert!(
             item.len() == 2 && item.member_size("index", 99) == i,
             "native items carry only index and embedding, in order"
         );
         let nested = item.find("embedding").unwrap();
-        assert!(
-            nested.is_array() && nested.len() == 1,
-            "the pooled vector is nested"
-        );
+        assert!(nested.is_array() && nested.len() == 1, "the pooled vector is nested");
         assert_eq!(
             floats_of(&nested.items()[0]),
             fake_embedding(if i == 0 { "a red car" } else { "a dog" }),
@@ -1245,25 +1019,13 @@ fn native_embeddings() {
         "/embedding",
         r#"{"content":{"prompt_string":"before <__media__> mid <__media__>","multimodal_data":["AAAA","BBBB"]}}"#,
     );
-    assert_eq!(
-        around.status, 200,
-        "legacy path and a single prompt object work"
-    );
+    assert_eq!(around.status, 200, "legacy path and a single prompt object work");
     {
         let captured = captured.lock().unwrap();
-        let values: Vec<&str> = captured[0]
-            .content
-            .iter()
-            .map(|p| p.value.as_str())
-            .collect();
+        let values: Vec<&str> = captured[0].content.iter().map(|p| p.value.as_str()).collect();
         assert_eq!(
             values,
-            [
-                "before ",
-                "data:image/jpeg;base64,AAAA",
-                " mid ",
-                "data:image/jpeg;base64,BBBB"
-            ],
+            ["before ", "data:image/jpeg;base64,AAAA", " mid ", "data:image/jpeg;base64,BBBB"],
             "text around markers keeps its order and whitespace"
         );
     }
@@ -1296,11 +1058,7 @@ fn native_embeddings() {
     let oai = send(&service, r#"{"input":"x"}"#);
     assert_eq!(
         floats_of(&parse(&plain).items()[0].find("embedding").unwrap().items()[0]),
-        floats_of(
-            parse(&oai).find("data").unwrap().items()[0]
-                .find("embedding")
-                .unwrap()
-        ),
+        floats_of(parse(&oai).find("data").unwrap().items()[0].find("embedding").unwrap()),
         "both routes return the same vector"
     );
     assert_eq!(
@@ -1312,11 +1070,7 @@ fn native_embeddings() {
         .status,
         200
     );
-    let base64 = send_to(
-        &service,
-        "/embeddings",
-        r#"{"content":"y","encoding_format":"base64"}"#,
-    );
+    let base64 = send_to(&service, "/embeddings", r#"{"content":"y","encoding_format":"base64"}"#);
     assert!(
         base64.status == 200
             && parse(&base64).items()[0].find("embedding").unwrap().items()[0].is_array(),
@@ -1350,12 +1104,7 @@ fn native_embeddings() {
             "a file without a marker",
         ),
     ] {
-        expect_error(
-            &send_to(&service, "/embeddings", body),
-            400,
-            "invalid_multimodal_data",
-            what,
-        );
+        expect_error(&send_to(&service, "/embeddings", body), 400, "invalid_multimodal_data", what);
     }
     for bad in [
         r#"{"content":[{"prompt_string":3}]}"#,
@@ -1364,19 +1113,10 @@ fn native_embeddings() {
         r#"{"content":[{"prompt_string":"<__media__>","multimodal_data":[""]}]}"#,
         r#"{"content":[{"prompt_string":"<__media__>","multimodal_data":[7]}]}"#,
     ] {
-        expect_error(
-            &send_to(&service, "/embeddings", bad),
-            400,
-            "invalid_parameter_type",
-            bad,
-        );
+        expect_error(&send_to(&service, "/embeddings", bad), 400, "invalid_parameter_type", bad);
     }
     expect_error(
-        &send_to(
-            &service,
-            "/embeddings",
-            r#"{"content":[{"prompt_string":""}]}"#,
-        ),
+        &send_to(&service, "/embeddings", r#"{"content":[{"prompt_string":""}]}"#),
         400,
         "empty_input",
         "empty prompt_string",
@@ -1400,11 +1140,7 @@ fn native_embeddings() {
         );
     }
     expect_error(
-        &send_to(
-            &service,
-            "/embeddings",
-            r#"{"content":"y","encoding_format":"int8"}"#,
-        ),
+        &send_to(&service, "/embeddings", r#"{"content":"y","encoding_format":"int8"}"#),
         400,
         "invalid_encoding_format",
         "encoding_format is validated",
@@ -1482,11 +1218,7 @@ fn native_reference_fixture() {
         }
         let request = request.dump().unwrap();
         let response = send_to(&service, &item.member_str("path", ""), &request);
-        assert_eq!(
-            usize::from(response.status),
-            item.member_size("status", 0),
-            "{request}"
-        );
+        assert_eq!(usize::from(response.status), item.member_size("status", 0), "{request}");
         assert_eq!(
             skeleton(&parse(&response)).dump().unwrap(),
             item.find("response").unwrap().dump().unwrap(),
@@ -1495,17 +1227,9 @@ fn native_reference_fixture() {
     }
     let frigate = fixture.find("frigate").unwrap();
     let path = frigate.member_str("path", "");
-    let texts = send_to(
-        &service,
-        &path,
-        &frigate.find("text").unwrap().dump().unwrap(),
-    );
+    let texts = send_to(&service, &path, &frigate.find("text").unwrap().dump().unwrap());
     assert!(texts.status == 200 && parse(&texts).len() == 2);
-    let image = send_to(
-        &service,
-        &path,
-        &frigate.find("image").unwrap().dump().unwrap(),
-    );
+    let image = send_to(&service, &path, &frigate.find("image").unwrap().dump().unwrap());
     assert!(image.status == 200 && parse(&image).len() == 1);
 }
 
@@ -1519,31 +1243,18 @@ fn truncate() {
         "context_length_exceeded",
         "default refuses",
     );
-    assert!(
-        !runner.last_truncate.load(Ordering::SeqCst),
-        "truncation is off by default"
-    );
+    assert!(!runner.last_truncate.load(Ordering::SeqCst), "truncation is off by default");
     expect_error(
         &send(&service, r#"{"input":"TOOLONG input","truncate":false}"#),
         400,
         "context_length_exceeded",
         "truncate false refuses",
     );
-    let cut = send(
-        &service,
-        r#"{"input":["short","TOOLONG input"],"truncate":true}"#,
-    );
+    let cut = send(&service, r#"{"input":["short","TOOLONG input"],"truncate":true}"#);
     assert_eq!(cut.status, 200, "truncate true embeds an over-length input");
-    assert!(
-        runner.last_truncate.load(Ordering::SeqCst),
-        "truncate true reaches the service"
-    );
+    assert!(runner.last_truncate.load(Ordering::SeqCst), "truncate true reaches the service");
     let body = parse(&cut);
-    assert_eq!(
-        body.find("data").unwrap().len(),
-        2,
-        "both inputs are embedded"
-    );
+    assert_eq!(body.find("data").unwrap().len(), 2, "both inputs are embedded");
     assert_eq!(
         body.find("usage").unwrap().member_size("prompt_tokens", 0),
         fake_tokens("short") + MAX_INPUT_TOKENS,
@@ -1563,10 +1274,7 @@ fn truncate() {
         "a numeric truncate is refused",
     );
     assert_eq!(runner.calls.load(Ordering::SeqCst), calls);
-    assert_eq!(
-        send(&service, r#"{"input":"a","truncate":null}"#).status,
-        200
-    );
+    assert_eq!(send(&service, r#"{"input":"a","truncate":null}"#).status, 200);
 }
 
 /// The native path's cut for inputs with images: 2 = <bos>, 1 = <eos>,
@@ -1591,10 +1299,7 @@ fn prompt_service(runner: &Arc<FakeRunner>, default_name: &str) -> Arc<Embedding
         validate_model: false,
         model_id: "embeddinggemma-2".into(),
         prompts: [
-            (
-                "query".to_owned(),
-                "task: search result | query: ".to_owned(),
-            ),
+            ("query".to_owned(), "task: search result | query: ".to_owned()),
             ("document".to_owned(), "title: none | text: ".to_owned()),
         ]
         .into(),
@@ -1612,21 +1317,11 @@ fn prompt_names() {
     let texts = || runner.last_texts.lock().unwrap().clone();
     let service = prompt_service(&runner, "");
     assert_eq!(send(&service, r#"{"input":"a"}"#).status, 200);
+    assert_eq!(texts(), ["a"], "without a default, inputs reach the encoder unchanged");
+    assert_eq!(send(&service, r#"{"input":["a","b"],"prompt_name":"query"}"#).status, 200);
     assert_eq!(
         texts(),
-        ["a"],
-        "without a default, inputs reach the encoder unchanged"
-    );
-    assert_eq!(
-        send(&service, r#"{"input":["a","b"],"prompt_name":"query"}"#).status,
-        200
-    );
-    assert_eq!(
-        texts(),
-        [
-            "task: search result | query: a",
-            "task: search result | query: b"
-        ],
+        ["task: search result | query: a", "task: search result | query: b"],
         "prompt_name prefixes every input"
     );
     let calls = runner.calls.load(Ordering::SeqCst);
@@ -1648,32 +1343,14 @@ fn prompt_names() {
     assert!(with_default.ready(), "a known default prompt");
     assert_eq!(send(&with_default, r#"{"input":"a"}"#).status, 200);
     assert_eq!(texts(), ["title: none | text: a"]);
-    assert_eq!(
-        send(&with_default, r#"{"input":"a","prompt_name":"query"}"#).status,
-        200
-    );
+    assert_eq!(send(&with_default, r#"{"input":"a","prompt_name":"query"}"#).status, 200);
     assert_eq!(texts(), ["task: search result | query: a"]);
-    assert_eq!(
-        send(&with_default, r#"{"input":"a","prompt_name":""}"#).status,
-        200
-    );
+    assert_eq!(send(&with_default, r#"{"input":"a","prompt_name":""}"#).status, 200);
     assert_eq!(texts(), ["a"], "an empty prompt_name applies no prompt");
+    assert_eq!(send(&with_default, r#"{"input":"a","prompt_name":null}"#).status, 200);
+    assert_eq!(texts(), ["title: none | text: a"], "a null prompt_name keeps the default");
     assert_eq!(
-        send(&with_default, r#"{"input":"a","prompt_name":null}"#).status,
-        200
-    );
-    assert_eq!(
-        texts(),
-        ["title: none | text: a"],
-        "a null prompt_name keeps the default"
-    );
-    assert_eq!(
-        send_to(
-            &with_default,
-            "/embeddings",
-            r#"{"content":"a","prompt_name":"query"}"#
-        )
-        .status,
+        send_to(&with_default, "/embeddings", r#"{"content":"a","prompt_name":"query"}"#).status,
         200
     );
     assert_eq!(texts(), ["task: search result | query: a"]);
@@ -1711,20 +1388,13 @@ fn prompt_names() {
         .status,
         200
     );
-    assert_eq!(
-        texts(),
-        ["task: search result | query: data:image/png;base64,AAAA"]
-    );
+    assert_eq!(texts(), ["task: search result | query: data:image/png;base64,AAAA"]);
 
     let unknown = prompt_service(&runner, "missing");
     assert!(!unknown.ready() && unknown.initialization_error().contains("missing"));
 
     let dir = tempfile::tempdir().unwrap();
-    assert!(
-        load_sentence_transformer_prompts(dir.path())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(load_sentence_transformer_prompts(dir.path()).unwrap().is_empty());
     let file = dir.path().join("config_sentence_transformers.json");
     std::fs::write(
         &file,
@@ -1734,16 +1404,10 @@ fn prompt_names() {
     let prompts = load_sentence_transformer_prompts(dir.path()).unwrap();
     assert!(prompts.len() == 2 && prompts["query"] == "q: " && prompts["document"] == "d: ");
     std::fs::write(&file, r#"{"prompts":{"query":3}}"#).unwrap();
-    assert!(
-        load_sentence_transformer_prompts(dir.path())
-            .unwrap_err()
-            .contains("query")
-    );
+    assert!(load_sentence_transformer_prompts(dir.path()).unwrap_err().contains("query"));
     std::fs::write(&file, r#"{"prompts":["q: "]}"#).unwrap();
     assert!(
-        load_sentence_transformer_prompts(dir.path())
-            .unwrap_err()
-            .contains("must be an object")
+        load_sentence_transformer_prompts(dir.path()).unwrap_err().contains("must be an object")
     );
     std::fs::write(&file, r#"{"prompts":"#).unwrap();
     assert!(
@@ -1795,22 +1459,14 @@ fn typed_video_input() {
             },
             "video controls reach runtime"
         );
-        assert_eq!(
-            options.image_soft_tokens, 280,
-            "the video budget leaves the image budget"
-        );
+        assert_eq!(options.image_soft_tokens, 280, "the video budget leaves the image budget");
     }
     for body in [
         r#"{"input":[{"content":[{"type":"input_video","input_video":{}}]}]}"#,
         r#"{"input":[{"content":[{"type":"input_video","input_video":{"data":3}}]}]}"#,
         r#"{"input":[{"content":[{"type":"input_video","input_video":{"url":"x","extra":"x"}}]}]}"#,
     ] {
-        expect_error(
-            &send(&service, body),
-            400,
-            "invalid_parameter_type",
-            "invalid video schema",
-        );
+        expect_error(&send(&service, body), 400, "invalid_parameter_type", "invalid video schema");
     }
     for settings in [
         r#"{"fps":0}"#,
@@ -1828,10 +1484,7 @@ fn typed_video_input() {
         r#"{"unknown":true}"#,
     ] {
         expect_error(
-            &send(
-                &service,
-                &format!(r#"{{"input":"hello","video_options":{settings}}}"#),
-            ),
+            &send(&service, &format!(r#"{{"input":"hello","video_options":{settings}}}"#)),
             400,
             "invalid_video_options",
             "invalid video control",
@@ -1841,12 +1494,7 @@ fn typed_video_input() {
         r#"{{"input":[{{"content":[{}]}}]}}"#,
         vec![r#"{"type":"input_video","input_video":{"data":"AAAA"}}"#; 33].join(",")
     );
-    expect_error(
-        &send(&service, &many),
-        400,
-        "too_many_videos",
-        "video request count bound",
-    );
+    expect_error(&send(&service, &many), 400, "too_many_videos", "video request count bound");
 }
 
 /// `mm_processor_kwargs.max_soft_tokens` selects the image budget, as in
@@ -1857,11 +1505,7 @@ fn image_soft_tokens() {
     let runner = Arc::new(FakeRunner::default());
     let service = make_service(&runner);
     let last = || runner.last_image_soft_tokens.load(Ordering::SeqCst);
-    assert_eq!(
-        send(&service, r#"{"input":"a"}"#).status,
-        200,
-        "default request"
-    );
+    assert_eq!(send(&service, r#"{"input":"a"}"#).status, 200, "default request");
     assert_eq!(last(), 280, "the default budget is 280");
     for budget in [70u32, 140, 280, 560, 1120] {
         let response = send(
@@ -1937,19 +1581,11 @@ fn image_soft_tokens() {
     );
     assert_eq!(last(), 70, "video options do not override the image budget");
     assert_eq!(
-        send(
-            &service,
-            r#"{"input":"a","video_options":{"max_soft_tokens":1120}}"#
-        )
-        .status,
+        send(&service, r#"{"input":"a","video_options":{"max_soft_tokens":1120}}"#).status,
         200,
         "a video budget alone is accepted"
     );
-    assert_eq!(
-        last(),
-        280,
-        "a video budget does not change the image default"
-    );
+    assert_eq!(last(), 280, "a video budget does not change the image default");
 }
 
 /// The native service refuses video without the model's support, reports a
@@ -1962,25 +1598,17 @@ fn native_video_failures() {
     let response = send(&unsupported, video);
     expect_error(&response, 400, "invalid_video_input", "video unsupported");
     assert_eq!(
-        parse(&response)
-            .find("error")
-            .unwrap()
-            .member_str("message", ""),
+        parse(&response).find("error").unwrap().member_str("message", ""),
         "unsupported embedding vision configuration"
     );
     let (invalid, _) = native_service_with(
         false,
-        Some(EngineVideoError::Invalid(
-            "embedding video has no video stream".into(),
-        )),
+        Some(EngineVideoError::Invalid("embedding video has no video stream".into())),
     );
     let response = send(&invalid, video);
     expect_error(&response, 400, "invalid_video_input", "undecodable video");
     assert_eq!(
-        parse(&response)
-            .find("error")
-            .unwrap()
-            .member_str("message", ""),
+        parse(&response).find("error").unwrap().member_str("message", ""),
         "embedding video has no video stream"
     );
     expect_error(
@@ -1998,10 +1626,5 @@ fn native_video_failures() {
             "cannot load runtime library libavformat.so.62: not found".into(),
         )),
     );
-    expect_error(
-        &send(&missing, video),
-        500,
-        "embedding_failed",
-        "missing video libraries",
-    );
+    expect_error(&send(&missing, video), 500, "embedding_failed", "missing video libraries");
 }

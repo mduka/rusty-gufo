@@ -7,18 +7,13 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     /// else serial.
     pub fn select_decode_plan(&self, ready_requests: usize) -> Result<TextExecutionPlan> {
         if ready_requests == 0 {
-            return Err(Error::invalid(
-                "decode plan requires at least one ready request",
-            ));
+            return Err(Error::invalid("decode plan requires at least one ready request"));
         }
         if ready_requests == 1 {
             return Ok(TextExecutionPlan::SERIAL);
         }
-        let batched = self
-            .validated
-            .plans
-            .iter()
-            .filter(|p| p.kind == TextExecutionPlanKind::Batched);
+        let batched =
+            self.validated.plans.iter().filter(|p| p.kind == TextExecutionPlanKind::Batched);
         let mut smallest_covering: Option<&TextExecutionPlan> = None;
         let mut widest: Option<&TextExecutionPlan> = None;
         for plan in batched {
@@ -31,9 +26,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                 smallest_covering = Some(plan);
             }
         }
-        Ok(*smallest_covering
-            .or(widest)
-            .unwrap_or(&TextExecutionPlan::SERIAL))
+        Ok(*smallest_covering.or(widest).unwrap_or(&TextExecutionPlan::SERIAL))
     }
 
     pub(super) fn check_batched_plan(&self, count: usize, plan: &TextExecutionPlan) -> Result<()> {
@@ -41,9 +34,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             return Err(Error::invalid("invalid batched text execution plan"));
         }
         if !self.validated.plans.contains(plan) {
-            return Err(Error::invalid(
-                "text runner does not support the requested batched plan",
-            ));
+            return Err(Error::invalid("text runner does not support the requested batched plan"));
         }
         Ok(())
     }
@@ -84,17 +75,12 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                 .as_ref()
                 .map(|s| s.token)
                 .ok_or_else(|| Error::logic("invalid request in batched text advance"))?;
-            advances.push(TextRunnerAdvance {
-                state: inner.state_mut()?,
-                token,
-            });
+            advances.push(TextRunnerAdvance { state: inner.state_mut()?, token });
         }
         let results = self.validated.runner.advance_batch(&mut advances)?;
         drop(advances);
         if results.len() != inners.len() {
-            return Err(Error::runtime(
-                "text runner returned an invalid advance batch size",
-            ));
+            return Err(Error::runtime("text runner returned an invalid advance batch size"));
         }
         for (inner, result) in inners.iter_mut().zip(&results) {
             if result.is_ok() {
@@ -120,9 +106,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             return Err(Error::invalid("invalid batched text decode plan"));
         }
         if !self.validated.plans.contains(plan) {
-            return Err(Error::invalid(
-                "text runner does not support the requested batched plan",
-            ));
+            return Err(Error::invalid("text runner does not support the requested batched plan"));
         }
         for (request, &budget) in requests.iter().zip(max_tokens) {
             let inner = request
@@ -151,18 +135,12 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         let mut decodes = Vec::with_capacity(inners.len());
         for (inner, &budget) in inners.iter_mut().zip(max_tokens) {
             let (state, sampler) = inner.state_and_sampler()?;
-            decodes.push(TextRunnerDecode {
-                state,
-                max_tokens: budget,
-                sampler,
-            });
+            decodes.push(TextRunnerDecode { state, max_tokens: budget, sampler });
         }
         let steps = self.validated.runner.decode_batch(&mut decodes)?;
         drop(decodes);
         if steps.len() != inners.len() {
-            return Err(Error::runtime(
-                "text runner returned an invalid decode batch size",
-            ));
+            return Err(Error::runtime("text runner returned an invalid decode batch size"));
         }
         for ((inner, step), &budget) in inners.iter_mut().zip(&steps).zip(max_tokens) {
             let Ok(step) = step else {
@@ -173,14 +151,10 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                 || plan.physical_width > max_tokens.len()
                 || (plan.kind == TextExecutionPlanKind::Serial && plan.physical_width != 1)
             {
-                return Err(Error::runtime(
-                    "text runner returned an invalid execution width",
-                ));
+                return Err(Error::runtime("text runner returned an invalid execution width"));
             }
             if step.selections.len() > budget || (step.selections.is_empty() && !step.stop) {
-                return Err(Error::runtime(
-                    "text runner returned an invalid batched decode step",
-                ));
+                return Err(Error::runtime("text runner returned an invalid batched decode step"));
             }
             inner.record_step(step, budget)?;
         }

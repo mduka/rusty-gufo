@@ -14,10 +14,7 @@ use gufo_omnivoice::text::{
 };
 
 fn optional_string(entry: &Value, key: &str) -> Option<String> {
-    entry
-        .find(key)
-        .filter(|value| !value.is_null())
-        .map(|value| value.str().to_owned())
+    entry.find(key).filter(|value| !value.is_null()).map(|value| value.str().to_owned())
 }
 
 fn golden() -> Value {
@@ -25,12 +22,7 @@ fn golden() -> Value {
 }
 
 fn report(failures: Vec<String>) {
-    assert!(
-        failures.is_empty(),
-        "{} failures:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
 #[test]
@@ -42,9 +34,7 @@ fn languages() {
         let expected = optional_string(entry, "id");
         let got = resolve_language(input);
         if got != expected {
-            failures.push(format!(
-                "language {input}: got {got:?}, expected {expected:?}"
-            ));
+            failures.push(format!("language {input}: got {got:?}, expected {expected:?}"));
         }
     }
     report(failures);
@@ -66,9 +56,7 @@ fn instructs() {
         }
         let expected = optional_string(entry, "output");
         if got.as_ref() != Ok(&expected) {
-            failures.push(format!(
-                "instruct {input}: got {got:?}, expected {expected:?}"
-            ));
+            failures.push(format!("instruct {input}: got {got:?}, expected {expected:?}"));
         }
     }
     report(failures);
@@ -112,9 +100,7 @@ fn text_helpers() {
         let expected = entry.find("combined").unwrap().str();
         let got = combine_text(text, reference.as_deref());
         if got != expected {
-            failures.push(format!(
-                "combine {text:?}: got {got:?}, expected {expected:?}"
-            ));
+            failures.push(format!("combine {text:?}: got {got:?}, expected {expected:?}"));
         }
     }
     for entry in golden.find("punctuation").unwrap().items() {
@@ -122,25 +108,16 @@ fn text_helpers() {
         let expected = entry.find("output").unwrap().str();
         let got = add_punctuation(input);
         if got != expected {
-            failures.push(format!(
-                "punctuation {input:?}: got {got:?}, expected {expected:?}"
-            ));
+            failures.push(format!("punctuation {input:?}: got {got:?}, expected {expected:?}"));
         }
     }
     for entry in golden.find("chunks").unwrap().items() {
         let text = entry.find("text").unwrap().str();
-        let expected: Vec<&str> = entry
-            .find("chunks")
-            .unwrap()
-            .items()
-            .iter()
-            .map(Value::str)
-            .collect();
+        let expected: Vec<&str> =
+            entry.find("chunks").unwrap().items().iter().map(Value::str).collect();
         let got = chunk_text_punctuation(text, entry.find("chunk_len").unwrap().as_size(0), 3);
         if got != expected {
-            failures.push(format!(
-                "chunks {text:?}: got {got:?}, expected {expected:?}"
-            ));
+            failures.push(format!("chunks {text:?}: got {got:?}, expected {expected:?}"));
         }
     }
     report(failures);
@@ -164,19 +141,12 @@ fn prompts() {
             denoise: entry.find("denoise").unwrap().as_bool(false),
             has_reference: entry.find("ref_frames").unwrap().as_size(0) > 0,
         };
-        let expected: Vec<u32> = entry
-            .find("text_ids")
-            .unwrap()
-            .items()
-            .iter()
-            .map(|id| id.as_size(0) as u32)
-            .collect();
+        let expected: Vec<u32> =
+            entry.find("text_ids").unwrap().items().iter().map(|id| id.as_size(0) as u32).collect();
         match encode_prompt_text(&tokenizer, &prompt) {
             Ok(ids) if ids == expected => {}
-            Ok(ids) => failures.push(format!(
-                "prompt {:?}: got {ids:?}, expected {expected:?}",
-                prompt.text
-            )),
+            Ok(ids) => failures
+                .push(format!("prompt {:?}: got {ids:?}, expected {expected:?}", prompt.text)),
             Err(error) => failures.push(format!("prompt {:?}: {error}", prompt.text)),
         }
     }

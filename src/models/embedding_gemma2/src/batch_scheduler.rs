@@ -22,11 +22,7 @@ pub struct SequenceImage {
 
 impl Default for SequenceImage {
     fn default() -> Self {
-        Self {
-            offset: 0,
-            patches: ImagePatches::default(),
-            token_id: IMAGE_TOKEN_ID,
-        }
+        Self { offset: 0, patches: ImagePatches::default(), token_id: IMAGE_TOKEN_ID }
     }
 }
 
@@ -43,10 +39,7 @@ pub struct EncoderSequence {
 
 impl EncoderSequence {
     pub fn text(tokens: Vec<u32>) -> Self {
-        Self {
-            tokens,
-            ..Self::default()
-        }
+        Self { tokens, ..Self::default() }
     }
 
     fn has_media(&self) -> bool {
@@ -124,11 +117,7 @@ pub struct BatchScheduler {
 
 impl BatchScheduler {
     pub fn new(max_batch_tokens: usize) -> Self {
-        Self {
-            max_batch_tokens,
-            state: Mutex::new(State::default()),
-            changed: Condvar::new(),
-        }
+        Self { max_batch_tokens, state: Mutex::new(State::default()), changed: Condvar::new() }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -236,11 +225,7 @@ impl BatchScheduler {
             }
             state.queue.pop_front();
             let caller = state.callers.get_mut(&id).expect("queued caller");
-            if caller
-                .is_cancelled
-                .as_ref()
-                .is_some_and(|cancelled| cancelled())
-            {
+            if caller.is_cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
                 caller.outcome = Some(Outcome::Cancelled);
                 if id == own {
                     // Leave the batch to the next caller's thread, not this
@@ -251,11 +236,7 @@ impl BatchScheduler {
                 }
                 continue;
             }
-            slices.push(Slice {
-                caller: id,
-                first: caller.next,
-                last,
-            });
+            slices.push(Slice { caller: id, first: caller.next, last });
             for sequence in &caller.sequences[caller.next..last] {
                 tokens += sequence.tokens.len();
                 caller.remaining_tokens -= sequence.tokens.len();
@@ -271,10 +252,8 @@ impl BatchScheduler {
         self.changed.notify_all();
         drop(state);
 
-        let sequences: Vec<&EncoderSequence> = taken
-            .iter()
-            .flat_map(|(sequences, first, last)| &sequences[*first..*last])
-            .collect();
+        let sequences: Vec<&EncoderSequence> =
+            taken.iter().flat_map(|(sequences, first, last)| &sequences[*first..*last]).collect();
         // A panic fails the batch with its message, like a thrown exception.
         let result =
             catch_unwind(AssertUnwindSafe(|| runner(&sequences))).unwrap_or_else(|payload| {
@@ -299,23 +278,15 @@ impl BatchScheduler {
         match result {
             Err(error) => {
                 for slice in slices {
-                    let caller = state
-                        .callers
-                        .get_mut(&slice.caller)
-                        .expect("batched caller");
+                    let caller = state.callers.get_mut(&slice.caller).expect("batched caller");
                     caller.outcome = Some(Outcome::Failed(error.clone()));
                 }
             }
             Ok(embeddings) => {
                 let mut vectors = embeddings.into_iter();
                 for slice in slices {
-                    let caller = state
-                        .callers
-                        .get_mut(&slice.caller)
-                        .expect("batched caller");
-                    caller
-                        .embeddings
-                        .extend(vectors.by_ref().take(slice.last - slice.first));
+                    let caller = state.callers.get_mut(&slice.caller).expect("batched caller");
+                    caller.embeddings.extend(vectors.by_ref().take(slice.last - slice.first));
                     if caller.next == caller.sequences.len() {
                         caller.outcome = Some(Outcome::Ok(Vec::new()));
                     } else {

@@ -56,10 +56,7 @@ fn drafter_path(trunk: &std::path::Path) -> Option<PathBuf> {
 /// Allocations and frees of this thread since `before`.
 fn since(before: AllocationEvents) -> (u64, u64) {
     let now = thread_allocation_events();
-    (
-        now.allocated - before.allocated,
-        now.released - before.released,
-    )
+    (now.allocated - before.allocated, now.released - before.released)
 }
 
 struct Sessions {
@@ -110,17 +107,12 @@ fn round(
     step("one-token decoding", before);
 
     let before = thread_allocation_events();
-    let config = SamplingConfig {
-        temperature: 1.0,
-        top_k: 40,
-        top_p: 0.95,
-        ..SamplingConfig::default()
-    };
+    let config =
+        SamplingConfig { temperature: 1.0, top_k: 40, top_p: 0.95, ..SamplingConfig::default() };
     let filter = head_filter_for(&config).unwrap();
     let mut head = LogitHead::default();
     let next = argmax(&logits) as i32;
-    s.a.append_with_head(&[next], &mut logits, &filter, &mut head)
-        .unwrap();
+    s.a.append_with_head(&[next], &mut logits, &filter, &mut head).unwrap();
     step("summarized decoding", before);
 
     let before = thread_allocation_events();
@@ -137,14 +129,8 @@ fn round(
         let mut sessions: Vec<&mut Session> = vec![&mut s.a, &mut s.b];
         let mut outputs: Vec<&mut [f32]> = vec![&mut row_a, &mut row_b];
         let mut heads = vec![LogitHead::default(); 2];
-        Session::decode_batch(
-            &mut sessions,
-            &tokens,
-            &mut outputs,
-            &[None, None],
-            &mut heads,
-        )
-        .unwrap();
+        Session::decode_batch(&mut sessions, &tokens, &mut outputs, &[None, None], &mut heads)
+            .unwrap();
     }
     step("batched decoding", before);
 
@@ -174,15 +160,7 @@ fn round(
 #[test]
 fn passes_allocate_nothing() {
     let trunk = common::trunk_path();
-    let mut model = Arc::new(
-        Model::load(
-            &trunk,
-            ModelOptions {
-                max_context: CONTEXT,
-            },
-        )
-        .unwrap(),
-    );
+    let mut model = Arc::new(Model::load(&trunk, ModelOptions { max_context: CONTEXT }).unwrap());
     match drafter_path(&trunk) {
         Some(path) => Arc::get_mut(&mut model)
             .expect("no session holds the model")
@@ -198,12 +176,7 @@ fn passes_allocate_nothing() {
     let prompt: Vec<i32> = ids.iter().map(|&t| t as i32).collect();
     assert!(prompt.len() > 8, "prompt tokenizes");
     // Two chunks: a whole one and a tail.
-    let long: Vec<i32> = prompt
-        .iter()
-        .copied()
-        .cycle()
-        .take(PREFILL_CHUNK + 52)
-        .collect();
+    let long: Vec<i32> = prompt.iter().copied().cycle().take(PREFILL_CHUNK + 52).collect();
 
     let before = thread_allocation_events();
     let mut sessions = Sessions {

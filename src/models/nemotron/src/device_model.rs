@@ -129,28 +129,15 @@ impl<'s> Upload<'s> {
             .loader
             .add::<u8>(file, offset, bytes)
             .map_err(|e| format!("device allocation failed for {}: {e}", t.name))?;
-        self.queued.push((
-            pending,
-            t.ty,
-            (t.rows * t.experts) as usize,
-            t.cols as usize,
-            t.scale,
-        ));
+        self.queued.push((pending, t.ty, (t.rows * t.experts) as usize, t.cols as usize, t.scale));
         self.bytes += bytes;
         Ok(self.queued.len() - 1)
     }
 
     /// Runs the copies; the weights in queue order.
     fn finish(self) -> Result<(Vec<DeviceWeight>, usize), String> {
-        let Self {
-            loader,
-            queued,
-            bytes,
-            ..
-        } = self;
-        let loaded = loader
-            .finish()
-            .map_err(|e| format!("weight upload failed: {e}"))?;
+        let Self { loader, queued, bytes, .. } = self;
+        let loaded = loader.finish().map_err(|e| format!("weight upload failed: {e}"))?;
         let weights = queued
             .into_iter()
             .map(|(pending, ty, rows, cols, scale)| DeviceWeight {
@@ -261,11 +248,8 @@ impl DeviceModel {
         let output = next()?;
         let mut layers = Vec::with_capacity(weights.layers.len());
         for (il, l) in weights.layers.iter().enumerate() {
-            let mut d = DeviceLayer {
-                ty: Some(l.ty),
-                norm: Some(next()?),
-                ..DeviceLayer::default()
-            };
+            let mut d =
+                DeviceLayer { ty: Some(l.ty), norm: Some(next()?), ..DeviceLayer::default() };
             match l.ty {
                 BlockType::Mamba => {
                     d.ssm_in = Some(next()?);
@@ -299,14 +283,7 @@ impl DeviceModel {
             }
             layers.push(d);
         }
-        Ok(Self {
-            iq2xxs_grid,
-            token_embd,
-            output_norm,
-            output,
-            layers,
-            resident_bytes: bytes,
-        })
+        Ok(Self { iq2xxs_grid, token_embd, output_norm, output, layers, resident_bytes: bytes })
     }
 }
 
@@ -455,13 +432,9 @@ impl DeviceDrafter {
         for t in &tensors {
             upload.add(t)?;
         }
-        let (weights, bytes) = upload.finish().map_err(|e| {
-            if e.is_empty() {
-                "drafter upload failed".into()
-            } else {
-                e
-            }
-        })?;
+        let (weights, bytes) = upload
+            .finish()
+            .map_err(|e| if e.is_empty() { "drafter upload failed".into() } else { e })?;
         let mut it = weights.into_iter();
         let mut next = || it.next().ok_or_else(|| "drafter upload failed".to_string());
         let mut d = Self {

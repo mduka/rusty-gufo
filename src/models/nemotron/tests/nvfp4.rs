@@ -8,10 +8,7 @@ use gufo_nemotron::nvfp4::{BlockNvfp4, dequantize_nvfp4};
 fn nvfp4_decodes_hand_computed_values() {
     // UE4M3 scales, halved like ggml: 0x38 = 1.0 -> 0.5, 0x40 = 2.0 -> 1.0,
     // 0x7F is the NaN code and decodes to zero, 0x01 is the subnormal 2^-9.
-    let mut block = BlockNvfp4 {
-        d: [0x38, 0x40, 0x7F, 0x01],
-        qs: [0; 32],
-    };
+    let mut block = BlockNvfp4 { d: [0x38, 0x40, 0x7F, 0x01], qs: [0; 32] };
     block.qs[0] = 0xF2; // element 0: code 2 (1.0), element 8: code 15 (-6.0)
     block.qs[1] = 0x97; // element 1: code 7 (6.0), element 9: code 9 (-0.5)
     block.qs[8] = 0x5A; // element 16: code 10 (-1.0), element 24: code 5 (3.0)

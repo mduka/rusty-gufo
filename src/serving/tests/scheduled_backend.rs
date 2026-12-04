@@ -160,17 +160,11 @@ impl TextModelRunner for EchoRunner {
     }
 
     fn reasoning_budget_tags(&self) -> ReasoningTags {
-        ReasoningTags {
-            forced_end: "\n</think>",
-            ..ReasoningTags::default()
-        }
+        ReasoningTags { forced_end: "\n</think>", ..ReasoningTags::default() }
     }
 
     fn reasoning_markup(&self) -> ReasoningMarkup {
-        ReasoningMarkup {
-            model_opens: self.opens,
-            ..ReasoningMarkup::default()
-        }
+        ReasoningMarkup { model_opens: self.opens, ..ReasoningMarkup::default() }
     }
 
     fn initial_output_state(&self, _: &ChatRequest) -> InitialOutputState {
@@ -189,11 +183,8 @@ impl TextModelRunner for EchoRunner {
         if request.messages.is_empty() {
             return Ok(None);
         }
-        let text: String = request
-            .messages
-            .iter()
-            .map(|m| format!("{}{}", m.content, m.framing_suffix))
-            .collect();
+        let text: String =
+            request.messages.iter().map(|m| format!("{}{}", m.content, m.framing_suffix)).collect();
         self.tokenize(&text).map(Some)
     }
 
@@ -206,12 +197,7 @@ impl TextModelRunner for EchoRunner {
     }
 
     fn build_constraint_vocabulary(&self) -> Result<ConstraintVocabulary> {
-        ConstraintVocabulary::new(256, |token| {
-            Ok(Piece {
-                text: vec![token as u8],
-                stop: false,
-            })
-        })
+        ConstraintVocabulary::new(256, |token| Ok(Piece { text: vec![token as u8], stop: false }))
     }
 
     fn decode(&self, tokens: &[Token]) -> Result<Vec<u8>> {
@@ -260,30 +246,19 @@ impl TextModelRunner for EchoRunner {
         state.append(&prompt[offset..])?;
         state.fields.prompt = prompt.to_vec();
         state.fields.generated = 0;
-        Ok(TextPrefillStep {
-            consumed_tokens: prompt.len() - offset,
-            decode_ready: true,
-        })
+        Ok(TextPrefillStep { consumed_tokens: prompt.len() - offset, decode_ready: true })
     }
 
     fn select_next(&self, state: &mut EchoState, _: &mut NoSampler) -> Result<TextDecodeSelection> {
         let Some(&token) = state.fields.prompt.get(state.fields.generated) else {
-            return Ok(TextDecodeSelection {
-                stop: true,
-                ..TextDecodeSelection::default()
-            });
+            return Ok(TextDecodeSelection { stop: true, ..TextDecodeSelection::default() });
         };
         let piece = match token as u8 {
             b'[' if self.normalize => b"<think>".to_vec(),
             b']' if self.normalize => b"</think>".to_vec(),
             byte => vec![byte],
         };
-        Ok(TextDecodeSelection {
-            stop: false,
-            token,
-            piece,
-            logprobs: None,
-        })
+        Ok(TextDecodeSelection { stop: false, token, piece, logprobs: None })
     }
 
     fn advance(&self, state: &mut EchoState, token: Token) -> Result<()> {
@@ -324,9 +299,7 @@ fn settings_follow_the_cpp_setters() {
     assert_eq!(backend.model_id(), "served");
 
     let sampling = SamplingConfig::with_temperature(0.5);
-    backend
-        .set_sampling_defaults(64, &sampling, SamplingOverrides::ALL)
-        .expect("valid");
+    backend.set_sampling_defaults(64, &sampling, SamplingOverrides::ALL).expect("valid");
     assert_eq!(backend.sampling_defaults().max_tokens, 64);
     assert_eq!(backend.sampling_defaults().sampling, sampling);
     assert_eq!(backend.sampling_defaults().resolve(Some(false)), sampling);
@@ -336,34 +309,22 @@ fn settings_follow_the_cpp_setters() {
         .set_sampling_defaults(
             64,
             &sampling,
-            SamplingOverrides {
-                temperature: true,
-                ..SamplingOverrides::default()
-            },
+            SamplingOverrides { temperature: true, ..SamplingOverrides::default() },
         )
         .expect("valid");
     let direct = backend.sampling_defaults().resolve(Some(false));
-    assert_eq!(
-        (direct.temperature, direct.top_p, direct.top_k),
-        (0.5, 0.8, 20)
-    );
+    assert_eq!((direct.temperature, direct.top_p, direct.top_k), (0.5, 0.8, 20));
     let thinking = backend.sampling_defaults().resolve(None);
     assert_eq!((thinking.temperature, thinking.top_p), (0.5, 0.95));
     backend.set_sampling_preset(TextModelPreset::Unspecified);
-    let invalid = SamplingConfig {
-        top_p: 2.0,
-        ..SamplingConfig::default()
-    };
+    let invalid = SamplingConfig { top_p: 2.0, ..SamplingConfig::default() };
     let error = backend
         .set_sampling_defaults(8, &invalid, SamplingOverrides::ALL)
         .expect_err("invalid sampling");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
     assert_eq!(backend.sampling_defaults().max_tokens, 64);
 
-    let reasoning = ReasoningOptions {
-        enabled: Some(false),
-        ..ReasoningOptions::default()
-    };
+    let reasoning = ReasoningOptions { enabled: Some(false), ..ReasoningOptions::default() };
     backend.set_reasoning_defaults(reasoning);
     assert_eq!(backend.reasoning_defaults(), reasoning);
     assert_eq!(backend.count_tokens("four"), 4);
@@ -397,9 +358,8 @@ fn completion_and_chat_run_through_the_scheduler() {
     assert_eq!(result.client_id, "anonymous");
     assert_eq!(result.finish_reason, FinishReason::Stop);
 
-    let result = backend
-        .chat(&chat("hello"), 2, &SamplingConfig::default(), None, None)
-        .expect("chat");
+    let result =
+        backend.chat(&chat("hello"), 2, &SamplingConfig::default(), None, None).expect("chat");
     assert_eq!(result.text, b"he");
     assert_eq!(result.client_id, "client");
     assert_eq!(result.finish_reason, FinishReason::Length);
@@ -409,41 +369,19 @@ fn completion_and_chat_run_through_the_scheduler() {
 fn prompts_without_tokens_return_empty_results() {
     let backend = backend();
     let result = backend
-        .chat(
-            &ChatRequest::default(),
-            4,
-            &SamplingConfig::default(),
-            None,
-            None,
-        )
+        .chat(&ChatRequest::default(), 4, &SamplingConfig::default(), None, None)
         .expect("chat");
     assert_eq!(result.prompt_tokens, 0);
     assert!(result.text.is_empty());
     let result = backend
-        .complete(
-            "",
-            4,
-            &SamplingConfig::default(),
-            None,
-            None,
-            "",
-            &[],
-            true,
-            true,
-        )
+        .complete("", 4, &SamplingConfig::default(), None, None, "", &[], true, true)
         .expect("complete");
     assert_eq!(result.prompt_tokens, 0);
 
     // Without a prepared prompt, start_chat defers to a blocking chat.
     assert!(
         backend
-            .start_chat(
-                &ChatRequest::default(),
-                4,
-                &SamplingConfig::default(),
-                None,
-                false
-            )
+            .start_chat(&ChatRequest::default(), 4, &SamplingConfig::default(), None, false)
             .expect("start")
             .is_none()
     );
@@ -456,17 +394,7 @@ fn cancellation_before_submission_skips_generation() {
     let flag = cancelled.clone();
     let check: CancellationCheck = Arc::new(move || flag.load(Ordering::Acquire));
     let result = backend
-        .complete(
-            "abc",
-            4,
-            &SamplingConfig::default(),
-            Some(&check),
-            None,
-            "c",
-            &[],
-            true,
-            true,
-        )
+        .complete("abc", 4, &SamplingConfig::default(), Some(&check), None, "c", &[], true, true)
         .expect("complete");
     assert!(result.cancelled);
     assert_eq!(result.completion_tokens, 0);
@@ -477,15 +405,9 @@ fn cancellation_before_submission_skips_generation() {
 #[test]
 fn started_chats_are_scheduled_requests() {
     let backend: Arc<dyn TextGenerationBackend> = Arc::new(backend());
-    let mut request = backend::start_chat(
-        &backend,
-        &chat("xyz"),
-        8,
-        &SamplingConfig::default(),
-        None,
-        true,
-    )
-    .expect("start");
+    let mut request =
+        backend::start_chat(&backend, &chat("xyz"), 8, &SamplingConfig::default(), None, true)
+            .expect("start");
     let mut pieces = Vec::new();
     let mut on_token = |piece: &TokenPiece<'_>| {
         pieces.push(piece.to_vec());
@@ -506,10 +428,8 @@ fn started_chats_are_scheduled_requests() {
 fn tool_constraints_select_their_format_and_framing() {
     let schema = r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#;
     for expected in [ToolFormat::Qwen, ToolFormat::Json] {
-        let backend: Arc<dyn TextGenerationBackend> = Arc::new(backend_over(EchoRunner {
-            tool_format: expected,
-            ..EchoRunner::default()
-        }));
+        let backend: Arc<dyn TextGenerationBackend> =
+            Arc::new(backend_over(EchoRunner { tool_format: expected, ..EchoRunner::default() }));
         for role in [ChatRole::User, ChatRole::System, ChatRole::Developer] {
             for client in ["Be concise.  ", "Client <tool_call>example</tool_call>"] {
                 let mut request = chat("");
@@ -519,11 +439,7 @@ fn tool_constraints_select_their_format_and_framing() {
                 }
                 request.messages.push(ChatMessage::new(
                     ChatRole::User,
-                    if role == ChatRole::User {
-                        client
-                    } else {
-                        "Call record."
-                    },
+                    if role == ChatRole::User { client } else { "Call record." },
                 ));
                 request.tool_choice = ToolChoice::Required;
                 request.tools = vec![ChatTool {
@@ -543,11 +459,8 @@ fn tool_constraints_select_their_format_and_framing() {
                 assert_eq!(generation.tool_format(), Some(expected));
                 let prompt =
                     String::from_utf8(generation.wait(None).expect("wait").text).expect("utf8");
-                let client_text: String = request
-                    .messages
-                    .iter()
-                    .map(|m| m.content.as_str())
-                    .collect();
+                let client_text: String =
+                    request.messages.iter().map(|m| m.content.as_str()).collect();
                 if expected == ToolFormat::Json {
                     let instruction = prompt
                         .strip_prefix(if role == ChatRole::User { "" } else { client })
@@ -575,10 +488,8 @@ fn tool_constraints_select_their_format_and_framing() {
 #[test]
 fn plain_and_json_answers_report_the_native_dialect() {
     for format in [ToolFormat::Qwen, ToolFormat::DeepSeek] {
-        let backend: Arc<dyn TextGenerationBackend> = Arc::new(backend_over(EchoRunner {
-            tool_format: format,
-            ..EchoRunner::default()
-        }));
+        let backend: Arc<dyn TextGenerationBackend> =
+            Arc::new(backend_over(EchoRunner { tool_format: format, ..EchoRunner::default() }));
         for json in [false, true] {
             let mut request = chat("answer");
             if json {
@@ -687,23 +598,13 @@ fn native_runners_keep_native_calls_for_every_schema() {
 /// `<think>`, and the vocabulary's partial UTF-8 tokens. Other requests sample without one.
 #[test]
 fn reasoning_budgets_reach_the_sampler() {
-    let runner = Arc::new(EchoRunner {
-        reasoning: true,
-        ..EchoRunner::default()
-    });
+    let runner = Arc::new(EchoRunner { reasoning: true, ..EchoRunner::default() });
     let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
     let backend = ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend");
     let mut request = chat("a<think>b");
     request.reasoning.budget_tokens = Some(7);
-    backend
-        .chat(&request, 4, &SamplingConfig::default(), None, None)
-        .expect("chat");
-    let budget = runner
-        .budget
-        .lock()
-        .expect("budget")
-        .clone()
-        .expect("a budget");
+    backend.chat(&request, 4, &SamplingConfig::default(), None, None).expect("chat");
+    let budget = runner.budget.lock().expect("budget").clone().expect("a budget");
     assert_eq!(budget.tokens, 7);
     assert_eq!(budget.forced, [10, 301]);
     assert_eq!(budget.ends, [301]);
@@ -711,16 +612,9 @@ fn reasoning_budgets_reach_the_sampler() {
     // reasoning.
     assert!(budget.prompt.is_empty());
     assert_eq!(budget.partial_utf8.as_ref().map(|p| p.len()), Some(256));
-    assert!(
-        budget
-            .partial_utf8
-            .as_ref()
-            .is_some_and(|p| p[0xC3] && !p[b'a' as usize])
-    );
+    assert!(budget.partial_utf8.as_ref().is_some_and(|p| p[0xC3] && !p[b'a' as usize]));
     request.reasoning.budget_tokens = None;
-    backend
-        .chat(&request, 4, &SamplingConfig::default(), None, None)
-        .expect("chat");
+    backend.chat(&request, 4, &SamplingConfig::default(), None, None).expect("chat");
     assert!(runner.budget.lock().expect("budget").is_none());
 }
 
@@ -770,24 +664,13 @@ fn a_grammar_syntax_spells_the_calls() {
         parameters_json: r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#.into(),
         ..ChatTool::default()
     }];
-    let mut generation = backend::start_chat(
-        &backend,
-        &request,
-        4096,
-        &SamplingConfig::default(),
-        None,
-        false,
-    )
-    .expect("start");
+    let mut generation =
+        backend::start_chat(&backend, &request, 4096, &SamplingConfig::default(), None, false)
+            .expect("start");
     assert_eq!(generation.tool_format(), Some(ToolFormat::Json));
     let prompt = generation.wait(None).expect("wait").text;
     assert_eq!(prompt, b"go", "no JSON-call instruction");
-    let constraint = runner
-        .constraint
-        .lock()
-        .expect("constraint")
-        .clone()
-        .expect("a grammar");
+    let constraint = runner.constraint.lock().expect("constraint").clone().expect("a grammar");
     let grammar = constraint.grammar();
     assert!(accepts(grammar, "<<invoke:record>>{text:«hi»}<</invoke>>"));
     assert!(!accepts(
@@ -801,33 +684,16 @@ fn a_grammar_syntax_spells_the_calls() {
 /// a request that turned reasoning off keeps both off.
 #[test]
 fn output_that_opens_its_reasoning() {
-    let runner = Arc::new(EchoRunner {
-        opens: true,
-        ..EchoRunner::default()
-    });
+    let runner = Arc::new(EchoRunner { opens: true, ..EchoRunner::default() });
     let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
     let backend = ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend");
     let mut request = chat("a<think>b");
     request.reasoning.budget_tokens = Some(7);
-    backend
-        .chat(&request, 4, &SamplingConfig::default(), None, None)
-        .expect("chat");
-    let budget = runner
-        .budget
-        .lock()
-        .expect("budget")
-        .clone()
-        .expect("a budget");
+    backend.chat(&request, 4, &SamplingConfig::default(), None, None).expect("chat");
+    let budget = runner.budget.lock().expect("budget").clone().expect("a budget");
     assert_eq!(budget.tokens, 7);
-    assert_eq!(
-        budget.opener,
-        Some(300),
-        "the budget starts at the start tag"
-    );
-    assert!(
-        budget.prompt.is_empty(),
-        "an opener in the prompt is history"
-    );
+    assert_eq!(budget.opener, Some(300), "the budget starts at the start tag");
+    assert!(budget.prompt.is_empty(), "an opener in the prompt is history");
     let blank = budget.blank.as_ref().expect("blank tokens");
     assert!(blank[b' ' as usize] && blank[b'\n' as usize] && !blank[b'a' as usize]);
 
@@ -843,15 +709,8 @@ fn output_that_opens_its_reasoning() {
     ));
     for enabled in [None, Some(false)] {
         request.reasoning.enabled = enabled;
-        backend
-            .chat(&request, 4, &SamplingConfig::default(), None, None)
-            .expect("chat");
-        let constraint = runner
-            .constraint
-            .lock()
-            .expect("constraint")
-            .clone()
-            .expect("a grammar");
+        backend.chat(&request, 4, &SamplingConfig::default(), None, None).expect("chat");
+        let constraint = runner.constraint.lock().expect("constraint").clone().expect("a grammar");
         let grammar = constraint.grammar();
         assert!(accepts(grammar, "{}"), "answers directly: {enabled:?}");
         assert_eq!(
@@ -877,10 +736,8 @@ fn reasoning_is_counted_in_emitted_text() {
         let backend = backend_over(runner);
         let request = chat(text);
         let sampling = SamplingConfig::default();
-        let buffered = backend
-            .chat(&request, 64, &sampling, None, None)
-            .expect("chat")
-            .reasoning_tokens;
+        let buffered =
+            backend.chat(&request, 64, &sampling, None, None).expect("chat").reasoning_tokens;
         let streamed = backend
             .start_chat(&request, 64, &sampling, None, true)
             .expect("start")
@@ -891,23 +748,13 @@ fn reasoning_is_counted_in_emitted_text() {
         assert_eq!(buffered, streamed, "{text:?}");
         buffered
     };
-    let opens = || EchoRunner {
-        opens: true,
-        ..EchoRunner::default()
-    };
+    let opens = || EchoRunner { opens: true, ..EchoRunner::default() };
     assert_eq!(count(opens(), "<think>xy</think>z"), 2, "decoded tokens");
     assert_eq!(count(opens(), "z<think>x</think>"), 0, "answered first");
-    let normalized = || EchoRunner {
-        opens: true,
-        normalize: true,
-        ..EchoRunner::default()
-    };
+    let normalized = || EchoRunner { opens: true, normalize: true, ..EchoRunner::default() };
     assert_eq!(count(normalized(), "[xy]z"), 2, "normalized pieces");
     assert_eq!(count(normalized(), "xy]z"), 0, "no block opened");
-    let reasoning = EchoRunner {
-        reasoning: true,
-        ..EchoRunner::default()
-    };
+    let reasoning = EchoRunner { reasoning: true, ..EchoRunner::default() };
     assert_eq!(count(reasoning, "xyz</think>a"), 3, "the prompt opened it");
 }
 
@@ -916,17 +763,12 @@ fn reasoning_is_counted_in_emitted_text() {
 /// when it spells the reasoning tags.
 #[test]
 fn content_after_prompt_closed_reasoning() {
-    let runner = Arc::new(EchoRunner {
-        after_reasoning: true,
-        ..EchoRunner::default()
-    });
+    let runner = Arc::new(EchoRunner { after_reasoning: true, ..EchoRunner::default() });
     let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
     let backend = ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend");
     let mut request = chat("\n<think>x</think>");
     request.reasoning.budget_tokens = Some(7);
-    let result = backend
-        .chat(&request, 64, &SamplingConfig::default(), None, None)
-        .expect("chat");
+    let result = backend.chat(&request, 64, &SamplingConfig::default(), None, None).expect("chat");
     assert!(runner.budget.lock().expect("budget").is_none(), "no budget");
     assert_eq!(result.reasoning_tokens, 0, "text output has no reasoning");
     request.response_format = Some(OutputGrammar(
@@ -939,15 +781,8 @@ fn content_after_prompt_closed_reasoning() {
         )
         .expect("grammar"),
     ));
-    backend
-        .chat(&request, 4, &SamplingConfig::default(), None, None)
-        .expect("chat");
-    let constraint = runner
-        .constraint
-        .lock()
-        .expect("constraint")
-        .clone()
-        .expect("a grammar");
+    backend.chat(&request, 4, &SamplingConfig::default(), None, None).expect("chat");
+    let constraint = runner.constraint.lock().expect("constraint").clone().expect("a grammar");
     let grammar = constraint.grammar();
     assert!(
         accepts(grammar, "{}") && !accepts(grammar, "<think>plan</think>{}"),

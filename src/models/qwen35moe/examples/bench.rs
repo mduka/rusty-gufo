@@ -58,14 +58,11 @@ fn main() -> Result<(), String> {
     for _ in 0..reps {
         engine.reset()?;
         let start_prompt = tokens(16);
-        let mut token = engine
-            .forward_prompt(&start_prompt, 0, true)?
-            .ok_or("prefill returned no token")?;
+        let mut token =
+            engine.forward_prompt(&start_prompt, 0, true)?.ok_or("prefill returned no token")?;
         let start = Instant::now();
         for pos in 16..16 + tg as u32 {
-            token = engine
-                .forward_token(token, pos, true)?
-                .ok_or("decode returned no token")?;
+            token = engine.forward_token(token, pos, true)?.ok_or("decode returned no token")?;
         }
         runs.push(tg as f64 / start.elapsed().as_secs_f64());
     }

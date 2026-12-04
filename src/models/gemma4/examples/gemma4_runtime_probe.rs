@@ -66,39 +66,22 @@ fn main() -> ExitCode {
                 .is_some(),
             "--chat" => value().map(|v| chat = v).is_some(),
             "--dump" => value().map(|v| dump = v).is_some(),
-            "--generate" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| generate = v)
-                .is_some(),
-            "--context" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| context = v)
-                .is_some(),
+            "--generate" => value().and_then(|v| v.parse().ok()).map(|v| generate = v).is_some(),
+            "--context" => value().and_then(|v| v.parse().ok()).map(|v| context = v).is_some(),
             "--step" => {
                 step = true;
                 true
             }
-            "--draft-tokens" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| draft_tokens = v)
-                .is_some(),
+            "--draft-tokens" => {
+                value().and_then(|v| v.parse().ok()).map(|v| draft_tokens = v).is_some()
+            }
             "--draft-policy" => value().map(|v| policy = v).is_some(),
-            "--temperature" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| temperature = v)
-                .is_some(),
-            "--seed" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| seed = v)
-                .is_some(),
-            "--top-k" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| top_k = v)
-                .is_some(),
-            "--top-p" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| top_p = v)
-                .is_some(),
+            "--temperature" => {
+                value().and_then(|v| v.parse().ok()).map(|v| temperature = v).is_some()
+            }
+            "--seed" => value().and_then(|v| v.parse().ok()).map(|v| seed = v).is_some(),
+            "--top-k" => value().and_then(|v| v.parse().ok()).map(|v| top_k = v).is_some(),
+            "--top-p" => value().and_then(|v| v.parse().ok()).map(|v| top_p = v).is_some(),
             _ => {
                 eprintln!("unknown argument {arg}");
                 return ExitCode::from(2);
@@ -203,13 +186,8 @@ fn main() -> ExitCode {
         }
     }
     if generate > 0 {
-        let config = SamplingConfig {
-            temperature,
-            seed,
-            top_k,
-            top_p,
-            ..SamplingConfig::default()
-        };
+        let config =
+            SamplingConfig { temperature, seed, top_k, top_p, ..SamplingConfig::default() };
         let mut sampler = match SamplerState::new(config, &[]) {
             Ok(sampler) => sampler,
             Err(error) => return fail("sampler", error.to_string()),
@@ -247,10 +225,7 @@ fn main() -> ExitCode {
         );
         let ids: Vec<String> = generated.iter().map(TokenId::to_string).collect();
         println!("ids: {}", ids.join(" "));
-        println!(
-            "text: {}",
-            String::from_utf8_lossy(&model.decode(&generated))
-        );
+        println!("text: {}", String::from_utf8_lossy(&model.decode(&generated)));
     }
     ExitCode::SUCCESS
 }

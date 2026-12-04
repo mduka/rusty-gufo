@@ -28,11 +28,7 @@ pub fn reflect_index(mut index: i64, length: i64) -> i64 {
         return 0;
     }
     while index < 0 || index >= length {
-        index = if index < 0 {
-            -index
-        } else {
-            2 * length - index - 2
-        };
+        index = if index < 0 { -index } else { 2 * length - index - 2 };
     }
     index
 }
@@ -86,11 +82,7 @@ pub fn resample_mono(audio: &AudioBuffer, output_sample_rate: u32) -> Result<Vec
                     continue;
                 }
                 let angle = std::f64::consts::PI * cutoff * distance;
-                let sinc = if angle == 0.0 {
-                    1.0
-                } else {
-                    angle.sin() / angle
-                };
+                let sinc = if angle == 0.0 { 1.0 } else { angle.sin() / angle };
                 let window = 0.5 + 0.5 * (std::f64::consts::PI * window_position).cos();
                 let weight = cutoff * sinc * window;
                 phase.offsets[phase.taps] = tap;
@@ -120,11 +112,8 @@ mod tests {
 
     #[test]
     fn mono_mixdown_and_reflection() {
-        let audio = AudioBuffer {
-            sample_rate: 24000,
-            channels: 2,
-            samples: vec![1.0, 0.0, 0.5, 0.5],
-        };
+        let audio =
+            AudioBuffer { sample_rate: 24000, channels: 2, samples: vec![1.0, 0.0, 0.5, 0.5] };
         assert_eq!(resample_mono(&audio, 24000).unwrap(), [0.5, 0.5]);
         assert_eq!(reflect_index(-2, 5), 2);
         assert_eq!(reflect_index(6, 5), 2);
@@ -133,11 +122,7 @@ mod tests {
 
     #[test]
     fn resampling_length_rounds_up() {
-        let audio = AudioBuffer {
-            sample_rate: 16000,
-            channels: 1,
-            samples: vec![0.25; 1001],
-        };
+        let audio = AudioBuffer { sample_rate: 16000, channels: 1, samples: vec![0.25; 1001] };
         let resampled = resample_mono(&audio, 24000).unwrap();
         assert_eq!(resampled.len(), 1502);
         // A constant stays (nearly) constant away from numerical noise.

@@ -190,10 +190,7 @@ fn stacked_controls(
         reason: "the weight scratch holds the BF16 controls",
     };
     let (base, stacked) = x.packed.as_mut_slice().split_at(out_offset / 4);
-    let mut base = base
-        .range(0..rows * hidden / 2)
-        .cast::<Bf16>()
-        .ok_or_else(invalid)?;
+    let mut base = base.range(0..rows * hidden / 2).cast::<Bf16>().ok_or_else(invalid)?;
     let mut stacked = stacked.range(0..batch * rows);
     k::float_to_bf16(
         s,
@@ -223,14 +220,7 @@ fn stacked_controls(
         )?;
     }
     let stacked = stacked.as_const();
-    s.copy_2d(
-        stacked,
-        rows,
-        x.alpha.slice_mut(0..batch * rank),
-        rank,
-        rank,
-        batch,
-    )?;
+    s.copy_2d(stacked, rows, x.alpha.slice_mut(0..batch * rank), rank, rank, batch)?;
     s.copy_2d(
         stacked.range(rank..batch * rows),
         rows,
@@ -564,9 +554,8 @@ pub(crate) fn prefill_chunk(
                 };
                 let deltanet = cast(io.deltanet, "deltanet_state")?;
                 let q8_out = epilogue_q8.then(|| x.q8.slice_mut(0..q8_bytes(inner)));
-                let kq_scales = x
-                    .ssm_kq_scales
-                    .slice_mut(0..batch * c.ssm_group_count as usize * 3);
+                let kq_scales =
+                    x.ssm_kq_scales.slice_mut(0..batch * c.ssm_group_count as usize * 3);
                 let alpha_beta = x.ssm_alpha_beta.slice_mut(0..batch * rank * 2);
                 if conv_fused {
                     k::batched_ssm_conv_recurrence_row_split_conv_fused(

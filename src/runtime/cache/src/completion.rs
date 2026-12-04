@@ -29,18 +29,12 @@ pub struct Completion {
 
 impl Completion {
     pub fn new(signal: Box<dyn CompletionSignal>) -> Self {
-        Self {
-            signal: Some(signal),
-            result: None,
-        }
+        Self { signal: Some(signal), result: None }
     }
 
     /// A transfer that has already settled with `result`.
     pub fn settled(result: TransferResult) -> Self {
-        Self {
-            signal: None,
-            result: Some(result),
-        }
+        Self { signal: None, result: Some(result) }
     }
 
     pub fn succeeded() -> Self {
@@ -77,9 +71,7 @@ impl Drop for Completion {
 
 impl std::fmt::Debug for Completion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Completion")
-            .field("result", &self.result)
-            .finish_non_exhaustive()
+        f.debug_struct("Completion").field("result", &self.result).finish_non_exhaustive()
     }
 }
 

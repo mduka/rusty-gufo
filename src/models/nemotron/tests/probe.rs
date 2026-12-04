@@ -33,12 +33,7 @@ fn count_nvfp4(shard: &GgufShard<'_>) -> usize {
         .filter(|t| t.ty == GgmlType::Nvfp4)
         .inspect(|t| {
             assert_eq!(t.elements() % 64, 0, "{} is not whole NVFP4 blocks", t.name);
-            assert_eq!(
-                t.bytes as u64,
-                t.elements() / 64 * 36,
-                "{} NVFP4 size",
-                t.name
-            );
+            assert_eq!(t.bytes as u64, t.elements() / 64 * 36, "{} NVFP4 size", t.name);
         })
         .count()
 }
@@ -46,10 +41,7 @@ fn count_nvfp4(shard: &GgufShard<'_>) -> usize {
 fn check_trunk(path: &Path) -> Config {
     let file = open(path);
     let shard = GgufShard::parse(file.bytes()).unwrap();
-    assert!(
-        probe_bolt_gguf(&shard.gguf),
-        "trunk not claimed by metadata"
-    );
+    assert!(probe_bolt_gguf(&shard.gguf), "trunk not claimed by metadata");
     assert!(probe_bolt(path), "trunk not claimed by path");
     assert!(count_nvfp4(&shard) > 0, "trunk has no NVFP4 tensors");
     let shards = [shard];
@@ -95,20 +87,13 @@ fn check_projector(path: &Path, trunk: &Config) {
     );
     // The device keeps the F32 patch projection as BF16, exactly.
     for raw in weights.patch.bytes(&shards).as_chunks::<4>().0 {
-        assert_eq!(
-            u32::from_le_bytes(*raw) & 0xFFFF,
-            0,
-            "patch projection is not BF16-exact"
-        );
+        assert_eq!(u32::from_le_bytes(*raw) & 0xFFFF, 0, "patch projection is not BF16-exact");
     }
     // The projector must match its trunk's width.
     let mut narrow = trunk.clone();
     narrow.hidden_size /= 2;
     let error = VisionWeights::bind(&shards, &narrow).unwrap_err();
-    assert!(
-        error.contains("width"),
-        "projector bound to a narrower trunk: {error}"
-    );
+    assert!(error.contains("width"), "projector bound to a narrower trunk: {error}");
 }
 
 fn check_rejected(path: &Path) {
@@ -118,11 +103,7 @@ fn check_rejected(path: &Path) {
     }
     let file = open(path);
     let shard = GgufShard::parse(file.bytes()).unwrap();
-    assert!(
-        !probe_bolt_gguf(&shard.gguf),
-        "{} claimed by metadata",
-        path.display()
-    );
+    assert!(!probe_bolt_gguf(&shard.gguf), "{} claimed by metadata", path.display());
     assert!(!probe_bolt(path), "{} claimed by path", path.display());
 }
 

@@ -59,10 +59,7 @@ fn sidecar() -> PathBuf {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// One pixel of `make_synthetic.py`: sky gradient, sun, a red house with a
@@ -85,20 +82,15 @@ fn synthetic_pixel(x: u32, y: u32) -> [u8; 3] {
     if (50..70).contains(&y) && (f64::from(x) - 90.0).abs() <= f64::from(y - 50) * 1.6 {
         return [120, 60, 30];
     }
-    [
-        (100 + y / 2) as u8,
-        (150 + y / 3) as u8,
-        (255 - y / 4) as u8,
-    ]
+    [(100 + y / 2) as u8, (150 + y / 3) as u8, (255 - y / 4) as u8]
 }
 
 /// The synthetic image as an 8-bit RGB PNG: other bytes than the reference
 /// file (another deflate), the same pixels.
 fn synthetic_png() -> Vec<u8> {
     let (width, height) = (200, 150);
-    let pixels: Vec<u8> = (0..height)
-        .flat_map(|y| (0..width).flat_map(move |x| synthetic_pixel(x, y)))
-        .collect();
+    let pixels: Vec<u8> =
+        (0..height).flat_map(|y| (0..width).flat_map(move |x| synthetic_pixel(x, y))).collect();
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, width, height);
     encoder.set_color(png::ColorType::Rgb);
@@ -122,17 +114,9 @@ fn png_bytes(fixture: &Value, name: &str) -> Vec<u8> {
             path.display()
         )
     });
-    let entry = fixture["images"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["image"] == name)
-        .unwrap();
-    assert_eq!(
-        sha256(&bytes),
-        entry["file_sha256"].as_str().unwrap(),
-        "{name}"
-    );
+    let entry =
+        fixture["images"].as_array().unwrap().iter().find(|entry| entry["image"] == name).unwrap();
+    assert_eq!(sha256(&bytes), entry["file_sha256"].as_str().unwrap(), "{name}");
     bytes
 }
 
@@ -140,16 +124,8 @@ fn png_bytes(fixture: &Value, name: &str) -> Vec<u8> {
 /// probe's `top5`), as `(id, bits)`.
 fn top5(logits: &[f32]) -> Vec<(u32, u32)> {
     let mut order: Vec<u32> = (0..logits.len() as u32).collect();
-    order.sort_by(|&a, &b| {
-        logits[b as usize]
-            .total_cmp(&logits[a as usize])
-            .then(a.cmp(&b))
-    });
-    order
-        .into_iter()
-        .take(5)
-        .map(|id| (id, logits[id as usize].to_bits()))
-        .collect()
+    order.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]).then(a.cmp(&b)));
+    order.into_iter().take(5).map(|id| (id, logits[id as usize].to_bits())).collect()
 }
 
 /// A fixture `top5` entry (`[[id, value], ...]`, values printed with
@@ -176,10 +152,7 @@ fn prepare(engine: &Engine, encoder: &Encoder, fixture: &Value, case: &Value) ->
             detail: ImageDetail::Auto,
         });
     }
-    let reasoning = ReasoningOptions {
-        enabled: Some(false),
-        ..ReasoningOptions::default()
-    };
+    let reasoning = ReasoningOptions { enabled: Some(false), ..ReasoningOptions::default() };
     vision::prepare(
         &engine.weights().tokenizer,
         &[message],
@@ -193,9 +166,7 @@ fn prepare(engine: &Engine, encoder: &Encoder, fixture: &Value, case: &Value) ->
 }
 
 fn images_match(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = quant.fixture("vision");
     let max_context = u32::try_from(fixture["max_context"].as_u64().unwrap()).unwrap();
     let steps = fixture["steps"].as_u64().unwrap() as usize;
@@ -223,11 +194,7 @@ fn images_match(quant: Quant) {
         engine.reset().unwrap();
         let (model, session) = engine.parts_mut();
         model
-            .configure_vision(
-                session,
-                Some(Arc::clone(&prompt)),
-                Some(Arc::clone(&encoder)),
-            )
+            .configure_vision(session, Some(Arc::clone(&prompt)), Some(Arc::clone(&encoder)))
             .unwrap();
         let next = engine.forward_prompt(&prompt.tokens, 0, true).unwrap();
         let logits = engine.logits().unwrap();
@@ -298,9 +265,7 @@ fn dflash_model() -> PathBuf {
 /// `VerifyStep` over the committed sequence (EOS ignored) until 32 tokens;
 /// every step's drafted, accepted and emitted tokens match.
 fn speculative_images_match(quant: Quant, drafter: Drafter) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = quant.fixture("vision");
     let max_context = u32::try_from(fixture["max_context"].as_u64().unwrap()).unwrap();
     let total = fixture["speculative_tokens"].as_u64().unwrap() as usize;
@@ -337,11 +302,7 @@ fn speculative_images_match(quant: Quant, drafter: Drafter) {
         assert_eq!(prompt.tokens, u32s(&case["prompt"]), "{name}: prompt");
         let (target, session) = engine.parts_mut();
         target
-            .configure_vision(
-                session,
-                Some(Arc::clone(&prompt)),
-                Some(Arc::clone(&encoder)),
-            )
+            .configure_vision(session, Some(Arc::clone(&prompt)), Some(Arc::clone(&encoder)))
             .unwrap();
         let mut verifier = mtp.as_ref().map(|mtp| {
             let config = MtpDraftConfig {
@@ -358,20 +319,15 @@ fn speculative_images_match(quant: Quant, drafter: Drafter) {
         let mut current = match (&mut verifier, &mut speculative, &mtp) {
             (Some(verifier), _, Some(mtp)) => {
                 let (model, session) = engine.parts_mut();
-                verifier
-                    .prime(&mut MtpExec { model, mtp }, session, &prompt.tokens, true)
-                    .unwrap()
+                verifier.prime(&mut MtpExec { model, mtp }, session, &prompt.tokens, true).unwrap()
             }
-            (_, Some(speculative), _) => speculative
-                .prime(&mut engine, &prompt.tokens, true)
-                .unwrap(),
+            (_, Some(speculative), _) => {
+                speculative.prime(&mut engine, &prompt.tokens, true).unwrap()
+            }
             _ => unreachable!(),
         };
         if u64::from(current) != expected["first"].as_u64().unwrap() {
-            failures.push(format!(
-                "{name}: first token {current}, C++ {}",
-                expected["first"]
-            ));
+            failures.push(format!("{name}: first token {current}, C++ {}", expected["first"]));
             continue;
         }
         let mut sequence = prompt.tokens.clone();

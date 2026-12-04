@@ -173,18 +173,10 @@ impl Weights {
             let t = |suffix: &str| required(m, &format!("blk.{il}.{suffix}"));
             let ratio = expected_compress_ratio(il);
             let compressed = |suffix: &str| -> Result<Option<TensorInfo>, String> {
-                if ratio != 0 {
-                    t(suffix).map(Some)
-                } else {
-                    Ok(None)
-                }
+                if ratio != 0 { t(suffix).map(Some) } else { Ok(None) }
             };
             let indexed = |suffix: &str| -> Result<Option<TensorInfo>, String> {
-                if ratio == 4 {
-                    t(suffix).map(Some)
-                } else {
-                    Ok(None)
-                }
+                if ratio == 4 { t(suffix).map(Some) } else { Ok(None) }
             };
             layers.push(LayerWeights {
                 hc_attn_fn: t("hc_attn_fn.weight")?,
@@ -288,60 +280,18 @@ fn expect_attention_and_compressors(m: &Model, l: &LayerWeights, ratio: u32) -> 
         let coff: u64 = if ratio == 4 { 2 } else { 1 };
         let width = coff * u64::from(N_HEAD_DIM);
         let get = |t: &Option<TensorInfo>| t.clone().unwrap_or_default();
-        expect(
-            m,
-            &get(&l.attn_compressor_ape),
-            F16,
-            2,
-            [width, u64::from(ratio), 0],
-        )?;
+        expect(m, &get(&l.attn_compressor_ape), F16, 2, [width, u64::from(ratio), 0])?;
         expect(m, &get(&l.attn_compressor_kv), F16, 2, [e, width, 0])?;
         expect(m, &get(&l.attn_compressor_gate), F16, 2, [e, width, 0])?;
-        expect(
-            m,
-            &get(&l.attn_compressor_norm),
-            F32,
-            1,
-            [u64::from(N_HEAD_DIM), 0, 0],
-        )?;
+        expect(m, &get(&l.attn_compressor_norm), F32, 1, [u64::from(N_HEAD_DIM), 0, 0])?;
         if ratio == 4 {
             let q_dim = u64::from(N_INDEXER_HEAD) * u64::from(N_INDEXER_HEAD_DIM);
             let index_width = 2 * u64::from(N_INDEXER_HEAD_DIM);
-            expect(
-                m,
-                &get(&l.indexer_attn_q_b),
-                F16,
-                2,
-                [u64::from(N_LORA_Q), q_dim, 0],
-            )?;
-            expect(
-                m,
-                &get(&l.indexer_proj),
-                F16,
-                2,
-                [e, u64::from(N_INDEXER_HEAD), 0],
-            )?;
-            expect(
-                m,
-                &get(&l.indexer_compressor_ape),
-                F16,
-                2,
-                [index_width, u64::from(ratio), 0],
-            )?;
-            expect(
-                m,
-                &get(&l.indexer_compressor_kv),
-                F16,
-                2,
-                [e, index_width, 0],
-            )?;
-            expect(
-                m,
-                &get(&l.indexer_compressor_gate),
-                F16,
-                2,
-                [e, index_width, 0],
-            )?;
+            expect(m, &get(&l.indexer_attn_q_b), F16, 2, [u64::from(N_LORA_Q), q_dim, 0])?;
+            expect(m, &get(&l.indexer_proj), F16, 2, [e, u64::from(N_INDEXER_HEAD), 0])?;
+            expect(m, &get(&l.indexer_compressor_ape), F16, 2, [index_width, u64::from(ratio), 0])?;
+            expect(m, &get(&l.indexer_compressor_kv), F16, 2, [e, index_width, 0])?;
+            expect(m, &get(&l.indexer_compressor_gate), F16, 2, [e, index_width, 0])?;
             expect(
                 m,
                 &get(&l.indexer_compressor_norm),
@@ -360,31 +310,13 @@ fn expect_ffn(m: &Model, l: &LayerWeights, router_type: u32) -> Result<(), Strin
     expect(m, &l.hc_ffn_scale, F32, 1, [3, 0, 0])?;
     expect(m, &l.hc_ffn_base, F32, 1, [HC_MIX_DIM, 0, 0])?;
     expect(m, &l.ffn_norm, F32, 1, [e, 0, 0])?;
-    expect(
-        m,
-        &l.ffn_gate_inp,
-        router_type,
-        2,
-        [e, u64::from(N_EXPERT), 0],
-    )?;
+    expect(m, &l.ffn_gate_inp, router_type, 2, [e, u64::from(N_EXPERT), 0])?;
     if let Some(bias) = &l.ffn_exp_probs_b {
         expect(m, bias, F32, 1, [u64::from(N_EXPERT), 0, 0])?;
     }
-    expect_routed(
-        m,
-        &l.ffn_gate_exps,
-        [e, u64::from(N_FF_EXP), u64::from(N_EXPERT)],
-    )?;
-    expect_routed(
-        m,
-        &l.ffn_up_exps,
-        [e, u64::from(N_FF_EXP), u64::from(N_EXPERT)],
-    )?;
-    expect_routed(
-        m,
-        &l.ffn_down_exps,
-        [u64::from(N_FF_EXP), e, u64::from(N_EXPERT)],
-    )
+    expect_routed(m, &l.ffn_gate_exps, [e, u64::from(N_FF_EXP), u64::from(N_EXPERT)])?;
+    expect_routed(m, &l.ffn_up_exps, [e, u64::from(N_FF_EXP), u64::from(N_EXPERT)])?;
+    expect_routed(m, &l.ffn_down_exps, [u64::from(N_FF_EXP), e, u64::from(N_EXPERT)])
 }
 
 /// `ds4_routed_expert_row_bytes`: bytes of one row of a routed expert.

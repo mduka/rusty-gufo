@@ -109,11 +109,7 @@ fn read_dump(path: &Path) -> Dump {
         })
         .collect();
     assert!(r.0.is_empty(), "trailing bytes");
-    Dump {
-        runner_identity,
-        adapter_identity,
-        components,
-    }
+    Dump { runner_identity, adapter_identity, components }
 }
 
 fn prompt(tokens: usize) -> Vec<Token> {
@@ -132,21 +128,14 @@ fn wait(done: gufo_cache::Completion) {
 }
 
 fn pages(len: usize) -> Region {
-    Region::new(PinnedPages::commit(len.max(1), true).unwrap())
-        .prefix(len)
-        .unwrap()
+    Region::new(PinnedPages::commit(len.max(1), true).unwrap()).prefix(len).unwrap()
 }
 
 fn greedy(runner: &NemotronRunner, slot: &mut NemotronState, count: usize) -> Vec<Token> {
     runner.reconcile_state(slot, 0).unwrap();
-    let mut sampler = SamplerState::new(
-        SamplingConfig {
-            temperature: 0.0,
-            ..SamplingConfig::default()
-        },
-        &[],
-    )
-    .unwrap();
+    let mut sampler =
+        SamplerState::new(SamplingConfig { temperature: 0.0, ..SamplingConfig::default() }, &[])
+            .unwrap();
     (0..count)
         .map(|_| {
             let token = runner.select_next(slot, &mut sampler).unwrap().token;
@@ -175,31 +164,18 @@ fn compare(name: &str, model: &Arc<Model>, dump: &Dump, tokens: usize) {
         String::from_utf8_lossy(&expected_identity),
         "{name}: runner identity"
     );
-    assert_eq!(
-        dump.runner_identity, expected_identity,
-        "{name}: runner identity"
-    );
+    assert_eq!(dump.runner_identity, expected_identity, "{name}: runner identity");
     let runner = NemotronRunner::new(Arc::clone(model), CONTEXT, 0, None).unwrap();
     let adapter = NemotronAdapter::new(Arc::clone(model), CONTEXT, vec![1, 2, 3]).unwrap();
-    assert_eq!(
-        adapter.compatibility_identity(),
-        dump.adapter_identity,
-        "{name}: adapter identity"
-    );
-    assert_eq!(
-        adapter.components().len(),
-        dump.components.len(),
-        "{name}: component count"
-    );
+    assert_eq!(adapter.compatibility_identity(), dump.adapter_identity, "{name}: adapter identity");
+    assert_eq!(adapter.components().len(), dump.components.len(), "{name}: component count");
     let streams = TransferPool::new(2).unwrap();
     let mut source = adapter.create_slot(Arc::new(Guard)).unwrap();
     let prompt = prompt(tokens);
     let mut offset = 0;
     while offset < prompt.len() {
-        offset += runner
-            .prefill(&mut source, &prompt, offset, prompt.len())
-            .unwrap()
-            .consumed_tokens;
+        offset +=
+            runner.prefill(&mut source, &prompt, offset, prompt.len()).unwrap().consumed_tokens;
     }
     let positions = adapter.positions(&source);
     let mut differing = Vec::new();
@@ -215,43 +191,29 @@ fn compare(name: &str, model: &Arc<Model>, dump: &Dump, tokens: usize) {
         let region = pages(cpp.bytes.len());
         let mut stream = streams.try_acquire().unwrap();
         wait(if d.row_bytes != 0 {
-            adapter
-                .copy_rows_out(&source, d.id, 0, rows, &region, &mut stream)
-                .unwrap()
+            adapter.copy_rows_out(&source, d.id, 0, rows, &region, &mut stream).unwrap()
         } else {
-            adapter
-                .capture_private(&source, d.id, &region, &mut stream)
-                .unwrap()
+            adapter.capture_private(&source, d.id, &region, &mut stream).unwrap()
         });
         if region.to_vec().unwrap() != cpp.bytes {
             differing.push(cpp.id);
         }
     }
-    assert!(
-        differing.is_empty(),
-        "{name}: components {differing:?} differ"
-    );
+    assert!(differing.is_empty(), "{name}: components {differing:?} differ");
 
     // The C++ checkpoint restored into a Rust slot.
     let mut target = adapter.create_slot(Arc::new(Guard)).unwrap();
-    let cpp_positions: Vec<ComponentPosition> = dump
-        .components
-        .iter()
-        .map(|c| ComponentPosition::new(c.id, c.rows))
-        .collect();
+    let cpp_positions: Vec<ComponentPosition> =
+        dump.components.iter().map(|c| ComponentPosition::new(c.id, c.rows)).collect();
     adapter.begin_restore(&mut target, &cpp_positions).unwrap();
     for (d, cpp) in adapter.components().iter().zip(&dump.components) {
         let region = pages(cpp.bytes.len());
         region.copy_from(&cpp.bytes).unwrap();
         let mut stream = streams.try_acquire().unwrap();
         wait(if d.row_bytes != 0 {
-            adapter
-                .copy_rows_in(&mut target, d.id, 0, cpp.rows, &region, &mut stream)
-                .unwrap()
+            adapter.copy_rows_in(&mut target, d.id, 0, cpp.rows, &region, &mut stream).unwrap()
         } else {
-            adapter
-                .load_private(&mut target, d.id, &region, &mut stream)
-                .unwrap()
+            adapter.load_private(&mut target, d.id, &region, &mut stream).unwrap()
         });
     }
     assert!(adapter.validate(&mut target, &cpp_positions).unwrap());
@@ -260,10 +222,7 @@ fn compare(name: &str, model: &Arc<Model>, dump: &Dump, tokens: usize) {
         greedy(&runner, &mut source, 16),
         "{name}: a C++ checkpoint decodes differently"
     );
-    println!(
-        "{name}: {} components equal, C++ checkpoint decodes alike",
-        dump.components.len()
-    );
+    println!("{name}: {} components equal, C++ checkpoint decodes alike", dump.components.len());
 }
 
 fn dumps() -> PathBuf {
@@ -277,15 +236,7 @@ fn dumps() -> PathBuf {
 fn checkpoints_equal_cpp() {
     let trunk = common::trunk_path();
     let dir = dumps();
-    let mut model = Arc::new(
-        Model::load(
-            &trunk,
-            ModelOptions {
-                max_context: CONTEXT,
-            },
-        )
-        .unwrap(),
-    );
+    let mut model = Arc::new(Model::load(&trunk, ModelOptions { max_context: CONTEXT }).unwrap());
     for tokens in [1031, 2500] {
         let dump = read_dump(&dir.join(format!("ar-{tokens}.bin")));
         compare(&format!("ar {tokens}"), &model, &dump, tokens);

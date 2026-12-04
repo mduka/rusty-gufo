@@ -12,10 +12,7 @@ use gufo_hip::{DeviceSlice, DeviceSliceMut, F16, Launch, LaunchError, Stream};
 const WORKSPACE_BYTES: usize = 32 << 20;
 /// hipBLASLt results timed per representative shape, and timed launches
 /// per result.
-const TUNING: Tuning = Tuning {
-    candidates: 32,
-    runs: 3,
-};
+const TUNING: Tuning = Tuning { candidates: 32, runs: 3 };
 
 /// A column-major (BLAS) product `C[m][n] (+)= op(A)[m][k] * op(B)[k][n]`,
 /// optionally strided-batched.
@@ -65,16 +62,10 @@ impl MatmulShape {
     /// when it transposes, and batch attributes only for more than one
     /// product (as the C++ descriptors).
     fn blaslt(&self) -> blas::MatmulShape {
-        let (a_rows, a_columns) = if self.transpose_a {
-            (self.k, self.m)
-        } else {
-            (self.m, self.k)
-        };
-        let (b_rows, b_columns) = if self.transpose_b {
-            (self.n, self.k)
-        } else {
-            (self.k, self.n)
-        };
+        let (a_rows, a_columns) =
+            if self.transpose_a { (self.k, self.m) } else { (self.m, self.k) };
+        let (b_rows, b_columns) =
+            if self.transpose_b { (self.n, self.k) } else { (self.k, self.n) };
         blas::MatmulShape {
             trans_a: Some(op(self.transpose_a)),
             trans_b: self.transpose_b.then_some(Op::T),
@@ -106,10 +97,7 @@ impl HalfGemm {
     /// A hipBLASLt handle with its workspace; without one every product
     /// runs on hipBLAS.
     pub fn new(stream: &Stream) -> Result<Self, LaunchError> {
-        Ok(Self {
-            lt: BlasLt::new(stream, WORKSPACE_BYTES).ok(),
-            fallback: Blas::new(stream)?,
-        })
+        Ok(Self { lt: BlasLt::new(stream, WORKSPACE_BYTES).ok(), fallback: Blas::new(stream)? })
     }
 
     /// `y[rows][out] (+)= x[rows][in] * w[out][in]^T`.
@@ -136,10 +124,7 @@ impl HalfGemm {
             accumulate,
             ..MatmulShape::default()
         };
-        let representative = MatmulShape {
-            n: tuning_bucket(rows),
-            ..shape
-        };
+        let representative = MatmulShape { n: tuning_bucket(rows), ..shape };
         self.matmul(stream, &shape, &representative, w, x, y)
     }
 
@@ -183,12 +168,7 @@ impl HalfGemm {
             if shape.accumulate { 1.0 } else { 0.0 },
             c,
             shape.ldc,
-            Strides {
-                count: shape.batch,
-                a: shape.stride_a,
-                b: shape.stride_b,
-                c: shape.stride_c,
-            },
+            Strides { count: shape.batch, a: shape.stride_a, b: shape.stride_b, c: shape.stride_c },
         )
     }
 }

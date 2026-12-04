@@ -21,10 +21,7 @@ impl Backend {
         const OP: &str = "embed token hc";
         let table = typed(
             OP,
-            self.weight_bytes(
-                table,
-                product(OP, &[u64::from(n_vocab), u64::from(n_embd), F16])?,
-            )?,
+            self.weight_bytes(table, product(OP, &[u64::from(n_vocab), u64::from(n_embd), F16])?)?,
         )?;
         launched(
             OP,
@@ -55,10 +52,7 @@ impl Backend {
         const OP: &str = "embed tokens hc";
         let table = typed(
             OP,
-            self.weight_bytes(
-                table,
-                product(OP, &[u64::from(n_vocab), u64::from(n_embd), F16])?,
-            )?,
+            self.weight_bytes(table, product(OP, &[u64::from(n_vocab), u64::from(n_embd), F16])?)?,
         )?;
         launched(
             OP,

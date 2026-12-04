@@ -13,15 +13,14 @@ fn has_architecture(root: &Path) -> bool {
     let Ok(config) = json::parse(&text) else {
         return false;
     };
-    config
-        .find("architectures")
-        .filter(|architectures| architectures.is_array())
-        .is_some_and(|architectures| {
+    config.find("architectures").filter(|architectures| architectures.is_array()).is_some_and(
+        |architectures| {
             architectures
                 .items()
                 .iter()
                 .any(|item| item.is_string() && item.str() == "Nemotron3_5AsrForRNNT")
-        })
+        },
+    )
 }
 
 /// `root` is a Hugging Face directory of Nemotron 3.5 ASR: config.json with

@@ -19,12 +19,7 @@ fn ksign(index: u32) -> u8 {
 /// values four grid indices and seven-bit sign groups with a four-bit scale
 /// in the top bits.
 fn dequantize_iq2_xxs(src: &[u8], dst: &mut [f32]) {
-    for (block, y) in src
-        .as_chunks::<66>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<256>().0)
-    {
+    for (block, y) in src.as_chunks::<66>().0.iter().zip(dst.as_chunks_mut::<256>().0) {
         let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         for ib32 in 0..8 {
             let q = &block[2 + 8 * ib32..2 + 8 * ib32 + 8];
@@ -82,9 +77,7 @@ pub fn dequantize_row(t: &TensorRef, shards: &[GgufShard<'_>], e: u64, row: u64,
 pub fn mat_vec(t: &TensorRef, shards: &[GgufShard<'_>], e: u64, x: &[f32], y: &mut [f32]) {
     let rows = t.rows as usize;
     let cols = t.cols as usize;
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .clamp(1, rows.max(1));
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, rows.max(1));
     let chunk = rows.div_ceil(workers).max(1);
     std::thread::scope(|scope| {
         for (index, part) in y[..rows].chunks_mut(chunk).enumerate() {
@@ -141,9 +134,7 @@ mod tests {
 
     #[test]
     fn ksigns_match_llama_cpp() {
-        let table = [
-            0u8, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15,
-        ];
+        let table = [0u8, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15];
         for (i, &value) in table.iter().enumerate() {
             assert_eq!(ksign(i as u32), value);
         }

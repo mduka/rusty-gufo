@@ -49,8 +49,7 @@ fn rows_view(
     rows: u64,
     row_floats: u64,
 ) -> Result<gufo_deepseek_v4_flash_kernels::TensorView<'_>> {
-    t.view(0, rows * row_floats * F32)
-        .ok_or(Error { op: "batch view" })
+    t.view(0, rows * row_floats * F32).ok_or(Error { op: "batch view" })
 }
 
 fn row_view(
@@ -68,11 +67,8 @@ fn span_view(
     rows: u32,
     row_floats: u64,
 ) -> Result<gufo_deepseek_v4_flash_kernels::TensorView<'_>> {
-    t.view(
-        u64::from(row0) * row_floats * F32,
-        u64::from(rows) * row_floats * F32,
-    )
-    .ok_or(Error { op: "row view" })
+    t.view(u64::from(row0) * row_floats * F32, u64::from(rows) * row_floats * F32)
+        .ok_or(Error { op: "row view" })
 }
 
 /// The weights the batched FFN half runs on: a target layer, or a DSpark
@@ -96,10 +92,7 @@ impl<'a> FfnLayer<'a> {
     }
 
     pub(crate) fn weight(&self, t: &TensorInfo) -> gufo_deepseek_v4_flash_kernels::Weight {
-        gufo_deepseek_v4_flash_kernels::Weight {
-            model: self.model,
-            offset: t.offset,
-        }
+        gufo_deepseek_v4_flash_kernels::Weight { model: self.model, offset: t.offset }
     }
 }
 
@@ -212,15 +205,9 @@ impl Graph {
         let embd = u64::from(N_EMBD);
         let cache = &mut self.layers[il as usize];
         let (state_kv, state_score) = if index {
-            (
-                cached_mut(&mut cache.index_state_kv)?,
-                cached_mut(&mut cache.index_state_score)?,
-            )
+            (cached_mut(&mut cache.index_state_kv)?, cached_mut(&mut cache.index_state_score)?)
         } else {
-            (
-                cached_mut(&mut cache.attn_state_kv)?,
-                cached_mut(&mut cache.attn_state_score)?,
-            )
+            (cached_mut(&mut cache.attn_state_kv)?, cached_mut(&mut cache.attn_state_score)?)
         };
         let tail = attn_norm
             .view(u64::from(n_tokens - 4) * embd * F32, 4 * embd * F32)
@@ -253,9 +240,7 @@ impl Graph {
     ) -> Result<()> {
         let b = t.b;
         if n_tokens == 0 || n_tokens > self.prefill_cap || (o.front_ready && o.front_only) {
-            return Err(Error {
-                op: "attention batch",
-            });
+            return Err(Error { op: "attention batch" });
         }
         self.reserve_compressed_position(b, il, u64::from(pos0) + u64::from(n_tokens))?;
         // A published F16 mirror belongs to the previous layer, whose buffers
@@ -308,14 +293,7 @@ impl Graph {
                     n_tokens,
                     RMS_EPS,
                 )?;
-                b.matmul_f16(
-                    &mut hc_mix,
-                    w(&layer.hc_attn_fn),
-                    HC_DIM,
-                    MIX_HC,
-                    &flat_hc,
-                    n,
-                )?;
+                b.matmul_f16(&mut hc_mix, w(&layer.hc_attn_fn), HC_DIM, MIX_HC, &flat_hc, n)?;
                 b.hc_split_weighted_sum(
                     &mut attn_cur,
                     &mut hc_split,
@@ -466,9 +444,7 @@ impl Graph {
                     eprintln!(
                         "ds4: ROCm layer-major compressed KV cache capacity exceeded at layer {il}"
                     );
-                    return Err(Error {
-                        op: "compressed capacity",
-                    });
+                    return Err(Error { op: "compressed capacity" });
                 }
                 let cache = &mut self.layers[il as usize];
                 let view_rows = u64::from(n_comp.max(1));
@@ -476,10 +452,9 @@ impl Graph {
                     .view_mut(0, view_rows * hd * F32)
                     .ok_or(Error { op: "comp target" })?;
                 let mut mirror = match (&mut cache.attn_comp_f16, r == 4) {
-                    (Some(m), true) => Some(
-                        m.view_mut(0, view_rows * hd * 2)
-                            .ok_or(Error { op: "comp mirror" })?,
-                    ),
+                    (Some(m), true) => {
+                        Some(m.view_mut(0, view_rows * hd * 2).ok_or(Error { op: "comp mirror" })?)
+                    }
                     (None, true) => return Err(Error { op: "comp mirror" }),
                     _ => None,
                 };
@@ -535,9 +510,7 @@ impl Graph {
                         eprintln!(
                             "ds4: ROCm graph compressed KV cache capacity exceeded at layer {il}"
                         );
-                        return Err(Error {
-                            op: "compressed capacity",
-                        });
+                        return Err(Error { op: "compressed capacity" });
                     }
                     let cache = &mut self.layers[il as usize];
                     let view_rows = u64::from(chunk.max(1));
@@ -630,9 +603,7 @@ impl Graph {
                                 eprintln!(
                                     "ds4: ROCm graph compressed KV cache capacity exceeded at layer {il}"
                                 );
-                                return Err(Error {
-                                    op: "compressed capacity",
-                                });
+                                return Err(Error { op: "compressed capacity" });
                             }
                             let kv_rows = span_view(&s.comp_kv, t_, whole, u64::from(comp_width))?;
                             let sc_rows = span_view(&s.comp_sc, t_, whole, u64::from(comp_width))?;
@@ -692,9 +663,7 @@ impl Graph {
                             eprintln!(
                                 "ds4: ROCm graph compressed KV cache capacity exceeded at layer {il}"
                             );
-                            return Err(Error {
-                                op: "compressed capacity",
-                            });
+                            return Err(Error { op: "compressed capacity" });
                         }
                         let kv_rows = span_view(&s.comp_kv, t_, rows, u64::from(comp_width))?;
                         let sc_rows = span_view(&s.comp_sc, t_, rows, u64::from(comp_width))?;
@@ -752,10 +721,8 @@ impl Graph {
                 let idx_kv_w = present(&layer.indexer_compressor_kv)?;
                 let idx_gate_w = present(&layer.indexer_compressor_gate)?;
                 let idx_ape = present(&layer.indexer_compressor_ape)?;
-                let idx_c = compressor(
-                    &layer.indexer_compressor_ape,
-                    &layer.indexer_compressor_norm,
-                )?;
+                let idx_c =
+                    compressor(&layer.indexer_compressor_ape, &layer.indexer_compressor_norm)?;
                 let idx_q_b = present(&layer.indexer_attn_q_b)?;
                 let idx_proj = present(&layer.indexer_proj)?;
                 // Verification projects each row as decode does; the
@@ -791,11 +758,7 @@ impl Graph {
                     rope,
                 )?;
                 // in place
-                b.indexer_qat(
-                    &mut s.indexer_q,
-                    n_tokens * N_INDEXER_HEAD,
-                    N_INDEXER_HEAD_DIM,
-                )?;
+                b.indexer_qat(&mut s.indexer_q, n_tokens * N_INDEXER_HEAD, N_INDEXER_HEAD_DIM)?;
                 if !o.indexer_query_projection_ready {
                     b.matmul_f16(
                         &mut s.indexer_weights,
@@ -812,9 +775,7 @@ impl Graph {
                         eprintln!(
                             "ds4: ROCm layer-major indexer cache capacity exceeded at layer {il}"
                         );
-                        return Err(Error {
-                            op: "indexer capacity",
-                        });
+                        return Err(Error { op: "indexer capacity" });
                     }
                     let cache = &mut self.layers[il as usize];
                     // in place: the compressor state
@@ -872,9 +833,7 @@ impl Graph {
                             eprintln!(
                                 "ds4: ROCm graph indexer compressed KV cache capacity exceeded at layer {il}"
                             );
-                            return Err(Error {
-                                op: "indexer capacity",
-                            });
+                            return Err(Error { op: "indexer capacity" });
                         }
                         let cache = &mut self.layers[il as usize];
                         let mut view = cached_mut(&mut cache.index_comp)?
@@ -938,9 +897,7 @@ impl Graph {
                                     eprintln!(
                                         "ds4: ROCm graph indexer compressed KV cache capacity exceeded at layer {il}"
                                     );
-                                    return Err(Error {
-                                        op: "indexer capacity",
-                                    });
+                                    return Err(Error { op: "indexer capacity" });
                                 }
                                 let kv_rows =
                                     span_view(&s.comp_kv, t_, whole, u64::from(index_width))?;
@@ -991,9 +948,7 @@ impl Graph {
                                 eprintln!(
                                     "ds4: ROCm graph indexer compressed KV cache capacity exceeded at layer {il}"
                                 );
-                                return Err(Error {
-                                    op: "indexer capacity",
-                                });
+                                return Err(Error { op: "indexer capacity" });
                             }
                             let kv_rows = span_view(&s.comp_kv, t_, rows, u64::from(index_width))?;
                             let sc_rows = span_view(&s.comp_sc, t_, rows, u64::from(index_width))?;
@@ -1430,15 +1385,11 @@ impl Graph {
         let q_row = u64::from(N_INDEXER_HEAD) * u64::from(N_INDEXER_HEAD_DIM) * F32;
         let w_row = u64::from(N_INDEXER_HEAD) * F32;
         let selected_row = u64::from(N_INDEXER_TOP_K) * 4;
-        let slice = Error {
-            op: "indexer score slice",
-        };
+        let slice = Error { op: "indexer score slice" };
         for (t0, n) in indexer_slices(n_comp, n_tokens, self.score_budget) {
             let (first, rows) = (u64::from(t0), u64::from(n));
             let q = indexer_q.view(first * q_row, rows * q_row).ok_or(slice)?;
-            let w = indexer_weights
-                .view(first * w_row, rows * w_row)
-                .ok_or(slice)?;
+            let w = indexer_weights.view(first * w_row, rows * w_row).ok_or(slice)?;
             self.reserve_indexer_scores(b, n_comp, n)?;
             let cache = &self.layers[il as usize];
             b.indexer_scores_decode_batch(
@@ -1460,13 +1411,7 @@ impl Graph {
                 .comp_selected
                 .view_mut(first * selected_row, rows * selected_row)
                 .ok_or(slice)?;
-            b.indexer_topk(
-                &mut selected,
-                &self.d.indexer_scores,
-                n_comp,
-                n,
-                N_INDEXER_TOP_K,
-            )?;
+            b.indexer_topk(&mut selected, &self.d.indexer_scores, n_comp, n, N_INDEXER_TOP_K)?;
         }
         Ok(())
     }
@@ -1504,9 +1449,7 @@ impl Graph {
                 || groups[count] != n_tokens
                 || groups.windows(2).any(|g| g[1] <= g[0])
             {
-                return Err(Error {
-                    op: "ffn batch groups",
-                });
+                return Err(Error { op: "ffn batch groups" });
             }
         }
         let layer = ffn.layer;
@@ -1549,14 +1492,7 @@ impl Graph {
                 n_tokens,
                 RMS_EPS,
             )?;
-            b.matmul_f16(
-                &mut hc_mix,
-                w(&layer.hc_ffn_fn),
-                HC_DIM,
-                MIX_HC,
-                &flat_hc,
-                n,
-            )?;
+            b.matmul_f16(&mut hc_mix, w(&layer.hc_ffn_fn), HC_DIM, MIX_HC, &flat_hc, n)?;
             // The decode fusion is row-independent: exact to one launch per
             // row and without a separate normalization.
             b.hc_split_weighted_sum_norm(
@@ -1709,14 +1645,7 @@ impl Graph {
                 1.0,
             )?;
         }
-        b.matmul_q8_0(
-            &mut shared.out,
-            w(&layer.ffn_down_shexp),
-            shared_dim,
-            embd,
-            &shared.mid,
-            n,
-        )?;
+        b.matmul_q8_0(&mut shared.out, w(&layer.ffn_down_shexp), shared_dim, embd, &shared.mid, n)?;
         let deferred = b.routed_sum_deferred();
         b.set_routed_defer_sum(false);
         let mut next_hc = rows_mut(&mut ws.hc[1 - self.batch_cur_index], 0, n_tokens, HC_DIM)?;
@@ -1781,9 +1710,7 @@ impl Graph {
             || start as usize > prompt.len()
             || n_tokens as usize > prompt.len() - start as usize
         {
-            return Err(Error {
-                op: "prefill range",
-            });
+            return Err(Error { op: "prefill range" });
         }
         // Grow before dispatch, leaving one raw window for decoding.
         for il in 0..N_LAYER {
@@ -1879,23 +1806,14 @@ impl Graph {
             || start as usize > prompt.len()
             || n_tokens as usize > prompt.len() - start as usize
         {
-            return Err(Error {
-                op: "prefill range",
-            });
+            return Err(Error { op: "prefill range" });
         }
         self.check_workspace(ws)?;
         let mut chunk_cap = self.prefill_cap;
         if start != 0 && chunk_cap > self.raw_cap {
             chunk_cap = self.raw_cap;
         }
-        Ok(PromptPass::new(
-            prompt,
-            start,
-            start + n_tokens,
-            chunk_cap,
-            false,
-            groups,
-        ))
+        Ok(PromptPass::new(prompt, start, start + n_tokens, chunk_cap, false, groups))
     }
 
     /// Runs `pass` to its next stop between two layer groups, which leaves
@@ -1975,9 +1893,7 @@ impl Graph {
             }
             while pass.layer < N_LAYER {
                 let il = pass.layer;
-                layer_major_guard(b, || {
-                    self.encode_layer_batch(t, ws, il, pass.pos0, pass.chunk)
-                })?;
+                layer_major_guard(b, || self.encode_layer_batch(t, ws, il, pass.pos0, pass.chunk))?;
                 pass.layer += 1;
                 // The pass carries its rows across layers in its workspace;
                 // the decodes between groups use another (see
@@ -1989,19 +1905,13 @@ impl Graph {
                 }
             }
             let chunk_end = pass.pos0 + pass.chunk;
-            let chunk_logits = if chunk_end == pass.end {
-                logits.take()
-            } else {
-                None
-            };
+            let chunk_logits = if chunk_end == pass.end { logits.take() } else { None };
             self.layer_major_finish(t, ws, pass.chunk, chunk_logits)?;
             if self.dspark_capturing() {
                 if self.dspark_capture_ready() {
                     self.dspark_inject_rows(t, ws, pass.pos0, pass.chunk)?;
                 } else {
-                    return Err(Error {
-                        op: "dspark capture",
-                    });
+                    return Err(Error { op: "dspark capture" });
                 }
             }
             pass.pos0 = chunk_end;

@@ -65,12 +65,7 @@ impl<'a> Activation<'a> {
         scratch16: &'a DeviceBuffer<F16>,
         batch: usize,
     ) -> Self {
-        Self {
-            half,
-            q8,
-            scratch16,
-            batch,
-        }
+        Self { half, q8, scratch16, batch }
     }
 
     /// `y[batch][m] = activation[batch][k] w^T` (`gemm_weight` of the C++
@@ -190,9 +185,7 @@ pub(crate) type Capture<'a, 'b> = (&'a [u32], &'a mut PinnedDownload<'b, f32>, u
 pub(crate) fn reborrow<'a, 'b>(
     capture: &'a mut Option<Capture<'_, 'b>>,
 ) -> Option<Capture<'a, 'b>> {
-    capture
-        .as_mut()
-        .map(|(taps, download, offset)| (*taps, &mut **download, *offset))
+    capture.as_mut().map(|(taps, download, offset)| (*taps, &mut **download, *offset))
 }
 
 /// One chunk of prompt rows in flight (`ForwardPromptChunk`), layer by
@@ -245,12 +238,7 @@ impl ChunkPass {
             hidden as u32,
             1,
         )?;
-        Ok(Self {
-            batch,
-            start_pos,
-            compute_logits,
-            layer: 0,
-        })
+        Ok(Self { batch, start_pos, compute_logits, layer: 0 })
     }
 
     /// The layer [`run_layer`](Self::run_layer) runs next.
@@ -298,14 +286,8 @@ impl ChunkPass {
         // FP16 rounding boundaries.
         let final_output_tile = half
             && l + 1 == c.num_layers
-            && capture
-                .as_ref()
-                .is_none_or(|(taps, _, _)| !taps.is_empty() && !taps.contains(&l));
-        let first_row = if final_output_tile {
-            (batch - 1) / 256 * 256
-        } else {
-            0
-        };
+            && capture.as_ref().is_none_or(|(taps, _, _)| !taps.is_empty() && !taps.contains(&l));
+        let first_row = if final_output_tile { (batch - 1) / 256 * 256 } else { 0 };
         let output_rows = batch - first_row;
         let output_hidden = first_row * hidden..batch * hidden;
         // A projection reads the tiled Q8_1 activation unless it is BF16 (or
@@ -574,8 +556,7 @@ impl ChunkPass {
                     x.ssm_gate.slice(0..batch * inner),
                     x.ssm_out.slice_mut(0..batch * inner),
                     epilogue_q8.then(|| x.q8.slice_mut(0..q8_bytes(inner))),
-                    x.ssm_kq_scales
-                        .slice_mut(0..batch * c.ssm_group_count as usize * 3),
+                    x.ssm_kq_scales.slice_mut(0..batch * c.ssm_group_count as usize * 3),
                     x.ssm_alpha_beta.slice_mut(0..batch * rank * 2),
                     c.ssm_layer_index(l),
                     batch,

@@ -51,27 +51,21 @@ const INNER: usize = 777;
 const DECODED: usize = 24;
 
 fn hub(relative: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join(".cache/huggingface/hub")
-        .join(relative)
+    PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/huggingface/hub").join(relative)
 }
 
 fn target() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            hub("models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
+        hub("models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
                  ce331efc48d5722b4b8041f72793e530eae18d9b/Qwen3.8-27B-UD-Q4_K_XL.gguf")
-        })
+    })
 }
 
 fn draft() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_DFLASH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            hub("models--z-lab--Qwen3.8-27B-DFlash2-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_DFLASH").map(PathBuf::from).unwrap_or_else(|| {
+        hub("models--z-lab--Qwen3.8-27B-DFlash2-GGUF/snapshots/\
                  2d9571f8ce46e151f61c6499c99dee6079e1d610/Qwen3.8-27B-DFlash2-Q4_K_M.gguf")
-        })
+    })
 }
 
 fn dense() -> PathBuf {
@@ -102,19 +96,11 @@ fn runner(model: &Path, draft: Option<&Path>) -> Arc<QwenRunner> {
 fn prompt(runner: &QwenRunner) -> Vec<Token> {
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..90 {
-        text += &format!(
-            "Entry {i} holds {} units of part {}.\n",
-            i * 7919 % 1009,
-            i * 31 % 97
-        );
+        text += &format!("Entry {i} holds {} units of part {}.\n", i * 7919 % 1009, i * 31 % 97);
     }
     text += "Which part does entry 42 hold? Answer briefly, then list the next three entries.";
     let tokens = runner.tokenize(&text).unwrap();
-    assert!(
-        tokens.len() > INNER + 256,
-        "prompt of {} tokens",
-        tokens.len()
-    );
+    assert!(tokens.len() > INNER + 256, "prompt of {} tokens", tokens.len());
     tokens
 }
 
@@ -141,12 +127,7 @@ fn cache(runner: &QwenRunner) -> Cache {
         Some(device_copy_engine().expect("gfx1151 has an SDMA copy engine")),
     )
     .unwrap();
-    Cache {
-        resources,
-        ledger,
-        engine,
-        on_engine: std::cell::Cell::new(false),
-    }
+    Cache { resources, ledger, engine, on_engine: std::cell::Cell::new(false) }
 }
 
 impl Cache {
@@ -163,10 +144,7 @@ impl Cache {
         if !self.on_engine.get() {
             return self.stream();
         }
-        let stream = self
-            .engine
-            .try_acquire_engine()
-            .expect("a free restore lease");
+        let stream = self.engine.try_acquire_engine().expect("a free restore lease");
         assert!(stream.on_engine());
         Box::new(stream)
     }
@@ -181,14 +159,8 @@ impl Cache {
             device_idle: Arc::new(|| false),
             reassignment_batch_size: self.resources.reassignment_batch_size,
         };
-        LeasedSlot::new(
-            &self.ledger,
-            self.adapter(),
-            self.stream(),
-            SlotId(id),
-            Some(spill),
-        )
-        .unwrap()
+        LeasedSlot::new(&self.ledger, self.adapter(), self.stream(), SlotId(id), Some(spill))
+            .unwrap()
     }
 
     /// A checkpoint of the lease's frontier: private state copied, rows
@@ -265,9 +237,7 @@ impl Cache {
         checkpoint: &Checkpoint,
     ) -> usize {
         let transfers = self.load(lease, checkpoint);
-        runner
-            .reconcile_state(lease.execution().unwrap(), checkpoint.boundary() as usize)
-            .unwrap();
+        runner.reconcile_state(lease.execution().unwrap(), checkpoint.boundary() as usize).unwrap();
         transfers
     }
 
@@ -292,9 +262,7 @@ impl Cache {
         let adapter = self.adapter();
         let mut transfers = 0;
         let positions: Vec<_> = checkpoint.components().iter().map(|c| c.position).collect();
-        adapter
-            .begin_restore(lease.execution().unwrap(), &positions)
-            .unwrap();
+        adapter.begin_restore(lease.execution().unwrap(), &positions).unwrap();
         for c in checkpoint.components() {
             let d = c.descriptor;
             if let Some(private) = &c.private_state {
@@ -325,11 +293,7 @@ impl Cache {
                 let (first, mut end, _) = pieces[i];
                 let view = |j: usize| {
                     let (first, end, _) = pieces[j];
-                    pins[j]
-                        .bytes()
-                        .unwrap()
-                        .prefix((end - first) as usize * d.row_bytes)
-                        .unwrap()
+                    pins[j].bytes().unwrap().prefix((end - first) as usize * d.row_bytes).unwrap()
                 };
                 let mut source = view(i);
                 let mut next = i + 1;
@@ -354,21 +318,13 @@ impl Cache {
                 i = next;
             }
         }
-        assert!(
-            adapter
-                .validate(lease.execution().unwrap(), &positions)
-                .unwrap()
-        );
+        assert!(adapter.validate(lease.execution().unwrap(), &positions).unwrap());
         transfers
     }
 }
 
 fn greedy() -> SamplingConfig {
-    SamplingConfig {
-        temperature: 0.0,
-        logprobs: Some(5),
-        ..SamplingConfig::default()
-    }
+    SamplingConfig { temperature: 0.0, logprobs: Some(5), ..SamplingConfig::default() }
 }
 
 /// Tokens and log probabilities of a continuation.
@@ -385,9 +341,7 @@ fn continue_from(
     if offset != 0 {
         // As a restored state is: reconciled at the boundary, then reused.
         runner.reconcile_state(state, offset).unwrap();
-        runner
-            .prepare_prefix_reuse(state, &prompt[..offset])
-            .unwrap();
+        runner.prepare_prefix_reuse(state, &prompt[..offset]).unwrap();
     }
     let mut position = offset;
     while position < prompt.len() {
@@ -403,9 +357,7 @@ fn decode(runner: &QwenRunner, state: &mut QwenState, prompt: &[Token]) -> Outpu
     let speculative = runner.descriptor().capabilities.multi_token_decode;
     while output.len() < DECODED {
         if speculative {
-            let step = runner
-                .decode_step(state, DECODED - output.len(), &mut sampler)
-                .unwrap();
+            let step = runner.decode_step(state, DECODED - output.len(), &mut sampler).unwrap();
             output.extend(step.selections.into_iter().map(|s| (s.token, s.logprobs)));
             if step.stop {
                 break;
@@ -439,14 +391,7 @@ fn payload_bytes(checkpoint: &Checkpoint) -> Vec<Vec<u8>> {
         let d = c.descriptor;
         if let Some(private) = &c.private_state {
             let pin = private.pin_rows(&StopToken::none()).unwrap();
-            bytes.push(
-                pin.bytes()
-                    .unwrap()
-                    .prefix(d.state_bytes)
-                    .unwrap()
-                    .to_vec()
-                    .unwrap(),
-            );
+            bytes.push(pin.bytes().unwrap().prefix(d.state_bytes).unwrap().to_vec().unwrap());
         }
         let mut rows = |first: Rows, end: Rows, payload: &gufo_cache::Payload| {
             let pin = payload.pin_rows(&StopToken::none()).unwrap();
@@ -470,11 +415,7 @@ fn check_inventory(runner: &QwenRunner, cache: &Cache, state: &QwenState, positi
     let positions = adapter.positions(state);
     assert_eq!(positions.len(), adapter.components().len());
     assert!(positions.iter().all(|p| p.valid_rows == position as Rows));
-    let rows = adapter
-        .components()
-        .iter()
-        .filter(|d| d.kind == ComponentKind::AppendRows)
-        .count();
+    let rows = adapter.components().iter().filter(|d| d.kind == ComponentKind::AppendRows).count();
     let private = adapter.components().len() - rows;
     let speculative = runner.descriptor().capabilities.multi_token_decode;
     // Metadata, logits and frontier, a convolution and DeltaNet state per
@@ -506,12 +447,7 @@ fn conformance(name: &str, runner: &Arc<QwenRunner>) {
         let mut position = 0;
         while position < INNER {
             let step = runner
-                .prefill(
-                    lease.execution().unwrap(),
-                    &prompt,
-                    position,
-                    INNER - position,
-                )
+                .prefill(lease.execution().unwrap(), &prompt, position, INNER - position)
                 .unwrap();
             position += step.consumed_tokens;
         }
@@ -537,15 +473,11 @@ fn conformance(name: &str, runner: &Arc<QwenRunner>) {
         .unwrap();
         let mut position = 0;
         while position < prompt.len() {
-            let step = runner
-                .prefill(lease.execution().unwrap(), &prompt, position, 4096)
-                .unwrap();
+            let step = runner.prefill(lease.execution().unwrap(), &prompt, position, 4096).unwrap();
             position += step.consumed_tokens;
         }
         let end = cache.capture(&mut lease, &mut history, &prompt, true, true);
-        runner
-            .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-            .unwrap();
+        runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
         let end_expected = decode(runner, lease.execution().unwrap(), &prompt);
         lease.commit().unwrap();
         (inner_expected, inner, end_expected, end, borrowed)
@@ -554,9 +486,7 @@ fn conformance(name: &str, runner: &Arc<QwenRunner>) {
     // Restores into a fresh slot, then into one holding another frontier.
     let mut lease = b.acquire(None, &stop).unwrap();
     cache.restore(runner, &mut lease, &end);
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} prompt end into a fresh slot"),
         &end_expected,
@@ -578,16 +508,10 @@ fn conformance(name: &str, runner: &Arc<QwenRunner>) {
     // still live in slot A, which committed its frontier. Each component's
     // lent rows (this capture lends the tail too) join into one transfer, as
     // C++ joins them.
-    let rows = adapter
-        .components()
-        .iter()
-        .filter(|d| d.kind == ComponentKind::AppendRows)
-        .count();
+    let rows = adapter.components().iter().filter(|d| d.kind == ComponentKind::AppendRows).count();
     let transfers = cache.restore(runner, &mut lease, &end);
     assert_eq!(transfers, rows, "{name}: joined lent rows");
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} rows read from a live slot"),
         &end_expected,
@@ -603,13 +527,8 @@ fn conformance(name: &str, runner: &Arc<QwenRunner>) {
         &continue_from(runner, lease.execution().unwrap(), &prompt, INNER),
     );
     let transfers = cache.restore_on_engine(runner, &mut lease, &end);
-    assert_eq!(
-        transfers, rows,
-        "{name}: joined lent rows on the copy engine"
-    );
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    assert_eq!(transfers, rows, "{name}: joined lent rows on the copy engine");
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} lent rows on the copy engine"),
         &end_expected,
@@ -643,9 +562,7 @@ fn conformance(name: &str, runner: &Arc<QwenRunner>) {
     );
     let mut lease = b.acquire(None, &stop).unwrap();
     cache.restore(runner, &mut lease, &end);
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} preserved prompt end"),
         &end_expected,
@@ -685,11 +602,7 @@ fn interrupt(
         offset,
         max_input_tokens: prompt.len() - offset,
         boundaries: &[],
-        layer_groups: if matches!(cancel, Cancel::Paused) {
-            4
-        } else {
-            1
-        },
+        layer_groups: if matches!(cancel, Cancel::Paused) { 4 } else { 1 },
         lookahead: &[],
         prompt_end: prompt.len(),
     };
@@ -741,12 +654,7 @@ fn prefill_cancellation(name: &str, runner: &Arc<QwenRunner>) {
     };
     let speculative = runner.descriptor().capabilities.multi_token_decode;
     for prefix in [0usize, 37] {
-        for cancel in [
-            Cancel::Polls(1),
-            Cancel::Polls(4),
-            Cancel::Polls(12),
-            Cancel::Paused,
-        ] {
+        for cancel in [Cancel::Polls(1), Cancel::Polls(4), Cancel::Polls(12), Cancel::Paused] {
             let case = format!("{name} prefix {prefix}, {cancel:?}");
             let mut a = source.acquire(None, &stop).unwrap();
             let mut b = control.acquire(None, &stop).unwrap();
@@ -761,18 +669,13 @@ fn prefill_cancellation(name: &str, runner: &Arc<QwenRunner>) {
             let prompt = &tokens[..prefix + 129];
             let before = bytes(&mut a, &tokens[..prefix]);
             interrupt(runner, a.execution().unwrap(), prompt, prefix, cancel);
-            assert_eq!(
-                runner.checkpoint_position(a.slot().unwrap()).unwrap(),
-                prefix
-            );
+            assert_eq!(runner.checkpoint_position(a.slot().unwrap()).unwrap(), prefix);
             assert!(
                 bytes(&mut a, &tokens[..prefix]) == before,
                 "{case}: the cancelled step changed its frontier"
             );
             for lease in [&mut a, &mut b] {
-                let step = runner
-                    .prefill(lease.execution().unwrap(), prompt, prefix, 129)
-                    .unwrap();
+                let step = runner.prefill(lease.execution().unwrap(), prompt, prefix, 129).unwrap();
                 assert!(step.consumed_tokens == 129 && step.decode_ready);
             }
             assert!(
@@ -806,33 +709,19 @@ fn prefill_cancellation(name: &str, runner: &Arc<QwenRunner>) {
             runner.select_next(state, &mut sampler).unwrap().token
         };
         pending.push(token);
-        runner
-            .prepare_prefix_reuse(state, &tokens[..prefix])
-            .unwrap();
+        runner.prepare_prefix_reuse(state, &tokens[..prefix]).unwrap();
     }
     assert_eq!(pending[0], pending[1]);
     let mut prompt = tokens[..prefix + 129].to_vec();
-    prompt[prefix] = if fixture[0] == pending[0] {
-        fixture[1]
-    } else {
-        fixture[0]
-    };
+    prompt[prefix] = if fixture[0] == pending[0] { fixture[1] } else { fixture[0] };
     let before = bytes(&mut a, &tokens[..prefix]);
-    interrupt(
-        runner,
-        a.execution().unwrap(),
-        &prompt,
-        prefix,
-        Cancel::Polls(12),
-    );
+    interrupt(runner, a.execution().unwrap(), &prompt, prefix, Cancel::Polls(12));
     assert!(
         bytes(&mut a, &tokens[..prefix]) == before,
         "{name}: the cancelled step lost the pending token"
     );
     for lease in [&mut a, &mut b] {
-        runner
-            .prefill(lease.execution().unwrap(), &prompt, prefix, 129)
-            .unwrap();
+        runner.prefill(lease.execution().unwrap(), &prompt, prefix, 129).unwrap();
     }
     assert!(
         bytes(&mut a, &prompt) == bytes(&mut b, &prompt),

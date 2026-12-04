@@ -12,20 +12,16 @@ use gufo_qwen_image_21::{Image, Request};
 /// `QWEN_IMAGE_21_ROOT`, else the snapshot pinned in UPSTREAM.md in the
 /// Hugging Face cache.
 pub fn model_root() -> PathBuf {
-    std::env::var_os("QWEN_IMAGE_21_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap()).join(
-                ".cache/huggingface/hub/models--Qwen--Qwen-Image-2.1/snapshots/\
+    std::env::var_os("QWEN_IMAGE_21_ROOT").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap()).join(
+            ".cache/huggingface/hub/models--Qwen--Qwen-Image-2.1/snapshots/\
                  b3179ad355be050328e483a9dfdd9e60cd62adfa",
-            )
-        })
+        )
+    })
 }
 
 pub fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 pub fn cases() -> Value {
@@ -40,18 +36,10 @@ pub fn pattern(width: i32, height: i32, pattern: u32) -> Image {
             rgba.push((x.wrapping_mul(3 + pattern).wrapping_add(5 * y) & 255) as u8);
             rgba.push((x.wrapping_mul(y).wrapping_add(17 * pattern) & 255) as u8);
             rgba.push(((x ^ y).wrapping_mul(7).wrapping_add(31 * pattern) & 255) as u8);
-            rgba.push(if pattern % 2 == 1 {
-                (((x + 2 * y) * 3) & 255) as u8
-            } else {
-                255
-            });
+            rgba.push(if pattern % 2 == 1 { (((x + 2 * y) * 3) & 255) as u8 } else { 255 });
         }
     }
-    Image {
-        width,
-        height,
-        rgba,
-    }
+    Image { width, height, rgba }
 }
 
 /// One generation case: its name, request and observation filter.
@@ -79,13 +67,7 @@ pub fn generations() -> Vec<Case> {
             name: item.member_str("name", ""),
             request: Request {
                 prompt: item.member_str("prompt", ""),
-                images: item
-                    .find("images")
-                    .unwrap()
-                    .items()
-                    .iter()
-                    .map(image)
-                    .collect(),
+                images: item.find("images").unwrap().items().iter().map(image).collect(),
                 width: item.member_double("width", 0.0) as i32,
                 height: item.member_double("height", 0.0) as i32,
                 steps: item.member_double("steps", 0.0) as i32,
@@ -109,10 +91,8 @@ pub fn coarse(name: &str) -> bool {
     if name == "init.latent" || name.ends_with(".guided") {
         return true;
     }
-    let name = ["negative.", "init."]
-        .iter()
-        .find_map(|prefix| name.strip_prefix(prefix))
-        .unwrap_or(name);
+    let name =
+        ["negative.", "init."].iter().find_map(|prefix| name.strip_prefix(prefix)).unwrap_or(name);
     matches!(
         name,
         "noise"

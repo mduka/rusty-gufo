@@ -33,20 +33,12 @@ fn fixtures() -> PathBuf {
 
 fn read(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|e| {
-        panic!(
-            "{}: {e}; run tests/reference/cpp_session_dump.cpp",
-            path.display()
-        )
+        panic!("{}: {e}; run tests/reference/cpp_session_dump.cpp", path.display())
     })
 }
 
 fn words(path: &Path) -> Vec<u32> {
-    read(path)
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_le_bytes(*b))
-        .collect()
+    read(path).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
 }
 
 /// A C++ fixture snapshot, which this engine writes byte for byte: the
@@ -69,11 +61,7 @@ fn same_bytes(what: &str, rust: &[u8], cpp: &[u8]) {
     }
     let first = rust.iter().zip(cpp).position(|(a, b)| a != b);
     let count = rust.iter().zip(cpp).filter(|(a, b)| a != b).count();
-    panic!(
-        "{what}: {} vs {} bytes, {count} differ, first at {first:?}",
-        rust.len(),
-        cpp.len()
-    );
+    panic!("{what}: {} vs {} bytes, {count} differ, first at {first:?}", rust.len(), cpp.len());
 }
 
 pub fn load(concurrency: u32) -> Model {
@@ -91,12 +79,7 @@ pub fn load(concurrency: u32) -> Model {
 
 pub fn sampler(temperature: f32, seed: i64) -> SamplerState {
     let config = if temperature > 0.0 {
-        SamplingConfig {
-            temperature,
-            top_k: 40,
-            seed,
-            ..SamplingConfig::default()
-        }
+        SamplingConfig { temperature, top_k: 40, seed, ..SamplingConfig::default() }
     } else {
         SamplingConfig::default()
     };
@@ -116,17 +99,10 @@ pub fn compare(model: &Model, dir: &Path, i: usize, out: &Outcome<'_>) {
     assert_eq!(out.tokens, words(&name("tokens")), "{label}: tokens");
     assert_eq!(out.steps, words(&name("steps")), "{label}: tokens per step");
     let logits: Vec<u32> = out.session.logits().iter().map(|v| v.to_bits()).collect();
-    assert!(
-        logits == words(&name("logits")),
-        "{label}: last logits differ"
-    );
+    assert!(logits == words(&name("logits")), "{label}: last logits differ");
     let stats = out.session.statistics();
-    let expected: Vec<u64> = read(&name("stats"))
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|b| u64::from_le_bytes(*b))
-        .collect();
+    let expected: Vec<u64> =
+        read(&name("stats")).as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
     assert_eq!(
         vec![stats.cycles, stats.drafted, stats.accepted],
         expected,
@@ -153,13 +129,8 @@ fn run_single(
     seed: i64,
 ) {
     let dir = fixtures().join(name);
-    let prompt: Vec<i32> = words(&fixtures().join(prompt))
-        .into_iter()
-        .map(|t| t as i32)
-        .collect();
-    let mut session = model
-        .create_session(SessionMode::Speculative, 4096)
-        .unwrap();
+    let prompt: Vec<i32> = words(&fixtures().join(prompt)).into_iter().map(|t| t as i32).collect();
+    let mut session = model.create_session(SessionMode::Speculative, 4096).unwrap();
     model.sync(&mut session, &prompt).unwrap();
     let rust = model.save_snapshot(&session).unwrap();
     same_bytes(
@@ -170,28 +141,15 @@ fn run_single(
     let mut sampler = sampler(temperature, seed);
     let (mut tokens, mut counts) = (Vec::new(), Vec::new());
     for _ in 0..steps {
-        let result = model
-            .decode_step(&mut session, 8, &mut sampler, false, 1)
-            .unwrap();
+        let result = model.decode_step(&mut session, 8, &mut sampler, false, 1).unwrap();
         counts.push(result.tokens.len() as u32);
         tokens.extend(result.tokens.iter().map(|&t| t as u32));
     }
-    compare(
-        model,
-        &dir,
-        0,
-        &Outcome {
-            tokens,
-            steps: counts,
-            session: &session,
-        },
-    );
+    compare(model, &dir, 0, &Outcome { tokens, steps: counts, session: &session });
     // The final snapshot restores into a fresh session and decodes on as
     // the original does.
     let snapshot = model.save_snapshot(&session).unwrap();
-    let mut restored = model
-        .create_session(SessionMode::Speculative, 4096)
-        .unwrap();
+    let mut restored = model.create_session(SessionMode::Speculative, 4096).unwrap();
     model.restore_snapshot(&mut restored, &snapshot).unwrap();
     same_bytes(
         &format!("{name}: restored snapshot"),
@@ -199,12 +157,8 @@ fn run_single(
         &snapshot,
     );
     let mut a = sampler.clone();
-    let first = model
-        .decode_step(&mut session, 8, &mut a, false, 1)
-        .unwrap();
-    let second = model
-        .decode_step(&mut restored, 8, &mut sampler, false, 1)
-        .unwrap();
+    let first = model.decode_step(&mut session, 8, &mut a, false, 1).unwrap();
+    let second = model.decode_step(&mut restored, 8, &mut sampler, false, 1).unwrap();
     assert_eq!(first, second, "{name}: decode after restore");
 }
 
@@ -214,19 +168,13 @@ fn run_single(
 /// from measured cycle times, which changes the rounds but not the tokens.
 fn run_batch(model: &mut Model, name: &str, k: usize, steps: usize, temperature: f32, seed: i64) {
     let dir = fixtures().join(name);
-    let prompt: Vec<i32> = words(&fixtures().join("prompt50.bin"))
-        .into_iter()
-        .map(|t| t as i32)
-        .collect();
+    let prompt: Vec<i32> =
+        words(&fixtures().join("prompt50.bin")).into_iter().map(|t| t as i32).collect();
     let mut sessions = Vec::new();
     let mut samplers = Vec::new();
     for i in 0..k {
-        let mut session = model
-            .create_session(SessionMode::Speculative, 4096)
-            .unwrap();
-        model
-            .sync(&mut session, &prompt[..prompt.len() - 7 * i])
-            .unwrap();
+        let mut session = model.create_session(SessionMode::Speculative, 4096).unwrap();
+        model.sync(&mut session, &prompt[..prompt.len() - 7 * i]).unwrap();
         let rust = model.save_snapshot(&session).unwrap();
         same_bytes(
             &format!("{name} session {i}: snapshot after the prompt"),
@@ -286,22 +234,8 @@ fn sessions_match_the_cpp_engine() {
         let mut model = load(1);
         // Sparse attention in the trunk and the draft block, greedy drafts
         // verified on the device.
-        run_single(
-            &mut model,
-            "cpp-session-greedy2600",
-            "prompt2600.bin",
-            24,
-            0.0,
-            0,
-        );
-        run_single(
-            &mut model,
-            "cpp-session-sampled50",
-            "prompt50.bin",
-            24,
-            0.8,
-            42,
-        );
+        run_single(&mut model, "cpp-session-greedy2600", "prompt2600.bin", 24, 0.0, 0);
+        run_single(&mut model, "cpp-session-sampled50", "prompt50.bin", 24, 0.8, 42);
     }
     // The policy's cost model takes the configured concurrency: one model
     // per batch size, one at a time.
@@ -323,37 +257,23 @@ fn check_logprobs(model: &mut Model) {
     let history: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
     for mtp in [false, true] {
         for temperature in [0.0f32, 0.7] {
-            let mode = if mtp {
-                SessionMode::Speculative
-            } else {
-                SessionMode::Autoregressive
-            };
+            let mode = if mtp { SessionMode::Speculative } else { SessionMode::Autoregressive };
             let mut observed = model.create_session(mode, 256).unwrap();
             let mut plain = model.create_session(mode, 256).unwrap();
-            let mut reference = model
-                .create_session(SessionMode::Autoregressive, 256)
-                .unwrap();
+            let mut reference = model.create_session(SessionMode::Autoregressive, 256).unwrap();
             model.sync(&mut observed, &prompt).unwrap();
             model.sync(&mut plain, &prompt).unwrap();
             model.sync(&mut reference, &prompt).unwrap();
-            let mut config = SamplingConfig {
-                temperature,
-                top_k: 20,
-                seed: 73,
-                ..SamplingConfig::default()
-            };
+            let mut config =
+                SamplingConfig { temperature, top_k: 20, seed: 73, ..SamplingConfig::default() };
             let mut a = SamplerState::new(config.clone(), &history).unwrap();
             config.logprobs = Some(5);
             let mut b = SamplerState::new(config, &history).unwrap();
             let mut generated = 0;
             while generated < 32 {
                 let budget = (if mtp { 8 } else { 1 }).min(32 - generated);
-                let expected = model
-                    .decode_step(&mut plain, budget, &mut a, false, 1)
-                    .unwrap();
-                let actual = model
-                    .decode_step(&mut observed, budget, &mut b, false, 1)
-                    .unwrap();
+                let expected = model.decode_step(&mut plain, budget, &mut a, false, 1).unwrap();
+                let actual = model.decode_step(&mut observed, budget, &mut b, false, 1).unwrap();
                 assert!(
                     expected.tokens == actual.tokens && a.rng_state() == b.rng_state(),
                     "logprobs changed selected tokens or RNG"
@@ -365,9 +285,8 @@ fn check_logprobs(model: &mut Model) {
                 );
                 for (i, &token) in actual.tokens.iter().enumerate() {
                     let logits = reference.logits();
-                    let maximum = logits
-                        .iter()
-                        .fold(f64::NEG_INFINITY, |m, &v| m.max(f64::from(v)));
+                    let maximum =
+                        logits.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(f64::from(v)));
                     let sum: f64 = logits.iter().map(|&v| (f64::from(v) - maximum).exp()).sum();
                     let check = |entry: &gufo_core::sampling::TokenLogprob| {
                         let expected =

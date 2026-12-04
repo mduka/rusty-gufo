@@ -18,10 +18,8 @@ struct Uniform(u64);
 
 impl Uniform {
     fn next(&mut self, low: f32, high: f32) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 =
+            self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         low + (high - low) * ((self.0 >> 40) as f32 / (1u64 << 24) as f32)
     }
 
@@ -84,36 +82,17 @@ fn low_rank_and_dora_match_the_fp64_oracle() {
         let max_weight = weight.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let norms: Vec<f64> = weight
             .chunks(cols)
-            .map(|row| {
-                row.iter()
-                    .map(|&v| f64::from(v) * f64::from(v))
-                    .sum::<f64>()
-                    .sqrt()
-            })
+            .map(|row| row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt())
             .collect();
-        let magnitude: Vec<f32> = norms
-            .iter()
-            .map(|&norm| (norm * f64::from(random.next(0.8, 1.2))) as f32)
-            .collect();
-        let (u, d, m) = (
-            device(&stream, &up),
-            device(&stream, &down),
-            device(&stream, &magnitude),
-        );
+        let magnitude: Vec<f32> =
+            norms.iter().map(|&norm| (norm * f64::from(random.next(0.8, 1.2))) as f32).collect();
+        let (u, d, m) = (device(&stream, &up), device(&stream, &down), device(&stream, &magnitude));
         let run = |strength: f32, dora: bool| {
             let mut w = device(&stream, &weight);
             if dora {
                 let mut delta = stream.alloc::<f32>(count).unwrap();
                 stream.fill_bytes(delta.as_mut_slice(), 0).unwrap();
-                low_rank(
-                    &blas,
-                    &stream,
-                    &mut delta,
-                    &u,
-                    &d,
-                    (rows, cols, rank),
-                    SCALE,
-                );
+                low_rank(&blas, &stream, &mut delta, &u, &d, (rows, cols, rank), SCALE);
                 k::lora_dora(
                     &stream,
                     w.as_mut_slice(),
@@ -125,15 +104,7 @@ fn low_rank_and_dora_match_the_fp64_oracle() {
                 )
                 .unwrap();
             } else {
-                low_rank(
-                    &blas,
-                    &stream,
-                    &mut w,
-                    &u,
-                    &d,
-                    (rows, cols, rank),
-                    SCALE * strength,
-                );
+                low_rank(&blas, &stream, &mut w, &u, &d, (rows, cols, rank), SCALE * strength);
             }
             let mut result = vec![0.0f32; count];
             stream.download(w.as_slice(), &mut result).unwrap();

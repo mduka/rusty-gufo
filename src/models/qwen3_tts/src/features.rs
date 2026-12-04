@@ -58,23 +58,15 @@ fn fft(values: &mut [Complex]) {
     let mut length = 2;
     while length <= size {
         let angle = -2.0f32 * std::f32::consts::PI / length as f32;
-        let root = Complex {
-            re: angle.cos(),
-            im: angle.sin(),
-        };
+        let root = Complex { re: angle.cos(), im: angle.sin() };
         for offset in (0..size).step_by(length) {
             let mut factor = Complex { re: 1.0, im: 0.0 };
             for index in 0..length / 2 {
                 let even = values[offset + index];
                 let odd = factor.mul(values[offset + index + length / 2]);
-                values[offset + index] = Complex {
-                    re: even.re + odd.re,
-                    im: even.im + odd.im,
-                };
-                values[offset + index + length / 2] = Complex {
-                    re: even.re - odd.re,
-                    im: even.im - odd.im,
-                };
+                values[offset + index] = Complex { re: even.re + odd.re, im: even.im + odd.im };
+                values[offset + index + length / 2] =
+                    Complex { re: even.re - odd.re, im: even.im - odd.im };
                 factor = factor.mul(root);
             }
         }
@@ -146,11 +138,8 @@ impl X87Sum {
         let bits = value.to_bits();
         let biased = ((bits >> 52) & 0x7FF) as i32;
         let fraction = bits & ((1u64 << 52) - 1);
-        let (mut mantissa, mut exponent) = if biased == 0 {
-            (fraction, -1074)
-        } else {
-            (fraction | (1u64 << 52), biased - 1075)
-        };
+        let (mut mantissa, mut exponent) =
+            if biased == 0 { (fraction, -1074) } else { (fraction | (1u64 << 52), biased - 1075) };
         let shift = mantissa.leading_zeros();
         mantissa <<= shift;
         exponent -= shift as i32;
@@ -247,10 +236,7 @@ pub fn compute_features(audio: &AudioBuffer) -> Result<SpeakerFeatures, String> 
         for (index, value) in spectrum.iter_mut().enumerate() {
             let window =
                 0.5f32 - 0.5 * (2.0f32 * std::f32::consts::PI * index as f32 / FFT as f32).cos();
-            *value = Complex {
-                re: padded[frame * HOP + index] * window,
-                im: 0.0,
-            };
+            *value = Complex { re: padded[frame * HOP + index] * window, im: 0.0 };
         }
         fft(&mut spectrum);
         for bin in 0..FREQUENCY_BINS {

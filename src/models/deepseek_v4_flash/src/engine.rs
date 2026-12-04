@@ -83,10 +83,7 @@ impl InstanceLock {
             .mode(0o600)
             .open(&path)
             .map_err(|error| {
-                eprintln!(
-                    "ds4: failed to open lock file {}: {error}",
-                    Path::new(&path).display()
-                );
+                eprintln!("ds4: failed to open lock file {}: {error}", Path::new(&path).display());
                 unavailable()
             })?;
         if let Err(error) = flock(file.as_fd(), FlockOperation::NonBlockingLockExclusive) {
@@ -102,19 +99,13 @@ impl InstanceLock {
                     }
                 }
             } else {
-                eprintln!(
-                    "ds4: failed to lock {}: {error}",
-                    Path::new(&path).display()
-                );
+                eprintln!("ds4: failed to lock {}: {error}", Path::new(&path).display());
             }
             return Err(unavailable());
         }
         let pid = std::process::id();
         if file.set_len(0).is_err() || file.rewind().is_err() || writeln!(file, "{pid}").is_err() {
-            eprintln!(
-                "ds4: failed to truncate lock file {}",
-                Path::new(&path).display()
-            );
+            eprintln!("ds4: failed to truncate lock file {}", Path::new(&path).display());
             return Err(unavailable());
         }
         Ok(Self { _file: file })
@@ -162,10 +153,7 @@ struct ParkedWorkspace {
 impl Engine {
     /// How new sessions keep their compressed rows.
     pub(crate) fn state_policy(&self) -> StatePolicy {
-        StatePolicy {
-            regions: !self.state_regions_off,
-            score_budget: self.score_budget,
-        }
+        StatePolicy { regions: !self.state_regions_off, score_budget: self.score_budget }
     }
 
     /// Whether new sessions keep their compressed rows in demand-mapped
@@ -194,11 +182,7 @@ impl Engine {
     /// writes it, the compressed rows and the indexer score scratch at
     /// `context` (`DemandMappedBytes`); zero without state regions.
     pub fn demand_mapped_bytes(&self, context: u32) -> u64 {
-        if self.state_regions() {
-            demand_mapped_bytes(context)
-        } else {
-            0
-        }
+        if self.state_regions() { demand_mapped_bytes(context) } else { 0 }
     }
 
     /// Creates and drops two sessions at `context` to measure what each
@@ -210,11 +194,8 @@ impl Engine {
         let first = self.create_session(context, speculative)?;
         let second = self.create_session(context, speculative)?;
         let fixed = second.fixed_bytes();
-        let workspace = if first.created_workspace() {
-            first.fixed_bytes().saturating_sub(fixed)
-        } else {
-            0
-        };
+        let workspace =
+            if first.created_workspace() { first.fixed_bytes().saturating_sub(fixed) } else { 0 };
         self.measured = Some((context, fixed));
         eprintln!(
             "ds4: event=session_state context={context} fixed_bytes={fixed} \
@@ -230,9 +211,9 @@ impl Engine {
     /// at this context or without state regions.
     pub fn session_bytes(&self, context: u32) -> Option<u64> {
         match self.measured {
-            Some((measured, fixed)) if measured == context && context != 0 => self
-                .state_regions()
-                .then(|| demand_mapped_bytes(context).saturating_add(fixed)),
+            Some((measured, fixed)) if measured == context && context != 0 => {
+                self.state_regions().then(|| demand_mapped_bytes(context).saturating_add(fixed))
+            }
             _ => None,
         }
     }
@@ -280,9 +261,7 @@ impl Engine {
     ) -> GpuResult<()> {
         self.settle_parked();
         if self.parked.is_some() {
-            return Err(gufo_deepseek_v4_flash_kernels::Error {
-                op: "parked workspace",
-            });
+            return Err(gufo_deepseek_v4_flash_kernels::Error { op: "parked workspace" });
         }
         let index = crate::graph::lent(&self.workspaces, lease)?;
         let mut decode = match self.decode_workspace.take() {
@@ -302,11 +281,7 @@ impl Engine {
         };
         decode.adopt_lease(&self.workspaces[index]);
         let workspace = std::mem::replace(&mut self.workspaces[index], decode);
-        self.parked = Some(ParkedWorkspace {
-            index,
-            workspace,
-            owner,
-        });
+        self.parked = Some(ParkedWorkspace { index, workspace, owner });
         Ok(())
     }
 
@@ -326,11 +301,7 @@ impl Engine {
     /// Returns a parked workspace whose pass is gone (an invalidated or
     /// dropped session); true when a live pass still parks one.
     pub(crate) fn settle_parked(&mut self) -> bool {
-        if self
-            .parked
-            .as_ref()
-            .is_some_and(|p| p.owner.strong_count() == 0)
-        {
+        if self.parked.as_ref().is_some_and(|p| p.owner.strong_count() == 0) {
             self.restore_parked();
         }
         self.parked.is_some()
@@ -416,14 +387,12 @@ impl Engine {
         let mut hash_tables = Vec::new();
         for layer in &weights.layers[..N_HASH_LAYER as usize] {
             let table = layer.ffn_gate_tid2eid.as_ref().ok_or(config::INVALID)?;
-            hash_tables.push(
-                backend
-                    .hash_table(table.offset, table.dim[1] as u32)
-                    .map_err(|_| {
-                        eprintln!("ds4: hash routing table holds an expert ID outside the model");
-                        config::INVALID.to_owned()
-                    })?,
-            );
+            hash_tables.push(backend.hash_table(table.offset, table.dim[1] as u32).map_err(
+                |_| {
+                    eprintln!("ds4: hash routing table holds an expert ID outside the model");
+                    config::INVALID.to_owned()
+                },
+            )?);
         }
         // Attention output A and B and the shared-expert down projection run
         // through hipBLAS at prompt width on F16 copies of their Q8 weights,
@@ -440,24 +409,17 @@ impl Engine {
                 ]
             })
             .collect();
-        backend
-            .register_q8_f16_weights(Mapping::Target, &copies)
-            .map_err(|error| {
-                eprintln!("ds4: ROCm failed to register F16 weight copies");
-                error.to_string()
-            })?;
+        backend.register_q8_f16_weights(Mapping::Target, &copies).map_err(|error| {
+            eprintln!("ds4: ROCm failed to register F16 weight copies");
+            error.to_string()
+        })?;
         let dspark = match dspark_path {
             Some(path) => Some(load_dspark(&mut backend, path).inspect_err(|_| {
-                eprintln!(
-                    "ds4: failed to load DSpark support model {}",
-                    path.display()
-                );
+                eprintln!("ds4: failed to load DSpark support model {}", path.display());
             })?),
             None => None,
         };
-        code_objects
-            .wait()
-            .map_err(|e| format!("DeepSeek V4 Flash kernel code objects: {e}"))?;
+        code_objects.wait().map_err(|e| format!("DeepSeek V4 Flash kernel code objects: {e}"))?;
         Ok(Self {
             backend,
             model,
@@ -497,22 +459,13 @@ fn f16_rows(weights: &Weights) -> Vec<F16Rows> {
             ]
         })
         .flatten()
-        .map(|t| F16Rows {
-            offset: t.offset,
-            in_dim: t.dim[0],
-            out_dim: t.dim[1],
-        })
+        .map(|t| F16Rows { offset: t.offset, in_dim: t.dim[0], out_dim: t.dim[1] })
         .collect()
 }
 
 /// `accelerator_f16_weight`: the F16 copy of a Q8_0 weight.
 fn f16_weight_copy(t: &TensorInfo, transposed: bool) -> F16WeightCopy {
-    F16WeightCopy {
-        offset: t.offset,
-        in_dim: t.dim[0],
-        out_dim: t.dim[1],
-        transposed,
-    }
+    F16WeightCopy { offset: t.offset, in_dim: t.dim[0], out_dim: t.dim[1], transposed }
 }
 
 /// `ds4_dspark_open`: binds the support model and copies every tensor into
@@ -527,24 +480,16 @@ fn load_dspark(backend: &mut Backend, path: &Path) -> Result<DsparkModel, String
         // silent phase.
         let data = m.tensor_data_pos as usize..m.size() as usize;
         let _ = m.map().prefault(data);
-        let total = m
-            .tensors()
-            .iter()
-            .fold(0, |total, t| align_up(total, 256) + t.bytes);
-        let ranges: Vec<(u64, u64, &str)> = m
-            .tensors()
-            .iter()
-            .map(|t| (t.offset, t.bytes, "dspark_tensor"))
-            .collect();
-        backend
-            .set_support(m.map().clone(), total, &ranges)
-            .map_err(|_| {
-                eprintln!(
-                    "ds4: failed to reserve {:.2} GiB for the DSpark support model",
-                    total as f64 / 1073741824.0
-                );
-                config::INVALID.to_owned()
-            })?;
+        let total = m.tensors().iter().fold(0, |total, t| align_up(total, 256) + t.bytes);
+        let ranges: Vec<(u64, u64, &str)> =
+            m.tensors().iter().map(|t| (t.offset, t.bytes, "dspark_tensor")).collect();
+        backend.set_support(m.map().clone(), total, &ranges).map_err(|_| {
+            eprintln!(
+                "ds4: failed to reserve {:.2} GiB for the DSpark support model",
+                total as f64 / 1073741824.0
+            );
+            config::INVALID.to_owned()
+        })?;
         // Support attention runs per session at block width, at most the
         // support block's rows, which stays on the Q8 kernels. Only the
         // shared expert, batched across sessions, reaches the F16 route.
@@ -553,12 +498,10 @@ fn load_dspark(backend: &mut Backend, path: &Path) -> Result<DsparkModel, String
             .iter()
             .map(|stage| f16_weight_copy(&stage.block.ffn_down_shexp, false))
             .collect();
-        backend
-            .register_q8_f16_weights(Mapping::Support, &copies)
-            .map_err(|_| {
-                eprintln!("ds4: failed to register DSpark F16 weight copies");
-                config::INVALID.to_owned()
-            })?;
+        backend.register_q8_f16_weights(Mapping::Support, &copies).map_err(|_| {
+            eprintln!("ds4: failed to register DSpark F16 weight copies");
+            config::INVALID.to_owned()
+        })?;
         eprintln!(
             "ds4: DSpark support model cached {:.2} GiB of tensor spans in {:.3}s",
             total as f64 / 1073741824.0,

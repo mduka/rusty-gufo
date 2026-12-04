@@ -59,13 +59,8 @@ fn rows_do_not_depend_on_their_position_in_the_batch() {
             run(&mut out, 0, boundary);
             run(&mut out, boundary, total);
             let mut split = vec![0f32; total * m];
-            stream
-                .download(out.slice(0..total * m), &mut split)
-                .unwrap();
-            let differs = bulk
-                .iter()
-                .zip(&split)
-                .position(|(a, b)| a.to_bits() != b.to_bits());
+            stream.download(out.slice(0..total * m), &mut split).unwrap();
+            let differs = bulk.iter().zip(&split).position(|(a, b)| a.to_bits() != b.to_bits());
             assert_eq!(
                 differs, None,
                 "m {m}: the projection changed across a split at {boundary} of {total}"

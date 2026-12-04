@@ -75,19 +75,10 @@ fn tensor<'a>(
     elements: usize,
     matrix: bool,
 ) -> Result<&'a Tensor<'a>, String> {
-    let tensor = gguf
-        .tensor(name)
-        .ok_or_else(|| format!("Missing Qwen MTP tensor: {label}"))?;
-    let supported = if matrix {
-        is_matrix_type(tensor.ty)
-    } else {
-        is_norm_type(tensor.ty)
-    };
+    let tensor = gguf.tensor(name).ok_or_else(|| format!("Missing Qwen MTP tensor: {label}"))?;
+    let supported = if matrix { is_matrix_type(tensor.ty) } else { is_norm_type(tensor.ty) };
     if !supported {
-        return Err(format!(
-            "Unsupported Qwen MTP tensor type for {label}: {}",
-            tensor.ty.name()
-        ));
+        return Err(format!("Unsupported Qwen MTP tensor type for {label}: {}", tensor.ty.name()));
     }
     if tensor.elements() != elements as u64 {
         return Err(format!("Qwen MTP tensor shape mismatch for {label}"));
@@ -112,19 +103,14 @@ fn raw(p: &mut Packer<'_>, tensor: &Tensor<'_>, tail: usize) -> Result<QuantTens
     let error = |e| format!("Qwen MTP weights: {e}");
     let payload = p.payload(tensor);
     let mut buffer = alloc::<u8>(stream, payload.len() + tail)?;
-    stream
-        .upload(payload, buffer.slice_mut(0..payload.len()))
-        .map_err(error)?;
+    stream.upload(payload, buffer.slice_mut(0..payload.len())).map_err(error)?;
     if tail != 0 {
         stream
             .fill_bytes(buffer.slice_mut(payload.len()..payload.len() + tail), 0)
             .map_err(error)?;
     }
     p.bytes += payload.len();
-    Ok(QuantTensor::new(
-        buffer.freeze(stream).map_err(error)?,
-        tensor.ty,
-    ))
+    Ok(QuantTensor::new(buffer.freeze(stream).map_err(error)?, tensor.ty))
 }
 
 impl MtpModel {
@@ -174,17 +160,9 @@ impl MtpModel {
         );
         let router = check(&n("ffn_gate_inp.weight"), experts * hidden, true)?;
         let shared_gate = check(&n("ffn_gate_inp_shexp.weight"), hidden, true)?;
-        let gate_exps = check(
-            &n("ffn_gate_exps.weight"),
-            experts * expert_ff * hidden,
-            true,
-        )?;
+        let gate_exps = check(&n("ffn_gate_exps.weight"), experts * expert_ff * hidden, true)?;
         let up_exps = check(&n("ffn_up_exps.weight"), experts * expert_ff * hidden, true)?;
-        let down_exps = check(
-            &n("ffn_down_exps.weight"),
-            experts * hidden * expert_ff,
-            true,
-        )?;
+        let down_exps = check(&n("ffn_down_exps.weight"), experts * hidden * expert_ff, true)?;
         let gate_shexp = check(&n("ffn_gate_shexp.weight"), shared_ff * hidden, true)?;
         let up_shexp = check(&n("ffn_up_shexp.weight"), shared_ff * hidden, true)?;
         let down_shexp = check(&n("ffn_down_shexp.weight"), hidden * shared_ff, true)?;
@@ -194,12 +172,7 @@ impl MtpModel {
         }
 
         let start = Instant::now();
-        let mut p = Packer {
-            stream,
-            file: &file,
-            model: "Qwen MTP",
-            bytes: 0,
-        };
+        let mut p = Packer { stream, file: &file, model: "Qwen MTP", bytes: 0 };
         // `PackPrivateWeights` order.
         let embedding_norm = p.vector(enorm)?;
         let hidden_norm = p.vector(hnorm)?;
@@ -229,11 +202,8 @@ impl MtpModel {
         // The draft table copies whole output rows, so the head must be
         // row-addressable; the table's IDs come from the target's tokenizer.
         let lm_head = target.output.clone();
-        let mut specials = draft_specials(
-            &t.architecture,
-            c.vocab_size,
-            target.tokenizer.special_ids(),
-        );
+        let mut specials =
+            draft_specials(&t.architecture, c.vocab_size, target.tokenizer.special_ids());
         let row_bytes = lm_head
             .format()
             .encoded_bytes(c.hidden_size as u64)

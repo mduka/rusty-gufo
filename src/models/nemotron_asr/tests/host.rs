@@ -52,11 +52,7 @@ fn sample_configuration() {
     assert_eq!(config.encoder.default_lookahead, 3, "default lookahead");
     assert_eq!(first_chunk_frames(&config, 13), 105, "first chunk frames");
     assert_eq!(chunk_frames(&config, 13), 112, "chunk frames");
-    assert_eq!(
-        first_chunk_frames(&config, 0),
-        1,
-        "first chunk, lookahead 0"
-    );
+    assert_eq!(first_chunk_frames(&config, 0), 1, "first chunk, lookahead 0");
     assert!(parse_config("{}", PROCESSOR).is_err(), "empty config fails");
 
     // The kernels' limits.
@@ -65,22 +61,13 @@ fn sample_configuration() {
     };
     let mut changed = config.clone();
     changed.encoder.subsampling_channels = 48;
-    assert!(
-        refuses(&changed, "multiple of 32"),
-        "subsampling channels % 32"
-    );
+    assert!(refuses(&changed, "multiple of 32"), "subsampling channels % 32");
     let mut changed = config.clone();
     changed.prompt_hidden = 1000;
-    assert!(
-        refuses(&changed, "prompt projector"),
-        "prompt projector width % 32"
-    );
+    assert!(refuses(&changed, "prompt projector"), "prompt projector width % 32");
     let mut changed = config.clone();
     changed.encoder.sliding_window = 253; // left 252: whole chunks of 1 to 14
-    assert!(
-        refuses(&changed, "attend to at most"),
-        "attention window limit"
-    );
+    assert!(refuses(&changed, "attend to at most"), "attention window limit");
     let mut changed = config.clone();
     changed.encoder.lookaheads.push(27); // chunks of 28 frames
     if let Err(error) = is_supported(&changed) {
@@ -136,11 +123,7 @@ fn resample(from: u32, to: u32, input: &[f32], split: usize) -> Vec<f32> {
     let mut splits = support::Splits::new(7);
     let mut at = 0;
     while at < input.len() {
-        let n = (input.len() - at).min(if split == 0 {
-            input.len()
-        } else {
-            splits.next(split)
-        });
+        let n = (input.len() - at).min(if split == 0 { input.len() } else { splits.next(split) });
         resampler.push(&input[at..at + n], &mut out).unwrap();
         at += n;
     }
@@ -165,11 +148,7 @@ fn resampler() {
         .collect();
     let whole = resample(24000, 16000, &tone, 0);
     assert_eq!(whole.len(), 16000, "24 kHz -> 16 kHz length");
-    assert_eq!(
-        resample(24000, 16000, &tone, 777),
-        whole,
-        "split invariance"
-    );
+    assert_eq!(resample(24000, 16000, &tone, 777), whole, "split invariance");
     assert_eq!(resample(24000, 16000, &tone, 3), whole, "tiny splits");
     // A 1 kHz tone keeps its amplitude and phase away from the edges.
     let error = (2000..14000)
@@ -185,16 +164,10 @@ fn resampler() {
     assert_eq!(odd.len(), 16000, "44.1 kHz -> 16 kHz length");
     assert!((odd[8000] - 0.25).abs() < 1e-3, "DC gain");
     assert!(Resampler::new(0, 16000).is_err(), "zero rate");
-    assert!(
-        Resampler::new(16000 * 65, 16000).is_err(),
-        "too large a change"
-    );
+    assert!(Resampler::new(16000 * 65, 16000).is_err(), "too large a change");
     let mut finished = Resampler::new(24000, 16000).unwrap();
     finished.finish(&mut Vec::new());
-    assert!(
-        finished.push(&[0.0], &mut Vec::new()).is_err(),
-        "push after finish"
-    );
+    assert!(finished.push(&[0.0], &mut Vec::new()).is_err(), "push after finish");
 
     // The C++ extension's Resampler (c256b69, built with Gufo 0.34.0's
     // flags) on the same inputs.
@@ -204,11 +177,7 @@ fn resampler() {
         0xf8e6_730d_7b2b_9a86,
         "C++: 44.1 -> 16 kHz"
     );
-    assert_eq!(
-        fnv(&resample(8000, 16000, &tone, 5)),
-        0xdae0_e7a8_4962_0ba5,
-        "C++: 8 -> 16 kHz"
-    );
+    assert_eq!(fnv(&resample(8000, 16000, &tone, 5)), 0xdae0_e7a8_4962_0ba5, "C++: 8 -> 16 kHz");
     for (clip, up_hash, back_hash) in [
         ("english.wav", 0x8916_56d9_f6dc_f4cd, 0xfab4_5532_357d_85cc),
         ("german.wav", 0xc7c5_d6f4_0fd9_a3b5, 0x51db_1af4_797e_bd54),

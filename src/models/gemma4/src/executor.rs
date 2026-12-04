@@ -211,18 +211,12 @@ fn dense_gemv_format(ty: GgmlType, k: u32) -> Option<ExpertFormat> {
 
 /// Formats of the Gemma GEMV (`GemvFormatOf`).
 fn gemv_format(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0
-    )
+    matches!(ty, GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
 }
 
 /// The formats of the dense binary16 prefill GEMM (`DenseHalfFormat`).
 fn dense_half_format(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
-    )
+    matches!(ty, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
 }
 
 /// `DenseF16Plan` of a Q8_0 projection of a Gemma width (`HalfPlan`):
@@ -290,28 +284,24 @@ fn packed_prefill_gemm(
     match (w.prefill_layout, w.prefill_format, out, out_half) {
         (PrefillLayout::Decoded, _, Some(out), None) if !geglu => {
             let p = p.cast::<F16>().ok_or("prefill copy alignment")?;
-            attempt(k::packed_prefill_gemm_decoded(
-                s, format, p, x, out, rows, m, k_, 0,
-            ))
+            attempt(k::packed_prefill_gemm_decoded(s, format, p, x, out, rows, m, k_, 0))
         }
         (PrefillLayout::Decoded, _, None, Some(out)) if geglu => {
             let p = p.cast::<F16>().ok_or("prefill copy alignment")?;
-            attempt(k::packed_prefill_gemm_decoded_geglu(
-                s, format, p, x, out, rows, m, k_, 0,
-            ))
+            attempt(k::packed_prefill_gemm_decoded_geglu(s, format, p, x, out, rows, m, k_, 0))
         }
         (PrefillLayout::Compact, ExpertFormat::Q4K, Some(out), None) if !geglu => {
             attempt(k::packed_prefill_gemm_compact(s, p, x, out, rows, m, k_, 0))
         }
-        (PrefillLayout::Compact, ExpertFormat::Q4K, None, Some(out)) if geglu => attempt(
-            k::packed_prefill_gemm_compact_geglu(s, p, x, out, rows, m, k_, 0),
-        ),
-        (PrefillLayout::Compact, _, Some(out), None) if !geglu => attempt(
-            k::packed_prefill_gemm_compact_112(s, format, p, x, out, rows, m, k_, 0),
-        ),
-        (PrefillLayout::Compact, _, None, Some(out)) if geglu => attempt(
-            k::packed_prefill_gemm_compact_112_geglu(s, format, p, x, out, rows, m, k_, 0),
-        ),
+        (PrefillLayout::Compact, ExpertFormat::Q4K, None, Some(out)) if geglu => {
+            attempt(k::packed_prefill_gemm_compact_geglu(s, p, x, out, rows, m, k_, 0))
+        }
+        (PrefillLayout::Compact, _, Some(out), None) if !geglu => {
+            attempt(k::packed_prefill_gemm_compact_112(s, format, p, x, out, rows, m, k_, 0))
+        }
+        (PrefillLayout::Compact, _, None, Some(out)) if geglu => {
+            attempt(k::packed_prefill_gemm_compact_112_geglu(s, format, p, x, out, rows, m, k_, 0))
+        }
         _ => Ok(false),
     }
 }
@@ -353,16 +343,8 @@ fn project(
             // sums.
             if w.ty == GgmlType::Q8_0 && m == 2816 && k_ >= 4096 {
                 let xh = staged_half(stage, x, xq, ru * ku)?;
-                if attempt(k::dense_half_gemm(
-                    s,
-                    w.q()?,
-                    xh,
-                    y.reborrow(),
-                    rows,
-                    m,
-                    k_,
-                    w.grouped,
-                ))? {
+                if attempt(k::dense_half_gemm(s, w.q()?, xh, y.reborrow(), rows, m, k_, w.grouped))?
+                {
                     return Ok(());
                 }
             }
@@ -385,26 +367,12 @@ fn project(
             }
             if dense_half_format(w.ty) {
                 let xh = staged_half(stage, x, xq, ru * ku)?;
-                if attempt(k::dense_half_gemm(
-                    s,
-                    w.q()?,
-                    xh,
-                    y.reborrow(),
-                    rows,
-                    m,
-                    k_,
-                    w.grouped,
-                ))? {
+                if attempt(k::dense_half_gemm(s, w.q()?, xh, y.reborrow(), rows, m, k_, w.grouped))?
+                {
                     return Ok(());
                 }
             }
-            unit(k::quantize_q8_1_from_f32(
-                s,
-                x,
-                stage.q8.as_mut_slice(),
-                ru,
-                ku,
-            ))?;
+            unit(k::quantize_q8_1_from_f32(s, x, stage.q8.as_mut_slice(), ru, ku))?;
             xq = Staged::Q8;
         }
         if w.grouped {
@@ -413,15 +381,7 @@ fn project(
         if xq != Staged::Q8 {
             return Err("gemma4 prefill GEMM without Q8_1 input".into());
         }
-        return unit(k::batched_quant_gemm_q8_1(
-            s,
-            w.q()?,
-            stage.q8.as_slice(),
-            y,
-            ru,
-            mu,
-            ku,
-        ));
+        return unit(k::batched_quant_gemm_q8_1(s, w.q()?, stage.q8.as_slice(), y, ru, mu, ku));
     }
     // One kernel at every decode width, so verification rows round like
     // single tokens.
@@ -469,36 +429,16 @@ fn project(
         // Gemma's K-quant shapes lie outside the ggml dispatch's tuning; the
         // double-stage configuration is faster on them (the vocabulary head
         // keeps the default). All of them round like the one-row twins.
-        let double_stage = if w.ty == GgmlType::Q4_0 {
-            rows > 8
-        } else {
-            m < 65536
-        };
+        let double_stage = if w.ty == GgmlType::Q4_0 { rows > 8 } else { m < 65536 };
         if double_stage
-            && attempt(k::kquant_small_batch_double_stage(
-                s,
-                w.q()?,
-                x,
-                y.reborrow(),
-                ru,
-                mu,
-                ku,
-            ))?
+            && attempt(k::kquant_small_batch_double_stage(s, w.q()?, x, y.reborrow(), ru, mu, ku))?
         {
             return Ok(());
         }
         // Q8_0 past eight rows reads its weights once instead of per eight
         // rows.
         if w.ty == GgmlType::Q8_0
-            && attempt(k::q8_0_small_batch_wide(
-                s,
-                w.q()?,
-                x,
-                y.reborrow(),
-                ru,
-                mu,
-                ku,
-            ))?
+            && attempt(k::q8_0_small_batch_wide(s, w.q()?, x, y.reborrow(), ru, mu, ku))?
         {
             return Ok(());
         }
@@ -509,15 +449,7 @@ fn project(
         // tokens must round identically: its bit-identical one-row twins.
         let double_stage = w.ty == GgmlType::Q4K || (w.ty == GgmlType::Q5K && m > 4096);
         if double_stage
-            && attempt(k::kquant_small_batch_double_stage(
-                s,
-                w.q()?,
-                x,
-                y.reborrow(),
-                1,
-                mu,
-                ku,
-            ))?
+            && attempt(k::kquant_small_batch_double_stage(s, w.q()?, x, y.reborrow(), 1, mu, ku))?
         {
             return Ok(());
         }
@@ -553,36 +485,19 @@ fn project_half(
     let s = env.stream;
     let (m, k_) = (w.rows, w.cols);
     if rows <= SPLIT_ROWS {
-        return launched(
-            k::half_gemv(s, w.f16()?, x, y, rows, m, k_),
-            "binary16 projection",
-        );
+        return launched(k::half_gemv(s, w.f16()?, x, y, rows, m, k_), "binary16 projection");
     }
     let count = rows as usize * k_ as usize;
     let mut xq = xq;
     if !env.half_prefill {
-        unit(k::narrow_activations(
-            s,
-            x.range(0..count),
-            stage.x_half.slice_mut(0..count),
-            count,
-        ))?;
+        unit(k::narrow_activations(s, x.range(0..count), stage.x_half.slice_mut(0..count), count))?;
         xq = Staged::Half;
     }
     let xh = staged_half(stage, x, xq, count)?;
     // Every Gemma projection is thousands of outputs wide: 128 x 128 tiles
     // from 128 rows.
     launched(
-        k::unquantized_f16_gemm(
-            s,
-            w.q()?,
-            xh,
-            y,
-            rows as usize,
-            m as usize,
-            k_ as usize,
-            128,
-        ),
+        k::unquantized_f16_gemm(s, w.q()?, xh, y, rows as usize, m as usize, k_ as usize, 128),
         "binary16 prefill",
     )
 }
@@ -623,10 +538,7 @@ fn quantize(
 /// Whether layer l's experts take the binary16 prefill route
 /// (`HalfExperts`).
 fn routed_half_type(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q8_0 | GgmlType::Q5_1
-    )
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q8_0 | GgmlType::Q5_1)
 }
 
 /// Gate/up formats the Gemma routed binary16 GEMM takes (`OwnGateUp`).
@@ -805,11 +717,7 @@ impl Executor {
                     && model.layers[l as usize].attn_v.is_empty()
                     && pairs.is_multiple_of(16)
                     && pairs as usize <= k::sizes::MAX_DERIVED_KEY_PAIRS;
-                if derived {
-                    c.kv_heads[l as usize] * 2 * pairs
-                } else {
-                    c.kv_dim(l)
-                }
+                if derived { c.kv_heads[l as usize] * 2 * pairs } else { c.kv_dim(l) }
             })
             .collect()
     }
@@ -872,16 +780,8 @@ impl Executor {
         } else {
             0
         };
-        let half_cols = if c.has_experts() {
-            max_cols
-        } else {
-            model.max_half_cols
-        };
-        let x_half = if q8_rows > SPLIT_ROWS as usize {
-            q8_rows * half_cols
-        } else {
-            0
-        };
+        let half_cols = if c.has_experts() { max_cols } else { model.max_half_cols };
+        let x_half = if q8_rows > SPLIT_ROWS as usize { q8_rows * half_cols } else { 0 };
         let argmax_scratch = 2 * SPLIT_ROWS as usize * vocab.div_ceil(1024);
         let s = Scratch {
             tokens: stream.alloc_indices(rows, model.vocab_size).map_err(hip)?,
@@ -897,10 +797,7 @@ impl Executor {
             hsel: alloc(&stream, logit_rows * d)?,
             logits: alloc(&stream, logit_rows * vocab)?,
             partials: alloc(&stream, partials)?,
-            stage: Stage {
-                q8: alloc(&stream, q8_bytes)?,
-                x_half: alloc(&stream, x_half)?,
-            },
+            stage: Stage { q8: alloc(&stream, q8_bytes)?, x_half: alloc(&stream, x_half)? },
             wmma: alloc(&stream, k::sizes::wmma_gemv_scratch_bytes(max_cols))?,
             argmax: alloc(&stream, SPLIT_ROWS as usize)?,
         };
@@ -920,10 +817,7 @@ impl Executor {
                     .alloc_indices_with(slots, IndexSpec::below(c.num_experts).signed())
                     .map_err(hip)?,
                 weights: alloc(&stream, slots)?,
-                gu: alloc(
-                    &stream,
-                    (slots * 2 * width * 2).max(grouped * 2 * width * 4),
-                )?,
+                gu: alloc(&stream, (slots * 2 * width * 2).max(grouped * 2 * width * 4))?,
                 act: alloc(&stream, (slots * width * 2).max(grouped * width * 4))?,
                 out: alloc(&stream, slots * d)?,
                 cursors: alloc(&stream, experts)?,
@@ -1134,15 +1028,8 @@ impl Executor {
         let mut v = Vec::new();
         let mut slots = Vec::new();
         for l in 0..c.num_layers {
-            let n = if c.is_sliding(l) {
-                self.ring
-            } else {
-                max_context
-            };
-            k_.push(alloc::<F16>(
-                s,
-                n as usize * self.key_widths[l as usize] as usize,
-            )?);
+            let n = if c.is_sliding(l) { self.ring } else { max_context };
+            k_.push(alloc::<F16>(s, n as usize * self.key_widths[l as usize] as usize)?);
             v.push(alloc::<F16>(s, n as usize * c.kv_dim(l) as usize)?);
             slots.push(n);
         }
@@ -1164,11 +1051,7 @@ impl Executor {
             hidden: alloc(s, c.hidden_size as usize)?,
             ahead_hidden: alloc(s, SPLIT_ROWS as usize * c.hidden_size as usize)?,
             logits: alloc(s, self.vocab as usize)?,
-            draft_table: if table != 0 {
-                Some(alloc(s, table)?)
-            } else {
-                None
-            },
+            draft_table: if table != 0 { Some(alloc(s, table)?) } else { None },
             written_from: AtomicU32::new(0),
             written_to: AtomicU32::new(u32::MAX),
             ring_positions: vec![u32::MAX; self.ring as usize],
@@ -1188,12 +1071,7 @@ impl Executor {
         siblings: u32,
     ) -> Result<(), String> {
         let rows = u32::try_from(tokens.len()).map_err(|_| "gemma4 forward rows")?;
-        let mut segments = [Segment {
-            cache,
-            first_position,
-            rows,
-            siblings,
-        }];
+        let mut segments = [Segment { cache, first_position, rows, siblings }];
         self.forward(model, &mut segments, tokens, logit_rows, images)
     }
 
@@ -1229,12 +1107,8 @@ impl Executor {
             total += u64::from(seg.rows);
         }
         for seg in segments.iter_mut() {
-            seg.cache
-                .written_from
-                .fetch_min(seg.first_position, Ordering::Relaxed);
-            seg.cache
-                .written_to
-                .fetch_max(seg.first_position + seg.rows, Ordering::Relaxed);
+            seg.cache.written_from.fetch_min(seg.first_position, Ordering::Relaxed);
+            seg.cache.written_to.fetch_max(seg.first_position + seg.rows, Ordering::Relaxed);
         }
         // Several sessions share a forward only at decode widths, where every
         // projection keeps its single-session arithmetic.
@@ -1247,8 +1121,7 @@ impl Executor {
             return Err("gemma4 forward exceeds its capacity".into());
         }
         for seg in segments.iter_mut() {
-            seg.cache
-                .note_ring_writes(seg.first_position, seg.first_position + seg.rows);
+            seg.cache.note_ring_writes(seg.first_position, seg.first_position + seg.rows);
         }
         let env = Env {
             stream: &self.stream,
@@ -1336,8 +1209,7 @@ impl Executor {
                 previous_end = image.row + image.count;
                 let at = image.row as usize * du;
                 let len = image.count as usize * du;
-                st.copy(image.embedding.slice(0..len), x.slice_mut(at..at + len))
-                    .map_err(hip)?;
+                st.copy(image.embedding.slice(0..len), x.slice_mut(at..at + len)).map_err(hip)?;
                 unit(k::rms_norm(
                     st,
                     x.slice(at..at + len),
@@ -1401,11 +1273,8 @@ impl Executor {
                 && (env.has_draft || n >= 6)
                 && wmma_gemv_supports(l.attn_qkv.ty, l.attn_qkv.rows, l.attn_qkv.cols);
             let separate_v = !l.attn_v.is_empty() && l.attn_qkv.rows == q_dim + kv_dim;
-            let qkv_stride = if l.attn_qkv.is_empty() || (separate_v && wmma_qkv) {
-                0
-            } else {
-                l.attn_qkv.rows
-            };
+            let qkv_stride =
+                if l.attn_qkv.is_empty() || (separate_v && wmma_qkv) { 0 } else { l.attn_qkv.rows };
             let stride = qkv_stride as usize;
             // Offsets into kv of the q, k and v sources.
             let (q_off, k_off, v_off);
@@ -1439,11 +1308,7 @@ impl Executor {
                         packed,
                     )?;
                 } else {
-                    v_off = if l.attn_v.is_empty() {
-                        k_off
-                    } else {
-                        k_off + kv_dim as usize
-                    };
+                    v_off = if l.attn_v.is_empty() { k_off } else { k_off + kv_dim as usize };
                 }
             } else {
                 project(
@@ -1490,54 +1355,27 @@ impl Executor {
                     v_off = 0;
                 }
             }
-            let q_row = if qkv_stride != 0 {
-                stride
-            } else {
-                q_dim as usize
-            };
-            let kv_row = if qkv_stride != 0 {
-                stride
-            } else {
-                kv_dim as usize
-            };
-            let v_row = if qkv_stride != 0 && !separate_v {
-                stride
-            } else {
-                kv_dim as usize
-            };
+            let q_row = if qkv_stride != 0 { stride } else { q_dim as usize };
+            let kv_row = if qkv_stride != 0 { stride } else { kv_dim as usize };
+            let v_row = if qkv_stride != 0 && !separate_v { stride } else { kv_dim as usize };
             // At decode widths the attention merge packs its FP32 rows for a
             // WMMA output projection.
             let attn_pack =
                 !(prefill || half_only(&[&l.attn_output])) && pack_width(&l.attn_output, n);
             let out_f32 = !half_only(&[&l.attn_output]);
             let theta_scale = c.rope_theta(li).powf(-2.0 / dim as f32);
-            let freq = if sliding {
-                None
-            } else {
-                Some(model.rope_factors.slice(0..(dim / 2) as usize))
-            };
+            let freq =
+                if sliding { None } else { Some(model.rope_factors.slice(0..(dim / 2) as usize)) };
             let mut row0 = 0usize;
             for seg in segments.iter_mut() {
                 let cache = &mut *seg.cache;
                 let rows = seg.rows;
-                let ring = if sliding {
-                    cache.ring
-                } else {
-                    cache.slots[li as usize]
-                };
+                let ring = if sliding { cache.ring } else { cache.slots[li as usize] };
                 let spare_key = seg.first_position + seg.rows - seg.siblings;
-                let rotated = if derived(li) {
-                    model.global_rope_pairs
-                } else {
-                    0
-                };
+                let rotated = if derived(li) { model.global_rope_pairs } else { 0 };
                 let k_cache = cache.k[li as usize].as_mut_slice();
                 let v_cache = cache.v[li as usize].as_mut_slice();
-                let v_stride = if separate_v || qkv_stride == 0 {
-                    kv_dim
-                } else {
-                    qkv_stride
-                };
+                let v_stride = if separate_v || qkv_stride == 0 { kv_dim } else { qkv_stride };
                 if qkv_stride != 0 {
                     let src = kv.as_slice();
                     let qs = src.range(q_off + row0 * q_row..src.len());
@@ -1713,11 +1551,7 @@ impl Executor {
             let dense_fp32 = fp32_input(&[&l.ffn_gate_up, &l.ffn_gate, &l.ffn_up]);
             // At decode widths the norm packs h for a WMMA [gate | up] (or
             // gate).
-            let ffn_first = if !l.ffn_gate_up.is_empty() {
-                &l.ffn_gate_up
-            } else {
-                &l.ffn_gate
-            };
+            let ffn_first = if !l.ffn_gate_up.is_empty() { &l.ffn_gate_up } else { &l.ffn_gate };
             let ffn_pack = !(prefill || dense_half_only) && pack_width(ffn_first, n);
             let q8_out = prefill && !dense_fp32;
             {
@@ -1727,9 +1561,8 @@ impl Executor {
                 let h_half = half.then(|| x_half.slice_mut(0..nu * du));
                 let pack = ffn_pack.then(|| wmma.as_mut_slice());
                 if is_moe {
-                    let m = moe
-                        .as_deref_mut()
-                        .ok_or("gemma4 expert layer without expert scratch")?;
+                    let m =
+                        moe.as_deref_mut().ok_or("gemma4 expert layer without expert scratch")?;
                     let h2 = (!experts_half_only).then(|| m.h.slice_mut(0..nu * du));
                     let h2_half = half.then(|| m.x_half.slice_mut(0..nu * du));
                     launched(
@@ -1781,9 +1614,7 @@ impl Executor {
                 && n <= MAX_GROUP_SLOTS
                 && let Some((side_stream, fork_event, join_event)) = side
             {
-                let m = moe
-                    .as_deref_mut()
-                    .ok_or("gemma4 expert layer without expert scratch")?;
+                let m = moe.as_deref_mut().ok_or("gemma4 expert layer without expert scratch")?;
                 let slots = n * c.experts_used;
                 ensure_groups(st, m, slots, c.num_experts)?;
                 let f = st.fork(side_stream, fork_event, join_event).map_err(hip)?;
@@ -1801,10 +1632,7 @@ impl Executor {
                 f.hand_over(m.ids.view_mut().allocation()).map_err(hip)?;
                 let groups = m.groups.get_mut(&slots).ok_or("gemma4 expert groups")?;
                 f.hand_over(groups.view_mut().allocation()).map_err(hip)?;
-                let side_env = Env {
-                    stream: side_stream,
-                    ..env
-                };
+                let side_env = Env { stream: side_stream, ..env };
                 experts(side_env, model, blas, m, l, x.slice(0..nu * du), n)?;
                 fork = Some(f);
             }
@@ -1984,12 +1812,7 @@ impl Executor {
                         gq = Staged::Q8;
                     } else {
                         let (g, u) = gate.as_mut_slice().split_at(up_off);
-                        unit(k::geglu_in_place(
-                            st,
-                            u.as_const().range(0..nu * ffn),
-                            g,
-                            nu * ffn,
-                        ))?;
+                        unit(k::geglu_in_place(st, u.as_const().range(0..nu * ffn), g, nu * ffn))?;
                         gq = quantize(env, stage, gate.slice(0..nu * ffn), n, c.ffn_size)?;
                     }
                 }
@@ -2037,9 +1860,7 @@ impl Executor {
                 layers[li as usize + 1].attn_norm.f32()?
             };
             if is_moe {
-                let m = moe
-                    .as_deref_mut()
-                    .ok_or("gemma4 expert layer without expert scratch")?;
+                let m = moe.as_deref_mut().ok_or("gemma4 expert layer without expert scratch")?;
                 match fork.take() {
                     Some(f) => f.join().map_err(hip)?,
                     None => experts(env, model, blas, m, l, x.slice(0..nu * du), n)?,
@@ -2170,12 +1991,7 @@ impl Executor {
             false,
         )?;
         if c.final_logit_softcap > 0.0 {
-            unit(k::softcap(
-                st,
-                logits.slice_mut(0..m * vocab),
-                m * vocab,
-                c.final_logit_softcap,
-            ))?;
+            unit(k::softcap(st, logits.slice_mut(0..m * vocab), m * vocab, c.final_logit_softcap))?;
         }
         Ok(())
     }
@@ -2190,9 +2006,7 @@ impl Executor {
     ) -> Result<(), String> {
         let d = model.config.hidden_size as usize;
         let at = row as usize * d;
-        self.stream
-            .copy(self.s.h.slice(at..at + d), cache.hidden.slice_mut(0..d))
-            .map_err(hip)
+        self.stream.copy(self.s.h.slice(at..at + d), cache.hidden.slice_mut(0..d)).map_err(hip)
     }
 
     /// Copies row `row` of the last forward to stash slot `slot` of the
@@ -2211,10 +2025,7 @@ impl Executor {
         let at = row as usize * d;
         let to = slot as usize * d;
         self.stream
-            .copy(
-                self.s.h.slice(at..at + d),
-                cache.ahead_hidden.slice_mut(to..to + d),
-            )
+            .copy(self.s.h.slice(at..at + d), cache.ahead_hidden.slice_mut(to..to + d))
             .map_err(hip)
     }
 
@@ -2231,14 +2042,8 @@ impl Executor {
         }
         let d = model.config.hidden_size as usize;
         let at = slot as usize * d;
-        let KvCache {
-            hidden,
-            ahead_hidden,
-            ..
-        } = cache;
-        self.stream
-            .copy(ahead_hidden.slice(at..at + d), hidden.slice_mut(0..d))
-            .map_err(hip)
+        let KvCache { hidden, ahead_hidden, .. } = cache;
+        self.stream.copy(ahead_hidden.slice(at..at + d), hidden.slice_mut(0..d)).map_err(hip)
     }
 
     /// Keeps logit row `row` of the last forward in the cache
@@ -2247,19 +2052,14 @@ impl Executor {
         let vocab = self.vocab as usize;
         let at = row as usize * vocab;
         self.stream
-            .copy(
-                self.s.logits.slice(at..at + vocab),
-                cache.logits.slice_mut(0..vocab),
-            )
+            .copy(self.s.logits.slice(at..at + vocab), cache.logits.slice_mut(0..vocab))
             .map_err(hip)
     }
 
     /// Copies the cache's logits to `out` (`CopyCacheLogits`).
     pub fn copy_cache_logits(&self, cache: &KvCache, out: &mut Vec<f32>) -> Result<(), String> {
         out.resize(self.vocab as usize, 0.0);
-        self.stream
-            .download(cache.logits.slice(0..self.vocab as usize), out)
-            .map_err(hip)
+        self.stream.download(cache.logits.slice(0..self.vocab as usize), out).map_err(hip)
     }
 
     /// The logits of the last forward on the host, `[rows][vocab]`
@@ -2271,10 +2071,7 @@ impl Executor {
         }
         if count != 0 {
             self.stream
-                .download(
-                    self.s.logits.slice(0..count),
-                    &mut self.logits_host[..count],
-                )
+                .download(self.s.logits.slice(0..count), &mut self.logits_host[..count])
                 .map_err(hip)?;
         }
         Ok(&self.logits_host[..count])
@@ -2288,12 +2085,7 @@ impl Executor {
         }
         let vocab = self.vocab as usize;
         let scratch = 2 * SPLIT_ROWS as usize * vocab.div_ceil(1024);
-        let Scratch {
-            logits,
-            argmax,
-            gate,
-            ..
-        } = &mut self.s;
+        let Scratch { logits, argmax, gate, .. } = &mut self.s;
         launched(
             k::batched_argmax(
                 &self.stream,
@@ -2307,9 +2099,7 @@ impl Executor {
             "argmax",
         )?;
         let mut out = vec![0u32; rows];
-        self.stream
-            .download(argmax.slice(0..rows), &mut out)
-            .map_err(hip)?;
+        self.stream.download(argmax.slice(0..rows), &mut out).map_err(hip)?;
         Ok(out)
     }
 
@@ -2328,18 +2118,11 @@ impl Executor {
             return Ok(());
         }
         let rows = &model.draft_head_rows;
-        let table = cache
-            .draft_table
-            .as_mut()
-            .ok_or("gemma4 draft table exceeds its capacity")?;
+        let table = cache.draft_table.as_mut().ok_or("gemma4 draft table exceeds its capacity")?;
         if first as usize + tokens.len() > crate::draft_vocab::DRAFT_TABLE_ROWS as usize {
             return Err("gemma4 draft table exceeds its capacity".into());
         }
-        let head = &model
-            .draft
-            .as_ref()
-            .ok_or("gemma4 model has no drafter")?
-            .token_embd;
+        let head = &model.draft.as_ref().ok_or("gemma4 model has no drafter")?.token_embd;
         let row_bytes = model.draft_row_bytes;
         let index: Vec<u32> = tokens
             .iter()
@@ -2360,15 +2143,7 @@ impl Executor {
             .slice_mut(at..at + tokens.len() * row_bytes)
             .cast::<f32>()
             .ok_or("draft table alignment")?;
-        unit(k::gather_rows(
-            s,
-            src,
-            indices.view(),
-            dst,
-            tokens.len() as u32,
-            dim,
-            head.rows,
-        ))
+        unit(k::gather_rows(s, src, indices.view(), dst, tokens.len() as u32, dim, head.rows))
     }
 
     /// Drafts up to each job's `steps` tokens with the MTP drafter after its
@@ -2389,10 +2164,7 @@ impl Executor {
         if jobs.iter().any(|j| j.steps > MAX_DRAFT_TOKENS) {
             return Err("gemma4 draft chain exceeds its capacity".into());
         }
-        let dm = model
-            .draft
-            .as_ref()
-            .ok_or("gemma4 draft chain exceeds its capacity")?;
+        let dm = model.draft.as_ref().ok_or("gemma4 draft chain exceeds its capacity")?;
         if n == 0 || n > MAX_DRAFT_SESSIONS as usize {
             return Err("gemma4 draft chain exceeds its capacity".into());
         }
@@ -2422,16 +2194,8 @@ impl Executor {
         let s = env.stream;
         let key_widths = &self.key_widths;
         let derived = |layer: u32| key_widths[layer as usize] != tc.kv_dim(layer);
-        let Scratch {
-            partials,
-            stage,
-            wmma,
-            ..
-        } = &mut self.s;
-        let d = self
-            .draft
-            .as_mut()
-            .ok_or("gemma4 executor has no drafter scratch")?;
+        let Scratch { partials, stage, wmma, .. } = &mut self.s;
+        let d = self.draft.as_mut().ok_or("gemma4 executor has no drafter scratch")?;
         // Row j drafts for job j every step; rows whose chain ended keep
         // being projected but are not attended, ranked or proposed.
         let mut active: Vec<bool> = jobs.iter().map(|j| j.steps > 0).collect();
@@ -2439,10 +2203,8 @@ impl Executor {
             .iter()
             .map(|j| u32::try_from(j.token).map_err(|_| "gemma4 draft token"))
             .collect::<Result<_, _>>()?;
-        let mut drafts: Vec<Vec<i32>> = jobs
-            .iter()
-            .map(|j| Vec::with_capacity(j.steps as usize))
-            .collect();
+        let mut drafts: Vec<Vec<i32>> =
+            jobs.iter().map(|j| Vec::with_capacity(j.steps as usize)).collect();
         s.upload_indices(&tokens, &mut d.tokens).map_err(hip)?;
         let nu = n as u32;
         for step in 0..max_steps {
@@ -2522,11 +2284,7 @@ impl Executor {
                         continue;
                     }
                     let cache = job.cache;
-                    let rotated = if derived(source) {
-                        model.global_rope_pairs
-                    } else {
-                        0
-                    };
+                    let rotated = if derived(source) { model.global_rope_pairs } else { 0 };
                     let freq = if sliding {
                         None
                     } else {
@@ -2657,12 +2415,7 @@ impl Executor {
                         )?;
                     }
                     let (g, u) = d.gate.as_mut_slice().split_at(n * ffn);
-                    unit(k::geglu_in_place(
-                        s,
-                        u.as_const().range(0..n * ffn),
-                        g,
-                        n * ffn,
-                    ))?;
+                    unit(k::geglu_in_place(s, u.as_const().range(0..n * ffn), g, n * ffn))?;
                     project_draft(
                         env,
                         stage,
@@ -2704,10 +2457,7 @@ impl Executor {
             let row_bytes = model.draft_row_bytes;
             let mut scored = vocab;
             let head_q = |rows: usize| -> Result<gufo_hip::QuantSlice<'_>, String> {
-                Ok(gufo_hip::QuantSlice::new(
-                    head.bytes()?.range(0..rows * row_bytes),
-                    head.ty,
-                ))
+                Ok(gufo_hip::QuantSlice::new(head.bytes()?.range(0..rows * row_bytes), head.ty))
             };
             let mut done = false;
             if small
@@ -2790,17 +2540,10 @@ impl Executor {
                 if !active[j] {
                     continue;
                 }
-                let mut host = MtpCandidateLogits {
-                    size: count,
-                    ..MtpCandidateLogits::default()
-                };
-                s.download(
-                    d.ids[j].view().values().range(0..count),
-                    &mut host.ids[..count],
-                )
-                .map_err(hip)?;
-                s.download(d.scores[j].slice(0..count), &mut host.logits[..count])
+                let mut host = MtpCandidateLogits { size: count, ..MtpCandidateLogits::default() };
+                s.download(d.ids[j].view().values().range(0..count), &mut host.ids[..count])
                     .map_err(hip)?;
+                s.download(d.scores[j].slice(0..count), &mut host.logits[..count]).map_err(hip)?;
                 // Head rows back to token ids.
                 if !head_tokens.is_empty() {
                     for id in &mut host.ids[..count] {
@@ -2854,10 +2597,7 @@ impl Executor {
     /// logits of `extra` (at most `MAX_CANDIDATE_EXTRA` tokens), on the
     /// host (`ReadCandidates`).
     pub fn read_candidates(&mut self, rows: usize, extra: &[u32]) -> Result<Candidates, String> {
-        let c = self
-            .candidates
-            .as_mut()
-            .ok_or("gemma4 candidate rows exceed capacity")?;
+        let c = self.candidates.as_mut().ok_or("gemma4 candidate rows exceed capacity")?;
         if rows == 0 || rows > SPLIT_ROWS as usize || extra.len() > k::sizes::MAX_CANDIDATE_EXTRA {
             return Err("gemma4 candidate rows exceed capacity".into());
         }
@@ -2901,8 +2641,7 @@ impl Executor {
             )?;
         }
         let mut counts = vec![0u32; rows];
-        s.download(c.counts.slice(0..rows), &mut counts)
-            .map_err(hip)?;
+        s.download(c.counts.slice(0..rows), &mut counts).map_err(hip)?;
         let mut raw = vec![0u32; out_len];
         s.download(c.out.slice(0..out_len), &mut raw).map_err(hip)?;
         let data = raw
@@ -2914,12 +2653,7 @@ impl Executor {
                 LogitCandidate { token, value }
             })
             .collect();
-        Ok(Candidates {
-            counts,
-            data,
-            top,
-            stride,
-        })
+        Ok(Candidates { counts, data, top, stride })
     }
 
     /// Moves every layer's K/V of key `from` to key `to`: an accepted
@@ -3033,14 +2767,7 @@ fn project_draft(
         && w.cols >= 2048
         && wmma_gemv_supports(w.ty, w.rows, w.cols)
         && gemv_format(w.ty)
-        && attempt(k::kquant_gemv(
-            env.stream,
-            w.q()?,
-            x,
-            y.reborrow(),
-            w.rows,
-            w.cols,
-        ))?
+        && attempt(k::kquant_gemv(env.stream, w.q()?, x, y.reborrow(), w.rows, w.cols))?
     {
         return Ok(());
     }
@@ -3359,10 +3086,7 @@ fn experts(
         if !grouped {
             ensure_groups(s, m, piece_slots, experts)?;
         }
-        let groups = m
-            .groups
-            .get_mut(&piece_slots)
-            .ok_or("gemma4 expert groups")?;
+        let groups = m.groups.get_mut(&piece_slots).ok_or("gemma4 expert groups")?;
         if !grouped {
             launched(
                 k::expert_groups(
@@ -3479,19 +3203,11 @@ fn prefill_experts(
     let su = slots as usize;
     let own_format = expert_format_of(l.gate_up_exps.ty);
     let own_up = own_gate_up(own_format);
-    let gate_up_rows = if own_up {
-        ROUTED_KQUANT_TILE_ROWS
-    } else {
-        ROUTED_TILE_ROWS
-    };
+    let gate_up_rows = if own_up { ROUTED_KQUANT_TILE_ROWS } else { ROUTED_TILE_ROWS };
     let tiles = k::sizes::routed_tile_capacity(su, experts as usize, gate_up_rows as usize) as u32;
     let down_format = expert_format_of(l.down_exps.ty);
     let own_dn = own_down(down_format);
-    let down_rows = if own_dn {
-        ROUTED_KQUANT_TILE_ROWS
-    } else {
-        ROUTED_DOWN_ROWS
-    };
+    let down_rows = if own_dn { ROUTED_KQUANT_TILE_ROWS } else { ROUTED_DOWN_ROWS };
     let down_tiles =
         k::sizes::routed_tile_capacity(su, experts as usize, down_rows as usize) as u32;
     let compact = k::sizes::routed_compact_rows(su, experts as usize);
@@ -3519,27 +3235,14 @@ fn prefill_experts(
                 .alloc_indices_with(tiles as usize, IndexSpec::below(experts).masked(0xFFFF))
                 .map_err(hip)?,
             tiles_b: s
-                .alloc_indices_with(
-                    down_tiles as usize,
-                    IndexSpec::below(experts).masked(0xFFFF),
-                )
+                .alloc_indices_with(down_tiles as usize, IndexSpec::below(experts).masked(0xFFFF))
                 .map_err(hip)?,
         }),
     };
     // The routing pass wrote the IDs; counts and tables derive from them.
     let ids = m.ids.slice(0..su);
-    launched(
-        k::expert_counts(s, ids, routing.counts.view_mut(), slots, experts),
-        "expert counts",
-    )?;
-    let Routing {
-        counts,
-        pad_bounds,
-        rows_token,
-        rows_slot,
-        tiles_a,
-        tiles_b,
-    } = routing;
+    launched(k::expert_counts(s, ids, routing.counts.view_mut(), slots, experts), "expert counts")?;
+    let Routing { counts, pad_bounds, rows_token, rows_slot, tiles_a, tiles_b } = routing;
     launched(
         k::build_routed_tiles(
             s,
@@ -3576,12 +3279,8 @@ fn prefill_experts(
     // The Gemma routed GEMM applies GeGLU in its epilogue; the F16 WMMA GEMM
     // writes [gate | up] for the separate pass.
     if own_up {
-        let act = m
-            .act
-            .as_mut_slice()
-            .cast::<F16>()
-            .ok_or("expert rows alignment")?
-            .range(0..act_len);
+        let act =
+            m.act.as_mut_slice().cast::<F16>().ok_or("expert rows alignment")?.range(0..act_len);
         let w = &l.gate_up_exps;
         let ok = match (w.prefill_layout, own_format) {
             (PrefillLayout::Compact, Some(ExpertFormat::Q4K)) => {
@@ -3673,11 +3372,7 @@ fn prefill_experts(
         }
     } else {
         let gu_len = su * 2 * width as usize;
-        let gu =
-            m.gu.as_mut_slice()
-                .cast::<F16>()
-                .ok_or("expert rows alignment")?
-                .range(0..gu_len);
+        let gu = m.gu.as_mut_slice().cast::<F16>().ok_or("expert rows alignment")?.range(0..gu_len);
         if !attempt(k::routed_f16_gemm_half(
             s,
             l.gate_up_exps.q()?,
@@ -3700,25 +3395,12 @@ fn prefill_experts(
         ))? {
             return Ok(false);
         }
-        let gu =
-            m.gu.as_slice()
-                .cast::<F16>()
-                .ok_or("expert rows alignment")?
-                .range(0..gu_len);
-        let act = m
-            .act
-            .as_mut_slice()
-            .cast::<F16>()
-            .ok_or("expert rows alignment")?
-            .range(0..act_len);
+        let gu = m.gu.as_slice().cast::<F16>().ok_or("expert rows alignment")?.range(0..gu_len);
+        let act =
+            m.act.as_mut_slice().cast::<F16>().ok_or("expert rows alignment")?.range(0..act_len);
         unit(k::geglu_packed_half(s, gu, act, slots, width))?;
     }
-    let act = m
-        .act
-        .as_slice()
-        .cast::<F16>()
-        .ok_or("expert rows alignment")?
-        .range(0..act_len);
+    let act = m.act.as_slice().cast::<F16>().ok_or("expert rows alignment")?.range(0..act_len);
     let out = m.out.slice_mut(0..su * d as usize);
     if own_dn {
         return attempt(k::routed_half_gemm(

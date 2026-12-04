@@ -46,9 +46,7 @@ pub struct Installed {
 
 impl Installed {
     pub fn find(&self, role: &str) -> Option<&Component> {
-        self.components
-            .iter()
-            .find(|component| component.role == role)
+        self.components.iter().find(|component| component.role == role)
     }
 }
 
@@ -80,10 +78,7 @@ pub fn read(store: &Path) -> Result<Vec<Installed>> {
     let state = gufo_core::json::parse_str(&read_text(&path)?)
         .map_err(|error| Error::new(format!("{}: {error}", path.display())))?;
     if state.member_size("schema", 0) != 1 {
-        return Err(Error::new(format!(
-            "{}: unsupported schema",
-            path.display()
-        )));
+        return Err(Error::new(format!("{}: unsupported schema", path.display())));
     }
     let Some(models) = state.find("models").filter(|models| models.is_array()) else {
         return Ok(Vec::new());
@@ -180,10 +175,7 @@ pub fn write(store: &Path, installed: &[Installed]) -> Result<()> {
     let temporary = store.join("installed.json.tmp");
     let written = fs::File::create(&temporary).and_then(|mut output| writeln!(output, "{state}"));
     if let Err(error) = written {
-        return Err(Error::io(
-            format!("cannot write {}", temporary.display()),
-            &error,
-        ));
+        return Err(Error::io(format!("cannot write {}", temporary.display()), &error));
     }
     rename(&temporary, &store.join("installed.json"))
 }
@@ -199,19 +191,12 @@ pub fn model_directory(store: &Path, id: &str) -> PathBuf {
 /// The path a component's option takes.
 pub fn entry_path(store: &Path, model: &Installed, component: &Component) -> PathBuf {
     let directory = model_directory(store, &model.id);
-    if component.entry == "." {
-        directory
-    } else {
-        directory.join(&component.entry)
-    }
+    if component.entry == "." { directory } else { directory.join(&component.entry) }
 }
 
 pub(crate) fn rename(from: &Path, to: &Path) -> Result<()> {
     fs::rename(from, to).map_err(|error| {
-        Error::io(
-            format!("cannot rename {} to {}", from.display(), to.display()),
-            &error,
-        )
+        Error::io(format!("cannot rename {} to {}", from.display(), to.display()), &error)
     })
 }
 
@@ -235,11 +220,7 @@ pub(crate) fn remove_all(path: &Path) -> io::Result<()> {
 pub(crate) fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
     let source = fs::File::open(from)?;
     let mode = source.metadata()?.mode() & 0o777;
-    let target = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(to)?;
+    let target = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(to)?;
     if let Err(error) = rustix::fs::ioctl_ficlone(&target, &source) {
         drop(target);
         let _ = fs::remove_file(to);
@@ -263,10 +244,7 @@ fn link(blob: &Path, target: &Path) -> Result<()> {
         return Ok(());
     }
     fs::copy(blob, target).map(|_| ()).map_err(|error| {
-        Error::io(
-            format!("cannot copy {} to {}", blob.display(), target.display()),
-            &error,
-        )
+        Error::io(format!("cannot copy {} to {}", blob.display(), target.display()), &error)
     })
 }
 
@@ -326,8 +304,7 @@ pub fn lock(store: &Path) -> Result<fs::File> {
         .mode(0o600)
         .open(&path)
         .map_err(|error| Error::io(format!("cannot open lock file {}", path.display()), &error))?;
-    file.lock()
-        .map_err(|error| Error::io(format!("cannot lock {}", path.display()), &error))?;
+    file.lock().map_err(|error| Error::io(format!("cannot lock {}", path.display()), &error))?;
     Ok(file)
 }
 
@@ -382,9 +359,7 @@ mod tests {
         // A hard link to the blob.
         assert_eq!(
             fs::metadata(&one).unwrap().ino(),
-            fs::metadata(blob_path(store.path(), &"1".repeat(64)))
-                .unwrap()
-                .ino()
+            fs::metadata(blob_path(store.path(), &"1".repeat(64))).unwrap().ino()
         );
         collect_garbage(store.path(), &models);
         assert!(!blob_path(store.path(), &"4".repeat(64)).exists());
@@ -395,19 +370,9 @@ mod tests {
     fn unsafe_records_are_refused() {
         let store = tempfile::tempdir().unwrap();
         write(store.path(), &[installed("a", &[("../escape", "1")])]).unwrap();
-        assert!(
-            read(store.path())
-                .unwrap_err()
-                .to_string()
-                .contains("invalid file of model a")
-        );
+        assert!(read(store.path()).unwrap_err().to_string().contains("invalid file of model a"));
         fs::write(store.path().join("installed.json"), r#"{"schema":2}"#).unwrap();
-        assert!(
-            read(store.path())
-                .unwrap_err()
-                .to_string()
-                .ends_with("unsupported schema")
-        );
+        assert!(read(store.path()).unwrap_err().to_string().ends_with("unsupported schema"));
     }
 
     #[test]
@@ -420,15 +385,9 @@ mod tests {
             Path::new("/home/user/.local/share/gufo/models")
         );
         environment.set("XDG_DATA_HOME", "/data");
-        assert_eq!(
-            store_directory(&environment).unwrap(),
-            Path::new("/data/gufo/models")
-        );
+        assert_eq!(store_directory(&environment).unwrap(), Path::new("/data/gufo/models"));
         environment.set("GUFO_MODELS_DIR", "");
-        assert_eq!(
-            store_directory(&environment).unwrap(),
-            Path::new("/data/gufo/models")
-        );
+        assert_eq!(store_directory(&environment).unwrap(), Path::new("/data/gufo/models"));
         environment.set("GUFO_MODELS_DIR", "/models");
         assert_eq!(store_directory(&environment).unwrap(), Path::new("/models"));
     }

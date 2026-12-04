@@ -55,9 +55,7 @@ struct ParsedCompletion {
 }
 
 fn environment(name: &str) -> String {
-    std::env::var_os(name)
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Replaces every occurrence of `needle`, counting them (`ReplaceAll`).
@@ -89,10 +87,7 @@ fn dotted_groups(text: &[u8], mut at: usize, groups: usize) -> Option<usize> {
             return None;
         }
         at += 1;
-        let digits = text[at..]
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
+        let digits = text[at..].iter().take_while(|byte| byte.is_ascii_digit()).count();
         if !(1..=3).contains(&digits) {
             return None;
         }
@@ -124,18 +119,15 @@ fn private_address(text: &[u8], at: usize, range: PrivateRange) -> Option<usize>
     }
     let rest = &text[at..];
     match range {
-        PrivateRange::Loopback => rest
-            .starts_with(b"127")
-            .then(|| dotted_groups(text, at + 3, 3))
-            .flatten(),
-        PrivateRange::Ten => rest
-            .starts_with(b"10")
-            .then(|| dotted_groups(text, at + 2, 3))
-            .flatten(),
-        PrivateRange::OneNineTwo => rest
-            .starts_with(b"192.168")
-            .then(|| dotted_groups(text, at + 7, 2))
-            .flatten(),
+        PrivateRange::Loopback => {
+            rest.starts_with(b"127").then(|| dotted_groups(text, at + 3, 3)).flatten()
+        }
+        PrivateRange::Ten => {
+            rest.starts_with(b"10").then(|| dotted_groups(text, at + 2, 3)).flatten()
+        }
+        PrivateRange::OneNineTwo => {
+            rest.starts_with(b"192.168").then(|| dotted_groups(text, at + 7, 2)).flatten()
+        }
         PrivateRange::OneSevenTwo => {
             let second = matches!(
                 rest.get(..6)?,
@@ -154,10 +146,7 @@ fn user_directory(text: &[u8], at: usize, prefix: &[u8]) -> Option<usize> {
         return None;
     }
     let start = at + prefix.len();
-    let name = text[start..]
-        .iter()
-        .take_while(|&&byte| byte != b'/' && !is_space(byte))
-        .count();
+    let name = text[start..].iter().take_while(|&&byte| byte != b'/' && !is_space(byte)).count();
     (name > 0 && text.get(start + name) == Some(&b'/')).then_some(start + name + 1)
 }
 
@@ -196,28 +185,10 @@ struct SanitizedText {
 /// `SanitizeText`: the endpoint, the credential and the home directory,
 /// then private addresses and user directories.
 fn sanitize_text(text: &str, base_url: &str, bearer_token: &str) -> SanitizedText {
-    let mut result = SanitizedText {
-        text: text.to_owned(),
-        redactions: 0,
-    };
-    replace_all(
-        &mut result.text,
-        base_url,
-        "<endpoint>",
-        &mut result.redactions,
-    );
-    replace_all(
-        &mut result.text,
-        bearer_token,
-        "<credential>",
-        &mut result.redactions,
-    );
-    replace_all(
-        &mut result.text,
-        &environment("HOME"),
-        "<home>",
-        &mut result.redactions,
-    );
+    let mut result = SanitizedText { text: text.to_owned(), redactions: 0 };
+    replace_all(&mut result.text, base_url, "<endpoint>", &mut result.redactions);
+    replace_all(&mut result.text, bearer_token, "<credential>", &mut result.redactions);
+    replace_all(&mut result.text, &environment("HOME"), "<home>", &mut result.redactions);
     // The C++ patterns, applied one after the other: four private address
     // ranges, then `/home/<user>/` and `/Users/<user>/`. Matches start and
     // end at ASCII bytes, so the text stays UTF-8.
@@ -283,16 +254,10 @@ fn safe_identity(value: &str, base_url: &str, bearer_token: &str) -> String {
 
 fn parse_single_model(response: &HttpResult) -> Result<ModelInfo, String> {
     if !response.transport_ok {
-        return Err(format!(
-            "model discovery transport failed ({})",
-            response.transport_code
-        ));
+        return Err(format!("model discovery transport failed ({})", response.transport_code));
     }
     if !(200..300).contains(&response.status_code) {
-        return Err(format!(
-            "model discovery returned HTTP {}",
-            response.status_code
-        ));
+        return Err(format!("model discovery returned HTTP {}", response.status_code));
     }
     let malformed = |reason: &str| format!("malformed model discovery response: {reason}");
     let root = json::parse(&response.body).map_err(|e| malformed(e.message()))?;
@@ -331,9 +296,7 @@ fn parse_single_model(response: &HttpResult) -> Result<ModelInfo, String> {
 
 fn messages_json(system: &str, user: &str) -> Value {
     Value::from(vec![
-        Value::object()
-            .with("role", "system")
-            .with("content", system),
+        Value::object().with("role", "system").with("content", system),
         Value::object().with("role", "user").with("content", user),
     ])
 }
@@ -352,9 +315,7 @@ fn request_json(model: &ModelInfo, messages: Value, greedy: bool) -> Value {
 
 fn parse_completion(response: &HttpResult) -> Option<ParsedCompletion> {
     let root = json::parse(&response.body).ok()?;
-    let choices = root
-        .find("choices")
-        .filter(|c| c.is_array() && c.len() == 1)?;
+    let choices = root.find("choices").filter(|c| c.is_array() && c.len() == 1)?;
     let choice = &choices.items()[0];
     let message = choice.find("message").filter(|m| m.is_object())?;
     let finish_reason = choice.find("finish_reason").filter(|f| f.is_string())?;
@@ -486,42 +447,21 @@ fn run_header(options: &Options, model: &ModelInfo, bearer_token: &str) -> Value
     let server = Value::object()
         .with(
             "label",
-            optional_identity(
-                &environment("GUFO_EVAL_SERVER_LABEL"),
-                base_url,
-                bearer_token,
-            ),
+            optional_identity(&environment("GUFO_EVAL_SERVER_LABEL"), base_url, bearer_token),
         )
         .with(
             "commit",
-            optional_identity(
-                &environment("GUFO_EVAL_SERVER_COMMIT"),
-                base_url,
-                bearer_token,
-            ),
+            optional_identity(&environment("GUFO_EVAL_SERVER_COMMIT"), base_url, bearer_token),
         )
         .with(
             "configuration",
-            optional_identity(
-                &environment("GUFO_EVAL_SERVER_CONFIG"),
-                base_url,
-                bearer_token,
-            ),
+            optional_identity(&environment("GUFO_EVAL_SERVER_CONFIG"), base_url, bearer_token),
         );
     let model_json = Value::object()
         .with("id", safe_identity(&model.id, base_url, bearer_token))
-        .with(
-            "owned_by",
-            optional_identity(&model.owned_by, base_url, bearer_token),
-        )
-        .with(
-            "artifact_id",
-            optional_identity(&model.artifact_id, base_url, bearer_token),
-        )
-        .with(
-            "revision",
-            optional_identity(&model.revision, base_url, bearer_token),
-        );
+        .with("owned_by", optional_identity(&model.owned_by, base_url, bearer_token))
+        .with("artifact_id", optional_identity(&model.artifact_id, base_url, bearer_token))
+        .with("revision", optional_identity(&model.revision, base_url, bearer_token));
     Value::object()
         .with("evaluator_commit", REVISION)
         .with("evaluator_worktree", evaluator_state())
@@ -530,26 +470,9 @@ fn run_header(options: &Options, model: &ModelInfo, bearer_token: &str) -> Value
         .with("request_order", "sequential")
         .with("independent_requests", true)
         .with("max_completion_tokens", MAXIMUM_COMPLETION_TOKENS)
-        .with(
-            "request_timeout_ms",
-            HttpClient::REQUEST_TIMEOUT.as_millis() as f64,
-        )
-        .with(
-            "temperature",
-            if options.greedy {
-                Value::from(0)
-            } else {
-                Value::Null
-            },
-        )
-        .with(
-            "temperature_policy",
-            if options.greedy {
-                "greedy"
-            } else {
-                "server_default"
-            },
-        )
+        .with("request_timeout_ms", HttpClient::REQUEST_TIMEOUT.as_millis() as f64)
+        .with("temperature", if options.greedy { Value::from(0) } else { Value::Null })
+        .with("temperature_policy", if options.greedy { "greedy" } else { "server_default" })
         .with("thinking_policy", "server_default")
         .with("server", server)
         .with("model", model_json)
@@ -568,11 +491,8 @@ fn run_case(
     let base_url = options.base_url.as_str();
     let eval_case = &suite.cases[index];
     let user_prompt = dataset::build_user_prompt(eval_case);
-    let request = request_json(
-        model,
-        messages_json(&suite.system_prompt, &user_prompt),
-        options.greedy,
-    );
+    let request =
+        request_json(model, messages_json(&suite.system_prompt, &user_prompt), options.greedy);
     let body = request.dump().unwrap_or_default();
     let response = client.post_json("/chat/completions", &body);
 
@@ -582,19 +502,13 @@ fn run_case(
         .with("source", eval_case.source.as_str())
         .with("case_id", eval_case.id.as_str())
         .with("kind", eval_case.kind.name())
-        .with(
-            "messages",
-            messages_json(&suite.system_prompt, &user_prompt),
-        )
+        .with("messages", messages_json(&suite.system_prompt, &user_prompt))
         .with("expected_answer", eval_case.answer.as_str());
 
     let mut completion = None;
     let (status, endpoint_error) = if !response.transport_ok {
         tally.execution_errors += 1;
-        (
-            "transport_error".to_string(),
-            Value::from(response.transport_code),
-        )
+        ("transport_error".to_string(), Value::from(response.transport_code))
     } else if !(200..300).contains(&response.status_code) {
         let error_code = api_error_code(&response);
         tally.execution_errors += 1;
@@ -613,10 +527,7 @@ fn run_case(
         match parse_completion(&response) {
             None => {
                 tally.execution_errors += 1;
-                (
-                    "malformed_response".to_string(),
-                    Value::from("invalid_chat_completion"),
-                )
+                ("malformed_response".to_string(), Value::from("invalid_chat_completion"))
             }
             Some(parsed) => {
                 let status = parsed.finish_reason.clone();
@@ -729,10 +640,7 @@ fn execute(options: &Options) -> u8 {
         Err(error) => return fail(1, &error),
     };
     if options.questions == 0 || options.questions > suite.cases.len() {
-        return fail(
-            2,
-            &format!("--questions must be between 1 and {}", suite.cases.len()),
-        );
+        return fail(2, &format!("--questions must be between 1 and {}", suite.cases.len()));
     }
     if options.output.as_os_str().is_empty() {
         return fail(2, "--output is required");
@@ -741,11 +649,7 @@ fn execute(options: &Options) -> u8 {
     if bearer_token.is_empty() {
         bearer_token = environment("GUFO_EVAL_API_KEY");
     }
-    let client = HttpClient::new(
-        &options.base_url,
-        &bearer_token,
-        HttpClient::REQUEST_TIMEOUT,
-    );
+    let client = HttpClient::new(&options.base_url, &bearer_token, HttpClient::REQUEST_TIMEOUT);
     let mut model = match parse_single_model(&client.get("/models")) {
         Ok(model) => model,
         Err(error) => return fail(1, &error),
@@ -776,15 +680,8 @@ fn execute(options: &Options) -> u8 {
         return fail(1, &error);
     }
     for index in 0..options.questions {
-        let (item, progress) = run_case(
-            options,
-            &suite,
-            &client,
-            &model,
-            &bearer_token,
-            index,
-            &mut tally,
-        );
+        let (item, progress) =
+            run_case(options, &suite, &client, &model, &bearer_token, index, &mut tally);
         report.member_mut("cases").push(item);
         if let Err(error) = checkpoint(options, &mut report, &tally) {
             return fail(1, &error);
@@ -819,12 +716,7 @@ fn quoted_path(path: &Path) -> String {
 }
 
 fn parser(options: &mut Options) -> ArgParser<'_> {
-    let Options {
-        base_url,
-        questions,
-        greedy,
-        output,
-    } = options;
+    let Options { base_url, questions, greedy, output } = options;
     let mut parser = ArgParser::new(
         "gufo eval",
         "Run the pinned Antirez DS4 capability questions against an OpenAI-compatible server.",
@@ -957,10 +849,7 @@ mod tests {
             body: body.into(),
             ..HttpResult::default()
         };
-        assert!(is_context_rejection(
-            &response("maximum context length exceeded"),
-            ""
-        ));
+        assert!(is_context_rejection(&response("maximum context length exceeded"), ""));
         assert!(is_context_rejection(&response("{}"), "context_window"));
         assert!(!is_context_rejection(&response("bad context"), ""));
     }

@@ -58,8 +58,7 @@ pub(crate) fn decode_step(
         hidden,
         vocab,
     )?;
-    st.vision
-        .inject(s, x.hidden.slice_mut(0..hidden), pos, 1, hidden as u32, 1)?;
+    st.vision.inject(s, x.hidden.slice_mut(0..hidden), pos, 1, hidden as u32, 1)?;
 
     for (l, layer) in (0u32..).zip(&w.layers) {
         k::rms_norm(
@@ -230,12 +229,7 @@ pub(crate) fn decode_step(
                 )?;
             }
         }
-        k::residual_add(
-            s,
-            x.attn_out.slice(0..hidden),
-            x.hidden.slice_mut(0..hidden),
-            hidden,
-        )?;
+        k::residual_add(s, x.attn_out.slice(0..hidden), x.hidden.slice_mut(0..hidden), hidden)?;
         k::rms_norm(
             s,
             x.hidden.slice(0..hidden),
@@ -261,18 +255,12 @@ pub(crate) fn decode_step(
             hidden,
             ffn,
         )?;
-        k::residual_add(
-            s,
-            x.ffn_out.slice(0..hidden),
-            x.hidden.slice_mut(0..hidden),
-            hidden,
-        )?;
+        k::residual_add(s, x.ffn_out.slice(0..hidden), x.hidden.slice_mut(0..hidden), hidden)?;
         if let Some(tap) = taps.iter().position(|&t| t == l) {
             // Part of the decode graph, as the C++ tap memcpy.
             s.graph_copy(
                 x.hidden.slice(0..hidden),
-                st.target_features
-                    .slice_mut(tap * hidden..(tap + 1) * hidden),
+                st.target_features.slice_mut(tap * hidden..(tap + 1) * hidden),
             )?;
         }
     }

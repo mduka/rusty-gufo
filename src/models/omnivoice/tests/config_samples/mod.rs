@@ -75,19 +75,13 @@ pub const PREPROCESSOR_CONFIG: &str = r#"{
 
 /// `text` with its single occurrence of `from` replaced by `to`.
 pub fn replace(text: &str, from: &str, to: &str) -> String {
-    assert_eq!(
-        text.matches(from).count(),
-        1,
-        "sample edit must match once: {from}"
-    );
+    assert_eq!(text.matches(from).count(), 1, "sample edit must match once: {from}");
     text.replacen(from, to, 1)
 }
 
 /// `tests/fixtures/<name>`.
 pub fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 /// A golden fixture's JSON.

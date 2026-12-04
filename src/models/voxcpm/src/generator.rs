@@ -95,11 +95,7 @@ pub fn euler_schedule(timesteps: usize, sway: f32) -> Vec<EulerStep> {
     let mut t = span[0];
     let mut dt = span[0] - span[1];
     for step in 1..span.len() {
-        steps.push(EulerStep {
-            t,
-            dt,
-            evaluate: step > zero_steps,
-        });
+        steps.push(EulerStep { t, dt, evaluate: step > zero_steps });
         t -= dt;
         if step < span.len() - 1 {
             dt = t - span[step + 1];
@@ -262,8 +258,7 @@ impl Generator {
         let rope_rows = config.max_length.max(64);
         let table = rope_table(&config.rope, rope_rows);
         let mut rope = s.alloc(table.len().max(1)).map_err(hip)?;
-        s.upload(&table, rope.slice_mut(0..table.len()))
-            .map_err(hip)?;
+        s.upload(&table, rope.slice_mut(0..table.len())).map_err(hip)?;
         let base_cache = KvCache::new(s, &config.lm, config.max_length).map_err(hip)?;
         let residual_cache =
             KvCache::new(s, &config.residual_lm, config.max_length).map_err(hip)?;
@@ -466,8 +461,7 @@ impl Generator {
         )
         .map_err(launch)?;
         k::to_bf16(s, middle.as_slice(), input_bf16.as_mut_slice(), width, true).map_err(launch)?;
-        s.copy(self.delta_time.slice(0..width), vector.as_mut_slice())
-            .map_err(hip)?;
+        s.copy(self.delta_time.slice(0..width), vector.as_mut_slice()).map_err(hip)?;
         self.gemm
             .linear(
                 s,
@@ -481,14 +475,8 @@ impl Generator {
             )
             .map_err(launch)?;
         if let Some(bias) = w.time_2.bias {
-            k::add_bias(
-                s,
-                vector.as_mut_slice(),
-                self.weights.vector(bias),
-                1,
-                width,
-            )
-            .map_err(launch)?;
+            k::add_bias(s, vector.as_mut_slice(), self.weights.vector(bias), 1, width)
+                .map_err(launch)?;
         }
         s.synchronize().map_err(hip)?;
         self.time_vectors.insert(t.to_bits(), vector);
@@ -504,23 +492,15 @@ impl Generator {
         reserve(s, &mut self.fsq_latent, rows * latent).map_err(hip)?;
         let w = self.weights.weights();
         let (input, output) = match target {
-            FsqTarget::Prefill => (
-                self.prefill_c.slice(0..rows * hidden),
-                self.prefill_a.slice_mut(0..rows * hidden),
-            ),
-            FsqTarget::Step => (
-                self.step_b.slice(0..rows * hidden),
-                self.lm_hidden.slice_mut(0..rows * hidden),
-            ),
+            FsqTarget::Prefill => {
+                (self.prefill_c.slice(0..rows * hidden), self.prefill_a.slice_mut(0..rows * hidden))
+            }
+            FsqTarget::Step => {
+                (self.step_b.slice(0..rows * hidden), self.lm_hidden.slice_mut(0..rows * hidden))
+            }
         };
-        k::to_bf16(
-            s,
-            input,
-            self.fsq_bf16.slice_mut(0..rows * hidden),
-            rows * hidden,
-            false,
-        )
-        .map_err(launch)?;
+        k::to_bf16(s, input, self.fsq_bf16.slice_mut(0..rows * hidden), rows * hidden, false)
+            .map_err(launch)?;
         project(
             &self.weights,
             &w.fsq_in,
@@ -560,19 +540,13 @@ impl Generator {
         let hidden = self.config.lm.hidden;
         let rows = patches * (patch + 1);
         let s = &self.stream;
-        if self
-            .encoder_cache
-            .as_ref()
-            .is_none_or(|cache| cache.capacity() < rows)
-        {
+        if self.encoder_cache.as_ref().is_none_or(|cache| cache.capacity() < rows) {
             self.encoder_cache =
                 Some(KvCache::new(s, &self.config.encoder, rows.max(64)).map_err(hip)?);
         }
         if self.encoder_rows_count != patches {
             let positions: Vec<u32> = (0..rows).map(|row| (row % (patch + 1)) as u32).collect();
-            let firsts: Vec<u32> = (0..patches)
-                .map(|index| (index * (patch + 1)) as u32)
-                .collect();
+            let firsts: Vec<u32> = (0..patches).map(|index| (index * (patch + 1)) as u32).collect();
             upload_indices(s, &mut self.local_positions, &positions, (patch + 1) as u32)
                 .map_err(hip)?;
             upload_indices(s, &mut self.local_rows, &iota(rows), rows as u32).map_err(hip)?;
@@ -631,10 +605,7 @@ impl Generator {
             table: self.rope.slice(0..self.rope_rows * self.config.rope.dim),
             rows: self.rope_rows,
         };
-        let cache = self
-            .encoder_cache
-            .as_mut()
-            .ok_or("the local encoder has no cache")?;
+        let cache = self.encoder_cache.as_mut().ok_or("the local encoder has no cache")?;
         forward_stack(
             &self.weights,
             &w.encoder,
@@ -699,10 +670,7 @@ impl Generator {
         })()
         .map_err(hip)?;
         let w = self.weights.weights();
-        let time = self
-            .time_vectors
-            .get(&t.to_bits())
-            .ok_or("missing DiT time vector")?;
+        let time = self.time_vectors.get(&t.to_bits()).ok_or("missing DiT time vector")?;
         k::to_bf16(
             s,
             self.x.slice(0..patch * feat),
@@ -835,8 +803,7 @@ impl Generator {
             vocab,
         )
         .map_err(launch)?;
-        s.fill_bytes(self.prefill_b.slice_mut(0..rows * hidden), 0)
-            .map_err(hip)?;
+        s.fill_bytes(self.prefill_b.slice_mut(0..rows * hidden), 0).map_err(hip)?;
 
         let mut audio_rows = Vec::new();
         let mut latents = Vec::new();
@@ -1131,12 +1098,8 @@ impl Generator {
         )
         .map_err(launch)?;
 
-        self.pinned_noise
-            .host_mut()
-            .map_err(hip)?
-            .copy_from_slice(noise);
-        s.upload_async(&mut self.pinned_noise, self.x.slice_mut(0..patch_values))
-            .map_err(hip)?;
+        self.pinned_noise.host_mut().map_err(hip)?.copy_from_slice(noise);
+        s.upload_async(&mut self.pinned_noise, self.x.slice_mut(0..patch_values)).map_err(hip)?;
         for step in euler_schedule(timesteps, 1.0) {
             if !step.evaluate {
                 continue; // zero velocity
@@ -1156,17 +1119,13 @@ impl Generator {
         let slot = self.position % 2;
         s.copy(
             self.x.slice(0..patch_values),
-            self.latent_ring
-                .slice_mut(slot * patch_values..(slot + 1) * patch_values),
+            self.latent_ring.slice_mut(slot * patch_values..(slot + 1) * patch_values),
         )
         .map_err(hip)?;
         s.record(&self.latent_event).map_err(hip)?;
         self.latent_slot = slot;
-        s.copy(
-            self.x.slice(0..patch_values),
-            self.prefix_cond.slice_mut(0..patch_values),
-        )
-        .map_err(hip)?;
+        s.copy(self.x.slice(0..patch_values), self.prefix_cond.slice_mut(0..patch_values))
+            .map_err(hip)?;
 
         // The patch's embedding advances both LMs.
         self.encode(EncodeTarget::Patch, 1)?;
@@ -1174,13 +1133,8 @@ impl Generator {
         // One row at the next position: its rotary row and cache row
         // coincide.
         self.pinned_position.host_mut().map_err(hip)?[0] = self.position as u32;
-        s.upload_indices_async(&mut self.pinned_position, 1, &mut self.positions)
-            .map_err(hip)?;
-        s.copy(
-            self.embed.slice(0..hidden),
-            self.step_a.slice_mut(0..hidden),
-        )
-        .map_err(hip)?;
+        s.upload_indices_async(&mut self.pinned_position, 1, &mut self.positions).map_err(hip)?;
+        s.copy(self.embed.slice(0..hidden), self.step_a.slice_mut(0..hidden)).map_err(hip)?;
         let w = self.weights.weights();
         let rope = Rope {
             table: self.rope.slice(0..self.rope_rows * self.config.rope.dim),
@@ -1268,11 +1222,9 @@ impl Generator {
         // The stop logits and the latent were final before the encoder ran;
         // their downloads end the step like the C++ synchronization.
         let s = &self.stream;
-        s.download(self.stop.slice(0..2), stop_logits)
-            .map_err(hip)?;
+        s.download(self.stop.slice(0..2), stop_logits).map_err(hip)?;
         if let Some(latent) = latent {
-            s.download(self.x.slice(0..patch_values), latent)
-                .map_err(hip)?;
+            s.download(self.x.slice(0..patch_values), latent).map_err(hip)?;
         }
         self.position += 1;
         Ok(())
@@ -1294,10 +1246,7 @@ impl Generator {
         let s = &self.stream;
         (|| -> Result<(), HipError> {
             s.upload(&mu[..2 * dit], self.mu.slice_mut(0..2 * dit))?;
-            s.upload(
-                &cond[..patch_values],
-                self.prefix_cond.slice_mut(0..patch_values),
-            )?;
+            s.upload(&cond[..patch_values], self.prefix_cond.slice_mut(0..patch_values))?;
             s.upload(&x[..patch_values], self.x.slice_mut(0..patch_values))?;
             reserve(s, &mut self.step_bf16, patch_values)
         })()
@@ -1323,10 +1272,7 @@ impl Generator {
         .map_err(launch)?;
         self.evaluate_dit(t)?;
         self.stream
-            .download(
-                self.velocity.slice(0..2 * patch_values),
-                &mut velocity[..2 * patch_values],
-            )
+            .download(self.velocity.slice(0..2 * patch_values), &mut velocity[..2 * patch_values])
             .map_err(hip)
     }
 }

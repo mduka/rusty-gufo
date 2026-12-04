@@ -53,10 +53,8 @@ fn idle_prefill_uses_bulk_work_unit() {
 
 #[test]
 fn runner_can_skip_unused_final_advance() {
-    let control = FakeControl::new(Config {
-        final_token_advance_required: false,
-        ..Config::default()
-    });
+    let control =
+        FakeControl::new(Config { final_token_advance_required: false, ..Config::default() });
     let scheduler = scheduler(&control, 1);
     let result = wait(&mut submit(&scheduler, &[7], 2));
     assert_eq!(
@@ -64,15 +62,9 @@ fn runner_can_skip_unused_final_advance() {
         expected_tokens(7, 2),
         "skipped final advance preserves emitted tokens"
     );
-    let advances = control
-        .events()
-        .iter()
-        .filter(|e| e.kind == EventKind::Advance && e.label == 7)
-        .count();
-    assert_eq!(
-        advances, 1,
-        "runner skips the unused frontier computation after the final token"
-    );
+    let advances =
+        control.events().iter().filter(|e| e.kind == EventKind::Advance && e.label == 7).count();
+    assert_eq!(advances, 1, "runner skips the unused frontier computation after the final token");
 }
 
 /// A retained frontier covers a capped reply in both decode modes, so the
@@ -116,16 +108,10 @@ fn retained_capped_reply_executes_final_token() {
 
 #[test]
 fn runner_can_reuse_exact_incremental_text() {
-    let control = FakeControl::new(Config {
-        incremental_text_is_exact: true,
-        ..Config::default()
-    });
+    let control = FakeControl::new(Config { incremental_text_is_exact: true, ..Config::default() });
     let scheduler = scheduler(&control, 1);
     let result = wait(&mut submit(&scheduler, &[7], 2));
-    assert_eq!(
-        result.text, b"700701",
-        "exact incremental pieces form the final response text"
-    );
+    assert_eq!(result.text, b"700701", "exact incremental pieces form the final response text");
     assert_eq!(
         control.decode_calls.load(Ordering::Relaxed),
         0,
@@ -152,27 +138,18 @@ fn multi_token_decode_publishes_draft_metrics_and_disables_prefix_reuse() {
         first.draft_rounds == 2 && first.draft_tokens == 7 && first.draft_accepted_tokens == 5,
         "multi-token decode reports accumulated draft statistics"
     );
-    assert!(
-        !first.cache_hit,
-        "multi-token state starts without continuation reuse"
-    );
+    assert!(!first.cache_hit, "multi-token state starts without continuation reuse");
     control.wait_for_invalidations(1);
     let second = wait(&mut submit(&scheduler, &[7, 70], 2));
-    assert!(
-        !second.cache_hit,
-        "runner-disabled prefix reuse cannot retain speculative state"
-    );
+    assert!(!second.cache_hit, "runner-disabled prefix reuse cannot retain speculative state");
 }
 
 /// A runner without prefix reuse captures nothing, so neither the snapshot
 /// target at the stable prefix nor a planned checkpoint splits its prompt.
 #[test]
 fn runner_without_prefix_reuse_prefills_in_one_pass() {
-    let control = FakeControl::new(Config {
-        prefix_reuse: false,
-        max_context: 4096,
-        ..Config::default()
-    });
+    let control =
+        FakeControl::new(Config { prefix_reuse: false, max_context: 4096, ..Config::default() });
     let scheduler = scheduler(&control, 1);
     let mut prompt = vec![5; 3000];
     prompt[1..].fill(50);
@@ -183,10 +160,7 @@ fn runner_without_prefix_reuse_prefills_in_one_pass() {
             &SamplingConfig::default(),
             None,
             false,
-            RequestMetadata {
-                cache_prefix_tokens: 2048,
-                ..RequestMetadata::default()
-            },
+            RequestMetadata { cache_prefix_tokens: 2048, ..RequestMetadata::default() },
         )
         .expect("submit");
     let result = wait(&mut request);
@@ -258,10 +232,7 @@ fn batch_failure_isolation() {
         control.wait_for_prefill(1);
         let mut healthy = submit(&scheduler, &[2], 12);
         control.release_prefill();
-        assert!(
-            failed.wait(None).is_err(),
-            "failed batch member reports its error"
-        );
+        assert!(failed.wait(None).is_err(), "failed batch member reports its error");
         assert_eq!(
             wait(&mut healthy).tokens,
             expected_tokens(2, 12),
@@ -289,11 +260,7 @@ fn model_owned_batch_metrics() {
         let mut second = submit(&scheduler, &[2], 12);
         control.release_prefill();
         for result in [wait(&mut first), wait(&mut second)] {
-            let expected = if actual_width == 1 {
-                "serial-fallback"
-            } else {
-                "batched-w2"
-            };
+            let expected = if actual_width == 1 { "serial-fallback" } else { "batched-w2" };
             assert!(
                 result.physical_execution_width == actual_width
                     && result.execution_plan == expected,
@@ -310,10 +277,7 @@ fn model_owned_batch_metrics() {
 #[test]
 fn multi_resident_prefill_uses_bounded_work_units() {
     for capacity in [1, 2] {
-        let control = FakeControl::new(Config {
-            prefill_capacity: 3,
-            ..Config::default()
-        });
+        let control = FakeControl::new(Config { prefill_capacity: 3, ..Config::default() });
         let scheduler = chunked(&control, capacity, 2);
         let result = wait(&mut submit(&scheduler, &[7, 70, 71, 72, 73, 74, 75], 2));
         let chunks: Vec<usize> = control
@@ -325,11 +289,7 @@ fn multi_resident_prefill_uses_bounded_work_units() {
         // Alone, the runner's own geometry; while a spare session could
         // admit an arrival, the profile's pass (two tokens here), which it
         // waits for.
-        let expected = if capacity == 1 {
-            vec![3, 3, 1]
-        } else {
-            vec![2, 2, 2, 1]
-        };
+        let expected = if capacity == 1 { vec![3, 3, 1] } else { vec![2, 2, 2, 1] };
         assert_eq!(
             chunks, expected,
             "idle prefill keeps model geometry unless a spare slot could admit"
@@ -355,11 +315,7 @@ fn arrival_does_not_wait_for_another_long_chunk() {
             |g| g.block_prefill_label = Some(1),
         );
         let scheduler = chunked(&control, 2, 2);
-        let mut long = submit(
-            &scheduler,
-            &[1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
-            4,
-        );
+        let mut long = submit(&scheduler, &[1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], 4);
         control.wait_for_prefill(1);
         let mut short = submit(&scheduler, &[2], 1);
         control.release_prefill();
@@ -388,25 +344,14 @@ fn arrival_does_not_wait_for_another_long_chunk() {
 
 #[test]
 fn long_prefills_keep_wide_fair_turns() {
-    let control = FakeControl::with_gate(
-        Config {
-            prefill_capacity: 4,
-            ..Config::default()
-        },
-        |g| g.block_prefill_label = Some(1),
-    );
+    let control =
+        FakeControl::with_gate(Config { prefill_capacity: 4, ..Config::default() }, |g| {
+            g.block_prefill_label = Some(1)
+        });
     let scheduler = chunked(&control, 2, 2);
-    let mut first = submit(
-        &scheduler,
-        &[1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
-        2,
-    );
+    let mut first = submit(&scheduler, &[1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], 2);
     control.wait_for_prefill(1);
-    let mut second = submit(
-        &scheduler,
-        &[2, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
-        2,
-    );
+    let mut second = submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30], 2);
     control.release_prefill();
     assert!(
         wait(&mut first).tokens == expected_tokens(1, 2)
@@ -417,10 +362,7 @@ fn long_prefills_keep_wide_fair_turns() {
     let a = event_index(&events, EventKind::Prefill, 1, 1);
     let b = event_index(&events, EventKind::Prefill, 2, 0);
     let next_b = event_index(&events, EventKind::Prefill, 2, 1);
-    assert!(
-        b < a && a < next_b,
-        "the newcomer gets one turn, then the older prefill progresses"
-    );
+    assert!(b < a && a < next_b, "the newcomer gets one turn, then the older prefill progresses");
     assert!(
         events[a].count == 4 && events[b].count == 4 && events[next_b].count == 4,
         "long waiting prefills keep wide chunks before any decoder is ready"
@@ -429,19 +371,12 @@ fn long_prefills_keep_wide_fair_turns() {
 
 #[test]
 fn short_arrival_behind_waiting_prefill() {
-    let control = FakeControl::with_gate(
-        Config {
-            prefill_capacity: 4,
-            ..Config::default()
-        },
-        |g| g.block_prefill_label = Some(1),
-    );
+    let control =
+        FakeControl::with_gate(Config { prefill_capacity: 4, ..Config::default() }, |g| {
+            g.block_prefill_label = Some(1)
+        });
     let scheduler = chunked(&control, 3, 2);
-    let mut first = submit(
-        &scheduler,
-        &[1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
-        2,
-    );
+    let mut first = submit(&scheduler, &[1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], 2);
     control.wait_for_prefill(1);
     let mut second = submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25, 26], 2);
     let mut short = submit(&scheduler, &[3], 1);
@@ -501,26 +436,17 @@ fn decode_active_prefill_is_bounded(multi_token: bool, batched: bool) {
         if event.kind != EventKind::Prefill || event.label != 2 {
             continue;
         }
-        assert!(
-            event.count <= 2,
-            "active-decode prefill respects its token budget"
-        );
+        assert!(event.count <= 2, "active-decode prefill respects its token budget");
         if let Some(previous) = previous_b_prefill {
             let a_advanced = events[previous + 1..index]
                 .iter()
                 .any(|e| e.kind == EventKind::Advance && e.label == 1);
-            assert!(
-                a_advanced,
-                "an active decoder advances between prefill chunks"
-            );
+            assert!(a_advanced, "an active decoder advances between prefill chunks");
         }
         previous_b_prefill = Some(index);
         b_prefill_chunks += 1;
     }
-    assert_eq!(
-        b_prefill_chunks, 4,
-        "long active-decode prompt is split into bounded chunks"
-    );
+    assert_eq!(b_prefill_chunks, 4, "long active-decode prompt is split into bounded chunks");
     assert!(
         result_b.prefill_chunks == 4
             && result_b.prefill_tokens == 7
@@ -565,11 +491,8 @@ fn prefill_yields_to_every_due_decoder(multi_token: bool, batched: bool) {
         }
         if let Some(previous) = previous_c_prefill {
             let between = &events[previous + 1..index];
-            let advanced = |label| {
-                between
-                    .iter()
-                    .any(|e| e.kind == EventKind::Advance && e.label == label)
-            };
+            let advanced =
+                |label| between.iter().any(|e| e.kind == EventKind::Advance && e.label == label);
             assert!(
                 advanced(1) && advanced(2),
                 "every due decoder advances before another prefill chunk"
@@ -593,13 +516,10 @@ fn decode_active_prefill_bounds_and_yields() {
 
 #[test]
 fn non_incremental_runner_falls_back_safely() {
-    let control = FakeControl::with_gate(
-        Config {
-            incremental_prefill: false,
-            ..Config::default()
-        },
-        |g| g.block_advance_label = Some(1),
-    );
+    let control =
+        FakeControl::with_gate(Config { incremental_prefill: false, ..Config::default() }, |g| {
+            g.block_advance_label = Some(1)
+        });
     let scheduler = chunked(&control, 2, 2);
     let mut request_a = submit(&scheduler, &[1], 8);
     control.wait_for_advance(1);
@@ -641,9 +561,8 @@ fn pending_limits_reject_before_state_admission() {
     let mut active = submit_for(&scheduler, &[1], 4, "active-client").expect("submit");
     control.wait_for_advance(1);
     let mut queued = submit_for(&scheduler, &[2], 1, "queued-client").expect("submit");
-    let rejected = submit_for(&scheduler, &[3], 1, "third-client")
-        .err()
-        .and_then(|e| generation_code(&e));
+    let rejected =
+        submit_for(&scheduler, &[3], 1, "third-client").err().and_then(|e| generation_code(&e));
     assert_eq!(
         rejected,
         Some(GenerationErrorCode::QueueFull),
@@ -680,9 +599,8 @@ fn zero_pending_limits_admit_only_free_sessions() {
     // The second session is free, so the client's next request runs there
     // even though neither limit allows anything to wait.
     let mut second = submit_for(&scheduler, &[2], 1, "client").expect("submit");
-    let rejected = submit_for(&scheduler, &[3], 1, "third-client")
-        .err()
-        .and_then(|e| generation_code(&e));
+    let rejected =
+        submit_for(&scheduler, &[3], 1, "third-client").err().and_then(|e| generation_code(&e));
     assert_eq!(
         rejected,
         Some(GenerationErrorCode::QueueFull),
@@ -720,9 +638,8 @@ fn pending_clients_are_round_robin_and_individually_bounded() {
     let mut a_first = submit_for(&scheduler, &[2], 1, "client-a").expect("submit");
     let mut a_second = submit_for(&scheduler, &[3], 1, "client-a").expect("submit");
     let mut b = submit_for(&scheduler, &[4], 1, "client-b").expect("submit");
-    let rejected = submit_for(&scheduler, &[5], 1, "client-a")
-        .err()
-        .and_then(|e| generation_code(&e));
+    let rejected =
+        submit_for(&scheduler, &[5], 1, "client-a").err().and_then(|e| generation_code(&e));
     assert_eq!(
         rejected,
         Some(GenerationErrorCode::ClientQueueFull),
@@ -810,23 +727,16 @@ fn slow_consumer_output_is_bounded_and_reclaimed() {
                     let _state = condition.wait_while(state, |s| !s.1).expect("callback");
                     true
                 };
-                request
-                    .wait(Some(&mut callback))
-                    .err()
-                    .and_then(|e| generation_code(&e))
+                request.wait(Some(&mut callback)).err().and_then(|e| generation_code(&e))
                     == Some(GenerationErrorCode::OutputBackpressure)
             })
         };
         {
             let (lock, condition) = &*callback_state;
             let state = lock.lock().expect("callback");
-            let (_state, timeout) = condition
-                .wait_timeout_while(state, TEST_TIMEOUT, |s| !s.0)
-                .expect("callback");
-            assert!(
-                !timeout.timed_out(),
-                "slow consumer receives its first output piece"
-            );
+            let (_state, timeout) =
+                condition.wait_timeout_while(state, TEST_TIMEOUT, |s| !s.0).expect("callback");
+            assert!(!timeout.timed_out(), "slow consumer receives its first output piece");
         }
         control.wait_for_invalidations(1);
         {
@@ -836,10 +746,7 @@ fn slow_consumer_output_is_bounded_and_reclaimed() {
         }
         consumer.join().expect("consumer")
     });
-    assert!(
-        backpressure_reported,
-        "bounded output queue fails a persistently slow consumer"
-    );
+    assert!(backpressure_reported, "bounded output queue fails a persistently slow consumer");
     assert_eq!(
         scheduler.buffered_output_bytes(),
         0,
@@ -863,10 +770,7 @@ fn generated_output_limit_applies_without_streaming() {
         &control,
         1,
         0,
-        TextSchedulerPolicy {
-            max_output_bytes_per_request: 4,
-            ..TextSchedulerPolicy::default()
-        },
+        TextSchedulerPolicy { max_output_bytes_per_request: 4, ..TextSchedulerPolicy::default() },
     );
     let failure = submit(&scheduler, &[7], 3).wait(None).expect_err("limit");
     assert_eq!(
@@ -923,10 +827,7 @@ fn mid_generation_admission_and_isolated_trajectories() {
 #[test]
 fn mid_generation_request_joins_next_decode_batch() {
     let control = FakeControl::with_gate(
-        Config {
-            supports_batched_advance: true,
-            ..Config::default()
-        },
+        Config { supports_batched_advance: true, ..Config::default() },
         |g| g.block_advance_label = Some(1),
     );
     let scheduler = scheduler(&control, 2);
@@ -940,14 +841,9 @@ fn mid_generation_request_joins_next_decode_batch() {
         result_a.tokens == expected_tokens(1, 8) && result_b.tokens == expected_tokens(2, 4),
         "dynamic batching preserves both isolated trajectories"
     );
-    let joined = control
-        .advance_batches()
-        .iter()
-        .any(|labels| labels == &[1, 2] || labels == &[2, 1]);
-    assert!(
-        joined,
-        "request B joins request A at a decode boundary after prefill"
-    );
+    let joined =
+        control.advance_batches().iter().any(|labels| labels == &[1, 2] || labels == &[2, 1]);
+    assert!(joined, "request B joins request A at a decode boundary after prefill");
     assert!(
         result_a.physical_execution_width == 2
             && result_b.physical_execution_width == 2
@@ -966,26 +862,11 @@ fn fifo_replacement_admission_with_one_slot() {
     let mut request_b = submit(&scheduler, &[2, 20], 1);
     let mut request_c = submit(&scheduler, &[3, 30], 1);
     control.release_advance();
-    let results = [
-        wait(&mut request_a),
-        wait(&mut request_b),
-        wait(&mut request_c),
-    ];
-    assert!(
-        results.iter().all(|r| !r.cancelled),
-        "all FIFO requests complete"
-    );
-    let order: Vec<Token> = control
-        .events()
-        .iter()
-        .filter(|e| e.kind == EventKind::Prefill)
-        .map(|e| e.label)
-        .collect();
-    assert_eq!(
-        order,
-        vec![1, 2, 3],
-        "replacement admission preserves FIFO order"
-    );
+    let results = [wait(&mut request_a), wait(&mut request_b), wait(&mut request_c)];
+    assert!(results.iter().all(|r| !r.cancelled), "all FIFO requests complete");
+    let order: Vec<Token> =
+        control.events().iter().filter(|e| e.kind == EventKind::Prefill).map(|e| e.label).collect();
+    assert_eq!(order, vec![1, 2, 3], "replacement admission preserves FIFO order");
 }
 
 #[test]
@@ -999,14 +880,8 @@ fn queued_and_prefill_cancellation() {
         let mut queued = submit(&scheduler, &[2, 20], 1);
         queued.cancel();
         control.release_advance();
-        assert!(
-            !wait(&mut active).cancelled,
-            "active request completes normally"
-        );
-        assert!(
-            wait(&mut queued).cancelled,
-            "queued request cancellation is reported"
-        );
+        assert!(!wait(&mut active).cancelled, "active request completes normally");
+        assert!(wait(&mut queued).cancelled, "queued request cancellation is reported");
         let events = control.events();
         assert_eq!(
             event_index(&events, EventKind::Prefill, 2, 0),
@@ -1032,10 +907,7 @@ fn queued_and_prefill_cancellation() {
             !wait(&mut active).cancelled,
             "active decoder survives another request cancellation"
         );
-        assert!(
-            result.cancelled,
-            "active-decode prefill cancellation is reported"
-        );
+        assert!(result.cancelled, "active-decode prefill cancellation is reported");
         let events = control.events();
         assert_eq!(
             event_index(&events, EventKind::Advance, 4, 0),
@@ -1058,14 +930,8 @@ fn decode_cancellation_and_state_reclamation() {
             false
         }))
         .expect("wait");
-    assert!(
-        result.cancelled,
-        "callback cancellation reaches the scheduler"
-    );
-    assert_eq!(
-        delivered, 1,
-        "no token is published after callback cancellation"
-    );
+    assert!(result.cancelled, "callback cancellation reaches the scheduler");
+    assert_eq!(delivered, 1, "no token is published after callback cancellation");
     assert_eq!(
         wait(&mut submit(&scheduler, &[6, 60], 2)).tokens,
         expected_tokens(6, 2),
@@ -1081,9 +947,8 @@ fn decode_cancellation_and_state_reclamation() {
 fn four_resident_requests_make_progress() {
     let control = FakeControl::new(Config::default());
     let scheduler = scheduler(&control, 4);
-    let mut requests: Vec<SchedulerRequest> = (1..=4)
-        .map(|label| submit(&scheduler, &[label, label + 10], 3))
-        .collect();
+    let mut requests: Vec<SchedulerRequest> =
+        (1..=4).map(|label| submit(&scheduler, &[label, label + 10], 3)).collect();
     for (index, request) in requests.iter_mut().enumerate() {
         let result = wait(request);
         assert_eq!(
@@ -1167,10 +1032,8 @@ fn stop_sequences_preserve_executed_state() {
                     ..Config::default()
                 });
                 let scheduler = scheduler(&control, 1);
-                let sampling = SamplingConfig {
-                    logprobs: Some(2),
-                    ..SamplingConfig::with_temperature(0.0)
-                };
+                let sampling =
+                    SamplingConfig { logprobs: Some(2), ..SamplingConfig::with_temperature(0.0) };
                 let mut streamed = Vec::new();
                 let mut logprob_tokens = 0;
                 let result =
@@ -1255,11 +1118,7 @@ fn stop_prefix_flush_and_batch_isolation() {
                     && streamed == result.text
                     && result.stop_sequence.is_empty()
                     && result.finish_reason
-                        == if limit == 4 {
-                            FinishReason::Length
-                        } else {
-                            FinishReason::Stop
-                        },
+                        == if limit == 4 { FinishReason::Length } else { FinishReason::Stop },
                 "unmatched stop prefix is flushed on both EOS and length"
             );
         }
@@ -1321,11 +1180,7 @@ fn limits_follow_the_remaining_context() {
                 );
                 assert_eq!(
                     b.tokens.len(),
-                    if limit == 0 || limit > 253 {
-                        253
-                    } else {
-                        limit
-                    },
+                    if limit == 0 || limit > 253 { 253 } else { limit },
                     "concurrent requests have independent context budgets"
                 );
                 assert_eq!(
@@ -1334,10 +1189,7 @@ fn limits_follow_the_remaining_context() {
                     "exhausted context is reported as length"
                 );
             }
-            let control = FakeControl::new(Config {
-                stop_after: Some(150),
-                ..config
-            });
+            let control = FakeControl::new(Config { stop_after: Some(150), ..config });
             let stopping = self::scheduler(&control, 2);
             let stopped = wait(&mut submit(&stopping, &[3], 0));
             assert!(
@@ -1358,31 +1210,20 @@ fn limits_follow_the_remaining_context() {
 #[test]
 fn progress_logging_is_opt_in_and_bounded() {
     let run = |enabled: bool| {
-        let control = FakeControl::new(Config {
-            prefill_capacity: 2,
-            ..Config::default()
-        });
+        let control = FakeControl::new(Config { prefill_capacity: 2, ..Config::default() });
         let (tokens, log) = gufo_serve::logging::capture_all(|| {
             let scheduler = make_scheduler(
                 &control,
                 1,
                 0,
-                TextSchedulerPolicy {
-                    log_progress: enabled,
-                    ..TextSchedulerPolicy::default()
-                },
+                TextSchedulerPolicy { log_progress: enabled, ..TextSchedulerPolicy::default() },
             );
-            wait(&mut submit(&scheduler, &[7, 70, 71, 72, 73], 55))
-                .tokens
-                .len()
+            wait(&mut submit(&scheduler, &[7, 70, 71, 72, 73], 55)).tokens.len()
         });
         assert_eq!(tokens, 55, "progress logging preserves generated tokens");
         log
     };
-    assert!(
-        !run(false).contains("[progress]"),
-        "progress logging is disabled by default"
-    );
+    assert!(!run(false).contains("[progress]"), "progress logging is disabled by default");
     let log = run(true);
     assert!(
         log.contains("phase=prefill tokens=2/5") && log.contains("phase=prefill tokens=5/5"),
@@ -1396,10 +1237,7 @@ fn progress_logging_is_opt_in_and_bounded() {
 
 #[test]
 fn ignore_eos_is_request_scoped() {
-    let control = FakeControl::new(Config {
-        eos_after: Some(0),
-        ..Config::default()
-    });
+    let control = FakeControl::new(Config { eos_after: Some(0), ..Config::default() });
     let scheduler = scheduler(&control, 1);
     let run = |prompt: Token, stop_at_eos: bool| {
         let mut request = scheduler
@@ -1409,10 +1247,7 @@ fn ignore_eos_is_request_scoped() {
                 &SamplingConfig::default(),
                 None,
                 false,
-                RequestMetadata {
-                    stop_at_eos,
-                    ..RequestMetadata::default()
-                },
+                RequestMetadata { stop_at_eos, ..RequestMetadata::default() },
             )
             .expect("submit");
         wait(&mut request)
@@ -1436,10 +1271,7 @@ fn ignore_eos_is_request_scoped() {
 
 #[test]
 fn empty_token_is_published() {
-    let control = FakeControl::new(Config {
-        output_pieces: vec![""],
-        ..Config::default()
-    });
+    let control = FakeControl::new(Config { output_pieces: vec![""], ..Config::default() });
     let scheduler = scheduler(&control, 1);
     let mut events = 0;
     let result = submit_streaming(&scheduler, &[1], 1)
@@ -1465,10 +1297,7 @@ fn empty_token_is_published() {
 /// bound but not toward the text byte limit (`TestTokenLogprobs`).
 #[test]
 fn token_logprobs() {
-    let logprobs = SamplingConfig {
-        logprobs: Some(2),
-        ..SamplingConfig::default()
-    };
+    let logprobs = SamplingConfig { logprobs: Some(2), ..SamplingConfig::default() };
     let submit_logprobs = |scheduler: &Scheduler, prompt: &[Token], max_tokens, stream| {
         scheduler
             .submit(
@@ -1495,9 +1324,7 @@ fn token_logprobs() {
             let mut observed = Vec::new();
             let result = request
                 .wait(Some(&mut |piece: &TokenPiece<'_>| {
-                    let values = piece
-                        .logprobs
-                        .expect("every selected token carries metadata");
+                    let values = piece.logprobs.expect("every selected token carries metadata");
                     observed.push(values.entries[0].id);
                     true
                 }))
@@ -1506,21 +1333,13 @@ fn token_logprobs() {
                 result.tokens == expected_tokens(1, 3) && observed == expected_tokens(1, 4),
                 "preview and speculative blocks publish each token and EOS exactly once"
             );
-            assert_eq!(
-                result.logprobs.len(),
-                observed.len(),
-                "stream and buffered records agree"
-            );
+            assert_eq!(result.logprobs.len(), observed.len(), "stream and buffered records agree");
             assert!(
                 wait(&mut peer).logprobs.is_empty(),
                 "concurrent disabled requests retain no metadata"
             );
             let resumed = wait(&mut submit_logprobs(&scheduler, &[1, 10, 11], 2, false));
-            assert_eq!(
-                resumed.logprobs.len(),
-                2,
-                "a reused session owns fresh logprob state"
-            );
+            assert_eq!(resumed.logprobs.len(), 2, "a reused session owns fresh logprob state");
             let mut delivered = 0;
             let cancelled = submit_logprobs(&scheduler, &[3, 30, 31], 8, true)
                 .wait(Some(&mut |piece: &TokenPiece<'_>| {
@@ -1559,19 +1378,9 @@ fn token_logprobs() {
             }
         };
         let scheduler = make_scheduler(&control, 1, 0, policy);
-        let sampling = SamplingConfig {
-            logprobs: Some(0),
-            ..SamplingConfig::default()
-        };
+        let sampling = SamplingConfig { logprobs: Some(0), ..SamplingConfig::default() };
         let outcome = scheduler
-            .submit(
-                vec![1, 10],
-                2,
-                &sampling,
-                None,
-                stream,
-                RequestMetadata::default(),
-            )
+            .submit(vec![1, 10], 2, &sampling, None, stream, RequestMetadata::default())
             .expect("submit")
             .wait(None);
         if stream {
@@ -1594,9 +1403,7 @@ fn token_logprobs() {
 fn runner_failure_invalidates_and_does_not_poison_replacement() {
     let control = FakeControl::with_gate(Config::default(), |g| g.throw_advance_label = Some(9));
     let scheduler = scheduler(&control, 1);
-    let failure = submit(&scheduler, &[9, 90], 2)
-        .wait(None)
-        .expect_err("runner failure");
+    let failure = submit(&scheduler, &[9, 90], 2).wait(None).expect_err("runner failure");
     assert_eq!(
         failure.message(),
         "injected scheduler runner failure",
@@ -1652,16 +1459,10 @@ fn first_token_precedes_snapshot_and_preserves_budget() {
                         .tokens
                 })
             };
-            assert!(
-                captured.try_acquire_for(TEST_TIMEOUT),
-                "snapshot capture reached"
-            );
+            assert!(captured.try_acquire_for(TEST_TIMEOUT), "snapshot capture reached");
             let published = first_token.try_acquire_for(Duration::from_secs(1));
             release.release();
-            assert!(
-                published,
-                "first token is delivered while snapshot capture blocks"
-            );
+            assert!(published, "first token is delivered while snapshot capture blocks");
             waiter.join().expect("waiter")
         });
         assert_eq!(
@@ -1679,9 +1480,8 @@ fn first_token_precedes_snapshot_and_preserves_budget() {
             ..Config::default()
         });
         let scheduler = scheduler(&control, 4);
-        let mut requests: Vec<SchedulerRequest> = (1..=4)
-            .map(|label| submit(&scheduler, &[label, 10], limit))
-            .collect();
+        let mut requests: Vec<SchedulerRequest> =
+            (1..=4).map(|label| submit(&scheduler, &[label, 10], limit)).collect();
         for (index, request) in requests.iter_mut().enumerate() {
             assert_eq!(
                 wait(request).tokens,
@@ -1726,30 +1526,16 @@ fn snapshot_does_not_block_other_requests() {
             });
             let independent = receiver.recv_timeout(TEST_TIMEOUT);
             release.release();
-            assert!(
-                started && independent.is_ok(),
-                "one capture must not block other requests"
-            );
-            independent
-                .ok()
-                .and_then(|r| r.ok())
-                .expect("second result")
+            assert!(started && independent.is_ok(), "one capture must not block other requests");
+            independent.ok().and_then(|r| r.ok()).expect("second result")
         });
-        assert_eq!(
-            second_result.tokens,
-            expected_tokens(2, 7),
-            "other request stays independent"
-        );
+        assert_eq!(second_result.tokens, expected_tokens(2, 7), "other request stays independent");
         assert!(
             second_result.max_prefill_chunk_tokens == 2 && second_result.prefill_chunks == 4,
             "prefill stays bounded while an already-published request captures"
         );
         let first_result = wait(&mut first);
-        assert_eq!(
-            first_result.tokens,
-            expected_tokens(1, 7),
-            "captured request resumes exactly"
-        );
+        assert_eq!(first_result.tokens, expected_tokens(1, 7), "captured request resumes exactly");
         let advance_ms = control.first_request_advance_ns.load(Ordering::Relaxed) as f64 / 1e6;
         assert!(
             advance_ms > 0.0 && first_result.decode_ms >= advance_ms,
@@ -1784,12 +1570,8 @@ fn check_restore_beside_decoders(engine: bool, longer_than_round: bool) {
             .count()
     };
     let callback = {
-        let (armed, restoring, decoded, observed) = (
-            armed.clone(),
-            restoring.clone(),
-            decoded.clone(),
-            observed.clone(),
-        );
+        let (armed, restoring, decoded, observed) =
+            (armed.clone(), restoring.clone(), decoded.clone(), observed.clone());
         Arc::new(move || {
             if !armed.load(Ordering::SeqCst) || restoring.swap(true, Ordering::SeqCst) {
                 return;
@@ -1799,12 +1581,8 @@ fn check_restore_beside_decoders(engine: bool, longer_than_round: bool) {
             };
             let before = advances(&control);
             // Inline, no decoder may step: wait long enough to see one.
-            let deadline = Instant::now()
-                + if beside {
-                    TEST_TIMEOUT
-                } else {
-                    Duration::from_millis(100)
-                };
+            let deadline =
+                Instant::now() + if beside { TEST_TIMEOUT } else { Duration::from_millis(100) };
             while Instant::now() < deadline && advances(&control) < before + 3 {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1881,12 +1659,8 @@ fn captured_decoder_resumes_before_more_prefill() {
     let finished = Arc::new(Semaphore::default());
     let captures = Arc::new(AtomicUsize::new(0));
     let callback = {
-        let (entered, release, finished, captures) = (
-            entered.clone(),
-            release.clone(),
-            finished.clone(),
-            captures.clone(),
-        );
+        let (entered, release, finished, captures) =
+            (entered.clone(), release.clone(), finished.clone(), captures.clone());
         Arc::new(move || {
             if captures.fetch_add(1, Ordering::SeqCst) == 0 {
                 entered.release();
@@ -1906,30 +1680,16 @@ fn captured_decoder_resumes_before_more_prefill() {
     );
     let scheduler = chunked(&control, 2, 2);
     let mut first = submit(&scheduler, &[1, 10], 3);
-    assert!(
-        entered.try_acquire_for(TEST_TIMEOUT),
-        "first capture starts"
-    );
+    assert!(entered.try_acquire_for(TEST_TIMEOUT), "first capture starts");
     let mut second = submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25, 26, 27], 1);
     // Finish the capture while the peer's bounded chunk is still running.
     control.wait_for_prefill(2);
     release.release();
-    assert!(
-        finished.try_acquire_for(TEST_TIMEOUT),
-        "first capture finishes"
-    );
+    assert!(finished.try_acquire_for(TEST_TIMEOUT), "first capture finishes");
     std::thread::sleep(Duration::from_millis(50));
     control.release_prefill();
-    assert_eq!(
-        wait(&mut first).tokens,
-        expected_tokens(1, 3),
-        "captured request resumes exactly"
-    );
-    assert_eq!(
-        wait(&mut second).tokens,
-        expected_tokens(2, 1),
-        "peer prefill completes"
-    );
+    assert_eq!(wait(&mut first).tokens, expected_tokens(1, 3), "captured request resumes exactly");
+    assert_eq!(wait(&mut second).tokens, expected_tokens(2, 1), "peer prefill completes");
     let events = control.events();
     assert!(
         event_index(&events, EventKind::Advance, 1, 0)
@@ -1964,12 +1724,8 @@ fn captured_prefill_resumes_before_repeated_peer_prefill() {
         let release_older = Arc::new(Semaphore::default());
         let captures = Arc::new(AtomicUsize::new(0));
         let callback = {
-            let (entered, release, exited, captures) = (
-                entered.clone(),
-                release.clone(),
-                exited.clone(),
-                captures.clone(),
-            );
+            let (entered, release, exited, captures) =
+                (entered.clone(), release.clone(), exited.clone(), captures.clone());
             Arc::new(move || {
                 if captures.fetch_add(1, Ordering::SeqCst) == 0 {
                     entered.release();
@@ -2010,10 +1766,7 @@ fn captured_prefill_resumes_before_repeated_peer_prefill() {
         // prefill.
         let scheduler = scheduler(&control, if older_waiter { 3 } else { 2 });
         let mut first = submit(&scheduler, &[1; 2200], 3);
-        assert!(
-            entered.try_acquire_for(TEST_TIMEOUT),
-            "partial prompt capture starts"
-        );
+        assert!(entered.try_acquire_for(TEST_TIMEOUT), "partial prompt capture starts");
         let mut older = older_waiter.then(|| {
             let request = submit(&scheduler, &[3; 3000], 1);
             assert!(
@@ -2032,10 +1785,7 @@ fn captured_prefill_resumes_before_repeated_peer_prefill() {
         // thread finishes.
         let ready = exited.try_acquire_for(TEST_TIMEOUT);
         control.release_prefill();
-        assert!(
-            ready,
-            "partial prompt capture is ready before the peer returns"
-        );
+        assert!(ready, "partial prompt capture is ready before the peer returns");
         let first_result = wait(&mut first);
         let second_result = wait(&mut second);
         assert!(
@@ -2071,10 +1821,7 @@ fn captured_prefill_resumes_before_repeated_peer_prefill() {
             );
         }
     }
-    println!(
-        "Captured prefill resume cases: {:.1} ms",
-        started.elapsed().as_secs_f64() * 1e3
-    );
+    println!("Captured prefill resume cases: {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
 }
 
 #[test]
@@ -2218,11 +1965,7 @@ fn concurrent_shared_prefixes_prefill_once() {
     let d = wait(&mut diverging);
     let e = wait(&mut unrelated);
     for result in [&a, &b, &d, &e] {
-        assert_eq!(
-            result.tokens,
-            expected_tokens(1, 2),
-            "every output is preserved"
-        );
+        assert_eq!(result.tokens, expected_tokens(1, 2), "every output is preserved");
     }
     assert!(
         a.prefill_tokens == 1300 && a.shared_prefix_wait_ms == 0.0,
@@ -2307,10 +2050,7 @@ fn session_states_follow_admitted_requests() {
         "a decoding request reports its session progress: {states:?}"
     );
     let mut second = submit(&scheduler, &[2, 20, 21], 1);
-    assert!(
-        !scheduler.session_states()[1].processing,
-        "a queued request does not hold a session"
-    );
+    assert!(!scheduler.session_states()[1].processing, "a queued request does not hold a session");
     control.release_advance();
     control.wait_for_prefill(2);
     let states = scheduler.session_states();
@@ -2330,15 +2070,10 @@ fn session_states_follow_admitted_requests() {
         wait(&mut first).tokens.len() == 8 && wait(&mut second).tokens.len() == 1,
         "both requests complete"
     );
-    assert!(
-        all_idle(&scheduler),
-        "completed requests release their sessions"
-    );
+    assert!(all_idle(&scheduler), "completed requests release their sessions");
 
-    let cache_control = FakeControl::new(Config {
-        snapshot_callback: Some(Arc::new(|| {})),
-        ..Config::default()
-    });
+    let cache_control =
+        FakeControl::new(Config { snapshot_callback: Some(Arc::new(|| {})), ..Config::default() });
     let cache_scheduler = scheduler_fixture::scheduler(&cache_control, 2);
     wait(&mut submit(&cache_scheduler, &[1, 10], 1));
     cache_control.gate().block_prefill_label = Some(1);
@@ -2355,19 +2090,13 @@ fn session_states_follow_admitted_requests() {
     );
     continuation.cancel();
     cache_control.release_prefill();
-    assert!(
-        wait(&mut continuation).cancelled,
-        "continuation is cancelled"
-    );
+    assert!(wait(&mut continuation).cancelled, "continuation is cancelled");
     assert!(
         !cache_scheduler.session_states()[0].processing,
         "cancelled requests release their sessions"
     );
 
-    let speculative = FakeControl::new(Config {
-        multi_token_decode: true,
-        ..Config::default()
-    });
+    let speculative = FakeControl::new(Config { multi_token_decode: true, ..Config::default() });
     assert!(
         scheduler_fixture::scheduler(&speculative, 1).session_states()[0].speculative,
         "multi-token decoding is reported as speculative"
@@ -2388,10 +2117,7 @@ fn submit_with_progress(
             &SamplingConfig::default(),
             None,
             stream,
-            RequestMetadata {
-                return_progress,
-                ..RequestMetadata::default()
-            },
+            RequestMetadata { return_progress, ..RequestMetadata::default() },
         )
         .expect("submit")
 }
@@ -2400,11 +2126,8 @@ fn submit_with_progress(
 /// first token.
 #[test]
 fn prompt_progress_precedes_streamed_tokens() {
-    let control = FakeControl::new(Config {
-        prefill_capacity: 2,
-        snapshots: true,
-        ..Config::default()
-    });
+    let control =
+        FakeControl::new(Config { prefill_capacity: 2, snapshots: true, ..Config::default() });
     let scheduler = scheduler(&control, 1);
     let run = |prompt: &[Token], stream: bool, report_progress: bool| {
         let mut progress: Vec<PromptProgress> = Vec::new();
@@ -2419,9 +2142,7 @@ fn prompt_progress_precedes_streamed_tokens() {
                 on_progress: Some(&mut |value: &PromptProgress| {
                     assert_eq!(tokens.get(), 0, "prompt progress precedes generated tokens");
                     assert!(
-                        progress
-                            .last()
-                            .is_none_or(|last| value.processed >= last.processed),
+                        progress.last().is_none_or(|last| value.processed >= last.processed),
                         "prompt progress never moves backwards"
                     );
                     progress.push(*value);
@@ -2435,15 +2156,12 @@ fn prompt_progress_precedes_streamed_tokens() {
 
     let cold = run(&[7, 70, 71, 72, 73], true, true);
     assert!(
-        cold.last()
-            .is_some_and(|last| last.total == 5 && last.cache == 0 && last.processed == 5),
+        cold.last().is_some_and(|last| last.total == 5 && last.cache == 0 && last.processed == 5),
         "cold prompt progress ends with the complete prompt: {cold:?}"
     );
     let cached = run(&[7, 70, 71, 72, 73, 700, 701, 80], true, true);
     assert!(
-        cached
-            .last()
-            .is_some_and(|last| last.total == 8 && last.cache == 7 && last.processed == 8),
+        cached.last().is_some_and(|last| last.total == 8 && last.cache == 7 && last.processed == 8),
         "cached prompt progress counts reused tokens as processed: {cached:?}"
     );
     assert!(
@@ -2458,13 +2176,10 @@ fn prompt_progress_precedes_streamed_tokens() {
 
 #[test]
 fn prompt_progress_cancellation() {
-    let control = FakeControl::with_gate(
-        Config {
-            prefill_capacity: 2,
-            ..Config::default()
-        },
-        |gate| gate.block_prefill_label = Some(1),
-    );
+    let control =
+        FakeControl::with_gate(Config { prefill_capacity: 2, ..Config::default() }, |gate| {
+            gate.block_prefill_label = Some(1)
+        });
     let scheduler = scheduler(&control, 2);
     let mut request = submit_with_progress(&scheduler, &[1, 10, 11, 12], 8, true, true);
     control.wait_for_prefill(1);
@@ -2481,16 +2196,10 @@ fn prompt_progress_cancellation() {
                     ..StreamCallbacks::default()
                 })
                 .expect("wait");
-            assert!(
-                result.cancelled,
-                "progress callback can cancel before the first token"
-            );
+            assert!(result.cancelled, "progress callback can cancel before the first token");
         })
     };
-    assert!(
-        received.try_acquire_for(TEST_TIMEOUT),
-        "initial progress is live"
-    );
+    assert!(received.try_acquire_for(TEST_TIMEOUT), "initial progress is live");
     control.release_prefill();
     consumer.join().expect("consumer");
     let peer = wait(&mut submit(&scheduler, &[2, 20], 2));
@@ -2572,23 +2281,14 @@ fn device_loss_is_sticky_and_reported() {
     cancelled.cancel();
     control.release_advance();
     let failure = failing.wait(None).expect_err("device lost");
-    assert!(
-        is_device_lost(&failure),
-        "a failure on a lost device reports device_lost"
-    );
+    assert!(is_device_lost(&failure), "a failure on a lost device reports device_lost");
     assert!(
         scheduler.device_lost() && control.device_probes.load(Ordering::SeqCst) == 1,
         "the failing work unit probes the device once"
     );
     for (request, message) in [
-        (
-            &mut queued,
-            "queued work fails without touching the lost device",
-        ),
-        (
-            &mut cancelled,
-            "shutdown never resets a cancelled lost-device request",
-        ),
+        (&mut queued, "queued work fails without touching the lost device"),
+        (&mut cancelled, "shutdown never resets a cancelled lost-device request"),
     ] {
         let failure = request.wait(None).expect_err("device lost");
         assert!(is_device_lost(&failure), "{message}");
@@ -2604,14 +2304,8 @@ fn device_loss_is_sticky_and_reported() {
     );
     control.gate().throw_advance_label = None;
     control.device_lost.store(false, Ordering::Relaxed);
-    let refused = scheduler
-        .submit_simple(vec![8, 80], 2, 0.0)
-        .err()
-        .expect("refused");
-    assert!(
-        is_device_lost(&refused),
-        "submissions after device loss fail before admission"
-    );
+    let refused = scheduler.submit_simple(vec![8, 80], 2, 0.0).err().expect("refused");
+    assert!(is_device_lost(&refused), "submissions after device loss fail before admission");
     assert_eq!(
         control.device_probes.load(Ordering::SeqCst),
         1,
@@ -2640,26 +2334,16 @@ fn scheduler_panic_fails_every_request() {
     let mut queued = submit(&scheduler, &[8, 80], 2);
     assert_eq!(scheduler.fatal_failure(), None);
     control.release_advance();
-    for (request, message) in [
-        (&mut failing, "the panicking request fails"),
-        (&mut queued, "queued work fails with it"),
-    ] {
+    for (request, message) in
+        [(&mut failing, "the panicking request fails"), (&mut queued, "queued work fails with it")]
+    {
         let failure = request.wait(None).expect_err("scheduler failed");
         assert!(is_scheduler_failed(&failure), "{message}: {failure:?}");
     }
-    assert_eq!(
-        scheduler.fatal_failure(),
-        Some(GenerationErrorCode::SchedulerFailed)
-    );
+    assert_eq!(scheduler.fatal_failure(), Some(GenerationErrorCode::SchedulerFailed));
     control.gate().panic_advance_label = None;
-    let refused = scheduler
-        .submit_simple(vec![7, 70], 2, 0.0)
-        .err()
-        .expect("refused");
-    assert!(
-        is_scheduler_failed(&refused),
-        "submissions after the panic fail before admission"
-    );
+    let refused = scheduler.submit_simple(vec![7, 70], 2, 0.0).err().expect("refused");
+    assert!(is_scheduler_failed(&refused), "submissions after the panic fail before admission");
     assert!(
         control.events().iter().all(|event| event.label == 9),
         "no other request ran model work"
@@ -2716,16 +2400,10 @@ fn failures_probe_the_device_only_when_unclassified() {
         &control,
         1,
         0,
-        TextSchedulerPolicy {
-            max_output_bytes_per_request: 4,
-            ..TextSchedulerPolicy::default()
-        },
+        TextSchedulerPolicy { max_output_bytes_per_request: 4, ..TextSchedulerPolicy::default() },
     );
     let limited = submit(&scheduler, &[7], 3).wait(None).expect_err("limit");
-    assert_eq!(
-        limited.generation_code(),
-        Some(GenerationErrorCode::OutputLimit)
-    );
+    assert_eq!(limited.generation_code(), Some(GenerationErrorCode::OutputLimit));
     assert!(
         control.device_probes.load(Ordering::SeqCst) == 0 && !scheduler.device_lost(),
         "a scheduler-classified failure never probes the device"
@@ -2733,9 +2411,7 @@ fn failures_probe_the_device_only_when_unclassified() {
 
     let control = FakeControl::with_gate(Config::default(), |g| g.throw_advance_label = Some(9));
     let scheduler = scheduler_fixture::scheduler(&control, 1);
-    let failure = submit(&scheduler, &[9, 90], 2)
-        .wait(None)
-        .expect_err("failure");
+    let failure = submit(&scheduler, &[9, 90], 2).wait(None).expect_err("failure");
     assert_eq!(failure.message(), "injected scheduler runner failure");
     assert!(
         control.device_probes.load(Ordering::SeqCst) == 1 && !scheduler.device_lost(),
@@ -2743,11 +2419,7 @@ fn failures_probe_the_device_only_when_unclassified() {
     );
     control.gate().throw_advance_label = None;
     wait(&mut submit(&scheduler, &[8, 80], 2));
-    assert_eq!(
-        control.device_probes.load(Ordering::SeqCst),
-        1,
-        "successful work never probes"
-    );
+    assert_eq!(control.device_probes.load(Ordering::SeqCst), 1, "successful work never probes");
 }
 
 /// An idle scheduler polls the device without waiting, never during
@@ -2756,10 +2428,8 @@ fn failures_probe_the_device_only_when_unclassified() {
 /// gate.
 fn wait_for_control(control: &FakeControl, predicate: impl Fn() -> bool, message: &str) {
     let gate = control.gate();
-    let (_gate, timeout) = control
-        .condition
-        .wait_timeout_while(gate, TEST_TIMEOUT, |_| !predicate())
-        .expect("gate");
+    let (_gate, timeout) =
+        control.condition.wait_timeout_while(gate, TEST_TIMEOUT, |_| !predicate()).expect("gate");
     assert!(!timeout.timed_out(), "{message}");
 }
 
@@ -2792,11 +2462,7 @@ fn idle_notifies_runner_while_idle() {
     std::thread::sleep(Duration::from_millis(40));
     assert_eq!(calls(), during, "running work is not idle");
     control.release_prefill();
-    assert_eq!(
-        wait(&mut request).tokens,
-        expected_tokens(1, 2),
-        "the request completes normally"
-    );
+    assert_eq!(wait(&mut request).tokens, expected_tokens(1, 2), "the request completes normally");
     wait_for_control(
         &control,
         || calls() >= during + 2,
@@ -2822,11 +2488,7 @@ fn idle_notifies_runner_while_idle() {
         || slow.idle_calls.load(Ordering::Relaxed) >= 3,
         "idle calls repeat at their own interval",
     );
-    assert_eq!(
-        slow.device_probes.load(Ordering::Relaxed),
-        0,
-        "idle calls do not probe the device"
-    );
+    assert_eq!(slow.device_probes.load(Ordering::Relaxed), 0, "idle calls do not probe the device");
 }
 
 /// A host short of its reserve (Gufo #932) refuses new work with a
@@ -2865,10 +2527,7 @@ fn host_shortfall_refuses_admission() {
     );
     // 1 GiB available: 3 GiB short.
     available.store(GIB, Ordering::SeqCst);
-    let refused = scheduler
-        .submit_simple(vec![3, 30], 2, 0.0)
-        .err()
-        .expect("refused");
+    let refused = scheduler.submit_simple(vec![3, 30], 2, 0.0).err().expect("refused");
     let code = refused.generation_code().expect("generation error");
     assert!(
         code == GenerationErrorCode::InsufficientMemory
@@ -2918,10 +2577,7 @@ fn idle_device_probe() {
                 control.device_probes.load(Ordering::Relaxed) < 2
             })
             .expect("gate");
-        assert!(
-            !timeout.timed_out(),
-            "an idle scheduler polls without generation or HTTP traffic"
-        );
+        assert!(!timeout.timed_out(), "an idle scheduler polls without generation or HTTP traffic");
     }
     assert!(!scheduler.device_lost(), "a pending probe is inconclusive");
     control.gate().block_prefill_label = Some(1);
@@ -2945,10 +2601,7 @@ fn idle_device_probe() {
     while !scheduler.device_lost() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(
-        scheduler.device_lost(),
-        "idle probe loss is fatal and sticky"
-    );
+    assert!(scheduler.device_lost(), "idle probe loss is fatal and sticky");
 }
 
 /// A stream reports its start at admission, before its prefill completes,
@@ -3009,10 +2662,7 @@ fn stream_start_precedes_prefill() {
         );
         control.release_prefill();
         let (cancelled, tokens, starts) = consumer.join().expect("consumer");
-        assert!(
-            !cancelled && tokens > 0 && starts == 1,
-            "an admitted stream starts exactly once"
-        );
+        assert!(!cancelled && tokens > 0 && starts == 1, "an admitted stream starts exactly once");
     }
     {
         // A stream waiting behind another request starts after the bound.
@@ -3039,10 +2689,7 @@ fn stream_start_precedes_prefill() {
                 (result.expect("wait").cancelled, starts.get())
             })
         };
-        assert!(
-            started.try_acquire_for(TEST_TIMEOUT),
-            "a queued stream starts after its bound"
-        );
+        assert!(started.try_acquire_for(TEST_TIMEOUT), "a queued stream starts after its bound");
         control.release_advance();
         let (cancelled, starts) = consumer.join().expect("consumer");
         assert!(
@@ -3072,10 +2719,7 @@ fn stream_start_precedes_prefill() {
             })
             .expect("wait")
             .cancelled;
-        assert!(
-            cancelled && !started.get(),
-            "a request cancelled while queued never starts"
-        );
+        assert!(cancelled && !started.get(), "a request cancelled while queued never starts");
         let mut start = || {
             started.set(true);
             true
@@ -3086,10 +2730,7 @@ fn stream_start_precedes_prefill() {
                 ..StreamCallbacks::default()
             })
             .expect("wait");
-        assert!(
-            !buffered.cancelled && !started.get(),
-            "buffered requests never start"
-        );
+        assert!(!buffered.cancelled && !started.get(), "buffered requests never start");
     }
 }
 
@@ -3184,11 +2825,7 @@ fn completed_streams_outlive_their_scheduler() {
 // Layer-split prompt passes (#1039).
 
 fn profile(pass_tokens: usize, max_layer_groups: usize, width: usize) -> TextSchedulingProfile {
-    TextSchedulingProfile {
-        pass_tokens,
-        max_layer_groups,
-        max_yield_decode_width: width,
-    }
+    TextSchedulingProfile { pass_tokens, max_layer_groups, max_yield_decode_width: width }
 }
 
 /// The decoder advances inside each of `prompt`'s yields.
@@ -3215,10 +2852,8 @@ fn advances_per_yield(events: &[Event], prompt: Token) -> Vec<Vec<Token>> {
 #[test]
 fn runner_without_profile_is_rejected() {
     let refused = |scheduling: TextSchedulingProfile| {
-        let control = FakeControl::new(Config {
-            scheduling: Some(scheduling),
-            ..Config::default()
-        });
+        let control =
+            FakeControl::new(Config { scheduling: Some(scheduling), ..Config::default() });
         try_make_scheduler(&control, 2, 0, TextSchedulerPolicy::default())
             .err()
             .filter(|e| e.kind() == ErrorKind::InvalidArgument)
@@ -3240,10 +2875,7 @@ fn runner_without_profile_is_rejected() {
 #[test]
 fn layered_prefill_decodes_between_groups() {
     let control = FakeControl::with_gate(
-        Config {
-            scheduling: Some(profile(4, 3, 1)),
-            ..Config::default()
-        },
+        Config { scheduling: Some(profile(4, 3, 1)), ..Config::default() },
         |g| g.block_advance_label = Some(1),
     );
     let scheduler = chunked(&control, 2, 1);
@@ -3258,25 +2890,16 @@ fn layered_prefill_decodes_between_groups() {
         "layered prefill preserves both trajectories"
     );
     let events = control.events();
-    let passes: Vec<_> = events
-        .iter()
-        .filter(|e| e.kind == EventKind::Prefill && e.label == 2)
-        .collect();
-    assert!(
-        passes.iter().all(|e| e.count <= 4),
-        "a profiled pass keeps the profile's width"
-    );
+    let passes: Vec<_> =
+        events.iter().filter(|e| e.kind == EventKind::Prefill && e.label == 2).collect();
+    assert!(passes.iter().all(|e| e.count <= 4), "a profiled pass keeps the profile's width");
     assert_eq!(passes.len(), 2, "a profiled prompt takes full-width passes");
     // Uncalibrated, each pass is split into the most groups: two yields,
     // each advancing the decoder once.
     let rounds = advances_per_yield(&events, 2);
     assert_eq!(rounds.len(), 4, "each pass yields between its layer groups");
     for round in &rounds {
-        assert_eq!(
-            round,
-            &[1],
-            "each yield runs one decode round for the other request"
-        );
+        assert_eq!(round, &[1], "each yield runs one decode round for the other request");
     }
     assert!(
         result_b.max_prefill_layer_groups == 3
@@ -3294,10 +2917,7 @@ fn layered_prefill_decodes_between_groups() {
 #[test]
 fn one_pass_prompt_prefills_before_longer_peer() {
     let control = FakeControl::with_gate(
-        Config {
-            scheduling: Some(profile(4, 3, 1)),
-            ..Config::default()
-        },
+        Config { scheduling: Some(profile(4, 3, 1)), ..Config::default() },
         |g| g.block_advance_label = Some(1),
     );
     let scheduler = chunked(&control, 3, 2);
@@ -3360,10 +2980,8 @@ fn layered_prefill_alone_runs_unsplit() {
     // passes of the profile's width, so an arrival waits for one. Neither
     // yields.
     for capacity in [1, 2] {
-        let control = FakeControl::new(Config {
-            scheduling: Some(profile(4, 3, 1)),
-            ..Config::default()
-        });
+        let control =
+            FakeControl::new(Config { scheduling: Some(profile(4, 3, 1)), ..Config::default() });
         let scheduler = chunked(&control, capacity, 2);
         let result = wait(&mut submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2));
         assert!(
@@ -3383,10 +3001,7 @@ fn layered_prefill_alone_runs_unsplit() {
 #[test]
 fn decoder_finishes_inside_yield() {
     let control = FakeControl::with_gate(
-        Config {
-            scheduling: Some(profile(8, 4, 1)),
-            ..Config::default()
-        },
+        Config { scheduling: Some(profile(8, 4, 1)), ..Config::default() },
         |g| g.block_advance_label = Some(1),
     );
     let scheduler = chunked(&control, 2, 2);
@@ -3407,10 +3022,7 @@ fn decoder_finishes_inside_yield() {
         rounds.len() == 3 && rounds[0] == [1] && rounds[1].is_empty() && rounds[2].is_empty(),
         "yields after the last decoder finished decode nothing: {rounds:?}"
     );
-    assert_eq!(
-        result_b.prefill_yield_rounds, 1,
-        "only rounds that decoded are counted"
-    );
+    assert_eq!(result_b.prefill_yield_rounds, 1, "only rounds that decoded are counted");
 }
 
 #[test]
@@ -3484,10 +3096,7 @@ fn whole_prompt_runner_ignores_layer_groups() {
 #[test]
 fn prompt_cancelled_inside_yield() {
     let control = FakeControl::with_gate(
-        Config {
-            scheduling: Some(profile(4, 3, 1)),
-            ..Config::default()
-        },
+        Config { scheduling: Some(profile(4, 3, 1)), ..Config::default() },
         |g| {
             g.block_advance_label = Some(1);
             g.block_yield_label = Some(2);
@@ -3503,10 +3112,7 @@ fn prompt_cancelled_inside_yield() {
     prompt.cancel();
     control.release_yield();
     let result = wait(&mut prompt);
-    assert!(
-        result.cancelled,
-        "a prompt cancelled between its layer groups ends"
-    );
+    assert!(result.cancelled, "a prompt cancelled between its layer groups ends");
     assert_eq!(
         wait(&mut decoder).tokens,
         expected_tokens(1, 30),
@@ -3528,12 +3134,8 @@ fn finished_capture_rejoins_yields() {
     let captures = Arc::new(AtomicUsize::new(0));
     // The second capture (B's prompt) is held until the test releases it.
     let callback = {
-        let (entered, release, finished, captures) = (
-            entered.clone(),
-            release.clone(),
-            finished.clone(),
-            captures.clone(),
-        );
+        let (entered, release, finished, captures) =
+            (entered.clone(), release.clone(), finished.clone(), captures.clone());
         Arc::new(move || {
             if captures.fetch_add(1, Ordering::SeqCst) == 1 {
                 entered.release();
@@ -3565,10 +3167,7 @@ fn finished_capture_rejoins_yields() {
     assert!(entered.try_acquire_for(TEST_TIMEOUT), "B's capture starts");
     control.wait_for_prefill(3);
     release.release();
-    assert!(
-        finished.try_acquire_for(TEST_TIMEOUT),
-        "B's capture finishes"
-    );
+    assert!(finished.try_acquire_for(TEST_TIMEOUT), "B's capture finishes");
     std::thread::sleep(Duration::from_millis(50));
     control.release_prefill();
     assert!(
@@ -3582,11 +3181,7 @@ fn finished_capture_rejoins_yields() {
     assert_eq!(rounds.len(), 2, "C's pass yields twice");
     for mut round in rounds {
         round.sort_unstable();
-        assert_eq!(
-            round,
-            [1, 2],
-            "a decoder whose capture finished mid-pass rejoins the yields"
-        );
+        assert_eq!(round, [1, 2], "a decoder whose capture finished mid-pass rejoins the yields");
     }
 }
 
@@ -3616,11 +3211,8 @@ fn gpu_share_pauses_between_layer_groups() {
         let result = wait(&mut submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2));
         assert_eq!(result.tokens, expected_tokens(2, 2));
         let events = control.events();
-        let passes: Vec<usize> = events
-            .iter()
-            .filter(|e| e.kind == EventKind::Prefill)
-            .map(|e| e.count)
-            .collect();
+        let passes: Vec<usize> =
+            events.iter().filter(|e| e.kind == EventKind::Prefill).map(|e| e.count).collect();
         let yields = events.iter().filter(|e| e.kind == EventKind::Yield).count();
         if profiled {
             // Uncalibrated: ceil(3 * 7 / 8) = 3 groups for the whole prompt
@@ -3639,10 +3231,7 @@ fn gpu_share_pauses_between_layer_groups() {
                 "an unsplit profile's prompt takes bounded chunks under a grant: {passes:?}"
             );
         }
-        assert!(
-            share.yielded() > Duration::ZERO,
-            "the server paused for the grant"
-        );
+        assert!(share.yielded() > Duration::ZERO, "the server paused for the grant");
     }
 }
 
@@ -3655,11 +3244,7 @@ fn gpu_share_pauses_between_layer_groups() {
 fn retry_during_cancelled_stream_aligns_to_its_frontier() {
     for capacity in [1, 2] {
         let control = FakeControl::with_gate(
-            Config {
-                snapshots: true,
-                incremental_text_is_exact: true,
-                ..Config::default()
-            },
+            Config { snapshots: true, incremental_text_is_exact: true, ..Config::default() },
             |g| g.block_advance_label = Some(1),
         );
         let scheduler = scheduler(&control, capacity);
@@ -3702,8 +3287,7 @@ fn retry_during_cancelled_stream_aligns_to_its_frontier() {
 /// process's.
 fn shared_state_serial() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn labeled_prompt(label: Token, tokens: usize) -> Vec<Token> {
@@ -3759,15 +3343,9 @@ fn shared_state_waits_in_order() {
         prefill(12) > advance(10).min(advance(11)),
         "the third long prompt waits until an earlier one ends"
     );
-    assert!(
-        prefill(13) > prefill(12),
-        "a short prompt does not pass the waiting long one"
-    );
+    assert!(prefill(13) > prefill(12), "a short prompt does not pass the waiting long one");
     let after = scheduler.shared_state_snapshot().expect("shared state");
-    assert!(
-        after.waits >= 2 && after.preemptions == 0,
-        "waits are counted"
-    );
+    assert!(after.waits >= 2 && after.preemptions == 0, "waits are counted");
     drop(scheduler);
     control.accounts.lock().expect("accounts").clear();
     let ledger = gufo_mem::StateLedger::process();
@@ -3814,10 +3392,7 @@ fn shared_state_pauses_then_preempts() {
         !first.cancelled && first.tokens.len() == 32768 - 1000,
         "the older request decodes to the end of the context"
     );
-    let preempted = younger
-        .wait(None)
-        .err()
-        .and_then(|error| error.generation_code());
+    let preempted = younger.wait(None).err().and_then(|error| error.generation_code());
     assert!(
         preempted.is_some_and(|code| code == GenerationErrorCode::MemoryPressure
             && code.http_status() == 503

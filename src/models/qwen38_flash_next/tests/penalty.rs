@@ -72,9 +72,7 @@ fn check_penalty_argmax(vocab: u32) {
             let capacity = (triples.len() / 3).max(1);
             triples.resize(3 * capacity, 0);
             let mut device_logits = stream.alloc::<f32>(logits.len()).unwrap();
-            stream
-                .upload(&logits, device_logits.as_mut_slice())
-                .unwrap();
+            stream.upload(&logits, device_logits.as_mut_slice()).unwrap();
             let mut penalties = stream.alloc::<u32>(triples.len()).unwrap();
             stream.upload(&triples, penalties.as_mut_slice()).unwrap();
             // Row r ends at offsets[r + 1]; the ends past the last row repeat it.
@@ -118,14 +116,9 @@ fn check_penalty_argmax(vocab: u32) {
                 );
             }
             let mut retained = vec![0f32; logits.len()];
-            stream
-                .download(device_logits.as_slice(), &mut retained)
-                .unwrap();
+            stream.download(device_logits.as_slice(), &mut retained).unwrap();
             assert!(
-                retained
-                    .iter()
-                    .zip(&logits)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                retained.iter().zip(&logits).all(|(a, b)| a.to_bits() == b.to_bits()),
                 "penalty selection modified frontier logits"
             );
         }

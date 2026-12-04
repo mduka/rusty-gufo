@@ -37,11 +37,7 @@ const DEVICE_RESERVE_BYTES: u64 = 1 << 30;
 const STAGING_BYTES: usize = 64 << 20;
 
 fn block_rows(sliding: bool) -> u32 {
-    if sliding {
-        SLIDING_BLOCK_ROWS
-    } else {
-        GLOBAL_BLOCK_ROWS
-    }
+    if sliding { SLIDING_BLOCK_ROWS } else { GLOBAL_BLOCK_ROWS }
 }
 
 /// First position whose KV a later token may attend in `layer`
@@ -65,11 +61,7 @@ struct Shape {
 }
 
 fn shape_of(c: &Config, n: u32) -> Shape {
-    let live = if n < c.sliding_window {
-        0
-    } else {
-        n - (c.sliding_window - 1)
-    };
+    let live = if n < c.sliding_window { 0 } else { n - (c.sliding_window - 1) };
     let sliding_first = live.div_ceil(SLIDING_BLOCK_ROWS);
     Shape {
         n,
@@ -90,20 +82,12 @@ struct Layout {
 }
 
 fn layout_of(c: &Config, key_widths: &[u32]) -> Layout {
-    let mut layout = Layout {
-        k_at: Vec::new(),
-        v_at: Vec::new(),
-        global_bytes: 0,
-        sliding_bytes: 0,
-    };
+    let mut layout =
+        Layout { k_at: Vec::new(), v_at: Vec::new(), global_bytes: 0, sliding_bytes: 0 };
     for l in 0..c.num_layers {
         let sliding = c.is_sliding(l);
         let rows = u64::from(block_rows(sliding));
-        let bytes = if sliding {
-            &mut layout.sliding_bytes
-        } else {
-            &mut layout.global_bytes
-        };
+        let bytes = if sliding { &mut layout.sliding_bytes } else { &mut layout.global_bytes };
         layout.k_at.push(*bytes);
         *bytes += rows * u64::from(key_widths[l as usize]) * 2;
         layout.v_at.push(*bytes);
@@ -143,11 +127,7 @@ fn visit_body(
         let blocked_begin = if sliding { s.sliding_first * rows } else { 0 };
         let blocked_end = if sliding { s.sliding_end } else { s.global } * rows;
         for values in [false, true] {
-            let row = u64::from(if values {
-                c.kv_dim(l)
-            } else {
-                key_widths[l as usize]
-            }) * 2;
+            let row = u64::from(if values { c.kv_dim(l) } else { key_widths[l as usize] }) * 2;
             let mut p = if sliding { s.live } else { 0 };
             while p < s.n {
                 let mut run = BodyRun {
@@ -164,11 +144,8 @@ fn visit_body(
                     let block = p / rows;
                     run.block = Some(block);
                     end = (block + 1) * rows;
-                    let base = if values {
-                        layout.v_at[l as usize]
-                    } else {
-                        layout.k_at[l as usize]
-                    };
+                    let base =
+                        if values { layout.v_at[l as usize] } else { layout.k_at[l as usize] };
                     run.offset = base + u64::from(p - block * rows) * row;
                 } else if p < blocked_begin {
                     end = blocked_begin.min(s.n);
@@ -205,17 +182,11 @@ pub(crate) struct HeldBlock {
 
 impl HeldBlock {
     fn of(block: &Block) -> Self {
-        Self {
-            region: Arc::downgrade(&block.region),
-            offset: block.offset,
-        }
+        Self { region: Arc::downgrade(&block.region), offset: block.offset }
     }
 
     fn get(&self) -> Option<Block> {
-        self.region.upgrade().map(|region| Block {
-            region,
-            offset: self.offset,
-        })
+        self.region.upgrade().map(|region| Block { region, offset: self.offset })
     }
 
     fn expired(&self) -> bool {
@@ -452,28 +423,19 @@ impl Session {
             (blocks, missing)
         };
         let (global, global_missing) = gather(&held.global, 0, shape.global);
-        let (sliding, sliding_missing) = gather(
-            &held.sliding,
-            shape.sliding_first,
-            shape.sliding_end - shape.sliding_first,
-        );
+        let (sliding, sliding_missing) =
+            gather(&held.sliding, shape.sliding_first, shape.sliding_end - shape.sliding_first);
         let hidden_bytes = u64::from(c.hidden_size) * 4;
         let rest_bytes = visit_body(c, &key_widths, &layout, &shape, ring, |_| Ok(()))?;
         let stream = exec.stream();
         let mut rest = allocate(stream, (rest_bytes + hidden_bytes) as usize)?;
         let mut global_region = if global_missing != 0 {
-            Some(allocate(
-                stream,
-                global_missing * layout.global_bytes as usize,
-            )?)
+            Some(allocate(stream, global_missing * layout.global_bytes as usize)?)
         } else {
             None
         };
         let mut sliding_region = if sliding_missing != 0 {
-            Some(allocate(
-                stream,
-                sliding_missing * layout.sliding_bytes as usize,
-            )?)
+            Some(allocate(stream, sliding_missing * layout.sliding_bytes as usize)?)
         } else {
             None
         };
@@ -511,11 +473,7 @@ impl Session {
             } else {
                 &self.cache.k[r.layer as usize]
             };
-            let slot = if sliding_layer {
-                r.first % ring
-            } else {
-                r.first
-            };
+            let slot = if sliding_layer { r.first % ring } else { r.first };
             let from = slot as usize * r.row_bytes as usize;
             let source = cache_buffer
                 .as_slice()
@@ -525,9 +483,7 @@ impl Session {
             let at = match r.block {
                 None => {
                     let to = r.offset as usize;
-                    stream
-                        .copy(source, rest.slice_mut(to..to + bytes))
-                        .map_err(hip)?;
+                    stream.copy(source, rest.slice_mut(to..to + bytes)).map_err(hip)?;
                     At::Rest(to)
                 }
                 Some(block) if sliding_layer => {
@@ -536,9 +492,7 @@ impl Session {
                         Some(k) => {
                             let to = k * layout.sliding_bytes as usize + r.offset as usize;
                             let region = sliding_region.as_mut().ok_or("snapshot region")?;
-                            stream
-                                .copy(source, region.slice_mut(to..to + bytes))
-                                .map_err(hip)?;
+                            stream.copy(source, region.slice_mut(to..to + bytes)).map_err(hip)?;
                             At::FreshSliding(to)
                         }
                         None => {
@@ -556,9 +510,7 @@ impl Session {
                         Some(k) => {
                             let to = k * layout.global_bytes as usize + r.offset as usize;
                             let region = global_region.as_mut().ok_or("snapshot region")?;
-                            stream
-                                .copy(source, region.slice_mut(to..to + bytes))
-                                .map_err(hip)?;
+                            stream.copy(source, region.slice_mut(to..to + bytes)).map_err(hip)?;
                             At::FreshGlobal(to)
                         }
                         None => {
@@ -586,22 +538,17 @@ impl Session {
             )
             .map_err(hip)?;
         // Freezing waits for the copies.
-        let rest = Arc::new(
-            rest.freeze(stream)
-                .map_err(|e| format!("snapshot copy failed: {e}"))?,
-        );
+        let rest = Arc::new(rest.freeze(stream).map_err(|e| format!("snapshot copy failed: {e}"))?);
         let global_region = match global_region {
-            Some(r) => Some(Arc::new(
-                r.freeze(stream)
-                    .map_err(|e| format!("snapshot copy failed: {e}"))?,
-            )),
+            Some(r) => {
+                Some(Arc::new(r.freeze(stream).map_err(|e| format!("snapshot copy failed: {e}"))?))
+            }
             None => None,
         };
         let sliding_region = match sliding_region {
-            Some(r) => Some(Arc::new(
-                r.freeze(stream)
-                    .map_err(|e| format!("snapshot copy failed: {e}"))?,
-            )),
+            Some(r) => {
+                Some(Arc::new(r.freeze(stream).map_err(|e| format!("snapshot copy failed: {e}"))?))
+            }
             None => None,
         };
         drop(exec);
@@ -624,12 +571,7 @@ impl Session {
                 .collect()
         };
         let global = complete(global, &fresh_global, &global_region, layout.global_bytes)?;
-        let sliding = complete(
-            sliding,
-            &fresh_sliding,
-            &sliding_region,
-            layout.sliding_bytes,
-        )?;
+        let sliding = complete(sliding, &fresh_sliding, &sliding_region, layout.sliding_bytes)?;
         let mut body: Vec<Piece> = Vec::new();
         let mut body_bytes = 0u64;
         let mut add_piece = |region: &Arc<DeviceTensor<u8>>, offset: usize, bytes: usize| {
@@ -639,11 +581,7 @@ impl Session {
             {
                 last.bytes += bytes;
             } else {
-                body.push(Piece {
-                    region: Arc::clone(region),
-                    offset,
-                    bytes,
-                });
+                body.push(Piece { region: Arc::clone(region), offset, bytes });
             }
             body_bytes += bytes as u64;
         };
@@ -665,8 +603,7 @@ impl Session {
             held.global.resize(new_global, HeldBlock::default());
         }
         if held.sliding.len() < shape.sliding_end as usize {
-            held.sliding
-                .resize(shape.sliding_end as usize, HeldBlock::default());
+            held.sliding.resize(shape.sliding_end as usize, HeldBlock::default());
         }
         for (i, block) in global.iter().enumerate() {
             held.global[i] = HeldBlock::of(block);
@@ -721,9 +658,7 @@ impl Session {
             self.reset();
             return Err("snapshot size does not match its header".into());
         }
-        self.tokens = (0..n as usize)
-            .map(|i| word(HEADER_BYTES + i * 4) as i32)
-            .collect();
+        self.tokens = (0..n as usize).map(|i| word(HEADER_BYTES + i * 4) as i32).collect();
         self.images = vec![ImageSpan::default(); image_count];
         if total != self.snapshot_bytes() {
             self.reset();
@@ -745,11 +680,7 @@ impl Session {
                 return Err("snapshot image placement is invalid".into());
             }
             previous_end = offset as usize + rows as usize;
-            self.images[i] = ImageSpan {
-                offset,
-                rows,
-                identity,
-            };
+            self.images[i] = ImageSpan { offset, rows, identity };
         }
         Ok(images_at + 4 + image_count * IMAGE_RECORD_BYTES)
     }
@@ -773,13 +704,8 @@ impl Session {
             self.reset();
             return Err(e);
         }
-        self.logits = snapshot
-            .tail
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect();
+        self.logits =
+            snapshot.tail.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
         self.logits_on_device = false;
         self.valid = true;
         Ok(())
@@ -799,13 +725,9 @@ impl Session {
         let holds = |i: u32, sliding: bool| -> bool {
             if sliding {
                 let local = (i - shape.sliding_first) as usize;
-                held.sliding
-                    .get(i as usize)
-                    .is_some_and(|h| h.holds(&snapshot.sliding[local]))
+                held.sliding.get(i as usize).is_some_and(|h| h.holds(&snapshot.sliding[local]))
             } else {
-                held.global
-                    .get(i as usize)
-                    .is_some_and(|h| h.holds(&snapshot.global[i as usize]))
+                held.global.get(i as usize).is_some_and(|h| h.holds(&snapshot.global[i as usize]))
             }
         };
         let cache = &mut self.cache;
@@ -838,9 +760,7 @@ impl Session {
                 .cast::<u8>()
                 .ok_or("snapshot cache alignment")?
                 .range(to..to + bytes);
-            stream
-                .copy(region.slice(from..from + bytes), destination)
-                .map_err(hip)
+            stream.copy(region.slice(from..from + bytes), destination).map_err(hip)
         })?;
         let hidden = c.hidden_size as usize * 4;
         let at = rest_bytes as usize;
@@ -855,9 +775,7 @@ impl Session {
                     .range(0..hidden),
             )
             .map_err(hip)?;
-        stream
-            .synchronize()
-            .map_err(|e| format!("snapshot restore failed: {e}"))?;
+        stream.synchronize().map_err(|e| format!("snapshot restore failed: {e}"))?;
         held.global = snapshot.global.iter().map(HeldBlock::of).collect();
         held.sliding = vec![HeldBlock::default(); shape.sliding_end as usize];
         for (i, block) in snapshot.sliding.iter().enumerate() {
@@ -901,25 +819,14 @@ impl Session {
             let first = first_live_row(c, l, n);
             let sliding = c.is_sliding(l);
             for values in [false, true] {
-                let width = if values {
-                    c.kv_dim(l)
-                } else {
-                    key_widths[l as usize]
-                };
+                let width = if values { c.kv_dim(l) } else { key_widths[l as usize] };
                 let row = width as usize * 2;
-                let buffer = if values {
-                    &mut cache.v[l as usize]
-                } else {
-                    &mut cache.k[l as usize]
-                };
+                let buffer =
+                    if values { &mut cache.v[l as usize] } else { &mut cache.k[l as usize] };
                 let mut p = first;
                 while p < n {
                     let slot = if sliding { p % ring } else { p };
-                    let run = if sliding {
-                        (n - p).min(ring - slot)
-                    } else {
-                        n - p
-                    };
+                    let run = if sliding { (n - p).min(ring - slot) } else { n - p };
                     let bytes = run as usize * row;
                     let to = slot as usize * row;
                     let destination = buffer
@@ -947,8 +854,6 @@ impl Session {
                     .range(0..hidden),
             )
             .map_err(|e| format!("snapshot restore failed: {e}"))?;
-        stream
-            .synchronize()
-            .map_err(|e| format!("snapshot restore failed: {e}"))
+        stream.synchronize().map_err(|e| format!("snapshot restore failed: {e}"))
     }
 }

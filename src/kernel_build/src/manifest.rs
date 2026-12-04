@@ -317,10 +317,7 @@ impl Manifest {
                 && !s.starts_with(|c: char| c.is_ascii_digit())
         };
         if !ident(&self.library.name) {
-            return Err(format!(
-                "library name `{}` is not an identifier",
-                self.library.name
-            ));
+            return Err(format!("library name `{}` is not an identifier", self.library.name));
         }
         let mut launchers = BTreeSet::new();
         for launcher in &self.launchers {
@@ -372,9 +369,7 @@ fn reserved_name(name: &str) -> Option<&'static str> {
         "type", "unsafe", "use", "where", "while", "gen",
     ];
     let valid = name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
     if !valid {
         Some("names are lowercase snake-case identifiers")
     } else if PREFIXES.iter().any(|p| name.starts_with(p))
@@ -412,11 +407,7 @@ impl Launcher {
                 self.name
             ));
         }
-        self.probes
-            .iter()
-            .enumerate()
-            .map(|(index, table)| self.probe(index, table))
-            .collect()
+        self.probes.iter().enumerate().map(|(index, table)| self.probe(index, table)).collect()
     }
 
     fn probe(&self, index: usize, table: &toml::Table) -> Result<Probe, String> {
@@ -437,39 +428,29 @@ impl Launcher {
                 fills.insert(p.name.clone(), fill);
                 continue;
             }
-            if let Some(p) = self
-                .params
-                .iter()
-                .find(|p| p.name == *key && p.kind == Kind::Quant)
-            {
+            if let Some(p) = self.params.iter().find(|p| p.name == *key && p.kind == Kind::Quant) {
                 let format = value
                     .as_str()
                     .filter(|name| gufo_formats::GgmlType::from_name(name).is_some())
                     .ok_or(format!("{at}: `{key}` must name a GGML format"))?;
                 if !p.formats.iter().any(|f| f == format) {
-                    return Err(format!(
-                        "{at}: `{key}` uses a format the launcher does not list"
-                    ));
+                    return Err(format!("{at}: `{key}` uses a format the launcher does not list"));
                 }
                 literals.insert(p.name.clone(), format.to_string());
                 continue;
             }
             if key == "with" {
-                let names = value
-                    .as_array()
-                    .ok_or(format!("{at}: `with` must list buffer names"))?;
+                let names =
+                    value.as_array().ok_or(format!("{at}: `with` must list buffer names"))?;
                 for name in names {
-                    let name = name
-                        .as_str()
-                        .ok_or(format!("{at}: `with` must list buffer names"))?;
+                    let name =
+                        name.as_str().ok_or(format!("{at}: `with` must list buffer names"))?;
                     if !self.params.iter().any(|p| {
                         p.name == name
                             && p.optional
                             && !matches!(p.kind, Kind::Table | Kind::CopyRuns)
                     }) {
-                        return Err(format!(
-                            "{at}: `{name}` in `with` is not an optional buffer"
-                        ));
+                        return Err(format!("{at}: `{name}` in `with` is not an optional buffer"));
                     }
                     with.insert(name.to_string());
                 }
@@ -516,11 +497,7 @@ impl Launcher {
                 .and_then(|c| usize::try_from(c).ok())
                 .ok_or(format!("{at}: missing list count `{count}`"))?;
             elements = vec![integers.clone(); count];
-            for p in self
-                .params
-                .iter()
-                .filter(|p| p.kind == Kind::Scalar && p.list.is_some())
-            {
+            for p in self.params.iter().filter(|p| p.kind == Kind::Scalar && p.list.is_some()) {
                 let values: Vec<u64> = match table.get(&p.name) {
                     Some(toml::Value::Integer(v)) => {
                         vec![u64::try_from(*v).unwrap_or(u64::MAX); count]
@@ -528,9 +505,7 @@ impl Launcher {
                     Some(toml::Value::Array(values)) => values
                         .iter()
                         .map(|v| {
-                            v.as_integer()
-                                .and_then(|v| u64::try_from(v).ok())
-                                .unwrap_or(u64::MAX)
+                            v.as_integer().and_then(|v| u64::try_from(v).ok()).unwrap_or(u64::MAX)
                         })
                         .collect(),
                     _ => return Err(format!("{at}: missing list scalar `{}`", p.name)),
@@ -540,10 +515,7 @@ impl Launcher {
                     Scalar::U32 => u64::from(u32::MAX),
                     Scalar::Usize => u64::MAX - 1,
                     _ => {
-                        return Err(format!(
-                            "{at}: list scalar `{}` must be u32 or usize",
-                            p.name
-                        ));
+                        return Err(format!("{at}: list scalar `{}` must be u32 or usize", p.name));
                     }
                 };
                 if values.len() != count || values.iter().any(|&v| v > limit) {
@@ -561,27 +533,17 @@ impl Launcher {
                 }
             }
         }
-        for p in self
-            .params
-            .iter()
-            .filter(|p| matches!(p.kind, Kind::Scalar | Kind::Quant))
-        {
+        for p in self.params.iter().filter(|p| matches!(p.kind, Kind::Scalar | Kind::Quant)) {
             if !literals.contains_key(&p.name) {
-                let what = if p.kind == Kind::Quant {
-                    "format of"
-                } else {
-                    "scalar"
-                };
+                let what = if p.kind == Kind::Quant { "format of" } else { "scalar" };
                 return Err(format!("{at}: missing {what} `{}`", p.name));
             }
         }
         let list_scalars = self.list_scalars();
         for requirement in &self.requires {
             let relation = Relation::parse(requirement).map_err(|e| format!("{at}: {e}"))?;
-            let per_element = relation
-                .idents()
-                .iter()
-                .any(|name| list_scalars.contains(name.as_str()));
+            let per_element =
+                relation.idents().iter().any(|name| list_scalars.contains(name.as_str()));
             let satisfied = if per_element {
                 elements.iter().all(|e| relation.eval(e) == Some(true))
             } else {
@@ -591,11 +553,7 @@ impl Launcher {
                 return Err(format!("{at}: violates `{requirement}`"));
             }
         }
-        for p in self
-            .params
-            .iter()
-            .filter(|p| matches!(p.kind, Kind::Indices | Kind::IndicesOut))
-        {
+        for p in self.params.iter().filter(|p| matches!(p.kind, Kind::Indices | Kind::IndicesOut)) {
             let below = p.below.as_deref().unwrap_or_default();
             if Expr::parse(below).ok().and_then(|e| e.eval(&integers)) < Some(1) {
                 return Err(format!("{at}: `below` of `{}` must be at least 1", p.name));
@@ -610,25 +568,15 @@ impl Launcher {
             if let Some(other) = &p.same_format
                 && literals.get(&p.name) != literals.get(other)
             {
-                return Err(format!(
-                    "{at}: `{}` must use the format of `{other}`",
-                    p.name
-                ));
+                return Err(format!("{at}: `{}` must use the format of `{other}`", p.name));
             }
         }
-        Ok(Probe {
-            literals,
-            with,
-            fills,
-        })
+        Ok(Probe { literals, with, fills })
     }
 
     fn validate(&self) -> Result<(), String> {
-        let scalars: BTreeMap<&str, Scalar> = self
-            .params
-            .iter()
-            .filter_map(|p| p.scalar.map(|s| (p.name.as_str(), s)))
-            .collect();
+        let scalars: BTreeMap<&str, Scalar> =
+            self.params.iter().filter_map(|p| p.scalar.map(|s| (p.name.as_str(), s))).collect();
         let integer_names = |at: &str, what: &str, names: Vec<String>| -> Result<(), String> {
             for name in names {
                 match scalars.get(name.as_str()) {
@@ -642,27 +590,16 @@ impl Launcher {
             Ok(())
         };
         let list_scalars = self.list_scalars();
-        let counts: BTreeSet<&str> = self
-            .params
-            .iter()
-            .filter_map(|p| p.list.as_deref())
-            .collect();
+        let counts: BTreeSet<&str> = self.params.iter().filter_map(|p| p.list.as_deref()).collect();
         if counts.len() > 1 {
-            return Err(format!(
-                "launcher `{}`: all lists share one count",
-                self.name
-            ));
+            return Err(format!("launcher `{}`: all lists share one count", self.name));
         }
         // Expressions of whole buffers cannot use per-element scalars.
         let whole = |at: &str, what: &str, expr: &Expr| -> Result<(), String> {
-            match expr
-                .idents()
-                .into_iter()
-                .find(|name| list_scalars.contains(name.as_str()))
-            {
-                Some(name) => Err(format!(
-                    "{at}: {what} uses the list scalar `{name}` outside a list"
-                )),
+            match expr.idents().into_iter().find(|name| list_scalars.contains(name.as_str())) {
+                Some(name) => {
+                    Err(format!("{at}: {what} uses the list scalar `{name}` outside a list"))
+                }
                 None => Ok(()),
             }
         };
@@ -679,9 +616,7 @@ impl Launcher {
                 if !matches!(p.kind, Kind::In | Kind::Inout | Kind::Out | Kind::Scalar)
                     || p.contract_only
                 {
-                    return Err(format!(
-                        "{at}: only buffers and passed scalars can be lists"
-                    ));
+                    return Err(format!("{at}: only buffers and passed scalars can be lists"));
                 }
                 match self.params.iter().find(|q| q.name == *count) {
                     Some(q)
@@ -739,14 +674,9 @@ impl Launcher {
                     }
                 }
                 Kind::Indices | Kind::IndicesOut => {
-                    let (None, Some(len), None, Some(below), false, false) = (
-                        p.elem,
-                        &p.len,
-                        p.scalar,
-                        &p.below,
-                        p.optional,
-                        p.contract_only,
-                    ) else {
+                    let (None, Some(len), None, Some(below), false, false) =
+                        (p.elem, &p.len, p.scalar, &p.below, p.optional, p.contract_only)
+                    else {
                         return Err(format!(
                             "{at}: indices take `len` and `below` (always u32, never optional)"
                         ));
@@ -832,14 +762,8 @@ impl Launcher {
                     }
                 }
                 Kind::Format => {
-                    let of =
-                        p.of.as_deref()
-                            .ok_or(format!("{at}: a format names `of`"))?;
-                    if !self
-                        .params
-                        .iter()
-                        .any(|q| q.name == of && q.kind == Kind::Quant)
-                    {
+                    let of = p.of.as_deref().ok_or(format!("{at}: a format names `of`"))?;
+                    if !self.params.iter().any(|q| q.name == of && q.kind == Kind::Quant) {
                         return Err(format!("{at}: `{of}` is not a quant parameter"));
                     }
                 }
@@ -887,9 +811,7 @@ impl Launcher {
                     }
                 }
                 Kind::Alias => {
-                    let of =
-                        p.of.as_deref()
-                            .ok_or(format!("{at}: an alias names `of`"))?;
+                    let of = p.of.as_deref().ok_or(format!("{at}: an alias names `of`"))?;
                     let target = self.params.iter().find(|q| q.name == of);
                     let (Some(target), Some(_)) = (target, p.elem) else {
                         return Err(format!(
@@ -941,21 +863,9 @@ mod tests {
     /// A fixture with one probe that sets every declared scalar.
     fn manifest(params: &str) -> Result<Manifest, String> {
         let mut values = Vec::new();
-        for part in params
-            .split('{')
-            .skip(1)
-            .filter(|p| p.contains(r#"kind = "scalar""#))
-        {
-            let name = part
-                .split(r#"name = ""#)
-                .nth(1)
-                .and_then(|r| r.split('"').next())
-                .unwrap();
-            let value = if part.contains(r#"type = "f32""#) {
-                "1.0"
-            } else {
-                "1"
-            };
+        for part in params.split('{').skip(1).filter(|p| p.contains(r#"kind = "scalar""#)) {
+            let name = part.split(r#"name = ""#).nth(1).and_then(|r| r.split('"').next()).unwrap();
+            let value = if part.contains(r#"type = "f32""#) { "1.0" } else { "1" };
             let entry = format!("{name} = {value}");
             if !values.contains(&entry) {
                 values.push(entry);
@@ -995,12 +905,7 @@ mod tests {
     #[test]
     fn rejects_unknown_float_and_duplicate_names() {
         let unknown = manifest(r#"{ name = "x", kind = "in", elem = "f32", len = "cnt" }"#);
-        assert!(
-            unknown
-                .err()
-                .unwrap()
-                .contains("`cnt` in len is not a scalar param")
-        );
+        assert!(unknown.err().unwrap().contains("`cnt` in len is not a scalar param"));
         let float = manifest(
             r#"{ name = "x", kind = "in", elem = "f32", len = "eps" },
                { name = "eps", kind = "scalar", type = "f32" }"#,
@@ -1033,10 +938,7 @@ mod tests {
             ))
             .err()
             .unwrap();
-            assert!(
-                error.contains("reserved for the code-object anchors"),
-                "{error}"
-            );
+            assert!(error.contains("reserved for the code-object anchors"), "{error}");
         }
     }
 
@@ -1069,10 +971,9 @@ mod tests {
         parse("indices_out", r#", derived_from = "x", tag = "n""#).unwrap();
         // Indices the launch reads cannot come from its own output, and an
         // output derived from an output is no source of a third.
-        for (groups, ids_from) in [
-            ("indices", ""),
-            ("indices_out", r#", derived_from = "groups", tag = "n""#),
-        ] {
+        for (groups, ids_from) in
+            [("indices", ""), ("indices_out", r#", derived_from = "groups", tag = "n""#)]
+        {
             let error = parse(groups, ids_from).err().unwrap();
             assert!(error.contains("`derived_from` must name"), "{error}");
         }
@@ -1092,11 +993,9 @@ mod tests {
         assert_eq!(probe.literals["eps"], "1e-6_f32");
         assert!(probe.with.contains("cache"));
         assert!(probe.fills.is_empty());
-        let m = manifest_with_probes(
-            PROBED,
-            r#"{ n = 7, eps = 1e-6, slot = 15, with = ["slot"] }"#,
-        )
-        .unwrap();
+        let m =
+            manifest_with_probes(PROBED, r#"{ n = 7, eps = 1e-6, slot = 15, with = ["slot"] }"#)
+                .unwrap();
         assert_eq!(m.launchers[0].probes().unwrap()[0].fills["slot"], 15);
         // An in/out word the kernel reads as an index takes a fill too.
         let m = manifest_with_probes(
@@ -1139,38 +1038,18 @@ mod tests {
         let optional = manifest(
             r#"{ name = "x", kind = "out", elem = "bytes", len = "8", optional = true, host_visible = true }"#,
         );
-        assert!(
-            optional
-                .err()
-                .unwrap()
-                .contains("`host_visible` takes a single buffer")
-        );
+        assert!(optional.err().unwrap().contains("`host_visible` takes a single buffer"));
         let scalar =
             manifest(r#"{ name = "n", kind = "scalar", type = "u32", host_visible = true }"#);
-        assert!(
-            scalar
-                .err()
-                .unwrap()
-                .contains("`host_visible` takes a single buffer")
-        );
+        assert!(scalar.err().unwrap().contains("`host_visible` takes a single buffer"));
     }
 
     #[test]
     fn rejects_malformed_parameters() {
         let scalar_len = manifest(r#"{ name = "n", kind = "scalar", type = "usize", len = "1" }"#);
-        assert!(
-            scalar_len
-                .err()
-                .unwrap()
-                .contains("a scalar takes `type` only")
-        );
+        assert!(scalar_len.err().unwrap().contains("a scalar takes `type` only"));
         let no_len = manifest(r#"{ name = "x", kind = "out", elem = "f32" }"#);
-        assert!(
-            no_len
-                .err()
-                .unwrap()
-                .contains("a buffer takes `elem` and `len`")
-        );
+        assert!(no_len.err().unwrap().contains("a buffer takes `elem` and `len`"));
         let stream = manifest(r#"{ name = "stream", kind = "scalar", type = "usize" }"#);
         assert!(stream.err().unwrap().contains("only the `stream` kind"));
         let unknown_key =
@@ -1189,10 +1068,7 @@ mod tests {
             TABLE.replace(r#", cpp_type = "const R*""#, ""),
             TABLE.replace(r#"elem = "i32", "#, ""),
         ] {
-            assert!(
-                manifest(&bad).err().unwrap().contains("a table takes"),
-                "{bad}"
-            );
+            assert!(manifest(&bad).err().unwrap().contains("a table takes"), "{bad}");
         }
         // Probes pass no table.
         let with = manifest_with_probes(TABLE, r#"{ with = ["rope"] }"#);

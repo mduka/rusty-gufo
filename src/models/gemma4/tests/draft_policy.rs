@@ -15,10 +15,7 @@ use gufo_gemma4::proposal_sampler::without_top_p;
 use gufo_gemma4::sibling_verification::verify_with_sibling;
 
 fn candidates(spread: f32) -> MtpCandidateLogits {
-    let mut c = MtpCandidateLogits {
-        size: 64,
-        ..MtpCandidateLogits::default()
-    };
+    let mut c = MtpCandidateLogits { size: 64, ..MtpCandidateLogits::default() };
     for i in 0..c.size {
         c.ids[i] = i as TokenId;
         c.logits[i] = if i == 0 { spread } else { 0.0 };
@@ -29,25 +26,12 @@ fn candidates(spread: f32) -> MtpCandidateLogits {
 #[test]
 fn names() {
     assert_eq!(DraftPolicy::parse("").unwrap(), DraftPolicy::Calibrated);
-    for policy in [
-        DraftPolicy::Calibrated,
-        DraftPolicy::Confidence,
-        DraftPolicy::Fixed,
-    ] {
+    for policy in [DraftPolicy::Calibrated, DraftPolicy::Confidence, DraftPolicy::Fixed] {
         assert_eq!(DraftPolicy::parse(policy.name()).unwrap(), policy);
     }
-    assert!(
-        DraftPolicy::parse("adaptive").is_err(),
-        "unknown policy accepted"
-    );
-    assert_eq!(
-        DraftCalibrationScope::parse("").unwrap(),
-        DraftCalibrationScope::Shared
-    );
-    assert_eq!(
-        DraftCalibrationScope::parse("request").unwrap(),
-        DraftCalibrationScope::Request
-    );
+    assert!(DraftPolicy::parse("adaptive").is_err(), "unknown policy accepted");
+    assert_eq!(DraftCalibrationScope::parse("").unwrap(), DraftCalibrationScope::Shared);
+    assert_eq!(DraftCalibrationScope::parse("request").unwrap(), DraftCalibrationScope::Request);
 }
 
 #[test]
@@ -66,56 +50,29 @@ fn signal() {
 #[test]
 fn calibration() {
     let mut calibration = DraftCalibration::default();
-    assert!(
-        (calibration.estimate(0.95) - 0.9375).abs() < 1e-6,
-        "prior is not the bin midpoint"
-    );
+    assert!((calibration.estimate(0.95) - 0.9375).abs() < 1e-6, "prior is not the bin midpoint");
     for i in 0..1000 {
         calibration.observe(0.95, i % 4 != 0); // 75% accepted
     }
     let learned = calibration.estimate(0.9);
-    assert!(
-        (learned - 0.75).abs() < 0.01,
-        "calibration did not learn: {learned}"
-    );
-    assert!(
-        (calibration.estimate(0.3) - 0.3125).abs() < 1e-6,
-        "another bin moved"
-    );
+    assert!((learned - 0.75).abs() < 0.01, "calibration did not learn: {learned}");
+    assert!((calibration.estimate(0.3) - 0.3125).abs() < 1e-6, "another bin moved");
     calibration.reset();
-    assert!(
-        (calibration.estimate(0.95) - 0.9375).abs() < 1e-6,
-        "reset kept observations"
-    );
+    assert!((calibration.estimate(0.95) - 0.9375).abs() < 1e-6, "reset kept observations");
 }
 
 #[test]
 fn costs() {
     let shallow = draft_costs_at(0, false);
-    assert!(
-        shallow.verify[1] == 99.5 && shallow.verify[8] == 103.9,
-        "d0 verification costs"
-    );
-    assert!(
-        (shallow.draft[7] - 7.0 * 1.93).abs() < 1e-4,
-        "d0 draft steps"
-    );
+    assert!(shallow.verify[1] == 99.5 && shallow.verify[8] == 103.9, "d0 verification costs");
+    assert!((shallow.draft[7] - 7.0 * 1.93).abs() < 1e-4, "d0 draft steps");
     let mid = draft_costs_at(2048, false);
-    assert!(
-        (mid.verify[3] - 0.5 * (100.6 + 106.3)).abs() < 1e-3,
-        "interpolation between depths"
-    );
+    assert!((mid.verify[3] - 0.5 * (100.6 + 106.3)).abs() < 1e-3, "interpolation between depths");
     let deep = draft_costs_at(131_072, false);
     let measured = draft_costs_at(65_536, false);
     for r in 1..deep.verify.len() {
-        assert!(
-            deep.verify[r] > measured.verify[r],
-            "extrapolation past 64K"
-        );
-        assert!(
-            deep.verify[r] >= deep.verify[r - 1],
-            "rows are not monotone"
-        );
+        assert!(deep.verify[r] > measured.verify[r], "extrapolation past 64K");
+        assert!(deep.verify[r] >= deep.verify[r - 1], "rows are not monotone");
     }
     // The 26B-A4B's own table: cheaper cycles whose rows cost relatively more.
     let moe = draft_costs_at(0, true);
@@ -157,16 +114,10 @@ fn chain() {
     {
         let mut chain = CalibratedChain::new(&hopeless, &costs, 1, 7, DraftBatch::default());
         assert!(chain.include(0.5), "the first draft was not verified");
-        assert!(
-            !chain.last_decision().compared,
-            "the minimum compared costs"
-        );
+        assert!(!chain.last_decision().compared, "the minimum compared costs");
         assert!(!chain.include(0.5), "a hopeless chain continued");
         let stop = chain.last_decision();
-        assert!(
-            stop.compared && stop.gain < stop.cost,
-            "the stop decision was not reported"
-        );
+        assert!(stop.compared && stop.gain < stop.cost, "the stop decision was not reported");
     }
     {
         let mut chain = CalibratedChain::new(&hopeless, &costs, 3, 7, DraftBatch::default());
@@ -195,10 +146,7 @@ fn chain() {
         let mut again = CalibratedChain::new(&prior, &deep, 1, 7, DraftBatch::default());
         assert!(again.include(0.95), "first draft");
         assert!(!again.include(0.05), "draft below the cost threshold kept");
-        assert!(
-            chain.include(0.15),
-            "draft above the cost threshold dropped"
-        );
+        assert!(chain.include(0.15), "draft above the cost threshold dropped");
     }
 }
 
@@ -220,21 +168,14 @@ fn batch() {
     // Every signal accepted three times in five.
     let likely = accepted_with(|i| i % 5 < 3);
     let mut alone = CalibratedChain::new(&likely, &costs, 1, 7, DraftBatch::default());
-    assert!(
-        alone.include(0.9) && alone.include(0.9),
-        "a likely chain stopped alone"
-    );
+    assert!(alone.include(0.9) && alone.include(0.9), "a likely chain stopped alone");
     assert!(
         (alone.expected() - (1.0 + 0.6 + 0.36)).abs() < 1e-2
             && (alone.draft_ms() - costs.draft[2]).abs() < 1e-5,
         "chain expectation and drafter time"
     );
     // Beside three sessions (a C4 batch) the second draft no longer pays.
-    let three = DraftBatch {
-        rows: 3,
-        expected: 3.0,
-        ..DraftBatch::default()
-    };
+    let three = DraftBatch { rows: 3, expected: 3.0, ..DraftBatch::default() };
     let mut batched = CalibratedChain::new(&likely, &costs, 1, 7, three);
     assert!(batched.include(0.9), "a likely first draft was dropped");
     assert!(!batched.include(0.9), "a batched chain ignored its peers");
@@ -242,32 +183,17 @@ fn batch() {
     let doubtful = accepted_with(|i| i % 10 == 0);
     let mut lone = CalibratedChain::new(&doubtful, &costs, 1, 7, DraftBatch::default());
     assert!(lone.include(0.9), "a lone cycle skipped its first draft");
-    let seven = DraftBatch {
-        rows: 7,
-        expected: 7.0,
-        ..DraftBatch::default()
-    };
+    let seven = DraftBatch { rows: 7, expected: 7.0, ..DraftBatch::default() };
     let mut crowded = CalibratedChain::new(&doubtful, &costs, 1, 7, seven);
-    assert!(
-        !crowded.include(0.9),
-        "a doubtful batched draft was verified"
-    );
+    assert!(!crowded.include(0.9), "a doubtful batched draft was verified");
     // Beside ten rows even a certain draft cannot pay for its row; beside one
     // it can, and a lone cycle always drafts.
-    let ten = DraftBatch {
-        rows: 10,
-        expected: 10.0,
-        ..DraftBatch::default()
-    };
+    let ten = DraftBatch { rows: 10, expected: 10.0, ..DraftBatch::default() };
     assert!(
         !CalibratedChain::new(&doubtful, &costs, 1, 1, ten).first_draft_can_pay(),
         "an unpayable draft would run the drafter"
     );
-    let one = DraftBatch {
-        rows: 1,
-        expected: 1.0,
-        ..DraftBatch::default()
-    };
+    let one = DraftBatch { rows: 1, expected: 1.0, ..DraftBatch::default() };
     assert!(
         CalibratedChain::new(&doubtful, &costs, 1, 7, one).first_draft_can_pay()
             && lone.first_draft_can_pay(),
@@ -286,37 +212,18 @@ fn siblings() {
     let expected = chain.expected();
     // Rows: pending and two drafts. The first sibling's gain is
     // reach 1 x rejection 0.4 x hit 0.5.
-    assert!(
-        chain.include_sibling(0, 3, 0.5),
-        "a paying sibling was dropped"
-    );
-    assert!(
-        (chain.expected() - (expected + 0.2)).abs() < 1e-3,
-        "sibling expectation"
-    );
+    assert!(chain.include_sibling(0, 3, 0.5), "a paying sibling was dropped");
+    assert!((chain.expected() - (expected + 0.2)).abs() < 1e-3, "sibling expectation");
     // A sibling that is never accepted, or past the chain, does not pay.
-    assert!(
-        !chain.include_sibling(1, 4, 0.0),
-        "a hopeless sibling was kept"
-    );
-    assert!(
-        !chain.include_sibling(2, 4, 1.0),
-        "a sibling beyond the chain"
-    );
+    assert!(!chain.include_sibling(1, 4, 0.0), "a hopeless sibling was kept");
+    assert!(!chain.include_sibling(2, 4, 1.0), "a sibling beyond the chain");
     // Beside three sessions on the expert model a doubtful sibling's row
     // costs more than it adds.
     let moe = draft_costs_at(0, true);
-    let three = DraftBatch {
-        rows: 3,
-        expected: 3.0,
-        ..DraftBatch::default()
-    };
+    let three = DraftBatch { rows: 3, expected: 3.0, ..DraftBatch::default() };
     let mut crowded = CalibratedChain::new(&likely, &moe, 1, 7, three);
     assert!(crowded.include(0.9), "first draft");
-    assert!(
-        !crowded.include_sibling(0, 2, 0.05),
-        "a doubtful batched sibling was verified"
-    );
+    assert!(!crowded.include_sibling(0, 2, 0.05), "a doubtful batched sibling was verified");
 }
 
 /// Sampled verification with a sibling (recursive rejection sampling) keeps
@@ -326,10 +233,7 @@ fn siblings() {
 #[test]
 fn sibling_frequencies() {
     let logits = [0.3f32, -0.2, 1.1, 0.7, -1.0, 0.9];
-    let mut c = MtpCandidateLogits {
-        size: 5,
-        ..MtpCandidateLogits::default()
-    };
+    let mut c = MtpCandidateLogits { size: 5, ..MtpCandidateLogits::default() };
     c.ids[..5].copy_from_slice(&[3, 1, 5, 2, 0]);
     c.logits[..5].copy_from_slice(&[1.2, 0.1, 0.8, 0.9, -0.7]);
     const TRIALS: u32 = 120_000;
@@ -344,11 +248,8 @@ fn sibling_frequencies() {
         let mut sampler = SamplerState::new(config, &[]).unwrap();
         let p = sampler.distribution(&logits).unwrap();
         for unfiltered in [false, true] {
-            let proposals = if unfiltered {
-                without_top_p(&sampler).unwrap()
-            } else {
-                sampler.clone()
-            };
+            let proposals =
+                if unfiltered { without_top_p(&sampler).unwrap() } else { sampler.clone() };
             let mut counts = [0u32; 6];
             let mut sibling_rng = 7u64;
             let mut siblings = 0;
@@ -357,9 +258,7 @@ fn sibling_frequencies() {
                 let q = sample_mtp_proposal(&c, &proposals, &mut draft_rng).unwrap();
                 let rest = 1.0 - f64::from(q.probability);
                 if rest <= 0.0 {
-                    let token = verify_mtp_proposal(&logits, &q, &mut sampler)
-                        .unwrap()
-                        .token;
+                    let token = verify_mtp_proposal(&logits, &q, &mut sampler).unwrap().token;
                     counts[token as usize] += 1;
                     continue;
                 }
@@ -377,9 +276,7 @@ fn sibling_frequencies() {
                     }
                 }
                 siblings += 1;
-                let token = verify_with_sibling(&p, &q, sibling, &mut sampler)
-                    .unwrap()
-                    .token;
+                let token = verify_with_sibling(&p, &q, sibling, &mut sampler).unwrap().token;
                 counts[token as usize] += 1;
             }
             assert!(siblings > TRIALS / 4, "too few sibling cycles to check");

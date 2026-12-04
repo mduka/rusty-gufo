@@ -19,155 +19,66 @@ struct SamplingCase {
 }
 
 fn config(temperature: f32) -> SamplingConfig {
-    SamplingConfig {
-        temperature,
-        ..SamplingConfig::default()
-    }
+    SamplingConfig { temperature, ..SamplingConfig::default() }
 }
 
 /// `QwenSamplingCases()`.
 fn qwen_sampling_cases() -> Vec<SamplingCase> {
     let d = SamplingConfig::default();
     let mut cases = vec![
-        SamplingCase {
-            name: "greedy",
-            config: d.clone(),
-        },
-        SamplingCase {
-            name: "temperature-cold",
-            config: config(0.05),
-        },
-        SamplingCase {
-            name: "temperature",
-            config: config(1.0),
-        },
-        SamplingCase {
-            name: "temperature-hot",
-            config: config(2.0),
-        },
-        SamplingCase {
-            name: "top-k-one",
-            config: SamplingConfig {
-                top_k: 1,
-                ..config(0.8)
-            },
-        },
-        SamplingCase {
-            name: "top-k",
-            config: SamplingConfig {
-                top_k: 3,
-                ..config(0.8)
-            },
-        },
-        SamplingCase {
-            name: "top-p",
-            config: SamplingConfig {
-                top_p: 0.7,
-                ..config(0.8)
-            },
-        },
-        SamplingCase {
-            name: "top-p-zero",
-            config: SamplingConfig {
-                top_p: 0.0,
-                ..config(0.8)
-            },
-        },
+        SamplingCase { name: "greedy", config: d.clone() },
+        SamplingCase { name: "temperature-cold", config: config(0.05) },
+        SamplingCase { name: "temperature", config: config(1.0) },
+        SamplingCase { name: "temperature-hot", config: config(2.0) },
+        SamplingCase { name: "top-k-one", config: SamplingConfig { top_k: 1, ..config(0.8) } },
+        SamplingCase { name: "top-k", config: SamplingConfig { top_k: 3, ..config(0.8) } },
+        SamplingCase { name: "top-p", config: SamplingConfig { top_p: 0.7, ..config(0.8) } },
+        SamplingCase { name: "top-p-zero", config: SamplingConfig { top_p: 0.0, ..config(0.8) } },
         SamplingCase {
             name: "top-p-zero-floor",
-            config: SamplingConfig {
-                top_p: 0.0,
-                min_keep: 3,
-                ..config(0.8)
-            },
+            config: SamplingConfig { top_p: 0.0, min_keep: 3, ..config(0.8) },
         },
-        SamplingCase {
-            name: "min-p",
-            config: SamplingConfig {
-                min_p: 0.3,
-                ..config(0.8)
-            },
-        },
-        SamplingCase {
-            name: "min-p-one",
-            config: SamplingConfig {
-                min_p: 1.0,
-                ..config(0.8)
-            },
-        },
+        SamplingCase { name: "min-p", config: SamplingConfig { min_p: 0.3, ..config(0.8) } },
+        SamplingCase { name: "min-p-one", config: SamplingConfig { min_p: 1.0, ..config(0.8) } },
         SamplingCase {
             name: "top-k-floor",
-            config: SamplingConfig {
-                top_k: 1,
-                min_keep: 3,
-                ..config(0.8)
-            },
+            config: SamplingConfig { top_k: 1, min_keep: 3, ..config(0.8) },
         },
         SamplingCase {
             name: "top-p-floor",
-            config: SamplingConfig {
-                top_p: 0.01,
-                min_keep: 3,
-                ..config(0.8)
-            },
+            config: SamplingConfig { top_p: 0.01, min_keep: 3, ..config(0.8) },
         },
         SamplingCase {
             name: "min-p-floor",
-            config: SamplingConfig {
-                min_p: 1.0,
-                min_keep: 3,
-                ..config(0.8)
-            },
+            config: SamplingConfig { min_p: 1.0, min_keep: 3, ..config(0.8) },
         },
         SamplingCase {
             name: "repeat-penalty",
-            config: SamplingConfig {
-                repeat_penalty: 1.5,
-                ..config(0.8)
-            },
+            config: SamplingConfig { repeat_penalty: 1.5, ..config(0.8) },
         },
         SamplingCase {
             name: "repeat-reward",
-            config: SamplingConfig {
-                repeat_penalty: 0.7,
-                ..config(0.8)
-            },
+            config: SamplingConfig { repeat_penalty: 0.7, ..config(0.8) },
         },
         SamplingCase {
             name: "frequency-penalty",
-            config: SamplingConfig {
-                frequency_penalty: 0.4,
-                ..config(0.8)
-            },
+            config: SamplingConfig { frequency_penalty: 0.4, ..config(0.8) },
         },
         SamplingCase {
             name: "frequency-reward",
-            config: SamplingConfig {
-                frequency_penalty: -0.4,
-                ..config(0.8)
-            },
+            config: SamplingConfig { frequency_penalty: -0.4, ..config(0.8) },
         },
         SamplingCase {
             name: "presence-penalty",
-            config: SamplingConfig {
-                presence_penalty: 0.4,
-                ..config(0.8)
-            },
+            config: SamplingConfig { presence_penalty: 0.4, ..config(0.8) },
         },
         SamplingCase {
             name: "presence-reward",
-            config: SamplingConfig {
-                presence_penalty: -0.4,
-                ..config(0.8)
-            },
+            config: SamplingConfig { presence_penalty: -0.4, ..config(0.8) },
         },
         SamplingCase {
             name: "history-one",
-            config: SamplingConfig {
-                repeat_penalty: 1.5,
-                repeat_last_n: 1,
-                ..config(0.8)
-            },
+            config: SamplingConfig { repeat_penalty: 1.5, repeat_last_n: 1, ..config(0.8) },
         },
         SamplingCase {
             name: "history-disabled",
@@ -258,10 +169,7 @@ fn greedy_selects_finite_argmax_without_advancing_rng() {
     let mut rng_state = 1234;
     let token = sample_logits(&logits, 0.0, Some(&mut rng_state)).expect("sample");
     assert_eq!(token, 1, "greedy sampling selects the finite argmax");
-    assert_eq!(
-        rng_state, 1234,
-        "greedy sampling does not consume RNG state"
-    );
+    assert_eq!(rng_state, 1234, "greedy sampling does not consume RNG state");
 }
 
 #[test]
@@ -271,11 +179,7 @@ fn default_config_preserves_greedy_decoding() {
     let before = sampler.rng_state();
     let token = sampler.sample(&logits).expect("sample");
     assert_eq!(token, 1, "default sampler is greedy");
-    assert_eq!(
-        sampler.rng_state(),
-        before,
-        "default sampler does not consume RNG state"
-    );
+    assert_eq!(sampler.rng_state(), before, "default sampler does not consume RNG state");
 }
 
 #[test]
@@ -293,68 +197,35 @@ fn temperature_sampling_is_deterministic_and_non_greedy() {
         saw_first |= left == 0;
         saw_non_first |= left != 0;
     }
-    assert!(
-        saw_first && saw_non_first,
-        "temperature sampling does not collapse to greedy argmax"
-    );
+    assert!(saw_first && saw_non_first, "temperature sampling does not collapse to greedy argmax");
 }
 
 #[test]
 fn top_k_filters_the_candidate_set() {
     let logits = [5.0, 4.0, 3.0, 2.0, 1.0];
-    let distribution = build(
-        &logits,
-        &SamplingConfig {
-            top_k: 2,
-            ..config(1.0)
-        },
-    );
-    assert_eq!(
-        distribution.entries().len(),
-        2,
-        "top-k retains exactly k candidates"
-    );
+    let distribution = build(&logits, &SamplingConfig { top_k: 2, ..config(1.0) });
+    assert_eq!(distribution.entries().len(), 2, "top-k retains exactly k candidates");
     assert!(
         distribution.probability(0) > 0.0 && distribution.probability(1) > 0.0,
         "top-k retains the highest-logit candidates"
     );
-    assert_eq!(
-        distribution.probability(2),
-        0.0,
-        "top-k removes lower-logit candidates"
-    );
+    assert_eq!(distribution.probability(2), 0.0, "top-k removes lower-logit candidates");
 }
 
 #[test]
 fn top_p_filters_by_cumulative_probability() {
-    let distribution = build(
-        &[3.0, 2.0, 1.0],
-        &SamplingConfig {
-            top_p: 0.7,
-            ..config(1.0)
-        },
-    );
+    let distribution = build(&[3.0, 2.0, 1.0], &SamplingConfig { top_p: 0.7, ..config(1.0) });
     assert_eq!(
         distribution.entries().len(),
         2,
         "top-p retains the smallest cumulative-probability prefix"
     );
-    assert_eq!(
-        distribution.probability(2),
-        0.0,
-        "top-p removes the low-probability tail"
-    );
+    assert_eq!(distribution.probability(2), 0.0, "top-p removes the low-probability tail");
 }
 
 #[test]
 fn min_p_filters_relative_to_the_best_token() {
-    let distribution = build(
-        &[3.0, 2.4, 1.0],
-        &SamplingConfig {
-            min_p: 0.5,
-            ..config(1.0)
-        },
-    );
+    let distribution = build(&[3.0, 2.4, 1.0], &SamplingConfig { min_p: 0.5, ..config(1.0) });
     assert_eq!(
         distribution.entries().len(),
         2,
@@ -371,13 +242,7 @@ fn min_p_filters_relative_to_the_best_token() {
 fn min_keep_provides_a_filter_floor() {
     let distribution = build(
         &[5.0, 4.0, 3.0, 2.0],
-        &SamplingConfig {
-            top_k: 1,
-            top_p: 0.1,
-            min_p: 0.99,
-            min_keep: 3,
-            ..config(1.0)
-        },
+        &SamplingConfig { top_k: 1, top_p: 0.1, min_p: 0.99, min_keep: 3, ..config(1.0) },
     );
     assert_eq!(
         distribution.entries().len(),
@@ -396,20 +261,15 @@ fn temperature_before_probability_filters() {
         logits[1] = -1.0;
         logits[2] = -2.0;
         for nucleus in [false, true] {
-            let mut c = SamplingConfig {
-                seed: 42,
-                ..config(0.5)
-            };
+            let mut c = SamplingConfig { seed: 42, ..config(0.5) };
             if nucleus {
                 c.top_p = 0.8;
             } else {
                 c.min_p = 0.2;
             }
             let mut s = sampler(c.clone(), &[]);
-            for distribution in [
-                build(&logits, &c),
-                s.distribution(&logits).expect("distribution"),
-            ] {
+            for distribution in [build(&logits, &c), s.distribution(&logits).expect("distribution")]
+            {
                 assert!(
                     distribution.entries().len() == 1 && distribution.probability(0) == 1.0,
                     "temperature sharpens probabilities before filtering"
@@ -428,9 +288,7 @@ fn temperature_before_probability_filters() {
             let first = 1.0 / (1.0 + (-0.5f64).exp());
             for distribution in [
                 build(&logits, &c),
-                sampler(c.clone(), &[])
-                    .distribution(&logits)
-                    .expect("distribution"),
+                sampler(c.clone(), &[]).distribution(&logits).expect("distribution"),
             ] {
                 assert!(
                     distribution.entries().len() == 2
@@ -445,10 +303,7 @@ fn temperature_before_probability_filters() {
 
 #[test]
 fn repeat_penalty_uses_committed_history() {
-    let c = SamplingConfig {
-        repeat_penalty: 3.0,
-        ..SamplingConfig::default()
-    };
+    let c = SamplingConfig { repeat_penalty: 3.0, ..SamplingConfig::default() };
     let distribution = build_distribution(&[2.0, 1.0, 0.0], &c, &[0], &[]).expect("distribution");
     assert_eq!(
         distribution.best_token().expect("best"),
@@ -461,10 +316,7 @@ fn repeat_penalty_uses_committed_history() {
 fn frequency_and_presence_penalties_use_counts() {
     let logits = [2.0, 1.4];
     let history = [0, 0];
-    let frequency = SamplingConfig {
-        frequency_penalty: 0.4,
-        ..SamplingConfig::default()
-    };
+    let frequency = SamplingConfig { frequency_penalty: 0.4, ..SamplingConfig::default() };
     assert_eq!(
         build_distribution(&logits, &frequency, &[], &history)
             .expect("distribution")
@@ -473,10 +325,7 @@ fn frequency_and_presence_penalties_use_counts() {
         1,
         "frequency penalty scales with occurrence count"
     );
-    let presence = SamplingConfig {
-        presence_penalty: 0.7,
-        ..SamplingConfig::default()
-    };
+    let presence = SamplingConfig { presence_penalty: 0.7, ..SamplingConfig::default() };
     assert_eq!(
         build_distribution(&logits, &presence, &[], &history)
             .expect("distribution")
@@ -489,11 +338,7 @@ fn frequency_and_presence_penalties_use_counts() {
 
 #[test]
 fn repeat_window_is_bounded() {
-    let c = SamplingConfig {
-        repeat_penalty: 2.0,
-        repeat_last_n: 1,
-        ..SamplingConfig::default()
-    };
+    let c = SamplingConfig { repeat_penalty: 2.0, repeat_last_n: 1, ..SamplingConfig::default() };
     let distribution = build_distribution(&[2.0, 2.1], &c, &[0, 1], &[]).expect("distribution");
     assert_eq!(
         distribution.best_token().expect("best"),
@@ -529,34 +374,20 @@ fn fast_top_k_sampling_never_escapes_selected_set() {
     let logits = [8.0, 7.0, 1.0, 0.0, -1.0, -2.0];
     let (mut saw_first, mut saw_second) = (false, false);
     for seed in 1i64..=256 {
-        let c = SamplingConfig {
-            top_k: 2,
-            seed,
-            ..config(1.0)
-        };
+        let c = SamplingConfig { top_k: 2, seed, ..config(1.0) };
         let token = sampler(c.clone(), &[]).sample(&logits).expect("sample");
-        assert!(
-            token <= 1,
-            "top-k fast route retains only selected candidates"
-        );
+        assert!(token <= 1, "top-k fast route retains only selected candidates");
         saw_first |= token == 0;
         saw_second |= token == 1;
     }
-    assert!(
-        saw_first && saw_second,
-        "top-k fast route samples the retained distribution"
-    );
+    assert!(saw_first && saw_second, "top-k fast route samples the retained distribution");
 }
 
 #[test]
 fn fast_min_p_sampling_never_escapes_relative_threshold() {
     let logits = [3.0, 2.5, 1.0, -4.0];
     for seed in 1i64..=256 {
-        let c = SamplingConfig {
-            min_p: 0.5,
-            seed,
-            ..config(1.0)
-        };
+        let c = SamplingConfig { min_p: 0.5, seed, ..config(1.0) };
         assert!(
             sampler(c.clone(), &[]).sample(&logits).expect("sample") <= 1,
             "min-p linear route rejects tokens below the relative threshold"
@@ -567,11 +398,7 @@ fn fast_min_p_sampling_never_escapes_relative_threshold() {
 #[test]
 fn seed_and_state_are_request_local() {
     let logits = [0.0, 0.0, 0.0];
-    let c = SamplingConfig {
-        seed: 42,
-        repeat_last_n: 2,
-        ..config(1.0)
-    };
+    let c = SamplingConfig { seed: 42, repeat_last_n: 2, ..config(1.0) };
     let mut left = sampler(c.clone(), &[]);
     let mut right = sampler(c.clone(), &[]);
     for _ in 0..16 {
@@ -584,60 +411,31 @@ fn seed_and_state_are_request_local() {
     for token in [1, 2, 0] {
         left.accept(token).expect("accept");
     }
-    assert_eq!(
-        left.history(),
-        [2, 0],
-        "sampler retains only its bounded committed history"
-    );
-    assert!(
-        right.history().is_empty(),
-        "sampler histories are request-local"
-    );
+    assert_eq!(left.history(), [2, 0], "sampler retains only its bounded committed history");
+    assert!(right.history().is_empty(), "sampler histories are request-local");
 }
 
 #[test]
 fn distribution_is_normalized() {
     let distribution = build(&[2.0, 1.0, 0.0, -1.0], &config(0.8));
     let sum: f64 = distribution.entries().iter().map(|e| e.value).sum();
-    assert!(
-        (sum - 1.0).abs() < 1e-12,
-        "post-filter probabilities are normalized"
-    );
+    assert!((sum - 1.0).abs() < 1e-12, "post-filter probabilities are normalized");
 }
 
 #[test]
 fn sampling_fails_closed_on_invalid_inputs() {
     let mut rng_state = 1;
     let error = sample_logits(&[], 1.0, Some(&mut rng_state)).expect_err("empty");
-    assert_eq!(
-        error.kind(),
-        ErrorKind::InvalidArgument,
-        "empty logits are rejected"
-    );
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument, "empty logits are rejected");
     let error = sample_logits(&[0.0, 1.0], 1.0, None).expect_err("rng");
-    assert_eq!(
-        error.kind(),
-        ErrorKind::InvalidArgument,
-        "sampled decoding requires RNG state"
-    );
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument, "sampled decoding requires RNG state");
     let error = sample_logits(&[f32::NAN, f32::NEG_INFINITY], 1.0, Some(&mut rng_state))
         .expect_err("non-finite");
-    assert_eq!(
-        error.kind(),
-        ErrorKind::Runtime,
-        "an all-non-finite distribution is rejected"
-    );
-    let error = SamplingConfig {
-        top_p: -0.01,
-        ..SamplingConfig::default()
-    }
-    .validate()
-    .expect_err("config");
-    assert_eq!(
-        error.kind(),
-        ErrorKind::InvalidArgument,
-        "invalid sampling controls are rejected"
-    );
+    assert_eq!(error.kind(), ErrorKind::Runtime, "an all-non-finite distribution is rejected");
+    let error = SamplingConfig { top_p: -0.01, ..SamplingConfig::default() }
+        .validate()
+        .expect_err("config");
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument, "invalid sampling controls are rejected");
 }
 
 #[test]
@@ -645,13 +443,7 @@ fn zero_draw_and_non_finite_candidates() {
     // Inverse xorshift state whose next 53-bit uniform is exactly zero.
     const ZERO_DRAW_STATE: u64 = 0x98d7_6a16_4d99_a710;
     let cold_logits = [-1000.0, 0.0, -1.0];
-    let mut s = sampler(
-        SamplingConfig {
-            seed: 0,
-            ..config(1.0)
-        },
-        &[],
-    );
+    let mut s = sampler(SamplingConfig { seed: 0, ..config(1.0) }, &[]);
     s.set_rng_state(ZERO_DRAW_STATE);
     assert_eq!(
         s.sample(&cold_logits).expect("sample"),
@@ -660,17 +452,9 @@ fn zero_draw_and_non_finite_candidates() {
     );
     let masked_logits = [f32::NAN, 4.0, f32::INFINITY, 0.0, f32::NEG_INFINITY];
     for seed in [0, 73, 808] {
-        let mut masked = sampler(
-            SamplingConfig {
-                seed,
-                ..config(1.0)
-            },
-            &[],
-        );
+        let mut masked = sampler(SamplingConfig { seed, ..config(1.0) }, &[]);
         let mut rng = masked.rng_state();
-        let expected = build(&masked_logits, masked.config())
-            .sample(&mut rng)
-            .expect("sample");
+        let expected = build(&masked_logits, masked.config()).sample(&mut rng).expect("sample");
         assert_eq!(
             masked.sample(&masked_logits).expect("sample"),
             expected,
@@ -684,10 +468,7 @@ fn strategy_replay_against_reference() {
     let logits = [0.4, 2.0, -1.0, 1.1, -0.3];
     for case in qwen_sampling_cases() {
         for seed in [0, 1, 73, 808] {
-            let c = SamplingConfig {
-                seed,
-                ..case.config.clone()
-            };
+            let c = SamplingConfig { seed, ..case.config.clone() };
             let history = [1, 1, 2, 3];
             let mut s = sampler(c.clone(), &history);
             let mut generated: Vec<TokenId> = Vec::new();
@@ -753,11 +534,7 @@ fn filtered_distribution_against_full_sort() {
                     case.name
                 );
             }
-            assert_eq!(
-                s.rng_state(),
-                rng,
-                "materializing probabilities consumes no random draws"
-            );
+            assert_eq!(s.rng_state(), rng, "materializing probabilities consumes no random draws");
         }
     }
 }
@@ -765,13 +542,7 @@ fn filtered_distribution_against_full_sort() {
 #[test]
 fn deferred_residual_replay() {
     let logits = [100.0, -100.0, -100.0];
-    let mut s = sampler(
-        SamplingConfig {
-            seed: 7,
-            ..config(1.0)
-        },
-        &[],
-    );
+    let mut s = sampler(SamplingConfig { seed: 7, ..config(1.0) }, &[]);
     // A retained residual must win over a fresh draw, even one that would
     // almost certainly select another token.
     s.defer_sample(2).expect("defer");
@@ -780,11 +551,7 @@ fn deferred_residual_replay() {
     let mut assigned = SamplerState::default();
     assigned.clone_from(&s);
     let error = s.defer_sample(1).expect_err("duplicate");
-    assert_eq!(
-        error.kind(),
-        ErrorKind::Logic,
-        "pending residual cannot be overwritten"
-    );
+    assert_eq!(error.kind(), ErrorKind::Logic, "pending residual cannot be overwritten");
     let mut published = sampler(config(1.0), &[]);
     published.accept(1).expect("accept");
     published.copy_draw_state_from(&s);
@@ -807,18 +574,10 @@ fn deferred_residual_replay() {
     let s = &mut states[0];
     s.defer_sample(2).expect("defer");
     s.reset_history(&[]);
-    assert_eq!(
-        s.sample(&logits).expect("sample"),
-        0,
-        "new history discards pending residual"
-    );
+    assert_eq!(s.sample(&logits).expect("sample"), 0, "new history discards pending residual");
     s.defer_sample(2).expect("defer");
     s.set_rng_state(rng);
-    assert_eq!(
-        s.sample(&logits).expect("sample"),
-        0,
-        "RNG reset discards pending residual"
-    );
+    assert_eq!(s.sample(&logits).expect("sample"), 0, "RNG reset discards pending residual");
 }
 
 #[test]
@@ -829,11 +588,7 @@ fn canonical_target_distribution() {
     logits[4098] = -2.0;
     for case in qwen_sampling_cases() {
         for temperature in [0.5, 0.999_999_94, 2.0] {
-            let c = SamplingConfig {
-                temperature,
-                seed: 19,
-                ..case.config.clone()
-            };
+            let c = SamplingConfig { temperature, seed: 19, ..case.config.clone() };
             let mut s = sampler(c.clone(), &[]);
             for _ in 0..16 {
                 let distribution = s.distribution(&logits).expect("distribution");
@@ -863,10 +618,7 @@ fn response_penalty_scope() {
         &[0, 0, 0],
     );
     assert_eq!(
-        s.distribution(&logits)
-            .expect("distribution")
-            .best_token()
-            .expect("best"),
+        s.distribution(&logits).expect("distribution").best_token().expect("best"),
         0,
         "frequency/presence must not penalize prompt tokens"
     );
@@ -875,9 +627,7 @@ fn response_penalty_scope() {
     let expected = build(&[1.75, 2.0, -39.25], &config(1.0));
     for token in [0, 1, 2] {
         assert!(
-            (s.distribution(&logits)
-                .expect("distribution")
-                .probability(token)
+            (s.distribution(&logits).expect("distribution").probability(token)
                 - expected.probability(token))
             .abs()
                 < 1e-12,
@@ -887,16 +637,8 @@ fn response_penalty_scope() {
     let mut rejected = s.clone();
     rejected.accept(1).expect("accept");
     assert!(
-        s.distribution(&logits)
-            .expect("distribution")
-            .best_token()
-            .expect("best")
-            == 1
-            && rejected
-                .distribution(&logits)
-                .expect("distribution")
-                .best_token()
-                .expect("best")
+        s.distribution(&logits).expect("distribution").best_token().expect("best") == 1
+            && rejected.distribution(&logits).expect("distribution").best_token().expect("best")
                 == 0,
         "tentative penalty counts must not leak through speculative rollback"
     );
@@ -908,10 +650,7 @@ fn response_penalty_scope() {
     );
     s.reset_history(&[0, 0]);
     assert_eq!(
-        s.distribution(&logits)
-            .expect("distribution")
-            .best_token()
-            .expect("best"),
+        s.distribution(&logits).expect("distribution").best_token().expect("best"),
         0,
         "new request resets generated counts"
     );
@@ -921,35 +660,18 @@ fn response_penalty_scope() {
 fn differential_cases() -> Vec<SamplingCase> {
     let mut cases = qwen_sampling_cases();
     let extra = [
-        SamplingCase {
-            name: "top-p-wide",
-            config: SamplingConfig {
-                top_p: 0.95,
-                ..config(1.3)
-            },
-        },
+        SamplingCase { name: "top-p-wide", config: SamplingConfig { top_p: 0.95, ..config(1.3) } },
         SamplingCase {
             name: "min-p-linear",
-            config: SamplingConfig {
-                min_p: 0.05,
-                ..config(1.0)
-            },
+            config: SamplingConfig { min_p: 0.05, ..config(1.0) },
         },
         SamplingCase {
             name: "min-p-keep",
-            config: SamplingConfig {
-                min_p: 0.2,
-                min_keep: 4,
-                ..config(0.9)
-            },
+            config: SamplingConfig { min_p: 0.2, min_keep: 4, ..config(0.9) },
         },
         SamplingCase {
             name: "top-k-wide",
-            config: SamplingConfig {
-                top_k: 300,
-                top_p: 0.9,
-                ..config(0.7)
-            },
+            config: SamplingConfig { top_k: 300, top_p: 0.9, ..config(0.7) },
         },
         SamplingCase {
             name: "penalties-all",
@@ -1091,12 +813,8 @@ fn matches_the_cpp_sampler_bit_for_bit() {
         .collect();
     let actual = differential_scenarios();
     assert_eq!(actual.len(), expected.len(), "scenario count");
-    let mismatches: Vec<(&str, &String)> = expected
-        .iter()
-        .zip(&actual)
-        .filter(|(e, a)| *e != a)
-        .map(|(e, a)| (*e, a))
-        .collect();
+    let mismatches: Vec<(&str, &String)> =
+        expected.iter().zip(&actual).filter(|(e, a)| *e != a).map(|(e, a)| (*e, a)).collect();
     assert!(
         mismatches.is_empty(),
         "{} of {} scenarios differ, first: {:?}",
@@ -1128,9 +846,8 @@ fn top_p_zero_keeps_the_minimum() {
 /// distribution build.
 #[test]
 fn greedy_sparse_penalty_walk() {
-    let mut logits: Vec<f32> = (0..16385)
-        .map(|i| ((i * 7919) % 65521 - 32768) as f32 / 32768.0)
-        .collect();
+    let mut logits: Vec<f32> =
+        (0..16385).map(|i| ((i * 7919) % 65521 - 32768) as f32 / 32768.0).collect();
     logits[0] = f32::NAN;
     logits[128] = f32::NAN;
     logits[777] = f32::INFINITY;
@@ -1153,11 +870,7 @@ fn greedy_sparse_penalty_walk() {
                     .best_token()
                     .expect("best");
                 assert_eq!(sampler.sample(&logits).expect("sample"), expected);
-                let token = if step % 3 == 0 {
-                    128
-                } else {
-                    (step * 977) % logits.len() as u32
-                };
+                let token = if step % 3 == 0 { 128 } else { (step * 977) % logits.len() as u32 };
                 generated.push(token);
                 sampler.accept(token).expect("accept");
             }
@@ -1170,31 +883,17 @@ fn greedy_sparse_penalty_walk() {
 ///.
 #[test]
 fn block_skipped_top_k_against_full_sort() {
-    let mut logits: Vec<f32> = (0..70001)
-        .map(|i| ((i as f32 * 0.37).sin() * 8.0).floor())
-        .collect();
+    let mut logits: Vec<f32> =
+        (0..70001).map(|i| ((i as f32 * 0.37).sin() * 8.0).floor()).collect();
     logits[5] = f32::NAN;
     logits[640] = f32::INFINITY;
     logits[641] = f32::NEG_INFINITY;
     logits[69999] = 9.0;
     let history: [TokenId; 7] = [3, 700, 701, 33333, 50000, 69999, 70000];
     let configs = [
-        SamplingConfig {
-            temperature: 1.0,
-            top_k: 64,
-            top_p: 0.95,
-            ..SamplingConfig::default()
-        },
-        SamplingConfig {
-            temperature: 1.0,
-            top_k: 1,
-            ..SamplingConfig::default()
-        },
-        SamplingConfig {
-            temperature: 0.7,
-            top_k: 300,
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { temperature: 1.0, top_k: 64, top_p: 0.95, ..SamplingConfig::default() },
+        SamplingConfig { temperature: 1.0, top_k: 1, ..SamplingConfig::default() },
+        SamplingConfig { temperature: 0.7, top_k: 300, ..SamplingConfig::default() },
         SamplingConfig {
             temperature: 1.0,
             top_k: 64,
@@ -1244,15 +943,11 @@ fn top_p_over_a_large_vocabulary_matches_the_definition() {
     const VOCABULARY: usize = 5000;
     let mut lcg: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut next_uniform = || {
-        lcg = lcg
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
+        lcg = lcg.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (lcg >> 40) as f32 / 16_777_216.0
     };
     for nucleus in [3usize, 900] {
-        let mut logits: Vec<f32> = (0..VOCABULARY)
-            .map(|_| 6.0 * next_uniform() - 3.0)
-            .collect();
+        let mut logits: Vec<f32> = (0..VOCABULARY).map(|_| 6.0 * next_uniform() - 3.0).collect();
         for i in 0..nucleus {
             logits[(i * 7919 + 13) % VOCABULARY] = 8.0 + 0.5 * next_uniform();
         }
@@ -1287,18 +982,13 @@ fn top_p_over_a_large_vocabulary_matches_the_definition() {
             };
             let mut sorted: Vec<Probability> = (0..VOCABULARY)
                 .filter(|&index| logits[index].is_finite())
-                .map(|index| Probability {
-                    token: index as TokenId,
-                    value: penalized(index),
-                })
+                .map(|index| Probability { token: index as TokenId, value: penalized(index) })
                 .collect();
             sorted.sort_by(better);
             let maximum = sorted[0].value;
             let temperature = f64::from(temperature);
-            let terms: Vec<f64> = sorted
-                .iter()
-                .map(|entry| ((entry.value - maximum) / temperature).exp())
-                .collect();
+            let terms: Vec<f64> =
+                sorted.iter().map(|entry| ((entry.value - maximum) / temperature).exp()).collect();
             let mut sum = 0.0;
             for index in (0..VOCABULARY).filter(|&index| logits[index].is_finite()) {
                 sum += ((penalized(index) - maximum) / temperature).exp();
@@ -1350,11 +1040,7 @@ fn top_p_by_definition(
             let penalty = penalties[found];
             if penalty.repeated != 0 && config.repeat_penalty != 1.0 {
                 let repeat = f64::from(config.repeat_penalty);
-                value = if value <= 0.0 {
-                    value * repeat
-                } else {
-                    value / repeat
-                };
+                value = if value <= 0.0 { value * repeat } else { value / repeat };
             }
             value -= f64::from(config.frequency_penalty) * f64::from(penalty.generated_count);
             if penalty.generated_count != 0 {
@@ -1385,10 +1071,7 @@ fn top_p_by_definition(
     }
     if config.min_p > 0.0 && keep > 1 {
         let threshold = maximum + temperature * f64::from(config.min_p).ln();
-        let above = sorted[..keep]
-            .iter()
-            .take_while(|entry| entry.value >= threshold)
-            .count();
+        let above = sorted[..keep].iter().take_while(|entry| entry.value >= threshold).count();
         keep = keep.min(above.max(minimum));
     }
     sorted.truncate(keep);
@@ -1418,9 +1101,7 @@ fn top_p_rows(size: usize) -> Vec<(&'static str, Vec<f32>)> {
     for i in 0..900 {
         wide[(i * 7919 + 13) % size] = 8.0 + (i % 7) as f32 * 0.0625;
     }
-    let ties = (0..size)
-        .map(|i| ((i as f32 * 0.37).sin() * 8.0).floor())
-        .collect();
+    let ties = (0..size).map(|i| ((i as f32 * 0.37).sin() * 8.0).floor()).collect();
     let mut odd = base;
     odd[64..128].fill(f32::NAN);
     odd[128..192].fill(f32::NEG_INFINITY);
@@ -1449,11 +1130,7 @@ fn top_p_rows(size: usize) -> Vec<(&'static str, Vec<f32>)> {
 #[test]
 fn top_p_matches_the_definition_on_adversarial_rows() {
     let configs = [
-        SamplingConfig {
-            temperature: 0.7,
-            top_p: 0.9,
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { temperature: 0.7, top_p: 0.9, ..SamplingConfig::default() },
         SamplingConfig {
             temperature: 0.05,
             top_p: 0.5,
@@ -1468,12 +1145,7 @@ fn top_p_matches_the_definition_on_adversarial_rows() {
             presence_penalty: -4.0,
             ..SamplingConfig::default()
         },
-        SamplingConfig {
-            temperature: 1.5,
-            top_p: 0.0,
-            min_keep: 2,
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { temperature: 1.5, top_p: 0.0, min_keep: 2, ..SamplingConfig::default() },
         SamplingConfig {
             temperature: 1.0,
             top_p: 1.0 - f32::EPSILON / 2.0,
@@ -1487,11 +1159,7 @@ fn top_p_matches_the_definition_on_adversarial_rows() {
             min_keep: 3,
             ..SamplingConfig::default()
         },
-        SamplingConfig {
-            temperature: 3e4,
-            top_p: 0.8,
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { temperature: 3e4, top_p: 0.8, ..SamplingConfig::default() },
         SamplingConfig {
             temperature: 1e-4,
             top_p: 0.9,
@@ -1501,10 +1169,7 @@ fn top_p_matches_the_definition_on_adversarial_rows() {
     ];
     for size in [1025, 4099, 151_936] {
         for (name, logits) in top_p_rows(size) {
-            let mut strongest = logits
-                .iter()
-                .position(|logit| logit.is_finite())
-                .expect("finite");
+            let mut strongest = logits.iter().position(|logit| logit.is_finite()).expect("finite");
             for (index, &logit) in logits.iter().enumerate() {
                 if logit.is_finite() && logit > logits[strongest] {
                     strongest = index;
@@ -1550,9 +1215,7 @@ fn sampler_speed() {
     let logits: Vec<f32> = (0..vocabulary)
         .map(|i| ((i as f32 * 0.37).sin() * 6.0) + ((i * 7919) % 65521) as f32 / 65521.0)
         .collect();
-    let history: Vec<TokenId> = (0..300)
-        .map(|i| (i * 7919 + 13) % vocabulary as u32)
-        .collect();
+    let history: Vec<TokenId> = (0..300).map(|i| (i * 7919 + 13) % vocabulary as u32).collect();
     for (name, config, history) in [
         (
             "thinking",
@@ -1579,10 +1242,7 @@ fn sampler_speed() {
         ),
         (
             "greedy+penalties",
-            SamplingConfig {
-                presence_penalty: 1.5,
-                ..SamplingConfig::default()
-            },
+            SamplingConfig { presence_penalty: 1.5, ..SamplingConfig::default() },
             &history[..],
         ),
     ] {
@@ -1608,22 +1268,10 @@ fn compact_target_contract() {
     // Deliberately unordered IDs. A frequency penalty can promote a token
     // whose raw logit is far below the original top-k.
     let candidates = [
-        LogitCandidate {
-            token: 4,
-            value: 3.0,
-        },
-        LogitCandidate {
-            token: 2,
-            value: -1.0,
-        },
-        LogitCandidate {
-            token: 3,
-            value: 0.75,
-        },
-        LogitCandidate {
-            token: 1,
-            value: 0.75,
-        },
+        LogitCandidate { token: 4, value: 3.0 },
+        LogitCandidate { token: 2, value: -1.0 },
+        LogitCandidate { token: 3, value: 0.75 },
+        LogitCandidate { token: 1, value: 0.75 },
     ];
     let config = SamplingConfig {
         temperature: 0.7,
@@ -1635,9 +1283,7 @@ fn compact_target_contract() {
     let mut state = sampler(config.clone(), &[]);
     state.accept(2).expect("accept");
     let expected = state.distribution(&logits).expect("full row");
-    let actual = state
-        .distribution_from_candidates(&candidates)
-        .expect("compact row");
+    let actual = state.distribution_from_candidates(&candidates).expect("compact row");
     assert_eq!(
         expected.entries().len(),
         actual.entries().len(),
@@ -1695,16 +1341,10 @@ fn raw_logprobs_ignore_sampling_transformations() {
         "disabled collection does no work"
     );
     assert!(
-        collect_logprobs(&logits, 0, Some(0))
-            .unwrap()
-            .unwrap()
-            .top
-            .is_empty(),
+        collect_logprobs(&logits, 0, Some(0)).unwrap().unwrap().top.is_empty(),
         "zero requests selected token only"
     );
-    let tied = collect_logprobs(&[0.0, 0.0, 0.0], 2, Some(20))
-        .unwrap()
-        .unwrap();
+    let tied = collect_logprobs(&[0.0, 0.0, 0.0], 2, Some(20)).unwrap().unwrap();
     assert!(
         tied.top.len() == 3
             && tied.top[0].token == 0
@@ -1720,10 +1360,7 @@ fn raw_logprobs_ignore_sampling_transformations() {
     let pieces: [&[u8]; 4] = [b"prose", b"{", b"}", b""];
     let vocabulary = Arc::new(
         ConstraintVocabulary::new(pieces.len() as u32, |i| {
-            Ok(Piece {
-                text: pieces[i as usize].to_vec(),
-                stop: i == 3,
-            })
+            Ok(Piece { text: pieces[i as usize].to_vec(), stop: i == 3 })
         })
         .unwrap(),
     );
@@ -1737,9 +1374,7 @@ fn raw_logprobs_ignore_sampling_transformations() {
     };
     let mut grammar = SamplerState::new(constrained.clone(), &[]).unwrap();
     let selected = grammar.sample(&logits).unwrap();
-    let raw = collect_logprobs(&logits, selected, constrained.logprobs)
-        .unwrap()
-        .unwrap();
+    let raw = collect_logprobs(&logits, selected, constrained.logprobs).unwrap().unwrap();
     assert!(
         selected == 1
             && raw.top[0].token == 0
@@ -1759,13 +1394,8 @@ fn raw_logprobs_ignore_sampling_transformations() {
         config.logprobs = Some(2);
         let mut observed = SamplerState::new(config.clone(), &[]).unwrap();
         for _ in 0..16 {
-            let (a, b) = (
-                plain.sample(&logits).unwrap(),
-                observed.sample(&logits).unwrap(),
-            );
-            let probabilities = collect_logprobs(&logits, b, config.logprobs)
-                .unwrap()
-                .unwrap();
+            let (a, b) = (plain.sample(&logits).unwrap(), observed.sample(&logits).unwrap());
+            let probabilities = collect_logprobs(&logits, b, config.logprobs).unwrap().unwrap();
             assert!(
                 a == b && plain.rng_state() == observed.rng_state(),
                 "observation preserves selection and RNG"
@@ -1780,24 +1410,13 @@ fn raw_logprobs_ignore_sampling_transformations() {
     }
     for invalid in [f32::INFINITY, f32::NAN, f32::NEG_INFINITY] {
         let failure = collect_logprobs(&[invalid], 0, Some(0)).unwrap_err();
-        assert_eq!(
-            failure.kind(),
-            ErrorKind::Runtime,
-            "invalid raw distributions fail explicitly"
-        );
+        assert_eq!(failure.kind(), ErrorKind::Runtime, "invalid raw distributions fail explicitly");
     }
     assert_eq!(
         collect_logprobs(&logits, 0, Some(21)).unwrap_err().kind(),
         ErrorKind::InvalidArgument
     );
-    assert!(
-        SamplingConfig {
-            logprobs: Some(21),
-            ..SamplingConfig::default()
-        }
-        .validate()
-        .is_err()
-    );
+    assert!(SamplingConfig { logprobs: Some(21), ..SamplingConfig::default() }.validate().is_err());
 }
 
 /// The constrained top-k row and the compact candidates equal masking the
@@ -1864,15 +1483,13 @@ fn constrained_top_k_matches_the_masked_row() {
             config.repeat_penalty = 1.0 + (next() % 5) as f32 / 10.0;
         }
         config.constraint = Some(Arc::new(TokenConstraint::new(grammar, vocabulary)));
-        let prompt: Vec<TokenId> = (0..next() % 40)
-            .map(|_| (next() % vocab as u64) as TokenId)
-            .collect();
+        let prompt: Vec<TokenId> =
+            (0..next() % 40).map(|_| (next() % vocab as u64) as TokenId).collect();
         let mut sampler = SamplerState::new(config, &prompt).unwrap();
         // A few grammar steps through allowed tokens.
         for _ in 0..next() % 6 {
-            let allowed: Vec<TokenId> = (0..vocab as TokenId)
-                .filter(|&t| sampler.allows_token(t).unwrap())
-                .collect();
+            let allowed: Vec<TokenId> =
+                (0..vocab as TokenId).filter(|&t| sampler.allows_token(t).unwrap()).collect();
             if allowed.is_empty() {
                 break;
             }
@@ -1915,10 +1532,7 @@ fn constrained_top_k_matches_the_masked_row() {
                 );
             }
         };
-        same(
-            &sampler.distribution(&logits).unwrap(),
-            "constrained top-k equals the masked row",
-        );
+        same(&sampler.distribution(&logits).unwrap(), "constrained top-k equals the masked row");
         compared += 1;
         // The device's candidate layout: the top 64 unpenalized logits
         // (optionally only allowed ones), then every penalized token with
@@ -1934,35 +1548,24 @@ fn constrained_top_k_matches_the_masked_row() {
             })
             .map(|t| LogitCandidate {
                 token: t as TokenId,
-                value: if logits[t].is_finite() {
-                    logits[t]
-                } else {
-                    f32::NEG_INFINITY
-                },
+                value: if logits[t].is_finite() { logits[t] } else { f32::NEG_INFINITY },
             })
             .collect();
         pool.sort_by(|a, b| b.value.total_cmp(&a.value));
         let mut candidates: Vec<LogitCandidate> = (0..64)
             .map(|i| match pool.get(i) {
                 Some(c) if c.value.is_finite() => *c,
-                _ => LogitCandidate {
-                    token: TokenId::MAX,
-                    value: f32::NEG_INFINITY,
-                },
+                _ => LogitCandidate { token: TokenId::MAX, value: f32::NEG_INFINITY },
             })
             .collect();
-        candidates.extend(sampler.penalties().iter().map(|p| LogitCandidate {
-            token: p.token,
-            value: logits[p.token as usize],
-        }));
-        if let Some(actual) = sampler
-            .try_distribution_from_candidates(&candidates, 64)
-            .unwrap()
-        {
-            same(
-                &actual,
-                "constrained compact candidates equal the masked row",
-            );
+        candidates.extend(
+            sampler
+                .penalties()
+                .iter()
+                .map(|p| LogitCandidate { token: p.token, value: logits[p.token as usize] }),
+        );
+        if let Some(actual) = sampler.try_distribution_from_candidates(&candidates, 64).unwrap() {
+            same(&actual, "constrained compact candidates equal the masked row");
             compact += 1;
         }
     }
@@ -1979,10 +1582,7 @@ fn cached_constraint_bitmask_follows_the_binding() {
     let pieces: [&[u8]; 4] = [b"prose", b"{", b"}", b""];
     let vocabulary = Arc::new(
         ConstraintVocabulary::new(pieces.len() as u32, |i| {
-            Ok(Piece {
-                text: pieces[i as usize].to_vec(),
-                stop: i == 3,
-            })
+            Ok(Piece { text: pieces[i as usize].to_vec(), stop: i == 3 })
         })
         .unwrap(),
     );
@@ -2004,10 +1604,5 @@ fn cached_constraint_bitmask_follows_the_binding() {
     assert_eq!(bits.words, vec![0b0010]);
     assert!(bits.restricts);
     assert!(!sampler.without_constraint().has_constraint());
-    assert!(
-        sampler
-            .without_constraint()
-            .cached_constraint_bitmask()
-            .is_none()
-    );
+    assert!(sampler.without_constraint().cached_constraint_bitmask().is_none());
 }

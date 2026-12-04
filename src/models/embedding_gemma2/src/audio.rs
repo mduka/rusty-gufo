@@ -139,40 +139,17 @@ fn gemm(
     m: usize,
     width: usize,
 ) -> Result<(), String> {
-    blas.sgemm(
-        stream,
-        Op::T,
-        Op::N,
-        m,
-        n,
-        width,
-        1.0,
-        weight,
-        width,
-        x,
-        width,
-        y,
-        m,
-    )
-    .map_err(|e| format!("embedding_gemma2: audio hipBLAS failed: {e}"))
+    blas.sgemm(stream, Op::T, Op::N, m, n, width, 1.0, weight, width, x, width, y, m)
+        .map_err(|e| format!("embedding_gemma2: audio hipBLAS failed: {e}"))
 }
 
 impl AudioRuntime {
     /// Loads and widens the audio tower's weights onto `stream`.
     pub fn new(model_dir: &Path, stream: &Stream) -> Result<Self, String> {
-        let loaded = load_model_directory(
-            model_dir,
-            Towers {
-                vision: false,
-                audio: true,
-            },
-        )?;
+        let loaded = load_model_directory(model_dir, Towers { vision: false, audio: true })?;
         let blas = Blas::with_default_atomics(stream)
             .map_err(|e| format!("embedding_gemma2: audio hipBLAS failed: {e}"))?;
-        let mut weights = Weights {
-            tensors: HashMap::new(),
-            scalars: HashMap::new(),
-        };
+        let mut weights = Weights { tensors: HashMap::new(), scalars: HashMap::new() };
         for expected in expected_audio_tensors() {
             let tensor = loaded
                 .store
@@ -223,9 +200,7 @@ impl AudioRuntime {
                 positions[t * 1024 + d + 512] = angle.cos();
             }
         }
-        stream
-            .upload(&positions, b.positions.as_mut_slice())
-            .map_err(hip)?;
+        stream.upload(&positions, b.positions.as_mut_slice()).map_err(hip)?;
         Ok(Self { blas, weights, b })
     }
 
@@ -288,11 +263,7 @@ impl AudioRuntime {
         clipped: bool,
     ) -> Result<(), String> {
         let w = &self.weights;
-        let weight = if weight.is_empty() {
-            None
-        } else {
-            Some(w.get(weight)?)
-        };
+        let weight = if weight.is_empty() { None } else { Some(w.get(weight)?) };
         if x == y {
             k::audio_norm_in_place(
                 stream,
@@ -305,16 +276,7 @@ impl AudioRuntime {
             )
         } else {
             let (input, output) = self.b.pair(x, y);
-            k::audio_norm(
-                stream,
-                input,
-                weight,
-                output,
-                n as i32,
-                width as i32,
-                false,
-                clipped,
-            )
+            k::audio_norm(stream, input, weight, output, n as i32, width as i32, false, clipped)
         }
         .map_err(launch)
     }
@@ -340,25 +302,9 @@ impl AudioRuntime {
             1024,
             true,
         )?;
-        self.linear(
-            stream,
-            &format!("{p}ffw_layer_1"),
-            Slot::Update,
-            Slot::Temp,
-            n,
-            4096,
-            1024,
-        )?;
+        self.linear(stream, &format!("{p}ffw_layer_1"), Slot::Update, Slot::Temp, n, 4096, 1024)?;
         self.activate(stream, Slot::Temp, n * 4096)?;
-        self.linear(
-            stream,
-            &format!("{p}ffw_layer_2"),
-            Slot::Temp,
-            Slot::Update,
-            n,
-            1024,
-            4096,
-        )?;
+        self.linear(stream, &format!("{p}ffw_layer_2"), Slot::Temp, Slot::Update, n, 1024, 4096)?;
         self.normalize(
             stream,
             Slot::Update,
@@ -390,10 +336,7 @@ impl AudioRuntime {
             return Err("embedding_gemma2: invalid audio feature shape".into());
         }
         stream
-            .upload(
-                &features.values,
-                self.b.input.slice_mut(0..features.values.len()),
-            )
+            .upload(&features.values, self.b.input.slice_mut(0..features.values.len()))
             .map_err(hip)?;
         let s = "audio_tower.subsample_conv_projection.";
         let w = &self.weights;
@@ -554,13 +497,8 @@ impl AudioRuntime {
             )?;
             let w = &self.weights;
             let b = &mut self.b;
-            k::audio_glu(
-                stream,
-                b.temp.as_slice(),
-                b.context.as_mut_slice(),
-                n as i32,
-            )
-            .map_err(launch)?;
+            k::audio_glu(stream, b.temp.as_slice(), b.context.as_mut_slice(), n as i32)
+                .map_err(launch)?;
             k::audio_depthwise(
                 stream,
                 b.context.as_slice(),
@@ -625,15 +563,7 @@ impl AudioRuntime {
             n as i32,
         )
         .map_err(launch)?;
-        self.normalize(
-            stream,
-            Slot::Projected,
-            "",
-            Slot::Normed,
-            valid,
-            1536,
-            false,
-        )?;
+        self.normalize(stream, Slot::Projected, "", Slot::Normed, valid, 1536, false)?;
         let w = &self.weights;
         let b = &mut self.b;
         gemm(

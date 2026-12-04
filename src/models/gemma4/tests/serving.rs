@@ -37,9 +37,7 @@ const CONTEXT: u32 = 8192;
 const DECODED: usize = 24;
 
 fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// A backend with one session, so a second conversation takes the first
@@ -48,10 +46,7 @@ fn backend(
     model: &Path,
     mtp: Option<&Path>,
     disk: &Path,
-) -> (
-    ScheduledBackend<Gemma4Runner>,
-    Arc<TextRunnerPool<Gemma4Runner>>,
-) {
+) -> (ScheduledBackend<Gemma4Runner>, Arc<TextRunnerPool<Gemma4Runner>>) {
     let runner = Gemma4Runner::load(&RunnerOptions {
         model_path: model.to_path_buf(),
         max_context: CONTEXT,
@@ -79,11 +74,7 @@ fn backend(
 }
 
 fn greedy() -> SamplingConfig {
-    SamplingConfig {
-        temperature: 0.0,
-        logprobs: Some(3),
-        ..SamplingConfig::default()
-    }
+    SamplingConfig { temperature: 0.0, logprobs: Some(3), ..SamplingConfig::default() }
 }
 
 /// Harbour notes, long enough to wrap the sliding ring of the default
@@ -105,17 +96,12 @@ fn notes(lines: usize) -> String {
 
 fn chat(backend: &ScheduledBackend<Gemma4Runner>, messages: &[ChatMessage]) -> GenerationResult {
     let request = ChatRequest::new(messages.to_vec());
-    backend
-        .chat(&request, DECODED, &greedy(), None, None)
-        .unwrap()
+    backend.chat(&request, DECODED, &greedy(), None, None).unwrap()
 }
 
 fn same(name: &str, expected: &GenerationResult, actual: &GenerationResult) {
     assert_eq!(expected.tokens, actual.tokens, "{name}: tokens");
-    assert_eq!(
-        expected.logprobs, actual.logprobs,
-        "{name}: log probabilities"
-    );
+    assert_eq!(expected.logprobs, actual.logprobs, "{name}: log probabilities");
 }
 
 fn reuse(result: &GenerationResult) -> &'static str {
@@ -147,10 +133,7 @@ fn conversation(
             ChatRole::Assistant,
             String::from_utf8_lossy(&one.text).into_owned(),
         ));
-        messages.push(ChatMessage::new(
-            ChatRole::User,
-            "And which one carried the most crates?",
-        ));
+        messages.push(ChatMessage::new(ChatRole::User, "And which one carried the most crates?"));
         let two = chat(&backend, &messages);
         println!(
             "turn 2: {} of {} prompt tokens cached ({}), {} prefill steps",
@@ -163,14 +146,8 @@ fn conversation(
         // Its checkpoint before the generation prompt is captured inside the
         // step's one forward, which evaluates the generation prompt as
         // lookahead.
-        assert_eq!(
-            two.prefill_chunks, 1,
-            "turn 2 split its step at the checkpoint"
-        );
-        let other = chat(
-            &backend,
-            &[ChatMessage::new(ChatRole::User, "Name three colours.")],
-        );
+        assert_eq!(two.prefill_chunks, 1, "turn 2 split its step at the checkpoint");
+        let other = chat(&backend, &[ChatMessage::new(ChatRole::User, "Name three colours.")]);
         assert_eq!(other.cached_prompt_tokens, 0);
         let again = chat(&backend, &messages);
         println!(
@@ -195,11 +172,7 @@ fn conversation(
         restored.cache_restore_bytes,
         reuse(&restored)
     );
-    assert_eq!(
-        reuse(&restored),
-        "disk",
-        "turn 2 did not continue from disk"
-    );
+    assert_eq!(reuse(&restored), "disk", "turn 2 did not continue from disk");
     assert_eq!(
         restored.cached_prompt_tokens, again.cached_prompt_tokens,
         "the disk checkpoint is not the RAM one"

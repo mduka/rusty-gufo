@@ -98,10 +98,7 @@ pub(super) type EmitPiece<'a> = Box<dyn FnMut(&str, bool, &[TextSourceSpan]) -> 
 
 /// The source range of `piece`, which begins at `offset`.
 fn at(offset: usize, piece: &str) -> [TextSourceSpan; 1] {
-    [TextSourceSpan {
-        begin: offset,
-        size: piece.len(),
-    }]
+    [TextSourceSpan { begin: offset, size: piece.len() }]
 }
 
 pub(super) struct StreamingTextFilter<'a> {
@@ -301,11 +298,8 @@ impl<'a> StreamingTextFilter<'a> {
             let end = self.pending.find(think_end);
             // Constrained reasoning ends at the reasoning end or a native
             // call header outside quotations; bare markers in it are data.
-            let thinking_markers = if self.raw_content {
-                reasoning_tool_markers(self.markers)
-            } else {
-                self.markers
-            };
+            let thinking_markers =
+                if self.raw_content { reasoning_tool_markers(self.markers) } else { self.markers };
             let marker = if self.raw_content {
                 reasoning_tool_marker(&self.raw, thinking_markers, &self.quotes, offset)
             } else {
@@ -347,10 +341,7 @@ impl<'a> StreamingTextFilter<'a> {
                     .min(self.pending.len());
                     let bytes = self.pending.as_bytes();
                     for length in (1..=bytes.len().min(think_end.len() - 1)).rev() {
-                        if think_end
-                            .as_bytes()
-                            .starts_with(&bytes[bytes.len() - length..])
-                        {
+                        if think_end.as_bytes().starts_with(&bytes[bytes.len() - length..]) {
                             held = held.max(length);
                             break;
                         }
@@ -422,14 +413,8 @@ impl<'a> StreamingTextFilter<'a> {
     /// that may still open a call or a client envelope.
     pub(super) fn held_content(&self, offset: usize) -> usize {
         let marker = held_marker_prefix(&self.raw, self.raw.len(), self.markers, &self.quotes);
-        let framing = framing_hold(
-            &self.raw,
-            self.raw.len(),
-            offset,
-            self.closers,
-            &self.quotes,
-            self.tools,
-        );
+        let framing =
+            framing_hold(&self.raw, self.raw.len(), offset, self.closers, &self.quotes, self.tools);
         marker.max(framing).min(self.pending.len())
     }
 
@@ -451,9 +436,8 @@ impl<'a> StreamingTextFilter<'a> {
             emit(&content[offset..], false, &spans)
         };
         if self.tool_mode && self.state == FilterState::Thinking {
-            let tail = reasoning
-                .get(self.emitted_reasoning_bytes.min(reasoning.len())..)
-                .unwrap_or("");
+            let tail =
+                reasoning.get(self.emitted_reasoning_bytes.min(reasoning.len())..).unwrap_or("");
             return (tail.is_empty() || (self.emit)(tail, true, &[]))
                 && (content.is_empty() || emit_content(&mut self.emit, 0));
         }
@@ -535,10 +519,8 @@ impl StreamingToolCalls {
         emit: &mut dyn FnMut(&ToolDelta<'_>) -> bool,
     ) -> bool {
         for (index, call) in calls.iter().enumerate() {
-            let arguments = call
-                .partial_arguments
-                .clone()
-                .unwrap_or_else(|| arguments_json(&call.arguments));
+            let arguments =
+                call.partial_arguments.clone().unwrap_or_else(|| arguments_json(&call.arguments));
             let added = index == self.sent.len();
             if added {
                 self.sent.push(SentToolCall {
@@ -606,9 +588,7 @@ impl StreamingToolCalls {
 /// after its head: the failure's own message, which the
 /// log keeps too, beside the client's stable code.
 pub(crate) fn stream_failure(failure: &Error) -> (String, &'static str) {
-    let code = failure
-        .generation_code()
-        .map_or("generation_failed", |code| code.stable_code());
+    let code = failure.generation_code().map_or("generation_failed", |code| code.stable_code());
     if failure.generation_code().is_none() {
         logging::error("chat", failure.message());
     }
@@ -625,11 +605,8 @@ pub(super) fn non_streaming_response(
     mut generation: Box<dyn GenerationRequest>,
     initial: InitialOutputState,
 ) -> Result<HttpResponse> {
-    let syntax = tool_syntax(
-        &request.chat,
-        generation.tool_format(),
-        generation.reasoning_markup(),
-    );
+    let syntax =
+        tool_syntax(&request.chat, generation.tool_format(), generation.reasoning_markup());
     let result = generation.wait(None)?;
     let text = Utf8Decoder::default().push(&result.text, true);
     let generated = parse_request_generation(
@@ -658,10 +635,7 @@ pub(super) fn non_streaming_response(
         choice.set("logprobs", chat_logprobs(&result.logprobs, count));
     }
     choice.set("message", message);
-    choice.set(
-        "finish_reason",
-        finish_reason(&result, !generated.tool_calls.is_empty()),
-    );
+    choice.set("finish_reason", finish_reason(&result, !generated.tool_calls.is_empty()));
     let response = Value::object()
         .with("id", random_id("chatcmpl-", 20))
         .with("object", "chat.completion")
@@ -686,11 +660,8 @@ pub(super) fn streaming_response(
     let id = random_id("chatcmpl-", 20);
     let created = unix_time();
     let model = request.model.clone();
-    let syntax = tool_syntax(
-        &request.chat,
-        generation.tool_format(),
-        generation.reasoning_markup(),
-    );
+    let syntax =
+        tool_syntax(&request.chat, generation.tool_format(), generation.reasoning_markup());
     let stream_log = Arc::new(Mutex::new(StreamLog::default()));
     let log = stream_log.clone();
     let return_progress = request.chat.return_progress;
@@ -727,11 +698,7 @@ pub(super) fn streaming_response(
                 if text.is_empty() {
                     return true;
                 }
-                let field = if reasoning {
-                    "reasoning_content"
-                } else {
-                    "content"
-                };
+                let field = if reasoning { "reasoning_content" } else { "content" };
                 let logprobs = pending_logprobs.borrow_mut().take();
                 let sent = write(&frames.text(field, text, logprobs.as_deref()));
                 connected.set(sent);
@@ -809,11 +776,7 @@ pub(super) fn streaming_response(
                     }
                     connected.get()
                 }),
-                on_progress: if chat.return_progress {
-                    Some(&mut on_progress)
-                } else {
-                    None
-                },
+                on_progress: if chat.return_progress { Some(&mut on_progress) } else { None },
                 on_start: Some(&mut on_start),
             })?;
             if let Ok(mut log) = log.lock() {

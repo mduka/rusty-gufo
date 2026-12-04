@@ -27,11 +27,7 @@ const DECODE_TOKENS: usize = 16;
 fn ledger(entries: usize) -> String {
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..entries {
-        text += &format!(
-            "Entry {i} holds {} units of part {}.\n",
-            i * 7919 % 1009,
-            i * 31 % 97
-        );
+        text += &format!("Entry {i} holds {} units of part {}.\n", i * 7919 % 1009, i * 31 % 97);
     }
     text + "Which part does entry 42 hold? Answer briefly."
 }
@@ -46,11 +42,7 @@ impl PartialEq for Run {
     fn eq(&self, other: &Self) -> bool {
         self.tokens == other.tokens
             && self.logits.len() == other.logits.len()
-            && self
-                .logits
-                .iter()
-                .zip(&other.logits)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
+            && self.logits.iter().zip(&other.logits).all(|(a, b)| a.to_bits() == b.to_bits())
     }
 }
 
@@ -73,14 +65,9 @@ fn generate(
 #[test]
 fn compressed_rows_in_state_regions_compute_as_whole_allocations() {
     let mut engine = Engine::open(&common::model_path(), None).unwrap();
-    assert!(
-        engine.state_regions(),
-        "this device maps no state on demand: nothing to check"
-    );
+    assert!(engine.state_regions(), "this device maps no state on demand: nothing to check");
     let mut prompt = Vec::new();
-    engine
-        .vocab
-        .encode_chat(b"", ledger(700).as_bytes(), &mut prompt);
+    engine.vocab.encode_chat(b"", ledger(700).as_bytes(), &mut prompt);
     eprintln!("prompt_tokens={}", prompt.len());
     assert!(prompt.len() + DECODE_TOKENS < CONTEXT as usize);
 
@@ -104,10 +91,7 @@ fn compressed_rows_in_state_regions_compute_as_whole_allocations() {
     // barrier.
     session.invalidate();
     let released = account.trim_to(0);
-    assert!(
-        released > 0 && account.mapped_bytes() < mapped,
-        "rows released"
-    );
+    assert!(released > 0 && account.mapped_bytes() < mapped, "rows released");
     eprintln!("released_bytes={released}");
     let again = generate(&mut engine, &mut session, &prompt);
     assert!(again == regions, "a reused session computes the same");

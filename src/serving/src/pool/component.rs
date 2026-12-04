@@ -192,9 +192,7 @@ fn capture_boundary<R: TextModelRunner>(
 fn spawn_capture<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
 ) -> std::io::Result<JoinHandle<T>> {
-    std::thread::Builder::new()
-        .name("gufo-snapshot".into())
-        .spawn(job)
+    std::thread::Builder::new().name("gufo-snapshot".into()).spawn(job)
 }
 
 impl<R: TextModelRunner> ComponentRequest<R> {
@@ -256,11 +254,8 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         // On a warm continuation the reused frontier is already a safe
         // fallback. Freeze it before prefill, then retain this turn's own
         // stable boundary before mutable assistant framing.
-        let mut count = if cache_prefix_tokens == 0 {
-            request.prompt.len()
-        } else {
-            cache_prefix_tokens
-        };
+        let mut count =
+            if cache_prefix_tokens == 0 { request.prompt.len() } else { cache_prefix_tokens };
         // Neither snapshots nor any other planned stop may split an
         // indivisible input. A stable boundary inside the first input leaves
         // nothing to retain.
@@ -405,9 +400,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         };
         let stop = context.prefill_stop(position, up);
         if (up && stop < position) || (!up && stop > position) {
-            return Err(Error::logic(
-                "prompt context moved a prefill stop the wrong way",
-            ));
+            return Err(Error::logic("prompt context moved a prefill stop the wrong way"));
         }
         Ok(stop)
     }
@@ -492,9 +485,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
     }
 
     pub(super) fn input_identity(&self, token_count: usize) -> &[u8] {
-        self.context
-            .as_ref()
-            .map_or(&[], |c| c.cache_identity_for(token_count))
+        self.context.as_ref().map_or(&[], |c| c.cache_identity_for(token_count))
     }
 
     /// The lease's report, with the tokens this request prefilled
@@ -843,13 +834,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
     /// Optional retention may refuse it; the live prefill stays valid either
     /// way.
     fn capture_in_pass_checkpoint(&mut self, position: usize) {
-        let Self {
-            lease,
-            prompt,
-            shared_checkpoints,
-            snapshot_metrics,
-            ..
-        } = self;
+        let Self { lease, prompt, shared_checkpoints, snapshot_metrics, .. } = self;
         let Some(lease) = lease.as_mut() else {
             return;
         };
@@ -956,20 +941,11 @@ impl<R: TextModelRunner> ComponentRequest<R> {
             .checkpoints
             .iter()
             .filter(|&position| !targets.contains(position))
-            .map(|&position| InPassCapture {
-                position,
-                prompt: false,
-            })
+            .map(|&position| InPassCapture { position, prompt: false })
             .collect();
         for &position in &targets {
             let at = candidates.partition_point(|c| c.position <= position);
-            candidates.insert(
-                at,
-                InPassCapture {
-                    position,
-                    prompt: true,
-                },
-            );
+            candidates.insert(at, InPassCapture { position, prompt: true });
         }
         let max_in_pass = self.capabilities.max_in_pass_checkpoints.max(1);
         for candidate in candidates {
@@ -1031,17 +1007,11 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         taken: &mut Vec<InPassPrompt>,
         checkpoint_ms: &mut f64,
     ) -> Result<TextPrefillStep> {
-        let PlannedStep {
-            offset,
-            max_input_tokens,
-            frontier,
-            snapshot_position,
-            layer_groups,
-        } = planned;
+        let PlannedStep { offset, max_input_tokens, frontier, snapshot_position, layer_groups } =
+            planned;
         // Fallback captures and admission finish before backing is prepared.
         let remaining = self.prompt.len() - offset;
-        self.lease_mut()?
-            .prepare_prefill(remaining.min(max_input_tokens));
+        self.lease_mut()?.prepare_prefill(remaining.min(max_input_tokens));
         // The following step starts at this frontier and stops at the next
         // one, so the runner may read its inputs during this step.
         // Checkpoints and prompt targets end the following step only when
@@ -1116,16 +1086,8 @@ impl<R: TextModelRunner> ComponentRequest<R> {
     fn publish_in_pass_prompt(&mut self, capture: InPassPrompt) {
         self.prompt_snapshot_attempted = true;
         self.snapshot_bytes = capture.bytes;
-        let payload = capture
-            .snapshot
-            .as_ref()
-            .map_or(0, ComponentSnapshot::payload_bytes);
-        let Self {
-            lease,
-            prompt,
-            prefill_offset,
-            ..
-        } = self;
+        let payload = capture.snapshot.as_ref().map_or(0, ComponentSnapshot::payload_bytes);
+        let Self { lease, prompt, prefill_offset, .. } = self;
         let retained = match lease.as_mut() {
             Some(lease) => {
                 // Checkpoints captured after it in the step reserved for
@@ -1173,23 +1135,16 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         yield_round: &mut dyn FnMut(),
     ) -> Result<TextPrefillStep> {
         if self.pending_selection.is_some() {
-            return Err(Error::logic(
-                "text runner cannot prefill with a pending decode token",
-            ));
+            return Err(Error::logic("text runner cannot prefill with a pending decode token"));
         }
         if self.stopped {
             return Err(Error::logic("text runner request already stopped"));
         }
         if self.decode_ready {
-            return Ok(TextPrefillStep {
-                consumed_tokens: 0,
-                decode_ready: true,
-            });
+            return Ok(TextPrefillStep { consumed_tokens: 0, decode_ready: true });
         }
         if max_input_tokens == 0 {
-            return Err(Error::invalid(
-                "text runner prefill budget must be at least one token",
-            ));
+            return Err(Error::invalid("text runner prefill budget must be at least one token"));
         }
         // A step after this request's own steps starts on the alignment: a
         // pass continuing an unaligned prompt pass would not match one pass
@@ -1262,13 +1217,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         let mut taken = Vec::new();
         let mut checkpoint_ms = 0.0;
         let outcome = self.run_prefill_step(
-            PlannedStep {
-                offset,
-                max_input_tokens,
-                frontier,
-                snapshot_position,
-                layer_groups,
-            },
+            PlannedStep { offset, max_input_tokens, frontier, snapshot_position, layer_groups },
             &in_pass,
             yield_round,
             &mut taken,
@@ -1284,21 +1233,15 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         let mut step = outcome?;
         let maximum_consumed = remaining.min(max_input_tokens);
         if step.consumed_tokens == 0 || step.consumed_tokens > maximum_consumed {
-            return Err(Error::runtime(
-                "text runner returned an invalid prefill token count",
-            ));
+            return Err(Error::runtime("text runner returned an invalid prefill token count"));
         }
         self.prefill_offset += step.consumed_tokens;
         if self.legal_stop(self.prefill_offset, false)? != self.prefill_offset {
-            return Err(Error::runtime(
-                "text runner stopped prefill inside an indivisible input",
-            ));
+            return Err(Error::runtime("text runner stopped prefill inside an indivisible input"));
         }
         let reached_frontier = self.prefill_offset == self.prompt.len();
         if step.decode_ready != (self.prefill_offset == frontier) {
-            return Err(Error::runtime(
-                "text runner returned an inconsistent prefill boundary",
-            ));
+            return Err(Error::runtime("text runner returned an inconsistent prefill boundary"));
         }
         self.decode_ready = reached_frontier;
         step.decode_ready = reached_frontier;
@@ -1324,8 +1267,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         }
         // Checkpoints this step captured in place are behind its frontier.
         let position = self.prefill_offset;
-        self.checkpoints
-            .retain(|&checkpoint| checkpoint >= position);
+        self.checkpoints.retain(|&checkpoint| checkpoint >= position);
         let history = self.checkpoints.first() == Some(&position);
         if history {
             self.checkpoints.remove(0);
@@ -1345,9 +1287,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
 
     pub(super) fn select_next(&mut self) -> Result<TextDecodeSelection> {
         if !self.decode_ready {
-            return Err(Error::logic(
-                "text runner cannot decode before prefill completes",
-            ));
+            return Err(Error::logic("text runner cannot decode before prefill completes"));
         }
         if self.pending_selection.is_some() {
             return Err(Error::logic(
@@ -1375,9 +1315,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
 
     pub(super) fn advance(&mut self) -> Result<()> {
         let Some(token) = self.pending_selection.as_ref().map(|s| s.token) else {
-            return Err(Error::logic(
-                "text runner request has no selected token to advance",
-            ));
+            return Err(Error::logic("text runner request has no selected token to advance"));
         };
         self.capture_prompt_snapshot(true);
         self.state_reusable = false;
@@ -1390,14 +1328,10 @@ impl<R: TextModelRunner> ComponentRequest<R> {
 
     pub(super) fn decode_step(&mut self, max_tokens: usize) -> Result<TextDecodeStep> {
         if !self.decode_ready {
-            return Err(Error::logic(
-                "text runner cannot decode before prefill completes",
-            ));
+            return Err(Error::logic("text runner cannot decode before prefill completes"));
         }
         if self.pending_selection.is_some() {
-            return Err(Error::logic(
-                "text runner cannot decode a step with a pending token",
-            ));
+            return Err(Error::logic("text runner cannot decode a step with a pending token"));
         }
         if self.stopped {
             return Err(Error::logic("text runner request already stopped"));
@@ -1420,9 +1354,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
     /// Accepts a decode step's selections.
     pub(super) fn record_step(&mut self, step: &TextDecodeStep, max_tokens: usize) -> Result<()> {
         if step.selections.len() > max_tokens || (step.selections.is_empty() && !step.stop) {
-            return Err(Error::runtime(
-                "text runner returned an invalid decode step",
-            ));
+            return Err(Error::runtime("text runner returned an invalid decode step"));
         }
         for selection in &step.selections {
             if selection.stop {
@@ -1477,15 +1409,11 @@ impl<R: TextModelRunner> ComponentRequest<R> {
     /// state.
     pub(super) fn commit(mut self) -> Result<CommitMetrics> {
         if !self.decode_ready {
-            return Err(Error::logic(
-                "text runner cannot commit before prefill completes",
-            ));
+            return Err(Error::logic("text runner cannot commit before prefill completes"));
         }
         if self.pending_selection.is_some() {
             if self.capabilities.final_token_advance_required {
-                return Err(Error::logic(
-                    "text runner cannot commit an unadvanced decode token",
-                ));
+                return Err(Error::logic("text runner cannot commit an unadvanced decode token"));
             }
             self.pending_selection = None;
         }
@@ -1553,9 +1481,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                 }
                 let position = runner.checkpoint_position(self.lease()?.state()?)?;
                 if position < self.restored.cached_tokens || position > checkpoint.len() {
-                    return Err(Error::runtime(
-                        "cancelled checkpoint is outside completed work",
-                    ));
+                    return Err(Error::runtime("cancelled checkpoint is outside completed work"));
                 }
                 checkpoint.truncate(position);
                 // This request's prefill frontier off the alignment cannot
@@ -1617,14 +1543,10 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         // payloads until a session needs the pages back; zero unless the
         // backend can lend them.
         let borrowable = gufo_mem::StateLedger::process().borrowable_bytes();
-        let automatic = claim
-            .retained_snapshot_capacity_bytes
-            .unwrap_or(0)
-            .saturating_add(borrowable);
-        let ceiling = claim
-            .retained_snapshot_ceiling_bytes
-            .unwrap_or(automatic)
-            .saturating_add(borrowable);
+        let automatic =
+            claim.retained_snapshot_capacity_bytes.unwrap_or(0).saturating_add(borrowable);
+        let ceiling =
+            claim.retained_snapshot_ceiling_bytes.unwrap_or(automatic).saturating_add(borrowable);
         let requested = if ram_cache.capacity_bytes != 0 {
             ram_cache.capacity_bytes
         } else {

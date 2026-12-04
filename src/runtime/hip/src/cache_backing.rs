@@ -97,10 +97,7 @@ const POPULATE_PIECE: usize = 64 << 10;
 fn page_size() -> usize {
     // SAFETY: sysconf has no preconditions.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(page)
-        .ok()
-        .filter(|&page| page > 0)
-        .unwrap_or(4096)
+    usize::try_from(page).ok().filter(|&page| page > 0).unwrap_or(4096)
 }
 
 /// Host and device accesses to ranges of one memory: reads share, writes
@@ -113,10 +110,7 @@ struct Accesses {
 
 impl Accesses {
     fn acquire(&mut self, start: usize, end: usize, write: bool) -> Option<u64> {
-        let conflict = self
-            .list
-            .iter()
-            .any(|&(s, e, w, _)| s < end && start < e && (w || write));
+        let conflict = self.list.iter().any(|&(s, e, w, _)| s < end && start < e && (w || write));
         if conflict {
             return None;
         }
@@ -256,9 +250,7 @@ impl PinnedPages {
         offset
             .checked_add(len)
             .filter(|&end| end <= self.len)
-            .ok_or(gufo_cache::Error::InvalidArgument(
-                "access exceeds the pages",
-            ))
+            .ok_or(gufo_cache::Error::InvalidArgument("access exceeds the pages"))
     }
 
     fn access(
@@ -268,16 +260,10 @@ impl PinnedPages {
         write: bool,
     ) -> gufo_cache::Result<Access> {
         let end = self.range(offset, len)?;
-        let id =
-            lock(&self.accesses)
-                .acquire(offset, end, write)
-                .ok_or(gufo_cache::Error::Logic(
-                    "cache memory is in use by a transfer",
-                ))?;
-        Ok(Access {
-            pages: self.clone(),
-            id,
-        })
+        let id = lock(&self.accesses)
+            .acquire(offset, end, write)
+            .ok_or(gufo_cache::Error::Logic("cache memory is in use by a transfer"))?;
+        Ok(Access { pages: self.clone(), id })
     }
 
     /// A host access of the range, released on drop (also on unwind).
@@ -288,16 +274,10 @@ impl PinnedPages {
         write: bool,
     ) -> gufo_cache::Result<HostAccess<'_>> {
         let end = self.range(offset, len)?;
-        let id =
-            lock(&self.accesses)
-                .acquire(offset, end, write)
-                .ok_or(gufo_cache::Error::Logic(
-                    "cache memory is in use by a transfer",
-                ))?;
-        Ok(HostAccess {
-            accesses: &self.accesses,
-            id,
-        })
+        let id = lock(&self.accesses)
+            .acquire(offset, end, write)
+            .ok_or(gufo_cache::Error::Logic("cache memory is in use by a transfer"))?;
+        Ok(HostAccess { accesses: &self.accesses, id })
     }
 
     /// The host address of byte `offset`; only for submitting a transfer
@@ -449,9 +429,8 @@ fn releaser() -> Option<mpsc::Sender<Release>> {
     let mut sender = lock(&RELEASER);
     if sender.is_none() {
         let (tx, rx) = mpsc::channel::<Release>();
-        let spawned = std::thread::Builder::new()
-            .name("cache-page-release".into())
-            .spawn(move || {
+        let spawned =
+            std::thread::Builder::new().name("cache-page-release".into()).spawn(move || {
                 for release in rx {
                     match release {
                         Release::Pages(pages) => release_now(pages),
@@ -539,9 +518,7 @@ impl Settled {
     /// Synchronizes `stream` on the host. Refused while it records a graph.
     pub fn new(stream: &Stream) -> Result<Self, HipError> {
         stream.synchronize()?;
-        Ok(Self {
-            stream: stream.id(),
-        })
+        Ok(Self { stream: stream.id() })
     }
 
     /// Waits on the host for `fence`, without its stream: the proof covers
@@ -550,9 +527,7 @@ impl Settled {
     /// rows it lends was queued on that stream since. Refused without a
     /// recording.
     pub fn after(fence: &crate::StreamFence) -> Result<Self, HipError> {
-        Ok(Self {
-            stream: fence.synchronize()?,
-        })
+        Ok(Self { stream: fence.synchronize()? })
     }
 
     /// The stream that was synchronized.
@@ -590,10 +565,7 @@ enum RowsKeeper {
     Allocation(Arc<Allocation>),
     /// Rows in a page of the park: the view holds the page at its address;
     /// the cache's accounting goes with the payload.
-    Parked {
-        _view: SharedRowsView,
-        _keep: gufo_cache::resources::ShareKeep,
-    },
+    Parked { _view: SharedRowsView, _keep: gufo_cache::resources::ShareKeep },
 }
 
 impl DeviceRows {
@@ -619,20 +591,14 @@ impl DeviceRows {
     /// view that is not a parked page's, or whose bytes leave that page: the
     /// page stays mapped, and readable, while the view lives.
     fn parked(view: SharedRowsView, keep: gufo_cache::resources::ShareKeep) -> Option<Region> {
-        let parked = view
-            .owner()
-            .as_ref()
-            .downcast_ref::<ParkedPage<HipStateBackend>>()?;
+        let parked = view.owner().as_ref().downcast_ref::<ParkedPage<HipStateBackend>>()?;
         let (address, len) = (view.address(), view.bytes());
         let end = address.checked_add(len)?;
         if len == 0 || address < parked.address() || end > parked.address() + PAGE_BYTES {
             return None;
         }
         Some(Region::new(Arc::new(Self {
-            keeper: RowsKeeper::Parked {
-                _view: view,
-                _keep: keep,
-            },
+            keeper: RowsKeeper::Parked { _view: view, _keep: keep },
             address,
             len,
         })))
@@ -719,18 +685,16 @@ fn shared_rows_backing() -> Option<gufo_cache::resources::SharedRowsBacking> {
     let rows = gufo_mem::create_shared_rows()?;
     let share = {
         let rows = rows.clone();
-        Arc::new(
-            move |view: &Region, keep: gufo_cache::resources::ShareKeep| -> Option<Region> {
-                // Rows a slot lends in place: their address in the session's
-                // region.
-                let lent = device_rows(view)?;
-                if lent.is_parked() {
-                    return None;
-                }
-                let address = device_rows_address(view)?;
-                DeviceRows::parked(rows.share(address, view.len())?, keep)
-            },
-        ) as gufo_cache::resources::ShareView
+        Arc::new(move |view: &Region, keep: gufo_cache::resources::ShareKeep| -> Option<Region> {
+            // Rows a slot lends in place: their address in the session's
+            // region.
+            let lent = device_rows(view)?;
+            if lent.is_parked() {
+                return None;
+            }
+            let address = device_rows_address(view)?;
+            DeviceRows::parked(rows.share(address, view.len())?, keep)
+        }) as gufo_cache::resources::ShareView
     };
     let device_only =
         Arc::new(|region: &Region| device_rows(region).is_some_and(|rows| rows.is_parked()))
@@ -942,10 +906,7 @@ impl TransferPool {
                         "hipStreamCreateWithPriority"
                     },
                 )?;
-                state.lanes.push(Lane {
-                    stream,
-                    failed: AtomicBool::new(false),
-                });
+                state.lanes.push(Lane { stream, failed: AtomicBool::new(false) });
             }
             state.events.push(Events {
                 done: std::ptr::null_mut(),
@@ -954,9 +915,8 @@ impl TransferPool {
             });
             let events = state.events.last_mut().expect("pushed");
             let wanted = if shared { 1 } else { 3 };
-            for event in [&mut events.done, &mut events.fork, &mut events.join]
-                .into_iter()
-                .take(wanted)
+            for event in
+                [&mut events.done, &mut events.fork, &mut events.join].into_iter().take(wanted)
             {
                 // SAFETY: valid out-pointer.
                 let status = unsafe { sys::hipEventCreateWithFlags(event, flags) };
@@ -966,9 +926,7 @@ impl TransferPool {
                 state.fences.push(EngineFence::new(engine)?);
             }
         }
-        Ok(Self {
-            state: Arc::new(state),
-        })
+        Ok(Self { state: Arc::new(state) })
     }
 
     pub fn capacity(&self) -> usize {
@@ -1041,8 +999,7 @@ impl TransferPool {
     pub fn lease(&self) -> gufo_cache::StreamLease {
         let pool = self.clone();
         Arc::new(move || {
-            pool.try_acquire()
-                .map(|stream| Box::new(stream) as Box<dyn gufo_cache::Stream>)
+            pool.try_acquire().map(|stream| Box::new(stream) as Box<dyn gufo_cache::Stream>)
         })
     }
 
@@ -1052,8 +1009,7 @@ impl TransferPool {
     pub fn engine_lease(&self, on_engine: fn() -> bool) -> gufo_cache::StreamLease {
         let pool = self.clone();
         Arc::new(move || {
-            pool.acquire(on_engine())
-                .map(|stream| Box::new(stream) as Box<dyn gufo_cache::Stream>)
+            pool.acquire(on_engine()).map(|stream| Box::new(stream) as Box<dyn gufo_cache::Stream>)
         })
     }
 }
@@ -1158,11 +1114,7 @@ impl Lease {
 
     /// This lease's fence on the pool's copy engine, when it copies there.
     fn engine_fence(&self) -> Option<&EngineFence> {
-        if self.on_engine {
-            self.state.fences.get(self.index)
-        } else {
-            None
-        }
+        if self.on_engine { self.state.fences.get(self.index) } else { None }
     }
 
     /// No engine copy of this lease is in flight (Gufo `EngineDone`).
@@ -1266,11 +1218,7 @@ impl Lease {
         }
         // Drained: nothing of this lease runs until its next submission.
         self.leave();
-        if self.failed() {
-            TransferResult::Failed
-        } else {
-            TransferResult::Succeeded
-        }
+        if self.failed() { TransferResult::Failed } else { TransferResult::Succeeded }
     }
 }
 
@@ -1434,11 +1382,7 @@ fn host_side(region: &Region, write: bool) -> Result<(HostSide, Keep), HipError>
                 .access(resolved.offset(), resolved.len(), write)
                 .map_err(|_| HipError::refused("cache memory is lent or in use"))?;
             return Ok((
-                HostSide {
-                    host: address as *mut u8,
-                    alias: None,
-                    device: true,
-                },
+                HostSide { host: address as *mut u8, alias: None, device: true },
                 Box::new((access, region.clone())),
             ));
         }
@@ -1448,14 +1392,7 @@ fn host_side(region: &Region, write: bool) -> Result<(HostSide, Keep), HipError>
         .map_err(|_| HipError::refused("cache memory is in use"))?;
     let address = pages.address(resolved.offset());
     let alias = (pages.registered && pages.alias != 0).then(|| pages.alias + resolved.offset());
-    Ok((
-        HostSide {
-            host: address,
-            alias,
-            device: false,
-        },
-        Box::new((access, region.clone())),
-    ))
+    Ok((HostSide { host: address, alias, device: false }, Box::new((access, region.clone()))))
 }
 
 /// The snapshot copy kernel's launcher (`shim/snapshot_copy.hip`).
@@ -1531,9 +1468,7 @@ impl TransferStream {
 
     fn open(&self) -> Result<(), HipError> {
         if self.lease.lost {
-            return Err(HipError::refused(
-                "transfer pool capacity lost to quarantine",
-            ));
+            return Err(HipError::refused("transfer pool capacity lost to quarantine"));
         }
         if self.sealed || self.lease.failed() {
             return Err(HipError::refused("transfer stream is sealed or failed"));
@@ -1568,11 +1503,7 @@ impl TransferStream {
             self.bound = true;
         }
         if self.bound {
-            if self
-                .home
-                .as_ref()
-                .is_some_and(|bound| bound.id != home.id())
-            {
+            if self.home.as_ref().is_some_and(|bound| bound.id != home.id()) {
                 return Err(HipError::refused("bound transfer of another stream"));
             }
             self.home = Some(home.inner().clone());
@@ -1599,8 +1530,7 @@ impl TransferStream {
         check(status, "hipEventRecord").map_err(|error| self.fail(error))?;
         // SAFETY: live handles; `home` was checked not to capture.
         let status = unsafe { sys::hipStreamWaitEvent(home.as_raw(), join, 0) };
-        home.observe(check(status, "hipStreamWaitEvent"))
-            .map_err(|error| self.fail(error))
+        home.observe(check(status, "hipStreamWaitEvent")).map_err(|error| self.fail(error))
     }
 
     fn copy(
@@ -1672,11 +1602,7 @@ impl TransferStream {
                 )
             };
         };
-        let (destination, source) = if download {
-            (alias, device)
-        } else {
-            (device, alias)
-        };
+        let (destination, source) = if download { (alias, device) } else { (device, alias) };
         // SAFETY: `device` and the pages' range are `bytes` long, 16-byte
         // aligned and stay allocated (and the range reserved) until the
         // completion settles; the alias maps the registered range; the kernel
@@ -1732,9 +1658,7 @@ impl TransferStream {
         bytes: usize,
     ) -> Result<(), HipError> {
         let Some(engine) = self.lease.engine_fence() else {
-            return Err(HipError::refused(
-                "transfer stream cannot copy on an engine",
-            ));
+            return Err(HipError::refused("transfer stream cannot copy on an engine"));
         };
         self.lease.engine_used.store(true, Ordering::Release);
         // The barrier cannot wait for the engine: its copies stay inside
@@ -1845,10 +1769,7 @@ impl TransferStream {
         }
         let (done, stream) = (self.lease.events().done, self.raw());
         // SAFETY: live handles.
-        let status = check(
-            unsafe { sys::hipEventRecord(done, stream) },
-            "hipEventRecord",
-        );
+        let status = check(unsafe { sys::hipEventRecord(done, stream) }, "hipEventRecord");
         self.sealed = true;
         if self.home.is_none() {
             // A shared lease's completion is its fence; a failed record is
@@ -1881,10 +1802,7 @@ impl TransferStream {
         destination: &Region,
     ) -> Result<Completion, HipError> {
         self.open()?;
-        if source
-            .home_stream()
-            .is_some_and(|stream| stream != home.id())
-        {
+        if source.home_stream().is_some_and(|stream| stream != home.id()) {
             return Err(HipError::refused("download of another stream's memory"));
         }
         if source.len() != destination.len() {
@@ -1937,10 +1855,7 @@ impl TransferStream {
     ) -> Result<Completion, HipError> {
         self.open()?;
         for (source, destination) in pieces {
-            if source
-                .home_stream()
-                .is_some_and(|stream| stream != home.id())
-            {
+            if source.home_stream().is_some_and(|stream| stream != home.id()) {
                 return Err(HipError::refused("download of another stream's memory"));
             }
             if source.len() != destination.len() {
@@ -2006,10 +1921,7 @@ impl TransferStream {
         pieces: &[(DeviceSlice<'_, u8>, Region)],
     ) -> Result<Completion, HipError> {
         self.open()?;
-        if pieces
-            .iter()
-            .any(|(source, destination)| source.len() != destination.len())
-        {
+        if pieces.iter().any(|(source, destination)| source.len() != destination.len()) {
             return Err(HipError::refused("download length mismatch"));
         }
         let mut hosts = Vec::with_capacity(pieces.len());
@@ -2037,10 +1949,7 @@ impl TransferStream {
         pieces: Vec<(Region, DeviceSliceMut<'_, u8>)>,
     ) -> Result<Completion, HipError> {
         self.open()?;
-        if pieces
-            .iter()
-            .any(|(source, destination)| source.len() != destination.len())
-        {
+        if pieces.iter().any(|(source, destination)| source.len() != destination.len()) {
             return Err(HipError::refused("upload length mismatch"));
         }
         let mut sources = Vec::with_capacity(pieces.len());
@@ -2069,12 +1978,8 @@ impl TransferStream {
         width: usize,
     ) -> Result<Completion, HipError> {
         self.open()?;
-        let rows = interleaved_rows(
-            planes.iter().map(DeviceSlice::len),
-            width,
-            destination.len(),
-        )
-        .ok_or(HipError::refused("interleaved download size mismatch"))?;
+        let rows = interleaved_rows(planes.iter().map(DeviceSlice::len), width, destination.len())
+            .ok_or(HipError::refused("interleaved download size mismatch"))?;
         let (host, access) = host_side(destination, true)?;
         self.keep.push(access);
         for plane in planes {
@@ -2228,15 +2133,10 @@ fn interleaved_rows(
 /// leased stream.
 pub fn copy_observed_rows() -> CopyRows {
     Arc::new(|source, destination, stream| {
-        let stream =
-            stream
-                .downcast_mut::<TransferStream>()
-                .ok_or(gufo_cache::Error::InvalidArgument(
-                    "not a HIP transfer stream",
-                ))?;
-        stream
-            .download_rows(source, destination)
-            .map_err(cache_error)
+        let stream = stream
+            .downcast_mut::<TransferStream>()
+            .ok_or(gufo_cache::Error::InvalidArgument("not a HIP transfer stream"))?;
+        stream.download_rows(source, destination).map_err(cache_error)
     })
 }
 
@@ -2264,19 +2164,13 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
          event_leases={} allocation=eager restore_engine={}",
         pool.native_streams(),
         pool.capacity(),
-        if classes.restore.has_engine() {
-            "sdma"
-        } else {
-            "none"
-        }
+        if classes.restore.has_engine() { "sdma" } else { "none" }
     ));
     let backing = BackingProvider {
         pages: Arc::new(PinnedPageProvider { pin: true }),
         streams: pool.lease(),
         restore_streams: Some(
-            classes
-                .restore
-                .engine_lease(gufo_cache::streaming::copying_beside_decode),
+            classes.restore.engine_lease(gufo_cache::streaming::copying_beside_decode),
         ),
         background_streams: Some(classes.background.lease()),
         restore_beside_decode: classes.restore.has_engine(),
@@ -2323,9 +2217,7 @@ fn device_side(region: &Region, write: bool) -> Option<(usize, Keep)> {
     if !pages.registered || pages.alias != pages.host.as_ptr() as usize {
         return None;
     }
-    let access = pages
-        .access(resolved.offset(), resolved.len(), write)
-        .ok()?;
+    let access = pages.access(resolved.offset(), resolved.len(), write).ok()?;
     let address = pages.address(resolved.offset()) as usize;
     Some((address, Box::new((access, region.clone()))))
 }
@@ -2496,9 +2388,9 @@ impl CopyRuns {
         if stream.id() != self.home {
             return Err(HipError::refused("copy runs of another stream"));
         }
-        let owner = fence.stream().ok_or(HipError::refused(
-            "copy runs behind an unrecorded stream fence",
-        ))?;
+        let owner = fence
+            .stream()
+            .ok_or(HipError::refused("copy runs behind an unrecorded stream fence"))?;
         // As for lent rows: memory of the fenced stream, not memory a fork
         // hands over to or lends to a side stream.
         let Some((runs, keep)) = self.download_runs(pieces, |source| {
@@ -2625,14 +2517,7 @@ impl CopyRuns {
         };
         let keep = std::mem::take(&mut self.keep);
         self.clear();
-        Ok(Some(PreparedRuns {
-            runs: self,
-            stream,
-            header,
-            region,
-            keep,
-            finished: false,
-        }))
+        Ok(Some(PreparedRuns { runs: self, stream, header, region, keep, finished: false }))
     }
 
     /// Makes `region` free for host writes: waits for the gather that last
@@ -2646,11 +2531,7 @@ impl CopyRuns {
                 return Err(HipError::refused("copy-run descriptors may still be read"));
             }
         };
-        self.regions[region] = if settled.is_ok() {
-            RegionUse::Free
-        } else {
-            RegionUse::Lost
-        };
+        self.regions[region] = if settled.is_ok() { RegionUse::Free } else { RegionUse::Lost };
         settled
     }
 
@@ -2706,9 +2587,8 @@ impl PreparedRuns<'_> {
     ) -> Result<Completion, HipError> {
         self.finished = true;
         let keep = std::mem::take(&mut self.keep);
-        let recorded = launched
-            .map_err(|_| HipError::refused("copy-runs launch failed"))
-            .and_then(|()| {
+        let recorded =
+            launched.map_err(|_| HipError::refused("copy-runs launch failed")).and_then(|()| {
                 let event = Event::new()?;
                 self.stream.record(&event)?;
                 Ok(event)
@@ -2808,11 +2688,7 @@ mod tests {
 
     #[test]
     fn failed_pairs_are_quarantined() {
-        for operation in [
-            "hipEventRecord",
-            "hipEventSynchronize",
-            "hipStreamSynchronize",
-        ] {
+        for operation in ["hipEventRecord", "hipEventSynchronize", "hipStreamSynchronize"] {
             let pool = TransferPool::new(1).expect("pool");
             let mut stream = pool.try_acquire().expect("stream");
             match operation {
@@ -2827,10 +2703,7 @@ mod tests {
                     assert_eq!(completion.wait(), TransferResult::Failed);
                 }
             }
-            assert_eq!(
-                gufo_cache::Stream::synchronize(&mut stream),
-                TransferResult::Failed
-            );
+            assert_eq!(gufo_cache::Stream::synchronize(&mut stream), TransferResult::Failed);
             drop(stream);
             assert!(pool.try_acquire().is_none(), "{operation}");
         }
@@ -2838,11 +2711,9 @@ mod tests {
 
     #[test]
     fn failed_copies_drain_and_quarantine() {
-        for (bound, operation) in [
-            (false, "hipMemcpyAsync"),
-            (true, "hipMemcpyAsync"),
-            (true, "hipEventRecord"),
-        ] {
+        for (bound, operation) in
+            [(false, "hipMemcpyAsync"), (true, "hipMemcpyAsync"), (true, "hipEventRecord")]
+        {
             let stream = Stream::new().expect("stream");
             let mut device = stream.alloc::<u8>(8192).expect("device");
             let pages = PinnedPages::commit(8192, true).expect("pages");
@@ -2856,11 +2727,7 @@ mod tests {
                 transfer.bind().expect("bind");
             }
             fault::inject(operation, 1);
-            assert!(
-                transfer
-                    .upload(&region, device.as_mut_slice(), &stream)
-                    .is_err()
-            );
+            assert!(transfer.upload(&region, device.as_mut_slice(), &stream).is_err());
             // The access ended with the drained lease (and, bound, the
             // drained home stream): the host may use the pages.
             drop(transfer);
@@ -2881,11 +2748,7 @@ mod tests {
         fault::inject("hipStreamSynchronize", 1);
         assert!(Settled::new(&home).is_err());
         let settled = Settled::new(&home).expect("settled");
-        for operation in [
-            "hipEventCreateWithFlags",
-            "hipEventRecord",
-            "hipStreamWaitEvent",
-        ] {
+        for operation in ["hipEventCreateWithFlags", "hipEventRecord", "hipStreamWaitEvent"] {
             fault::inject(operation, 1);
         }
         let lent: Vec<Region> = (0..4)
@@ -2896,11 +2759,7 @@ mod tests {
             .iter()
             .try_fold(lent[0].clone(), |joined, next| joined.join(next))
             .expect("join");
-        for operation in [
-            "hipEventCreateWithFlags",
-            "hipEventRecord",
-            "hipStreamWaitEvent",
-        ] {
+        for operation in ["hipEventCreateWithFlags", "hipEventRecord", "hipStreamWaitEvent"] {
             assert!(fault::take(operation).is_some(), "{operation}");
         }
         // A bound restore from them: one copy and the completion's record.
@@ -2910,15 +2769,12 @@ mod tests {
         let mut transfer = pool.try_acquire().expect("transfer");
         transfer.bind().expect("bind");
         fault::inject("hipStreamWaitEvent", 1);
-        let mut done = transfer
-            .upload(&joined, target.as_mut_slice(), &target_stream)
-            .expect("upload");
+        let mut done =
+            transfer.upload(&joined, target.as_mut_slice(), &target_stream).expect("upload");
         assert_eq!(done.wait(), TransferResult::Succeeded);
         assert!(fault::take("hipStreamWaitEvent").is_some());
         let mut back = vec![0; 8192];
-        target_stream
-            .download(target.as_slice(), &mut back)
-            .expect("download");
+        target_stream.download(target.as_slice(), &mut back).expect("download");
         assert!(back.iter().all(|&b| b == 7));
     }
 
@@ -2956,10 +2812,7 @@ mod tests {
         let mut second = gather(&mut runs, &stream, &source, &mut device).expect("second");
         assert!(!runs.idle(), "both regions are read");
         let mut third = gather(&mut runs, &stream, &source, &mut device).expect("third");
-        assert!(
-            first.ready(),
-            "the first region was reused before its gather"
-        );
+        assert!(first.ready(), "the first region was reused before its gather");
         drop(first);
         assert_eq!(second.wait(), TransferResult::Succeeded);
         assert_eq!(third.wait(), TransferResult::Succeeded);
@@ -3015,39 +2868,22 @@ mod tests {
             vec![(source.as_slice(), pages.clone())]
         }
         assert!(
-            runs.download_fenced(&copies, piece(&device, &pages), &fence)
-                .is_err(),
+            runs.download_fenced(&copies, piece(&device, &pages), &fence).is_err(),
             "an unrecorded fence"
         );
         for _ in 0..16 {
             model.fill_bytes(busy.as_mut_slice(), 1).expect("fill");
         }
         fence.record(&model).expect("record");
-        assert!(
-            runs.download_fenced(&model, piece(&device, &pages), &fence)
-                .is_err()
-        );
-        assert!(
-            !runs
-                .download_fenced(&copies, piece(&foreign, &pages), &fence)
-                .expect("checked")
-        );
+        assert!(runs.download_fenced(&model, piece(&device, &pages), &fence).is_err());
+        assert!(!runs.download_fenced(&copies, piece(&foreign, &pages), &fence).expect("checked"));
         assert!(runs.is_empty());
-        assert!(
-            runs.download_fenced(&copies, piece(&device, &pages), &fence)
-                .expect("fenced")
-        );
+        assert!(runs.download_fenced(&copies, piece(&device, &pages), &fence).expect("fenced"));
         assert_eq!(runs.len(), 1);
         let after = Event::new().expect("event");
         copies.record(&after).expect("record");
-        assert!(
-            !after.query().expect("query"),
-            "the batch's stream waits for the fenced work"
-        );
-        assert!(
-            pages.copy_from(&[1; 4096]).is_err(),
-            "the batch holds the pages"
-        );
+        assert!(!after.query().expect("query"), "the batch's stream waits for the fenced work");
+        assert!(pages.copy_from(&[1; 4096]).is_err(), "the batch holds the pages");
         let prepared = runs.prepare(&copies).expect("prepare").expect("a batch");
         let mut done = prepared.finish(Ok(())).expect("finish");
         assert_eq!(done.wait(), TransferResult::Succeeded);
@@ -3077,9 +2913,8 @@ mod tests {
         let mut third = pool.try_acquire().expect("third");
         assert_eq!(first.lease.index % 2, third.lease.index % 2);
         assert!(std::ptr::eq(first.lease.lane(), third.lease.lane()));
-        let mut done = first
-            .download_settled(&[(device.as_slice(), region.clone())])
-            .expect("download");
+        let mut done =
+            first.download_settled(&[(device.as_slice(), region.clone())]).expect("download");
         // Long work of another lease queued on the same lane behind it.
         let mut busy = home.alloc::<u8>(256 << 20).expect("busy");
         let stream = third.raw();
@@ -3098,9 +2933,7 @@ mod tests {
         drop(busy);
         // An ordered transfer of a shared lease runs on its home stream.
         let mut fourth = pool.try_acquire().expect("fourth");
-        let mut done = fourth
-            .download(device.as_slice(), &home, &region)
-            .expect("download");
+        let mut done = fourth.download(device.as_slice(), &home, &region).expect("download");
         assert!(!lock(&fourth.lease.fence).lane_used);
         assert_eq!(done.wait(), TransferResult::Succeeded);
         drop((done, fourth, first, other));
@@ -3117,24 +2950,16 @@ mod tests {
         let lane = failed.lease.index % 2;
         fault::inject("hipEventRecord", 1);
         assert!(failed.complete().is_err());
-        assert_eq!(
-            gufo_cache::Stream::synchronize(&mut failed),
-            TransferResult::Failed
-        );
+        assert_eq!(gufo_cache::Stream::synchronize(&mut failed), TransferResult::Failed);
         drop(failed);
-        let healthy: Vec<_> = (0..2)
-            .map(|_| pool.try_acquire().expect("healthy lease"))
-            .collect();
+        let healthy: Vec<_> = (0..2).map(|_| pool.try_acquire().expect("healthy lease")).collect();
         assert!(healthy.iter().all(|stream| stream.lease.index % 2 != lane));
         let mut lost = pool.try_acquire().expect("a refusing stream");
         let Err(error) = lost.complete() else {
             panic!("a lost lease completed");
         };
         assert!(error.to_string().contains("lost to quarantine"), "{error}");
-        assert_eq!(
-            gufo_cache::Stream::synchronize(&mut lost),
-            TransferResult::Failed
-        );
+        assert_eq!(gufo_cache::Stream::synchronize(&mut lost), TransferResult::Failed);
         drop((lost, healthy));
         assert!(pool.try_acquire().is_some());
         let exclusive = TransferPool::new(1).expect("pool");
@@ -3157,9 +2982,8 @@ mod tests {
         let pool = TransferPool::new(1).expect("pool");
         let mut transfer = pool.try_acquire().expect("transfer");
         transfer.bind().expect("bind");
-        let mut completion = transfer
-            .upload(&region, device.as_mut_slice(), &stream)
-            .expect("upload");
+        let mut completion =
+            transfer.upload(&region, device.as_mut_slice(), &stream).expect("upload");
         // Work queued on the home stream behind the copy.
         for _ in 0..8 {
             stream.fill_bytes(busy.as_mut_slice(), 1).expect("fill");
@@ -3191,17 +3015,13 @@ mod tests {
     }
 
     fn fake_engine_pool(engine: &Arc<FakeEngine>, capacity: usize, lanes: usize) -> TransferPool {
-        let engine = CopyEngine {
-            engine: engine.clone(),
-        };
+        let engine = CopyEngine { engine: engine.clone() };
         TransferPool::with_priority(capacity, lanes, RESTORE_PRIORITY, Some(engine)).expect("pool")
     }
 
     fn device_bytes(stream: &Stream, device: &DeviceBuffer<u8>) -> Vec<u8> {
         let mut bytes = vec![0; device.len()];
-        stream
-            .download_blocking(device.as_slice(), &mut bytes)
-            .expect("download");
+        stream.download_blocking(device.as_slice(), &mut bytes).expect("download");
         bytes
     }
 
@@ -3234,9 +3054,8 @@ mod tests {
         let mut lease = pool.try_acquire_engine().expect("engine lease");
         assert!(lease.on_engine());
         fault::inject("hipEventRecord", 1);
-        let mut done = lease
-            .upload_settled(vec![(source.clone(), device.as_mut_slice())])
-            .expect("upload");
+        let mut done =
+            lease.upload_settled(vec![(source.clone(), device.as_mut_slice())]).expect("upload");
         assert!(
             fault::take("hipEventRecord").is_some(),
             "an engine-only completion recorded an event"
@@ -3272,9 +3091,8 @@ mod tests {
         home.synchronize().expect("settle");
         let waits = engine.state().waits;
         let mut lease = pool.try_acquire_engine().expect("engine lease");
-        let done = lease
-            .upload_settled(vec![(source.clone(), device.as_mut_slice())])
-            .expect("upload");
+        let done =
+            lease.upload_settled(vec![(source.clone(), device.as_mut_slice())]).expect("upload");
         drop(done);
         assert!(engine.state().waits > waits);
         drop(lease);
@@ -3283,21 +3101,11 @@ mod tests {
         // A refused copy fails the lease, not the native lane.
         engine.state().refuse = true;
         let mut lease = pool.try_acquire_engine().expect("engine lease");
-        assert!(
-            lease
-                .upload_settled(vec![(source.clone(), device.as_mut_slice())])
-                .is_err()
-        );
-        assert_eq!(
-            gufo_cache::Stream::synchronize(&mut lease),
-            TransferResult::Failed
-        );
+        assert!(lease.upload_settled(vec![(source.clone(), device.as_mut_slice())]).is_err());
+        assert_eq!(gufo_cache::Stream::synchronize(&mut lease), TransferResult::Failed);
         engine.state().refuse = false;
         let mut other = pool.try_acquire_engine().expect("a healthy lease");
-        assert_eq!(
-            gufo_cache::Stream::synchronize(&mut other),
-            TransferResult::Succeeded
-        );
+        assert_eq!(gufo_cache::Stream::synchronize(&mut other), TransferResult::Succeeded);
         drop((lease, other));
 
         // The cache's lease asks the leasing thread whether to copy on the
@@ -3307,10 +3115,7 @@ mod tests {
         }
         let leases = pool.engine_lease(|| BESIDE.with(std::cell::Cell::get));
         let on_engine = |mut stream: Box<dyn gufo_cache::Stream>| {
-            stream
-                .downcast_mut::<TransferStream>()
-                .expect("a HIP transfer stream")
-                .on_engine()
+            stream.downcast_mut::<TransferStream>().expect("a HIP transfer stream").on_engine()
         };
         assert!(!on_engine(leases().expect("lease")));
         BESIDE.with(|beside| beside.set(true));
@@ -3332,10 +3137,7 @@ mod tests {
     fn stream_classes_and_priority_pools() {
         let classes = StreamClasses::new(None).expect("classes");
         let restore = (classes.restore.capacity(), classes.restore.native_streams());
-        let background = (
-            classes.background.capacity(),
-            classes.background.native_streams(),
-        );
+        let background = (classes.background.capacity(), classes.background.native_streams());
         assert_eq!((restore, background), ((16, 2), (8, 1)));
         assert!(!classes.restore.has_engine() && !classes.background.has_engine());
         fault::inject("hipStreamCreateWithPriority", 1);
@@ -3343,14 +3145,8 @@ mod tests {
         assert!(fault::take("hipStreamCreateWithPriority").is_none());
         let engine = Arc::new(FakeEngine::new(hip_copy));
         engine.state().fence_limit = Some(2);
-        let refused = TransferPool::with_priority(
-            4,
-            1,
-            0,
-            Some(CopyEngine {
-                engine: engine.clone(),
-            }),
-        );
+        let refused =
+            TransferPool::with_priority(4, 1, 0, Some(CopyEngine { engine: engine.clone() }));
         assert!(refused.is_err());
         assert_eq!(engine.live(), 0);
     }

@@ -93,11 +93,7 @@ pub fn generation_log_details(result: &GenerationResult) -> String {
         let _ = write!(out, " cache_snapshot_bytes={}", result.cache_snapshot_bytes);
     }
     if result.cache_disk_queued_bytes > 0 {
-        let _ = write!(
-            out,
-            " cache_disk_queued_bytes={}",
-            result.cache_disk_queued_bytes
-        );
+        let _ = write!(out, " cache_disk_queued_bytes={}", result.cache_disk_queued_bytes);
     }
     if !result.cache_hit && !result.cache_miss_reason.is_empty() {
         let _ = write!(
@@ -117,17 +113,11 @@ pub fn generation_timings(result: &GenerationResult) -> Value {
     let mut timings = Value::object()
         .with("prompt_n", result.prefill_tokens)
         .with("prompt_ms", result.prefill_ms)
-        .with(
-            "prompt_per_token_ms",
-            per_token(result.prefill_ms, result.prefill_tokens),
-        )
+        .with("prompt_per_token_ms", per_token(result.prefill_ms, result.prefill_tokens))
         .with("prompt_per_second", prefill_tokens_per_second(result))
         .with("predicted_n", result.completion_tokens)
         .with("predicted_ms", result.decode_ms)
-        .with(
-            "predicted_per_token_ms",
-            per_token(result.decode_ms, result.completion_tokens),
-        )
+        .with("predicted_per_token_ms", per_token(result.decode_ms, result.completion_tokens))
         .with(
             "predicted_per_second",
             if result.decode_ms > 0.0 {

@@ -126,10 +126,7 @@ struct Run<'a> {
 
 impl<'a> Run<'a> {
     fn new(options: &'a BandwidthOptions) -> Self {
-        Self {
-            options,
-            started: Instant::now(),
-        }
+        Self { options, started: Instant::now() }
     }
 
     fn should_continue(&self, path: &mut PathResult) -> bool {
@@ -139,8 +136,7 @@ impl<'a> Run<'a> {
     }
 
     fn record(&self, path: &mut PathResult, seconds: f64, bytes: f64) {
-        path.raw_repetitions_gbps
-            .push(bytes / 1e9 / seconds.max(1e-9));
+        path.raw_repetitions_gbps.push(bytes / 1e9 / seconds.max(1e-9));
         path.repetitions += 1;
         path.elapsed_ms = self.started.elapsed().as_secs_f64() * 1e3;
     }
@@ -243,10 +239,9 @@ pub fn measure_hip(options: &BandwidthOptions) -> Result<Vec<PathResult>, String
         Ok(count) if count > 0 => {}
         result => {
             let reason = match result {
-                Err(error) => format!(
-                    "hipGetDeviceCount failed: {}",
-                    gufo_hip::error_name(error.code)
-                ),
+                Err(error) => {
+                    format!("hipGetDeviceCount failed: {}", gufo_hip::error_name(error.code))
+                }
                 Ok(_) => "No HIP GPU device found".into(),
             };
             return Ok(vec![PathResult::unavailable(
@@ -391,11 +386,8 @@ impl BandwidthReport {
             } else {
                 format!("{:.2}", path.elapsed_ms)
             };
-            let samples: Vec<String> = path
-                .raw_repetitions_gbps
-                .iter()
-                .map(|sample| format!("{sample:.2}"))
-                .collect();
+            let samples: Vec<String> =
+                path.raw_repetitions_gbps.iter().map(|sample| format!("{sample:.2}")).collect();
             let _ = write!(
                 out,
                 "    {{\n      \"backend\": \"{}\",\n      \"pathName\": \"{}\",\n      \
@@ -487,10 +479,7 @@ mod tests {
         let results = measure_cpu(&options(3, 0, 16 << 20)).expect("measured");
         assert_eq!(results.len(), 3);
         for path in &results {
-            assert_eq!(
-                (path.backend.as_str(), path.status.as_str()),
-                ("cpu", "completed")
-            );
+            assert_eq!((path.backend.as_str(), path.status.as_str()), ("cpu", "completed"));
             assert!(path.sentinel_verified);
             assert_eq!(path.raw_repetitions_gbps.len(), 3);
             assert!(path.median_gbps > 0.0);
@@ -521,16 +510,10 @@ mod tests {
         let report = run(&options(2, 0, 8 << 20), &fingerprint, "dev").expect("report");
         let json = report.to_json();
         assert!(json.contains("\"schemaVersion\": \"1.0.0\""));
-        assert!(json.contains(&format!(
-            "\"fingerprintId\": \"{}\"",
-            fingerprint.fingerprint_id
-        )));
+        assert!(json.contains(&format!("\"fingerprintId\": \"{}\"", fingerprint.fingerprint_id)));
         assert!(json.contains("\"paths\":") && json.contains("\"cpu_copy\""));
         assert!(json.contains("\"rawRepetitionsGbps\":"));
-        assert!(
-            validator::validate_content(json.as_bytes()).is_valid,
-            "{json}"
-        );
+        assert!(validator::validate_content(json.as_bytes()).is_valid, "{json}");
         let schema = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/diagnostics/bandwidth_schema.json");
         assert!(!std::fs::read_to_string(schema).expect("schema").is_empty());
@@ -554,18 +537,9 @@ mod tests {
         let json = report.to_json();
         // Six significant digits before the first fixed output, then two
         // decimals.
-        assert!(
-            json.contains("\"elapsedMs\": 12.3457,\n      \"medianGbps\": 12.06,"),
-            "{json}"
-        );
-        assert!(
-            json.contains("\"elapsedMs\": 12.35,\n      \"medianGbps\": 12.06,"),
-            "{json}"
-        );
-        assert!(
-            json.contains("\"rawRepetitionsGbps\": [1.00, 2.35]"),
-            "{json}"
-        );
+        assert!(json.contains("\"elapsedMs\": 12.3457,\n      \"medianGbps\": 12.06,"), "{json}");
+        assert!(json.contains("\"elapsedMs\": 12.35,\n      \"medianGbps\": 12.06,"), "{json}");
+        assert!(json.contains("\"rawRepetitionsGbps\": [1.00, 2.35]"), "{json}");
         // No zero padding after the point, as in C++.
         let row = format!("{:<8}{:<26}{:<14}{:<12}", "cpu", "a", "12.5", "0.0");
         assert!(report.to_human().contains(&row), "{}", report.to_human());

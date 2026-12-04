@@ -60,18 +60,14 @@ fn trim(text: &str) -> &str {
 /// `std::from_chars` into `uint32_t`: the leading digits, or 0 when there
 /// are none or they overflow.
 fn parse_uint(text: &str) -> u32 {
-    let end = text
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(text.len());
+    let end = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
     text[..end].parse().unwrap_or(0)
 }
 
 /// `sscanf("%x")`: the leading hex digits of `text` and the rest, `None`
 /// without any.
 fn scan_hex(text: &str) -> Option<(u32, &str)> {
-    let end = text
-        .find(|c: char| !c.is_ascii_hexdigit())
-        .unwrap_or(text.len());
+    let end = text.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(text.len());
     Some((u32::from_str_radix(&text[..end], 16).ok()?, &text[end..]))
 }
 
@@ -93,46 +89,28 @@ fn stream_u64(text: &str) -> Option<u64> {
         Some(b'+') => (false, &text[1..]),
         _ => (false, text),
     };
-    let end = digits
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(digits.len());
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
     let value: u64 = digits[..end].parse().ok()?;
-    Some(if negative {
-        value.wrapping_neg()
-    } else {
-        value
-    })
+    Some(if negative { value.wrapping_neg() } else { value })
 }
 
 impl LinuxSysfs {
     pub fn new(sys_root: &Path, proc_root: &Path) -> Self {
         let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.into());
-        Self {
-            sys_root: absolute(sys_root),
-            proc_root: absolute(proc_root),
-        }
+        Self { sys_root: absolute(sys_root), proc_root: absolute(proc_root) }
     }
 
     /// The trimmed contents of `path`, or of `path` below the sysfs root when
     /// `path` does not exist.
     pub fn read_file(&self, path: &Path) -> Option<String> {
-        let target = if path.exists() {
-            path.to_path_buf()
-        } else {
-            self.sys_root.join(path)
-        };
+        let target = if path.exists() { path.to_path_buf() } else { self.sys_root.join(path) };
         let bytes = fs::read(target).ok()?;
         Some(trim(&String::from_utf8_lossy(&bytes)).to_string())
     }
 
     /// The kernel release of `uname`.
     pub fn kernel_release(&self) -> Option<String> {
-        Some(
-            rustix::system::uname()
-                .release()
-                .to_string_lossy()
-                .into_owned(),
-        )
+        Some(rustix::system::uname().release().to_string_lossy().into_owned())
     }
 
     pub fn query_cpu_info(&self) -> Option<HostCpuInfo> {
@@ -172,11 +150,7 @@ impl LinuxSysfs {
         if info.physical_cores == 0 {
             info.physical_cores = processors / 2;
         }
-        info.numa_nodes = if physical_ids.is_empty() {
-            1
-        } else {
-            physical_ids.len() as u32
-        };
+        info.numa_nodes = if physical_ids.is_empty() { 1 } else { physical_ids.len() as u32 };
         Some(info)
     }
 
@@ -303,10 +277,7 @@ impl LinuxSysfs {
             let clocks: Vec<String> = [("sclk", "pp_dpm_sclk"), ("mclk", "pp_dpm_mclk")]
                 .iter()
                 .filter_map(|(label, file)| {
-                    Some(format!(
-                        "{label} {}",
-                        self.current_level(&device.join(file))?
-                    ))
+                    Some(format!("{label} {}", self.current_level(&device.join(file))?))
                 })
                 .collect();
             gpu.clock_state = (!clocks.is_empty()).then(|| clocks.join(", "));
@@ -365,11 +336,7 @@ mod tests {
             "class/drm/card1/device/uevent",
             "DRIVER=amdgpu\nPCI_ID=1002:1586\nPCI_SLOT_NAME=0000:c5:00.0\n",
         );
-        write(
-            &sys,
-            "class/drm/card1/device/hwmon/hwmon3/temp1_input",
-            "104250\n",
-        );
+        write(&sys, "class/drm/card1/device/hwmon/hwmon3/temp1_input", "104250\n");
         write(
             &sys,
             "class/drm/card1/device/pp_dpm_sclk",
@@ -380,24 +347,14 @@ mod tests {
         let sysfs = LinuxSysfs::new(&sys, &proc);
 
         let cpu = sysfs.query_cpu_info().expect("cpuinfo");
-        assert_eq!(
-            (cpu.model_name.as_str(), cpu.vendor_id.as_str()),
-            ("Test CPU", "AuthenticAMD")
-        );
+        assert_eq!((cpu.model_name.as_str(), cpu.vendor_id.as_str()), ("Test CPU", "AuthenticAMD"));
         // "4x" parses its digits; an overflowing count reads as 0, so half
         // the processors.
-        assert_eq!(
-            (cpu.logical_cores, cpu.physical_cores, cpu.numa_nodes),
-            (4, 1, 2)
-        );
+        assert_eq!((cpu.logical_cores, cpu.physical_cores, cpu.numa_nodes), (4, 1, 2));
 
         let memory = sysfs.query_mem_info().expect("meminfo");
         assert_eq!(
-            (
-                memory.total_bytes,
-                memory.available_bytes,
-                memory.free_bytes
-            ),
+            (memory.total_bytes, memory.available_bytes, memory.free_bytes),
             (1_024_000, 256_000, 5_120)
         );
 
@@ -405,11 +362,7 @@ mod tests {
         assert_eq!(cards.len(), 1);
         let card = &cards[0];
         assert_eq!(
-            (
-                card.card_name.as_str(),
-                card.driver.as_str(),
-                card.pci_id.as_str()
-            ),
+            (card.card_name.as_str(), card.driver.as_str(), card.pci_id.as_str()),
             ("card1", "amdgpu", "1002:1586")
         );
         assert_eq!(card.pci_slot, "0000:c5:00.0");
@@ -418,9 +371,7 @@ mod tests {
         assert_eq!(card.clock_state.as_deref(), Some("sclk 1786Mhz"));
         assert_eq!(card.hwmon_sensors["edge_temperature_c"], "104.2");
         assert!(
-            LinuxSysfs::new(&root.path().join("none"), &proc)
-                .query_drm_gpu_devices()
-                .is_empty()
+            LinuxSysfs::new(&root.path().join("none"), &proc).query_drm_gpu_devices().is_empty()
         );
     }
 

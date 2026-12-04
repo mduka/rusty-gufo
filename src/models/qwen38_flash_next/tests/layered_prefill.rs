@@ -33,11 +33,7 @@ const CONTEXT: u32 = 16384;
 fn ledger(entries: usize) -> String {
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..entries {
-        text += &format!(
-            "Entry {i} holds {} units of part {}.\n",
-            i * 7919 % 1009,
-            i * 31 % 97
-        );
+        text += &format!("Entry {i} holds {} units of part {}.\n", i * 7919 % 1009, i * 31 % 97);
     }
     text + "Which part does entry 42 hold? Answer briefly."
 }
@@ -51,10 +47,7 @@ fn runner(mtp: bool) -> Arc<FlashNextRunner> {
             model_path: trunk_path(),
             max_context: CONTEXT,
             persistence: false,
-            mtp: mtp.then(|| MtpOptions {
-                model_path: mtp_path(),
-                max_draft_tokens: 7,
-            }),
+            mtp: mtp.then(|| MtpOptions { model_path: mtp_path(), max_draft_tokens: 7 }),
             sessions: 4,
             vision_model_path: None,
             enable_yarn: false,
@@ -72,10 +65,7 @@ fn check(name: &str, runner: &Arc<FlashNextRunner>, test: &LayeredPrefillCase) -
     for failure in &failures {
         eprintln!("{name}: {failure}");
     }
-    println!(
-        "{name},{}",
-        if failures.is_empty() { "PASS" } else { "FAIL" }
-    );
+    println!("{name},{}", if failures.is_empty() { "PASS" } else { "FAIL" });
     failures.is_empty()
 }
 
@@ -85,11 +75,7 @@ fn check(name: &str, runner: &Arc<FlashNextRunner>, test: &LayeredPrefillCase) -
 fn conformance(mode: &str, runner: &Arc<FlashNextRunner>) {
     let profile = runner.scheduling_profile();
     assert_eq!(
-        (
-            profile.pass_tokens,
-            profile.max_layer_groups,
-            profile.max_yield_decode_width
-        ),
+        (profile.pass_tokens, profile.max_layer_groups, profile.max_yield_decode_width),
         (4096, 8, 8)
     );
     let mut test = LayeredPrefillCase {
@@ -114,10 +100,7 @@ fn conformance(mode: &str, runner: &Arc<FlashNextRunner>) {
     let batched = LayeredPrefillCase {
         layer_groups: 8,
         more_decoder_prompts: vec![
-            tokens(
-                runner,
-                "List the planets of the solar system with one fact each.",
-            ),
+            tokens(runner, "List the planets of the solar system with one fact each."),
             tokens(
                 runner,
                 "Translate 'the quick brown fox jumps over the lazy dog' into French, German \
@@ -179,20 +162,13 @@ fn split_pass_logits_equal_the_unsplit_pass() {
     )
     .unwrap();
     let prompt: Vec<i32> = (0..5000).map(|i| 1000 + (i * 7919 + 13) % 50_000).collect();
-    let mut plain = model
-        .create_session(SessionMode::Speculative, context)
-        .unwrap();
+    let mut plain = model.create_session(SessionMode::Speculative, context).unwrap();
     model.sync(&mut plain, &prompt).unwrap();
     let expected = plain.logits().to_vec();
     drop(plain);
 
-    let mut others: Vec<_> = (0..8)
-        .map(|_| {
-            model
-                .create_session(SessionMode::Speculative, context)
-                .unwrap()
-        })
-        .collect();
+    let mut others: Vec<_> =
+        (0..8).map(|_| model.create_session(SessionMode::Speculative, context).unwrap()).collect();
     for (i, other) in others.iter_mut().enumerate() {
         let warm: Vec<i32> = (0..80).map(|j| 2000 + (i as i32 * 80 + j) * 37).collect();
         model.sync(other, &warm).unwrap();
@@ -200,17 +176,13 @@ fn split_pass_logits_equal_the_unsplit_pass() {
     let mut samplers: Vec<SamplerState> = (0..8).map(|_| greedy()).collect();
     let mut failures = Vec::new();
     for decoders in [0usize, 1, 3, 8] {
-        let mut split = model
-            .create_session(SessionMode::Speculative, context)
-            .unwrap();
+        let mut split = model.create_session(SessionMode::Speculative, context).unwrap();
         let mut progress = model.begin_sync(&mut split, &prompt, &[], &[], 8).unwrap();
         let mut stops = 0u32;
         while let SyncProgress::Paused(paused) = progress {
             assert!(paused.pass().is_some_and(|pass| pass.stopped()));
             if decoders == 1 {
-                model
-                    .decode_step(&mut others[0], 8, &mut samplers[0], false, 1)
-                    .unwrap();
+                model.decode_step(&mut others[0], 8, &mut samplers[0], false, 1).unwrap();
             } else if decoders > 1 {
                 let mut requests: Vec<DecodeRequest<'_>> = others[..decoders]
                     .iter_mut()
@@ -241,9 +213,8 @@ fn split_pass_logits_equal_the_unsplit_pass() {
             failures.push(format!("{decoders} decoders: the passes did not stop"));
         }
         if split.logits().len() != expected.len() || differ != 0 {
-            failures.push(format!(
-                "{decoders} decoders: {differ} logits differ from the unsplit pass"
-            ));
+            failures
+                .push(format!("{decoders} decoders: {differ} logits differ from the unsplit pass"));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

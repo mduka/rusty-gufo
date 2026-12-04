@@ -21,24 +21,14 @@ pub struct RegionShape {
 
 impl Default for RegionShape {
     fn default() -> Self {
-        Self {
-            row_bytes: 0,
-            rows: 0,
-            segments: 1,
-            segment_stride: 0,
-        }
+        Self { row_bytes: 0, rows: 0, segments: 1, segment_stride: 0 }
     }
 }
 
 impl RegionShape {
     /// One segment of `rows` rows of `row_bytes`.
     pub const fn new(row_bytes: usize, rows: usize) -> Self {
-        Self {
-            row_bytes,
-            rows,
-            segments: 1,
-            segment_stride: 0,
-        }
+        Self { row_bytes, rows, segments: 1, segment_stride: 0 }
     }
 
     /// The segment stride (`SegmentStride`): `rows * row_bytes` when
@@ -86,11 +76,7 @@ impl RegionShape {
             return Some(0);
         }
         let run = self.rows.checked_mul(self.row_bytes)?;
-        let stride = if self.segment_stride != 0 {
-            self.segment_stride
-        } else {
-            run
-        };
+        let stride = if self.segment_stride != 0 { self.segment_stride } else { run };
         (self.segments - 1).checked_mul(stride)?.checked_add(run)
     }
 }
@@ -218,11 +204,7 @@ impl Default for StateAccount {
 
 impl Drop for StateAccount {
     fn drop(&mut self) {
-        let charged = self
-            .inner
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .charged;
+        let charged = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner).charged;
         if charged != 0 {
             StateLedger::process().uncharge(charged);
         }
@@ -231,10 +213,7 @@ impl Drop for StateAccount {
 
 impl StateAccount {
     pub fn new(margin_tokens: usize) -> Self {
-        Self {
-            margin_tokens,
-            inner: Mutex::new(Inner::default()),
-        }
+        Self { margin_tokens, inner: Mutex::new(Inner::default()) }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -248,11 +227,7 @@ impl StateAccount {
     /// [`StateAccount::on_unmap`].
     pub fn add_region(&self, shape: RegionShape, tokens_per_row: usize, trim: Option<TrimRows>) {
         let mut inner = self.lock();
-        inner.members.push(Member {
-            shape,
-            tokens_per_row: tokens_per_row.max(1),
-            trim,
-        });
+        inner.members.push(Member { shape, tokens_per_row: tokens_per_row.max(1), trim });
         // A region added after a claim covers the same need: charge its pages
         // too. Regions are added when the session is created, before any
         // claim.
@@ -272,9 +247,7 @@ impl StateAccount {
             return 0;
         }
         let tokens_per_row = tokens_per_row.max(1);
-        let limit = usize::MAX
-            .saturating_sub(self.margin_tokens)
-            .saturating_sub(tokens_per_row);
+        let limit = usize::MAX.saturating_sub(self.margin_tokens).saturating_sub(tokens_per_row);
         let total = tokens.min(limit) + self.margin_tokens;
         rows.min(total.div_ceil(tokens_per_row))
     }
@@ -384,9 +357,7 @@ impl StateAccount {
     /// losing state.
     pub fn tail_bytes(&self) -> usize {
         let inner = self.lock();
-        inner
-            .mapped
-            .saturating_sub(self.bytes_for_locked(&inner, inner.need))
+        inner.mapped.saturating_sub(self.bytes_for_locked(&inner, inner.need))
     }
 
     fn bytes_for_locked(&self, inner: &Inner, tokens: usize) -> usize {
@@ -448,10 +419,7 @@ impl StateReservation {
     /// Charges `bytes`; check with [`StateReservation::ok`].
     pub fn new(bytes: usize) -> Self {
         let ok = bytes == 0 || StateLedger::process().try_charge(bytes);
-        Self {
-            bytes: if ok { bytes } else { 0 },
-            ok,
-        }
+        Self { bytes: if ok { bytes } else { 0 }, ok }
     }
 
     /// Whether the budget charged the bytes asked for.

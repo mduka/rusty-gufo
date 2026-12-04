@@ -53,9 +53,8 @@ fn yarn(factor: f32) -> Yarn {
 fn rope(stream: &Stream, x: &[f32], start: u32, y: &Yarn) -> Vec<f32> {
     let mut buffer = stream.alloc::<f32>(x.len()).unwrap();
     stream.upload(x, buffer.as_mut_slice()).unwrap();
-    let mut position = stream
-        .alloc_indices_with(1, IndexSpec::below(MAX_CONTEXT - TOKENS + 1))
-        .unwrap();
+    let mut position =
+        stream.alloc_indices_with(1, IndexSpec::below(MAX_CONTEXT - TOKENS + 1)).unwrap();
     stream.upload_indices(&[start], &mut position).unwrap();
     k::rope(
         stream,
@@ -101,10 +100,8 @@ fn oracle(x: &[f32], start: u32, y: &Yarn) -> Vec<f32> {
                 }
                 let angle = f64::from((start + t) as f32 * freq);
                 let (s, c) = (angle.sin() * scale, angle.cos() * scale);
-                let (a, b) = (
-                    f64::from(x[row + i as usize]),
-                    f64::from(x[row + (i + half) as usize]),
-                );
+                let (a, b) =
+                    (f64::from(x[row + i as usize]), f64::from(x[row + (i + half) as usize]));
                 out[row + i as usize] = (a * c - b * s) as f32;
                 out[row + (i + half) as usize] = (a * s + b * c) as f32;
             }
@@ -117,16 +114,8 @@ fn oracle(x: &[f32], start: u32, y: &Yarn) -> Vec<f32> {
 fn yarn_rotation_follows_the_oracle() {
     let stream = Stream::new().unwrap();
     let mut seed = 7;
-    let x: Vec<f32> = (0..TOKENS * HEADS * D)
-        .map(|_| uniform(&mut seed, 1.0))
-        .collect();
-    let off = Yarn {
-        enabled: 0,
-        low: 0.0,
-        high: 0.0,
-        inv_factor: 1.0,
-        mscale: 1.0,
-    };
+    let x: Vec<f32> = (0..TOKENS * HEADS * D).map(|_| uniform(&mut seed, 1.0)).collect();
+    let off = Yarn { enabled: 0, low: 0.0, high: 0.0, inv_factor: 1.0, mscale: 1.0 };
     for start in [0u32, 1000, 20_000, 262_140, 300_000] {
         for (label, constants) in [("off", &off), ("1.5625", &yarn(1.5625)), ("3", &yarn(3.0))] {
             let got = rope(&stream, &x, start, constants);
@@ -150,10 +139,7 @@ fn yarn_rotation_follows_the_oracle() {
             }
         }
         // A scaled rotation differs from the plain one.
-        assert_ne!(
-            rope(&stream, &x, start + 1, &yarn(1.5625)),
-            rope(&stream, &x, start + 1, &off)
-        );
+        assert_ne!(rope(&stream, &x, start + 1, &yarn(1.5625)), rope(&stream, &x, start + 1, &off));
     }
 }
 
@@ -163,13 +149,7 @@ const KV_WIDTH: u32 = KV_HEADS * D;
 /// The constants of `factor`, disabled at 1.
 fn yarn_or_off(factor: f32) -> Yarn {
     if factor == 1.0 {
-        Yarn {
-            enabled: 0,
-            low: 0.0,
-            high: 0.0,
-            inv_factor: 1.0,
-            mscale: 1.0,
-        }
+        Yarn { enabled: 0, low: 0.0, high: 0.0, inv_factor: 1.0, mscale: 1.0 }
     } else {
         yarn(factor)
     }
@@ -258,10 +238,7 @@ fn check_rerotation(stream: &Stream, path: &[f32], rows: u32, first: u32) {
     }
     let skipped = (first * KV_WIDTH) as usize;
     let mut last = stream.alloc::<F16>(count - skipped).unwrap();
-    let (a, b) = (
-        yarn_or_off(path[path.len() - 2]),
-        yarn_or_off(path[path.len() - 1]),
-    );
+    let (a, b) = (yarn_or_off(path[path.len() - 2]), yarn_or_off(path[path.len() - 1]));
     k::rerotate_keys(
         stream,
         rotated.slice(skipped..count),

@@ -33,10 +33,7 @@ pub fn guard() -> SlotGuard<FakeSlot> {
 }
 
 pub fn directory() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("gufo-streaming-test-")
-        .tempdir()
-        .expect("temporary directory")
+    tempfile::Builder::new().prefix("gufo-streaming-test-").tempdir().expect("temporary directory")
 }
 
 /// Host staging (the tests' stand-in for pinned staging).

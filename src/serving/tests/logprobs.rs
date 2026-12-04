@@ -25,19 +25,13 @@ fn byte_fallback_tokens_decode_against_the_sampled_context() {
     let mut decoder = LogprobDecoder::default();
     let decode = |id: u32| vocabulary[id as usize].to_vec();
     let first = decoder.decode_token(
-        &TokenLogprobs {
-            selected: entry(0, -1.0),
-            top: vec![entry(2, -2.0), entry(4, -3.0)],
-        },
+        &TokenLogprobs { selected: entry(0, -1.0), top: vec![entry(2, -2.0), entry(4, -3.0)] },
         decode,
     );
     assert!(first.entries[0].token.is_empty());
     assert_eq!(first.entries[1].token, "A");
     let second = decoder.decode_token(
-        &TokenLogprobs {
-            selected: entry(1, -0.1),
-            top: vec![entry(3, -2.0), entry(1, -0.1)],
-        },
+        &TokenLogprobs { selected: entry(1, -0.1), top: vec![entry(3, -2.0), entry(1, -0.1)] },
         decode,
     );
     assert_eq!(second.entries.len(), 2);
@@ -46,26 +40,16 @@ fn byte_fallback_tokens_decode_against_the_sampled_context() {
     let sequence = [first, second];
     let chat = chat_logprobs(&sequence, 1);
     let content = chat.find("content").unwrap().items();
-    assert_eq!(
-        content[1].find("bytes").unwrap().dump().unwrap(),
-        "[195,169]"
-    );
+    assert_eq!(content[1].find("bytes").unwrap().dump().unwrap(), "[195,169]");
     assert_eq!(content[0].find("top_logprobs").unwrap().len(), 1);
     let completion = completion_logprobs(&sequence, 7);
-    assert_eq!(
-        completion.find("text_offset").unwrap().dump().unwrap(),
-        "[7,7]"
-    );
+    assert_eq!(completion.find("text_offset").unwrap().dump().unwrap(), "[7,7]");
     assert_eq!(unicode_length("aé🙂".as_bytes()), 3);
     // vLLM keeps the selected token in completion maps even with zero
     // requested alternatives; very negative values use OpenAI's JSON-safe
     // sentinel.
     let unlikely = DecodedLogprobs {
-        entries: vec![DecodedLogprob {
-            id: 9,
-            token: "x".into(),
-            logprob: f64::NEG_INFINITY,
-        }],
+        entries: vec![DecodedLogprob { id: 9, token: "x".into(), logprob: f64::NEG_INFINITY }],
     };
     assert_eq!(
         completion_logprobs(std::slice::from_ref(&unlikely), 0)
@@ -76,10 +60,7 @@ fn byte_fallback_tokens_decode_against_the_sampled_context() {
         r#"[{"x":-9999}]"#
     );
     assert!(
-        chat_logprobs(std::slice::from_ref(&unlikely), 0)
-            .find("content")
-            .unwrap()
-            .items()[0]
+        chat_logprobs(std::slice::from_ref(&unlikely), 0).find("content").unwrap().items()[0]
             .find("top_logprobs")
             .unwrap()
             .is_empty()
@@ -91,12 +72,8 @@ fn request_controls_enable_logprobs_only_when_asked() {
     let parse = |body: &str| json::parse_str(body).unwrap();
     let mut config = SamplingConfig::default();
     assert!(
-        parse_logprobs(
-            &parse(r#"{"logprobs":null,"top_logprobs":null}"#),
-            true,
-            &mut config
-        )
-        .is_ok()
+        parse_logprobs(&parse(r#"{"logprobs":null,"top_logprobs":null}"#), true, &mut config)
+            .is_ok()
             && config.logprobs.is_none()
     );
     for body in ["{}", r#"{"logprobs":false}"#, r#"{"top_logprobs":0}"#] {
@@ -126,10 +103,7 @@ fn request_controls_enable_logprobs_only_when_asked() {
         r#"{"top_logprobs":true}"#,
         r#"{"top_logprobs":"3"}"#,
     ] {
-        assert!(
-            parse_responses_logprobs(&parse(body), &mut config).is_err(),
-            "{body}"
-        );
+        assert!(parse_responses_logprobs(&parse(body), &mut config).is_err(), "{body}");
     }
     assert!(
         parse_responses_logprobs(
@@ -144,25 +118,13 @@ fn request_controls_enable_logprobs_only_when_asked() {
 #[test]
 fn responses_spans_take_their_tokens_by_source_position() {
     let first = DecodedLogprobs {
-        entries: vec![DecodedLogprob {
-            id: 0,
-            token: String::new(),
-            logprob: -1.0,
-        }],
+        entries: vec![DecodedLogprob { id: 0, token: String::new(), logprob: -1.0 }],
     };
     let second = DecodedLogprobs {
-        entries: vec![DecodedLogprob {
-            id: 1,
-            token: "é".into(),
-            logprob: -0.1,
-        }],
+        entries: vec![DecodedLogprob { id: 1, token: "é".into(), logprob: -0.1 }],
     };
     let unlikely = DecodedLogprobs {
-        entries: vec![DecodedLogprob {
-            id: 9,
-            token: "x".into(),
-            logprob: f64::NEG_INFINITY,
-        }],
+        entries: vec![DecodedLogprob { id: 9, token: "x".into(), logprob: f64::NEG_INFINITY }],
     };
     // Two tokens contribute to one Unicode scalar; neither is lost or
     // repeated.

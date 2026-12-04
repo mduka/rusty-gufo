@@ -66,9 +66,7 @@ fn lane_sum(terms: &[f32; SKIP_BLOCK]) -> f64 {
             *lane += term;
         }
     }
-    lanes
-        .into_iter()
-        .fold(0.0, |sum, lane| sum + f64::from(lane))
+    lanes.into_iter().fold(0.0, |sum, lane| sum + f64::from(lane))
 }
 
 /// Sum of `exp((logit - maximum) * inverse)` over one block, with plain
@@ -167,9 +165,7 @@ impl<'a> LogitRow<'a> {
             }
         }
         if finite_blocks == 0 {
-            return Err(Error::runtime(
-                "logit distribution contains no finite values",
-            ));
+            return Err(Error::runtime("logit distribution contains no finite values"));
         }
         Ok(Self {
             logits,
@@ -209,9 +205,7 @@ impl<'a> LogitRow<'a> {
             let maxima = &mut self.scratch.block_maxima;
             maxima.clear();
             maxima.extend_from_slice(&self.block_max);
-            *maxima
-                .select_nth_unstable_by(limit - 1, |a, b| b.total_cmp(a))
-                .1
+            *maxima.select_nth_unstable_by(limit - 1, |a, b| b.total_cmp(a)).1
         } else if limit < self.logits.len() / 2 {
             self.histogram_threshold(limit)
         } else {
@@ -231,10 +225,7 @@ impl<'a> LogitRow<'a> {
                 let index = begin + offset;
                 let value = adjusted_logit(self.config, &mut walk, index, logit)?;
                 if value >= threshold {
-                    out.push(Candidate {
-                        token: index as TokenId,
-                        value,
-                    });
+                    out.push(Candidate { token: index as TokenId, value });
                 }
             }
         }
@@ -299,11 +290,7 @@ impl<'a> LogitRow<'a> {
         let mut exact = 0.0;
         let mut skipped = 0usize;
         let mut walk = PenaltyWalk::new(self.penalties);
-        let blocks = self
-            .logits
-            .chunks(SKIP_BLOCK)
-            .zip(&self.block_max)
-            .zip(&self.scalar_block);
+        let blocks = self.logits.chunks(SKIP_BLOCK).zip(&self.block_max).zip(&self.scalar_block);
         for (block, ((chunk, &block_max), &scalar)) in blocks.enumerate() {
             if block_max == f64::NEG_INFINITY {
                 continue;
@@ -347,10 +334,7 @@ impl<'a> LogitRow<'a> {
         let sum = accurate + coarse + exact;
         let error = accurate_error * sum + COARSE_ERROR * coarse;
         let dropped = (skipped * SKIP_BLOCK) as f64 * SKIP_EXPONENT.exp();
-        Some(Interval {
-            low: sum - error,
-            high: sum + error + dropped,
-        })
+        Some(Interval { low: sum - error, high: sum + error + dropped })
     }
 
     /// A value no larger than the limit-th best adjusted logit, from a
@@ -375,11 +359,7 @@ impl<'a> LogitRow<'a> {
                 }
                 // -0.0 and +0.0 compare equal, so they must share a bin.
                 let bits = (value + 0.0).to_bits();
-                let key = if bits & 0x8000_0000 != 0 {
-                    !bits
-                } else {
-                    bits | 0x8000_0000
-                };
+                let key = if bits & 0x8000_0000 != 0 { !bits } else { bits | 0x8000_0000 };
                 counts[(key >> 16) as usize] += 1;
             }
         }
@@ -390,11 +370,7 @@ impl<'a> LogitRow<'a> {
                 // The bin holds a counted, finite logit, so its lower bound
                 // is finite: only infinities and NaNs fill the outer bins.
                 let key = (bin as u32) << 16;
-                let bits = if key & 0x8000_0000 != 0 {
-                    key & 0x7fff_ffff
-                } else {
-                    !key
-                };
+                let bits = if key & 0x8000_0000 != 0 { key & 0x7fff_ffff } else { !key };
                 return f64::from(f32::from_bits(bits));
             }
         }
@@ -417,10 +393,7 @@ pub(super) fn select_top_p(
         return Ok(keep);
     }
     let sum = row.exact_softmax_sum()?;
-    let exact = Interval {
-        low: sum,
-        high: sum,
-    };
+    let exact = Interval { low: sum, high: sum };
     // An exact sum decides every keep count.
     keep_within(row, config, exact, scratch)?
         .ok_or_else(|| Error::logic("the exact softmax sum left top-p undecided"))
@@ -532,9 +505,7 @@ mod tests {
             wide[(i * 7919 + 13) % size] = 8.0 + (i % 7) as f32 * 0.0625;
         }
         let tail = uniform(80.0, -60.0);
-        let ties: Vec<f32> = (0..size)
-            .map(|i| ((i as f32 * 0.37).sin() * 8.0).floor())
-            .collect();
+        let ties: Vec<f32> = (0..size).map(|i| ((i as f32 * 0.37).sin() * 8.0).floor()).collect();
         let mut odd = uniform(4.0, -2.0);
         for value in &mut odd[64..128] {
             *value = f32::NAN;
@@ -595,26 +566,12 @@ mod tests {
         vec![
             (SamplingConfig::default(), Vec::new()),
             (
-                SamplingConfig {
-                    frequency_penalty: 0.37,
-                    ..SamplingConfig::default()
-                },
-                vec![TokenPenalty {
-                    token: top,
-                    generated_count: 2,
-                    repeated: 0,
-                }],
+                SamplingConfig { frequency_penalty: 0.37, ..SamplingConfig::default() },
+                vec![TokenPenalty { token: top, generated_count: 2, repeated: 0 }],
             ),
             (
-                SamplingConfig {
-                    repeat_penalty: 0.9,
-                    ..SamplingConfig::default()
-                },
-                vec![TokenPenalty {
-                    token: top,
-                    generated_count: 0,
-                    repeated: 1,
-                }],
+                SamplingConfig { repeat_penalty: 0.9, ..SamplingConfig::default() },
+                vec![TokenPenalty { token: top, generated_count: 0, repeated: 1 }],
             ),
             (
                 SamplingConfig {
@@ -654,9 +611,9 @@ mod tests {
     /// The index-order sum of `exp((value - maximum) / T)`.
     fn softmax_sum(values: &[Candidate], maximum: f64, temperature: f32) -> f64 {
         let temperature = f64::from(temperature);
-        values.iter().fold(0.0, |sum, candidate| {
-            sum + ((candidate.value - maximum) / temperature).exp()
-        })
+        values
+            .iter()
+            .fold(0.0, |sum, candidate| sum + ((candidate.value - maximum) / temperature).exp())
     }
 
     /// Top-p by definition: the shortest prefix of the sorted candidates,
@@ -734,10 +691,7 @@ mod tests {
                     let values = adjusted(&logits, &controls, &penalties);
                     let maximum = sorted(values.clone())[0].value;
                     for temperature in [1e-4, 0.05, 0.7, 1.0, 1.7, 100.0, 1e4] {
-                        let config = SamplingConfig {
-                            temperature,
-                            ..controls.clone()
-                        };
+                        let config = SamplingConfig { temperature, ..controls.clone() };
                         let row = LogitRow::new(&logits, &config, &penalties).expect("row");
                         let exact = row.exact_softmax_sum().expect("sum");
                         assert_eq!(
@@ -766,10 +720,7 @@ mod tests {
         }
         // Only a maximum out of float range or a penalized maximum at the
         // smallest temperature leaves the bracket out.
-        assert!(
-            bracketed * 10 > total * 8,
-            "{bracketed} of {total} bracketed"
-        );
+        assert!(bracketed * 10 > total * 8, "{bracketed} of {total} bracketed");
     }
 
     #[test]
@@ -826,24 +777,15 @@ mod tests {
                     for temperature in [1e-4, 0.05, 0.7, 1.0, 1e4, 2e4] {
                         let sum = softmax_sum(&values, expected[0].value, temperature);
                         // Top-p and `min_keep` do not reach the row.
-                        let row_config = SamplingConfig {
-                            temperature,
-                            ..controls.clone()
-                        };
+                        let row_config = SamplingConfig { temperature, ..controls.clone() };
                         let mut row = LogitRow::new(&logits, &row_config, &penalties).expect("row");
                         let bracket = row.approx_softmax_sum();
                         for top_p in [0.0, 0.3, 0.9, 1.0 - f32::EPSILON / 2.0] {
-                            let min_keeps: &[usize] = if size == 1025 {
-                                &[0, 100, 5000]
-                            } else {
-                                &[0, 100]
-                            };
+                            let min_keeps: &[usize] =
+                                if size == 1025 { &[0, 100, 5000] } else { &[0, 100] };
                             for &min_keep in min_keeps {
-                                let config = SamplingConfig {
-                                    top_p,
-                                    min_keep,
-                                    ..row_config.clone()
-                                };
+                                let config =
+                                    SamplingConfig { top_p, min_keep, ..row_config.clone() };
                                 let case =
                                     format!("{name}/{size}/T{temperature}/p{top_p}/k{min_keep}");
                                 let want = keep_by_definition(&expected, sum, &config);
@@ -870,10 +812,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            decided * 2 > total,
-            "{decided} of {total} decided by the bracket"
-        );
+        assert!(decided * 2 > total, "{decided} of {total} decided by the bracket");
     }
 
     /// A row whose keep count turns on the last bits of the sum: the token
@@ -887,25 +826,16 @@ mod tests {
         for _ in 0..5 {
             let mut logits = vec![0.0f32; 2048];
             logits[700] = logit;
-            let config = SamplingConfig {
-                temperature: 1.0,
-                top_p: 0.5,
-                ..SamplingConfig::default()
-            };
+            let config =
+                SamplingConfig { temperature: 1.0, top_p: 0.5, ..SamplingConfig::default() };
             let mut row = LogitRow::new(&logits, &config, &[]).expect("row");
             let values = adjusted(&logits, &config, &[]);
             let expected = sorted(values.clone());
-            let want = keep_by_definition(
-                &expected,
-                softmax_sum(&values, f64::from(logit), 1.0),
-                &config,
-            );
+            let want =
+                keep_by_definition(&expected, softmax_sum(&values, f64::from(logit), 1.0), &config);
             let mut scratch = Vec::new();
             let interval = row.approx_softmax_sum().expect("bracket");
-            if keep_within(&mut row, &config, interval, &mut scratch)
-                .expect("keep")
-                .is_none()
-            {
+            if keep_within(&mut row, &config, interval, &mut scratch).expect("keep").is_none() {
                 undecided += 1;
             }
             let keep = select_top_p(&mut row, &config, &mut scratch).expect("keep");

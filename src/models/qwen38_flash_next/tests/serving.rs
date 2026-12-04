@@ -34,10 +34,7 @@ fn backend(mtp: bool) -> ScheduledBackend<FlashNextRunner> {
         model_path: trunk_path(),
         max_context: CONTEXT,
         persistence: false,
-        mtp: mtp.then(|| MtpOptions {
-            model_path: mtp_path(),
-            max_draft_tokens: 7,
-        }),
+        mtp: mtp.then(|| MtpOptions { model_path: mtp_path(), max_draft_tokens: 7 }),
         sessions: SESSIONS,
         vision_model_path: None,
         enable_yarn: false,
@@ -53,19 +50,7 @@ fn complete(
     max_tokens: usize,
     config: &SamplingConfig,
 ) -> GenerationResult {
-    backend
-        .complete(
-            prompt,
-            max_tokens,
-            config,
-            None,
-            None,
-            "quality",
-            &[],
-            true,
-            true,
-        )
-        .unwrap()
+    backend.complete(prompt, max_tokens, config, None, None, "quality", &[], true, true).unwrap()
 }
 
 fn prompt(name: &str) -> String {
@@ -129,10 +114,7 @@ fn serve(mtp: bool) -> Vec<GenerationResult> {
             }
         }
     }
-    assert!(
-        batched > 0,
-        "concurrent sampling checks did not report batched execution"
-    );
+    assert!(batched > 0, "concurrent sampling checks did not report batched execution");
     // AR and greedy prefixes do not depend on the budget; sampled MTP draws
     // for its proposals, so each budget replays its own result.
     for index in [0, cases.len() - 2] {
@@ -183,10 +165,7 @@ fn serving_keeps_sampling_state() {
             "the request reported no n-gram rows: {name}"
         );
         if !config.uses_random_sampling() {
-            assert_eq!(
-                ar.tokens, mtp.tokens,
-                "serving greedy AR/MTP mismatch: {name}"
-            );
+            assert_eq!(ar.tokens, mtp.tokens, "serving greedy AR/MTP mismatch: {name}");
         }
     }
     // The serving handoff against the model session directly: replaying
@@ -204,26 +183,20 @@ fn serving_keeps_sampling_state() {
     )
     .unwrap();
     for ((name, config), expected) in cases.iter().zip(&speculative) {
-        let mut session = model
-            .create_session(SessionMode::Speculative, CONTEXT)
-            .unwrap();
+        let mut session = model.create_session(SessionMode::Speculative, CONTEXT).unwrap();
         let encoded = model.tokenize(&prompt(name));
         model.sync(&mut session, &encoded).unwrap();
         let history: Vec<u32> = encoded.iter().map(|&t| t as u32).collect();
         let mut sampler = SamplerState::new(config.clone(), &history).unwrap();
         let mut tokens: Vec<u32> = Vec::new();
         while tokens.len() < 8 {
-            let step = model
-                .decode_step(&mut session, 8 - tokens.len(), &mut sampler, true, 1)
-                .unwrap();
+            let step =
+                model.decode_step(&mut session, 8 - tokens.len(), &mut sampler, true, 1).unwrap();
             tokens.extend(step.tokens.iter().map(|&t| t as u32));
             if step.stop {
                 break;
             }
-            assert!(
-                !step.tokens.is_empty(),
-                "direct serving reference made no progress"
-            );
+            assert!(!step.tokens.is_empty(), "direct serving reference made no progress");
         }
         let stats = session.statistics();
         assert!(

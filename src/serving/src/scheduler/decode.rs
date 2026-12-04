@@ -230,10 +230,8 @@ impl<R: TextModelRunner> Worker<R> {
                 }
                 continue;
             }
-            work.result.physical_execution_width = work
-                .result
-                .physical_execution_width
-                .max(plan.physical_width);
+            work.result.physical_execution_width =
+                work.result.physical_execution_width.max(plan.physical_width);
             work.result.execution_plan = execution_plan.clone();
             if let Err(failure) = self.finish_advanced(work, decode_start) {
                 self.complete_failure(work, failure);

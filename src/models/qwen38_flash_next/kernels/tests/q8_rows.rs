@@ -35,14 +35,9 @@ fn download<T: DeviceCopy + Default>(stream: &Stream, buffer: &DeviceBuffer<T>) 
 fn quantized(stream: &Stream, x: &DeviceBuffer<f32>, n: usize, k: usize) -> Vec<u8> {
     let mut rows = stream.alloc::<u8>(k::q8_1_bytes(n, k)).unwrap();
     stream.fill_bytes(rows.as_mut_slice(), 0xA5).unwrap();
-    let launched = k::mmq_quantize_q8_1(
-        stream,
-        x.slice(0..n * k),
-        rows.as_mut_slice(),
-        n as u32,
-        k as u32,
-    )
-    .unwrap();
+    let launched =
+        k::mmq_quantize_q8_1(stream, x.slice(0..n * k), rows.as_mut_slice(), n as u32, k as u32)
+            .unwrap();
     assert_eq!(launched, Launch::Launched);
     download(stream, &rows)
 }
@@ -61,9 +56,7 @@ fn bits(values: &[f32]) -> Vec<u32> {
 /// padding blocks after each row.
 fn unpadded(rows: &[u8], n: usize, k: usize) -> Vec<u8> {
     let (row, used) = (k::q8_1_bytes(1, k), k / 32 * 36);
-    (0..n)
-        .flat_map(|r| rows[r * row..r * row + used].to_vec())
-        .collect()
+    (0..n).flat_map(|r| rows[r * row..r * row + used].to_vec()).collect()
 }
 
 #[test]
@@ -122,9 +115,7 @@ fn hc_combine_rows_equal_the_quantizer() {
     for (round, n) in (0..8).flat_map(|r| (1..=8).chain([15]).map(move |n| (r, n))) {
         let res: Vec<f32> = (0..n * hc).map(|_| uniform(&mut seed, 4.0)).collect();
         let block_out: Vec<f32> = (0..n * HIDDEN).map(|_| uniform(&mut seed, 2.0)).collect();
-        let inject: Vec<f32> = (0..n * STREAMS * PARTS)
-            .map(|_| uniform(&mut seed, 3.0))
-            .collect();
+        let inject: Vec<f32> = (0..n * STREAMS * PARTS).map(|_| uniform(&mut seed, 3.0)).collect();
         let (block_out, inject) = (upload(&stream, &block_out), upload(&stream, &inject));
 
         let mut reference_res = upload(&stream, &res);
@@ -177,11 +168,7 @@ fn hc_combine_rows_equal_the_quantizer() {
             &bits(&download(&stream, &reference_xn)),
             &format!("{what} norm"),
         );
-        assert_same(
-            &download(&stream, &rows),
-            &expected_rows,
-            &format!("{what} rows"),
-        );
+        assert_same(&download(&stream, &rows), &expected_rows, &format!("{what} rows"));
     }
 }
 
@@ -258,11 +245,7 @@ fn sigmoid_mul_rows_equal_the_quantizer() {
             &bits(&download(&stream, &reference)),
             &format!("{what} values"),
         );
-        assert_same(
-            &download(&stream, &rows),
-            &expected_rows,
-            &format!("{what} rows"),
-        );
+        assert_same(&download(&stream, &rows), &expected_rows, &format!("{what} rows"));
     }
 }
 
@@ -353,11 +336,7 @@ fn hc_mix_epilogue_rows_equal_the_quantizer() {
                     );
                 }
                 let expected_rows = quantized(&stream, &reference, n, hidden);
-                assert_same(
-                    &download(&stream, &rows),
-                    &expected_rows,
-                    &format!("{what} rows"),
-                );
+                assert_same(&download(&stream, &rows), &expected_rows, &format!("{what} rows"));
             }
         }
     }
@@ -505,10 +484,6 @@ fn gated_delta_net_rows_equal_the_quantizer() {
         assert_same(&own_state, &state_after, &format!("{what} state"));
         assert_same(&own_conv, &conv_after, &format!("{what} conv state"));
         let expected_rows = quantized(&stream, &reference_out, n, value);
-        assert_same(
-            &download(&stream, &rows),
-            &expected_rows,
-            &format!("{what} rows"),
-        );
+        assert_same(&download(&stream, &rows), &expected_rows, &format!("{what} rows"));
     }
 }

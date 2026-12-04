@@ -33,33 +33,19 @@ fn main() -> Result<(), String> {
     let ids = prompt::build_prompt(transcriber.tokenizer(), "", None, tokens)?;
     write(out, "prompt.u32", &ids, u32::to_le_bytes);
     let (encoder, decoder) = transcriber.trace(&features, &ids)?;
-    write(
-        out,
-        "encoder_frontend.f32",
-        &encoder.frontend,
-        f32::to_le_bytes,
-    );
+    write(out, "encoder_frontend.f32", &encoder.frontend, f32::to_le_bytes);
     write(out, "encoder_layer0.f32", &encoder.layer0, f32::to_le_bytes);
     write(out, "encoder_final.f32", &encoder.output, f32::to_le_bytes);
     write(out, "decoder_layer0.f32", &decoder.layer0, f32::to_le_bytes);
     write(out, "logits.f32", &decoder.logits, f32::to_le_bytes);
 
-    let request = Request {
-        audio: Audio::Wav(&bytes),
-        context: "",
-        language: None,
-        max_new_tokens: 256,
-    };
+    let request =
+        Request { audio: Audio::Wav(&bytes), context: "", language: None, max_new_tokens: 256 };
     for run in 0..3 {
         let result = transcriber.transcribe(&request, &|| false, None)?;
         eprintln!("run {run}: {:?}", result.timings);
         if run == 0 {
-            write(
-                out,
-                "generated.u32",
-                &result.generated_ids,
-                u32::to_le_bytes,
-            );
+            write(out, "generated.u32", &result.generated_ids, u32::to_le_bytes);
             println!("{}\n{}", result.language, result.text);
         }
     }

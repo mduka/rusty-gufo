@@ -113,10 +113,7 @@ fn boolean(object: &Value, name: &str) -> Result<bool, String> {
 }
 
 fn is_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 fn contains_local_metadata(value: &Value) -> bool {
@@ -187,11 +184,8 @@ fn validate(content: &[u8], result: &mut ValidationResult) -> Result<(), String>
         }
         check_architecture(block, result)?;
     }
-    let artifact_type = if root.contains("artifactType") {
-        string(&root, "artifactType")?
-    } else {
-        String::new()
-    };
+    let artifact_type =
+        if root.contains("artifactType") { string(&root, "artifactType")? } else { String::new() };
     if artifact_type == "hipAllocation" {
         let summary = object(&root, "summary")?;
         if !boolean(summary, "allRequestedPathsReported")?
@@ -238,9 +232,7 @@ fn validate(content: &[u8], result: &mut ValidationResult) -> Result<(), String>
         }
     }
     if contains_local_metadata(&root) {
-        result
-            .warnings
-            .push("Artifact contains unredacted local host metadata or paths".into());
+        result.warnings.push("Artifact contains unredacted local host metadata or paths".into());
     }
     Ok(())
 }
@@ -260,11 +252,7 @@ pub fn validate_file(path: &Path) -> ValidationResult {
         return result;
     };
     let mut content = Vec::new();
-    if file
-        .take(MAXIMUM_ARTIFACT_BYTES as u64 + 1)
-        .read_to_end(&mut content)
-        .is_err()
-    {
+    if file.take(MAXIMUM_ARTIFACT_BYTES as u64 + 1).read_to_end(&mut content).is_err() {
         let mut result = ValidationResult::default();
         result.fail("Could not read artifact file");
         return result;
@@ -292,20 +280,14 @@ mod tests {
         fingerprint.canonical.cpu_model = "a \"quoted\" CPU".into();
         fingerprint.fingerprint_id = fingerprint.canonical.fingerprint_id();
         let text = fingerprint.to_json();
-        assert!(
-            validate_content(text.as_bytes()).is_valid,
-            "escaped canonical fields"
-        );
+        assert!(validate_content(text.as_bytes()).is_valid, "escaped canonical fields");
         for malformed in [
             format!("{text}garbage"),
             text[..text.len() - 3].to_string(),
             "[]".into(),
             "null".into(),
         ] {
-            assert!(
-                !validate_content(malformed.as_bytes()).is_valid,
-                "{malformed}"
-            );
+            assert!(!validate_content(malformed.as_bytes()).is_valid, "{malformed}");
         }
         let mut root = parse(&text);
         root.set("fingerprintId", "z".repeat(64));
@@ -317,8 +299,7 @@ mod tests {
         root.member_mut("canonical").set("cpuLogicalCores", -1);
         assert!(!valid(&root), "negative core count");
         let mut root = parse(&text);
-        root.member_mut("canonical")
-            .set("cpuLogicalCores", 4_294_967_296.0);
+        root.member_mut("canonical").set("cpuLogicalCores", 4_294_967_296.0);
         assert!(!valid(&root), "overflowing core count");
         let mut root = parse(&text);
         root.set("cpuModel", "spoofed value outside canonical");

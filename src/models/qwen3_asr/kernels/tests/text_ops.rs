@@ -43,15 +43,10 @@ fn rms_norm_reference(input: &[f32], weight: &[f32], epsilon: f32) -> Vec<Bf16> 
     input
         .chunks(weight.len())
         .flat_map(|row| {
-            let mean_square = row
-                .iter()
-                .map(|&v| f64::from(v) * f64::from(v))
-                .sum::<f64>()
-                / row.len() as f64;
+            let mean_square =
+                row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / row.len() as f64;
             let inverse = 1.0 / ((mean_square as f32) + epsilon).sqrt();
-            row.iter()
-                .zip(weight)
-                .map(move |(&v, &w)| Bf16::from_f32(bf16(v * inverse) * w))
+            row.iter().zip(weight).map(move |(&v, &w)| Bf16::from_f32(bf16(v * inverse) * w))
         })
         .collect()
 }
@@ -62,11 +57,7 @@ fn rms_norm_is_bit_identical_to_the_bf16_reference() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let (batch, dim) = (4, 2048);
     let input: Vec<f32> = rng.vec(batch * dim, 1.0).into_iter().map(bf16).collect();
-    let weight: Vec<f32> = rng
-        .vec(dim, 0.5)
-        .into_iter()
-        .map(|w| bf16(1.0 + w))
-        .collect();
+    let weight: Vec<f32> = rng.vec(dim, 0.5).into_iter().map(|w| bf16(1.0 + w)).collect();
     let (d_input, d_weight) = (device(&stream, &input), device(&stream, &weight));
     let mut d_output = stream.alloc::<Bf16>(batch * dim).unwrap();
     k::rms_norm(
@@ -79,10 +70,7 @@ fn rms_norm_is_bit_identical_to_the_bf16_reference() {
         1e-6,
     )
     .unwrap();
-    assert_eq!(
-        host(&stream, &d_output),
-        rms_norm_reference(&input, &weight, 1e-6)
-    );
+    assert_eq!(host(&stream, &d_output), rms_norm_reference(&input, &weight, 1e-6));
 }
 
 #[test]
@@ -91,11 +79,7 @@ fn frozen_weights_feed_launches_on_any_stream() {
     let mut rng = Rng(5);
     let (batch, dim) = (2, 1024);
     let input: Vec<f32> = rng.vec(batch * dim, 1.0).into_iter().map(bf16).collect();
-    let weight: Vec<f32> = rng
-        .vec(dim, 0.5)
-        .into_iter()
-        .map(|w| bf16(1.0 + w))
-        .collect();
+    let weight: Vec<f32> = rng.vec(dim, 0.5).into_iter().map(|w| bf16(1.0 + w)).collect();
     let d_weight = device(&loader, &weight).freeze(&loader).unwrap();
     let d_input = device(&compute, &input);
     let mut d_output = compute.alloc::<Bf16>(batch * dim).unwrap();
@@ -109,10 +93,7 @@ fn frozen_weights_feed_launches_on_any_stream() {
         1e-6,
     )
     .unwrap();
-    assert_eq!(
-        host(&compute, &d_output),
-        rms_norm_reference(&input, &weight, 1e-6)
-    );
+    assert_eq!(host(&compute, &d_output), rms_norm_reference(&input, &weight, 1e-6));
 }
 
 #[test]
@@ -122,11 +103,7 @@ fn residual_add_updates_hidden_and_normalizes_the_sum() {
     let (batch, dim) = (3, 1024);
     let hidden: Vec<f32> = rng.vec(batch * dim, 1.0).into_iter().map(bf16).collect();
     let update = rng.vec(batch * dim, 1.0);
-    let weight: Vec<f32> = rng
-        .vec(dim, 0.5)
-        .into_iter()
-        .map(|w| bf16(1.0 + w))
-        .collect();
+    let weight: Vec<f32> = rng.vec(dim, 0.5).into_iter().map(|w| bf16(1.0 + w)).collect();
     let mut d_hidden = device(&stream, &hidden);
     let (d_update, d_weight) = (device(&stream, &update), device(&stream, &weight));
     let mut d_output = stream.alloc::<Bf16>(batch * dim).unwrap();
@@ -141,16 +118,9 @@ fn residual_add_updates_hidden_and_normalizes_the_sum() {
         1e-6,
     )
     .unwrap();
-    let summed: Vec<f32> = hidden
-        .iter()
-        .zip(&update)
-        .map(|(&h, &u)| bf16(h + bf16(u)))
-        .collect();
+    let summed: Vec<f32> = hidden.iter().zip(&update).map(|(&h, &u)| bf16(h + bf16(u))).collect();
     assert_eq!(host(&stream, &d_hidden), summed);
-    assert_eq!(
-        host(&stream, &d_output),
-        rms_norm_reference(&summed, &weight, 1e-6)
-    );
+    assert_eq!(host(&stream, &d_output), rms_norm_reference(&summed, &weight, 1e-6));
 }
 
 #[test]
@@ -161,14 +131,7 @@ fn swiglu_matches_the_bf16_reference() {
     let (gate, up) = (rng.vec(count, 4.0), rng.vec(count, 1.0));
     let (d_gate, d_up) = (device(&stream, &gate), device(&stream, &up));
     let mut d_output = stream.alloc::<Bf16>(count).unwrap();
-    k::swiglu(
-        &stream,
-        d_gate.as_slice(),
-        d_up.as_slice(),
-        d_output.as_mut_slice(),
-        count,
-    )
-    .unwrap();
+    k::swiglu(&stream, d_gate.as_slice(), d_up.as_slice(), d_output.as_mut_slice(), count).unwrap();
     let worst_ulps = host(&stream, &d_output)
         .iter()
         .zip(gate.iter().zip(&up))
@@ -195,13 +158,7 @@ fn bf16_round_trip_is_exact() {
     let packed: Vec<Bf16> = values.iter().map(|&v| Bf16::from_f32(v)).collect();
     let d_packed = device(&stream, &packed);
     let mut d_widened = stream.alloc::<f32>(values.len()).unwrap();
-    k::bf16_to_f32(
-        &stream,
-        d_packed.as_slice(),
-        d_widened.as_mut_slice(),
-        values.len(),
-    )
-    .unwrap();
+    k::bf16_to_f32(&stream, d_packed.as_slice(), d_widened.as_mut_slice(), values.len()).unwrap();
     assert_eq!(host(&stream, &d_widened), rounded);
 }
 
@@ -269,10 +226,7 @@ fn kv_cache_extents_are_checked_before_launch() {
     let stream = Stream::new().unwrap();
     let mut attention = Attention::new(&stream);
     let full = attention.key_cache.len();
-    assert_eq!(
-        attention.launch(&stream, 1, HEAD_DIM, full),
-        Ok(Launch::Launched)
-    );
+    assert_eq!(attention.launch(&stream, 1, HEAD_DIM, full), Ok(Launch::Launched));
     assert_eq!(
         attention.launch(&stream, 2, HEAD_DIM, full),
         Err(LaunchError::ExtentTooShort {
@@ -283,11 +237,7 @@ fn kv_cache_extents_are_checked_before_launch() {
     );
     assert_eq!(
         attention.launch(&stream, 1, HEAD_DIM, full - 1),
-        Err(LaunchError::ExtentTooShort {
-            param: "key_cache",
-            required: full,
-            actual: full - 1
-        })
+        Err(LaunchError::ExtentTooShort { param: "key_cache", required: full, actual: full - 1 })
     );
     stream.synchronize().unwrap();
 }
@@ -297,10 +247,7 @@ fn unsupported_geometry_is_reported_not_launched() {
     let stream = Stream::new().unwrap();
     let mut attention = Attention::new(&stream);
     let full = attention.key_cache.len();
-    assert_eq!(
-        attention.launch(&stream, 0, HEAD_DIM - 1, full),
-        Ok(Launch::Unsupported)
-    );
+    assert_eq!(attention.launch(&stream, 0, HEAD_DIM - 1, full), Ok(Launch::Unsupported));
 }
 
 #[test]
@@ -308,14 +255,8 @@ fn buffers_of_another_stream_are_refused() {
     let (stream, other) = (Stream::new().unwrap(), Stream::new().unwrap());
     let gate = device(&stream, &[1.0f32; 8]);
     let mut output = other.alloc::<Bf16>(8).unwrap();
-    let error = k::swiglu(
-        &other,
-        gate.as_slice(),
-        gate.as_slice(),
-        output.as_mut_slice(),
-        8,
-    )
-    .unwrap_err();
+    let error =
+        k::swiglu(&other, gate.as_slice(), gate.as_slice(), output.as_mut_slice(), 8).unwrap_err();
     assert_eq!(error, LaunchError::ForeignStream { param: "gate" });
 }
 
@@ -323,9 +264,7 @@ fn buffers_of_another_stream_are_refused() {
 fn embedding_rows_are_gathered_by_checked_indices_only() {
     let stream = Stream::new().unwrap();
     let (rows, hidden) = (6usize, 40usize);
-    let table: Vec<Bf16> = (0..rows * hidden)
-        .map(|i| Bf16::from_f32(i as f32))
-        .collect();
+    let table: Vec<Bf16> = (0..rows * hidden).map(|i| Bf16::from_f32(i as f32)).collect();
     let table = device(&stream, &table);
     let mut ids = stream.alloc_indices(3, rows as u32).unwrap();
     stream.upload_indices(&[5, 0, 2], &mut ids).unwrap();
@@ -359,14 +298,7 @@ fn embedding_rows_are_gathered_by_checked_indices_only() {
     )
     .unwrap_err();
     assert!(
-        matches!(
-            error,
-            LaunchError::IndexBound {
-                param: "token_ids",
-                bound: 7,
-                limit: 6
-            }
-        ),
+        matches!(error, LaunchError::IndexBound { param: "token_ids", bound: 7, limit: 6 }),
         "{error}"
     );
     // Nor can the contract claim a table larger than the buffer.
@@ -380,10 +312,7 @@ fn embedding_rows_are_gathered_by_checked_indices_only() {
         rows + 1,
     )
     .unwrap_err();
-    assert!(
-        matches!(error, LaunchError::ExtentTooShort { param: "table", .. }),
-        "{error}"
-    );
+    assert!(matches!(error, LaunchError::ExtentTooShort { param: "table", .. }), "{error}");
 }
 
 #[test]
@@ -437,10 +366,7 @@ fn requirements_refuse_positions_beyond_the_cache() {
     assert!(
         matches!(
             error,
-            LaunchError::Precondition {
-                requirement: "num_heads % num_key_value_heads == 0",
-                ..
-            }
+            LaunchError::Precondition { requirement: "num_heads % num_key_value_heads == 0", .. }
         ),
         "{error}"
     );

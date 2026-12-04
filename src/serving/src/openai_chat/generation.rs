@@ -29,9 +29,7 @@ pub(crate) fn parse_openai_response_message(
                     if let Some(detail) = part.find("detail") {
                         image_url.set("detail", detail.clone());
                     }
-                    value = Value::object()
-                        .with("type", "image_url")
-                        .with("image_url", image_url);
+                    value = Value::object().with("type", "image_url").with("image_url", image_url);
                 }
                 "input_text" | "output_text" => value.set("type", "text"),
                 "text" => {}
@@ -96,10 +94,7 @@ pub(super) fn append_text_spans(
         }
         let count = size.min(span.size - offset);
         if count > 0 {
-            output.push(TextSourceSpan {
-                begin: span.begin + offset,
-                size: count,
-            });
+            output.push(TextSourceSpan { begin: span.begin + offset, size: count });
         }
         size -= count;
         if size == 0 {
@@ -123,10 +118,7 @@ fn push_text_span(parsed: &mut ParsedGeneration, text: &str, source: &str, track
         && !text.is_empty()
         && let Some(begin) = source_offset(source, text)
     {
-        parsed.text_spans.push(TextSourceSpan {
-            begin,
-            size: text.len(),
-        });
+        parsed.text_spans.push(TextSourceSpan { begin, size: text.len() });
     }
 }
 
@@ -153,13 +145,7 @@ pub(super) fn parse_generation(
     partial: bool,
     track_text: bool,
 ) -> Result<ParsedGeneration> {
-    let ToolSyntax {
-        markers,
-        closers,
-        qwen,
-        gemma4,
-        reasoning,
-    } = syntax;
+    let ToolSyntax { markers, closers, qwen, gemma4, reasoning } = syntax;
     let think_start = reasoning.start;
     let think_end_tag = reasoning.end;
     let mut parsed = ParsedGeneration::default();
@@ -209,9 +195,8 @@ pub(super) fn parse_generation(
         // semantics: a literal tag inside an argument or quoted text, or any
         // tag while thinking is off, is never stripped.
         let think_content_start = think_start_at + think_start.len();
-        let mut think_end = content[think_content_start..]
-            .find(think_end_tag)
-            .map(|e| e + think_content_start);
+        let mut think_end =
+            content[think_content_start..].find(think_end_tag).map(|e| e + think_content_start);
         let marker = earliest_marker_in(&content[think_content_start..], markers).map(|(p, _)| p);
         if let Some(marker) = marker
             && think_end.is_none_or(|e| think_content_start + marker < e)
@@ -297,9 +282,7 @@ pub(super) fn parse_generation(
                 partial,
             );
         }
-        parsed
-            .tool_calls
-            .retain(|call| tools.iter().any(|tool| tool.name == call.name));
+        parsed.tool_calls.retain(|call| tools.iter().any(|tool| tool.name == call.name));
         if parsed.tool_calls.is_empty() && choice != ToolChoice::Required {
             // The implicit end of the reasoning was an invalid quoted
             // example: it stays reasoning, with a later explicit boundary.
@@ -375,15 +358,8 @@ pub(super) fn parse_generation(
         // Without a marker the text is content, but the framing it carries
         // still goes: the streamed response drops it as the turn ends, and
         // both transports report the same content.
-        let part = content_before(
-            &parsed.text,
-            0,
-            parsed.text.len(),
-            closers,
-            &quotes,
-            tools,
-            false,
-        );
+        let part =
+            content_before(&parsed.text, 0, parsed.text.len(), closers, &quotes, tools, false);
         let mut spans = Vec::new();
         if !part.is_empty()
             && let Some(offset) = source_offset(&parsed.text, part)
@@ -417,13 +393,7 @@ pub(super) fn parse_structured_generation(
     track_text: bool,
 ) -> Result<ParsedGeneration> {
     const TOOL_START: &str = "<tool_call>";
-    let ToolSyntax {
-        markers,
-        closers,
-        qwen,
-        reasoning,
-        ..
-    } = syntax;
+    let ToolSyntax { markers, closers, qwen, reasoning, .. } = syntax;
     let earliest = |text: &str| earliest_marker_in(text, markers).map(|(position, _)| position);
     let mut parsed = ParsedGeneration::default();
     let source = raw;
@@ -474,11 +444,7 @@ pub(super) fn parse_structured_generation(
         && trimmed.is_empty()
         && !raw.is_empty()
         && tool_marker_prefix(raw, markers);
-    let content = if tool_only || held_opener {
-        raw
-    } else {
-        trimmed
-    };
+    let content = if tool_only || held_opener { raw } else { trimmed };
     let mut quotes = QuoteTracker::default();
     quotes.reset(content, 0);
     // A native call in another dialect is parsed as free-form markup.
@@ -504,11 +470,7 @@ pub(super) fn parse_structured_generation(
         native.reasoning_content = parsed.reasoning_content;
         return Ok(native);
     }
-    let mut marker = if tool_only {
-        earliest(content)
-    } else {
-        Some(0)
-    };
+    let mut marker = if tool_only { earliest(content) } else { Some(0) };
     if tool_only && choice == ToolChoice::Required && marker.is_none() {
         // A required call cut short keeps its partial opening marker hidden.
         let held = held_marker_prefix(content, content.len(), markers, &quotes);
@@ -554,19 +516,12 @@ pub(super) fn parse_structured_generation(
                     unfinished = Some(tail.len() - held);
                 }
             }
-            let cut = if spans.is_empty() {
-                Some(marker)
-            } else {
-                unfinished
-            };
+            let cut = if spans.is_empty() { Some(marker) } else { unfinished };
             // The model repeats the framing of the call it just made: that
             // echo is markup, not prose a client replays on the next turn.
             append(
                 &mut call,
-                prose(
-                    cursor,
-                    cut.map_or(content.len(), |cut| (cursor + cut).min(content.len())),
-                ),
+                prose(cursor, cut.map_or(content.len(), |cut| (cursor + cut).min(content.len()))),
             );
         }
         // A marker in an unclosed quote without a valid call is prose.
@@ -677,10 +632,7 @@ pub(super) fn usage(result: &GenerationResult) -> Value {
     metrics.set("cache_hit", result.cache_hit);
     if !result.cache_miss_reason.is_empty() {
         metrics.set("cache_miss_reason", result.cache_miss_reason.as_str());
-        metrics.set(
-            "cache_common_prefix_tokens",
-            result.cache_common_prefix_tokens,
-        );
+        metrics.set("cache_common_prefix_tokens", result.cache_common_prefix_tokens);
         metrics.set("cache_checkpoint_tokens", result.cache_checkpoint_tokens);
     }
     let metrics = metrics
@@ -697,27 +649,15 @@ pub(super) fn usage(result: &GenerationResult) -> Value {
         .with("draft_rounds", result.draft_rounds)
         .with("prefill_tokens", result.prefill_tokens)
         .with("prefill_chunks", result.prefill_chunks)
-        .with(
-            "active_decode_prefill_chunks",
-            result.active_decode_prefill_chunks,
-        )
+        .with("active_decode_prefill_chunks", result.active_decode_prefill_chunks)
         .with("max_prefill_chunk_tokens", result.max_prefill_chunk_tokens)
         .with("max_prefill_layer_groups", result.max_prefill_layer_groups)
         .with("prefill_yield_rounds", result.prefill_yield_rounds)
         .with("queue_depth_at_submit", result.queue_depth_at_submit)
         .with("shared_prefix_wait_ms", result.shared_prefix_wait_ms)
-        .with(
-            "client_queue_depth_at_submit",
-            result.client_queue_depth_at_submit,
-        )
-        .with(
-            "resident_requests_at_admission",
-            result.resident_requests_at_admission,
-        )
-        .with(
-            "requested_logical_concurrency",
-            result.requested_logical_concurrency,
-        )
+        .with("client_queue_depth_at_submit", result.client_queue_depth_at_submit)
+        .with("resident_requests_at_admission", result.resident_requests_at_admission)
+        .with("requested_logical_concurrency", result.requested_logical_concurrency)
         .with("physical_execution_width", result.physical_execution_width)
         .with("queue_ms", result.queue_ms)
         .with("prefill_ms", result.prefill_ms)
@@ -729,10 +669,7 @@ pub(super) fn usage(result: &GenerationResult) -> Value {
     Value::object()
         .with("prompt_tokens", result.prompt_tokens)
         .with("completion_tokens", result.completion_tokens)
-        .with(
-            "total_tokens",
-            result.prompt_tokens + result.completion_tokens,
-        )
+        .with("total_tokens", result.prompt_tokens + result.completion_tokens)
         .with(
             "prompt_tokens_details",
             Value::object().with("cached_tokens", result.cached_prompt_tokens),
@@ -742,10 +679,7 @@ pub(super) fn usage(result: &GenerationResult) -> Value {
             Value::object().with("reasoning_tokens", result.reasoning_tokens),
         )
         .with("cached_tokens", result.cached_prompt_tokens)
-        .with(
-            "prompt_tokens_per_second",
-            prefill_tokens_per_second(result),
-        )
+        .with("prompt_tokens_per_second", prefill_tokens_per_second(result))
         .with("completion_tokens_per_second", predicted_per_second)
         .with("draft_tokens", result.draft_tokens)
         .with("draft_tokens_accepted", result.draft_accepted_tokens)
@@ -757,15 +691,12 @@ pub(super) fn tool_calls_json(calls: &[ParsedToolCall]) -> Value {
         calls
             .iter()
             .map(|call| {
-                Value::object()
-                    .with("id", call.id.as_str())
-                    .with("type", "function")
-                    .with(
-                        "function",
-                        Value::object()
-                            .with("name", call.name.as_str())
-                            .with("arguments", arguments_json(&call.arguments)),
-                    )
+                Value::object().with("id", call.id.as_str()).with("type", "function").with(
+                    "function",
+                    Value::object()
+                        .with("name", call.name.as_str())
+                        .with("arguments", arguments_json(&call.arguments)),
+                )
             })
             .collect::<Vec<_>>(),
     )

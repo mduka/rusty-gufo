@@ -19,11 +19,7 @@ pub fn probe_omnivoice(model_root: &Path) -> bool {
 pub fn resolve_omnivoice_artifacts(model_root: &Path) -> Result<(), String> {
     let config = load_config(model_root)?;
     is_supported(&config)?;
-    for file in [
-        "model.safetensors",
-        "tokenizer.json",
-        "audio_tokenizer/model.safetensors",
-    ] {
+    for file in ["model.safetensors", "tokenizer.json", "audio_tokenizer/model.safetensors"] {
         if !model_root.join(file).is_file() {
             return Err(format!("OmniVoice model directory lacks {file}"));
         }

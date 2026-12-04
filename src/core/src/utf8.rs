@@ -98,12 +98,7 @@ mod tests {
         assert_eq!(decoder.push(b"a\xFFb\xE2\x82", false), "a\u{FFFD}b");
         assert_eq!(decoder.push(b"", true), "\u{FFFD}");
         assert_eq!(lossy(b"\xED\xA0\x80x"), "\u{FFFD}\u{FFFD}\u{FFFD}x");
-        for sample in [
-            &b"\xF0\x9F\x98"[..],
-            b"\xC3\x28",
-            b"\xE0\x80\xAF",
-            b"ok \xF4\x90\x80\x80",
-        ] {
+        for sample in [&b"\xF0\x9F\x98"[..], b"\xC3\x28", b"\xE0\x80\xAF", b"ok \xF4\x90\x80\x80"] {
             assert_eq!(lossy(sample), String::from_utf8_lossy(sample));
         }
     }

@@ -21,10 +21,7 @@ fn malformed_tokenizer_files_fail_with_a_message() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
     let error = Tokenizer::load(&dir.join("missing")).err().unwrap();
-    assert!(
-        !error.is_empty(),
-        "a missing directory must fail with a message"
-    );
+    assert!(!error.is_empty(), "a missing directory must fail with a message");
     for contents in [
         "{",
         "[]",
@@ -33,26 +30,17 @@ fn malformed_tokenizer_files_fail_with_a_message() {
     ] {
         std::fs::write(dir.join("tokenizer.json"), contents).unwrap();
         let error = Tokenizer::load(dir).err().unwrap();
-        assert!(
-            !error.is_empty(),
-            "malformed tokenizer.json must fail with a message"
-        );
+        assert!(!error.is_empty(), "malformed tokenizer.json must fail with a message");
     }
     // Shapes that parse as JSON but break the schema name the bad section.
     let sections = r#""normalizer":{"type":"Replace","pattern":{"String":" "},"content":"▁"},"pre_tokenizer":{"type":"Split","pattern":{"String":" "},"behavior":"MergedWithPrevious","invert":false},"#;
     for (model, expected) in [
         (r#""model":[]"#, "invalid model: expected an object"),
-        (
-            r#""model":{"type":"BPE","vocab":{"a":0.5},"merges":[]}"#,
-            "is not an integer",
-        ),
+        (r#""model":{"type":"BPE","vocab":{"a":0.5},"merges":[]}"#, "is not an integer"),
     ] {
         std::fs::write(dir.join("tokenizer.json"), format!("{{{sections}{model}}}")).unwrap();
         let error = Tokenizer::load(dir).err().unwrap();
-        assert!(
-            error.contains(expected),
-            "expected '{expected}', got '{error}'"
-        );
+        assert!(error.contains(expected), "expected '{expected}', got '{error}'");
     }
 }
 
@@ -71,24 +59,11 @@ fn token_ids_match_hugging_face() {
     let tokenizer =
         Tokenizer::load(&root).unwrap_or_else(|e| panic!("tokenizer.json must load: {e}"));
     let load_ms = start.elapsed().as_secs_f64() * 1e3;
-    assert_eq!(
-        tokenizer.vocab_size(),
-        262_144,
-        "the vocabulary has 262144 entries"
-    );
-    for (token, id) in [
-        ("<pad>", 0),
-        ("<eos>", 1),
-        ("<bos>", 2),
-        ("<unk>", 3),
-        ("<mask>", 4),
-    ] {
+    assert_eq!(tokenizer.vocab_size(), 262_144, "the vocabulary has 262144 entries");
+    for (token, id) in [("<pad>", 0), ("<eos>", 1), ("<bos>", 2), ("<unk>", 3), ("<mask>", 4)] {
         assert_eq!(tokenizer.token_id(token), Some(id), "special token ids");
     }
-    assert!(
-        tokenizer.token_id("<0x0A>").is_some(),
-        "byte tokens must exist"
-    );
+    assert!(tokenizer.token_id("<0x0A>").is_some(), "byte tokens must exist");
     assert!(
         tokenizer.token_id("definitely not a token \x01").is_none(),
         "unknown tokens have no id"
@@ -103,27 +78,17 @@ fn token_ids_match_hugging_face() {
     for (index, entry) in cases.iter().enumerate() {
         let name = entry.member_str("name", "");
         let text = entry.member_str("text", "");
-        let add_special_tokens = entry
-            .find("add_special_tokens")
-            .is_none_or(|add| add.as_bool(true));
-        let expected: Vec<u32> = entry
-            .find("ids")
-            .unwrap()
-            .items()
-            .iter()
-            .map(|id| id.as_double(0.0) as u32)
-            .collect();
+        let add_special_tokens =
+            entry.find("add_special_tokens").is_none_or(|add| add.as_bool(true));
+        let expected: Vec<u32> =
+            entry.find("ids").unwrap().items().iter().map(|id| id.as_double(0.0) as u32).collect();
         let actual = tokenizer.encode(text.as_bytes(), add_special_tokens);
         if name == "long_document" {
             long_document = text.clone();
             long_document_ids = expected.clone();
         }
         if actual != expected {
-            let first = actual
-                .iter()
-                .zip(&expected)
-                .take_while(|(a, e)| a == e)
-                .count();
+            let first = actual.iter().zip(&expected).take_while(|(a, e)| a == e).count();
             panic!(
                 "case {index} '{name}' differs at token {first}\n  expected {expected:?}\n  \
                  actual   {actual:?}"
@@ -133,15 +98,9 @@ fn token_ids_match_hugging_face() {
 
     // The whole text merges as one BPE word, so a quadratic merge loop shows
     // up on a long input.
-    assert!(
-        !long_document.is_empty(),
-        "the golden file needs a long_document case"
-    );
+    assert!(!long_document.is_empty(), "the golden file needs a long_document case");
     let long_text = long_document.repeat(LONG_REPEATS);
-    assert!(
-        long_text.len() >= 40000,
-        "the long text must exceed 40000 bytes"
-    );
+    assert!(long_text.len() >= 40000, "the long text must exceed 40000 bytes");
     let start = Instant::now();
     let long_ids = tokenizer.encode(long_text.as_bytes(), true);
     let long_ms = start.elapsed().as_secs_f64() * 1e3;
@@ -170,24 +129,15 @@ fn token_ids_match_hugging_face() {
     // at their outer edges and are left out.
     let period = long_ids.len()
         - tokenizer
-            .encode(
-                &long_text.as_bytes()[..long_text.len() - long_document.len()],
-                true,
-            )
+            .encode(&long_text.as_bytes()[..long_text.len() - long_document.len()], true)
             .len();
-    assert!(
-        long_ids.len() > 2 + 3 * period,
-        "the long text must hold at least four copies"
-    );
+    assert!(long_ids.len() > 2 + 3 * period, "the long text must hold at least four copies");
     assert_eq!(
         long_ids[1 + period..long_ids.len() - 1 - 2 * period],
         long_ids[1 + 2 * period..long_ids.len() - 1 - period],
         "interior copies of the long text must encode identically"
     );
-    assert!(
-        long_ms < MAXIMUM_LONG_ENCODE_MILLISECONDS,
-        "the long text took {long_ms} ms"
-    );
+    assert!(long_ms < MAXIMUM_LONG_ENCODE_MILLISECONDS, "the long text took {long_ms} ms");
 
     // Invalid UTF-8 and stray bytes must neither crash nor hang.
     let invalid = b"a\xff\xc3\xe2\x82 b\x80\xf0\x9f\x98";
@@ -196,30 +146,20 @@ fn token_ids_match_hugging_face() {
         invalid_ids.len() > 2 && invalid_ids[0] == 2 && *invalid_ids.last().unwrap() == 1,
         "invalid UTF-8 must still be wrapped by bos and eos"
     );
-    assert!(
-        tokenizer.encode(b"", false).is_empty(),
-        "empty text without specials"
-    );
+    assert!(tokenizer.encode(b"", false).is_empty(), "empty text without specials");
     // Gufo #726: truncation keeps <bos>, the first content tokens and <eos>.
     let mut over_limit = String::new();
     while over_limit.len() < 64 * 1024 {
         over_limit.push_str("The quick brown fox jumps over the lazy dog. ");
     }
     let full_ids = tokenizer.encode(over_limit.as_bytes(), true);
-    assert!(
-        full_ids.len() > 8192,
-        "the over-limit text exceeds 8192 tokens"
-    );
+    assert!(full_ids.len() > 8192, "the over-limit text exceeds 8192 tokens");
     let cut_ids = tokenizer.encode_truncated(over_limit.as_bytes(), 8192);
     assert!(
         cut_ids.len() == 8192 && cut_ids[0] == 2 && *cut_ids.last().unwrap() == 1,
         "a truncated encoding fills the limit between bos and eos"
     );
-    assert_eq!(
-        cut_ids[..8191],
-        full_ids[..8191],
-        "it keeps the first tokens"
-    );
+    assert_eq!(cut_ids[..8191], full_ids[..8191], "it keeps the first tokens");
     assert_eq!(
         tokenizer.encode_truncated(b"short text", 8192),
         tokenizer.encode(b"short text", true),

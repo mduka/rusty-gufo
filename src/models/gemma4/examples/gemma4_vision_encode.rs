@@ -48,15 +48,10 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("usage: --mmproj F --image RGB W H --output G4VE [--reference]".into());
     };
     let pixels = std::fs::read(&image_path).map_err(|e| e.to_string())?;
-    let image = Image {
-        width,
-        height,
-        pixels,
-    };
+    let image = Image { width, height, pixels };
     let file = MappedFile::open(&mmproj).map_err(|e| e.to_string())?;
-    let projection_width = Gguf::parse(file.bytes())?
-        .u32("clip.vision.projection_dim")
-        .ok_or("no projection_dim")?;
+    let projection_width =
+        Gguf::parse(file.bytes())?.u32("clip.vision.projection_dim").ok_or("no projection_dim")?;
     let (rows, embedding) = if reference {
         let gguf = Gguf::parse(file.bytes())?;
         let weights = VisionWeights::resolve(&gguf, projection_width)?;

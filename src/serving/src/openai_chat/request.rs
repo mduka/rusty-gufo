@@ -150,18 +150,13 @@ pub(crate) fn parse_response_function_call(item: &Value) -> std::result::Result<
     if id.is_empty() {
         return Err("function items require a nonempty call_id".into());
     }
-    let mut call = ToolCall {
-        id,
-        ..ToolCall::default()
-    };
+    let mut call = ToolCall { id, ..ToolCall::default() };
     if item.member_str("type", "") == "custom_tool_call" {
         let Some(input @ Value::String(_)) = item.find("input") else {
             return Err("historical custom tool calls require string input".into());
         };
         let arguments = Value::object().with("input", input.clone());
-        let function = item
-            .clone()
-            .with("arguments", arguments.dump().unwrap_or_default());
+        let function = item.clone().with("arguments", arguments.dump().unwrap_or_default());
         parse_historical_function(&function, &mut call)?;
     } else {
         parse_historical_function(item, &mut call)?;
@@ -184,10 +179,8 @@ pub(crate) fn parse_response_function_output(
         Some(output @ (Value::String(_) | Value::Array(_))) => output.clone(),
         _ => return Err("function output requires a string or content array".into()),
     };
-    let converted = Value::object()
-        .with("role", "tool")
-        .with("tool_call_id", id)
-        .with("content", output);
+    let converted =
+        Value::object().with("role", "tool").with("tool_call_id", id).with("content", output);
     let mut message = ChatMessage::default();
     parse_openai_response_message(&converted, &mut message, budget)?;
     Ok(message)
@@ -215,12 +208,12 @@ pub(super) fn parse_message(
     if let Some(reasoning) = value.find("reasoning_content").filter(|r| !r.is_null()) {
         let Value::String(reasoning) = reasoning else {
             return Err(
-                "'reasoning_content' is only valid as a string on assistant messages".into(),
+                "'reasoning_content' is only valid as a string on assistant messages".into()
             );
         };
         if message.role != ChatRole::Assistant {
             return Err(
-                "'reasoning_content' is only valid as a string on assistant messages".into(),
+                "'reasoning_content' is only valid as a string on assistant messages".into()
             );
         }
         message.thought = reasoning.clone();
@@ -239,11 +232,8 @@ pub(super) fn parse_message(
             Some(function) if function.is_object() => function,
             _ => return Err("assistant tool calls require a function object".into()),
         };
-        let mut call = ToolCall {
-            id: item.member_str("id", ""),
-            name: String::new(),
-            arguments: Vec::new(),
-        };
+        let mut call =
+            ToolCall { id: item.member_str("id", ""), name: String::new(), arguments: Vec::new() };
         parse_historical_function(function, &mut call)?;
         message.tool_calls.push(call);
     }
@@ -261,9 +251,7 @@ pub(super) const TOOL_NAME_RULE: &str = "function names require 1-64 printable A
 pub(super) fn renderable_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
-        && name
-            .bytes()
-            .all(|c| c > 0x20 && c < 0x7f && !matches!(c, b'<' | b'>' | b'"' | b'\\'))
+        && name.bytes().all(|c| c > 0x20 && c < 0x7f && !matches!(c, b'<' | b'>' | b'"' | b'\\'))
 }
 
 /// The function tools of `tools`. With `allow_non_function` (Responses), a
@@ -362,10 +350,7 @@ fn parse_tool_list(
                 _ => Value::object(),
             },
         );
-        if function_object
-            .find("strict")
-            .is_some_and(|strict| strict.as_bool(false))
-        {
+        if function_object.find("strict").is_some_and(|strict| strict.as_bool(false)) {
             // Omitting parameters defines a function with no arguments.
             if parameters.is_none_or(Value::is_null) {
                 function_object.set(
@@ -386,11 +371,7 @@ fn parse_tool_list(
             .transpose()
             .map_err(|e| e.message().to_owned())?
             .unwrap_or_default();
-        let mut definition = if function.is_some() {
-            item.clone()
-        } else {
-            Value::object()
-        };
+        let mut definition = if function.is_some() { item.clone() } else { Value::object() };
         definition.set("type", "function");
         definition.set("function", function_object);
         output.push(ChatTool {
@@ -434,9 +415,7 @@ pub(super) fn parse_tool_choice(
             ToolChoice::Required
         }
         _ => {
-            return Err(
-                "'tool_choice' must be auto, none, required, or a declared function".into(),
-            );
+            return Err("'tool_choice' must be auto, none, required, or a declared function".into());
         }
     };
     Ok(())
@@ -470,8 +449,7 @@ pub fn parse_response_tool_controls(
             }
             for tool in item.find("tools").into_iter().flat_map(Value::items) {
                 if tool.member_str("type", "") == "function" {
-                    chat.tool_namespaces
-                        .insert(tool.member_str("name", ""), name.clone());
+                    chat.tool_namespaces.insert(tool.member_str("name", ""), name.clone());
                 }
             }
         }
@@ -499,10 +477,7 @@ pub(super) fn tool_controls(
         Some(Value::Null) if nullable_parallel => {}
         Some(Value::Bool(parallel)) => chat.parallel_tool_calls = *parallel,
         Some(_) => {
-            return Err((
-                "'parallel_tool_calls' must be a boolean".into(),
-                "invalid_tools",
-            ));
+            return Err(("'parallel_tool_calls' must be a boolean".into(), "invalid_tools"));
         }
     }
     // A forced function executes exactly once.
@@ -547,7 +522,7 @@ pub(super) fn assign_reasoning_effort(
     }
     let Some(effort) = parse_reasoning_effort_name(value) else {
         return Err(
-            "reasoning_effort must be none, minimal, low, medium, high, xhigh, or max".into(),
+            "reasoning_effort must be none, minimal, low, medium, high, xhigh, or max".into()
         );
     };
     if options.effort.is_some_and(|e| e != effort) {
@@ -569,24 +544,16 @@ pub(crate) fn parse_reasoning_budget(
     options: &mut ReasoningOptions,
 ) -> std::result::Result<(), String> {
     let present = |field: &'static str| {
-        body.find(field)
-            .filter(|value| !value.is_null())
-            .map(|value| (field, value))
+        body.find(field).filter(|value| !value.is_null()).map(|value| (field, value))
     };
     let Some((field, budget)) =
         present("reasoning_budget_tokens").or_else(|| present("thinking_budget_tokens"))
     else {
         return Ok(());
     };
-    let value = if budget.is_number() {
-        budget.as_double(-2.0)
-    } else {
-        -2.0
-    };
+    let value = if budget.is_number() { budget.as_double(-2.0) } else { -2.0 };
     if !value.is_finite() || value < -1.0 || value > f64::from(i32::MAX) || value.floor() != value {
-        return Err(format!(
-            "'{field}' must be an integer between -1 and 2147483647"
-        ));
+        return Err(format!("'{field}' must be an integer between -1 and 2147483647"));
     }
     if value >= 0.0 {
         options.budget_tokens = Some(value as usize);
@@ -634,7 +601,7 @@ pub(crate) fn parse_reasoning_options(
             let enabled = value == "thinking" || value == "on";
             if !enabled && !matches!(value.as_str(), "chat" | "off" | "none") {
                 return Err(
-                    "'chat_template_kwargs.thinking_mode' must be auto, thinking, or chat".into(),
+                    "'chat_template_kwargs.thinking_mode' must be auto, thinking, or chat".into()
                 );
             }
             assign_reasoning_enabled(options, enabled)?;
@@ -676,28 +643,15 @@ pub(super) fn parse_request(
             "invalid_body",
         ));
     }
-    if body
-        .find("model")
-        .is_some_and(|model| !model.is_null() && !model.is_string())
-    {
-        return Some(error(
-            400,
-            "Bad Request",
-            "'model' must be a string",
-            "invalid_model",
-        ));
+    if body.find("model").is_some_and(|model| !model.is_null() && !model.is_string()) {
+        return Some(error(400, "Bad Request", "'model' must be a string", "invalid_model"));
     }
     output.model = body.member_str("model", "");
     if output.model.is_empty() && !require_model {
         output.model = backend.model_id();
     }
     if output.model.is_empty() {
-        return Some(error(
-            400,
-            "Bad Request",
-            "'model' is required",
-            "missing_model",
-        ));
+        return Some(error(400, "Bad Request", "'model' is required", "missing_model"));
     }
     if !backend.serves_model(&output.model) {
         return Some(error(
@@ -717,12 +671,7 @@ pub(super) fn parse_request(
             output.chat.response_format = grammar.map(OutputGrammar);
         }
         Err(message) => {
-            return Some(error(
-                400,
-                "Bad Request",
-                &message,
-                "invalid_response_format",
-            ));
+            return Some(error(400, "Bad Request", &message, "invalid_response_format"));
         }
     }
     output.chat.client_id = request.client_id.clone();
@@ -776,10 +725,8 @@ pub(super) fn parse_request(
             ));
         }
     };
-    let mut budget = ImageReadBudget {
-        accepts_images: backend.supports_images(),
-        ..ImageReadBudget::default()
-    };
+    let mut budget =
+        ImageReadBudget { accepts_images: backend.supports_images(), ..ImageReadBudget::default() };
     for item in messages {
         let mut message = ChatMessage::default();
         if let Err(message) = parse_message(item, &mut message, &mut budget) {
@@ -795,9 +742,7 @@ pub(super) fn parse_request(
     {
         return Some(error(400, "Bad Request", &message, "invalid_reasoning"));
     }
-    if let Some(vision_id) = body
-        .find("chat_template_kwargs")
-        .and_then(|k| k.find("add_vision_id"))
+    if let Some(vision_id) = body.find("chat_template_kwargs").and_then(|k| k.find("add_vision_id"))
     {
         let Value::Bool(vision_id) = vision_id else {
             return Some(error(
@@ -820,12 +765,7 @@ pub(super) fn parse_request(
     let present = |field: &str| body.find(field).filter(|value| !value.is_null());
     if let Some(stream) = present("stream") {
         let Value::Bool(stream) = stream else {
-            return Some(error(
-                400,
-                "Bad Request",
-                "'stream' must be a boolean",
-                "invalid_stream",
-            ));
+            return Some(error(400, "Bad Request", "'stream' must be a boolean", "invalid_stream"));
         };
         output.stream = *stream;
     }
@@ -872,9 +812,7 @@ pub(super) fn parse_request(
     }
     // Unset fields follow the model's recommendation for the request's
     // effective thinking mode.
-    let base = backend
-        .sampling_defaults()
-        .resolve(output.chat.reasoning.enabled);
+    let base = backend.sampling_defaults().resolve(output.chat.reasoning.enabled);
     let sampling = match parse_sampling_config(&body, &base) {
         Ok(sampling) => sampling,
         Err(e) => return Some(error(400, "Bad Request", &e.message, &e.code)),
@@ -883,12 +821,7 @@ pub(super) fn parse_request(
     if let Some(choices) = present("n")
         && (!choices.is_number() || choices.as_double(0.0) != 1.0)
     {
-        return Some(error(
-            400,
-            "Bad Request",
-            "only n=1 is supported",
-            "unsupported_n",
-        ));
+        return Some(error(400, "Bad Request", "only n=1 is supported", "unsupported_n"));
     }
     // Raw Completions owns the fixed-length benchmark contract; refusing the
     // field keeps a harness from measuring silently shortened runs.

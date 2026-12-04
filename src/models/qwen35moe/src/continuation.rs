@@ -142,10 +142,7 @@ impl Layout {
             }
         }
         add(Part::Frontier, 0, FRONTIER_METADATA_BYTES + vocab, 0);
-        Ok(Self {
-            context,
-            components,
-        })
+        Ok(Self { context, components })
     }
 
     pub fn components(&self) -> &[Component] {
@@ -158,11 +155,7 @@ impl Layout {
         const PAGE: usize = 65536;
         const PER_BLOCK: usize = 1024;
         const HEADER: usize = 4096;
-        let budget = if ram > 4 << 20 {
-            (ram - (4 << 20)) / 10 * 9
-        } else {
-            0
-        };
+        let budget = if ram > 4 << 20 { (ram - (4 << 20)) / 10 * 9 } else { 0 };
         if budget <= HEADER {
             return Vec::new();
         }
@@ -262,10 +255,7 @@ pub(crate) fn decode_draft_metadata(bytes: &[u8]) -> (u32, u32, DraftComponentSt
     let lookup = if version == 1 {
         LookupState::default()
     } else {
-        LookupState {
-            resume: get_u32(bytes, 24),
-            request_start: get_u32(bytes, 28),
-        }
+        LookupState { resume: get_u32(bytes, 24), request_start: get_u32(bytes, 28) }
     };
     (
         version,
@@ -298,11 +288,7 @@ impl MtpMetadata {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Self {
-        Self {
-            version: get_u32(bytes, 0),
-            primed: get_u32(bytes, 4),
-            rows: get_u32(bytes, 8),
-        }
+        Self { version: get_u32(bytes, 0), primed: get_u32(bytes, 4), rows: get_u32(bytes, 8) }
     }
 }
 
@@ -361,9 +347,7 @@ pub(crate) fn decode_frontier(bytes: &[u8], vocab: u32) -> Option<Frontier> {
     {
         return None;
     }
-    let pending: Vec<u32> = (0..pending as usize)
-        .map(|i| get_u32(bytes, 32 + 4 * i))
-        .collect();
+    let pending: Vec<u32> = (0..pending as usize).map(|i| get_u32(bytes, 32 + 4 * i)).collect();
     if pending.iter().any(|&t| t >= vocab) {
         return None;
     }
@@ -528,10 +512,7 @@ impl CaptureFence {
     /// Waits for the fenced work and proves the model stream settled for
     /// it; `None` while the fences do not hold.
     fn settle(&self) -> Option<Result<Settled, gufo_hip::HipError>> {
-        let model = self
-            .model
-            .as_ref()
-            .filter(|fence| fence.stream().is_some())?;
+        let model = self.model.as_ref().filter(|fence| fence.stream().is_some())?;
         let draft = self.draft.as_ref().filter(|fence| fence.stream().is_some());
         Some((|| {
             if let Some(draft) = draft {
@@ -586,19 +567,13 @@ impl<D: ServeDraft> ComponentSlot<D> {
 
     /// A capture holds the state and settled its streams.
     fn capture_settled(&self) -> bool {
-        self.capture
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        self.capture.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 }
 
 /// The MTP head's cursor of `state`, `None` without an MTP draft.
 fn mtp_cursor<D: ServeDraft>(state: &QwenState<D>) -> Option<u32> {
-    state
-        .verifier_ref()
-        .and_then(|verifier| D::mtp(verifier))
-        .map(|mtp| mtp.cursor())
+    state.verifier_ref().and_then(|verifier| D::mtp(verifier)).map(|mtp| mtp.cursor())
 }
 
 /// Calls `state`'s guard before rows `first..end` of every target KV
@@ -616,26 +591,20 @@ pub(crate) fn guard_writes<D: ServeDraft>(
         return Ok(());
     };
     if state.component.pending() {
-        return Err(gufo_core::text::Error::logic(
-            "Qwen slot is not ready for execution",
-        ));
+        return Err(gufo_core::text::Error::logic("Qwen slot is not ready for execution"));
     }
     let context = handle.context as usize;
     let end = end.min(context);
     if first < end {
         for &id in handle.rows.iter() {
-            handle
-                .guard
-                .before_overwrite(state, id, first as Rows, end as Rows)?;
+            handle.guard.before_overwrite(state, id, first as Rows, end as Rows)?;
         }
     }
     if let Some(cursor) = mtp_cursor(state) {
         let from = first.min(cursor as usize);
         if from < context {
             for &id in handle.mtp_rows.iter() {
-                handle
-                    .guard
-                    .before_overwrite(state, id, from as Rows, context as Rows)?;
+                handle.guard.before_overwrite(state, id, from as Rows, context as Rows)?;
             }
         }
     }
@@ -658,9 +627,7 @@ pub(crate) fn release_rows<D: ServeDraft>(state: &QwenState<D>) {
         return;
     };
     for &id in handle.rows.iter().chain(handle.mtp_rows.iter()) {
-        handle
-            .guard
-            .before_release(state, id, 0, Rows::from(handle.context));
+        handle.guard.before_release(state, id, 0, Rows::from(handle.context));
     }
 }
 
@@ -679,9 +646,7 @@ fn runtime(error: String) -> CacheError {
 fn transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
     stream
         .downcast_mut::<TransferStream>()
-        .ok_or(CacheError::InvalidArgument(
-            "Qwen components need a HIP transfer stream",
-        ))
+        .ok_or(CacheError::InvalidArgument("Qwen components need a HIP transfer stream"))
 }
 
 /// A capture's copy in Gufo's order: the slot's stream is synchronized on
@@ -835,11 +800,7 @@ impl<D: ServeDraft> QwenAdapter<D> {
                 add(Part::DraftKey, ring, layer);
                 add(Part::DraftValue, ring, layer);
             }
-            add(
-                Part::DraftFeatures,
-                8 * d.target_layer_ids.len() * d.hidden_size as usize * 4,
-                0,
-            );
+            add(Part::DraftFeatures, 8 * d.target_layer_ids.len() * d.hidden_size as usize * 4, 0);
             // `--draft-tokens` as configured, before the draft's block clamp
             // (`QwenDFlashGpuDraftConfig::max_draft_tokens`).
             put(u64::from(dflash.max_draft_tokens));
@@ -900,11 +861,8 @@ impl<D: ServeDraft> QwenAdapter<D> {
             .filter(|c| matches!(c.part, Part::Key | Part::Value))
             .map(|c| c.descriptor.id)
             .collect();
-        let mtp_rows: Arc<[ComponentId]> = components
-            .iter()
-            .filter(|c| c.part.is_mtp_rows())
-            .map(|c| c.descriptor.id)
-            .collect();
+        let mtp_rows: Arc<[ComponentId]> =
+            components.iter().filter(|c| c.part.is_mtp_rows()).map(|c| c.descriptor.id).collect();
         Ok(Self {
             exec,
             draft,
@@ -963,25 +921,13 @@ impl<D: ServeDraft> QwenAdapter<D> {
 
     /// Counts a transfer about to be submitted; [`Self::track`] settles it.
     fn begin_transfer(&self, state: &QwenState<D>) {
-        state
-            .component
-            .tracking
-            .pending
-            .fetch_add(1, Ordering::AcqRel);
+        state.component.tracking.pending.fetch_add(1, Ordering::AcqRel);
     }
 
     fn abort_transfer(&self, state: &QwenState<D>, load: bool) {
-        state
-            .component
-            .tracking
-            .pending
-            .fetch_sub(1, Ordering::AcqRel);
+        state.component.tracking.pending.fetch_sub(1, Ordering::AcqRel);
         if load {
-            state
-                .component
-                .tracking
-                .failed
-                .store(true, Ordering::Release);
+            state.component.tracking.failed.store(true, Ordering::Release);
         }
     }
 
@@ -1033,9 +979,7 @@ impl<D: ServeDraft> QwenAdapter<D> {
                 if !frontier.logits.is_empty()
                     && frontier.logits.len() != self.config.vocab_size as usize
                 {
-                    return Err(CacheError::Logic(
-                        "Qwen frontier exceeds component capacity",
-                    ));
+                    return Err(CacheError::Logic("Qwen frontier exceeds component capacity"));
                 }
                 Some(encode_frontier(&frontier, total).map_err(runtime)?)
             }
@@ -1064,10 +1008,8 @@ impl<D: ServeDraft> QwenAdapter<D> {
                 Some(bytes)
             }
             Part::MtpMetadata => {
-                let mtp = state
-                    .verifier_ref()
-                    .and_then(|verifier| D::mtp(verifier))
-                    .ok_or(no_draft)?;
+                let mtp =
+                    state.verifier_ref().and_then(|verifier| D::mtp(verifier)).ok_or(no_draft)?;
                 Some(
                     MtpMetadata {
                         version: 1,
@@ -1079,14 +1021,10 @@ impl<D: ServeDraft> QwenAdapter<D> {
                 )
             }
             Part::MtpHidden => {
-                let mtp = state
-                    .verifier_ref()
-                    .and_then(|verifier| D::mtp(verifier))
-                    .ok_or(no_draft)?;
+                let mtp =
+                    state.verifier_ref().and_then(|verifier| D::mtp(verifier)).ok_or(no_draft)?;
                 if mtp.target_row().len() * 4 != total {
-                    return Err(CacheError::Logic(
-                        "Qwen MTP hidden row has an invalid width",
-                    ));
+                    return Err(CacheError::Logic("Qwen MTP hidden row has an invalid width"));
                 }
                 // A reset draft's row is zero (`Reset` clears it in C++).
                 (!mtp.is_primed()).then(|| vec![0; total])
@@ -1106,9 +1044,7 @@ impl<D: ServeDraft> QwenAdapter<D> {
         first: usize,
         end: usize,
     ) -> CacheResult<gufo_hip::DeviceBuffer<f32>> {
-        let planes = self
-            .mtp_planes
-            .ok_or(CacheError::Logic("Qwen adapter has no MTP head"))?;
+        let planes = self.mtp_planes.ok_or(CacheError::Logic("Qwen adapter has no MTP head"))?;
         let rows = end - first;
         let mut staging = stream.alloc::<f32>(rows * planes.row()).map_err(hip)?;
         for head in 0..planes.heads {
@@ -1149,9 +1085,7 @@ impl<D: ServeDraft> QwenAdapter<D> {
     ) -> CacheResult<Completion> {
         self.begin_transfer(state);
         let submitted = if state.component.capture_settled() {
-            transfer
-                .download_settled(&[(source, destination.clone())])
-                .map_err(hip)
+            transfer.download_settled(&[(source, destination.clone())]).map_err(hip)
         } else {
             let exec = lock(&self.exec);
             match home {
@@ -1187,11 +1121,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            continuation: true,
-            persistent_encoding: true,
-            shared_restore: false,
-        }
+        Capabilities { continuation: true, persistent_encoding: true, shared_restore: false }
     }
 
     fn components(&self) -> &[ComponentDescriptor] {
@@ -1255,22 +1185,16 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
             match (matching.next(), matching.next()) {
                 (Some(p), None) => ordered.push(*p),
                 _ => {
-                    return Err(CacheError::InvalidArgument(
-                        "duplicate or missing Qwen frontier",
-                    ));
+                    return Err(CacheError::InvalidArgument("duplicate or missing Qwen frontier"));
                 }
             }
         }
         let target = ordered[0].valid_rows;
         if target > Rows::from(self.layout.context())
-            || self
-                .components
-                .iter()
-                .zip(&ordered)
-                .any(|(c, p)| match c.part.is_mtp_rows() {
-                    true => p.valid_rows > target,
-                    false => p.valid_rows != target,
-                })
+            || self.components.iter().zip(&ordered).any(|(c, p)| match c.part.is_mtp_rows() {
+                true => p.valid_rows > target,
+                false => p.valid_rows != target,
+            })
         {
             return Err(CacheError::InvalidArgument("inconsistent Qwen frontiers"));
         }
@@ -1278,9 +1202,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
         guard_all(state).map_err(|e| CacheError::Runtime(e.to_string()))?;
         {
             let exec = lock(&self.exec);
-            exec.model
-                .begin_component_restore(state.session_mut())
-                .map_err(runtime)?;
+            exec.model.begin_component_restore(state.session_mut()).map_err(runtime)?;
             // The model stream is drained; the draft's may still run this
             // state's work. A fence that cannot be recorded stays clear, so
             // engine copies wait behind the lock instead.
@@ -1290,10 +1212,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
         }
         state.begin_component_restore();
         let bytes = |part: Part| {
-            self.components
-                .iter()
-                .find(|c| c.part == part)
-                .map_or(0, |c| c.descriptor.state_bytes)
+            self.components.iter().find(|c| c.part == part).map_or(0, |c| c.descriptor.state_bytes)
         };
         state.component.restore = Some(Restore {
             expected: ordered,
@@ -1328,14 +1247,8 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
                 Settled::new(exec.model.stream()).map_err(hip)?
             }
         };
-        *state
-            .component
-            .capture
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(settled);
-        Ok(CaptureScope::new(CaptureEnd(
-            state.component.capture.clone(),
-        )))
+        *state.component.capture.lock().unwrap_or_else(PoisonError::into_inner) = Some(settled);
+        Ok(CaptureScope::new(CaptureEnd(state.component.capture.clone())))
     }
 
     fn capture_private(
@@ -1426,15 +1339,9 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
                     * (session.injected().min(session.history_capacity()) as usize);
                 // The copy overwrites valid ring bytes; only the unused tail
                 // needs canonical zeros, also in a piece across the boundary.
-                let copied = if offset < valid {
-                    len.min(valid - offset)
-                } else {
-                    0
-                };
+                let copied = if offset < valid { len.min(valid - offset) } else { 0 };
                 if copied < len {
-                    destination
-                        .sub(copied, len - copied)?
-                        .write(&mut |b| b.fill(0))?;
+                    destination.sub(copied, len - copied)?.write(&mut |b| b.fill(0))?;
                 }
                 if copied == 0 {
                     return Ok(Completion::succeeded());
@@ -1455,13 +1362,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
         if offset + len > source.len() {
             return Err(CacheError::InvalidArgument("invalid Qwen private piece"));
         }
-        self.download(
-            state,
-            transfer,
-            source.range(offset..offset + len),
-            home,
-            destination,
-        )
+        self.download(state, transfer, source.range(offset..offset + len), home, destination)
     }
 
     fn copy_rows_out(
@@ -1483,11 +1384,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
         // are rewritten, and each rewrite is guarded first. Preservation may
         // therefore read any allocated row; capture positions still come
         // from `positions`.
-        let valid = if mtp {
-            Rows::from(self.layout.context())
-        } else {
-            state.position() as Rows
-        };
+        let valid = if mtp { Rows::from(self.layout.context()) } else { state.position() as Rows };
         if row == 0
             || first > end
             || end > valid
@@ -1599,11 +1496,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
         // capture's proof covers them; otherwise the model stream is
         // synchronized for this borrow, as C++ synchronizes the slot's
         // stream.
-        let capture = state
-            .component
-            .capture
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let capture = state.component.capture.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(settled) = capture.as_ref() {
             return DeviceRows::lend(rows, settled).ok();
         }
@@ -1721,9 +1614,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
     ) -> CacheResult<bool> {
         state.component.fence.clear();
         let Some(restore) = state.component.restore.take() else {
-            return Err(CacheError::Logic(
-                "Qwen validation requires an active restore",
-            ));
+            return Err(CacheError::Logic("Qwen validation requires an active restore"));
         };
         let refused = |state: &mut QwenState<D>, restore: Restore| {
             state.component.restore = Some(restore);
@@ -1841,9 +1732,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
                     .ok_or("Qwen state has no DFlash2 draft")?
                     .restore_component(draft_state, pending)?;
                 if let Some(stream) = exec.draft.as_ref().and_then(D::draft_stream) {
-                    stream
-                        .synchronize()
-                        .map_err(|e| format!("Qwen draft restore: {e}"))?;
+                    stream.synchronize().map_err(|e| format!("Qwen draft restore: {e}"))?;
                 }
             }
             if let Some(mtp_metadata) = mtp {
@@ -1916,11 +1805,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
         state.reset_for_component();
         state.component.restore = None;
         state.component.failed = false;
-        state
-            .component
-            .tracking
-            .failed
-            .store(false, Ordering::Release);
+        state.component.tracking.failed.store(false, Ordering::Release);
         if let Some(handle) = state.component.guard.clone() {
             handle.guard.after_reset();
         }
@@ -1984,9 +1869,7 @@ impl<D: ServeDraft> QwenAdapter<D> {
         if transfer.on_engine() {
             return self.mtp_rows_in_settled(state, part, first, end, source, transfer);
         }
-        let planes = self
-            .mtp_planes
-            .ok_or(CacheError::Logic("Qwen adapter has no MTP head"))?;
+        let planes = self.mtp_planes.ok_or(CacheError::Logic("Qwen adapter has no MTP head"))?;
         let rows = (end - first) as usize;
         let tracking = state.component.tracking.clone();
         let exec = lock(&self.exec);
@@ -2061,9 +1944,7 @@ impl<D: ServeDraft> QwenAdapter<D> {
             let (_, rest) = plane.split_at(range.start - base);
             let (piece, rest) = rest.split_at(range.end - range.start);
             planes.push(
-                piece
-                    .cast::<u8>()
-                    .ok_or(CacheError::Logic("MTP plane is not byte addressable"))?,
+                piece.cast::<u8>().ok_or(CacheError::Logic("MTP plane is not byte addressable"))?,
             );
             plane = rest;
             base = range.end;
@@ -2086,9 +1967,7 @@ impl<D: ServeDraft> QwenAdapter<D> {
         first: usize,
         end: usize,
     ) -> CacheResult<(Vec<std::ops::Range<usize>>, usize)> {
-        let planes = self
-            .mtp_planes
-            .ok_or(CacheError::Logic("Qwen adapter has no MTP head"))?;
+        let planes = self.mtp_planes.ok_or(CacheError::Logic("Qwen adapter has no MTP head"))?;
         if first > end || end > planes.max_context {
             return Err(CacheError::InvalidArgument("invalid Qwen MTP rows"));
         }
@@ -2155,10 +2034,7 @@ impl<D: ServeDraft> QwenAdapter<D> {
         let vocab = self.config.vocab_size as usize;
         let submitted = match component.part {
             Part::Logits => {
-                let target = state
-                    .session_mut()
-                    .logits_bytes_mut(vocab)
-                    .map_err(runtime)?;
+                let target = state.session_mut().logits_bytes_mut(vocab).map_err(runtime)?;
                 tracking.pending.fetch_add(1, Ordering::AcqRel);
                 restore_upload(transfer, source, target.range(offset..offset + len), model)
             }

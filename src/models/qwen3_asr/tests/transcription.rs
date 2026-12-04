@@ -32,12 +32,7 @@ fn fixture() -> Value {
 }
 
 fn request(wav: &[u8]) -> Request<'_> {
-    Request {
-        audio: Audio::Wav(wav),
-        context: "",
-        language: None,
-        max_new_tokens: 256,
-    }
+    Request { audio: Audio::Wav(wav), context: "", language: None, max_new_tokens: 256 }
 }
 
 #[test]
@@ -95,14 +90,9 @@ fn partial_transcripts_stream_and_cancellation_stops_the_request() {
         updates.push(text.to_string());
         true
     };
-    let result = model
-        .transcribe(&request(&wav), &|| false, Some(&mut record))
-        .unwrap();
+    let result = model.transcribe(&request(&wav), &|| false, Some(&mut record)).unwrap();
     assert!(updates.len() > 10, "{updates:?}");
-    assert!(
-        updates.windows(2).all(|w| w[1].starts_with(&w[0])),
-        "{updates:?}"
-    );
+    assert!(updates.windows(2).all(|w| w[1].starts_with(&w[0])), "{updates:?}");
     assert_eq!(updates.last().unwrap(), &result.text);
 
     let mut seen = 0;
@@ -110,9 +100,8 @@ fn partial_transcripts_stream_and_cancellation_stops_the_request() {
         seen += 1;
         seen < 3
     };
-    let error = model
-        .transcribe(&request(&wav), &|| false, Some(&mut stop_after_three))
-        .unwrap_err();
+    let error =
+        model.transcribe(&request(&wav), &|| false, Some(&mut stop_after_three)).unwrap_err();
     assert!(error.message.contains("cancelled"), "{error}");
 
     // Two admissions (frontend and device) and four phase checks precede
@@ -122,9 +111,7 @@ fn partial_transcripts_stream_and_cancellation_stops_the_request() {
         polls.set(polls.get() + 1);
         polls.get() > 6
     };
-    let error = model
-        .transcribe(&request(&wav), &cancel_in_encoder, None)
-        .unwrap_err();
+    let error = model.transcribe(&request(&wav), &cancel_in_encoder, None).unwrap_err();
     assert!(error.message.contains("cancelled"), "{error}");
 
     // The model recovers from both cancellations.
@@ -132,19 +119,10 @@ fn partial_transcripts_stream_and_cancellation_stops_the_request() {
     assert_eq!(recovered.generated_ids, result.generated_ids);
 
     // Only undecodable audio is reported as invalid audio.
-    let rejected = model
-        .transcribe(&request(&[b'x'; 9]), &|| false, None)
-        .unwrap_err();
+    let rejected = model.transcribe(&request(&[b'x'; 9]), &|| false, None).unwrap_err();
     assert!(rejected.invalid_audio, "{rejected}");
     let failed = model
-        .transcribe(
-            &Request {
-                max_new_tokens: 0,
-                ..request(&wav)
-            },
-            &|| false,
-            None,
-        )
+        .transcribe(&Request { max_new_tokens: 0, ..request(&wav) }, &|| false, None)
         .unwrap_err();
     assert!(!failed.invalid_audio, "{failed}");
 }
@@ -153,24 +131,13 @@ fn partial_transcripts_stream_and_cancellation_stops_the_request() {
 fn a_forced_language_and_context_change_the_prompt_only() {
     let wav = common::fixture_wav();
     let model = transcriber();
-    let forced = Request {
-        language: Some("en"),
-        context: "Podcast about music.",
-        ..request(&wav)
-    };
+    let forced = Request { language: Some("en"), context: "Podcast about music.", ..request(&wav) };
     let result = model.transcribe(&forced, &|| false, None).unwrap();
     assert_eq!(result.language, "English");
     assert!(result.text.starts_with("Uh huh."), "{}", result.text);
     assert!(result.prompt_tokens > 211);
     let error = model
-        .transcribe(
-            &Request {
-                language: Some("xx"),
-                ..request(&wav)
-            },
-            &|| false,
-            None,
-        )
+        .transcribe(&Request { language: Some("xx"), ..request(&wav) }, &|| false, None)
         .unwrap_err();
     assert!(error.message.contains("unsupported"), "{error}");
 }
@@ -180,17 +147,8 @@ fn long_audio_is_split_into_chunks_within_the_context() {
     let wav = common::fixture_wav();
     let waveform = audio::resample_mono_16k(&audio::decode_recording(&wav).unwrap()).unwrap();
     // Four copies (60 s) with a 256-token capacity need several chunks.
-    let long: Vec<f32> = waveform
-        .iter()
-        .copied()
-        .cycle()
-        .take(waveform.len() * 4)
-        .collect();
-    let small = Request {
-        audio: Audio::Pcm16k(&long),
-        max_new_tokens: 64,
-        ..request(&wav)
-    };
+    let long: Vec<f32> = waveform.iter().copied().cycle().take(waveform.len() * 4).collect();
+    let small = Request { audio: Audio::Pcm16k(&long), max_new_tokens: 64, ..request(&wav) };
     let model = Transcriber::load(&common::model_root(), 256).unwrap();
     let result = model.transcribe(&small, &|| false, None).unwrap();
     assert!(result.chunks > 1, "{} chunks", result.chunks);
@@ -200,10 +158,7 @@ fn long_audio_is_split_into_chunks_within_the_context() {
     // A shorter request that arrives while the long one runs takes the
     // device between its chunks and finishes first, and both transcripts
     // equal the serial ones.
-    let short = Request {
-        max_new_tokens: 64,
-        ..request(&wav)
-    };
+    let short = Request { max_new_tokens: 64, ..request(&wav) };
     let alone = model.transcribe(&short, &|| false, None).unwrap();
     assert!(alone.chunks < result.chunks);
     let started = AtomicBool::new(false);

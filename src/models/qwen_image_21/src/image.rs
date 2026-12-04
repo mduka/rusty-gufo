@@ -163,9 +163,7 @@ pub fn validate_request(request: &Request) -> Result<()> {
         return Err(Error::invalid("image steps must be between 2 and 100"));
     }
     if request.images.len() > 10 {
-        return Err(Error::invalid(
-            "Qwen-Image supports at most 10 reference images",
-        ));
+        return Err(Error::invalid("Qwen-Image supports at most 10 reference images"));
     }
     let mut pixels = 0usize;
     for image in &request.images {
@@ -173,18 +171,13 @@ pub fn validate_request(request: &Request) -> Result<()> {
         pixels += image.width as usize * image.height as usize;
     }
     if pixels > MAX_IMAGE_PIXELS {
-        return Err(Error::invalid(
-            "reference images exceed 32 megapixels combined",
-        ));
+        return Err(Error::invalid("reference images exceed 32 megapixels combined"));
     }
     validate_loras(&request.loras)?;
     if request.negative_prompt.len() > 64 << 10 {
         return Err(Error::invalid("negative prompt exceeds 64 KiB"));
     }
-    if request
-        .guidance_scale
-        .is_some_and(|scale| !(0.0..=100.0).contains(&scale))
-    {
+    if request.guidance_scale.is_some_and(|scale| !(0.0..=100.0).contains(&scale)) {
         return Err(Error::invalid("guidance_scale must be between 0 and 100"));
     }
     if !(0.01..=1.0).contains(&request.strength) {
@@ -221,9 +214,7 @@ pub fn validate_loras(loras: &[Lora]) -> Result<()> {
             return Err(Error::invalid(format!("duplicate LoRA {}", lora.name)));
         }
         if !lora.scale.is_finite() || lora.scale.abs() > 10.0 {
-            return Err(Error::invalid(
-                "LoRA scale must be finite and at most 10 in magnitude",
-            ));
+            return Err(Error::invalid("LoRA scale must be finite and at most 10 in magnitude"));
         }
     }
     Ok(())
@@ -285,11 +276,7 @@ impl SamplingConfig {
     /// `ResolveSteps`: zero selects the default; Turbo runs its eight steps
     /// only.
     pub fn resolve_steps(&self, requested: i32) -> Result<i32> {
-        let steps = if requested == 0 {
-            self.default_steps()
-        } else {
-            requested
-        };
+        let steps = if requested == 0 { self.default_steps() } else { requested };
         if self.is_turbo() && steps != 8 {
             return Err(Error::invalid(
                 "Qwen-Image-2.1-Turbo requires its fixed eight-step schedule",
@@ -333,11 +320,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image> {
         return Err(Error::invalid("invalid or oversized input image"));
     }
     let image = gufo_core::image::decode_image_rgba(bytes)?;
-    Ok(Image {
-        width: image.width as i32,
-        height: image.height as i32,
-        rgba: image.rgba,
-    })
+    Ok(Image { width: image.width as i32, height: image.height as i32, rgba: image.rgba })
 }
 
 // ---- Encoding ----
@@ -369,11 +352,7 @@ fn lanczos_filters(input: usize, output: usize) -> Vec<Filter> {
     let filter_scale = scale.max(1.0);
     let support = filter_scale * 3.0;
     let sinc = |z: f64| {
-        if z == 0.0 {
-            1.0
-        } else {
-            (z * std::f64::consts::PI).sin() / (z * std::f64::consts::PI)
-        }
+        if z == 0.0 { 1.0 } else { (z * std::f64::consts::PI).sin() / (z * std::f64::consts::PI) }
     };
     (0..output)
         .map(|dst| {
@@ -384,11 +363,7 @@ fn lanczos_filters(input: usize, output: usize) -> Vec<Filter> {
             let mut sum = 0.0;
             for i in start..end {
                 let x = (i as f64 - center + 0.5) / filter_scale;
-                let w = if (-3.0..3.0).contains(&x) {
-                    sinc(x) * sinc(x / 3.0)
-                } else {
-                    0.0
-                };
+                let w = if (-3.0..3.0).contains(&x) { sinc(x) * sinc(x / 3.0) } else { 0.0 };
                 values.push(w);
                 sum += w;
             }
@@ -398,10 +373,7 @@ fn lanczos_filters(input: usize, output: usize) -> Vec<Filter> {
                     (value / sum * f64::from(1 << 22) + if value < 0.0 { -0.5 } else { 0.5 }) as i32
                 })
                 .collect();
-            Filter {
-                begin: start,
-                weights,
-            }
+            Filter { begin: start, weights }
         })
         .collect()
 }
@@ -473,9 +445,5 @@ pub fn resize_image(image: &Image, width: i32, height: i32) -> Result<Image> {
             }
         }
     }
-    Ok(Image {
-        width,
-        height,
-        rgba: output,
-    })
+    Ok(Image { width, height, rgba: output })
 }

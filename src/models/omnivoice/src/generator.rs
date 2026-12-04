@@ -136,9 +136,7 @@ pub struct Generator {
 /// Converts float32 tensor bytes to float16 into `output`, in parallel.
 fn convert_to_half(bytes: &[u8], output: &mut [F16]) {
     let count = output.len();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .clamp(1, 16);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 16);
     let chunk = count.div_ceil(workers).max(1);
     std::thread::scope(|scope| {
         for (index, part) in output.chunks_mut(chunk).enumerate() {
@@ -161,9 +159,7 @@ fn upload_float(
 ) -> Result<DeviceBuffer<f32>, String> {
     let tensor = file.expect(name, DType::F32, shape)?;
     let mut buffer = stream.alloc(tensor.elements()).map_err(|e| e.to_string())?;
-    stream
-        .upload_bytes(file.bytes(tensor), buffer.as_mut_slice())
-        .map_err(|e| e.to_string())?;
+    stream.upload_bytes(file.bytes(tensor), buffer.as_mut_slice()).map_err(|e| e.to_string())?;
     Ok(buffer)
 }
 
@@ -189,9 +185,7 @@ fn upload_half(
         offset += elements;
     }
     let mut buffer = stream.alloc(host.len()).map_err(|e| e.to_string())?;
-    stream
-        .upload(&host, buffer.as_mut_slice())
-        .map_err(|e| e.to_string())?;
+    stream.upload(&host, buffer.as_mut_slice()).map_err(|e| e.to_string())?;
     Ok(buffer)
 }
 
@@ -220,12 +214,8 @@ impl Generator {
         // Reproducible sums: the same seed gives the same audio (Blas::new
         // disallows hipBLAS atomics).
         let gemm = HalfGemm::new(&stream).map_err(launch_error)?;
-        let audio_embeddings = upload_float(
-            &stream,
-            file,
-            "audio_embeddings.weight",
-            &[audio_rows, b.hidden_size],
-        )?;
+        let audio_embeddings =
+            upload_float(&stream, file, "audio_embeddings.weight", &[audio_rows, b.hidden_size])?;
         let audio_heads = upload_half(
             &stream,
             file,
@@ -341,11 +331,7 @@ impl Generator {
             reserve(s, &mut w.text, input.audio_start.max(1) * b.hidden_size)?;
             reserve(s, &mut w.positions, rows)?;
             reserve(s, &mut w.hidden, rows * b.hidden_size)?;
-            reserve(
-                s,
-                &mut w.normed,
-                rows * b.hidden_size.max(b.intermediate_size),
-            )?;
+            reserve(s, &mut w.normed, rows * b.hidden_size.max(b.intermediate_size))?;
             reserve(s, &mut w.qkv, rows * qkv_width)?;
             reserve(s, &mut w.q, heads * rows * b.head_dim)?;
             reserve(s, &mut w.k, heads * rows * b.head_dim)?;
@@ -358,11 +344,7 @@ impl Generator {
             reserve(s, &mut w.activated, rows * b.intermediate_size)?;
             reserve(s, &mut w.final_rows, 2 * frames * b.hidden_size)?;
             reserve(s, &mut w.final_normed, 2 * frames * b.hidden_size)?;
-            reserve(
-                s,
-                &mut w.logits,
-                2 * frames * codebooks * self.config.audio_vocab_size,
-            )?;
+            reserve(s, &mut w.logits, 2 * frames * codebooks * self.config.audio_vocab_size)?;
             reserve(s, &mut w.prediction, codebooks * frames)?;
             reserve(s, &mut w.confidence, codebooks * frames)?;
             if w.ids.len() < codebooks * rows {
@@ -374,8 +356,7 @@ impl Generator {
         // Text embeddings: Hugging Face's float32 rows of the first codebook's
         // IDs.
         let table =
-            self.weights
-                .expect(TEXT_EMBEDDINGS, DType::F32, &[b.vocab_size, b.hidden_size])?;
+            self.weights.expect(TEXT_EMBEDDINGS, DType::F32, &[b.vocab_size, b.hidden_size])?;
         let table = self.weights.bytes(table);
         let row_bytes = b.hidden_size * 4;
         let mut text = Vec::with_capacity(input.audio_start * b.hidden_size);
@@ -385,12 +366,7 @@ impl Generator {
                 .filter(|&id| id < b.vocab_size)
                 .ok_or_else(|| "text token outside the vocabulary".to_string())?;
             let row = &table[id * row_bytes..(id + 1) * row_bytes];
-            text.extend(
-                row.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|raw| f32::from_le_bytes(*raw)),
-            );
+            text.extend(row.as_chunks::<4>().0.iter().map(|raw| f32::from_le_bytes(*raw)));
         }
         let mut positions = vec![0i32; rows];
         let mut target_rows = vec![0u32; 2 * frames];
@@ -428,9 +404,8 @@ impl Generator {
         for c in 0..input.codebooks {
             let source = &input.ids[c * length..(c + 1) * length];
             let row = &mut self.host_ids[c * rows..(c + 1) * rows];
-            for (target, &id) in row[input.audio_start..length]
-                .iter_mut()
-                .zip(&source[input.audio_start..])
+            for (target, &id) in
+                row[input.audio_start..length].iter_mut().zip(&source[input.audio_start..])
             {
                 *target = id as u32;
             }
@@ -438,9 +413,7 @@ impl Generator {
                 *target = id as u32;
             }
         }
-        self.stream
-            .upload_indices(&self.host_ids, &mut self.work.ids)
-            .map_err(hip_error)
+        self.stream.upload_indices(&self.host_ids, &mut self.work.ids).map_err(hip_error)
     }
 
     /// Bidirectional attention within one sequence of `length` rows starting
@@ -714,20 +687,15 @@ impl Generator {
         confidence: &mut [f32],
     ) -> Result<(), HipError> {
         let w = &self.work;
-        self.stream
-            .download_blocking(w.prediction.slice(0..count), prediction)?;
-        self.stream
-            .download_blocking(w.confidence.slice(0..count), confidence)
+        self.stream.download_blocking(w.prediction.slice(0..count), prediction)?;
+        self.stream.download_blocking(w.confidence.slice(0..count), confidence)
     }
 
     /// One forward pass of the CFG batch: the target frames' logits,
     /// conditional then unconditional, `[2 * frames][codebooks * vocab]`.
     pub fn forward(&mut self, input: &ConditionalInput) -> Result<Vec<f32>, String> {
-        let rows = self
-            .prepare(input)
-            .map_err(|e| format!("OmniVoice forward: {e}"))?;
-        self.run_forward(input, rows)
-            .map_err(|e| format!("OmniVoice forward: {e}"))?;
+        let rows = self.prepare(input).map_err(|e| format!("OmniVoice forward: {e}"))?;
+        self.run_forward(input, rows).map_err(|e| format!("OmniVoice forward: {e}"))?;
         let mut logits =
             vec![0.0f32; 2 * input.target_frames * input.codebooks * self.config.audio_vocab_size];
         self.stream
@@ -772,10 +740,8 @@ impl Generator {
         let mask = self.config.audio_mask_id;
         let mut current = input.clone();
         let rows = self.prepare(&current).map_err(fail)?;
-        let mut result = GenerationResult {
-            codes: vec![mask as i32; count],
-            unmasked_at: vec![-1; count],
-        };
+        let mut result =
+            GenerationResult { codes: vec![mask as i32; count], unmasked_at: vec![-1; count] };
         let mut prediction = vec![0i32; count];
         let mut confidence = vec![0f32; count];
         let mut selector = PositionSelector::new(decoding, seed);

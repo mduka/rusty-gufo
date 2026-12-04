@@ -40,15 +40,9 @@ fn with_tools(
     parallel: bool,
     format: ToolFormat,
 ) -> Arc<JsonConstraint> {
-    JsonConstraint::with_tools(
-        answer,
-        vec![(name.into(), parameters)],
-        required,
-        parallel,
-        format,
-    )
-    .unwrap()
-    .unwrap()
+    JsonConstraint::with_tools(answer, vec![(name.into(), parameters)], required, parallel, format)
+        .unwrap()
+        .unwrap()
 }
 
 const NATIVE: [ToolFormat; 2] = [ToolFormat::Qwen, ToolFormat::DeepSeek];
@@ -65,14 +59,7 @@ fn required_tagged_call_leading_space() {
         "city":{"type":"string"}},"required":["city"],"additionalProperties":false}"#,
     );
     let parameters = tool(&schema, false, ToolFormat::Qwen).unwrap();
-    let required = with_tools(
-        None,
-        "get_weather",
-        parameters,
-        true,
-        false,
-        ToolFormat::Qwen,
-    );
+    let required = with_tools(None, "get_weather", parameters, true, false, ToolFormat::Qwen);
     let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n\
                 </parameter>\n</function>\n</tool_call>";
     for gap in ["", " ", "\n", "\n\n", "\n  "] {
@@ -134,18 +121,9 @@ fn native_tools() {
             // A raw value must not absorb a delimiter prefix and let the
             // actual closer complete it across the boundary: two closers
             // are rejected by the native parser.
-            assert!(!accepts(
-                &grammar,
-                wrap("archive.txt\n</parameter>", 3, false)
-            ));
-            assert!(!accepts(
-                &grammar,
-                wrap("archive.txt\n</parameter>\n", 3, false)
-            ));
-            assert!(accepts(
-                &grammar,
-                wrap("archive.txt\n</parameter> literal", 3, false)
-            ));
+            assert!(!accepts(&grammar, wrap("archive.txt\n</parameter>", 3, false)));
+            assert!(!accepts(&grammar, wrap("archive.txt\n</parameter>\n", 3, false)));
+            assert!(accepts(&grammar, wrap("archive.txt\n</parameter> literal", 3, false)));
             assert!(accepts(&grammar, wrap("archive.txt\n", 3, false)));
             assert!(accepts(&parallel, format!("{call}{call}")));
             // Only llama.cpp's SPACE_RULE may follow a call.
@@ -164,11 +142,7 @@ fn native_tools() {
             const CLOSE: &str = "\n</｜DSML｜tool_calls>";
             assert!(accepts(
                 &parallel,
-                format!(
-                    "{}{}",
-                    &call[..call.len() - CLOSE.len()],
-                    &call[OPEN.len()..]
-                )
+                format!("{}{}", &call[..call.len() - CLOSE.len()], &call[OPEN.len()..])
             ));
             assert!(!accepts(&parallel, format!("{call}{call}")));
         }
@@ -178,27 +152,16 @@ fn native_tools() {
         ));
         // Masks and speculative copies agree with byte matching, also at
         // UTF-8, literal-markup and raw-string escape boundaries.
-        let mut pieces: Vec<Vec<u8>> = [
-            "\"42\"",
-            "<think>",
-            "🦉",
-            "\n",
-            "\\",
-            "</parameter>",
-            "",
-            "abc",
-        ]
-        .iter()
-        .map(|p| p.as_bytes().to_vec())
-        .collect();
+        let mut pieces: Vec<Vec<u8>> =
+            ["\"42\"", "<think>", "🦉", "\n", "\\", "</parameter>", "", "abc"]
+                .iter()
+                .map(|p| p.as_bytes().to_vec())
+                .collect();
         pieces.extend((0..=255u8).map(|byte| vec![byte]));
         pieces.extend((0..=255u8).map(|byte| [b"shared-prefix".as_slice(), &[byte]].concat()));
         let vocabulary = Arc::new(
             ConstraintVocabulary::new(pieces.len() as u32, |i| {
-                Ok(Piece {
-                    text: pieces[i as usize].clone(),
-                    stop: i == 6,
-                })
+                Ok(Piece { text: pieces[i as usize].clone(), stop: i == 6 })
             })
             .unwrap(),
         );
@@ -230,14 +193,8 @@ fn native_tools() {
     // As llama.cpp, a strict union admitting strings keeps native raw text
     // instead of moving every tool to a JSON envelope.
     for format in NATIVE {
-        let grammar = with_tools(
-            None,
-            "f",
-            tool(&ambiguous, true, format).unwrap(),
-            true,
-            false,
-            format,
-        );
+        let grammar =
+            with_tools(None, "f", tool(&ambiguous, true, format).unwrap(), true, false, format);
         assert!(accepts(
             &grammar,
             if format == ToolFormat::Qwen {
@@ -273,19 +230,13 @@ fn native_tools() {
     for name in [" text", "text ", "\ttext", "text\x0c"] {
         let mut unusual = Value::object();
         unusual.set("type", "object");
-        unusual
-            .member_mut("properties")
-            .member_mut(name)
-            .set("type", "string");
+        unusual.member_mut("properties").member_mut(name).set("type", "string");
         let mut required = Value::array();
         required.push(name);
         unusual.set("required", required);
         unusual.set("additionalProperties", false);
         let value = Value::object().with(name, "literal");
-        assert!(accepts(
-            &JsonConstraint::compile(&unusual, true).unwrap(),
-            value.dump().unwrap()
-        ));
+        assert!(accepts(&JsonConstraint::compile(&unusual, true).unwrap(), value.dump().unwrap()));
         // As llama.cpp, the name is written literally in native syntax (the
         // parser matches declared names exactly) rather than a JSON envelope.
         let qwen = with_tools(
@@ -303,10 +254,7 @@ fn native_tools() {
                  </function>\n</tool_call>"
             )
         ));
-        assert!(!accepts(
-            &qwen,
-            "<tool_call>\n<function=f>\n</function>\n</tool_call>"
-        ));
+        assert!(!accepts(&qwen, "<tool_call>\n<function=f>\n</function>\n</tool_call>"));
         assert!(tool(&unusual, true, ToolFormat::DeepSeek).is_some());
     }
 }
@@ -315,10 +263,7 @@ fn native_tools() {
 fn open_native_tools() {
     for format in NATIVE {
         let parameters = JsonConstraint::open_tool_parameters(format).unwrap();
-        assert!(Arc::ptr_eq(
-            &parameters,
-            &JsonConstraint::open_tool_parameters(format).unwrap()
-        ));
+        assert!(Arc::ptr_eq(&parameters, &JsonConstraint::open_tool_parameters(format).unwrap()));
         let qwen = format == ToolFormat::Qwen;
         let begin = if qwen {
             "<tool_call>\n<function=f>\n"
@@ -363,10 +308,7 @@ fn open_native_tools() {
             ));
         }
         for name in [" value", "value ", "", "v>evil"] {
-            assert!(!accepts(
-                &grammar,
-                format!("{begin}{}{end}", parameter(name, "x"))
-            ));
+            assert!(!accepts(&grammar, format!("{begin}{}{end}", parameter(name, "x"))));
         }
         let mut invalid_utf8 = begin.as_bytes().to_vec();
         invalid_utf8.extend_from_slice(
@@ -478,11 +420,7 @@ fn non_strict_agent_tools() {
                     "<｜DSML｜parameter name=\"edits\""
                 })
                 .unwrap();
-            let close = if qwen {
-                "</parameter>\n"
-            } else {
-                "</｜DSML｜parameter>\n"
-            };
+            let close = if qwen { "</parameter>\n" } else { "</｜DSML｜parameter>\n" };
             let stop = begin + missing[begin..].find(close).unwrap() + close.len();
             missing.replace_range(begin..stop, "");
             assert!(!accepts(&grammar, &missing));
@@ -493,22 +431,12 @@ fn non_strict_agent_tools() {
         // in native tags. As llama.cpp, the call stays native and the string
         // raw, while the neighbor keeps its nested requirements.
         let mut ambiguous = schema.clone();
-        ambiguous.member_mut("properties").member_mut("path").set(
-            "const",
-            if qwen {
-                "a\n</parameter>\nb"
-            } else {
-                "a</｜DSML｜parameter>b"
-            },
-        );
-        let delimited = with_tools(
-            None,
-            "edit",
-            tool(&ambiguous, false, format).unwrap(),
-            true,
-            false,
-            format,
-        );
+        ambiguous
+            .member_mut("properties")
+            .member_mut("path")
+            .set("const", if qwen { "a\n</parameter>\nb" } else { "a</｜DSML｜parameter>b" });
+        let delimited =
+            with_tools(None, "edit", tool(&ambiguous, false, format).unwrap(), true, false, format);
         assert!(accepts(&delimited, &call));
         assert!(!accepts(&delimited, replaced(r#"[{"oldText":"a"}]"#)));
         // Unsupported root annotations keep supported nested requirements.
@@ -516,9 +444,7 @@ fn non_strict_agent_tools() {
         annotated.set("unevaluatedProperties", true);
         let edits_schema = annotated.member_mut("properties").member_mut("edits");
         edits_schema.set("x-client-extension", true);
-        edits_schema
-            .member_mut("items")
-            .set("unevaluatedProperties", true);
+        edits_schema.member_mut("items").set("unevaluatedProperties", true);
         // Root wildcards cannot keep arbitrary JSON types in Qwen's tags. As
         // llama.cpp, Qwen then generates only the declared parameters.
         let annotated_parameters = tool(&annotated, false, format).unwrap();
@@ -548,16 +474,9 @@ fn non_strict_agent_tools() {
             format,
         );
         assert!(accepts(&referenced_call, &call));
-        for invalid in [
-            r#"[{}]"#,
-            r#"[{"oldText":"a"}]"#,
-            r#"[{"oldText":"a","newText":42}]"#,
-        ] {
+        for invalid in [r#"[{}]"#, r#"[{"oldText":"a"}]"#, r#"[{"oldText":"a","newText":42}]"#] {
             assert!(!accepts(&annotated_call, replaced(invalid)));
-            assert!(!accepts(
-                &annotated_json,
-                format!(r#"{{"path":"a","edits":{invalid}}}"#)
-            ));
+            assert!(!accepts(&annotated_json, format!(r#"{{"path":"a","edits":{invalid}}}"#)));
             assert!(!accepts(&referenced_call, replaced(invalid)));
         }
     }
@@ -569,10 +488,7 @@ fn non_strict_agent_tools() {
     // Open objects belong to non-strict tools, never to strict response
     // schemas; native and JSON fallback arguments keep nested schemas.
     let json = tool(&schema, false, ToolFormat::Json).unwrap();
-    assert!(accepts(
-        &json,
-        r#"{"path":"a","edits":[{"oldText":"a","newText":"b"}]}"#
-    ));
+    assert!(accepts(&json, r#"{"path":"a","edits":[{"oldText":"a","newText":"b"}]}"#));
     assert!(!accepts(&json, r#"{"path":"a","edits":[{}]}"#));
     assert!(JsonConstraint::compile(&schema, false).is_err());
 
@@ -585,14 +501,8 @@ fn non_strict_agent_tools() {
           "required":["value"],"additionalProperties":false}"#,
     );
     let extra_json = tool(&extras, false, ToolFormat::Json).unwrap();
-    assert!(accepts(
-        &extra_json,
-        r#"{"value":{"a.b":3,"😀":"x","other":true}}"#
-    ));
-    assert!(accepts(
-        &extra_json,
-        r#"{"value":{"a.b":3,"😀":"x","aXb":false}}"#
-    ));
+    assert!(accepts(&extra_json, r#"{"value":{"a.b":3,"😀":"x","other":true}}"#));
+    assert!(accepts(&extra_json, r#"{"value":{"a.b":3,"😀":"x","aXb":false}}"#));
     for invalid in [
         r#"{"value":{"a.b":3,"😀":"x","other":1}}"#,
         r#"{"value":{"a.b":3,"😀":"x","a.b":false}}"#,
@@ -602,19 +512,13 @@ fn non_strict_agent_tools() {
         assert!(!accepts(&extra_json, invalid), "{invalid}");
     }
     let mut finite = extras.clone();
-    finite.member_mut("properties").member_mut("value").set(
-        "enum",
-        parse(r#"[{"a.b":3,"😀":"x","other":true},{"a.b":3,"😀":"x","other":42}]"#),
-    );
+    finite
+        .member_mut("properties")
+        .member_mut("value")
+        .set("enum", parse(r#"[{"a.b":3,"😀":"x","other":true},{"a.b":3,"😀":"x","other":42}]"#));
     let finite_json = tool(&finite, false, ToolFormat::Json).unwrap();
-    assert!(accepts(
-        &finite_json,
-        r#"{"value":{"a.b":3,"😀":"x","other":true}}"#
-    ));
-    assert!(!accepts(
-        &finite_json,
-        r#"{"value":{"a.b":3,"😀":"x","other":42}}"#
-    ));
+    assert!(accepts(&finite_json, r#"{"value":{"a.b":3,"😀":"x","other":true}}"#));
+    assert!(!accepts(&finite_json, r#"{"value":{"a.b":3,"😀":"x","other":42}}"#));
 }
 
 #[test]
@@ -655,14 +559,8 @@ fn untyped_non_strict_tools() {
                 false,
             )
             .unwrap();
-            let combined = with_tools(
-                Some(final_answer),
-                "record",
-                parameters,
-                false,
-                false,
-                format,
-            );
+            let combined =
+                with_tools(Some(final_answer), "record", parameters, false, false, format);
             assert!(accepts(&combined, r#"{"done":true}"#));
             assert!(!accepts(&combined, r#"{"done":false}"#));
             assert!(!accepts(&combined, r#"{"other":true}"#));
@@ -718,10 +616,7 @@ fn untyped_non_strict_tools() {
           "required":["text","values"],"additionalProperties":false}"#,
     );
     let json = tool(&untyped_array, false, ToolFormat::Json).unwrap();
-    assert!(accepts(
-        &json,
-        r#"{"text":"alpha","values":[1,"x",null,{"k":[]}]}"#
-    ));
+    assert!(accepts(&json, r#"{"text":"alpha","values":[1,"x",null,{"k":[]}]}"#));
     assert!(!accepts(&json, r#"{"text":"beta","values":[]}"#));
     assert!(!accepts(&json, r#"{"values":[]}"#));
     assert!(!accepts(&json, r#"{"text":"alpha","values":[],"other":1}"#));
@@ -741,11 +636,7 @@ fn untyped_non_strict_tools() {
         assert!(accepts(
             &native,
             record_call(format, "text", "alpha", true).replace(
-                if format == ToolFormat::Qwen {
-                    "</function>"
-                } else {
-                    "</｜DSML｜invoke>"
-                },
+                if format == ToolFormat::Qwen { "</function>" } else { "</｜DSML｜invoke>" },
                 &if format == ToolFormat::Qwen {
                     "<parameter=values>\n[1,\"x\"]\n</parameter>\n</function>".to_owned()
                 } else {
@@ -805,10 +696,7 @@ fn mixed_best_effort_tool_routes() {
             } else {
                 let grammar = with_tools(None, "record", parameters, true, false, format);
                 assert!(accepts(&grammar, call(format, "a", "x", true)), "{text}");
-                assert!(
-                    !accepts(&grammar, call(format, "other", "x", true)),
-                    "{text}"
-                );
+                assert!(!accepts(&grammar, call(format, "other", "x", true)), "{text}");
             }
         }
     }
@@ -887,10 +775,7 @@ fn mixed_best_effort_tool_routes() {
         let parameters = tool(&nullable, false, format).unwrap();
         let grammar = with_tools(None, "record", parameters, true, false, format);
         assert!(accepts(&grammar, call(format, "a", "null", false)));
-        assert!(accepts(
-            &grammar,
-            call(format, "a", "#include \"a.h\"\nx", true)
-        ));
+        assert!(accepts(&grammar, call(format, "a", "#include \"a.h\"\nx", true)));
         assert!(!accepts(&grammar, call(format, "b", "x", true)));
         if format == ToolFormat::DeepSeek {
             assert!(!accepts(&grammar, call(format, "a", "x", false)));
@@ -899,14 +784,8 @@ fn mixed_best_effort_tool_routes() {
         // mode and the parser types the value against the schema.
         let mut closed = nullable.clone();
         closed.set("additionalProperties", false);
-        let strict_grammar = with_tools(
-            None,
-            "record",
-            tool(&closed, true, format).unwrap(),
-            true,
-            false,
-            format,
-        );
+        let strict_grammar =
+            with_tools(None, "record", tool(&closed, true, format).unwrap(), true, false, format);
         assert!(accepts(&strict_grammar, call(format, "a", "null", false)));
         assert!(accepts(&strict_grammar, call(format, "a", "text", true)));
         assert!(!accepts(&strict_grammar, call(format, "b", "x", true)));
@@ -927,20 +806,11 @@ fn mixed_best_effort_tool_routes() {
         );
         let tools = tool(&agent, false, format).unwrap();
         let agent_grammar = with_tools(None, "record", tools, true, false, format);
-        assert!(accepts(
-            &agent_grammar,
-            call(format, "query", "a \"quoted\" b", true)
-        ));
-        assert!(accepts(
-            &agent_grammar,
-            call(format, "provider", "exa", true)
-        ));
+        assert!(accepts(&agent_grammar, call(format, "query", "a \"quoted\" b", true)));
+        assert!(accepts(&agent_grammar, call(format, "provider", "exa", true)));
         assert!(accepts(&agent_grammar, call(format, "extra", "x", true)));
         assert!(accepts(&agent_grammar, call(format, "limit", "3", false)));
-        assert!(accepts(
-            &agent_grammar,
-            call(format, "limit", "null", false)
-        ));
+        assert!(accepts(&agent_grammar, call(format, "limit", "null", false)));
         assert!(!accepts(&agent_grammar, call(format, "limit", "x", false)));
     }
     // Ignoring a numeric format annotation keeps supported bounds.
@@ -977,18 +847,9 @@ fn tool_schema_safety() {
         // As in llama.cpp, a required call uses the same native arguments as
         // an automatic one, whatever annotations the schema carries.
         assert!(tool(&ordinary, false, format).is_some());
-        let required = with_tools(
-            None,
-            "record",
-            tool(&uri, false, format).unwrap(),
-            true,
-            false,
-            format,
-        );
-        assert!(accepts(
-            &required,
-            record_call(format, "url", "https://a.b", true)
-        ));
+        let required =
+            with_tools(None, "record", tool(&uri, false, format).unwrap(), true, false, format);
+        assert!(accepts(&required, record_call(format, "url", "https://a.b", true)));
     }
     for text in [
         r#"{"type":"object","properties":{"x":{"type":"integer","minimum":5,"maximum":2}},"required":["x"]}"#,
@@ -1016,11 +877,7 @@ fn tool_schema_safety() {
                 "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"record\">\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"
             };
             assert_eq!(accepts(&grammar, empty), !declared, "{text}");
-            assert_eq!(
-                accepts(&grammar, record_call(format, "x", "5", false)),
-                declared,
-                "{text}"
-            );
+            assert_eq!(accepts(&grammar, record_call(format, "x", "5", false)), declared, "{text}");
         }
         let json = tool(&schema, false, ToolFormat::Json).unwrap();
         assert!(accepts(&json, r#"{"x":5}"#), "{text}");
@@ -1065,10 +922,7 @@ fn tool_schema_safety() {
             false,
             ToolFormat::Qwen,
         );
-        assert!(
-            accepts(&qwen, record_call(ToolFormat::Qwen, "kind", "x", true)),
-            "{extension}"
-        );
+        assert!(accepts(&qwen, record_call(ToolFormat::Qwen, "kind", "x", true)), "{extension}");
         assert!(
             !accepts(
                 &qwen,
@@ -1097,15 +951,9 @@ fn tool_schema_safety() {
               "required":["oldText","newText"]}}},"required":["edits"]}"#,
     );
     let json = tool(&metadata, false, ToolFormat::Json).unwrap();
-    assert!(accepts(
-        &json,
-        r#"{"edits":[{"oldText":"a","newText":"b","metadata":{"x":1}}]}"#
-    ));
+    assert!(accepts(&json, r#"{"edits":[{"oldText":"a","newText":"b","metadata":{"x":1}}]}"#));
     assert!(!accepts(&json, r#"{"edits":[{}]}"#));
-    assert!(!accepts(
-        &json,
-        r#"{"edits":[{"oldText":1,"newText":"b"}]}"#
-    ));
+    assert!(!accepts(&json, r#"{"edits":[{"oldText":1,"newText":"b"}]}"#));
     for format in NATIVE {
         assert!(tool(&metadata, false, format).is_some());
     }
@@ -1139,25 +987,15 @@ fn automatic_tools() {
     );
     for format in NATIVE {
         let qwen = format == ToolFormat::Qwen;
-        let opener = if qwen {
-            "<tool_call>"
-        } else {
-            "<｜DSML｜tool_calls>"
-        };
+        let opener = if qwen { "<tool_call>" } else { "<｜DSML｜tool_calls>" };
         let call = if qwen {
             "\n<function=f>\n<parameter=text>\nalpha\n</parameter>\n</function>\n</tool_call>"
         } else {
             "\n<｜DSML｜invoke name=\"f\">\n<｜DSML｜parameter name=\"text\" string=\"true\">alpha\
              </｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"
         };
-        let automatic = with_tools(
-            None,
-            "f",
-            tool(&schema, false, format).unwrap(),
-            false,
-            true,
-            format,
-        );
+        let automatic =
+            with_tools(None, "f", tool(&schema, false, format).unwrap(), false, true, format);
         let vocabulary = Arc::new(
             ConstraintVocabulary::new(259, |i| {
                 Ok(Piece {
@@ -1265,10 +1103,7 @@ fn automatic_tools() {
         );
         let crossing = Arc::new(TokenConstraint::new(automatic.clone(), crossing_vocabulary));
         let mut sampler = SamplerState::new(
-            SamplingConfig {
-                constraint: Some(crossing),
-                ..SamplingConfig::default()
-            },
+            SamplingConfig { constraint: Some(crossing), ..SamplingConfig::default() },
             &[],
         )
         .unwrap();
@@ -1290,38 +1125,18 @@ fn native_tool_schema_matrix() {
         /// A value the native grammar must still refuse.
         rejected: Option<&'static str>,
     }
-    let property = |schema, value, string, rejected| Property {
-        schema,
-        value,
-        string,
-        rejected,
-    };
+    let property = |schema, value, string, rejected| Property { schema, value, string, rejected };
     let properties = [
         property(r#"{"type":"string"}"#, "plain \"text\"\n<b>", true, None),
-        property(
-            r#"{"type":"string","pattern":"^[0-9]{4}$"}"#,
-            "not a year",
-            true,
-            None,
-        ),
-        property(
-            r#"{"type":"string","format":"uri"}"#,
-            "https://example.com",
-            true,
-            None,
-        ),
+        property(r#"{"type":"string","pattern":"^[0-9]{4}$"}"#, "not a year", true, None),
+        property(r#"{"type":"string","format":"uri"}"#, "https://example.com", true, None),
         property(
             r#"{"type":"string","default":"x","examples":["y"],"deprecated":true,"nullable":true,"title":"T"}"#,
             "x",
             true,
             None,
         ),
-        property(
-            r#"{"type":"string","enum":["red","blue"]}"#,
-            "red",
-            true,
-            None,
-        ),
+        property(r#"{"type":"string","enum":["red","blue"]}"#, "red", true, None),
         property(r#"{"type":"string","minLength":2}"#, "ab", true, None),
         property(
             r#"{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991}"#,
@@ -1329,37 +1144,12 @@ fn native_tool_schema_matrix() {
             false,
             Some("x"),
         ),
-        property(
-            r#"{"type":"integer","minimum":5,"maximum":2}"#,
-            "5",
-            false,
-            None,
-        ),
+        property(r#"{"type":"integer","minimum":5,"maximum":2}"#, "5", false, None),
         property(r#"{"type":"boolean"}"#, "true", false, Some("yes")),
-        property(
-            r#"{"oneOf":[{"type":"string"},{"type":"integer"}]}"#,
-            "free text",
-            true,
-            None,
-        ),
-        property(
-            r#"{"anyOf":[{"type":"integer"},{"type":"null"}]}"#,
-            "3",
-            false,
-            Some("x"),
-        ),
-        property(
-            r#"{"allOf":[{"type":"string"},{"minLength":1}]}"#,
-            "text",
-            true,
-            None,
-        ),
-        property(
-            r#"{"allOf":[{"type":"integer"},{"minimum":1}]}"#,
-            "2",
-            false,
-            Some("x"),
-        ),
+        property(r#"{"oneOf":[{"type":"string"},{"type":"integer"}]}"#, "free text", true, None),
+        property(r#"{"anyOf":[{"type":"integer"},{"type":"null"}]}"#, "3", false, Some("x")),
+        property(r#"{"allOf":[{"type":"string"},{"minLength":1}]}"#, "text", true, None),
+        property(r#"{"allOf":[{"type":"integer"},{"minimum":1}]}"#, "2", false, Some("x")),
         property(r#"{"not":{"type":"null"}}"#, "anything", true, None),
         property(r#"{"type":["string","null"]}"#, "text", true, None),
         property(
@@ -1376,12 +1166,7 @@ fn native_tool_schema_matrix() {
         ),
         property(r##"{"$ref":"#/$defs/S"}"##, "referenced", true, None),
         property("{}", "untyped", true, None),
-        property(
-            r#"{"if":{"type":"string"},"then":{"minLength":1}}"#,
-            "conditional",
-            true,
-            None,
-        ),
+        property(r#"{"if":{"type":"string"},"then":{"minLength":1}}"#, "conditional", true, None),
     ];
     // Roots marked open admit extra names, which only DeepSeek's typed
     // string flag can carry; Qwen generates declared names only, as
@@ -1393,14 +1178,8 @@ fn native_tool_schema_matrix() {
             false,
         ),
         (r#"{"type":"object","additionalProperties":true}"#, true),
-        (
-            r#"{"type":"object","patternProperties":{"^x_":{"type":"integer"}}}"#,
-            true,
-        ),
-        (
-            r#"{"type":"object","if":{"required":["v"]},"then":{"required":["v"]}}"#,
-            true,
-        ),
+        (r#"{"type":"object","patternProperties":{"^x_":{"type":"integer"}}}"#, true),
+        (r#"{"type":"object","if":{"required":["v"]},"then":{"required":["v"]}}"#, true),
         (
             r#"{"type":"object","unevaluatedProperties":true,"title":"Args","description":"d"}"#,
             true,
@@ -1411,12 +1190,8 @@ fn native_tool_schema_matrix() {
         for property in &properties {
             let mut schema = parse(root_text);
             schema.set("properties", Value::object());
-            schema
-                .member_mut("properties")
-                .set("v", parse(property.schema));
-            schema
-                .member_mut("properties")
-                .set("other", parse(r#"{"type":"string"}"#));
+            schema.member_mut("properties").set("v", parse(property.schema));
+            schema.member_mut("properties").set("other", parse(r#"{"type":"string"}"#));
             schema.set("required", parse(r#"["v"]"#));
             schema.set("$defs", parse(r#"{"S":{"type":"string"}}"#));
             for format in NATIVE {
@@ -1593,29 +1368,17 @@ fn nested_tool_object_defaults() {
             let grammar = tool(&parameters, false, format).unwrap();
             let argument = |files: &str| revision_arguments(format, files);
             assert!(accepts(&grammar, argument(r#"[{"path":"a"}]"#)));
-            assert!(accepts(
-                &grammar,
-                argument(r#"[{"end_line":100,"path":"a","start_line":1}]"#)
-            ));
-            assert_eq!(
-                accepts(&grammar, argument(r#"[{"path":"a","note":1}]"#)),
-                extras
-            );
+            assert!(accepts(&grammar, argument(r#"[{"end_line":100,"path":"a","start_line":1}]"#)));
+            assert_eq!(accepts(&grammar, argument(r#"[{"path":"a","note":1}]"#)), extras);
             // Schema order and llama.cpp's order (required first, then
             // optional properties in schema order) are both accepted; other
             // orders are not.
-            assert!(accepts(
-                &grammar,
-                argument(r#"[{"path":"a","end_line":100,"start_line":1}]"#)
-            ));
+            assert!(accepts(&grammar, argument(r#"[{"path":"a","end_line":100,"start_line":1}]"#)));
             assert!(!accepts(
                 &grammar,
                 argument(r#"[{"path":"a","start_line":1,"end_line":100}]"#)
             ));
-            assert!(!accepts(
-                &grammar,
-                argument(r#"[{"start_line":1,"path":"a"}]"#)
-            ));
+            assert!(!accepts(&grammar, argument(r#"[{"start_line":1,"path":"a"}]"#)));
             // The failing key follows path/start_line, after the optional
             // end_line slot. It must be rejected before an unbounded string
             // begins.
@@ -1680,8 +1443,7 @@ fn object_member_orders() {
         llama_order.extend((0..N).filter(|&i| !required[i]));
         for (i, &is_required) in required.iter().enumerate() {
             let name = format!("k{i}");
-            item.member_mut("properties")
-                .set(&name, parse(r#"{"type":"integer"}"#));
+            item.member_mut("properties").set(&name, parse(r#"{"type":"integer"}"#));
             if is_required {
                 item.member_mut("required").push(name.as_str());
             }
@@ -1723,9 +1485,7 @@ fn object_member_orders() {
 fn qwen_frame_newline_is_not_a_closer() {
     for name in ["v", " value "] {
         let mut schema = parse(r#"{"type":"object","properties":{},"additionalProperties":false}"#);
-        schema
-            .member_mut("properties")
-            .set(name, parse(r#"{"type":"string"}"#));
+        schema.member_mut("properties").set(name, parse(r#"{"type":"string"}"#));
         schema.set("required", Value::array());
         schema.member_mut("required").push(name);
         let grammar = with_tools(

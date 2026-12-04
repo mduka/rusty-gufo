@@ -29,9 +29,7 @@ const ABBREVIATED: &str = "_audiocpp.";
 /// ones of GGML's order, so `[1, C, 1]` arrives as `[C, 1]`); the data
 /// layout is the same (`SameShape`).
 pub fn same_shape(a: &[usize], b: &[usize]) -> bool {
-    a.iter()
-        .filter(|&&size| size != 1)
-        .eq(b.iter().filter(|&&size| size != 1))
+    a.iter().filter(|&&size| size != 1).eq(b.iter().filter(|&&size| size != 1))
 }
 
 /// The files of a VoxCPM2 checkpoint (`ModelFiles`).
@@ -111,9 +109,7 @@ fn is_voxcpm2(reader: &Gguf<'_>) -> bool {
 
 /// `std::stoul` of the abbreviation's index: leading digits.
 fn abbreviated_index(text: &str) -> Option<usize> {
-    let digits: &str = &text[..text
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(text.len())];
+    let digits: &str = &text[..text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len())];
     digits.parse().ok()
 }
 
@@ -140,11 +136,8 @@ impl ModelFiles {
 
     /// Opens a Hugging Face directory or an audio.cpp GGUF (`Open`).
     pub fn open(path: &Path) -> Result<Self, String> {
-        let mut files = if path.is_dir() {
-            Self::open_directory(path)?
-        } else {
-            Self::open_gguf(path)?
-        };
+        let mut files =
+            if path.is_dir() { Self::open_directory(path)? } else { Self::open_gguf(path)? };
         files.model_index = index_of(&files.model);
         files.vae_index = index_of(&files.vae);
         Ok(files)
@@ -176,10 +169,7 @@ impl ModelFiles {
         let reader =
             Gguf::parse(mapping.bytes()).map_err(|error| format!("{}: {error}", path.display()))?;
         if !is_voxcpm2(&reader) {
-            return Err(format!(
-                "{} is not an audio.cpp VoxCPM2 GGUF",
-                path.display()
-            ));
+            return Err(format!("{} is not an audio.cpp VoxCPM2 GGUF", path.display()));
         }
         let config = embedded(&reader, "config.json")?;
         let tokenizer = embedded(&reader, "tokenizer.json")?;

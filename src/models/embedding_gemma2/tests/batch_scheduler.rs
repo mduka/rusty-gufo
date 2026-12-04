@@ -29,11 +29,7 @@ fn tokens(length: usize, id: u32) -> EncoderSequence {
 }
 
 fn embedding_of(sequence: &EncoderSequence) -> Vec<f32> {
-    vec![
-        sequence.tokens[0] as f32,
-        sequence.tokens.len() as f32,
-        sequence.images.len() as f32,
-    ]
+    vec![sequence.tokens[0] as f32, sequence.tokens.len() as f32, sequence.images.len() as f32]
 }
 
 /// Records each batch as the IDs of its sequences.
@@ -48,14 +44,8 @@ impl FakeDevice {
     fn run(&self, sequences: &[&EncoderSequence]) -> Result<Vec<Vec<f32>>, String> {
         let ids: Vec<u32> = sequences.iter().map(|s| s.tokens[0]).collect();
         let total: usize = sequences.iter().map(|s| s.tokens.len()).sum();
-        assert!(
-            !ids.is_empty() && total <= MAX_TOKENS,
-            "a batch is non-empty and fits"
-        );
-        assert!(
-            !self.running.swap(true, Ordering::SeqCst),
-            "batches never overlap"
-        );
+        assert!(!ids.is_empty() && total <= MAX_TOKENS, "a batch is non-empty and fits");
+        assert!(!self.running.swap(true, Ordering::SeqCst), "batches never overlap");
         {
             let mut state = self.state.lock().unwrap();
             state.0.push(ids.clone());
@@ -78,10 +68,7 @@ impl FakeDevice {
     }
 
     fn wait_held(&self) {
-        let _held = self
-            .changed
-            .wait_while(self.state.lock().unwrap(), |s| !s.1)
-            .unwrap();
+        let _held = self.changed.wait_while(self.state.lock().unwrap(), |s| !s.1).unwrap();
     }
 
     fn release(&self) {
@@ -113,8 +100,7 @@ impl Rig {
     /// Runs a call on this thread.
     fn run(&self, sequences: Vec<EncoderSequence>, cancelled: Option<CancelCheck>) -> Outcome {
         let device = self.device.clone();
-        self.scheduler
-            .run(sequences.into(), cancelled, &|batch| device.run(batch))
+        self.scheduler.run(sequences.into(), cancelled, &|batch| device.run(batch))
     }
 
     fn start(&mut self, sequences: Vec<EncoderSequence>, cancelled: Option<CancelCheck>) {
@@ -169,17 +155,9 @@ fn flag(gone: &Arc<AtomicBool>) -> Option<CancelCheck> {
 fn a_lone_caller_runs_at_once() {
     let rig = Rig::new();
     let fits = vec![tokens(30, 10), tokens(40, 11)];
-    expect_embedded(
-        &fits,
-        &rig.run(fits.clone(), None),
-        "a lone caller runs at once",
-    );
+    expect_embedded(&fits, &rig.run(fits.clone(), None), "a lone caller runs at once");
     let spans = vec![tokens(50, 12), tokens(40, 13), tokens(30, 14)];
-    expect_embedded(
-        &spans,
-        &rig.run(spans.clone(), None),
-        "larger than one batch",
-    );
+    expect_embedded(&spans, &rig.run(spans.clone(), None), "larger than one batch");
     assert_eq!(rig.run(Vec::new(), None), Outcome::Ok(Vec::new()));
     assert_eq!(rig.device.batches(), [vec![10, 11], vec![12, 13], vec![14]]);
 }
@@ -212,10 +190,7 @@ fn a_caller_that_fits_is_not_split() {
     for (sequences, outcome) in rig.drain() {
         expect_embedded(&sequences, &outcome, "own vectors");
     }
-    assert_eq!(
-        rig.device.batches(),
-        [vec![HOLD], vec![10, 11], vec![12, 13, 14]]
-    );
+    assert_eq!(rig.device.batches(), [vec![HOLD], vec![10, 11], vec![12, 13, 14]]);
 }
 
 #[test]
@@ -295,11 +270,7 @@ fn a_failed_batch_fails_every_caller_in_it() {
     rig.queue(vec![tokens(5, FAIL)], None);
     rig.queue(vec![tokens(5, 11)], None);
     let outcomes = rig.drain();
-    expect_embedded(
-        &outcomes[0].0,
-        &outcomes[0].1,
-        "the batch before the failure",
-    );
+    expect_embedded(&outcomes[0].0, &outcomes[0].1, "the batch before the failure");
     for (_, outcome) in &outcomes[1..] {
         assert_eq!(outcome, &Outcome::Failed("device failed".into()));
     }
@@ -310,16 +281,9 @@ fn a_failed_batch_fails_every_caller_in_it() {
         rig.run(vec![tokens(60, FAIL), tokens(60, 10)], None),
         Outcome::Failed("device failed".into())
     );
-    assert_eq!(
-        rig.run(vec![tokens(5, PANIC)], None),
-        Outcome::Failed("device threw".into())
-    );
+    assert_eq!(rig.run(vec![tokens(5, PANIC)], None), Outcome::Failed("device threw".into()));
     let after = vec![tokens(5, 11)];
-    expect_embedded(
-        &after,
-        &rig.run(after.clone(), None),
-        "a caller after a failure runs",
-    );
+    expect_embedded(&after, &rig.run(after.clone(), None), "a caller after a failure runs");
     assert_eq!(rig.device.batches(), [vec![FAIL], vec![PANIC], vec![11]]);
 
     let rig = Rig::new();
@@ -340,11 +304,7 @@ fn a_sequence_longer_than_a_batch_fails_the_call() {
     ));
     assert!(rig.device.batches().is_empty());
     let after = vec![tokens(MAX_TOKENS, 12)];
-    expect_embedded(
-        &after,
-        &rig.run(after.clone(), None),
-        "exactly one batch runs",
-    );
+    expect_embedded(&after, &rig.run(after.clone(), None), "exactly one batch runs");
 }
 
 #[test]

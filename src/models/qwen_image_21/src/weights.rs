@@ -36,15 +36,10 @@ impl Weight {
 pub fn read_json(path: &Path) -> Result<Value> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if size == 0 || size > 32 << 20 {
-        return Err(Error::runtime(format!(
-            "cannot read Qwen-Image metadata: {}",
-            path.display()
-        )));
+        return Err(Error::runtime(format!("cannot read Qwen-Image metadata: {}", path.display())));
     }
-    let data = std::fs::read(path)
-        .ok()
-        .filter(|data| data.len() as u64 == size)
-        .ok_or_else(|| {
+    let data =
+        std::fs::read(path).ok().filter(|data| data.len() as u64 == size).ok_or_else(|| {
             Error::runtime(format!("truncated Qwen-Image metadata: {}", path.display()))
         })?;
     json::parse(&data)
@@ -82,9 +77,7 @@ fn equal(object: &Value, key: &str, expected: f64) -> Result<()> {
 }
 
 fn equal_all(object: &Value, expected: &[(&str, f64)]) -> Result<()> {
-    expected
-        .iter()
-        .try_for_each(|&(key, value)| equal(object, key, value))
+    expected.iter().try_for_each(|&(key, value)| equal(object, key, value))
 }
 
 fn array_equal(object: &Value, key: &str, expected: &[usize]) -> Result<()> {
@@ -94,18 +87,14 @@ fn array_equal(object: &Value, key: &str, expected: &[usize]) -> Result<()> {
         .ok_or_else(|| Error::runtime(format!("invalid Qwen-Image array: {key}")))?;
     for (item, &want) in value.items().iter().zip(expected) {
         if integer(item)? != want {
-            return Err(Error::runtime(format!(
-                "unsupported Qwen-Image array: {key}"
-            )));
+            return Err(Error::runtime(format!("unsupported Qwen-Image array: {key}")));
         }
     }
     Ok(())
 }
 
 fn is_true(object: &Value, key: &str) -> bool {
-    object
-        .find(key)
-        .is_some_and(|value| value.is_bool() && value.as_bool(false))
+    object.find(key).is_some_and(|value| value.is_bool() && value.as_bool(false))
 }
 
 /// `ReadSamplingConfig`: the base model's dynamically shifted flow schedule,
@@ -114,9 +103,7 @@ pub fn read_sampling_config(index: &Value, scheduler: &Value) -> Result<Sampling
     let mut result = SamplingConfig::default();
     if let Some(values) = index.find("sample_sigmas").filter(|v| !v.is_null()) {
         if !values.is_array() || values.len() != 8 {
-            return Err(Error::runtime(
-                "Qwen-Image Turbo requires eight sample_sigmas",
-            ));
+            return Err(Error::runtime("Qwen-Image Turbo requires eight sample_sigmas"));
         }
         for value in values.items() {
             let number = value.as_double(0.0);
@@ -155,9 +142,7 @@ pub fn read_sampling_config(index: &Value, scheduler: &Value) -> Result<Sampling
     boolean(scheduler, "use_dynamic_shifting", !result.is_turbo())?;
     if result.is_turbo() {
         if !scheduler.find("shift_terminal").is_some_and(Value::is_null) {
-            return Err(Error::runtime(
-                "Qwen-Image Turbo requires null shift_terminal",
-            ));
+            return Err(Error::runtime("Qwen-Image Turbo requires null shift_terminal"));
         }
         equal(scheduler, "shift", 1.0)?;
     } else {
@@ -189,9 +174,7 @@ impl Weights {
     pub fn load(root: &Path) -> Result<Self> {
         let index = read_json(&root.join("model_index.json"))?;
         if index.member_str("_class_name", "") != "QwenImage21Pipeline" {
-            return Err(Error::runtime(
-                "expected a Qwen-Image-2.1 Diffusers directory",
-            ));
+            return Err(Error::runtime("expected a Qwen-Image-2.1 Diffusers directory"));
         }
         let dit = read_json(&root.join("transformer/config.json"))?;
         equal_all(
@@ -236,9 +219,7 @@ impl Weights {
         let rope = tc.find("rope_scaling");
         if !rope.is_some_and(|rope| {
             rope.member_str("rope_type", "") == "default"
-                && rope
-                    .find("mrope_interleaved")
-                    .is_some_and(|v| v.as_bool(false))
+                && rope.find("mrope_interleaved").is_some_and(|v| v.as_bool(false))
         }) {
             return Err(Error::runtime("unsupported Qwen3-VL rotary configuration"));
         }
@@ -329,11 +310,7 @@ impl Weights {
         };
         equal_all(
             &processor,
-            &[
-                ("patch_size", 16.0),
-                ("temporal_patch_size", 2.0),
-                ("merge_size", 2.0),
-            ],
+            &[("patch_size", 16.0), ("temporal_patch_size", 2.0), ("merge_size", 2.0)],
         )?;
         equal(&processor, "rescale_factor", 1.0 / 255.0)?;
         for key in ["do_convert_rgb", "do_normalize", "do_rescale", "do_resize"] {
@@ -352,12 +329,8 @@ impl Weights {
                 return Err(Error::runtime("unsupported vision normalization"));
             }
         }
-        let mut weights = Self {
-            files: Vec::new(),
-            weights: BTreeMap::new(),
-            vae_config,
-            sampling,
-        };
+        let mut weights =
+            Self { files: Vec::new(), weights: BTreeMap::new(), vae_config, sampling };
         for (component, filename) in [
             ("text_encoder", "model.safetensors"),
             ("transformer", "diffusion_pytorch_model.safetensors"),
@@ -392,10 +365,7 @@ impl Weights {
                 }
             }
         }
-        weights.add_file(
-            &root.join("vae/diffusion_pytorch_model.safetensors"),
-            "vae.",
-        )?;
+        weights.add_file(&root.join("vae/diffusion_pytorch_model.safetensors"), "vae.")?;
         Ok(weights)
     }
 
@@ -409,10 +379,8 @@ impl Weights {
         let payload_offset = payload_offset as usize;
         let index = self.files.len();
         for (name, entry) in header.tensors() {
-            if !matches!(
-                entry.dtype,
-                gufo_safetensors::Dtype::BF16 | gufo_safetensors::Dtype::F32
-            ) {
+            if !matches!(entry.dtype, gufo_safetensors::Dtype::BF16 | gufo_safetensors::Dtype::F32)
+            {
                 return Err(Error::runtime(format!(
                     "unsupported Qwen-Image weight dtype {}",
                     entry.dtype.name()
@@ -432,11 +400,7 @@ impl Weights {
                 range: payload_offset + entry.begin as usize..payload_offset + entry.end as usize,
                 bf16: entry.dtype == gufo_safetensors::Dtype::BF16,
             };
-            if self
-                .weights
-                .insert(format!("{prefix}{name}"), weight)
-                .is_some()
-            {
+            if self.weights.insert(format!("{prefix}{name}"), weight).is_some() {
                 return Err(Error::runtime(format!("duplicate tensor {name}")));
             }
         }

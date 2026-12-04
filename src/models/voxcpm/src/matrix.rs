@@ -57,11 +57,7 @@ pub struct Matrix {
 impl Default for Matrix {
     /// Empty bfloat16 rows (the C++ default, a null pointer).
     fn default() -> Self {
-        Self {
-            format: WeightFormat::Bf16,
-            offset: 0,
-            bytes: 0,
-        }
+        Self { format: WeightFormat::Bf16, offset: 0, bytes: 0 }
     }
 }
 

@@ -138,9 +138,7 @@ fn draft_head(
 ) -> Result<QuantTensor, String> {
     let error = |e: String| format!("DFlash-2 draft head: {e}");
     if !elements.is_multiple_of(32) {
-        return Err(error(
-            "the BF16 target head is no whole number of Q8_0 blocks".into(),
-        ));
+        return Err(error("the BF16 target head is no whole number of Q8_0 blocks".into()));
     }
     let bytes = elements / 32 * 34;
     let mut copy = alloc::<u8>(stream, bytes)?;
@@ -154,8 +152,7 @@ fn draft_head(
 }
 
 fn metadata_u32(gguf: &Gguf<'_>, key: &str) -> Result<u32, String> {
-    gguf.u32(key)
-        .ok_or_else(|| format!("DFlash-2 GGUF is missing required metadata '{key}'"))
+    gguf.u32(key).ok_or_else(|| format!("DFlash-2 GGUF is missing required metadata '{key}'"))
 }
 
 /// A non-negative integer array (`GetNonnegativeIntegerArray`).
@@ -241,16 +238,10 @@ impl DFlashConfig {
         }
         let mut c = c;
         for layer in encoded {
-            let normalized = layer
-                .checked_sub(1)
-                .and_then(|l| u32::try_from(l).ok())
-                .ok_or(
-                    "DFlash-2 target layer indices must use positive GGUF layer-input numbering",
-                )?;
-            if c.target_layer_ids
-                .last()
-                .is_some_and(|&last| normalized <= last)
-            {
+            let normalized = layer.checked_sub(1).and_then(|l| u32::try_from(l).ok()).ok_or(
+                "DFlash-2 target layer indices must use positive GGUF layer-input numbering",
+            )?;
+            if c.target_layer_ids.last().is_some_and(|&last| normalized <= last) {
                 return Err("DFlash-2 target layer indices must be strictly increasing".into());
             }
             c.target_layer_ids.push(normalized);
@@ -260,13 +251,8 @@ impl DFlashConfig {
 }
 
 /// Matrix formats the loader accepts (`IsSupportedMatrixType`).
-const MATRIX: &[GgmlType] = &[
-    GgmlType::F32,
-    GgmlType::Bf16,
-    GgmlType::Q8_0,
-    GgmlType::Q4K,
-    GgmlType::Q6K,
-];
+const MATRIX: &[GgmlType] =
+    &[GgmlType::F32, GgmlType::Bf16, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q6K];
 const VECTOR: &[GgmlType] = &[GgmlType::F32, GgmlType::Bf16];
 
 struct Packer<'a> {
@@ -318,10 +304,7 @@ impl<'a> Packer<'a> {
         }
         let format = tensor.ty;
         let bytes = self.pack.payload(&tensor).to_vec();
-        Ok(Matrix::Quant(QuantTensor::new(
-            self.pack.upload(&bytes)?,
-            format,
-        )))
+        Ok(Matrix::Quant(QuantTensor::new(self.pack.upload(&bytes)?, format)))
     }
 }
 
@@ -346,14 +329,10 @@ impl DFlashModel {
         let t = &target.config;
         if t.hidden_size != config.hidden_size || t.vocab_size != config.vocab_size {
             return Err(
-                "DFlash-2 target hidden/vocabulary dimensions do not match the draft".into(),
+                "DFlash-2 target hidden/vocabulary dimensions do not match the draft".into()
             );
         }
-        if config
-            .target_layer_ids
-            .last()
-            .is_none_or(|&l| l >= t.num_layers)
-        {
+        if config.target_layer_ids.last().is_none_or(|&l| l >= t.num_layers) {
             return Err("DFlash-2 target layer taps exceed the target model layer count".into());
         }
         if let Some(scale) = gguf.tensor("fc.scale") {
@@ -369,8 +348,7 @@ impl DFlashModel {
                 return Err("DFlash-2 fc.scale must be absent or a unit F32/BF16 scalar".into());
             }
         }
-        file.prefault(0..file.len())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        file.prefault(0..file.len()).map_err(|e| format!("{}: {e}", path.display()))?;
 
         let c = config.clone();
         let (hidden, ffn) = (c.hidden_size as usize, c.intermediate_size as usize);
@@ -379,12 +357,7 @@ impl DFlashModel {
         let conv_base = hidden * c.conv_kernel_size as usize * 2;
         let dynamic = c.dynamic_coefficients();
         let mut p = Packer {
-            pack: crate::pack::Packer {
-                stream,
-                file: &file,
-                model: "DFlash-2",
-                bytes: 0,
-            },
+            pack: crate::pack::Packer { stream, file: &file, model: "DFlash-2", bytes: 0 },
             gguf: &gguf,
         };
         // The C++ packing order, one allocation per tensor.
@@ -470,9 +443,8 @@ fn draft_vocabulary(
 ) -> (u32, Vec<i32>, usize) {
     let none = (0, Vec::new(), 0);
     let format = head.format();
-    let Some(row_bytes) = format
-        .encoded_bytes(u64::from(config.hidden_size))
-        .and_then(|b| usize::try_from(b).ok())
+    let Some(row_bytes) =
+        format.encoded_bytes(u64::from(config.hidden_size)).and_then(|b| usize::try_from(b).ok())
     else {
         return none;
     };

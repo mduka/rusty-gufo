@@ -107,11 +107,7 @@ fn inject_gemm(
 ) -> Result<(), LaunchError> {
     let mut offset = 0;
     while offset < n {
-        let chunk = if n - offset >= 16 {
-            16
-        } else {
-            MAX_SHARED_BATCH.min(n - offset)
-        };
+        let chunk = if n - offset >= 16 { 16 } else { MAX_SHARED_BATCH.min(n - offset) };
         k::exact_bf16_gemm_f32(
             s,
             w.view(),
@@ -175,11 +171,7 @@ impl DraftPenalties {
         } else {
             &[]
         };
-        let history = if config.repeat_penalty != 1.0 {
-            sampler.history()
-        } else {
-            &[]
-        };
+        let history = if config.repeat_penalty != 1.0 { sampler.history() } else { &[] };
         let mut words = Vec::with_capacity(penalties.len() * 3 + history.len());
         for penalty in penalties {
             words.extend([penalty.token, penalty.generated_count, penalty.repeated]);
@@ -247,10 +239,7 @@ impl<'a> SelectorControls<'a> {
 #[derive(Debug, Clone, Copy)]
 pub enum Selection<'a> {
     Greedy,
-    Sampled {
-        temperature: f32,
-        uniforms: &'a [f32],
-    },
+    Sampled { temperature: f32, uniforms: &'a [f32] },
 }
 
 /// Activations of one injection or block pass.
@@ -391,11 +380,7 @@ impl DraftScratch {
             logits: alloc(s, rows * vocab)?,
             draft_logits: alloc(
                 s,
-                if model.draft_prefix_rows == 0 {
-                    0
-                } else {
-                    rows * TABLE_ROWS
-                },
+                if model.draft_prefix_rows == 0 { 0 } else { rows * TABLE_ROWS },
             )?,
             selector_hidden: alloc(s, rows * c.selector_rank as usize)?,
             confidences: alloc(s, rows)?,
@@ -431,12 +416,8 @@ impl DraftSession {
             let spec = IndexSpec::below(c.vocab_size).signed();
             Some(DraftTable {
                 rows: alloc(s, TABLE_ROWS * model.draft_row_bytes)?,
-                ids: s
-                    .zeroed_indices_with(alloc(s, TABLE_ROWS)?, spec.padded())
-                    .map_err(error)?,
-                gather: s
-                    .zeroed_indices_with(alloc(s, TABLE_ROWS)?, spec)
-                    .map_err(error)?,
+                ids: s.zeroed_indices_with(alloc(s, TABLE_ROWS)?, spec.padded()).map_err(error)?,
+                gather: s.zeroed_indices_with(alloc(s, TABLE_ROWS)?, spec).map_err(error)?,
                 host: vec![u32::MAX; TABLE_ROWS],
             })
         };
@@ -454,8 +435,7 @@ impl DraftSession {
             // empty.
             session.clear_draft_rows(s, 0)?;
             session.append_draft_rows(s, model, 0, &model.draft_specials)?;
-            s.synchronize()
-                .map_err(|e| format!("DFlash2 draft table: {e}"))?;
+            s.synchronize().map_err(|e| format!("DFlash2 draft table: {e}"))?;
         }
         Ok(session)
     }
@@ -519,8 +499,7 @@ impl DraftSession {
         let host: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
         s.upload_indices(&host, &mut table.gather).map_err(error)?;
         table.host[first..first + ids.len()].copy_from_slice(&host);
-        s.upload_indices(&table.host, &mut table.ids)
-            .map_err(error)?;
+        s.upload_indices(&table.host, &mut table.ids).map_err(error)?;
         let row = model.draft_row_bytes;
         k::dflash_gather_rows(
             s,
@@ -555,11 +534,7 @@ impl DraftSession {
     /// Layer `layer`'s whole K (or V) ring, `[slot][kv width]` FP32
     /// (`d_injected_k_`), for the component cache.
     pub(crate) fn ring(&self, value: bool, layer: usize) -> Option<DeviceSlice<'_, f32>> {
-        let rings = if value {
-            &self.injected_v
-        } else {
-            &self.injected_k
-        };
+        let rings = if value { &self.injected_v } else { &self.injected_k };
         rings.get(layer).map(DeviceBuffer::as_slice)
     }
 
@@ -568,11 +543,7 @@ impl DraftSession {
         value: bool,
         layer: usize,
     ) -> Option<DeviceSliceMut<'_, f32>> {
-        let rings = if value {
-            &mut self.injected_v
-        } else {
-            &mut self.injected_k
-        };
+        let rings = if value { &mut self.injected_v } else { &mut self.injected_k };
         rings.get_mut(layer).map(DeviceBuffer::as_mut_slice)
     }
 
@@ -620,9 +591,7 @@ impl DraftSession {
                 transfer
                     .copy(k_ring.slice(0..slots), k_copy.slice_mut(range.clone()))
                     .map_err(error)?;
-                transfer
-                    .copy(v_ring.slice(0..slots), v_copy.slice_mut(range))
-                    .map_err(error)?;
+                transfer.copy(v_ring.slice(0..slots), v_copy.slice_mut(range)).map_err(error)?;
             }
         }
         Ok(DFlashSnapshot {
@@ -649,22 +618,13 @@ impl DraftSession {
             return Err("DFlash2 snapshot is incompatible with the executor".into());
         }
         let error = |e| format!("DFlash2 snapshot restore: {e}");
-        for (i, (k_ring, v_ring)) in self
-            .injected_k
-            .iter_mut()
-            .zip(&mut self.injected_v)
-            .enumerate()
+        for (i, (k_ring, v_ring)) in
+            self.injected_k.iter_mut().zip(&mut self.injected_v).enumerate()
         {
-            s.copy(
-                snapshot.k.slice(i * slots..(i + 1) * slots),
-                k_ring.slice_mut(0..slots),
-            )
-            .map_err(error)?;
-            s.copy(
-                snapshot.v.slice(i * slots..(i + 1) * slots),
-                v_ring.slice_mut(0..slots),
-            )
-            .map_err(error)?;
+            s.copy(snapshot.k.slice(i * slots..(i + 1) * slots), k_ring.slice_mut(0..slots))
+                .map_err(error)?;
+            s.copy(snapshot.v.slice(i * slots..(i + 1) * slots), v_ring.slice_mut(0..slots))
+                .map_err(error)?;
         }
         s.synchronize().map_err(error)?;
         self.injected = snapshot.valid_context;
@@ -694,27 +654,16 @@ impl DraftSession {
         let error = |e| format!("DFlash2 persistent restore: {e}");
         let unaddressable = "DFlash2 history is not byte addressable";
         let row = slots * 4;
-        for (i, (k_ring, v_ring)) in self
-            .injected_k
-            .iter_mut()
-            .zip(&mut self.injected_v)
-            .enumerate()
+        for (i, (k_ring, v_ring)) in
+            self.injected_k.iter_mut().zip(&mut self.injected_v).enumerate()
         {
             if slots == 0 {
                 continue;
             }
-            let target = k_ring
-                .slice_mut(0..slots)
-                .cast::<u8>()
-                .ok_or(unaddressable)?;
-            s.upload(&k_bytes[i * row..(i + 1) * row], target)
-                .map_err(error)?;
-            let target = v_ring
-                .slice_mut(0..slots)
-                .cast::<u8>()
-                .ok_or(unaddressable)?;
-            s.upload(&v_bytes[i * row..(i + 1) * row], target)
-                .map_err(error)?;
+            let target = k_ring.slice_mut(0..slots).cast::<u8>().ok_or(unaddressable)?;
+            s.upload(&k_bytes[i * row..(i + 1) * row], target).map_err(error)?;
+            let target = v_ring.slice_mut(0..slots).cast::<u8>().ok_or(unaddressable)?;
+            s.upload(&v_bytes[i * row..(i + 1) * row], target).map_err(error)?;
         }
         self.injected = valid_context;
         Ok(())
@@ -790,26 +739,10 @@ fn inject_chunk(
     .map_err(launch)?;
     for (i, layer) in model.layers.iter().enumerate() {
         let input = x.block_normed.slice(0..n * hidden);
-        inject_gemm(
-            s,
-            &layer.k,
-            input,
-            x.k_block.slice_mut(0..n * kv),
-            n,
-            kv,
-            hidden,
-        )
-        .map_err(launch)?;
-        inject_gemm(
-            s,
-            &layer.v,
-            input,
-            x.v_block.slice_mut(0..n * kv),
-            n,
-            kv,
-            hidden,
-        )
-        .map_err(launch)?;
+        inject_gemm(s, &layer.k, input, x.k_block.slice_mut(0..n * kv), n, kv, hidden)
+            .map_err(launch)?;
+        inject_gemm(s, &layer.v, input, x.v_block.slice_mut(0..n * kv), n, kv, hidden)
+            .map_err(launch)?;
         k::dflash_k_norm_rope(
             s,
             layer.k_norm.view(),
@@ -826,8 +759,7 @@ fn inject_chunk(
         write_ring(s, x, st, i, 0, position, rows, kv)?;
     }
     st.injected = st.injected.max(position + rows);
-    s.synchronize()
-        .map_err(|e| format!("DFlash2 injection: {e}"))
+    s.synchronize().map_err(|e| format!("DFlash2 injection: {e}"))
 }
 
 /// Copies `rows` K/V block rows from `block_offset` into layer `layer`'s
@@ -851,13 +783,9 @@ fn write_ring(
             (block_offset + offset as usize) * kv..(block_offset + (offset + count) as usize) * kv;
         let to = slot as usize * kv..(slot + count) as usize * kv;
         let error = |e| format!("DFlash2 history: {e}");
-        s.copy(
-            x.k_block.slice(from.clone()),
-            st.injected_k[layer].slice_mut(to.clone()),
-        )
-        .map_err(error)?;
-        s.copy(x.v_block.slice(from), st.injected_v[layer].slice_mut(to))
+        s.copy(x.k_block.slice(from.clone()), st.injected_k[layer].slice_mut(to.clone()))
             .map_err(error)?;
+        s.copy(x.v_block.slice(from), st.injected_v[layer].slice_mut(to)).map_err(error)?;
         offset += count;
     }
     Ok(())
@@ -909,8 +837,7 @@ pub fn inject_batch(
         if count != 0 {
             s.upload(
                 features,
-                x.target_features
-                    .slice_mut(offset * width..(offset + count as usize) * width),
+                x.target_features.slice_mut(offset * width..(offset + count as usize) * width),
             )
             .map_err(|e| format!("DFlash2 target features: {e}"))?;
         }
@@ -938,26 +865,10 @@ pub fn inject_batch(
     .map_err(launch)?;
     for (i, layer) in model.layers.iter().enumerate() {
         let input = x.block_normed.slice(0..n * hidden);
-        inject_gemm(
-            s,
-            &layer.k,
-            input,
-            x.k_block.slice_mut(0..n * kv),
-            n,
-            kv,
-            hidden,
-        )
-        .map_err(launch)?;
-        inject_gemm(
-            s,
-            &layer.v,
-            input,
-            x.v_block.slice_mut(0..n * kv),
-            n,
-            kv,
-            hidden,
-        )
-        .map_err(launch)?;
+        inject_gemm(s, &layer.k, input, x.k_block.slice_mut(0..n * kv), n, kv, hidden)
+            .map_err(launch)?;
+        inject_gemm(s, &layer.v, input, x.v_block.slice_mut(0..n * kv), n, kv, hidden)
+            .map_err(launch)?;
         for ((st, _), (&count, &offset)) in requests.iter_mut().zip(counts.iter().zip(&offsets)) {
             if count == 0 {
                 continue;
@@ -966,8 +877,7 @@ pub fn inject_batch(
             k::dflash_k_norm_rope(
                 s,
                 layer.k_norm.view(),
-                x.k_block
-                    .slice_mut(offset * kv..(offset + count as usize) * kv),
+                x.k_block.slice_mut(offset * kv..(offset + count as usize) * kv),
                 position,
                 count as usize,
                 c.num_key_value_heads,
@@ -980,8 +890,7 @@ pub fn inject_batch(
             write_ring(s, x, st, i, offset, position, count, kv)?;
         }
     }
-    s.synchronize()
-        .map_err(|e| format!("DFlash2 injection: {e}"))?;
+    s.synchronize().map_err(|e| format!("DFlash2 injection: {e}"))?;
     for ((st, _), &count) in requests.iter_mut().zip(&counts) {
         st.injected += count;
     }
@@ -1041,25 +950,11 @@ pub fn forward_block(
     if count == 0 {
         return Ok(Proposal::default());
     }
-    let blocks = [Block {
-        offset: 0,
-        count: count as usize,
-        subset: draft_subset,
-    }];
+    let blocks = [Block { offset: 0, count: count as usize, subset: draft_subset }];
     let mut tokens = vec![c.mask_token_id; count as usize + 1];
     tokens[0] = anchor;
-    run_blocks(
-        s,
-        model,
-        x,
-        &[st],
-        &blocks,
-        &[position],
-        &tokens,
-        &[selection],
-        &[penalties],
-    )
-    .map(|mut proposals| proposals.remove(0))
+    run_blocks(s, model, x, &[st], &blocks, &[position], &tokens, &[selection], &[penalties])
+        .map(|mut proposals| proposals.remove(0))
 }
 
 /// Proposals for several sessions in one pass (`ForwardBlockBatch`). One
@@ -1136,17 +1031,7 @@ pub fn forward_block_batch(
     let positions: Vec<u32> = requests.iter().map(|r| r.position).collect();
     let selections: Vec<Selection<'_>> = requests.iter().map(|r| r.selection).collect();
     let penalties: Vec<Option<&DraftPenalties>> = requests.iter().map(|r| r.penalties).collect();
-    run_blocks(
-        s,
-        model,
-        x,
-        &sessions,
-        &blocks,
-        &positions,
-        &tokens,
-        &selections,
-        &penalties,
-    )
+    run_blocks(s, model, x, &sessions, &blocks, &positions, &tokens, &selections, &penalties)
 }
 
 /// The block pass of one or more sessions: `tokens` holds each session's
@@ -1170,12 +1055,8 @@ fn run_blocks(
         return Err("DFlash2 block batch exceeds its scratch".into());
     }
     x.reserve(s, model, rows)?;
-    let (hidden, ffn, q_dim, kv) = (
-        c.hidden_size as usize,
-        c.intermediate_size as usize,
-        c.attention_size(),
-        c.kv_size(),
-    );
+    let (hidden, ffn, q_dim, kv) =
+        (c.hidden_size as usize, c.intermediate_size as usize, c.attention_size(), c.kv_size());
     let dynamic = c.dynamic_coefficients();
     let scale = 1.0 / (c.head_dim as f32).sqrt();
     s.upload_indices(tokens, &mut x.block_tokens)
@@ -1184,18 +1065,12 @@ fn run_blocks(
     let mut uniforms = vec![0f32; proposal_rows];
     let mut compact = 0;
     for (block, selection) in blocks.iter().zip(selections) {
-        if let Selection::Sampled {
-            uniforms: draws, ..
-        } = selection
-        {
+        if let Selection::Sampled { uniforms: draws, .. } = selection {
             uniforms[compact..compact + block.count].copy_from_slice(&draws[..block.count]);
         }
         compact += block.count;
     }
-    if selections
-        .iter()
-        .any(|s| matches!(s, Selection::Sampled { .. }))
-    {
+    if selections.iter().any(|s| matches!(s, Selection::Sampled { .. })) {
         s.upload(&uniforms, x.uniforms.slice_mut(0..proposal_rows))
             .map_err(|e| format!("DFlash2 sampling draws: {e}"))?;
     }
@@ -1253,8 +1128,7 @@ fn run_blocks(
                     k::dflash_grouped_dynamic_conv(
                         s,
                         source,
-                        x.dynamic_coefficients
-                            .slice(from * dynamic..(from + n) * dynamic),
+                        x.dynamic_coefficients.slice(from * dynamic..(from + n) * dynamic),
                         base,
                         x.conv_hidden.slice_mut(from * hidden..(from + n) * hidden),
                         n as u32,
@@ -1286,15 +1160,7 @@ fn run_blocks(
             )?;
             conv(x, Which::Normed, layer.attn_conv_base.view(), 0)?;
             let input = x.conv_hidden.slice(0..rows * hidden);
-            block_gemm(
-                s,
-                &layer.q,
-                input,
-                x.q.slice_mut(0..rows * q_dim),
-                rows,
-                q_dim,
-                hidden,
-            )?;
+            block_gemm(s, &layer.q, input, x.q.slice_mut(0..rows * q_dim), rows, q_dim, hidden)?;
             k::exact_bf16_gemm_f32(
                 s,
                 layer.k.view(),
@@ -1398,15 +1264,7 @@ fn run_blocks(
                 ffn,
                 hidden,
             )?;
-            block_gemm(
-                s,
-                &layer.up,
-                input,
-                x.ffn_up.slice_mut(0..rows * ffn),
-                rows,
-                ffn,
-                hidden,
-            )?;
+            block_gemm(s, &layer.up, input, x.ffn_up.slice_mut(0..rows * ffn), rows, ffn, hidden)?;
             k::dflash_silu_mul(
                 s,
                 x.ffn_gate.slice_mut(0..rows * ffn),
@@ -1447,8 +1305,7 @@ fn run_blocks(
             s.copy(
                 x.block_normed
                     .slice((block.offset + 1) * hidden..(block.offset + 1 + block.count) * hidden),
-                x.block_hidden
-                    .slice_mut(compact * hidden..(compact + block.count) * hidden),
+                x.block_hidden.slice_mut(compact * hidden..(compact + block.count) * hidden),
             )?;
             compact += block.count;
         }
@@ -1481,11 +1338,7 @@ fn run_blocks(
         let stride = if all_subset { prefix } else { vocab as usize };
         let head = if all_subset {
             QuantSlice::new(
-                model
-                    .output
-                    .view()
-                    .bytes()
-                    .range(0..prefix * model.draft_row_bytes),
+                model.output.view().bytes().range(0..prefix * model.draft_row_bytes),
                 model.output.format(),
             )
         } else {
@@ -1515,8 +1368,7 @@ fn run_blocks(
                 s,
                 QuantSlice::new(table.rows.as_slice(), model.output.format()),
                 x.block_hidden.slice(first * hidden..(first + n) * hidden),
-                x.draft_logits
-                    .slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
+                x.draft_logits.slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
                 n,
                 blocks.len() == 1,
                 hidden,
@@ -1526,9 +1378,8 @@ fn run_blocks(
         let per_row = (vocab as usize).div_ceil(SELECTOR_SLICE) * 16;
         let top_k = c.selector_top_k as usize;
         // Packed controls stay valid until a late upload overwrites them.
-        let order = (0..blocks.len())
-            .filter(|index| !late.contains(index))
-            .chain(late.iter().copied());
+        let order =
+            (0..blocks.len()).filter(|index| !late.contains(index)).chain(late.iter().copied());
         for index in order {
             let (block, selection) = (&blocks[index], &selections[index]);
             let control = &controls[index];
@@ -1554,31 +1405,22 @@ fn run_blocks(
             // A draft-vocabulary block reads the first `prefix` columns of
             // its rows.
             let width = if block.subset { prefix } else { stride };
-            let logits = x
-                .logits
-                .slice(first * stride..(first + n - 1) * stride + width);
+            let logits = x.logits.slice(first * stride..(first + n - 1) * stride + width);
             let selector = x.selector_hidden.slice(first * rank..(first + n) * rank);
             let anchor = x.block_tokens.slice(block.offset..block.offset + 1);
-            let tokens = x
-                .selector_tokens
-                .slice_mut(block.offset..block.offset + n + 1);
+            let tokens = x.selector_tokens.slice_mut(block.offset..block.offset + n + 1);
             if block.subset {
-                let table = sessions[index]
-                    .table
-                    .as_ref()
-                    .ok_or(LaunchError::InvalidArgument {
-                        param: "draft_subset",
-                        reason: "the session has no draft table",
-                    })?;
+                let table = sessions[index].table.as_ref().ok_or(LaunchError::InvalidArgument {
+                    param: "draft_subset",
+                    reason: "the session has no draft table",
+                })?;
                 let (temperature, candidates) = match *selection {
                     Selection::Greedy => (0.0, None),
                     Selection::Sampled { temperature, .. } => (
                         temperature,
                         Some((
-                            x.candidate_ids
-                                .slice_mut(first * top_k..(first + n) * top_k),
-                            x.candidate_probabilities
-                                .slice_mut(first * top_k..(first + n) * top_k),
+                            x.candidate_ids.slice_mut(first * top_k..(first + n) * top_k),
+                            x.candidate_probabilities.slice_mut(first * top_k..(first + n) * top_k),
                         )),
                     ),
                 };
@@ -1599,8 +1441,7 @@ fn run_blocks(
                     x.uniforms.slice(first..first + n),
                     candidate_ids,
                     candidate_probabilities,
-                    x.draft_logits
-                        .slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
+                    x.draft_logits.slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
                     table.ids.view(),
                     TABLE_ROWS as u32,
                     prefix as u32,
@@ -1657,10 +1498,8 @@ fn run_blocks(
                     x.ffn_gate.slice_mut(partials),
                     partial_ids,
                     x.uniforms.slice(first..first + n),
-                    x.candidate_ids
-                        .slice_mut(first * top_k..(first + n) * top_k),
-                    x.candidate_probabilities
-                        .slice_mut(first * top_k..(first + n) * top_k),
+                    x.candidate_ids.slice_mut(first * top_k..(first + n) * top_k),
+                    x.candidate_probabilities.slice_mut(first * top_k..(first + n) * top_k),
                     n as u32,
                     temperature,
                     vocab,
@@ -1686,13 +1525,9 @@ fn run_blocks(
     let mut compact = 0;
     for (block, selection) in blocks.iter().zip(selections) {
         let n = block.count;
-        let mut proposal = Proposal {
-            tokens: vec![0u32; n],
-            ..Proposal::default()
-        };
+        let mut proposal = Proposal { tokens: vec![0u32; n], ..Proposal::default() };
         s.download(
-            x.selector_tokens
-                .slice(block.offset + 1..block.offset + 1 + n),
+            x.selector_tokens.slice(block.offset + 1..block.offset + 1 + n),
             &mut proposal.tokens,
         )
         .map_err(error)?;
@@ -1700,14 +1535,12 @@ fn run_blocks(
             proposal.candidate_ids = vec![0u32; n * top_k];
             proposal.candidate_probabilities = vec![0f32; n * top_k];
             s.download(
-                x.candidate_ids
-                    .slice(compact * top_k..(compact + n) * top_k),
+                x.candidate_ids.slice(compact * top_k..(compact + n) * top_k),
                 &mut proposal.candidate_ids,
             )
             .map_err(error)?;
             s.download(
-                x.candidate_probabilities
-                    .slice(compact * top_k..(compact + n) * top_k),
+                x.candidate_probabilities.slice(compact * top_k..(compact + n) * top_k),
                 &mut proposal.candidate_probabilities,
             )
             .map_err(error)?;
@@ -1726,14 +1559,10 @@ fn word_view(
     if range.is_empty() {
         return Ok(None);
     }
-    input
-        .slice(range)
-        .cast::<u32>()
-        .map(Some)
-        .ok_or(LaunchError::InvalidArgument {
-            param: "penalties",
-            reason: "the injection input is not whole u32 values",
-        })
+    input.slice(range).cast::<u32>().map(Some).ok_or(LaunchError::InvalidArgument {
+        param: "penalties",
+        reason: "the injection input is not whole u32 values",
+    })
 }
 
 /// Copies penalty words to the front of the injection input in stream order.
@@ -1743,8 +1572,7 @@ fn upload_penalties(s: &Stream, x: &mut DraftScratch, words: &[u32]) -> Result<(
         .slice_mut(0..words.len())
         .cast::<u32>()
         .ok_or("DFlash2 injection input is not whole u32 values")?;
-    s.upload_blocking(words, target)
-        .map_err(|e| format!("DFlash2 draft penalties: {e}"))
+    s.upload_blocking(words, target).map_err(|e| format!("DFlash2 draft penalties: {e}"))
 }
 
 /// Which activation a grouped convolution reads.
@@ -1768,11 +1596,7 @@ impl DFlashExecutor {
         let stream = Stream::new().map_err(|e| format!("DFlash2 stream: {e}"))?;
         let session = DraftSession::new(&stream, model, max_context)?;
         let scratch = DraftScratch::new(&stream, model, max_context)?;
-        Ok(Self {
-            stream,
-            scratch,
-            session,
-        })
+        Ok(Self { stream, scratch, session })
     }
 
     pub fn injected(&self) -> u32 {
@@ -1790,15 +1614,7 @@ impl DFlashExecutor {
         position: u32,
         rows: u32,
     ) -> Result<(), String> {
-        inject(
-            &self.stream,
-            model,
-            &mut self.scratch,
-            &mut self.session,
-            features,
-            position,
-            rows,
-        )
+        inject(&self.stream, model, &mut self.scratch, &mut self.session, features, position, rows)
     }
 
     /// Up to `count` greedy proposals after `anchor` at `position`, through
@@ -1843,8 +1659,7 @@ impl DFlashExecutor {
         first: u32,
         ids: &[i32],
     ) -> Result<(), String> {
-        self.session
-            .append_draft_rows(&self.stream, model, first, ids)
+        self.session.append_draft_rows(&self.stream, model, first, ids)
     }
 
     pub fn save_snapshot(&self, model: &DFlashModel) -> Result<DFlashSnapshot, String> {

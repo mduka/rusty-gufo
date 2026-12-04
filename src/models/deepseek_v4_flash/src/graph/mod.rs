@@ -55,16 +55,9 @@ pub(crate) fn rope(layer: u32, pos0: u32) -> Rope {
     } else {
         ROPE_FREQ_BASE
     };
-    let freq_scale = if !compressed || ROPE_SCALE_FACTOR <= 0.0 {
-        1.0
-    } else {
-        1.0 / ROPE_SCALE_FACTOR
-    };
-    let ext_factor = if compressed && ROPE_SCALE_FACTOR > 1.0 {
-        1.0
-    } else {
-        0.0
-    };
+    let freq_scale =
+        if !compressed || ROPE_SCALE_FACTOR <= 0.0 { 1.0 } else { 1.0 / ROPE_SCALE_FACTOR };
+    let ext_factor = if compressed && ROPE_SCALE_FACTOR > 1.0 { 1.0 } else { 0.0 };
     let mut attn_factor = 1.0f32;
     if ext_factor != 0.0 && freq_scale > 0.0 {
         attn_factor /= 1.0 + 0.1 * (1.0f32 / freq_scale).ln();

@@ -85,10 +85,7 @@ mod tests {
     use super::*;
 
     fn passes(times: &[(f64, f64)]) -> Vec<PrefillPassTime> {
-        times
-            .iter()
-            .map(|&(layers, end)| PrefillPassTime { layers, end })
-            .collect()
+        times.iter().map(|&(layers, end)| PrefillPassTime { layers, end }).collect()
     }
 
     /// The time between consecutive yields, over the passes in order. A
@@ -115,18 +112,9 @@ mod tests {
         assert_eq!(yields.len(), passes.len(), "{name}: one list per pass");
         let mut count = 0;
         for (pass, list) in yields.iter().enumerate() {
-            assert!(
-                list.windows(2).all(|w| w[0] < w[1]),
-                "{name}: layers must ascend"
-            );
-            assert!(
-                list.last().is_none_or(|&last| last < layers),
-                "{name}: layer in range"
-            );
-            assert!(
-                pass != 0 || list.first() != Some(&0),
-                "{name}: no yield before the step"
-            );
+            assert!(list.windows(2).all(|w| w[0] < w[1]), "{name}: layers must ascend");
+            assert!(list.last().is_none_or(|&last| last < layers), "{name}: layer in range");
+            assert!(pass != 0 || list.first() != Some(&0), "{name}: no yield before the step");
             count += list.len();
         }
         assert!(count < groups.max(1), "{name}: more yields than groups");
@@ -162,11 +150,7 @@ mod tests {
         // fifth group takes part of the 505-row pass, not all of it plus the
         // tail.
         assert_eq!(
-            prefill_yield_layers(
-                &passes(&[(3806.4, 0.0), (1256.25, 0.0), (131.25, 0.0)]),
-                64,
-                5
-            ),
+            prefill_yield_layers(&passes(&[(3806.4, 0.0), (1256.25, 0.0), (131.25, 0.0)]), 64, 5),
             vec![vec![17, 35, 52], vec![18], vec![]]
         );
         // DFlash2 injects each pass's rows into its draft after the pass;
@@ -199,23 +183,12 @@ mod tests {
     #[test]
     fn every_shape_keeps_its_groups_near_their_share() {
         let shapes: [&[(f64, f64)]; 7] = [
-            &[
-                (131.25, 0.6),
-                (3797.4, 245.2),
-                (1256.25, 60.6),
-                (131.25, 0.6),
-            ],
+            &[(131.25, 0.6), (3797.4, 245.2), (1256.25, 60.6), (131.25, 0.6)],
             &[(1.0, 0.0), (1.0, 0.0)],
             &[(7492.8, 0.0), (122.25, 0.0)],
             &[(122.25, 0.0), (7492.8, 0.0)],
             &[(122.25, 500.0), (7492.8, 0.0)],
-            &[
-                (1470.0, 72.0),
-                (1470.0, 72.0),
-                (1470.0, 72.0),
-                (1470.0, 72.0),
-                (3172.8, 203.0),
-            ],
+            &[(1470.0, 72.0), (1470.0, 72.0), (1470.0, 72.0), (1470.0, 72.0), (3172.8, 203.0)],
             &[(3806.4, 245.76), (3806.4, 245.76)],
         ];
         for shape in shapes {

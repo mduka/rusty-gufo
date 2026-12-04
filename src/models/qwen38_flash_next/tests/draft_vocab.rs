@@ -59,9 +59,7 @@ fn decode(
     let before = session.statistics();
     let (mut tokens, mut widths) = (Vec::new(), Vec::new());
     while tokens.len() < count {
-        let step = model
-            .decode_step(session, count - tokens.len(), sampler, false, 1)
-            .unwrap();
+        let step = model.decode_step(session, count - tokens.len(), sampler, false, 1).unwrap();
         assert!(!step.tokens.is_empty(), "the decode made no progress");
         widths.push(step.tokens.len());
         tokens.extend_from_slice(&step.tokens);
@@ -105,10 +103,7 @@ fn greedy_output_is_unchanged(model: &mut Model, english: &[i32], thai: &[i32]) 
             cycles, drafted.small_head_cycles, drafted.accepted, drafted.drafted
         );
         if name == "english" {
-            assert!(
-                drafted.small_head_cycles * 2 > cycles,
-                "english text left the small head"
-            );
+            assert!(drafted.small_head_cycles * 2 > cycles, "english text left the small head");
         }
     }
 }
@@ -153,9 +148,7 @@ fn snapshots_replay_drafts(model: &mut Model, english: &[i32], thai: &[i32]) {
             let expected = decode(model, &mut live, &mut sampler, 64);
             let logits = live.logits().to_vec();
             for serialized in [false, true] {
-                let mut restored = model
-                    .create_session(SessionMode::Speculative, CONTEXT)
-                    .unwrap();
+                let mut restored = model.create_session(SessionMode::Speculative, CONTEXT).unwrap();
                 if serialized {
                     model.restore_snapshot(&mut restored, &bytes).unwrap();
                 } else {
@@ -194,10 +187,8 @@ fn mixed_batches_decode_alone(english: &[i32], thai: &[i32]) {
         }
     }
     let mut model = load(prompts.len() as u32);
-    let mut sessions: Vec<Session> = prompts
-        .iter()
-        .map(|p| synced(&mut model, SessionMode::Speculative, p))
-        .collect();
+    let mut sessions: Vec<Session> =
+        prompts.iter().map(|p| synced(&mut model, SessionMode::Speculative, p)).collect();
     let mut samplers: Vec<SamplerState> = prompts.iter().map(|_| greedy()).collect();
     let mut tokens = vec![Vec::new(); prompts.len()];
     while tokens.iter().any(|t| t.len() < 48) {
@@ -216,16 +207,9 @@ fn mixed_batches_decode_alone(english: &[i32], thai: &[i32]) {
         }
     }
     for (i, (batched, alone)) in tokens.iter().zip(&alone).enumerate() {
-        assert_eq!(
-            &batched[..48],
-            &alone[..],
-            "session {i}: batched tokens differ"
-        );
+        assert_eq!(&batched[..48], &alone[..], "session {i}: batched tokens differ");
     }
-    let small: Vec<u64> = sessions
-        .iter()
-        .map(|s| s.statistics().small_head_cycles)
-        .collect();
+    let small: Vec<u64> = sessions.iter().map(|s| s.statistics().small_head_cycles).collect();
     println!("mixed batch: small-head cycles per session {small:?}, tokens as alone");
 }
 
@@ -247,11 +231,7 @@ fn lone_greedy_uses_the_small_head(english: &[i32]) {
     let history: Vec<u32> = english.iter().map(|&t| t as u32).collect();
     let mut sampler = greedy();
     let mut peer_sampler = SamplerState::new(
-        SamplingConfig {
-            temperature: 0.8,
-            seed: 1,
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { temperature: 0.8, seed: 1, ..SamplingConfig::default() },
         &history,
     )
     .unwrap();

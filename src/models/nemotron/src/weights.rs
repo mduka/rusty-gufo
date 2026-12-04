@@ -21,10 +21,7 @@ pub struct GgufShard<'a> {
 impl<'a> GgufShard<'a> {
     /// Parses the header of a whole mapped file.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, String> {
-        Ok(Self {
-            gguf: Gguf::parse(bytes)?,
-            bytes,
-        })
+        Ok(Self { gguf: Gguf::parse(bytes)?, bytes })
     }
 }
 
@@ -33,10 +30,7 @@ pub fn find_tensor<'s, 'a>(
     shards: &'s [GgufShard<'a>],
     name: &str,
 ) -> Option<(u32, &'s Tensor<'a>)> {
-    shards
-        .iter()
-        .enumerate()
-        .find_map(|(i, shard)| shard.gguf.tensor(name).map(|t| (i as u32, t)))
+    shards.iter().enumerate().find_map(|(i, shard)| shard.gguf.tensor(name).map(|t| (i as u32, t)))
 }
 
 /// Tensors of every shard.
@@ -135,12 +129,7 @@ impl TensorRef {
 
     /// The payload as F32 values (F32 tensors only).
     pub fn f32_values(&self, shards: &[GgufShard<'_>]) -> Vec<f32> {
-        self.bytes(shards)
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect()
+        self.bytes(shards).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
     }
 }
 
@@ -447,10 +436,7 @@ impl Binder<'_, '_> {
         let type_ok = types.contains(&info.ty);
         let (block, _) = format_of(info.ty);
         if !type_ok || block == 0 || !cols.is_multiple_of(block) {
-            self.fail(format!(
-                "tensor {name} has unsupported format {}",
-                info.ty.name()
-            ));
+            self.fail(format!("tensor {name} has unsupported format {}", info.ty.name()));
             return TensorRef::default();
         }
         let mut t = TensorRef {
@@ -494,19 +480,11 @@ impl Binder<'_, '_> {
     }
 
     fn layer(&mut self, c: &Config, il: u32) -> LayerWeights {
-        let mut l = LayerWeights {
-            ty: c.blocks[il as usize],
-            ..LayerWeights::default()
-        };
+        let mut l = LayerWeights { ty: c.blocks[il as usize], ..LayerWeights::default() };
         let p = format!("blk.{il}.");
         let hidden = u64::from(c.hidden_size);
-        let dense = &[
-            GgmlType::Nvfp4,
-            GgmlType::Q8_0,
-            GgmlType::Bf16,
-            GgmlType::F16,
-            GgmlType::F32,
-        ];
+        let dense =
+            &[GgmlType::Nvfp4, GgmlType::Q8_0, GgmlType::Bf16, GgmlType::F16, GgmlType::F32];
         let experts = &[GgmlType::Iq2Xxs, GgmlType::Nvfp4, GgmlType::Q8_0];
 
         l.norm = self.get(&format!("{p}attn_norm.weight"), hidden, 1, 1, F32);
@@ -596,36 +574,16 @@ impl Binder<'_, '_> {
                 let shared = u64::from(c.shared_expert_ff);
                 l.router = self.get(&format!("{p}ffn_gate_inp.weight"), hidden, n, 1, F32);
                 l.router_bias = self.get(&format!("{p}exp_probs_b.bias"), n, 1, 1, F32);
-                l.latent_down = self.get(
-                    &format!("{p}ffn_latent_down.weight"),
-                    hidden,
-                    latent,
-                    1,
-                    dense,
-                );
-                l.latent_up = self.get(
-                    &format!("{p}ffn_latent_up.weight"),
-                    latent,
-                    hidden,
-                    1,
-                    dense,
-                );
+                l.latent_down =
+                    self.get(&format!("{p}ffn_latent_down.weight"), hidden, latent, 1, dense);
+                l.latent_up =
+                    self.get(&format!("{p}ffn_latent_up.weight"), latent, hidden, 1, dense);
                 l.up_exps = self.get(&format!("{p}ffn_up_exps.weight"), latent, ff, n, experts);
                 l.down_exps = self.get(&format!("{p}ffn_down_exps.weight"), ff, latent, n, experts);
-                l.up_shexp = self.get(
-                    &format!("{p}ffn_up_shexp.weight"),
-                    hidden,
-                    shared,
-                    1,
-                    experts,
-                );
-                l.down_shexp = self.get(
-                    &format!("{p}ffn_down_shexp.weight"),
-                    shared,
-                    hidden,
-                    1,
-                    experts,
-                );
+                l.up_shexp =
+                    self.get(&format!("{p}ffn_up_shexp.weight"), hidden, shared, 1, experts);
+                l.down_shexp =
+                    self.get(&format!("{p}ffn_down_shexp.weight"), shared, hidden, 1, experts);
             }
         }
         l
@@ -640,10 +598,7 @@ impl Binder<'_, '_> {
 }
 
 fn first<'s, 'a>(shards: &'s [GgufShard<'a>]) -> Result<&'s Gguf<'a>, String> {
-    shards
-        .first()
-        .map(|s| &s.gguf)
-        .ok_or_else(|| "no GGUF file".to_string())
+    shards.first().map(|s| &s.gguf).ok_or_else(|| "no GGUF file".to_string())
 }
 
 impl ModelWeights {
@@ -652,10 +607,7 @@ impl ModelWeights {
     /// are read.
     pub fn bind(shards: &[GgufShard<'_>]) -> Result<Self, String> {
         let config = Config::from_gguf(first(shards)?)?;
-        let mut b = Binder {
-            shards,
-            error: None,
-        };
+        let mut b = Binder { shards, error: None };
         let c = &config;
         let dense = &[GgmlType::Q8_0, GgmlType::Bf16, GgmlType::F16, GgmlType::F32];
         let hidden = u64::from(c.hidden_size);
@@ -670,13 +622,7 @@ impl ModelWeights {
             }
             layers.push(b.layer(c, il));
         }
-        b.result(ModelWeights {
-            token_embd,
-            output_norm,
-            output,
-            layers,
-            config: config.clone(),
-        })
+        b.result(ModelWeights { token_embd, output_norm, output, layers, config: config.clone() })
     }
 }
 
@@ -684,10 +630,7 @@ impl DrafterWeights {
     /// Binds the LiLiCorr drafter for `target` (`Bind`).
     pub fn bind(shards: &[GgufShard<'_>], target: &Config) -> Result<Self, String> {
         let config = DrafterConfig::from_gguf(first(shards)?, target)?;
-        let mut b = Binder {
-            shards,
-            error: None,
-        };
+        let mut b = Binder { shards, error: None };
         let c = &config;
         let hidden = u64::from(c.hidden_size);
         let lc = u64::from(c.lc_hidden);
@@ -743,20 +686,9 @@ impl DrafterWeights {
         let feature_down = b.get(&format!("{f}ffn_down.weight"), lc, lc, 1, F32);
         let feature_down_b = b.get(&format!("{f}ffn_down.bias"), lc, 1, 1, F32);
         let slot_embd = b.get("lilicorr.slot_embedding.weight", lc, slots, 1, F32);
-        let rank_embd = b.get(
-            "lilicorr.rank_embedding.weight",
-            lc,
-            c.lc_top_k.into(),
-            1,
-            F32,
-        );
-        let attention_bias = b.get(
-            "lilicorr.attention_bias.bias",
-            nodes,
-            nodes,
-            c.lc_heads.into(),
-            F32,
-        );
+        let rank_embd = b.get("lilicorr.rank_embedding.weight", lc, c.lc_top_k.into(), 1, F32);
+        let attention_bias =
+            b.get("lilicorr.attention_bias.bias", nodes, nodes, c.lc_heads.into(), F32);
         let mut lc_layers = Vec::new();
         for i in 0..c.lc_layers {
             if !b.ok() {
@@ -829,19 +761,12 @@ impl VisionWeights {
     /// Binds an mmproj GGUF for `trunk` (`Bind`). The tensors stay mapped.
     pub fn bind(shards: &[GgufShard<'_>], trunk: &Config) -> Result<Self, String> {
         let config = VisionConfig::from_gguf(first(shards)?, trunk)?;
-        let mut b = Binder {
-            shards,
-            error: None,
-        };
+        let mut b = Binder { shards, error: None };
         let c = &config;
         let width = u64::from(c.width);
         let ff = u64::from(c.ff_size);
         let patch_size = u64::from(c.patch_size);
-        let patch = b.get_flat(
-            "v.patch_embd.weight",
-            &[patch_size, patch_size, 3, width],
-            F32,
-        );
+        let patch = b.get_flat("v.patch_embd.weight", &[patch_size, patch_size, 3, width], F32);
         let side = u64::from(c.position_side);
         let position = b.get("v.position_embd.weight", width, side * side, 1, F32);
         let prefix = b.get("v.class_embd", width, c.prefix_tokens.into(), 1, F32);
@@ -875,13 +800,7 @@ impl VisionWeights {
         let hidden = u64::from(c.projector_hidden);
         let projector_norm = b.get("mm.model.mlp.0.weight", merged, 1, 1, F32);
         let projector_up = b.get("mm.model.mlp.1.weight", merged, hidden, 1, BF16);
-        let projector_down = b.get(
-            "mm.model.mlp.3.weight",
-            hidden,
-            c.projection.into(),
-            1,
-            BF16,
-        );
+        let projector_down = b.get("mm.model.mlp.3.weight", hidden, c.projection.into(), 1, BF16);
         if let Some(error) = b.error {
             return Err(error);
         }

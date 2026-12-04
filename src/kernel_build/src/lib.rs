@@ -44,13 +44,8 @@ fn try_compile_kernels(manifest_path: &Path) -> Result<(), String> {
         Manifest::parse(&text).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
 
     let out = PathBuf::from(env::var("OUT_DIR").map_err(|_| "OUT_DIR is not set")?);
-    let root = manifest_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(&manifest.library.root);
-    let root = root
-        .canonicalize()
-        .map_err(|e| format!("library root {}: {e}", root.display()))?;
+    let root = manifest_path.parent().unwrap_or(Path::new(".")).join(&manifest.library.root);
+    let root = root.canonicalize().map_err(|e| format!("library root {}: {e}", root.display()))?;
 
     write_if_changed(&out.join("launch.rs"), &codegen::rust_bindings(&manifest))?;
     let shim = out.join("launch_shim.hip");
@@ -69,26 +64,14 @@ fn try_compile_kernels(manifest_path: &Path) -> Result<(), String> {
             .ok_or_else(|| format!("source {} has no file name", source.display()))?;
         let unit = unit_dir.join(format!("{index}-{name}.hip"));
         write_if_changed(&unit, &codegen::anchored_unit(&manifest, index, &source)?)?;
-        units.push(Source {
-            path: unit,
-            ..s.clone()
-        });
+        units.push(Source { path: unit, ..s.clone() });
     }
-    units.push(Source {
-        path: shim,
-        std: default_std(),
-        flags: Vec::new(),
-        defines: Vec::new(),
-    });
+    units.push(Source { path: shim, std: default_std(), flags: Vec::new(), defines: Vec::new() });
     // The prefix gufo-hip links against, so compiler, headers and runtime
     // come from the same installation.
     let rocm = env::var_os("DEP_AMDHIP64_ROOT").map(PathBuf::from);
     let objects = compile::compile_all(&units, &root, &out.join("obj"), rocm.as_deref())?;
-    link_static(
-        &out,
-        &format!("gufo_kernels_{}", manifest.library.name),
-        &objects,
-    )?;
+    link_static(&out, &format!("gufo_kernels_{}", manifest.library.name), &objects)?;
     link_hip_runtime();
     Ok(())
 }
@@ -119,12 +102,8 @@ pub fn compile_host_cpp(name: &str, sources: &[&str], rocm: &Path) {
             })
             .collect();
         println!("cargo:rerun-if-env-changed=HIPCC");
-        let objects = compile::compile_all(
-            &units,
-            &crate_dir,
-            &out.join(format!("obj-{name}")),
-            Some(rocm),
-        )?;
+        let objects =
+            compile::compile_all(&units, &crate_dir, &out.join(format!("obj-{name}")), Some(rocm))?;
         link_static(&out, name, &objects)
     })();
     if let Err(message) = result {

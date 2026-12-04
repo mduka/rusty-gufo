@@ -78,10 +78,7 @@ impl Default for CliOptions {
             draft_calibration: String::new(),
             draft_trace: String::new(),
             prefill_weights: String::new(),
-            sampling: SamplingConfig {
-                seed: 0,
-                ..SamplingConfig::default()
-            },
+            sampling: SamplingConfig { seed: 0, ..SamplingConfig::default() },
             verbose: false,
             explicit_p: false,
             explicit_n: false,
@@ -408,9 +405,7 @@ fn parse(args: &[String]) -> Result<Option<CliOptions>, ExitCode> {
     if o.repetitions == 0
         || (o.n_prompts.is_empty() && o.n_gens.is_empty() && o.validate_prefill_tokens == 0)
     {
-        return Err(usage(
-            "Benchmark needs positive repetitions and at least one workload",
-        ));
+        return Err(usage("Benchmark needs positive repetitions and at least one workload"));
     }
     if !o.speculative_explicit && !o.dspark_model_path.is_empty() {
         o.speculative_backend = "dspark".into();
@@ -476,9 +471,7 @@ fn dense_refusal(o: &CliOptions) -> Option<&'static str> {
 
 /// The C++ benchmark tokens: `(position % 1000) + 100` from `start`.
 fn tokens(count: usize, start: usize) -> Vec<u32> {
-    (start..start + count)
-        .map(|position| (position % 1000 + 100) as u32)
-        .collect()
+    (start..start + count).map(|position| (position % 1000 + 100) as u32).collect()
 }
 
 /// Mean and sample standard deviation (`ComputeStats`).
@@ -497,11 +490,7 @@ fn stats(values: &[f64]) -> (f64, f64) {
 
 /// `test` like `MakeTestName`: `pp512`, `tg128 @ d4096`.
 fn test_name(prefix: &str, count: usize, depth: usize) -> String {
-    if depth == 0 {
-        format!("{prefix}{count}")
-    } else {
-        format!("{prefix}{count} @ d{depth}")
-    }
+    if depth == 0 { format!("{prefix}{count}") } else { format!("{prefix}{count} @ d{depth}") }
 }
 
 /// Right-aligns like `std::setw`, which counts bytes (the `±` takes two).
@@ -553,11 +542,7 @@ pub(crate) fn cpp_general(value: f64, precision: usize) -> String {
     let exponent: i32 = power.parse().unwrap_or(0);
     if exponent < -4 || exponent >= precision as i32 {
         let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
-        return format!(
-            "{mantissa}e{}{:02}",
-            if exponent < 0 { '-' } else { '+' },
-            exponent.abs()
-        );
+        return format!("{mantissa}e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs());
     }
     let decimals = (precision as i32 - 1 - exponent).max(0) as usize;
     let text = format!("{value:.decimals$}");
@@ -704,10 +689,7 @@ pub fn run(args: &[String]) -> ExitCode {
 fn bench(o: &Options) -> Result<(), String> {
     let load_start = Instant::now();
     let failed = |error: String| {
-        eprintln!(
-            "[Model Load]: {} s (failed)",
-            cpp_double(load_start.elapsed().as_secs_f64())
-        );
+        eprintln!("[Model Load]: {} s (failed)", cpp_double(load_start.elapsed().as_secs_f64()));
         error
     };
     let load_failed = |error: String| {
@@ -730,21 +712,12 @@ fn bench(o: &Options) -> Result<(), String> {
         device.name, device.arch_name, device.warp_size
     );
     let max_depth = o.depths.iter().copied().max().unwrap_or(0);
-    let max_test = o
-        .prompts
-        .iter()
-        .chain(&o.gens)
-        .copied()
-        .max()
-        .unwrap_or(0)
-        .max(o.validate_prefill);
+    let max_test =
+        o.prompts.iter().chain(&o.gens).copied().max().unwrap_or(0).max(o.validate_prefill);
     let required = u32::try_from(4096.max(max_depth + max_test))
         .map_err(|_| failed("requested benchmark context is too large.".into()))?;
     let mut engine = Engine::load(&o.model, required).map_err(failed)?;
-    println!(
-        "[Model Load]: {} s",
-        cpp_double(load_start.elapsed().as_secs_f64())
-    );
+    println!("[Model Load]: {} s", cpp_double(load_start.elapsed().as_secs_f64()));
     // The MTP head is packed once; each tg repetition gets a fresh draft.
     let mtp = match &o.mtp {
         Some(m) => Some(load_mtp(&engine, m, o.verbose)?),
@@ -753,25 +726,15 @@ fn bench(o: &Options) -> Result<(), String> {
     // One DFlash2 verifier across warmup, depth restores and tg, like C++.
     let mut speculative = match &o.dflash {
         Some(d) => Some(Speculative::new(
-            DFlash::load(
-                &d.model,
-                engine.weights(),
-                required,
-                d.draft_tokens,
-                d.policy,
-            )
-            .map_err(|e| format!("DFlash2 initialization failed: {e}"))?,
+            DFlash::load(&d.model, engine.weights(), required, d.draft_tokens, d.policy)
+                .map_err(|e| format!("DFlash2 initialization failed: {e}"))?,
         )),
         None => None,
     };
 
     let parameters: u64 = gguf.tensors().iter().map(|t| t.elements()).sum();
     let table = Table {
-        model: format!(
-            "{} {}",
-            engine.config().model_name,
-            quantization_label(&gguf)
-        ),
+        model: format!("{} {}", engine.config().model_name, quantization_label(&gguf)),
         size: format!("{:.2} GiB", file.len() as f64 / (1u64 << 30) as f64),
         params: format!("{:.2} B", parameters as f64 / 1e9),
     };
@@ -829,10 +792,7 @@ fn bench(o: &Options) -> Result<(), String> {
             let prepare_seconds = prepare_started.elapsed().as_secs_f64();
             let cache_started = Instant::now();
             let snapshot = engine.save_snapshot(depth as u32)?;
-            let state = speculative
-                .as_ref()
-                .map(Speculative::snapshot)
-                .transpose()?;
+            let state = speculative.as_ref().map(Speculative::snapshot).transpose()?;
             if o.verbose {
                 let mut line = format!(
                     "Prepared {} new tokens in {prepare_seconds:.3} s; cached depth {depth} in {:.2} ms",
@@ -860,11 +820,7 @@ fn bench(o: &Options) -> Result<(), String> {
                     }
                     (None, _) => return Err("benchmark depth was not prepared".into()),
                 }
-                engine
-                    .model()
-                    .stream()
-                    .synchronize()
-                    .map_err(|e| format!("benchmark restore: {e}"))
+                engine.model().stream().synchronize().map_err(|e| format!("benchmark restore: {e}"))
             };
 
         for &length in &o.prompts {
@@ -874,12 +830,10 @@ fn bench(o: &Options) -> Result<(), String> {
              -> Result<(), String> {
                 match speculative.as_mut() {
                     Some(spec) if depth == 0 => spec.prime(engine, &prompt, true).map(|_| ()),
-                    Some(spec) => spec
-                        .extend_prompt(engine, &prompt, depth as u32, true)
-                        .map(|_| ()),
-                    None => engine
-                        .forward_prompt(&prompt, depth as u32, true)
-                        .map(|_| ()),
+                    Some(spec) => {
+                        spec.extend_prompt(engine, &prompt, depth as u32, true).map(|_| ())
+                    }
+                    None => engine.forward_prompt(&prompt, depth as u32, true).map(|_| ()),
                 }
             };
             restore(&mut engine, &mut speculative)?;
@@ -927,10 +881,9 @@ fn bench(o: &Options) -> Result<(), String> {
                     None => speculative.as_mut(),
                 };
                 let (mut current, mut position) = match (depth, verifier.as_deref_mut()) {
-                    (_, Some(spec)) if mtp_step => (
-                        spec.prime(&mut engine, &sequence, true)?,
-                        sequence.len() as u32,
-                    ),
+                    (_, Some(spec)) if mtp_step => {
+                        (spec.prime(&mut engine, &sequence, true)?, sequence.len() as u32)
+                    }
                     (0, Some(spec)) => (spec.prime(&mut engine, &sequence, true)?, 16),
                     (0, None) => (
                         engine
@@ -1047,10 +1000,7 @@ mod tests {
             parse(&args).ok().flatten()
         };
         let o = parse(&["-m", "x.gguf"]).unwrap();
-        assert_eq!(
-            (o.n_prompts, o.n_gens, o.n_depths),
-            (vec![2048], vec![128], vec![0])
-        );
+        assert_eq!((o.n_prompts, o.n_gens, o.n_depths), (vec![2048], vec![128], vec![0]));
         let o = parse(&["x.gguf", "-p", "512,0,1024"]).unwrap();
         assert!(o.n_gens.is_empty());
         assert_eq!(o.n_prompts, [512, 1024], "zero counts are dropped");
@@ -1085,18 +1035,9 @@ mod tests {
         };
         for (args, backend) in [
             (&["--dspark-model", "support.gguf"][..], "dspark"),
-            (
-                &["--speculative", "dspark", "--dspark-model", "support.gguf"],
-                "dspark",
-            ),
-            (
-                &["--speculative", "off", "--dspark-model", "support.gguf"],
-                "",
-            ),
-            (
-                &["--dspark-model", "support.gguf", "--speculative", "off"],
-                "",
-            ),
+            (&["--speculative", "dspark", "--dspark-model", "support.gguf"], "dspark"),
+            (&["--speculative", "off", "--dspark-model", "support.gguf"], ""),
+            (&["--dspark-model", "support.gguf", "--speculative", "off"], ""),
         ] {
             let o = parse(args).unwrap();
             assert_eq!(o.speculative_backend, backend, "{args:?}");
@@ -1133,21 +1074,9 @@ mod tests {
             dense_refusal(&parse(&args).ok().flatten().unwrap())
         };
         assert_eq!(refusal(&["--validate-prefill", "64"]), None);
-        assert!(
-            refusal(&["-c", "2", "--temperature", "0.7"])
-                .unwrap()
-                .contains("concurrent")
-        );
-        assert!(
-            refusal(&["--temperature", "0.7"])
-                .unwrap()
-                .contains("sampled")
-        );
-        assert!(
-            refusal(&["--repeat-penalty", "1.1"])
-                .unwrap()
-                .contains("sampled")
-        );
+        assert!(refusal(&["-c", "2", "--temperature", "0.7"]).unwrap().contains("concurrent"));
+        assert!(refusal(&["--temperature", "0.7"]).unwrap().contains("sampled"));
+        assert!(refusal(&["--repeat-penalty", "1.1"]).unwrap().contains("sampled"));
     }
 
     /// `testing::CompareLogits` as the prefill validation reports it.
@@ -1193,10 +1122,7 @@ fn load_mtp(engine: &Engine, options: &MtpOptions, verbose: bool) -> Result<Arc<
 }
 
 fn load_time(start: Instant, success: bool) {
-    let text = format!(
-        "[Model Load]: {} s",
-        cpp_double(start.elapsed().as_secs_f64())
-    );
+    let text = format!("[Model Load]: {} s", cpp_double(start.elapsed().as_secs_f64()));
     if success {
         println!("{text}");
     } else {
@@ -1274,9 +1200,7 @@ fn compare(reference: &[f32], candidate: &[f32]) -> Comparison {
 fn validate_prefill(engine: &mut Engine, length: usize) -> Result<(), String> {
     let limit = engine.model().max_prompt_batch() as usize;
     if length > limit {
-        return Err(format!(
-            "--validate-prefill must be between 1 and {limit} tokens."
-        ));
+        return Err(format!("--validate-prefill must be between 1 and {limit} tokens."));
     }
     let prompt = tokens(length, 0);
     engine.reset()?;
@@ -1302,11 +1226,7 @@ fn validate_prefill(engine: &mut Engine, length: usize) -> Result<(), String> {
         c.root_mean_square_error,
         c.cosine_similarity
     );
-    if c.finite && top1 && sequential == batched {
-        Ok(())
-    } else {
-        Err(String::new())
-    }
+    if c.finite && top1 && sequential == batched { Ok(()) } else { Err(String::new()) }
 }
 
 mod deepseek;
@@ -1353,10 +1273,7 @@ mod flash_next {
         let max = |values: &[usize]| values.iter().copied().max().unwrap_or(0);
         let (max_depth, max_prompt, max_generation) =
             (max(&o.n_depths), max(&o.n_prompts), max(&o.n_gens));
-        if max_depth
-            .max(max_prompt)
-            .max(max_generation)
-            .max(o.validate_prefill_tokens)
+        if max_depth.max(max_prompt).max(max_generation).max(o.validate_prefill_tokens)
             > u32::MAX as usize
         {
             return Err("Error: benchmark workload exceeds the context range".into());
@@ -1559,10 +1476,8 @@ mod flash_next {
                         let stats = session.statistics();
                         let bytes: Vec<u8> =
                             generated.iter().flat_map(|t| t.to_le_bytes()).collect();
-                        let digest: String = Sha256::digest(&bytes)
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect();
+                        let digest: String =
+                            Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
                         let text = model.decode(&generated[..generated.len().min(48)]);
                         eprintln!(
                             "Qwen3.8-Flash-Next tg depth={depth} cycles={} drafted={} accepted={} lookup_proposed={} lookup_accepted={} output_sha256={digest} text={}",

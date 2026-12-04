@@ -45,10 +45,7 @@ struct Ascending<'a> {
 
 impl<'a> Ascending<'a> {
     fn new(to: DeviceSliceMut<'a, u8>) -> Self {
-        Self {
-            rest: Some(to),
-            at: 0,
-        }
+        Self { rest: Some(to), at: 0 }
     }
 
     /// Bytes `[start, start + len)` of the destination, at or after the end
@@ -84,14 +81,7 @@ pub(crate) fn copy_rows(
 ) -> Result<(), String> {
     check_span(from.len(), from_pitch, width, rows)?;
     check_span(to.len(), to_pitch, width, rows)?;
-    let pieces = page_pieces(
-        to.address(),
-        to_pitch,
-        from.address(),
-        from_pitch,
-        width,
-        rows,
-    );
+    let pieces = page_pieces(to.address(), to_pitch, from.address(), from_pitch, width, rows);
     let source = |row: usize, offset: usize, len: usize| {
         let start = row * from_pitch + offset;
         from.range(start..start + len)
@@ -147,22 +137,14 @@ pub(crate) fn upload_rows(
 ) -> Result<(), String> {
     check_span(host.len(), host_pitch, width, rows)?;
     check_span(to.len(), to_pitch, width, rows)?;
-    let pieces = page_pieces(
-        to.address(),
-        to_pitch,
-        host.as_ptr() as usize,
-        host_pitch,
-        width,
-        rows,
-    );
+    let pieces =
+        page_pieces(to.address(), to_pitch, host.as_ptr() as usize, host_pitch, width, rows);
     for piece in pieces {
         match piece {
             PagePiece::Rows { row, count } if count > 1 => {
                 let (from, at) = (row * host_pitch, row * to_pitch);
-                let (from_len, to_len) = (
-                    (count - 1) * host_pitch + width,
-                    (count - 1) * to_pitch + width,
-                );
+                let (from_len, to_len) =
+                    ((count - 1) * host_pitch + width, (count - 1) * to_pitch + width);
                 s.upload_2d(
                     &host[from..from + from_len],
                     host_pitch,
@@ -175,19 +157,13 @@ pub(crate) fn upload_rows(
             }
             PagePiece::Rows { row, .. } => {
                 let (from, at) = (row * host_pitch, row * to_pitch);
-                s.upload(
-                    &host[from..from + width],
-                    to.reborrow().range(at..at + width),
-                )
-                .map_err(hip)?;
+                s.upload(&host[from..from + width], to.reborrow().range(at..at + width))
+                    .map_err(hip)?;
             }
             PagePiece::Part { row, offset, bytes } => {
                 let (from, at) = (row * host_pitch + offset, row * to_pitch + offset);
-                s.upload(
-                    &host[from..from + bytes],
-                    to.reborrow().range(at..at + bytes),
-                )
-                .map_err(hip)?;
+                s.upload(&host[from..from + bytes], to.reborrow().range(at..at + bytes))
+                    .map_err(hip)?;
             }
         }
     }
@@ -227,18 +203,15 @@ mod gpu_tests {
     fn mapped(home: &Stream, bytes: usize) -> (DeviceBuffer<u8>, Vec<u8>) {
         vmm::enable_demand_mapping();
         let mut declaration = StateDeclaration::new(0);
-        let id = declaration
-            .context(RegionShape::new(4096, bytes / 4096), 1)
-            .unwrap();
+        let id = declaration.context(RegionShape::new(4096, bytes / 4096), 1).unwrap();
         let mut state = SessionState::create(home, &declaration, true).unwrap();
         let mut buffer = state.take::<u8>(id).unwrap();
         let region = buffer.state_region().unwrap().clone();
         assert_eq!(region.demand_mapped(), vmm::demand_mapped());
         region.ensure(bytes / 4096).unwrap();
         drop(region);
-        let pattern: Vec<u8> = (0..bytes as u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-            .collect();
+        let pattern: Vec<u8> =
+            (0..bytes as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         home.upload(&pattern, buffer.as_mut_slice()).unwrap();
         (buffer, pattern)
     }
@@ -279,8 +252,7 @@ mod gpu_tests {
             .unwrap();
         }
         home.synchronize().unwrap();
-        home.fill_bytes(buffer.slice_mut(source..source_end), 0)
-            .unwrap();
+        home.fill_bytes(buffer.slice_mut(source..source_end), 0).unwrap();
         {
             let (low, high) = buffer.as_mut_slice().split_at(source);
             copy_rows(
@@ -299,10 +271,7 @@ mod gpu_tests {
             let at = source + row * sp;
             assert_eq!(back[at..at + width], pattern[at..at + width], "row {row}");
             if row + 1 < rows {
-                assert!(
-                    back[at + width..at + sp].iter().all(|&b| b == 0),
-                    "padding {row}"
-                );
+                assert!(back[at + width..at + sp].iter().all(|&b| b == 0), "padding {row}");
             }
         }
     }
@@ -354,24 +323,12 @@ mod gpu_tests {
         let back = bytes(&home, &cache);
         for layer in 0..layers {
             let at = layer * pitch;
-            assert_eq!(
-                back[at..at + width],
-                pattern[at..at + width],
-                "layer {layer}"
-            );
+            assert_eq!(back[at..at + width], pattern[at..at + width], "layer {layer}");
             assert!(back[at + width..at + pitch].iter().all(|&b| b == 0));
         }
         // The same rows from pageable host memory.
         home.fill_bytes(cache.as_mut_slice(), 0).unwrap();
-        upload_rows(
-            &home,
-            &copied,
-            width,
-            cache.as_mut_slice(),
-            pitch,
-            (width, layers),
-        )
-        .unwrap();
+        upload_rows(&home, &copied, width, cache.as_mut_slice(), pitch, (width, layers)).unwrap();
         assert_eq!(bytes(&home, &cache), back);
     }
 }

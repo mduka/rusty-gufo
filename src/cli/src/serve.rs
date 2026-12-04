@@ -67,11 +67,7 @@ impl ModelLoadLog {
                 logging::memory_status()
             ),
         );
-        Self {
-            kind: kind.into(),
-            start: Instant::now(),
-            completed: false,
-        }
+        Self { kind: kind.into(), start: Instant::now(), completed: false }
     }
 
     fn complete(&mut self, details: &str, gpu_loaded: bool) {
@@ -113,11 +109,7 @@ impl Drop for ModelLoadLog {
         if !self.completed {
             logging::error(
                 "loader",
-                &format!(
-                    "event=load_failed kind={} {}",
-                    self.kind,
-                    logging::memory_status()
-                ),
+                &format!("event=load_failed kind={} {}", self.kind, logging::memory_status()),
             );
         }
     }
@@ -140,10 +132,7 @@ fn budget_hardware_queues(modality: &Modality) {
     if plan.cap != 0
         && let Err(error) = gufo_hip::cap_hardware_queues(plan.cap)
     {
-        logging::warn(
-            "server",
-            &format!("event=queue_budget_unapplied error=\"{error}\""),
-        );
+        logging::warn("server", &format!("event=queue_budget_unapplied error=\"{error}\""));
     }
     logging::info("server", &describe_queue_plan(kind, &plan));
     if plan.may_exceed_budget {
@@ -174,11 +163,7 @@ pub fn run(args: &[String]) -> u8 {
             server_options.port,
             server_options.max_connections,
             server_options.max_request_body_bytes,
-            if server_options.api_key.is_empty() {
-                "unset"
-            } else {
-                "set"
-            },
+            if server_options.api_key.is_empty() { "unset" } else { "set" },
             log_level.name()
         ),
     );
@@ -188,9 +173,7 @@ pub fn run(args: &[String]) -> u8 {
     // streamed TTS reports its playback buffer; other servers only report.
     let arbiter = (!server_options.arbiter.is_empty()).then(|| server_options.arbiter.clone());
     let gpu_share = arbiter.as_ref().map(|_| Arc::new(GpuShare::default()));
-    let playback = arbiter
-        .as_ref()
-        .map(|_| Arc::new(PlaybackBuffer::default()));
+    let playback = arbiter.as_ref().map(|_| Arc::new(PlaybackBuffer::default()));
     let modality_name = match &request.modality {
         Modality::Llm(_) => "llm",
         Modality::Tts(_) => "tts",
@@ -203,14 +186,12 @@ pub fn run(args: &[String]) -> u8 {
         _ => Default::default(),
     };
     match request.modality {
-        Modality::Image {
-            model,
-            served_model_names,
-            loras,
-        } => match load_image(&model, &served_model_names, loras) {
-            Ok(service) => services.images = Some(Arc::new(service)),
-            Err(code) => return code,
-        },
+        Modality::Image { model, served_model_names, loras } => {
+            match load_image(&model, &served_model_names, loras) {
+                Ok(service) => services.images = Some(Arc::new(service)),
+                Err(code) => return code,
+            }
+        }
         Modality::Tts(options) => match load_tts(&options, playback.clone()) {
             Ok(service) => services.tts = Some(Arc::new(service)),
             Err(code) => return code,
@@ -219,14 +200,12 @@ pub fn run(args: &[String]) -> u8 {
             Ok(service) => services.asr = Some(Arc::new(service)),
             Err(code) => return code,
         },
-        Modality::Embedding {
-            model,
-            served_model_names,
-            default_prompt_name,
-        } => match embedding::load(&model, &served_model_names, &default_prompt_name) {
-            Ok(service) => services.embeddings = Some(Arc::new(service)),
-            Err(code) => return code,
-        },
+        Modality::Embedding { model, served_model_names, default_prompt_name } => {
+            match embedding::load(&model, &served_model_names, &default_prompt_name) {
+                Ok(service) => services.embeddings = Some(Arc::new(service)),
+                Err(code) => return code,
+            }
+        }
         Modality::Llm(mut options) => {
             // Every text runner declares a scheduling profile and the host
             // splits prompt passes beside decoders by layers.
@@ -338,10 +317,8 @@ pub fn run(args: &[String]) -> u8 {
     // failed scheduler left it mid-step; the kernel reclaims it. The backend
     // is checked too: an external SIGTERM can stop the server after the
     // failure but before a request ran the hook.
-    if let Some(code) = fatal
-        .get()
-        .copied()
-        .or_else(|| text_backend.and_then(|b| b.fatal_failure()))
+    if let Some(code) =
+        fatal.get().copied().or_else(|| text_backend.and_then(|b| b.fatal_failure()))
     {
         gufo_hip::exit_immediately(restart_exit_status(code));
     }
@@ -369,12 +346,10 @@ fn restart_exit_status(code: GenerationErrorCode) -> i32 {
 fn shutdown_for_restart(code: GenerationErrorCode) {
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     let status = restart_exit_status(code);
-    let watchdog = std::thread::Builder::new()
-        .name("gufo-restart".into())
-        .spawn(move || {
-            std::thread::sleep(TIMEOUT);
-            gufo_hip::exit_immediately(status)
-        });
+    let watchdog = std::thread::Builder::new().name("gufo-restart".into()).spawn(move || {
+        std::thread::sleep(TIMEOUT);
+        gufo_hip::exit_immediately(status)
+    });
     if watchdog.is_err() {
         gufo_hip::exit_immediately(status);
     }
@@ -404,19 +379,12 @@ fn load_image(
     loras: ImageLoraOptions,
 ) -> std::result::Result<ImageService, u8> {
     let (name, aliases) = served_ids(names);
-    let name = if name.is_empty() {
-        "Qwen-Image-2.1"
-    } else {
-        name.as_str()
-    };
+    let name = if name.is_empty() { "Qwen-Image-2.1" } else { name.as_str() };
     let mut load_log = ModelLoadLog::new("qwen_image_21", model);
     let service = image_runner(model).and_then(|(runner, adapters, device_lost)| {
         ImageService::new(name, runner, Arc::new(QwenImageCodec))?
             .with_model_aliases(aliases)
-            .with_capabilities(ImageCapabilities {
-                guidance: true,
-                image_to_image: true,
-            })
+            .with_capabilities(ImageCapabilities { guidance: true, image_to_image: true })
             .with_device_lost(device_lost)
             .with_loras(loras, Some(adapters))
     });
@@ -461,10 +429,7 @@ fn image_runner(model: &Path) -> Result<(ImageRunner, Arc<dyn ImageLoras>, Devic
             loras: request
                 .loras
                 .iter()
-                .map(|lora| qwen_image::Lora {
-                    name: lora.name.clone(),
-                    scale: lora.scale,
-                })
+                .map(|lora| qwen_image::Lora { name: lora.name.clone(), scale: lora.scale })
                 .collect(),
             negative_prompt: request.negative_prompt.clone(),
             guidance_scale: request.guidance_scale,
@@ -525,10 +490,7 @@ impl ImageLoras for QwenImageLoras {
         self.0
             .active_loras()
             .into_iter()
-            .map(|lora| ImageLora {
-                name: lora.name,
-                scale: lora.scale,
-            })
+            .map(|lora| ImageLora { name: lora.name, scale: lora.scale })
             .collect()
     }
 }
@@ -539,11 +501,7 @@ struct QwenImageCodec;
 impl ImageCodec for QwenImageCodec {
     fn decode(&self, bytes: &[u8]) -> Result<ServeImage> {
         let image = qwen_image::image::decode_image(bytes)?;
-        Ok(ServeImage {
-            width: image.width,
-            height: image.height,
-            rgba: image.rgba,
-        })
+        Ok(ServeImage { width: image.width, height: image.height, rgba: image.rgba })
     }
 
     fn encode_png(&self, image: &ServeImage) -> Result<Vec<u8>> {
@@ -605,11 +563,7 @@ fn load_tts(
                 return Err(1);
             }
         };
-        let model_id = if model_id.is_empty() {
-            native.model_id.to_string()
-        } else {
-            model_id
-        };
+        let model_id = if model_id.is_empty() { native.model_id.to_string() } else { model_id };
         TtsService::new(TtsServiceOptions {
             model_root: options.model.clone(),
             native_context_tokens: options.context,
@@ -639,18 +593,11 @@ fn load_tts(
         })
     };
     if !service.ready() {
-        eprintln!(
-            "Error enabling TTS service: {}",
-            service.initialization_error()
-        );
+        eprintln!("Error enabling TTS service: {}", service.initialization_error());
         return Err(1);
     }
     load_log.complete(
-        &format!(
-            "model={} sessions=1 context_tokens={}",
-            service.model_id(),
-            options.context
-        ),
+        &format!("model={} sessions=1 context_tokens={}", service.model_id(), options.context),
         true,
     );
     Ok(service)
@@ -670,9 +617,8 @@ fn tts_runtime(
         TtsVariant::CustomVoice => tts::config::ModelVariant::CustomVoice,
         TtsVariant::Unsupported => tts::config::ModelVariant::Unsupported,
     };
-    let synthesizer = std::sync::Mutex::new(tts::synthesis::Synthesizer::new(
-        model_root, context, variant,
-    )?);
+    let synthesizer =
+        std::sync::Mutex::new(tts::synthesis::Synthesizer::new(model_root, context, variant)?);
     Ok(Box::new(move |request, on_audio, is_cancelled| {
         let s = &request.sampling;
         let native = tts::synthesis::SynthesisRequest {
@@ -721,16 +667,11 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
     let nemotron = nemotron_asr::probe(&options.model);
     let (model_id, model_aliases) = served_ids(&options.served_model_names);
     let service = if nemotron {
-        let model_id = if model_id.is_empty() {
-            nemotron_asr::MODEL_ID.to_string()
-        } else {
-            model_id
-        };
+        let model_id =
+            if model_id.is_empty() { nemotron_asr::MODEL_ID.to_string() } else { model_id };
         let model = nemotron_asr::load(&options.model);
-        let live = model
-            .as_ref()
-            .ok()
-            .map(|model| nemotron_asr::live_transcriber(Arc::clone(model)));
+        let live =
+            model.as_ref().ok().map(|model| nemotron_asr::live_transcriber(Arc::clone(model)));
         AsrService::new(AsrServiceOptions {
             model_root: options.model.clone(),
             native_context_tokens: options.context,
@@ -760,21 +701,13 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
     if !service.ready() {
         eprintln!(
             "Error enabling {} service: {}",
-            if nemotron {
-                "Nemotron ASR"
-            } else {
-                "Qwen3-ASR"
-            },
+            if nemotron { "Nemotron ASR" } else { "Qwen3-ASR" },
             service.initialization_error()
         );
         return Err(1);
     }
     load_log.complete(
-        &format!(
-            "model={} sessions=1 context_tokens={}",
-            service.model_id(),
-            options.context
-        ),
+        &format!("model={} sessions=1 context_tokens={}", service.model_id(), options.context),
         true,
     );
     Ok(service)
@@ -880,9 +813,7 @@ fn start_text(
     }
     // A directory is a model only when a model claims it (Gufo #1303).
     if model.is_dir() {
-        return Err(Error::invalid(
-            "No text provider found for model architecture",
-        ));
+        return Err(Error::invalid("No text provider found for model architecture"));
     }
     if gufo_gemma4::runner::supports(model) {
         return start_gemma4(options, session_count);
@@ -892,17 +823,13 @@ fn start_text(
     }
     if options.speculative == serve_cli::SpeculativeBackend::Mtp && !options.draft_policy.is_empty()
     {
-        return Err(Error::invalid(
-            "--draft-policy applies to DFlash2 and Gemma 4 MTP",
-        ));
+        return Err(Error::invalid("--draft-policy applies to DFlash2 and Gemma 4 MTP"));
     }
     if gufo_qwen38_flash_next::runner::supports(model) {
         return start_flash_next(options, session_count);
     }
     if options.enable_yarn {
-        return Err(Error::invalid(
-            "--enable-yarn applies only to Qwen3.8-Flash-Next",
-        ));
+        return Err(Error::invalid("--enable-yarn applies only to Qwen3.8-Flash-Next"));
     }
     if gufo_deepseek_v4_flash::runner::supports(model) {
         return start_deepseek(options, session_count);
@@ -925,9 +852,7 @@ fn start_text(
             policy: DraftPolicy::Adaptive,
         }),
         serve_cli::SpeculativeBackend::DSpark => {
-            return Err(Error::invalid(
-                "DSpark HTTP decoding requires a DeepSeek model",
-            ));
+            return Err(Error::invalid("DSpark HTTP decoding requires a DeepSeek model"));
         }
         serve_cli::SpeculativeBackend::Mtp => {
             return Err(Error::invalid(
@@ -952,12 +877,7 @@ fn start_text(
         staging_capacity_bytes: options.cache_disk_staging_bytes,
         ..TextRunnerDiskCacheOptions::default()
     });
-    Ok(Arc::new(start_backend(
-        runner,
-        disk_cache,
-        options,
-        session_count,
-    )?))
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
 /// Qwen3.6 35B-A3B (`qwen35moe`) text serving, autoregressive, with DFlash2
@@ -993,9 +913,7 @@ fn start_qwen35moe(
             }),
         ),
         serve_cli::SpeculativeBackend::DSpark => {
-            return Err(Error::invalid(
-                "DSpark HTTP decoding requires a DeepSeek model",
-            ));
+            return Err(Error::invalid("DSpark HTTP decoding requires a DeepSeek model"));
         }
     };
     let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
@@ -1017,20 +935,13 @@ fn start_qwen35moe(
     ) -> Result<Arc<dyn TextGenerationBackend>> {
         let runner = QwenRunner::<D>::load(runner_options)?;
         prepare_vision(runner.vision_encoder())?;
-        let disk_cache = runner_options
-            .persistence
-            .then(|| TextRunnerDiskCacheOptions {
-                directory: options.cache_disk_directory.clone(),
-                capacity_bytes: options.cache_disk_bytes,
-                staging_capacity_bytes: options.cache_disk_staging_bytes,
-                ..TextRunnerDiskCacheOptions::default()
-            });
-        Ok(Arc::new(start_backend(
-            runner,
-            disk_cache,
-            options,
-            session_count,
-        )?))
+        let disk_cache = runner_options.persistence.then(|| TextRunnerDiskCacheOptions {
+            directory: options.cache_disk_directory.clone(),
+            capacity_bytes: options.cache_disk_bytes,
+            staging_capacity_bytes: options.cache_disk_staging_bytes,
+            ..TextRunnerDiskCacheOptions::default()
+        });
+        Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
     }
     if runner_options.mtp.is_some() {
         start::<MtpBackend>(&runner_options, options, session_count)
@@ -1052,10 +963,7 @@ fn prepare_vision(encoder: Option<&gufo_qwen::vision::Encoder>) -> Result<()> {
     let _ = encoder.identity();
     let hashed = std::time::Instant::now();
     encoder.prepare().map_err(|error| {
-        Error::runtime(format!(
-            "could not upload the Qwen vision sidecar: {}",
-            error.message()
-        ))
+        Error::runtime(format!("could not upload the Qwen vision sidecar: {}", error.message()))
     })?;
     let uploaded = std::time::Instant::now();
     let heap_free = gufo_hip::device_memory().map_or(0, |(free, _)| free);
@@ -1149,12 +1057,7 @@ fn start_flash_next(
         staging_capacity_bytes: options.cache_disk_staging_bytes,
         ..TextRunnerDiskCacheOptions::default()
     });
-    Ok(Arc::new(start_backend(
-        runner,
-        disk_cache,
-        options,
-        session_count,
-    )?))
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
 /// DeepSeek V4 Flash text serving, autoregressive or with DSpark, with the
@@ -1178,9 +1081,7 @@ fn start_deepseek(
         }
     };
     if use_dspark && options.draft_model_path.is_empty() {
-        return Err(Error::invalid(
-            "DeepSeek DSpark HTTP decoding requires --dspark-model",
-        ));
+        return Err(Error::invalid("DeepSeek DSpark HTTP decoding requires --dspark-model"));
     }
     if use_dspark
         && (options.max_draft_tokens == 0
@@ -1196,9 +1097,7 @@ fn start_deepseek(
     }
     let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
     if disk_cache && options.cache_disk_bytes == 0 {
-        return Err(Error::invalid(
-            "DeepSeek persistent disk cache configuration is invalid",
-        ));
+        return Err(Error::invalid("DeepSeek persistent disk cache configuration is invalid"));
     }
     let runner = DeepSeekRunner::load(&RunnerOptions {
         model_path: options.model.clone().into(),
@@ -1214,12 +1113,7 @@ fn start_deepseek(
         staging_capacity_bytes: options.cache_disk_staging_bytes,
         ..TextRunnerDiskCacheOptions::default()
     });
-    Ok(Arc::new(start_backend(
-        runner,
-        disk_cache,
-        options,
-        session_count,
-    )?))
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
 /// Nemotron 3.5 Bolt text serving, autoregressive or with NVIDIA's LiLiCorr
@@ -1269,12 +1163,7 @@ fn start_nemotron(
         staging_capacity_bytes: options.cache_disk_staging_bytes,
         ..TextRunnerDiskCacheOptions::default()
     });
-    Ok(Arc::new(start_backend(
-        runner,
-        disk_cache,
-        options,
-        session_count,
-    )?))
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
 /// The draft limit the loaded backend uses: Gemma 4 defaults to its own.
@@ -1307,22 +1196,15 @@ fn start_gemma4(
             ));
         }
     };
-    let draft_tokens = if options.draft_tokens_supplied {
-        options.max_draft_tokens
-    } else {
-        DEFAULT_DRAFT_TOKENS
-    };
+    let draft_tokens =
+        if options.draft_tokens_supplied { options.max_draft_tokens } else { DEFAULT_DRAFT_TOKENS };
     if mtp && (options.draft_model_path.is_empty() || draft_tokens == 0) {
-        return Err(Error::invalid(
-            "Gemma 4 MTP requires --mtp-model and a positive draft limit",
-        ));
+        return Err(Error::invalid("Gemma 4 MTP requires --mtp-model and a positive draft limit"));
     }
     let gemma4 = &options.gemma4;
     let persistence = !options.cache_disk_directory.as_os_str().is_empty();
     if persistence && options.cache_disk_bytes == 0 {
-        return Err(Error::invalid(
-            "Gemma 4 persistent disk cache configuration is invalid",
-        ));
+        return Err(Error::invalid("Gemma 4 persistent disk cache configuration is invalid"));
     }
     let runner = Gemma4Runner::load(&RunnerOptions {
         model_path: options.model.clone().into(),
@@ -1359,12 +1241,7 @@ fn start_gemma4(
         staging_capacity_bytes: options.cache_disk_staging_bytes,
         ..TextRunnerDiskCacheOptions::default()
     });
-    Ok(Arc::new(start_backend(
-        runner,
-        disk_cache,
-        options,
-        session_count,
-    )?))
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
 /// A Loom package (a model directory with a Loom card), served on Loom's
@@ -1393,12 +1270,8 @@ fn start_loom(
         },
         vision_model_path: (!options.vision_model.is_empty())
             .then(|| options.vision_model.clone().into()),
-        draft_model: (!options.draft_model_path.is_empty()).then(|| {
-            (
-                options.draft_model_path.clone().into(),
-                draft_option.to_owned(),
-            )
-        }),
+        draft_model: (!options.draft_model_path.is_empty())
+            .then(|| (options.draft_model_path.clone().into(), draft_option.to_owned())),
     })?;
     let disk_cache = (!options.cache_disk_directory.as_os_str().is_empty()).then(|| {
         TextRunnerDiskCacheOptions {
@@ -1409,12 +1282,7 @@ fn start_loom(
         }
     });
     report_load_stage(0.9, "Preparing sessions and cache");
-    Ok(Arc::new(start_backend(
-        runner,
-        disk_cache,
-        options,
-        session_count,
-    )?))
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
 /// `--context 0`: the native context of the GGUF metadata
@@ -1480,59 +1348,33 @@ fn load_text_stages(
     // share the device with HIP in one process: the server then makes no
     // HIP call at all (Gufo's `serving.hip: false`).
     let loom = gufo_loom::probe(Path::new(&options.model));
-    let context = if loom {
-        Ok(options.max_context)
-    } else {
-        resolve_context(options)
-    };
+    let context = if loom { Ok(options.max_context) } else { resolve_context(options) };
     let options = &match context {
-        Ok(max_context) => LlmOptions {
-            max_context,
-            ..options.clone()
-        },
+        Ok(max_context) => LlmOptions { max_context, ..options.clone() },
         Err(error) => {
-            eprintln!(
-                "Error loading model '{}': {}",
-                options.model,
-                error.message()
-            );
+            eprintln!("Error loading model '{}': {}", options.model, error.message());
             return Err(1);
         }
     };
     let backend = match start_text(options, session_count) {
         Ok(backend) => backend,
         Err(error) => {
-            eprintln!(
-                "Error loading model '{}': {}",
-                options.model,
-                error.message()
-            );
+            eprintln!("Error loading model '{}': {}", options.model, error.message());
             return Err(1);
         }
     };
     let ids = backend.model_ids();
-    let served_names = if ids.len() > 1 {
-        format!(" served_names={}", ids.join(","))
-    } else {
-        String::new()
-    };
+    let served_names =
+        if ids.len() > 1 { format!(" served_names={}", ids.join(",")) } else { String::new() };
     load_log.complete(
         &format!(
             "model={} sessions={session_count} context_tokens={} speculative={} \
              draft_limit={} disk_cache={}{served_names}",
             backend.model_id(),
-            if loom {
-                backend.max_context()
-            } else {
-                options.max_context
-            },
+            if loom { backend.max_context() } else { options.max_context },
             options.speculative.name(),
             draft_limit(options),
-            if options.cache_disk_directory.as_os_str().is_empty() {
-                "off"
-            } else {
-                "enabled"
-            }
+            if options.cache_disk_directory.as_os_str().is_empty() { "off" } else { "enabled" }
         ),
         !loom,
     );
@@ -1545,13 +1387,8 @@ fn load_text_stages(
 fn log_sampling_defaults(backend: &dyn TextGenerationBackend, options: &LlmOptions) {
     use gufo_serve::backend::InitialOutputState;
     use gufo_serve::metrics::format_general;
-    let sampling = backend
-        .sampling_defaults()
-        .resolve(options.reasoning.enabled);
-    let request = ChatRequest {
-        reasoning: options.reasoning,
-        ..ChatRequest::default()
-    };
+    let sampling = backend.sampling_defaults().resolve(options.reasoning.enabled);
+    let request = ChatRequest { reasoning: options.reasoning, ..ChatRequest::default() };
     let thinking = match backend.initial_output_state(&request) {
         InitialOutputState::Reasoning => "on",
         initial if initial.is_content() => "off",

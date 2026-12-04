@@ -109,10 +109,7 @@ impl Synthesizer {
         let talker = Talker::new(&checkpoint, maximum_context_tokens)?;
         let decoder = SpeechDecoder::new(&checkpoint)?;
         let (speech_encoder, speaker_encoder) = if variant == ModelVariant::Base {
-            (
-                Some(SpeechEncoder::new(&checkpoint)?),
-                Some(SpeakerEncoder::new(&checkpoint)?),
-            )
+            (Some(SpeechEncoder::new(&checkpoint)?), Some(SpeakerEncoder::new(&checkpoint)?))
         } else {
             (None, None)
         };
@@ -208,8 +205,7 @@ impl Synthesizer {
         let instruction = if request.instruct.is_empty() {
             Vec::new()
         } else {
-            self.tokenizer
-                .encode_instruction_prompt(&request.instruct)?
+            self.tokenizer.encode_instruction_prompt(&request.instruct)?
         };
         Ok(PromptTokens { input, instruction })
     }
@@ -246,17 +242,15 @@ impl Synthesizer {
             .as_ref()
             .ok_or("Qwen3-TTS Base encoders are not initialized")?;
         let speaker_embedding = features.speaker.embedding.clone();
-        let talker = self
-            .talker
-            .build_voice_clone_prompt(&VoiceClonePromptInput {
-                input_ids: &tokens.input,
-                reference_ids: &reference_ids,
-                reference_codes: &reference_codes.codes,
-                speaker_embedding: &speaker_embedding,
-                reference_frames: reference_codes.frames,
-                language: &request.language,
-                icl_mode: !request.speaker_embedding_only,
-            })?;
+        let talker = self.talker.build_voice_clone_prompt(&VoiceClonePromptInput {
+            input_ids: &tokens.input,
+            reference_ids: &reference_ids,
+            reference_codes: &reference_codes.codes,
+            speaker_embedding: &speaker_embedding,
+            reference_frames: reference_codes.frames,
+            language: &request.language,
+            icl_mode: !request.speaker_embedding_only,
+        })?;
         Ok(NativePrompt {
             talker,
             reference_codes,
@@ -275,19 +269,12 @@ impl Synthesizer {
         else {
             return Err("Qwen3-TTS Base encoders are not initialized".into());
         };
-        if self
-            .base_audio_features
-            .as_ref()
-            .is_some_and(|features| features.audio == *audio)
-        {
+        if self.base_audio_features.as_ref().is_some_and(|features| features.audio == *audio) {
             return Ok(());
         }
         let speaker = speaker_encoder.encode(audio, None)?;
-        self.base_audio_features = Some(BaseAudioFeatures {
-            audio: audio.clone(),
-            speaker,
-            speech: None,
-        });
+        self.base_audio_features =
+            Some(BaseAudioFeatures { audio: audio.clone(), speaker, speech: None });
         Ok(())
     }
 
@@ -300,9 +287,7 @@ impl Synthesizer {
         if request.reference_text.is_empty() {
             return Err("Qwen3-TTS Base ICL requires reference text".into());
         }
-        let reference_ids = self
-            .tokenizer
-            .encode_reference_prompt(&request.reference_text)?;
+        let reference_ids = self.tokenizer.encode_reference_prompt(&request.reference_text)?;
         let features = self
             .base_audio_features
             .as_mut()
@@ -310,10 +295,8 @@ impl Synthesizer {
         if let Some(speech) = &features.speech {
             return Ok((reference_ids, speech.clone()));
         }
-        let encoder = self
-            .speech_encoder
-            .as_mut()
-            .ok_or("Qwen3-TTS Base encoders are not initialized")?;
+        let encoder =
+            self.speech_encoder.as_mut().ok_or("Qwen3-TTS Base encoders are not initialized")?;
         let encoded = encoder.encode(&request.reference_audio, None)?;
         features.speech = Some(encoded.clone());
         Ok((reference_ids, encoded))
@@ -328,16 +311,10 @@ impl Synthesizer {
         is_cancelled: &dyn Fn() -> bool,
         on_audio: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<SynthesisResult, String> {
-        let reference_frames = if prompt.prepend_reference_audio {
-            prompt.reference_codes.frames
-        } else {
-            0
-        };
-        let mut codes: Vec<u32> = if reference_frames != 0 {
-            prompt.reference_codes.codes.clone()
-        } else {
-            Vec::new()
-        };
+        let reference_frames =
+            if prompt.prepend_reference_audio { prompt.reference_codes.frames } else { 0 };
+        let mut codes: Vec<u32> =
+            if reference_frames != 0 { prompt.reference_codes.codes.clone() } else { Vec::new() };
         let mut decoded_frames = 0usize;
         let mut emitted_frames = 0usize;
         let mut stream_error = String::new();
@@ -398,11 +375,7 @@ impl Synthesizer {
                 codes: generated.codes.iter().map(|&code| code as i32).collect(),
                 sample_count,
             }),
-            Err(error) => Err(if stream_error.is_empty() {
-                error
-            } else {
-                stream_error
-            }),
+            Err(error) => Err(if stream_error.is_empty() { error } else { stream_error }),
         }
     }
 
@@ -421,8 +394,7 @@ impl Synthesizer {
                 prompt.reference_codes.frames,
             )?
         } else {
-            self.decoder
-                .decode(&generated.codes, generated.frames, None)?
+            self.decoder.decode(&generated.codes, generated.frames, None)?
         };
         Ok(SynthesisResult {
             sample_rate: audio.sample_rate,

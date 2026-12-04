@@ -71,10 +71,7 @@ pub fn parse_head(buffer: &[u8], known_partial: usize) -> Parsed<'_> {
     let Some(end) = ends(start) else {
         return Parsed::Partial;
     };
-    let lines = buffer[start..=end]
-        .iter()
-        .filter(|&&byte| byte == b'\n')
-        .count();
+    let lines = buffer[start..=end].iter().filter(|&&byte| byte == b'\n').count();
     if lines > MAXIMUM_FIELDS + 1 {
         return Parsed::TooManyFields;
     }
@@ -208,20 +205,11 @@ pub fn query_param(query: &[u8], key: &[u8]) -> Lookup {
 pub fn has_token(value: &[u8], token: &[u8]) -> bool {
     let blank = |byte: &u8| *byte == b' ' || *byte == b'\t';
     value.split(|&byte| byte == b',').any(|item| {
-        let start = item
-            .iter()
-            .position(|byte| !blank(byte))
-            .unwrap_or(item.len());
-        let end = item
-            .iter()
-            .rposition(|byte| !blank(byte))
-            .map_or(start, |end| end + 1);
+        let start = item.iter().position(|byte| !blank(byte)).unwrap_or(item.len());
+        let end = item.iter().rposition(|byte| !blank(byte)).map_or(start, |end| end + 1);
         let item = &item[start..end];
         item.len() == token.len()
-            && item
-                .iter()
-                .zip(token)
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            && item.iter().zip(token).all(|(a, b)| a.to_ascii_lowercase() == *b)
     })
 }
 
@@ -241,10 +229,7 @@ mod tests {
         let text = b"POST /v1/chat?stream=true HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-Continue\r\n\r\nhello";
         let parsed = head(text);
         assert_eq!(parsed.len, text.len() - 5);
-        assert_eq!(
-            (parsed.method, parsed.path, parsed.query),
-            ("POST", "/v1/chat", "stream=true")
-        );
+        assert_eq!((parsed.method, parsed.path, parsed.query), ("POST", "/v1/chat", "stream=true"));
         assert!(parsed.http11 && parsed.expect_continue);
         assert_eq!(parsed.content_length, Some(5));
         let field = |header: &httparse::Header<'_>| (header.name.to_owned(), header.value.to_vec());
@@ -252,10 +237,7 @@ mod tests {
         // RFC 9112 2.2: a bare LF ends a line, and an empty line before the
         // request line is ignored.
         let fields = head(b"\r\nGET / HTTP/1.0\nX: 1\n\n").headers;
-        assert_eq!(
-            fields.iter().map(field).collect::<Vec<_>>(),
-            [("X".into(), b"1".to_vec())]
-        );
+        assert_eq!(fields.iter().map(field).collect::<Vec<_>>(), [("X".into(), b"1".to_vec())]);
         assert!(!head(b"GET / HTTP/1.0\r\n\r\n").http11);
         for framing in [
             &b"Transfer-Encoding: chunked"[..],
@@ -302,18 +284,9 @@ mod tests {
         }
         // A head is parsed only once it has ended, and bytes known to be
         // partial are not searched again.
-        assert_eq!(
-            parse_head(b"GET\t/ HTTP/1.1\r\nHost: a\r\n", 0),
-            Parsed::Partial
-        );
-        assert_eq!(
-            parse_head(b"GET / HTTP/1.1\r\nHost: a\r\n", 10),
-            Parsed::Partial
-        );
-        assert!(matches!(
-            parse_head(text, text.len() - 2),
-            Parsed::Complete(_)
-        ));
+        assert_eq!(parse_head(b"GET\t/ HTTP/1.1\r\nHost: a\r\n", 0), Parsed::Partial);
+        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nHost: a\r\n", 10), Parsed::Partial);
+        assert!(matches!(parse_head(text, text.len() - 2), Parsed::Complete(_)));
     }
 
     #[test]
@@ -326,15 +299,11 @@ mod tests {
             text + line_end
         };
         assert_eq!(
-            head(with_fields(MAXIMUM_FIELDS, "\r\n").as_bytes())
-                .headers
-                .len(),
+            head(with_fields(MAXIMUM_FIELDS, "\r\n").as_bytes()).headers.len(),
             MAXIMUM_FIELDS
         );
         assert_eq!(
-            head(with_fields(MAXIMUM_FIELDS, "\n").as_bytes())
-                .headers
-                .len(),
+            head(with_fields(MAXIMUM_FIELDS, "\n").as_bytes()).headers.len(),
             MAXIMUM_FIELDS
         );
         for line_end in ["\r\n", "\n"] {
@@ -348,10 +317,7 @@ mod tests {
 
     #[test]
     fn query_parameters_and_tokens() {
-        assert_eq!(
-            url_decode(b"a+b%41%4a%zz%4").as_deref(),
-            Some(&b"a bAJ%zz%4"[..])
-        );
+        assert_eq!(url_decode(b"a+b%41%4a%zz%4").as_deref(), Some(&b"a bAJ%zz%4"[..]));
         let found = |value: &[u8]| Lookup::Found(value.to_vec());
         assert_eq!(query_param(b"model=x%20y&b", b"model"), found(b"x y"));
         assert_eq!(query_param(b"a&model", b"model"), found(b""));

@@ -19,9 +19,7 @@ impl DeviceMemory {
     /// `QueryDeviceMemory`.
     pub fn query() -> Self {
         Self {
-            hip: device_memory()
-                .ok()
-                .map(|(free, total)| (free as u64, total as u64)),
+            hip: device_memory().ok().map(|(free, total)| (free as u64, total as u64)),
             host_available: host_available(),
         }
     }
@@ -65,11 +63,7 @@ fn host_available() -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryEvent {
     /// `event=memory_check`: the estimate before the condition caches fill.
-    Check {
-        need: u64,
-        available: u64,
-        memory: DeviceMemory,
-    },
+    Check { need: u64, available: u64, memory: DeviceMemory },
     /// `event=memory_exhausted`: free memory fell below 512 MiB before a
     /// step.
     Exhausted { step: usize, memory: DeviceMemory },
@@ -79,11 +73,7 @@ impl MemoryEvent {
     /// The C++ log message (component `image`).
     pub fn line(&self) -> String {
         match self {
-            Self::Check {
-                need,
-                available,
-                memory,
-            } => format!(
+            Self::Check { need, available, memory } => format!(
                 "event=memory_check need_mib={} available_mib={} {}",
                 need >> 20,
                 available >> 20,

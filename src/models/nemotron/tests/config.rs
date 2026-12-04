@@ -56,8 +56,7 @@ impl MetadataGguf {
     fn i32_array(&mut self, key: &str, values: &[i32]) {
         self.key(key, ARRAY);
         self.body.extend_from_slice(&INT32.to_le_bytes());
-        self.body
-            .extend_from_slice(&(values.len() as u64).to_le_bytes());
+        self.body.extend_from_slice(&(values.len() as u64).to_le_bytes());
         for v in values {
             self.body.extend_from_slice(&v.to_le_bytes());
         }
@@ -66,8 +65,7 @@ impl MetadataGguf {
     fn bool_array(&mut self, key: &str, values: &[bool]) {
         self.key(key, ARRAY);
         self.body.extend_from_slice(&BOOL.to_le_bytes());
-        self.body
-            .extend_from_slice(&(values.len() as u64).to_le_bytes());
+        self.body.extend_from_slice(&(values.len() as u64).to_le_bytes());
         for &v in values {
             self.body.push(u8::from(v));
         }
@@ -97,12 +95,7 @@ struct Profile {
 
 impl Default for Profile {
     fn default() -> Self {
-        Self {
-            hidden: 4096,
-            gating: 2,
-            kv_entries: LAYOUT.len(),
-            kv_on_first_moe: false,
-        }
+        Self { hidden: 4096, gating: 2, kv_entries: LAYOUT.len(), kv_on_first_moe: false }
     }
 }
 
@@ -141,13 +134,7 @@ fn trunk_metadata(p: &Profile) -> Vec<u8> {
         let moe = block == b'E';
         // One narrower block, as in the pinned file, keeps widths per block.
         let width = if i == 3 { 1536 } else { 2048 };
-        kv.push(
-            if block == b'*' || (moe && first_moe && p.kv_on_first_moe) {
-                2
-            } else {
-                0
-            },
-        );
+        kv.push(if block == b'*' || (moe && first_moe && p.kv_on_first_moe) { 2 } else { 0 });
         ff.push(if moe { width } else { 0 });
         used.push(if moe { 9 } else { 0 });
         first_moe = first_moe && !moe;
@@ -173,11 +160,7 @@ fn pinned_profile() {
     for &b in &c.blocks {
         counts[b as usize] += 1;
     }
-    assert_eq!(
-        counts,
-        [40, 8, 40],
-        "40 Mamba, 8 attention and 40 MoE blocks"
-    );
+    assert_eq!(counts, [40, 8, 40], "40 Mamba, 8 attention and 40 MoE blocks");
     assert!(
         c.blocks[0] == BlockType::Mamba
             && c.blocks[1] == BlockType::Moe
@@ -208,29 +191,14 @@ fn pinned_profile() {
 
 #[test]
 fn rejections() {
-    let p = Profile {
-        gating: 1,
-        ..Profile::default()
-    };
+    let p = Profile { gating: 1, ..Profile::default() };
     assert!(parse(&p).is_err(), "softmax gating accepted");
-    let p = Profile {
-        kv_entries: LAYOUT.len() - 1,
-        ..Profile::default()
-    };
+    let p = Profile { kv_entries: LAYOUT.len() - 1, ..Profile::default() };
     assert!(parse(&p).is_err(), "short per-block array accepted");
-    let p = Profile {
-        hidden: 4224,
-        ..Profile::default()
-    };
+    let p = Profile { hidden: 4224, ..Profile::default() };
     assert!(parse(&p).is_err(), "unsupported hidden width accepted");
-    let p = Profile {
-        kv_on_first_moe: true,
-        ..Profile::default()
-    };
-    assert!(
-        parse(&p).is_err(),
-        "MoE block with attention heads accepted"
-    );
+    let p = Profile { kv_on_first_moe: true, ..Profile::default() };
+    assert!(parse(&p).is_err(), "MoE block with attention heads accepted");
 }
 
 struct DrafterProfile {
@@ -272,10 +240,7 @@ fn parse_drafter(p: &DrafterProfile) -> Result<DrafterConfig, String> {
     g.u32("dflash.conv_group_size", 16);
     g.u32("dflash.selector_rank", p.selector_rank);
     g.u32("dflash.selector_top_k", 0);
-    g.i32_array(
-        "dflash.target_layers",
-        &[2, 19, 36, 52, 69, p.last_target_layer],
-    );
+    g.i32_array("dflash.target_layers", &[2, 19, 36, 52, 69, p.last_target_layer]);
     g.u32("dflash.attention.sliding_window", 1024);
     g.bool_array("dflash.attention.sliding_window_pattern", &[true; 5]);
     g.bool("dflash.attention.causal", p.causal);
@@ -298,11 +263,7 @@ fn parse_drafter(p: &DrafterProfile) -> Result<DrafterConfig, String> {
 #[test]
 fn drafter() {
     let c = parse_drafter(&DrafterProfile::default()).unwrap();
-    assert_eq!(
-        c.target_layers,
-        vec![2, 19, 36, 52, 69, 86],
-        "drafter target layers"
-    );
+    assert_eq!(c.target_layers, vec![2, 19, 36, 52, 69, 86], "drafter target layers");
     assert!(
         c.feature_size() == 6 * 4096
             && c.conv_projection() == 1024
@@ -311,35 +272,14 @@ fn drafter() {
             && c.sliding_window == 1024,
         "drafter geometry"
     );
-    let p = DrafterProfile {
-        causal: true,
-        ..DrafterProfile::default()
-    };
+    let p = DrafterProfile { causal: true, ..DrafterProfile::default() };
     assert!(parse_drafter(&p).is_err(), "causal drafter accepted");
-    let p = DrafterProfile {
-        selector_rank: 64,
-        ..DrafterProfile::default()
-    };
+    let p = DrafterProfile { selector_rank: 64, ..DrafterProfile::default() };
     assert!(parse_drafter(&p).is_err(), "DFlash2 selector accepted");
-    let p = DrafterProfile {
-        last_target_layer: 88,
-        ..DrafterProfile::default()
-    };
-    assert!(
-        parse_drafter(&p).is_err(),
-        "target layer past the trunk accepted"
-    );
-    let p = DrafterProfile {
-        mask_token: false,
-        ..DrafterProfile::default()
-    };
-    assert!(
-        parse_drafter(&p).is_err(),
-        "drafter without a mask token accepted"
-    );
-    let p = DrafterProfile {
-        block_size: 16,
-        ..DrafterProfile::default()
-    };
+    let p = DrafterProfile { last_target_layer: 88, ..DrafterProfile::default() };
+    assert!(parse_drafter(&p).is_err(), "target layer past the trunk accepted");
+    let p = DrafterProfile { mask_token: false, ..DrafterProfile::default() };
+    assert!(parse_drafter(&p).is_err(), "drafter without a mask token accepted");
+    let p = DrafterProfile { block_size: 16, ..DrafterProfile::default() };
     assert!(parse_drafter(&p).is_err(), "other block size accepted");
 }

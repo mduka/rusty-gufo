@@ -43,16 +43,8 @@ struct Limits {
     prefill: f64,
     long_prefill: f64,
 }
-const DENSE: Limits = Limits {
-    decode: 1e-5,
-    prefill: 0.015,
-    long_prefill: 0.15,
-};
-const EXPERTS: Limits = Limits {
-    decode: 1e-4,
-    prefill: 1e-3,
-    long_prefill: 0.06,
-};
+const DENSE: Limits = Limits { decode: 1e-5, prefill: 0.015, long_prefill: 0.15 };
+const EXPERTS: Limits = Limits { decode: 1e-4, prefill: 1e-3, long_prefill: 0.06 };
 
 #[derive(Debug, Default)]
 struct Stats {
@@ -65,10 +57,7 @@ struct Stats {
 /// Mean and largest KL of `got`'s rows from `reference`'s, and top-1
 /// agreement (`Compare`).
 fn compare(reference: &[f32], got: &[f32], vocab: usize) -> Stats {
-    let mut s = Stats {
-        rows: reference.len() / vocab,
-        ..Stats::default()
-    };
+    let mut s = Stats { rows: reference.len() / vocab, ..Stats::default() };
     for r in 0..s.rows {
         let a = &reference[r * vocab..(r + 1) * vocab];
         let b = &got[r * vocab..(r + 1) * vocab];
@@ -144,11 +133,7 @@ fn conversation_tokens(model: &Model) -> Vec<TokenId> {
     for line in text.lines() {
         if line == "@@ user" || line == "@@ model" {
             flush(role, open, &mut body, &mut messages);
-            role = if line == "@@ user" {
-                ChatRole::User
-            } else {
-                ChatRole::Assistant
-            };
+            role = if line == "@@ user" { ChatRole::User } else { ChatRole::Assistant };
             open = true;
         } else {
             body.push_str(line);
@@ -161,9 +146,7 @@ fn conversation_tokens(model: &Model) -> Vec<TokenId> {
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 fn prompt_tokens(model: &Model, text: &str) -> Vec<TokenId> {
@@ -207,9 +190,7 @@ fn generate(
         return (out, SpeculativeStats::default());
     }
     while out.len() < count {
-        let step = session
-            .decode_step(count - out.len(), &mut sampler, false)
-            .unwrap();
+        let step = session.decode_step(count - out.len(), &mut sampler, false).unwrap();
         assert!(!step.tokens.is_empty());
         out.extend_from_slice(&step.tokens);
     }
@@ -256,9 +237,7 @@ fn check_speculative_logits(
     let mut sampler = SamplerState::new(SamplingConfig::default(), &[]).unwrap();
     let mut spec = Vec::new();
     while spec.len() < count {
-        let step = session
-            .decode_step(count - spec.len(), &mut sampler, false)
-            .unwrap();
+        let step = session.decode_step(count - spec.len(), &mut sampler, false).unwrap();
         assert!(!step.tokens.is_empty());
         spec.extend_from_slice(&step.tokens);
         let logits = session.logits().unwrap();
@@ -323,10 +302,7 @@ fn speculation(path: &Path, draft: &Path) {
             "small draft head accepts too few drafts"
         );
     } else {
-        assert_eq!(
-            greedy_stats.small_head_cycles, 0,
-            "the dense model drafted on the small head"
-        );
+        assert_eq!(greedy_stats.small_head_cycles, 0, "the dense model drafted on the small head");
     }
     // Siblings: an accepted one's row and the keys it leaves in the cache
     // continue exactly as decode would.
@@ -342,10 +318,7 @@ fn speculation(path: &Path, draft: &Path) {
         "siblings: verified {}, accepted {}",
         sibling_stats.siblings, sibling_stats.siblings_accepted
     );
-    assert!(
-        sibling_stats.siblings_accepted > 0,
-        "greedy MTP accepted no siblings"
-    );
+    assert!(sibling_stats.siblings_accepted > 0, "greedy MTP accepted no siblings");
 
     // Batched decoding: sessions sharing a forward reproduce their own
     // single-session output (greedy), for plain and speculative steps.
@@ -365,9 +338,8 @@ fn speculation(path: &Path, draft: &Path) {
     }
     // Plain decode: one token per session per forward.
     let mut got: Vec<Vec<TokenId>> = vec![Vec::new(); texts.len()];
-    let mut samplers: Vec<SamplerState> = (0..texts.len())
-        .map(|_| SamplerState::new(greedy.clone(), &[]).unwrap())
-        .collect();
+    let mut samplers: Vec<SamplerState> =
+        (0..texts.len()).map(|_| SamplerState::new(greedy.clone(), &[]).unwrap()).collect();
     while got[0].len() < 48 {
         let mut next = Vec::new();
         for (i, session) in sessions.iter_mut().enumerate() {
@@ -408,11 +380,7 @@ fn speculation(path: &Path, draft: &Path) {
             break;
         }
         let ok = Session::decode_batch(&mut batch);
-        assert!(
-            ok,
-            "{:?}",
-            batch.iter().map(|b| b.error.clone()).collect::<Vec<_>>()
-        );
+        assert!(ok, "{:?}", batch.iter().map(|b| b.error.clone()).collect::<Vec<_>>());
         for (b, &i) in batch.iter().zip(&which) {
             spec[i].extend_from_slice(&b.result.tokens);
         }
@@ -432,14 +400,8 @@ fn speculation(path: &Path, draft: &Path) {
     );
     let (copy_ar, _) = generate(&mtp, &copy_prompt, 64, false, &greedy);
     let (copy_spec, copy_stats) = generate(&mtp, &copy_prompt, 64, true, &greedy);
-    assert_eq!(
-        copy_ar, copy_spec,
-        "greedy MTP with prompt lookup differs from AR"
-    );
-    assert!(
-        copy_stats.copied_accepted > 0,
-        "prompt lookup proposed no accepted copies"
-    );
+    assert_eq!(copy_ar, copy_spec, "greedy MTP with prompt lookup differs from AR");
+    assert!(copy_stats.copied_accepted > 0, "prompt lookup proposed no accepted copies");
     // Sampled MTP (a chat front end's sampler): drafts are sampled and
     // verified by p/q rejection; a seed replays the same tokens.
     let mut chat = SamplingConfig {
@@ -453,16 +415,10 @@ fn speculation(path: &Path, draft: &Path) {
     let prompt = prompt_tokens(&mtp, "Write a short story about a lighthouse keeper.");
     let (first, stats) = generate(&mtp, &prompt, 96, true, &chat);
     let (again, _) = generate(&mtp, &prompt, 96, true, &chat);
-    assert!(
-        first.len() == 96 && first == again,
-        "sampled MTP does not replay its seed"
-    );
+    assert!(first.len() == 96 && first == again, "sampled MTP does not replay its seed");
     assert!(stats.accepted > 0, "sampled MTP accepted no drafts");
     // Siblings depend on the rows a batch leaves: exact replay drafts none.
-    assert_eq!(
-        stats.siblings, 0,
-        "exact-replay sampled MTP drafted siblings"
-    );
+    assert_eq!(stats.siblings, 0, "exact-replay sampled MTP drafted siblings");
     // Sampled copies are point-mass proposals under the same rule.
     let (sampled_copy, sampled_copy_stats) = generate(&mtp, &copy_prompt, 64, true, &chat);
     assert_eq!(
@@ -470,22 +426,14 @@ fn speculation(path: &Path, draft: &Path) {
         generate(&mtp, &copy_prompt, 64, true, &chat).0,
         "sampled MTP with prompt lookup does not replay its seed"
     );
-    assert!(
-        sampled_copy_stats.copied_accepted > 0,
-        "sampled prompt lookup accepted no copies"
-    );
+    assert!(sampled_copy_stats.copied_accepted > 0, "sampled prompt lookup accepted no copies");
     // MTP cycles after a restore draft and accept exactly as before it:
     // with fixed chains every draft depends on the restored hidden state.
     drop(sessions);
     drop(mtp);
-    let fixed = Model::load(
-        path,
-        ModelOptions {
-            draft_policy: DraftPolicy::Fixed,
-            ..options.clone()
-        },
-    )
-    .unwrap();
+    let fixed =
+        Model::load(path, ModelOptions { draft_policy: DraftPolicy::Fixed, ..options.clone() })
+            .unwrap();
     {
         let story = fixed.tokenize(
             "<bos><|turn>user\nWrite a short story about a lighthouse keeper who finds a message in a bottle.<turn|>\n<|turn>model\n",
@@ -509,10 +457,7 @@ fn speculation(path: &Path, draft: &Path) {
             cycles
         };
         let expected = speculate(&mut c);
-        assert!(
-            expected[0].1 > 0,
-            "the first cycle drafted nothing from the restored state"
-        );
+        assert!(expected[0].1 > 0, "the first cycle drafted nothing from the restored state");
         let mut d = fixed.create_session(0).unwrap();
         d.restore_payload(&payload(&checkpoint)).unwrap();
         d.begin_request();
@@ -520,18 +465,9 @@ fn speculation(path: &Path, draft: &Path) {
         let mut e = fixed.create_session(0).unwrap();
         e.restore_snapshot(&checkpoint).unwrap();
         e.begin_request();
-        assert!(
-            speculate(&mut e) == expected,
-            "restored MTP cycles diverge (typed)"
-        );
-        let summary: Vec<String> = expected
-            .iter()
-            .map(|c| format!("{}/{}", c.2, c.1))
-            .collect();
-        println!(
-            "mtp cycles (accepted/drafted): {}, identical after restore",
-            summary.join(" ")
-        );
+        assert!(speculate(&mut e) == expected, "restored MTP cycles diverge (typed)");
+        let summary: Vec<String> = expected.iter().map(|c| format!("{}/{}", c.2, c.1)).collect();
+        println!("mtp cycles (accepted/drafted): {}, identical after restore", summary.join(" "));
     }
     drop(fixed);
     // The shared default verifies sampled siblings by recursive rejection
@@ -566,11 +502,7 @@ fn plain(path: &Path) {
     };
     let model = Model::load(path, options.clone()).unwrap();
     let vocab = model.vocab_size() as usize;
-    let limits = if model.config().has_experts() {
-        &EXPERTS
-    } else {
-        &DENSE
-    };
+    let limits = if model.config().has_experts() { &EXPERTS } else { &DENSE };
     let tokens = prompt_tokens(&model, "Write one sentence about the sea near Genoa.");
     assert!(tokens.len() > 16, "prompt too short for the prefill path");
 
@@ -588,30 +520,15 @@ fn plain(path: &Path) {
     let d = compare(&oracle, &decode, vocab);
     let c = compare(&oracle, &chunked, vocab);
     let p = compare(&oracle, &prefill, vocab);
-    println!(
-        "decode:  mean KL {}, max {}, top-1 {}/{}",
-        d.mean_kl, d.max_kl, d.top1, d.rows
-    );
-    println!(
-        "8-row:   mean KL {}, top-1 {}/{}",
-        c.mean_kl, c.top1, c.rows
-    );
-    println!(
-        "prefill: mean KL {}, max {}, top-1 {}/{}",
-        p.mean_kl, p.max_kl, p.top1, p.rows
-    );
-    assert!(
-        d.mean_kl < limits.decode && d.top1 == d.rows,
-        "decode diverges from the reference"
-    );
+    println!("decode:  mean KL {}, max {}, top-1 {}/{}", d.mean_kl, d.max_kl, d.top1, d.rows);
+    println!("8-row:   mean KL {}, top-1 {}/{}", c.mean_kl, c.top1, c.rows);
+    println!("prefill: mean KL {}, max {}, top-1 {}/{}", p.mean_kl, p.max_kl, p.top1, p.rows);
+    assert!(d.mean_kl < limits.decode && d.top1 == d.rows, "decode diverges from the reference");
     assert!(
         c.mean_kl < limits.decode && c.top1 == c.rows,
         "small-batch rows diverge from the reference"
     );
-    assert!(
-        p.mean_kl < limits.prefill,
-        "prefill exceeds its KL envelope"
-    );
+    assert!(p.mean_kl < limits.prefill, "prefill exceeds its KL envelope");
 
     // Extending a synced prompt matches evaluating the tokens one by one.
     let split = tokens.len() - 4;
@@ -661,13 +578,8 @@ fn plain(path: &Path) {
     assert_eq!(snapshot.size_bytes(), original.snapshot_bytes());
     let bytes = payload(&snapshot);
     let mut streamed = Vec::new();
-    snapshot
-        .stream(&mut |piece| streamed.extend_from_slice(piece))
-        .unwrap();
-    assert!(
-        streamed == bytes,
-        "streamed snapshot payload differs from its copy"
-    );
+    snapshot.stream(&mut |piece| streamed.extend_from_slice(piece)).unwrap();
+    assert!(streamed == bytes, "streamed snapshot payload differs from its copy");
     let mut typed = model.create_session(0).unwrap();
     let mut serialized = model.create_session(0).unwrap();
     typed.restore_snapshot(&snapshot).unwrap();
@@ -713,15 +625,9 @@ fn plain(path: &Path) {
         gufo_hip::cap_reported_device_free(0);
         let refused = original.save_snapshot();
         gufo_hip::cap_reported_device_free(usize::MAX);
-        assert!(
-            refused.is_err(),
-            "snapshot storage ignored the device reserve"
-        );
+        assert!(refused.is_err(), "snapshot storage ignored the device reserve");
         let after = original.save_snapshot().unwrap();
-        assert!(
-            payload(&after) == payload(&before),
-            "a refused capture changed the session"
-        );
+        assert!(payload(&after) == payload(&before), "a refused capture changed the session");
     }
     let mut other = String::new();
     for i in 0..60 {
@@ -748,10 +654,7 @@ fn plain(path: &Path) {
         let mut plain = from_bytes(&bytes);
         for step in 0..4 {
             let want = logits(&mut plain);
-            assert!(
-                logits(&mut original) == want,
-                "{what}: restore diverges at step {step}"
-            );
+            assert!(logits(&mut original) == want, "{what}: restore diverges at step {step}");
             let next = argmax(&want);
             original.evaluate(next).unwrap();
             plain.evaluate(next).unwrap();
@@ -772,10 +675,7 @@ fn plain(path: &Path) {
     check_restore(&wrapped, "wrapped ring");
     let mut corrupt = bytes.clone();
     corrupt.pop();
-    assert!(
-        serialized.restore_payload(&corrupt).is_err(),
-        "truncated snapshot was accepted"
-    );
+    assert!(serialized.restore_payload(&corrupt).is_err(), "truncated snapshot was accepted");
     drop((original, typed, serialized));
 
     // A snapshot with image records restores them: the restored session
@@ -794,11 +694,7 @@ fn plain(path: &Path) {
         for i in 0..5u32 {
             let mut identity = [0u8; 32];
             identity[0] = i as u8;
-            images.push(ImageSpan {
-                offset: 1 + 2 * i,
-                rows: 1,
-                identity,
-            });
+            images.push(ImageSpan { offset: 1 + 2 * i, rows: 1, identity });
         }
         let base = &long_prompt[..400];
         let mut a = model.create_session(0).unwrap();
@@ -840,11 +736,7 @@ fn plain(path: &Path) {
         assert_eq!(ahead.position() as usize, head.len(), "lookahead sync");
         let boundary = ahead.save_snapshot().unwrap();
         ahead.sync(&long_prompt).unwrap();
-        assert_eq!(
-            ahead.position() as usize,
-            long_prompt.len(),
-            "lookahead adoption"
-        );
+        assert_eq!(ahead.position() as usize, long_prompt.len(), "lookahead adoption");
         let first = logits(&mut whole);
         let adopted = compare(&first, &logits(&mut ahead), vocab);
         assert!(
@@ -954,10 +846,7 @@ fn plain(path: &Path) {
             "long prefill vs exact rows ({} tokens): mean KL {}, max {}, top-1 {}/{}",
             lp.rows, lp.mean_kl, lp.max_kl, lp.top1, lp.rows
         );
-        assert!(
-            lp.mean_kl < limits.long_prefill,
-            "long prefill exceeds its KL envelope"
-        );
+        assert!(lp.mean_kl < limits.long_prefill, "long prefill exceeds its KL envelope");
     }
     {
         // Reported only: the repeated snapshot prompt is ill-conditioned.
@@ -975,11 +864,7 @@ fn plain(path: &Path) {
     // K-quant and Q4_0 copies reproduce the GGUF GEMMs bit for bit; a Q8_0
     // copy is held to the prefill envelope when it rounds differently.
     let mut want = Vec::new();
-    for mode in [
-        PrefillWeights::Off,
-        PrefillWeights::Compact,
-        PrefillWeights::Decoded,
-    ] {
+    for mode in [PrefillWeights::Off, PrefillWeights::Compact, PrefillWeights::Decoded] {
         let copied = Model::load(
             path,
             ModelOptions {
@@ -995,11 +880,7 @@ fn plain(path: &Path) {
             want = got;
             continue;
         }
-        let name = if mode == PrefillWeights::Compact {
-            "compact"
-        } else {
-            "decoded"
-        };
+        let name = if mode == PrefillWeights::Compact { "compact" } else { "decoded" };
         if got == want {
             println!("prefill weights {name}: bit-identical");
             continue;
@@ -1010,17 +891,9 @@ fn plain(path: &Path) {
             st.mean_kl, st.max_kl, st.top1, st.rows
         );
         let q8 = copied.weights().layers.iter().any(|l| {
-            [
-                &l.attn_q,
-                &l.attn_k,
-                &l.attn_v,
-                &l.attn_output,
-                &l.ffn_gate,
-                &l.ffn_up,
-                &l.ffn_down,
-            ]
-            .iter()
-            .any(|t| t.ty == gufo_hip::GgmlType::Q8_0)
+            [&l.attn_q, &l.attn_k, &l.attn_v, &l.attn_output, &l.ffn_gate, &l.ffn_up, &l.ffn_down]
+                .iter()
+                .any(|t| t.ty == gufo_hip::GgmlType::Q8_0)
         });
         assert!(
             q8 && st.mean_kl < limits.prefill,

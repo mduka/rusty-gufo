@@ -192,21 +192,14 @@ pub fn reasoning_effort_name(effort: ReasoningEffort) -> &'static str {
 
 /// `GenerationPrompt`.
 pub fn generation_prompt(enable_thinking: bool) -> &'static str {
-    if enable_thinking {
-        "<｜Assistant｜><think>"
-    } else {
-        "<｜Assistant｜></think>"
-    }
+    if enable_thinking { "<｜Assistant｜><think>" } else { "<｜Assistant｜></think>" }
 }
 
 /// `MarkContent`: records the text appended since `begin` as
 /// caller-supplied.
 fn mark_content(out: &str, begin: usize, spans: &mut Vec<ContentSpan>) {
     if out.len() > begin {
-        spans.push(ContentSpan {
-            offset: begin,
-            size: out.len() - begin,
-        });
+        spans.push(ContentSpan { offset: begin, size: out.len() - begin });
     }
 }
 
@@ -374,9 +367,8 @@ pub fn render_chat_with_spans(
     let preserve_thinking = options.preserve_thinking || options.tools_present || !tools.is_empty();
     let mut tool_host_index = messages.len();
     if !tools.is_empty() {
-        if let Some(index) = messages
-            .iter()
-            .position(|m| m.role == "system" || m.role == "developer")
+        if let Some(index) =
+            messages.iter().position(|m| m.role == "system" || m.role == "developer")
         {
             tool_host_index = index;
         } else {
@@ -418,15 +410,10 @@ pub fn render_chat_with_spans(
                 // `sort_tool_results_by_call_order` of the reference encoder:
                 // only the tool slots reorder, interleaved user text stays;
                 // unknown IDs rank zero and ties keep arrival order.
-                let mut results: Vec<&ChatMessage> = messages[index..end]
-                    .iter()
-                    .filter(|m| m.role != "user")
-                    .collect();
+                let mut results: Vec<&ChatMessage> =
+                    messages[index..end].iter().filter(|m| m.role != "user").collect();
                 results.sort_by_key(|m| {
-                    tool_call_order
-                        .get(m.tool_call_id.as_str())
-                        .copied()
-                        .unwrap_or(0)
+                    tool_call_order.get(m.tool_call_id.as_str()).copied().unwrap_or(0)
                 });
                 let mut results = results.into_iter();
                 out.push_str(USER);
@@ -471,10 +458,7 @@ pub fn render_chat_with_spans(
         index += 1;
     }
     if let Some(last) = messages.last()
-        && matches!(
-            last.role.as_str(),
-            "user" | "developer" | "tool" | "function"
-        )
+        && matches!(last.role.as_str(), "user" | "developer" | "tool" | "function")
     {
         out.push_str(generation_prompt(options.enable_thinking));
     }
@@ -517,23 +501,14 @@ pub fn split_control_tokens<'a>(
         // Every cut lies at the start or end of a control spelling, which
         // begins with a non-continuation byte: a character boundary.
         if position > text_begin {
-            pieces.push(PromptPiece {
-                text: &rendered[text_begin..position],
-                control: None,
-            });
+            pieces.push(PromptPiece { text: &rendered[text_begin..position], control: None });
         }
-        pieces.push(PromptPiece {
-            text: &rendered[position..end],
-            control: Some(control),
-        });
+        pieces.push(PromptPiece { text: &rendered[position..end], control: Some(control) });
         position = end;
         text_begin = end;
     }
     if text_begin < bytes.len() {
-        pieces.push(PromptPiece {
-            text: &rendered[text_begin..],
-            control: None,
-        });
+        pieces.push(PromptPiece { text: &rendered[text_begin..], control: None });
     }
     pieces
 }
@@ -575,10 +550,7 @@ pub fn validate_gguf_template(model: &Model) -> Result<(), String> {
         .get_string("tokenizer.chat_template")
         .filter(|t| !t.is_empty())
         .ok_or("DeepSeek GGUF is missing tokenizer.chat_template metadata")?;
-    let actual: String = Sha256::digest(template)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let actual: String = Sha256::digest(template).iter().map(|b| format!("{b:02x}")).collect();
     if actual != ARTIFACT_TEMPLATE_SHA256 {
         return Err(format!(
             "DeepSeek GGUF chat template SHA-256 is not the pinned 0731 artifact version: {actual}"

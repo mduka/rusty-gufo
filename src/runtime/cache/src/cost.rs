@@ -19,20 +19,14 @@ impl CostEstimate {
     pub fn prefill_seconds(&self, first: Rows, end: Rows) -> Result<f64> {
         if end < first || !self.d.is_finite() || !self.e.is_finite() || self.d < 0.0 || self.e < 0.0
         {
-            return Err(Error::InvalidArgument(
-                "invalid prefill cost interval or calibration",
-            ));
+            return Err(Error::InvalidArgument("invalid prefill cost interval or calibration"));
         }
         Ok((end - first) as f64 * (self.d + self.e * (end as f64 + first as f64) / 200_000.0))
     }
 
     /// Seconds to restore `bytes` from RAM or disk.
     pub fn restore_seconds(&self, bytes: usize, disk: bool) -> Result<f64> {
-        let rate = if disk {
-            self.disk_bytes_per_second
-        } else {
-            self.ram_bytes_per_second
-        };
+        let rate = if disk { self.disk_bytes_per_second } else { self.ram_bytes_per_second };
         if !rate.is_finite() || rate <= 0.0 {
             return Err(Error::InvalidArgument("invalid restore cost calibration"));
         }

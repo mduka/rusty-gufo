@@ -400,9 +400,7 @@ impl<'g, 'a> Reader<'g, 'a> {
                     push(self, v as u64);
                 }
             }
-            _ => self.fail(format!(
-                "GGUF value must be an integer or integer array: {key}"
-            )),
+            _ => self.fail(format!("GGUF value must be an integer or integer array: {key}")),
         }
         if self.ok() && out.len() != layers as usize {
             self.fail(format!("GGUF array must describe every block: {key}"));
@@ -434,10 +432,7 @@ impl Config {
             return Err("GGUF architecture is not nemotron_h_moe".into());
         }
         let key = |suffix: &str| format!("{ARCHITECTURE}.{suffix}");
-        let mut c = Config {
-            num_layers: r.u32(&key("block_count")),
-            ..Config::default()
-        };
+        let mut c = Config { num_layers: r.u32(&key("block_count")), ..Config::default() };
         if r.u32_or(&key("nextn_predict_layers"), false, 0) != 0 {
             r.fail("nemotron_h_moe MTP blocks are not supported");
         }
@@ -508,11 +503,7 @@ impl Config {
                     r.fail("MoE blocks cannot declare attention heads");
                 }
                 c.experts_used[il] = used[il];
-                c.expert_ff[il] = if expert_ff[il] != 0 {
-                    expert_ff[il]
-                } else {
-                    ff[il]
-                };
+                c.expert_ff[il] = if expert_ff[il] != 0 { expert_ff[il] } else { ff[il] };
             }
         }
         if !r.ok() {
@@ -583,10 +574,8 @@ impl DrafterConfig {
         if architecture(gguf) != Some(b"dflash".as_slice()) {
             return Err("GGUF architecture is not dflash".into());
         }
-        let mut c = DrafterConfig {
-            num_layers: r.u32("dflash.block_count"),
-            ..DrafterConfig::default()
-        };
+        let mut c =
+            DrafterConfig { num_layers: r.u32("dflash.block_count"), ..DrafterConfig::default() };
         c.hidden_size = r.u32("dflash.embedding_length");
         c.ff_size = r.u32("dflash.feed_forward_length");
         c.num_heads = r.u32("dflash.attention.head_count");
@@ -652,12 +641,11 @@ impl DrafterConfig {
         match gguf.metadata("dflash.target_layers") {
             Some(Value::IntArray(values)) => {
                 for &v in values {
-                    c.target_layers
-                        .push(if v < 0 || v >= i64::from(target.num_layers) {
-                            u32::MAX
-                        } else {
-                            v as u32
-                        });
+                    c.target_layers.push(if v < 0 || v >= i64::from(target.num_layers) {
+                        u32::MAX
+                    } else {
+                        v as u32
+                    });
                 }
             }
             Some(Value::UIntArray(values)) => {
@@ -782,9 +770,7 @@ impl VisionConfig {
         c.deviation = rgb(&mut r, "clip.vision.image_std");
         // Sizes the metadata does not state come from the tables' shapes.
         let dimension = |name: &str| -> u64 {
-            gguf.tensor(name)
-                .filter(|t| t.dims.len() == 2)
-                .map_or(0, |t| t.dims[1])
+            gguf.tensor(name).filter(|t| t.dims.len() == 2).map_or(0, |t| t.dims[1])
         };
         let prefix = dimension("v.class_embd");
         let positions = dimension("v.position_embd.weight");

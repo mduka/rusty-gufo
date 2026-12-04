@@ -39,12 +39,7 @@ fn large_requests_beyond_free_memory_are_refused() {
             && message.contains(" condition rows, but only 1 GiB are free"),
         "{message}"
     );
-    let [
-        MemoryEvent::Check {
-            need, available, ..
-        },
-    ] = events[..]
-    else {
+    let [MemoryEvent::Check { need, available, .. }] = events[..] else {
         panic!("{events:?}");
     };
     assert_eq!(available, 1 << 30);
@@ -54,10 +49,7 @@ fn large_requests_beyond_free_memory_are_refused() {
     // The model stays usable: the same request now fits and reports its
     // check, a small one none.
     let generation = model.generate(&large, None, None).unwrap();
-    assert!(matches!(
-        generation.metrics.memory_check,
-        Some(MemoryEvent::Check { .. })
-    ));
+    assert!(matches!(generation.metrics.memory_check, Some(MemoryEvent::Check { .. })));
     assert_eq!(generation.metrics.guidance_scale, 1.0);
     let small = Request {
         prompt: "A red cube on a white table.".into(),

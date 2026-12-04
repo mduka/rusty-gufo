@@ -29,22 +29,15 @@ use gufo_qwen35::{Engine, Model, Speculative};
 use serde_json::Value;
 
 fn cached(variable: &str, relative: &str) -> PathBuf {
-    std::env::var_os(variable)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join(".cache/huggingface/hub")
-                .join(relative)
-        })
+    std::env::var_os(variable).map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".cache/huggingface/hub")
+            .join(relative)
+    })
 }
 
 fn u32s(value: &Value) -> Vec<u32> {
-    value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| u32::try_from(v.as_u64().unwrap()).unwrap())
-        .collect()
+    value.as_array().unwrap().iter().map(|v| u32::try_from(v.as_u64().unwrap()).unwrap()).collect()
 }
 
 /// One target model on the device at a time.
@@ -75,9 +68,7 @@ fn draft_path() -> PathBuf {
 }
 
 fn speculative_steps_match(fixture: &str, model: PathBuf) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture: Value = serde_json::from_str(fixture).unwrap();
     let decode: Value =
         serde_json::from_str(include_str!("fixtures/qwen3.8-27b-decode.json")).unwrap();
@@ -86,14 +77,9 @@ fn speculative_steps_match(fixture: &str, model: PathBuf) {
     let max_context = u32::try_from(fixture["max_context"].as_u64().unwrap()).unwrap();
     let total = fixture["tokens"].as_u64().unwrap() as usize;
     let mut engine = Engine::load(&model, max_context).unwrap();
-    let draft = DFlash::load(
-        &draft_path(),
-        engine.weights(),
-        max_context,
-        7,
-        DraftPolicy::Adaptive,
-    )
-    .unwrap();
+    let draft =
+        DFlash::load(&draft_path(), engine.weights(), max_context, 7, DraftPolicy::Adaptive)
+            .unwrap();
     let mut speculative = Speculative::new(draft);
     for case in fixture["cases"].as_array().unwrap() {
         let prompt = match case["body"].as_u64() {
@@ -183,11 +169,7 @@ impl Serving {
     }
 
     fn context<'a>(&'a self, scratch: &'a mut DraftScratch) -> DraftContext<'a> {
-        DraftContext {
-            stream: self.target.stream(),
-            model: &self.draft,
-            scratch,
-        }
+        DraftContext { stream: self.target.stream(), model: &self.draft, scratch }
     }
 
     fn special(&self, name: &str) -> u32 {
@@ -204,9 +186,7 @@ impl Serving {
         let snapshot = draft.snapshot(stream, &self.draft).unwrap();
         let capacity = draft.history_capacity();
         let mut bytes = vec![0; snapshot.persistent_bytes(&self.draft, capacity).unwrap()];
-        snapshot
-            .serialize(stream, &self.draft, capacity, &mut bytes)
-            .unwrap();
+        snapshot.serialize(stream, &self.draft, capacity, &mut bytes).unwrap();
         bytes
     }
 }
@@ -218,9 +198,7 @@ fn propose(
     sampling: Option<(f32, &mut u64)>,
 ) -> Proposal {
     let position = sequence.len() as u32 - 1;
-    draft
-        .propose(ctx, sequence, position, 7, sampling, None)
-        .unwrap()
+    draft.propose(ctx, sequence, position, 7, sampling, None).unwrap()
 }
 
 /// Greedy requests may start copying after 12 matching tokens only once the
@@ -229,9 +207,7 @@ fn propose(
 /// state, so both restore forms replay it (`TestGreedyLookupGate`).
 #[test]
 fn greedy_lookup_gate_follows_the_neural_acceptance() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let serving = Serving::load(256);
     let mut scratch = DraftScratch::new(serving.target.stream(), &serving.draft, 256).unwrap();
     let width = serving.width();
@@ -243,11 +219,7 @@ fn greedy_lookup_gate_follows_the_neural_acceptance() {
         let features = vec![0.01f32; 63 * width];
         draft.prime(&mut ctx, &features, 63).unwrap();
         // Corrective target tokens lower the adaptive neural estimate.
-        let first_copy = if policy == DraftPolicy::Adaptive {
-            11
-        } else {
-            23
-        };
+        let first_copy = if policy == DraftPolicy::Adaptive { 11 } else { 23 };
         let mut copied = false;
         for round in 0..=first_copy {
             let saved =
@@ -268,9 +240,7 @@ fn greedy_lookup_gate_follows_the_neural_acceptance() {
                 }
                 for persistent in [false, true] {
                     if persistent {
-                        draft
-                            .restore_persistent(&ctx, bytes.as_deref().unwrap())
-                            .unwrap();
+                        draft.restore_persistent(&ctx, bytes.as_deref().unwrap()).unwrap();
                     } else {
                         draft.restore(&ctx, saved.as_ref().unwrap()).unwrap();
                     }
@@ -283,19 +253,13 @@ fn greedy_lookup_gate_follows_the_neural_acceptance() {
                 copied = true;
                 break;
             }
-            assert!(
-                round < first_copy,
-                "{policy:?}: greedy copy gate failed to open"
-            );
+            assert!(round < first_copy, "{policy:?}: greedy copy gate failed to open");
             let correction = 1 + sequence.len() as u32 % 16;
             draft.accept(&mut ctx, 0).unwrap();
             draft.update_hidden(&features[..width]).unwrap();
             sequence.push(correction);
         }
-        assert!(
-            copied,
-            "{policy:?}: the copy gate never found the repetition"
-        );
+        assert!(copied, "{policy:?}: the copy gate never found the repetition");
     }
 }
 
@@ -307,9 +271,7 @@ fn greedy_lookup_gate_follows_the_neural_acceptance() {
 /// state (`TestHistoryLookup`).
 #[test]
 fn sampled_history_lookup_skips_message_boundaries_and_restores() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let serving = Serving::load(256);
     let mut scratch = DraftScratch::new(serving.target.stream(), &serving.draft, 256).unwrap();
     let mut ctx = serving.context(&mut scratch);
@@ -364,10 +326,7 @@ fn sampled_history_lookup_skips_message_boundaries_and_restores() {
             sequence.push(correction);
             break;
         }
-        assert_ne!(
-            rng, before,
-            "neural drafting draws its private random values"
-        );
+        assert_ne!(rng, before, "neural drafting draws its private random values");
         let correction = at(sequence.len());
         draft.accept(&mut ctx, 0).unwrap();
         draft.update_hidden(&features[..width]).unwrap();
@@ -429,9 +388,7 @@ fn sampled_history_lookup_skips_message_boundaries_and_restores() {
 /// `TestConcurrentBlocks`).
 #[test]
 fn batched_penalized_proposals_match_single_sessions() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     const SESSIONS: usize = 8;
     let mut serving = Serving::load(128);
     let mut scratch = DraftScratch::new(serving.target.stream(), &serving.draft, 128).unwrap();
@@ -446,13 +403,8 @@ fn batched_penalized_proposals_match_single_sessions() {
     prompt.truncate(25);
     let features = {
         let mut session = serving.target.new_session().unwrap();
-        session
-            .set_hidden_capture(serving.target.config(), true, &taps)
-            .unwrap();
-        serving
-            .target
-            .forward_prompt(&mut session, &prompt, 0, false)
-            .unwrap();
+        session.set_hidden_capture(serving.target.config(), true, &taps).unwrap();
+        serving.target.forward_prompt(&mut session, &prompt, 0, false).unwrap();
         serving.target.prompt_hidden().unwrap().to_vec()
     };
     assert_eq!(features.len(), prompt.len() * width);
@@ -465,17 +417,11 @@ fn batched_penalized_proposals_match_single_sessions() {
     {
         let mut ctx = serving.context(&mut scratch);
         for index in 0..SESSIONS {
-            let policy = if index % 2 == 0 {
-                DraftPolicy::Adaptive
-            } else {
-                DraftPolicy::Fixed
-            };
+            let policy = if index % 2 == 0 { DraftPolicy::Adaptive } else { DraftPolicy::Fixed };
             let config = DraftConfig::for_model(&serving.draft, 128, 7, policy).unwrap();
             let mut draft = Draft::new(&ctx, config).unwrap();
             let rows = positions[index] as usize;
-            draft
-                .prime(&mut ctx, &features[..rows * width], rows)
-                .unwrap();
+            draft.prime(&mut ctx, &features[..rows * width], rows).unwrap();
             drafts.push(draft);
             let sequence = prompt[..rows + 1].to_vec();
             let config = SamplingConfig {
@@ -538,10 +484,7 @@ fn batched_penalized_proposals_match_single_sessions() {
                             .candidate_probabilities
                             .iter()
                             .map(|p| p.to_bits())
-                            .eq(reference
-                                .candidate_probabilities
-                                .iter()
-                                .map(|p| p.to_bits()))
+                            .eq(reference.candidate_probabilities.iter().map(|p| p.to_bits()))
                         && rng[index] == expected_rng[index],
                     "round {round} {what}: session {index} changed its proposal or draws"
                 );
@@ -615,10 +558,7 @@ fn batched_penalized_proposals_match_single_sessions() {
         }
     }
     let subset_blocks: u64 = drafts.iter().map(Draft::draft_subset_blocks).sum();
-    assert!(
-        subset_blocks > 0,
-        "batched backends drafted through the draft vocabulary"
-    );
+    assert!(subset_blocks > 0, "batched backends drafted through the draft vocabulary");
 }
 
 /// The block half of `TestConcurrentBlocks` over its three heads: the full
@@ -628,16 +568,11 @@ fn batched_penalized_proposals_match_single_sessions() {
 /// full block lengths.
 #[test]
 fn batched_blocks_match_single_blocks_on_every_head() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     const SESSIONS: usize = 8;
     let mut serving = Serving::load(128);
     let model = &serving.draft;
-    assert!(
-        model.draft_prefix_rows > 0,
-        "the 27B head has a draft vocabulary"
-    );
+    assert!(model.draft_prefix_rows > 0, "the 27B head has a draft vocabulary");
     let width = serving.width();
     let taps = model.config.target_layer_ids.clone();
     let mut prompt = serving.target.weights().tokenizer.encode(
@@ -648,13 +583,8 @@ fn batched_blocks_match_single_blocks_on_every_head() {
     prompt.truncate(25);
     let features = {
         let mut session = serving.target.new_session().unwrap();
-        session
-            .set_hidden_capture(serving.target.config(), true, &taps)
-            .unwrap();
-        serving
-            .target
-            .forward_prompt(&mut session, &prompt, 0, false)
-            .unwrap();
+        session.set_hidden_capture(serving.target.config(), true, &taps).unwrap();
+        serving.target.forward_prompt(&mut session, &prompt, 0, false).unwrap();
         serving.target.prompt_hidden().unwrap().to_vec()
     };
     let model = &serving.draft;
@@ -684,9 +614,7 @@ fn batched_blocks_match_single_blocks_on_every_head() {
             let rare: Vec<i32> = (0..24)
                 .map(|slot| (model.draft_prefix_rows + 4096 * slot + 97 * index as u32) as i32)
                 .collect();
-            session
-                .append_draft_rows(s, model, specials, &rare)
-                .unwrap();
+            session.append_draft_rows(s, model, specials, &rare).unwrap();
             session
         })
         .collect();
@@ -705,13 +633,8 @@ fn batched_blocks_match_single_blocks_on_every_head() {
     for head in 0..3 {
         for full_block in [false, true] {
             let subset = |index: usize| head == 1 || (head == 2 && index.is_multiple_of(2));
-            let counts: [u32; SESSIONS] = std::array::from_fn(|index| {
-                if full_block {
-                    7
-                } else {
-                    1 + (index % 7) as u32
-                }
-            });
+            let counts: [u32; SESSIONS] =
+                std::array::from_fn(|index| if full_block { 7 } else { 1 + (index % 7) as u32 });
             let expected: Vec<Proposal> = (0..SESSIONS)
                 .map(|index| {
                     executor::forward_block(
@@ -730,9 +653,8 @@ fn batched_blocks_match_single_blocks_on_every_head() {
                 })
                 .collect();
             for batch_width in 2..=SESSIONS {
-                let order: Vec<usize> = (0..batch_width)
-                    .map(|row| (row + batch_width / 2) % SESSIONS)
-                    .collect();
+                let order: Vec<usize> =
+                    (0..batch_width).map(|row| (row + batch_width / 2) % SESSIONS).collect();
                 let mut slots: Vec<Option<&mut DraftSession>> =
                     sessions.iter_mut().map(Some).collect();
                 let mut requests: Vec<BlockRequest<'_>> = order

@@ -100,11 +100,7 @@ fn snapshots_round_trip_exactly() {
         },
     )
     .unwrap();
-    let mode = if model.has_mtp() {
-        SessionMode::Speculative
-    } else {
-        SessionMode::Autoregressive
-    };
+    let mode = if model.has_mtp() { SessionMode::Speculative } else { SessionMode::Autoregressive };
     let pattern = model.tokenize(
         "The quick brown fox jumps over the lazy dog. \
          Strix Halo executes this deterministic benchmark sequence. ",
@@ -130,11 +126,7 @@ fn snapshots_round_trip_exactly() {
         model.snapshot_bytes(&origin),
         "snapshot size differs from the estimate"
     );
-    println!(
-        "snapshot tokens={} bytes={} save_ms={save_ms:.1}",
-        prompt.len(),
-        at_prompt.len()
-    );
+    println!("snapshot tokens={} bytes={} save_ms={save_ms:.1}", prompt.len(), at_prompt.len());
     let expected = decode(&mut model, &mut origin, TOKENS, &config, 8);
     assert!(expected.stats.drafted > 0, "MTP did not draft");
 
@@ -144,16 +136,8 @@ fn snapshots_round_trip_exactly() {
     model.restore_snapshot(&mut restored, &at_prompt).unwrap();
     println!("restore_ms={:.1}", start.elapsed().as_secs_f64() * 1e3);
     assert_eq!(restored.tokens(), &prompt[..], "restored tokens differ");
-    assert_eq!(
-        restored.position() as usize,
-        prompt.len(),
-        "restored position"
-    );
-    assert_eq!(
-        bits(&prompt_logits),
-        bits(restored.logits()),
-        "restored logits differ"
-    );
+    assert_eq!(restored.position() as usize, prompt.len(), "restored position");
+    assert_eq!(bits(&prompt_logits), bits(restored.logits()), "restored logits differ");
     same(
         &expected,
         &decode(&mut model, &mut restored, TOKENS, &config, 8),
@@ -164,11 +148,7 @@ fn snapshots_round_trip_exactly() {
     let bytes = at_prompt.clone();
     let mut persisted = model.create_session(mode, CONTEXT).unwrap();
     model.restore_snapshot(&mut persisted, &bytes).unwrap();
-    same(
-        &expected,
-        &decode(&mut model, &mut persisted, TOKENS, &config, 8),
-        "persistent restore",
-    );
+    same(&expected, &decode(&mut model, &mut persisted, TOKENS, &config, 8), "persistent restore");
 
     // Restoring over a session that already decoded discards its state.
     model.restore_snapshot(&mut origin, &at_prompt).unwrap();
@@ -214,28 +194,19 @@ fn snapshots_round_trip_exactly() {
     model.sync(&mut pending, short).unwrap();
     let history: Vec<u32> = short.iter().map(|&t| t as u32).collect();
     let mut sampler = SamplerState::new(
-        SamplingConfig {
-            temperature: 2.0,
-            seed: 73,
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { temperature: 2.0, seed: 73, ..SamplingConfig::default() },
         &history,
     )
     .unwrap();
     let mut rejected = false;
     for _ in 0..32 {
-        let step = model
-            .decode_step(&mut pending, 2, &mut sampler, false, 1)
-            .unwrap();
+        let step = model.decode_step(&mut pending, 2, &mut sampler, false, 1).unwrap();
         if step.tokens.len() == 1 {
             rejected = true;
             break;
         }
     }
-    assert!(
-        rejected,
-        "snapshot test did not exercise a deferred residual"
-    );
+    assert!(rejected, "snapshot test did not exercise a deferred residual");
     let residual = model.save_snapshot(&pending).unwrap();
     let mut replay_sampler = sampler.clone();
     let residual_expected = decode_with(&mut model, &mut pending, 16, &mut sampler, 8);
@@ -258,19 +229,13 @@ fn snapshots_round_trip_exactly() {
     model.sync(&mut restored, &extended).unwrap();
     model.restore_snapshot(&mut origin, &at_prompt).unwrap();
     model.sync(&mut origin, &extended).unwrap();
-    assert_eq!(
-        bits(origin.logits()),
-        bits(restored.logits()),
-        "extension after restore differs"
-    );
+    assert_eq!(bits(origin.logits()), bits(restored.logits()), "extension after restore differs");
 
     // Cached state from older prefill arithmetic must be rebuilt.
     let mut incompatible = bytes.clone();
     incompatible[8..12].copy_from_slice(&(SNAPSHOT_PAYLOAD_VERSION - 1).to_le_bytes());
     assert!(
-        model
-            .restore_snapshot(&mut restored, &incompatible)
-            .is_err(),
+        model.restore_snapshot(&mut restored, &incompatible).is_err(),
         "incompatible snapshot version accepted"
     );
     assert_eq!(
@@ -280,9 +245,7 @@ fn snapshots_round_trip_exactly() {
     );
     // Rejections: a truncated payload, and a context too small to hold it.
     assert!(
-        model
-            .restore_snapshot(&mut restored, &bytes[..bytes.len() / 2])
-            .is_err(),
+        model.restore_snapshot(&mut restored, &bytes[..bytes.len() / 2]).is_err(),
         "truncated payload accepted"
     );
     assert_eq!(
@@ -291,9 +254,6 @@ fn snapshots_round_trip_exactly() {
         "rejected payload disturbed the session"
     );
     let mut small = model.create_session(mode, 2048).unwrap();
-    assert!(
-        model.restore_snapshot(&mut small, &at_prompt).is_err(),
-        "oversized snapshot accepted"
-    );
+    assert!(model.restore_snapshot(&mut small, &at_prompt).is_err(), "oversized snapshot accepted");
     println!("snapshot round trips exact=1");
 }

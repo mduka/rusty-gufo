@@ -100,16 +100,12 @@ fn add_seconds(total: &AtomicU64, ms: f64) {
 /// scheduler calls this when a request ends, whether or not its client reads
 /// the result; failed requests are not added.
 pub fn record_request_metrics(result: &GenerationResult) {
-    TOTAL_CACHED_PROMPT_TOKENS.fetch_add(
-        result.cached_prompt_tokens.min(result.prompt_tokens) as u64,
-        Ordering::Relaxed,
-    );
+    TOTAL_CACHED_PROMPT_TOKENS
+        .fetch_add(result.cached_prompt_tokens.min(result.prompt_tokens) as u64, Ordering::Relaxed);
     add_seconds(&TOTAL_PROMPT_SECONDS, result.prefill_ms);
     add_seconds(&TOTAL_GENERATION_SECONDS, result.decode_ms);
-    MAX_SEQUENCE_TOKENS.fetch_max(
-        (result.prompt_tokens + result.completion_tokens) as u64,
-        Ordering::Relaxed,
-    );
+    MAX_SEQUENCE_TOKENS
+        .fetch_max((result.prompt_tokens + result.completion_tokens) as u64, Ordering::Relaxed);
     TOTAL_DRAFT_ROUNDS.fetch_add(result.draft_rounds as u64, Ordering::Relaxed);
     TOTAL_DRAFT_TOKENS.fetch_add(result.draft_tokens as u64, Ordering::Relaxed);
     TOTAL_DRAFT_ACCEPTED_TOKENS.fetch_add(result.draft_accepted_tokens as u64, Ordering::Relaxed);
@@ -333,9 +329,7 @@ pub fn shared_state_metrics(shared: &crate::backend::SharedState) -> String {
             shared.preemptions,
         ),
     ] {
-        out.push_str(&format!(
-            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
-        ));
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"));
     }
     out
 }

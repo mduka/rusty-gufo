@@ -19,19 +19,9 @@ fn webp_decodes_like_libwebp() {
         let image = decode_image(&fixture(&format!("{name}.webp"))).unwrap();
         let expected = fixture(&format!("{name}.rgb"));
         assert_eq!((image.width, image.height), (40, 28), "{name}");
-        let differing = image
-            .pixels
-            .iter()
-            .zip(&expected)
-            .filter(|(a, b)| a != b)
-            .count();
-        let largest = image
-            .pixels
-            .iter()
-            .zip(&expected)
-            .map(|(&a, &b)| a.abs_diff(b))
-            .max()
-            .unwrap_or(0);
+        let differing = image.pixels.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        let largest =
+            image.pixels.iter().zip(&expected).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
         assert!(
             image.pixels == expected,
             "{name}: {differing} of {} samples differ from libwebp, by up to {largest}",

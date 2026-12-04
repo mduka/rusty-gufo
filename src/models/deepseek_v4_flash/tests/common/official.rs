@@ -21,11 +21,7 @@ const OFFICIAL_FIXTURE: &str = concat!(
 pub type Result<T> = std::result::Result<T, String>;
 
 pub fn require(condition: bool, message: impl Into<String>) -> Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(message.into())
-    }
+    if condition { Ok(()) } else { Err(message.into()) }
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -46,11 +42,7 @@ fn number(value: f64) -> String {
     let exponent: i32 = power.parse().unwrap_or(0);
     if !(-4..17).contains(&exponent) {
         let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
-        return format!(
-            "{mantissa}e{}{:02}",
-            if exponent < 0 { '-' } else { '+' },
-            exponent.abs()
-        );
+        return format!("{mantissa}e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs());
     }
     let decimals = (16 - exponent).max(0) as usize;
     let text = format!("{value:.decimals$}");
@@ -85,11 +77,7 @@ fn write_score(value: &Value, out: &mut String) -> Result<()> {
                 if i != 0 {
                     out.push(',');
                 }
-                out.push_str(
-                    &Value::String(key.clone())
-                        .dump()
-                        .map_err(|e| e.to_string())?,
-                );
+                out.push_str(&Value::String(key.clone()).dump().map_err(|e| e.to_string())?);
                 out.push(':');
                 write_score(item, out)?;
             }
@@ -133,10 +121,7 @@ pub fn first_max_and_logprob(logits: &[f32], target: i32) -> (usize, f64) {
     }
     let maximum = f64::from(logits[best]);
     let normalizer: f64 = logits.iter().map(|&v| (f64::from(v) - maximum).exp()).sum();
-    (
-        best,
-        f64::from(logits[target as usize]) - (maximum + normalizer.ln()),
-    )
+    (best, f64::from(logits[target as usize]) - (maximum + normalizer.ln()))
 }
 
 #[derive(Default)]
@@ -154,10 +139,7 @@ struct Totals {
 /// from comparing two routes through this decoder. Prints the summary and
 /// returns the report.
 pub fn score_official_continuations(engine: &mut Engine) -> Result<Value> {
-    require(
-        engine.dspark.is_none(),
-        "official scoring requires ordinary decoding",
-    )?;
+    require(engine.dspark.is_none(), "official scoring requires ordinary decoding")?;
     let bytes = std::fs::read(OFFICIAL_FIXTURE)
         .map_err(|e| format!("cannot open official continuation fixture: {e}"))?;
     let fixture = json::parse(&bytes).map_err(|e| e.to_string())?;
@@ -165,10 +147,7 @@ pub fn score_official_continuations(engine: &mut Engine) -> Result<Value> {
         fixture.member_str("schema", "") == "gufo.ds4-official-continuations.v1",
         "unexpected official fixture schema",
     )?;
-    let cases = fixture
-        .find("cases")
-        .ok_or("missing official fixture field: cases")?
-        .items();
+    let cases = fixture.find("cases").ok_or("missing official fixture field: cases")?.items();
     require(cases.len() == 105, "incomplete official fixture")?;
     let vocabulary = engine.vocab.len();
     let mut records = Vec::new();
@@ -176,14 +155,9 @@ pub fn score_official_continuations(engine: &mut Engine) -> Result<Value> {
     for item in cases {
         let id = item.member_str("id", "");
         let group = item.member_str("group", "");
-        require(
-            !id.is_empty() && !group.is_empty(),
-            "missing official case identity",
-        )?;
+        require(!id.is_empty() && !group.is_empty(), "missing official case identity")?;
         let mut prompt = Vec::new();
-        engine
-            .vocab
-            .encode_chat(b"", item.member_str("prompt", "").as_bytes(), &mut prompt);
+        engine.vocab.encode_chat(b"", item.member_str("prompt", "").as_bytes(), &mut prompt);
         let target = tokenize(engine, &item.member_str("continuation", ""));
         let official = item
             .find("token_bytes_hex")
@@ -199,24 +173,14 @@ pub fn score_official_continuations(engine: &mut Engine) -> Result<Value> {
                 format!("{id}: official token boundaries differ"),
             )?;
         }
-        let context: u32 = if group == "continuation-100" {
-            4096
-        } else {
-            16384
-        };
+        let context: u32 = if group == "continuation-100" { 4096 } else { 16384 };
         require(
             prompt.len() + target.len() + 1 < context as usize,
             format!("{id}: official case exceeds context"),
         )?;
-        let mut session = engine
-            .create_session(context, false)
-            .map_err(|e| e.to_string())?;
+        let mut session = engine.create_session(context, false).map_err(|e| e.to_string())?;
         session.sync(engine, &prompt).map_err(|e| e.to_string())?;
-        let mut result = Totals {
-            cases: 1,
-            tokens: target.len(),
-            ..Totals::default()
-        };
+        let mut result = Totals { cases: 1, tokens: target.len(), ..Totals::default() };
         let mut prefix_matches = true;
         let mut steps = Vec::new();
         for (index, &token) in target.iter().enumerate() {
@@ -232,10 +196,7 @@ pub fn score_official_continuations(engine: &mut Engine) -> Result<Value> {
             result.matches += usize::from(matches);
             prefix_matches &= matches;
             result.matching_prefix += usize::from(prefix_matches);
-            require(
-                logprob.is_finite(),
-                format!("{id}: invalid target log probability"),
-            )?;
+            require(logprob.is_finite(), format!("{id}: invalid target log probability"))?;
             result.nll -= logprob;
             steps.push(
                 Value::object()
@@ -320,14 +281,9 @@ pub fn check_official_continuations(engine: &mut Engine) -> Result<()> {
         .find("summary")
         .and_then(|s| s.find("continuation-100"))
         .ok_or("missing official score summary: continuation-100")?;
-    let nll = summary
-        .find("nll")
-        .map_or(f64::NAN, |v| v.as_double(f64::NAN));
+    let nll = summary.find("nll").map_or(f64::NAN, |v| v.as_double(f64::NAN));
     let first_matches = summary.member_size("first_matches", 0);
-    require(
-        nll <= MAX_NLL,
-        format!("official continuation NLL {nll} exceeds {MAX_NLL}"),
-    )?;
+    require(nll <= MAX_NLL, format!("official continuation NLL {nll} exceeds {MAX_NLL}"))?;
     require(
         first_matches >= MIN_FIRST_MATCHES,
         format!("official first-token matches {first_matches}/100 are below {MIN_FIRST_MATCHES}"),

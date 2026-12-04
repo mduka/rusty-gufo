@@ -54,11 +54,7 @@ pub struct ServerOptions {
 impl ServerOptions {
     /// The log threshold `--log-level` or `-v` selected; `Info` by default.
     pub fn resolved_log_level(&self) -> LogLevel {
-        if self.verbose {
-            LogLevel::Debug
-        } else {
-            self.log_level.unwrap_or(LogLevel::Info)
-        }
+        if self.verbose { LogLevel::Debug } else { self.log_level.unwrap_or(LogLevel::Info) }
     }
 }
 
@@ -270,9 +266,14 @@ fn add_server_options<'a>(
         log_level,
         arbiter,
     } = server;
-    parser
-        .add_option("-i", "--host", "IP", "Bind address", "Server", host)
-        .add_option("-p", "--port", "N", "Port to listen on", "Server", port);
+    parser.add_option("-i", "--host", "IP", "Bind address", "Server", host).add_option(
+        "-p",
+        "--port",
+        "N",
+        "Port to listen on",
+        "Server",
+        port,
+    );
     if include_sessions {
         parser.add_option(
             "-j",
@@ -364,10 +365,9 @@ fn add_served_model_names<'a>(parser: &mut ArgParser<'a>, names: &'a mut Vec<Str
 /// `SplitNameValue`: `NAME=VALUE` with both sides non-empty.
 fn split_name_value(spec: &str, flag: &str) -> Result<(String, String), String> {
     match spec.find('=') {
-        Some(separator) if separator > 0 && separator + 1 < spec.len() => Ok((
-            spec[..separator].to_owned(),
-            spec[separator + 1..].to_owned(),
-        )),
+        Some(separator) if separator > 0 && separator + 1 < spec.len() => {
+            Ok((spec[..separator].to_owned(), spec[separator + 1..].to_owned()))
+        }
         _ => Err(format!("{flag} expects NAME=VALUE")),
     }
 }
@@ -478,10 +478,8 @@ fn image_parser<'a>(
     loras: &'a mut ImageLoraOptions,
     server: &'a mut ServerOptions,
 ) -> ArgParser<'a> {
-    let mut parser = ArgParser::new(
-        "gufo serve image",
-        "Serve Qwen-Image-2.1 generation and editing.",
-    );
+    let mut parser =
+        ArgParser::new("gufo serve image", "Serve Qwen-Image-2.1 generation and editing.");
     parser.add_option(
         "-m",
         "--model",
@@ -516,10 +514,7 @@ fn image_parser<'a>(
                 let usage = || "--lora-default expects NAME:SCALE".to_owned();
                 let separator = value.rfind(':').filter(|&s| s > 0).ok_or_else(usage)?;
                 let scale = parse_float(&value[separator + 1..]).ok_or_else(usage)?;
-                defaults.push(ImageLora {
-                    name: value[..separator].to_owned(),
-                    scale,
-                });
+                defaults.push(ImageLora { name: value[..separator].to_owned(), scale });
                 Ok(())
             },
         );
@@ -537,14 +532,7 @@ fn embedding_parser<'a>(
         "gufo serve embedding",
         "Serve EmbeddingGemma 2 text, image and audio embeddings.",
     );
-    parser.add_option(
-        "-m",
-        "--model",
-        "DIR",
-        "EmbeddingGemma 2 model directory",
-        "Model",
-        model,
-    );
+    parser.add_option("-m", "--model", "DIR", "EmbeddingGemma 2 model directory", "Model", model);
     add_served_model_names(&mut parser, names);
     parser.add_option(
         "",
@@ -564,16 +552,8 @@ fn speech_parser<'a>(
     server: &'a mut ServerOptions,
 ) -> ArgParser<'a> {
     let mut parser = ArgParser::new(
-        if tts {
-            "gufo serve tts"
-        } else {
-            "gufo serve asr"
-        },
-        if tts {
-            "Serve Qwen3-TTS speech synthesis."
-        } else {
-            "Serve Qwen3-ASR transcription."
-        },
+        if tts { "gufo serve tts" } else { "gufo serve asr" },
+        if tts { "Serve Qwen3-TTS speech synthesis." } else { "Serve Qwen3-ASR transcription." },
     );
     add_speech_options(&mut parser, tts, options);
     add_server_options(&mut parser, server, false);
@@ -703,13 +683,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
         draft_tokens,
         ignored_draft_options: _,
         min_draft_tokens,
-        gemma4:
-            Gemma4Options {
-                draft_calibration,
-                draft_trace,
-                prefill_weights,
-                image_tokens: _,
-            },
+        gemma4: Gemma4Options { draft_calibration, draft_trace, prefill_weights, image_tokens: _ },
         image_tokens,
         prefill_chunk_tokens,
         prefill_chunk_supplied: _,
@@ -732,14 +706,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
         "Start the OpenAI/Anthropic-compatible text LLM HTTP server.",
     );
     parser
-        .add_option(
-            "-m",
-            "--model",
-            "PATH",
-            "Path to GGUF model file (required)",
-            "Model",
-            model,
-        )
+        .add_option("-m", "--model", "PATH", "Path to GGUF model file (required)", "Model", model)
         .add_option(
             "",
             "--mmproj",
@@ -1081,12 +1048,7 @@ pub fn serve_help(program_name: &str, subcommand: &str) -> String {
             let (mut model, mut names) = (PathBuf::new(), Vec::new());
             let mut default_prompt_name = String::new();
             rename(
-                embedding_parser(
-                    &mut model,
-                    &mut names,
-                    &mut default_prompt_name,
-                    &mut server,
-                ),
+                embedding_parser(&mut model, &mut names, &mut default_prompt_name, &mut server),
                 program_name,
                 "embedding",
             )
@@ -1094,11 +1056,7 @@ pub fn serve_help(program_name: &str, subcommand: &str) -> String {
         "tts" | "asr" => {
             let tts = subcommand == "tts";
             let mut options = SpeechOptions::new(tts);
-            rename(
-                speech_parser(tts, &mut options, &mut server),
-                program_name,
-                subcommand,
-            )
+            rename(speech_parser(tts, &mut options, &mut server), program_name, subcommand)
         }
         "llm" => {
             let mut cli = LlmCli::new();
@@ -1236,12 +1194,7 @@ fn valid_server_options(server: &ServerOptions, err: &mut dyn Write) -> bool {
 /// environment, printing help and usage errors as C++ does.
 pub fn parse_serve(args: &[String]) -> ServeParse {
     let env = |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-    parse_serve_with(
-        args,
-        &env,
-        &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
-    )
+    parse_serve_with(args, &env, &mut std::io::stdout().lock(), &mut std::io::stderr().lock())
 }
 
 /// [`parse_serve`] over an injected environment and output streams.
@@ -1289,11 +1242,8 @@ pub fn parse_serve_with(
                 subcommand = arg.to_owned();
                 sub_args.remove(i);
             } else if matches!(arg, "--help" | "-h" | "help") {
-                let topic = if arg == "help" && i + 1 < args.len() {
-                    args[i + 1].as_str()
-                } else {
-                    ""
-                };
+                let topic =
+                    if arg == "help" && i + 1 < args.len() { args[i + 1].as_str() } else { "" };
                 if !topic.is_empty() && !MODALITIES.contains(&topic) {
                     let _ = writeln!(err, "Error: unknown serve command '{topic}'");
                     return ServeParse::Exit(2);
@@ -1344,25 +1294,14 @@ pub fn parse_serve_with(
                 let _ = writeln!(err, "Error: {}", error.message());
                 return ServeParse::Exit(2);
             }
-            run(
-                server,
-                Modality::Image {
-                    model,
-                    served_model_names: names,
-                    loras,
-                },
-            )
+            run(server, Modality::Image { model, served_model_names: names, loras })
         }
         "embedding" => {
             let (mut model, mut names) = (PathBuf::new(), Vec::new());
             let mut default_prompt_name = String::new();
             let (parsed, help_requested) = {
-                let mut parser = embedding_parser(
-                    &mut model,
-                    &mut names,
-                    &mut default_prompt_name,
-                    &mut server,
-                );
+                let mut parser =
+                    embedding_parser(&mut model, &mut names, &mut default_prompt_name, &mut server);
                 (parser.parse(&sub_args), parser.is_help_requested())
             };
             if let Err(message) = parsed {
@@ -1382,11 +1321,7 @@ pub fn parse_serve_with(
             }
             run(
                 server,
-                Modality::Embedding {
-                    model,
-                    served_model_names: names,
-                    default_prompt_name,
-                },
+                Modality::Embedding { model, served_model_names: names, default_prompt_name },
             )
         }
         "tts" | "asr" => {
@@ -1408,10 +1343,7 @@ pub fn parse_serve_with(
                 return ServeParse::Exit(2);
             }
             if options.model.as_os_str().is_empty() {
-                let _ = writeln!(
-                    err,
-                    "Error: --model <DIR> is required for {subcommand} server"
-                );
+                let _ = writeln!(err, "Error: --model <DIR> is required for {subcommand} server");
                 return ServeParse::Exit(2);
             }
             let minimum = if tts { 1 } else { 32 };
@@ -1419,14 +1351,7 @@ pub fn parse_serve_with(
                 let _ = writeln!(err, "Error: --context must be at least {minimum}");
                 return ServeParse::Exit(2);
             }
-            run(
-                server,
-                if tts {
-                    Modality::Tts(options)
-                } else {
-                    Modality::Asr(options)
-                },
-            )
+            run(server, if tts { Modality::Tts(options) } else { Modality::Asr(options) })
         }
         _ => {
             let mut cli = LlmCli::new();
@@ -1631,10 +1556,7 @@ pub fn build_voice_presets(
         }
         let wav_path = Path::new(wav);
         let Ok(mut file) = std::fs::File::open(wav_path) else {
-            return Err(format!(
-                "cannot open voice reference {}",
-                wav_path.display()
-            ));
+            return Err(format!("cannot open voice reference {}", wav_path.display()));
         };
         let mut bytes = Vec::new();
         let _ = file.read_to_end(&mut bytes);
@@ -1653,26 +1575,14 @@ pub fn build_voice_presets(
                 reference_audio,
                 speaker_embedding_only: reference_text.is_empty(),
                 reference_text,
-                language: options
-                    .voice_lang_specs
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_default(),
+                language: options.voice_lang_specs.get(name).cloned().unwrap_or_default(),
             },
         );
     }
-    if let Some(name) = options
-        .voice_text_specs
-        .keys()
-        .find(|name| !presets.contains_key(*name))
-    {
+    if let Some(name) = options.voice_text_specs.keys().find(|name| !presets.contains_key(*name)) {
         return Err(format!("--voice-text names unknown voice '{name}'"));
     }
-    if let Some(name) = options
-        .voice_lang_specs
-        .keys()
-        .find(|name| !presets.contains_key(*name))
-    {
+    if let Some(name) = options.voice_lang_specs.keys().find(|name| !presets.contains_key(*name)) {
         return Err(format!("--voice-lang names unknown voice '{name}'"));
     }
     Ok(presets)
@@ -1688,14 +1598,10 @@ mod tests {
 
     /// Runs the parser with `env` and returns (result, stdout, stderr).
     fn parse(args: &[&str], env: &[(&str, &str)]) -> (ServeParse, String, String) {
-        let env: Vec<(String, String)> = env
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
+        let env: Vec<(String, String)> =
+            env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         let lookup = move |name: &str| {
-            env.iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.clone())
+            env.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let result = parse_serve_with(&strings(args), &lookup, &mut out, &mut err);
@@ -1707,9 +1613,8 @@ mod tests {
     }
 
     fn fixture(name: &str) -> String {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/serve_help")
-            .join(name);
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/serve_help").join(name);
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     }
 
@@ -1745,11 +1650,7 @@ mod tests {
             let text = |key: &str| case[key].as_str().unwrap_or_default().to_owned();
             let args: Vec<String> = case["args"]
                 .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default();
             let env: Vec<(String, String)> = case["env"]
                 .as_object()
@@ -1764,10 +1665,7 @@ mod tests {
                 env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let (result, out, err) = parse(&args, &env);
             let exit = case["exit"].as_u64().unwrap_or(99) as u8;
-            let expected_out = case["stdout_help"]
-                .as_str()
-                .map(fixture)
-                .unwrap_or_default();
+            let expected_out = case["stdout_help"].as_str().map(fixture).unwrap_or_default();
             assert_eq!(result, ServeParse::Exit(exit), "{args:?} {env:?}");
             assert_eq!(out, expected_out, "{args:?} {env:?}");
             assert_eq!(err, text("stderr"), "{args:?} {env:?}");
@@ -1781,11 +1679,8 @@ mod tests {
     #[test]
     fn per_client_queue_cap_defaults_to_the_queue() {
         let caps = |extra: &[&str]| {
-            let args: Vec<&str> = ["llm", "--model", "missing.gguf"]
-                .iter()
-                .chain(extra)
-                .copied()
-                .collect();
+            let args: Vec<&str> =
+                ["llm", "--model", "missing.gguf"].iter().chain(extra).copied().collect();
             let Modality::Llm(options) = run_request(&args, &[]).modality else {
                 panic!("llm");
             };
@@ -1797,28 +1692,19 @@ mod tests {
         assert_eq!(caps(&[]), (16, 16));
         assert_eq!(caps(&["--max-pending", "2"]), (2, 2));
         assert_eq!(caps(&["--max-pending", "1"]), (1, 1));
-        assert_eq!(
-            caps(&["--max-pending", "2", "--max-pending-per-client", "2"]),
-            (2, 2)
-        );
+        assert_eq!(caps(&["--max-pending", "2", "--max-pending-per-client", "2"]), (2, 2));
         assert_eq!(caps(&["--max-pending-per-client", "16"]), (16, 16));
         assert_eq!(caps(&["--max-pending-per-client", "3"]), (16, 3));
         assert_eq!(caps(&["--max-pending", "0"]), (0, 0));
         assert_eq!(caps(&["--max-pending-per-client", "0"]), (16, 0));
-        assert_eq!(
-            caps(&["--max-pending", "0", "--max-pending-per-client", "0"]),
-            (0, 0)
-        );
+        assert_eq!(caps(&["--max-pending", "0", "--max-pending-per-client", "0"]), (0, 0));
         for extra in [
             &["--max-pending", "2", "--max-pending-per-client", "3"][..],
             &["--max-pending-per-client", "17"],
             &["--max-pending", "0", "--max-pending-per-client", "1"],
         ] {
-            let args: Vec<&str> = ["llm", "--model", "missing.gguf"]
-                .iter()
-                .chain(extra)
-                .copied()
-                .collect();
+            let args: Vec<&str> =
+                ["llm", "--model", "missing.gguf"].iter().chain(extra).copied().collect();
             let (result, _, err) = parse(&args, &[]);
             assert!(
                 matches!(result, ServeParse::Exit(2))
@@ -1872,10 +1758,7 @@ mod tests {
             fails(both, "cannot combine with --log-level");
         }
         for bad in ["trace", "Debug", "", "info,debug"] {
-            fails(
-                &["--log-level", bad],
-                "--log-level must be error, warn, info or debug",
-            );
+            fails(&["--log-level", bad], "--log-level must be error, warn, info or debug");
         }
         for quiet in ["warn", "error"] {
             fails(
@@ -1884,12 +1767,8 @@ mod tests {
             );
         }
         for chatty in [&["--log-level=info"][..], &["--log-level=debug"], &["-v"]] {
-            let args: Vec<&str> = load
-                .iter()
-                .chain(&["--log-progress"])
-                .chain(chatty)
-                .copied()
-                .collect();
+            let args: Vec<&str> =
+                load.iter().chain(&["--log-progress"]).chain(chatty).copied().collect();
             let _ = run_request(&args, &[]);
         }
         for topic in ["", "llm", "tts", "asr", "image", "embedding"] {
@@ -1908,11 +1787,8 @@ mod tests {
     #[test]
     fn sse_ping_interval_option() {
         let interval = |extra: &[&str]| {
-            let args: Vec<&str> = ["llm", "--model", "m.gguf"]
-                .iter()
-                .chain(extra)
-                .copied()
-                .collect();
+            let args: Vec<&str> =
+                ["llm", "--model", "m.gguf"].iter().chain(extra).copied().collect();
             run_request(&args, &[]).server.sse_ping_interval
         };
         assert_eq!(interval(&[]), 15);
@@ -1931,11 +1807,8 @@ mod tests {
     #[test]
     fn api_compat_option() {
         let compat = |extra: &[&str]| {
-            let args: Vec<&str> = ["llm", "--model", "m.gguf"]
-                .iter()
-                .chain(extra)
-                .copied()
-                .collect();
+            let args: Vec<&str> =
+                ["llm", "--model", "m.gguf"].iter().chain(extra).copied().collect();
             let Modality::Llm(options) = run_request(&args, &[]).modality else {
                 panic!("llm");
             };
@@ -1957,11 +1830,8 @@ mod tests {
     #[test]
     fn responses_reasoning_target_option() {
         let target = |extra: &[&str]| {
-            let args: Vec<&str> = ["llm", "--model", "m.gguf"]
-                .iter()
-                .chain(extra)
-                .copied()
-                .collect();
+            let args: Vec<&str> =
+                ["llm", "--model", "m.gguf"].iter().chain(extra).copied().collect();
             let Modality::Llm(options) = run_request(&args, &[]).modality else {
                 panic!("llm");
             };
@@ -1977,16 +1847,8 @@ mod tests {
         }
         // One target only: no lists, no aliases.
         for value in ["summary,reasoning-text", "reasoning_text", "none"] {
-            let (result, _, err) = parse(
-                &[
-                    "llm",
-                    "--model",
-                    "m.gguf",
-                    "--responses-reasoning-target",
-                    value,
-                ],
-                &[],
-            );
+            let (result, _, err) =
+                parse(&["llm", "--model", "m.gguf", "--responses-reasoning-target", value], &[]);
             assert!(
                 matches!(result, ServeParse::Exit(2))
                     && err.contains(
@@ -2085,17 +1947,11 @@ mod tests {
         // The deprecated draft options are ignored: the model's defaults
         // apply.
         assert_eq!((options.max_draft_tokens, options.min_draft_tokens), (7, 1));
-        assert_eq!(
-            options.ignored_draft_options,
-            ["--draft-tokens", "--draft-policy"]
-        );
+        assert_eq!(options.ignored_draft_options, ["--draft-tokens", "--draft-policy"]);
         assert!(options.prefill_chunk_supplied);
         assert_eq!(options.scheduler.max_pending_requests, 8);
         assert_eq!(options.scheduler.max_pending_requests_per_client, 2);
-        assert_eq!(
-            options.scheduler.request_timeout,
-            Duration::from_millis(1500)
-        );
+        assert_eq!(options.scheduler.request_timeout, Duration::from_millis(1500));
         assert_eq!(options.cache_disk_directory, PathBuf::from("cache"));
         assert_eq!(options.cache_disk_bytes, 8 << 30);
         assert_eq!(options.cache_disk_staging_bytes, 0, "no staging option");
@@ -2139,10 +1995,7 @@ mod tests {
             &["--dflash-model", "d.gguf", "-m", "m.gguf"],
             &[("GUFO_PORT", "7"), ("GUFO_HOST", "1.2.3.4")],
         );
-        assert_eq!(
-            (request.server.host.as_str(), request.server.port),
-            ("1.2.3.4", 7)
-        );
+        assert_eq!((request.server.host.as_str(), request.server.port), ("1.2.3.4", 7));
         let Modality::Llm(options) = request.modality else {
             panic!("llm");
         };
@@ -2197,20 +2050,15 @@ mod tests {
             }
         );
         assert_eq!(options.gemma4.first_given(), Some("--draft-calibration"));
-        let Modality::Llm(options) = run_request(
-            &["llm", "-m", "m.gguf", "-d", "3", "--min-draft-tokens", "2"],
-            &[],
-        )
-        .modality
+        let Modality::Llm(options) =
+            run_request(&["llm", "-m", "m.gguf", "-d", "3", "--min-draft-tokens", "2"], &[])
+                .modality
         else {
             panic!("llm");
         };
         assert!(!options.draft_tokens_supplied);
         assert_eq!((options.max_draft_tokens, options.min_draft_tokens), (7, 1));
-        assert_eq!(
-            options.ignored_draft_options,
-            ["--draft-tokens", "--min-draft-tokens"]
-        );
+        assert_eq!(options.ignored_draft_options, ["--draft-tokens", "--min-draft-tokens"]);
         assert_eq!(options.gemma4, Gemma4Options::default());
         assert_eq!(options.gemma4.first_given(), None);
         // An explicit budget is kept for the runner to check, zero included.
@@ -2221,32 +2069,15 @@ mod tests {
         };
         assert_eq!(options.gemma4.image_tokens, Some(0));
         for (extra, message) in [
-            (
-                &["--speculative", "mtp", "--draft-policy", "adaptive"][..],
-                "",
-            ),
+            (&["--speculative", "mtp", "--draft-policy", "adaptive"][..], ""),
             (&["--draft-policy", "calibrated"], ""),
             (
                 &["--speculative", "dflash2", "--min-draft-tokens", "2"],
                 "DFlash2 requires --dflash-model",
             ),
-            (
-                &[
-                    "--speculative",
-                    "dflash2",
-                    "--dflash-model",
-                    "d",
-                    "--draft-policy",
-                    "fixed",
-                ],
-                "",
-            ),
+            (&["--speculative", "dflash2", "--dflash-model", "d", "--draft-policy", "fixed"], ""),
         ] {
-            let args: Vec<&str> = ["llm", "-m", "m.gguf"]
-                .iter()
-                .chain(extra)
-                .copied()
-                .collect();
+            let args: Vec<&str> = ["llm", "-m", "m.gguf"].iter().chain(extra).copied().collect();
             let (result, _, err) = parse(&args, &[]);
             if message.is_empty() {
                 assert!(matches!(result, ServeParse::Run(_)), "{extra:?}: {err}");
@@ -2267,16 +2098,9 @@ mod tests {
             };
             (options.max_context, options.max_tokens)
         };
-        assert_eq!(
-            limits(&["llm", "-m", "m"]),
-            (0, 0),
-            "native context, until EOS"
-        );
+        assert_eq!(limits(&["llm", "-m", "m"]), (0, 0), "native context, until EOS");
         assert_eq!(limits(&["llm", "-m", "m", "-n", "-1"]), (0, 0));
-        assert_eq!(
-            limits(&["llm", "-m", "m", "-c", "4096", "-n", "7"]),
-            (4096, 7)
-        );
+        assert_eq!(limits(&["llm", "-m", "m", "-c", "4096", "-n", "7"]), (4096, 7));
     }
 
     #[test]
@@ -2291,10 +2115,8 @@ mod tests {
                 default_prompt_name: String::new(),
             }
         );
-        let request = run_request(
-            &["embedding", "-m", "eg2", "--default-prompt-name", "query"],
-            &[],
-        );
+        let request =
+            run_request(&["embedding", "-m", "eg2", "--default-prompt-name", "query"], &[]);
         assert!(matches!(
             request.modality,
             Modality::Embedding { default_prompt_name, .. } if default_prompt_name == "query"
@@ -2316,18 +2138,9 @@ mod tests {
                 if served_model_names == ["vectors", "text-embedding-3-small"]
         ));
         for (args, message) in [
-            (
-                &["embedding"][..],
-                "Error: --model <DIR> is required for embedding server\n",
-            ),
-            (
-                &["embedding", "-m", "x", "-j", "2"],
-                "Error: Unknown option: -j\n",
-            ),
-            (
-                &["embedding", "-m", "x", "--context", "8"],
-                "Error: Unknown option: --context\n",
-            ),
+            (&["embedding"][..], "Error: --model <DIR> is required for embedding server\n"),
+            (&["embedding", "-m", "x", "-j", "2"], "Error: Unknown option: -j\n"),
+            (&["embedding", "-m", "x", "--context", "8"], "Error: Unknown option: --context\n"),
         ] {
             let (parsed, _, err) = parse(args, &[]);
             assert_eq!(parsed, ServeParse::Exit(2), "{args:?}");
@@ -2368,10 +2181,7 @@ mod tests {
                 ("ink".to_owned(), PathBuf::from("/y/ink.safetensors")),
             ]
         );
-        let lora = |name: &str, scale| ImageLora {
-            name: name.into(),
-            scale,
-        };
+        let lora = |name: &str, scale| ImageLora { name: name.into(), scale };
         assert_eq!(loras.defaults, [lora("style", 0.8), lora("ink", -0.1)]);
         let help = serve_help("gufo", "image");
         assert!(help.contains("--lora <NAME=PATH>"));
@@ -2381,10 +2191,7 @@ mod tests {
             assert_eq!(parsed, ServeParse::Exit(2), "{args:?}");
             assert!(err.contains(message), "{args:?}: {err}");
         };
-        usage(
-            &["image", "--model", "x", "--lora", "bad"],
-            "--lora expects NAME=VALUE",
-        );
+        usage(&["image", "--model", "x", "--lora", "bad"], "--lora expects NAME=VALUE");
         for spec in ["x", "x:", ":1", "x:1y", "x:+1", "x:1e40"] {
             usage(
                 &["image", "--model", "x", "--lora-default", spec],
@@ -2396,27 +2203,11 @@ mod tests {
             "must be 1-64 of [A-Za-z0-9._-]",
         );
         usage(
-            &[
-                "image",
-                "--model",
-                "/missing",
-                "--lora",
-                "a=/x",
-                "--lora-default",
-                "b:1",
-            ],
+            &["image", "--model", "/missing", "--lora", "a=/x", "--lora-default", "b:1"],
             "--lora-default names unknown adapter",
         );
         usage(
-            &[
-                "image",
-                "--model",
-                "/missing",
-                "--lora",
-                "a=/x",
-                "--lora-default",
-                "a:inf",
-            ],
+            &["image", "--model", "/missing", "--lora", "a=/x", "--lora-default", "a:inf"],
             "LoRA scale must be finite and at most 10 in magnitude",
         );
         usage(&["tts", "--lora", "a=b"], "Unknown option");
@@ -2442,24 +2233,11 @@ mod tests {
         ] {
             assert_eq!(run_request(args, &[]).server.max_request_body_bytes, 1000);
         }
-        assert_eq!(
-            run_request(&["tts", "-m", "x"], &[])
-                .server
-                .max_request_body_bytes,
-            8 << 20
-        );
+        assert_eq!(run_request(&["tts", "-m", "x"], &[]).server.max_request_body_bytes, 8 << 20);
         // Every modality takes aliases after the primary ID, each once.
         for modality in ["image", "tts", "asr", "embedding"] {
             let (parsed, _, err) = parse(
-                &[
-                    modality,
-                    "-m",
-                    "x",
-                    "--served-model-name",
-                    "a",
-                    "--served-model-name",
-                    "a",
-                ],
+                &[modality, "-m", "x", "--served-model-name", "a", "--served-model-name", "a"],
                 &[],
             );
             assert_eq!(parsed, ServeParse::Exit(2), "{modality}");
@@ -2543,9 +2321,7 @@ mod tests {
         let mut options = SpeechOptions::new(true);
         let spec = |name: &str, path: &Path| (name.to_owned(), path.display().to_string());
         options.voice_specs = vec![spec("a", &a), spec("b", &b), spec("c", &c)];
-        options
-            .voice_text_specs
-            .insert("b".into(), transcript.display().to_string());
+        options.voice_text_specs.insert("b".into(), transcript.display().to_string());
         options.voice_lang_specs.insert("c".into(), "german".into());
         let presets = build_voice_presets(&options).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(presets["a"].reference_text, "sidecar text");
@@ -2556,18 +2332,13 @@ mod tests {
         assert_eq!(presets["c"].language, "german");
         assert_eq!(presets["a"].reference_audio.sample_rate, 16000);
 
-        options
-            .voice_text_specs
-            .insert("b".into(), "inline words".into());
+        options.voice_text_specs.insert("b".into(), "inline words".into());
         let presets = build_voice_presets(&options).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(presets["b"].reference_text, "inline words");
 
         let mut duplicate = options.clone();
         duplicate.voice_specs.push(spec("a", &a));
-        assert_eq!(
-            build_voice_presets(&duplicate),
-            Err("duplicate --voice name 'a'".into())
-        );
+        assert_eq!(build_voice_presets(&duplicate), Err("duplicate --voice name 'a'".into()));
         let mut missing = options.clone();
         let absent = dir.join("absent.wav");
         missing.voice_specs = vec![spec("z", &absent)];
@@ -2582,10 +2353,7 @@ mod tests {
         missing.voice_specs = vec![spec("z", &bad)];
         assert_eq!(
             build_voice_presets(&missing),
-            Err(format!(
-                "{}: reference audio must be a RIFF WAV",
-                bad.display()
-            ))
+            Err(format!("{}: reference audio must be a RIFF WAV", bad.display()))
         );
         let mut unknown = options.clone();
         unknown.voice_text_specs.insert("q".into(), "x".into());
@@ -2614,10 +2382,7 @@ mod tests {
         );
         assert_eq!(
             resolve_reasoning_defaults("off", "auto", "auto"),
-            Ok(ReasoningOptions {
-                enabled: Some(false),
-                ..ReasoningOptions::default()
-            })
+            Ok(ReasoningOptions { enabled: Some(false), ..ReasoningOptions::default() })
         );
     }
 }

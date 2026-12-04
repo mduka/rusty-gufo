@@ -33,11 +33,7 @@ impl DecodedLogprobs {
     pub fn storage_bytes(&self) -> usize {
         size_of::<Self>()
             + self.entries.capacity() * size_of::<DecodedLogprob>()
-            + self
-                .entries
-                .iter()
-                .map(|entry| entry.token.capacity())
-                .sum::<usize>()
+            + self.entries.iter().map(|entry| entry.token.capacity()).sum::<usize>()
     }
 }
 
@@ -51,10 +47,7 @@ pub struct TokenPiece<'a> {
 
 impl<'a> TokenPiece<'a> {
     pub fn new(text: &'a [u8]) -> Self {
-        Self {
-            text,
-            logprobs: None,
-        }
+        Self { text, logprobs: None }
     }
 
     pub fn with_logprobs(text: &'a [u8], logprobs: Option<&'a DecodedLogprobs>) -> Self {
@@ -177,11 +170,7 @@ impl LogprobDecoder {
 
 /// One entry's `token`, `logprob` and UTF-8 `bytes` (`LogprobJson`).
 pub fn logprob_json(value: &DecodedLogprob) -> Value {
-    let bytes: Vec<Value> = value
-        .token
-        .bytes()
-        .map(|byte| Value::from(u32::from(byte)))
-        .collect();
+    let bytes: Vec<Value> = value.token.bytes().map(|byte| Value::from(u32::from(byte))).collect();
     Value::object()
         .with("token", value.token.as_str())
         .with("logprob", value.logprob.max(MIN_LOGPROB))
@@ -219,9 +208,7 @@ pub fn completion_logprobs(tokens: &[DecodedLogprobs], mut offset: usize) -> Val
     for token in tokens {
         let selected = &token.entries[0];
         result.member_mut("tokens").push(selected.token.as_str());
-        result
-            .member_mut("token_logprobs")
-            .push(selected.logprob.max(MIN_LOGPROB));
+        result.member_mut("token_logprobs").push(selected.logprob.max(MIN_LOGPROB));
         result.member_mut("text_offset").push(offset);
         offset += unicode_length(selected.token.as_bytes());
         let mut top = Value::object();
@@ -353,20 +340,10 @@ impl ResponsesLogprobs {
             });
         }
         self.input_bytes += piece.text.len();
-        let Self {
-            decoder,
-            tokens,
-            consumed_bytes,
-            decoded_bytes,
-            mapped,
-            ..
-        } = self;
+        let Self { decoder, tokens, consumed_bytes, decoded_bytes, mapped, .. } = self;
         decoder.push_observed(piece.text, last, |input, output| {
             let end = *consumed_bytes + input;
-            for token in tokens[*mapped..]
-                .iter_mut()
-                .take_while(|token| token.input_begin < end)
-            {
+            for token in tokens[*mapped..].iter_mut().take_while(|token| token.input_begin < end) {
                 if !token.mapped {
                     token.begin = *decoded_bytes;
                 }
@@ -401,9 +378,8 @@ impl ResponsesLogprobs {
                     continue;
                 }
                 let entries = chat_logprobs(std::slice::from_ref(&token.values), self.count);
-                if let Some(entry) = entries
-                    .find("content")
-                    .and_then(|content| content.items().first())
+                if let Some(entry) =
+                    entries.find("content").and_then(|content| content.items().first())
                 {
                     result.push(entry.clone());
                 }

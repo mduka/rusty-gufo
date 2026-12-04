@@ -172,15 +172,9 @@ pub fn component_cache_json(value: &ComponentCacheMetrics) -> Value {
         .with("idle_bytes", value.spill.idle_bytes)
         .with("foreground_bytes", value.spill.foreground_bytes)
         .with("idle_copy_ms", value.spill.idle_copy_ns as f64 / 1e6)
-        .with(
-            "foreground_copy_ms",
-            value.spill.foreground_copy_ns as f64 / 1e6,
-        )
+        .with("foreground_copy_ms", value.spill.foreground_copy_ns as f64 / 1e6)
         .with("stream_wait_ms", value.spill.stream_wait_ns as f64 / 1e6)
-        .with(
-            "residual_wait_ms",
-            value.spill.residual_wait_ns as f64 / 1e6,
-        )
+        .with("residual_wait_ms", value.spill.residual_wait_ns as f64 / 1e6)
         .with("reassignments", value.spill.reassignments)
         .with("idle_failures", value.spill.idle_failures);
     result.set("global_spill", spill);
@@ -190,14 +184,8 @@ pub fn component_cache_json(value: &ComponentCacheMetrics) -> Value {
     result.set("global_ram_bytes", ledger.ram_bytes);
     result.set("global_peak_ledger_bytes", ledger.peak_total_bytes);
     result.set("global_peak_ram_bytes", ledger.peak_ram_bytes);
-    result.set(
-        "global_persistence_pinned_bytes",
-        ledger.persistence_pinned_bytes,
-    );
-    result.set(
-        "global_peak_persistence_pinned_bytes",
-        ledger.peak_persistence_pinned_bytes,
-    );
+    result.set("global_persistence_pinned_bytes", ledger.persistence_pinned_bytes);
+    result.set("global_peak_persistence_pinned_bytes", ledger.peak_persistence_pinned_bytes);
     const NAMES: [&str; 7] = [
         "backing_free",
         "backing_assigned",
@@ -260,11 +248,7 @@ impl ComponentSnapshot {
         self.checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.id().0)
-            .or_else(|| {
-                self.durable
-                    .as_ref()
-                    .map(|durable| durable.manifest.checkpoint.0)
-            })
+            .or_else(|| self.durable.as_ref().map(|durable| durable.manifest.checkpoint.0))
     }
 }
 
@@ -291,20 +275,13 @@ fn inputs<C: PromptContext + ?Sized>(count: usize, context: Option<&C>) -> Resul
             identity: prefix.identity.clone(),
         })
         .collect();
-    Ok(CacheInput::new(
-        count as Rows,
-        context.cache_identity().to_vec(),
-        prefixes,
-    )?)
+    Ok(CacheInput::new(count as Rows, context.cache_identity().to_vec(), prefixes)?)
 }
 
 /// The input identity of the first `boundary` tokens (`At`); boundaries past
 /// the prompt keep its complete identity.
 fn at(input: &CacheInput, boundary: usize) -> gufo_cache::Identity {
-    input
-        .at((boundary as Rows).min(input.token_count()))
-        .map(<[u8]>::to_vec)
-        .unwrap_or_default()
+    input.at((boundary as Rows).min(input.token_count())).map(<[u8]>::to_vec).unwrap_or_default()
 }
 
 fn payload_bytes(manifest: &DiskManifest) -> usize {
@@ -433,23 +410,14 @@ fn spaced(purpose: CheckpointPurpose) -> bool {
 /// Generated, learned and grid checkpoints do not consume the disk spacing
 /// allowance of the prompt boundaries (`SpacedCheckpoint`).
 fn spaced_checkpoint(candidate: &PrefixCandidate) -> bool {
-    candidate
-        .checkpoint
-        .as_ref()
-        .is_none_or(|c| spaced(c.purpose()))
-        && candidate
-            .durable
-            .as_ref()
-            .is_none_or(|d| spaced(d.manifest().purpose))
+    candidate.checkpoint.as_ref().is_none_or(|c| spaced(c.purpose()))
+        && candidate.durable.as_ref().is_none_or(|d| spaced(d.manifest().purpose))
 }
 
 /// Generated and learned captures never set the spacing of a later prompt
 /// capture.
 fn spacing_source(purpose: CheckpointPurpose) -> bool {
-    !matches!(
-        purpose,
-        CheckpointPurpose::Generated | CheckpointPurpose::Learned
-    )
+    !matches!(purpose, CheckpointPurpose::Generated | CheckpointPurpose::Learned)
 }
 
 fn same_branch(a: &Option<Arc<u8>>, b: &Option<Arc<u8>>) -> bool {
@@ -462,9 +430,7 @@ fn same_branch(a: &Option<Arc<u8>>, b: &Option<Arc<u8>>) -> bool {
 
 fn check(mut completion: Completion) -> CacheResult<()> {
     if completion.wait() != TransferResult::Succeeded {
-        return Err(gufo_cache::Error::Runtime(
-            "component cache transfer failed".into(),
-        ));
+        return Err(gufo_cache::Error::Runtime("component cache transfer failed".into()));
     }
     Ok(())
 }
@@ -480,14 +446,9 @@ struct TransferBatch {
 impl TransferBatch {
     fn new(capacity: usize) -> CacheResult<Self> {
         if capacity == 0 || capacity > 16 {
-            return Err(gufo_cache::Error::InvalidArgument(
-                "invalid cache transfer batch size",
-            ));
+            return Err(gufo_cache::Error::InvalidArgument("invalid cache transfer batch size"));
         }
-        Ok(Self {
-            jobs: Vec::with_capacity(capacity),
-            capacity,
-        })
+        Ok(Self { jobs: Vec::with_capacity(capacity), capacity })
     }
 
     /// `acquire` returns `None` while the shared pool is exhausted: this
@@ -506,9 +467,8 @@ impl TransferBatch {
             self.finish()?;
             stream = acquire();
         }
-        let mut stream = stream.ok_or(gufo_cache::Error::Runtime(
-            "component cache transfer pool exhausted".into(),
-        ))?;
+        let mut stream = stream
+            .ok_or(gufo_cache::Error::Runtime("component cache transfer pool exhausted".into()))?;
         let completion = submit(stream.as_mut())?;
         self.jobs.push((completion, stream));
         Ok(())
@@ -553,11 +513,7 @@ fn host_reserve_message(sessions: usize, requested: usize, available: usize) -> 
         "{sessions} {} {} MiB for the RAM cache above the {} MiB host reserve{}. Use fewer \
          --sessions, a smaller --context, or --cache-ram-bytes off to serve without RAM \
          checkpoints",
-        if sessions == 1 {
-            "session leaves"
-        } else {
-            "sessions leave"
-        },
+        if sessions == 1 { "session leaves" } else { "sessions leave" },
         available / MIB,
         HOST_SNAPSHOT_HEADROOM_BYTES / MIB as u64,
         if requested == 0 {
@@ -639,11 +595,8 @@ impl Entry {
                 return false;
             }
             writes.tokens = writes.tokens.max(write.tokens);
-            writes.since = Some(
-                writes
-                    .since
-                    .map_or(write.captured, |since| since.min(write.captured)),
-            );
+            writes.since =
+                Some(writes.since.map_or(write.captured, |since| since.min(write.captured)));
             true
         });
         writes
@@ -852,11 +805,7 @@ impl<R: TextModelRunner> Shared<R> {
     }
 
     fn alignment(&self) -> usize {
-        self.runner
-            .descriptor()
-            .capabilities
-            .prefill_alignment
-            .max(1)
+        self.runner.descriptor().capabilities.prefill_alignment.max(1)
     }
 
     fn query<'a>(&self, tokens: &'a [Token], input: gufo_cache::Identity) -> PrefixQuery<'a> {
@@ -915,9 +864,8 @@ impl<R: TextModelRunner> Shared<R> {
         let Some(checkpoint) = lock(&self.demotion).checkpoint.take() else {
             return;
         };
-        let queued = self
-            .persist_checkpoint(&checkpoint, true, false)
-            .is_ok_and(|bytes| bytes != 0);
+        let queued =
+            self.persist_checkpoint(&checkpoint, true, false).is_ok_and(|bytes| bytes != 0);
         if !queued {
             let mut slot = lock(&self.demotion);
             if slot.id == checkpoint.id() {
@@ -971,10 +919,7 @@ impl<R: TextModelRunner> Shared<R> {
     /// the minimum disk step (`WithinDiskStep`).
     fn within_disk_step(&self, tokens: &[Token], input: &gufo_cache::Identity) -> bool {
         let state = lock(&self.state);
-        let found = state
-            .index()
-            .lookup(&self.query(tokens, input.clone()))
-            .unwrap_or_default();
+        let found = state.index().lookup(&self.query(tokens, input.clone())).unwrap_or_default();
         let mut prior = 0;
         for candidate in &found.candidates {
             if published(candidate) && spaced_checkpoint(candidate) {
@@ -1091,20 +1036,13 @@ impl<R: TextModelRunner> Shared<R> {
                     rows,
                     self.resources.copy_observed_rows.clone(),
                 )?);
-                return Ok(DiskPayload {
-                    file,
-                    bytes: bytes as u64,
-                    checksum: 0,
-                });
+                return Ok(DiskPayload { file, bytes: bytes as u64, checksum: 0 });
             }
-            let owner = payload.owner()?.ok_or(gufo_cache::Error::Logic(
-                "persistence source is not immutable",
-            ))?;
-            let device_only = self
-                .resources
-                .device_only
-                .as_ref()
-                .is_some_and(|device_only| device_only(&owner));
+            let owner = payload
+                .owner()?
+                .ok_or(gufo_cache::Error::Logic("persistence source is not immutable"))?;
+            let device_only =
+                self.resources.device_only.as_ref().is_some_and(|device_only| device_only(&owner));
             let copy = match (&self.resources.copy_observed_rows, device_only) {
                 // Shared session pages have no host view: the provider copies
                 // them out on the writer's own thread where it can, outside
@@ -1122,10 +1060,7 @@ impl<R: TextModelRunner> Shared<R> {
                                 gufo_cache::Error::InvalidArgument("invalid persistence piece")
                             })?;
                             let source = source.sub(offset, destination.len())?;
-                            if direct
-                                .as_ref()
-                                .is_some_and(|direct| direct(&source, destination))
-                            {
+                            if direct.as_ref().is_some_and(|direct| direct(&source, destination)) {
                                 return Ok(Completion::succeeded());
                             }
                             copy(&source, destination, stream)
@@ -1143,19 +1078,12 @@ impl<R: TextModelRunner> Shared<R> {
                 owner,
                 copy,
             )?);
-            Ok(DiskPayload {
-                file,
-                bytes: bytes as u64,
-                checksum: 0,
-            })
+            Ok(DiskPayload { file, bytes: bytes as u64, checksum: 0 })
         };
         for c in checkpoint.components() {
             let d = &c.descriptor;
-            let mut component = DiskComponent {
-                descriptor: *d,
-                position: c.position,
-                ..DiskComponent::default()
-            };
+            let mut component =
+                DiskComponent { descriptor: *d, position: c.position, ..DiskComponent::default() };
             if let Some(private_state) = &c.private_state {
                 component.private_state = Some(append(
                     private_state,
@@ -1194,10 +1122,7 @@ impl<R: TextModelRunner> Shared<R> {
         };
         if !queue.try_submit(job) {
             let mut state = lock(&self.state);
-            if state.pending[slot]
-                .as_ref()
-                .is_some_and(|queued| Arc::ptr_eq(queued, checkpoint))
-            {
+            if state.pending[slot].as_ref().is_some_and(|queued| Arc::ptr_eq(queued, checkpoint)) {
                 state.pending[slot] = None;
             }
             return Ok(0);
@@ -1289,20 +1214,14 @@ fn persistence_completed(
     }
     let mut completed = None;
     for capture in &mut state.pending_durable {
-        if capture
-            .as_ref()
-            .is_some_and(|c| c.manifest.checkpoint == id)
-        {
+        if capture.as_ref().is_some_and(|c| c.manifest.checkpoint == id) {
             completed = capture.take();
         }
     }
     if !success {
         logging::info(
             "cache",
-            &format!(
-                "{SCHEMA} event=persistence_incomplete checkpoint_id={}",
-                id.0
-            ),
+            &format!("{SCHEMA} event=persistence_incomplete checkpoint_id={}", id.0),
         );
         return;
     }
@@ -1320,21 +1239,14 @@ fn persistence_completed(
     if let Some(completed) = &completed {
         for entry in &mut state.entries {
             if same_branch(&entry.branch, &completed.branch)
-                && entry
-                    .durable
-                    .as_ref()
-                    .is_none_or(|d| d.manifest().tokens.len() < tokens.len())
+                && entry.durable.as_ref().is_none_or(|d| d.manifest().tokens.len() < tokens.len())
             {
                 entry.durable = Some(description.clone());
             }
         }
     }
     let index = state.retention.index_mut();
-    let query = PrefixQuery::new(
-        identity.clone(),
-        &tokens,
-        description.manifest().input.clone(),
-    );
+    let query = PrefixQuery::new(identity.clone(), &tokens, description.manifest().input.clone());
     let found = index.lookup(&query).unwrap_or_default();
     let mut attached = false;
     for candidate in &found.candidates {
@@ -1423,11 +1335,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         // checkpoint retention, not metadata accounting (#934): disk recovery
         // and publication admit their bookkeeping from startup, and
         // persistence pins stay bounded by the disk-capture backing.
-        let staging = if disk.is_some() {
-            gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES
-        } else {
-            0
-        };
+        let staging =
+            if disk.is_some() { gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES } else { 0 };
         let ledger = ResourceLedger::new(if ram_enabled {
             ResourceLimits::new(slot_ceiling + staging, slot_ceiling, staging, slot_ceiling)
         } else {
@@ -1461,10 +1370,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         if let Some(options) = disk {
             let row_bytes = minimum_staging_bytes(resources.adapter.components());
             // Writes move one staging piece at a time, whole rows per piece.
-            if ledger
-                .limits()
-                .staging_bytes
-                .min(gufo_cache::streaming::DISK_STAGING_PIECE_BYTES)
+            if ledger.limits().staging_bytes.min(gufo_cache::streaming::DISK_STAGING_PIECE_BYTES)
                 < row_bytes
             {
                 return Err(Error::logic(format!(
@@ -1556,13 +1462,9 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             // Promised but unwritten session state the cache may borrow; its
             // pages go back to the sessions on demand. Zero without lending.
             borrowable = gufo_mem::StateLedger::process().borrowable_bytes();
-            let automatic = measured
-                .saturating_add(owned / 2)
-                .saturating_add(borrowable);
+            let automatic = measured.saturating_add(owned / 2).saturating_add(borrowable);
             let host_ceiling = claim.retained_snapshot_ceiling_bytes.unwrap_or(measured);
-            let ceiling = host_ceiling
-                .saturating_add(owned)
-                .saturating_add(borrowable);
+            let ceiling = host_ceiling.saturating_add(owned).saturating_add(borrowable);
             automatic_bytes = TextRunnerRamCacheOptions::AUTOMATIC_MAX_BYTES.min(automatic);
             // Staging is pinned host memory too, so the host keeps its
             // reserve only if both fit under the ceiling.
@@ -1573,10 +1475,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             if automatic_ram {
                 ram = ram.min(automatic);
             }
-            limit = ram
-                .saturating_add(pinned)
-                .min(max_bytes)
-                .min(ledger.limits().ram_bytes);
+            limit = ram.saturating_add(pinned).min(max_bytes).min(ledger.limits().ram_bytes);
             let charged = ledger.snapshot().ram_bytes;
             let granted = ram.min(limit.saturating_sub(pinned));
             // The same grant without borrowing: the cache's own share.
@@ -1586,10 +1485,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 if automatic_ram {
                     own = own.min(automatic - borrowable);
                 }
-                let own_limit = own
-                    .saturating_add(pinned)
-                    .min(own_max)
-                    .min(ledger.limits().ram_bytes);
+                let own_limit =
+                    own.saturating_add(pinned).min(own_max).min(ledger.limits().ram_bytes);
                 own_grant = own.min(own_limit.saturating_sub(pinned));
             }
             logging::info(
@@ -1601,9 +1498,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                      staging_capacity_bytes={staging} ledger_ram_bytes={charged} \
                      borrowable_bytes={borrowable} \
                      proposed_grant_bytes={granted} additional_bytes={}",
-                    granted
-                        .saturating_sub(owned_manifest_bytes)
-                        .saturating_add(staging)
+                    granted.saturating_sub(owned_manifest_bytes).saturating_add(staging)
                 ),
             );
             // When the slots leave no RAM for the cache above the host
@@ -1636,11 +1531,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         if !ram_enabled {
             // Only disk captures copy through backing, so without a disk
             // cache no pool exists.
-            ram = if disk.is_some() {
-                DISK_ONLY_BACKING_BYTES
-            } else {
-                0
-            };
+            ram = if disk.is_some() { DISK_ONLY_BACKING_BYTES } else { 0 };
             disk_backing = ram;
             slot_pinned_bytes = resources.pinned_bytes.as_ref().map_or(0, |pinned| pinned());
             if let Some(commit) = resources.commit_backing.clone() {
@@ -1667,11 +1558,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             // borrowing are its own; only those beyond it stand for
             // promised session state. The backing reads it while
             // committing.
-            lender_grant = Some(LenderGrant::add(if borrowable != 0 {
-                own_grant.min(ram)
-            } else {
-                ram
-            }));
+            lender_grant =
+                Some(LenderGrant::add(if borrowable != 0 { own_grant.min(ram) } else { ram }));
             commit(ram)?;
             slot_pinned_bytes = pinned;
         } else {
@@ -1702,10 +1590,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     if manifest.compatibility == digest
                         && let Some(description) = catalog.find(manifest.checkpoint)
                     {
-                        let _ = st
-                            .retention
-                            .index_mut()
-                            .insert_durable(&identity, description, 0);
+                        let _ = st.retention.index_mut().insert_durable(&identity, description, 0);
                     }
                 }
                 st.catalog = Some(catalog);
@@ -1808,11 +1693,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     None => false,
                 }
             }));
-            queue = Some(PersistenceQueue::new(
-                &ledger,
-                stream_store.clone(),
-                config,
-            )?);
+            queue = Some(PersistenceQueue::new(&ledger, stream_store.clone(), config)?);
             streaming = Some(stream_store);
             if ram_enabled {
                 // Pressure may queue one RAM-only victim for disk from its
@@ -2222,25 +2103,14 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         }
         entry.live_tokens.clear();
         let (reply_starts, reply_ends) = if live.is_some() {
-            (
-                std::mem::take(&mut entry.reply_starts),
-                std::mem::take(&mut entry.reply_ends),
-            )
+            (std::mem::take(&mut entry.reply_starts), std::mem::take(&mut entry.reply_ends))
         } else {
             entry.reply_starts.clear();
             entry.reply_ends.clear();
             (Vec::new(), Vec::new())
         };
         let history = entry.history.take();
-        Ok(Some((
-            found,
-            index,
-            live,
-            reply_starts,
-            reply_ends,
-            common,
-            history,
-        )))
+        Ok(Some((found, index, live, reply_starts, reply_ends, common, history)))
     }
 
     /// When the checkpoint [`acquire`](Self::acquire) would select for
@@ -2279,11 +2149,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 return None;
             }
             let manifest = selected.durable.as_ref()?.manifest();
-            (
-                manifest.checkpoint,
-                selected.boundary,
-                payload_bytes(manifest) as u64,
-            )
+            (manifest.checkpoint, selected.boundary, payload_bytes(manifest) as u64)
         };
         // A restore at least this long copies beside running work, which
         // reads its files there.
@@ -2335,13 +2201,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 .spawn(move || warm_checkpoint(&disk, id, boundary, &token, &done))
                 .ok()?
         };
-        warmups.push(Warmup {
-            id,
-            bytes,
-            done: done.clone(),
-            stop,
-            thread: Some(thread),
-        });
+        warmups.push(Warmup { id, bytes, done: done.clone(), stop, thread: Some(thread) });
         Some(done)
     }
 
@@ -2469,11 +2329,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         let original_stable = *stable;
         let mut consider = |frontier: &[Token], edges: TrimEdges<'_>| {
             let (prompt, stable) = (original, original_stable);
-            let common = frontier
-                .iter()
-                .zip(prompt.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
+            let common = frontier.iter().zip(prompt.iter()).take_while(|(a, b)| a == b).count();
             if common == prompt.len() {
                 covered = true;
                 return;
@@ -2570,32 +2426,18 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 continue;
             }
             let edges = if trimmed {
-                TrimEdges {
-                    starts: &entry.reply_starts,
-                    ends: &entry.reply_ends,
-                }
+                TrimEdges { starts: &entry.reply_starts, ends: &entry.reply_ends }
             } else {
-                TrimEdges {
-                    starts: &[],
-                    ends: &[],
-                }
+                TrimEdges { starts: &[], ends: &[] }
             };
             consider(frontier, edges);
         }
         // Retained checkpoints have no template whitespace-edge metadata:
         // only byte-identical text is rewritten after a cold assignment or a
         // restart.
-        state
-            .index()
-            .visit_generated(&shared.identity, &mut |frontier| {
-                consider(
-                    frontier,
-                    TrimEdges {
-                        starts: &[],
-                        ends: &[],
-                    },
-                );
-            });
+        state.index().visit_generated(&shared.identity, &mut |frontier| {
+            consider(frontier, TrimEdges { starts: &[], ends: &[] });
+        });
         if covered || selected.is_empty() || exact_depth >= selected.len() {
             return false;
         }
@@ -2698,16 +2540,10 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         }
         let shortfall = sample.reserve_shortfall_bytes();
         if shortfall == 0 {
-            shared
-                .host_pressure_reported
-                .store(false, Ordering::Relaxed);
+            shared.host_pressure_reported.store(false, Ordering::Relaxed);
             return 0;
         }
-        let Some(release) = shared
-            .resources
-            .release_host
-            .as_ref()
-            .filter(|_| shared.ram_enabled)
+        let Some(release) = shared.resources.release_host.as_ref().filter(|_| shared.ram_enabled)
         else {
             return 0;
         };
@@ -2723,11 +2559,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             }
             // Evictions help only while backing the release can give back
             // remains (lent and given-back state pages do not count).
-            if shared
-                .resources
-                .host_releasable
-                .as_ref()
-                .is_some_and(|releasable| releasable() == 0)
+            if shared.resources.host_releasable.as_ref().is_some_and(|releasable| releasable() == 0)
             {
                 break;
             }
@@ -2776,12 +2608,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         if !self.shared_state() {
             return 0;
         }
-        self.shared
-            .accounts
-            .iter()
-            .flatten()
-            .next()
-            .map_or(0, |account| account.bytes_for(tokens))
+        self.shared.accounts.iter().flatten().next().map_or(0, |account| account.bytes_for(tokens))
     }
 
     /// Charged bytes that [`reclaim_state`](Self::reclaim_state) could free:
@@ -2797,11 +2624,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             .zip(&state.entries)
             .filter_map(|(account, entry)| {
                 account.as_ref().map(|account| {
-                    if entry.busy {
-                        account.tail_bytes()
-                    } else {
-                        account.charged_bytes()
-                    }
+                    if entry.busy { account.tail_bytes() } else { account.charged_bytes() }
                 })
             })
             .sum()
@@ -2979,10 +2802,9 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     done.frontier_bytes += charged.saturating_sub(account.charged_bytes());
                     done.frontiers += 1;
                 }
-                Err(error) => logging::warn(
-                    "memory",
-                    &format!("event=state_reclaim_failed reason={error}"),
-                ),
+                Err(error) => {
+                    logging::warn("memory", &format!("event=state_reclaim_failed reason={error}"))
+                }
             }
             lock(&shared.state).entries[i].busy = false;
             shared.frontier_ready.notify_all();
@@ -3115,21 +2937,13 @@ fn frontier_text_end<R: TextModelRunner>(
     loop {
         if ahead.is_empty() {
             if f == frontier.len() {
-                return Some(FrontierEnd {
-                    prompt: p,
-                    partial: Vec::new(),
-                    frontier: f,
-                });
+                return Some(FrontierEnd { prompt: p, partial: Vec::new(), frontier: f });
             }
             if p == prompt.len() {
                 if trimmed || f == common {
                     return None;
                 }
-                return Some(FrontierEnd {
-                    prompt: p,
-                    partial: Vec::new(),
-                    frontier: f,
-                });
+                return Some(FrontierEnd { prompt: p, partial: Vec::new(), frontier: f });
             }
             if frontier[f] == prompt[p] {
                 f += 1;
@@ -3145,20 +2959,12 @@ fn frontier_text_end<R: TextModelRunner>(
                 return None;
             }
         }
-        let (lagging, at) = if frontier_ahead {
-            (prompt, &mut p)
-        } else {
-            (frontier, &mut f)
-        };
+        let (lagging, at) = if frontier_ahead { (prompt, &mut p) } else { (frontier, &mut f) };
         if *at == lagging.len() {
             if frontier_ahead {
                 return None;
             }
-            return Some(FrontierEnd {
-                prompt: p,
-                partial: ahead,
-                frontier: f,
-            });
+            return Some(FrontierEnd { prompt: p, partial: ahead, frontier: f });
         }
         let next = piece(lagging[*at]);
         *at += 1;
@@ -3236,16 +3042,9 @@ impl<R: TextModelRunner> FrontierTask<R> {
         let shared = self.shared.clone();
         // Clears the barrier however the capture ends, a panic included:
         // admission must never wait for a task that is gone.
-        let _barrier = FrontierBarrier {
-            shared: &shared,
-            index: self.index,
-            armed: true,
-        };
+        let _barrier = FrontierBarrier { shared: &shared, index: self.index, armed: true };
         if let Err(error) = self.capture() {
-            logging::info(
-                "cache",
-                &format!("event=frontier_capture_refused reason={error}"),
-            );
+            logging::info("cache", &format!("event=frontier_capture_refused reason={error}"));
         }
     }
 
@@ -3363,11 +3162,8 @@ fn retention_request<'a>(
     protected: &'a [CheckpointId],
     cached: usize,
 ) -> RetentionRequest<'a> {
-    let mut request = RetentionRequest::new(
-        tokens,
-        identity.clone(),
-        at(input, tokens.len().min(prompt_tokens)),
-    );
+    let mut request =
+        RetentionRequest::new(tokens, identity.clone(), at(input, tokens.len().min(prompt_tokens)));
     request.purpose = retention_purpose(purpose);
     request.stable = stable.min(tokens.len()) as Rows;
     request.source = source;
@@ -3398,9 +3194,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
     }
 
     fn slot_lease(&self) -> CacheResult<&SlotLease<DynAdapter<R>>> {
-        self.slot
-            .as_ref()
-            .ok_or(gufo_cache::Error::Logic("inactive component lease"))
+        self.slot.as_ref().ok_or(gufo_cache::Error::Logic("inactive component lease"))
     }
 
     fn slot_ref(&self) -> CacheResult<&R::State> {
@@ -3408,9 +3202,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
     }
 
     fn history(&self) -> CacheResult<&ExecutionHistory> {
-        self.history
-            .as_ref()
-            .ok_or(gufo_cache::Error::Logic("component lease has no history"))
+        self.history.as_ref().ok_or(gufo_cache::Error::Logic("component lease has no history"))
     }
 
     pub fn state(&self) -> Result<&R::State> {
@@ -3495,9 +3287,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         // prompt, which a checkpoint from another prompt with the same
         // tokens can do (#1011).
         let whole_inputs = |boundary: usize| {
-            context
-                .as_ref()
-                .is_none_or(|context| context.prefill_stop(boundary, false) == boundary)
+            context.as_ref().is_none_or(|context| context.prefill_stop(boundary, false) == boundary)
         };
         if let Some(selected) = &found.selected
             && live.is_some()
@@ -3594,11 +3384,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             runner.set_prompt_context(state, context.as_ref())?;
             runner.reconcile_state(state, cached)?;
         }
-        self.restore_time = if self.restored != 0 {
-            elapsed_ms(started)
-        } else {
-            0.0
-        };
+        self.restore_time = if self.restored != 0 { elapsed_ms(started) } else { 0.0 };
         // A restore keeps the backing's free segments from the idle release.
         if self.restored != 0
             && let Some(activity) = &shared.resources.backing_activity
@@ -3643,11 +3429,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 "no_checkpoint"
             },
             common_prefix_tokens: if self.cached != 0 { 0 } else { common },
-            checkpoint_tokens: if self.cached != 0 {
-                self.cached
-            } else {
-                nearest
-            },
+            checkpoint_tokens: if self.cached != 0 { self.cached } else { nearest },
         };
         logging::info(
             "cache",
@@ -3687,10 +3469,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
             let positions: Vec<ComponentPosition> =
                 checkpoint.components().iter().map(|c| c.position).collect();
             *clean = false;
-            let slot = self
-                .slot
-                .as_mut()
-                .ok_or(gufo_cache::Error::Logic("inactive component lease"))?;
+            let slot =
+                self.slot.as_mut().ok_or(gufo_cache::Error::Logic("inactive component lease"))?;
             // Chunks whose storage the adapter may share take no load: say
             // where they are. Rows still borrowed from a slot are left out;
             // that slot's guard may yet copy them (Gufo #1308).
@@ -3959,10 +3739,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
         // captured yet.
         self.settle_capture(); // An earlier candidate that failed.
         self.pending_capture = payload_bytes(durable.manifest());
-        let pending = shared
-            .pending_capture_bytes
-            .fetch_add(self.pending_capture, Ordering::AcqRel)
-            + self.pending_capture;
+        let pending =
+            shared.pending_capture_bytes.fetch_add(self.pending_capture, Ordering::AcqRel)
+                + self.pending_capture;
         if let Some(prepare) = &shared.resources.prepare_capture {
             prepare(pending);
         }
@@ -3974,10 +3753,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 catalog.invalidate(private_file, file, state.retention.index_mut());
             }
         };
-        let slot = self
-            .slot
-            .as_mut()
-            .ok_or(gufo_cache::Error::Logic("inactive component lease"))?;
+        let slot =
+            self.slot.as_mut().ok_or(gufo_cache::Error::Logic("inactive component lease"))?;
         let estimate = restore_estimate(payload_bytes(durable.manifest()), true);
         let await_capture = shared.resources.await_capture.clone();
         let mut beside = run_copies.as_mut().map(|run| {
@@ -4005,9 +3782,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             &StopToken::none(),
             None,
             Some(&mut dependency_failed),
-            beside
-                .as_mut()
-                .map(|run| run as gufo_cache::streaming::RestoreCopyRunner<'_>),
+            beside.as_mut().map(|run| run as gufo_cache::streaming::RestoreCopyRunner<'_>),
         )?;
         if !restored {
             return Ok(false);
@@ -4074,11 +3849,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         {
             return false;
         }
-        let tokens = if tokens.is_empty() {
-            &self.prompt[..boundary]
-        } else {
-            tokens
-        };
+        let tokens = if tokens.is_empty() { &self.prompt[..boundary] } else { tokens };
         // A capture within the disk step has nowhere to go when the RAM
         // cache is off: refuse it here so callers do not log it as failed.
         if !shared.ram_enabled
@@ -4116,10 +3887,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
     /// a pass boundary instead. Never a reason to fail the request (Gufo
     /// #1240).
     pub fn capture_bytes_at(&self, boundary: usize) -> Result<Option<usize>> {
-        let positions = self
-            .shared
-            .adapter()
-            .prefill_checkpoint_positions(self.slot_ref()?, boundary as Rows);
+        let positions =
+            self.shared.adapter().prefill_checkpoint_positions(self.slot_ref()?, boundary as Rows);
         match self.history()?.new_payload_bytes(&positions) {
             Ok(bytes) => Ok(Some(bytes)),
             // An in-pass checkpoint is an optimisation; the adapter refusing
@@ -4176,10 +3945,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
     }
 
     fn failed(error: &gufo_cache::Error) {
-        logging::info(
-            "cache",
-            &format!("{SCHEMA} event=capture_failed reason={error}"),
-        );
+        logging::info("cache", &format!("{SCHEMA} event=capture_failed reason={error}"));
     }
 
     /// The capture inside the adapter's capture scope
@@ -4209,9 +3975,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
         if !shared.ram_enabled || bytes > shared.budget {
             return match self.capture_durable() {
                 Ok(Some(snapshot)) => Ok(snapshot),
-                Ok(None) => Err(gufo_cache::Error::Runtime(
-                    "checkpoint within the disk step".into(),
-                )),
+                Ok(None) => {
+                    Err(gufo_cache::Error::Runtime("checkpoint within the disk step".into()))
+                }
                 Err(error) if error.is_exhausted() => {
                     self.refused();
                     Err(error)
@@ -4257,9 +4023,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             .as_mut()
             .ok_or(gufo_cache::Error::Logic("component lease has no history"))?;
         let slot = RefCell::new(
-            self.slot
-                .as_mut()
-                .ok_or(gufo_cache::Error::Logic("inactive component lease"))?,
+            self.slot.as_mut().ok_or(gufo_cache::Error::Logic("inactive component lease"))?,
         );
         let mut outcome = None;
         loop {
@@ -4281,10 +4045,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 &mut |_request: &PayloadRequest| {
                     let i = next_buffer.get();
                     next_buffer.set(i + 1);
-                    if let Some(storage) = shared_payloads
-                        .borrow_mut()
-                        .get_mut(i)
-                        .and_then(Option::take)
+                    if let Some(storage) =
+                        shared_payloads.borrow_mut().get_mut(i).and_then(Option::take)
                     {
                         captured_capacity.set(captured_capacity.get() + storage.bytes());
                         borrowed_capacity.set(borrowed_capacity.get() + storage.bytes());
@@ -4427,11 +4189,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
                     let state = lease.slot()?;
                     let buffers = buffers.borrow();
                     let borrowed = borrowed.borrow();
-                    let taken: Vec<bool> = shared_payloads
-                        .borrow()
-                        .iter()
-                        .map(Option::is_some)
-                        .collect();
+                    let taken: Vec<bool> =
+                        shared_payloads.borrow().iter().map(Option::is_some).collect();
                     let acquire = || (shared.resources.stream)();
                     let mut transfers = TransferBatch::new(shared.resources.transfer_batch_size)?;
                     let mut i = 0;
@@ -4509,11 +4268,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                     // disk staging. The live frontier stays usable until its
                     // slot is reassigned.
                     logging::info("cache", "event=frontier_capture_refused reason=headroom");
-                    return Ok(ComponentSnapshot {
-                        checkpoint: None,
-                        durable: None,
-                        bytes: 0,
-                    });
+                    return Ok(ComponentSnapshot { checkpoint: None, durable: None, bytes: 0 });
                 }
                 Err(error) => {
                     Self::failed(&error);
@@ -4547,11 +4302,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         self.metrics.borrowed_capacity_bytes += borrowed;
         self.metrics.copied_payload_bytes += copied;
         self.metrics.shared_payload_bytes += shared_bytes;
-        Ok(ComponentSnapshot {
-            checkpoint: Some(checkpoint),
-            durable: None,
-            bytes,
-        })
+        Ok(ComponentSnapshot { checkpoint: Some(checkpoint), durable: None, bytes })
     }
 
     /// A disk-only capture (`CaptureDurable`): rows the slot lends are read
@@ -4587,9 +4338,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             let p = positions
                 .iter()
                 .find(|p| p.id == d.id)
-                .ok_or(gufo_cache::Error::Logic(
-                    "incomplete durable capture positions",
-                ))?;
+                .ok_or(gufo_cache::Error::Logic("incomplete durable capture positions"))?;
             pieces += if d.kind == ComponentKind::PrivateState {
                 1
             } else {
@@ -4660,15 +4409,10 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let mut observed = Vec::new();
         for d in &descriptors {
             let Some(p) = positions.iter().find(|p| p.id == d.id).copied() else {
-                return Err(gufo_cache::Error::Logic(
-                    "incomplete durable capture positions",
-                ));
+                return Err(gufo_cache::Error::Logic("incomplete durable capture positions"));
             };
-            let mut component = DiskComponent {
-                descriptor: *d,
-                position: p,
-                ..DiskComponent::default()
-            };
+            let mut component =
+                DiskComponent { descriptor: *d, position: p, ..DiskComponent::default() };
             let completed = if d.kind.has_rows() {
                 p.valid_rows / d.rows_per_chunk * d.rows_per_chunk
             } else {
@@ -4679,11 +4423,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
             let mut inherited = start;
             if completed > start
                 && let Some(ancestor) = &ancestor
-                && let Some(previous) = ancestor
-                    .manifest()
-                    .components
-                    .iter()
-                    .find(|c| c.descriptor.id == d.id)
+                && let Some(previous) =
+                    ancestor.manifest().components.iter().find(|c| c.descriptor.id == d.id)
             {
                 // The ancestor's chunk j covers row previous_first + j
                 // rows_per_chunk; its window never starts past this one's.
@@ -4748,20 +4489,14 @@ impl<R: TextModelRunner> ComponentLease<R> {
                             private_file,
                         }),
                     }
-                    Ok(DiskPayload {
-                        file,
-                        bytes: bytes as u64,
-                        checksum: 0,
-                    })
+                    Ok(DiskPayload { file, bytes: bytes as u64, checksum: 0 })
                 };
             if d.kind == ComponentKind::PrivateState {
                 component.private_state = Some(capture(0, 0, true)?);
             } else {
                 let mut first = inherited;
                 while first < completed {
-                    component
-                        .chunks
-                        .push(capture(first, first + d.rows_per_chunk, false)?);
+                    component.chunks.push(capture(first, first + d.rows_per_chunk, false)?);
                     first += d.rows_per_chunk;
                 }
                 if completed != p.valid_rows {
@@ -4886,9 +4621,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 return Err(gufo_cache::Error::Logic("missing capture buffer"));
             };
             let payload = buffer.finish()?;
-            let owner = payload.owner()?.ok_or(gufo_cache::Error::Logic(
-                "persistence source is not immutable",
-            ))?;
+            let owner = payload
+                .owner()?
+                .ok_or(gufo_cache::Error::Logic("persistence source is not immutable"))?;
             self.metrics.captured_bytes += payload.bytes();
             self.metrics.copied_payload_bytes += copy.request.bytes;
             let alignment = if copy.request.category == ResourceCategory::PrivateState {
@@ -4910,21 +4645,17 @@ impl<R: TextModelRunner> ComponentLease<R> {
             )?);
         }
         self.metrics.captures += 1;
-        self.metrics
-            .captured_checkpoint_ids
-            .push(manifest.checkpoint.0);
+        self.metrics.captured_checkpoint_ids.push(manifest.checkpoint.0);
         if !observed.is_empty() {
             let mut state = lock(&shared.state);
             let entry = &mut state.entries[self.index];
             let _ = entry.observed_writes();
             let captured = Instant::now();
-            entry
-                .observed
-                .extend(observed.into_iter().map(|rows| ObservedWrite {
-                    rows,
-                    tokens: capture_tokens.len(),
-                    captured,
-                }));
+            entry.observed.extend(observed.into_iter().map(|rows| ObservedWrite {
+                rows,
+                tokens: capture_tokens.len(),
+                captured,
+            }));
         }
         let durable = Arc::new(DurableCapture {
             _metadata: metadata,
@@ -4943,11 +4674,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             self.metrics.disk_enqueue_ms += elapsed_ms(started);
         }
         let bytes = self.history()?.new_payload_bytes(&positions)?;
-        Ok(Some(ComponentSnapshot {
-            checkpoint: None,
-            durable: Some(durable),
-            bytes,
-        }))
+        Ok(Some(ComponentSnapshot { checkpoint: None, durable: Some(durable), bytes }))
     }
 
     /// Retains `snapshot` for `tokens` and queues it for disk; the bytes
@@ -4986,9 +4713,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             self.cached,
         );
         self.serving_turn(&mut retain);
-        let admitted = lock(&shared.state)
-            .retention
-            .admit(&retain, &mut || Ok(checkpoint.clone()));
+        let admitted = lock(&shared.state).retention.admit(&retain, &mut || Ok(checkpoint.clone()));
         shared.drain_demotion();
         if !admitted {
             return 0;
@@ -5007,10 +4732,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let grid = self.disk_grid(checkpoint.boundary() as usize);
         match shared.persist_checkpoint(checkpoint, false, grid) {
             Ok(bytes) => self.metrics.disk_queued_bytes += bytes,
-            Err(error) => logging::info(
-                "cache",
-                &format!("event=persistence_refused reason={error}"),
-            ),
+            Err(error) => {
+                logging::info("cache", &format!("event=persistence_refused reason={error}"))
+            }
         }
         self.metrics.disk_enqueue_ms += elapsed_ms(started);
         snapshot.bytes
@@ -5041,11 +4765,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             && (shared.ram_enabled || (self.persist && shared.queue.is_some()));
         // Clears admission's barrier even if the bookkeeping below fails
         // before the task starts.
-        let mut barrier = FrontierBarrier {
-            shared: &shared,
-            index: self.index,
-            armed: false,
-        };
+        let mut barrier = FrontierBarrier { shared: &shared, index: self.index, armed: false };
         let mut async_frontier = false;
         if capture_frontier {
             let mut state = lock(&shared.state);
@@ -5075,10 +4795,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 ),
             }
         }
-        let mut slot = self
-            .slot
-            .take()
-            .ok_or(Error::logic("inactive component lease"))?;
+        let mut slot = self.slot.take().ok_or(Error::logic("inactive component lease"))?;
         let positions = shared.adapter().positions(slot.slot()?);
         let location = slot.location()?;
         if let Err(error) = slot.commit() {
@@ -5198,9 +4915,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 persist: self.persist,
                 live: entry.live_tokens.clone(),
             };
-            let spawned = std::thread::Builder::new()
-                .name("cache-frontier".into())
-                .spawn(move || task.run());
+            let spawned =
+                std::thread::Builder::new().name("cache-frontier".into()).spawn(move || task.run());
             if let Ok(worker) = spawned {
                 state.entries[self.index].frontier_worker = Some(worker);
                 barrier.armed = false;
@@ -5342,9 +5058,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
     /// Ends this lease's count in the cache's pending capture bytes.
     fn settle_capture(&mut self) {
         if self.pending_capture != 0 {
-            self.shared
-                .pending_capture_bytes
-                .fetch_sub(self.pending_capture, Ordering::AcqRel);
+            self.shared.pending_capture_bytes.fetch_sub(self.pending_capture, Ordering::AcqRel);
         }
         self.pending_capture = 0;
     }

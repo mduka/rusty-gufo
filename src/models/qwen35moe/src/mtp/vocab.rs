@@ -93,10 +93,7 @@ pub struct DraftVocab {
 impl DraftVocab {
     /// `rare_rows`: table rows left after the special tokens.
     pub fn new(rare_rows: u32) -> Self {
-        Self {
-            capacity: rare_rows as usize,
-            ..Self::default()
-        }
+        Self { capacity: rare_rows as usize, ..Self::default() }
     }
 
     pub fn reset(&mut self) {
@@ -143,8 +140,7 @@ impl DraftVocab {
 
     /// Whether the window allows the small head (`Quiet`).
     pub fn quiet(&self) -> bool {
-        self.prior_miss
-            .is_none_or(|miss| miss + DRAFT_VOCAB_WINDOW < self.scanned)
+        self.prior_miss.is_none_or(|miss| miss + DRAFT_VOCAB_WINDOW < self.scanned)
     }
 
     pub fn scanned(&self) -> usize {
@@ -214,27 +210,18 @@ impl DraftTable {
             restart = true;
         }
         let scanned = self.history.len();
-        self.history
-            .extend(tokens[scanned..size].iter().map(|&t| Self::id(t)));
+        self.history.extend(tokens[scanned..size].iter().map(|&t| Self::id(t)));
         self.added.clear();
         let specials = &self.specials;
-        self.vocab.catch_up(
-            &self.history,
-            |id| Self::common(specials, id),
-            &mut self.added,
-        );
-        Update {
-            restart,
-            added: &self.added,
-        }
+        self.vocab.catch_up(&self.history, |id| Self::common(specials, id), &mut self.added);
+        Update { restart, added: &self.added }
     }
 
     /// Whether a proposal anchored on `anchor`, after the synced history,
     /// scores the small head (`Fits`).
     pub fn fits(&self, anchor: u32) -> bool {
         let specials = &self.specials;
-        self.vocab
-            .fits(Self::id(anchor), |id| Self::common(specials, id))
+        self.vocab.fits(Self::id(anchor), |id| Self::common(specials, id))
     }
 
     /// Table rows in use: the special tokens, then the tabled tokens.
@@ -248,11 +235,7 @@ impl DraftTable {
 
     /// IDs outside the vocabulary read as -1: misses that never take a row.
     fn id(token: u32) -> i32 {
-        if token < DRAFT_VOCAB_ROWS {
-            token as i32
-        } else {
-            -1
-        }
+        if token < DRAFT_VOCAB_ROWS { token as i32 } else { -1 }
     }
 
     fn common(specials: &[i32], id: i32) -> bool {
@@ -330,10 +313,7 @@ mod tests {
         );
         assert_eq!(draft_specials("qwen35", DRAFT_VOCAB_ROWS, ids), None);
         assert_eq!(draft_specials("qwen35moe", 151_936, ids), None);
-        assert_eq!(
-            draft_specials("qwen35moe", DRAFT_VOCAB_ROWS, [DRAFT_VOCAB_ROWS]),
-            None
-        );
+        assert_eq!(draft_specials("qwen35moe", DRAFT_VOCAB_ROWS, [DRAFT_VOCAB_ROWS]), None);
         let many = (0..DRAFT_EXTRA_ROWS).map(|i| DRAFT_VOCAB + i);
         assert_eq!(draft_specials("qwen35moe", DRAFT_VOCAB_ROWS, many), None);
     }

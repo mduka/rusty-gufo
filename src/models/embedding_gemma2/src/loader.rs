@@ -133,10 +133,7 @@ fn load_safetensors(path: &Path, towers: Towers) -> Result<TensorStore, String> 
             return Err(format!("{}: {name}: unsupported dtype", path.display()));
         }
         if entry.begin == entry.end {
-            return Err(format!(
-                "{}: {name}: tensor has no elements",
-                path.display()
-            ));
+            return Err(format!("{}: {name}: tensor has no elements", path.display()));
         }
         // gufo-safetensors checked that the range lies in the file.
         let tensor = Tensor {
@@ -163,10 +160,7 @@ fn append_layer_tensors(config: &TextConfig, index: usize, tensors: &mut Vec<Exp
     let intermediate = u64::from(config.intermediate_size);
     let prefix = format!("{TEXT_TENSOR_PREFIX}layers.{index}.");
     let mut add = |suffix: &str, shape: &[u64]| {
-        tensors.push(ExpectedTensor {
-            name: format!("{prefix}{suffix}"),
-            shape: shape.to_vec(),
-        });
+        tensors.push(ExpectedTensor { name: format!("{prefix}{suffix}"), shape: shape.to_vec() });
     };
     add("input_layernorm.weight", &[hidden]);
     add("post_attention_layernorm.weight", &[hidden]);
@@ -182,14 +176,8 @@ fn append_layer_tensors(config: &TextConfig, index: usize, tensors: &mut Vec<Exp
     add("mlp.gate_proj.weight", &[intermediate, hidden]);
     add("mlp.up_proj.weight", &[intermediate, hidden]);
     add("mlp.down_proj.weight", &[hidden, intermediate]);
-    add(
-        "ple_block.per_layer_input_gate.weight",
-        &[per_layer, hidden],
-    );
-    add(
-        "ple_block.per_layer_projection.weight",
-        &[hidden, per_layer],
-    );
+    add("ple_block.per_layer_input_gate.weight", &[per_layer, hidden]);
+    add("ple_block.per_layer_projection.weight", &[hidden, per_layer]);
     add("ple_block.post_per_layer_input_norm.weight", &[hidden]);
 }
 
@@ -202,10 +190,7 @@ pub fn expected_text_tensors(config: &TextConfig) -> Vec<ExpectedTensor> {
             name: format!("{TEXT_TENSOR_PREFIX}embed_tokens.weight"),
             shape: vec![u64::from(config.vocab_size), hidden],
         },
-        ExpectedTensor {
-            name: format!("{TEXT_TENSOR_PREFIX}norm.weight"),
-            shape: vec![hidden],
-        },
+        ExpectedTensor { name: format!("{TEXT_TENSOR_PREFIX}norm.weight"), shape: vec![hidden] },
         ExpectedTensor {
             name: format!("{TEXT_TENSOR_PREFIX}embedding_projection.weight"),
             shape: vec![u64::from(config.embedding_dim), hidden],
@@ -226,27 +211,15 @@ pub fn expected_text_tensors(config: &TextConfig) -> Vec<ExpectedTensor> {
 }
 
 fn expected(name: String, shape: &[u64]) -> ExpectedTensor {
-    ExpectedTensor {
-        name,
-        shape: shape.to_vec(),
-    }
+    ExpectedTensor { name, shape: shape.to_vec() }
 }
 
 /// The vision tower and its projection (`ExpectedVisionTensors`).
 pub fn expected_vision_tensors() -> Vec<ExpectedTensor> {
     let mut tensors = vec![
-        expected(
-            "vision_tower.patch_embedder.input_proj.weight".into(),
-            &[768, 768],
-        ),
-        expected(
-            "vision_tower.patch_embedder.position_embedding_table".into(),
-            &[2, 10240, 768],
-        ),
-        expected(
-            "embed_vision.embedding_projection.weight".into(),
-            &[512, 768],
-        ),
+        expected("vision_tower.patch_embedder.input_proj.weight".into(), &[768, 768]),
+        expected("vision_tower.patch_embedder.position_embedding_table".into(), &[2, 10240, 768]),
+        expected("embed_vision.embedding_projection.weight".into(), &[512, 768]),
     ];
     for i in 0..16 {
         let p = format!("vision_tower.encoder.layers.{i}.");
@@ -259,24 +232,15 @@ pub fn expected_vision_tensors() -> Vec<ExpectedTensor> {
             tensors.push(expected(format!("{p}{name}"), &[768]));
         }
         for name in ["q_proj", "k_proj", "v_proj", "o_proj"] {
-            tensors.push(expected(
-                format!("{p}self_attn.{name}.linear.weight"),
-                &[768, 768],
-            ));
+            tensors.push(expected(format!("{p}self_attn.{name}.linear.weight"), &[768, 768]));
         }
         for name in ["q_norm.weight", "k_norm.weight"] {
             tensors.push(expected(format!("{p}self_attn.{name}"), &[64]));
         }
         for name in ["gate_proj", "up_proj"] {
-            tensors.push(expected(
-                format!("{p}mlp.{name}.linear.weight"),
-                &[3072, 768],
-            ));
+            tensors.push(expected(format!("{p}mlp.{name}.linear.weight"), &[3072, 768]));
         }
-        tensors.push(expected(
-            format!("{p}mlp.down_proj.linear.weight"),
-            &[768, 3072],
-        ));
+        tensors.push(expected(format!("{p}mlp.down_proj.linear.weight"), &[768, 3072]));
     }
     tensors
 }
@@ -292,10 +256,7 @@ pub fn expected_audio_tensors() -> Vec<ExpectedTensor> {
         expected(format!("{s}input_proj_linear.weight"), &[1024, 1024]),
         expected("audio_tower.output_proj.weight".into(), &[1536, 1024]),
         expected("audio_tower.output_proj.bias".into(), &[1536]),
-        expected(
-            "embed_audio.embedding_projection.weight".into(),
-            &[512, 1536],
-        ),
+        expected("embed_audio.embedding_projection.weight".into(), &[512, 1536]),
     ];
     for i in 0..12 {
         let p = format!("audio_tower.layers.{i}.");
@@ -315,17 +276,11 @@ pub fn expected_audio_tensors() -> Vec<ExpectedTensor> {
         for proj in ["q_proj", "k_proj", "v_proj", "post"] {
             linear(&mut tensors, &format!("self_attn.{proj}"), 1024, 1024);
         }
-        tensors.push(expected(
-            format!("{p}self_attn.relative_k_proj.weight"),
-            &[1024, 1024],
-        ));
+        tensors.push(expected(format!("{p}self_attn.relative_k_proj.weight"), &[1024, 1024]));
         tensors.push(expected(format!("{p}self_attn.per_dim_scale"), &[128]));
         linear(&mut tensors, "lconv1d.linear_start", 2048, 1024);
         linear(&mut tensors, "lconv1d.linear_end", 1024, 1024);
-        tensors.push(expected(
-            format!("{p}lconv1d.depthwise_conv1d.weight"),
-            &[1024, 1, 5],
-        ));
+        tensors.push(expected(format!("{p}lconv1d.depthwise_conv1d.weight"), &[1024, 1, 5]));
         for norm in [
             "lconv1d.pre_layer_norm.weight",
             "lconv1d.conv_norm.weight",
@@ -344,14 +299,11 @@ pub fn expected_audio_tensors() -> Vec<ExpectedTensor> {
 /// the configuration. Audio tensors are skipped unless requested.
 pub fn load_model_directory(model_dir: &Path, towers: Towers) -> Result<LoadedModel, String> {
     let config = ModelConfig::load(model_dir).ok_or_else(|| {
-        format!(
-            "embedding_gemma2: cannot parse {}/config.json",
-            model_dir.display()
-        )
+        format!("embedding_gemma2: cannot parse {}/config.json", model_dir.display())
     })?;
     if !config.is_supported() {
         return Err(
-            "embedding_gemma2: expected the google/embeddinggemma-2 BF16 configuration".into(),
+            "embedding_gemma2: expected the google/embeddinggemma-2 BF16 configuration".into()
         );
     }
     let store = load_safetensors(&model_dir.join("model.safetensors"), towers)

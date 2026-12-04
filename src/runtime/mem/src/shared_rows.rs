@@ -28,11 +28,7 @@ impl std::fmt::Debug for SharedRowsView {
 impl SharedRowsView {
     /// `bytes` at `address`, kept by `owner`.
     pub fn new(address: usize, bytes: usize, owner: Arc<dyn Any + Send + Sync>) -> Self {
-        Self {
-            address,
-            bytes,
-            owner,
-        }
+        Self { address, bytes, owner }
     }
 
     pub fn address(&self) -> usize {
@@ -139,10 +135,7 @@ mod tests {
 
     #[test]
     fn factory_creates_shared_rows_once_installed() {
-        assert!(
-            create_shared_rows().is_none(),
-            "no backend: the cache copies"
-        );
+        assert!(create_shared_rows().is_none(), "no backend: the cache copies");
         set_shared_rows_factory(Some(fake));
         let rows = create_shared_rows().expect("installed factory");
         let view = rows.share(3 << 20, 4096).expect("rows within one page");

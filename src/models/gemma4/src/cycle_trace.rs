@@ -177,10 +177,7 @@ fn distributions(rows: &[Sparse]) -> Value {
         rows.iter()
             .map(|row| {
                 Value::object()
-                    .with(
-                        "ids",
-                        Value::Array(row.ids.iter().map(|&id| Value::from(id)).collect()),
-                    )
+                    .with("ids", Value::Array(row.ids.iter().map(|&id| Value::from(id)).collect()))
                     .with("v", floats(&row.values))
             })
             .collect(),
@@ -217,20 +214,11 @@ pub fn format_cycle_record(r: &CycleRecord) -> String {
         .with("pending_top", r.pending_top)
         .with("pending_entropy", r.pending_entropy)
         .with("row_acceptance", floats(&r.row_acceptance))
-        .with(
-            "runner_ups",
-            Value::Array(r.runner_ups.iter().map(|&t| Value::from(t)).collect()),
-        )
+        .with("runner_ups", Value::Array(r.runner_ups.iter().map(|&t| Value::from(t)).collect()))
         .with("runner_up_signals", floats(&r.runner_up_signals))
         .with("runner_up_acceptance", floats(&r.runner_up_acceptance))
-        .with(
-            "observed",
-            Value::Array(r.observed.iter().map(|&o| Value::from(o)).collect()),
-        )
-        .with(
-            "sibling_observed",
-            r.sibling_observed.map_or(Value::Null, Value::from),
-        );
+        .with("observed", Value::Array(r.observed.iter().map(|&o| Value::from(o)).collect()))
+        .with("sibling_observed", r.sibling_observed.map_or(Value::Null, Value::from));
     let stop = match r.stop {
         Some(stop) => Value::object()
             .with("signal", stop.signal)
@@ -271,9 +259,7 @@ impl CycleTrace {
             .append(true)
             .open(path)
             .map_err(|e| format!("cannot open draft trace {path}: {e}"))?;
-        Ok(Self {
-            out: Mutex::new(file),
-        })
+        Ok(Self { out: Mutex::new(file) })
     }
 
     /// Writes and flushes one record; safe from concurrent sessions.

@@ -26,11 +26,7 @@ fn model(variable: &str) -> PathBuf {
 }
 
 fn get(golden: &SafetensorsFile, name: &str) -> Vec<f32> {
-    golden
-        .find(name)
-        .unwrap_or_else(|| panic!("golden lacks {name}"))
-        .f32_values()
-        .unwrap()
+    golden.find(name).unwrap_or_else(|| panic!("golden lacks {name}")).f32_values().unwrap()
 }
 
 fn transpose(values: &[f32], rows: usize, columns: usize) -> Vec<f32> {
@@ -46,11 +42,7 @@ fn transpose(values: &[f32], rows: usize, columns: usize) -> Vec<f32> {
 /// The relative L2 error of `actual` against `expected`, or why it fails.
 fn compare(name: &str, actual: &[f32], expected: &[f32], limit: f64, failures: &mut Vec<String>) {
     if actual.len() != expected.len() {
-        failures.push(format!(
-            "{name}: {} values, {} expected",
-            actual.len(),
-            expected.len()
-        ));
+        failures.push(format!("{name}: {} values, {} expected", actual.len(), expected.len()));
         return;
     }
     let (mut error, mut norm, mut worst) = (0.0f64, 0.0f64, 0.0f64);
@@ -104,27 +96,14 @@ fn check(variable: &str) {
     vae.reset().unwrap();
     for frame in (0..frames).step_by(config.patch_size) {
         let end = (frame + config.patch_size) * latent;
-        vae.decode(&latents[frame * latent..end], &mut streamed)
-            .unwrap();
+        vae.decode(&latents[frame * latent..end], &mut streamed).unwrap();
     }
-    compare(
-        "decode streamed",
-        &streamed,
-        &expected,
-        1e-4 * scale,
-        &mut failures,
-    );
+    compare("decode streamed", &streamed, &expected, 1e-4 * scale, &mut failures);
 
     let mut whole = Vec::new();
     vae.reset().unwrap();
     vae.decode(&latents, &mut whole).unwrap();
-    compare(
-        "decode at once",
-        &whole,
-        &expected,
-        1e-4 * scale,
-        &mut failures,
-    );
+    compare("decode at once", &whole, &expected, 1e-4 * scale, &mut failures);
 
     let signal = get(&golden, "vae.signal");
     let encoded = vae.encode(&signal).unwrap();

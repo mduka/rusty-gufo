@@ -43,12 +43,7 @@ struct Pages {
 
 impl Pages {
     fn live(&self) -> usize {
-        self.live
-            .lock()
-            .expect("live")
-            .iter()
-            .filter(|memory| memory.strong_count() != 0)
-            .count()
+        self.live.lock().expect("live").iter().filter(|memory| memory.strong_count() != 0).count()
     }
 
     fn set_heap(&self, heap: Option<usize>) {
@@ -73,10 +68,7 @@ impl PageProvider for Pages {
             }
         }
         let memory = HostMemory::zeroed(bytes);
-        self.live
-            .lock()
-            .expect("live")
-            .push(Arc::downgrade(&memory));
+        self.live.lock().expect("live").push(Arc::downgrade(&memory));
         Ok(memory)
     }
 
@@ -123,11 +115,7 @@ fn fill(region: &Region, value: u8) {
 }
 
 fn all(region: &Region, value: u8) -> bool {
-    region
-        .to_vec()
-        .expect("host bytes")
-        .iter()
-        .all(|&b| b == value)
+    region.to_vec().expect("host bytes").iter().all(|&b| b == value)
 }
 
 #[test]
@@ -141,18 +129,14 @@ fn backing() {
         assert_eq!(pool.block_count(), 0);
         assert_eq!(pool.page_commit_allocations(), 0);
         assert_eq!(ledger.snapshot().total_bytes, METADATA);
-        let mut state = pool
-            .try_acquire(Category::PrivateState, 0)
-            .expect("acquire");
+        let mut state = pool.try_acquire(Category::PrivateState, 0).expect("acquire");
         assert_eq!(pool.block_count(), 3);
         assert_eq!(pool.page_commit_allocations(), 1);
         assert_eq!(pool.committed_bytes(), 3 * BLOCK);
         assert_eq!(ledger.snapshot().total_bytes, BUDGET);
         let before = pages.commits.load(Ordering::Relaxed);
         let mut tail = pool.try_acquire(Category::PrivateTail, 0).expect("acquire");
-        let mut spill = pool
-            .try_acquire(Category::BackingAssigned, 0)
-            .expect("acquire");
+        let mut spill = pool.try_acquire(Category::BackingAssigned, 0).expect("acquire");
         let (s, t, p) = (
             state.as_mut().expect("state"),
             tail.as_mut().expect("tail"),
@@ -165,41 +149,20 @@ fn backing() {
         s.convert().expect("convert");
         t.convert().expect("convert");
         p.convert().expect("convert");
-        assert_eq!(
-            p.info().expect("info").category,
-            Category::BackingMaterialized
-        );
+        assert_eq!(p.info().expect("info").category, Category::BackingMaterialized);
         assert_eq!(ledger.snapshot().total_bytes, BUDGET);
-        assert!(
-            pool.try_acquire(Category::PrivateState, 0)
-                .expect("acquire")
-                .is_none()
-        );
-        let pin = state
-            .as_ref()
-            .expect("state")
-            .pin_persistence()
-            .expect("pin");
+        assert!(pool.try_acquire(Category::PrivateState, 0).expect("acquire").is_none());
+        let pin = state.as_ref().expect("state").pin_persistence().expect("pin");
         let address = state.as_ref().expect("state").bytes().offset();
         drop(state.take());
-        assert!(
-            pool.try_acquire(Category::PrivateState, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateState, 0).expect("acquire").is_none());
         drop(pin);
-        state = pool
-            .try_acquire(Category::PrivateState, 0)
-            .expect("acquire");
+        state = pool.try_acquire(Category::PrivateState, 0).expect("acquire");
         assert_eq!(state.as_ref().expect("state").bytes().offset(), address);
         // An unconverted reservation cancels.
         drop(state.take());
         ledger.fail_after(LedgerStep::Reserve, 0).expect("fault");
-        assert!(
-            pool.try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
         state = pool.try_acquire(Category::PrivateTail, 0).expect("acquire");
         let s = state.as_mut().expect("state");
         ledger.fail_after(LedgerStep::Convert, 0).expect("fault");
@@ -207,10 +170,7 @@ fn backing() {
         assert!(s.info().expect("info").reserved);
         s.convert().expect("convert");
         assert_eq!(pages.commits.load(Ordering::Relaxed), before);
-        assert!(matches!(
-            pool.try_acquire(Category::Metadata, 0),
-            Err(Error::InvalidArgument(_))
-        ));
+        assert!(matches!(pool.try_acquire(Category::Metadata, 0), Err(Error::InvalidArgument(_))));
         drop((state, tail, spill));
     }
     assert_eq!(ledger.snapshot().total_bytes, 0);
@@ -219,10 +179,8 @@ fn backing() {
     let survivor;
     {
         let pool = pool(&ledger, &pages, config(BUDGET, BLOCK, METADATA, 0));
-        let mut block = pool
-            .try_acquire(Category::PrivateState, 0)
-            .expect("acquire")
-            .expect("block");
+        let mut block =
+            pool.try_acquire(Category::PrivateState, 0).expect("acquire").expect("block");
         block.convert().expect("convert");
         fill(block.bytes(), 7);
         survivor = block.pin_persistence().expect("pin");
@@ -236,20 +194,12 @@ fn backing() {
     {
         let pool = pool(&ledger, &pages, config(BUDGET, BLOCK, METADATA, 0));
         pages.fail.store(true, Ordering::Relaxed);
-        assert!(
-            pool.try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
         pages.fail.store(false, Ordering::Relaxed);
         assert_eq!(ledger.snapshot().total_bytes, METADATA);
         // A failed conversion of a block charge unwinds the whole segment.
         ledger.fail_after(LedgerStep::Convert, 1).expect("fault");
-        assert!(
-            pool.try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
         assert_eq!(ledger.snapshot().total_bytes, METADATA);
         assert_eq!(pages.live(), 0);
     }
@@ -261,12 +211,7 @@ fn backing() {
     {
         let empty = pool(&ledger, &pages, config(METADATA, BLOCK, METADATA, 0));
         assert_eq!(empty.committed_bytes(), 0);
-        assert!(
-            empty
-                .try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(empty.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
     }
     // Filling a large pool repeatedly; the cursor wraps around.
     {
@@ -279,19 +224,11 @@ fn backing() {
         for _ in 0..3 {
             for _ in 0..COUNT {
                 held.push(
-                    large
-                        .try_acquire(Category::PrivateTail, 0)
-                        .expect("acquire")
-                        .expect("block"),
+                    large.try_acquire(Category::PrivateTail, 0).expect("acquire").expect("block"),
                 );
             }
             assert_eq!(free(&large_ledger), 0);
-            assert!(
-                large
-                    .try_acquire(Category::PrivateTail, 0)
-                    .expect("acquire")
-                    .is_none()
-            );
+            assert!(large.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
             held.clear();
             // The free segment stays until released (here explicitly; the
             // server's pool releases it when idle).
@@ -303,10 +240,7 @@ fn backing() {
     }
     // Competing borrowers may never own the same physical block.
     let pool = pool(&ledger, &pages, config(BUDGET, BLOCK, METADATA, 0));
-    let keep = pool
-        .try_acquire(Category::PrivateTail, 0)
-        .expect("acquire")
-        .expect("block");
+    let keep = pool.try_acquire(Category::PrivateTail, 0).expect("acquire").expect("block");
     let active = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..8 {
@@ -355,25 +289,17 @@ fn grouped_backing() {
             first_offset + 3 * BLOCK == second.bytes().offset()
                 || second.bytes().offset() + 9 * BLOCK == first_offset
         );
-        assert!(
-            pool.try_acquire(Category::PrivateTail, 2 * BLOCK)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateTail, 2 * BLOCK).expect("acquire").is_none());
         drop(first);
-        let reused = pool
-            .try_acquire(Category::PrivateTail, 3 * BLOCK)
-            .expect("acquire")
-            .expect("reused");
+        let reused =
+            pool.try_acquire(Category::PrivateTail, 3 * BLOCK).expect("acquire").expect("reused");
         assert_eq!(reused.bytes().offset(), first_offset);
         drop(reused);
         // Capacity released by a row group serves a larger private state;
         // with the segment still held, no other commit is needed.
         let commits = pages.commits.load(Ordering::Relaxed);
         let holder = second;
-        let state = pool
-            .try_acquire(Category::PrivateState, 3 * BLOCK)
-            .expect("acquire");
+        let state = pool.try_acquire(Category::PrivateState, 3 * BLOCK).expect("acquire");
         assert!(state.is_some() && pages.commits.load(Ordering::Relaxed) == commits);
         drop((state, holder));
         // Without payloads the segment stays until released (idle or an
@@ -390,16 +316,9 @@ fn grouped_backing() {
         let whole_pin = whole.pin_persistence().expect("pin");
         assert_eq!(ledger.snapshot().persistence_pinned_bytes, PAGES * BLOCK);
         drop(whole);
-        assert!(
-            pool.try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
         drop(whole_pin);
-        let anchor = pool
-            .try_acquire(Category::PrivateTail, 0)
-            .expect("acquire")
-            .expect("anchor");
+        let anchor = pool.try_acquire(Category::PrivateTail, 0).expect("acquire").expect("anchor");
         let active = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for thread in 0..8usize {
@@ -430,10 +349,8 @@ fn grouped_backing() {
             }
         });
         assert_eq!(active.load(Ordering::SeqCst), 0);
-        let mut last = pool
-            .try_acquire(Category::PrivateState, 4 * BLOCK)
-            .expect("acquire")
-            .expect("last");
+        let mut last =
+            pool.try_acquire(Category::PrivateState, 4 * BLOCK).expect("acquire").expect("last");
         last.convert().expect("convert");
         pin = last.pin_persistence().expect("pin");
         assert_eq!(pool.page_commit_allocations(), 1);
@@ -466,10 +383,8 @@ fn checkpoint_lifetimes() {
                 .try_acquire(Category::PrivateState, 2 * BLOCK)
                 .expect("acquire")
                 .expect("state");
-            let mut rows = pool
-                .try_acquire(Category::BackingAssigned, BLOCK)
-                .expect("acquire")
-                .expect("rows");
+            let mut rows =
+                pool.try_acquire(Category::BackingAssigned, BLOCK).expect("acquire").expect("rows");
             state.convert().expect("convert");
             rows.convert().expect("convert");
             fill(rows.bytes(), checkpoint + 1);
@@ -480,10 +395,7 @@ fn checkpoint_lifetimes() {
         // A restore joins chunks only when their order advances through
         // adjacent backing addresses.
         for pair in shared_rows.windows(2) {
-            assert!(
-                pair[1].bytes().follows(pair[0].bytes()),
-                "rows are not contiguous"
-            );
+            assert!(pair[1].bytes().follows(pair[0].bytes()), "rows are not contiguous");
         }
         private_states.clear();
         assert_eq!(free(&ledger), 9 * BLOCK);
@@ -497,20 +409,12 @@ fn checkpoint_lifetimes() {
             assert!(all(rows.bytes(), i as u8 + 1));
         }
         assert_eq!(pages.commits.load(Ordering::Relaxed), commits);
-        assert!(
-            pool.try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
         drop(replacement);
         shared_rows.clear();
         // Neither category has a fixed share of the pool.
         for category in [Category::BackingAssigned, Category::PrivateTail] {
-            assert!(
-                pool.try_acquire(category, PAGES * BLOCK)
-                    .expect("acquire")
-                    .is_some()
-            );
+            assert!(pool.try_acquire(category, PAGES * BLOCK).expect("acquire").is_some());
         }
     }
     assert_eq!(ledger.snapshot().total_bytes, 0);
@@ -539,69 +443,39 @@ fn on_demand_backing() {
         assert!(pool.block_count() == 0 && pool.page_commit_allocations() == 0);
         assert_eq!(pages.commits.load(Ordering::Relaxed), 0);
         assert_eq!(ledger.snapshot().total_bytes, HEADROOM);
-        assert!(
-            pool.try_acquire(Category::PrivateState, 3 * BLOCK)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateState, 3 * BLOCK).expect("acquire").is_none());
         assert_eq!(asked.load(Ordering::Relaxed), 0);
-        let mut first = pool
-            .try_acquire(Category::PrivateState, 0)
-            .expect("acquire")
-            .expect("first");
+        let mut first =
+            pool.try_acquire(Category::PrivateState, 0).expect("acquire").expect("first");
         assert!(pool.block_count() == 2 && pool.page_commit_allocations() == 1);
         assert_eq!(pages.commits.load(Ordering::Relaxed), 1);
         assert_eq!(asked.load(Ordering::Relaxed), 2 * BLOCK);
         assert!(all_zero(first.bytes()));
         first.convert().expect("convert");
         // One free block remains in the first segment; a pair needs the next.
-        let pair = pool
-            .try_acquire(Category::BackingAssigned, 2 * BLOCK)
-            .expect("acquire");
+        let pair = pool.try_acquire(Category::BackingAssigned, 2 * BLOCK).expect("acquire");
         assert!(pair.is_some() && pool.block_count() == 4);
         assert_eq!(pages.commits.load(Ordering::Relaxed), 2);
-        let single = pool
-            .try_acquire(Category::PrivateTail, 0)
-            .expect("acquire")
-            .expect("single");
+        let single = pool.try_acquire(Category::PrivateTail, 0).expect("acquire").expect("single");
         assert_eq!(pool.block_count(), 4);
         assert!(single.bytes().follows(first.bytes()) || first.bytes().follows(single.bytes()));
         // A refused segment leaves the pool as it is; capture is declined.
         admit.store(false, Ordering::Relaxed);
-        assert!(
-            pool.try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
         assert_eq!(pool.block_count(), 4);
         admit.store(true, Ordering::Relaxed);
         ledger.fail_after(LedgerStep::Reserve, 0).expect("fault");
-        assert!(
-            pool.try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
         assert_eq!(pool.block_count(), 4);
         pages.fail.store(true, Ordering::Relaxed);
-        assert!(
-            pool.try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
         pages.fail.store(false, Ordering::Relaxed);
         assert_eq!(pool.block_count(), 4);
         assert_eq!(ledger.snapshot().total_bytes, HEADROOM + 4 * BLOCK);
-        let mut last = pool
-            .try_acquire(Category::PrivateTail, 0)
-            .expect("acquire")
-            .expect("last");
+        let mut last = pool.try_acquire(Category::PrivateTail, 0).expect("acquire").expect("last");
         assert!(pool.block_count() == PAGES && pool.page_commit_allocations() == 3);
         assert_eq!(pool.committed_bytes(), PAGES * BLOCK);
-        assert!(
-            pool.try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .is_none()
-        );
+        assert!(pool.try_acquire(Category::PrivateTail, 0).expect("acquire").is_none());
         assert_eq!(pool.page_commit_allocations(), 3);
         last.convert().expect("convert");
         pin = last.pin_persistence().expect("pin");
@@ -612,9 +486,7 @@ fn on_demand_backing() {
         assert_eq!(pool.page_commit_allocations(), 3);
         pool.trim(0);
         assert_eq!(pool.page_commit_allocations(), 2);
-        let again = pool
-            .try_acquire(Category::PrivateState, 2 * BLOCK)
-            .expect("acquire");
+        let again = pool.try_acquire(Category::PrivateState, 2 * BLOCK).expect("acquire");
         assert!(again.is_some() && pool.page_commit_allocations() == 3);
         drop((first, single, last));
     }
@@ -628,18 +500,10 @@ fn on_demand_backing() {
     const MANY_HEADROOM: usize = (MANY + 4) * 1024;
     const MANY_CAPACITY: usize = MANY * BLOCK + MANY_HEADROOM;
     let racing_ledger = ResourceLedger::new(limits(MANY_CAPACITY));
-    let pool = pool(
-        &racing_ledger,
-        &pages,
-        config(MANY_CAPACITY, BLOCK, MANY_HEADROOM, 8 * BLOCK),
-    );
+    let pool = pool(&racing_ledger, &pages, config(MANY_CAPACITY, BLOCK, MANY_HEADROOM, 8 * BLOCK));
     let owned: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-    let key = |region: &Region| {
-        (
-            Arc::as_ptr(region.memory()).cast::<()>() as usize,
-            region.offset(),
-        )
-    };
+    let key =
+        |region: &Region| (Arc::as_ptr(region.memory()).cast::<()>() as usize, region.offset());
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
@@ -696,14 +560,8 @@ fn heap_reserve_segments() {
     const TIGHT_HEAP: u64 = 2_912_776_192;
     assert!(registration_keeps_reserve(TIGHT_HEAP, TIGHT_HEAP));
     assert!(!registration_keeps_reserve(TIGHT_HEAP, TIGHT_HEAP - 4096));
-    assert!(registration_keeps_reserve(
-        DISPATCH_RESERVE + 100,
-        DISPATCH_RESERVE
-    ));
-    assert!(!registration_keeps_reserve(
-        DISPATCH_RESERVE + 100,
-        DISPATCH_RESERVE - 1
-    ));
+    assert!(registration_keeps_reserve(DISPATCH_RESERVE + 100, DISPATCH_RESERVE));
+    assert!(!registration_keeps_reserve(DISPATCH_RESERVE + 100, DISPATCH_RESERVE - 1));
     // Heap freed concurrently does not refuse a registration.
     assert!(registration_keeps_reserve(TIGHT_HEAP, TIGHT_HEAP + 4096));
     // A charge of at least half the segment marks a charging host.
@@ -728,48 +586,27 @@ fn heap_reserve_segments() {
     let pool = pool(&ledger, &pages, config);
     const TIGHT: usize = 1 << 30;
     pages.set_heap(Some(TIGHT));
-    let kept = pool
-        .try_acquire(Category::PrivateState, 0)
-        .expect("acquire");
+    let kept = pool.try_acquire(Category::PrivateState, 0).expect("acquire");
     assert!(kept.is_some() && pool.block_count() == 1);
     assert_eq!(pages.commits.load(Ordering::Relaxed), 1);
     assert_eq!(*asked.lock().expect("asked"), vec![[BLOCK, TIGHT, TIGHT]]);
     pages.charges.store(true, Ordering::Relaxed);
-    assert!(
-        pool.try_acquire(Category::PrivateState, 0)
-            .expect("acquire")
-            .is_none()
-    );
+    assert!(pool.try_acquire(Category::PrivateState, 0).expect("acquire").is_none());
     assert!(pool.block_count() == 1 && pages.commits.load(Ordering::Relaxed) == 2);
-    assert_eq!(
-        asked.lock().expect("asked").last().expect("asked")[2],
-        TIGHT - BLOCK
-    );
+    assert_eq!(asked.lock().expect("asked").last().expect("asked")[2], TIGHT - BLOCK);
     assert_eq!(ledger.snapshot().total_bytes, METADATA + BLOCK);
     assert_eq!(pages.live(), 1);
     pages.set_heap(Some(DISPATCH_RESERVE as usize + BLOCK));
-    let charged = pool
-        .try_acquire(Category::PrivateState, 0)
-        .expect("acquire");
+    let charged = pool.try_acquire(Category::PrivateState, 0).expect("acquire");
     assert!(charged.is_some() && pool.block_count() == 2);
     assert_eq!(pages.heap(), Some(DISPATCH_RESERVE as usize));
     pages.heap_fails.store(true, Ordering::Relaxed);
-    assert!(
-        pool.try_acquire(Category::PrivateState, 0)
-            .expect("acquire")
-            .is_none()
-    );
+    assert!(pool.try_acquire(Category::PrivateState, 0).expect("acquire").is_none());
     assert!(pool.block_count() == 2 && pages.commits.load(Ordering::Relaxed) == 3);
 }
 
 fn request(component: u32, category: Category, end: u64, bytes: usize) -> PayloadRequest {
-    PayloadRequest {
-        component: ComponentId(component),
-        category,
-        first: 0,
-        end,
-        bytes,
-    }
+    PayloadRequest { component: ComponentId(component), category, first: 0, end, bytes }
 }
 
 #[test]
@@ -779,11 +616,7 @@ fn capture_capacity() {
     const CAPACITY: usize = PAGES * BLOCK + HEADROOM;
     let ledger = ResourceLedger::new(limits(CAPACITY));
     let pages = Arc::new(Pages::default());
-    let pool = pool(
-        &ledger,
-        &pages,
-        config(CAPACITY, BLOCK, HEADROOM, 3 * BLOCK),
-    );
+    let pool = pool(&ledger, &pages, config(CAPACITY, BLOCK, HEADROOM, 3 * BLOCK));
     let mut capture = [
         request(1, Category::PrivateState, 0, 2 * BLOCK - 1),
         request(2, Category::BackingAssigned, 8, BLOCK + 1),
@@ -800,15 +633,10 @@ fn capture_capacity() {
     // Capacity checks neither commit pages nor charge metadata.
     assert!(pool.block_count() == 0 && ledger.snapshot() == before);
     assert_eq!(pages.commits.load(Ordering::Relaxed), 0);
-    let mut first = pool
-        .try_acquire(Category::PrivateState, 2 * BLOCK)
-        .expect("acquire")
-        .expect("first");
+    let mut first =
+        pool.try_acquire(Category::PrivateState, 2 * BLOCK).expect("acquire").expect("first");
     assert!(pool.block_count() == 3 && pool.can_fit(&capture, 0));
-    let second = pool
-        .try_acquire(Category::PrivateTail, BLOCK)
-        .expect("acquire")
-        .expect("second");
+    let second = pool.try_acquire(Category::PrivateTail, BLOCK).expect("acquire").expect("second");
     // Only three uncommitted blocks.
     assert!(!pool.can_fit(&capture, 0));
     first.convert().expect("convert");
@@ -818,9 +646,7 @@ fn capture_capacity() {
     assert!(!pool.can_fit(&capture, 0));
     drop(pin);
     assert!(pool.can_fit(&capture, 0));
-    let third = pool
-        .try_acquire(Category::PrivateState, 3 * BLOCK)
-        .expect("acquire");
+    let third = pool.try_acquire(Category::PrivateState, 3 * BLOCK).expect("acquire");
     assert!(third.is_some() && pool.block_count() == PAGES);
     drop(third);
     let saved = ledger.snapshot();
@@ -836,20 +662,12 @@ fn capture_capacity() {
     assert!(!pool.can_fit(&capture, 0));
     drop(second);
     assert!(pool.can_fit(&capture, 0));
-    let a = pool
-        .try_acquire(capture[0].category, capture[0].bytes)
-        .expect("acquire");
-    let b = pool
-        .try_acquire(capture[1].category, capture[1].bytes)
-        .expect("acquire");
+    let a = pool.try_acquire(capture[0].category, capture[0].bytes).expect("acquire");
+    let b = pool.try_acquire(capture[1].category, capture[1].bytes).expect("acquire");
     assert!(a.is_some() && b.is_some() && !pool.can_fit(&capture, 0));
     drop((a, b));
     let mut scattered: Vec<_> = (0..PAGES)
-        .map(|_| {
-            pool.try_acquire(Category::PrivateTail, 0)
-                .expect("acquire")
-                .expect("block")
-        })
+        .map(|_| pool.try_acquire(Category::PrivateTail, 0).expect("acquire").expect("block"))
         .map(Some)
         .collect();
     for i in [1, 3, 5] {
@@ -857,11 +675,7 @@ fn capture_capacity() {
     }
     capture[0].bytes = 2 * BLOCK;
     assert!(pool.can_fit(&capture[..1], 0));
-    assert!(
-        pool.try_acquire(capture[0].category, capture[0].bytes)
-            .expect("acquire")
-            .is_none()
-    );
+    assert!(pool.try_acquire(capture[0].category, capture[0].bytes).expect("acquire").is_none());
 }
 
 #[test]
@@ -870,36 +684,20 @@ fn borrowed_pool_lifetime() {
     let pages = Arc::new(Pages::default());
     {
         let adapter = Arc::new(FakeAdapter::new(4));
-        let slot = LeasedSlot::new(
-            &ledger,
-            adapter.clone(),
-            Box::new(FakeStream::new()),
-            SlotId(1),
-            None,
-        )
-        .expect("slot");
+        let slot =
+            LeasedSlot::new(&ledger, adapter.clone(), Box::new(FakeStream::new()), SlotId(1), None)
+                .expect("slot");
         let mut lease = slot.acquire(None, &StopToken::none()).expect("lease");
         let tokens: [u32; 5] = [1, 2, 3, 4, 5];
-        adapter
-            .append(lease.execution().expect("execution"), &tokens, &tokens)
-            .expect("append");
+        adapter.append(lease.execution().expect("execution"), &tokens, &tokens).expect("append");
         let rows;
         {
             let pool = pool(&ledger, &pages, config(BUDGET, BLOCK, METADATA, 0));
-            let block = pool
-                .try_acquire(Category::BackingAssigned, 0)
-                .expect("acquire")
-                .expect("block");
+            let block =
+                pool.try_acquire(Category::BackingAssigned, 0).expect("acquire").expect("block");
             let commits = pages.commits.load(Ordering::Relaxed);
             rows = block
-                .borrow(
-                    &mut lease,
-                    TARGET,
-                    0,
-                    tokens.len() as u64,
-                    4 * tokens.len(),
-                    None,
-                )
+                .borrow(&mut lease, TARGET, 0, tokens.len() as u64, 4 * tokens.len(), None)
                 .expect("borrow");
             assert_eq!(pages.commits.load(Ordering::Relaxed), commits);
             // Capacity padding stays charged.
@@ -910,11 +708,7 @@ fn borrowed_pool_lifetime() {
         let _lease = slot.acquire(None, &StopToken::none()).expect("lease");
         assert!(rows.location().is_none());
         let pin = rows.pin(&StopToken::none()).expect("pin");
-        let owner = pin
-            .owner()
-            .expect("owner")
-            .prefix(4 * tokens.len())
-            .expect("prefix");
+        let owner = pin.owner().expect("owner").prefix(4 * tokens.len()).expect("prefix");
         let expected: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
         assert_eq!(owner.to_vec().expect("host bytes"), expected);
     }
@@ -929,22 +723,13 @@ fn release_on_last_drop() {
     const CAPACITY: usize = 4 * BLOCK + METADATA;
     let ledger = ResourceLedger::new(limits(CAPACITY));
     let pages = Arc::new(Pages::default());
-    let pool = pool(
-        &ledger,
-        &pages,
-        config(CAPACITY, BLOCK, METADATA, 2 * BLOCK),
-    );
+    let pool = pool(&ledger, &pages, config(CAPACITY, BLOCK, METADATA, 2 * BLOCK));
     let request = request(3, Category::PrivateState, 0, BLOCK);
-    let mut block = pool
-        .try_acquire(request.category, request.bytes)
-        .expect("acquire")
-        .expect("block");
+    let mut block =
+        pool.try_acquire(request.category, request.bytes).expect("acquire").expect("block");
     block.convert().expect("convert");
     let payload = block.take_payload().expect("payload");
-    let other = pool
-        .try_acquire(Category::PrivateTail, 0)
-        .expect("acquire")
-        .expect("other");
+    let other = pool.try_acquire(Category::PrivateTail, 0).expect("acquire").expect("other");
     assert_eq!(pages.live(), 1);
     assert_eq!(ledger.snapshot().total_bytes, METADATA + 2 * BLOCK);
     // A pinned region of the payload keeps the segment.
@@ -1032,8 +817,7 @@ impl Adapter for Planned {
         destination: &Region,
         stream: &mut dyn Stream,
     ) -> Result<gufo_cache::Completion> {
-        self.inner
-            .copy_rows_out(slot, id, first, end, destination, stream)
+        self.inner.copy_rows_out(slot, id, first, end, destination, stream)
     }
     fn copy_rows_in(
         &self,
@@ -1044,8 +828,7 @@ impl Adapter for Planned {
         source: &Region,
         stream: &mut dyn Stream,
     ) -> Result<gufo_cache::Completion> {
-        self.inner
-            .copy_rows_in(slot, id, first, end, source, stream)
+        self.inner.copy_rows_in(slot, id, first, end, source, stream)
     }
     fn load_private(
         &self,
@@ -1097,14 +880,8 @@ fn resources(
         state_pages: None,
         shared_rows: None,
     };
-    let adapter = Arc::new(Planned {
-        inner: FakeAdapter::new(4),
-        plan,
-    });
-    (
-        component_cache_resources(adapter, ledger, hooks, backing),
-        logs,
-    )
+    let adapter = Arc::new(Planned { inner: FakeAdapter::new(4), plan });
+    (component_cache_resources(adapter, ledger, hooks, backing), logs)
 }
 
 #[test]
@@ -1125,11 +902,7 @@ fn resources_commit_on_demand() {
         (without.allocate)(&request(3, Category::PrivateState, 0, 32)),
         Err(Error::Exhausted)
     ));
-    let plan = vec![BackingClass {
-        block_bytes: 4096,
-        blocks: 8,
-        metadata_bytes: 64 << 10,
-    }];
+    let plan = vec![BackingClass { block_bytes: 4096, blocks: 8, metadata_bytes: 64 << 10 }];
     let (built, logs) = resources(plan, &pages, &ledger, 4, usize::MAX);
     let cache = built.expect("resources");
     assert!(cache.prepare_prefill.is_some() && cache.backing_activity.is_some());
@@ -1142,9 +915,7 @@ fn resources_commit_on_demand() {
     let metrics = cache.backing_metrics.clone().expect("metrics");
     assert_eq!(metrics().committed_bytes, 0);
     let private = request(3, Category::PrivateState, 0, 32);
-    assert!((cache.can_capture.clone().expect("can capture"))(&[
-        private
-    ]));
+    assert!((cache.can_capture.clone().expect("can capture"))(&[private]));
     // A payload above its class is refused.
     assert!(matches!(
         (cache.allocate)(&request(3, Category::PrivateState, 0, 4097)),
@@ -1153,12 +924,9 @@ fn resources_commit_on_demand() {
     let buffer = (cache.allocate)(&private).expect("allocate");
     assert_eq!(buffer.region().len(), 4096);
     assert_eq!(pages.commits.load(Ordering::Relaxed), 1);
-    assert!(
-        logs.lock()
-            .expect("logs")
-            .iter()
-            .any(|line| line.starts_with("info schema=component-cache-v1 event=backing_grown committed_bytes=32768 segments=1"))
-    );
+    assert!(logs.lock().expect("logs").iter().any(|line| line.starts_with(
+        "info schema=component-cache-v1 event=backing_grown committed_bytes=32768 segments=1"
+    )));
     let payload = buffer.finish().expect("finish");
     assert_eq!(payload.category(), Category::PrivateState);
     assert_eq!(metrics().segments, 1);
@@ -1167,19 +935,12 @@ fn resources_commit_on_demand() {
     assert_eq!(metrics().segments, 1);
     assert_eq!(pages.live(), 1);
     // Growth refused by the host reserve is logged once.
-    let plan = vec![BackingClass {
-        block_bytes: 4096,
-        blocks: 8,
-        metadata_bytes: 64 << 10,
-    }];
+    let plan = vec![BackingClass { block_bytes: 4096, blocks: 8, metadata_bytes: 64 << 10 }];
     let (built, logs) = resources(plan, &pages, &ledger, 4, 4096);
     let limited = built.expect("resources");
     (limited.commit_backing.clone().expect("commit"))(1 << 20).expect("commit");
     for _ in 0..2 {
-        assert!(matches!(
-            (limited.allocate)(&private),
-            Err(Error::Exhausted)
-        ));
+        assert!(matches!((limited.allocate)(&private), Err(Error::Exhausted)));
     }
     let refusals = logs
         .lock()
@@ -1196,11 +957,7 @@ fn resources_commit_on_demand() {
 fn ended_resources_release_their_backing() {
     let ledger = ResourceLedger::new(limits(64 << 20));
     let pages = Arc::new(Pages::default());
-    let plan = vec![BackingClass {
-        block_bytes: 4096,
-        blocks: 8,
-        metadata_bytes: 64 << 10,
-    }];
+    let plan = vec![BackingClass { block_bytes: 4096, blocks: 8, metadata_bytes: 64 << 10 }];
     let (built, _) = resources(plan, &pages, &ledger, 4, usize::MAX);
     let cache = built.expect("resources");
     (cache.commit_backing.clone().expect("commit"))(1 << 20).expect("commit");

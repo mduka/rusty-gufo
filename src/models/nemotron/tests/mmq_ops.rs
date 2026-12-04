@@ -141,9 +141,7 @@ fn dot(w: &[f32], x: &[f32], k: usize) -> Oracle {
     let mut o = Oracle::default();
     let mut abs_sum = 0f64;
     for b in 0..k / 32 {
-        let amax = x[b * 32..b * 32 + 32]
-            .iter()
-            .fold(0f32, |m, v| m.max(v.abs()));
+        let amax = x[b * 32..b * 32 + 32].iter().fold(0f32, |m, v| m.max(v.abs()));
         let d = f64::from(amax) / 127.0;
         let (mut sum, mut ww) = (0f64, 0f64);
         for i in b * 32..b * 32 + 32 {
@@ -213,9 +211,7 @@ fn dense_case(
         let x: Vec<f32> = (0..n * k).map(|_| rng.normal()).collect();
         let mut reference = vec![Oracle::default(); m * n];
         std::thread::scope(|scope| {
-            let workers = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(m);
+            let workers = std::thread::available_parallelism().map_or(1, usize::from).min(m);
             let w = &w;
             let x = &x;
             let handles: Vec<_> = (0..workers)

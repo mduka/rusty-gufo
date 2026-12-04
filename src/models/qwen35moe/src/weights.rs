@@ -97,10 +97,7 @@ const EXPERT_DOWN: &[GgmlType] = &[GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, 
 /// layers loads apart. Reads the header only.
 pub fn check_expert_formats(gguf: &Gguf<'_>, config: &ModelConfig) -> Result<(), String> {
     let refuse = |name: &str, ty: GgmlType, takes: &str| {
-        Err(format!(
-            "{name} is {}: the qwen35moe expert routes take {takes}",
-            ty.name()
-        ))
+        Err(format!("{name} is {}: the qwen35moe expert routes take {takes}", ty.name()))
     };
     let whole_rows = |ty: GgmlType, k: u32| match ty {
         GgmlType::Q8_0 => k.is_multiple_of(64),
@@ -323,9 +320,8 @@ impl Binder<'_, '_> {
         tail: usize,
     ) -> Result<Queued, String> {
         let name = &names[0];
-        let tensor = self
-            .find(names)
-            .ok_or_else(|| format!("Missing required Qwen tensor: {name}"))?;
+        let tensor =
+            self.find(names).ok_or_else(|| format!("Missing required Qwen tensor: {name}"))?;
         let (ty, count, offset, bytes) =
             (tensor.ty, tensor.elements(), tensor.offset, tensor.bytes);
         if !formats.contains(&ty) {
@@ -349,16 +345,10 @@ impl Binder<'_, '_> {
             ));
         }
         Ok(if float && ty == GgmlType::F32 {
-            Queued::Float(
-                self.loader
-                    .add::<f32>(self.file, offset, bytes / 4)
-                    .map_err(error)?,
-            )
+            Queued::Float(self.loader.add::<f32>(self.file, offset, bytes / 4).map_err(error)?)
         } else {
             Queued::Quant(
-                self.loader
-                    .add::<u8>(self.file, offset, bytes + tail)
-                    .map_err(error)?,
+                self.loader.add::<u8>(self.file, offset, bytes + tail).map_err(error)?,
                 ty,
             )
         })
@@ -369,12 +359,7 @@ impl Binder<'_, '_> {
     }
 
     fn projection(&mut self, names: &[String], rows: u32, cols: u32) -> Result<Queued, String> {
-        self.queue(
-            names,
-            PROJECTION,
-            u64::from(rows) * u64::from(cols),
-            u64::from(cols),
-        )
+        self.queue(names, PROJECTION, u64::from(rows) * u64::from(cols), u64::from(cols))
     }
 }
 
@@ -385,10 +370,7 @@ fn named(names: &[&str]) -> Vec<String> {
 
 /// Tensor names of layer `layer`, preferred first.
 fn blk(layer: u32, suffixes: &[&str]) -> Vec<String> {
-    suffixes
-        .iter()
-        .map(|s| format!("blk.{layer}.{s}"))
-        .collect()
+    suffixes.iter().map(|s| format!("blk.{layer}.{s}")).collect()
 }
 
 enum QueuedMixer {
@@ -432,10 +414,9 @@ impl Weights {
         // A missing LM head shares the embedding table (tied weights).
         let output = if b.find(&named(&["output.weight"])).is_some() {
             Some(b.projection(&named(&["output.weight"]), vocab, hidden)?)
-        } else if PROJECTION.contains(
-            &b.find(&named(&["token_embd.weight"]))
-                .map_or(GgmlType::F32, |t| t.ty),
-        ) {
+        } else if PROJECTION
+            .contains(&b.find(&named(&["token_embd.weight"])).map_or(GgmlType::F32, |t| t.ty))
+        {
             None
         } else {
             return Err("Unsupported projection tensor type for the tied output.weight".into());
@@ -444,33 +425,20 @@ impl Weights {
         let mut layers = Vec::with_capacity(c.num_layers as usize);
         for i in 0..c.num_layers {
             let attn_norm = blk(i, &["attn_norm.weight", "input_norm.weight"]);
-            let ffn_norm = blk(
-                i,
-                &[
-                    "ffn_norm.weight",
-                    "post_attention_norm.weight",
-                    "attn_post_norm.weight",
-                ],
-            );
+            let ffn_norm =
+                blk(i, &["ffn_norm.weight", "post_attention_norm.weight", "attn_post_norm.weight"]);
             let q_names = blk(i, &["attn_q.weight", "wq.weight"]);
             let full = b.find(&q_names).is_some();
             if full != c.is_full_attention(i) {
                 return Err(format!(
                     "Unexpected Qwen layer kind at blk.{i}: expected {}",
-                    if c.is_full_attention(i) {
-                        "full attention"
-                    } else {
-                        "Gated DeltaNet"
-                    }
+                    if c.is_full_attention(i) { "full attention" } else { "Gated DeltaNet" }
                 ));
             }
             let attn_norm = b.norm(&attn_norm, hidden)?;
             let ffn_norm = b.norm(&ffn_norm, hidden)?;
-            let (experts, expert_ff, shared_ff) = (
-                c.expert_count,
-                c.expert_ff_length,
-                c.expert_shared_ff_length,
-            );
+            let (experts, expert_ff, shared_ff) =
+                (c.expert_count, c.expert_ff_length, c.expert_shared_ff_length);
             // The router and the shared-expert gate are F32 ("normalization"
             // role in C++); the stacked experts are projections with rows of
             // `hidden` (gate, up) and `expert_ff` (down) values.
@@ -528,10 +496,7 @@ impl Weights {
                         hidden,
                     )?,
                     b.norm(&blk(i, &["ssm_a", "ssm_a.weight"]), rank)?,
-                    b.norm(
-                        &blk(i, &["ssm_conv1d.weight", "ssm_conv1d"]),
-                        qkv * c.ssm_conv_kernel,
-                    )?,
+                    b.norm(&blk(i, &["ssm_conv1d.weight", "ssm_conv1d"]), qkv * c.ssm_conv_kernel)?,
                     b.norm(&blk(i, &["ssm_dt.bias", "ssm_dt.weight", "ssm_dt"]), rank)?,
                     b.projection(&blk(i, &["ssm_alpha.weight"]), rank, hidden)?,
                     b.projection(&blk(i, &["ssm_beta.weight"]), rank, hidden)?,
@@ -539,18 +504,10 @@ impl Weights {
                     b.projection(&blk(i, &["ssm_out.weight"]), hidden, inner)?,
                 ])
             };
-            layers.push(QueuedLayer {
-                attn_norm,
-                ffn_norm,
-                mixer,
-                moe,
-            });
+            layers.push(QueuedLayer { attn_norm, ffn_norm, mixer, moe });
         }
 
-        let loaded = b
-            .loader
-            .finish()
-            .map_err(|e| format!("Qwen weights: {e}"))?;
+        let loaded = b.loader.finish().map_err(|e| format!("Qwen weights: {e}"))?;
         let token_embd = embd.quant(&loaded);
         let output = match output {
             Some(queued) => queued.quant(&loaded),
@@ -653,10 +610,7 @@ mod tests {
         for layer in 0..5 {
             let mut add = |role: &str, ty: GgmlType, dims: &[u64]| {
                 let name = format!("blk.{layer}.{role}");
-                let ty = overrides
-                    .iter()
-                    .find(|(n, _)| *n == name)
-                    .map_or(ty, |&(_, t)| t);
+                let ty = overrides.iter().find(|(n, _)| *n == name).map_or(ty, |&(_, t)| t);
                 tensors.push((name, ty, dims.to_vec()));
             };
             add("ffn_gate_inp.weight", GgmlType::F32, &[2048, 8]);
@@ -732,10 +686,7 @@ mod tests {
             "{q6}"
         );
         let bf16 = error(&[("blk.3.ffn_down_exps.weight", GgmlType::Bf16)]);
-        assert!(
-            bf16.starts_with("blk.3.ffn_down_exps.weight is BF16"),
-            "{bf16}"
-        );
+        assert!(bf16.starts_with("blk.3.ffn_down_exps.weight is BF16"), "{bf16}");
         let router = error(&[("blk.0.ffn_gate_inp.weight", GgmlType::Bf16)]);
         assert!(router.contains("an F32 router"), "{router}");
         let mixed = error(&[("blk.1.ffn_up_exps.weight", GgmlType::Q5K)]);

@@ -106,27 +106,15 @@ impl Config {
     }
 
     pub fn head_dim(&self, layer: u32) -> u32 {
-        if self.is_sliding(layer) {
-            self.head_dim_sliding
-        } else {
-            self.head_dim_global
-        }
+        if self.is_sliding(layer) { self.head_dim_sliding } else { self.head_dim_global }
     }
 
     pub fn rope_dim(&self, layer: u32) -> u32 {
-        if self.is_sliding(layer) {
-            self.rope_dim_sliding
-        } else {
-            self.rope_dim_global
-        }
+        if self.is_sliding(layer) { self.rope_dim_sliding } else { self.rope_dim_global }
     }
 
     pub fn rope_theta(&self, layer: u32) -> f32 {
-        if self.is_sliding(layer) {
-            self.rope_theta_sliding
-        } else {
-            self.rope_theta_global
-        }
+        if self.is_sliding(layer) { self.rope_theta_sliding } else { self.rope_theta_global }
     }
 
     pub fn q_dim(&self, layer: u32) -> u32 {
@@ -253,11 +241,7 @@ struct Reader<'g, 'a> {
 
 impl<'g, 'a> Reader<'g, 'a> {
     fn new(gguf: &'g Gguf<'a>, architecture: &str) -> Self {
-        Self {
-            gguf,
-            prefix: format!("{architecture}."),
-            error: None,
-        }
+        Self { gguf, prefix: format!("{architecture}."), error: None }
     }
 
     fn ok(&self) -> bool {
@@ -442,9 +426,7 @@ fn read_common(r: &mut Reader<'_, '_>) -> Config {
     }
     for l in 0..c.num_layers {
         if !c.num_heads.is_multiple_of(c.kv_heads[l as usize]) {
-            r.fail(format!(
-                "gemma4 query heads must be a multiple of KV heads in layer {l}"
-            ));
+            r.fail(format!("gemma4 query heads must be a multiple of KV heads in layer {l}"));
             return c;
         }
     }

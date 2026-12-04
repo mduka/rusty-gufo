@@ -47,11 +47,7 @@ impl VisionTensor {
     pub fn widen(&self, file: &[u8]) -> Vec<f32> {
         let data = self.data(file);
         if self.ty == GgmlType::F32 {
-            data.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect()
+            data.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
         } else {
             data.as_chunks::<2>()
                 .0
@@ -121,10 +117,7 @@ impl VisionWeights {
         if gguf.f32("clip.vision.attention.layer_norm_epsilon") != Some(EPS) {
             return Err(fail("unexpected layer_norm_epsilon"));
         }
-        for (key, expected) in [
-            ("clip.vision.image_mean", 0.0),
-            ("clip.vision.image_std", 1.0),
-        ] {
+        for (key, expected) in [("clip.vision.image_mean", 0.0), ("clip.vision.image_std", 1.0)] {
             match gguf.metadata(key) {
                 Some(Value::FloatArray(values)) if values.as_slice() == [expected; 3] => {}
                 _ => return Err(fail("unsupported image normalization")),
@@ -157,18 +150,11 @@ impl VisionWeights {
         let (hidden, ffn, head_dim) = (u64::from(HIDDEN), u64::from(FFN), u64::from(HEAD_DIM));
         let (f32_, bf16) = (GgmlType::F32, GgmlType::Bf16);
         let patch = require("v.patch_embd.weight", &[16, 16, 3, hidden], f32_)?;
-        let position = require(
-            "v.position_embd.weight",
-            &[hidden, u64::from(POSITIONS), 2],
-            f32_,
-        )?;
+        let position = require("v.position_embd.weight", &[hidden, u64::from(POSITIONS), 2], f32_)?;
         let std_bias = require("v.std_bias", &[hidden], f32_)?;
         let std_scale = require("v.std_scale", &[hidden], f32_)?;
-        let projection = require(
-            "mm.input_projection.weight",
-            &[hidden, u64::from(output_width)],
-            bf16,
-        )?;
+        let projection =
+            require("mm.input_projection.weight", &[hidden, u64::from(output_width)], bf16)?;
         let mut layers = Vec::with_capacity(LAYERS as usize);
         for l in 0..LAYERS {
             let p = format!("v.blk.{l}.");
@@ -192,18 +178,8 @@ impl VisionWeights {
         // Clamp scalars (Gemma4ClippableLinear) or biases would change the
         // graph.
         if gguf.tensors().len() != (5 + 13 * LAYERS) as usize {
-            return Err(fail(
-                "unexpected tensors (clipped linears or biases are unsupported)",
-            ));
+            return Err(fail("unexpected tensors (clipped linears or biases are unsupported)"));
         }
-        Ok(Self {
-            output_width,
-            patch,
-            position,
-            std_bias,
-            std_scale,
-            projection,
-            layers,
-        })
+        Ok(Self { output_width, patch, position, std_bias, std_scale, projection, layers })
     }
 }

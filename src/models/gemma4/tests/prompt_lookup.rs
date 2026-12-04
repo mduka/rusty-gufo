@@ -14,13 +14,7 @@ fn agreement_counts_the_shared_continuation() {
     let plain = lookup.find_accepted(&committed, &[], 3, |_| true, false);
     let (found, agreed) = lookup.find_agreed(&committed, &[], 3, |_| true, false);
     assert_eq!(found, plain, "the agreement does not change the match");
-    assert_eq!(
-        found,
-        Match {
-            start: 9,
-            length: 3
-        }
-    );
+    assert_eq!(found, Match { start: 9, length: 3 });
     assert_eq!(agreed, Some(2), "both continuations agree on 10 11");
 
     // A rejected source still competes.
@@ -32,13 +26,7 @@ fn agreement_counts_the_shared_continuation() {
     let mut lookup = PromptLookup::<i32>::default();
     lookup.extend(&alone, false);
     let (found, agreed) = lookup.find_agreed(&alone, &[], 3, |_| true, false);
-    assert_eq!(
-        found,
-        Match {
-            start: 3,
-            length: 3
-        }
-    );
+    assert_eq!(found, Match { start: 3, length: 3 });
     assert_eq!(agreed, Some(alone.len() - 3));
 
     // No match, no agreement.

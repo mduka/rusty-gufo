@@ -92,11 +92,7 @@ struct Pool {
 
 impl Default for Pool {
     fn default() -> Self {
-        Self {
-            free: BTreeMap::new(),
-            cached: 0,
-            max_cached: MAX_CACHED_BYTES,
-        }
+        Self { free: BTreeMap::new(), cached: 0, max_cached: MAX_CACHED_BYTES }
     }
 }
 
@@ -139,10 +135,7 @@ struct Block {
 impl Drop for Block {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take() {
-            self.pool
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .release(buffer);
+            self.pool.lock().unwrap_or_else(PoisonError::into_inner).release(buffer);
         }
     }
 }
@@ -169,24 +162,16 @@ impl Matrix {
     }
 
     fn raw(&self) -> Result<DeviceSlice<'_, u8>> {
-        let buffer = self
-            .block
-            .buffer
-            .as_ref()
-            .ok_or_else(|| logic("released Qwen-Image tensor"))?;
-        Ok(buffer
-            .as_slice()
-            .range(self.offset..self.offset + self.bytes))
+        let buffer =
+            self.block.buffer.as_ref().ok_or_else(|| logic("released Qwen-Image tensor"))?;
+        Ok(buffer.as_slice().range(self.offset..self.offset + self.bytes))
     }
 
     fn raw_mut(&mut self) -> Result<DeviceSliceMut<'_, u8>> {
         let range = self.offset..self.offset + self.bytes;
         let block = Arc::get_mut(&mut self.block)
             .ok_or_else(|| logic("Qwen-Image tensor written while shared"))?;
-        let buffer = block
-            .buffer
-            .as_mut()
-            .ok_or_else(|| logic("released Qwen-Image tensor"))?;
+        let buffer = block.buffer.as_mut().ok_or_else(|| logic("released Qwen-Image tensor"))?;
         Ok(buffer.as_mut_slice().range(range))
     }
 
@@ -211,29 +196,21 @@ impl Matrix {
 
     /// The BF16 elements.
     pub fn bf16(&self) -> Result<DeviceSlice<'_, Bf16>> {
-        self.raw()?
-            .cast()
-            .ok_or_else(|| logic("misaligned Qwen-Image tensor"))
+        self.raw()?.cast().ok_or_else(|| logic("misaligned Qwen-Image tensor"))
     }
 
     pub fn bf16_mut(&mut self) -> Result<DeviceSliceMut<'_, Bf16>> {
-        self.raw_mut()?
-            .cast()
-            .ok_or_else(|| logic("misaligned Qwen-Image tensor"))
+        self.raw_mut()?.cast().ok_or_else(|| logic("misaligned Qwen-Image tensor"))
     }
 
     /// The bytes as FP32: rotary tables (two BF16 slots per float) and FP32
     /// scratch.
     pub fn f32(&self) -> Result<DeviceSlice<'_, f32>> {
-        self.raw()?
-            .cast()
-            .ok_or_else(|| logic("misaligned Qwen-Image tensor"))
+        self.raw()?.cast().ok_or_else(|| logic("misaligned Qwen-Image tensor"))
     }
 
     pub fn f32_mut(&mut self) -> Result<DeviceSliceMut<'_, f32>> {
-        self.raw_mut()?
-            .cast()
-            .ok_or_else(|| logic("misaligned Qwen-Image tensor"))
+        self.raw_mut()?.cast().ok_or_else(|| logic("misaligned Qwen-Image tensor"))
     }
 
     /// `Matrix::Slice`: rows `start..start + count`.
@@ -256,11 +233,7 @@ impl Matrix {
         if self.packed || rows == 0 || cols == 0 || rows * cols != self.size() {
             return Err(logic("invalid Qwen-Image tensor reshape"));
         }
-        Ok(Matrix {
-            rows,
-            cols,
-            ..self.clone()
-        })
+        Ok(Matrix { rows, cols, ..self.clone() })
     }
 
     /// Whether `self` and `other` view the same elements with the same
@@ -427,11 +400,7 @@ impl Runtime {
         if bytes == 0 || bytes > MAX_TENSOR_BYTES {
             return Err(Error::length("Qwen-Image tensor exceeds memory limit"));
         }
-        let cached = self
-            .pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take(bytes);
+        let cached = self.pool.lock().unwrap_or_else(PoisonError::into_inner).take(bytes);
         let buffer = match cached {
             Some(buffer) => buffer,
             None => match self.stream.alloc_persistent::<u8>(bytes) {
@@ -443,18 +412,13 @@ impl Runtime {
                     }
                     pool.clear();
                     drop(pool);
-                    self.stream
-                        .alloc_persistent::<u8>(bytes)
-                        .map_err(hip_error)?
+                    self.stream.alloc_persistent::<u8>(bytes).map_err(hip_error)?
                 }
                 Err(error) => return Err(hip_error(error)),
             },
         };
         Ok(Matrix {
-            block: Arc::new(Block {
-                buffer: Some(buffer),
-                pool: Arc::clone(&self.pool),
-            }),
+            block: Arc::new(Block { buffer: Some(buffer), pool: Arc::clone(&self.pool) }),
             offset: 0,
             bytes,
             rows: 1,
@@ -486,9 +450,7 @@ impl Runtime {
         }
         let mut result = self.new_matrix(rows, cols)?;
         let packed: Vec<Bf16> = values.iter().map(|&v| Bf16::from_f32(v)).collect();
-        self.stream
-            .upload(&packed, result.bf16_mut()?)
-            .map_err(hip_error)?;
+        self.stream.upload(&packed, result.bf16_mut()?).map_err(hip_error)?;
         Ok(result)
     }
 
@@ -498,9 +460,7 @@ impl Runtime {
             return Err(logic("FP32 upload size mismatch"));
         }
         let mut out = self.new_matrix(rows, cols * 2)?;
-        self.stream
-            .upload(values, out.f32_mut()?)
-            .map_err(hip_error)?;
+        self.stream.upload(values, out.f32_mut()?).map_err(hip_error)?;
         Ok(out)
     }
 
@@ -537,12 +497,8 @@ impl Runtime {
         let host = weights.bytes(w);
         let staging = staging_buffers(&mut self.staging)?;
         match target.raw.as_mut() {
-            Some(raw) => self
-                .stream
-                .upload_bytes_staged(host, raw.f32_mut()?, staging),
-            None => self
-                .stream
-                .upload_bytes_staged(host, target.m.bf16_mut()?, staging),
+            Some(raw) => self.stream.upload_bytes_staged(host, raw.f32_mut()?, staging),
+            None => self.stream.upload_bytes_staged(host, target.m.bf16_mut()?, staging),
         }
         .map_err(hip_error)?;
         self.store(weights, name, w, target)
@@ -553,16 +509,10 @@ impl Runtime {
         let rows = w.shape.first().copied().unwrap_or(1);
         let count = w.bytes() / if w.bf16 { 2 } else { 4 };
         if count / rows > i32::MAX as usize {
-            return Err(Error::runtime(
-                "Qwen-Image weight exceeds matrix dimensions",
-            ));
+            return Err(Error::runtime("Qwen-Image weight exceeds matrix dimensions"));
         }
         let m = self.new_matrix(rows, count / rows)?;
-        let raw = if w.bf16 {
-            None
-        } else {
-            Some(self.raw(w.bytes())?)
-        };
+        let raw = if w.bf16 { None } else { Some(self.raw(w.bytes())?) };
         Ok(StagedWeight { m, raw })
     }
 
@@ -587,11 +537,7 @@ impl Runtime {
             if self.device_weights.contains_key(name) {
                 continue;
             }
-            let bytes = if w.bf16 {
-                w.bytes()
-            } else {
-                w.bytes() + w.bytes() / 2
-            };
+            let bytes = if w.bf16 { w.bytes() } else { w.bytes() + w.bytes() / 2 };
             // A tensor larger than the budget is uploaded alone.
             if !staged.is_empty() && bytes > BATCH_BYTES - staged_bytes.min(BATCH_BYTES) {
                 self.flush_group(&mut upload, weights, &mut staged)?;
@@ -601,14 +547,7 @@ impl Runtime {
             let destination = target.raw.as_mut().unwrap_or(&mut target.m).take_buffer()?;
             staged.push((name, w, target));
             staged_bytes += bytes;
-            if upload
-                .copy(
-                    &weights.files()[w.file],
-                    w.range.start,
-                    w.bytes(),
-                    destination,
-                )
-                .is_err()
+            if upload.copy(&weights.files()[w.file], w.range.start, w.bytes(), destination).is_err()
             {
                 break;
             }
@@ -628,11 +567,7 @@ impl Runtime {
             .finish()
             .map_err(|e| Error::runtime(format!("Qwen-Image weight upload failed: {e}")))?;
         for ((name, w, mut target), buffer) in staged.drain(..).zip(buffers) {
-            target
-                .raw
-                .as_mut()
-                .unwrap_or(&mut target.m)
-                .restore_buffer(buffer)?;
+            target.raw.as_mut().unwrap_or(&mut target.m).restore_buffer(buffer)?;
             self.store(weights, name, w, target)?;
         }
         Ok(())
@@ -667,14 +602,8 @@ impl Runtime {
             && !weights.contains(&format!("{}.bias", &name[..name.len() - 7]));
         if packed_convolution || packed_dense {
             let mut packed = self.new_matrix(rows, cols)?;
-            k::pack_dense(
-                &self.stream,
-                m.bf16()?,
-                packed.bf16_mut()?,
-                dim(rows)?,
-                dim(cols)?,
-            )
-            .map_err(launch_error)?;
+            k::pack_dense(&self.stream, m.bf16()?, packed.bf16_mut()?, dim(rows)?, dim(cols)?)
+                .map_err(launch_error)?;
             packed.packed = true;
             m = packed;
         }
@@ -697,10 +626,7 @@ impl Runtime {
         for term in terms {
             let patch = term.patch();
             if patch.base_row + patch.rows > weight.rows || patch.cols != weight.cols {
-                return Err(logic(&format!(
-                    "LoRA patch shape mismatch: {}",
-                    patch.target
-                )));
+                return Err(logic(&format!("LoRA patch shape mismatch: {}", patch.target)));
             }
             let first = patch.first_row;
             // The patch covers rows base_row..base_row + rows of the weight.
@@ -710,12 +636,7 @@ impl Runtime {
             if let Some(diff) = &patch.diff {
                 let diff = self.upload_lora(diff, first * patch.cols, count)?;
                 self.blas
-                    .saxpy(
-                        &self.stream,
-                        term.strength,
-                        diff.f32()?,
-                        scratch.f32_mut()?.range(rows),
-                    )
+                    .saxpy(&self.stream, term.strength, diff.f32()?, scratch.f32_mut()?.range(rows))
                     .map_err(launch_error)?;
                 continue;
             }
@@ -735,9 +656,7 @@ impl Runtime {
                 continue;
             };
             let mut delta = self.raw(count * 4)?;
-            self.stream
-                .fill_bytes(delta.f32_mut()?, 0)
-                .map_err(hip_error)?;
+            self.stream.fill_bytes(delta.f32_mut()?, 0).map_err(hip_error)?;
             self.low_rank(delta.f32_mut()?, &up, &down, patch, patch.scale)?;
             let magnitude = self.upload_lora(magnitude, first, patch.rows)?;
             k::lora_dora(
@@ -763,9 +682,7 @@ impl Runtime {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut device = self.raw(count * 4)?;
         let staging = staging_buffers(&mut self.staging)?;
-        self.stream
-            .upload_bytes_staged(&bytes, device.f32_mut()?, staging)
-            .map_err(hip_error)?;
+        self.stream.upload_bytes_staged(&bytes, device.f32_mut()?, staging).map_err(hip_error)?;
         Ok(device)
     }
 
@@ -813,12 +730,8 @@ impl Runtime {
     /// resident, and the dropped weights that lost their terms.
     pub fn set_loras(&mut self, terms: BTreeMap<String, Vec<Term>>) -> Vec<String> {
         let mut rebuild = Vec::new();
-        let released: Vec<String> = self
-            .loras
-            .keys()
-            .filter(|name| !terms.contains_key(*name))
-            .cloned()
-            .collect();
+        let released: Vec<String> =
+            self.loras.keys().filter(|name| !terms.contains_key(*name)).cloned().collect();
         for name in released {
             if self.drop_weight(&name) {
                 rebuild.push(name);
@@ -884,28 +797,19 @@ impl Runtime {
         self.synchronize()?;
         self.packed_source = None;
         self.packed_input = None;
-        self.pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner).clear();
         Ok(())
     }
 
     /// `Runtime::SetCacheLimit`: the upper bound of freed blocks kept for
     /// reuse ([`MAX_CACHED_BYTES`] by default).
     pub fn set_cache_limit(&mut self, bytes: usize) {
-        self.pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .max_cached = bytes;
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner).max_cached = bytes;
     }
 
     /// `Runtime::CachedBytes`.
     pub fn cached_bytes(&self) -> usize {
-        self.pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cached
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner).cached
     }
 
     /// `Runtime::MissingBytes`: the BF16 bytes of a weight group that are not
@@ -926,27 +830,15 @@ impl Runtime {
         if x.packed {
             return Ok(x.clone());
         }
-        if !self
-            .packed_source
-            .as_ref()
-            .is_some_and(|source| source.same_view(x))
-        {
+        if !self.packed_source.as_ref().is_some_and(|source| source.same_view(x)) {
             let mut packed = self.new_matrix(x.rows, x.cols)?;
-            k::pack_dense(
-                &self.stream,
-                x.bf16()?,
-                packed.bf16_mut()?,
-                dim(x.rows)?,
-                dim(x.cols)?,
-            )
-            .map_err(launch_error)?;
+            k::pack_dense(&self.stream, x.bf16()?, packed.bf16_mut()?, dim(x.rows)?, dim(x.cols)?)
+                .map_err(launch_error)?;
             packed.packed = true;
             self.packed_source = Some(x.clone());
             self.packed_input = Some(packed);
         }
-        self.packed_input
-            .clone()
-            .ok_or_else(|| logic("missing Qwen-Image packed input"))
+        self.packed_input.clone().ok_or_else(|| logic("missing Qwen-Image packed input"))
     }
 
     /// `Runtime::Matmul`: `output = x · wᵀ (+ bias)` into `output`, which
@@ -987,9 +879,7 @@ impl Runtime {
             return Ok(());
         }
         if x.packed {
-            return Err(logic(
-                "Qwen-Image packed input requires a packed projection",
-            ));
+            return Err(logic("Qwen-Image packed input requires a packed projection"));
         }
         let shape = MatmulShape {
             trans_a: Some(Op::T),
@@ -1006,14 +896,7 @@ impl Runtime {
             let launched = rows >= 64
                 && self
                     .lt
-                    .matmul(
-                        &self.stream,
-                        &shape,
-                        w.bf16()?,
-                        x.bf16()?,
-                        product.reborrow(),
-                        &policy,
-                    )
+                    .matmul(&self.stream, &shape, w.bf16()?, x.bf16()?, product.reborrow(), &policy)
                     .map_err(launch_error)?
                     == Launch::Launched;
             if !launched {
@@ -1048,14 +931,7 @@ impl Runtime {
             let launched = rows >= 64
                 && self
                     .lt
-                    .matmul(
-                        &self.stream,
-                        &shape,
-                        w.bf16()?,
-                        x.bf16()?,
-                        output.reborrow(),
-                        &policy,
-                    )
+                    .matmul(&self.stream, &shape, w.bf16()?, x.bf16()?, output.reborrow(), &policy)
                     .map_err(launch_error)?
                     == Launch::Launched;
             if !launched {
@@ -1108,11 +984,7 @@ impl Runtime {
     ) -> Result<Matrix> {
         let (mut w, mut bias) = (None, None);
         if let Some(weight) = weight {
-            let suffix = if kind == Norm::Vae {
-                ".gamma"
-            } else {
-                ".weight"
-            };
+            let suffix = if kind == Norm::Vae { ".gamma" } else { ".weight" };
             let matrix = self.weight(weights, &format!("{weight}{suffix}"))?;
             let bias_name = format!("{weight}.bias");
             if weights.contains(&bias_name) {
@@ -1149,14 +1021,8 @@ impl Runtime {
     /// `Runtime::Activate`.
     pub fn activate(&mut self, x: &Matrix, activation: Activation) -> Result<Matrix> {
         let mut out = self.new_matrix(x.rows, x.cols)?;
-        k::activate(
-            &self.stream,
-            x.bf16()?,
-            out.bf16_mut()?,
-            x.size(),
-            activation as u32,
-        )
-        .map_err(launch_error)?;
+        k::activate(&self.stream, x.bf16()?, out.bf16_mut()?, x.size(), activation as u32)
+            .map_err(launch_error)?;
         Ok(out)
     }
 
@@ -1166,14 +1032,8 @@ impl Runtime {
             return Err(logic("SwiGLU shape"));
         }
         let mut out = self.new_matrix(gate.rows, gate.cols)?;
-        k::swiglu(
-            &self.stream,
-            gate.bf16()?,
-            up.bf16()?,
-            out.bf16_mut()?,
-            gate.size(),
-        )
-        .map_err(launch_error)?;
+        k::swiglu(&self.stream, gate.bf16()?, up.bf16()?, out.bf16_mut()?, gate.size())
+            .map_err(launch_error)?;
         Ok(out)
     }
 
@@ -1217,14 +1077,8 @@ impl Runtime {
             return Err(logic("residual shape"));
         }
         let mut out = self.new_matrix(a.rows, a.cols)?;
-        k::add(
-            &self.stream,
-            a.bf16()?,
-            b.bf16()?,
-            out.bf16_mut()?,
-            a.size(),
-        )
-        .map_err(launch_error)?;
+        k::add(&self.stream, a.bf16()?, b.bf16()?, out.bf16_mut()?, a.size())
+            .map_err(launch_error)?;
         Ok(out)
     }
 
@@ -1375,34 +1229,21 @@ impl Runtime {
 
     /// The device limits for `values`, reusing the last upload.
     fn limits(&mut self, values: &[i32], keys: usize) -> Result<()> {
-        if self
-            .limits
-            .as_ref()
-            .is_some_and(|l| l.keys == keys && l.values == values)
-        {
+        if self.limits.as_ref().is_some_and(|l| l.keys == keys && l.values == values) {
             return Ok(());
         }
         let bound = u32::try_from(keys + 1).map_err(|_| logic("attention shape mismatch"))?;
-        let buffer = self
-            .stream
-            .alloc_persistent::<u32>(values.len())
-            .map_err(hip_error)?;
+        let buffer = self.stream.alloc_persistent::<u32>(values.len()).map_err(hip_error)?;
         let mut indices = self
             .stream
             .zeroed_indices_with(buffer, IndexSpec::below(bound).signed())
             .map_err(hip_error)?;
         let host: Vec<u32> = values.iter().map(|&v| v as u32).collect();
-        self.stream
-            .upload_indices(&host, &mut indices)
-            .map_err(hip_error)?;
+        self.stream.upload_indices(&host, &mut indices).map_err(hip_error)?;
         if let Some(previous) = self.limits.take() {
             self.indices.push(previous.indices);
         }
-        self.limits = Some(Limits {
-            values: values.to_vec(),
-            keys,
-            indices,
-        });
+        self.limits = Some(Limits { values: values.to_vec(), keys, indices });
         Ok(())
     }
 
@@ -1475,10 +1316,8 @@ impl Runtime {
             let split = masked && q.rows - masked_rows >= 128;
             let masked_count = if split { masked_rows } else { q.rows };
             if masked && masked_count > 0 {
-                let limits = self
-                    .limits
-                    .as_ref()
-                    .ok_or_else(|| logic("missing attention limits"))?;
+                let limits =
+                    self.limits.as_ref().ok_or_else(|| logic("missing attention limits"))?;
                 k::fused_attention128_masked(
                     &self.stream,
                     qh.bf16()?,
@@ -1524,9 +1363,7 @@ impl Runtime {
         let mut start = 0;
         while start < q.rows {
             let count = tile.min(q.rows - start);
-            let queries = qh
-                .bf16()?
-                .range(start * head_dim..q.rows * heads * head_dim);
+            let queries = qh.bf16()?.range(start * head_dim..q.rows * heads * head_dim);
             let shape = MatmulShape {
                 trans_a: Some(Op::T),
                 trans_b: None,
@@ -1544,14 +1381,7 @@ impl Runtime {
             let launched = count >= 64
                 && self
                     .lt
-                    .matmul(
-                        &self.stream,
-                        &shape,
-                        kh.bf16()?,
-                        queries,
-                        scores.f32_mut()?,
-                        &policy,
-                    )
+                    .matmul(&self.stream, &shape, kh.bf16()?, queries, scores.f32_mut()?, &policy)
                     .map_err(launch_error)?
                     == Launch::Launched;
             if !launched {
@@ -1579,10 +1409,8 @@ impl Runtime {
                     .map_err(launch_error)?;
             }
             if masked {
-                let limits = self
-                    .limits
-                    .as_ref()
-                    .ok_or_else(|| logic("missing attention limits"))?;
+                let limits =
+                    self.limits.as_ref().ok_or_else(|| logic("missing attention limits"))?;
                 k::softmax_masked(
                     &self.stream,
                     scores.f32()?,
@@ -1643,9 +1471,7 @@ impl Runtime {
 
     /// `Runtime::Concat`: rows of every matrix in order.
     pub fn concat(&mut self, matrices: &[&Matrix]) -> Result<Matrix> {
-        let first = matrices
-            .first()
-            .ok_or_else(|| logic("empty tensor concatenation"))?;
+        let first = matrices.first().ok_or_else(|| logic("empty tensor concatenation"))?;
         if matrices.iter().any(|m| m.cols != first.cols) {
             return Err(logic("concat shape"));
         }
@@ -1655,9 +1481,7 @@ impl Runtime {
         for m in matrices {
             let size = m.size();
             let destination = out.bf16_mut()?.range(offset..offset + size);
-            self.stream
-                .copy(m.bf16()?, destination)
-                .map_err(hip_error)?;
+            self.stream.copy(m.bf16()?, destination).map_err(hip_error)?;
             offset += size;
         }
         Ok(out)
@@ -1691,16 +1515,8 @@ impl Runtime {
             return Err(logic("Qwen-Image head layout shape mismatch"));
         }
         let mut out = self.new_matrix(x.rows, x.cols)?;
-        k::reorder_heads(
-            &self.stream,
-            x.bf16()?,
-            out.bf16_mut()?,
-            dim(x.rows)?,
-            32,
-            32,
-            128,
-        )
-        .map_err(launch_error)?;
+        k::reorder_heads(&self.stream, x.bf16()?, out.bf16_mut()?, dim(x.rows)?, 32, 32, 128)
+            .map_err(launch_error)?;
         Ok(out)
     }
 
@@ -1788,10 +1604,7 @@ impl Runtime {
                 rows,
             )
         } else {
-            let limits = self
-                .limits
-                .as_ref()
-                .ok_or_else(|| logic("missing attention limits"))?;
+            let limits = self.limits.as_ref().ok_or_else(|| logic("missing attention limits"))?;
             k::fused_attention128_segmented_masked(
                 &self.stream,
                 qh.bf16()?,
@@ -1841,17 +1654,9 @@ impl Runtime {
     /// Uploads `values` as indices below `bound`, kept until the request
     /// ends.
     fn indices(&mut self, values: &[u32], spec: IndexSpec) -> Result<usize> {
-        let buffer = self
-            .stream
-            .alloc_persistent::<u32>(values.len())
-            .map_err(hip_error)?;
-        let mut indices = self
-            .stream
-            .zeroed_indices_with(buffer, spec)
-            .map_err(hip_error)?;
-        self.stream
-            .upload_indices(values, &mut indices)
-            .map_err(hip_error)?;
+        let buffer = self.stream.alloc_persistent::<u32>(values.len()).map_err(hip_error)?;
+        let mut indices = self.stream.zeroed_indices_with(buffer, spec).map_err(hip_error)?;
+        self.stream.upload_indices(values, &mut indices).map_err(hip_error)?;
         self.indices.push(indices);
         Ok(self.indices.len() - 1)
     }
@@ -1894,9 +1699,7 @@ impl Runtime {
         let host: Vec<u32> = positions.iter().map(|&i| i as u32).collect();
         let index = self.indices(&host, IndexSpec::below(dim(x.rows)?).signed())?;
         let mut out = self.new_matrix(x.rows, x.cols)?;
-        self.stream
-            .copy(x.bf16()?, out.bf16_mut()?)
-            .map_err(hip_error)?;
+        self.stream.copy(x.bf16()?, out.bf16_mut()?).map_err(hip_error)?;
         k::scatter_rows(
             &self.stream,
             values.bf16()?,
@@ -1932,15 +1735,9 @@ impl Runtime {
             return Err(logic(&format!("convolution shape: {name}")));
         }
         let kernel = spec[2];
-        let total_padding = if padding == -1 {
-            1
-        } else {
-            2 * padding as usize
-        };
+        let total_padding = if padding == -1 { 1 } else { 2 * padding as usize };
         let extent = |size: usize| {
-            (size * upscale + total_padding)
-                .checked_sub(kernel)
-                .map(|n| n / stride + 1)
+            (size * upscale + total_padding).checked_sub(kernel).map(|n| n / stride + 1)
         };
         let (Some(out_height), Some(out_width)) = (extent(height), extent(width)) else {
             return Err(logic(&format!("convolution shape: {name}")));
@@ -2023,9 +1820,7 @@ impl Runtime {
             }
             let input = col.slice(0, count)?;
             let channels = out.cols;
-            let output = out
-                .bf16_mut()?
-                .range(start * channels..(start + count) * channels);
+            let output = out.bf16_mut()?.range(start * channels..(start + count) * channels);
             self.matmul(&input, &w, output, bias.as_ref(), true)?;
             drop(input);
             start += TILE;
@@ -2087,15 +1882,8 @@ impl Runtime {
     pub fn euler(&mut self, x: &Matrix, velocity: &Matrix, dt: f32) -> Result<Matrix> {
         let mut out = self.new_matrix(x.rows, x.cols)?;
         let size = out.size();
-        k::euler(
-            &self.stream,
-            x.bf16()?,
-            velocity.bf16()?,
-            out.bf16_mut()?,
-            size,
-            dt,
-        )
-        .map_err(launch_error)?;
+        k::euler(&self.stream, x.bf16()?, velocity.bf16()?, out.bf16_mut()?, size, dt)
+            .map_err(launch_error)?;
         Ok(out)
     }
 
@@ -2107,15 +1895,8 @@ impl Runtime {
         }
         let mut out = self.new_matrix(positive.rows, positive.cols)?;
         let size = out.size();
-        k::guidance(
-            &self.stream,
-            positive.bf16()?,
-            negative.bf16()?,
-            out.bf16_mut()?,
-            size,
-            scale,
-        )
-        .map_err(launch_error)?;
+        k::guidance(&self.stream, positive.bf16()?, negative.bf16()?, out.bf16_mut()?, size, scale)
+            .map_err(launch_error)?;
         Ok(out)
     }
 
@@ -2127,15 +1908,8 @@ impl Runtime {
         }
         let mut out = self.new_matrix(noise.rows, noise.cols)?;
         let size = out.size();
-        k::noise_mix(
-            &self.stream,
-            noise.bf16()?,
-            image.bf16()?,
-            out.bf16_mut()?,
-            size,
-            sigma,
-        )
-        .map_err(launch_error)?;
+        k::noise_mix(&self.stream, noise.bf16()?, image.bf16()?, out.bf16_mut()?, size, sigma)
+            .map_err(launch_error)?;
         Ok(out)
     }
 
@@ -2195,9 +1969,7 @@ impl Runtime {
         k::bf16_to_float(&self.stream, matrix.bf16()?, tmp.f32_mut()?, matrix.size())
             .map_err(launch_error)?;
         let mut result = vec![0.0f32; matrix.size()];
-        self.stream
-            .download(tmp.f32()?, &mut result)
-            .map_err(hip_error)?;
+        self.stream.download(tmp.f32()?, &mut result).map_err(hip_error)?;
         Ok(result)
     }
 

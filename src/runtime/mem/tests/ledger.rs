@@ -40,18 +40,12 @@ fn totals() {
 #[test]
 fn meminfo() {
     assert_eq!(parse_meminfo_available("MemTotal: 100 kB\n"), None);
-    assert_eq!(
-        parse_meminfo_available("MemAvailable: 1000 kB\n"),
-        Some(1000 * 1024)
-    );
+    assert_eq!(parse_meminfo_available("MemAvailable: 1000 kB\n"), Some(1000 * 1024));
     assert_eq!(
         parse_meminfo_available("MemAvailable: 1000 kB\nCmaFree: 400 kB\n"),
         Some(600 * 1024)
     );
-    assert_eq!(
-        parse_meminfo_available("CmaFree: 4000 kB\nMemAvailable: 1000 kB\n"),
-        Some(0)
-    );
+    assert_eq!(parse_meminfo_available("CmaFree: 4000 kB\nMemAvailable: 1000 kB\n"), Some(0));
     let both = "MemFree: 300 kB\nMemAvailable: 1000 kB\nCmaFree: 100 kB\n";
     assert_eq!(parse_meminfo_free(both), Some(200 * 1024));
     assert_eq!(parse_meminfo_available(both), Some(900 * 1024));
@@ -101,10 +95,7 @@ fn rounding() {
     assert_eq!(round_up_to_page(1), PAGE_BYTES);
     assert_eq!(round_up_to_page(PAGE_BYTES), PAGE_BYTES);
     assert_eq!(round_up_to_page(PAGE_BYTES + 1), 2 * PAGE_BYTES);
-    assert_eq!(
-        round_up_to_page(usize::MAX),
-        usize::MAX / PAGE_BYTES * PAGE_BYTES
-    );
+    assert_eq!(round_up_to_page(usize::MAX), usize::MAX / PAGE_BYTES * PAGE_BYTES);
 }
 
 #[test]
@@ -157,10 +148,7 @@ fn fit() {
     // 4 sessions of 10 (8 demand-mapped) in 25: 2 fit at full context; the 4
     // share 2 * 10 - 4 * 2 = 12, at least one full session's 8.
     let fit = fit_sessions(4, 10, 8, 25);
-    assert_eq!(
-        (fit.kind, fit.full_sessions, fit.cap_bytes),
-        (FitKind::Shared, 2, 12)
-    );
+    assert_eq!((fit.kind, fit.full_sessions, fit.cap_bytes), (FitKind::Shared, 2, 12));
     assert_eq!(fit_sessions(2, 10, 8, 25).kind, FitKind::Fits);
     // Nothing demand-mapped, or no session at full context: refused.
     assert_eq!(fit_sessions(4, 10, 0, 25).kind, FitKind::Refused);
@@ -177,17 +165,11 @@ fn fit() {
 fn cap_and_accounts() {
     let (_guard, ledger) = process_ledger();
     // Page union of segments: two 1 MiB segments share one page.
-    let pair = RegionShape {
-        segments: 2,
-        ..RegionShape::new(1 << 10, 1024)
-    };
+    let pair = RegionShape { segments: 2, ..RegionShape::new(1 << 10, 1024) };
     assert_eq!(pair.page_bytes(1024), PAGE_BYTES);
     assert_eq!(pair.page_bytes(0), 0);
     // One row in each of two 4 MiB segments: the first page of each.
-    let wide = RegionShape {
-        segments: 2,
-        ..RegionShape::new(1 << 12, 1024)
-    };
+    let wide = RegionShape { segments: 2, ..RegionShape::new(1 << 12, 1024) };
     assert_eq!(wide.page_bytes(1), 2 * PAGE_BYTES);
     assert_eq!(wide.page_bytes(1024), 4 * PAGE_BYTES);
 
@@ -197,11 +179,7 @@ fn cap_and_accounts() {
         let account = StateAccount::new(1024);
         let trims = Arc::new(Mutex::new(Vec::new()));
         let recorded = trims.clone();
-        account.add_region(
-            kv,
-            1,
-            Some(Arc::new(move |rows| recorded.lock().unwrap().push(rows))),
-        );
+        account.add_region(kv, 1, Some(Arc::new(move |rows| recorded.lock().unwrap().push(rows))));
         assert_eq!(account.full_bytes(), 32 * PAGE_BYTES);
         assert_eq!(account.bytes_for(0), 0);
         // 1 token + 1024 margin rows of 1 KiB: one page.

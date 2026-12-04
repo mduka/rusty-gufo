@@ -17,11 +17,8 @@ pub struct SamplingDefaults {
     pub top_p: f32,
 }
 
-pub const SAMPLING_DEFAULTS: SamplingDefaults = SamplingDefaults {
-    temperature: 1.0,
-    top_k: 64,
-    top_p: 0.95,
-};
+pub const SAMPLING_DEFAULTS: SamplingDefaults =
+    SamplingDefaults { temperature: 1.0, top_k: 64, top_p: 0.95 };
 
 impl SamplingDefaults {
     /// Provider defaults below explicit server/CLI settings (`supplied`,
@@ -42,11 +39,7 @@ impl SamplingDefaults {
         }
         SamplingConfig {
             logprobs: None,
-            temperature: pick(
-                supplied.temperature,
-                configured.temperature,
-                self.temperature,
-            ),
+            temperature: pick(supplied.temperature, configured.temperature, self.temperature),
             top_k: pick(supplied.top_k, configured.top_k, self.top_k),
             top_p: pick(supplied.top_p, configured.top_p, self.top_p),
             min_p: pick(supplied.min_p, configured.min_p, base.min_p),

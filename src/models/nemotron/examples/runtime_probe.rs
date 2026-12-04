@@ -70,9 +70,8 @@ fn verify_sweep(
         println!("append 1: {ms:.2}");
         if model.drafter().is_some() {
             let pos = session.position();
-            let ms = time_rounds(rounds, |_| {
-                session.draft_block(generated[rounds], pos).map(|_| ())
-            })?;
+            let ms =
+                time_rounds(rounds, |_| session.draft_block(generated[rounds], pos).map(|_| ()))?;
             println!("draft: {ms:.2}");
         }
     }
@@ -98,13 +97,8 @@ fn verify_sweep(
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut model_path, mut tokens_arg, mut text, mut dump, mut drafter_path) = (
-        String::new(),
-        String::new(),
-        String::new(),
-        String::new(),
-        String::new(),
-    );
+    let (mut model_path, mut tokens_arg, mut text, mut dump, mut drafter_path) =
+        (String::new(), String::new(), String::new(), String::new(), String::new());
     let mut temperature = 0.0f32;
     let mut generate = 0u32;
     let mut context = 8192u32;
@@ -128,30 +122,17 @@ fn main() -> ExitCode {
                 .is_some(),
             "--dump" => value().map(|v| dump = v).is_some(),
             "--drafter" => value().map(|v| drafter_path = v).is_some(),
-            "--temperature" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| temperature = v)
-                .is_some(),
-            "--generate" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| generate = v)
-                .is_some(),
-            "--context" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| context = v)
-                .is_some(),
+            "--temperature" => {
+                value().and_then(|v| v.parse().ok()).map(|v| temperature = v).is_some()
+            }
+            "--generate" => value().and_then(|v| v.parse().ok()).map(|v| generate = v).is_some(),
+            "--context" => value().and_then(|v| v.parse().ok()).map(|v| context = v).is_some(),
             "--step" => {
                 step = true;
                 true
             }
-            "--depth" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| depth = v)
-                .is_some(),
-            "--verify-sweep" => value()
-                .and_then(|v| v.parse().ok())
-                .map(|v| sweep = v)
-                .is_some(),
+            "--depth" => value().and_then(|v| v.parse().ok()).map(|v| depth = v).is_some(),
+            "--verify-sweep" => value().and_then(|v| v.parse().ok()).map(|v| sweep = v).is_some(),
             _ => {
                 eprintln!("unknown argument {arg}");
                 return ExitCode::from(2);
@@ -171,15 +152,12 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     };
     let load_start = Instant::now();
-    let mut model = match Model::load(
-        std::path::Path::new(&model_path),
-        ModelOptions {
-            max_context: context,
-        },
-    ) {
-        Ok(model) => model,
-        Err(error) => return fail("load", error),
-    };
+    let mut model =
+        match Model::load(std::path::Path::new(&model_path), ModelOptions { max_context: context })
+        {
+            Ok(model) => model,
+            Err(error) => return fail("load", error),
+        };
     println!(
         "loaded {:.2} GB in {:.1} s",
         model.resident_bytes() as f64 / 1e9,
@@ -196,17 +174,9 @@ fn main() -> ExitCode {
         Err(error) => return fail("session", error),
     };
     let mut tokens: Vec<i32> = if tokens_arg.is_empty() {
-        model
-            .tokenizer()
-            .encode(&text, true)
-            .into_iter()
-            .map(|id| id as i32)
-            .collect()
+        model.tokenizer().encode(&text, true).into_iter().map(|id| id as i32).collect()
     } else {
-        tokens_arg
-            .split(',')
-            .map(|t| t.trim().parse::<i32>().unwrap_or(0))
-            .collect()
+        tokens_arg.split(',').map(|t| t.trim().parse::<i32>().unwrap_or(0)).collect()
     };
     let vocab = model.config().vocab_size as usize;
     if depth > 0 {
@@ -226,22 +196,14 @@ fn main() -> ExitCode {
         );
         tokens.drain(..depth);
     }
-    let mut logits = vec![
-        0.0f32;
-        if dump.is_empty() {
-            vocab
-        } else {
-            tokens.len() * vocab
-        }
-    ];
+    let mut logits = vec![0.0f32; if dump.is_empty() { vocab } else { tokens.len() * vocab }];
     let prefill_start = Instant::now();
     if step {
         for (i, token) in tokens.iter().enumerate() {
             let row = if dump.is_empty() { 0 } else { i };
-            if let Err(error) = session.append(
-                std::slice::from_ref(token),
-                &mut logits[row * vocab..(row + 1) * vocab],
-            ) {
+            if let Err(error) = session
+                .append(std::slice::from_ref(token), &mut logits[row * vocab..(row + 1) * vocab])
+            {
                 return fail("prefill", error);
             }
         }
@@ -261,10 +223,8 @@ fn main() -> ExitCode {
         }
     }
     if generate > 0 {
-        let mut frontier = Frontier {
-            logits: logits[logits.len() - vocab..].to_vec(),
-            ..Frontier::default()
-        };
+        let mut frontier =
+            Frontier { logits: logits[logits.len() - vocab..].to_vec(), ..Frontier::default() };
         let mut generated: Vec<i32> = Vec::new();
         let decode_start = Instant::now();
         let sampling = SamplingConfig {
@@ -315,9 +275,12 @@ fn main() -> ExitCode {
             let next = row
                 .iter()
                 .enumerate()
-                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (j, &v)| {
-                    if v > bv { (j, v) } else { (bi, bv) }
-                })
+                .fold(
+                    (0usize, f32::NEG_INFINITY),
+                    |(bi, bv), (j, &v)| {
+                        if v > bv { (j, v) } else { (bi, bv) }
+                    },
+                )
                 .0 as i32;
             generated.push(next);
             if is_stop(next) {

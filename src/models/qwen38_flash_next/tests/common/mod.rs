@@ -47,89 +47,30 @@ pub fn vision_sidecar() -> PathBuf {
 
 /// `QwenSamplingCases()` (`tests/models/qwen27b/sampling_cases.hpp`).
 pub fn sampling_cases() -> Vec<(&'static str, SamplingConfig)> {
-    let t = |temperature| SamplingConfig {
-        temperature,
-        ..SamplingConfig::default()
-    };
+    let t = |temperature| SamplingConfig { temperature, ..SamplingConfig::default() };
     let hot = t(0.8);
     let mut cases = vec![
         SamplingConfig::default(),
         t(0.05),
         t(1.0),
         t(2.0),
-        SamplingConfig {
-            top_k: 1,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            top_k: 3,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            top_p: 0.7,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            top_p: 0.0,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            top_p: 0.0,
-            min_keep: 3,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            min_p: 0.3,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            min_p: 1.0,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            top_k: 1,
-            min_keep: 3,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            top_p: 0.01,
-            min_keep: 3,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            min_p: 1.0,
-            min_keep: 3,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            repeat_penalty: 1.5,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            repeat_penalty: 0.7,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            frequency_penalty: 0.4,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            frequency_penalty: -0.4,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            presence_penalty: 0.4,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            presence_penalty: -0.4,
-            ..hot.clone()
-        },
-        SamplingConfig {
-            repeat_penalty: 1.5,
-            repeat_last_n: 1,
-            ..hot.clone()
-        },
+        SamplingConfig { top_k: 1, ..hot.clone() },
+        SamplingConfig { top_k: 3, ..hot.clone() },
+        SamplingConfig { top_p: 0.7, ..hot.clone() },
+        SamplingConfig { top_p: 0.0, ..hot.clone() },
+        SamplingConfig { top_p: 0.0, min_keep: 3, ..hot.clone() },
+        SamplingConfig { min_p: 0.3, ..hot.clone() },
+        SamplingConfig { min_p: 1.0, ..hot.clone() },
+        SamplingConfig { top_k: 1, min_keep: 3, ..hot.clone() },
+        SamplingConfig { top_p: 0.01, min_keep: 3, ..hot.clone() },
+        SamplingConfig { min_p: 1.0, min_keep: 3, ..hot.clone() },
+        SamplingConfig { repeat_penalty: 1.5, ..hot.clone() },
+        SamplingConfig { repeat_penalty: 0.7, ..hot.clone() },
+        SamplingConfig { frequency_penalty: 0.4, ..hot.clone() },
+        SamplingConfig { frequency_penalty: -0.4, ..hot.clone() },
+        SamplingConfig { presence_penalty: 0.4, ..hot.clone() },
+        SamplingConfig { presence_penalty: -0.4, ..hot.clone() },
+        SamplingConfig { repeat_penalty: 1.5, repeat_last_n: 1, ..hot.clone() },
         SamplingConfig {
             repeat_penalty: 1.5,
             repeat_last_n: 0,
@@ -155,13 +96,7 @@ pub fn sampling_cases() -> Vec<(&'static str, SamplingConfig)> {
             presence_penalty: -0.1,
             ..hot.clone()
         },
-        SamplingConfig {
-            top_k: 1,
-            top_p: 0.01,
-            min_p: 1.0,
-            min_keep: 3,
-            ..hot.clone()
-        },
+        SamplingConfig { top_k: 1, top_p: 0.01, min_p: 1.0, min_keep: 3, ..hot.clone() },
     ];
     for case in &mut cases {
         case.seed = 73;

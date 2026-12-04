@@ -110,10 +110,7 @@ struct Fixups<B: StateBackend> {
 
 impl<B: StateBackend> Fixups<B> {
     fn done(&self) -> Vec<bool> {
-        self.aliases
-            .iter()
-            .map(|alias| alias.state == AliasState::Done)
-            .collect()
+        self.aliases.iter().map(|alias| alias.state == AliasState::Done).collect()
     }
 
     /// Frees the slots marked in `unmapped`, moving the pages they held into
@@ -182,11 +179,8 @@ impl<B: StateBackend> PoolState<B> {
             self.refilling = false;
         }
         let unmapped = StateLedger::process().unmapped_bytes() / PAGE_BYTES;
-        let watermark = if self.refilling {
-            PagePool::<B>::HIGH_PAGES
-        } else {
-            PagePool::<B>::LOW_PAGES
-        };
+        let watermark =
+            if self.refilling { PagePool::<B>::HIGH_PAGES } else { PagePool::<B>::LOW_PAGES };
         unmapped.min(watermark.max(free + self.warm_bytes / PAGE_BYTES))
     }
 }
@@ -280,20 +274,14 @@ impl<B: StateBackend> PagePool<B> {
             wake: Condvar::new(),
             idle: Condvar::new(),
             thread: Mutex::new(None),
-            lenders: Mutex::new(Lenders {
-                list: Vec::new(),
-                homes: HashMap::new(),
-            }),
+            lenders: Mutex::new(Lenders { list: Vec::new(), homes: HashMap::new() }),
             settle: Mutex::new(()),
             fixups: Mutex::new(Fixups {
                 queued: Vec::new(),
                 taken: Vec::new(),
                 scratch: None,
                 aliases: (0..Self::SCRATCH_PAGES)
-                    .map(|_| Alias {
-                        state: AliasState::Free,
-                        keep: None,
-                    })
+                    .map(|_| Alias { state: AliasState::Free, keep: None })
                     .collect(),
             }),
             unfinished: AtomicUsize::new(0),
@@ -322,11 +310,7 @@ impl<B: StateBackend> PagePool<B> {
         {
             let mut state = self.lock();
             let recycled = !state.recycled.is_empty();
-            let page = if recycled {
-                state.recycled.pop()
-            } else {
-                state.free.pop()
-            };
+            let page = if recycled { state.recycled.pop() } else { state.free.pop() };
             if let Some(page) = page {
                 StateLedger::process().remove_pooled(PAGE_BYTES);
                 state.in_use += 1;
@@ -368,10 +352,10 @@ impl<B: StateBackend> PagePool<B> {
     pub fn map_ahead(&self, region: &Arc<Region<B>>, rows: usize) {
         {
             let mut state = self.lock();
-            let job = state.jobs.entry(region.id()).or_insert_with(|| Job {
-                region: Arc::downgrade(region),
-                rows,
-            });
+            let job = state
+                .jobs
+                .entry(region.id())
+                .or_insert_with(|| Job { region: Arc::downgrade(region), rows });
             job.rows = job.rows.max(rows);
         }
         self.wake.notify_one();
@@ -402,11 +386,7 @@ impl<B: StateBackend> PagePool<B> {
     pub fn stop(&self) {
         self.lock().stop = true;
         self.wake.notify_all();
-        let thread = self
-            .thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(thread) = thread
             && thread.thread().id() != std::thread::current().id()
         {
@@ -419,16 +399,8 @@ impl<B: StateBackend> PagePool<B> {
             let fixups = self.fixups();
             (
                 fixups.queued.len() + fixups.taken.len(),
-                fixups
-                    .aliases
-                    .iter()
-                    .filter(|alias| alias.state != AliasState::Free)
-                    .count(),
-                fixups
-                    .aliases
-                    .iter()
-                    .filter(|alias| alias.keep.is_some())
-                    .count(),
+                fixups.aliases.iter().filter(|alias| alias.state != AliasState::Free).count(),
+                fixups.aliases.iter().filter(|alias| alias.keep.is_some()).count(),
             )
         };
         let state = self.lock();
@@ -536,12 +508,7 @@ impl<B: StateBackend> PagePool<B> {
     /// (`Borrow`). The pool thread does this while the host is below its
     /// floor; callers must not hold a lender's locks.
     pub fn borrow(&self, pages: usize) -> usize {
-        let lenders: Vec<_> = self
-            .lenders()
-            .list
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let lenders: Vec<_> = self.lenders().list.iter().filter_map(Weak::upgrade).collect();
         let mut handles = Vec::new();
         for lender in &lenders {
             if handles.len() >= pages {
@@ -586,11 +553,8 @@ impl<B: StateBackend> PagePool<B> {
         while released < bytes {
             let page = {
                 let mut state = self.lock();
-                let page = if state.recycled.is_empty() {
-                    state.free.pop()
-                } else {
-                    state.recycled.pop()
-                };
+                let page =
+                    if state.recycled.is_empty() { state.free.pop() } else { state.recycled.pop() };
                 let Some(page) = page else {
                     break;
                 };
@@ -617,15 +581,8 @@ impl<B: StateBackend> PagePool<B> {
 
     /// Stores `unfinished` (`CountFixups`), under the fixups' lock.
     fn count_fixups(&self, fixups: &Fixups<B>) {
-        let done = fixups
-            .aliases
-            .iter()
-            .filter(|alias| alias.state == AliasState::Done)
-            .count();
-        self.unfinished.store(
-            fixups.queued.len() + fixups.taken.len() + done,
-            Ordering::Release,
-        );
+        let done = fixups.aliases.iter().filter(|alias| alias.state == AliasState::Done).count();
+        self.unfinished.store(fixups.queued.len() + fixups.taken.len() + done, Ordering::Release);
     }
 
     // Remaps and what must follow them. Memory mapped at an address that
@@ -647,10 +604,7 @@ impl<B: StateBackend> PagePool<B> {
             fixups.scratch = Some(Arc::new(self.backend.reserve(Self::SCRATCH_PAGES)?));
         }
         let scratch = fixups.scratch.clone()?;
-        let slot = fixups
-            .aliases
-            .iter()
-            .position(|alias| alias.state == AliasState::Free)?;
+        let slot = fixups.aliases.iter().position(|alias| alias.state == AliasState::Free)?;
         if self.backend.map(&scratch, slot, page).is_err() {
             return None;
         }
@@ -755,9 +709,8 @@ impl<B: StateBackend> PagePool<B> {
         end: usize,
         dropped: &mut Vec<Fixup<B>>,
     ) {
-        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut fixups.queued)
-            .into_iter()
-            .partition(|fixup| {
+        let (gone, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut fixups.queued).into_iter().partition(|fixup| {
                 Arc::ptr_eq(&fixup.destination, range) && (first..end).contains(&fixup.page)
             });
         fixups.queued = kept;
@@ -864,10 +817,8 @@ impl<B: StateBackend> PagePool<B> {
             // Still unfinished, and visible to drop_fixups, until it ran or
             // is queued again.
             work = std::mem::take(&mut fixups.queued);
-            fixups.taken = work
-                .iter()
-                .map(|fixup| (range_key(&fixup.destination), fixup.page))
-                .collect();
+            fixups.taken =
+                work.iter().map(|fixup| (range_key(&fixup.destination), fixup.page)).collect();
             let mut copied = vec![false; Self::SCRATCH_PAGES];
             for slot in work.iter().filter_map(|fixup| fixup.source) {
                 if let Some(copied) = copied.get_mut(slot) {
@@ -957,17 +908,11 @@ impl<B: StateBackend> PagePool<B> {
     /// Records a demand-mapped region of this pool for
     /// [`PagePool::find_region`].
     pub(crate) fn register_region(&self, base: usize, bytes: usize, region: Weak<Region<B>>) {
-        self.regions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(base, (bytes, region));
+        self.regions.lock().unwrap_or_else(PoisonError::into_inner).insert(base, (bytes, region));
     }
 
     pub(crate) fn unregister_region(&self, base: usize) {
-        self.regions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&base);
+        self.regions.lock().unwrap_or_else(PoisonError::into_inner).remove(&base);
     }
 
     /// The demand-mapped region of this pool whose range holds `address`
@@ -1089,11 +1034,8 @@ impl<B: StateBackend> PagePool<B> {
             // the device.
             let keep = ledger.unmapped_bytes() / PAGE_BYTES;
             if state.jobs.is_empty() && free > keep {
-                let page = if state.recycled.is_empty() {
-                    state.free.pop()
-                } else {
-                    state.recycled.pop()
-                };
+                let page =
+                    if state.recycled.is_empty() { state.free.pop() } else { state.recycled.pop() };
                 if page.is_some() {
                     ledger.remove_pooled(PAGE_BYTES);
                 }

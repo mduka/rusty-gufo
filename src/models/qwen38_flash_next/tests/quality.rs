@@ -54,20 +54,13 @@ fn load() -> Model {
 }
 
 fn speculative(model: &Model) -> SessionMode {
-    if model.has_mtp() {
-        SessionMode::Speculative
-    } else {
-        SessionMode::Autoregressive
-    }
+    if model.has_mtp() { SessionMode::Speculative } else { SessionMode::Autoregressive }
 }
 
 fn exact(expected: &[f32], actual: &[f32], what: &str) {
     assert!(
         expected.len() == actual.len()
-            && expected
-                .iter()
-                .zip(actual)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            && expected.iter().zip(actual).all(|(a, b)| a.to_bits() == b.to_bits()),
         "{what}"
     );
 }
@@ -133,77 +126,38 @@ fn snapshot_during_graph_capture(model: &mut Model) {
             false
         })));
     }
-    model
-        .evaluate(&mut decoding, *prompt.last().unwrap())
-        .unwrap();
+    model.evaluate(&mut decoding, *prompt.last().unwrap()).unwrap();
     decoding.set_cancellation_check(None);
     let saved = concurrent.lock().unwrap().take().unwrap().unwrap();
-    assert!(
-        saved == expected,
-        "decode graph capture changed a peer snapshot"
-    );
-    model
-        .evaluate(&mut reference, *prompt.last().unwrap())
-        .unwrap();
-    exact(
-        reference.logits(),
-        decoding.logits(),
-        "snapshot capture changed decode logits",
-    );
+    assert!(saved == expected, "decode graph capture changed a peer snapshot");
+    model.evaluate(&mut reference, *prompt.last().unwrap()).unwrap();
+    exact(reference.logits(), decoding.logits(), "snapshot capture changed decode logits");
     model.evaluate(&mut decoding, prompt[0]).unwrap();
     model.evaluate(&mut reference, prompt[0]).unwrap();
-    exact(
-        reference.logits(),
-        decoding.logits(),
-        "snapshot capture changed graph replay logits",
-    );
+    exact(reference.logits(), decoding.logits(), "snapshot capture changed graph replay logits");
     println!("peer snapshot bytes, graph capture and replay logits exact");
 }
 
 fn execution_modes(model: &mut Model) {
-    let mut ar = model
-        .create_session(SessionMode::Autoregressive, 128)
-        .unwrap();
+    let mut ar = model.create_session(SessionMode::Autoregressive, 128).unwrap();
     let mut mtp = model.create_session(SessionMode::Speculative, 128).unwrap();
-    assert!(
-        ar.allocated_bytes() < mtp.allocated_bytes(),
-        "AR allocated predictor state"
-    );
+    assert!(ar.allocated_bytes() < mtp.allocated_bytes(), "AR allocated predictor state");
     let prompt = model.tokenize("Continue: red, blue, red, blue,");
     model.sync(&mut ar, &prompt).unwrap();
     model.sync(&mut mtp, &prompt).unwrap();
-    exact(
-        ar.logits(),
-        mtp.logits(),
-        "execution mode changes target prefill logits",
-    );
+    exact(ar.logits(), mtp.logits(), "execution mode changes target prefill logits");
     let ar_snapshot = model.save_snapshot(&ar).unwrap();
     let mtp_snapshot = model.save_snapshot(&mtp).unwrap();
-    assert!(
-        ar_snapshot.len() < mtp_snapshot.len(),
-        "AR snapshot includes predictor state"
-    );
+    assert!(ar_snapshot.len() < mtp_snapshot.len(), "AR snapshot includes predictor state");
     let anchor = argmax(ar.logits());
     let results = model.evaluate_batch(&mut [
-        AdvanceRequest {
-            session: &mut ar,
-            token: anchor,
-        },
-        AdvanceRequest {
-            session: &mut mtp,
-            token: anchor,
-        },
+        AdvanceRequest { session: &mut ar, token: anchor },
+        AdvanceRequest { session: &mut mtp, token: anchor },
     ]);
     assert!(results.iter().all(Result::is_ok), "{results:?}");
-    exact(
-        ar.logits(),
-        mtp.logits(),
-        "mixed execution modes contaminate target logits",
-    );
+    exact(ar.logits(), mtp.logits(), "mixed execution modes contaminate target logits");
     let mut sampler = SamplerState::new(SamplingConfig::default(), &[]).unwrap();
-    let step = model
-        .decode_step(&mut ar, 8, &mut sampler, false, 1)
-        .unwrap();
+    let step = model.decode_step(&mut ar, 8, &mut sampler, false, 1).unwrap();
     assert!(
         step.tokens.len() == 1 && ar.statistics().drafted == 0,
         "AR session with a resident sidecar executed speculative decoding"
@@ -265,23 +219,15 @@ fn prefill_chunks(model: &mut Model) {
             let mut b = SamplerState::new(config, &history(&generated)).unwrap();
             let mut count = 0;
             while count < 16 {
-                let first = model
-                    .decode_step(&mut bulk, 16 - count, &mut a, false, 1)
-                    .unwrap();
-                let second = model
-                    .decode_step(&mut split, 16 - count, &mut b, false, 1)
-                    .unwrap();
+                let first = model.decode_step(&mut bulk, 16 - count, &mut a, false, 1).unwrap();
+                let second = model.decode_step(&mut split, 16 - count, &mut b, false, 1).unwrap();
                 assert!(
                     !first.tokens.is_empty()
                         && first.tokens == second.tokens
                         && a.rng_state() == b.rng_state(),
                     "prefill chunking changed sampled MTP replay: length={length} boundary={boundary}"
                 );
-                exact(
-                    bulk.logits(),
-                    split.logits(),
-                    "prefill chunking changed MTP target logits",
-                );
+                exact(bulk.logits(), split.logits(), "prefill chunking changed MTP target logits");
                 count += first.tokens.len();
             }
         }
@@ -317,10 +263,8 @@ fn mtp_cache_replay(model: &mut Model) {
             ChatMessage::new(ChatRole::Assistant, "The Danube, the Rhine and the Loire."),
             ChatMessage::new(ChatRole::User, "Now write a short story about one of them."),
         ];
-        let options = ChatTemplateOptions {
-            enable_thinking: false,
-            ..ChatTemplateOptions::default()
-        };
+        let options =
+            ChatTemplateOptions { enable_thinking: false, ..ChatTemplateOptions::default() };
         let prompt: Vec<i32> = render_and_tokenize(model.tokenizer(), &messages, &[], &options)
             .unwrap()
             .into_iter()
@@ -339,9 +283,7 @@ fn mtp_cache_replay(model: &mut Model) {
         // generation suffix; rebuilding the prompt must not depend on
         // whether a previous turn supplied its first 320 tokens.
         for boundary in [320, 348] {
-            let mut session = model
-                .create_session(SessionMode::Speculative, CONTEXT)
-                .unwrap();
+            let mut session = model.create_session(SessionMode::Speculative, CONTEXT).unwrap();
             model.sync(&mut session, &prompt[..boundary]).unwrap();
             model.sync(&mut session, &prompt).unwrap();
             let snapshot = model.save_snapshot(&session).unwrap();
@@ -413,11 +355,7 @@ fn failure_recovery(model: &mut Model) {
     session.set_cancellation_check(None);
     model.sync(&mut session, &prompt).unwrap();
     assert!(session.is_valid());
-    exact(
-        &expected,
-        session.logits(),
-        "Sync reused partially mutated state",
-    );
+    exact(&expected, session.logits(), "Sync reused partially mutated state");
     session.set_cancellation_check(Some(cancel_at(3)));
     assert!(
         model.restore_snapshot(&mut session, &snapshot).is_err(),
@@ -425,16 +363,8 @@ fn failure_recovery(model: &mut Model) {
     );
     session.set_cancellation_check(None);
     model.sync(&mut session, &prompt).unwrap();
-    exact(
-        &expected,
-        session.logits(),
-        "cancelled restore leaked device state",
-    );
-    assert_eq!(
-        session.allocated_bytes(),
-        initial,
-        "reset retained rollback allocations"
-    );
+    exact(&expected, session.logits(), "cancelled restore leaked device state");
+    assert_eq!(session.allocated_bytes(), initial, "reset retained rollback allocations");
     println!("cancelled forward/restore recover exactly; rollback starts empty");
 }
 
@@ -444,14 +374,9 @@ fn rollback_reuse(model: &mut Model) {
     let mut session = model.create_session(speculative(model), context).unwrap();
     let empty = session.allocated_bytes();
     model.sync(&mut session, &prompt).unwrap();
-    let config = SamplingConfig {
-        seed: 73,
-        ..SamplingConfig::default()
-    };
+    let config = SamplingConfig { seed: 73, ..SamplingConfig::default() };
     let mut sampler = SamplerState::new(config, &history(&prompt)).unwrap();
-    model
-        .decode_step(&mut session, 2, &mut sampler, false, 1)
-        .unwrap();
+    model.decode_step(&mut session, 2, &mut sampler, false, 1).unwrap();
     let warm_bytes = session.allocated_bytes();
     assert!(
         warm_bytes > empty && warm_bytes <= model.session_bytes(SessionMode::Speculative, context),
@@ -466,14 +391,10 @@ fn rollback_reuse(model: &mut Model) {
         "restore discarded reusable rollback or allocated deeper rows"
     );
     let mut replay_sampler = sampler.clone();
-    let expected = model
-        .decode_step(&mut session, 2, &mut sampler, false, 1)
-        .unwrap();
+    let expected = model.decode_step(&mut session, 2, &mut sampler, false, 1).unwrap();
     let logits = session.logits().to_vec();
     model.restore_snapshot(&mut session, &warm).unwrap();
-    let actual = model
-        .decode_step(&mut session, 2, &mut replay_sampler, false, 1)
-        .unwrap();
+    let actual = model.decode_step(&mut session, 2, &mut replay_sampler, false, 1).unwrap();
     assert!(
         actual.tokens == expected.tokens && sampler.rng_state() == replay_sampler.rng_state(),
         "reused rollback changed continuation replay"
@@ -490,11 +411,7 @@ fn rollback_reuse(model: &mut Model) {
         "restore kept rollback that the restored context cannot use"
     );
     model.reset(&mut session);
-    assert_eq!(
-        session.allocated_bytes(),
-        empty,
-        "explicit reset retained rollback"
-    );
+    assert_eq!(session.allocated_bytes(), empty, "explicit reset retained rollback");
     println!("rollback restore is bounded, reuses warm rows and replays exactly");
 }
 
@@ -503,11 +420,7 @@ fn image_snapshot_attachment(model: &mut Model) {
         println!("image snapshot attachment: matching vision sidecar unavailable");
         return;
     }
-    let grid = ImageGrid {
-        offset: 0,
-        height: 2,
-        width: 2,
-    };
+    let grid = ImageGrid { offset: 0, height: 2, width: 2 };
     let image = |blue: bool| {
         let mut pixels = vec![0u8; 64 * 64 * 3];
         for value in pixels.iter_mut().skip(if blue { 2 } else { 0 }).step_by(3) {
@@ -532,26 +445,20 @@ fn image_snapshot_attachment(model: &mut Model) {
     let mut origin = model.create_session(mode, 64).unwrap();
     let mut restored = model.create_session(mode, 64).unwrap();
     let mut text = model.create_session(mode, 64).unwrap();
-    model
-        .configure_vision(&mut origin, Some(Arc::clone(&red)))
-        .unwrap();
+    model.configure_vision(&mut origin, Some(Arc::clone(&red))).unwrap();
     model.sync(&mut origin, &tokens[..2]).unwrap();
     let snapshot = model.save_snapshot(&origin).unwrap();
     assert!(
         model.restore_snapshot(&mut restored, &snapshot).is_err(),
         "image snapshot restored without pixels"
     );
-    model
-        .configure_vision(&mut restored, Some(Arc::clone(&blue)))
-        .unwrap();
+    model.configure_vision(&mut restored, Some(Arc::clone(&blue))).unwrap();
     model.sync(&mut restored, &tokens[..2]).unwrap();
     assert!(
         model.restore_snapshot(&mut restored, &snapshot).is_err(),
         "image snapshot inherited another image's pixels"
     );
-    model
-        .configure_vision(&mut restored, Some(Arc::clone(&red)))
-        .unwrap();
+    model.configure_vision(&mut restored, Some(Arc::clone(&red))).unwrap();
     model.restore_snapshot(&mut restored, &snapshot).unwrap();
     model.sync(&mut restored, &tokens).unwrap();
     model.sync(&mut origin, &tokens).unwrap();
@@ -562,16 +469,10 @@ fn image_snapshot_attachment(model: &mut Model) {
     );
     model.sync(&mut text, &[42, 43]).unwrap();
     let text_snapshot = model.save_snapshot(&text).unwrap();
-    model
-        .restore_snapshot(&mut restored, &text_snapshot)
-        .unwrap();
+    model.restore_snapshot(&mut restored, &text_snapshot).unwrap();
     model.evaluate(&mut text, 44).unwrap();
     model.evaluate(&mut restored, 44).unwrap();
-    exact(
-        text.logits(),
-        restored.logits(),
-        "text snapshot retained stale image input",
-    );
+    exact(text.logits(), restored.logits(), "text snapshot retained stale image input");
     println!("image snapshot attachment, replacement and text restore exact");
 }
 
@@ -586,21 +487,11 @@ fn batch_failure_isolation(model: &mut Model) {
         model.restore_snapshot(&mut second, &snapshot).unwrap();
         let advance = |model: &mut Model, first: &mut Session, second: &mut Session, a: i32| {
             model.evaluate_batch(&mut [
-                AdvanceRequest {
-                    session: first,
-                    token: a,
-                },
-                AdvanceRequest {
-                    session: second,
-                    token,
-                },
+                AdvanceRequest { session: first, token: a },
+                AdvanceRequest { session: second, token },
             ])
         };
-        assert!(
-            advance(model, &mut first, &mut second, token)
-                .iter()
-                .all(Result::is_ok)
-        );
+        assert!(advance(model, &mut first, &mut second, token).iter().all(Result::is_ok));
         let expected = second.logits().to_vec();
         let restore = |model: &mut Model, first: &mut Session, second: &mut Session| {
             model.restore_snapshot(first, &snapshot).unwrap();
@@ -613,11 +504,7 @@ fn batch_failure_isolation(model: &mut Model) {
             outcomes[0].is_err() && outcomes[1].is_ok() && second.is_valid() && !first.is_valid(),
             "cancellation must invalidate only the partially executed session: {outcomes:?}"
         );
-        exact(
-            &expected,
-            second.logits(),
-            "cancelled peer changed target logits",
-        );
+        exact(&expected, second.logits(), "cancelled peer changed target logits");
         first.set_cancellation_check(None);
         restore(model, &mut first, &mut second);
         let outcomes = advance(model, &mut first, &mut second, -1);
@@ -625,23 +512,13 @@ fn batch_failure_isolation(model: &mut Model) {
             outcomes[0].is_err() && first.is_valid() && second.is_valid() && outcomes[1].is_ok(),
             "invalid preparation poisoned a peer or the untouched session: {outcomes:?}"
         );
-        exact(
-            &expected,
-            second.logits(),
-            "invalid peer changed target logits",
-        );
+        exact(&expected, second.logits(), "invalid peer changed target logits");
         restore(model, &mut first, &mut second);
-        let config = SamplingConfig {
-            temperature: 0.7,
-            top_p: 0.9,
-            seed: 73,
-            ..SamplingConfig::default()
-        };
+        let config =
+            SamplingConfig { temperature: 0.7, top_p: 0.9, seed: 73, ..SamplingConfig::default() };
         let sampler = || SamplerState::new(config.clone(), &[]).unwrap();
         let (mut control, mut a, mut b) = (sampler(), sampler(), sampler());
-        let reference = model
-            .decode_step(&mut second, 3, &mut control, false, 1)
-            .unwrap();
+        let reference = model.decode_step(&mut second, 3, &mut control, false, 1).unwrap();
         let speculative_logits = second.logits().to_vec();
         model.restore_snapshot(&mut second, &snapshot).unwrap();
         let outcomes = model.decode_batch(&mut [
@@ -661,17 +538,11 @@ fn batch_failure_isolation(model: &mut Model) {
         assert!(
             outcomes[0].is_err()
                 && first.is_valid()
-                && outcomes[1]
-                    .as_ref()
-                    .is_ok_and(|r| r.tokens == reference.tokens)
+                && outcomes[1].as_ref().is_ok_and(|r| r.tokens == reference.tokens)
                 && b.rng_state() == control.rng_state(),
             "invalid decode peer changed sampling replay: {outcomes:?}"
         );
-        exact(
-            &speculative_logits,
-            second.logits(),
-            "invalid decode peer changed logits",
-        );
+        exact(&speculative_logits, second.logits(), "invalid decode peer changed logits");
         if mode == SessionMode::Speculative {
             restore(model, &mut first, &mut second);
             let (mut a, mut b) = (sampler(), sampler());
@@ -693,17 +564,11 @@ fn batch_failure_isolation(model: &mut Model) {
             assert!(
                 outcomes[0].is_err()
                     && second.is_valid()
-                    && outcomes[1]
-                        .as_ref()
-                        .is_ok_and(|r| r.tokens == reference.tokens)
+                    && outcomes[1].as_ref().is_ok_and(|r| r.tokens == reference.tokens)
                     && b.rng_state() == control.rng_state(),
                 "cancelled MTP peer changed sampling replay: {outcomes:?}"
             );
-            exact(
-                &speculative_logits,
-                second.logits(),
-                "cancelled MTP peer changed logits",
-            );
+            exact(&speculative_logits, second.logits(), "cancelled MTP peer changed logits");
             first.set_cancellation_check(None);
         }
     }
@@ -712,10 +577,7 @@ fn batch_failure_isolation(model: &mut Model) {
 
 fn batched_sessions(model: &mut Model) {
     let mode = speculative(model);
-    let cases: Vec<SamplingConfig> = common::sampling_cases()
-        .into_iter()
-        .map(|(_, c)| c)
-        .collect();
+    let cases: Vec<SamplingConfig> = common::sampling_cases().into_iter().map(|(_, c)| c).collect();
     let (mut serial, mut batched) = (Vec::new(), Vec::new());
     let (mut serial_samplers, mut batch_samplers) = (Vec::new(), Vec::new());
     for i in 0..8 {
@@ -781,12 +643,7 @@ fn batched_sessions(model: &mut Model) {
                 .zip(&tokens)
                 .map(|(session, &token)| AdvanceRequest { session, token })
                 .collect();
-            assert!(
-                model
-                    .evaluate_batch(&mut advances)
-                    .iter()
-                    .all(Result::is_ok)
-            );
+            assert!(model.evaluate_batch(&mut advances).iter().all(Result::is_ok));
             drop(advances);
             for i in 0..width {
                 exact(
@@ -799,9 +656,7 @@ fn batched_sessions(model: &mut Model) {
         // Different budgets make ragged chains and mix one-token decoding
         // with speculative verification in one batch.
         for cycle in 0..2usize {
-            let budgets: Vec<usize> = (0..width)
-                .map(|i| 1 + (i * 3 + cycle * 5 + 7) % 8)
-                .collect();
+            let budgets: Vec<usize> = (0..width).map(|i| 1 + (i * 3 + cycle * 5 + 7) % 8).collect();
             let mut expected = Vec::new();
             let mut before = Vec::new();
             for i in 0..width {
@@ -897,19 +752,14 @@ fn batched_sessions(model: &mut Model) {
     );
     // Sampled members draft through the small head on this eight-session
     // model.
-    assert!(
-        sampled_small_head > 0,
-        "batched sampled members never used the small draft head"
-    );
+    assert!(sampled_small_head > 0, "batched sampled members never used the small draft head");
     println!(
         "batch sampled_accepted={sampled_acceptances} rejected_cycles={sampled_rejections} \
          sampled_small_head_cycles={sampled_small_head} history_and_residual_exact=1"
     );
     for i in 0..serial.len() {
-        let (a, b) = (
-            model.save_snapshot(&serial[i]).unwrap(),
-            model.save_snapshot(&batched[i]).unwrap(),
-        );
+        let (a, b) =
+            (model.save_snapshot(&serial[i]).unwrap(), model.save_snapshot(&batched[i]).unwrap());
         assert!(a == b, "batched snapshot state differs: {i}");
     }
     println!("batch independent_state_exact=1");
@@ -937,10 +787,8 @@ fn lookup_batch(model: &mut Model) {
                 "red, blue, green, yellow, orange, purple, "
             };
         }
-        let options = ChatTemplateOptions {
-            enable_thinking: false,
-            ..ChatTemplateOptions::default()
-        };
+        let options =
+            ChatTemplateOptions { enable_thinking: false, ..ChatTemplateOptions::default() };
         let prompt: Vec<i32> = render_and_tokenize(
             model.tokenizer(),
             &[ChatMessage::new(ChatRole::User, text)],
@@ -951,12 +799,8 @@ fn lookup_batch(model: &mut Model) {
         .into_iter()
         .map(|t| t as i32)
         .collect();
-        let mut s = model
-            .create_session(SessionMode::Speculative, 2048)
-            .unwrap();
-        let mut b = model
-            .create_session(SessionMode::Speculative, 2048)
-            .unwrap();
+        let mut s = model.create_session(SessionMode::Speculative, 2048).unwrap();
+        let mut b = model.create_session(SessionMode::Speculative, 2048).unwrap();
         model.sync(&mut s, &prompt).unwrap();
         let snapshot = model.save_snapshot(&s).unwrap();
         model.restore_snapshot(&mut b, &snapshot).unwrap();
@@ -983,9 +827,8 @@ fn lookup_batch(model: &mut Model) {
     }
     for width in [2usize, 4, 6, 8] {
         for cycle in 0..4usize {
-            let budgets: Vec<usize> = (0..width)
-                .map(|i| if cycle == 2 && i % 3 == 0 { 3 } else { 8 })
-                .collect();
+            let budgets: Vec<usize> =
+                (0..width).map(|i| if cycle == 2 && i % 3 == 0 { 3 } else { 8 }).collect();
             let mut expected = Vec::new();
             for i in 0..width {
                 // Unplanned greedy rows price drafts at the cohort width.
@@ -1005,11 +848,8 @@ fn lookup_batch(model: &mut Model) {
             if cycle % 2 != 0 {
                 order.reverse();
             }
-            let mut slots: Vec<Option<(&mut Session, &mut SamplerState)>> = batched[..width]
-                .iter_mut()
-                .zip(twins[..width].iter_mut())
-                .map(Some)
-                .collect();
+            let mut slots: Vec<Option<(&mut Session, &mut SamplerState)>> =
+                batched[..width].iter_mut().zip(twins[..width].iter_mut()).map(Some).collect();
             let mut requests = Vec::new();
             for &i in &order {
                 let (session, sampler) = slots[i].take().unwrap();
@@ -1082,12 +922,8 @@ fn lookup_batch(model: &mut Model) {
     let mut resumed_lookup = false;
     for step in 0..32 {
         let before = serial[0].statistics().lookup;
-        let a = model
-            .decode_step(&mut serial[0], 8, &mut samplers[0], false, 1)
-            .unwrap();
-        let b = model
-            .decode_step(&mut batched[0], 8, &mut twins[0], false, 1)
-            .unwrap();
+        let a = model.decode_step(&mut serial[0], 8, &mut samplers[0], false, 1).unwrap();
+        let b = model.decode_step(&mut batched[0], 8, &mut twins[0], false, 1).unwrap();
         assert!(
             a.tokens == b.tokens && samplers[0].rng_state() == twins[0].rng_state(),
             "lookup request reset changed replay"
@@ -1108,26 +944,16 @@ fn lookup_batch(model: &mut Model) {
     let saved = samplers[1].clone();
     for _ in 0..2 {
         model.restore_snapshot(&mut serial[1], &checkpoint).unwrap();
-        model
-            .restore_snapshot(&mut batched[0], &checkpoint)
-            .unwrap();
+        model.restore_snapshot(&mut batched[0], &checkpoint).unwrap();
         let (mut left, mut right) = (saved.clone(), saved.clone());
         for budget in [1usize, 2, 8, 3, 8] {
-            let a = model
-                .decode_step(&mut serial[1], budget, &mut left, false, 1)
-                .unwrap();
-            let b = model
-                .decode_step(&mut batched[0], budget, &mut right, false, 1)
-                .unwrap();
+            let a = model.decode_step(&mut serial[1], budget, &mut left, false, 1).unwrap();
+            let b = model.decode_step(&mut batched[0], budget, &mut right, false, 1).unwrap();
             assert!(
                 a.tokens == b.tokens && a.stop == b.stop && left.rng_state() == right.rng_state(),
                 "lookup restore into a used session changed sampled replay"
             );
-            exact(
-                serial[1].logits(),
-                batched[0].logits(),
-                "lookup restore changed target logits",
-            );
+            exact(serial[1].logits(), batched[0].logits(), "lookup restore changed target logits");
         }
     }
     println!("lookup restore_used_session_and_rewind_exact=1");
@@ -1145,21 +971,9 @@ struct Replay {
 
 fn replay_configs() -> [SamplingConfig; 5] {
     [
-        SamplingConfig {
-            seed: 1,
-            ..SamplingConfig::default()
-        },
-        SamplingConfig {
-            temperature: 0.7,
-            seed: 1,
-            ..SamplingConfig::default()
-        },
-        SamplingConfig {
-            temperature: 1.0,
-            top_p: 0.95,
-            seed: 73,
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { seed: 1, ..SamplingConfig::default() },
+        SamplingConfig { temperature: 0.7, seed: 1, ..SamplingConfig::default() },
+        SamplingConfig { temperature: 1.0, top_p: 0.95, seed: 73, ..SamplingConfig::default() },
         SamplingConfig {
             logprobs: None,
             temperature: 0.8,
@@ -1198,19 +1012,13 @@ fn mtp_against_ar(model: &mut Model, prompt: &[i32]) -> Vec<Replay> {
         let prefix = &prompt[..depth];
         for (c, config) in configs.iter().enumerate() {
             let sampled = config.uses_random_sampling();
-            let mut ar = model
-                .create_session(SessionMode::Autoregressive, CONTEXT)
-                .unwrap();
+            let mut ar = model.create_session(SessionMode::Autoregressive, CONTEXT).unwrap();
             let mut mtp = model.create_session(speculative(model), CONTEXT).unwrap();
             model.sync(&mut ar, prefix).unwrap();
             // Prefill the other session before decoding either: retained
             // target hidden rows must stay private to their session.
             model.sync(&mut mtp, prefix).unwrap();
-            exact(
-                ar.logits(),
-                mtp.logits(),
-                "interleaving changed prefill logits",
-            );
+            exact(ar.logits(), mtp.logits(), "interleaving changed prefill logits");
             let prefill_logits = ar.logits().to_vec();
             let mut a = SamplerState::new(config.clone(), &history(prefix)).unwrap();
             let mut b = SamplerState::new(config.clone(), &history(prefix)).unwrap();
@@ -1218,9 +1026,8 @@ fn mtp_against_ar(model: &mut Model, prompt: &[i32]) -> Vec<Replay> {
             let mut widths = Vec::new();
             let count = if c <= 1 || c == 4 { 32 } else { 8 };
             while candidate.len() < count {
-                let decoded = model
-                    .decode_step(&mut mtp, count - candidate.len(), &mut b, false, 1)
-                    .unwrap();
+                let decoded =
+                    model.decode_step(&mut mtp, count - candidate.len(), &mut b, false, 1).unwrap();
                 assert!(!decoded.tokens.is_empty(), "empty MTP step");
                 widths.push(decoded.tokens.len());
                 candidate.extend_from_slice(&decoded.tokens);
@@ -1238,10 +1045,7 @@ fn mtp_against_ar(model: &mut Model, prompt: &[i32]) -> Vec<Replay> {
                     reference.extend_from_slice(&single.tokens);
                 }
                 assert!(
-                    ar.logits()
-                        .iter()
-                        .chain(mtp.logits())
-                        .all(|v| v.is_finite()),
+                    ar.logits().iter().chain(mtp.logits()).all(|v| v.is_finite()),
                     "non-finite logits"
                 );
                 assert_eq!(
@@ -1261,13 +1065,7 @@ fn mtp_against_ar(model: &mut Model, prompt: &[i32]) -> Vec<Replay> {
             let (mut replay, mut isolated) = (Vec::new(), Vec::new());
             while replay.len() < count {
                 let decoded = model
-                    .decode_step(
-                        &mut mtp,
-                        count - replay.len(),
-                        &mut replay_sampler,
-                        false,
-                        1,
-                    )
+                    .decode_step(&mut mtp, count - replay.len(), &mut replay_sampler, false, 1)
                     .unwrap();
                 assert!(!decoded.tokens.is_empty(), "empty replay step");
                 isolated.push(decoded.tokens.len());
@@ -1313,11 +1111,7 @@ fn fresh_load(model: &mut Model, prompt: &[i32], mut replays: Vec<Replay>) {
         for speculative_budgets in [false, true] {
             let mut session = model.create_session(speculative(model), CONTEXT).unwrap();
             model.sync(&mut session, prefix).unwrap();
-            exact(
-                &saved.prefill_logits,
-                session.logits(),
-                "fresh load changed prefill logits",
-            );
+            exact(&saved.prefill_logits, session.logits(), "fresh load changed prefill logits");
             let mut sampler = SamplerState::new(config.clone(), &history(prefix)).unwrap();
             let mut tokens = Vec::new();
             let budgets = [2usize, 8, 1, 4];
@@ -1344,21 +1138,14 @@ fn fresh_load(model: &mut Model, prompt: &[i32], mut replays: Vec<Replay>) {
                 assert!(!decoded.tokens.is_empty(), "empty fresh-load replay step");
                 tokens.extend_from_slice(&decoded.tokens);
             }
-            assert_eq!(
-                tokens, saved.tokens,
-                "fresh load or draft width changed tokens"
-            );
+            assert_eq!(tokens, saved.tokens, "fresh load or draft width changed tokens");
             exact(
                 &saved.final_logits,
                 session.logits(),
                 "fresh load or draft width changed final logits",
             );
             if !sampled || speculative_budgets {
-                assert_eq!(
-                    sampler.rng_state(),
-                    saved.rng,
-                    "fresh load or draft width changed RNG"
-                );
+                assert_eq!(sampler.rng_state(), saved.rng, "fresh load or draft width changed RNG");
             }
             println!(
                 "fresh_load depth={} config={} mtp={speculative_budgets} tokens={} bitwise_exact=1",

@@ -95,10 +95,7 @@ pub struct EmbeddingPart {
 
 impl EmbeddingPart {
     pub fn text(value: impl Into<String>) -> Self {
-        Self {
-            kind: EmbeddingPartType::Text,
-            value: value.into(),
-        }
+        Self { kind: EmbeddingPartType::Text, value: value.into() }
     }
 }
 
@@ -340,10 +337,8 @@ pub fn truncate_keeping_images(tokens: &mut Vec<u32>, max_tokens: usize, image_t
     // Keep the first tokens and the final <eos>. The last image placeholder
     // and the end-of-image marker after it must both stay.
     let keep = max_tokens - 1;
-    let image_end = tokens
-        .iter()
-        .rposition(|&token| token == image_token)
-        .map_or(0, |last| last + 2);
+    let image_end =
+        tokens.iter().rposition(|&token| token == image_token).map_or(0, |last| last + 2);
     if image_end > keep {
         return false;
     }
@@ -364,11 +359,7 @@ pub fn load_sentence_transformer_prompts(
         return Ok(prompts);
     };
     let root = json::parse(&text).map_err(|e| format!("{}: {}", path.display(), e.message()))?;
-    let table = if root.is_object() {
-        root.find("prompts")
-    } else {
-        None
-    };
+    let table = if root.is_object() { root.find("prompts") } else { None };
     let Some(table) = table.filter(|table| !table.is_null()) else {
         return Ok(prompts);
     };
@@ -377,14 +368,9 @@ pub fn load_sentence_transformer_prompts(
     }
     for (name, value) in table.members() {
         if !value.is_string() {
-            return Err(format!(
-                "{}: prompt '{name}' must be a string",
-                path.display()
-            ));
+            return Err(format!("{}: prompt '{name}' must be a string", path.display()));
         }
-        prompts
-            .entry(name.clone())
-            .or_insert_with(|| value.str().to_owned());
+        prompts.entry(name.clone()).or_insert_with(|| value.str().to_owned());
     }
     Ok(prompts)
 }
@@ -439,13 +425,7 @@ impl EmbeddingService {
             initialization_error: String::new(),
             ready: false,
         };
-        service.start(
-            model_root,
-            validate_model,
-            model_validator,
-            runner,
-            engine_factory,
-        );
+        service.start(model_root, validate_model, model_validator, runner, engine_factory);
         let name = &service.default_prompt_name;
         if service.ready && !name.is_empty() && !service.prompts.contains_key(name) {
             service.initialization_error =
@@ -548,17 +528,9 @@ impl EmbeddingService {
     ) -> EmbeddingStatus {
         let inputs: Vec<EmbeddingInput> = texts
             .iter()
-            .map(|text| EmbeddingInput {
-                content: vec![EmbeddingPart::text(text.clone())],
-            })
+            .map(|text| EmbeddingInput { content: vec![EmbeddingPart::text(text.clone())] })
             .collect();
-        self.embed_inputs(
-            &inputs,
-            is_cancelled,
-            batch,
-            error,
-            &EmbeddingRequestOptions::default(),
-        )
+        self.embed_inputs(&inputs, is_cancelled, batch, error, &EmbeddingRequestOptions::default())
     }
 
     /// Embeds `inputs` as one request. Concurrent requests share device
@@ -666,23 +638,16 @@ impl EmbeddingService {
                                         .into(),
                                 ));
                             }
-                            video_soft_tokens += video
-                                .frames
-                                .iter()
-                                .map(|frame| frame.soft_tokens)
-                                .sum::<usize>();
+                            video_soft_tokens +=
+                                video.frames.iter().map(|frame| frame.soft_tokens).sum::<usize>();
                             Ok(video)
                         })();
                         match processed {
                             Ok(video) => {
                                 text.push_str(&video.text);
-                                sequence
-                                    .images
-                                    .extend(video.frames.into_iter().map(|media| EngineImage {
-                                        offset: 0,
-                                        token_id: VIDEO_TOKEN_ID,
-                                        media,
-                                    }));
+                                sequence.images.extend(video.frames.into_iter().map(|media| {
+                                    EngineImage { offset: 0, token_id: VIDEO_TOKEN_ID, media }
+                                }));
                             }
                             Err(EngineVideoError::Library(failure)) => {
                                 *error = failure;
@@ -826,11 +791,7 @@ impl EmbeddingService {
             }
             if !sequence.audio.is_empty()
                 && count(AUDIO_TOKEN_ID)
-                    != sequence
-                        .audio
-                        .iter()
-                        .map(|(_, m)| m.soft_tokens)
-                        .sum::<usize>()
+                    != sequence.audio.iter().map(|(_, m)| m.soft_tokens).sum::<usize>()
             {
                 *error = "text must not contain audio placeholders when audio is supplied".into();
                 return EmbeddingStatus::InvalidAudioInput;
@@ -848,11 +809,8 @@ impl EmbeddingService {
                     batch.failed_index = index;
                     return EmbeddingStatus::InputTooLong;
                 }
-                let placeholder = if sequence.images.is_empty() {
-                    AUDIO_TOKEN_ID
-                } else {
-                    IMAGE_TOKEN_ID
-                };
+                let placeholder =
+                    if sequence.images.is_empty() { AUDIO_TOKEN_ID } else { IMAGE_TOKEN_ID };
                 let _ =
                     truncate_keeping_images(&mut sequence.tokens, MAX_INPUT_TOKENS, placeholder);
             }

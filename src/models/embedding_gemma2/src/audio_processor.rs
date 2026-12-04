@@ -28,11 +28,7 @@ impl AudioFeatures {
     /// The valid tokens after the two stride-2 convolutions, each of which
     /// slices the mask `[::2]`.
     pub fn soft_tokens(&self) -> usize {
-        self.mask
-            .iter()
-            .step_by(4)
-            .filter(|&&valid| valid != 0)
-            .count()
+        self.mask.iter().step_by(4).filter(|&&valid| valid != 0).count()
     }
 }
 
@@ -52,17 +48,11 @@ struct Complex {
 
 impl Complex {
     fn add(self, other: Self) -> Self {
-        Self {
-            re: self.re + other.re,
-            im: self.im + other.im,
-        }
+        Self { re: self.re + other.re, im: self.im + other.im }
     }
 
     fn sub(self, other: Self) -> Self {
-        Self {
-            re: self.re - other.re,
-            im: self.im - other.im,
-        }
+        Self { re: self.re - other.re, im: self.im - other.im }
     }
 
     /// GCC's `_Complex double` product for finite operands.
@@ -105,10 +95,7 @@ impl Frontend {
         for (i, root) in roots.iter_mut().enumerate() {
             // `std::polar(1.0, theta)`.
             let theta = -2.0 * PI * i as f64 / FFT as f64;
-            *root = Complex {
-                re: 1.0 * theta.cos(),
-                im: 1.0 * theta.sin(),
-            };
+            *root = Complex { re: 1.0 * theta.cos(), im: 1.0 * theta.sin() };
         }
         let mut edges = [0.0f64; AUDIO_MEL_BINS + 2];
         let max_mel = 2595.0 * (1.0f64 + 8000.0 / 700.0).log10();
@@ -130,11 +117,7 @@ impl Frontend {
                 );
             }
         }
-        Self {
-            window,
-            filters,
-            roots,
-        }
+        Self { window, filters, roots }
     }
 
     fn fft(&self, x: &mut [Complex; FFT]) {
@@ -244,15 +227,10 @@ pub fn process_audio(
     // The official unfold consumes frame_length+1 samples, even with zero
     // preemphasis. Its last sample decides the frame mask but is not FFT
     // input.
-    let frames = if padded + FRAME / 2 < FRAME + 1 {
-        0
-    } else {
-        (padded + FRAME / 2 - FRAME - 1) / HOP + 1
-    };
-    let mut result = AudioFeatures {
-        values: vec![0.0; frames * AUDIO_MEL_BINS],
-        mask: vec![0; frames],
-    };
+    let frames =
+        if padded + FRAME / 2 < FRAME + 1 { 0 } else { (padded + FRAME / 2 - FRAME - 1) / HOP + 1 };
+    let mut result =
+        AudioFeatures { values: vec![0.0; frames * AUDIO_MEL_BINS], mask: vec![0; frames] };
     static FRONTEND: OnceLock<Frontend> = OnceLock::new();
     let frontend = FRONTEND.get_or_init(Frontend::new);
     for frame in 0..frames {

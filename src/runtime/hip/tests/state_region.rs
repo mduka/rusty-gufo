@@ -39,10 +39,7 @@ fn pool() -> Option<Arc<vmm::StatePool>> {
 }
 
 fn shape(row_bytes: usize, rows: usize, segments: usize) -> RegionShape {
-    RegionShape {
-        segments,
-        ..RegionShape::new(row_bytes, rows)
-    }
+    RegionShape { segments, ..RegionShape::new(row_bytes, rows) }
 }
 
 /// `FillRows`' pattern: word `i` of segment `segment` holds
@@ -50,11 +47,7 @@ fn shape(row_bytes: usize, rows: usize, segments: usize) -> RegionShape {
 fn pattern(segment: usize, words: usize, salt: u32) -> Vec<u8> {
     (0..words)
         .flat_map(|i| {
-            (salt
-                ^ (segment as u32)
-                    .wrapping_mul(1_000_003)
-                    .wrapping_add(i as u32))
-            .to_le_bytes()
+            (salt ^ (segment as u32).wrapping_mul(1_000_003).wrapping_add(i as u32)).to_le_bytes()
         })
         .collect()
 }
@@ -80,9 +73,7 @@ fn rows_match(region: &StateRegion, rows: usize, salt: u32) -> bool {
     (0..shape.segments).all(|segment| {
         let expected = pattern(segment, rows * shape.row_bytes / 4, salt);
         let mut back = vec![0; expected.len()];
-        backend
-            .download(range, segment * stride, &mut back)
-            .unwrap();
+        backend.download(range, segment * stride, &mut back).unwrap();
         back == expected
     })
 }
@@ -113,16 +104,12 @@ fn whole_region_is_cleared_before_its_first_write() {
     let mut back = vec![0xa5; bytes];
     home.download_bytes(whole.as_slice(), &mut back).unwrap();
     assert!(back.iter().all(|&byte| byte == 0));
-    let (side, start, done) = (
-        Stream::new().unwrap(),
-        Event::new().unwrap(),
-        Event::new().unwrap(),
-    );
+    let (side, start, done) =
+        (Stream::new().unwrap(), Event::new().unwrap(), Event::new().unwrap());
     {
         let fork = home.fork(&side, &start, &done).unwrap();
         fork.hand_over(whole.allocation()).unwrap();
-        side.upload_bytes(&vec![0x5a; bytes], whole.as_mut_slice())
-            .unwrap();
+        side.upload_bytes(&vec![0x5a; bytes], whole.as_mut_slice()).unwrap();
         fork.join().unwrap();
     }
     home.download_bytes(whole.as_slice(), &mut back).unwrap();
@@ -177,10 +164,7 @@ fn ledger_and_free_memory_follow_the_region() {
         let region =
             vmm::create_state_region(&home, RegionShape::new(4096, 4096), None, 1).unwrap(); // 16 MiB
         assert!(region.demand_mapped());
-        assert_eq!(
-            ledger.totals().reserved_bytes,
-            before.reserved_bytes + (16 << 20)
-        );
+        assert_eq!(ledger.totals().reserved_bytes, before.reserved_bytes + (16 << 20));
         region.ensure(512).unwrap(); // one page
         let mapped = ledger.totals();
         assert_eq!(mapped.mapped_bytes, before.mapped_bytes + PAGE_BYTES);
@@ -241,11 +225,7 @@ fn capped_accounts_map_only_their_need() {
         for segment in 0..2 {
             let mut back = vec![0xa5; 1024 * 2048];
             backend
-                .download(
-                    region.range().unwrap(),
-                    segment * stride + 1024 * 2048,
-                    &mut back,
-                )
+                .download(region.range().unwrap(), segment * stride + 1024 * 2048, &mut back)
                 .unwrap();
             assert!(back.iter().all(|&byte| byte == 0));
         }
@@ -287,16 +267,12 @@ fn recycled_pages_come_back_zeroed() {
     {
         let dirty = vmm::create_state_region(&home, RegionShape::new(4096, rows), None, 1).unwrap();
         dirty.ensure(rows).unwrap();
-        backend
-            .upload(dirty.range().unwrap(), 0, &vec![0xff; dirty.bytes()])
-            .unwrap();
+        backend.upload(dirty.range().unwrap(), 0, &vec![0xff; dirty.bytes()]).unwrap();
     }
     let clean = vmm::create_state_region(&home, RegionShape::new(4096, rows), None, 1).unwrap();
     clean.ensure(rows).unwrap();
     let mut back = vec![0xa5; clean.bytes()];
-    backend
-        .download(clean.range().unwrap(), 0, &mut back)
-        .unwrap();
+    backend.download(clean.range().unwrap(), 0, &mut back).unwrap();
     assert!(back.iter().all(|&byte| byte == 0));
 }
 
@@ -346,9 +322,7 @@ fn a_failed_barrier_publishes_no_remapped_rows() {
     region.ensure(rows).unwrap();
     let backend = vmm::state_backend().unwrap();
     let mut upper = vec![0xa5; rows / 2 * row_bytes];
-    backend
-        .download(region.range().unwrap(), rows / 2 * row_bytes, &mut upper)
-        .unwrap();
+    backend.download(region.range().unwrap(), rows / 2 * row_bytes, &mut upper).unwrap();
     assert!(upper.iter().all(|&byte| byte == 0));
     assert!(rows_match(&region, rows / 2, 21));
     drop(small().unwrap());
@@ -365,13 +339,9 @@ fn copies_stay_inside_mapped_pages() {
         return;
     }
     let backend = vmm::state_backend().unwrap();
-    let region = vmm::create_state_region(
-        &home,
-        RegionShape::new(4096, 4 * PAGE_BYTES / 4096),
-        None,
-        1,
-    )
-    .unwrap();
+    let region =
+        vmm::create_state_region(&home, RegionShape::new(4096, 4 * PAGE_BYTES / 4096), None, 1)
+            .unwrap();
     region.ensure(1).unwrap();
     let range = region.range().unwrap();
     let mut page = vec![0; PAGE_BYTES];
@@ -396,9 +366,7 @@ fn session_state_buffers_land_where_declared() {
     // K/V-like rows: two planes of 3 MiB.
     let kv = declaration.context(shape(1536, 2048, 2), 1).unwrap();
     // Compressed rows, four tokens each.
-    let compressed = declaration
-        .context(RegionShape::new(2048, 1026), 4)
-        .unwrap();
+    let compressed = declaration.context(RegionShape::new(2048, 1026), 4).unwrap();
     let whole = declaration.whole(RegionShape::new(256, 4097)).unwrap();
     let fixed = declaration.fixed(12345);
     {
@@ -421,10 +389,7 @@ fn session_state_buffers_land_where_declared() {
         assert_eq!(non_zero(&home, &whole), 0);
         assert_eq!(whole.state_region().unwrap().backed_rows(), 4097);
         if demand {
-            assert_eq!(
-                account.full_bytes(),
-                declaration.context_bytes(StateBytes::Pages)
-            );
+            assert_eq!(account.full_bytes(), declaration.context_bytes(StateBytes::Pages));
             assert_eq!(kv_region.backed_rows(), 0);
             assert_eq!(compressed.state_region().unwrap().backed_rows(), 0);
             assert_eq!(account.mapped_bytes(), 0);
@@ -475,9 +440,7 @@ fn repeated_sessions_read_zero() {
     let home = Stream::new().unwrap();
     let _pool = pool();
     let mut declaration = StateDeclaration::new(0);
-    let rows = declaration
-        .context(RegionShape::new(4096, 1024), 1)
-        .unwrap();
+    let rows = declaration.context(RegionShape::new(4096, 1024), 1).unwrap();
     for round in 0..4 {
         let mut state = SessionState::create(&home, &declaration, true).unwrap();
         assert!(state.account().unwrap().claim(1024, None));
@@ -500,9 +463,7 @@ fn graphs_replay_over_rows_mapped_after_their_capture() {
     }
     let (rows, row_bytes) = (1usize << 15, 1024usize);
     let mut declaration = StateDeclaration::new(0);
-    let id = declaration
-        .context(RegionShape::new(row_bytes, rows), 1)
-        .unwrap();
+    let id = declaration.context(RegionShape::new(row_bytes, rows), 1).unwrap();
     let mut state = SessionState::create(&home, &declaration, true).unwrap();
     let mut target = state.take::<u8>(id).unwrap();
     let region = target.state_region().unwrap().clone();
@@ -534,9 +495,7 @@ fn copies_across_streams_span_mapped_pages() {
     let _pool = pool();
     let bytes = 4 * PAGE_BYTES;
     let mut declaration = StateDeclaration::new(0);
-    let id = declaration
-        .context(RegionShape::new(4096, bytes / 4096), 1)
-        .unwrap();
+    let id = declaration.context(RegionShape::new(4096, bytes / 4096), 1).unwrap();
     let mut state = SessionState::create(&home, &declaration, true).unwrap();
     let mut rows = state.take::<u8>(id).unwrap();
     rows.state_region().unwrap().ensure(bytes / 4096).unwrap();
@@ -546,23 +505,16 @@ fn copies_across_streams_span_mapped_pages() {
     let span = 1000..bytes - 3000;
     let side = Stream::new().unwrap();
     let mut copy = side.alloc_persistent::<u8>(span.len()).unwrap();
-    side.copy_across(rows.slice(span.clone()), copy.as_mut_slice())
-        .unwrap();
+    side.copy_across(rows.slice(span.clone()), copy.as_mut_slice()).unwrap();
     let mut back = vec![0; span.len()];
     side.download(copy.as_slice(), &mut back).unwrap();
     assert!(back == expected[span.clone()]);
     home.fill_bytes(rows.as_mut_slice(), 0).unwrap();
-    home.copy_across(copy.as_slice(), rows.slice_mut(span.clone()))
-        .unwrap();
+    home.copy_across(copy.as_slice(), rows.slice_mut(span.clone())).unwrap();
     let mut all = vec![0xa5; bytes];
     home.download(rows.as_slice(), &mut all).unwrap();
     assert!(all[span.clone()] == expected[span.clone()]);
-    assert!(
-        all[..span.start]
-            .iter()
-            .chain(&all[span.end..])
-            .all(|&b| b == 0)
-    );
+    assert!(all[..span.start].iter().chain(&all[span.end..]).all(|&b| b == 0));
 }
 
 // Shared pages (Gufo #1308 at #1429's region test). Every check reads and
@@ -616,9 +568,7 @@ fn fill_pages(region: &StateRegion, pages: std::ops::Range<usize>, salt: u32) {
 }
 
 fn pages_are(region: &StateRegion, pages: std::ops::Range<usize>, salt: u32) -> bool {
-    pages
-        .into_iter()
-        .all(|p| region_is(region, p * PAGE_BYTES, PAGE_WORDS, salt + p as u32))
+    pages.into_iter().all(|p| region_is(region, p * PAGE_BYTES, PAGE_WORDS, salt + p as u32))
 }
 
 /// A checkpoint keeps a session's pages instead of copying its rows: the
@@ -704,10 +654,7 @@ fn checkpoints_share_session_pages() {
     a.settle_remaps().unwrap();
     assert_eq!((a.backed_rows(), a.shared_pages()), (0, 0));
     assert_eq!(ledger.totals().mapped_bytes, mapped);
-    assert_eq!(
-        ledger.totals().lendable_bytes,
-        before.lendable_bytes + 3 * PAGE_BYTES
-    );
+    assert_eq!(ledger.totals().lendable_bytes, before.lendable_bytes + 3 * PAGE_BYTES);
     a.ensure(frontier).unwrap();
     fill_pages(&a, 0..4, 0xc0);
     for (p, at) in parked.iter().enumerate().take(4) {
@@ -759,11 +706,7 @@ fn segments_share_and_copy_pages() {
     let frontier = 2 * rows_per_page + rows_per_page / 2;
     a.ensure(frontier).unwrap();
     for s in 0..segments {
-        fill_pages(
-            &a,
-            s * segment_pages..s * segment_pages + 3,
-            0x10 * (s as u32 + 1),
-        );
+        fill_pages(&a, s * segment_pages..s * segment_pages + 3, 0x10 * (s as u32 + 1));
     }
     let mut parked = Vec::new();
     let mut plan: Vec<Option<Arc<SharedPage<vmm::HipStateBackend>>>> =
@@ -773,10 +716,7 @@ fn segments_share_and_copy_pages() {
         for p in 0..3 {
             let page = s * segment_pages + p;
             let shared = a
-                .share(
-                    page,
-                    s * stride + ((p + 1) * PAGE_BYTES).min(frontier * row_bytes),
-                )
+                .share(page, s * stride + ((p + 1) * PAGE_BYTES).min(frontier * row_bytes))
                 .unwrap();
             parked.push(park.park(&shared).unwrap());
             if p < 2 {
@@ -800,12 +740,7 @@ fn segments_share_and_copy_pages() {
         let start = s * segment_pages;
         // Each segment's copy reached its own page.
         assert!(pages_are(&b, start..start + 2, salt), "segment {s}");
-        kernel_fill(
-            &b,
-            s * stride + rewind * row_bytes,
-            (frontier - rewind) * row_bytes / 4,
-            0xbb,
-        );
+        kernel_fill(&b, s * stride + rewind * row_bytes, (frontier - rewind) * row_bytes / 4, 0xbb);
         assert!(region_is(
             &b,
             (start + 1) * PAGE_BYTES,
@@ -813,11 +748,7 @@ fn segments_share_and_copy_pages() {
             salt + start as u32 + 1
         ));
         assert!(pages_are(&a, start..start + 3, salt));
-        assert!(parked_is(
-            &park,
-            &parked[s * 3 + 1],
-            salt + start as u32 + 1
-        ));
+        assert!(parked_is(&park, &parked[s * 3 + 1], salt + start as u32 + 1));
     }
     let _ = a.restore(&[], frontier);
     a.settle_remaps().unwrap();
@@ -849,9 +780,7 @@ fn restored(home: &Stream, park: &vmm::StatePark, salt: u32) -> Pair {
     let mut parked = Vec::new();
     let mut plan = Vec::new();
     for p in 0..3 {
-        let at = park
-            .park(&a.share(p, (p + 1) * PAGE_BYTES).unwrap())
-            .unwrap();
+        let at = park.park(&a.share(p, (p + 1) * PAGE_BYTES).unwrap()).unwrap();
         plan.push(Some(at.page().clone()));
         parked.push(at);
     }
@@ -925,9 +854,7 @@ fn dropped_copies_free_their_aliases() {
     let pair = rewound(&home, &park, 0xe8);
     pair.b.settle_remaps().unwrap();
     assert!(kept_rows_match(&pair, 0xe8));
-    let alias = pool
-        .alias_for_copy(pair.parked[0].page().handle().unwrap())
-        .unwrap();
+    let alias = pool.alias_for_copy(pair.parked[0].page().handle().unwrap()).unwrap();
     pool.return_alias(alias, Some(pair.parked[0].page().clone()));
     let settles = RemapBarrier::stats().settles;
     RemapBarrier::hold();
@@ -958,9 +885,7 @@ fn held_aliases_stay_mapped_and_a_full_scratch_fails() {
     };
     let pool = pool().unwrap();
     let pair = rewound(&home, &park, 0xf1);
-    let alias = pool
-        .alias_for_copy(pair.parked[0].page().handle().unwrap())
-        .unwrap();
+    let alias = pool.alias_for_copy(pair.parked[0].page().handle().unwrap()).unwrap();
     pair.b.settle_remaps().unwrap();
     assert!(kept_rows_match(&pair, 0xf1));
     assert!(RemapBarrier::settle());

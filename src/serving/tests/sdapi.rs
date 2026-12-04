@@ -35,10 +35,7 @@ struct Recorder {
     silent_guidance: bool,
 }
 
-const ALL: ImageCapabilities = ImageCapabilities {
-    guidance: true,
-    image_to_image: true,
-};
+const ALL: ImageCapabilities = ImageCapabilities { guidance: true, image_to_image: true };
 
 fn make_service(
     recorder: &Arc<Mutex<Recorder>>,
@@ -61,11 +58,7 @@ fn make_service(
                     rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
                 },
                 metrics: ImageMetrics {
-                    steps: if request.steps != 0 {
-                        request.steps
-                    } else {
-                        40
-                    },
+                    steps: if request.steps != 0 { request.steps } else { 40 },
                     guidance_scale: (!recorder.silent_guidance)
                         .then(|| request.guidance_scale.unwrap_or(1.0)),
                     ..ImageMetrics::default()
@@ -82,17 +75,11 @@ fn make_service(
 }
 
 fn post(service: &ImageService, route: &str, body: &str) -> HttpResponse {
-    handle_sdapi_request(
-        &json_request("POST", &format!("/sdapi/v1/{route}"), body),
-        service,
-    )
+    handle_sdapi_request(&json_request("POST", &format!("/sdapi/v1/{route}"), body), service)
 }
 
 fn get(service: &ImageService, route: &str) -> HttpResponse {
-    handle_sdapi_request(
-        &json_request("GET", &format!("/sdapi/v1/{route}"), ""),
-        service,
-    )
+    handle_sdapi_request(&json_request("GET", &format!("/sdapi/v1/{route}"), ""), service)
 }
 
 fn body(response: &HttpResponse) -> Value {
@@ -114,13 +101,7 @@ fn require_error(response: &HttpResponse, status: u16, message: &str) {
 }
 
 fn last(recorder: &Arc<Mutex<Recorder>>) -> ImageRequest {
-    recorder
-        .lock()
-        .expect("recorder")
-        .seen
-        .last()
-        .cloned()
-        .expect("a generation")
+    recorder.lock().expect("recorder").seen.last().cloned().expect("a generation")
 }
 
 fn seen(recorder: &Arc<Mutex<Recorder>>) -> usize {
@@ -150,16 +131,11 @@ fn txt2img() {
     let reply = body(&response);
     assert_eq!(reply.find("images").expect("images").len(), 1);
     assert_eq!(
-        reply
-            .find("parameters")
-            .expect("parameters")
-            .member_str("prompt", ""),
+        reply.find("parameters").expect("parameters").member_str("prompt", ""),
         "a red cube"
     );
     let png = gufo_base64::decode_to_vec(
-        reply.find("images").expect("images").items()[0]
-            .str()
-            .as_bytes(),
+        reply.find("images").expect("images").items()[0].str().as_bytes(),
         true,
         usize::MAX,
     )
@@ -225,19 +201,14 @@ fn txt2img() {
             && info.member_double("seed", 0.0) == 42.0
             && info.member_double("cfg_scale", 0.0) == 7.0
             && info.find("all_seeds").expect("seeds").items()[2].as_double(0.0) == 44.0
-            && info.find("infotexts").expect("infotexts").items()[0]
-                .str()
-                .contains(
-                    "Negative prompt: blur\nSteps: 20, Sampler: Euler, CFG scale: 7, Seed: 42, \
+            && info.find("infotexts").expect("infotexts").items()[0].str().contains(
+                "Negative prompt: blur\nSteps: 20, Sampler: Euler, CFG scale: 7, Seed: 42, \
                      Size: 512x768"
-                ),
+            ),
         "{info_text}"
     );
     assert_eq!(
-        reply
-            .find("parameters")
-            .expect("parameters")
-            .member_str("sampler_name", ""),
+        reply.find("parameters").expect("parameters").member_str("sampler_name", ""),
         "DPM++ 2M",
         "parameters echo the request"
     );
@@ -267,19 +238,12 @@ fn txt2img() {
     assert_eq!(response.status, 200);
     let info = json::parse_str(&body(&response).member_str("info", "")).expect("info");
     assert!(info.find("cfg_scale").expect("cfg_scale").is_null());
-    assert!(
-        !info.find("infotexts").expect("infotexts").items()[0]
-            .str()
-            .contains("CFG scale")
-    );
+    assert!(!info.find("infotexts").expect("infotexts").items()[0].str().contains("CFG scale"));
     recorder.lock().expect("recorder").silent_guidance = false;
 
     // Null means default; any negative seed is random.
-    let response = post(
-        &service,
-        "txt2img",
-        r#"{"prompt":"p","seed":-7,"steps":null,"cfg_scale":null}"#,
-    );
+    let response =
+        post(&service, "txt2img", r#"{"prompt":"p","seed":-7,"steps":null,"cfg_scale":null}"#);
     let request = last(&recorder);
     assert!(
         response.status == 200 && request.steps == 0 && request.guidance_scale.is_none(),
@@ -292,16 +256,8 @@ fn txt2img() {
     require_error(&post(&service, "txt2img", ""), 400, "empty body");
     require_error(&post(&service, "txt2img", "{"), 400, "invalid JSON");
     require_error(&post(&service, "txt2img", "[]"), 400, "JSON object");
-    require_error(
-        &post(&service, "txt2img", r#"{"prompt":""}"#),
-        400,
-        "prompt required",
-    );
-    require_error(
-        &post(&service, "txt2img", r#"{"negative_prompt":"x"}"#),
-        400,
-        "prompt required",
-    );
+    require_error(&post(&service, "txt2img", r#"{"prompt":""}"#), 400, "prompt required");
+    require_error(&post(&service, "txt2img", r#"{"negative_prompt":"x"}"#), 400, "prompt required");
     require_error(
         &post(&service, "txt2img", r#"{"prompt":"p","width":0}"#),
         400,
@@ -313,19 +269,11 @@ fn txt2img() {
         "multiples of 32",
     );
     require_error(
-        &post(
-            &service,
-            "txt2img",
-            r#"{"prompt":"p","width":2432,"height":1952}"#,
-        ),
+        &post(&service, "txt2img", r#"{"prompt":"p","width":2432,"height":1952}"#),
         400,
         "4.5 megapixels",
     );
-    require_error(
-        &post(&service, "txt2img", r#"{"prompt":"p","steps":1}"#),
-        400,
-        "steps",
-    );
+    require_error(&post(&service, "txt2img", r#"{"prompt":"p","steps":1}"#), 400, "steps");
     require_error(
         &post(&service, "txt2img", r#"{"prompt":"p","steps":"20"}"#),
         400,
@@ -369,11 +317,7 @@ fn txt2img() {
 }
 
 fn service_without(recorder: &Arc<Mutex<Recorder>>) -> ImageService {
-    make_service(
-        recorder,
-        ImageCapabilities::default(),
-        ImageLoraOptions::default(),
-    )
+    make_service(recorder, ImageCapabilities::default(), ImageLoraOptions::default())
 }
 
 #[test]
@@ -449,11 +393,7 @@ fn img2img() {
         "explicit size"
     );
     // Qwen-Image-2.1's largest recommended size fits the limits (#1324).
-    let response = post(
-        &service,
-        "txt2img",
-        r#"{"prompt":"p","width":2400,"height":1792}"#,
-    );
+    let response = post(&service, "txt2img", r#"{"prompt":"p","width":2400,"height":1792}"#);
     let request = last(&recorder);
     assert!(
         response.status == 200 && request.width == 2400 && request.height == 1792,
@@ -464,10 +404,7 @@ fn img2img() {
     let response = post(
         &service,
         "img2img",
-        &format!(
-            r#"{{"prompt":"p","init_images":["{}"]}}"#,
-            encoded(&sized(4200, 40))
-        ),
+        &format!(r#"{{"prompt":"p","init_images":["{}"]}}"#, encoded(&sized(4200, 40))),
     );
     let request = last(&recorder);
     assert!(
@@ -489,22 +426,14 @@ fn img2img() {
         "image size must be multiples of 32, at most 4096 per side and 4.5 megapixels",
     );
 
-    require_error(
-        &post(&service, "img2img", r#"{"prompt":"p"}"#),
-        400,
-        "init_images required",
-    );
+    require_error(&post(&service, "img2img", r#"{"prompt":"p"}"#), 400, "init_images required");
     require_error(
         &post(&service, "img2img", r#"{"prompt":"p","init_images":[]}"#),
         400,
         "init_images required",
     );
     require_error(
-        &post(
-            &service,
-            "img2img",
-            r#"{"prompt":"p","init_images":["https://example.com/a.png"]}"#,
-        ),
+        &post(&service, "img2img", r#"{"prompt":"p","init_images":["https://example.com/a.png"]}"#),
         400,
         "init_images entries must be base64 images or data URLs",
     );
@@ -521,10 +450,7 @@ fn img2img() {
     let plain_recorder: Arc<Mutex<Recorder>> = Arc::default();
     let plain = make_service(
         &plain_recorder,
-        ImageCapabilities {
-            guidance: true,
-            image_to_image: false,
-        },
+        ImageCapabilities { guidance: true, image_to_image: false },
         ImageLoraOptions::default(),
     );
     require_error(
@@ -539,10 +465,7 @@ fn img2img() {
 }
 
 fn lora(name: &str, scale: f32) -> ImageLora {
-    ImageLora {
-        name: name.into(),
-        scale,
-    }
+    ImageLora { name: name.into(), scale }
 }
 
 #[test]
@@ -550,10 +473,7 @@ fn loras() {
     let recorder: Arc<Mutex<Recorder>> = Arc::default();
     let service = make_service(
         &recorder,
-        ImageCapabilities {
-            guidance: true,
-            image_to_image: false,
-        },
+        ImageCapabilities { guidance: true, image_to_image: false },
         ImageLoraOptions {
             files: [
                 ("style", "/x/one/lora.safetensors"),
@@ -586,20 +506,13 @@ fn loras() {
         last(&recorder).loras
     };
     assert_eq!(loras(""), [lora("fix", 0.5)], "omitted uses the defaults");
-    assert_eq!(
-        loras(r#","lora":null"#),
-        [lora("fix", 0.5)],
-        "null as omitted"
-    );
+    assert_eq!(loras(r#","lora":null"#), [lora("fix", 0.5)], "null as omitted");
     assert_eq!(
         loras(r#","lora":{"path":"fix.safetensors"}"#),
         [lora("fix", 0.5)],
         "non-array ignored"
     );
-    assert!(
-        loras(r#","lora":[]"#).is_empty(),
-        "empty list clears the defaults"
-    );
+    assert!(loras(r#","lora":[]"#).is_empty(), "empty list clears the defaults");
     assert_eq!(
         loras(
             r#","lora":[{"path":"style/lora.safetensors","multiplier":0.8},
@@ -637,29 +550,17 @@ fn loras() {
 
     let count = seen(&recorder);
     require_error(
-        &post(
-            &service,
-            "txt2img",
-            r#"{"prompt":"p","lora":[{"path":"none.safetensors"}]}"#,
-        ),
+        &post(&service, "txt2img", r#"{"prompt":"p","lora":[{"path":"none.safetensors"}]}"#),
         400,
         "invalid lora path: none.safetensors",
     );
     require_error(
-        &post(
-            &service,
-            "txt2img",
-            r#"{"prompt":"p","lora":[{"path":"lora.safetensors"}]}"#,
-        ),
+        &post(&service, "txt2img", r#"{"prompt":"p","lora":[{"path":"lora.safetensors"}]}"#),
         400,
         "invalid lora path",
     );
     require_error(
-        &post(
-            &service,
-            "txt2img",
-            r#"{"prompt":"p","lora":[{"multiplier":1}]}"#,
-        ),
+        &post(&service, "txt2img", r#"{"prompt":"p","lora":[{"multiplier":1}]}"#),
         400,
         "lora.path required",
     );
@@ -746,11 +647,7 @@ fn discovery() {
     let progress = read("progress");
     assert!(
         progress.member_double("progress", 1.0) == 0.0
-            && progress
-                .find("state")
-                .expect("state")
-                .member_double("job_count", 1.0)
-                == 0.0
+            && progress.find("state").expect("state").member_double("job_count", 1.0) == 0.0
             && progress.find("current_image").expect("image").is_null(),
         "idle progress"
     );
@@ -760,10 +657,7 @@ fn discovery() {
     for model in ["Qwen-Image-2.1", "qwen-image"] {
         options.set("sd_model_checkpoint", model);
         let response = post(&service, "options", &options.dump().expect("dump"));
-        assert!(
-            response.status == 200 && text(&response) == "null",
-            "{model}"
-        );
+        assert!(response.status == 200 && text(&response) == "null", "{model}");
     }
     require_error(
         &post(&service, "options", r#"{"sd_model_checkpoint":"sdxl"}"#),
@@ -777,34 +671,15 @@ fn discovery() {
     );
 
     let method = |method: &str, route: &str| {
-        handle_sdapi_request(
-            &json_request(method, &format!("/sdapi/v1/{route}"), ""),
-            &service,
-        )
+        handle_sdapi_request(&json_request(method, &format!("/sdapi/v1/{route}"), ""), &service)
     };
     let refused = method("GET", "txt2img");
     require_error(&refused, 405, "/sdapi/v1/txt2img requires POST");
     assert_eq!(refused.reason, "Method Not Allowed");
-    require_error(
-        &method("POST", "sd-models"),
-        405,
-        "/sdapi/v1/sd-models requires GET",
-    );
-    require_error(
-        &method("POST", "loras"),
-        405,
-        "/sdapi/v1/loras requires GET",
-    );
-    require_error(
-        &method("PUT", "options"),
-        405,
-        "/sdapi/v1/options requires GET or POST",
-    );
-    require_error(
-        &method("POST", "interrupt"),
-        404,
-        "no sdapi route for /sdapi/v1/interrupt",
-    );
+    require_error(&method("POST", "sd-models"), 405, "/sdapi/v1/sd-models requires GET");
+    require_error(&method("POST", "loras"), 405, "/sdapi/v1/loras requires GET");
+    require_error(&method("PUT", "options"), 405, "/sdapi/v1/options requires GET or POST");
+    require_error(&method("POST", "interrupt"), 404, "no sdapi route for /sdapi/v1/interrupt");
     assert!(is_sdapi_path("/sdapi/v1/txt2img") && !is_sdapi_path("/v1/images/generations"));
 }
 
@@ -824,10 +699,7 @@ fn progress_counts_pending_generations() {
                 while !*open {
                     open = signal.wait(open).expect("gate");
                 }
-                Ok(ImageResult {
-                    image: image_fixture::image(),
-                    ..ImageResult::default()
-                })
+                Ok(ImageResult { image: image_fixture::image(), ..ImageResult::default() })
             }),
             Arc::new(FakeCodec),
         )
@@ -846,13 +718,7 @@ fn progress_counts_pending_generations() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let progress = body(&get(&service, "progress"));
-    assert_eq!(
-        progress
-            .find("state")
-            .expect("state")
-            .member_double("job_count", 0.0),
-        1.0
-    );
+    assert_eq!(progress.find("state").expect("state").member_double("job_count", 0.0), 1.0);
     *gate.0.lock().expect("gate") = true;
     gate.1.notify_all();
     assert_eq!(worker.join().expect("worker").status, 200);
@@ -872,10 +738,7 @@ impl ImageServer {
                 "127.0.0.1",
                 0,
                 None,
-                HttpServices {
-                    images: Some(Arc::new(service)),
-                    ..HttpServices::default()
-                },
+                HttpServices { images: Some(Arc::new(service)), ..HttpServices::default() },
                 HttpServerOptions::default(),
             )
             .expect("server"),
@@ -886,19 +749,14 @@ impl ImageServer {
         server.start().expect("start");
         let running = Arc::clone(&server);
         let worker = std::thread::spawn(move || running.run(false));
-        Self {
-            server,
-            worker: Some(worker),
-        }
+        Self { server, worker: Some(worker) }
     }
 
     fn send(&self, method: &str, path: &str, body: &str) -> String {
         use std::io::{Read, Write};
         let mut stream =
             std::net::TcpStream::connect(("127.0.0.1", self.server.port())).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("timeout");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
         let request = format!(
             "{method} {path} HTTP/1.1\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\n\r\n{body}",
@@ -955,15 +813,11 @@ fn image_servers_route_sdapi_and_report_a_lost_device() {
     assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
 
     let text = RunningServer::new(HttpServerOptions::default());
-    for (method, path) in [
-        ("POST", "/sdapi/v1/txt2img"),
-        ("POST", "/sdapi/v1/img2img"),
-        ("GET", "/sdapi/v1/loras"),
-    ] {
-        let response = text.send(
-            &format!("{method} {path} HTTP/1.1\r\nContent-Length: 0\r\n\r\n"),
-            false,
-        );
+    for (method, path) in
+        [("POST", "/sdapi/v1/txt2img"), ("POST", "/sdapi/v1/img2img"), ("GET", "/sdapi/v1/loras")]
+    {
+        let response =
+            text.send(&format!("{method} {path} HTTP/1.1\r\nContent-Length: 0\r\n\r\n"), false);
         expect_status(&response, 501);
     }
 }

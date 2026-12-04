@@ -99,9 +99,7 @@ fn validate_payload(payload: &Payload, request: &PayloadRequest) -> Result<()> {
         || payload.category() != expected
         || (request.category == ResourceCategory::PrivateState && borrowed)
     {
-        return Err(Error::InvalidArgument(
-            "incomplete or incompatible checkpoint payload",
-        ));
+        return Err(Error::InvalidArgument("incomplete or incompatible checkpoint payload"));
     }
     Ok(())
 }
@@ -141,9 +139,7 @@ impl Payload {
                     | ResourceCategory::PrivateTail
             )
         {
-            return Err(Error::InvalidArgument(
-                "committed payload requires owned backing",
-            ));
+            return Err(Error::InvalidArgument("committed payload requires owned backing"));
         }
         Ok(Self {
             owner: Some(owner),
@@ -283,22 +279,12 @@ impl Chunk {
         rows_pin: RowPin,
     ) -> ChunkReference {
         chunk.references[kind].fetch_add(1, Ordering::Relaxed);
-        ChunkReference {
-            rows_pin,
-            pin,
-            chunk: chunk.clone(),
-            kind,
-        }
+        ChunkReference { rows_pin, pin, chunk: chunk.clone(), kind }
     }
 
     fn pin_reader(chunk: &Arc<Self>) -> Result<ChunkReference> {
         let rows = chunk.storage.pin_rows(&StopToken::none())?;
-        Ok(Self::reference(
-            chunk,
-            READER,
-            PersistencePin::default(),
-            rows,
-        ))
+        Ok(Self::reference(chunk, READER, PersistencePin::default(), rows))
     }
 
     fn pin_persistence(chunk: &Arc<Self>) -> Result<ChunkReference> {
@@ -389,12 +375,7 @@ impl std::fmt::Debug for CheckpointChunk {
 
 impl Clone for ChunkReference {
     fn clone(&self) -> Self {
-        Chunk::reference(
-            &self.chunk,
-            self.kind,
-            self.pin.clone(),
-            self.rows_pin.clone(),
-        )
+        Chunk::reference(&self.chunk, self.kind, self.pin.clone(), self.rows_pin.clone())
     }
 }
 
@@ -408,12 +389,7 @@ impl Drop for ChunkReference {
 
 impl From<&CheckpointChunk> for ChunkReference {
     fn from(chunk: &CheckpointChunk) -> Self {
-        Chunk::reference(
-            &chunk.chunk,
-            CHECKPOINT,
-            PersistencePin::default(),
-            RowPin::default(),
-        )
+        Chunk::reference(&chunk.chunk, CHECKPOINT, PersistencePin::default(), RowPin::default())
     }
 }
 
@@ -695,10 +671,7 @@ impl ExecutionHistory {
         let size = add(
             add(
                 std::mem::size_of::<Self>(),
-                bytes(
-                    descriptors.len() as Rows,
-                    std::mem::size_of::<ComponentDescriptor>(),
-                )?,
+                bytes(descriptors.len() as Rows, std::mem::size_of::<ComponentDescriptor>())?,
             )?,
             compatibility.capacity(),
         )?;
@@ -727,10 +700,8 @@ impl ExecutionHistory {
         validate_descriptors(descriptors)?;
         let mut reservation =
             ledger.reserve(ResourceCategory::Metadata, std::mem::size_of::<Lineage>())?;
-        let lineage = Arc::new(Lineage {
-            id: LineageId(next_id()?),
-            _metadata: reservation.convert()?,
-        });
+        let lineage =
+            Arc::new(Lineage { id: LineageId(next_id()?), _metadata: reservation.convert()? });
         Self::with_lineage(ledger, descriptors, compatibility, lineage)
     }
 
@@ -761,9 +732,7 @@ impl ExecutionHistory {
 
     pub fn restored(ledger: &ResourceLedger, checkpoint: &Checkpoint) -> Result<Self> {
         if !checkpoint.is_valid() {
-            return Err(Error::InvalidArgument(
-                "cannot inherit a retired checkpoint",
-            ));
+            return Err(Error::InvalidArgument("cannot inherit a retired checkpoint"));
         }
         let descriptors: Vec<ComponentDescriptor> =
             checkpoint.components.iter().map(|c| c.descriptor).collect();
@@ -787,10 +756,7 @@ impl ExecutionHistory {
         };
         let token_bytes = add(
             add(
-                bytes(
-                    checkpoint.tokens.len() as Rows,
-                    std::mem::size_of::<Token>(),
-                )?,
+                bytes(checkpoint.tokens.len() as Rows, std::mem::size_of::<Token>())?,
                 bytes(
                     checkpoint.components.len() as Rows,
                     std::mem::size_of::<ComponentPosition>(),
@@ -816,10 +782,7 @@ impl ExecutionHistory {
         }
         let actual_token_bytes = add(
             add(
-                bytes(
-                    history.tokens.capacity() as Rows,
-                    std::mem::size_of::<Token>(),
-                )?,
+                bytes(history.tokens.capacity() as Rows, std::mem::size_of::<Token>())?,
                 bytes(
                     history.positions.capacity() as Rows,
                     std::mem::size_of::<ComponentPosition>(),
@@ -829,9 +792,7 @@ impl ExecutionHistory {
         )?;
         history.entries.sort_by_key(Entry::key);
         if history.entries.capacity() > chunks || actual_token_bytes > token_bytes {
-            return Err(Error::Logic(
-                "allocator exceeded reserved metadata capacity",
-            ));
+            return Err(Error::Logic("allocator exceeded reserved metadata capacity"));
         }
         if let Some(reservation) = entries_reservation {
             history._entries_metadata = convert(reservation)?;
@@ -862,14 +823,8 @@ impl ExecutionHistory {
     }
 
     fn chunks(&self, id: ComponentId) -> ChunkCursor<'_> {
-        let next = self
-            .entries
-            .partition_point(|entry| entry.key() < (id.0, 0));
-        ChunkCursor {
-            entries: &self.entries,
-            next,
-            component: id,
-        }
+        let next = self.entries.partition_point(|entry| entry.key() < (id.0, 0));
+        ChunkCursor { entries: &self.entries, next, component: id }
     }
 
     fn position_for(
@@ -902,34 +857,25 @@ impl ExecutionHistory {
             && request.tokens.len() >= self.tokens.len()
             && request.tokens[..self.tokens.len()] == self.tokens[..];
         if !continues {
-            return Err(Error::InvalidArgument(
-                "checkpoint is not a continuation of this history",
-            ));
+            return Err(Error::InvalidArgument("checkpoint is not a continuation of this history"));
         }
         let previous_input = request.input.at(self.tokens.len() as Rows)?;
         if !self.positions.is_empty() && self.input[..] != *previous_input {
-            return Err(Error::InvalidArgument(
-                "checkpoint input changed within inherited prefix",
-            ));
+            return Err(Error::InvalidArgument("checkpoint input changed within inherited prefix"));
         }
         const POSITION: &str = "checkpoint needs exactly one position per component";
         let mut chunk_count = 0;
         for (i, d) in self.descriptors.iter().enumerate() {
             let p = Self::position_for(&request.positions, d.id, POSITION)?;
             if !self.positions.is_empty() && p.valid_rows < self.positions[i].valid_rows {
-                return Err(Error::InvalidArgument(
-                    "checkpoint component rewound without restore",
-                ));
+                return Err(Error::InvalidArgument("checkpoint component rewound without restore"));
             }
             if d.kind.has_rows() {
                 bytes(p.valid_rows, d.row_bytes)?;
                 let full_end = p.valid_rows - p.valid_rows % d.rows_per_chunk;
                 chunk_count = add(
                     chunk_count,
-                    bytes(
-                        (full_end - first_chunk_row(d, p.valid_rows)) / d.rows_per_chunk,
-                        1,
-                    )?,
+                    bytes((full_end - first_chunk_row(d, p.valid_rows)) / d.rows_per_chunk, 1)?,
                 )?;
             }
         }
@@ -941,15 +887,9 @@ impl ExecutionHistory {
         size = add(size, add(self.compatibility.len(), input.len())?)?;
         size = add(
             size,
-            bytes(
-                self.descriptors.len() as Rows,
-                std::mem::size_of::<CheckpointComponent>(),
-            )?,
+            bytes(self.descriptors.len() as Rows, std::mem::size_of::<CheckpointComponent>())?,
         )?;
-        size = add(
-            size,
-            bytes(chunk_count as Rows, std::mem::size_of::<CheckpointChunk>())?,
-        )?;
+        size = add(size, bytes(chunk_count as Rows, std::mem::size_of::<CheckpointChunk>())?)?;
         let checkpoint_reservation = self.ledger.reserve(ResourceCategory::Metadata, size)?;
         // Charge old and replacement history buffers together until
         // publication. Adjacent prompt/framing checkpoints often have
@@ -968,16 +908,11 @@ impl ExecutionHistory {
         let token_bytes = add(
             add(
                 bytes(request.tokens.len() as Rows, std::mem::size_of::<Token>())?,
-                bytes(
-                    self.descriptors.len() as Rows,
-                    std::mem::size_of::<ComponentPosition>(),
-                )?,
+                bytes(self.descriptors.len() as Rows, std::mem::size_of::<ComponentPosition>())?,
             )?,
             input.len(),
         )?;
-        let tokens_reservation = self
-            .ledger
-            .reserve(ResourceCategory::Metadata, token_bytes)?;
+        let tokens_reservation = self.ledger.reserve(ResourceCategory::Metadata, token_bytes)?;
         let id = CheckpointId(next_id()?);
         let mut components: Vec<PlannedComponent> = Vec::with_capacity(self.descriptors.len());
         let mut positions = Vec::with_capacity(self.descriptors.len());
@@ -1032,12 +967,8 @@ impl ExecutionHistory {
                     end,
                     bytes: d.state_bytes,
                 };
-                component.private_state = save(
-                    r,
-                    Destination::Private(index),
-                    &mut payloads,
-                    &mut destinations,
-                )?;
+                component.private_state =
+                    save(r, Destination::Private(index), &mut payloads, &mut destinations)?;
             } else {
                 let full_end = end - end % d.rows_per_chunk;
                 // Window components keep only the chunks a continuation
@@ -1106,12 +1037,8 @@ impl ExecutionHistory {
                         end,
                         bytes: bytes(end - full_end, d.row_bytes)?,
                     };
-                    component.tail = save(
-                        r,
-                        Destination::Tail(index),
-                        &mut payloads,
-                        &mut destinations,
-                    )?;
+                    component.tail =
+                        save(r, Destination::Tail(index), &mut payloads, &mut destinations)?;
                 }
             }
             components.push(component);
@@ -1137,32 +1064,26 @@ impl ExecutionHistory {
             }
         }
         // Build the published chunks and the replacement index.
-        let mut entries: Vec<Entry> = if reuse_entries {
-            Vec::new()
-        } else {
-            Vec::with_capacity(entry_capacity)
-        };
+        let mut entries: Vec<Entry> =
+            if reuse_entries { Vec::new() } else { Vec::with_capacity(entry_capacity) };
         let mut published = Vec::with_capacity(components.len());
         for component in components {
             let mut chunks = Vec::with_capacity(component.chunks.len());
             for planned in component.chunks {
                 let owner = match planned {
                     PlannedChunk::Shared(owner) => owner,
-                    PlannedChunk::New {
-                        metadata,
-                        first,
-                        end,
-                        storage,
-                    } => CheckpointChunk::new(Arc::new(Chunk {
-                        storage: storage.ok_or(Error::Logic("unfilled checkpoint chunk"))?,
-                        metadata,
-                        lineage: self.lineage.clone(),
-                        id: ChunkId(next_id()?),
-                        component: component.descriptor.id,
-                        first,
-                        end,
-                        references: Default::default(),
-                    })),
+                    PlannedChunk::New { metadata, first, end, storage } => {
+                        CheckpointChunk::new(Arc::new(Chunk {
+                            storage: storage.ok_or(Error::Logic("unfilled checkpoint chunk"))?,
+                            metadata,
+                            lineage: self.lineage.clone(),
+                            id: ChunkId(next_id()?),
+                            component: component.descriptor.id,
+                            first,
+                            end,
+                            references: Default::default(),
+                        }))
+                    }
                 };
                 if !reuse_entries {
                     let chunk = &owner.chunk;
@@ -1197,35 +1118,24 @@ impl ExecutionHistory {
         actual = add(actual, add(self.compatibility.len(), new_input.capacity())?)?;
         actual = add(
             actual,
-            bytes(
-                published.capacity() as Rows,
-                std::mem::size_of::<CheckpointComponent>(),
-            )?,
+            bytes(published.capacity() as Rows, std::mem::size_of::<CheckpointComponent>())?,
         )?;
         for c in &published {
             actual = add(
                 actual,
-                bytes(
-                    c.chunks.capacity() as Rows,
-                    std::mem::size_of::<CheckpointChunk>(),
-                )?,
+                bytes(c.chunks.capacity() as Rows, std::mem::size_of::<CheckpointChunk>())?,
             )?;
         }
         let actual_token_bytes = add(
             add(
                 bytes(tokens.capacity() as Rows, std::mem::size_of::<Token>())?,
-                bytes(
-                    positions.capacity() as Rows,
-                    std::mem::size_of::<ComponentPosition>(),
-                )?,
+                bytes(positions.capacity() as Rows, std::mem::size_of::<ComponentPosition>())?,
             )?,
             new_input.capacity(),
         )?;
         if actual > size || entries.capacity() > entry_capacity || actual_token_bytes > token_bytes
         {
-            return Err(Error::Logic(
-                "allocator exceeded reserved metadata capacity",
-            ));
+            return Err(Error::Logic("allocator exceeded reserved metadata capacity"));
         }
         let checkpoint_metadata = convert(checkpoint_reservation)?;
         let entries_metadata = entries_reservation.map(convert).transpose()?;
@@ -1276,9 +1186,7 @@ impl ExecutionHistory {
             let p =
                 Self::position_for(positions, d.id, "capture needs unique component positions")?;
             if !self.positions.is_empty() && p.valid_rows < self.positions[i].valid_rows {
-                return Err(Error::InvalidArgument(
-                    "capture estimate rewound without restore",
-                ));
+                return Err(Error::InvalidArgument("capture estimate rewound without restore"));
             }
             if d.kind == ComponentKind::PrivateState {
                 total = add(total, d.state_bytes)?;

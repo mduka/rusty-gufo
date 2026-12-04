@@ -41,24 +41,12 @@ fn main() {
     let object = out.join("fields.o");
     let cc = env::var("CC").unwrap_or_else(|_| "cc".into());
     let status = Command::new(&cc)
-        .args([
-            "-std=c11",
-            "-O2",
-            "-fPIC",
-            "-Wall",
-            "-Werror",
-            "-c",
-            "shim/fields.c",
-            "-o",
-        ])
+        .args(["-std=c11", "-O2", "-fPIC", "-Wall", "-Werror", "-c", "shim/fields.c", "-o"])
         .arg(&object)
         .args(cflags.split_whitespace())
         .status()
         .unwrap_or_else(|e| panic!("gufo-ffmpeg: cannot run {cc}: {e}"));
-    assert!(
-        status.success(),
-        "gufo-ffmpeg: {cc} failed on shim/fields.c"
-    );
+    assert!(status.success(), "gufo-ffmpeg: {cc} failed on shim/fields.c");
     let archive = out.join("libgufo_ffmpeg_fields.a");
     let _ = fs::remove_file(&archive);
     let ar = env::var("AR").unwrap_or_else(|_| "ar".into());

@@ -31,9 +31,7 @@ impl Rng {
 fn device<T: DeviceCopy>(stream: &Stream, host: &[T]) -> DeviceBuffer<T> {
     let mut buffer = stream.alloc::<T>(host.len().max(1)).unwrap();
     if !host.is_empty() {
-        stream
-            .upload(host, buffer.slice_mut(0..host.len()))
-            .unwrap();
+        stream.upload(host, buffer.slice_mut(0..host.len())).unwrap();
     }
     buffer
 }
@@ -52,9 +50,7 @@ fn run_case(head_dim: u32, kv_heads: u32, window: u32, lengths: &[u32], query_sc
     let hd = head_dim as usize;
     let mut random = Rng(0x9e37_79b9_7f4a_7c15 ^ u64::from(head_dim + window));
     let mut fill = |heads: u32, scale: f32| -> Vec<Bf16> {
-        (0..tokens * heads as usize * hd)
-            .map(|_| Bf16::from_f32(random.normal() * scale))
-            .collect()
+        (0..tokens * heads as usize * hd).map(|_| Bf16::from_f32(random.normal() * scale)).collect()
     };
     let query = fill(HEADS, query_scale);
     let key = fill(kv_heads, 1.0);
@@ -97,10 +93,7 @@ fn run_case(head_dim: u32, kv_heads: u32, window: u32, lengths: &[u32], query_sc
     .unwrap();
     let mut value_t = vec![Bf16::default(); columns * stride];
     stream.download(d_value.as_slice(), &mut value_t).unwrap();
-    assert!(
-        value_t == expected_value_t,
-        "device transpose differs from the host transpose"
-    );
+    assert!(value_t == expected_value_t, "device transpose differs from the host transpose");
     let rows = tokens as u32;
     let d_begin = indices(&stream, &begin, rows);
     let d_end = indices(&stream, &end, rows + 1);
@@ -166,10 +159,7 @@ fn run_case(head_dim: u32, kv_heads: u32, window: u32, lengths: &[u32], query_sc
     }
     println!("head {head_dim} window {window} tokens {tokens}: worst error {worst}");
     // Outputs are rounded to BF16, whose relative step is 2^-8.
-    assert!(
-        worst < 0.02,
-        "attention differs from the f64 evaluation: {worst}"
-    );
+    assert!(worst < 0.02, "attention differs from the f64 evaluation: {worst}");
 }
 
 #[test]
@@ -221,9 +211,5 @@ fn unsupported_geometries_are_declined() {
         Launch::Unsupported,
         "an unsupported head dimension is rejected"
     );
-    assert_eq!(
-        decline(0, 8, 2, 256),
-        Launch::Unsupported,
-        "an empty batch is rejected"
-    );
+    assert_eq!(decline(0, 8, 2, 256), Launch::Unsupported, "an empty batch is rejected");
 }

@@ -139,15 +139,9 @@ fn provider_tool_syntax() {
     assert!(JsonConstraint::tool_parameters_syntax(&delimited, true, &syntax).is_err());
 
     // An open schema keeps the envelope with any object in the value syntax.
-    let open = parameters(
-        &parse(r#"{"type":"object","additionalProperties":true}"#),
-        false,
-        &syntax,
-    );
-    assert!(Arc::ptr_eq(
-        &open,
-        &JsonConstraint::open_tool_parameters_syntax(&syntax).unwrap()
-    ));
+    let open =
+        parameters(&parse(r#"{"type":"object","additionalProperties":true}"#), false, &syntax);
+    assert!(Arc::ptr_eq(&open, &JsonConstraint::open_tool_parameters_syntax(&syntax).unwrap()));
     assert!(accepts(&open, "{}"));
     assert!(accepts(&open, "{x:1,y:«s»,z:[true,null,{w:«v»}]}"));
     assert!(!accepts(&open, r#"{x:"s"}"#));
@@ -158,11 +152,8 @@ fn provider_tool_syntax() {
     assert!(accepts(&none, "{}"));
     assert!(!accepts(&none, "{x:1}"));
     // Where the JSON route falls back to any object, so does the native one.
-    let guided = parameters(
-        &parse(r#"{"type":"object","properties":{"x":{"not":{}}}}"#),
-        false,
-        &syntax,
-    );
+    let guided =
+        parameters(&parse(r#"{"type":"object","properties":{"x":{"not":{}}}}"#), false, &syntax);
     assert!(Arc::ptr_eq(&guided, &open));
 
     let call = "<<invoke:weather>>{city:«Paris»,days:3}<</invoke>>";
@@ -175,64 +166,35 @@ fn provider_tool_syntax() {
     let tools: Vec<Tool> = vec![("weather".into(), grammar), ("clock".into(), empty.clone())];
     // tool_choice=required: only whitespace may precede the native marker.
     let required = with_tools(None, &tools, true, false, &syntax);
-    assert!(Arc::ptr_eq(
-        &required,
-        &with_tools(None, &tools, true, false, &syntax)
-    ));
+    assert!(Arc::ptr_eq(&required, &with_tools(None, &tools, true, false, &syntax)));
     assert!(accepts(&required, call));
     assert!(accepts(&required, format!("\n{other}")));
     assert!(!accepts(&required, format!("I will call it. {call}")));
     assert!(!accepts(&required, "plain answer"));
     assert!(!accepts(&required, format!("{call}{other}")));
-    assert!(!accepts(
-        &required,
-        "<<invoke:unknown>>{city:«Paris»,days:3}<</invoke>>"
-    ));
-    assert!(!accepts(
-        &required,
-        "<<invoke:weather>>{city:«Paris»}<</invoke>>"
-    ));
-    assert!(!accepts(
-        &required,
-        r#"<tool_call>{"name":"weather","arguments":{}}</tool_call>"#
-    ));
+    assert!(!accepts(&required, "<<invoke:unknown>>{city:«Paris»,days:3}<</invoke>>"));
+    assert!(!accepts(&required, "<<invoke:weather>>{city:«Paris»}<</invoke>>"));
+    assert!(!accepts(&required, r#"<tool_call>{"name":"weather","arguments":{}}</tool_call>"#));
     let parallel = with_tools(None, &tools, true, true, &syntax);
     assert!(accepts(&parallel, format!("{call}{other}")));
     assert!(accepts(&parallel, format!("{call}\n{other}")));
     // tool_choice=auto: prose, including another dialect's markers, is text.
     let automatic = with_tools(None, &tools, false, true, &syntax);
     assert!(accepts(&automatic, "plain answer"));
-    assert!(accepts(
-        &automatic,
-        r#"<tool_call>{"name":"weather"}</tool_call> <|tool_call>"#
-    ));
-    assert!(accepts(
-        &automatic,
-        format!("Checking. {call} Then {other}")
-    ));
+    assert!(accepts(&automatic, r#"<tool_call>{"name":"weather"}</tool_call> <|tool_call>"#));
+    assert!(accepts(&automatic, format!("Checking. {call} Then {other}")));
     assert!(!accepts(&automatic, "Checking. <<invoke:weather>>{days:3}"));
     // A response format closes the output after the calls.
-    let formatted = with_tools(
-        Some(JsonConstraint::object().unwrap()),
-        &tools,
-        false,
-        false,
-        &syntax,
-    );
+    let formatted =
+        with_tools(Some(JsonConstraint::object().unwrap()), &tools, false, false, &syntax);
     assert!(accepts(&formatted, r#"{"final":true}"#));
     assert!(accepts(&formatted, call));
     assert!(!accepts(&formatted, format!("{call} trailing")));
     // The reasoning phase ends at the native call header.
     let thinking = JsonConstraint::with_reasoning(required);
     assert!(accepts(&thinking, format!("Need the weather.{call}")));
-    assert!(accepts(
-        &thinking,
-        format!("Need the weather.</think>{call}")
-    ));
-    assert!(accepts(
-        &thinking,
-        format!("Quoted `<<invoke:` stays thought.</think>{call}")
-    ));
+    assert!(accepts(&thinking, format!("Need the weather.</think>{call}")));
+    assert!(accepts(&thinking, format!("Quoted `<<invoke:` stays thought.</think>{call}")));
     assert!(!accepts(&thinking, "Need the weather.</think>no call"));
     // Tool names the parser could not delimit cannot be constrained.
     assert!(
@@ -252,10 +214,7 @@ fn provider_reasoning_markup() {
     let object = JsonConstraint::object().unwrap();
     let qwen_tools = JsonConstraint::with_tools(
         None,
-        vec![(
-            "a".into(),
-            JsonConstraint::open_tool_parameters(ToolFormat::Qwen).unwrap(),
-        )],
+        vec![("a".into(), JsonConstraint::open_tool_parameters(ToolFormat::Qwen).unwrap())],
         false,
         true,
         ToolFormat::Qwen,
@@ -264,10 +223,7 @@ fn provider_reasoning_markup() {
     .unwrap();
     let dsml_tools = JsonConstraint::with_tools(
         Some(object.clone()),
-        vec![(
-            "a".into(),
-            JsonConstraint::open_tool_parameters(ToolFormat::DeepSeek).unwrap(),
-        )],
+        vec![("a".into(), JsonConstraint::open_tool_parameters(ToolFormat::DeepSeek).unwrap())],
         true,
         false,
         ToolFormat::DeepSeek,
@@ -297,45 +253,21 @@ fn provider_reasoning_markup() {
     let required = with_tools(None, &tools, true, false, &syntax);
     // Prompt-opened reasoning, then a call.
     let opened = JsonConstraint::with_reasoning_markup(required.clone(), close, "").unwrap();
-    assert!(accepts(
-        &opened,
-        format!("Need the weather.<<ponder]]{call}")
-    ));
-    assert!(accepts(
-        &opened,
-        format!("Need the weather.<<ponder]]\n{call}")
-    ));
+    assert!(accepts(&opened, format!("Need the weather.<<ponder]]{call}")));
+    assert!(accepts(&opened, format!("Need the weather.<<ponder]]\n{call}")));
     assert!(accepts(&opened, format!("Need the weather.{call}")));
     assert!(accepts(&opened, format!("Overlap <<<ponder]]{call}")));
-    assert!(accepts(
-        &opened,
-        format!("Quoted `<<invoke:` stays.<<ponder]]{call}")
-    ));
+    assert!(accepts(&opened, format!("Quoted `<<invoke:` stays.<<ponder]]{call}")));
     assert!(!accepts(&opened, "Need the weather.<<ponder]]no call"));
     assert!(!accepts(&opened, "Need the weather.</think>no call"));
     // Reasoning the model opens itself.
     let automatic = JsonConstraint::with_reasoning_markup(required, close, open).unwrap();
-    assert!(accepts(
-        &automatic,
-        format!("[[ponder>>\nNeed the weather.<<ponder]]{call}")
-    ));
-    assert!(accepts(
-        &automatic,
-        format!("[[ponder>>\nNeed the weather.{call}")
-    ));
+    assert!(accepts(&automatic, format!("[[ponder>>\nNeed the weather.<<ponder]]{call}")));
+    assert!(accepts(&automatic, format!("[[ponder>>\nNeed the weather.{call}")));
     assert!(accepts(&automatic, call));
-    assert!(!accepts(
-        &automatic,
-        format!("<think>\nNeed the weather.</think>{call}")
-    ));
-    assert!(!accepts(
-        &automatic,
-        format!("[[ponder>>Need the weather.<<ponder]]{call}")
-    ));
-    assert!(!accepts(
-        &automatic,
-        format!("Need the weather.<<ponder]]{call}")
-    ));
+    assert!(!accepts(&automatic, format!("<think>\nNeed the weather.</think>{call}")));
+    assert!(!accepts(&automatic, format!("[[ponder>>Need the weather.<<ponder]]{call}")));
+    assert!(!accepts(&automatic, format!("Need the weather.<<ponder]]{call}")));
     // Automatic tool choice keeps reasoning-only and plain answers.
     let optional = JsonConstraint::with_reasoning_markup(
         with_tools(None, &tools, false, false, &syntax),
@@ -344,10 +276,7 @@ fn provider_reasoning_markup() {
     )
     .unwrap();
     assert!(accepts(&optional, "[[ponder>>\nThinking only"));
-    assert!(accepts(
-        &optional,
-        "[[ponder>>\nPlan.<<ponder]]Plain answer."
-    ));
+    assert!(accepts(&optional, "[[ponder>>\nPlan.<<ponder]]Plain answer."));
     assert!(accepts(&optional, "Plain answer."));
     // A response format without tools: the provider's close alone ends the
     // phase, including after an overlapping prefix.
@@ -385,10 +314,7 @@ fn provider_tagged_syntax() {
     tags.parameter_open = dsml_variant(&tags.parameter_open);
     tags.value_close = dsml_variant(&tags.value_close);
     assert_eq!(variant.open, "<｜DSML｜ calls>");
-    assert_eq!(
-        variant.tagged.as_ref().unwrap().parameter_open,
-        "<｜DSML｜ parameter name=\""
-    );
+    assert_eq!(variant.tagged.as_ref().unwrap().parameter_open, "<｜DSML｜ parameter name=\"");
     assert!(ToolFormat::Json.syntax().is_none());
     let fixture = parse(include_str!("fixtures/llama_cpp_tool_grammar.json"));
     let mut rows = 0;
@@ -414,10 +340,7 @@ fn provider_tagged_syntax() {
             .unwrap();
             let v41 = with_tools(
                 None,
-                &[(
-                    "record".into(),
-                    parameters(parameters_schema, false, &variant),
-                )],
+                &[("record".into(), parameters(parameters_schema, false, &variant))],
                 true,
                 parallel,
                 &variant,
@@ -458,10 +381,7 @@ fn provider_tagged_syntax() {
         &pairs,
     );
     let city = "<arg_key>city</arg_key>\n<arg_value>Paris 75</arg_value>\n";
-    assert!(accepts(
-        &paired,
-        format!("<tool_call>get\n{city}</tool_call>")
-    ));
+    assert!(accepts(&paired, format!("<tool_call>get\n{city}</tool_call>")));
     assert!(accepts(
         &paired,
         format!(
@@ -476,10 +396,7 @@ fn provider_tagged_syntax() {
         )
     ));
     assert!(!accepts(&paired, "<tool_call>get\n</tool_call>"));
-    assert!(!accepts(
-        &paired,
-        format!("<tool_call>get\n{city}</tool_call> more")
-    ));
+    assert!(!accepts(&paired, format!("<tool_call>get\n{city}</tool_call> more")));
     // The built-in formats are these descriptors.
     let schema = parse(
         r#"{"type":"object","properties":{"text":{"type":"string"}},
@@ -487,9 +404,7 @@ fn provider_tagged_syntax() {
     );
     for format in [ToolFormat::Qwen, ToolFormat::DeepSeek, ToolFormat::Gemma4] {
         assert!(Arc::ptr_eq(
-            &JsonConstraint::tool_parameters(&schema, false, format)
-                .unwrap()
-                .unwrap(),
+            &JsonConstraint::tool_parameters(&schema, false, format).unwrap().unwrap(),
             &parameters(&schema, false, format.syntax().unwrap())
         ));
     }
@@ -537,18 +452,9 @@ fn provider_call_list_and_keyword_syntax() {
         &many,
         "<|call|>[weather(city=\"Paris\", days=3, on=True, nothing=None, tags=[\"a\", \"b\"])]<|end|>"
     ));
-    assert!(accepts(
-        &many,
-        "<|call|>[weather(city='Paris', units='c')]<|end|>"
-    ));
-    assert!(accepts(
-        &many,
-        "<|call|>[weather(city='Paris', on=false, nothing=null)]<|end|>"
-    ));
-    assert!(accepts(
-        &many,
-        "<|call|>[clock(), weather(city='A'), clock()]<|end|>"
-    ));
+    assert!(accepts(&many, "<|call|>[weather(city='Paris', units='c')]<|end|>"));
+    assert!(accepts(&many, "<|call|>[weather(city='Paris', on=false, nothing=null)]<|end|>"));
+    assert!(accepts(&many, "<|call|>[clock(), weather(city='A'), clock()]<|end|>"));
     assert!(accepts(&one, "<|call|>[clock()]<|end|>"));
     assert!(!accepts(&one, "<|call|>[clock(), clock()]<|end|>"));
     for rejected in [
@@ -573,19 +479,13 @@ fn provider_call_list_and_keyword_syntax() {
     // Without a schema, any keyword arguments.
     let any = with_tools(
         None,
-        &[(
-            "f".into(),
-            JsonConstraint::open_tool_parameters_syntax(&python).unwrap(),
-        )],
+        &[("f".into(), JsonConstraint::open_tool_parameters_syntax(&python).unwrap())],
         true,
         false,
         &python,
     );
     assert!(accepts(&any, "<|call|>[f()]<|end|>"));
-    assert!(accepts(
-        &any,
-        "<|call|>[f(x=1, y='z', z={\"k\": [1]}, w=None)]<|end|>"
-    ));
+    assert!(accepts(&any, "<|call|>[f(x=1, y='z', z={\"k\": [1]}, w=None)]<|end|>"));
     assert!(!accepts(&any, "<|call|>[f(1)]<|end|>"));
     assert!(!accepts(&any, "<|call|>[f(x 1)]<|end|>"));
 
@@ -621,24 +521,15 @@ fn provider_call_list_and_keyword_syntax() {
         true,
         &channels,
     );
-    assert!(accepts(
-        &calls,
-        " to=f<|msg|><call name=\"f\"><p a>x</p></call>"
-    ));
+    assert!(accepts(&calls, " to=f<|msg|><call name=\"f\"><p a>x</p></call>"));
     assert!(accepts(
         &calls,
         " to=f<|msg|><call name=\"f\"><p a>x</p></call><|next|> to=g<|msg|><call name=\"g\"><p a>y</p></call>"
     ));
-    assert!(!accepts(
-        &calls,
-        " to=f<|msg|><call name=\"g\"><p a>x</p></call>"
-    ));
+    assert!(!accepts(&calls, " to=f<|msg|><call name=\"g\"><p a>x</p></call>"));
     assert!(!accepts(
         &calls,
         " to=f<|msg|><call name=\"f\"><p a>x</p></call> to=g<|msg|><call name=\"g\"><p a>y</p></call>"
     ));
-    assert!(!accepts(
-        &calls,
-        " to=h<|msg|><call name=\"h\"><p a>x</p></call>"
-    ));
+    assert!(!accepts(&calls, " to=h<|msg|><call name=\"h\"><p a>x</p></call>"));
 }

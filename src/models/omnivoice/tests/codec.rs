@@ -51,11 +51,7 @@ fn decoder_and_encoder_match_the_reference() {
     let start = Instant::now();
     let audio = codec.decode(&codes, frames).unwrap();
     let seconds = start.elapsed().as_secs_f64();
-    assert_eq!(
-        audio.len(),
-        entry.find("length").unwrap().as_size(0),
-        "decoded length"
-    );
+    assert_eq!(audio.len(), entry.find("length").unwrap().as_size(0), "decoded length");
     let squares: f64 = audio.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
     let rms = (squares / audio.len() as f64).sqrt();
     let stride = golden.find("stride").unwrap().as_size(0);

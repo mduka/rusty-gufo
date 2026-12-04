@@ -46,14 +46,10 @@ fn classify(value: u32) -> u8 {
     let category = c.general_category();
     let group = c.general_category_group();
     let mut flags = 0;
-    let modifier_or_other = matches!(
-        category,
-        GeneralCategory::ModifierLetter | GeneralCategory::OtherLetter
-    );
-    if matches!(
-        category,
-        GeneralCategory::UppercaseLetter | GeneralCategory::TitlecaseLetter
-    ) || modifier_or_other
+    let modifier_or_other =
+        matches!(category, GeneralCategory::ModifierLetter | GeneralCategory::OtherLetter);
+    if matches!(category, GeneralCategory::UppercaseLetter | GeneralCategory::TitlecaseLetter)
+        || modifier_or_other
         || group == GeneralCategoryGroup::Mark
     {
         flags |= UPPER;
@@ -111,11 +107,7 @@ fn decode(text: &[u8]) -> Vec<Codepoint> {
                 value = 0xFFFD;
             }
         }
-        out.push(Codepoint {
-            offset: i,
-            flags: classify(value),
-            value,
-        });
+        out.push(Codepoint { offset: i, flags: classify(value), value });
         i += length;
     }
     out
@@ -288,13 +280,7 @@ fn byte_level_codepoints() -> [u32; 256] {
 fn unescape_byte_level(token: &[u8], to_byte: &HashMap<u32, u8>) -> Option<Vec<u8>> {
     decode(token)
         .iter()
-        .map(|cp| {
-            if cp.value == 0xFFFD {
-                None
-            } else {
-                to_byte.get(&cp.value).copied()
-            }
-        })
+        .map(|cp| if cp.value == 0xFFFD { None } else { to_byte.get(&cp.value).copied() })
         .collect()
 }
 
@@ -305,10 +291,9 @@ fn pair_key(a: TokenId, b: TokenId) -> u64 {
 fn int_array(gguf: &Gguf<'_>, key: &str) -> Vec<i64> {
     match gguf.metadata(key) {
         Some(Value::IntArray(values)) => values.clone(),
-        Some(Value::UIntArray(values)) => values
-            .iter()
-            .map(|&v| v.min(i64::MAX as u64) as i64)
-            .collect(),
+        Some(Value::UIntArray(values)) => {
+            values.iter().map(|&v| v.min(i64::MAX as u64) as i64).collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -363,11 +348,8 @@ impl Tokenizer {
         if tokens.is_empty() || merges.is_empty() || types.len() != tokens.len() {
             return Err("tokenizer vocabulary, merges or token types are missing".into());
         }
-        let to_byte: HashMap<u32, u8> = byte_level_codepoints()
-            .iter()
-            .enumerate()
-            .map(|(b, &cp)| (cp, b as u8))
-            .collect();
+        let to_byte: HashMap<u32, u8> =
+            byte_level_codepoints().iter().enumerate().map(|(b, &cp)| (cp, b as u8)).collect();
 
         let mut t = Tokenizer {
             bytes: vec![Vec::new(); tokens.len()],
@@ -386,10 +368,9 @@ impl Tokenizer {
             if types[id] == TYPE_CONTROL || types[id] == TYPE_USER_DEFINED {
                 t.bytes[id] = token.to_vec();
                 t.control[id] = types[id] == TYPE_CONTROL;
-                t.added.entry(token.to_vec()).or_insert(Added {
-                    id: token_id,
-                    control: types[id] == TYPE_CONTROL,
-                });
+                t.added
+                    .entry(token.to_vec())
+                    .or_insert(Added { id: token_id, control: types[id] == TYPE_CONTROL });
                 continue;
             }
             if types[id] != TYPE_NORMAL {
@@ -420,17 +401,12 @@ impl Tokenizer {
                 return Err(format!("merge {rank} is not byte-level"));
             };
             let joined = [left.as_slice(), right.as_slice()].concat();
-            let (Some(&a), Some(&b), Some(&merged)) = (
-                t.by_bytes.get(&left),
-                t.by_bytes.get(&right),
-                t.by_bytes.get(&joined),
-            ) else {
+            let (Some(&a), Some(&b), Some(&merged)) =
+                (t.by_bytes.get(&left), t.by_bytes.get(&right), t.by_bytes.get(&joined))
+            else {
                 return Err(format!("merge {rank} names unknown tokens"));
             };
-            t.merges.entry(pair_key(a, b)).or_insert(Merge {
-                rank: rank as u32,
-                token: merged,
-            });
+            t.merges.entry(pair_key(a, b)).or_insert(Merge { rank: rank as u32, token: merged });
         }
 
         for text in t.added.keys() {
@@ -464,14 +440,10 @@ impl Tokenizer {
         // heap.
         const NONE: usize = usize::MAX;
         let n = piece.len();
-        let mut symbol: Vec<TokenId> = piece
-            .iter()
-            .map(|&b| self.byte_token[usize::from(b)])
-            .collect();
+        let mut symbol: Vec<TokenId> =
+            piece.iter().map(|&b| self.byte_token[usize::from(b)]).collect();
         let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { NONE } else { i - 1 }).collect();
-        let mut next: Vec<usize> = (0..n)
-            .map(|i| if i + 1 < n { i + 1 } else { NONE })
-            .collect();
+        let mut next: Vec<usize> = (0..n).map(|i| if i + 1 < n { i + 1 } else { NONE }).collect();
         // (rank, left) ascending: the smallest rank, then the leftmost.
         let mut heap: BinaryHeap<Reverse<(u32, usize, TokenId, TokenId)>> = BinaryHeap::new();
         let offer = |heap: &mut BinaryHeap<_>, symbol: &[TokenId], next: &[usize], left: usize| {
@@ -557,10 +529,7 @@ impl Tokenizer {
     /// Concatenated bytes of `tokens`; a token may end inside a UTF-8
     /// sequence.
     pub fn decode(&self, tokens: &[TokenId]) -> Vec<u8> {
-        tokens
-            .iter()
-            .flat_map(|&id| self.token_bytes(id).iter().copied())
-            .collect()
+        tokens.iter().flat_map(|&id| self.token_bytes(id).iter().copied()).collect()
     }
 
     /// Bytes of one token; added tokens decode to their literal text.
@@ -586,11 +555,7 @@ impl Tokenizer {
                 if length > text.len() - pos {
                     continue;
                 }
-                if self
-                    .added
-                    .get(&text[pos..pos + length])
-                    .is_some_and(|a| a.control)
-                {
+                if self.added.get(&text[pos..pos + length]).is_some_and(|a| a.control) {
                     return true;
                 }
             }

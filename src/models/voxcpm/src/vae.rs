@@ -108,10 +108,8 @@ struct Packer<'a> {
 impl Packer<'_> {
     /// The tensor `name` as float32 (stored as F32, F16 or BF16).
     fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
-        let tensor = self
-            .files
-            .vae(name)
-            .ok_or_else(|| format!("the AudioVAE weights lack {name}"))?;
+        let tensor =
+            self.files.vae(name).ok_or_else(|| format!("the AudioVAE weights lack {name}"))?;
         if !same_shape(&tensor.shape, shape) {
             return Err(format!("unexpected shape of the AudioVAE tensor {name}"));
         }
@@ -223,10 +221,7 @@ impl Packer<'_> {
 /// Packs every AudioVAE weight (`AudioVae::Create`, before the upload).
 fn pack(config: &AudioVaeConfig, files: &ModelFiles) -> Result<(Weights, Vec<f32>), String> {
     let c = config;
-    let mut pack = Packer {
-        files,
-        data: Vec::new(),
-    };
+    let mut pack = Packer { files, data: Vec::new() };
     let latent = c.latent_dim;
     let in_depthwise = pack.normalized("decoder.model.0", &[latent, 1, KERNEL])?;
     let in_depthwise = pack.append(&in_depthwise);
@@ -312,15 +307,7 @@ fn pack(config: &AudioVaeConfig, files: &ModelFiles) -> Result<(Weights, Vec<f32
         let alpha = pack.raw(&format!("{layer}.block.3.alpha"), &[1, input, 1])?;
         let down = pack.per_tap(&format!("{layer}.block.4"), output, input, 2 * stride)?;
         let down_bias = pack.raw(&format!("{layer}.block.4.bias"), &[output])?;
-        encoder_blocks.push(EncoderBlock {
-            input,
-            output,
-            stride,
-            units,
-            alpha,
-            down,
-            down_bias,
-        });
+        encoder_blocks.push(EncoderBlock { input, output, stride, units, alpha, down, down_bias });
         channels = output;
     }
     let mu_channels = channels;
@@ -392,9 +379,7 @@ impl AudioVae {
         let (weights, data) = pack(&config.vae, files)?;
         let stream = Stream::new().map_err(hip)?;
         let mut storage = stream.alloc(data.len().max(1)).map_err(hip)?;
-        stream
-            .upload(&data, storage.slice_mut(0..data.len()))
-            .map_err(hip)?;
+        stream.upload(&data, storage.slice_mut(0..data.len())).map_err(hip)?;
         // The C++ handle keeps hipBLAS's default atomics mode.
         let blas = Blas::with_default_atomics(&stream).map_err(hip)?;
         // Streaming state, in decoding order: the input convolution, then
@@ -446,9 +431,7 @@ impl AudioVae {
     /// Starts a new decoded stream (zero history).
     pub fn reset(&mut self) -> Result<(), String> {
         for state in &mut self.states {
-            self.stream
-                .fill_bytes(state.as_mut_slice(), 0)
-                .map_err(hip)?;
+            self.stream.fill_bytes(state.as_mut_slice(), 0).map_err(hip)?;
         }
         self.stream.synchronize().map_err(hip)
     }
@@ -464,10 +447,7 @@ impl AudioVae {
         }
         reserve(&self.stream, &mut self.latents, frames * latent).map_err(hip)?;
         self.stream
-            .upload(
-                &latents[..frames * latent],
-                self.latents.slice_mut(0..frames * latent),
-            )
+            .upload(&latents[..frames * latent], self.latents.slice_mut(0..frames * latent))
             .map_err(hip)?;
         self.run(frames)?;
         self.collect(audio)
@@ -581,11 +561,8 @@ impl AudioVae {
                     rows: usize,
                     width: usize|
          -> Result<(), String> {
-            s.copy(
-                states[state].slice(0..rows * width),
-                work.slice_mut(0..rows * width),
-            )
-            .map_err(hip)
+            s.copy(states[state].slice(0..rows * width), work.slice_mut(0..rows * width))
+                .map_err(hip)
         };
         let keep = |work: &DeviceBuffer<f32>,
                     states: &mut [DeviceBuffer<f32>],
@@ -687,14 +664,8 @@ impl AudioVae {
                 width,
                 true,
             )?;
-            k::add_bias_f32(
-                s,
-                hidden.slice_mut(0..t * width),
-                at(block.up_bias),
-                t,
-                width,
-            )
-            .map_err(launch)?;
+            k::add_bias_f32(s, hidden.slice_mut(0..t * width), at(block.up_bias), t, width)
+                .map_err(launch)?;
             t *= block.stride;
             let c = block.output;
             for unit in &block.units {
@@ -763,8 +734,7 @@ impl AudioVae {
             KERNEL,
         )
         .map_err(launch)?;
-        s.download_async_front(self.samples.slice(0..t), &mut self.pinned)
-            .map_err(hip)?;
+        s.download_async_front(self.samples.slice(0..t), &mut self.pinned).map_err(hip)?;
         self.pending = t;
         Ok(())
     }
@@ -800,10 +770,8 @@ impl AudioVae {
         let scratch = &mut self.scratch;
         let blas = &self.blas;
 
-        s.fill_bytes(self.samples.slice_mut(0..KERNEL - 1), 0)
-            .map_err(hip)?;
-        s.upload(samples, self.samples.slice_mut(KERNEL - 1..KERNEL - 1 + t))
-            .map_err(hip)?;
+        s.fill_bytes(self.samples.slice_mut(0..KERNEL - 1), 0).map_err(hip)?;
+        s.upload(samples, self.samples.slice_mut(KERNEL - 1..KERNEL - 1 + t)).map_err(hip)?;
         let encoder_dim = self.config.encoder_dim;
         k::conv_from_mono(
             s,
@@ -862,8 +830,7 @@ impl AudioVae {
             // Strided causal convolution (kernel 2s, left padding s): one
             // product per tap over every s-th frame.
             let stride = block.stride;
-            s.fill_bytes(work.slice_mut(0..stride * c), 0)
-                .map_err(hip)?;
+            s.fill_bytes(work.slice_mut(0..stride * c), 0).map_err(hip)?;
             k::snake(
                 s,
                 hidden.slice(0..t * c),
@@ -902,8 +869,7 @@ impl AudioVae {
         let c = w.mu_channels;
         let latent = self.config.latent_dim;
         s.fill_bytes(work.slice_mut(0..2 * c), 0).map_err(hip)?;
-        s.copy(hidden.slice(0..t * c), work.slice_mut(2 * c..(2 + t) * c))
-            .map_err(hip)?;
+        s.copy(hidden.slice(0..t * c), work.slice_mut(2 * c..(2 + t) * c)).map_err(hip)?;
         for tap in 0..3 {
             Self::gemm(
                 blas,
@@ -918,17 +884,10 @@ impl AudioVae {
                 tap > 0,
             )?;
         }
-        k::add_bias_f32(
-            s,
-            scratch.slice_mut(0..t * latent),
-            at(w.mu_bias),
-            t,
-            latent,
-        )
-        .map_err(launch)?;
+        k::add_bias_f32(s, scratch.slice_mut(0..t * latent), at(w.mu_bias), t, latent)
+            .map_err(launch)?;
         let mut result = vec![0.0f32; t * latent];
-        s.download(scratch.slice(0..t * latent), &mut result)
-            .map_err(hip)?;
+        s.download(scratch.slice(0..t * latent), &mut result).map_err(hip)?;
         Ok(result)
     }
 }

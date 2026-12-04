@@ -75,11 +75,7 @@ impl Header {
             indexer_head_dim: c.indexer_head_dim,
             compress_ratio: c.compress_ratio,
             hc_dim: c.hc_dim(),
-            ple_elems: if c.ple_layer.is_some() {
-                c.ple_conv_history() * c.hc_dim()
-            } else {
-                0
-            },
+            ple_elems: if c.ple_layer.is_some() { c.ple_conv_history() * c.hc_dim() } else { 0 },
             has_mtp: u32::from(session.mtp_enabled),
             position: session.position,
             // Only images the computed context consumed; the attached
@@ -239,12 +235,7 @@ fn walk(h: &Header, ring: u32) -> (Vec<Section>, usize) {
     let mut offset = HEADER_BYTES;
     let mut region = |buffer: Buffer, start: usize, bytes: usize| {
         if bytes != 0 {
-            sections.push(Section {
-                buffer,
-                start,
-                offset,
-                bytes,
-            });
+            sections.push(Section { buffer, start, offset, bytes });
         }
         offset += bytes;
     };
@@ -284,17 +275,9 @@ fn walk(h: &Header, ring: u32) -> (Vec<Section>, usize) {
         let mtp_kv = h.mtp_position as usize * h.kv_row as usize * 2;
         region(Buffer::MtpKCache, 0, mtp_kv);
         region(Buffer::MtpVCache, 0, mtp_kv);
-        let residual = if h.mtp_residual_valid != 0 {
-            h.hc_dim as usize * 4
-        } else {
-            0
-        };
+        let residual = if h.mtp_residual_valid != 0 { h.hc_dim as usize * 4 } else { 0 };
         region(Buffer::MtpResidual, 0, residual);
-        region(
-            Buffer::MtpHidden,
-            0,
-            h.hidden_rows as usize * h.hc_dim as usize * 4,
-        );
+        region(Buffer::MtpHidden, 0, h.hidden_rows as usize * h.hc_dim as usize * 4);
     }
     // Image grids of the vision layout follow; text sessions have none.
     (sections, offset + h.image_count as usize * GRID_BYTES)
@@ -305,11 +288,7 @@ fn walk(h: &Header, ring: u32) -> (Vec<Section>, usize) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Mutable,
-    Rows {
-        row_bytes: usize,
-        draft: bool,
-        pooled: bool,
-    },
+    Rows { row_bytes: usize, draft: bool, pooled: bool },
     Extra,
 }
 
@@ -317,11 +296,7 @@ impl Buffer {
     fn kind(self, h: &Header) -> Kind {
         let kv = h.kv_row as usize * 2;
         let block = h.indexer_head_dim as usize * 2;
-        let rows = |row_bytes, draft, pooled| Kind::Rows {
-            row_bytes,
-            draft,
-            pooled,
-        };
+        let rows = |row_bytes, draft, pooled| Kind::Rows { row_bytes, draft, pooled };
         match self {
             Buffer::Conv(_) | Buffer::State(_) | Buffer::Ple => Kind::Mutable,
             Buffer::KCache(_) | Buffer::VCache(_) => rows(kv, false, false),
@@ -339,13 +314,8 @@ impl Buffer {
 /// snapshots.
 fn share(session: &Session, s: &Section) -> Result<gufo_hip::SharedBytes, String> {
     let missing = || format!("snapshot section {:?} is not in this session", s.buffer);
-    let attention = |il: usize| {
-        session
-            .attention
-            .get(il)
-            .and_then(Option::as_ref)
-            .ok_or_else(missing)
-    };
+    let attention =
+        |il: usize| session.attention.get(il).and_then(Option::as_ref).ok_or_else(missing);
     let mtp = || session.mtp.as_ref().ok_or_else(missing);
     if s.start != 0 {
         return Err("a borrowed row section must start its buffer".into());
@@ -402,9 +372,7 @@ fn view<'a>(
     let missing = || format!("snapshot section {:?} is not in this session", s.buffer);
     let f32s = |b: &'a gufo_hip::DeviceBuffer<f32>| -> Result<View<'a>, String> {
         let end = s.start + s.bytes / 4;
-        (end <= b.len())
-            .then(|| View::F32(b.slice(s.start..end)))
-            .ok_or_else(missing)
+        (end <= b.len()).then(|| View::F32(b.slice(s.start..end))).ok_or_else(missing)
     };
     // K/V rows only as far as they are backed: a copy past them would
     // fault the device.
@@ -414,28 +382,15 @@ fn view<'a>(
             .then(|| View::F16(b.slice(s.start..end)))
             .ok_or_else(missing)
     };
-    let linear = |il: usize| {
-        session
-            .linear
-            .get(il)
-            .and_then(Option::as_ref)
-            .ok_or_else(missing)
-    };
-    let attention = |il: usize| {
-        session
-            .attention
-            .get(il)
-            .and_then(Option::as_ref)
-            .ok_or_else(missing)
-    };
+    let linear = |il: usize| session.linear.get(il).and_then(Option::as_ref).ok_or_else(missing);
+    let attention =
+        |il: usize| session.attention.get(il).and_then(Option::as_ref).ok_or_else(missing);
     let mtp = || session.mtp.as_ref().ok_or_else(missing);
     if let Some(storage) = captured {
         let part = |slice: Option<DeviceSlice<'a, f32>>| -> Result<View<'a>, String> {
             let slice = slice.ok_or_else(missing)?;
             let end = s.start + s.bytes / 4;
-            (end <= slice.len())
-                .then(|| View::F32(slice.range(s.start..end)))
-                .ok_or_else(missing)
+            (end <= slice.len()).then(|| View::F32(slice.range(s.start..end))).ok_or_else(missing)
         };
         match s.buffer {
             Buffer::Conv(il) => return part(storage.linear(il).map(|(conv, _)| conv)),
@@ -481,11 +436,9 @@ fn view_mut<'a>(session: &'a mut Session, s: &Section) -> Result<ViewMut<'a>, St
             .get_mut(il)
             .and_then(Option::as_mut)
             .and_then(|l| f32s(&mut l.conv_state, s)),
-        Buffer::State(il) => session
-            .linear
-            .get_mut(il)
-            .and_then(Option::as_mut)
-            .and_then(|l| f32s(&mut l.state, s)),
+        Buffer::State(il) => {
+            session.linear.get_mut(il).and_then(Option::as_mut).and_then(|l| f32s(&mut l.state, s))
+        }
         Buffer::Ple => session.ple_history.as_mut().and_then(|b| f32s(b, s)),
         Buffer::KCache(il) => session
             .attention
@@ -507,39 +460,20 @@ fn view_mut<'a>(session: &'a mut Session, s: &Section) -> Result<ViewMut<'a>, St
             .get_mut(il)
             .and_then(Option::as_mut)
             .and_then(|a| halves(&mut a.block_k, s)),
-        Buffer::MtpIndexK => session
-            .mtp
-            .as_mut()
-            .and_then(|m| f32s(&mut m.attention.index_k, s)),
-        Buffer::MtpBlockK => session
-            .mtp
-            .as_mut()
-            .and_then(|m| halves(&mut m.attention.block_k, s)),
-        Buffer::MtpKCache => session
-            .mtp
-            .as_mut()
-            .and_then(|m| halves(&mut m.attention.k_cache, s)),
-        Buffer::MtpVCache => session
-            .mtp
-            .as_mut()
-            .and_then(|m| halves(&mut m.attention.v_cache, s)),
+        Buffer::MtpIndexK => session.mtp.as_mut().and_then(|m| f32s(&mut m.attention.index_k, s)),
+        Buffer::MtpBlockK => session.mtp.as_mut().and_then(|m| halves(&mut m.attention.block_k, s)),
+        Buffer::MtpKCache => session.mtp.as_mut().and_then(|m| halves(&mut m.attention.k_cache, s)),
+        Buffer::MtpVCache => session.mtp.as_mut().and_then(|m| halves(&mut m.attention.v_cache, s)),
         Buffer::MtpResidual => session.mtp.as_mut().and_then(|m| f32s(&mut m.h, s)),
-        Buffer::MtpHidden => session
-            .mtp
-            .as_mut()
-            .and_then(|m| f32s(&mut m.target_hidden, s)),
+        Buffer::MtpHidden => session.mtp.as_mut().and_then(|m| f32s(&mut m.target_hidden, s)),
     };
     view.ok_or_else(missing)
 }
 
 /// The session's image grids, as the payload ends with them.
 fn write_grids(session: &Session, out: &mut [u8]) {
-    for (grid, out) in session
-        .vision
-        .layout()
-        .images
-        .iter()
-        .zip(out.as_chunks_mut::<GRID_BYTES>().0)
+    for (grid, out) in
+        session.vision.layout().images.iter().zip(out.as_chunks_mut::<GRID_BYTES>().0)
     {
         out[0..4].copy_from_slice(&grid.offset.to_le_bytes());
         out[4..8].copy_from_slice(&grid.height.to_le_bytes());
@@ -672,9 +606,7 @@ impl Saver {
     ) -> Result<Option<Handle>, String> {
         let (sections, bytes) = walk(&h, session.index_capacity);
         h.payload_bytes = bytes as u64;
-        let registry = session
-            .snapshots
-            .get_or_init(|| Registry::new(Arc::clone(&self.pool)));
+        let registry = session.snapshots.get_or_init(|| Registry::new(Arc::clone(&self.pool)));
         if !Arc::ptr_eq(registry.pool(), &self.pool) {
             return Err("session belongs to another executor".into());
         }
@@ -690,11 +622,7 @@ impl Saver {
                     mutable.push((s.offset, view(session, captured, s)?.into_bytes()?))
                 }
                 Kind::Extra => extras.push((s.offset, view(session, captured, s)?.into_bytes()?)),
-                Kind::Rows {
-                    row_bytes,
-                    draft,
-                    pooled,
-                } => rows.push(RowSection {
+                Kind::Rows { row_bytes, draft, pooled } => rows.push(RowSection {
                     source: share(session, s)?,
                     offset: s.offset,
                     bytes: s.bytes,
@@ -847,9 +775,7 @@ impl Executor {
                 "snapshot was taken with another model geometry".into()
             });
         };
-        let grids = &payload[payload
-            .len()
-            .saturating_sub(h.image_count as usize * GRID_BYTES)..];
+        let grids = &payload[payload.len().saturating_sub(h.image_count as usize * GRID_BYTES)..];
         let (sections, layout) =
             self.prepare_restore(session, &h, grids, payload.len(), next_drafts)?;
         // Every row is overwritten: snapshots borrowing them copy them out.
@@ -902,9 +828,7 @@ impl Executor {
         if let Some(t) = &target_state {
             t.check()?;
         }
-        let entry = source_state
-            .entry(snapshot.id())
-            .ok_or("snapshot is no longer registered")?;
+        let entry = source_state.entry(snapshot.id()).ok_or("snapshot is no longer registered")?;
         if let Some(payload) = entry.materialized().cloned() {
             drop(target_state);
             drop(source_state);
@@ -926,22 +850,18 @@ impl Executor {
         } else if let (Some(t), Some(state)) = (other, target_state.as_mut()) {
             t.preserve_locked(state, Keep::default())?;
         }
-        let entry = source_state
-            .entry(snapshot.id())
-            .ok_or("snapshot is no longer registered")?;
+        let entry = source_state.entry(snapshot.id()).ok_or("snapshot is no longer registered")?;
         let stream = &self.stream;
         let result = (|| -> Result<(), String> {
             let copy = |source: DeviceSlice<'_, u8>, target: DeviceSliceMut<'_, u8>| {
-                stream
-                    .copy_across(source, target)
-                    .map_err(|e| format!("snapshot restore: {e}"))
+                stream.copy_across(source, target).map_err(|e| format!("snapshot restore: {e}"))
             };
             // Frozen state is on the device until it settles into host memory.
             let put = |source: Frozen<'_>, target: DeviceSliceMut<'_, u8>| match source {
                 Frozen::Device(source) => copy(source, target),
-                Frozen::Host(bytes) => stream
-                    .upload_bytes(bytes, target)
-                    .map_err(|e| format!("snapshot restore: {e}")),
+                Frozen::Host(bytes) => {
+                    stream.upload_bytes(bytes, target).map_err(|e| format!("snapshot restore: {e}"))
+                }
             };
             for s in &sections {
                 if session.check_cancelled() {
@@ -962,14 +882,9 @@ impl Executor {
                         }
                     }
                     Kind::Rows { .. } => {
-                        let from = if same {
-                            entry.live_bytes(s.offset).unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        let parts = entry
-                            .rows(s.offset, from)
-                            .ok_or("snapshot rows are missing")?;
+                        let from = if same { entry.live_bytes(s.offset).unwrap_or(0) } else { 0 };
+                        let parts =
+                            entry.rows(s.offset, from).ok_or("snapshot rows are missing")?;
                         for (at, part) in parts {
                             let target = view_mut(session, s)?.into_bytes()?;
                             copy(part, target.range(at..at + part.len()))?;
@@ -1041,9 +956,7 @@ impl Executor {
                 })
                 .collect(),
         };
-        layout
-            .validate(session.max_context)
-            .map_err(|e| e.message().to_string())?;
+        layout.validate(session.max_context).map_err(|e| e.message().to_string())?;
         if !layout.images.is_empty()
             && layout.prefix(h.position) != session.vision.layout().prefix(h.position)
         {
@@ -1056,9 +969,7 @@ impl Executor {
                 .map_err(|e| e.message().to_string())?;
         }
         // The session's queued work targets buffers the copies overwrite.
-        self.stream
-            .synchronize()
-            .map_err(|e| format!("restore drain: {e}"))?;
+        self.stream.synchronize().map_err(|e| format!("restore drain: {e}"))?;
         if let Some(next_drafts) = next_drafts {
             let remaining = session.max_context - h.position;
             session.trim_rollback(
@@ -1083,10 +994,7 @@ impl Executor {
             let _ = session.reset(&self.stream, false);
             return Err(e);
         }
-        session
-            .vision
-            .restore_layout(layout, &self.stream)
-            .map_err(|e| e.message().to_string())?;
+        session.vision.restore_layout(layout, &self.stream).map_err(|e| e.message().to_string())?;
         session.position = h.position;
         session.blocks = h.blocks;
         if let Some(mtp) = &mut session.mtp {
@@ -1097,10 +1005,7 @@ impl Executor {
         session.spec_base = h.position;
         session.spec_tokens = 0;
         session.ngram.prev = h.ngram_prev;
-        Ok(SnapshotInfo {
-            position: h.position,
-            hidden_rows: h.hidden_rows,
-        })
+        Ok(SnapshotInfo { position: h.position, hidden_rows: h.hidden_rows })
     }
 }
 
@@ -1115,12 +1020,7 @@ mod tests {
             position: 7,
             mtp_residual_valid: 1,
             image_count: 2,
-            rope: [
-                4.0f32.to_bits(),
-                262_144,
-                32.0f32.to_bits(),
-                1.0f32.to_bits(),
-            ],
+            rope: [4.0f32.to_bits(), 262_144, 32.0f32.to_bits(), 1.0f32.to_bits()],
             ngram_prev: [-1, 5],
             payload_bytes: 0x0102_0304_0506_0708,
             ..Header::default()
@@ -1132,11 +1032,7 @@ mod tests {
         assert_eq!(bytes[48], 7);
         assert_eq!(bytes[64], 1, "the residual flag follows mtp_blocks");
         assert_eq!(bytes[72], 2);
-        assert_eq!(
-            &bytes[76..80],
-            &4.0f32.to_le_bytes(),
-            "the rope factor follows image_count"
-        );
+        assert_eq!(&bytes[76..80], &4.0f32.to_le_bytes(), "the rope factor follows image_count");
         assert_eq!(&bytes[80..84], &262_144u32.to_le_bytes());
         assert_eq!(&bytes[92..96], &(-1i32).to_le_bytes());
         assert_eq!(&bytes[100..104], &[0; 4], "padding before the payload size");

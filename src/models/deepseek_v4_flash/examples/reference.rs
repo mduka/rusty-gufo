@@ -51,10 +51,7 @@ fn dump_frontiers(
     prefill_only: bool,
     narrow: bool,
 ) -> Result<()> {
-    require(
-        !directory.exists(),
-        "frontier output directory already exists",
-    )?;
+    require(!directory.exists(), "frontier output directory already exists")?;
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
     let mut continuation = String::new();
     let mut targets = Vec::new();
@@ -66,28 +63,17 @@ fn dump_frontiers(
         targets = tokenize(engine, &continuation);
     }
     targets.truncate(128);
-    write(
-        &directory.join("targets.txt"),
-        lines(&targets),
-        "frontier target tokens",
-    )?;
+    write(&directory.join("targets.txt"), lines(&targets), "frontier target tokens")?;
 
     let messages = |body: String| {
-        vec![ChatMessage {
-            role: "user".into(),
-            content: body,
-            ..ChatMessage::default()
-        }]
+        vec![ChatMessage { role: "user".into(), content: body, ..ChatMessage::default() }]
     };
     let options = ChatTemplateOptions::default();
     require(
         tokenize(engine, "x").len() == 1 && tokenize(engine, " x").len() == 1,
         "frontier prefix requires single-token words",
     )?;
-    let overhead = engine
-        .encode_chat_messages(&messages("x".into()), &[], &options)
-        .len()
-        - 1;
+    let overhead = engine.encode_chat_messages(&messages("x".into()), &[], &options).len() - 1;
     let decode_tokens = if prefill_only { 0 } else { targets.len() };
     let vocabulary = engine.vocab.len();
     let mut points = Vec::new();
@@ -101,10 +87,7 @@ fn dump_frontiers(
     };
     for &depth in depths {
         let prefix = if depth == 0 { 16 } else { depth };
-        require(
-            prefix > overhead,
-            "frontier prefix is shorter than chat framing",
-        )?;
+        require(prefix > overhead, "frontier prefix is shorter than chat framing")?;
         let mut body = String::from("x");
         for _ in 1..prefix - overhead {
             body.push_str(" x");
@@ -119,16 +102,10 @@ fn dump_frontiers(
             "frontier prompt tokens",
         )?;
         let prompt_path = directory.join(format!("{stem}.prompt.txt"));
-        write(
-            &prompt_path,
-            render_chat(&chat, &[], &options),
-            "frontier prompt",
-        )?;
+        write(&prompt_path, render_chat(&chat, &[], &options), "frontier prompt")?;
         let absolute = std::path::absolute(&prompt_path).map_err(|e| e.to_string())?;
         for &prefill_step in prefill_steps {
-            let mut session = engine
-                .create_session(20480, false)
-                .map_err(|e| e.to_string())?;
+            let mut session = engine.create_session(20480, false).map_err(|e| e.to_string())?;
             let _ = writeln!(
                 manifest,
                 "{prefill_step}\t{depth}\t{prefix}\t{}\t{}",
@@ -138,9 +115,7 @@ fn dump_frontiers(
             let mut end = 0;
             while end < prompt.len() {
                 end = prompt.len().min(end + prefill_step);
-                session
-                    .sync(engine, &prompt[..end])
-                    .map_err(|e| e.to_string())?;
+                session.sync(engine, &prompt[..end]).map_err(|e| e.to_string())?;
             }
             let dump = |suffix: &str, logits: &[f32]| -> Result<String> {
                 let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -160,10 +135,7 @@ fn dump_frontiers(
                 let greedy = session.argmax();
                 let target = targets.get(step).copied().unwrap_or(0);
                 let (best, logprob) = first_max_and_logprob(&logits, target);
-                require(
-                    greedy == best as i32,
-                    "frontier argmax differs from its full logits",
-                )?;
+                require(greedy == best as i32, "frontier argmax differs from its full logits")?;
                 if step == 0 {
                     before = Some(dump("-before", &logits)?);
                 }
@@ -193,35 +165,20 @@ fn dump_frontiers(
             );
         }
     }
-    write(
-        &directory.join("manifest.tsv"),
-        manifest,
-        "frontier manifest",
-    )?;
+    write(&directory.join("manifest.tsv"), manifest, "frontier manifest")?;
     let report = Value::object()
         .with("vocab", vocabulary as f64)
         .with("dtype", "float32-le")
         .with(
             "prefill_policy",
-            if narrow {
-                "explicit 32-token calls"
-            } else {
-                "explicit 2048/4096-token calls"
-            },
+            if narrow { "explicit 32-token calls" } else { "explicit 2048/4096-token calls" },
         )
         .with("narrow", narrow)
         .with("context_capacity", 20480.0)
-        .with(
-            "prefix",
-            "repeated x words inside the native no-thinking chat template",
-        )
+        .with("prefix", "repeated x words inside the native no-thinking chat template")
         .with("decode_tokens", decode_tokens as f64)
         .with("points", Value::Array(points));
-    write(
-        &directory.join("summary.json"),
-        score_json(&report)?,
-        "frontier summary",
-    )
+    write(&directory.join("summary.json"), score_json(&report)?, "frontier summary")
 }
 
 fn main() -> std::result::Result<(), String> {

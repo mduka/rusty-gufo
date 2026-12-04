@@ -109,12 +109,7 @@ impl Default for HttpResponse {
 impl HttpResponse {
     /// A response with `status`, `reason` and `body`.
     pub fn new(status: u16, reason: &str, body: impl Into<Vec<u8>>) -> Self {
-        Self {
-            status,
-            reason: reason.into(),
-            body: body.into(),
-            ..Self::default()
-        }
+        Self { status, reason: reason.into(), body: body.into(), ..Self::default() }
     }
 
     pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
@@ -123,9 +118,7 @@ impl HttpResponse {
     }
 
     pub fn has_header(&self, name: &str) -> bool {
-        self.headers
-            .iter()
-            .any(|(h, _)| h.eq_ignore_ascii_case(name))
+        self.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(name))
     }
 }
 

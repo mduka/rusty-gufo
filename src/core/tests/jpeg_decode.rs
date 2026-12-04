@@ -62,11 +62,7 @@ fn jpeg_with(levels: &[u8], app: &[u8], frame: u8) -> Vec<u8> {
         previous = i32::from(level) - 128;
         let category = 32 - difference.unsigned_abs().leading_zeros();
         put(&mut bits, category, 4);
-        let extra = if difference < 0 {
-            difference + (1 << category) - 1
-        } else {
-            difference
-        };
+        let extra = if difference < 0 { difference + (1 << category) - 1 } else { difference };
         put(&mut bits, extra as u32, category);
         // EOB.
         put(&mut bits, 0, 1);
@@ -75,9 +71,7 @@ fn jpeg_with(levels: &[u8], app: &[u8], frame: u8) -> Vec<u8> {
         bits.push(true);
     }
     for byte in bits.chunks(8) {
-        let byte = byte
-            .iter()
-            .fold(0u8, |value, &bit| value << 1 | u8::from(bit));
+        let byte = byte.iter().fold(0u8, |value, &bit| value << 1 | u8::from(bit));
         out.push(byte);
         if byte == 0xff {
             out.push(0x00);
@@ -94,18 +88,10 @@ fn jpeg(levels: &[u8]) -> Vec<u8> {
 /// An APP1 Exif segment whose IFD0 holds `orientation`.
 fn exif(orientation: u16, big_endian: bool) -> Vec<u8> {
     let word = |value: u16| {
-        if big_endian {
-            value.to_be_bytes()
-        } else {
-            value.to_le_bytes()
-        }
+        if big_endian { value.to_be_bytes() } else { value.to_le_bytes() }
     };
     let long = |value: u32| {
-        if big_endian {
-            value.to_be_bytes()
-        } else {
-            value.to_le_bytes()
-        }
+        if big_endian { value.to_be_bytes() } else { value.to_le_bytes() }
     };
     let mut data = b"Exif\0\0".to_vec();
     data.extend_from_slice(if big_endian { b"MM" } else { b"II" });
@@ -145,11 +131,7 @@ const INVALID: (ErrorKind, &str) = (ErrorKind::InvalidArgument, "invalid JPEG im
 fn baseline_gray_decodes_to_exact_levels() {
     for levels in [&[128][..], &[138, 118], &[0, 255, 1, 254, 77]] {
         let image = decode_image(&jpeg(levels)).unwrap();
-        assert_eq!(
-            (image.width, image.height),
-            (8 * levels.len() as u32, 8),
-            "{levels:?}"
-        );
+        assert_eq!((image.width, image.height), (8 * levels.len() as u32, 8), "{levels:?}");
         assert_eq!(image.pixels, pixels(levels), "{levels:?}");
     }
 }
@@ -238,17 +220,11 @@ fn dimensions_are_checked_before_decoding() {
     // 8192 x 8192 fits the frame limit of 65,535 but exceeds 32 megapixels:
     // the caller refuses it before it allocates the pixels.
     let mut bytes = jpeg(&[128]);
-    let sof = bytes
-        .windows(2)
-        .position(|pair| pair == [0xff, 0xc0])
-        .unwrap();
+    let sof = bytes.windows(2).position(|pair| pair == [0xff, 0xc0]).unwrap();
     // Height and width follow the length and the precision.
     bytes[sof + 5..sof + 7].copy_from_slice(&8192u16.to_be_bytes());
     bytes[sof + 7..sof + 9].copy_from_slice(&8192u16.to_be_bytes());
     let error = decode_image(&bytes).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
-    assert_eq!(
-        error.message(),
-        "image dimensions exceed the decoded pixel limit"
-    );
+    assert_eq!(error.message(), "image dimensions exceed the decoded pixel limit");
 }

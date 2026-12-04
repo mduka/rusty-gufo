@@ -25,9 +25,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// `dev:ino:size:mtime_s:mtime_ns:ctime_s:ctime_ns` (`FileStamp`).
 fn stamp(file: &File, size: u64) -> Result<String, String> {
-    let m = file
-        .metadata()
-        .map_err(|_| "GGUF file changed or cannot be inspected".to_string())?;
+    let m = file.metadata().map_err(|_| "GGUF file changed or cannot be inspected".to_string())?;
     if !m.is_file() || m.size() != size {
         return Err("GGUF file changed or cannot be inspected".into());
     }
@@ -76,11 +74,8 @@ fn read_digest(directory: &Path, key: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(65);
     File::open(&path).ok()?.read_to_end(&mut bytes).ok()?;
     let (digest, newline) = bytes.split_at(64);
-    (newline == b"\n"
-        && digest
-            .iter()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c)))
-    .then(|| String::from_utf8_lossy(digest).into_owned())
+    (newline == b"\n" && digest.iter().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c)))
+        .then(|| String::from_utf8_lossy(digest).into_owned())
 }
 
 fn store_digest(directory: &Path, key: &str, digest: &str) {
@@ -90,11 +85,7 @@ fn store_digest(directory: &Path, key: &str, digest: &str) {
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
-    let Ok(mut file) = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
+    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)
     else {
         return;
     };
@@ -123,10 +114,7 @@ fn hash_file(file: &mut File, size: u64) -> Result<String, String> {
 /// (`RegionDigest`).
 fn file_digest(path: &Path, cache: Option<&Path>) -> Result<(u64, String), String> {
     let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let size = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .size();
+    let size = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.size();
     let before = stamp(&file, size)?;
     let key = sha256_hex(before.as_bytes());
     let cached = cache.and_then(|dir| read_digest(dir, &key));
@@ -185,23 +173,13 @@ mod tests {
         DirBuilder::new().mode(0o700).create(&cache).unwrap();
         let shards = [a, b];
         assert_eq!(identity_with_cache(&shards, None).unwrap(), expected);
-        assert_eq!(
-            identity_with_cache(&shards, Some(&cache)).unwrap(),
-            expected
-        );
-        assert_eq!(
-            fs::read_dir(&cache).unwrap().count(),
-            2,
-            "one digest per shard"
-        );
+        assert_eq!(identity_with_cache(&shards, Some(&cache)).unwrap(), expected);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 2, "one digest per shard");
         // Cached digests are used as they are.
         for entry in fs::read_dir(&cache).unwrap() {
             fs::write(entry.unwrap().path(), format!("{}\n", "0".repeat(64))).unwrap();
         }
-        assert_ne!(
-            identity_with_cache(&shards, Some(&cache)).unwrap(),
-            expected
-        );
+        assert_ne!(identity_with_cache(&shards, Some(&cache)).unwrap(), expected);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

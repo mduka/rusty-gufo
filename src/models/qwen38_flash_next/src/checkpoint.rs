@@ -48,19 +48,12 @@ impl Layout {
                 })
             })
             .collect();
-        let ple_len = if c.ple_layer.is_some() {
-            (c.ple_conv_history() * c.hc_dim()) as usize
-        } else {
-            0
-        };
+        let ple_len =
+            if c.ple_layer.is_some() { (c.ple_conv_history() * c.hc_dim()) as usize } else { 0 };
         let ple = c.ple_layer.is_some().then_some(at);
         at += ple_len;
         let hidden = at;
-        let hidden_len = if has_mtp {
-            (max_speculative * c.hc_dim()) as usize
-        } else {
-            0
-        };
+        let hidden_len = if has_mtp { (max_speculative * c.hc_dim()) as usize } else { 0 };
         at += hidden_len;
         let logits = at;
         let vocab = c.vocab_size as usize;
@@ -156,8 +149,7 @@ impl CheckpointStorage {
     }
 
     pub fn hidden(&self) -> DeviceSlice<'_, f32> {
-        self.buffer
-            .slice(self.range(self.layout.hidden, self.layout.hidden_len))
+        self.buffer.slice(self.range(self.layout.hidden, self.layout.hidden_len))
     }
 
     pub fn logits_mut(&mut self) -> DeviceSliceMut<'_, f32> {
@@ -166,8 +158,7 @@ impl CheckpointStorage {
     }
 
     pub fn logits(&self) -> DeviceSlice<'_, f32> {
-        self.buffer
-            .slice(self.range(self.layout.logits, self.layout.vocab))
+        self.buffer.slice(self.range(self.layout.logits, self.layout.vocab))
     }
 }
 
@@ -197,11 +188,7 @@ impl Frontier {
         max_speculative: u32,
     ) -> Self {
         let pooled = |at: u32, current: u32| {
-            if at > c.indexer_top_k {
-                at / c.compress_ratio
-            } else {
-                current
-            }
+            if at > c.indexer_top_k { at / c.compress_ratio } else { current }
         };
         let mtp = session
             .mtp

@@ -45,18 +45,14 @@ pub(super) fn openai_completions(
             None => false,
             Some(Value::Bool(value)) => *value,
             Some(_) => {
-                return Ok(invalid_compatibility_request(
-                    "'ignore_eos' must be a boolean",
-                ));
+                return Ok(invalid_compatibility_request("'ignore_eos' must be a boolean"));
             }
         };
         let return_progress = match body.find("return_progress") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(value)) => *value,
             Some(_) => {
-                return Ok(invalid_compatibility_request(
-                    "'return_progress' must be a boolean",
-                ));
+                return Ok(invalid_compatibility_request("'return_progress' must be a boolean"));
             }
         };
         let stop_sequences =
@@ -67,9 +63,7 @@ pub(super) fn openai_completions(
         let cache_prompt = try_response!(read_cache_prompt(&body));
         let cache_persist = try_response!(read_cache_persist(&body));
         let Some(Value::String(prompt)) = body.find("prompt") else {
-            return Ok(invalid_compatibility_request(
-                "'prompt' must be a single string",
-            ));
+            return Ok(invalid_compatibility_request("'prompt' must be a single string"));
         };
         if prompt.is_empty() {
             return Ok(err(
@@ -123,11 +117,7 @@ pub(super) fn openai_completions(
             )
             .with(
                 "finish_reason",
-                if result.finish_reason == FinishReason::Length {
-                    "length"
-                } else {
-                    "stop"
-                },
+                if result.finish_reason == FinishReason::Length { "length" } else { "stop" },
             );
         let response = Value::object()
             .with("id", id)
@@ -169,9 +159,7 @@ pub(super) fn streaming_completion(
                 .with("created", created)
                 .with("model", model.as_str());
             match usage {
-                Some(usage) => base
-                    .with("choices", Vec::<Value>::new())
-                    .with("usage", usage),
+                Some(usage) => base.with("choices", Vec::<Value>::new()).with("usage", usage),
                 None => base.with(
                     "choices",
                     vec![
@@ -182,10 +170,7 @@ pub(super) fn streaming_completion(
                                 "logprobs",
                                 pending_logprobs.borrow_mut().take().unwrap_or_default(),
                             )
-                            .with(
-                                "finish_reason",
-                                finish_reason.map_or(Value::Null, Value::from),
-                            ),
+                            .with("finish_reason", finish_reason.map_or(Value::Null, Value::from)),
                     ],
                 ),
             }
@@ -214,20 +199,14 @@ pub(super) fn streaming_completion(
                 if logprobs.is_some()
                     && let Some(values) = piece.logprobs
                 {
-                    *pending_logprobs.borrow_mut() = Some(completion_logprobs(
-                        std::slice::from_ref(values),
-                        text_offset,
-                    ));
+                    *pending_logprobs.borrow_mut() =
+                        Some(completion_logprobs(std::slice::from_ref(values), text_offset));
                 }
                 let text = decoder.push(piece, false);
                 text_offset += unicode_length(text.as_bytes());
                 write(&sse(&chunk(&text, None, None)))
             }),
-            on_progress: if return_progress {
-                Some(&mut on_progress)
-            } else {
-                None
-            },
+            on_progress: if return_progress { Some(&mut on_progress) } else { None },
             on_start: Some(&mut on_start),
         });
         let connected = connected.get();
@@ -260,11 +239,7 @@ pub(super) fn streaming_completion(
         if !connected || result.cancelled {
             return Ok(());
         }
-        let finish = if result.finish_reason == FinishReason::Length {
-            "length"
-        } else {
-            "stop"
-        };
+        let finish = if result.finish_reason == FinishReason::Length { "length" } else { "stop" };
         // llama.cpp reports timings on the terminal chunk regardless of the
         // optional usage chunk.
         // The finishing and usage chunks echo the applied `cache_persist`.
@@ -325,20 +300,12 @@ fn read_openai_response_chat(
         reasoning.enabled,
     )?;
     if let Err(error) = parse_responses_logprobs(body, &mut sampling) {
-        return Err(err(
-            400,
-            "Bad Request",
-            &error.message,
-            "invalid_request_error",
-            &error.code,
-        ));
+        return Err(err(400, "Bad Request", &error.message, "invalid_request_error", &error.code));
     }
     let mut messages = Vec::new();
     if let Some(instructions) = body.find("instructions") {
         let Value::String(instructions) = instructions else {
-            return Err(invalid_compatibility_request(
-                "'instructions' must be a string",
-            ));
+            return Err(invalid_compatibility_request("'instructions' must be a string"));
         };
         messages.push(ChatMessage::new(ChatRole::System, instructions.clone()));
     }
@@ -356,25 +323,17 @@ fn read_openai_response_chat(
                 &mut messages,
                 &mut parse_error,
             ) {
-                return Err(invalid_compatibility_request(
-                    parse_error.as_deref().unwrap_or(
-                        "'input' must be nonempty text, or messages with text and images, \
+                return Err(invalid_compatibility_request(parse_error.as_deref().unwrap_or(
+                    "'input' must be nonempty text, or messages with text and images, \
                      function calls and their outputs",
-                    ),
-                ));
+                )));
             }
         }
     }
     let mut chat = ChatRequest::new(messages);
     chat.reasoning = reasoning;
     if let Err((message, code)) = parse_response_tool_controls(body, &mut chat) {
-        return Err(err(
-            400,
-            "Bad Request",
-            &message,
-            "invalid_request_error",
-            code,
-        ));
+        return Err(err(400, "Bad Request", &message, "invalid_request_error", code));
     }
     if let Err(message) = parse_openai_response_format(body, &mut chat) {
         return Err(err(
@@ -438,9 +397,7 @@ pub(super) fn openai_responses(
         let (mut chat, max_tokens, sampling) =
             try_response!(read_openai_response_chat(&body, backend, semantics));
         chat.client_id = request.client_id.clone();
-        let stream = body
-            .find("stream")
-            .is_some_and(|stream| stream.as_bool(false));
+        let stream = body.find("stream").is_some_and(|stream| stream.as_bool(false));
         crate::openai_chat::create_openai_response(
             request,
             backend,
@@ -500,21 +457,13 @@ pub(super) fn read_anthropic_chat(
     let mut chat = ChatRequest::new(Vec::new());
     chat.reasoning = reasoning;
     if let Err((message, code)) = parse_anthropic_tool_controls(body, &mut chat) {
-        return Err(err(
-            400,
-            "Bad Request",
-            &message,
-            "invalid_request_error",
-            code,
-        ));
+        return Err(err(400, "Bad Request", &message, "invalid_request_error", code));
     }
     let mut messages = Vec::new();
     if let Some(system) = body.find("system") {
         let mut text = String::new();
         if !read_text_content(Some(system), &mut text) {
-            return Err(invalid_compatibility_request(
-                "'system' must contain only text",
-            ));
+            return Err(invalid_compatibility_request("'system' must contain only text"));
         }
         messages.push(ChatMessage::new(ChatRole::System, text));
     }
@@ -522,19 +471,14 @@ pub(super) fn read_anthropic_chat(
     if !read_text_messages(
         body.find("messages"),
         ChatApi::Anthropic,
-        Semantics {
-            compat,
-            ..Semantics::default()
-        },
+        Semantics { compat, ..Semantics::default() },
         backend.supports_images(),
         &mut messages,
         &mut parse_error,
     ) {
-        return Err(invalid_compatibility_request(
-            parse_error.as_deref().unwrap_or(
-                "'messages' must contain text, image, thinking, tool_use or tool_result blocks",
-            ),
-        ));
+        return Err(invalid_compatibility_request(parse_error.as_deref().unwrap_or(
+            "'messages' must contain text, image, thinking, tool_use or tool_result blocks",
+        )));
     }
     chat.messages = messages;
     chat.stop_sequences =
@@ -553,9 +497,7 @@ pub(super) fn anthropic_messages(
         let (mut chat, max_tokens, sampling) =
             try_response!(read_anthropic_chat(&body, backend, compat));
         chat.client_id = request.client_id.clone();
-        let stream = body
-            .find("stream")
-            .is_some_and(|stream| stream.as_bool(false));
+        let stream = body.find("stream").is_some_and(|stream| stream.as_bool(false));
         crate::openai_chat::create_anthropic_message(
             request,
             backend,
@@ -578,10 +520,7 @@ pub(super) fn anthropic_count_tokens(
     compatibility_errors((|| {
         let body = try_response!(parse_body(request));
         let (chat, _, _) = try_response!(read_anthropic_chat(&body, backend, compat));
-        if body
-            .find("stream")
-            .is_some_and(|stream| stream.as_bool(false))
-        {
+        if body.find("stream").is_some_and(|stream| stream.as_bool(false)) {
             return Ok(invalid_compatibility_request("'stream' must be false"));
         }
         match backend.count_chat_tokens(&chat)? {

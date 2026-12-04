@@ -72,16 +72,14 @@ impl Pool {
             return;
         }
         // Without a thread the snapshots stay on the device, as before.
-        let _ = std::thread::Builder::new()
-            .name("gufo-snapshot-settle".into())
-            .spawn(move || {
-                for (registry, id) in pending {
-                    if let Some(registry) = registry.upgrade() {
-                        // A failed copy leaves the snapshot on the device.
-                        let _ = registry.settle(id);
-                    }
+        let _ = std::thread::Builder::new().name("gufo-snapshot-settle".into()).spawn(move || {
+            for (registry, id) in pending {
+                if let Some(registry) = registry.upgrade() {
+                    // A failed copy leaves the snapshot on the device.
+                    let _ = registry.settle(id);
                 }
-            });
+            }
+        });
     }
 
     /// Whether allocating `bytes` keeps the reserve free. The snapshot
@@ -389,9 +387,7 @@ impl Entry {
                 copy(region.source.slice(0..region.pending), region.offset)?;
             }
             for saved in &region.saved {
-                let source = saved
-                    .block
-                    .slice(saved.block_at..saved.block_at + saved.bytes);
+                let source = saved.block.slice(saved.block_at..saved.block_at + saved.bytes);
                 copy(source, region.offset + saved.at)?;
             }
         }
@@ -570,17 +566,11 @@ impl Registry {
                 let (head, tail) = rest.split_at(source.len());
                 copies.push((*source, head));
                 rest = tail;
-                pieces.push(Piece {
-                    offset: *offset,
-                    bytes: source.len(),
-                    at,
-                });
+                pieces.push(Piece { offset: *offset, bytes: source.len(), at });
                 at += source.len();
             }
         }
-        stream
-            .copy_across_all(&mut copies)
-            .map_err(|e| format!("snapshot freeze: {e}"))?;
+        stream.copy_across_all(&mut copies).map_err(|e| format!("snapshot freeze: {e}"))?;
         drop(copies);
         drop(stream);
         let regions = rows
@@ -615,11 +605,7 @@ impl Registry {
             },
         );
         lock(&self.pool.unsettled).push((Arc::downgrade(self), id));
-        Ok(Some(Handle {
-            registry: Arc::clone(self),
-            id,
-            len,
-        }))
+        Ok(Some(Handle { registry: Arc::clone(self), id, len }))
     }
 
     /// Copies every borrowed row a write keeping only `keep` would overwrite
@@ -670,10 +656,7 @@ impl Registry {
                 if kept >= region.pending {
                     continue;
                 }
-                match groups
-                    .iter_mut()
-                    .find(|g| g.source.same_memory(&region.source))
-                {
+                match groups.iter_mut().find(|g| g.source.same_memory(&region.source)) {
                     Some(group) => group.regions.push((id, index, region.pending)),
                     None => groups.push(Group {
                         source: region.source.clone(),
@@ -684,28 +667,15 @@ impl Registry {
             }
         }
         let mut copies = Vec::new();
-        for Group {
-            source,
-            kept,
-            regions,
-        } in groups
-        {
+        for Group { source, kept, regions } in groups {
             let mut ends: Vec<usize> = regions.iter().map(|r| r.2).collect();
             ends.push(kept);
             ends.sort_unstable();
             ends.dedup();
             for pair in ends.windows(2) {
-                let owners = regions
-                    .iter()
-                    .filter(|r| r.2 >= pair[1])
-                    .map(|r| (r.0, r.1))
-                    .collect();
-                copies.push(Copy {
-                    source: source.clone(),
-                    begin: pair[0],
-                    end: pair[1],
-                    owners,
-                });
+                let owners =
+                    regions.iter().filter(|r| r.2 >= pair[1]).map(|r| (r.0, r.1)).collect();
+                copies.push(Copy { source: source.clone(), begin: pair[0], end: pair[1], owners });
             }
         }
         // One block per set of consumers: protecting a deep prefix takes a
@@ -830,10 +800,7 @@ impl Handle {
     pub fn payload(&self) -> Result<Arc<Vec<u8>>, String> {
         let mut state = self.registry.lock();
         state.check()?;
-        let entry = state
-            .entries
-            .get_mut(&self.id)
-            .ok_or("snapshot is no longer registered")?;
+        let entry = state.entries.get_mut(&self.id).ok_or("snapshot is no longer registered")?;
         entry.materialize(&self.registry.pool)
     }
 

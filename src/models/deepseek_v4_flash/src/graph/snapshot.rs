@@ -102,10 +102,7 @@ pub(super) fn ring_spans(capacity: u32, context: u32, live: u32) -> [(u64, u64);
     let first = (context - live) % capacity;
     let before_wrap = live.min(capacity - first);
     [
-        (
-            u64::from(first) * ROW_BYTES,
-            u64::from(before_wrap) * ROW_BYTES,
-        ),
+        (u64::from(first) * ROW_BYTES, u64::from(before_wrap) * ROW_BYTES),
         (0, u64::from(live - before_wrap) * ROW_BYTES),
     ]
 }
@@ -129,11 +126,7 @@ impl Graph {
     /// `session_raw_live_rows`: the raw rows a payload keeps, the last
     /// window; the next suffix writes its own rows before attention reads.
     pub(super) fn raw_live_rows(&self, checkpoint_len: u32) -> u32 {
-        let window = if self.raw_window != 0 {
-            self.raw_window
-        } else {
-            N_SWA
-        };
+        let window = if self.raw_window != 0 { self.raw_window } else { N_SWA };
         window.min(self.raw_cap).min(checkpoint_len)
     }
 
@@ -434,8 +427,7 @@ impl Graph {
             }
         }
 
-        b.synchronize()
-            .map_err(|_| "failed to synchronize accelerator before KV restore")?;
+        b.synchronize().map_err(|_| "failed to synchronize accelerator before KV restore")?;
         for il in 0..N_LAYER {
             let ratio = ratio(il);
             if ratio == 0 {
@@ -520,8 +512,7 @@ impl Graph {
         if !r.data.is_empty() {
             return Err("KV checkpoint has trailing payload bytes");
         }
-        b.synchronize()
-            .map_err(|_| "failed to synchronize accelerator after KV restore")?;
+        b.synchronize().map_err(|_| "failed to synchronize accelerator after KV restore")?;
         for (cache, (&comp, &index)) in self.layers.iter_mut().zip(n_comp.iter().zip(&n_index_comp))
         {
             cache.n_comp = comp;
@@ -535,10 +526,6 @@ impl Graph {
             ds.capture_batch_start = 0;
             ds.capture_batch_tokens = 0;
         }
-        Ok(Restored {
-            checkpoint,
-            logits,
-            state,
-        })
+        Ok(Restored { checkpoint, logits, state })
     }
 }

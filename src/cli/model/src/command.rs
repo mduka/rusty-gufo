@@ -46,27 +46,15 @@ the Hugging Face cache are reused.
 /// `%.1f GB` or `%.0f MB`.
 fn bytes(bytes: u64) -> String {
     let value = bytes as f64;
-    if value >= 1e9 {
-        format!("{:.1} GB", value / 1e9)
-    } else {
-        format!("{:.0} MB", value / 1e6)
-    }
+    if value >= 1e9 { format!("{:.1} GB", value / 1e9) } else { format!("{:.0} MB", value / 1e6) }
 }
 
 fn size(components: &[&Component]) -> u64 {
-    components
-        .iter()
-        .flat_map(|component| &component.files)
-        .map(|file| file.size)
-        .sum()
+    components.iter().flat_map(|component| &component.files).map(|file| file.size).sum()
 }
 
 fn defaults(model: &Model) -> Vec<&Component> {
-    model
-        .components
-        .iter()
-        .filter(|component| component.install != Install::Optional)
-        .collect()
+    model.components.iter().filter(|component| component.install != Install::Optional).collect()
 }
 
 /// Hugging Face repository names ignore case.
@@ -77,11 +65,7 @@ fn same_repository(a: &str, b: &str) -> bool {
 /// What users type for an installed model: the repository it was resolved
 /// from (`loom-fun/<name>`), else its ID.
 fn name(model: &Installed) -> &str {
-    if model.source.is_empty() {
-        &model.id
-    } else {
-        &model.source
-    }
+    if model.source.is_empty() { &model.id } else { &model.source }
 }
 
 /// The installed model `name` (an ID, or the repository it came from)
@@ -143,10 +127,7 @@ fn current(installed: &Installed, model: &Model) -> bool {
         }
     }
     model.primary().is_some_and(|primary| {
-        installed
-            .components
-            .iter()
-            .any(|component| component.role == primary.role)
+        installed.components.iter().any(|component| component.role == primary.role)
     })
 }
 
@@ -275,15 +256,7 @@ fn install_resolved(
         parts.join(", "),
         bytes(size(&selected))
     ));
-    apply(
-        &directory,
-        &model,
-        &selected,
-        &mut installed,
-        &client,
-        reference,
-        console,
-    )?;
+    apply(&directory, &model, &selected, &mut installed, &client, reference, console)?;
     console.out(&format!(
         "Installed {reference} in {}\n",
         store::model_directory(&directory, &model.id).display()
@@ -335,10 +308,7 @@ fn install(
     } else {
         format!(", license {}", model.license)
     };
-    let names: Vec<&str> = selected
-        .iter()
-        .map(|component| component.role.as_str())
-        .collect();
+    let names: Vec<&str> = selected.iter().map(|component| component.role.as_str()).collect();
     console.out(&format!(
         "Installing {} from {} {}{license}: {} ({})\n",
         model.id,
@@ -348,15 +318,7 @@ fn install(
         bytes(size(&selected))
     ));
     let client = Client::new(&context.environment, *options);
-    apply(
-        &directory,
-        model,
-        &selected,
-        &mut installed,
-        &client,
-        "",
-        console,
-    )?;
+    apply(&directory, model, &selected, &mut installed, &client, "", console)?;
     console.out(&format!(
         "Installed {} in {}\n",
         model.id,
@@ -468,15 +430,7 @@ fn update(
             "Updating {} to {} {}\n",
             current_model.id, model.extension, model.extension_version
         ));
-        apply(
-            &directory,
-            model,
-            &selected,
-            &mut installed,
-            &client,
-            "",
-            console,
-        )?;
+        apply(&directory, model, &selected, &mut installed, &client, "", console)?;
         console.out(&format!("Updated {}\n", current_model.id));
     }
     Ok(status)
@@ -492,15 +446,9 @@ fn remove(context: &Context, name: &str, console: &mut Console) -> Result<i32> {
     let mut partials = 0;
     let models = catalog::load(context.builtins.catalogs());
     if let Some(model) = models.find(&id) {
-        for file in model
-            .components
-            .iter()
-            .flat_map(|component| &component.files)
-        {
+        for file in model.components.iter().flat_map(|component| &component.files) {
             for suffix in [".part", ".progress"] {
-                let partial = directory
-                    .join("downloads")
-                    .join(format!("{}{suffix}", file.sha256));
+                let partial = directory.join("downloads").join(format!("{}{suffix}", file.sha256));
                 if std::fs::remove_file(partial).is_ok() {
                     partials += 1;
                 }
@@ -519,15 +467,11 @@ fn remove(context: &Context, name: &str, console: &mut Console) -> Result<i32> {
     store::write(&directory, &installed)?;
     let model_directory = store::model_directory(&directory, &id);
     store::remove_all(&model_directory).map_err(|error| {
-        Error::io(
-            format!("cannot remove {}", model_directory.display()),
-            &error,
-        )
+        Error::io(format!("cannot remove {}", model_directory.display()), &error)
     })?;
     store::collect_garbage(&directory, &installed);
-    console.out(&format!(
-        "Removed {name}. Running gufo processes keep its files until they exit.\n"
-    ));
+    console
+        .out(&format!("Removed {name}. Running gufo processes keep its files until they exit.\n"));
     Ok(0)
 }
 
@@ -541,11 +485,7 @@ fn verify(context: &Context, names: &[String], console: &mut Console) -> Result<
             continue;
         }
         let mut bad = 0;
-        for file in model
-            .components
-            .iter()
-            .flat_map(|component| &component.files)
-        {
+        for file in model.components.iter().flat_map(|component| &component.files) {
             let path = store::model_directory(&directory, &model.id).join(&file.path);
             let problem = match std::fs::metadata(&path) {
                 Ok(metadata) if !metadata.is_file() => "missing",
@@ -706,11 +646,8 @@ fn list(context: &Context, json_mode: bool, console: &mut Console) -> Result<i32
     console.out(&format!("Models (installed in {}):\n", directory.display()));
     for row in &mut rows {
         if let (Some(installed), Some(_)) = (row.installed, row.model) {
-            let roles: Vec<&str> = installed
-                .components
-                .iter()
-                .map(|component| component.role.as_str())
-                .collect();
+            let roles: Vec<&str> =
+                installed.components.iter().map(|component| component.role.as_str()).collect();
             row.status += &format!(" ({})", roles.join(", "));
         }
     }
@@ -731,11 +668,7 @@ fn list(context: &Context, json_mode: bool, console: &mut Console) -> Result<i32
         pad("STATUS", status_width)
     );
     for row in &rows {
-        let size = if row.size > 0 {
-            bytes(row.size)
-        } else {
-            String::new()
-        };
+        let size = if row.size > 0 { bytes(row.size) } else { String::new() };
         table += &format!(
             "  {}{}{}{}{}\n",
             pad(&row.id, id_width),
@@ -764,11 +697,7 @@ fn parse_connections(text: &str) -> Result<usize> {
         }
         value = value * 10 + usize::from(byte - b'0');
     }
-    if (1..=64).contains(&value) {
-        Ok(value)
-    } else {
-        Err(invalid())
-    }
+    if (1..=64).contains(&value) { Ok(value) } else { Err(invalid()) }
 }
 
 fn dispatch(
@@ -794,9 +723,7 @@ fn dispatch(
             index += 1;
             options.connections = parse_connections(&rest[index])?;
         } else if arg.starts_with('-') {
-            return Err(Error::new(format!(
-                "unexpected argument {arg}; see gufo model --help"
-            )));
+            return Err(Error::new(format!("unexpected argument {arg}; see gufo model --help")));
         } else {
             positional.push(arg.to_owned());
         }
@@ -830,10 +757,7 @@ fn dispatch(
 /// Runs `gufo model <args>` and returns its exit status (`RunModel`): 2 and
 /// the usage without a command, 1 after an error.
 pub fn run(context: &Context, args: &[String], console: &mut Console) -> i32 {
-    let Some(command) = args
-        .first()
-        .filter(|arg| !matches!(arg.as_str(), "--help" | "-h"))
-    else {
+    let Some(command) = args.first().filter(|arg| !matches!(arg.as_str(), "--help" | "-h")) else {
         console.out(USAGE);
         return if args.is_empty() { 2 } else { 0 };
     };
@@ -898,11 +822,7 @@ pub fn resolve_model_arguments(context: &Context, args: &[String]) -> Result<Vec
             }
             continue;
         }
-        if reference
-            || catalog::load(context.builtins.catalogs())
-                .find(&id)
-                .is_some()
-        {
+        if reference || catalog::load(context.builtins.catalogs()).find(&id).is_some() {
             return Err(Error::new(format!(
                 "model {id} is not installed; run gufo model install {id}"
             )));

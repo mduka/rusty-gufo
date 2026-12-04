@@ -177,33 +177,14 @@ pub fn serial_backoff(steps: u64, drafted: u64, accepted: u64) -> bool {
 /// v0.28.1); wall clocks never steer token decisions.
 pub fn cycle_cost(depth: u32, tail: u32, concurrency: usize) -> u32 {
     type Costs = [u32; 3];
-    const SHORT: [Costs; 4] = [
-        [165, 185, 215],
-        [195, 260, 430],
-        [225, 275, 375],
-        [255, 330, 445],
-    ];
-    const MEDIUM: [Costs; 4] = [
-        [160, 190, 220],
-        [185, 245, 295],
-        [215, 275, 360],
-        [230, 305, 410],
-    ];
-    const LONG: [Costs; 4] = [
-        [160, 190, 225],
-        [185, 240, 300],
-        [210, 270, 370],
-        [220, 305, 390],
-    ];
+    const SHORT: [Costs; 4] = [[165, 185, 215], [195, 260, 430], [225, 275, 375], [255, 330, 445]];
+    const MEDIUM: [Costs; 4] = [[160, 190, 220], [185, 245, 295], [215, 275, 360], [230, 305, 410]];
+    const LONG: [Costs; 4] = [[160, 190, 225], [185, 240, 300], [210, 270, 370], [220, 305, 390]];
     let group = (concurrency.saturating_sub(1) / 2).min(3);
     let column = tail.clamp(1, 3) as usize - 1;
     let deep = depth > 4096;
     let span = if deep { 12288 } else { 3968 };
-    let weight = if deep {
-        (depth - 4096).min(span)
-    } else {
-        depth.saturating_sub(128)
-    };
+    let weight = if deep { (depth - 4096).min(span) } else { depth.saturating_sub(128) };
     let low = if deep { MEDIUM } else { SHORT }[group][column];
     let high = if deep { LONG } else { MEDIUM }[group][column];
     (low * (span - weight) + high * weight) / span
@@ -226,14 +207,7 @@ pub struct ConfidencePolicy {
 
 impl ConfidencePolicy {
     pub fn new(depth: u32, concurrency: usize, maximum: u32) -> Self {
-        Self {
-            depth,
-            concurrency,
-            maximum,
-            included: 0,
-            survival: 1.0,
-            expected: 1.0,
-        }
+        Self { depth, concurrency, maximum, included: 0, survival: 1.0, expected: 1.0 }
     }
 
     fn cost(&self, width: u32) -> u32 {
@@ -249,11 +223,7 @@ impl ConfidencePolicy {
         {
             return false;
         }
-        let current_cost = if self.included != 0 {
-            self.cost(self.included)
-        } else {
-            100
-        };
+        let current_cost = if self.included != 0 { self.cost(self.included) } else { 100 };
         let (mut survival, mut expected) = (self.survival, self.expected);
         let mut profitable = false;
         for width in self.included + 1..=self.maximum {
@@ -278,30 +248,15 @@ mod tests {
     /// `CheckSerialBackoff` of the C++ `sampling_test`.
     #[test]
     fn serial_backoff_repays_the_cycles_with_their_anchors() {
-        assert!(
-            !serial_backoff(3, 3, 0),
-            "cold policy gathers at least four probes"
-        );
-        assert!(
-            serial_backoff(4, 4, 0),
-            "four rejected short drafts trigger bounded backoff"
-        );
+        assert!(!serial_backoff(3, 3, 0), "cold policy gathers at least four probes");
+        assert!(serial_backoff(4, 4, 0), "four rejected short drafts trigger bounded backoff");
         assert!(
             !serial_backoff(4, 10, 4) && !serial_backoff(8, 20, 8),
             "target anchors keep useful short drafts above break-even"
         );
-        assert!(
-            !serial_backoff(4, 8, 2),
-            "one marginal four-cycle window waits for more evidence"
-        );
-        assert!(
-            serial_backoff(8, 16, 3),
-            "sustained unprofitable drafting backs off"
-        );
-        assert!(
-            !serial_backoff(8, 40, 40),
-            "full-width acceptance remains profitable"
-        );
+        assert!(!serial_backoff(4, 8, 2), "one marginal four-cycle window waits for more evidence");
+        assert!(serial_backoff(8, 16, 3), "sustained unprofitable drafting backs off");
+        assert!(!serial_backoff(8, 40, 40), "full-width acceptance remains profitable");
     }
 
     const CONCURRENCIES: [usize; 4] = [1, 2, 4, 8];

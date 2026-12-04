@@ -40,15 +40,9 @@ impl Backend {
     ) -> Result<T> {
         let bytes = product(op, &[u64::from(n_head), rows, F32])?;
         let mut scratch = self
-            .scratch(
-                bytes.div_ceil(1 << 20) * (1 << 20),
-                "attention decode scores",
-            )
+            .scratch(bytes.div_ceil(1 << 20) * (1 << 20), "attention decode scores")
             .ok_or(Error { op })?;
-        run(typed_mut(
-            op,
-            scratch.as_mut_slice().range(0..bytes as usize),
-        )?)
+        run(typed_mut(op, scratch.as_mut_slice().range(0..bytes as usize))?)
     }
 
     /// `kv` (one row) into row `row % raw_cap` of the ring.
@@ -103,11 +97,7 @@ impl Backend {
     ) -> Result<()> {
         const OP: &str = "kv fp8 store raw";
         ensure(OP, raw_cap != 0 && n_rot <= head_dim)?;
-        need(
-            OP,
-            raw_cache,
-            &[u64::from(raw_cap), u64::from(head_dim), F32],
-        )?;
+        need(OP, raw_cache, &[u64::from(raw_cap), u64::from(head_dim), F32])?;
         need(OP, kv, &[u64::from(head_dim), F32])?;
         self.fp8_kv_quantize(kv, 1, head_dim, n_rot)?;
         self.store_raw_kv(raw_cache, kv, raw_cap, row, head_dim)
@@ -136,10 +126,7 @@ impl Backend {
         let raw_kv = typed(OP, raw_kv.input())?;
         // Absent compressed rows pass the raw rows, which the kernel never
         // reads then.
-        let comp_kv = comp_kv
-            .map(|c| typed(OP, c.input()))
-            .transpose()?
-            .unwrap_or(raw_kv);
+        let comp_kv = comp_kv.map(|c| typed(OP, c.input())).transpose()?.unwrap_or(raw_kv);
         let comp_mask = comp_mask.map(|m| typed(OP, m.input())).transpose()?;
         let rows = u64::from(n_raw) + u64::from(n_comp);
         self.with_decode_scores(OP, n_head, rows, |scores| {
@@ -179,10 +166,7 @@ impl Backend {
         head_dim: u32,
     ) -> Result<()> {
         const OP: &str = "attention prefill raw heads";
-        ensure(
-            OP,
-            n_tokens != 0 && n_head != 0 && head_dim != 0 && window <= 256,
-        )?;
+        ensure(OP, n_tokens != 0 && n_head != 0 && head_dim != 0 && window <= 256)?;
         let sinks = self.sinks(OP, sinks_weight, n_head)?;
         let (heads, q) = (typed_mut(OP, heads.output())?, typed(OP, q.input())?);
         let raw_kv = typed(OP, raw_kv.input())?;
@@ -198,31 +182,13 @@ impl Backend {
         }
         if n_tokens > 1 && head_dim == 512 {
             // Scores of every head through hipBLAS, then the values.
-            let (n, keys, h, d) = (
-                n_tokens as usize,
-                n_tokens as usize,
-                n_head as usize,
-                head_dim as usize,
-            );
-            let score_bytes = product(
-                OP,
-                &[
-                    u64::from(n_head),
-                    u64::from(n_tokens),
-                    u64::from(n_tokens),
-                    F32,
-                ],
-            )?;
+            let (n, keys, h, d) =
+                (n_tokens as usize, n_tokens as usize, n_head as usize, head_dim as usize);
+            let score_bytes =
+                product(OP, &[u64::from(n_head), u64::from(n_tokens), u64::from(n_tokens), F32])?;
             let out_offset = score_bytes.next_multiple_of(256);
-            let out_bytes = product(
-                OP,
-                &[
-                    u64::from(n_head),
-                    u64::from(n_tokens),
-                    u64::from(head_dim),
-                    F32,
-                ],
-            )?;
+            let out_bytes =
+                product(OP, &[u64::from(n_head), u64::from(n_tokens), u64::from(head_dim), F32])?;
             let Some(mut scratch) = self.scratch(out_offset + out_bytes, "attention raw hipblas")
             else {
                 return Err(Error { op: OP });
@@ -234,12 +200,7 @@ impl Backend {
             let mut scores = typed_mut::<f32>(OP, scores.range(0..score_bytes as usize))?;
             let mut out = typed_mut::<f32>(OP, out)?;
             let alpha = 1.0f32 / (head_dim as f32).sqrt();
-            let shared = |stride_b, stride_c| Strides {
-                count: h,
-                a: 0,
-                b: stride_b,
-                c: stride_c,
-            };
+            let shared = |stride_b, stride_c| Strides { count: h, a: 0, b: stride_b, c: stride_c };
             self.sgemm_batched(
                 OP,
                 (Op::T, Op::N),
@@ -391,18 +352,12 @@ impl Backend {
         n_head: u32,
         head_dim: u32,
     ) -> Result<()> {
-        ensure(
-            op,
-            n_tokens != 0 && n_raw != 0 && n_raw <= raw_cap && raw_start < raw_cap,
-        )?;
+        ensure(op, n_tokens != 0 && n_raw != 0 && n_raw <= raw_cap && raw_start < raw_cap)?;
         ensure(op, n_comp == 0 || (comp_kv.is_some() && ratio != 0))?;
         let sinks = self.sinks(op, sinks_weight, n_head)?;
         let (q, raw_kv) = (typed::<f32>(op, q)?, typed::<f32>(op, raw_kv)?);
         // Absent compressed rows pass the raw rows, which no kernel reads then.
-        let comp = comp_kv
-            .map(|c| typed::<f32>(op, c))
-            .transpose()?
-            .unwrap_or(raw_kv);
+        let comp = comp_kv.map(|c| typed::<f32>(op, c)).transpose()?.unwrap_or(raw_kv);
         let mask = comp_mask.map(|m| typed::<f32>(op, m)).transpose()?;
         let stream = self.stream();
         // A verification block replays decode per row, which keeps every row
@@ -419,9 +374,7 @@ impl Backend {
                 };
                 let row_raw = end.wrapping_sub(first);
                 let row_start = raw_start.wrapping_add(first.wrapping_sub(first_raw_pos)) % raw_cap;
-                let row_comp = end
-                    .checked_div(ratio)
-                    .map_or(0, |visible| n_comp.min(visible));
+                let row_comp = end.checked_div(ratio).map_or(0, |visible| n_comp.min(visible));
                 let (t, cols) = (t as usize, n_comp as usize);
                 let row_mask = match mask {
                     Some(mask) => {
@@ -531,17 +484,11 @@ impl Backend {
         head_dim: u32,
     ) -> Result<()> {
         const OP: &str = "attention indexed mixed batch heads";
-        ensure(
-            OP,
-            n_tokens != 0 && n_raw != 0 && n_raw <= raw_cap && raw_start < raw_cap,
-        )?;
+        ensure(OP, n_tokens != 0 && n_raw != 0 && n_raw <= raw_cap && raw_start < raw_cap)?;
         ensure(OP, n_comp != 0 && top_k != 0 && top_k <= 1024)?;
         let sinks = self.sinks(OP, sinks_weight, n_head)?;
         let mut heads = typed_mut::<f32>(OP, heads.output())?;
-        let (q, raw_kv) = (
-            typed::<f32>(OP, q.input())?,
-            typed::<f32>(OP, raw_kv.input())?,
-        );
+        let (q, raw_kv) = (typed::<f32>(OP, q.input())?, typed::<f32>(OP, raw_kv.input())?);
         let mut topk = typed::<i32>(OP, topk.input())?;
         let stream = self.stream();
         let wmma =
@@ -626,10 +573,7 @@ impl Backend {
         }
         if n_tokens == 1 {
             let row = n_head as usize * head_dim as usize;
-            ensure(
-                OP,
-                row <= heads.len() && row <= q.len() && top_k as usize <= topk.len(),
-            )?;
+            ensure(OP, row <= heads.len() && row <= q.len() && top_k as usize <= topk.len())?;
             return one(
                 heads.range(0..row),
                 q.range(0..row),
@@ -684,10 +628,7 @@ impl Backend {
             return Err(Error { op });
         };
         let dst = typed_mut::<i32>(op, scratch.as_mut_slice().range(0..bytes as usize))?;
-        launched(
-            op,
-            generated::indexed_topk_sort_512(self.stream(), dst, topk, n_tokens),
-        )?;
+        launched(op, generated::indexed_topk_sort_512(self.stream(), dst, topk, n_tokens))?;
         Ok(scratch)
     }
 
@@ -708,21 +649,12 @@ impl Backend {
         head_dim: u32,
     ) -> Result<()> {
         const OP: &str = "attention prefill static mixed heads";
-        ensure(
-            OP,
-            n_tokens != 0 && ratio != 0 && n_head != 0 && head_dim != 0,
-        )?;
+        ensure(OP, n_tokens != 0 && ratio != 0 && n_head != 0 && head_dim != 0)?;
         ensure(OP, n_comp == 0 || comp_kv.is_some())?;
         let sinks = self.sinks(OP, sinks_weight, n_head)?;
         let heads = typed_mut::<f32>(OP, heads.output())?;
-        let (q, raw_kv) = (
-            typed::<f32>(OP, q.input())?,
-            typed::<f32>(OP, raw_kv.input())?,
-        );
-        let comp = comp_kv
-            .map(|c| typed::<f32>(OP, c.input()))
-            .transpose()?
-            .unwrap_or(raw_kv);
+        let (q, raw_kv) = (typed::<f32>(OP, q.input())?, typed::<f32>(OP, raw_kv.input())?);
+        let comp = comp_kv.map(|c| typed::<f32>(OP, c.input())).transpose()?.unwrap_or(raw_kv);
         let stream = self.stream();
         // Mixed-window prompt chunks through the rocWMMA producer the indexed
         // layers use; it converts Q and KV to F16, so prompt-chunk width only.
@@ -764,20 +696,11 @@ impl Backend {
             let layout = |tokens: u32| -> Result<(u64, u64, u64)> {
                 let kv = product(OP, &[u64::from(keys), u64::from(head_dim), F32])?;
                 let score_offset = kv.next_multiple_of(256);
-                let scores = product(
-                    OP,
-                    &[u64::from(n_head), u64::from(tokens), u64::from(keys), F32],
-                )?;
+                let scores =
+                    product(OP, &[u64::from(n_head), u64::from(tokens), u64::from(keys), F32])?;
                 let out_offset = score_offset + scores.next_multiple_of(256);
-                let out = product(
-                    OP,
-                    &[
-                        u64::from(n_head),
-                        u64::from(tokens),
-                        u64::from(head_dim),
-                        F32,
-                    ],
-                )?;
+                let out =
+                    product(OP, &[u64::from(n_head), u64::from(tokens), u64::from(head_dim), F32])?;
                 Ok((score_offset, out_offset, out_offset + out))
             };
             let (_, _, whole) = layout(n_tokens)?;
@@ -811,11 +734,7 @@ impl Backend {
                 head_dim,
             );
         }
-        let max_raw = if window != 0 && window < n_tokens {
-            window
-        } else {
-            n_tokens
-        };
+        let max_raw = if window != 0 && window < n_tokens { window } else { n_tokens };
         if u64::from(max_raw) + u64::from(n_comp) > 2048 {
             eprintln!(
                 "ds4: ROCm attention mixed scalar fallback unsupported for {} scores (cap=2048, \
@@ -855,10 +774,8 @@ impl Backend {
     ) -> Result<()> {
         let stream = self.stream();
         let keys = n_tokens + n_comp;
-        let (kv, rest) = scratch
-            .as_mut_slice()
-            .range(0..bytes as usize)
-            .split_at(score_offset as usize);
+        let (kv, rest) =
+            scratch.as_mut_slice().range(0..bytes as usize).split_at(score_offset as usize);
         let (scores, out) = rest.split_at((out_offset - score_offset) as usize);
         let mut kv = typed_mut::<f32>(op, kv.range(0..(keys as usize * head_dim as usize * 4)))?;
         let mut scores = typed_mut::<f32>(op, scores)?;
@@ -882,17 +799,9 @@ impl Backend {
         for t0 in (0..n_tokens).step_by(tile as usize) {
             let nt = tile.min(n_tokens - t0);
             let (n, t0) = (nt as usize, t0 as usize);
-            ensure(
-                op,
-                (t0 + n) * row <= q.len() && (t0 + n) * row <= heads.len(),
-            )?;
+            ensure(op, (t0 + n) * row <= q.len() && (t0 + n) * row <= heads.len())?;
             let tile_scores = scores.reborrow().range(0..h * n * k);
-            let shared = |stride_b, stride_c| Strides {
-                count: h,
-                a: 0,
-                b: stride_b,
-                c: stride_c,
-            };
+            let shared = |stride_b, stride_c| Strides { count: h, a: 0, b: stride_b, c: stride_c };
             let mut tile_scores = tile_scores;
             self.sgemm_batched(
                 op,
@@ -1019,10 +928,8 @@ impl Backend {
         head_dim: u32,
     ) -> Result<()> {
         const OP: &str = "attention noncausal raw batch heads";
-        let sinks = typed(
-            OP,
-            self.weight_bytes(sinks_weight, product(OP, &[u64::from(n_head), F32])?)?,
-        )?;
+        let sinks =
+            typed(OP, self.weight_bytes(sinks_weight, product(OP, &[u64::from(n_head), F32])?)?)?;
         launched(
             OP,
             generated::attention_noncausal_raw_batch_heads(
@@ -1111,13 +1018,7 @@ impl Backend {
         ) else {
             return Err(Error { op: OP });
         };
-        let q = self.quantize(
-            OP,
-            &mut scratch,
-            typed(OP, heads.input())?,
-            group_dim,
-            n_groups,
-        )?;
+        let q = self.quantize(OP, &mut scratch, typed(OP, heads.input())?, group_dim, n_groups)?;
         launch(q.xq.as_const(), q.xscale.as_const())
     }
 
@@ -1206,10 +1107,7 @@ impl Backend {
         {
             return Ok(false);
         }
-        ensure(
-            op,
-            group_dim != 0 && rank != 0 && n_groups != 0 && out_dim != 0 && n_tokens != 0,
-        )?;
+        ensure(op, group_dim != 0 && rank != 0 && n_groups != 0 && out_dim != 0 && n_tokens != 0)?;
         let low_dim = rank.checked_mul(n_groups).ok_or(Error { op })?;
         let blocks_a = u64::from(group_dim.div_ceil(32));
         let a_bytes = product(op, &[u64::from(n_groups), u64::from(rank), blocks_a, 34])?;
@@ -1289,11 +1187,8 @@ impl Backend {
             return Ok(true);
         }
 
-        let a_f16 = if n_tokens >= 2 {
-            self.f16_weight(w_a, group_dim, low_dim, false)?
-        } else {
-            None
-        };
+        let a_f16 =
+            if n_tokens >= 2 { self.f16_weight(w_a, group_dim, low_dim, false)? } else { None };
         if let Some(a_index) = a_f16
             && let Some(done) = self.attention_output_f16(
                 op, out, a_index, w_b, group_dim, rank, n_groups, out_dim, heads, n_tokens, rope,
@@ -1312,10 +1207,8 @@ impl Backend {
             let Some(mut scratch) = self.scratch(bytes, "attention output a hipblas") else {
                 return Err(Error { op });
             };
-            let (heads_h_bytes, low_bytes) = scratch
-                .as_mut_slice()
-                .range(0..bytes as usize)
-                .split_at(low_offset as usize);
+            let (heads_h_bytes, low_bytes) =
+                scratch.as_mut_slice().range(0..bytes as usize).split_at(low_offset as usize);
             let mut heads_h =
                 typed_mut::<Half>(op, heads_h_bytes.range(0..(heads_h * F16) as usize))?;
             let mut packed = typed_mut::<f32>(op, low_bytes)?;
@@ -1348,12 +1241,7 @@ impl Backend {
                         k,
                         packed.reborrow(),
                         m,
-                        Strides {
-                            count: n_groups as usize,
-                            a: m * k,
-                            b: n * k,
-                            c: m * n,
-                        },
+                        Strides { count: n_groups as usize, a: m * k, b: n * k, c: m * n },
                     )
                     .map_err(|error| {
                         eprintln!("ds4: hipBLAS attention output a gemm failed: {error}");
@@ -1455,20 +1343,14 @@ impl Backend {
         let Some(mut scratch) = self.scratch(bytes, "attention output packed b hipblas") else {
             return Err(Error { op });
         };
-        let (heads_bytes, low_bytes) = scratch
-            .as_mut_slice()
-            .range(0..bytes as usize)
-            .split_at(low_offset as usize);
+        let (heads_bytes, low_bytes) =
+            scratch.as_mut_slice().range(0..bytes as usize).split_at(low_offset as usize);
         let mut heads_h = typed_mut::<Half>(op, heads_bytes.range(0..(heads_h * F16) as usize))?;
         let mut low_h_all = low_bytes;
         if pad_n != n_tokens {
-            let pad = low_h_all
-                .reborrow()
-                .range((low_h * F16) as usize..(low_h_pad * F16) as usize);
-            launched(
-                op,
-                generated::zero_bytes(stream, pad, ((low_h_pad - low_h) * F16) as usize),
-            )?;
+            let pad =
+                low_h_all.reborrow().range((low_h * F16) as usize..(low_h_pad * F16) as usize);
+            launched(op, generated::zero_bytes(stream, pad, ((low_h_pad - low_h) * F16) as usize))?;
         }
         let mut low_h = typed_mut::<Half>(op, low_h_all)?;
         match rope {
@@ -1549,12 +1431,7 @@ impl Backend {
                 k,
                 low_h.reborrow(),
                 low_dim as usize,
-                Strides {
-                    count: n_groups as usize,
-                    a: m * k,
-                    b: n * k,
-                    c: m,
-                },
+                Strides { count: n_groups as usize, a: m * k, b: n * k, c: m },
             )
         };
         if let Err(error) = a_done {
@@ -1582,20 +1459,7 @@ impl Backend {
         }
         let (m, n, k) = (out_dim as usize, n_tokens as usize, low_dim as usize);
         let low_rows = low_h.as_const().range(0..n * k);
-        match self.blas.gemm(
-            stream,
-            Op::N,
-            Op::N,
-            m,
-            n,
-            k,
-            b_values,
-            m,
-            low_rows,
-            k,
-            out,
-            m,
-        ) {
+        match self.blas.gemm(stream, Op::N, Op::N, m, n, k, b_values, m, low_rows, k, out, m) {
             Ok(()) => Ok(Some(true)),
             Err(error) => {
                 eprintln!(

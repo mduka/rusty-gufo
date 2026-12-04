@@ -67,9 +67,7 @@ pub fn decode_audio(
     is_cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<f32>, AudioDecodeError> {
     if bytes.is_empty() || bytes.len() > MAX_ENCODED_BYTES {
-        return Err(AudioDecodeError::Invalid(
-            "embedding audio is empty or exceeds 20 MiB".into(),
-        ));
+        return Err(AudioDecodeError::Invalid("embedding audio is empty or exceeds 20 MiB".into()));
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     let stop = || is_cancelled.is_some_and(|cancelled| cancelled()) || Instant::now() > deadline;
@@ -90,9 +88,6 @@ pub fn decode_audio(
     }
     // Resample returns soxr's rounded length; librosa's fix_length pads with
     // zeros to the ceiling.
-    output.resize(
-        (audio.samples.len() * AUDIO_SAMPLE_RATE).div_ceil(rate),
-        0.0,
-    );
+    output.resize((audio.samples.len() * AUDIO_SAMPLE_RATE).div_ceil(rate), 0.0);
     Ok(output)
 }

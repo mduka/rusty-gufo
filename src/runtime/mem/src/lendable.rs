@@ -114,25 +114,17 @@ mod tests {
         fn clear_owner(&self) {}
 
         fn decommit(&self, pages: &[usize]) -> Decommitted {
-            Decommitted {
-                released: pages.to_vec(),
-                retired: Vec::new(),
-            }
+            Decommitted { released: pages.to_vec(), retired: Vec::new() }
         }
     }
 
     fn fake(bytes: usize) -> Option<Arc<dyn LendableRange>> {
-        Some(Arc::new(FakeRange {
-            bytes: crate::round_up_to_page(bytes),
-        }))
+        Some(Arc::new(FakeRange { bytes: crate::round_up_to_page(bytes) }))
     }
 
     #[test]
     fn factory_creates_ranges_once_installed() {
-        assert!(
-            create_lendable_range(1 << 20).is_none(),
-            "no backend, no range"
-        );
+        assert!(create_lendable_range(1 << 20).is_none(), "no backend, no range");
         set_lendable_range_factory(Some(fake));
         let range = create_lendable_range(3 << 20).expect("installed factory");
         assert_eq!(range.bytes(), 2 * crate::PAGE_BYTES);

@@ -104,11 +104,7 @@ fn host_q4k(x: &[f32], out: &mut [u8]) {
         max_scale = max_scale.max(scales[j]);
         max_min = max_min.max(mins[j]);
     }
-    let inv_scale = if max_scale > 0.0 {
-        63.0 / max_scale
-    } else {
-        0.0
-    };
+    let inv_scale = if max_scale > 0.0 { 63.0 / max_scale } else { 0.0 };
     let inv_min = if max_min > 0.0 { 63.0 / max_min } else { 0.0 };
     let mut packed = [0u8; 12];
     let (mut sc, mut m) = ([0u8; 8], [0u8; 8]);
@@ -195,9 +191,7 @@ fn q4k_draft_head_matches_the_reference_and_any_batch_width() {
     )
     .unwrap();
     let mut actual = vec![0u8; bytes];
-    stream
-        .download(device_q4.slice(0..bytes), &mut actual)
-        .unwrap();
+    stream.download(device_q4.slice(0..bytes), &mut actual).unwrap();
     let mut expected = vec![0u8; bytes];
     for (sb, out) in expected.chunks_mut(144).enumerate() {
         host_q4k(&values[sb * 256..sb * 256 + 256], out);
@@ -238,20 +232,14 @@ fn q4k_draft_head_matches_the_reference_and_any_batch_width() {
             }
         }
     }
-    assert!(
-        (error / norm).sqrt() < 0.1,
-        "Q4_K draft head reconstruction error"
-    );
+    assert!((error / norm).sqrt() < 0.1, "Q4_K draft head reconstruction error");
     // One projection of eight rows against eight projections of one row.
     const TOKENS: usize = 8;
-    let x: Vec<f32> = (0..TOKENS * COLS)
-        .map(|_| ((next() % 2001) as i32 - 1000) as f32 / 997.0)
-        .collect();
+    let x: Vec<f32> =
+        (0..TOKENS * COLS).map(|_| ((next() % 2001) as i32 - 1000) as f32 / 997.0).collect();
     let mut device_x = stream.alloc::<f32>(x.len()).unwrap();
     stream.upload(&x, device_x.as_mut_slice()).unwrap();
-    let mut ids = stream
-        .alloc_indices_with(TOKENS, IndexSpec::below(1).padded())
-        .unwrap();
+    let mut ids = stream.alloc_indices_with(TOKENS, IndexSpec::below(1).padded()).unwrap();
     stream.upload_indices(&[0; TOKENS], &mut ids).unwrap();
     let scratch_bytes = k::moe_vec_scratch(TOKENS, COLS);
     let mut scratch = stream.alloc::<u8>(scratch_bytes).unwrap();
@@ -272,11 +260,7 @@ fn q4k_draft_head_matches_the_reference_and_any_batch_width() {
         scratch_bytes,
     )
     .unwrap();
-    assert_eq!(
-        launched,
-        Launch::Launched,
-        "batched Q4_K draft head projection"
-    );
+    assert_eq!(launched, Launch::Launched, "batched Q4_K draft head projection");
     for t in 0..TOKENS {
         let launched = k::mmq_moe_vec(
             &stream,
@@ -293,11 +277,7 @@ fn q4k_draft_head_matches_the_reference_and_any_batch_width() {
             scratch_bytes,
         )
         .unwrap();
-        assert_eq!(
-            launched,
-            Launch::Launched,
-            "single-row Q4_K draft head projection"
-        );
+        assert_eq!(launched, Launch::Launched, "single-row Q4_K draft head projection");
     }
     let mut batched = vec![0f32; TOKENS * ROWS];
     stream.download(batch.as_slice(), &mut batched).unwrap();
@@ -305,10 +285,7 @@ fn q4k_draft_head_matches_the_reference_and_any_batch_width() {
     stream.download(single.as_slice(), &mut rows).unwrap();
     assert!(batched.iter().all(|v| v.is_finite()));
     assert!(
-        batched
-            .iter()
-            .zip(&rows)
-            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        batched.iter().zip(&rows).all(|(a, b)| a.to_bits() == b.to_bits()),
         "Q4_K draft logits depend on the batch width"
     );
     // The dense kernel over the caller's Q8_1 rows, at every width.
@@ -336,11 +313,7 @@ fn q4k_draft_head_matches_the_reference_and_any_batch_width() {
             COLS as u32,
         )
         .unwrap();
-        assert_eq!(
-            launched,
-            Launch::Launched,
-            "dense Q4_K draft head, width {width}"
-        );
+        assert_eq!(launched, Launch::Launched, "dense Q4_K draft head, width {width}");
         let mut host = vec![0f32; count + 4];
         stream.download(out.as_slice(), &mut host).unwrap();
         assert!(
@@ -362,10 +335,7 @@ fn q4k_draft_head_matches_the_reference_and_any_batch_width() {
     }
     for width in 2..=TOKENS {
         let wide = dense(width, 0);
-        let first = wide
-            .iter()
-            .zip(&rows)
-            .position(|(a, b)| a.to_bits() != b.to_bits());
+        let first = wide.iter().zip(&rows).position(|(a, b)| a.to_bits() != b.to_bits());
         assert_eq!(
             first, None,
             "dense Q4_K draft head differs from the routed projection at width {width}"

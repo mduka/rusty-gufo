@@ -62,10 +62,7 @@ struct AttentionIds {
 
 #[derive(Clone, Copy)]
 enum LayerIds {
-    Linear {
-        conv: StateBufferId,
-        state: StateBufferId,
-    },
+    Linear { conv: StateBufferId, state: StateBufferId },
     Attention(AttentionIds),
 }
 
@@ -116,18 +113,11 @@ pub(crate) fn declare_session_state(
     // (the raw ring, index_k). Afterwards only an incomplete block precedes
     // the current batch; completed block keys stay in block_k, one row per
     // compressed block.
-    let pooled = RegionShape::new(
-        indexer_dim * 2,
-        (max_context / c.compress_ratio + 1) as usize,
-    );
+    let pooled = RegionShape::new(indexer_dim * 2, (max_context / c.compress_ratio + 1) as usize);
     let attention = |state: &mut StateDeclaration| -> Result<AttentionIds, String> {
         Ok(AttentionIds {
-            k: state
-                .context(RegionShape::new(kv_row, max_context as usize), 1)
-                .map_err(error)?,
-            v: state
-                .context(RegionShape::new(kv_row, max_context as usize), 1)
-                .map_err(error)?,
+            k: state.context(RegionShape::new(kv_row, max_context as usize), 1).map_err(error)?,
+            v: state.context(RegionShape::new(kv_row, max_context as usize), 1).map_err(error)?,
             index_k: state.fixed(index_bytes),
             block_k: state.whole(pooled).map_err(error)?,
         })
@@ -145,9 +135,8 @@ pub(crate) fn declare_session_state(
             LayerIds::Attention(attention(&mut state)?)
         });
     }
-    let ple_history = c
-        .ple_layer
-        .map(|_| state.fixed(c.ple_conv_history() as usize * c.hc_dim() as usize * 4));
+    let ple_history =
+        c.ple_layer.map(|_| state.fixed(c.ple_conv_history() as usize * c.hc_dim() as usize * 4));
     let mtp = if mtp_enabled {
         let hc = c.hc_dim() as usize * 4;
         let target_hidden = state.fixed(max_speculative as usize * hc);
@@ -157,21 +146,11 @@ pub(crate) fn declare_session_state(
             let rows = DRAFT_VOCAB_EXTRA_ROWS as usize;
             (state.fixed(rows * row_bytes + TAIL), state.fixed(rows * 4))
         });
-        Some(MtpIds {
-            attention,
-            target_hidden,
-            h,
-            draft,
-        })
+        Some(MtpIds { attention, target_hidden, h, draft })
     } else {
         None
     };
-    Ok(SessionStateLayout {
-        declaration: state,
-        layers,
-        ple_history,
-        mtp,
-    })
+    Ok(SessionStateLayout { declaration: state, layers, ple_history, mtp })
 }
 
 /// Elements of `buffer` a copy may reach: all of them, or for rows of a
@@ -226,16 +205,9 @@ pub(crate) fn indexer_capacity(c: &Config, batch: u32, context: u32) -> u32 {
 /// state after the first token, then keys, decays, betas and errors
 /// (`GdnRollbackRowFloats`).
 pub(crate) fn gdn_rollback_row_floats(row: u32, c: &Config) -> usize {
-    let (k, v, d) = (
-        c.ssm_num_k_heads as usize,
-        c.ssm_num_v_heads as usize,
-        c.ssm_head_dim as usize,
-    );
-    if row == 0 {
-        v * d * d
-    } else {
-        k * d + v * (d + 2)
-    }
+    let (k, v, d) =
+        (c.ssm_num_k_heads as usize, c.ssm_num_v_heads as usize, c.ssm_head_dim as usize);
+    if row == 0 { v * d * d } else { k * d + v * (d + 2) }
 }
 
 /// Activation staging of the projections, owned by the executor: the F16
@@ -282,21 +254,11 @@ pub(crate) struct Q8tKey {
 
 impl Q8tKey {
     pub fn tiled(address: usize, rows: u32, cols: usize) -> Self {
-        Self {
-            address,
-            rows,
-            cols,
-            layout: Q8tLayout::Tiled,
-        }
+        Self { address, rows, cols, layout: Q8tLayout::Tiled }
     }
 
     pub fn q8_1(address: usize, rows: u32, cols: usize) -> Self {
-        Self {
-            address,
-            rows,
-            cols,
-            layout: Q8tLayout::Q8_1,
-        }
+        Self { address, rows, cols, layout: Q8tLayout::Q8_1 }
     }
 }
 
@@ -337,10 +299,7 @@ impl Layout {
     /// allocation.
     fn take(&mut self, len: usize) -> Region {
         let start = self.cursor.next_multiple_of(64);
-        let region = Region {
-            start,
-            end: start + len,
-        };
+        let region = Region { start, end: start + len };
         self.cursor = region.end;
         self.end = self.end.max(self.cursor);
         region
@@ -602,12 +561,7 @@ impl RowScratch {
         let down_e = layout.take(slots * hidden);
         let used = c.num_experts_used as usize;
         let mmq = k::moe_tiled_scratch(t, hidden, experts, used)
-            .max(k::moe_tiled_scratch(
-                slots,
-                c.expert_ff as usize,
-                experts,
-                1,
-            ))
+            .max(k::moe_tiled_scratch(slots, c.expert_ff as usize, experts, 1))
             .max(k::moe_vec_scratch(slots, hidden.max(c.expert_ff as usize)))
             .max(k::moe_vec_scratch(DRAFT_HEAD_ROWS as usize, hidden))
             .max(k::moe_gated_vec_scratch(t.min(64), hidden, used));
@@ -642,11 +596,7 @@ impl RowScratch {
             ik,
             mask,
             ctx,
-            ple_emb: memory.alloc(if ple {
-                t * c.ple_embedding_dim() as usize
-            } else {
-                1
-            })?,
+            ple_emb: memory.alloc(if ple { t * c.ple_embedding_dim() as usize } else { 1 })?,
             router: memory.alloc(t * (experts + 1))?,
             ids: indices(slots, signed(c.num_experts).padded())?,
             expert_counts: indices(experts, IndexSpec::below(slots as u32 + 1))?,
@@ -868,10 +818,7 @@ impl Scratch {
             block_out,
             hc_defer_w,
             hc_fused_state: alloc::<u32>(stream, k::HC_MIX_Q8_FUSED_STATE_WORDS)?,
-            lo_q8: alloc::<u8>(
-                stream,
-                k::q8_1_bytes(VEC_BATCH as usize, c.hc_low_rank as usize),
-            )?,
+            lo_q8: alloc::<u8>(stream, k::q8_1_bytes(VEC_BATCH as usize, c.hc_low_rank as usize))?,
             qkvz,
             alpha_beta,
             conv_scratch,
@@ -1267,10 +1214,7 @@ impl Session {
         let mut attention = Vec::with_capacity(c.num_layers as usize);
         for ids in &layout.layers {
             match *ids {
-                LayerIds::Linear {
-                    conv,
-                    state: recurrent,
-                } => {
+                LayerIds::Linear { conv, state: recurrent } => {
                     linear.push(Some(LinearState {
                         conv_state: take(&mut state, conv)?,
                         state: take(&mut state, recurrent)?,
@@ -1283,10 +1227,7 @@ impl Session {
                 }
             }
         }
-        let ple_history = layout
-            .ple_history
-            .map(|id| take(&mut state, id))
-            .transpose()?;
+        let ple_history = layout.ple_history.map(|id| take(&mut state, id)).transpose()?;
         let mtp = match layout.mtp {
             Some(ids) => {
                 let draft = match ids.draft {
@@ -1361,10 +1302,7 @@ impl Session {
             position,
             mtp_position,
             blocks: self.blocks.min(position / ratio),
-            mtp_blocks: self
-                .mtp
-                .as_ref()
-                .map_or(0, |m| m.blocks.min(mtp_position / ratio)),
+            mtp_blocks: self.mtp.as_ref().map_or(0, |m| m.blocks.min(mtp_position / ratio)),
         })
     }
 
@@ -1386,9 +1324,7 @@ impl Session {
             }
             // Pooled keys stay backed whole.
             if let Some(region) = cache.block_k.state_region() {
-                region
-                    .ensure(region.shape().rows)
-                    .map_err(|e| format!("pooled key rows: {e}"))?;
+                region.ensure(region.shape().rows).map_err(|e| format!("pooled key rows: {e}"))?;
             }
             Ok(())
         };
@@ -1458,11 +1394,7 @@ impl Session {
             }
             if let Some(region) = cache.block_k.state_region() {
                 region
-                    .prepare_write(
-                        first_block as usize,
-                        end_block as usize,
-                        kept_block as usize,
-                    )
+                    .prepare_write(first_block as usize, end_block as usize, kept_block as usize)
                     .map_err(error)?;
                 settle.get_or_insert_with(|| region.clone());
             }
@@ -1503,9 +1435,7 @@ impl Session {
     pub(crate) fn prepare_vision(&mut self, n: u32) -> Result<(), String> {
         let cancel = self.cancel.clone();
         let check = cancel.as_deref().map(|c| c as &dyn Fn() -> bool);
-        self.vision
-            .prepare(self.position, n, check)
-            .map_err(|e| e.message().to_string())
+        self.vision.prepare(self.position, n, check).map_err(|e| e.message().to_string())
     }
 
     /// Asks the check once more unless cancelled already
@@ -1547,12 +1477,7 @@ impl Session {
 
     /// Device bytes of the state, rollback rows included.
     pub fn allocated_bytes(&self) -> usize {
-        self.allocated_bytes
-            + self
-                .rollback
-                .iter()
-                .map(|r| r.buffer.len() * 4)
-                .sum::<usize>()
+        self.allocated_bytes + self.rollback.iter().map(|r| r.buffer.len() * 4).sum::<usize>()
     }
 
     /// Drops every token; the next forward starts at position 0. Borrowed
@@ -1609,8 +1534,7 @@ impl Session {
             Some(_) => c.ple_conv_history() as usize * c.hc_dim() as usize,
             None => 0,
         };
-        self.ngram_snapshots
-            .resize(depth as usize, NgramHistory::default());
+        self.ngram_snapshots.resize(depth as usize, NgramHistory::default());
         for row in self.rollback.len() as u32..depth {
             let state = gdn_rollback_row_floats(row, c);
             let mut layers = Vec::with_capacity(c.num_layers as usize);
@@ -1629,11 +1553,7 @@ impl Session {
             let buffer = stream
                 .alloc_persistent::<f32>((next + ple).max(1))
                 .map_err(|e| format!("rollback allocation: {e}"))?;
-            self.rollback.push(RollbackRow {
-                buffer,
-                layers,
-                ple: ple_offset,
-            });
+            self.rollback.push(RollbackRow { buffer, layers, ple: ple_offset });
         }
         Ok(())
     }
@@ -1682,9 +1602,8 @@ mod tests {
                     * c.indexer_head_dim as usize
                     * 4
                     + (context / c.compress_ratio + 1) as usize * c.indexer_head_dim as usize * 2;
-                let draft_bytes = draft.map_or(0, |row: usize| {
-                    DRAFT_VOCAB_EXTRA_ROWS as usize * (row + 4) + TAIL
-                });
+                let draft_bytes = draft
+                    .map_or(0, |row: usize| DRAFT_VOCAB_EXTRA_ROWS as usize * (row + 4) + TAIL);
                 let extra = if mtp {
                     kv + index + (speculative as usize + 1) * hc * 4 + draft_bytes
                 } else {

@@ -186,24 +186,8 @@ fn run(
             }
             Mixer::Recurrent(r) => {
                 let input = x.normed.slice(0..n * hidden);
-                project(
-                    s,
-                    &r.qkv,
-                    input,
-                    x.ssm_qkv.slice_mut(0..n * qkv),
-                    n,
-                    qkv,
-                    hidden,
-                )?;
-                project(
-                    s,
-                    &r.gate,
-                    input,
-                    x.ssm_gate.slice_mut(0..n * inner),
-                    n,
-                    inner,
-                    hidden,
-                )?;
+                project(s, &r.qkv, input, x.ssm_qkv.slice_mut(0..n * qkv), n, qkv, hidden)?;
+                project(s, &r.gate, input, x.ssm_gate.slice_mut(0..n * inner), n, inner, hidden)?;
                 let (packed_controls, stride) = ssm_controls(s, x, r, n, rank, hidden)?;
                 // One launch pair for every session over its state
                 // (`LaunchSSMConvRecurrenceBatch`), as C++ runs it.
@@ -217,16 +201,10 @@ fn run(
                 let mut deltanet = Vec::with_capacity(n);
                 let mut conv_in = Vec::with_capacity(n);
                 let mut deltanet_in = Vec::with_capacity(n);
-                let (mut replay_qkv, mut replay_alpha, mut replay_beta) = (
-                    Vec::with_capacity(n),
-                    Vec::with_capacity(n),
-                    Vec::with_capacity(n),
-                );
-                let (mut replay_position, mut replay_enabled, mut capacity) = (
-                    Vec::with_capacity(n),
-                    Vec::with_capacity(n),
-                    Vec::with_capacity(n),
-                );
+                let (mut replay_qkv, mut replay_alpha, mut replay_beta) =
+                    (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+                let (mut replay_position, mut replay_enabled, mut capacity) =
+                    (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
                 for (index, row) in rows.iter_mut().enumerate() {
                     let b = &mut *row.buffers;
                     let io = b.recurrent.io();
@@ -338,9 +316,7 @@ fn run(
             if let Some(tap) = row.taps.iter().position(|&t| t == l) {
                 s.copy(
                     x.hidden.slice(index * hidden..(index + 1) * hidden),
-                    row.buffers
-                        .target_features
-                        .slice_mut(tap * hidden..(tap + 1) * hidden),
+                    row.buffers.target_features.slice_mut(tap * hidden..(tap + 1) * hidden),
                 )?;
             }
         }

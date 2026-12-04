@@ -38,11 +38,7 @@ fn released_checkpoint() {
         "backbone norm epsilon and RoPE base"
     );
     assert_eq!(
-        (
-            config.audio_codebooks,
-            config.audio_vocab_size,
-            config.audio_mask_id
-        ),
+        (config.audio_codebooks, config.audio_vocab_size, config.audio_mask_id),
         (8, 1025, 1024),
         "audio vocabulary"
     );
@@ -82,10 +78,7 @@ fn released_checkpoint() {
 
 fn expect_rejected(name: &str, model: &str, codec: &str, preprocessor: &str, reason: &str) {
     let error = parse(model, codec, preprocessor).expect_err(name);
-    assert!(
-        error.contains(reason),
-        "{name} failed for another reason: {error}"
-    );
+    assert!(error.contains(reason), "{name} failed for another reason: {error}");
 }
 
 #[test]
@@ -93,22 +86,14 @@ fn inconsistent_configurations() {
     let (model, codec, preprocessor) = (MODEL_CONFIG, CODEC_CONFIG, PREPROCESSOR_CONFIG);
     expect_rejected(
         "another model type",
-        &replace(
-            model,
-            r#""model_type": "omnivoice""#,
-            r#""model_type": "qwen3_tts""#,
-        ),
+        &replace(model, r#""model_type": "omnivoice""#, r#""model_type": "qwen3_tts""#),
         codec,
         preprocessor,
         "model_type",
     );
     expect_rejected(
         "a codebook count mismatch",
-        &replace(
-            model,
-            r#""num_audio_codebook": 8"#,
-            r#""num_audio_codebook": 9"#,
-        ),
+        &replace(model, r#""num_audio_codebook": 8"#, r#""num_audio_codebook": 9"#),
         codec,
         preprocessor,
         "num_audio_codebook",
@@ -129,11 +114,7 @@ fn inconsistent_configurations() {
     );
     expect_rejected(
         "grouped heads that don't divide",
-        &replace(
-            model,
-            r#""num_key_value_heads": 8"#,
-            r#""num_key_value_heads": 6"#,
-        ),
+        &replace(model, r#""num_key_value_heads": 8"#, r#""num_key_value_heads": 6"#),
         codec,
         preprocessor,
         "KV heads",
@@ -148,11 +129,7 @@ fn inconsistent_configurations() {
     expect_rejected(
         "a layer-norm HuBERT variant",
         model,
-        &replace(
-            codec,
-            r#""feat_extract_norm": "group""#,
-            r#""feat_extract_norm": "layer""#,
-        ),
+        &replace(codec, r#""feat_extract_norm": "group""#, r#""feat_extract_norm": "layer""#),
         preprocessor,
         "feat_extract_norm",
     );

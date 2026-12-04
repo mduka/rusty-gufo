@@ -117,9 +117,9 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
             }
             false
         }
-        Some((first, rest)) => text
-            .split_first()
-            .is_some_and(|(byte, text)| byte == first && glob(rest, text)),
+        Some((first, rest)) => {
+            text.split_first().is_some_and(|(byte, text)| byte == first && glob(rest, text))
+        }
     }
 }
 
@@ -127,9 +127,7 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 /// in which `*` matches any run of characters within one path part.
 pub fn matches(pattern: &str, path: &str) -> bool {
     glob(pattern.as_bytes(), path.as_bytes())
-        || path
-            .rsplit_once('/')
-            .is_some_and(|(_, name)| glob(pattern.as_bytes(), name.as_bytes()))
+        || path.rsplit_once('/').is_some_and(|(_, name)| glob(pattern.as_bytes(), name.as_bytes()))
 }
 
 /// The Git object ID of a file's content, as the Hub reports a non-LFS file.
@@ -137,11 +135,7 @@ pub fn git_blob_id(content: &[u8]) -> String {
     let mut hasher = gufo_sha1::Sha1::new();
     hasher.update(format!("blob {}\0", content.len()).as_bytes());
     hasher.update(content);
-    hasher
-        .finish()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hasher.finish().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// [`Hub`] over the client `gufo model` downloads with.
@@ -211,10 +205,7 @@ fn files(component: &SourceComponent, store: &Path, client: &Client) -> Result<V
         }
         let path = catalog::text(entry, "path");
         let wanted = if component.include.is_empty() {
-            !component
-                .exclude
-                .iter()
-                .any(|pattern| matches(pattern, &path))
+            !component.exclude.iter().any(|pattern| matches(pattern, &path))
         } else {
             component.include.contains(&path)
         };
@@ -222,19 +213,13 @@ fn files(component: &SourceComponent, store: &Path, client: &Client) -> Result<V
             continue;
         }
         if !catalog::safe_relative_path(&path) {
-            return Err(Error::new(format!(
-                "{} has an invalid path {path}",
-                component.repo
-            )));
+            return Err(Error::new(format!("{} has an invalid path {path}", component.repo)));
         }
         let size = entry.member_double("size", 0.0) as u64;
         if let Some(lfs) = entry.find("lfs").filter(|lfs| lfs.is_object()) {
             let sha256 = catalog::text(lfs, "oid");
             if !catalog::is_sha256(&sha256) {
-                return Err(Error::new(format!(
-                    "{}: no SHA-256 for {path}",
-                    component.repo
-                )));
+                return Err(Error::new(format!("{}: no SHA-256 for {path}", component.repo)));
             }
             files.push(File { path, size, sha256 });
             continue;
@@ -267,10 +252,7 @@ fn files(component: &SourceComponent, store: &Path, client: &Client) -> Result<V
         )));
     }
     if files.is_empty() {
-        return Err(Error::new(format!(
-            "{} has no files to install",
-            component.repo
-        )));
+        return Err(Error::new(format!("{} has no files to install", component.repo)));
     }
     Ok(files)
 }
@@ -289,10 +271,7 @@ pub fn resolve(
     };
     let resolved = (source.resolve)(reference, &ClientHub(client))?;
     if !catalog::is_model_id(&resolved.id) {
-        return Err(Error::new(format!(
-            "{reference} resolved to an invalid ID '{}'",
-            resolved.id
-        )));
+        return Err(Error::new(format!("{reference} resolved to an invalid ID '{}'", resolved.id)));
     }
     let mut model = Model {
         id: resolved.id,
@@ -310,10 +289,7 @@ pub fn resolve(
             || !catalog::is_repository(&component.repo)
             || (component.entry != "." && !catalog::safe_relative_path(&component.entry))
         {
-            return Err(Error::new(format!(
-                "{reference}: invalid component {}",
-                component.role
-            )));
+            return Err(Error::new(format!("{reference}: invalid component {}", component.role)));
         }
         if component.option == "--model" {
             primary += 1;
@@ -357,10 +333,7 @@ mod tests {
 
     #[test]
     fn git_object_ids() {
-        assert_eq!(
-            git_blob_id(b"hello\n"),
-            "ce013625030ba8dba906f756967f9e9ca394464a"
-        );
+        assert_eq!(git_blob_id(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a");
         assert_eq!(git_blob_id(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
     }
 }

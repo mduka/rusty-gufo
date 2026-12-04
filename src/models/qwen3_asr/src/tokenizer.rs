@@ -13,9 +13,8 @@ const MAXIMUM_VOCABULARY_BYTES: u64 = 16 << 20;
 const MAXIMUM_TOKENIZER_CONFIG_BYTES: u64 = 1 << 20;
 
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let size = std::fs::metadata(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?
-        .len();
+    let size =
+        std::fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?.len();
     if size > limit {
         return Err(format!("unexpected file size for {}", path.display()));
     }
@@ -45,10 +44,7 @@ impl Tokenizer {
             json::parse(&read_limited(&path, limit)?).map_err(|e| e.message().to_owned())
         };
         let vocabulary = parse(root.join("vocab.json"), MAXIMUM_VOCABULARY_BYTES)?;
-        let config = parse(
-            root.join("tokenizer_config.json"),
-            MAXIMUM_TOKENIZER_CONFIG_BYTES,
-        )?;
+        let config = parse(root.join("tokenizer_config.json"), MAXIMUM_TOKENIZER_CONFIG_BYTES)?;
         if !vocabulary.is_object() || !config.is_object() {
             return Err("tokenizer JSON root must be an object".into());
         }
@@ -74,12 +70,8 @@ impl Tokenizer {
             }
             added_entries.push((id, spec));
         }
-        let maximum = entries
-            .iter()
-            .map(|e| e.1)
-            .chain(added_entries.iter().map(|e| e.0))
-            .max()
-            .unwrap_or(0);
+        let maximum =
+            entries.iter().map(|e| e.1).chain(added_entries.iter().map(|e| e.0)).max().unwrap_or(0);
         if maximum >= u64::from(u32::MAX) {
             return Err("tokenizer vocabulary is too large".into());
         }

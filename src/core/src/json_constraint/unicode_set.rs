@@ -37,18 +37,13 @@ impl CodepointSet {
     /// The number of code points (`size`).
     #[cfg(test)]
     fn size(&self) -> u64 {
-        self.ranges
-            .iter()
-            .map(|&(first, last)| u64::from(last - first) + 1)
-            .sum()
+        self.ranges.iter().map(|&(first, last)| u64::from(last - first) + 1).sum()
     }
 
     #[cfg(test)]
     fn contains(&self, code_point: u32) -> bool {
         let index = self.ranges.partition_point(|&(_, last)| last < code_point);
-        self.ranges
-            .get(index)
-            .is_some_and(|&(first, _)| first <= code_point)
+        self.ranges.get(index).is_some_and(|&(first, _)| first <= code_point)
     }
 
     /// Whether any code point of `first..=last` is in the set
@@ -56,9 +51,7 @@ impl CodepointSet {
     #[cfg(test)]
     fn contains_some(&self, first: u32, last: u32) -> bool {
         let index = self.ranges.partition_point(|&(_, end)| end < first);
-        self.ranges
-            .get(index)
-            .is_some_and(|&(start, _)| start <= last)
+        self.ranges.get(index).is_some_and(|&(start, _)| start <= last)
     }
 
     /// Adds `first..=last`, merging overlapping and adjacent ranges.
@@ -69,12 +62,8 @@ impl CodepointSet {
         let last = last.min(MAX_CODE_POINT);
         // Ranges ending before `first - 1` stay; those starting after
         // `last + 1` stay; everything between merges.
-        let start = self
-            .ranges
-            .partition_point(|&(_, end)| end.saturating_add(1) < first);
-        let stop = self
-            .ranges
-            .partition_point(|&(begin, _)| begin <= last.saturating_add(1));
+        let start = self.ranges.partition_point(|&(_, end)| end.saturating_add(1) < first);
+        let stop = self.ranges.partition_point(|&(begin, _)| begin <= last.saturating_add(1));
         let mut merged = (first, last);
         if start < stop {
             merged.0 = merged.0.min(self.ranges[start].0);
@@ -376,10 +365,9 @@ impl Binary {
             }
             Self::JoinControl => (0x200c..=0x200d).contains(&code_point),
             Self::RegionalIndicator => (0x1f1e6..=0x1f1ff).contains(&code_point),
-            Self::PatternWhiteSpace => matches!(
-                code_point,
-                0x09..=0x0d | 0x20 | 0x85 | 0x200e | 0x200f | 0x2028 | 0x2029
-            ),
+            Self::PatternWhiteSpace => {
+                matches!(code_point, 0x09..=0x0d | 0x20 | 0x85 | 0x200e | 0x200f | 0x2028 | 0x2029)
+            }
         }
     }
 
@@ -399,10 +387,7 @@ fn loose(name: &str) -> String {
 
 fn find<T: Copy>(aliases: &[(&str, T)], name: &str) -> Option<T> {
     let name = loose(name);
-    aliases
-        .iter()
-        .find(|(alias, _)| loose(alias) == name)
-        .map(|&(_, value)| value)
+    aliases.iter().find(|(alias, _)| loose(alias) == name).map(|&(_, value)| value)
 }
 
 /// The set `[\p{name}]` denotes (`UnicodeSet::applyPropertyAlias`); `None`
@@ -419,10 +404,7 @@ pub(crate) fn property(name: &str) -> Option<CodepointSet> {
     };
     if let Some(value) = value {
         let property = loose(name);
-        if CATEGORY_PROPERTIES
-            .iter()
-            .any(|alias| loose(alias) == property)
-        {
+        if CATEGORY_PROPERTIES.iter().any(|alias| loose(alias) == property) {
             return find(CATEGORY_ALIASES, value).map(category_mask);
         }
         let binary = find(BINARY_ALIASES, name)?;
@@ -482,9 +464,10 @@ mod tests {
         ];
         for code_point in 0..=MAX_CODE_POINT {
             categories.byte(char_type(code_point) as u8);
-            let bits = properties.iter().enumerate().fold(0u16, |bits, (i, p)| {
-                bits | u16::from(p.contains(code_point)) << i
-            });
+            let bits = properties
+                .iter()
+                .enumerate()
+                .fold(0u16, |bits, (i, p)| bits | u16::from(p.contains(code_point)) << i);
             binary.byte(bits.to_le_bytes()[0]);
             binary.byte(bits.to_le_bytes()[1]);
         }

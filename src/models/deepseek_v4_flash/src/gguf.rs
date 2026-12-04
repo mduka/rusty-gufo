@@ -64,11 +64,7 @@ const TYPES: [Option<(&str, u32, u32)>; 31] = {
 
 /// `ds4_tensor_type_name`.
 pub fn type_name(ty: u32) -> &'static str {
-    TYPES
-        .get(ty as usize)
-        .copied()
-        .flatten()
-        .map_or("unknown", |(name, _, _)| name)
+    TYPES.get(ty as usize).copied().flatten().map_or("unknown", |(name, _, _)| name)
 }
 
 fn tensor_bytes(ty: u32, elements: u64) -> Option<u64> {
@@ -129,11 +125,7 @@ struct Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     fn at(base: &'a [u8], pos: u64) -> Self {
-        Self {
-            base,
-            pos,
-            error: None,
-        }
+        Self { base, pos, error: None }
     }
 
     fn fail(&mut self, message: &str) {
@@ -173,13 +165,11 @@ impl<'a> Cursor<'a> {
     }
 
     fn u32(&mut self) -> Option<u32> {
-        self.bytes(4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.bytes(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     fn u64(&mut self) -> Option<u64> {
-        self.bytes(8)
-            .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        self.bytes(8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 
     fn i32(&mut self) -> Option<i32> {
@@ -356,15 +346,7 @@ impl Model {
             }
             max_tensor_bytes = max_tensor_bytes.max(t.bytes);
         }
-        Ok(Self {
-            map,
-            version,
-            alignment,
-            tensor_data_pos,
-            max_tensor_bytes,
-            kv,
-            tensors,
-        })
+        Ok(Self { map, version, alignment, tensor_data_pos, max_tensor_bytes, kv, tensors })
     }
 
     pub fn map(&self) -> &Arc<MappedFile> {
@@ -389,15 +371,11 @@ impl Model {
 
     /// The first tensor named `name` (`model_find_tensor`).
     pub fn find_tensor(&self, name: &str) -> Option<&TensorInfo> {
-        self.tensors
-            .iter()
-            .find(|t| self.bytes_of(t.name) == name.as_bytes())
+        self.tensors.iter().find(|t| self.bytes_of(t.name) == name.as_bytes())
     }
 
     fn find_kv(&self, key: &str) -> Option<&Kv> {
-        self.kv
-            .iter()
-            .find(|kv| self.bytes_of(kv.key) == key.as_bytes())
+        self.kv.iter().find(|kv| self.bytes_of(kv.key) == key.as_bytes())
     }
 
     fn cursor(&self, pos: u64) -> Cursor<'_> {
@@ -446,11 +424,7 @@ impl Model {
         let mut c = self.cursor(kv.value_pos);
         let ty = c.u32()?;
         let len = c.u64()?;
-        Some(ArrayRef {
-            ty,
-            len,
-            data_pos: c.pos,
-        })
+        Some(ArrayRef { ty, len, data_pos: c.pos })
     }
 
     /// A STRING value (as `dspark_validate_metadata` reads
@@ -465,10 +439,7 @@ impl Model {
     /// `None` for a missing or differently typed array or a truncated item.
     pub(crate) fn string_array(&self, key: &str) -> Option<StringArray<'_>> {
         let array = self.get_array(key).filter(|a| a.ty == VALUE_STRING)?;
-        Some(StringArray {
-            cursor: self.cursor(array.data_pos),
-            remaining: array.len,
-        })
+        Some(StringArray { cursor: self.cursor(array.data_pos), remaining: array.len })
     }
 
     /// The `n` items of a UINT32/INT32 or FLOAT32/FLOAT64 array, read with
@@ -527,9 +498,5 @@ fn span_bytes(bytes: &[u8], span: Span) -> &[u8] {
 /// `ds4_align_up`.
 pub fn align_up(value: u64, alignment: u64) -> u64 {
     let rem = value % alignment;
-    if rem == 0 {
-        value
-    } else {
-        value + alignment - rem
-    }
+    if rem == 0 { value } else { value + alignment - rem }
 }

@@ -98,12 +98,7 @@ impl Identity {
             .map(|v| v.as_double(0.0))
             .filter(|&v| v >= 0.0 && v <= f64::from(u32::MAX) && v.fract() == 0.0)
             .ok_or("hello needs an integer 'pid'")?;
-        Ok(Self {
-            modality,
-            model: text("model")?,
-            address: text("address")?,
-            pid: pid as u32,
-        })
+        Ok(Self { modality, model: text("model")?, address: text("address")?, pid: pid as u32 })
     }
 }
 
@@ -140,17 +135,12 @@ impl Role {
 
 /// A `share` message.
 pub fn share_message(share: f32, ttl_ms: u64) -> Value {
-    Value::object()
-        .with("type", "share")
-        .with("share", f64::from(share))
-        .with("ttl_ms", ttl_ms)
+    Value::object().with("type", "share").with("share", f64::from(share)).with("ttl_ms", ttl_ms)
 }
 
 /// An `error` message.
 pub fn error_message(message: &str) -> Value {
-    Value::object()
-        .with("type", "error")
-        .with("message", message)
+    Value::object().with("type", "error").with("message", message)
 }
 
 #[cfg(test)]
@@ -169,10 +159,7 @@ mod tests {
     #[test]
     fn a_hello_round_trips() {
         let identity = identity();
-        assert_eq!(
-            Identity::from_hello(&identity.hello()),
-            Ok(identity.clone())
-        );
+        assert_eq!(Identity::from_hello(&identity.hello()), Ok(identity.clone()));
         assert_eq!(identity.id(), "llm:qwen3.8-flash-next@127.0.0.1:8080");
     }
 
@@ -181,11 +168,7 @@ mod tests {
         let hello = identity().hello();
         let mut wrong_protocol = hello.clone();
         wrong_protocol.set("protocol", 2);
-        assert!(
-            Identity::from_hello(&wrong_protocol)
-                .unwrap_err()
-                .contains("protocol 2")
-        );
+        assert!(Identity::from_hello(&wrong_protocol).unwrap_err().contains("protocol 2"));
         let mut unknown = hello.clone();
         unknown.set("modality", "video");
         assert!(Identity::from_hello(&unknown).is_err());

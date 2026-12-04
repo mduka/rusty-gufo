@@ -15,10 +15,7 @@ use super::{F32, Weight, ensure, launched, product, q8_act_mut, typed, typed_mut
 /// Rows of `row_floats` floats `out` holds exactly.
 fn rows_of(op: &'static str, out: &Tensor, row_floats: u64) -> Result<u32> {
     let row = product(op, &[row_floats, F32])?;
-    ensure(
-        op,
-        row != 0 && out.bytes() >= row && out.bytes().is_multiple_of(row),
-    )?;
+    ensure(op, row != 0 && out.bytes() >= row && out.bytes().is_multiple_of(row))?;
     let rows = out.bytes() / row;
     ensure(op, rows <= u64::from(u32::MAX))?;
     Ok(rows as u32)
@@ -292,10 +289,7 @@ impl Backend {
         same_model(OP, &[scale, base])?;
         let n_tokens = rows_of(OP, out, u64::from(n_hc))?;
         // The kernel indexes its elements in 32 bits.
-        ensure(
-            OP,
-            u64::from(n_tokens) * u64::from(n_hc) <= u64::from(u32::MAX),
-        )?;
+        ensure(OP, u64::from(n_tokens) * u64::from(n_hc) <= u64::from(u32::MAX))?;
         let scale = self.f32_weight(OP, scale, 1)?;
         let base = self.f32_weight(OP, base, u64::from(n_hc))?;
         launched(
@@ -325,11 +319,7 @@ impl Backend {
         n_hc: u32,
     ) -> Result<()> {
         const OP: &str = "hc expand split";
-        let n_tokens = rows_of(
-            OP,
-            out_hc,
-            product(OP, &[u64::from(n_hc), u64::from(n_embd)])?,
-        )?;
+        let n_tokens = rows_of(OP, out_hc, product(OP, &[u64::from(n_hc), u64::from(n_embd)])?)?;
         launched(
             OP,
             generated::hc_expand_split(
@@ -357,11 +347,7 @@ impl Backend {
         n_hc: u32,
     ) -> Result<()> {
         const OP: &str = "hc expand add split";
-        let n_tokens = rows_of(
-            OP,
-            out_hc,
-            product(OP, &[u64::from(n_hc), u64::from(n_embd)])?,
-        )?;
+        let n_tokens = rows_of(OP, out_hc, product(OP, &[u64::from(n_hc), u64::from(n_embd)])?)?;
         launched(
             OP,
             generated::hc_expand_add_split(
@@ -393,10 +379,7 @@ impl Backend {
         n_tokens: u32,
     ) -> Result<()> {
         const OP: &str = "hc expand add split moesum";
-        ensure(
-            OP,
-            n_hc == 4 && n_embd != 0 && n_expert != 0 && n_tokens != 0,
-        )?;
+        ensure(OP, n_hc == 4 && n_embd != 0 && n_expert != 0 && n_tokens != 0)?;
         let launch = launched(
             OP,
             generated::hc_expand_add_split_moesum(

@@ -53,10 +53,7 @@ impl DsparkState {
 
     /// The feature slot of target layer `il`, if the support model samples it.
     fn slot(&self, il: u32) -> Option<u32> {
-        self.target_layer_ids
-            .iter()
-            .position(|&l| l == il)
-            .map(|s| s as u32)
+        self.target_layer_ids.iter().position(|&l| l == il).map(|s| s as u32)
     }
 
     fn complete_mask(&self) -> u32 {
@@ -71,9 +68,7 @@ impl DsparkState {
             return Ok(());
         };
         if n_rows == 0 || n_rows > self.capture_rows_cap {
-            return Err(Error {
-                op: "dspark capture",
-            });
+            return Err(Error { op: "dspark capture" });
         }
         let feature_width = self.feature_width();
         b.dspark_capture_features(
@@ -111,11 +106,8 @@ fn sw(t: &TensorInfo) -> Weight {
 }
 
 fn rows(t: &impl Input, row0: u32, n: u32, row_floats: u64) -> Result<TensorView<'_>> {
-    t.view(
-        u64::from(row0) * row_floats * F32,
-        u64::from(n) * row_floats * F32,
-    )
-    .ok_or(Error { op: "dspark view" })
+    t.view(u64::from(row0) * row_floats * F32, u64::from(n) * row_floats * F32)
+        .ok_or(Error { op: "dspark view" })
 }
 
 /// `ds4_dspark_visible_span`: the support ring rows a block at
@@ -153,12 +145,7 @@ pub(crate) struct StageAttn {
 
 impl Default for StageAttn {
     fn default() -> Self {
-        Self {
-            front_ready: false,
-            front_only: false,
-            project_qb: true,
-            project_q_a_kv: true,
-        }
+        Self { front_ready: false, front_only: false, project_qb: true, project_q_a_kv: true }
     }
 }
 
@@ -203,9 +190,7 @@ fn select_sampled(
     rows_per_item: u32,
 ) -> Result<()> {
     let b = t.b;
-    let refuse = Error {
-        op: "dspark select sampled",
-    };
+    let refuse = Error { op: "dspark select sampled" };
     let d = t.dspark.ok_or(refuse)?;
     let ds = coordinator.dspark.as_mut().ok_or(refuse)?;
     let (candidates, scratch) = match (&mut ds.candidates, &mut ds.candidate_scratch) {
@@ -229,11 +214,7 @@ fn select_sampled(
         }
         previous.push(request.target_next_token);
         let rows = request.max_draft_tokens.min(rows_per_item);
-        policies.push(ConfidencePolicy::new(
-            request.position,
-            request.concurrency,
-            rows,
-        ));
+        policies.push(ConfidencePolicy::new(request.position, request.concurrency, rows));
         request.tokens.clear();
         max_rows = max_rows.max(rows);
     }
@@ -242,16 +223,12 @@ fn select_sampled(
     let hidden_row = u64::from(N_EMBD) * F32;
     for row in 0..max_rows {
         let span_rows = (count as u64 - 1) * u64::from(rows_per_item) + 1;
-        let logits = spec
-            .logits
-            .view(u64::from(row) * vocab_row, span_rows * vocab_row)
-            .ok_or(refuse)?;
+        let logits =
+            spec.logits.view(u64::from(row) * vocab_row, span_rows * vocab_row).ok_or(refuse)?;
         // DS4 confidence reads hc_head(x) before the norm; the head's
         // weighted sum survives the tied projection in these rows.
-        let hidden = ws
-            .ffn_cur
-            .view(u64::from(row) * hidden_row, span_rows * hidden_row)
-            .ok_or(refuse)?;
+        let hidden =
+            ws.ffn_cur.view(u64::from(row) * hidden_row, span_rows * hidden_row).ok_or(refuse)?;
         b.dspark_candidates(
             candidates,
             scratch,
@@ -305,9 +282,7 @@ fn select_sampled(
 impl Graph {
     /// The sampled selection's buffers, allocated once.
     fn ensure_dspark_candidates(&mut self, b: &Backend) -> Result<()> {
-        let ds = self.dspark.as_mut().ok_or(Error {
-            op: "dspark candidates",
-        })?;
+        let ds = self.dspark.as_mut().ok_or(Error { op: "dspark candidates" })?;
         if ds.candidates.is_none() {
             ds.candidates = Some(b.alloc(8 * 68)?);
         }
@@ -332,9 +307,7 @@ impl Graph {
         let n_stages = dspark.stages.len() as u32;
         let block = dspark.block_size;
         if n_stages == 0 || n_stages > MAX_STAGES || block == 0 || block > MAX_BLOCK {
-            return Err(Error {
-                op: "dspark attach",
-            });
+            return Err(Error { op: "dspark attach" });
         }
         self.spec_prepare(b, weights, block + 1)?;
         let cache_cap = self.raw_cap;
@@ -387,9 +360,7 @@ impl Graph {
             return Ok(());
         }
         if rows_cap == 0 || rows_cap > prefill_cap {
-            return Err(Error {
-                op: "dspark resize capture",
-            });
+            return Err(Error { op: "dspark resize capture" });
         }
         if rows_cap == ds.capture_rows_cap {
             return Ok(());
@@ -538,16 +509,10 @@ impl Graph {
         n_rows: u32,
     ) -> Result<()> {
         let b = t.b;
-        let d = t.dspark.ok_or(Error {
-            op: "dspark inject",
-        })?;
-        let ds = self.dspark.as_mut().ok_or(Error {
-            op: "dspark inject",
-        })?;
+        let d = t.dspark.ok_or(Error { op: "dspark inject" })?;
+        let ds = self.dspark.as_mut().ok_or(Error { op: "dspark inject" })?;
         if n_rows == 0 || n_rows > ds.capture_rows_cap {
-            return Err(Error {
-                op: "dspark inject",
-            });
+            return Err(Error { op: "dspark inject" });
         }
         let first = &d.stages[0];
         let n = u64::from(n_rows);
@@ -617,9 +582,7 @@ impl Graph {
     ) -> Result<()> {
         let b = t.b;
         self.check_workspace(ws)?;
-        let result = b
-            .begin_commands()
-            .and_then(|()| self.dspark_inject_rows(t, ws, pos0, n_rows));
+        let result = b.begin_commands().and_then(|()| self.dspark_inject_rows(t, ws, pos0, n_rows));
         match result {
             Ok(()) => b.end_commands(),
             Err(error) => {
@@ -663,14 +626,7 @@ impl Graph {
             let mut attn_cur = rows_mut(&mut s.attn_cur, 0, n_rows, embd)?;
             let mut flat_hc = s.scratch.flat_hc()?;
             b.rms_norm_plain_rows(&mut flat_hc, &s.cur_hc, HC_DIM as u32, n_rows, RMS_EPS)?;
-            b.matmul_f16(
-                &mut hc_mix,
-                sw(&layer.hc_attn_fn),
-                HC_DIM,
-                MIX_HC,
-                &flat_hc,
-                n,
-            )?;
+            b.matmul_f16(&mut hc_mix, sw(&layer.hc_attn_fn), HC_DIM, MIX_HC, &flat_hc, n)?;
             b.hc_split_weighted_sum(
                 &mut attn_cur,
                 &mut hc_split,
@@ -693,14 +649,7 @@ impl Graph {
             )?;
         }
         if o.project_q_a_kv {
-            b.matmul_q8_0(
-                &mut s.qr,
-                sw(&layer.attn_q_a),
-                embd,
-                q_rank,
-                &s.attn_norm,
-                n,
-            )?;
+            b.matmul_q8_0(&mut s.qr, sw(&layer.attn_q_a), embd, q_rank, &s.attn_norm, n)?;
             b.rms_norm_weight_rows(
                 &mut s.qr_norm,
                 &s.qr,
@@ -774,14 +723,7 @@ impl Graph {
         )?;
         let mut after_attn_hc = rows_mut(&mut s.after_attn_hc, 0, n_rows, HC_DIM)?;
         let hc_split = rows(&s.hc_split, 0, n_rows, MIX_HC)?;
-        b.hc_expand_split(
-            &mut after_attn_hc,
-            &s.attn_out,
-            &s.cur_hc,
-            &hc_split,
-            N_EMBD,
-            N_HC,
-        )
+        b.hc_expand_split(&mut after_attn_hc, &s.attn_out, &s.cur_hc, &hc_split, N_EMBD, N_HC)
     }
 
     /// The FFN half of support stage `stage` over the first `n_rows` rows of
@@ -801,11 +743,7 @@ impl Graph {
         if layer.ffn_gate_tid2eid.is_some() {
             return Err(Error { op: "dspark stage" });
         }
-        let ffn = FfnLayer {
-            layer,
-            model: Model::Support,
-            hash: None,
-        };
+        let ffn = FfnLayer { layer, model: Model::Support, hash: None };
         self.encode_layer_ffn_batch(t, ws, ffn, pos0, n_rows, None)
     }
 
@@ -891,13 +829,9 @@ impl Graph {
         hidden_rows: &impl Input,
         n_rows: u32,
     ) -> Result<()> {
-        let spec = self.spec.as_mut().ok_or(Error {
-            op: "dspark logits",
-        })?;
+        let spec = self.spec.as_mut().ok_or(Error { op: "dspark logits" })?;
         if n_rows == 0 || n_rows > spec.rows_cap {
-            return Err(Error {
-                op: "dspark logits",
-            });
+            return Err(Error { op: "dspark logits" });
         }
         t.b.matmul_q8_0(
             &mut spec.logits,
@@ -919,25 +853,13 @@ impl Graph {
         n_rows: u32,
     ) -> Result<Vec<i32>> {
         let b = t.b;
-        let d = t.dspark.ok_or(Error {
-            op: "dspark select",
-        })?;
-        let logits_rows = &self
-            .spec
-            .as_ref()
-            .ok_or(Error { op: "dspark draft" })?
-            .logits;
-        let ds = self.dspark.as_mut().ok_or(Error {
-            op: "dspark select",
-        })?;
-        let last = d.stages.last().ok_or(Error {
-            op: "dspark select",
-        })?;
+        let d = t.dspark.ok_or(Error { op: "dspark select" })?;
+        let logits_rows = &self.spec.as_ref().ok_or(Error { op: "dspark draft" })?.logits;
+        let ds = self.dspark.as_mut().ok_or(Error { op: "dspark select" })?;
+        let last = d.stages.last().ok_or(Error { op: "dspark select" })?;
         let (w1, w2) = (sw(present(&last.markov_w1)?), sw(present(&last.markov_w2)?));
         if target_next_token < 0 || target_next_token as u32 >= N_VOCAB {
-            return Err(Error {
-                op: "dspark select",
-            });
+            return Err(Error { op: "dspark select" });
         }
         b.dspark_markov_chain(
             &mut ds.markov_index,
@@ -952,19 +874,10 @@ impl Graph {
         )?;
         let mut bytes = vec![0u8; n_rows as usize * 4];
         b.read(&ds.markov_index, 0, &mut bytes)?;
-        let tokens: Vec<i32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| i32::from_le_bytes(c))
-            .collect();
-        if tokens
-            .iter()
-            .any(|&token| token < 0 || token as u32 >= N_VOCAB)
-        {
-            return Err(Error {
-                op: "dspark select",
-            });
+        let tokens: Vec<i32> =
+            bytes.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect();
+        if tokens.iter().any(|&token| token < 0 || token as u32 >= N_VOCAB) {
+            return Err(Error { op: "dspark select" });
         }
         Ok(tokens)
     }
@@ -1035,11 +948,7 @@ impl Graph {
         let b = t.b;
         let d = t.dspark.ok_or(Error { op: "dspark draft" })?;
         let block = d.block_size;
-        let selected_rows = if max_tokens != 0 {
-            block.min(max_tokens)
-        } else {
-            block
-        };
+        let selected_rows = if max_tokens != 0 { block.min(max_tokens) } else { block };
         self.check_workspace(ws)?;
         // Narrow-batch routing for the support model without the verifier's
         // arithmetic candidates.
@@ -1306,13 +1215,7 @@ fn prepare_hidden_batch(
                         Some(own) => &mut own.hc[item_cur],
                         None => &mut ws.hc[item_cur],
                     };
-                    b.copy(
-                        item_hc,
-                        0,
-                        verify_cur_hc,
-                        block_offset,
-                        u64::from(block) * hc_row,
-                    )?;
+                    b.copy(item_hc, 0, verify_cur_hc, block_offset, u64::from(block) * hc_row)?;
                     let slots = match own.as_deref_mut() {
                         Some(own) => Slots::own(own, item_cur),
                         None => Slots::own(ws, item_cur),
@@ -1341,13 +1244,7 @@ fn prepare_hidden_batch(
             }
             let ws = &mut workspaces[coordinator_ws];
             let (_, verify_after_attn_hc) = verify_streams(&mut ws.dspark_verify)?;
-            b.copy(
-                &mut ws.after_attn_hc,
-                0,
-                verify_after_attn_hc,
-                0,
-                u64::from(total) * hc_row,
-            )?;
+            b.copy(&mut ws.after_attn_hc, 0, verify_after_attn_hc, 0, u64::from(total) * hc_row)?;
             let position = items[0].position;
             let coordinator = &mut *items[0].graph;
             coordinator.encode_dspark_stage_ffn(t, ws, stage, position, total)?;
@@ -1390,18 +1287,12 @@ fn select_block_batch(
     rows_per_item: u32,
 ) -> Result<()> {
     let b = t.b;
-    let d = t.dspark.ok_or(Error {
-        op: "dspark select",
-    })?;
+    let d = t.dspark.ok_or(Error { op: "dspark select" })?;
     let count = items.len();
     if rows_per_item == 0 || !matches!(count, 2 | 4 | 6 | 8) {
-        return Err(Error {
-            op: "dspark select",
-        });
+        return Err(Error { op: "dspark select" });
     }
-    let last = d.stages.last().ok_or(Error {
-        op: "dspark select",
-    })?;
+    let last = d.stages.last().ok_or(Error { op: "dspark select" })?;
     let (w1, w2) = (sw(present(&last.markov_w1)?), sw(present(&last.markov_w2)?));
     let mut previous = Vec::with_capacity(count);
     let mut limits = Vec::with_capacity(count);
@@ -1410,9 +1301,7 @@ fn select_block_batch(
             || item.target_next_token < 0
             || item.target_next_token as u32 >= N_VOCAB
         {
-            return Err(Error {
-                op: "dspark select",
-            });
+            return Err(Error { op: "dspark select" });
         }
         previous.push(item.target_next_token);
         limits.push(item.max_draft_tokens.min(rows_per_item));
@@ -1422,16 +1311,12 @@ fn select_block_batch(
     let mut tokens = vec![Vec::new(); count];
     let vocab_row = u64::from(N_VOCAB) * F32;
     let stride = u64::from(rows_per_item) * u64::from(N_VOCAB);
-    let ds = items[0].graph.dspark.as_mut().ok_or(Error {
-        op: "dspark select",
-    })?;
+    let ds = items[0].graph.dspark.as_mut().ok_or(Error { op: "dspark select" })?;
     for row in 0..rows_per_item {
         let span = ((count as u64 - 1) * u64::from(rows_per_item) + 1) * vocab_row;
         let view = logits_rows
             .view(u64::from(row) * vocab_row, span)
-            .ok_or(Error {
-                op: "dspark select",
-            })?;
+            .ok_or(Error { op: "dspark select" })?;
         b.dspark_markov_argmax_batch(
             &mut ds.markov_index,
             &mut ds.markov_key,
@@ -1454,9 +1339,7 @@ fn select_block_batch(
                 bytes[4 * index + 3],
             ]);
             if selected < 0 || selected as u32 >= N_VOCAB {
-                return Err(Error {
-                    op: "dspark select",
-                });
+                return Err(Error { op: "dspark select" });
             }
             if !active[index] || row >= limits[index] {
                 active[index] = false;
@@ -1490,18 +1373,11 @@ pub fn dspark_draft_head_batch(
     }
     let coordinator_ws = lent(workspaces, &items[0].graph.workspace)?;
     let block = items[0].graph.dspark_block_size();
-    let verify_rows_cap = workspaces[coordinator_ws]
-        .dspark_verify
-        .as_ref()
-        .map_or(0, |v| v.2);
+    let verify_rows_cap = workspaces[coordinator_ws].dspark_verify.as_ref().map_or(0, |v| v.2);
     if block == 0 {
         return Err(Error { op: "dspark batch" });
     }
-    let requested = items
-        .iter()
-        .map(|i| block.min(i.max_draft_tokens))
-        .max()
-        .unwrap_or(0);
+    let requested = items.iter().map(|i| block.min(i.max_draft_tokens)).max().unwrap_or(0);
     let total = count as u32 * requested;
     if requested == 0
         || total > items[0].graph.prefill_cap
@@ -1521,15 +1397,10 @@ pub fn dspark_draft_head_batch(
     let result = (|| {
         prepare_hidden_batch(t, workspaces, items, requested)?;
         let ws = &mut workspaces[coordinator_ws];
-        let hidden = &ws
-            .dspark_verify
-            .as_ref()
-            .ok_or(Error { op: "dspark batch" })?
-            .1;
+        let hidden = &ws.dspark_verify.as_ref().ok_or(Error { op: "dspark batch" })?.1;
         let coordinator = &mut *items[0].graph;
-        let logits = b
-            .begin_commands()
-            .and_then(|()| coordinator.encode_dspark_logits(t, hidden, total));
+        let logits =
+            b.begin_commands().and_then(|()| coordinator.encode_dspark_logits(t, hidden, total));
         match logits {
             Ok(()) => b.end_commands()?,
             Err(error) => {
@@ -1539,9 +1410,7 @@ pub fn dspark_draft_head_batch(
         }
         if items.iter().any(|item| proposes(&item.sampler)) {
             items[0].graph.ensure_dspark_candidates(b)?;
-            let (head, tail) = items
-                .split_first_mut()
-                .ok_or(Error { op: "dspark batch" })?;
+            let (head, tail) = items.split_first_mut().ok_or(Error { op: "dspark batch" })?;
             let coordinator: &mut Graph = &mut *head.graph;
             let mut requests = vec![SampledRequest {
                 target_next_token: head.target_next_token,
@@ -1566,11 +1435,7 @@ pub fn dspark_draft_head_batch(
             }
             return Ok(());
         }
-        let spec = items[0]
-            .graph
-            .spec
-            .take()
-            .ok_or(Error { op: "dspark batch" })?;
+        let spec = items[0].graph.spec.take().ok_or(Error { op: "dspark batch" })?;
         let selected = select_block_batch(t, ws, items, &spec.logits, requested);
         items[0].graph.spec = Some(spec);
         selected
@@ -1600,20 +1465,8 @@ mod tests {
             }
         }
         assert_eq!(visible_span(10, 0, cap), (0, 0), "an empty block");
-        assert_eq!(
-            visible_span(10, cap + 1, cap),
-            (0, 0),
-            "a block beyond the ring"
-        );
-        assert_eq!(
-            visible_span(u32::MAX, 1, cap),
-            (0, 0),
-            "a position overflow"
-        );
-        assert_eq!(
-            visible_span(200, 4300, cap),
-            (0, 0),
-            "a window beyond the ring"
-        );
+        assert_eq!(visible_span(10, cap + 1, cap), (0, 0), "a block beyond the ring");
+        assert_eq!(visible_span(u32::MAX, 1, cap), (0, 0), "a position overflow");
+        assert_eq!(visible_span(200, 4300, cap), (0, 0), "a window beyond the ring");
     }
 }

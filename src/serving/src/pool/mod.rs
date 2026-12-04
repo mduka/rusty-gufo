@@ -100,11 +100,7 @@ pub struct TextRunnerRamCacheOptions {
 
 impl Default for TextRunnerRamCacheOptions {
     fn default() -> Self {
-        Self {
-            capacity_bytes: 0,
-            enabled: true,
-            reserve_bytes: None,
-        }
+        Self { capacity_bytes: 0, enabled: true, reserve_bytes: None }
     }
 }
 
@@ -133,9 +129,7 @@ pub fn parse_ram_cache_option(
                 ..TextRunnerRamCacheOptions::default()
             })
         }
-        _ => Err(format!(
-            "--cache-ram-bytes must be off or a byte count (0 = auto), not '{text}'"
-        )),
+        _ => Err(format!("--cache-ram-bytes must be off or a byte count (0 = auto), not '{text}'")),
     }
 }
 
@@ -221,9 +215,7 @@ impl SharedStateCap {
         };
         let ledger = StateLedger::process();
         if ledger.promise_cap() != 0 {
-            return Err(Error::logic(
-                "only one text model may share session state per process",
-            ));
+            return Err(Error::logic("only one text model may share session state per process"));
         }
         ledger.set_promise_cap(fit.cap_bytes);
         logging::info(
@@ -247,10 +239,7 @@ impl Drop for SharedStateCap {
 }
 
 fn per_state_reservation_bytes(resources: &TextRunnerResourceClaim) -> Result<Option<usize>> {
-    match (
-        resources.per_request_state_bytes,
-        resources.temporary_scratch_bytes,
-    ) {
+    match (resources.per_request_state_bytes, resources.temporary_scratch_bytes) {
         (Some(state), Some(scratch)) => state
             .checked_add(scratch)
             .map(Some)
@@ -341,12 +330,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         state_count: usize,
         disk_cache: Option<TextRunnerDiskCacheOptions>,
     ) -> Result<Self> {
-        Self::with_ram_cache(
-            runner,
-            state_count,
-            disk_cache,
-            TextRunnerRamCacheOptions::default(),
-        )
+        Self::with_ram_cache(runner, state_count, disk_cache, TextRunnerRamCacheOptions::default())
     }
 
     pub fn with_ram_cache(
@@ -361,20 +345,13 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             state_count,
             validated.descriptor.max_context,
         )?;
-        let cache = Self::component_cache(
-            &validated.runner,
-            state_count,
-            disk_cache.as_ref(),
-            ram_cache,
-        )?;
+        let cache =
+            Self::component_cache(&validated.runner, state_count, disk_cache.as_ref(), ram_cache)?;
         let disk = disk_cache.as_ref();
         Ok(Self {
             validated,
             cache,
-            admission: AdmissionGate {
-                held: Mutex::new(false),
-                released: Condvar::new(),
-            },
+            admission: AdmissionGate { held: Mutex::new(false), released: Condvar::new() },
             shared_prefix_min_tokens: disk.map_or(0, |d| d.shared_prefix_min_tokens),
             shared_prefix_max_boundaries: disk.map_or(0, |d| d.shared_prefix_max_boundaries),
             host_sampler: Mutex::new(None),
@@ -407,11 +384,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
 
     /// The host sample, `live` when no test sampler is set.
     fn host_sample(&self, live: fn() -> HostMemorySample) -> HostMemorySample {
-        let sampler = self
-            .host_sampler
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let sampler = self.host_sampler.lock().unwrap_or_else(|e| e.into_inner()).clone();
         sampler.map_or_else(live, |sample| sample())
     }
 
@@ -423,8 +396,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     /// ([`ComponentTextCache::relieve_host_pressure`]).
     pub fn idle(&self) {
         self.validated.runner.idle();
-        self.cache
-            .relieve_host_pressure(&self.host_sample(sample_host_memory));
+        self.cache.relieve_host_pressure(&self.host_sample(sample_host_memory));
     }
 
     /// The host's shortfall below its reserve when it is too short to admit
@@ -434,9 +406,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     pub fn admission_shortfall(&self) -> Option<u64> {
         // Per request: `/proc/meminfo` alone, as the shortfall ignores
         // cgroup limits.
-        let shortfall = self
-            .host_sample(sample_host_meminfo)
-            .reserve_shortfall_bytes();
+        let shortfall = self.host_sample(sample_host_meminfo).reserve_shortfall_bytes();
         (shortfall > Self::ADMISSION_SHORTFALL_BYTES).then_some(shortfall)
     }
 
@@ -530,10 +500,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         let bytes = self.cache.state_bytes_for(tokens);
         let reservation = StateReservation::new(bytes);
         if reservation.ok() {
-            return Some(StateTicket {
-                tokens,
-                reservation,
-            });
+            return Some(StateTicket { tokens, reservation });
         }
         drop(reservation);
         // Waiters retry on every scheduler turn: skip the prefix lookup
@@ -552,10 +519,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             return None;
         }
         let reservation = StateReservation::new(bytes);
-        reservation.ok().then_some(StateTicket {
-            tokens,
-            reservation,
-        })
+        reservation.ok().then_some(StateTicket { tokens, reservation })
     }
 
     /// Charged state bytes [`ComponentTextCache::reclaim_state`] could free.
@@ -574,9 +538,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         if account.claim(tokens, None) {
             return true;
         }
-        let needed = account
-            .bytes_for(tokens)
-            .saturating_sub(account.charged_bytes());
+        let needed = account.bytes_for(tokens).saturating_sub(account.charged_bytes());
         if StateLedger::process()
             .chargeable_bytes()
             .saturating_add(self.cache.reclaimable_state_bytes())
@@ -584,11 +546,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         {
             return false;
         }
-        self.cache.reclaim_state(
-            needed,
-            request.prompt(),
-            request.prompt_context(),
-            Duration::ZERO,
-        ) && account.claim(tokens, None)
+        self.cache.reclaim_state(needed, request.prompt(), request.prompt_context(), Duration::ZERO)
+            && account.claim(tokens, None)
     }
 }

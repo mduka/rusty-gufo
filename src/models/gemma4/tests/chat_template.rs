@@ -35,11 +35,7 @@ fn with_jinja_thought_newlines(mut text: String, messages: &[ChatMessage]) -> St
 }
 
 fn image(offset: usize) -> ImagePart {
-    ImagePart {
-        offset,
-        bytes: Arc::new(Vec::new()),
-        detail: ImageDetail::Auto,
-    }
+    ImagePart { offset, bytes: Arc::new(Vec::new()), detail: ImageDetail::Auto }
 }
 
 fn call(id: &str, name: &str, arguments: &[(&str, &str, bool)]) -> ToolCall {
@@ -58,19 +54,13 @@ fn call(id: &str, name: &str, arguments: &[(&str, &str, bool)]) -> ToolCall {
 }
 
 fn tool(name: &str, definition: &str) -> ChatTool {
-    ChatTool {
-        name: name.into(),
-        definition_json: definition.into(),
-        ..ChatTool::default()
-    }
+    ChatTool { name: name.into(), definition_json: definition.into(), ..ChatTool::default() }
 }
 
 #[test]
 fn goldens() {
     let goldens = common::read_json("chat_template_hf_goldens.json");
-    let gemma = goldens
-        .find("gemma4")
-        .expect("goldens lack a gemma4 section");
+    let gemma = goldens.find("gemma4").expect("goldens lack a gemma4 section");
     assert_eq!(
         gemma.member_str("template_sha256", ""),
         UNSLOTH_TEMPLATE_SHA256,
@@ -92,9 +82,7 @@ fn goldens() {
                 c.name
             );
         }
-        let golden = expected
-            .find(&c.name)
-            .unwrap_or_else(|| panic!("{}: no golden", c.name));
+        let golden = expected.find(&c.name).unwrap_or_else(|| panic!("{}: no golden", c.name));
         let text = with_jinja_thought_newlines(rendered.text.clone(), &c.messages);
         assert_eq!(
             sha256_hex(text.as_bytes()),
@@ -105,10 +93,7 @@ fn goldens() {
         );
 
         // The generation prompt is a pure suffix of the stable conversation.
-        let without = ChatOptions {
-            add_generation_prompt: false,
-            ..c.options
-        };
+        let without = ChatOptions { add_generation_prompt: false, ..c.options };
         let prefix = render(&c.messages, &c.tools, &without, Some(&mut images)).unwrap();
         assert_eq!(
             prefix.text,
@@ -122,25 +107,13 @@ fn goldens() {
 #[test]
 fn options() {
     let mut reasoning = ReasoningOptions::default();
-    assert!(
-        !resolve_chat_options(&reasoning).enable_thinking,
-        "thinking is off by default"
-    );
+    assert!(!resolve_chat_options(&reasoning).enable_thinking, "thinking is off by default");
     reasoning.effort = Some(ReasoningEffort::High);
-    assert!(
-        resolve_chat_options(&reasoning).enable_thinking,
-        "an effort level enables thinking"
-    );
+    assert!(resolve_chat_options(&reasoning).enable_thinking, "an effort level enables thinking");
     reasoning.effort = Some(ReasoningEffort::Minimal);
-    assert!(
-        !resolve_chat_options(&reasoning).enable_thinking,
-        "minimal effort keeps thinking off"
-    );
+    assert!(!resolve_chat_options(&reasoning).enable_thinking, "minimal effort keeps thinking off");
     reasoning.enabled = Some(true);
-    assert!(
-        resolve_chat_options(&reasoning).enable_thinking,
-        "explicit enable wins"
-    );
+    assert!(resolve_chat_options(&reasoning).enable_thinking, "explicit enable wins");
 }
 
 #[test]
@@ -167,20 +140,11 @@ fn rejections() {
         render(&[assistant], &[], &defaults, Some(&mut offsets)).is_err(),
         "assistant image accepted"
     );
-    assert!(
-        render(&[], &[tool("", "[1]")], &defaults, None).is_err(),
-        "non-object tool accepted"
-    );
-    assert!(
-        render(&[], &[tool("a{b", "")], &defaults, None).is_err(),
-        "braced tool name accepted"
-    );
+    assert!(render(&[], &[tool("", "[1]")], &defaults, None).is_err(), "non-object tool accepted");
+    assert!(render(&[], &[tool("a{b", "")], &defaults, None).is_err(), "braced tool name accepted");
     let mut braced_call = ChatMessage::new(ChatRole::Assistant, "");
     braced_call.tool_calls.push(call("c", "x{y", &[]));
-    assert!(
-        render(&[braced_call], &[], &defaults, None).is_err(),
-        "braced replayed call accepted"
-    );
+    assert!(render(&[braced_call], &[], &defaults, None).is_err(), "braced replayed call accepted");
     let dotted = tool(
         "github.create_issue",
         r#"{"type":"function","function":{"name":"github.create_issue"}}"#,
@@ -219,20 +183,11 @@ fn shown_constants() {
 fn replayed_thought() {
     let mut assistant = ChatMessage::new(ChatRole::Assistant, "");
     assistant.thought = "Read the file first.".into();
-    assistant
-        .tool_calls
-        .push(call("c", "read", &[("path", "a.py", true)]));
+    assistant.tool_calls.push(call("c", "read", &[("path", "a.py", true)]));
     let mut result = ChatMessage::new(ChatRole::Tool, "x = 1");
     result.tool_call_id = "c".into();
-    let messages = [
-        ChatMessage::new(ChatRole::User, "Read a.py."),
-        assistant,
-        result,
-    ];
-    let options = ChatOptions {
-        enable_thinking: true,
-        ..ChatOptions::default()
-    };
+    let messages = [ChatMessage::new(ChatRole::User, "Read a.py."), assistant, result];
+    let options = ChatOptions { enable_thinking: true, ..ChatOptions::default() };
     let rendered = render(&messages, &[], &options, None).unwrap();
     assert!(
         rendered
@@ -257,9 +212,7 @@ fn framing_suffix() {
     )
     .unwrap();
     assert!(
-        rendered
-            .text
-            .contains("<|turn>system\nBe brief.\n\nAnswer in JSON.<turn|>"),
+        rendered.text.contains("<|turn>system\nBe brief.\n\nAnswer in JSON.<turn|>"),
         "framing follows system text: {}",
         rendered.text
     );
@@ -273,9 +226,7 @@ fn framing_suffix() {
     )
     .unwrap();
     assert!(
-        rendered
-            .text
-            .contains("<|turn>system\nAnswer in JSON.<turn|>"),
+        rendered.text.contains("<|turn>system\nAnswer in JSON.<turn|>"),
         "framing renders in a created system turn: {}",
         rendered.text
     );
@@ -283,9 +234,7 @@ fn framing_suffix() {
 
 fn tool_history() -> (ChatMessage, ChatMessage) {
     let mut assistant = ChatMessage::new(ChatRole::Assistant, "");
-    assistant
-        .tool_calls
-        .push(call("c", "read", &[("path", "a.py", true)]));
+    assistant.tool_calls.push(call("c", "read", &[("path", "a.py", true)]));
     let mut result = ChatMessage::new(ChatRole::Tool, "x = 1");
     result.tool_call_id = "c".into();
     (assistant, result)
@@ -296,20 +245,13 @@ fn tool_history() -> (ChatMessage, ChatMessage) {
 #[test]
 fn closed_thought_after_tool() {
     let (assistant, result) = tool_history();
-    let history = [
-        ChatMessage::new(ChatRole::User, "Start the task."),
-        assistant,
-        result,
-    ];
+    let history = [ChatMessage::new(ChatRole::User, "Start the task."), assistant, result];
     let suffix = |options: &ChatOptions| {
         let rendered = render(&history, &[], options, None).unwrap();
         rendered.text[rendered.generation_prompt_offset..].to_owned()
     };
     let mut reasoning = ReasoningOptions::default();
-    assert!(
-        suffix(&ChatOptions::default()).is_empty(),
-        "the official template adds nothing"
-    );
+    assert!(suffix(&ChatOptions::default()).is_empty(), "the official template adds nothing");
     assert_eq!(
         suffix(&resolve_chat_options(&reasoning)),
         "<|channel>thought\n<channel|>",
@@ -363,10 +305,7 @@ fn replaced_final_user_turn() {
         prefixes(&second_text, &first_text, first_stable),
         "boundary prefixes a request that replaces the final user turn"
     );
-    assert!(
-        second_stable > first_stable,
-        "boundary advances with the history"
-    );
+    assert!(second_stable > first_stable, "boundary advances with the history");
 
     // A client that keeps the user turn still finds the boundary as a
     // prefix; a user turn after an assistant reply is ordinary chat.
@@ -414,18 +353,12 @@ fn replayed_numbers() {
     assistant.tool_calls.push(call(
         "c",
         "tag",
-        &[
-            ("id", "9007199254740993", false),
-            ("weight", "1.0", false),
-            ("zero", "-0", false),
-        ],
+        &[("id", "9007199254740993", false), ("weight", "1.0", false), ("zero", "-0", false)],
     ));
     let history = [ChatMessage::new(ChatRole::User, "Tag."), assistant];
     let rendered = render(&history, &[], &ChatOptions::default(), None).unwrap();
     assert!(
-        rendered
-            .text
-            .contains("call:tag{id:9007199254740993,weight:1.0,zero:0}"),
+        rendered.text.contains("call:tag{id:9007199254740993,weight:1.0,zero:0}"),
         "replayed numbers: {}",
         rendered.text
     );

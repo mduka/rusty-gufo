@@ -62,11 +62,8 @@ const WAV_LIMITS: AudioLimits = AudioLimits {
 /// Ogg Vorbis, and 8-bit, float64, A-law, mu-law and ADPCM WAV. ASR only
 /// needs mono, so the channels are mixed down while decoding instead of
 /// being held until resampling.
-const ENCODED_LIMITS: AudioLimits = AudioLimits {
-    formats: Formats::All,
-    downmix_mono: true,
-    ..WAV_LIMITS
-};
+const ENCODED_LIMITS: AudioLimits =
+    AudioLimits { formats: Formats::All, downmix_mono: true, ..WAV_LIMITS };
 
 /// The message of a rejected upload (`AudioMessage`). Gufo also names Ogg
 /// Opus, which this build refuses (no libopus).
@@ -115,11 +112,7 @@ fn reflect(mut index: i64, length: i64) -> i64 {
         return 0;
     }
     while index < 0 || index >= length {
-        index = if index < 0 {
-            -index
-        } else {
-            2 * length - index - 2
-        };
+        index = if index < 0 { -index } else { 2 * length - index - 2 };
     }
     index
 }
@@ -180,11 +173,7 @@ pub fn resample_mono_16k(audio: &AudioBuffer) -> Result<Vec<f32>, String> {
                     continue;
                 }
                 let angle = PI * cutoff * distance;
-                let sinc = if angle == 0.0 {
-                    1.0
-                } else {
-                    angle.sin() / angle
-                };
+                let sinc = if angle == 0.0 { 1.0 } else { angle.sin() / angle };
                 let window = 0.5 + 0.5 * (PI * window_position).cos();
                 let weight = cutoff * sinc * window;
                 taps.offsets.push(tap);
@@ -296,11 +285,7 @@ fn tables() -> &'static Tables {
     static TABLES: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
     TABLES.get_or_init(|| {
         let (real, imaginary) = dft_table();
-        Tables {
-            real,
-            imaginary,
-            filters: mel_filterbank(),
-        }
+        Tables { real, imaginary, filters: mel_filterbank() }
     })
 }
 
@@ -378,9 +363,7 @@ pub fn log_mel_features(waveform: &[f32]) -> Result<LogMelFeatures, String> {
     {
         let mut rows: Vec<(&mut [f32], &mut f32)> =
             values.chunks_mut(frames).zip(maxima.iter_mut()).collect();
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(MEL_BINS);
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MEL_BINS);
         let span = MEL_BINS.div_ceil(workers);
         let filters = &tables.filters;
         let power = &power_by_frame;
@@ -451,10 +434,7 @@ pub fn audio_samples_for_token_budget(tokens: usize) -> usize {
 /// chunks partition the samples exactly, without gaps or overlap.
 pub fn split_audio(waveform: &[f32], maximum_samples: usize) -> Result<Vec<AudioChunk>, String> {
     if !waveform.is_empty() && waveform.len() <= maximum_samples {
-        return Ok(vec![AudioChunk {
-            offset: 0,
-            samples: waveform.len(),
-        }]);
+        return Ok(vec![AudioChunk { offset: 0, samples: waveform.len() }]);
     }
     if waveform.is_empty() || maximum_samples < SAMPLE_RATE as usize / 2 {
         return Err("Qwen3-ASR audio chunk capacity is too small".into());
@@ -485,16 +465,10 @@ pub fn split_audio(waveform: &[f32], maximum_samples: usize) -> Result<Vec<Audio
                 boundary = i;
             }
         }
-        chunks.push(AudioChunk {
-            offset,
-            samples: boundary - offset,
-        });
+        chunks.push(AudioChunk { offset, samples: boundary - offset });
         offset = boundary;
     }
-    chunks.push(AudioChunk {
-        offset,
-        samples: waveform.len() - offset,
-    });
+    chunks.push(AudioChunk { offset, samples: waveform.len() - offset });
     Ok(chunks)
 }
 
@@ -543,17 +517,10 @@ mod tests {
 
     #[test]
     fn sixteen_kilohertz_mono_is_copied_exactly() {
-        let audio = AudioBuffer {
-            sample_rate: 16_000,
-            channels: 2,
-            samples: vec![0.25, 0.75, -1.0, 0.5],
-        };
+        let audio =
+            AudioBuffer { sample_rate: 16_000, channels: 2, samples: vec![0.25, 0.75, -1.0, 0.5] };
         assert_eq!(resample_mono_16k(&audio).unwrap(), [0.5, -0.25]);
-        let tripled = AudioBuffer {
-            sample_rate: 48_000,
-            channels: 1,
-            samples: vec![0.1; 4800],
-        };
+        let tripled = AudioBuffer { sample_rate: 48_000, channels: 1, samples: vec![0.1; 4800] };
         let output = resample_mono_16k(&tripled).unwrap();
         assert_eq!(output.len(), 1600);
         assert!(output.iter().all(|v| (v - 0.1).abs() < 1e-6));

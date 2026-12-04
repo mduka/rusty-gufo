@@ -53,9 +53,7 @@ impl CaptureScope {
 
 impl std::fmt::Debug for CaptureScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("CaptureScope")
-            .field(&self.0.is_some())
-            .finish()
+        f.debug_tuple("CaptureScope").field(&self.0.is_some()).finish()
     }
 }
 
@@ -259,9 +257,7 @@ pub trait Adapter: Send + Sync + 'static {
         stream: &mut dyn Stream,
     ) -> Result<Completion> {
         if offset != 0 {
-            return Err(Error::InvalidArgument(
-                "private capture requires piece support",
-            ));
+            return Err(Error::InvalidArgument("private capture requires piece support"));
         }
         self.capture_private(slot, id, destination, stream)
     }
@@ -275,9 +271,7 @@ pub trait Adapter: Send + Sync + 'static {
         stream: &mut dyn Stream,
     ) -> Result<Completion> {
         if offset != 0 {
-            return Err(Error::InvalidArgument(
-                "private restore requires piece support",
-            ));
+            return Err(Error::InvalidArgument("private restore requires piece support"));
         }
         self.load_private(slot, id, source, stream)
     }

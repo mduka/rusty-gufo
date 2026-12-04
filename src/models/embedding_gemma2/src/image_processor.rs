@@ -74,11 +74,7 @@ fn filters(input: i32, output: i32) -> Vec<Filter> {
             *value /= sum;
             maximum = maximum.max(*value);
         }
-        filters.push(Filter {
-            begin: begin as usize,
-            precision: 0,
-            weights: Vec::new(),
-        });
+        filters.push(Filter { begin: begin as usize, precision: 0, weights: Vec::new() });
         normalized.push(weights);
     }
     let mut precision = 0u32;
@@ -91,13 +87,7 @@ fn filters(input: i32, output: i32) -> Vec<Filter> {
         filter.precision = precision;
         for value in weights {
             let value = value * f64::from(1i32 << precision);
-            filter.weights.push(
-                (if value < 0.0 {
-                    value - 0.5
-                } else {
-                    value + 0.5
-                }) as i32,
-            );
+            filter.weights.push((if value < 0.0 { value - 0.5 } else { value + 0.5 }) as i32);
         }
     }
     filters
@@ -117,10 +107,8 @@ fn resize(image: &Image, width: i32, height: i32) -> Vec<u8> {
     let (in_row, out_row) = (source_width as usize * 3, width as usize * 3);
     let mut intermediate = vec![0u8; image.height as usize * out_row];
     let mut output = vec![0u8; height as usize * out_row];
-    for (source, target) in image
-        .pixels
-        .chunks_exact(in_row)
-        .zip(intermediate.chunks_exact_mut(out_row))
+    for (source, target) in
+        image.pixels.chunks_exact(in_row).zip(intermediate.chunks_exact_mut(out_row))
     {
         for (filter, out) in horizontal.iter().zip(target.as_chunks_mut::<3>().0) {
             let taps = &source[filter.begin * 3..(filter.begin + filter.weights.len()) * 3];
@@ -237,9 +225,5 @@ pub fn process_image(image: &Image, max_soft_tokens: u32) -> Result<ImagePatches
             }
         }
     }
-    Ok(ImagePatches {
-        rows: (height / 16) as u32,
-        columns: (width / 16) as u32,
-        pixels,
-    })
+    Ok(ImagePatches { rows: (height / 16) as u32, columns: (width / 16) as u32, pixels })
 }

@@ -44,23 +44,12 @@ fn error(status: u16, message: &str, code: &str) -> HttpResponse {
         "error",
         Value::object()
             .with("message", message)
-            .with(
-                "type",
-                if status < 500 {
-                    "invalid_request_error"
-                } else {
-                    "server_error"
-                },
-            )
+            .with("type", if status < 500 { "invalid_request_error" } else { "server_error" })
             .with("code", code)
             .with("param", Value::Null),
     );
-    HttpResponse::new(
-        status,
-        reason_phrase(status),
-        root.dump().unwrap_or_default(),
-    )
-    .with_header("Content-Type", "application/json")
+    HttpResponse::new(status, reason_phrase(status), root.dump().unwrap_or_default())
+        .with_header("Content-Type", "application/json")
 }
 
 fn bad_request(message: &str, code: &str) -> HttpResponse {
@@ -82,9 +71,7 @@ fn format_f32(value: f32) -> String {
     }
     let sign = if value < 0.0 { "-" } else { "" };
     let scientific = format!("{:e}", value.abs());
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .unwrap_or((scientific.as_str(), "0"));
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific.as_str(), "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
     let digits = digits.trim_end_matches('0');
@@ -135,21 +122,13 @@ fn append_floats(out: &mut String, values: &[f32]) {
 /// Matryoshka truncation keeps the leading components and renormalises
 /// them; `None` when the prefix has no usable norm.
 fn truncate_and_normalize(full: &[f32], dimensions: usize) -> Option<Vec<f32>> {
-    let sum: f64 = full[..dimensions]
-        .iter()
-        .map(|&v| f64::from(v) * f64::from(v))
-        .sum();
+    let sum: f64 = full[..dimensions].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
     // A NaN sum is not finite either.
     if sum <= 0.0 || !sum.is_finite() {
         return None;
     }
     let scale = 1.0 / sum.sqrt();
-    Some(
-        full[..dimensions]
-            .iter()
-            .map(|&v| (f64::from(v) * scale) as f32)
-            .collect(),
-    )
+    Some(full[..dimensions].iter().map(|&v| (f64::from(v) * scale) as f32).collect())
 }
 
 /// Whether a base64 `multimodal_data` file looks like audio, as llama.cpp's
@@ -206,24 +185,13 @@ fn parse_item(
 ) -> std::result::Result<EmbeddingInput, Box<HttpResponse>> {
     let mut parsed = EmbeddingInput::default();
     let invalid = |message: &str| refuse(message, "invalid_parameter_type");
-    let too_many_images = || {
-        refuse(
-            "embedding requests accept at most 32 images",
-            "too_many_images",
-        )
-    };
-    let too_many_audio = || {
-        refuse(
-            "embedding requests accept at most 32 audio clips",
-            "too_many_audio",
-        )
-    };
+    let too_many_images =
+        || refuse("embedding requests accept at most 32 images", "too_many_images");
+    let too_many_audio =
+        || refuse("embedding requests accept at most 32 audio clips", "too_many_audio");
     if let Value::String(text) = item {
         if text.is_empty() {
-            return Err(refuse(
-                "'input' must not contain empty strings",
-                "empty_input",
-            ));
+            return Err(refuse("'input' must not contain empty strings", "empty_input"));
         }
         parsed.content.push(EmbeddingPart::text(text.clone()));
     } else if native && item.is_object() && item.contains("prompt_string") {
@@ -397,10 +365,7 @@ fn parse_item(
             }
         }
         if parsed.content.iter().all(|part| part.value.is_empty()) {
-            return Err(refuse(
-                "'content' must contain text or an image",
-                "empty_input",
-            ));
+            return Err(refuse("'content' must contain text or an image", "empty_input"));
         }
     } else if matches!(item, Value::Number(..) | Value::Array(_)) {
         return Err(refuse(
@@ -435,11 +400,7 @@ fn embed(request: &HttpRequest, service: &EmbeddingService, mut native: bool) ->
             return bad_request("'model' must be a string", "invalid_parameter_type");
         }
         if !service.serves_model(model.str()) {
-            return error(
-                404,
-                "requested embedding model is not loaded",
-                "model_not_found",
-            );
+            return error(404, "requested embedding model is not loaded", "model_not_found");
         }
     }
 
@@ -676,22 +637,14 @@ fn embed(request: &HttpRequest, service: &EmbeddingService, mut native: bool) ->
         }
         EmbeddingStatus::InvalidInput => {
             return bad_request(
-                if message.is_empty() {
-                    "invalid embedding input"
-                } else {
-                    &message
-                },
+                if message.is_empty() { "invalid embedding input" } else { &message },
                 "invalid_image_input",
             );
         }
         EmbeddingStatus::Failed => {
             return error(
                 500,
-                if message.is_empty() {
-                    "embedding failed"
-                } else {
-                    &message
-                },
+                if message.is_empty() { "embedding failed" } else { &message },
                 "embedding_failed",
             );
         }
@@ -704,35 +657,19 @@ fn embed(request: &HttpRequest, service: &EmbeddingService, mut native: bool) ->
     }
 
     if batch.embeddings.len() != inputs.len() || batch.token_counts.len() != inputs.len() {
-        return error(
-            500,
-            "embedding runtime returned an inconsistent batch",
-            "embedding_failed",
-        );
+        return error(500, "embedding runtime returned an inconsistent batch", "embedding_failed");
     }
     let prompt_tokens: usize = batch.token_counts.iter().sum();
 
     // llama.cpp's native form is a bare array whose items nest the pooled
     // vector in a one-element list, without model or usage.
-    let mut body = String::from(if native {
-        "["
-    } else {
-        r#"{"object":"list","data":["#
-    });
+    let mut body = String::from(if native { "[" } else { r#"{"object":"list","data":["# });
     for (index, full) in batch.embeddings.iter().enumerate() {
         if full.is_empty() {
-            return error(
-                500,
-                "embedding runtime returned an empty embedding",
-                "embedding_failed",
-            );
+            return error(500, "embedding runtime returned an empty embedding", "embedding_failed");
         }
         if full.iter().any(|value| !value.is_finite()) {
-            return error(
-                500,
-                "embedding runtime returned a non-finite value",
-                "embedding_failed",
-            );
+            return error(500, "embedding runtime returned a non-finite value", "embedding_failed");
         }
         let truncated;
         let mut values: &[f32] = full;
@@ -758,9 +695,7 @@ fn embed(request: &HttpRequest, service: &EmbeddingService, mut native: bool) ->
             body.push_str("]}");
             continue;
         }
-        body.push_str(&format!(
-            r#"{{"object":"embedding","index":{index},"embedding":"#
-        ));
+        body.push_str(&format!(r#"{{"object":"embedding","index":{index},"embedding":"#));
         if base64 {
             body.push('"');
             body.push_str(&encode_base64_floats(values));
@@ -787,11 +722,7 @@ fn embed(request: &HttpRequest, service: &EmbeddingService, mut native: bool) ->
         "model={} inputs={} prompt_tokens={prompt_tokens} dimensions={} encoding_format={}{}",
         service.model_id(),
         inputs.len(),
-        if dimensions != 0 {
-            dimensions
-        } else {
-            batch.embeddings[0].len()
-        },
+        if dimensions != 0 { dimensions } else { batch.embeddings[0].len() },
         if base64 { "base64" } else { "float" },
         if native { " shape=llama.cpp" } else { "" }
     );
@@ -799,10 +730,7 @@ fn embed(request: &HttpRequest, service: &EmbeddingService, mut native: bool) ->
 }
 
 pub fn is_embeddings_api_path(path: &str) -> bool {
-    matches!(
-        path,
-        EMBEDDINGS_PATH | NATIVE_EMBEDDINGS_PATH | LEGACY_EMBEDDING_PATH
-    )
+    matches!(path, EMBEDDINGS_PATH | NATIVE_EMBEDDINGS_PATH | LEGACY_EMBEDDING_PATH)
 }
 
 /// `POST /v1/embeddings`, and llama.cpp's `POST /embeddings` and

@@ -89,18 +89,14 @@ fn byte_to_gpt2(byte: u8) -> String {
     } else {
         256 + (0..b).filter(|&earlier| !printable(earlier)).count() as u32
     };
-    char::from_u32(code_point)
-        .map(String::from)
-        .unwrap_or_default()
+    char::from_u32(code_point).map(String::from).unwrap_or_default()
 }
 
 /// The inverse map: GPT-2 code point → byte.
 fn gpt2_to_byte() -> &'static HashMap<u32, u8> {
     static MAP: std::sync::OnceLock<HashMap<u32, u8>> = std::sync::OnceLock::new();
     MAP.get_or_init(|| {
-        (0..=255u8)
-            .filter_map(|b| Some((u32::from(byte_to_gpt2(b).chars().next()?), b)))
-            .collect()
+        (0..=255u8).filter_map(|b| Some((u32::from(byte_to_gpt2(b).chars().next()?), b))).collect()
     })
 }
 
@@ -117,10 +113,7 @@ fn unescape_gpt2(text: &[u8]) -> Vec<u8> {
         let (code_point, len) = if b0 & 0xE0 == 0xC0 && i + 1 < text.len() {
             (((b0 & 0x1F) << 6) | continuation(1), 2)
         } else if b0 & 0xF0 == 0xE0 && i + 2 < text.len() {
-            (
-                ((b0 & 0x0F) << 12) | (continuation(1) << 6) | continuation(2),
-                3,
-            )
+            (((b0 & 0x0F) << 12) | (continuation(1) << 6) | continuation(2), 3)
         } else if b0 & 0xF8 == 0xF0 && i + 3 < text.len() {
             (
                 ((b0 & 0x07) << 18)
@@ -268,10 +261,8 @@ impl BpeTokenizer {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
         const NONE: usize = usize::MAX;
-        let mut word: Vec<TokenId> = chunk
-            .iter()
-            .filter_map(|&b| self.byte_tokens[usize::from(b)])
-            .collect();
+        let mut word: Vec<TokenId> =
+            chunk.iter().filter_map(|&b| self.byte_tokens[usize::from(b)]).collect();
         let count = word.len();
         if count < 2 {
             out.extend_from_slice(&word);
@@ -356,10 +347,7 @@ impl BpeTokenizer {
             let end = qwen_piece_end(text, offset, marks);
             let piece = &bytes[offset..end];
             offset = end;
-            let Some(memo) = memo
-                .as_mut()
-                .filter(|_| MEMO_PIECE_LEN.contains(&piece.len()))
-            else {
+            let Some(memo) = memo.as_mut().filter(|_| MEMO_PIECE_LEN.contains(&piece.len())) else {
                 self.merge_chunk(piece, out);
                 continue;
             };
@@ -382,11 +370,8 @@ impl BpeTokenizer {
     pub fn encode(&self, text: &str) -> Vec<TokenId> {
         let mut tokens = Vec::new();
         let bytes = text.as_bytes();
-        let mut occurrence: Vec<Option<usize>> = self
-            .added_tokens
-            .iter()
-            .map(|(finder, _)| finder.find(bytes))
-            .collect();
+        let mut occurrence: Vec<Option<usize>> =
+            self.added_tokens.iter().map(|(finder, _)| finder.find(bytes)).collect();
         let mut pos = 0;
         while pos < bytes.len() {
             // The earliest added token, the longest one on a tie.
@@ -452,11 +437,7 @@ fn char_at(text: &str, offset: usize) -> char {
 /// The letter class of the split regex: `[\p{L}\p{M}]` for `qwen35`,
 /// `\p{L}` for `qwen2`.
 fn is_word(c: char, marks: bool) -> bool {
-    if marks {
-        is_letter_or_mark(c)
-    } else {
-        is_letter(c)
-    }
+    if marks { is_letter_or_mark(c) } else { is_letter(c) }
 }
 
 /// End of the run of word characters starting at `offset`.
@@ -561,11 +542,7 @@ fn qwen_piece_end(text: &str, offset: usize, marks: bool) -> usize {
         }
         // `\s+(?!\S)` leaves the last space before non-space text to the
         // next piece.
-        return if end < text.len() && last_start > offset {
-            last_start
-        } else {
-            end
-        };
+        return if end < text.len() && last_start > offset { last_start } else { end };
     }
     after_first
 }
@@ -592,10 +569,8 @@ pub(crate) mod tests {
             .iter()
             .map(|t| t.as_bytes().to_vec())
             .collect();
-        let merges: Vec<Vec<u8>> = ["b c", "a b", "ab c"]
-            .iter()
-            .map(|m| m.as_bytes().to_vec())
-            .collect();
+        let merges: Vec<Vec<u8>> =
+            ["b c", "a b", "ab c"].iter().map(|m| m.as_bytes().to_vec()).collect();
         BpeTokenizer::new(&tokens, &merges, &[(b"<x>".to_vec(), 6)]).unwrap()
     }
 
@@ -618,16 +593,10 @@ pub(crate) mod tests {
             .iter()
             .enumerate()
             .map(|(id, token)| (token.as_slice(), id as TokenId))
-            .chain(
-                bpe.added_tokens
-                    .iter()
-                    .map(|(finder, id)| (finder.needle(), *id)),
-            )
+            .chain(bpe.added_tokens.iter().map(|(finder, id)| (finder.needle(), *id)))
             .collect();
-        let mut word: Vec<TokenId> = chunk
-            .iter()
-            .filter_map(|&b| bpe.byte_tokens[usize::from(b)])
-            .collect();
+        let mut word: Vec<TokenId> =
+            chunk.iter().filter_map(|&b| bpe.byte_tokens[usize::from(b)]).collect();
         while word.len() >= 2 {
             let mut best: Option<(u32, usize)> = None;
             for i in 0..word.len() - 1 {
@@ -681,17 +650,11 @@ pub(crate) mod tests {
         let bpe = BpeTokenizer::new(&tokens, &merges, &[]).unwrap();
         for n in 0..400usize {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let word: Vec<u8> = (0..n % 37)
-                .map(|i| letters[((seed >> (i % 60)) as usize + i * 7) % 4])
-                .collect();
+            let word: Vec<u8> =
+                (0..n % 37).map(|i| letters[((seed >> (i % 60)) as usize + i * 7) % 4]).collect();
             let mut heap = Vec::new();
             bpe.merge_chunk(&word, &mut heap);
-            assert_eq!(
-                heap,
-                rescan_merge(&bpe, &word),
-                "{:?}",
-                String::from_utf8_lossy(&word)
-            );
+            assert_eq!(heap, rescan_merge(&bpe, &word), "{:?}", String::from_utf8_lossy(&word));
         }
         // A 200,000-letter piece: quadratic merging took minutes.
         let long = vec![b'a'; 200_000];
@@ -703,24 +666,15 @@ pub(crate) mod tests {
 
     #[test]
     fn added_tokens_are_found_in_one_pass_with_the_longest_on_a_tie() {
-        let tokens: Vec<Vec<u8>> = ["a", "<s>", "<s>x", "<t>"]
-            .iter()
-            .map(|t| t.as_bytes().to_vec())
-            .collect();
-        let added = [
-            (b"<s>".to_vec(), 1),
-            (b"<s>x".to_vec(), 2),
-            (b"<t>".to_vec(), 3),
-        ];
+        let tokens: Vec<Vec<u8>> =
+            ["a", "<s>", "<s>x", "<t>"].iter().map(|t| t.as_bytes().to_vec()).collect();
+        let added = [(b"<s>".to_vec(), 1), (b"<s>x".to_vec(), 2), (b"<t>".to_vec(), 3)];
         let bpe = BpeTokenizer::new::<_, &[u8]>(&tokens, &[], &added).unwrap();
         assert_eq!(bpe.encode("a<s>xa<s>a<t><s>x"), [0, 2, 0, 1, 0, 3, 2]);
         let long = "a<t>".repeat(50_000);
         let start = std::time::Instant::now();
         assert_eq!(bpe.encode(&long).len(), 100_000);
-        assert!(
-            start.elapsed().as_secs_f64() < 2.0,
-            "the added-token scan is not linear"
-        );
+        assert!(start.elapsed().as_secs_f64() < 2.0, "the added-token scan is not linear");
     }
 
     fn split(text: &str, marks: bool) -> Vec<&str> {
@@ -741,10 +695,7 @@ pub(crate) mod tests {
     #[test]
     fn qwen35_pieces_follow_the_split_regex() {
         assert_eq!(pieces("Hello world"), ["Hello", " world"]);
-        assert_eq!(
-            pieces("I'm here, don'T"),
-            ["I", "'m", " here", ",", " don", "'T"]
-        );
+        assert_eq!(pieces("I'm here, don'T"), ["I", "'m", " here", ",", " don", "'T"]);
         assert_eq!(pieces("abc123"), ["abc", "1", "2", "3"]);
         assert_eq!(pieces("a  b"), ["a", " ", " b"]);
         assert_eq!(pieces("x\n\ny"), ["x", "\n\n", "y"]);
@@ -783,10 +734,7 @@ pub(crate) mod tests {
     }
 
     fn byte_level(bytes: &[u8]) -> Vec<u8> {
-        bytes
-            .iter()
-            .flat_map(|&b| byte_to_gpt2(b).into_bytes())
-            .collect()
+        bytes.iter().flat_map(|&b| byte_to_gpt2(b).into_bytes()).collect()
     }
 
     /// The added-token search before memchr.
@@ -822,17 +770,12 @@ pub(crate) mod tests {
 
     /// `encode` before memchr, over [`reference_encode_text`].
     fn reference_encode(bpe: &BpeTokenizer, text: &str) -> Vec<TokenId> {
-        let added: Vec<(&[u8], TokenId)> = bpe
-            .added_tokens
-            .iter()
-            .map(|(finder, id)| (finder.needle(), *id))
-            .collect();
+        let added: Vec<(&[u8], TokenId)> =
+            bpe.added_tokens.iter().map(|(finder, id)| (finder.needle(), *id)).collect();
         let mut tokens = Vec::new();
         let bytes = text.as_bytes();
-        let mut occurrence: Vec<Option<usize>> = added
-            .iter()
-            .map(|(name, _)| windows_find(bytes, name))
-            .collect();
+        let mut occurrence: Vec<Option<usize>> =
+            added.iter().map(|(name, _)| windows_find(bytes, name)).collect();
         let mut pos = 0;
         while pos < bytes.len() {
             let mut next: Option<(usize, usize, TokenId)> = None;
@@ -864,14 +807,8 @@ pub(crate) mod tests {
 
     /// The sample vocabulary's added tokens; `<tag>x` starts where `<tag>`
     /// does and wins there as the longer one.
-    pub(crate) const SAMPLE_ADDED: [&str; 6] = [
-        "<|open|>",
-        "<|close|>",
-        "<|eot|>",
-        "<tag>",
-        "<tag>x",
-        "</tag>",
-    ];
+    pub(crate) const SAMPLE_ADDED: [&str; 6] =
+        ["<|open|>", "<|close|>", "<|eot|>", "<tag>", "<tag>x", "</tag>"];
 
     /// Words whose left-to-right merges the sample vocabulary holds.
     const SAMPLE_WORDS: [&str; 30] = [
@@ -917,10 +854,8 @@ pub(crate) mod tests {
             for end in 2..=word.len() {
                 let merged = byte_level(&word[..end]);
                 if known.insert(merged.clone()) {
-                    let (left, right) = (
-                        byte_level(&word[..end - 1]),
-                        byte_level(&word[end - 1..end]),
-                    );
+                    let (left, right) =
+                        (byte_level(&word[..end - 1]), byte_level(&word[end - 1..end]));
                     merges.push([left, b" ".to_vec(), right].concat());
                     tokens.push(merged);
                 }
@@ -934,9 +869,7 @@ pub(crate) mod tests {
                 (name.as_bytes().to_vec(), (tokens.len() - 1) as TokenId)
             })
             .collect();
-        BpeTokenizer::new(&tokens, &merges, &added)
-            .unwrap()
-            .with_pre_tokenizer(pre_tokenizer)
+        BpeTokenizer::new(&tokens, &merges, &added).unwrap().with_pre_tokenizer(pre_tokenizer)
     }
 
     /// Fragments of the sample texts: words in and outside the sample
@@ -1030,26 +963,18 @@ pub(crate) mod tests {
             seed ^= seed << 17;
             seed as usize
         };
-        let plain: Vec<&str> = SAMPLE_FRAGMENTS
-            .iter()
-            .copied()
-            .filter(|fragment| !fragment.contains('<'))
-            .collect();
+        let plain: Vec<&str> =
+            SAMPLE_FRAGMENTS.iter().copied().filter(|fragment| !fragment.contains('<')).collect();
         (0..count)
             .map(|index| {
-                let fragments: &[&str] = if index % 4 == 1 {
-                    &plain
-                } else {
-                    &SAMPLE_FRAGMENTS
-                };
+                let fragments: &[&str] = if index % 4 == 1 { &plain } else { &SAMPLE_FRAGMENTS };
                 let target = match index % 3 {
                     0 => 200 + next() % 900,
                     1 => 1024 + next() % 1024,
                     _ => 2048 + next() % 4096,
                 };
-                let set: Vec<&str> = (0..4 + next() % 24)
-                    .map(|_| fragments[next() % fragments.len()])
-                    .collect();
+                let set: Vec<&str> =
+                    (0..4 + next() % 24).map(|_| fragments[next() % fragments.len()]).collect();
                 let word_share = [32, 8, 2][next() % 3];
                 let mut text = String::new();
                 while text.len() < target {
@@ -1095,11 +1020,7 @@ pub(crate) mod tests {
     #[test]
     fn encoding_equals_the_paths_before_the_speed_fixes() {
         let texts: Vec<String> = sample_texts(120).into_iter().chain(edge_texts()).collect();
-        for pre_tokenizer in [
-            PreTokenizer::Qwen35,
-            PreTokenizer::Qwen2,
-            PreTokenizer::None,
-        ] {
+        for pre_tokenizer in [PreTokenizer::Qwen35, PreTokenizer::Qwen2, PreTokenizer::None] {
             let bpe = sample_tokenizer(pre_tokenizer);
             for (index, text) in texts.iter().enumerate() {
                 assert_eq!(
@@ -1124,12 +1045,7 @@ pub(crate) mod tests {
             .map(|text| text.nfc().collect::<String>())
             .filter(|text| text.len() >= 1024)
             .collect();
-        let pieces = |text: &str| {
-            split(text, true)
-                .into_iter()
-                .map(str::len)
-                .collect::<Vec<_>>()
-        };
+        let pieces = |text: &str| split(text, true).into_iter().map(str::len).collect::<Vec<_>>();
         assert!(long_spans.iter().any(|text| {
             let distinct: HashSet<&str> = split(text, true)
                 .into_iter()
@@ -1142,10 +1058,6 @@ pub(crate) mod tests {
                 && text.len() >= 1024
                 && is_nfc_quick(text.chars()) != IsNormalized::Yes
         }));
-        assert!(
-            long_spans
-                .iter()
-                .any(|text| pieces(text).iter().any(|&len| len > 64))
-        );
+        assert!(long_spans.iter().any(|text| pieces(text).iter().any(|&len| len > 64)));
     }
 }

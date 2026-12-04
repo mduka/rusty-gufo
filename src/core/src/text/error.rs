@@ -125,12 +125,7 @@ pub struct Error {
 
 impl Error {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-            required_bytes: None,
-            remaining_bytes: None,
-        }
+        Self { kind, message: message.into(), required_bytes: None, remaining_bytes: None }
     }
 
     /// The error with a memory refusal's required and remaining bytes.

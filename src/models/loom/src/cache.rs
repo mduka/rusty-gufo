@@ -100,14 +100,12 @@ impl ImageHeader {
 
     fn decode(bytes: &[u8]) -> Self {
         let u32_at = |at: usize| {
-            bytes
-                .get(at..at + 4)
-                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            bytes.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         };
         let u64_at = |at: usize| {
-            bytes.get(at..at + 8).map_or(0, |b| {
-                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            })
+            bytes
+                .get(at..at + 8)
+                .map_or(0, |b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
         };
         Self {
             magic: u32_at(0),
@@ -130,11 +128,7 @@ fn deferred_token(code: i64) -> Option<i32> {
 }
 
 fn done(ok: bool) -> Completion {
-    Completion::settled(if ok {
-        TransferResult::Succeeded
-    } else {
-        TransferResult::Failed
-    })
+    Completion::settled(if ok { TransferResult::Succeeded } else { TransferResult::Failed })
 }
 
 /// The bytes of one endpoint payload; the checkpoint they name lives as
@@ -158,9 +152,7 @@ impl Memory for EndpointMemory {
         let range = offset
             .checked_add(len)
             .filter(|&end| end <= MARKER_BYTES)
-            .ok_or(gufo_cache::Error::InvalidArgument(
-                "endpoint access exceeds its bytes",
-            ))?;
+            .ok_or(gufo_cache::Error::InvalidArgument("endpoint access exceeds its bytes"))?;
         f(&bytes[offset..range]);
         Ok(())
     }
@@ -170,9 +162,7 @@ impl Memory for EndpointMemory {
         let range = offset
             .checked_add(len)
             .filter(|&end| end <= MARKER_BYTES)
-            .ok_or(gufo_cache::Error::InvalidArgument(
-                "endpoint access exceeds its bytes",
-            ))?;
+            .ok_or(gufo_cache::Error::InvalidArgument("endpoint access exceeds its bytes"))?;
         f(&mut bytes[offset..range]);
         Ok(())
     }
@@ -202,10 +192,7 @@ fn decode_endpoint(bytes: &[u8]) -> (u64, Option<i32>) {
         checkpoint.copy_from_slice(&bytes[..8]);
         deferred.copy_from_slice(&bytes[8..16]);
     }
-    (
-        u64::from_le_bytes(checkpoint),
-        deferred_token(i64::from_le_bytes(deferred)),
-    )
+    (u64::from_le_bytes(checkpoint), deferred_token(i64::from_le_bytes(deferred)))
 }
 
 /// The rows of a slot of this adapter.
@@ -233,12 +220,7 @@ impl<E: TextEmbed> LoomAdapter<E> {
             ],
             None => vec![ComponentDescriptor::private(ENDPOINT.0, 1, MARKER_BYTES)],
         };
-        Self {
-            model,
-            pool: Arc::new(Mutex::new(vec![false; rows as usize])),
-            images,
-            components,
-        }
+        Self { model, pool: Arc::new(Mutex::new(vec![false; rows as usize])), images, components }
     }
 
     /// The row's image, exported through a short-lived pin and kept until
@@ -256,9 +238,7 @@ impl<E: TextEmbed> LoomAdapter<E> {
         images.image.clear();
         images.generation = None;
         if position == 0 {
-            return Err(gufo_cache::Error::Runtime(
-                "loom image of an empty row".into(),
-            ));
+            return Err(gufo_cache::Error::Runtime("loom image of an empty row".into()));
         }
         let pinned = inner
             .embed
@@ -422,10 +402,7 @@ impl<E: TextEmbed> Adapter for LoomAdapter<E> {
             Err(error) => {
                 let mut used = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
                 used[row as usize] = false;
-                Err(gufo_cache::Error::Runtime(format!(
-                    "loom: decoder: {}",
-                    error.message()
-                )))
+                Err(gufo_cache::Error::Runtime(format!("loom: decoder: {}", error.message())))
             }
         }
     }
@@ -437,20 +414,14 @@ impl<E: TextEmbed> Adapter for LoomAdapter<E> {
                 let consumed = position - Rows::from(slot.deferred.is_some());
                 let block = Rows::from(layout.block_size.max(1));
                 vec![
-                    ComponentPosition {
-                        id: IMAGE_STATE,
-                        valid_rows: position,
-                    },
+                    ComponentPosition { id: IMAGE_STATE, valid_rows: position },
                     ComponentPosition {
                         id: IMAGE_PAGES,
                         valid_rows: consumed / block * layout.rows_per_page as Rows,
                     },
                 ]
             }
-            None => vec![ComponentPosition {
-                id: ENDPOINT,
-                valid_rows: position,
-            }],
+            None => vec![ComponentPosition { id: ENDPOINT, valid_rows: position }],
         }
     }
 
@@ -514,10 +485,7 @@ impl<E: TextEmbed> Adapter for LoomAdapter<E> {
             Ok(Some(checkpoint)) => checkpoint,
             Ok(None) => return Ok(done(false)),
             Err(error) => {
-                return Err(gufo_cache::Error::Runtime(format!(
-                    "loom: pin: {}",
-                    error.message()
-                )));
+                return Err(gufo_cache::Error::Runtime(format!("loom: pin: {}", error.message())));
             }
         };
         let id = inner.keep(checkpoint);
@@ -546,9 +514,8 @@ impl<E: TextEmbed> Adapter for LoomAdapter<E> {
         let Ok(all) = self.private_bytes(slot, layout) else {
             return Ok(done(false));
         };
-        let Some(piece) = offset
-            .checked_add(destination.len())
-            .and_then(|end| all.get(offset..end))
+        let Some(piece) =
+            offset.checked_add(destination.len()).and_then(|end| all.get(offset..end))
         else {
             return Ok(done(false));
         };
@@ -606,9 +573,7 @@ impl<E: TextEmbed> Adapter for LoomAdapter<E> {
             return Ok(done(false));
         }
         let start = first as usize * layout.row_bytes();
-        source
-            .prefix(size)?
-            .copy_to(&mut images.restore_pages[start..start + size])?;
+        source.prefix(size)?.copy_to(&mut images.restore_pages[start..start + size])?;
         for row in first..end {
             images.restore_have[row as usize] = true;
         }
@@ -738,9 +703,7 @@ pub(crate) fn cache_resources<E: TextEmbed>(
         None => {
             for _ in 0..CHECKPOINTS {
                 blocks.push(Block {
-                    pool: ledger
-                        .reserve(ResourceCategory::BackingFree, 64)?
-                        .convert()?,
+                    pool: ledger.reserve(ResourceCategory::BackingFree, 64)?.convert()?,
                     bytes: MARKER_BYTES,
                     private_state: true,
                 });
@@ -759,15 +722,9 @@ pub(crate) fn cache_resources<E: TextEmbed>(
             };
             for i in 0..private_blocks + chunk_blocks {
                 let private_state = i < private_blocks;
-                let bytes = if private_state {
-                    private_bytes
-                } else {
-                    chunk_bytes
-                };
+                let bytes = if private_state { private_bytes } else { chunk_bytes };
                 blocks.push(Block {
-                    pool: ledger
-                        .reserve(ResourceCategory::BackingFree, bytes)?
-                        .convert()?,
+                    pool: ledger.reserve(ResourceCategory::BackingFree, bytes)?.convert()?,
                     bytes,
                     private_state,
                 });

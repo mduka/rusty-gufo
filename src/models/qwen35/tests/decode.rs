@@ -15,33 +15,24 @@ use gufo_qwen35::Engine;
 use serde_json::Value;
 
 fn model() -> PathBuf {
-    std::env::var_os("GUFO_QWEN27B_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap()).join(
-                ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
+    std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap()).join(
+            ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
                  ce331efc48d5722b4b8041f72793e530eae18d9b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-            )
-        })
+        )
+    })
 }
 
 fn fnv1a64(values: &[f32]) -> String {
     let hash = values
         .iter()
         .flat_map(|v| v.to_le_bytes())
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")
 }
 
 fn u32s(value: &Value) -> Vec<u32> {
-    value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| u32::try_from(v.as_u64().unwrap()).unwrap())
-        .collect()
+    value.as_array().unwrap().iter().map(|v| u32::try_from(v.as_u64().unwrap()).unwrap()).collect()
 }
 
 /// Feeds the prompt token by token, then checks `steps` greedy steps.
@@ -52,19 +43,13 @@ fn check(engine: &mut Engine, fixture: &Value, steps: usize) {
     engine.reset().unwrap();
     let mut next = None;
     for (pos, &token) in (0u32..).zip(&prompt) {
-        next = engine
-            .forward_token(token, pos, pos as usize + 1 == prompt.len())
-            .unwrap();
+        next = engine.forward_token(token, pos, pos as usize + 1 == prompt.len()).unwrap();
     }
     for (step, pos) in (0..=steps).zip(prompt.len() as u32..) {
         let token = next.unwrap();
         assert_eq!(token, ids[step], "token of step {step}");
         let digest = fnv1a64(&engine.logits().unwrap());
-        assert_eq!(
-            digest,
-            digests[step].as_str().unwrap(),
-            "logits of step {step}"
-        );
+        assert_eq!(digest, digests[step].as_str().unwrap(), "logits of step {step}");
         next = engine.forward_token(token, pos, true).unwrap();
     }
 }
@@ -81,9 +66,7 @@ fn decode_matches_the_cpp_engine_and_reset_starts_a_new_sequence() {
     // Below position 127 the step is one replayed graph.
     assert_eq!(engine.captured_graphs(), 1);
     // With target-layer taps the step copies hidden rows inside its graph.
-    engine
-        .set_hidden_capture(true, &[5, 19, 33, 47, 61])
-        .unwrap();
+    engine.set_hidden_capture(true, &[5, 19, 33, 47, 61]).unwrap();
     check(&mut engine, &fixture, 8);
     assert_eq!(engine.captured_graphs(), 2);
     assert_eq!(engine.last_hidden().unwrap().len(), 5 * 5120);

@@ -32,11 +32,7 @@ fn golden_runs() {
             let raw = run.find("raw").unwrap().str();
             if let Some(tag) = raw.rfind('<') {
                 let end = raw[tag..].find('>').map_or(raw.len(), |end| tag + end);
-                assert_eq!(
-                    text.language(),
-                    Some(&raw[tag + 1..end]),
-                    "{clip}: language tag"
-                );
+                assert_eq!(text.language(), Some(&raw[tag + 1..end]), "{clip}: language tag");
             }
             runs += 1;
         }

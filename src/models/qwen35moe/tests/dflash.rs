@@ -76,13 +76,7 @@ impl Rig {
         let draft = DFlashModel::load(model.stream(), &drafter(), model.weights()).unwrap();
         let stream = Stream::new().unwrap();
         let scratch = DraftScratch::new(&stream, &draft, max_context).unwrap();
-        Self {
-            model,
-            draft,
-            stream,
-            scratch,
-            max_context,
-        }
+        Self { model, draft, stream, scratch, max_context }
     }
 
     fn exec(&mut self) -> SpecExec<'_> {
@@ -100,16 +94,10 @@ impl Rig {
                 .unwrap();
         let (config, max_draft) = match options {
             Options::Cli => (config, 7),
-            Options::Serve => (
-                config.with_max_copy_rows(SERVE_COPY_ROWS),
-                SERVE_COPY_ROWS - 1,
-            ),
+            Options::Serve => (config.with_max_copy_rows(SERVE_COPY_ROWS), SERVE_COPY_ROWS - 1),
         };
-        let ctx = DraftContext {
-            stream: &self.stream,
-            model: &self.draft,
-            scratch: &mut self.scratch,
-        };
+        let ctx =
+            DraftContext { stream: &self.stream, model: &self.draft, scratch: &mut self.scratch };
         let mut verifier = Verifier::new(&ctx, config, 1, max_draft).unwrap();
         verifier.set_retain_frontier_logits(options == Options::Serve);
         verifier
@@ -186,10 +174,7 @@ impl Lane {
 /// The first divergence of a lane from a fixture entry.
 fn compare(lane: &Lane, expected: &Value) -> Option<String> {
     if lane.first != expected["first"].as_u64().unwrap() as u32 {
-        return Some(format!(
-            "first token {}, C++ {}",
-            lane.first, expected["first"]
-        ));
+        return Some(format!("first token {}, C++ {}", lane.first, expected["first"]));
     }
     let steps = expected["steps"].as_array().unwrap();
     for (index, (got, want)) in lane.steps.iter().zip(steps).enumerate() {
@@ -326,11 +311,8 @@ fn mixed_batch(rig: &mut Rig, quant: Quant) -> Result<(), String> {
     let [greedy, sampled] = &mut lanes[..] else {
         unreachable!("two lanes");
     };
-    let mut ctx = DraftContext {
-        stream: &rig.stream,
-        model: &rig.draft,
-        scratch: &mut rig.scratch,
-    };
+    let mut ctx =
+        DraftContext { stream: &rig.stream, model: &rig.draft, scratch: &mut rig.scratch };
     let saved = [
         greedy.verifier.draft().snapshot(ctx.stream, ctx.model)?,
         sampled.verifier.draft().snapshot(ctx.stream, ctx.model)?,
@@ -378,18 +360,13 @@ fn mixed_batch(rig: &mut Rig, quant: Quant) -> Result<(), String> {
         return Err("the mixed batch drafted nothing".into());
     }
     if batched[1] != alone_sampled {
-        return Err(format!(
-            "sampled {:?}, alone {:?}",
-            batched[1].tokens, alone_sampled.tokens
-        ));
+        return Err(format!("sampled {:?}, alone {:?}", batched[1].tokens, alone_sampled.tokens));
     }
     Ok(())
 }
 
 fn speculative(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let max_context = quant.fixture("dflash")["max_context"].as_u64().unwrap() as u32;
     let mut rig = Rig::load(quant, max_context);
     let mut failures = Vec::new();

@@ -17,12 +17,7 @@ pub struct LogitHeadFilter {
 
 impl Default for LogitHeadFilter {
     fn default() -> Self {
-        Self {
-            temperature: 1.0,
-            keep: 0,
-            top_p: 1.0,
-            minimum: 1,
-        }
+        Self { temperature: 1.0, keep: 0, top_p: 1.0, minimum: 1 }
     }
 }
 

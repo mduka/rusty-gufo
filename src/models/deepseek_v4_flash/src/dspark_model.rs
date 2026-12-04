@@ -46,20 +46,15 @@ fn fail(message: String) -> String {
 }
 
 fn required_u32(m: &Model, key: &str) -> Result<u32, String> {
-    m.get_u32(key).ok_or_else(|| {
-        fail(format!(
-            "ds4: DSpark support model is missing metadata key {key}"
-        ))
-    })
+    m.get_u32(key)
+        .ok_or_else(|| fail(format!("ds4: DSpark support model is missing metadata key {key}")))
 }
 
 fn stage_tensor(m: &Model, suffix: &str, stage: u32) -> Result<TensorInfo, String> {
     let name = format!("mtp.{stage}.{suffix}");
-    m.find_tensor(&name).cloned().ok_or_else(|| {
-        fail(format!(
-            "ds4: DSpark support model is missing tensor {name}"
-        ))
-    })
+    m.find_tensor(&name)
+        .cloned()
+        .ok_or_else(|| fail(format!("ds4: DSpark support model is missing tensor {name}")))
 }
 
 impl DsparkModel {
@@ -124,9 +119,7 @@ impl DsparkModel {
         let mut target_layer_ids: Vec<u32> = Vec::new();
         for i in 0..layers.len {
             let value = cursor.u32().ok().filter(|&v| v < N_LAYER).ok_or_else(|| {
-                fail(format!(
-                    "ds4: DSpark target_layer_ids[{i}] is not a valid target layer"
-                ))
+                fail(format!("ds4: DSpark target_layer_ids[{i}] is not a valid target layer"))
             })?;
             if target_layer_ids.last().is_some_and(|&last| value <= last) {
                 return Err(fail(
@@ -157,9 +150,7 @@ impl DsparkModel {
                 hc_ffn_base: t("hc_ffn_base.weight")?,
                 ffn_norm: t("ffn_norm.weight")?,
                 ffn_gate_inp: t("ffn_gate_inp.weight")?,
-                ffn_exp_probs_b: m
-                    .find_tensor(&format!("mtp.{stage}.exp_probs_b.bias"))
-                    .cloned(),
+                ffn_exp_probs_b: m.find_tensor(&format!("mtp.{stage}.exp_probs_b.bias")).cloned(),
                 ffn_gate_exps: t("ffn_gate_exps.weight")?,
                 ffn_up_exps: t("ffn_up_exps.weight")?,
                 ffn_down_exps: t("ffn_down_exps.weight")?,
@@ -169,10 +160,7 @@ impl DsparkModel {
                 ..LayerWeights::default()
             };
             expect_stage_block(m, &block, stage)?;
-            stages.push(StageWeights {
-                block,
-                ..StageWeights::default()
-            });
+            stages.push(StageWeights { block, ..StageWeights::default() });
         }
         let feature_width = u64::from(target_layer_ids.len() as u32 * N_EMBD);
         let e = u64::from(N_EMBD);
@@ -191,28 +179,10 @@ impl DsparkModel {
         let markov_w2 = stage_tensor(m, "markov_head.markov_w2.weight", last)?;
         expect(m, &norm, F32, 1, [e, 0, 0])?;
         expect(m, &hc_head_base, F32, 1, [u64::from(N_HC), 0, 0])?;
-        expect(
-            m,
-            &hc_head_fn,
-            F16,
-            2,
-            [e * u64::from(N_HC), u64::from(N_HC), 0],
-        )?;
+        expect(m, &hc_head_fn, F16, 2, [e * u64::from(N_HC), u64::from(N_HC), 0])?;
         expect(m, &hc_head_scale, F32, 1, [1, 0, 0])?;
-        expect(
-            m,
-            &markov_w1,
-            Q8_0,
-            2,
-            [u64::from(markov_rank), u64::from(N_VOCAB), 0],
-        )?;
-        expect(
-            m,
-            &markov_w2,
-            Q8_0,
-            2,
-            [u64::from(markov_rank), u64::from(N_VOCAB), 0],
-        )?;
+        expect(m, &markov_w1, Q8_0, 2, [u64::from(markov_rank), u64::from(N_VOCAB), 0])?;
+        expect(m, &markov_w2, Q8_0, 2, [u64::from(markov_rank), u64::from(N_VOCAB), 0])?;
         let confidence = stage_tensor(m, "confidence_head.proj.weight", last)?;
         expect(m, &confidence, Q8_0, 2, [e + u64::from(markov_rank), 1, 0])?;
         let tail = &mut stages[last as usize];
@@ -223,13 +193,6 @@ impl DsparkModel {
         tail.markov_w1 = Some(markov_w1);
         tail.markov_w2 = Some(markov_w2);
         tail.confidence = Some(confidence);
-        Ok(Self {
-            model,
-            block_size,
-            markov_rank,
-            noise_token_id,
-            target_layer_ids,
-            stages,
-        })
+        Ok(Self { model, block_size, markov_rank, noise_token_id, target_layer_ids, stages })
     }
 }

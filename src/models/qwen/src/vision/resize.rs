@@ -85,38 +85,22 @@ impl FilterBank {
             .iter()
             .map(|&weight| {
                 let scaled = weight * f64::from(1u32 << precision);
-                (if scaled < 0.0 {
-                    scaled - 0.5
-                } else {
-                    scaled + 0.5
-                }) as i16
+                (if scaled < 0.0 { scaled - 0.5 } else { scaled + 0.5 }) as i16
             })
             .collect();
         let widest = starts
             .windows(2)
             .map(|range| {
-                weights[range[0]..range[1]]
-                    .iter()
-                    .map(|&w| i64::from(w).abs())
-                    .sum::<i64>()
+                weights[range[0]..range[1]].iter().map(|&w| i64::from(w).abs()).sum::<i64>()
             })
             .max()
             .unwrap_or(0);
         let fits_i32 = (1i64 << precision.saturating_sub(1)) + 255 * widest <= i64::from(i32::MAX);
-        Self {
-            begins,
-            starts,
-            weights,
-            precision,
-            fits_i32,
-        }
+        Self { begins, starts, weights, precision, fits_i32 }
     }
 
     fn taps(&self, i: usize) -> (usize, &[i16]) {
-        (
-            self.begins[i],
-            &self.weights[self.starts[i]..self.starts[i + 1]],
-        )
+        (self.begins[i], &self.weights[self.starts[i]..self.starts[i + 1]])
     }
 }
 
@@ -153,10 +137,7 @@ fn rounding<A: Accumulator>(precision: u32) -> A {
 fn horizontal<A: Accumulator>(source: &[u8], width: usize, bank: &FilterBank, out: &mut [u8]) {
     let outputs = bank.begins.len();
     let round = rounding::<A>(bank.precision);
-    for (row, target) in source
-        .chunks_exact(width * 3)
-        .zip(out.chunks_exact_mut(outputs * 3))
-    {
+    for (row, target) in source.chunks_exact(width * 3).zip(out.chunks_exact_mut(outputs * 3)) {
         for (x, pixel) in target.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let (begin, taps) = bank.taps(x);
             let input = &row[begin * 3..(begin + taps.len()) * 3];
@@ -273,21 +254,9 @@ pub fn resize_image(image: &Image, detail: ImageDetail) -> Result<Image> {
     }
     let mut pixels = vec![0u8; w as usize * h as usize * 3];
     if rows.fits_i32 {
-        vertical::<i32>(
-            &intermediate,
-            w as usize,
-            &rows,
-            &mut pixels,
-            &mut Vec::new(),
-        );
+        vertical::<i32>(&intermediate, w as usize, &rows, &mut pixels, &mut Vec::new());
     } else {
-        vertical::<i64>(
-            &intermediate,
-            w as usize,
-            &rows,
-            &mut pixels,
-            &mut Vec::new(),
-        );
+        vertical::<i64>(&intermediate, w as usize, &rows, &mut pixels, &mut Vec::new());
     }
     Image::new(w, h, pixels)
 }
@@ -351,9 +320,6 @@ mod tests {
         }
         // Images below the bound resize the same for both details.
         let small = Image::new(320, 240, vec![5; 320 * 240 * 3]).unwrap();
-        assert_eq!(
-            resize_image(&small, Low).unwrap(),
-            resize_image(&small, Auto).unwrap()
-        );
+        assert_eq!(resize_image(&small, Low).unwrap(), resize_image(&small, Auto).unwrap());
     }
 }

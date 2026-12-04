@@ -41,9 +41,7 @@ pub fn query_queue_census(sys_root: &Path) -> QueueCensus {
         let mut counted = false;
         for queue in queues.flatten() {
             // KFD writes a bare digit, without a newline.
-            match std::fs::read_to_string(queue.path().join("type"))
-                .unwrap_or_default()
-                .trim_end()
+            match std::fs::read_to_string(queue.path().join("type")).unwrap_or_default().trim_end()
             {
                 "0" => census.compute_queues += 1,
                 "1" => census.sdma_queues += 1,
@@ -105,10 +103,7 @@ pub fn plan_queues(
     census: &QueueCensus,
     operator_value: Option<&str>,
 ) -> QueuePlan {
-    let mut plan = QueuePlan {
-        observed_queues: census.compute_queues,
-        ..QueuePlan::default()
-    };
+    let mut plan = QueuePlan { observed_queues: census.compute_queues, ..QueuePlan::default() };
     if let Some(value) = operator_value.filter(|v| !v.is_empty()) {
         // An operator's cap of N resolves to at most N + 1 queues, enough to
         // tell them when it will not fit.
@@ -127,11 +122,7 @@ pub fn plan_queues(
     }
     let room = COMPUTE_QUEUE_BUDGET.saturating_sub(census.compute_queues);
     // A cap of N resolves to at most N + 1 queues, so N + 1 has to fit.
-    let fits = if room > MINIMUM_PROCESS_QUEUES {
-        room - 1
-    } else {
-        1
-    };
+    let fits = if room > MINIMUM_PROCESS_QUEUES { room - 1 } else { 1 };
     let preferred = profile.preferred_cap();
     if preferred == 0 {
         if room > RUNTIME_DEFAULT_CAP {
@@ -178,10 +169,7 @@ pub fn describe_queue_pressure(plan: &QueuePlan) -> String {
         // Even the floor every process pays does not fit: certain.
         format!("adds_at_least={MINIMUM_PROCESS_QUEUES}")
     } else {
-        format!(
-            "adds_up_to={} cap=operator:{}",
-            plan.expected_queues, plan.operator_cap
-        )
+        format!("adds_up_to={} cap=operator:{}", plan.expected_queues, plan.operator_cap)
     };
     format!(
         "event=queue_budget_exceeded observed={} budget={COMPUTE_QUEUE_BUDGET} {adds} \
@@ -212,10 +200,7 @@ mod tests {
     }
 
     fn census(compute_queues: u32) -> QueueCensus {
-        QueueCensus {
-            compute_queues,
-            ..QueueCensus::default()
-        }
+        QueueCensus { compute_queues, ..QueueCensus::default() }
     }
 
     #[test]
@@ -223,11 +208,7 @@ mod tests {
         let kfd = fake_kfd(&[(101, 5, 1), (202, 2, 1)]);
         assert_eq!(
             query_queue_census(kfd.path()),
-            QueueCensus {
-                compute_queues: 7,
-                sdma_queues: 2,
-                processes: 2
-            }
+            QueueCensus { compute_queues: 7, sdma_queues: 2, processes: 2 }
         );
         let absent = tempfile::tempdir().expect("temporary directory");
         assert_eq!(query_queue_census(absent.path()), QueueCensus::default());
@@ -239,15 +220,9 @@ mod tests {
         let text = plan_queues(QueueProfile::Text, &empty, None);
         assert!(text.cap == 2 && text.expected_queues == 3 && !text.exceeds_budget);
         let audio = plan_queues(QueueProfile::Audio, &empty, None);
-        assert!(
-            audio.cap == 1 && audio.expected_queues == 2,
-            "never raised to fill slots"
-        );
+        assert!(audio.cap == 1 && audio.expected_queues == 2, "never raised to fill slots");
         let unmeasured = plan_queues(QueueProfile::Unmeasured, &empty, None);
-        assert!(
-            unmeasured.cap == 0 && !unmeasured.exceeds_budget,
-            "runtime default"
-        );
+        assert!(unmeasured.cap == 0 && !unmeasured.exceeds_budget, "runtime default");
         let clamped = plan_queues(QueueProfile::Unmeasured, &census(5), None);
         assert!(clamped.cap == 2 && clamped.observed_queues + clamped.expected_queues <= 8);
         let beside_text = plan_queues(QueueProfile::Audio, &census(5), None);
@@ -278,10 +253,7 @@ mod tests {
         assert!(unparsed.expected_queues == 2 && !unparsed.may_exceed_budget);
         assert!(describe_queue_plan("tts", &unparsed).contains("expected_max=unknown"));
         let empty = plan_queues(QueueProfile::Text, &QueueCensus::default(), Some(""));
-        assert!(
-            !empty.operator_supplied && empty.cap == 2,
-            "an empty value is ignored"
-        );
+        assert!(!empty.operator_supplied && empty.cap == 2, "an empty value is ignored");
     }
 
     #[test]

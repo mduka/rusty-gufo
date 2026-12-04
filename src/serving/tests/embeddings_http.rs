@@ -33,11 +33,7 @@ fn make_service(ready: bool) -> Arc<EmbeddingService> {
         model_id: "embedding-test".into(),
         runner: Some(Box::new(|inputs, _, batch, _| {
             for input in inputs {
-                let text: String = input
-                    .content
-                    .iter()
-                    .map(|part| part.value.as_str())
-                    .collect();
+                let text: String = input.content.iter().map(|part| part.value.as_str()).collect();
                 batch.embeddings.push(vec![1.0, 0.0]);
                 batch.token_counts.push(text.len() + 2);
             }
@@ -68,10 +64,7 @@ impl EmbeddingServer {
                 "127.0.0.1",
                 0,
                 None,
-                HttpServices {
-                    embeddings: service,
-                    ..HttpServices::default()
-                },
+                HttpServices { embeddings: service, ..HttpServices::default() },
                 options,
             )
             .unwrap(),
@@ -84,17 +77,12 @@ impl EmbeddingServer {
         server.start().unwrap();
         let running = server.clone();
         let worker = std::thread::spawn(move || running.run(false));
-        Self {
-            server,
-            worker: Some(worker),
-        }
+        Self { server, worker: Some(worker) }
     }
 
     fn send(&self, request: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", self.server.port())).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = Vec::new();
         let _ = stream.read_to_end(&mut response);
@@ -128,10 +116,7 @@ fn an_embedding_only_server_serves_lists_and_reports_ready() {
     assert!(service.ready());
     let server = EmbeddingServer::new(
         Some(service),
-        HttpServerOptions {
-            api_key: "test-secret".into(),
-            ..HttpServerOptions::default()
-        },
+        HttpServerOptions { api_key: "test-secret".into(), ..HttpServerOptions::default() },
     );
     let auth = "Authorization: Bearer test-secret\r\n";
     expect_status(&server.post(REQUEST, ""), 401);
@@ -141,19 +126,13 @@ fn an_embedding_only_server_serves_lists_and_reports_ready() {
     assert!(response.contains(r#""object":"list""#), "{response}");
     assert!(response.contains(r#""embedding":[1,0]"#), "{response}");
     assert!(response.contains(r#""prompt_tokens":4"#), "{response}");
-    assert!(
-        response.contains(r#""model":"embedding-test""#),
-        "{response}"
-    );
+    assert!(response.contains(r#""model":"embedding-test""#), "{response}");
     // llama.cpp's native route shares the service and the API key (Gufo #813).
     let native_request = r#"{"model":"embedding-test","content":[{"prompt_string":"hi"}]}"#;
     expect_status(&server.post_to("/embeddings", native_request, ""), 401);
     let native = server.post_to("/embeddings", native_request, auth);
     expect_status(&native, 200);
-    assert!(
-        native.contains("\r\n\r\n[{\"index\":0,\"embedding\":[[1,0]]}]"),
-        "{native}"
-    );
+    assert!(native.contains("\r\n\r\n[{\"index\":0,\"embedding\":[[1,0]]}]"), "{native}");
     let missing_model = server.post(r#"{"model":"other","input":"hi"}"#, auth);
     expect_status(&missing_model, 404);
     assert!(missing_model.contains(r#""code":"model_not_found""#));
@@ -196,10 +175,7 @@ fn without_an_embedding_service_the_route_is_absent_or_the_text_stub() {
     let text = RunningServer::new(HttpServerOptions::default());
     let response = text.post("/v1/embeddings", r#"{"input":"hi"}"#);
     assert!(!response.starts_with("HTTP/1.1 200 "), "{response}");
-    assert!(
-        !response.contains("embedding_service_unavailable"),
-        "{response}"
-    );
+    assert!(!response.contains("embedding_service_unavailable"), "{response}");
 }
 
 #[test]
@@ -236,10 +212,7 @@ fn with_a_text_backend_too_the_service_answers_instead_of_the_stub() {
             "127.0.0.1",
             0,
             Some(backend),
-            HttpServices {
-                embeddings: Some(make_service(true)),
-                ..HttpServices::default()
-            },
+            HttpServices { embeddings: Some(make_service(true)), ..HttpServices::default() },
             HttpServerOptions::default(),
         )
         .unwrap(),
@@ -248,9 +221,7 @@ fn with_a_text_backend_too_the_service_answers_instead_of_the_stub() {
     let running = server.clone();
     let worker = std::thread::spawn(move || running.run(false));
     let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     stream
         .write_all(
             format!(

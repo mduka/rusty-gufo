@@ -49,10 +49,7 @@ fn image_entry<'a>(fixture: &'a Value, name: &str) -> &'a Value {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn u32_of(value: &Value) -> u32 {
@@ -93,20 +90,15 @@ fn synthetic_pixel(x: u32, y: u32) -> [u8; 3] {
     if (50..70).contains(&y) && (f64::from(x) - 90.0).abs() <= f64::from(y - 50) * 1.6 {
         return [120, 60, 30];
     }
-    [
-        (100 + y / 2) as u8,
-        (150 + y / 3) as u8,
-        (255 - y / 4) as u8,
-    ]
+    [(100 + y / 2) as u8, (150 + y / 3) as u8, (255 - y / 4) as u8]
 }
 
 /// The synthetic image as an 8-bit RGB PNG. Its bytes differ from the
 /// reference file (another deflate), its pixels do not.
 fn synthetic_png() -> Vec<u8> {
     let (width, height) = (200, 150);
-    let pixels: Vec<u8> = (0..height)
-        .flat_map(|y| (0..width).flat_map(move |x| synthetic_pixel(x, y)))
-        .collect();
+    let pixels: Vec<u8> =
+        (0..height).flat_map(|y| (0..width).flat_map(move |x| synthetic_pixel(x, y))).collect();
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, width, height);
     encoder.set_color(png::ColorType::Rgb);
@@ -150,11 +142,7 @@ fn check_pixels(fixture: &Value, name: &str, bytes: &[u8]) -> Image {
         (u32_of(&expected["width"]), u32_of(&expected["height"])),
         "{name}: decoded size"
     );
-    assert_eq!(
-        sha256(&decoded.pixels),
-        str_of(&expected["rgb8_sha256"]),
-        "{name}: decoded pixels"
-    );
+    assert_eq!(sha256(&decoded.pixels), str_of(&expected["rgb8_sha256"]), "{name}: decoded pixels");
     let resized = resize_image(&decoded, ImageDetail::Auto).unwrap();
     let expected = &entry["resized"];
     assert_eq!(
@@ -162,16 +150,9 @@ fn check_pixels(fixture: &Value, name: &str, bytes: &[u8]) -> Image {
         (u32_of(&expected["width"]), u32_of(&expected["height"])),
         "{name}: resized size"
     );
+    assert_eq!(sha256(&resized.pixels), str_of(&expected["rgb8_sha256"]), "{name}: resized pixels");
     assert_eq!(
-        sha256(&resized.pixels),
-        str_of(&expected["rgb8_sha256"]),
-        "{name}: resized pixels"
-    );
-    assert_eq!(
-        (
-            resized.height / RESIZE_FACTOR,
-            resized.width / RESIZE_FACTOR
-        ),
+        (resized.height / RESIZE_FACTOR, resized.width / RESIZE_FACTOR),
         (u32_of(&entry["grid_height"]), u32_of(&entry["grid_width"])),
         "{name}: grid"
     );
@@ -227,31 +208,17 @@ mod prompts {
             });
         }
         let messages = [message];
-        let reasoning = ReasoningOptions {
-            enabled: Some(false),
-            ..ReasoningOptions::default()
-        };
+        let reasoning = ReasoningOptions { enabled: Some(false), ..ReasoningOptions::default() };
         let options = resolve_options(&reasoning, false);
         let rendered = render(&messages, &[], &options).unwrap();
         assert_eq!(rendered.text, str_of(&case["rendered"]), "{name}: rendered");
         let max_context = u32_of(&fixture["max_context"]);
-        let prompt = vision::prepare(
-            tokenizer,
-            &messages,
-            &[],
-            &options,
-            "mmproj",
-            max_context,
-            None,
-        )
-        .unwrap();
+        let prompt =
+            vision::prepare(tokenizer, &messages, &[], &options, "mmproj", max_context, None)
+                .unwrap();
 
         let tokens = &prompt.tokens;
-        assert_eq!(
-            tokens.len(),
-            case["prompt_len"].as_u64().unwrap() as usize,
-            "{name}"
-        );
+        assert_eq!(tokens.len(), case["prompt_len"].as_u64().unwrap() as usize, "{name}");
         let grids = case["image_grids"].as_array().unwrap();
         assert_eq!(prompt.rope.images.len(), grids.len(), "{name}");
         let mut text = Vec::new();
@@ -265,19 +232,11 @@ mod prompts {
                 None => text.push(token),
             }
         }
-        let expected_text: Vec<u32> = case["text_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(u32_of)
-            .collect();
+        let expected_text: Vec<u32> =
+            case["text_ids"].as_array().unwrap().iter().map(u32_of).collect();
         assert_eq!(text, expected_text, "{name}: ids outside the image grids");
         let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-        assert_eq!(
-            sha256(&bytes),
-            str_of(&case["prompt_ids_le_u32_sha256"]),
-            "{name}: prompt ids"
-        );
+        assert_eq!(sha256(&bytes), str_of(&case["prompt_ids_le_u32_sha256"]), "{name}: prompt ids");
         for (index, (grid, expected)) in prompt.rope.images.iter().zip(grids).enumerate() {
             assert_eq!(
                 (grid.offset, grid.height, grid.width),
@@ -306,12 +265,7 @@ mod prompts {
     }
 
     fn case<'a>(fixture: &'a Value, name: &str) -> &'a Value {
-        fixture["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|case| case["name"] == name)
-            .unwrap()
+        fixture["cases"].as_array().unwrap().iter().find(|case| case["name"] == name).unwrap()
     }
 
     #[test]
@@ -361,10 +315,8 @@ mod encoder {
     }
 
     fn fnv1a64(values: &[f32]) -> String {
-        let hash = values
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        let hash =
+            values.iter().flat_map(|v| v.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
                 (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
             });
         format!("{hash:016x}")
@@ -401,10 +353,7 @@ mod encoder {
         let encoded = encoder().encode(resized, Some(observer), None).unwrap();
         assert_eq!(
             (encoded.rows, encoded.width),
-            (
-                u32_of(&entry["embedding_rows"]),
-                u32_of(&entry["embedding_width"])
-            ),
+            (u32_of(&entry["embedding_rows"]), u32_of(&entry["embedding_width"])),
             "{name}: embedding shape"
         );
         let expected: Vec<(String, String)> = entry["stages_fnv1a64"]
@@ -419,11 +368,7 @@ mod encoder {
             assert_eq!(actual, expected, "{name}: stage");
         }
         assert_eq!(stages.len(), expected.len(), "{name}: stages");
-        assert_eq!(
-            fnv1a64(&embedding),
-            str_of(&entry["embedding_fnv1a64"]),
-            "{name}: embedding"
-        );
+        assert_eq!(fnv1a64(&embedding), str_of(&entry["embedding_fnv1a64"]), "{name}: embedding");
 
         let width = encoded.width as usize;
         assert_eq!(rows.len(), encoded.rows as usize, "{name}: row digests");
@@ -446,11 +391,7 @@ mod encoder {
         let bits = |values: &[f32]| -> Vec<u32> { values.iter().map(|v| v.to_bits()).collect() };
         let last = (encoded.rows as usize - 1) * width;
         assert_eq!(bits(&embedding[..8]), head("embedding_row0_head"), "{name}");
-        assert_eq!(
-            bits(&embedding[last..last + 8]),
-            head("embedding_last_row_head"),
-            "{name}"
-        );
+        assert_eq!(bits(&embedding[last..last + 8]), head("embedding_last_row_head"), "{name}");
 
         assert!(entry["encode_repeat_identical"].as_bool().unwrap());
         assert!(
@@ -465,16 +406,10 @@ mod encoder {
         let fixture = fixture();
         let entry = image_entry(&fixture, SYNTHETIC);
         let resized = check_pixels(&fixture, SYNTHETIC, &synthetic_png());
-        let embedding = check_encoding(
-            entry,
-            &resized,
-            entry["embedding_rows_fnv1a64"].as_array().unwrap(),
-        );
+        let embedding =
+            check_encoding(entry, &resized, entry["embedding_rows_fnv1a64"].as_array().unwrap());
         // The bytes of the reference's embedding row file.
-        assert_eq!(
-            sha256(&le_bytes(&embedding)),
-            str_of(&entry["embedding_file_sha256"])
-        );
+        assert_eq!(sha256(&le_bytes(&embedding)), str_of(&entry["embedding_file_sha256"]));
     }
 
     /// The photos, and the synthetic image against the reference set's
@@ -485,21 +420,15 @@ mod encoder {
         for name in ["bison-1024x668", "aldrin-960x966"] {
             let entry = image_entry(&fixture, name);
             let resized = check_pixels(&fixture, name, &png_bytes(&fixture, name));
-            check_encoding(
-                entry,
-                &resized,
-                entry["embedding_rows_fnv1a64"].as_array().unwrap(),
-            );
+            check_encoding(entry, &resized, entry["embedding_rows_fnv1a64"].as_array().unwrap());
         }
 
         let entry = image_entry(&fixture, SYNTHETIC);
         let resized = check_pixels(&fixture, SYNTHETIC, &synthetic_png());
         let embedding = le_bytes(&encode_plain(&resized));
         for quant in ["ud-q4_k_m", "q8_0"] {
-            let path = reference_set()
-                .join("rows")
-                .join(quant)
-                .join(str_of(&entry["embedding_file"]));
+            let path =
+                reference_set().join("rows").join(quant).join(str_of(&entry["embedding_file"]));
             let expected = std::fs::read(&path).unwrap_or_else(|e| {
                 panic!(
                     "{}: {e}; set GUFO_QWEN35MOE_FIXTURES to the qwen35moe reference fixtures",

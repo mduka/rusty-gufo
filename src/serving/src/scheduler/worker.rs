@@ -58,11 +58,7 @@ pub(super) const GPU_YIELD_SLICE: Duration = Duration::from_millis(5);
 pub(super) const DECODE_PROGRESS_INTERVAL: usize = 50;
 
 pub(super) fn tokens_per_second(tokens: usize, elapsed_ms: f64) -> f64 {
-    if elapsed_ms > 0.0 {
-        tokens as f64 * 1000.0 / elapsed_ms
-    } else {
-        0.0
-    }
+    if elapsed_ms > 0.0 { tokens as f64 * 1000.0 / elapsed_ms } else { 0.0 }
 }
 
 pub(super) fn check_preview_result<R: TextModelRunner>(
@@ -72,19 +68,14 @@ pub(super) fn check_preview_result<R: TextModelRunner>(
     if let Some(preview) = work.preview_token
         && step.selections.first().is_none_or(|s| s.token != preview)
     {
-        return Err(Error::runtime(
-            "first-token preview disagrees with decoding",
-        ));
+        return Err(Error::runtime("first-token preview disagrees with decoding"));
     }
     Ok(())
 }
 
 /// A decoder as the policy sees it.
 pub(super) fn decoding_request<R: TextModelRunner>(work: &Work<R>) -> DecodingRequest {
-    DecodingRequest {
-        due: work.decode_due,
-        started: !work.result.tokens.is_empty(),
-    }
+    DecodingRequest { due: work.decode_due, started: !work.result.tokens.is_empty() }
 }
 
 /// The next due decoder (rotating the others to the back), or the front.
@@ -115,11 +106,7 @@ impl<R: TextModelRunner> Worker<R> {
         let result = &work.result;
         let total = result.prompt_tokens - result.cached_prompt_tokens.min(result.prompt_tokens);
         let processed = result.prefill_tokens.min(total);
-        let percentage = if total > 0 {
-            processed as f64 * 100.0 / total as f64
-        } else {
-            100.0
-        };
+        let percentage = if total > 0 { processed as f64 * 100.0 / total as f64 } else { 100.0 };
         logging::info(
             "progress",
             &format!(
@@ -157,10 +144,7 @@ impl<R: TextModelRunner> Worker<R> {
              chunk_tps={:.1} avg_tps={:.1}",
             work.shared.id,
             work.token_limit,
-            tokens_per_second(
-                generated - logged,
-                result.decode_ms - work.last_decode_progress_ms
-            ),
+            tokens_per_second(generated - logged, result.decode_ms - work.last_decode_progress_ms),
             tokens_per_second(generated, result.decode_ms)
         );
         if result.draft_tokens > 0 {
@@ -229,11 +213,7 @@ impl<R: TextModelRunner> Worker<R> {
 
     pub(super) fn queued_snapshot(&self) -> Vec<Arc<RequestShared>> {
         let queue = self.shared.queue();
-        queue
-            .clients
-            .iter()
-            .flat_map(|c| c.requests.iter().map(|w| w.shared.clone()))
-            .collect()
+        queue.clients.iter().flat_map(|c| c.requests.iter().map(|w| w.shared.clone())).collect()
     }
 
     pub(super) fn finalize_result(
@@ -449,11 +429,7 @@ impl<R: TextModelRunner> Worker<R> {
         let remaining: Vec<Box<Work<R>>> = {
             let mut queue = self.shared.queue();
             queue.set_count(0);
-            queue
-                .clients
-                .drain(..)
-                .flat_map(|client| client.requests)
-                .collect()
+            queue.clients.drain(..).flat_map(|client| client.requests).collect()
         };
         for mut work in remaining
             .into_iter()
@@ -597,12 +573,8 @@ impl<R: TextModelRunner> Worker<R> {
             while remaining != 0 && !decoding.is_empty() {
                 remaining = remaining.min(decoding.len());
                 self.decoding_view.clear();
-                self.decoding_view.extend(
-                    decoding
-                        .iter()
-                        .take(remaining)
-                        .map(|work| decoding_request(work)),
-                );
+                self.decoding_view
+                    .extend(decoding.iter().take(remaining).map(|work| decoding_request(work)));
                 let Some(unit) = self.policy.between_groups(&self.decoding_view) else {
                     break;
                 };
@@ -665,9 +637,7 @@ impl<R: TextModelRunner> Worker<R> {
                         .unwrap_or_else(PoisonError::into_inner);
                 }
             }
-            worker
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })
     }
 
@@ -684,17 +654,13 @@ impl<R: TextModelRunner> Worker<R> {
     /// `started`.
     pub(super) fn yield_gpu(&self, started: Instant) {
         if let Some(share) = &self.gpu_share {
-            share.pause_after(started.elapsed(), GPU_YIELD_SLICE, &|| {
-                self.stop_requested()
-            });
+            share.pause_after(started.elapsed(), GPU_YIELD_SLICE, &|| self.stop_requested());
         }
     }
 
     /// Whether a grant currently limits the GPU share.
     pub(super) fn gpu_limited(&self) -> bool {
-        self.gpu_share
-            .as_ref()
-            .is_some_and(|share| share.current() < 1.0)
+        self.gpu_share.as_ref().is_some_and(|share| share.current() < 1.0)
     }
 
     pub(super) fn run(mut self) {
@@ -718,13 +684,7 @@ impl<R: TextModelRunner> Worker<R> {
             if shared_state {
                 self.extend_decode_state(&mut decoding, &mut paused);
             }
-            self.admit(
-                &mut prefilling,
-                &mut decoding,
-                &mut capturing,
-                &mut waiting,
-                paused.len(),
-            );
+            self.admit(&mut prefilling, &mut decoding, &mut capturing, &mut waiting, paused.len());
             if self.device_lost() {
                 break;
             }
@@ -793,10 +753,8 @@ impl<R: TextModelRunner> Worker<R> {
                         }
                     }
                 } else if !wake(&queue) {
-                    let _ = self
-                        .shared
-                        .queue_condition
-                        .wait_timeout(queue, Duration::from_millis(1));
+                    let _ =
+                        self.shared.queue_condition.wait_timeout(queue, Duration::from_millis(1));
                 }
                 continue;
             }
@@ -819,18 +777,13 @@ impl<R: TextModelRunner> Worker<R> {
                 }
             }
             self.prefilling_view.clear();
-            self.prefilling_view.extend(prefilling.iter().map(|work| {
-                PrefillingRequest {
-                    remaining_tokens: work.prefill_remaining(),
-                    position: work
-                        .runner_request
-                        .as_ref()
-                        .map_or(0, |request| request.prefill_position()),
-                }
+            self.prefilling_view.extend(prefilling.iter().map(|work| PrefillingRequest {
+                remaining_tokens: work.prefill_remaining(),
+                position:
+                    work.runner_request.as_ref().map_or(0, |request| request.prefill_position()),
             }));
             self.decoding_view.clear();
-            self.decoding_view
-                .extend(decoding.iter().map(|work| decoding_request(work)));
+            self.decoding_view.extend(decoding.iter().map(|work| decoding_request(work)));
             let queues = WorkQueues {
                 prefilling: &self.prefilling_view,
                 decoding: &self.decoding_view,

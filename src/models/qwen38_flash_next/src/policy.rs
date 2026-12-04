@@ -84,10 +84,7 @@ pub fn cycle_costs(context: u32, concurrency: u32, sampled_subset: bool) -> [f32
         (context.min(262_144) - 4096) as f32 / 28672.0
     };
     let (low_row, high_row) = if sampled_subset && cohort == 0 {
-        (
-            &SAMPLED_SUBSET_MS[interval],
-            &SAMPLED_SUBSET_MS[interval + 1],
-        )
+        (&SAMPLED_SUBSET_MS[interval], &SAMPLED_SUBSET_MS[interval + 1])
     } else {
         (&CYCLE_MS[interval][cohort], &CYCLE_MS[interval + 1][cohort])
     };
@@ -118,11 +115,7 @@ pub const fn policy_concurrency(
     planned_batch: bool,
     occupancy: u32,
 ) -> u32 {
-    if (sampled && seeded) || planned_batch {
-        0
-    } else {
-        occupancy
-    }
+    if (sampled && seeded) || planned_batch { 0 } else { occupancy }
 }
 
 /// The acceptance history a snapshot carries (`MtpLengthState`, 72 bytes).
@@ -347,11 +340,7 @@ impl LengthController {
     }
 
     fn best_length(&self, cap: u32, context: u32, concurrency: u32, sampled_subset: bool) -> u32 {
-        let concurrency = if concurrency == 0 {
-            self.concurrency
-        } else {
-            concurrency
-        };
+        let concurrency = if concurrency == 0 { self.concurrency } else { concurrency };
         let costs = cycle_costs(context, concurrency, sampled_subset);
         let mut survival = 1.0f32;
         let mut expected_tokens = 1.0f32; // the sampled target anchor
@@ -405,10 +394,7 @@ impl BatchController {
             return 0;
         }
         let cell = self.cell(rows.len(), context);
-        let cap = rows
-            .iter()
-            .map(|r| r.budget)
-            .fold(MAX_DRAFT_TOKENS, u32::min);
+        let cap = rows.iter().map(|r| r.budget).fold(MAX_DRAFT_TOKENS, u32::min);
         if cap == 0 {
             return 0;
         }
@@ -428,17 +414,9 @@ impl BatchController {
             return 1;
         }
         let mut costs = cycle_costs(context, rows.len() as u32, false);
-        let scale = if cell.samples[0] != 0 {
-            cell.ms[0] / costs[0]
-        } else {
-            1.0
-        };
+        let scale = if cell.samples[0] != 0 { cell.ms[0] / costs[0] } else { 1.0 };
         for (width, cost) in costs.iter_mut().enumerate().take(cap as usize + 1) {
-            *cost = if cell.samples[width] >= 2 {
-                cell.ms[width]
-            } else {
-                *cost * scale
-            };
+            *cost = if cell.samples[width] >= 2 { cell.ms[width] } else { *cost * scale };
         }
         let mut best_score = rows.len() as f32 / costs[0];
         let mut best = 0u32;
@@ -490,11 +468,7 @@ impl BatchController {
         }
         let bin = context_bin(context);
         let same_cohort = self.last_concurrency == concurrency && self.last_context_bin == bin;
-        self.stable_cycles = if same_cohort {
-            (self.stable_cycles + 1).min(1_000_000)
-        } else {
-            1
-        };
+        self.stable_cycles = if same_cohort { (self.stable_cycles + 1).min(1_000_000) } else { 1 };
         self.last_concurrency = concurrency;
         self.last_context_bin = bin;
         let cell = &mut self.cells[concurrency - 1][bin];
@@ -580,12 +554,8 @@ pub fn sample_proposal(
     let mut cumulative = 0u32;
     let mut selected = None;
     let size = proposal.size;
-    for ((probability, &id), &m) in proposal
-        .probabilities
-        .iter_mut()
-        .zip(&proposal.ids)
-        .zip(&mass)
-        .take(size)
+    for ((probability, &id), &m) in
+        proposal.probabilities.iter_mut().zip(&proposal.ids).zip(&mass).take(size)
     {
         *probability = m as f32 / UNITS as f32;
         cumulative = cumulative.wrapping_add(m);
@@ -614,9 +584,7 @@ pub fn verify_proposal(
     proposal: &Proposal,
     sampler: &mut SamplerState,
 ) -> Result<Verification, String> {
-    verify_target(logits.len(), proposal, sampler, |sampler| {
-        sampler.distribution(logits)
-    })
+    verify_target(logits.len(), proposal, sampler, |sampler| sampler.distribution(logits))
 }
 
 /// [`verify_proposal`] against a compact target row, the candidate union
@@ -688,10 +656,7 @@ fn verify_target(
     }
     let target = distribution(sampler).map_err(|e| e.to_string())?;
     if sampler.uniform() * f64::from(proposal.probability) < target.probability(proposal.token) {
-        return Ok(Verification {
-            token: proposal.token,
-            accepted: true,
-        });
+        return Ok(Verification { token: proposal.token, accepted: true });
     }
     let token = target
         .sample_residual(
@@ -700,10 +665,7 @@ fn verify_target(
             sampler.mutable_rng_state(),
         )
         .map_err(|e| e.to_string())?;
-    Ok(Verification {
-        token,
-        accepted: false,
-    })
+    Ok(Verification { token, accepted: false })
 }
 
 /// The decision on one deterministic draft (`DraftDecision`).
@@ -777,89 +739,30 @@ mod tests {
 
     /// `QwenSamplingCases()` (`tests/models/qwen27b/sampling_cases.hpp`).
     fn sampling_cases() -> Vec<SamplingConfig> {
-        let t = |temperature| SamplingConfig {
-            temperature,
-            ..SamplingConfig::default()
-        };
+        let t = |temperature| SamplingConfig { temperature, ..SamplingConfig::default() };
         let hot = t(0.8);
         let mut cases = vec![
             SamplingConfig::default(),
             t(0.05),
             t(1.0),
             t(2.0),
-            SamplingConfig {
-                top_k: 1,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                top_k: 3,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                top_p: 0.7,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                top_p: 0.0,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                top_p: 0.0,
-                min_keep: 3,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                min_p: 0.3,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                min_p: 1.0,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                top_k: 1,
-                min_keep: 3,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                top_p: 0.01,
-                min_keep: 3,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                min_p: 1.0,
-                min_keep: 3,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                repeat_penalty: 1.5,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                repeat_penalty: 0.7,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                frequency_penalty: 0.4,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                frequency_penalty: -0.4,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                presence_penalty: 0.4,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                presence_penalty: -0.4,
-                ..hot.clone()
-            },
-            SamplingConfig {
-                repeat_penalty: 1.5,
-                repeat_last_n: 1,
-                ..hot.clone()
-            },
+            SamplingConfig { top_k: 1, ..hot.clone() },
+            SamplingConfig { top_k: 3, ..hot.clone() },
+            SamplingConfig { top_p: 0.7, ..hot.clone() },
+            SamplingConfig { top_p: 0.0, ..hot.clone() },
+            SamplingConfig { top_p: 0.0, min_keep: 3, ..hot.clone() },
+            SamplingConfig { min_p: 0.3, ..hot.clone() },
+            SamplingConfig { min_p: 1.0, ..hot.clone() },
+            SamplingConfig { top_k: 1, min_keep: 3, ..hot.clone() },
+            SamplingConfig { top_p: 0.01, min_keep: 3, ..hot.clone() },
+            SamplingConfig { min_p: 1.0, min_keep: 3, ..hot.clone() },
+            SamplingConfig { repeat_penalty: 1.5, ..hot.clone() },
+            SamplingConfig { repeat_penalty: 0.7, ..hot.clone() },
+            SamplingConfig { frequency_penalty: 0.4, ..hot.clone() },
+            SamplingConfig { frequency_penalty: -0.4, ..hot.clone() },
+            SamplingConfig { presence_penalty: 0.4, ..hot.clone() },
+            SamplingConfig { presence_penalty: -0.4, ..hot.clone() },
+            SamplingConfig { repeat_penalty: 1.5, repeat_last_n: 1, ..hot.clone() },
             SamplingConfig {
                 repeat_penalty: 1.5,
                 repeat_last_n: 0,
@@ -885,13 +788,7 @@ mod tests {
                 presence_penalty: -0.1,
                 ..hot.clone()
             },
-            SamplingConfig {
-                top_k: 1,
-                top_p: 0.01,
-                min_p: 1.0,
-                min_keep: 3,
-                ..hot.clone()
-            },
+            SamplingConfig { top_k: 1, top_p: 0.01, min_p: 1.0, min_keep: 3, ..hot.clone() },
         ];
         for case in &mut cases {
             case.seed = 73;
@@ -902,10 +799,7 @@ mod tests {
     }
 
     fn candidates() -> MtpCandidates {
-        let mut c = MtpCandidates {
-            size: 3,
-            ..MtpCandidates::default()
-        };
+        let mut c = MtpCandidates { size: 3, ..MtpCandidates::default() };
         c.ids[..3].copy_from_slice(&[3, 1, 4]);
         c.logits[..3].copy_from_slice(&[1.2, 0.1, -0.7]);
         c
@@ -934,12 +828,10 @@ mod tests {
         let (mut ordinary, mut recovered) =
             (LengthController::new(7, 2), LengthController::new(7, 2));
         let mut state = ordinary.state();
-        let successes: [u32; 7] = [
-            1078325013, 1069007103, 1075288886, 1069547520, 1069547520, 1069547520, 1069547520,
-        ];
-        let failures: [u32; 7] = [
-            1063797667, 1076100766, 1069702916, 1056964608, 1056964608, 1056964608, 1056964608,
-        ];
+        let successes: [u32; 7] =
+            [1078325013, 1069007103, 1075288886, 1069547520, 1069547520, 1069547520, 1069547520];
+        let failures: [u32; 7] =
+            [1063797667, 1076100766, 1069702916, 1056964608, 1056964608, 1056964608, 1056964608];
         for i in 0..7 {
             state.successes[i] = f32::from_bits(successes[i]);
             state.failures[i] = f32::from_bits(failures[i]);
@@ -973,10 +865,7 @@ mod tests {
             "recovered session did not resume drafting alone"
         );
         let mut restored = LengthController::new(7, 2);
-        assert!(
-            restored.restore(&b),
-            "recovered state could not be restored"
-        );
+        assert!(restored.restore(&b), "recovered state could not be restored");
         for budget in 0..=7 {
             assert_eq!(
                 restored.choose(budget, 150, 1, false),
@@ -993,10 +882,7 @@ mod tests {
         );
         state.successes = [0.001; 7];
         state.failures = [1.0; 7];
-        assert!(
-            recovered.restore(&state),
-            "poor acceptance state was rejected"
-        );
+        assert!(recovered.restore(&state), "poor acceptance state was rejected");
         recovered.observe(0, 1, 150, 0, false, true);
         assert!(
             recovered.state().retry_tokens == 16 && recovered.choose(7, 150, 1, false) == 0,
@@ -1008,22 +894,10 @@ mod tests {
     fn the_length_controller_grows_backs_off_and_replays() {
         let mut controller = LengthController::new(7, 1);
         let initial = controller.choose(7, 0, 0, false);
-        assert_eq!(
-            controller.choose(0, 0, 0, false),
-            0,
-            "empty draft budget was ignored"
-        );
-        assert_eq!(
-            controller.choose(1, 0, 0, false),
-            1,
-            "one-draft budget was ignored"
-        );
+        assert_eq!(controller.choose(0, 0, 0, false), 0, "empty draft budget was ignored");
+        assert_eq!(controller.choose(1, 0, 0, false), 1, "one-draft budget was ignored");
         controller.observe(0, 0, 0, 0, false, false);
-        assert_eq!(
-            controller.choose(7, 0, 0, false),
-            initial,
-            "empty cycle changed policy"
-        );
+        assert_eq!(controller.choose(7, 0, 0, false), initial, "empty cycle changed policy");
         for _ in 0..12 {
             let length = controller.choose(7, 0, 0, false) as usize;
             controller.observe(length, length, 0, 0, false, false);
@@ -1033,11 +907,7 @@ mod tests {
             7,
             "accepted prefixes did not grow to the maximum"
         );
-        assert_eq!(
-            controller.choose(2, 0, 0, false),
-            2,
-            "remaining output budget was ignored"
-        );
+        assert_eq!(controller.choose(2, 0, 0, false), 2, "remaining output budget was ignored");
         for _ in 0..12 {
             let length = controller.choose(7, 0, 0, false) as usize;
             controller.observe(0, length, 0, 0, false, false);
@@ -1048,10 +918,7 @@ mod tests {
             "unprofitable speculation did not back off to AR"
         );
         let mut backed_off = LengthController::new(7, 1);
-        assert!(
-            backed_off.restore(&controller.state()),
-            "backoff restore failed"
-        );
+        assert!(backed_off.restore(&controller.state()), "backoff restore failed");
         for _ in 0..16 {
             assert!(
                 controller.choose(7, 0, 0, false) == 0 && backed_off.choose(7, 0, 0, false) == 0,
@@ -1065,17 +932,10 @@ mod tests {
             "AR backoff did not retry a proposal"
         );
         controller.reset();
-        assert_eq!(
-            controller.choose(7, 0, 0, false),
-            initial,
-            "reset retained old acceptance"
-        );
+        assert_eq!(controller.choose(7, 0, 0, false), initial, "reset retained old acceptance");
         controller.observe(5, 6, 0, 0, false, false);
         let mut restored = LengthController::new(7, 1);
-        assert!(
-            restored.restore(&controller.state()),
-            "controller restore failed"
-        );
+        assert!(restored.restore(&controller.state()), "controller restore failed");
         for budget in 0..=8 {
             assert_eq!(
                 restored.choose(budget, 0, 0, false),
@@ -1104,10 +964,7 @@ mod tests {
             }
         }
         for limit in 1..=7 {
-            let (mut a, mut b) = (
-                LengthController::new(limit, 1),
-                LengthController::new(limit, 1),
-            );
+            let (mut a, mut b) = (LengthController::new(limit, 1), LengthController::new(limit, 1));
             for cycle in 0..32u32 {
                 let budget = cycle % 10;
                 let length = a.choose(budget, 0, 0, false);
@@ -1144,10 +1001,7 @@ mod tests {
         state.failures = [4.0; DEPTHS];
         state.explored_depth = 7;
         state.failed_depths = 127;
-        assert!(
-            single.restore(&state) && concurrent.restore(&state),
-            "calibrated state rejected"
-        );
+        assert!(single.restore(&state) && concurrent.restore(&state), "calibrated state rejected");
         assert!(
             single.choose(7, 0, 0, false) > concurrent.choose(7, 0, 0, false),
             "concurrent verification cost did not shorten the draft chain"
@@ -1273,10 +1127,7 @@ mod tests {
         // switching heads nor changing the budget adds RNG state.
         let mut replay = LengthController::new(7, 1);
         for cycle in 0..64u32 {
-            assert!(
-                replay.restore(&single.state()),
-                "sampled-head restore failed"
-            );
+            assert!(replay.restore(&single.state()), "sampled-head restore failed");
             let subset = cycle % 3 != 0;
             let budget = cycle % 9;
             let context = cycle * 2048;
@@ -1288,22 +1139,8 @@ mod tests {
                 "head fallback or snapshot restore changed bounded replay"
             );
             let accepted = if length == 0 { 0 } else { cycle % (length + 1) };
-            single.observe(
-                accepted as usize,
-                length as usize,
-                context,
-                0,
-                subset,
-                false,
-            );
-            replay.observe(
-                accepted as usize,
-                length as usize,
-                context,
-                0,
-                subset,
-                false,
-            );
+            single.observe(accepted as usize, length as usize, context, 0, subset, false);
+            replay.observe(accepted as usize, length as usize, context, 0, subset, false);
             if length == 0 {
                 single.observe_ar_token();
                 replay.observe_ar_token();
@@ -1325,16 +1162,7 @@ mod tests {
         }
         let mut policy = BatchController::default();
         let rows = |budget: u32| {
-            [
-                BatchRow {
-                    acceptance: &a,
-                    budget: 7,
-                },
-                BatchRow {
-                    acceptance: &b,
-                    budget,
-                },
-            ]
+            [BatchRow { acceptance: &a, budget: 7 }, BatchRow { acceptance: &b, budget }]
         };
         assert!(
             policy.choose(&rows(7), 0) > 0,
@@ -1344,58 +1172,29 @@ mod tests {
             let width = policy.choose(&rows(7), 0);
             policy.observe(2, 0, width, 100.0);
         }
-        assert_eq!(
-            policy.choose(&rows(7), 0),
-            0,
-            "stable occupancy omitted its plain control"
-        );
+        assert_eq!(policy.choose(&rows(7), 0), 0, "stable occupancy omitted its plain control");
         // Perfect proposals are unprofitable when measured cycles are too slow.
         for w in 0..=7 {
             for _ in 0..3 {
                 policy.observe(2, 0, w, if w == 0 { 50.0 } else { 1000.0 });
             }
         }
-        assert_eq!(
-            policy.choose(&rows(7), 0),
-            0,
-            "perfect acceptance overrode measured cost"
-        );
+        assert_eq!(policy.choose(&rows(7), 0), 0, "perfect acceptance overrode measured cost");
         policy.observe(2, 0, 0, 1000.0); // previous speculative catch-up debt
         policy.observe(2, 0, 0, 50.0);
-        assert_eq!(
-            policy.choose(&rows(7), 0),
-            0,
-            "catch-up debt inflated the plain baseline"
-        );
+        assert_eq!(policy.choose(&rows(7), 0), 0, "catch-up debt inflated the plain baseline");
         // Context and occupancy samples stay apart.
-        assert!(
-            policy.choose(&rows(7), 32_768) > 0,
-            "deep batch inherited shallow timings"
-        );
+        assert!(policy.choose(&rows(7), 32_768) > 0, "deep batch inherited shallow timings");
         for _ in 0..32 {
             policy.observe(2, 0, 3, 60.0);
         }
-        assert_eq!(
-            policy.choose(&rows(7), 0),
-            3,
-            "batch did not select the profitable width"
-        );
+        assert_eq!(policy.choose(&rows(7), 0), 3, "batch did not select the profitable width");
         policy.observe(2, 0, 7, 500.0);
         policy.observe(2, 0, 3, 2000.0);
-        assert_eq!(
-            policy.choose(&rows(7), 0),
-            3,
-            "a width transition charged the new width"
-        );
-        assert!(
-            policy.choose(&rows(1), 0) <= 1,
-            "batch exceeded one member's budget"
-        );
+        assert_eq!(policy.choose(&rows(7), 0), 3, "a width transition charged the new width");
+        assert!(policy.choose(&rows(1), 0) <= 1, "batch exceeded one member's budget");
         policy.observe(2, 0, 0, f32::NAN);
-        assert!(
-            policy.choose(&rows(1), 0) <= 1,
-            "invalid timing corrupted the policy"
-        );
+        assert!(policy.choose(&rows(1), 0) <= 1, "invalid timing corrupted the policy");
     }
 
     #[test]
@@ -1410,17 +1209,11 @@ mod tests {
                 let (mut rng, mut replay_rng) = (seed, seed);
                 let q = sample_proposal(&c, &sampler, &mut rng).unwrap();
                 let replay = sample_proposal(&c, &sampler, &mut replay_rng).unwrap();
-                assert!(
-                    q == replay && rng == replay_rng,
-                    "compact proposal is not reproducible"
-                );
+                assert!(q == replay && rng == replay_rng, "compact proposal is not reproducible");
                 let (mut sum, mut draft) = (0.0f64, [0.0f64; 5]);
                 for i in 0..q.size {
                     let mass = f64::from(q.probabilities[i]) * f64::from(1u32 << 24);
-                    assert!(
-                        mass >= 0.0 && mass == mass.floor(),
-                        "proposal mass is not discrete"
-                    );
+                    assert!(mass >= 0.0 && mass == mass.floor(), "proposal mass is not discrete");
                     draft[q.ids[i] as usize] += f64::from(q.probabilities[i]);
                     sum += f64::from(q.probabilities[i]);
                 }
@@ -1436,10 +1229,7 @@ mod tests {
                     accepted += probability.min(d);
                     residual += (probability - d).max(0.0);
                 }
-                assert!(
-                    (accepted + residual - 1.0).abs() < 1e-12,
-                    "mass is not conserved"
-                );
+                assert!((accepted + residual - 1.0).abs() < 1e-12, "mass is not conserved");
                 for (i, &d) in draft.iter().enumerate() {
                     let probability = p.probability(i as u32);
                     let correction = if residual > 0.0 {
@@ -1476,10 +1266,7 @@ mod tests {
         let adjusted = [1.2 - 2.0 * 0.25 - 0.5, 0.1, -0.7 * 1.5 - 0.25 - 0.5];
         let sum: f64 = adjusted.iter().map(|&l: &f64| l.exp()).sum();
         for i in 0..proposal.size {
-            let index = c.ids[..3]
-                .iter()
-                .position(|&id| id == proposal.ids[i])
-                .unwrap();
+            let index = c.ids[..3].iter().position(|&id| id == proposal.ids[i]).unwrap();
             assert!(
                 (f64::from(proposal.probabilities[i]) - adjusted[index].exp() / sum).abs()
                     < 2.0 / f64::from(1u32 << 24),
@@ -1495,11 +1282,7 @@ mod tests {
         let trials = 100_000;
         for temperature in [0.7f32, 1.0] {
             let mut sampler = SamplerState::new(
-                SamplingConfig {
-                    temperature,
-                    seed: 73,
-                    ..SamplingConfig::default()
-                },
+                SamplingConfig { temperature, seed: 73, ..SamplingConfig::default() },
                 &[],
             )
             .unwrap();
@@ -1582,10 +1365,7 @@ mod tests {
     fn deterministic_drafts_defer_rejections_and_keep_stops() {
         let logits = [0.3f32, -0.2, 1.1, 0.7, -1.0];
         let history = [2u32, 3, 2, 0];
-        for config in sampling_cases()
-            .into_iter()
-            .filter(|c| !c.uses_random_sampling())
-        {
+        for config in sampling_cases().into_iter().filter(|c| !c.uses_random_sampling()) {
             for accepted in 0..4 {
                 let mut ar = SamplerState::new(config.clone(), &history).unwrap();
                 let mut speculative = ar.clone();

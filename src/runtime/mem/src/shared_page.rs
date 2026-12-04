@@ -64,11 +64,7 @@ impl<B: StateBackend> SharedPage<B> {
     pub(crate) fn new(pool: Arc<PagePool<B>>, page: B::Page) -> Arc<Self> {
         Arc::new(Self {
             pool,
-            users: Mutex::new(Users {
-                page: Some(page),
-                regions: 1,
-                holders: 0,
-            }),
+            users: Mutex::new(Users { page: Some(page), regions: 1, holders: 0 }),
         })
     }
 
@@ -145,12 +141,7 @@ impl<B: StateBackend> Drop for SharedPage<B> {
         // No region maps it and the cache no longer holds it. A park
         // address may still map it until the next sweep; the pool clears a
         // page before a region uses it again.
-        let page = self
-            .users
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .page
-            .take();
+        let page = self.users.get_mut().unwrap_or_else(PoisonError::into_inner).page.take();
         if let Some(page) = page {
             self.pool.release(page);
         }
@@ -223,9 +214,7 @@ pub struct PagePark<B: StateBackend> {
 
 impl<B: StateBackend> std::fmt::Debug for PagePark<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PagePark")
-            .field("stats", &self.stats())
-            .finish_non_exhaustive()
+        f.debug_struct("PagePark").field("stats", &self.stats()).finish_non_exhaustive()
     }
 }
 
@@ -321,10 +310,8 @@ impl<B: StateBackend> PagePark<B> {
         // since; else a new one, while the range has any.
         let room = state.next != state.chunks.len() * Self::CHUNK_PAGES
             || state.chunks.len() != Self::MAX_CHUNKS;
-        let reuse = state
-            .clean
-            .front()
-            .is_some_and(|&(_, stamp)| RemapBarrier::clean(stamp) || !room);
+        let reuse =
+            state.clean.front().is_some_and(|&(_, stamp)| RemapBarrier::clean(stamp) || !room);
         let slot = if reuse {
             let (slot, stamp) = state.clean.pop_front()?;
             // Out of addresses: the caller's next barrier makes this one
@@ -365,12 +352,7 @@ impl<B: StateBackend> PagePark<B> {
         }
         page.add_holder();
         let address = state.bases[chunk] + index * PAGE_BYTES;
-        let parked = Arc::new(ParkedPage {
-            park: me,
-            slot,
-            address,
-            page: page.clone(),
-        });
+        let parked = Arc::new(ParkedPage { park: me, slot, address, page: page.clone() });
         state.slots[slot] = ParkSlot::Live;
         state.parked[slot] = Arc::downgrade(&parked);
         state.by_page.insert(key, slot);
@@ -616,9 +598,7 @@ impl<'a, B: StateBackend> RestorePlan<'a, B> {
             return;
         };
         if address - parked.address() != in_page
-            || self.pages[page]
-                .as_ref()
-                .is_some_and(|planned| !Arc::ptr_eq(planned, parked.page()))
+            || self.pages[page].as_ref().is_some_and(|planned| !Arc::ptr_eq(planned, parked.page()))
         {
             self.mixed[page] = true;
             return;

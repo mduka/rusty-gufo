@@ -45,14 +45,8 @@ impl<'a> Sections<'a> {
     }
 
     fn add(&mut self, name: String, bytes: usize) {
-        assert!(
-            self.at + bytes <= self.payload.len(),
-            "snapshot holds {name}"
-        );
-        self.sections.push(Section {
-            name,
-            bytes: &self.payload[self.at..self.at + bytes],
-        });
+        assert!(self.at + bytes <= self.payload.len(), "snapshot holds {name}");
+        self.sections.push(Section { name, bytes: &self.payload[self.at..self.at + bytes] });
         self.at += bytes;
     }
 }
@@ -62,11 +56,8 @@ impl<'a> Sections<'a> {
 fn target_sections(payload: &[u8]) -> (Vec<Section<'_>>, usize) {
     const HEADER_WORDS: usize = 19 + MAX_TARGET_LAYERS as usize;
     const REQUEST_STATE_BYTES: usize = 12 * 8 + 8 * 4;
-    let mut s = Sections {
-        payload,
-        at: HEADER_WORDS * 4 + REQUEST_STATE_BYTES,
-        sections: Vec::new(),
-    };
+    let mut s =
+        Sections { payload, at: HEADER_WORDS * 4 + REQUEST_STATE_BYTES, sections: Vec::new() };
     let tokens = s.word(7) as usize;
     let raw_rows = s.word(12) as usize;
     let head_dim = N_HEAD_DIM as usize;
@@ -111,22 +102,13 @@ fn target_state_difference(engine: &Engine, ar: &Session, dspark: &Session) -> S
     let dspark_bytes = dspark.save_snapshot(engine).unwrap();
     let (expected, end) = target_sections(&ar_bytes);
     let (actual, _) = target_sections(&dspark_bytes);
-    assert_eq!(
-        end,
-        ar_bytes.len(),
-        "the AR snapshot ends after its target sections"
-    );
+    assert_eq!(end, ar_bytes.len(), "the AR snapshot ends after its target sections");
     let mut difference = Vec::new();
     for (e, a) in expected.iter().zip(&actual) {
         if e.bytes == a.bytes {
             continue;
         }
-        let words = e
-            .bytes
-            .chunks(4)
-            .zip(a.bytes.chunks(4))
-            .filter(|(x, y)| x != y)
-            .count();
+        let words = e.bytes.chunks(4).zip(a.bytes.chunks(4)).filter(|(x, y)| x != y).count();
         difference.push(format!("{}:{words}/{}", e.name, e.bytes.len() / 4));
     }
     difference.join(",")
@@ -148,23 +130,16 @@ fn dspark_target_state_matches_ar() {
     ar.sync(&mut engine, &prompt).unwrap();
     dspark.sync(&mut engine, &prompt).unwrap();
     let prefill = target_state_difference(&engine, &ar, &dspark);
-    assert!(
-        prefill.is_empty(),
-        "AR and DSpark prefill leave different target state: {prefill}"
-    );
+    assert!(prefill.is_empty(), "AR and DSpark prefill leave different target state: {prefill}");
 
     let mut generated = 0;
     while generated < GENERATED_TOKENS {
-        let emitted = dspark
-            .dspark_step(&mut engine, GENERATED_TOKENS - generated, 7, None, false)
-            .unwrap();
+        let emitted =
+            dspark.dspark_step(&mut engine, GENERATED_TOKENS - generated, 7, None, false).unwrap();
         assert!(!emitted.is_empty(), "DSpark step emits a token");
         for token in emitted {
             let expected = ar.argmax();
-            assert!(
-                token == expected,
-                "DSpark token {generated} is {token}, AR chose {expected}"
-            );
+            assert!(token == expected, "DSpark token {generated} is {token}, AR chose {expected}");
             ar.eval(&mut engine, token).unwrap();
             generated += 1;
         }

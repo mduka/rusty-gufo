@@ -123,9 +123,8 @@ fn step_all<R: TextModelRunner>(
     outputs: &mut [Output],
     limit: usize,
 ) -> Result<()> {
-    let active: Vec<usize> = (0..requests.len())
-        .filter(|&index| outputs[index].unfinished(limit))
-        .collect();
+    let active: Vec<usize> =
+        (0..requests.len()).filter(|&index| outputs[index].unfinished(limit)).collect();
     if active.is_empty() {
         return Ok(());
     }
@@ -141,10 +140,8 @@ fn step_all<R: TextModelRunner>(
         return Ok(());
     }
     if capabilities.batched_multi_token_decode {
-        let budgets: Vec<usize> = active
-            .iter()
-            .map(|&index| limit - outputs[index].selections.len())
-            .collect();
+        let budgets: Vec<usize> =
+            active.iter().map(|&index| limit - outputs[index].selections.len()).collect();
         let steps = pool.decode_batch(&mut select(requests, &active), &budgets, &plan)?;
         for (&index, step) in active.iter().zip(steps) {
             let step = step?;
@@ -181,10 +178,7 @@ fn describe(logprobs: Option<&TokenLogprobs>) -> String {
     let Some(logprobs) = logprobs else {
         return "none".into();
     };
-    let mut text = format!(
-        "{}:{:?}",
-        logprobs.selected.token, logprobs.selected.logprob
-    );
+    let mut text = format!("{}:{:?}", logprobs.selected.token, logprobs.selected.logprob);
     for entry in &logprobs.top {
         text += &format!(" {}:{:?}", entry.token, entry.logprob);
     }
@@ -199,17 +193,10 @@ fn compare(name: &str, expected: &Output, actual: &Output, failures: &mut Vec<St
             expected.selections.len()
         ));
     }
-    for (index, (want, got)) in expected
-        .selections
-        .iter()
-        .zip(&actual.selections)
-        .enumerate()
-    {
+    for (index, (want, got)) in expected.selections.iter().zip(&actual.selections).enumerate() {
         // `{:?}` prints every bit of a log probability.
-        let (want_logprobs, got_logprobs) = (
-            describe(want.logprobs.as_ref()),
-            describe(got.logprobs.as_ref()),
-        );
+        let (want_logprobs, got_logprobs) =
+            (describe(want.logprobs.as_ref()), describe(got.logprobs.as_ref()));
         if want.token != got.token || want_logprobs != got_logprobs {
             failures.push(format!(
                 "{name} token {index}: got {} [{got_logprobs}], expected {} [{want_logprobs}]",
@@ -247,11 +234,7 @@ fn run<R: TextModelRunner>(
     width: usize,
     max_layer_groups: usize,
 ) -> Result<Vec<String>> {
-    let groups = if test.layer_groups == 0 {
-        max_layer_groups
-    } else {
-        test.layer_groups
-    };
+    let groups = if test.layer_groups == 0 { max_layer_groups } else { test.layer_groups };
     let sampling = SamplingConfig {
         temperature: 0.0,
         logprobs: Some(test.top_logprobs),
@@ -361,12 +344,7 @@ pub struct PrefillCancellationCase {
 
 impl Default for PrefillCancellationCase {
     fn default() -> Self {
-        Self {
-            prompt: Vec::new(),
-            output_tokens: 8,
-            top_logprobs: 8,
-            layer_groups: 0,
-        }
+        Self { prompt: Vec::new(), output_tokens: 8, top_logprobs: 8, layer_groups: 0 }
     }
 }
 
@@ -423,17 +401,9 @@ pub fn check_prefill_cancellation<R: TextModelRunner>(
     if !capabilities.partial_prefill_retention {
         return vec!["the runner does not retain partial prefills".into()];
     }
-    let groups = if test.layer_groups == 0 {
-        profile.max_layer_groups
-    } else {
-        test.layer_groups
-    };
+    let groups = if test.layer_groups == 0 { profile.max_layer_groups } else { test.layer_groups };
     let width = profile.pass_tokens;
-    let kept = if capabilities.prefill_rollback {
-        width
-    } else {
-        2 * width
-    };
+    let kept = if capabilities.prefill_rollback { width } else { 2 * width };
     match run_cancellation(runner, test, width, groups, kept) {
         Ok(failures) => failures,
         Err(error) => vec![format!("run failed: {}", error.message())],
@@ -468,10 +438,7 @@ fn run_cancellation<R: TextModelRunner>(
             runner.clone(),
             1,
             None,
-            TextRunnerRamCacheOptions {
-                enabled: false,
-                ..TextRunnerRamCacheOptions::default()
-            },
+            TextRunnerRamCacheOptions { enabled: false, ..TextRunnerRamCacheOptions::default() },
         )
     };
     let alone = |prompt: &[Token]| -> Result<Output> {

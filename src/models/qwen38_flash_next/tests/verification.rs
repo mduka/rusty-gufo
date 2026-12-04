@@ -30,16 +30,8 @@ fn compare(full: &[f32], compact: &[f32], candidates: &[LogitCandidate], state: 
     let a = state.distribution(full).unwrap();
     let b = state.distribution(compact).unwrap();
     let c = state.distribution_from_candidates(candidates).unwrap();
-    assert_eq!(
-        a.entries().len(),
-        b.entries().len(),
-        "target support differs"
-    );
-    assert_eq!(
-        a.entries().len(),
-        c.entries().len(),
-        "compact support differs"
-    );
+    assert_eq!(a.entries().len(), b.entries().len(), "target support differs");
+    assert_eq!(a.entries().len(), c.entries().len(), "compact support differs");
     for ((a, b), c) in a.entries().iter().zip(b.entries()).zip(c.entries()) {
         assert!(
             a.token == b.token
@@ -50,10 +42,8 @@ fn compare(full: &[f32], compact: &[f32], candidates: &[LogitCandidate], state: 
         );
     }
     // Accepted and rejected point-mass and neural proposals.
-    let mut draft = MtpCandidates {
-        size: MTP_CANDIDATES.min(full.len()),
-        ..MtpCandidates::default()
-    };
+    let mut draft =
+        MtpCandidates { size: MTP_CANDIDATES.min(full.len()), ..MtpCandidates::default() };
     for i in 0..draft.size {
         draft.ids[i] = ((i * 37) % full.len()) as u32;
         draft.logits[i] = ((i % 13) as i32 - 6) as f32 / 10.0;
@@ -67,11 +57,7 @@ fn compare(full: &[f32], compact: &[f32], candidates: &[LogitCandidate], state: 
         let mut proposal = sample_proposal(&draft, state, &mut proposal_rng).unwrap();
         if seed % 2 == 0 {
             proposal.size = 1;
-            proposal.ids[0] = if seed % 4 != 0 {
-                best
-            } else {
-                full.len() as TokenId - 1
-            };
+            proposal.ids[0] = if seed % 4 != 0 { best } else { full.len() as TokenId - 1 };
             proposal.probabilities[0] = 1.0;
             proposal.token = proposal.ids[0];
             proposal.probability = 1.0;
@@ -151,9 +137,7 @@ fn run(stream: &Stream, vocab: u32, rows: usize, mode: u32) {
     triples.resize(3 * capacity, 0);
     let count = rows * MTP_CANDIDATES + penalized;
     let mut device_logits = stream.alloc::<f32>(logits.len()).unwrap();
-    stream
-        .upload(&logits, device_logits.as_mut_slice())
-        .unwrap();
+    stream.upload(&logits, device_logits.as_mut_slice()).unwrap();
     let mut penalties = stream.alloc::<u32>(triples.len()).unwrap();
     stream.upload(&triples, penalties.as_mut_slice()).unwrap();
     // Row r ends at offsets[r + 1]; the ends past the last row repeat it.
@@ -161,9 +145,7 @@ fn run(stream: &Stream, vocab: u32, rows: usize, mode: u32) {
     let ends: [u32; 7] = std::array::from_fn(|r| offsets.get(r + 1).copied().unwrap_or(last));
     let mut ids = stream.alloc::<u32>(rows * workspace).unwrap();
     let mut scratch = stream.alloc::<u32>(rows * workspace).unwrap();
-    let mut out = stream
-        .alloc::<u8>(8 * (rows * MTP_CANDIDATES + capacity))
-        .unwrap();
+    let mut out = stream.alloc::<u8>(8 * (rows * MTP_CANDIDATES + capacity)).unwrap();
     let launched = k::verification_candidates(
         stream,
         device_logits.as_slice(),
@@ -189,9 +171,7 @@ fn run(stream: &Stream, vocab: u32, rows: usize, mode: u32) {
     .unwrap();
     assert_eq!(launched, gufo_hip::Launch::Launched);
     let mut bytes = vec![0u8; 8 * count];
-    stream
-        .download(out.slice(0..8 * count), &mut bytes)
-        .unwrap();
+    stream.download(out.slice(0..8 * count), &mut bytes).unwrap();
     let output: Vec<LogitCandidate> = bytes
         .as_chunks::<8>()
         .0
@@ -215,10 +195,7 @@ fn run(stream: &Stream, vocab: u32, rows: usize, mode: u32) {
             .filter(|&id| full[id as usize].is_finite() && !penalized[id as usize])
             .collect();
         expected.sort_by(|&a, &b| {
-            full[b as usize]
-                .partial_cmp(&full[a as usize])
-                .unwrap()
-                .then(a.cmp(&b))
+            full[b as usize].partial_cmp(&full[a as usize]).unwrap().then(a.cmp(&b))
         });
         expected.truncate(MTP_CANDIDATES);
         for (i, candidate) in result.iter().take(MTP_CANDIDATES).enumerate() {
@@ -289,9 +266,7 @@ fn masked_candidates(
     let ends: [u32; 7] = std::array::from_fn(|r| offsets.get(r + 1).copied().unwrap_or(last));
     let mut ids = stream.alloc::<u32>(rows * workspace).unwrap();
     let mut scratch = stream.alloc::<u32>(rows * workspace).unwrap();
-    let mut out = stream
-        .alloc::<u8>(8 * (rows * MTP_CANDIDATES + capacity))
-        .unwrap();
+    let mut out = stream.alloc::<u8>(8 * (rows * MTP_CANDIDATES + capacity)).unwrap();
     let launched = k::verification_candidates(
         stream,
         device_logits.as_slice(),
@@ -317,9 +292,7 @@ fn masked_candidates(
     .unwrap();
     assert_eq!(launched, gufo_hip::Launch::Launched);
     let mut bytes = vec![0u8; 8 * count];
-    stream
-        .download(out.slice(0..8 * count), &mut bytes)
-        .unwrap();
+    stream.download(out.slice(0..8 * count), &mut bytes).unwrap();
     let output = bytes
         .as_chunks::<8>()
         .0
@@ -336,10 +309,8 @@ fn masked_candidates(
 /// proposal as its full row does, with the same draws, or returns none
 /// without drawing.
 fn verify_alike(full: &[f32], candidates: &[LogitCandidate], state: &SamplerState) {
-    let mut draft = MtpCandidates {
-        size: MTP_CANDIDATES.min(full.len()),
-        ..MtpCandidates::default()
-    };
+    let mut draft =
+        MtpCandidates { size: MTP_CANDIDATES.min(full.len()), ..MtpCandidates::default() };
     for i in 0..draft.size {
         draft.ids[i] = ((i * 37 + 5) % full.len()) as u32;
         draft.logits[i] = ((i % 11) as i32 - 5) as f32 / 8.0;
@@ -388,9 +359,7 @@ fn grammar_masks_filter_the_compact_candidates() {
                     text: if i + 1 == vocab {
                         Vec::new()
                     } else {
-                        fragments[(i as usize * 7 + 3) % fragments.len()]
-                            .as_bytes()
-                            .to_vec()
+                        fragments[(i as usize * 7 + 3) % fragments.len()].as_bytes().to_vec()
                     },
                     stop: i + 1 == vocab,
                 })
@@ -427,9 +396,8 @@ fn grammar_masks_filter_the_compact_candidates() {
                     active |= 1 << row;
                 }
                 states.push(state.clone());
-                let next = (0..vocab)
-                    .rev()
-                    .find(|&t| t + 1 < vocab && state.allows_token(t).unwrap());
+                let next =
+                    (0..vocab).rev().find(|&t| t + 1 < vocab && state.allows_token(t).unwrap());
                 match next {
                     Some(token) => state.accept(token).unwrap(),
                     None => break,
@@ -442,15 +410,8 @@ fn grammar_masks_filter_the_compact_candidates() {
                 let mixed = (i as u32).wrapping_mul(7919) % 65521;
                 *value = (mixed as i32 - 32768) as f32 / 4096.0;
             }
-            let (output, offsets) = masked_candidates(
-                &stream,
-                &logits,
-                vocab,
-                &states,
-                &masks,
-                mask_stride,
-                active,
-            );
+            let (output, offsets) =
+                masked_candidates(&stream, &logits, vocab, &states, &masks, mask_stride, active);
             for (row, state) in states.iter().enumerate() {
                 let full = &logits[row * v..(row + 1) * v];
                 let begin = row * MTP_CANDIDATES + offsets[row] as usize;
@@ -467,10 +428,7 @@ fn grammar_masks_filter_the_compact_candidates() {
                     })
                     .collect();
                 expected.sort_by(|&a, &b| {
-                    full[b as usize]
-                        .partial_cmp(&full[a as usize])
-                        .unwrap()
-                        .then(a.cmp(&b))
+                    full[b as usize].partial_cmp(&full[a as usize]).unwrap().then(a.cmp(&b))
                 });
                 expected.truncate(MTP_CANDIDATES);
                 for (i, candidate) in result.iter().take(MTP_CANDIDATES).enumerate() {
@@ -494,9 +452,8 @@ fn grammar_masks_filter_the_compact_candidates() {
                 let reference = state.without_constraint().distribution(&masked).unwrap();
                 let row_distribution = state.distribution(full).unwrap();
                 verify_alike(full, result, state);
-                if let Some(compact) = state
-                    .try_distribution_from_candidates(result, MTP_CANDIDATES)
-                    .unwrap()
+                if let Some(compact) =
+                    state.try_distribution_from_candidates(result, MTP_CANDIDATES).unwrap()
                 {
                     proven += 1;
                     for d in [&compact, &row_distribution] {

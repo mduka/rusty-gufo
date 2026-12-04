@@ -90,10 +90,7 @@ pub fn encode_prompt_text(tokenizer: &Tokenizer, prompt: &PromptText) -> Result<
         style += "<|denoise|>";
     }
     style += &format!("<|lang_start|>{}<|lang_end|>", or_none(&prompt.language));
-    style += &format!(
-        "<|instruct_start|>{}<|instruct_end|>",
-        or_none(&prompt.instruct)
-    );
+    style += &format!("<|instruct_start|>{}<|instruct_end|>", or_none(&prompt.instruct));
     let mut ids = tokenizer.encode(&style)?;
     let text = format!(
         "<|text_start|>{}<|text_end|>",

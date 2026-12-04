@@ -35,11 +35,7 @@ fn random_tokens(length: usize, seed: u64) -> Vec<u32> {
 /// changes. The cancellation poll runs before each batch that would take the
 /// call's sequences, so it records the order of batches.
 fn check_turns(runtime: &Arc<EncoderRuntime>) {
-    let long_call = vec![
-        random_tokens(8000, 11),
-        random_tokens(8000, 12),
-        random_tokens(8000, 13),
-    ];
+    let long_call = vec![random_tokens(8000, 11), random_tokens(8000, 12), random_tokens(8000, 13)];
     let short_call = vec![random_tokens(16, 14)];
     let long_alone = runtime.embed(&long_call, None).unwrap();
     let short_alone = runtime.embed(&short_call, None).unwrap();
@@ -87,10 +83,7 @@ fn check_turns(runtime: &Arc<EncoderRuntime>) {
         .expect("the concurrent short call succeeds");
     let order = order.lock().unwrap().clone();
     println!("turn order {order}");
-    assert_eq!(
-        order, "LSLL",
-        "a short call runs between the batches of a long one"
-    );
+    assert_eq!(order, "LSLL", "a short call runs between the batches of a long one");
     assert!(
         cosine(&short_result[0], &short_alone[0]) > 0.9999,
         "interleaving must not change a short-call embedding"
@@ -101,12 +94,8 @@ fn check_turns(runtime: &Arc<EncoderRuntime>) {
 fn gpu_embeddings_match_the_cpu_reference_and_take_turns() {
     let root = common::checkpoint("model.safetensors");
     let runtime = Arc::new(EncoderRuntime::create(&root).unwrap_or_else(|e| panic!("{e}")));
-    let sequences = vec![
-        random_tokens(9, 1),
-        random_tokens(24, 2),
-        random_tokens(3, 3),
-        random_tokens(48, 4),
-    ];
+    let sequences =
+        vec![random_tokens(9, 1), random_tokens(24, 2), random_tokens(3, 3), random_tokens(48, 4)];
     let batched = runtime.embed(&sequences, None).unwrap();
     assert_eq!(batched.len(), sequences.len(), "one embedding per sequence");
 
@@ -114,18 +103,12 @@ fn gpu_embeddings_match_the_cpu_reference_and_take_turns() {
     let cpu = CpuEncoder::new(&loaded.config.text, &loaded.store);
     for (i, sequence) in sequences.iter().enumerate() {
         assert_eq!(batched[i].len(), 768, "embedding width");
-        let norm: f64 = batched[i]
-            .iter()
-            .map(|&v| f64::from(v) * f64::from(v))
-            .sum();
+        let norm: f64 = batched[i].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
         assert!((norm - 1.0).abs() < 1e-3, "embeddings are unit length");
         let expected = cpu.embed(sequence);
         let against_cpu = cosine(&batched[i], &expected);
         println!("sequence {i} cosine vs CPU reference {against_cpu:.8}");
-        assert!(
-            against_cpu > 0.9995,
-            "GPU embedding disagrees with the CPU reference"
-        );
+        assert!(against_cpu > 0.9995, "GPU embedding disagrees with the CPU reference");
         let single = runtime.embed(std::slice::from_ref(sequence), None).unwrap();
         let alone = cosine(&single[0], &batched[i]);
         println!("sequence {i} cosine alone vs batched {alone:.8}");
@@ -138,14 +121,8 @@ fn gpu_embeddings_match_the_cpu_reference_and_take_turns() {
     check_turns(&runtime);
     assert!(!runtime.device_lost(), "no device failure was reported");
 
-    assert!(
-        runtime.embed(&[Vec::new()], None).is_err(),
-        "empty input is rejected"
-    );
-    assert!(
-        runtime.embed(&[vec![2, 262_144]], None).is_err(),
-        "out-of-range token is rejected"
-    );
+    assert!(runtime.embed(&[Vec::new()], None).is_err(), "empty input is rejected");
+    assert!(runtime.embed(&[vec![2, 262_144]], None).is_err(), "out-of-range token is rejected");
     let cancelled: CancelCheck = Arc::new(|| true);
     assert_eq!(
         runtime.embed(&sequences, Some(cancelled)).err().unwrap(),

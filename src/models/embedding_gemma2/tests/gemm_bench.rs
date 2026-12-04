@@ -30,10 +30,7 @@ impl AlgoPolicy for Rank {
 
     fn choose(&self, ranked: &[Heuristic], capacity: usize) -> Option<usize> {
         self.found.set(ranked.len());
-        ranked
-            .get(self.rank)
-            .filter(|h| h.is_usable(capacity))
-            .map(|_| self.rank)
+        ranked.get(self.rank).filter(|h| h.is_usable(capacity)).map(|_| self.rank)
     }
 
     fn resolve_names(&self) -> bool {
@@ -107,10 +104,7 @@ fn gemm_shapes_through_hipblas_and_every_hipblaslt_result() {
             let mut found = MAX_ALGORITHMS;
             let mut rank = 0;
             while rank < found {
-                let policy = Rank {
-                    rank,
-                    found: Cell::new(0),
-                };
+                let policy = Rank { rank, found: Cell::new(0) };
                 let mut lt = BlasLt::new(&stream, 0).unwrap();
                 let mut run = || {
                     lt.matmul(
@@ -140,8 +134,7 @@ fn gemm_shapes_through_hipblas_and_every_hipblaslt_result() {
             }
             println!(
                 "{line} | best r{} {:.4} ({:.2} TFLOPS) of {found}",
-                best.1
-                    .map_or_else(|| "-".to_owned(), |rank| rank.to_string()),
+                best.1.map_or_else(|| "-".to_owned(), |rank| rank.to_string()),
                 best.0,
                 flops / best.0 / 1e9
             );

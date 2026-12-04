@@ -22,8 +22,7 @@ fn index_state_bytes(r: u32) -> u64 {
 }
 
 fn rows(t: &impl Input, row0: u32, n: u32, row_bytes: u64) -> Result<TensorView<'_>> {
-    t.view(u64::from(row0) * row_bytes, u64::from(n) * row_bytes)
-        .ok_or(Error { op: "verify view" })
+    t.view(u64::from(row0) * row_bytes, u64::from(n) * row_bytes).ok_or(Error { op: "verify view" })
 }
 
 /// One request's block of a batched verification (`ds4_rocm_verify_item`).
@@ -85,9 +84,7 @@ impl Graph {
         if r == 0 {
             return Ok(());
         }
-        let refuse = Error {
-            op: "prefix capture",
-        };
+        let refuse = Error { op: "prefix capture" };
         let spec = self.spec.as_mut().ok_or(refuse)?;
         let frontier = spec.attn[il as usize].as_mut().ok_or(refuse)?;
         if slot >= SPEC_PREFIX_SLOTS {
@@ -97,20 +94,8 @@ impl Graph {
         let bytes = attn_state_bytes(r);
         let offset = u64::from(slot) * bytes;
         spec.prefix_n_comp[slot as usize][il as usize] = cache.n_comp;
-        t.b.copy(
-            &mut frontier.prefix_kv,
-            offset,
-            cached(&cache.attn_state_kv)?,
-            0,
-            bytes,
-        )?;
-        t.b.copy(
-            &mut frontier.prefix_score,
-            offset,
-            cached(&cache.attn_state_score)?,
-            0,
-            bytes,
-        )
+        t.b.copy(&mut frontier.prefix_kv, offset, cached(&cache.attn_state_kv)?, 0, bytes)?;
+        t.b.copy(&mut frontier.prefix_score, offset, cached(&cache.attn_state_score)?, 0, bytes)
     }
 
     /// `rocm_graph_capture_prefix_index_state`: the indexer compressor
@@ -124,9 +109,7 @@ impl Graph {
         if !self.spec_capture_prefixes || ratio(il) != 4 {
             return Ok(());
         }
-        let refuse = Error {
-            op: "prefix capture",
-        };
+        let refuse = Error { op: "prefix capture" };
         let spec = self.spec.as_mut().ok_or(refuse)?;
         let frontier = spec.index[il as usize].as_mut().ok_or(refuse)?;
         if slot >= SPEC_PREFIX_SLOTS {
@@ -136,28 +119,14 @@ impl Graph {
         let bytes = index_state_bytes(4);
         let offset = u64::from(slot) * bytes;
         spec.prefix_n_index_comp[slot as usize][il as usize] = cache.n_index_comp;
-        t.b.copy(
-            &mut frontier.prefix_kv,
-            offset,
-            cached(&cache.index_state_kv)?,
-            0,
-            bytes,
-        )?;
-        t.b.copy(
-            &mut frontier.prefix_score,
-            offset,
-            cached(&cache.index_state_score)?,
-            0,
-            bytes,
-        )
+        t.b.copy(&mut frontier.prefix_kv, offset, cached(&cache.index_state_kv)?, 0, bytes)?;
+        t.b.copy(&mut frontier.prefix_score, offset, cached(&cache.index_state_score)?, 0, bytes)
     }
 
     /// `rocm_graph_spec_copy_frontier`: every compressor frontier into the
     /// saved copy, or back.
     fn spec_copy_frontier(&mut self, b: &Backend, save: bool) -> Result<()> {
-        let refuse = Error {
-            op: "spec frontier",
-        };
+        let refuse = Error { op: "spec frontier" };
         let spec = self.spec.as_mut().ok_or(refuse)?;
         for (il, cache) in (0..N_LAYER).zip(self.layers.iter_mut()) {
             let r = ratio(il);
@@ -165,10 +134,8 @@ impl Graph {
                 continue;
             }
             let saved = spec.attn[il as usize].as_mut().ok_or(refuse)?;
-            let (live_kv, live_score) = (
-                cached_mut(&mut cache.attn_state_kv)?,
-                cached_mut(&mut cache.attn_state_score)?,
-            );
+            let (live_kv, live_score) =
+                (cached_mut(&mut cache.attn_state_kv)?, cached_mut(&mut cache.attn_state_score)?);
             let bytes = attn_state_bytes(r);
             if save {
                 b.copy(&mut saved.saved_kv, 0, live_kv, 0, bytes)?;
@@ -181,10 +148,8 @@ impl Graph {
                 continue;
             }
             let saved = spec.index[il as usize].as_mut().ok_or(refuse)?;
-            let (live_kv, live_score) = (
-                cached_mut(&mut cache.index_state_kv)?,
-                cached_mut(&mut cache.index_state_score)?,
-            );
+            let (live_kv, live_score) =
+                (cached_mut(&mut cache.index_state_kv)?, cached_mut(&mut cache.index_state_score)?);
             let bytes = index_state_bytes(r);
             if save {
                 b.copy(&mut saved.saved_kv, 0, live_kv, 0, bytes)?;
@@ -200,18 +165,11 @@ impl Graph {
     /// `rocm_graph_spec_frontier_save`: the row counts and frontiers before
     /// a verification block.
     pub(crate) fn spec_frontier_save(&mut self, b: &Backend) -> Result<()> {
-        let counts: Vec<(u32, u32)> = self
-            .layers
-            .iter()
-            .map(|c| (c.n_comp, c.n_index_comp))
-            .collect();
-        let spec = self.spec.as_mut().ok_or(Error {
-            op: "spec frontier",
-        })?;
+        let counts: Vec<(u32, u32)> =
+            self.layers.iter().map(|c| (c.n_comp, c.n_index_comp)).collect();
+        let spec = self.spec.as_mut().ok_or(Error { op: "spec frontier" })?;
         if spec.rows_cap == 0 {
-            return Err(Error {
-                op: "spec frontier",
-            });
+            return Err(Error { op: "spec frontier" });
         }
         for (il, (comp, index)) in counts.into_iter().enumerate() {
             spec.saved_n_comp[il] = comp;
@@ -227,13 +185,9 @@ impl Graph {
     /// `rocm_graph_spec_frontier_restore`: back to the state before the
     /// block.
     pub(crate) fn spec_frontier_restore(&mut self, b: &Backend) -> Result<()> {
-        let spec = self.spec.as_ref().ok_or(Error {
-            op: "spec frontier",
-        })?;
+        let spec = self.spec.as_ref().ok_or(Error { op: "spec frontier" })?;
         if !spec.frontier_valid {
-            return Err(Error {
-                op: "spec frontier",
-            });
+            return Err(Error { op: "spec frontier" });
         }
         for (il, cache) in self.layers.iter_mut().enumerate() {
             cache.n_comp = spec.saved_n_comp[il];
@@ -341,9 +295,7 @@ impl Graph {
             || start as usize > tokens.len()
             || n_tokens as usize > tokens.len() - start as usize
         {
-            return Err(Error {
-                op: "verify suffix",
-            });
+            return Err(Error { op: "verify suffix" });
         }
         self.check_workspace(ws)?;
         let block: Vec<u8> = tokens[start as usize..(start + n_tokens) as usize]
@@ -372,9 +324,7 @@ impl Graph {
                 self.encode_layer_batch(t, ws, il, start, n_tokens)?;
             }
             self.encode_output_head_batch(t, ws, n_tokens)?;
-            let spec = self.spec.as_mut().ok_or(Error {
-                op: "verify suffix",
-            })?;
+            let spec = self.spec.as_mut().ok_or(Error { op: "verify suffix" })?;
             b.spec_row_argmax(&mut spec.row_tops, &spec.logits, vocab, n_tokens)?;
             b.end_commands()
         })();
@@ -384,17 +334,10 @@ impl Graph {
         b.set_batch_mode(BatchMode::Off);
         self.spec_capture_prefixes = saved_capture;
         result?;
-        let spec = self.spec.as_ref().ok_or(Error {
-            op: "verify suffix",
-        })?;
+        let spec = self.spec.as_ref().ok_or(Error { op: "verify suffix" })?;
         let mut bytes = vec![0u8; n_tokens as usize * 4];
         b.read(&spec.row_tops, 0, &mut bytes)?;
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| i32::from_le_bytes(c))
-            .collect())
+        Ok(bytes.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect())
     }
 }
 
@@ -419,16 +362,12 @@ fn distribute_verify_results(
             && item.logical_n_tokens != 0
             && item.logical_n_tokens <= item.n_tokens;
     }
-    let mut spec = items[0].graph.spec.take().ok_or(Error {
-        op: "verify results",
-    })?;
+    let mut spec = items[0].graph.spec.take().ok_or(Error { op: "verify results" })?;
     let result = (|| {
         if !gather {
             return b.commands(|| {
                 for (index, item) in items.iter_mut().enumerate().skip(1) {
-                    let target = item.graph.spec.as_mut().ok_or(Error {
-                        op: "verify results",
-                    })?;
+                    let target = item.graph.spec.as_mut().ok_or(Error { op: "verify results" })?;
                     b.copy(
                         &mut target.logits,
                         0,
@@ -444,9 +383,7 @@ fn distribute_verify_results(
         for (index, item) in items.iter_mut().enumerate() {
             if let Some(rows) = item.row_logits.as_deref_mut() {
                 let n = item.n_tokens as usize * vocab as usize;
-                let out = rows.get_mut(..n).ok_or(Error {
-                    op: "verify results",
-                })?;
+                let out = rows.get_mut(..n).ok_or(Error { op: "verify results" })?;
                 b.read_f32(&spec.logits, u64::from(offsets[index]) * row_bytes, out)?;
             }
         }
@@ -486,9 +423,7 @@ fn distribute_verify_results(
             if let Some(out) = item.frontier_logits.as_deref_mut() {
                 let n = vocab as usize;
                 out.get_mut(..n)
-                    .ok_or(Error {
-                        op: "verify results",
-                    })?
+                    .ok_or(Error { op: "verify results" })?
                     .copy_from_slice(&frontier[index * n..(index + 1) * n]);
             }
         }
@@ -831,33 +766,17 @@ pub fn verify_sessions_batch(
                 let next_hc = &ws.hc[1 - cur];
                 for (index, item) in items.iter_mut().enumerate() {
                     let block_hc = rows(next_hc, offsets[index], item.n_tokens, hc_row)?;
-                    item.graph
-                        .dspark_capture_rows(b, il, &block_hc, item.n_tokens)?;
+                    item.graph.dspark_capture_rows(b, il, &block_hc, item.n_tokens)?;
                 }
                 let (verify_cur_hc, _) = verify_streams(&mut ws.dspark_verify)?;
-                b.copy(
-                    verify_cur_hc,
-                    0,
-                    &ws.hc[1 - cur],
-                    0,
-                    u64::from(total) * hc_row,
-                )?;
+                b.copy(verify_cur_hc, 0, &ws.hc[1 - cur], 0, u64::from(total) * hc_row)?;
             }
             let ws = &mut workspaces[coordinator_ws];
             let (verify_cur_hc, _) = verify_streams(&mut ws.dspark_verify)?;
-            b.copy(
-                &mut ws.hc[cur],
-                0,
-                verify_cur_hc,
-                0,
-                u64::from(total) * hc_row,
-            )?;
+            b.copy(&mut ws.hc[cur], 0, verify_cur_hc, 0, u64::from(total) * hc_row)?;
             let coordinator = &mut *items[0].graph;
             coordinator.encode_output_head_batch(t, ws, total)?;
-            let spec = coordinator
-                .spec
-                .as_mut()
-                .ok_or(Error { op: "verify batch" })?;
+            let spec = coordinator.spec.as_mut().ok_or(Error { op: "verify batch" })?;
             b.spec_row_argmax(&mut spec.row_tops, &spec.logits, vocab, total)?;
             b.end_commands()
         })();
@@ -872,12 +791,8 @@ pub fn verify_sessions_batch(
     let spec = items[0].graph.spec.as_ref().ok_or(refuse)?;
     let mut bytes = vec![0u8; total as usize * 4];
     b.read(&spec.row_tops, 0, &mut bytes)?;
-    let flat_tops: Vec<i32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| i32::from_le_bytes(c))
-        .collect();
+    let flat_tops: Vec<i32> =
+        bytes.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect();
     distribute_verify_results(t, items, &offsets, &flat_tops)
 }
 

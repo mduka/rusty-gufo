@@ -74,11 +74,7 @@ impl LengthController {
             return cap;
         }
         // At the limit full acceptance is censored: probe the widest block.
-        let probability = if self.mean == limit {
-            1.0
-        } else {
-            self.mean / (self.mean + 1.0)
-        };
+        let probability = if self.mean == limit { 1.0 } else { self.mean / (self.mean + 1.0) };
         let context_scale = position.saturating_sub(2048) as f32 / 30720.0;
         let (mut relative_costs, mut context_multiplier) = (&Q4_RELATIVE_COST, 1.0f32);
         match greedy_batch_size {
@@ -144,11 +140,8 @@ impl LengthController {
             }
             cap = cap.min(budgets[index].min(controller.limit));
             let mean = f64::from(controller.mean);
-            probabilities[index] = if mean == f64::from(controller.limit) {
-                1.0
-            } else {
-                mean / (mean + 1.0)
-            };
+            probabilities[index] =
+                if mean == f64::from(controller.limit) { 1.0 } else { mean / (mean + 1.0) };
             attention_cost_scale +=
                 f64::from(positions[index].saturating_sub(2048)) / 30720.0 * 100.0 / base_ms;
             full_tile &= controller.last_full_width >= probe_width;
@@ -274,11 +267,7 @@ mod tests {
         let (mut position, mut emitted) = (20u32, 0u32);
         for (step, &(drafted, accepted, count)) in CPP_STEPS.iter().enumerate() {
             let remaining = 64 - emitted;
-            let max_draft = if remaining > 1 {
-                7.min(remaining - 1)
-            } else {
-                0
-            };
+            let max_draft = if remaining > 1 { 7.min(remaining - 1) } else { 0 };
             let chosen = if max_draft == 0 {
                 0
             } else {

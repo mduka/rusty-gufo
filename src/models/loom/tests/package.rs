@@ -39,10 +39,7 @@ fn write(path: &Path, text: &str) {
 }
 
 fn gpu(target: &str, gib: u64) -> Gpu {
-    Gpu {
-        target: target.into(),
-        memory_bytes: gib << 30,
-    }
+    Gpu { target: target.into(), memory_bytes: gib << 30 }
 }
 
 fn strix() -> Gpu {
@@ -57,11 +54,7 @@ fn preset(card: &json::Value, target: &str, gib: u64) -> (String, String) {
 #[test]
 fn presets_follow_the_gpu() {
     let card = json::parse_str(CARD).unwrap();
-    assert_eq!(
-        preset(&card, "gfx1151", 128).0,
-        "chat",
-        "Strix Halo serves chat"
-    );
+    assert_eq!(preset(&card, "gfx1151", 128).0, "chat", "Strix Halo serves chat");
     assert_eq!(preset(&card, "gfx1201", 32).0, "chat-r9700");
     assert_eq!(preset(&card, "gfx1201", 16).0, "chat-16gb");
     let apus = json::parse_str(
@@ -77,16 +70,9 @@ fn presets_follow_the_gpu() {
     );
     for target in ["gfx1200", "gfx90a", ""] {
         let (name, warning) = preset(&card, target, 16);
-        let gpu_name = if target.is_empty() {
-            "unknown GPU"
-        } else {
-            target
-        };
+        let gpu_name = if target.is_empty() { "unknown GPU" } else { target };
         assert_eq!(name, "chat");
-        assert!(
-            warning.contains(&format!("no preset for {gpu_name}")),
-            "{warning}"
-        );
+        assert!(warning.contains(&format!("no preset for {gpu_name}")), "{warning}");
     }
     let (name, warning) = preset(&apus, "gfx1201", 32);
     assert!(name == "chat" && !warning.is_empty());
@@ -94,11 +80,7 @@ fn presets_follow_the_gpu() {
     let error = package::choose_preset(&none, &gpu("gfx1200", 16)).unwrap_err();
     assert!(error.message().contains("no gfx1151 preset"));
     let single = json::parse_str(r#"{"presets": {"chat": {"variant": "gguf"}}}"#).unwrap();
-    assert_eq!(
-        preset(&single, "gfx1201", 32).0,
-        "",
-        "one preset: Loom picks it"
-    );
+    assert_eq!(preset(&single, "gfx1201", 32).0, "", "one preset: Loom picks it");
 }
 
 /// A package directory and a private temporary directory.
@@ -164,26 +146,13 @@ fn options_replace_their_groups_file() {
     let draft = elsewhere.path().join("my-draft.gguf");
     write(&draft, "draft");
     let given = |group: &str, file: PathBuf, option: &str| {
-        BTreeMap::from([(
-            group.to_owned(),
-            Override {
-                file,
-                option: option.into(),
-            },
-        )])
+        BTreeMap::from([(group.to_owned(), Override { file, option: option.into() })])
     };
     {
-        let resolved = resolve(
-            root,
-            &given("draft", draft.clone(), "--mtp-model"),
-            temp.path(),
-        )
-        .unwrap();
+        let resolved =
+            resolve(root, &given("draft", draft.clone(), "--mtp-model"), temp.path()).unwrap();
         let overlay = resolved.overlay.clone().unwrap();
-        assert_eq!(
-            fs::read_to_string(overlay.join("parameter/draft.gguf")).unwrap(),
-            "draft"
-        );
+        assert_eq!(fs::read_to_string(overlay.join("parameter/draft.gguf")).unwrap(), "draft");
         assert_eq!(
             fs::read_to_string(overlay.join("parameter/model-Q4_K_M.gguf")).unwrap(),
             "weights"
@@ -206,16 +175,9 @@ fn missing_files_are_named_with_their_origin() {
     write(&root.join("model.json"), CARD);
     write(&root.join("sub/model-Q4_K_M.gguf"), "weights");
     let error = resolve(root, &BTreeMap::new(), temp.path()).unwrap_err();
-    assert!(
-        error.contains("parameter/draft.gguf (@drafter/draft.gguf)"),
-        "{error}"
-    );
+    assert!(error.contains("parameter/draft.gguf (@drafter/draft.gguf)"), "{error}");
     assert!(error.contains("gufo model install"));
-    assert_eq!(
-        fs::read_dir(temp.path()).unwrap().count(),
-        0,
-        "nothing left behind"
-    );
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0, "nothing left behind");
 }
 
 #[test]
@@ -229,11 +191,7 @@ fn stale_directories_go_and_linked_directories_become_real() {
     write(&stale.join(".owner"), "");
     let live = temp.path().join("gufo_loom_999999998_abcdef");
     write(&live.join(".owner"), "");
-    let owner = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(live.join(".owner"))
-        .unwrap();
+    let owner = fs::OpenOptions::new().read(true).write(true).open(live.join(".owner")).unwrap();
     rustix::fs::flock(&owner, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
     write(&root.join("model.json"), CARD);
     write(&root.join("sub/model-Q4_K_M.gguf"), "weights");
@@ -280,10 +238,7 @@ fn packages_for_another_sdk_series_are_refused() {
     write(&root.join("llm_config.json"), r#"{"chat": {}}"#);
     assert_eq!(package::package_sdk(root), "0.1.0");
     assert!(refused("0.2.0"));
-    write(
-        &root.join("llm_config.json"),
-        r#"{"sdk": {"hrx_loom": "0.2.0", "source": "pypi"}}"#,
-    );
+    write(&root.join("llm_config.json"), r#"{"sdk": {"hrx_loom": "0.2.0", "source": "pypi"}}"#);
     assert!(!refused("0.2.0") && !refused("0.2.1"), "same series serves");
     assert!(refused("0.3.0"));
     assert!(!refused(""), "no runtime version: nothing to check");
@@ -300,10 +255,7 @@ fn card_paths_stay_inside_the_package() {
     assert!(!package::safe_relative("a//b"));
     let (root, temp) = dirs();
     let root = root.path();
-    write(
-        &root.join("model.json"),
-        &CARD.replacen("parameter/draft.gguf", "../escaped.gguf", 1),
-    );
+    write(&root.join("model.json"), &CARD.replacen("parameter/draft.gguf", "../escaped.gguf", 1));
     write(&root.join("sub/model-Q4_K_M.gguf"), "weights");
     write(&root.join("draft.gguf"), "draft");
     let error = resolve(root, &BTreeMap::new(), temp.path()).unwrap_err();
@@ -334,12 +286,7 @@ struct FakeHub {
 }
 
 fn hub(sdk: &str, tags: &str) -> FakeHub {
-    FakeHub {
-        sdk: sdk.into(),
-        tags: tags.into(),
-        kind: "text".into(),
-        drafter: "drafter".into(),
-    }
+    FakeHub { sdk: sdk.into(), tags: tags.into(), kind: "text".into(), drafter: "drafter".into() }
 }
 
 impl Hub for FakeHub {
@@ -384,31 +331,19 @@ fn loom_fun_repositories_resolve_to_models() {
     assert!(model.components[2].option.is_empty());
     assert_eq!(model.components[2].entry, "sub/d.gguf");
     assert_eq!(model.license, "apache-2.0; drafter (org/Draft): mit");
-    assert_eq!(
-        model.description,
-        "Org/Test on AMD Loom (loom-fun/Test-loom)"
-    );
+    assert_eq!(model.description, "Org/Test on AMD Loom (loom-fun/Test-loom)");
     // A v<sdk> tag wins over the default branch.
     let tag = format!(r#"{{"name":"v0.2.0","targetCommit":"{}"}}"#, "b".repeat(40));
     let model = source::resolve("loom-fun/Test-loom", &hub("0.2.0", &tag), "0.2.0").unwrap();
     assert_eq!(model.components[0].revision, "b".repeat(40));
     // Any Hugging Face origin installs, without an option.
-    let quantized = FakeHub {
-        drafter: "quantized".into(),
-        ..hub("0.2.0", "")
-    };
+    let quantized = FakeHub { drafter: "quantized".into(), ..hub("0.2.0", "") };
     let model = source::resolve("loom-fun/Test-loom", &quantized, "0.2.0").unwrap();
     assert_eq!(model.components[2].role, "quantized");
     assert_eq!(model.components[2].include, ["sub/d.gguf"]);
     assert!(source::resolve("loom-fun/Test-loom", &hub("0.3.0", ""), "0.2.0").is_err());
-    let image = FakeHub {
-        kind: "image".into(),
-        ..hub("0.2.0", "")
-    };
+    let image = FakeHub { kind: "image".into(), ..hub("0.2.0", "") };
     assert!(source::resolve("loom-fun/Test-loom", &image, "0.2.0").is_err());
     assert!(source::resolve("other/Test-loom", &hub("0.2.0", ""), "0.2.0").is_err());
-    assert_eq!(
-        source::model_id("loom-fun/unsloth-Qwen3.5-2B-loom"),
-        "unsloth-qwen3.5-2b-loom"
-    );
+    assert_eq!(source::model_id("loom-fun/unsloth-Qwen3.5-2B-loom"), "unsloth-qwen3.5-2b-loom");
 }

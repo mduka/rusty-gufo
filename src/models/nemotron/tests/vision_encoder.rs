@@ -45,11 +45,7 @@ fn synthetic(width: u32, height: u32) -> Image {
             }
         }
     }
-    Image {
-        width,
-        height,
-        pixels,
-    }
+    Image { width, height, pixels }
 }
 
 /// Root-mean-square of `a - b` relative to that of `b`.
@@ -68,14 +64,7 @@ fn numbers(list: &Value) -> Vec<f64> {
 
 fn read_dump(path: &Path) -> Vec<f32> {
     std::fs::read(path)
-        .map(|bytes| {
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect()
-        })
+        .map(|bytes| bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
         .unwrap_or_default()
 }
 
@@ -83,11 +72,7 @@ fn read_dump(path: &Path) -> Vec<f32> {
 /// similarity of a row of `width`.
 fn compare_stage(label: &str, got: &[f32], want: &[f32], width: usize, failures: &mut Vec<String>) {
     if want.len() != got.len() {
-        failures.push(format!(
-            "{label}: {} values, the reference has {}",
-            got.len(),
-            want.len()
-        ));
+        failures.push(format!("{label}: {} values, the reference has {}", got.len(), want.len()));
         return;
     }
     let (mut diff, mut norm, mut worst_cos) = (0.0f64, 0.0f64, 1.0f64);
@@ -104,10 +89,7 @@ fn compare_stage(label: &str, got: &[f32], want: &[f32], width: usize, failures:
         }
         worst_cos = worst_cos.min(dot / (ga * wa).sqrt());
     }
-    println!(
-        "  {label:<34} rel rms {:.4}, min cos {worst_cos:.6}",
-        (diff / norm).sqrt()
-    );
+    println!("  {label:<34} rel rms {:.4}, min cos {worst_cos:.6}", (diff / norm).sqrt());
 }
 
 #[test]
@@ -115,11 +97,7 @@ fn encoder_matches_nvidias_model() {
     let trunk = common::trunk_path();
     let name = trunk.file_name().unwrap().to_string_lossy().into_owned();
     let projector = trunk.parent().unwrap().join(format!("mmproj-{name}"));
-    assert!(
-        projector.is_file(),
-        "no projector beside the trunk: {}",
-        projector.display()
-    );
+    assert!(projector.is_file(), "no projector beside the trunk: {}", projector.display());
     let config = {
         let file = MappedFile::open(&trunk).unwrap();
         let shard = GgufShard::parse(file.bytes()).unwrap();
@@ -127,11 +105,7 @@ fn encoder_matches_nvidias_model() {
     };
     let f16 = std::env::var("GUFO_NEMOTRON_VISION_OPERAND").map_or(true, |o| o != "bf16");
     let options = VisionEncoderOptions {
-        operand: if f16 {
-            VisionOperand::F16
-        } else {
-            VisionOperand::Bf16
-        },
+        operand: if f16 { VisionOperand::F16 } else { VisionOperand::Bf16 },
     };
     let start = Instant::now();
     let encoder = VisionEncoder::load(&projector, &config, options).unwrap();
@@ -166,10 +140,7 @@ fn encoder_matches_nvidias_model() {
         let stages: Mutex<BTreeMap<String, Vec<f32>>> = Mutex::new(BTreeMap::new());
         let observer = |stage: &str, values: &[f32]| {
             if dumps.is_some() || stage == "output" {
-                stages
-                    .lock()
-                    .unwrap()
-                    .insert(stage.to_string(), values.to_vec());
+                stages.lock().unwrap().insert(stage.to_string(), values.to_vec());
             }
         };
         // The first encode of a size allocates; time the second.
@@ -224,11 +195,7 @@ fn encoder_matches_nvidias_model() {
         // FP16 operands it stays far closer to the float32 model, with BF16
         // ones at least as close.
         let limit = if f16 { 0.005 } else { 1.2 * baseline };
-        let norm_limit = if f16 {
-            0.005
-        } else {
-            1.2 * norm_baseline + 1e-3
-        };
+        let norm_limit = if f16 { 0.005 } else { 1.2 * norm_baseline + 1e-3 };
         if ours_f32 > limit {
             failures.push(format!("{size}: outputs drift from float32"));
         }
@@ -243,29 +210,15 @@ fn encoder_matches_nvidias_model() {
                     if want.is_empty() {
                         continue;
                     }
-                    let row = if stage == "output" {
-                        projection
-                    } else {
-                        vc.width as usize
-                    };
-                    compare_stage(
-                        &format!("{dtype} {stage}"),
-                        values,
-                        &want,
-                        row,
-                        &mut failures,
-                    );
+                    let row = if stage == "output" { projection } else { vc.width as usize };
+                    compare_stage(&format!("{dtype} {stage}"), values, &want, row, &mut failures);
                 }
             }
             for stage in ["embed", "block.0", "block.15", "block.31", "output"] {
                 let a = read_dump(&dumps.join(format!("{size}-bfloat16-{stage}.f32")));
                 let b = read_dump(&dumps.join(format!("{size}-float32-{stage}.f32")));
                 if !a.is_empty() {
-                    let row = if stage == "output" {
-                        projection
-                    } else {
-                        vc.width as usize
-                    };
+                    let row = if stage == "output" { projection } else { vc.width as usize };
                     compare_stage(
                         &format!("reference bfloat16 vs float32 {stage}"),
                         &a,

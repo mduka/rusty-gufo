@@ -34,10 +34,7 @@ static MMQ_NOTICE: AtomicBool = AtomicBool::new(false);
 fn groups(op: &'static str, group_offsets: &[u32], n_tok: u64) -> Result<u32> {
     let count = group_offsets.len().saturating_sub(1);
     ensure(op, (2..=8).contains(&count) && count.is_multiple_of(2))?;
-    ensure(
-        op,
-        group_offsets[0] == 0 && u64::from(group_offsets[count]) == n_tok,
-    )?;
+    ensure(op, group_offsets[0] == 0 && u64::from(group_offsets[count]) == n_tok)?;
     ensure(op, group_offsets.windows(2).all(|w| w[0] < w[1]))?;
     Ok(count as u32)
 }
@@ -93,9 +90,7 @@ impl LtPolicy {
         } else {
             4
         };
-        Self {
-            preferred: gfx1151.then_some(preferred),
-        }
+        Self { preferred: gfx1151.then_some(preferred) }
     }
 }
 
@@ -260,10 +255,7 @@ impl Backend {
         let mut slot = self.projections.scratch.borrow_mut();
         if slot.as_ref().is_none_or(|s| (s.len() as u64) < bytes) {
             *slot = None;
-            match usize::try_from(bytes)
-                .ok()
-                .map(|len| self.stream().alloc_persistent::<u8>(len))
-            {
+            match usize::try_from(bytes).ok().map(|len| self.stream().alloc_persistent::<u8>(len)) {
                 Some(Ok(buffer)) => *slot = Some(buffer),
                 Some(Err(error)) => {
                     eprintln!(
@@ -292,14 +284,10 @@ impl Backend {
         let scale_offset = xq_bytes.next_multiple_of(16);
         let bytes = scale_offset + u64::from(n_tok) * blocks * F32;
         ensure(op, bytes <= scratch.len() as u64)?;
-        let (xq, xscale) = scratch
-            .as_mut_slice()
-            .range(0..bytes as usize)
-            .split_at(scale_offset as usize);
-        let mut q = Quantized {
-            xq: xq.range(0..xq_bytes as usize),
-            xscale: typed_mut(op, xscale)?,
-        };
+        let (xq, xscale) =
+            scratch.as_mut_slice().range(0..bytes as usize).split_at(scale_offset as usize);
+        let mut q =
+            Quantized { xq: xq.range(0..xq_bytes as usize), xscale: typed_mut(op, xscale)? };
         launched(
             op,
             generated::quantize_q8_rows(
@@ -404,11 +392,7 @@ impl Backend {
                     "ds4: q8 fp16 weight copy at offset {} ({}) was registered as {} x {} but \
                      looked up as {in_dim} x {out_dim}; using q8 kernels for it",
                     copy.offset,
-                    if transposed {
-                        "transposed"
-                    } else {
-                        "row-major"
-                    },
+                    if transposed { "transposed" } else { "row-major" },
                     copy.in_dim,
                     copy.out_dim,
                 );
@@ -435,10 +419,7 @@ impl Backend {
         let mut failed_bytes = 0;
         for &index in &pass {
             let copy = &mut cache.copies[index];
-            let weight = Weight {
-                model: copy.model,
-                offset: copy.offset,
-            };
+            let weight = Weight { model: copy.model, offset: copy.offset };
             let Ok(q8) = self.weight_bytes(weight, copy.q8_bytes) else {
                 failure = Some("weights not resident");
                 break;
@@ -541,20 +522,7 @@ impl Backend {
             }
         }
         let (m, n, k) = (out_dim as usize, n_tok as usize, in_dim as usize);
-        self.blas.gemm(
-            self.stream(),
-            Op::T,
-            Op::N,
-            m,
-            n,
-            k,
-            w,
-            w_stride as usize,
-            xh,
-            k,
-            out,
-            m,
-        )
+        self.blas.gemm(self.stream(), Op::T, Op::N, m, n, k, w, w_stride as usize, xh, k, out, m)
     }
 
     /// The F16 rows of `x`: the published mirror, or a conversion into the
@@ -575,10 +543,7 @@ impl Backend {
             return Ok(None);
         };
         let mut xh = typed_mut::<Half>(op, scratch.as_mut_slice().range(0..x.len() * 2))?;
-        launched(
-            op,
-            generated::convert_f32_to_f16(self.stream(), xh.reborrow(), x, x.len()),
-        )?;
+        launched(op, generated::convert_f32_to_f16(self.stream(), xh.reborrow(), x, x.len()))?;
         run(xh.as_const()).map(Some)
     }
 
@@ -891,9 +856,7 @@ impl Backend {
     ) -> Result<bool> {
         ensure(op, in_dim != 0 && out_dim != 0 && n_tok >= 2)?;
         let (weight, stride) = self.f16_matrix(op, w, in_dim, out_dim)?;
-        Ok(self
-            .gemm_f16(out, weight, stride, xh, in_dim, out_dim, n_tok)
-            .is_ok())
+        Ok(self.gemm_f16(out, weight, stride, xh, in_dim, out_dim, n_tok).is_ok())
     }
 
     /// `out[t] = W x[t]` with a Q8_0 weight of `out_dim` rows.
@@ -987,10 +950,9 @@ impl Backend {
         let sizes: Vec<u32> = group_offsets.windows(2).map(|g| g[1] - g[0]).collect();
         let equal = sizes[0] <= 6 && sizes.iter().all(|&rows| rows == sizes[0]);
         ensure(OP, equal || sizes.iter().all(|&rows| rows <= 6))?;
-        let Some(mut scratch) = self.scratch(
-            Self::quantized_bytes(OP, in_dim, n_tok)?,
-            "q8_0 grouped-pair prequant",
-        ) else {
+        let Some(mut scratch) =
+            self.scratch(Self::quantized_bytes(OP, in_dim, n_tok)?, "q8_0 grouped-pair prequant")
+        else {
             return Err(Error { op: OP });
         };
         let x = rows(OP, typed(OP, x.input())?, n_tok, in_dim)?;
@@ -1237,10 +1199,7 @@ impl Backend {
         n_tok: u64,
     ) -> Result<()> {
         const OP: &str = "matmul f16 pair narrow";
-        ensure(
-            OP,
-            w_a.offset.is_multiple_of(8) && w_b.offset.is_multiple_of(8),
-        )?;
+        ensure(OP, w_a.offset.is_multiple_of(8) && w_b.offset.is_multiple_of(8))?;
         let (in_dim, out_dim) = (dim(OP, in_dim)?, dim(OP, out_dim)?);
         let (w_a, stride) = self.f16_matrix(OP, w_a, in_dim, out_dim)?;
         let (w_b, stride_b) = self.f16_matrix(OP, w_b, in_dim, out_dim)?;
@@ -1287,30 +1246,13 @@ impl Backend {
             let (m, n, k) = (out_dim as usize, n_tok as usize, in_dim as usize);
             return self
                 .blas
-                .sgemm(
-                    self.stream(),
-                    Op::T,
-                    Op::N,
-                    m,
-                    n,
-                    k,
-                    1.0,
-                    weight,
-                    k,
-                    x,
-                    k,
-                    out,
-                    m,
-                )
+                .sgemm(self.stream(), Op::T, Op::N, m, n, k, 1.0, weight, k, x, k, out, m)
                 .map_err(|error| {
                     eprintln!("ds4: hipBLAS f32 matmul failed: {error}");
                     Error { op: OP }
                 });
         }
-        launched(
-            OP,
-            generated::matmul_f32_plain(self.stream(), out, weight, x, in_dim, out_dim, 1),
-        )
+        launched(OP, generated::matmul_f32_plain(self.stream(), out, weight, x, in_dim, out_dim, 1))
     }
 
     /// An F16 projection of an F16 input of at least two rows through BLAS;
@@ -1347,10 +1289,7 @@ impl Backend {
         let Some(x) = x.input().cast::<f32>() else {
             return false;
         };
-        let Some(count) = usize::try_from(count)
-            .ok()
-            .filter(|&c| c != 0 && c <= x.len())
-        else {
+        let Some(count) = usize::try_from(count).ok().filter(|&c| c != 0 && c <= x.len()) else {
             return false;
         };
         let x = x.range(0..count);
@@ -1401,19 +1340,14 @@ impl Backend {
         n_tok: u32,
     ) -> Result<()> {
         ensure(op, in_dim != 0 && out_dim != 0 && n_tok != 0)?;
-        let (mut out0, out1) = (
-            rows_mut(op, out0, n_tok, out_dim)?,
-            rows_mut(op, out1, n_tok, out_dim)?,
-        );
+        let (mut out0, out1) =
+            (rows_mut(op, out0, n_tok, out_dim)?, rows_mut(op, out1, n_tok, out_dim)?);
         let x = rows(op, x, n_tok, in_dim)?;
         if n_tok > 1 && (n_tok > 136 || !in_dim.is_multiple_of(32)) {
             self.q8_projection(op, out0.reborrow(), w0, in_dim, out_dim, x, n_tok)?;
             return self.q8_projection(op, out1, w1, in_dim, out_dim, x, n_tok);
         }
-        let bytes = product(
-            op,
-            &[u64::from(out_dim), u64::from(in_dim.div_ceil(32)), 34],
-        )?;
+        let bytes = product(op, &[u64::from(out_dim), u64::from(in_dim.div_ceil(32)), 34])?;
         let (q8_0, q8_1) = (self.weight_bytes(w0, bytes)?, self.weight_bytes(w1, bytes)?);
         let launch = |xq: DeviceSlice<'_, u8>, xscale: DeviceSlice<'_, f32>| {
             if n_tok > 1 {
@@ -1456,10 +1390,9 @@ impl Backend {
             let (xq, xscale) = q8_act(op, xq8, u64::from(in_dim.div_ceil(32)))?;
             return launch(xq, xscale);
         }
-        let Some(mut scratch) = self.scratch(
-            Self::quantized_bytes(op, in_dim, n_tok)?,
-            "q8_0 pair prequant",
-        ) else {
+        let Some(mut scratch) =
+            self.scratch(Self::quantized_bytes(op, in_dim, n_tok)?, "q8_0 pair prequant")
+        else {
             return Err(Error { op });
         };
         let q = self.quantize(op, &mut scratch, x, in_dim, n_tok)?;
@@ -1569,10 +1502,9 @@ impl Backend {
             let (xq, xscale) = q8_act(op, x_q8.input(), blocks)?;
             return launch(xq, xscale);
         }
-        let Some(mut scratch) = self.scratch(
-            Self::quantized_bytes(op, in_dim, 1)?,
-            "q8_0 hc expand prequant",
-        ) else {
+        let Some(mut scratch) =
+            self.scratch(Self::quantized_bytes(op, in_dim, 1)?, "q8_0 hc expand prequant")
+        else {
             return Err(Error { op });
         };
         let q = self.quantize(op, &mut scratch, typed(op, x.input())?, in_dim, 1)?;

@@ -31,10 +31,8 @@ pub struct RegradeSummary {
 /// `RegradeTrace`: a case passes when it passed, or when its extracted
 /// answer equals a non-empty expected one.
 pub fn regrade_trace(report: &EvalTraceReport) -> RegradeSummary {
-    let mut summary = RegradeSummary {
-        total_cases: report.cases.len(),
-        ..RegradeSummary::default()
-    };
+    let mut summary =
+        RegradeSummary { total_cases: report.cases.len(), ..RegradeSummary::default() };
     for case in &report.cases {
         if (!case.expected_answer.is_empty() && case.extracted_answer == case.expected_answer)
             || case.passed

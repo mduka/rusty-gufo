@@ -43,10 +43,7 @@ fn grids_match_the_processor() {
     for entry in golden.find("grids").unwrap().items() {
         let v = entry.items();
         let (width, height) = (v[0].as_size(0) as u32, v[1].as_size(0) as u32);
-        let want = ImageGrid {
-            rows: v[2].as_size(0) as u32,
-            cols: v[3].as_size(0) as u32,
-        };
+        let want = ImageGrid { rows: v[2].as_size(0) as u32, cols: v[3].as_size(0) as u32 };
         let got = plan_grid(&config, width, height, 0);
         if want.rows == 0 {
             assert!(got.is_none(), "grid of {width}x{height} should not exist");
@@ -91,10 +88,7 @@ fn preprocessed_pixels_match_the_processor() {
             "{width}x{height} -> {}x{}: {mismatched}/{samples} samples differ, sum {sum} vs {want_sum}",
             grid.rows, grid.cols
         );
-        assert_eq!(
-            mismatched, 0,
-            "preprocessed pixels of {width}x{height} differ"
-        );
+        assert_eq!(mismatched, 0, "preprocessed pixels of {width}x{height} differ");
         assert!(
             (sum - want_sum).abs() <= 1e-6 * want_abs
                 && (abs_sum - want_abs).abs() <= 1e-9 * want_abs,
@@ -106,22 +100,12 @@ fn preprocessed_pixels_match_the_processor() {
 #[test]
 fn prompt_expansion_positions_and_identities() {
     let config = bolt_vision();
-    let framing = ImageFraming {
-        placeholder: 18,
-        start: 19,
-        end: 20,
-    };
+    let framing = ImageFraming { placeholder: 18, start: 19, end: 20 };
     let png = |w, h| Some(Arc::new(encode_png(&synthetic(w, h))));
     let rendered = [1, 2, 18, 3, 18, 4];
     let images = vec![
-        VisionInput {
-            bytes: png(640, 480),
-            low_detail: false,
-        },
-        VisionInput {
-            bytes: png(64, 64),
-            low_detail: false,
-        },
+        VisionInput { bytes: png(640, 480), low_detail: false },
+        VisionInput { bytes: png(64, 64), low_detail: false },
     ];
     let prompt = expand_images(&config, &framing, &rendered, &images, "encoder-a", true).unwrap();
     // 640x480 is 30x40 patches (300 tokens); 64x64 grows to 32x32 (256).
@@ -129,10 +113,7 @@ fn prompt_expansion_positions_and_identities() {
         prompt.images.len() == 2 && prompt.images[0].rows == 300 && prompt.images[1].rows == 256,
         "image token counts"
     );
-    assert!(
-        prompt.images[0].offset == 3 && prompt.images[1].offset == 306,
-        "image offsets"
-    );
+    assert!(prompt.images[0].offset == 3 && prompt.images[1].offset == 306, "image offsets");
     assert_eq!(prompt.tokens.len(), 6 + 301 + 257, "expanded length");
     let t = &prompt.tokens;
     assert!(
@@ -141,11 +122,7 @@ fn prompt_expansion_positions_and_identities() {
     );
     for image in &prompt.images {
         for i in 0..image.rows {
-            assert_eq!(
-                t[(image.offset + i) as usize],
-                18,
-                "image rows hold <image>"
-            );
+            assert_eq!(t[(image.offset + i) as usize], 18, "image rows hold <image>");
         }
         assert_eq!(
             image.patches.as_ref().map(|p| p.len()),
@@ -194,26 +171,17 @@ fn prompt_expansion_positions_and_identities() {
         "the encoder is part of the identity"
     );
     // Low detail caps a large image at min_patches.
-    let large = [VisionInput {
-        bytes: png(2000, 1400),
-        low_detail: true,
-    }];
+    let large = [VisionInput { bytes: png(2000, 1400), low_detail: true }];
     let one = [18];
     let low = expand_images(&config, &framing, &one, &large, "e", false).unwrap();
     let patches = low.images[0].grid.patches();
-    assert!(
-        patches <= config.min_patches && patches > config.min_patches / 2,
-        "low detail grid"
-    );
+    assert!(patches <= config.min_patches && patches > config.min_patches / 2, "low detail grid");
     // Placeholders and images must agree, and images must decode.
     assert!(
         expand_images(&config, &framing, &rendered, &images[..1], "e", false).is_err(),
         "placeholder count mismatch"
     );
-    let broken = [VisionInput {
-        bytes: Some(Arc::new(vec![1, 2, 3])),
-        low_detail: false,
-    }];
+    let broken = [VisionInput { bytes: Some(Arc::new(vec![1, 2, 3])), low_detail: false }];
     assert!(
         expand_images(&config, &framing, &one, &broken, "e", false).is_err(),
         "undecodable image"

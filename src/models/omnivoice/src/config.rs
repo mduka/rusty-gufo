@@ -67,11 +67,7 @@ pub struct CodecConfig {
 
 impl CodecConfig {
     pub fn frame_rate(&self) -> u32 {
-        if self.frame_samples == 0 {
-            0
-        } else {
-            self.sample_rate / self.frame_samples as u32
-        }
+        if self.frame_samples == 0 { 0 } else { self.sample_rate / self.frame_samples as u32 }
     }
 }
 
@@ -103,9 +99,7 @@ impl<'a> Fields<'a> {
     }
 
     fn get(&self, key: &str) -> ConfigResult<&'a Value> {
-        self.object
-            .find(key)
-            .ok_or_else(|| format!("{} lacks \"{key}\"", self.place))
+        self.object.find(key).ok_or_else(|| format!("{} lacks \"{key}\"", self.place))
     }
 
     fn size(&self, key: &str) -> ConfigResult<usize> {
@@ -180,10 +174,7 @@ impl<'a> Fields<'a> {
     fn expect(&self, key: &str, expected: &str) -> ConfigResult<()> {
         let actual = self.string(key)?;
         if actual != expected {
-            return Err(format!(
-                "{}.{key} is \"{actual}\", expected \"{expected}\"",
-                self.place
-            ));
+            return Err(format!("{}.{key} is \"{actual}\", expected \"{expected}\"", self.place));
         }
         Ok(())
     }
@@ -205,11 +196,7 @@ fn product(values: &[usize]) -> usize {
 }
 
 fn require(condition: bool, message: &str) -> ConfigResult<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(message.to_owned())
-    }
+    if condition { Ok(()) } else { Err(message.to_owned()) }
 }
 
 fn parse_backbone(llm: &Fields<'_>) -> ConfigResult<BackboneConfig> {
@@ -303,9 +290,7 @@ fn parse_acoustic(acoustic: &Fields<'_>, frame_samples: usize) -> ConfigResult<A
             && product(&config.upsampling_ratios) == frame_samples,
         "acoustic_model_config: the resampling ratios don't multiply to hop_length",
     )?;
-    let halvings = 1usize
-        .checked_shl(config.upsampling_ratios.len() as u32)
-        .unwrap_or(0);
+    let halvings = 1usize.checked_shl(config.upsampling_ratios.len() as u32).unwrap_or(0);
     require(
         halvings != 0 && config.decoder_channels.is_multiple_of(halvings),
         "acoustic_model_config: decoder_hidden_size can't be halved once per upsampling block",
@@ -315,10 +300,8 @@ fn parse_acoustic(acoustic: &Fields<'_>, frame_samples: usize) -> ConfigResult<A
 
 fn parse_codec(codec_root: &Value, preprocessor_root: &Value) -> ConfigResult<CodecConfig> {
     let codec = Fields::new(codec_root, "audio_tokenizer/config.json".into())?;
-    let preprocessor = Fields::new(
-        preprocessor_root,
-        "audio_tokenizer/preprocessor_config.json".into(),
-    )?;
+    let preprocessor =
+        Fields::new(preprocessor_root, "audio_tokenizer/preprocessor_config.json".into())?;
     codec.expect("model_type", "higgs_audio_v2_tokenizer")?;
     let acoustic = codec.object("acoustic_model_config")?;
     let mut config = CodecConfig {
@@ -376,10 +359,8 @@ pub fn parse_config(
 ) -> Result<Config, String> {
     let model_root = parse_json(model_json, "config.json")?;
     let codec_root = parse_json(codec_json, "audio_tokenizer/config.json")?;
-    let preprocessor_root = parse_json(
-        preprocessor_json,
-        "audio_tokenizer/preprocessor_config.json",
-    )?;
+    let preprocessor_root =
+        parse_json(preprocessor_json, "audio_tokenizer/preprocessor_config.json")?;
     let model = Fields::new(&model_root, "config.json".into())?;
     model.expect("model_type", "omnivoice")?;
     let config = Config {
@@ -407,10 +388,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     let metadata = std::fs::metadata(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     if metadata.len() > MAX_BYTES {
-        return Err(format!(
-            "{} is too large for a configuration",
-            path.display()
-        ));
+        return Err(format!("{} is too large for a configuration", path.display()));
     }
     std::fs::read(path).map_err(|_| format!("cannot read {}", path.display()))
 }
@@ -420,11 +398,8 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
 pub fn load_config(model_root: &Path) -> Result<Config, String> {
     let model = read_file(&model_root.join("config.json"))?;
     let codec = read_file(&model_root.join("audio_tokenizer").join("config.json"))?;
-    let preprocessor = read_file(
-        &model_root
-            .join("audio_tokenizer")
-            .join("preprocessor_config.json"),
-    )?;
+    let preprocessor =
+        read_file(&model_root.join("audio_tokenizer").join("preprocessor_config.json"))?;
     parse_config(&model, &codec, &preprocessor)
 }
 

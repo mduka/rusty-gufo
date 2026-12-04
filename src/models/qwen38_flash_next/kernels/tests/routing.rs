@@ -42,9 +42,7 @@ fn route(stream: &Stream, logits: &[f32]) -> (Routing, gufo_hip::DeviceBuffer<f3
     let slots = (TOKENS * USED) as usize;
     let mut device_logits = stream.alloc::<f32>(logits.len()).unwrap();
     stream.upload(logits, device_logits.as_mut_slice()).unwrap();
-    let mut ids = stream
-        .alloc_indices_with(slots, IndexSpec::below(EXPERTS).padded())
-        .unwrap();
+    let mut ids = stream.alloc_indices_with(slots, IndexSpec::below(EXPERTS).padded()).unwrap();
     let mut weights = stream.alloc::<f32>(slots).unwrap();
     k::router_top_k(
         stream,
@@ -57,9 +55,8 @@ fn route(stream: &Stream, logits: &[f32]) -> (Routing, gufo_hip::DeviceBuffer<f3
         USED,
     )
     .unwrap();
-    let mut counts = stream
-        .alloc_indices_with(EXPERTS as usize, IndexSpec::below(slots as u32 + 1))
-        .unwrap();
+    let mut counts =
+        stream.alloc_indices_with(EXPERTS as usize, IndexSpec::below(slots as u32 + 1)).unwrap();
     k::expert_counts(stream, ids.view(), counts.view_mut(), TOKENS, EXPERTS, USED).unwrap();
     (Routing { ids, counts }, weights)
 }
@@ -78,19 +75,14 @@ fn routing_matches_the_host_reference() {
     let ids = download(&stream, &routing.ids);
     assert_eq!(ids, reference_ids(&logits));
     let mut host_weights = vec![0f32; ids.len()];
-    stream
-        .download(weights.as_slice(), &mut host_weights)
-        .unwrap();
+    stream.download(weights.as_slice(), &mut host_weights).unwrap();
     for token in host_weights.chunks(USED as usize) {
         assert!((token.iter().sum::<f32>() - 1.0).abs() < 1e-5);
     }
 
     let counts = download(&stream, &routing.counts);
     for e in 0..EXPERTS {
-        assert_eq!(
-            counts[e as usize],
-            ids.iter().filter(|&&id| id == e).count() as u32
-        );
+        assert_eq!(counts[e as usize], ids.iter().filter(|&&id| id == e).count() as u32);
     }
 
     // Compact buckets: every (token, slot) once in its expert's 16-padded
@@ -98,14 +90,11 @@ fn routing_matches_the_host_reference() {
     let slots = (TOKENS * USED) as usize;
     let rows = k::routed_compact_rows(slots, EXPERTS as usize);
     let signed = |bound: u32| IndexSpec::below(bound).padded();
-    let mut bounds = stream
-        .alloc_indices_with(EXPERTS as usize + 1, IndexSpec::below(rows as u32 + 1))
-        .unwrap();
+    let mut bounds =
+        stream.alloc_indices_with(EXPERTS as usize + 1, IndexSpec::below(rows as u32 + 1)).unwrap();
     let mut cursors = stream.alloc::<i32>(EXPERTS as usize).unwrap();
     let mut rows_token = stream.alloc_indices_with(rows, signed(TOKENS)).unwrap();
-    let mut rows_slot = stream
-        .alloc_indices_with(rows, signed(slots as u32))
-        .unwrap();
+    let mut rows_slot = stream.alloc_indices_with(rows, signed(slots as u32)).unwrap();
     k::routed_compact(
         &stream,
         routing.ids.view(),
@@ -148,16 +137,13 @@ fn counts_must_belong_to_the_current_ids() {
     let (mut routing, _) = route(&stream, &logits);
     let slots = (TOKENS * USED) as usize;
     let rows = k::routed_compact_rows(slots, EXPERTS as usize);
-    let mut bounds = stream
-        .alloc_indices_with(EXPERTS as usize + 1, IndexSpec::below(rows as u32 + 1))
-        .unwrap();
+    let mut bounds =
+        stream.alloc_indices_with(EXPERTS as usize + 1, IndexSpec::below(rows as u32 + 1)).unwrap();
     let mut cursors = stream.alloc::<i32>(EXPERTS as usize).unwrap();
-    let mut rows_token = stream
-        .alloc_indices_with(rows, IndexSpec::below(TOKENS).padded())
-        .unwrap();
-    let mut rows_slot = stream
-        .alloc_indices_with(rows, IndexSpec::below(slots as u32).padded())
-        .unwrap();
+    let mut rows_token =
+        stream.alloc_indices_with(rows, IndexSpec::below(TOKENS).padded()).unwrap();
+    let mut rows_slot =
+        stream.alloc_indices_with(rows, IndexSpec::below(slots as u32).padded()).unwrap();
     let mut compact = |ids: &DeviceIndices, counts: &DeviceIndices| {
         k::routed_compact(
             &stream,
@@ -180,17 +166,14 @@ fn counts_must_belong_to_the_current_ids() {
     assert!(provenance(compact(&routing.ids, &other.counts)));
     // Counts uploaded from the host, even correct ones.
     let host_counts = download(&stream, &routing.counts);
-    let mut uploaded = stream
-        .alloc_indices_with(EXPERTS as usize, IndexSpec::below(slots as u32 + 1))
-        .unwrap();
+    let mut uploaded =
+        stream.alloc_indices_with(EXPERTS as usize, IndexSpec::below(slots as u32 + 1)).unwrap();
     stream.upload_indices(&host_counts, &mut uploaded).unwrap();
     assert!(provenance(compact(&routing.ids, &uploaded)));
     // IDs routed again after the counts.
     compact(&routing.ids, &routing.counts).unwrap();
     let mut device_logits = stream.alloc::<f32>(logits.len()).unwrap();
-    stream
-        .upload(&logits, device_logits.as_mut_slice())
-        .unwrap();
+    stream.upload(&logits, device_logits.as_mut_slice()).unwrap();
     let mut weights = stream.alloc::<f32>(slots).unwrap();
     k::router_top_k(
         &stream,

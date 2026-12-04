@@ -62,9 +62,7 @@ fn open_descriptors() -> usize {
 }
 
 fn mapped(path: &Path) -> bool {
-    std::fs::read_to_string("/proc/self/maps")
-        .unwrap()
-        .contains(path.to_str().unwrap())
+    std::fs::read_to_string("/proc/self/maps").unwrap().contains(path.to_str().unwrap())
 }
 
 fn open_error(path: &Path) -> Option<String> {
@@ -77,24 +75,14 @@ fn open_error(path: &Path) -> Option<String> {
 #[test]
 fn invalid_artifacts_fail_and_release_files_and_lock() {
     let Some(root) = std::env::var_os("GUFO_DS4_LOAD_DIRECTORY") else {
-        let root = tempfile::Builder::new()
-            .prefix("gufo-ds4-load-")
-            .tempdir()
-            .unwrap();
+        let root = tempfile::Builder::new().prefix("gufo-ds4-load-").tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "invalid_artifacts_fail_and_release_files_and_lock",
-                "--nocapture",
-            ])
+            .args(["--exact", "invalid_artifacts_fail_and_release_files_and_lock", "--nocapture"])
             .env("GUFO_DS4_LOAD_DIRECTORY", root.path())
             .env("DS4_LOCK_FILE", root.path().join("instance.lock"))
             .status()
             .unwrap();
-        assert!(
-            status.success(),
-            "the load checks failed in the child process"
-        );
+        assert!(status.success(), "the load checks failed in the child process");
         return;
     };
     let root = Path::new(&root);
@@ -110,11 +98,7 @@ fn invalid_artifacts_fail_and_release_files_and_lock() {
             assert_eq!(open_error(&path).as_deref(), Some(error), "{case}");
             // Failure must release both the mapped file and the process lock.
             assert!(!mapped(&path), "{case}");
-            let lock = File::options()
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .unwrap();
+            let lock = File::options().read(true).write(true).open(&lock_path).unwrap();
             flock(lock.as_fd(), FlockOperation::NonBlockingLockExclusive).unwrap();
             // A separately held lock must cause another ordinary load failure.
             assert_eq!(

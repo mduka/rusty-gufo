@@ -27,12 +27,7 @@ fn the_pattern_and_its_checksum_match_the_host() {
         stream.download(data.as_slice(), &mut bytes).unwrap();
         let mut total = [0u64];
         stream.download(sum.as_slice(), &mut total).unwrap();
-        assert!(
-            bytes
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| b == (i as u64 + 37) as u8)
-        );
+        assert!(bytes.iter().enumerate().all(|(i, &b)| b == (i as u64 + 37) as u8));
         assert_eq!(total[0], bytes.iter().map(|&b| u64::from(b)).sum::<u64>());
     }
 }

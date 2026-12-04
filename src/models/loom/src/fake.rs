@@ -73,10 +73,7 @@ impl Runtime for FakeRuntime {
     type Embed = FakeEmbed;
 
     fn query_gpu(&self) -> Result<Gpu> {
-        Ok(Gpu {
-            target: "gfx1151".into(),
-            memory_bytes: 0,
-        })
+        Ok(Gpu { target: "gfx1151".into(), memory_bytes: 0 })
     }
 
     fn open(&self, options: &OpenOptions) -> Result<FakeEmbed> {
@@ -152,10 +149,7 @@ impl FakeEmbed {
 
     fn epoch(&mut self, rows: &[u32], host_tokens: bool) {
         let exported = rows.iter().map(|&r| self.rows[r as usize].valid).collect();
-        self.state().epochs.push(Epoch {
-            exported,
-            host_tokens,
-        });
+        self.state().epochs.push(Epoch { exported, host_tokens });
     }
 
     fn step(&mut self, row: u32, token: i32) {
@@ -165,11 +159,7 @@ impl FakeEmbed {
 }
 
 fn bytes(tokens: &[i32]) -> Vec<u8> {
-    tokens
-        .iter()
-        .filter(|&&t| (0..BYTES).contains(&t))
-        .map(|&t| t as u8)
-        .collect()
+    tokens.iter().filter(|&&t| (0..BYTES).contains(&t)).map(|&t| t as u8).collect()
 }
 
 impl TextEmbed for FakeEmbed {
@@ -407,10 +397,7 @@ impl TextEmbed for FakeEmbed {
         if let [row] = rows {
             return self.row_decode(*row);
         }
-        let tokens: Vec<i32> = rows
-            .iter()
-            .map(|&r| self.rows[r as usize].pending)
-            .collect();
+        let tokens: Vec<i32> = rows.iter().map(|&r| self.rows[r as usize].pending).collect();
         for (&row, &token) in rows.iter().zip(&tokens) {
             self.step(row, token);
         }

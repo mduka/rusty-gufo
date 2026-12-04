@@ -158,11 +158,8 @@ pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
     if let Some(primary) = sysfs.query_drm_gpu_devices().into_iter().next() {
         kfd_compute_units = primary.compute_units;
         let gpu = &mut inventory.gpu;
-        gpu.driver_name = if primary.driver.is_empty() {
-            "amdgpu".into()
-        } else {
-            primary.driver.clone()
-        };
+        gpu.driver_name =
+            if primary.driver.is_empty() { "amdgpu".into() } else { primary.driver.clone() };
         gpu.pci_id = primary.pci_id.clone();
         gpu.pci_slot = primary.pci_slot;
         gpu.power_mode = primary.power_mode;
@@ -173,10 +170,7 @@ pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
         if primary.compute_units != 0 {
             gpu.compute_units = primary.compute_units;
         }
-        if ["1002:1586", "1002:1587", "1002:1588"]
-            .iter()
-            .any(|id| primary.pci_id.contains(id))
-        {
+        if ["1002:1586", "1002:1587", "1002:1588"].iter().any(|id| primary.pci_id.contains(id)) {
             gpu.architecture = "gfx1151".into();
             gpu.availability = "available".into();
         } else {

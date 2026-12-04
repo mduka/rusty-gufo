@@ -52,11 +52,7 @@ impl<'m> Live<'m> {
             config.default_prompt,
             SHORT_PASS_FRAMES,
         )?;
-        Ok(Self {
-            resampler,
-            utterance,
-            text: String::new(),
-        })
+        Ok(Self { resampler, utterance, text: String::new() })
     }
 
     /// Appends mono samples and transcribes every chunk they complete;

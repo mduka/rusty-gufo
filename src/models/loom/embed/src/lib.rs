@@ -319,11 +319,7 @@ fn load() -> std::result::Result<Loom, String> {
         }
         let name = path.to_string_lossy();
         return Loom::open(&name).map_err(|error| {
-            if explicit {
-                format!("{LIBRARY_VARIABLE}={name}: {error}")
-            } else {
-                error.to_string()
-            }
+            if explicit { format!("{LIBRARY_VARIABLE}={name}: {error}") } else { error.to_string() }
         });
     }
     Loom::open(LIBRARY).map_err(|error| {
@@ -355,9 +351,7 @@ mod tests {
     fn the_header_names_the_sdk() {
         assert_eq!(HRX_LOOM, "0.2.0");
         let header = include_str!("../loom_text_embed.h");
-        assert!(header.contains(&format!(
-            "#define LOOM_TEXT_EMBED_ABI_VERSION {ABI_VERSION}\n"
-        )));
+        assert!(header.contains(&format!("#define LOOM_TEXT_EMBED_ABI_VERSION {ABI_VERSION}\n")));
     }
 
     #[test]
@@ -375,11 +369,6 @@ mod tests {
         let error = Loom::open("/gufo-missing/libloom_text_embed.so")
             .err()
             .expect("a missing library does not open");
-        assert!(
-            error
-                .message()
-                .contains("/gufo-missing/libloom_text_embed.so"),
-            "{error}"
-        );
+        assert!(error.message().contains("/gufo-missing/libloom_text_embed.so"), "{error}");
     }
 }

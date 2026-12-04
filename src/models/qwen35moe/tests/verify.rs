@@ -45,16 +45,10 @@ fn start(model: &mut Model, st: &mut Session, prompt: &[u32], greedy: &Greedy) -
     st.set_hidden_capture(model.config(), true, &TAPS).unwrap();
     let mut current = None;
     for (pos, &token) in (0u32..).zip(prompt) {
-        current = model
-            .forward_token(st, token, pos, pos as usize + 1 == prompt.len())
-            .unwrap();
+        current = model.forward_token(st, token, pos, pos as usize + 1 == prompt.len()).unwrap();
     }
     assert_eq!(current, Some(greedy.ids[0]));
-    Cursor {
-        emitted: 1,
-        position: prompt.len() as u32,
-        current: greedy.ids[0],
-    }
+    Cursor { emitted: 1, position: prompt.len() as u32, current: greedy.ids[0] }
 }
 
 /// The inputs of a step drafting `count` tokens, the first draft at index
@@ -84,15 +78,8 @@ fn finish(
 ) {
     let vocab = model.config().vocab_size as usize;
     assert_eq!(predictions.len(), inputs.len());
-    assert_eq!(
-        st.verification_hidden().len(),
-        inputs.len() * TAPS.len() * 2048
-    );
-    let accepted = predictions
-        .iter()
-        .zip(&inputs[1..])
-        .take_while(|(p, d)| p == d)
-        .count();
+    assert_eq!(st.verification_hidden().len(), inputs.len() * TAPS.len() * 2048);
+    let accepted = predictions.iter().zip(&inputs[1..]).take_while(|(p, d)| p == d).count();
     // Rows 0..=accepted follow the greedy history: decode-equivalent logits.
     for row in 0..=accepted {
         let digest = fnv1a64(&logits[row * vocab..(row + 1) * vocab]);
@@ -109,9 +96,7 @@ fn finish(
     model.finish_verification(st).unwrap();
     if accepted + 1 < inputs.len() {
         model.restore_state(st).unwrap();
-        model
-            .commit_verified(st, &inputs[..=accepted], cursor.position)
-            .unwrap();
+        model.commit_verified(st, &inputs[..=accepted], cursor.position).unwrap();
     }
     let mut out = inputs[1..=accepted].to_vec();
     out.push(correction);
@@ -145,17 +130,7 @@ fn single(
         .unwrap()
         .remove(0);
     let what = format!("single {} rows at {}", inputs.len(), cursor.position);
-    finish(
-        model,
-        st,
-        greedy,
-        cursor,
-        &inputs,
-        &verified.tokens,
-        &verified.logits,
-        &what,
-        failures,
-    );
+    finish(model, st, greedy, cursor, &inputs, &verified.tokens, &verified.logits, &what, failures);
 }
 
 /// A step of two sessions verified in one pass.
@@ -167,10 +142,7 @@ fn pair(
     (sa, sb): ((usize, Option<usize>), (usize, Option<usize>)),
     failures: &mut Vec<String>,
 ) {
-    let (ia, ib) = (
-        inputs(greedy, ca, sa.0, sa.1),
-        inputs(greedy, cb, sb.0, sb.1),
-    );
+    let (ia, ib) = (inputs(greedy, ca, sa.0, sa.1), inputs(greedy, cb, sb.0, sb.1));
     model.save_state(a, ca.position).unwrap();
     model.save_state(b, cb.position).unwrap();
     let mut verified = model
@@ -191,13 +163,9 @@ fn pair(
         .unwrap();
     let (vb, va) = (verified.remove(1), verified.remove(0));
     let what = format!("pair A {} rows at {}", ia.len(), ca.position);
-    finish(
-        model, a, greedy, ca, &ia, &va.tokens, &va.logits, &what, failures,
-    );
+    finish(model, a, greedy, ca, &ia, &va.tokens, &va.logits, &what, failures);
     let what = format!("pair B {} rows at {}", ib.len(), cb.position);
-    finish(
-        model, b, greedy, cb, &ib, &vb.tokens, &vb.logits, &what, failures,
-    );
+    finish(model, b, greedy, cb, &ib, &vb.tokens, &vb.logits, &what, failures);
 }
 
 /// A decode step under replay capture, rolled back and replayed
@@ -212,18 +180,14 @@ fn captured_decode(
     failures: &mut Vec<String>,
 ) {
     model.save_state(st, cursor.position).unwrap();
-    let next = model
-        .forward_token(st, cursor.current, cursor.position, true)
-        .unwrap();
+    let next = model.forward_token(st, cursor.current, cursor.position, true).unwrap();
     let digest = fnv1a64(&model.logits(st).unwrap());
     if next != Some(greedy.ids[cursor.emitted]) || digest != greedy.digests[cursor.emitted] {
         failures.push(format!("{what}: captured decode differs from C++"));
     }
     model.finish_verification(st).unwrap();
     model.restore_state(st).unwrap();
-    model
-        .commit_verified(st, &[cursor.current], cursor.position)
-        .unwrap();
+    model.commit_verified(st, &[cursor.current], cursor.position).unwrap();
     cursor.emitted += 1;
     cursor.position += 1;
     cursor.current = greedy.ids[cursor.emitted - 1];
@@ -238,9 +202,7 @@ fn decode_matches(
     what: &str,
     failures: &mut Vec<String>,
 ) {
-    let next = model
-        .forward_token(st, cursor.current, cursor.position, true)
-        .unwrap();
+    let next = model.forward_token(st, cursor.current, cursor.position, true).unwrap();
     let digest = fnv1a64(&model.logits(st).unwrap());
     if next != Some(greedy.ids[cursor.emitted]) || digest != greedy.digests[cursor.emitted] {
         failures.push(format!(
@@ -251,9 +213,7 @@ fn decode_matches(
 }
 
 fn rolled_back_verification_is_lossless(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = quant.fixture("decode");
     let max_context = u32::try_from(fixture["max_context"].as_u64().unwrap()).unwrap();
     let prompt = u32s(&fixture["prompt"]);
@@ -276,14 +236,9 @@ fn rolled_back_verification_is_lossless(quant: Quant) {
     // a decode step captured into and replayed from the 64-slot ring.
     let e = quant.set;
     let mut ca = start(&mut model, &mut a, &prompt, &greedy);
-    for script in [
-        (3, Some(1)),
-        (7, None),
-        (15, Some(11)),
-        (5, Some(0)),
-        (31, None),
-        (63, Some(40)),
-    ] {
+    for script in
+        [(3, Some(1)), (7, None), (15, Some(11)), (5, Some(0)), (31, None), (63, Some(40))]
+    {
         single(&mut model, &mut a, &greedy, &mut ca, script, &mut failures);
     }
     assert_eq!(a.replay_capacity(), 64);
@@ -292,14 +247,7 @@ fn rolled_back_verification_is_lossless(quant: Quant) {
     for script in [(2, Some(1)), (7, Some(6))] {
         single(&mut model, &mut a, &greedy, &mut ca, script, &mut failures);
     }
-    decode_matches(
-        &mut model,
-        &mut a,
-        &greedy,
-        &ca,
-        &format!("{e} A"),
-        &mut failures,
-    );
+    decode_matches(&mut model, &mut a, &greedy, &ca, &format!("{e} A"), &mut failures);
     ca.emitted += 1;
     ca.position += 1;
     ca.current = greedy.ids[ca.emitted - 1];
@@ -312,31 +260,10 @@ fn rolled_back_verification_is_lossless(quant: Quant) {
         ((6, None), (7, Some(0))),
         ((3, Some(2)), (5, None)),
     ] {
-        pair(
-            &mut model,
-            (&mut a, &mut b),
-            &greedy,
-            (&mut ca, &mut cb),
-            (sa, sb),
-            &mut failures,
-        );
+        pair(&mut model, (&mut a, &mut b), &greedy, (&mut ca, &mut cb), (sa, sb), &mut failures);
     }
-    decode_matches(
-        &mut model,
-        &mut a,
-        &greedy,
-        &ca,
-        &format!("{e} A"),
-        &mut failures,
-    );
-    decode_matches(
-        &mut model,
-        &mut b,
-        &greedy,
-        &cb,
-        &format!("{e} B"),
-        &mut failures,
-    );
+    decode_matches(&mut model, &mut a, &greedy, &ca, &format!("{e} A"), &mut failures);
+    decode_matches(&mut model, &mut b, &greedy, &cb, &format!("{e} B"), &mut failures);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

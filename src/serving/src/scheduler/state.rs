@@ -18,10 +18,7 @@ impl<R: TextModelRunner> Worker<R> {
         if work.state_ticket.is_some() {
             return Ok(true);
         }
-        let Some(tokens) = self
-            .pool
-            .state_claim_tokens(work.prompt.len(), work.token_limit)
-        else {
+        let Some(tokens) = self.pool.state_claim_tokens(work.prompt.len(), work.token_limit) else {
             return Err(Error::generation(
                 GenerationErrorCode::InsufficientMemoryPermanent,
                 format!(
@@ -32,8 +29,7 @@ impl<R: TextModelRunner> Worker<R> {
             ));
         };
         let Some(ticket) =
-            self.pool
-                .reserve_state(tokens, &work.prompt, work.prompt_context.as_deref())
+            self.pool.reserve_state(tokens, &work.prompt, work.prompt_context.as_deref())
         else {
             return Ok(false);
         };
@@ -56,11 +52,7 @@ impl<R: TextModelRunner> Worker<R> {
             gufo_mem::StateLedger::process().chargeable_bytes()
         );
         if let Some(start) = work.memory_wait_start {
-            let _ = write!(
-                line,
-                " wait_ms={}",
-                metrics::format_general(elapsed_ms(start))
-            );
+            let _ = write!(line, " wait_ms={}", metrics::format_general(elapsed_ms(start)));
         }
         logging::info("memory", &line);
     }
@@ -141,10 +133,8 @@ impl<R: TextModelRunner> Worker<R> {
             if need >= end || need >= position + STATE_LEAD_TOKENS {
                 return true;
             }
-            self.pool.extend_state(
-                request,
-                end.min(position + TextRunnerPool::<R>::STATE_DECODE_TOKENS),
-            )
+            self.pool
+                .extend_state(request, end.min(position + TextRunnerPool::<R>::STATE_DECODE_TOKENS))
         };
         let mut index = 0;
         while index < paused.len() {
@@ -193,9 +183,7 @@ impl<R: TextModelRunner> Worker<R> {
         let Some(mut work) = paused.remove(youngest) else {
             return;
         };
-        self.shared
-            .state_preemptions
-            .fetch_add(1, Ordering::Relaxed);
+        self.shared.state_preemptions.fetch_add(1, Ordering::Relaxed);
         self.log_state_wait(&work, "state_preempted");
         self.complete_failure(
             &mut work,

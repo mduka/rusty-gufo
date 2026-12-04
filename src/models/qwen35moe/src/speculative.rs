@@ -54,11 +54,7 @@ pub struct SpeculativeState {
 impl Speculative {
     pub fn new(draft: DFlash) -> Self {
         let draft_length = draft.max_draft_tokens();
-        Self {
-            draft: Box::new(draft),
-            stats: Stats::default(),
-            draft_length,
-        }
+        Self { draft: Box::new(draft), stats: Stats::default(), draft_length }
     }
 
     pub fn stats(&self) -> Stats {
@@ -97,9 +93,7 @@ impl Speculative {
         self.reset();
         target.reset()?;
         self.capture(target)?;
-        let first = target
-            .forward_prompt(prompt, 0, compute_logits)?
-            .unwrap_or(0);
+        let first = target.forward_prompt(prompt, 0, compute_logits)?.unwrap_or(0);
         self.draft.prime(target.prompt_hidden()?, prompt.len())?;
         Ok(first)
     }
@@ -114,11 +108,8 @@ impl Speculative {
         compute_logits: bool,
     ) -> Result<u32, String> {
         self.capture(target)?;
-        let next = target
-            .forward_prompt(tokens, position, compute_logits)?
-            .unwrap_or(0);
-        self.draft
-            .append(target.prompt_hidden()?, tokens.len(), position)?;
+        let next = target.forward_prompt(tokens, position, compute_logits)?.unwrap_or(0);
+        self.draft.append(target.prompt_hidden()?, tokens.len(), position)?;
         Ok(next)
     }
 
@@ -157,17 +148,12 @@ impl Speculative {
         is_stop: impl Fn(u32) -> bool,
         max_emitted: u32,
     ) -> Result<Step, String> {
-        let current = *sequence
-            .last()
-            .ok_or("speculative sequence must end with the current token")?;
+        let current =
+            *sequence.last().ok_or("speculative sequence must end with the current token")?;
         if max_emitted == 0 {
             return Err("speculative verification must emit at least one token".into());
         }
-        let max_draft = if max_emitted > 1 {
-            self.draft_length.min(max_emitted - 1)
-        } else {
-            0
-        };
+        let max_draft = if max_emitted > 1 { self.draft_length.min(max_emitted - 1) } else { 0 };
         let proposal = if max_draft == 0 {
             Vec::new()
         } else {
@@ -213,21 +199,14 @@ impl Speculative {
         self.stats.verification_steps += 1;
         self.stats.emitted_tokens += emitted.len();
         self.draft.accept(accepted)?;
-        Ok(Step {
-            emitted,
-            accepted,
-            drafted: proposal.len(),
-            next_token: correction,
-            hit_eos,
-        })
+        Ok(Step { emitted, accepted, drafted: proposal.len(), next_token: correction, hit_eos })
     }
 
     /// A plain decode step whose features go straight to the draft
     /// (`AdvanceCommittedToken`).
     fn advance(&mut self, target: &mut Engine, current: u32, position: u32) -> Result<u32, String> {
-        let next = target
-            .forward_token(current, position, true)?
-            .ok_or("decode returned no token")?;
+        let next =
+            target.forward_token(current, position, true)?.ok_or("decode returned no token")?;
         self.draft.append(&target.last_hidden()?, 1, position)?;
         Ok(next)
     }
@@ -252,10 +231,7 @@ impl Speculative {
     }
 
     pub fn snapshot(&self) -> Result<SpeculativeState, String> {
-        Ok(SpeculativeState {
-            draft: self.draft.snapshot()?,
-            stats: self.stats,
-        })
+        Ok(SpeculativeState { draft: self.draft.snapshot()?, stats: self.stats })
     }
 
     /// Restores the verifier; like C++, the target's hidden capture is set up

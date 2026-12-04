@@ -45,17 +45,12 @@ pub enum Dialect {
 impl Dialect {
     /// The dialect of an embedded template string.
     pub fn of_template(template: &[u8]) -> Self {
-        if sha256_hex(template) == QWEN36_TEMPLATE_SHA256 {
-            Self::Qwen36
-        } else {
-            Self::Qwen38
-        }
+        if sha256_hex(template) == QWEN36_TEMPLATE_SHA256 { Self::Qwen36 } else { Self::Qwen38 }
     }
 
     /// The dialect of the GGUF's `tokenizer.chat_template`.
     pub fn of_gguf(gguf: &Gguf<'_>) -> Self {
-        gguf.string("tokenizer.chat_template")
-            .map_or(Self::Qwen38, Self::of_template)
+        gguf.string("tokenizer.chat_template").map_or(Self::Qwen38, Self::of_template)
     }
 
     /// The compiled formatter version, part of the cache identity.
@@ -152,9 +147,7 @@ pub fn resolve_dialect_options(
         dialect,
         add_vision_id,
         enable_thinking: reasoning.enabled.unwrap_or(defaults.enable_thinking),
-        preserve_thinking: reasoning
-            .preserve_thinking
-            .unwrap_or(dialect == Dialect::Qwen38),
+        preserve_thinking: reasoning.preserve_thinking.unwrap_or(dialect == Dialect::Qwen38),
         reasoning_effort: match reasoning.effort.unwrap_or(ReasoningEffort::XHigh) {
             ReasoningEffort::Minimal | ReasoningEffort::Low => QwenReasoningEffort::Low,
             ReasoningEffort::Medium => QwenReasoningEffort::Medium,
@@ -197,11 +190,7 @@ pub fn request_options_for(
 /// The tools a serving request offers the model: none with
 /// `tool_choice: none`.
 pub fn request_tools(request: &ChatRequest) -> &[ChatTool] {
-    if request.tool_choice == ToolChoice::None {
-        &[]
-    } else {
-        &request.tools
-    }
+    if request.tool_choice == ToolChoice::None { &[] } else { &request.tools }
 }
 
 /// The prompt text of a serving request before tokenization
@@ -276,10 +265,7 @@ pub struct Rendered {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn is_qwen38_reasoning_template(template: &[u8]) -> bool {
@@ -290,8 +276,7 @@ fn is_qwen38_reasoning_template(template: &[u8]) -> bool {
 /// Whether the GGUF names a Qwen3.8 model. Architecture crates add their own
 /// shape check (`gufo_qwen35::config::is_qwen38_artifact`).
 pub fn is_qwen38_named(gguf: &Gguf<'_>) -> bool {
-    gguf.string("general.name")
-        .is_some_and(|name| name.windows(7).any(|w| w == b"Qwen3.8"))
+    gguf.string("general.name").is_some_and(|name| name.windows(7).any(|w| w == b"Qwen3.8"))
 }
 
 impl ChatTemplate {
@@ -300,9 +285,7 @@ impl ChatTemplate {
     /// of the pinned templates; other models without one fall back to the
     /// default ChatML template.
     pub fn from_gguf(gguf: &Gguf<'_>, qwen38_artifact: bool) -> Result<Self, String> {
-        let template = gguf
-            .string("tokenizer.chat_template")
-            .filter(|t| !t.is_empty());
+        let template = gguf.string("tokenizer.chat_template").filter(|t| !t.is_empty());
         let Some(template) = template else {
             if qwen38_artifact {
                 return Err("Qwen3.8 GGUF is missing tokenizer.chat_template metadata".into());
@@ -320,11 +303,7 @@ impl ChatTemplate {
                 sha256_hex(template)
             ));
         }
-        Ok(Self {
-            template: template.to_vec(),
-            sha256: sha256_hex(template),
-            profile,
-        })
+        Ok(Self { template: template.to_vec(), sha256: sha256_hex(template), profile })
     }
 
     /// Checks that a Qwen3.8 artifact carries a pinned template; other Qwen
@@ -480,10 +459,7 @@ fn append_content(output: &mut String, spans: &mut Vec<ContentSpan>, text: &str)
     let offset = output.len();
     output.push_str(text);
     if !text.is_empty() {
-        spans.push(ContentSpan {
-            offset,
-            size: text.len(),
-        });
+        spans.push(ContentSpan { offset, size: text.len() });
     }
 }
 
@@ -505,10 +481,7 @@ fn append_message_content(
         let content_offset = output.len();
         output.push_str(content);
         if !content.is_empty() {
-            content_spans.push(ContentSpan {
-                offset: content_offset,
-                size: content.len(),
-            });
+            content_spans.push(ContentSpan { offset: content_offset, size: content.len() });
         }
         return !content.is_empty();
     }
@@ -517,11 +490,7 @@ fn append_message_content(
     let mut offsets = Vec::new();
     let mut cursor = 0;
     for image in &message.images {
-        append_content(
-            &mut rendered,
-            &mut spans,
-            &message.content[cursor..image.offset],
-        );
+        append_content(&mut rendered, &mut spans, &message.content[cursor..image.offset]);
         *image_count += 1;
         if options.add_vision_id {
             rendered.push_str(&format!("Picture {image_count}: "));
@@ -543,17 +512,10 @@ fn append_message_content(
     // the trim keep their remaining part.
     let end = content_offset + content.len();
     for span in &spans {
-        let begin = (content_offset + span.offset)
-            .saturating_sub(removed)
-            .max(content_offset);
-        let stop = (content_offset + span.offset + span.size)
-            .saturating_sub(removed)
-            .min(end);
+        let begin = (content_offset + span.offset).saturating_sub(removed).max(content_offset);
+        let stop = (content_offset + span.offset + span.size).saturating_sub(removed).min(end);
         if stop > begin {
-            content_spans.push(ContentSpan {
-                offset: begin,
-                size: stop - begin,
-            });
+            content_spans.push(ContentSpan { offset: begin, size: stop - begin });
         }
     }
     !content.is_empty()
@@ -578,9 +540,8 @@ fn python_scalar(value: &str) -> &str {
 fn split_think(content: &str) -> Option<(&str, &str)> {
     let close = content.find("</think>")?;
     let before = &content[..close];
-    let reasoning = before
-        .rfind("<think>")
-        .map_or(before, |open| &before[open + "<think>".len()..]);
+    let reasoning =
+        before.rfind("<think>").map_or(before, |open| &before[open + "<think>".len()..]);
     let last = content.rfind("</think>")?;
     let answer = content[last + "</think>".len()..].trim_start_matches('\n');
     Some((trim(reasoning), answer))
@@ -706,16 +667,8 @@ pub fn render(
                 system_content.push('\n');
             }
             let begin = untrimmed.len() - untrimmed.trim_start_matches(is_strip).len();
-            let client = message
-                .content
-                .len()
-                .min(begin + content.len())
-                .saturating_sub(begin);
-            append_content(
-                &mut system_content,
-                &mut system_content_spans,
-                &content[..client],
-            );
+            let client = message.content.len().min(begin + content.len()).saturating_sub(begin);
+            append_content(&mut system_content, &mut system_content_spans, &content[..client]);
             system_content.push_str(&content[client..]);
         }
         index += 1;
@@ -770,10 +723,7 @@ pub fn render(
         && last_user_index + 1 == messages.len()
         && messages.len() >= 2
         && messages[last_user_index].images.is_empty()
-        && matches!(
-            messages[messages.len() - 2].role,
-            ChatRole::Tool | ChatRole::User
-        );
+        && matches!(messages[messages.len() - 2].role, ChatRole::Tool | ChatRole::User);
     let mut seen_assistant = false;
     let mut final_user_start = None;
     while index < messages.len() {
@@ -866,21 +816,15 @@ pub fn render(
         index += 1;
     }
 
-    let stable_prefix_bytes = mutable_reasoning
-        .unwrap_or(output.len())
-        .min(final_user_start.unwrap_or(output.len()));
+    let stable_prefix_bytes =
+        mutable_reasoning.unwrap_or(output.len()).min(final_user_start.unwrap_or(output.len()));
     if options.add_generation_prompt {
         output.push_str(generation_prompt(options.enable_thinking));
     }
     if output.len() > options.max_output_bytes {
         return Err("Prompt exceeded max output bytes after generation prompt".into());
     }
-    Ok(Rendered {
-        text: output,
-        image_offsets,
-        content_spans,
-        stable_prefix_bytes,
-    })
+    Ok(Rendered { text: output, image_offsets, content_spans, stable_prefix_bytes })
 }
 
 /// The tokens of `rendered[begin..end]`: message content that spells an
@@ -898,11 +842,7 @@ pub fn encode_rendered(
     end: usize,
     spans: &[ContentSpan],
 ) -> Vec<TokenId> {
-    debug_assert!(
-        spans
-            .windows(2)
-            .all(|pair| pair[0].offset + pair[0].size <= pair[1].offset)
-    );
+    debug_assert!(spans.windows(2).all(|pair| pair[0].offset + pair[0].size <= pair[1].offset));
     let mut tokens = Vec::new();
     let mut cursor = begin;
     for span in spans {
@@ -936,13 +876,7 @@ pub fn render_and_tokenize(
         return Err("image messages require the model's vision prompt preparation".into());
     }
     let rendered = render(messages, tools, options)?;
-    Ok(encode_rendered(
-        tokenizer,
-        &rendered.text,
-        0,
-        rendered.text.len(),
-        &rendered.content_spans,
-    ))
+    Ok(encode_rendered(tokenizer, &rendered.text, 0, rendered.text.len(), &rendered.content_spans))
 }
 
 /// A serving prompt and its snapshot boundary.
@@ -965,30 +899,16 @@ pub fn prepare_prompt(
     let options = request_options(request, max_context);
     let rendered =
         render(&request.messages, request_tools(request), &options).map_err(Error::invalid)?;
-    if request
-        .messages
-        .iter()
-        .any(|message| !message.images.is_empty())
-    {
-        return Err(Error::invalid(
-            "image input requires the model's matching mmproj",
-        ));
+    if request.messages.iter().any(|message| !message.images.is_empty()) {
+        return Err(Error::invalid("image input requires the model's matching mmproj"));
     }
-    let tokens = encode_rendered(
-        tokenizer,
-        &rendered.text,
-        0,
-        rendered.text.len(),
-        &rendered.content_spans,
-    );
+    let tokens =
+        encode_rendered(tokenizer, &rendered.text, 0, rendered.text.len(), &rendered.content_spans);
     if tokens.len() > max_context as usize {
         return Err(crate::vision::context_exceeded(max_context));
     }
     let cache_prefix_tokens = stable_prefix_tokens(tokenizer, &rendered, &tokens)?;
-    Ok(PreparedPrompt {
-        tokens,
-        cache_prefix_tokens,
-    })
+    Ok(PreparedPrompt { tokens, cache_prefix_tokens })
 }
 
 /// The tokens of `rendered.stable_prefix_bytes`. Agent clients may drop an

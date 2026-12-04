@@ -68,9 +68,7 @@ impl StateBackend for Fake {
     type Home = ();
 
     fn create_page(&self) -> Option<FakePage> {
-        Some(FakePage {
-            id: Arc::new(self.next_id.fetch_add(1, Ordering::SeqCst)),
-        })
+        Some(FakePage { id: Arc::new(self.next_id.fetch_add(1, Ordering::SeqCst)) })
     }
 
     fn page_key(&self, page: &FakePage) -> Option<usize> {
@@ -78,9 +76,7 @@ impl StateBackend for Fake {
     }
 
     fn reserve(&self, pages: usize) -> Option<FakeRange> {
-        Some(FakeRange {
-            slots: Mutex::new(vec![None; pages]),
-        })
+        Some(FakeRange { slots: Mutex::new(vec![None; pages]) })
     }
 
     fn address(&self, _range: &FakeRange) -> usize {
@@ -104,10 +100,7 @@ impl StateBackend for Fake {
 
     fn unmap(&self, range: &FakeRange, first: usize, count: usize) -> Vec<FakePage> {
         let mut slots = lock(&range.slots);
-        slots[first..first + count]
-            .iter_mut()
-            .filter_map(Option::take)
-            .collect()
+        slots[first..first + count].iter_mut().filter_map(Option::take).collect()
     }
 
     fn clear(&self, _range: &FakeRange, _pages: &[usize]) -> bool {
@@ -239,13 +232,9 @@ fn serial() -> MutexGuard<'static, ()> {
 /// calls (as the C++ test stops the process pool). `may_create` answers for
 /// free 2 MiB blocks above the floor.
 fn pool(may_create: bool) -> Arc<PagePool<Fake>> {
-    let pool = PagePool::new(
-        Arc::new(Fake::default()),
-        Box::new(move |_| may_create),
-        Box::new(|| 0),
-        0,
-    )
-    .expect("pool thread");
+    let pool =
+        PagePool::new(Arc::new(Fake::default()), Box::new(move |_| may_create), Box::new(|| 0), 0)
+            .expect("pool thread");
     pool.stop();
     pool
 }

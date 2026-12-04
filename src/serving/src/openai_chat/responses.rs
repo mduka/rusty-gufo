@@ -41,9 +41,7 @@ impl<'w> ResponsesOutput<'w> {
         target: ResponsesReasoningTarget,
     ) -> Self {
         let tool_choice = if !chat.forced_tool_name.is_empty() {
-            Value::object()
-                .with("type", "function")
-                .with("name", chat.forced_tool_name.as_str())
+            Value::object().with("type", "function").with("name", chat.forced_tool_name.as_str())
         } else if chat.tools.is_empty() || chat.tool_choice == ToolChoice::None {
             Value::from("none")
         } else if chat.tool_choice == ToolChoice::Required {
@@ -57,12 +55,7 @@ impl<'w> ResponsesOutput<'w> {
             .iter()
             .filter_map(|tool| {
                 let definition = json::parse_str(&tool.definition_json).ok()?;
-                Some(
-                    definition
-                        .find("function")?
-                        .clone()
-                        .with("type", "function"),
-                )
+                Some(definition.find("function")?.clone().with("type", "function"))
             })
             .collect::<Vec<_>>();
         let response = Value::object()
@@ -76,10 +69,7 @@ impl<'w> ResponsesOutput<'w> {
             .with("usage", Value::Null)
             .with("output", Value::array())
             .with("store", false)
-            .with(
-                "parallel_tool_calls",
-                !chat.tools.is_empty() && chat.parallel_tool_calls,
-            )
+            .with("parallel_tool_calls", !chat.tools.is_empty() && chat.parallel_tool_calls)
             .with("tool_choice", tool_choice)
             .with("tools", Value::from(tools));
         Self {
@@ -127,31 +117,20 @@ impl<'w> ResponsesOutput<'w> {
         }
         item.set("arguments", self.tool_arguments.as_str());
         item.set("status", status);
-        let closed = self
-            .indexed("response.output_item.done")
-            .with("item", item.clone());
+        let closed = self.indexed("response.output_item.done").with("item", item.clone());
         self.response.member_mut("output").push(item);
         self.output_index += 1;
         self.emit(closed)
     }
 
     pub(super) fn indexed(&self, kind: &str) -> Value {
-        Value::object()
-            .with("type", kind)
-            .with("output_index", self.output_index)
+        Value::object().with("type", kind).with("output_index", self.output_index)
     }
 
     pub(super) fn part_event(&self, kind: &str) -> Value {
         self.indexed(kind)
             .with("item_id", self.item.member_str("id", ""))
-            .with(
-                if self.in_summary() {
-                    "summary_index"
-                } else {
-                    "content_index"
-                },
-                0,
-            )
+            .with(if self.in_summary() { "summary_index" } else { "content_index" }, 0)
     }
 
     /// The open part's `added` or `done` event.
@@ -161,16 +140,14 @@ impl<'w> ResponsesOutput<'w> {
         } else {
             "response.content_part"
         };
-        self.part_event(&format!("{family}.{kind}"))
-            .with("part", self.part())
+        self.part_event(&format!("{family}.{kind}")).with("part", self.part())
     }
 
     /// The open part's text event: `delta` or `done` with `text` under
     /// `key`, an answer's with the log probabilities of its tokens.
     pub(super) fn text_event(&self, kind: &str, key: &str, text: &str, logprobs: &Value) -> Value {
         if self.reasoning {
-            self.part_event(&self.target.text_event(kind))
-                .with(key, text)
+            self.part_event(&self.target.text_event(kind)).with(key, text)
         } else {
             self.part_event(&format!("response.output_text.{kind}"))
                 .with(key, text)
@@ -180,13 +157,9 @@ impl<'w> ResponsesOutput<'w> {
 
     pub(super) fn part(&self) -> Value {
         if self.in_summary() {
-            Value::object()
-                .with("type", "summary_text")
-                .with("text", self.text.as_str())
+            Value::object().with("type", "summary_text").with("text", self.text.as_str())
         } else if self.reasoning {
-            Value::object()
-                .with("type", "reasoning_text")
-                .with("text", self.text.as_str())
+            Value::object().with("type", "reasoning_text").with("text", self.text.as_str())
         } else {
             Value::object()
                 .with("type", "output_text")
@@ -208,17 +181,11 @@ impl<'w> ResponsesOutput<'w> {
         if !self.emit(self.part_lifecycle("done")) {
             return false;
         }
-        let parts = if self.in_summary() {
-            "summary"
-        } else {
-            "content"
-        };
+        let parts = if self.in_summary() { "summary" } else { "content" };
         let part = self.part();
         self.item.member_mut(parts).push(part);
         self.item.set("status", status);
-        let item_done = self
-            .indexed("response.output_item.done")
-            .with("item", self.item.clone());
+        let item_done = self.indexed("response.output_item.done").with("item", self.item.clone());
         self.response.member_mut("output").push(self.item.clone());
         self.active = false;
         self.output_index += 1;
@@ -226,9 +193,7 @@ impl<'w> ResponsesOutput<'w> {
     }
 
     pub(super) fn lifecycle(&mut self, kind: &str) -> bool {
-        let event = Value::object()
-            .with("type", kind)
-            .with("response", self.response.clone());
+        let event = Value::object().with("type", kind).with("response", self.response.clone());
         self.emit(event)
     }
 
@@ -328,9 +293,7 @@ impl CompatibilityOutput for ResponsesOutput<'_> {
                     .with("content", Value::array())
                     .with("status", "in_progress")
             };
-            let added = self
-                .indexed("response.output_item.added")
-                .with("item", self.item.clone());
+            let added = self.indexed("response.output_item.added").with("item", self.item.clone());
             if !self.emit(added) {
                 return false;
             }
@@ -371,9 +334,7 @@ impl CompatibilityOutput for ResponsesOutput<'_> {
                 item.set("namespace", namespace.as_str());
             }
             self.tool_arguments.clear();
-            let added = self
-                .indexed("response.output_item.added")
-                .with("item", item.clone());
+            let added = self.indexed("response.output_item.added").with("item", item.clone());
             self.tool = item;
             if !self.emit(added) {
                 return false;
@@ -398,19 +359,10 @@ impl CompatibilityOutput for ResponsesOutput<'_> {
         // A length limit cuts the last item short.
         self.close_item(if limited { "incomplete" } else { "completed" });
         let incomplete = limited || self.unfinished_tool;
-        self.response.set(
-            "status",
-            if incomplete {
-                "incomplete"
-            } else {
-                "completed"
-            },
-        );
+        self.response.set("status", if incomplete { "incomplete" } else { "completed" });
         if limited {
-            self.response.set(
-                "incomplete_details",
-                Value::object().with("reason", "max_output_tokens"),
-            );
+            self.response
+                .set("incomplete_details", Value::object().with("reason", "max_output_tokens"));
         } else if self.unfinished_tool {
             self.response.set("incomplete_details", Value::object());
         } else {
@@ -421,10 +373,7 @@ impl CompatibilityOutput for ResponsesOutput<'_> {
             Value::object()
                 .with("input_tokens", result.prompt_tokens)
                 .with("output_tokens", result.completion_tokens)
-                .with(
-                    "total_tokens",
-                    result.prompt_tokens + result.completion_tokens,
-                )
+                .with("total_tokens", result.prompt_tokens + result.completion_tokens)
                 .with(
                     "input_tokens_details",
                     Value::object()
@@ -438,11 +387,7 @@ impl CompatibilityOutput for ResponsesOutput<'_> {
         );
         self.response.set("timings", generation_timings(result));
         self.response.set("cache_persist", self.cache_persist);
-        self.lifecycle(if incomplete {
-            "response.incomplete"
-        } else {
-            "response.completed"
-        });
+        self.lifecycle(if incomplete { "response.incomplete" } else { "response.completed" });
         self.response.clone()
     }
 
@@ -450,12 +395,8 @@ impl CompatibilityOutput for ResponsesOutput<'_> {
         self.response.set("status", "failed");
         // Responses defines a closed error-code enum; the specific runtime
         // code stays in the request log.
-        self.response.set(
-            "error",
-            Value::object()
-                .with("code", "server_error")
-                .with("message", message),
-        );
+        self.response
+            .set("error", Value::object().with("code", "server_error").with("message", message));
         self.lifecycle("response.failed")
     }
 

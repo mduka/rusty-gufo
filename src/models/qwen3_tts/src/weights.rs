@@ -70,13 +70,7 @@ impl DeviceRegion {
             .add::<u8>(checkpoint.file(region.file), begin, region.size + shift)
             .map_err(failed)?;
         let buffer = loader.finish().map_err(failed)?.get(pending);
-        Ok(Self {
-            buffer,
-            file: region.file,
-            begin: region.begin,
-            size: region.size,
-            shift,
-        })
+        Ok(Self { buffer, file: region.file, begin: region.begin, size: region.size, shift })
     }
 
     /// `Resolve`: the device view of `tensor`, which must lie inside the
@@ -91,19 +85,15 @@ impl DeviceRegion {
             return None;
         }
         let offset = self.shift + tensor.offset - self.begin;
-        self.buffer
-            .slice(offset..offset + tensor.bytes)
-            .cast::<T>()
-            .map(|_| View {
-                offset,
-                len: tensor.bytes / size_of::<T>(),
-                _element: PhantomData,
-            })
+        self.buffer.slice(offset..offset + tensor.bytes).cast::<T>().map(|_| View {
+            offset,
+            len: tensor.bytes / size_of::<T>(),
+            _element: PhantomData,
+        })
     }
 
     pub fn bytes<T: DeviceCopy>(&self, view: View<T>) -> DeviceSlice<'_, u8> {
-        self.buffer
-            .slice(view.offset..view.offset + view.len * size_of::<T>())
+        self.buffer.slice(view.offset..view.offset + view.len * size_of::<T>())
     }
 
     /// The elements of `view` (an error only for a view of another region).
@@ -111,9 +101,7 @@ impl DeviceRegion {
         if view.offset + view.len * size_of::<T>() > self.buffer.len() {
             return Err("Qwen3-TTS weight view outside its region".into());
         }
-        self.bytes(view)
-            .cast::<T>()
-            .ok_or_else(|| "Qwen3-TTS weight view is misaligned".into())
+        self.bytes(view).cast::<T>().ok_or_else(|| "Qwen3-TTS weight view is misaligned".into())
     }
 }
 
@@ -132,13 +120,7 @@ pub fn require_f32<'a>(
     name: &str,
     shape: &[u64],
 ) -> Result<&'a Tensor, String> {
-    require(
-        checkpoint,
-        name,
-        shape,
-        DType::F32,
-        "Qwen3-TTS speech tensor",
-    )
+    require(checkpoint, name, shape, DType::F32, "Qwen3-TTS speech tensor")
 }
 
 fn require<'a>(
@@ -148,9 +130,7 @@ fn require<'a>(
     dtype: DType,
     what: &str,
 ) -> Result<&'a Tensor, String> {
-    let tensor = checkpoint
-        .find(name)
-        .ok_or_else(|| format!("missing {what}: {name}"))?;
+    let tensor = checkpoint.find(name).ok_or_else(|| format!("missing {what}: {name}"))?;
     if tensor.dtype != dtype || tensor.shape != shape {
         return Err(format!("unexpected {what} layout: {name}"));
     }
@@ -177,12 +157,9 @@ pub fn upload_norm(
 ) -> Result<DeviceBuffer<f32>, String> {
     let tensor = require_bf16(checkpoint, name, &[size as u64])?;
     let host = decode_bf16(checkpoint, tensor);
-    let mut buffer = stream
-        .alloc_persistent::<f32>(host.len())
-        .map_err(|e| format!("hipMalloc: {e}"))?;
-    stream
-        .upload(&host, buffer.as_mut_slice())
-        .map_err(|e| format!("hipMemcpy norm: {e}"))?;
+    let mut buffer =
+        stream.alloc_persistent::<f32>(host.len()).map_err(|e| format!("hipMalloc: {e}"))?;
+    stream.upload(&host, buffer.as_mut_slice()).map_err(|e| format!("hipMemcpy norm: {e}"))?;
     Ok(buffer)
 }
 

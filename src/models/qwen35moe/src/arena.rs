@@ -23,9 +23,7 @@ pub const MAX_PROMPT_BATCH: u32 = 4096;
 pub(crate) const SPLIT_K_MAX_SPLITS: usize = 32;
 
 pub(crate) fn alloc<T: DeviceCopy>(stream: &Stream, len: usize) -> Result<DeviceBuffer<T>, String> {
-    stream
-        .alloc_persistent(len)
-        .map_err(|e| format!("Qwen device buffer: {e}"))
+    stream.alloc_persistent(len).map_err(|e| format!("Qwen device buffer: {e}"))
 }
 
 /// Activations and workspaces every forward pass uses, shared by the
@@ -245,11 +243,8 @@ impl RecurrentState {
             return self.continued();
         }
         let second = self.second.as_mut().expect(SECOND_MISSING);
-        let (source, live) = if self.live == 1 {
-            (&self.first, second)
-        } else {
-            (&*second, &mut self.first)
-        };
+        let (source, live) =
+            if self.live == 1 { (&self.first, second) } else { (&*second, &mut self.first) };
         RecurrentIo {
             conv_in: Some(source.conv.as_slice()),
             conv: live.conv.as_mut_slice(),
@@ -314,13 +309,7 @@ impl ReplayRing {
         capacity: usize,
     ) -> Result<Self, String> {
         let (qkv, alpha, beta) = Self::slots(stream, c, capacity)?;
-        Ok(Self {
-            qkv,
-            alpha,
-            beta,
-            enabled: alloc(stream, 1)?,
-            capacity,
-        })
+        Ok(Self { qkv, alpha, beta, enabled: alloc(stream, 1)?, capacity })
     }
 
     #[allow(clippy::type_complexity)]
@@ -374,25 +363,16 @@ impl Scratch {
         // The C++ arena's Q8_1 size, or the macro-tile envelope of the widest
         // GEMM input if that is larger (a batch that is no multiple of 128).
         let q8_rows = batch.next_multiple_of(16);
-        let q8_bytes = ((q8_rows * scratch_row).div_ceil(32) * 40 + 4096).max(
-            quantized_activation_bytes(batch.next_multiple_of(128), scratch_row),
-        );
+        let q8_bytes = ((q8_rows * scratch_row).div_ceil(32) * 40 + 4096)
+            .max(quantized_activation_bytes(batch.next_multiple_of(128), scratch_row));
         // The BF16 weight scratch of the C++ arena: the largest per-layer
         // matrix in BF16, here as floats of the same bytes.
-        let widest = (2 * attention)
-            .max(kv)
-            .max(attention)
-            .max(ffn)
-            .max(qkv)
-            .max(inner)
-            .max(rank);
+        let widest = (2 * attention).max(kv).max(attention).max(ffn).max(qkv).max(inner).max(rank);
         let packed_floats = hidden * widest / 2;
         let tokens = alloc(stream, batch.max(2))?;
         let decode_input = alloc(stream, 2)?;
         let indices = |buffer, bound| {
-            stream
-                .zeroed_indices(buffer, bound)
-                .map_err(|e| format!("Qwen device buffer: {e}"))
+            stream.zeroed_indices(buffer, bound).map_err(|e| format!("Qwen device buffer: {e}"))
         };
         Ok(Self {
             hidden: alloc(stream, batch * hidden)?,
@@ -414,10 +394,7 @@ impl Scratch {
                 .zeroed_index_pair(
                     decode_input,
                     1,
-                    [
-                        IndexSpec::below(c.vocab_size),
-                        IndexSpec::below(max_context),
-                    ],
+                    [IndexSpec::below(c.vocab_size), IndexSpec::below(max_context)],
                 )
                 .map_err(|e| format!("Qwen device buffer: {e}"))?,
             sampled: alloc(stream, MAX_VERIFY_ROWS * MAX_VERIFY_ROWS)?,
@@ -475,11 +452,7 @@ impl Scratch {
         stage(&mut self.host_positions, positions)?;
         let len = positions.len();
         stream
-            .upload_async_front(
-                &mut self.host_positions,
-                len,
-                self.positions.slice_mut(0..len),
-            )
+            .upload_async_front(&mut self.host_positions, len, self.positions.slice_mut(0..len))
             .map_err(|e| e.to_string())
     }
 }

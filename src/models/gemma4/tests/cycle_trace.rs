@@ -36,12 +36,7 @@ fn sample() -> CycleRecord {
         runner_up_acceptance: vec![0.0, 1.0],
         observed: vec![true, false],
         sibling_observed: Some(true),
-        stop: Some(Stop {
-            signal: 0.25,
-            estimate: 0.5,
-            gain: 20.5,
-            cost: 51.25,
-        }),
+        stop: Some(Stop { signal: 0.25, estimate: 0.5, gain: 20.5, cost: 51.25 }),
         begin_ns: 100,
         drafted_ns: 200,
         verified_ns: 300,
@@ -71,10 +66,7 @@ fn format() {
         v.member_size("drafter_steps", 0) == 8 && v.member_size("emitted", 0) == 2,
         "drafter steps/emitted"
     );
-    assert!(
-        v.find("small_head").is_some_and(Value::is_bool),
-        "small head"
-    );
+    assert!(v.find("small_head").is_some_and(Value::is_bool), "small head");
     assert!(
         v.member_double("priced_verify_ms", 0.0) == 152.5
             && v.member_double("expected", 0.0) == 3.5,
@@ -104,10 +96,7 @@ fn format() {
     );
     assert_eq!(v.member_size("end_ns", 0), 400, "times");
     let w = json::parse_str(&format_cycle_record(&CycleRecord::default())).unwrap();
-    assert!(
-        w.find("stop").is_some_and(Value::is_null),
-        "no stop is null"
-    );
+    assert!(w.find("stop").is_some_and(Value::is_null), "no stop is null");
 }
 
 #[test]
@@ -116,20 +105,10 @@ fn file() {
     let path = directory.path().join("gemma4_cycle_trace.jsonl");
     let path = path.to_str().unwrap();
     CycleTrace::new(path).unwrap().write(&sample()).unwrap();
-    CycleTrace::new(path)
-        .unwrap()
-        .write(&CycleRecord::default())
-        .unwrap();
+    CycleTrace::new(path).unwrap().write(&CycleRecord::default()).unwrap();
     let text = std::fs::read_to_string(path).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "the trace does not append");
-    assert_eq!(
-        json::parse_str(lines[0]).unwrap().member_size("rows", 0),
-        10,
-        "first record"
-    );
-    assert!(
-        CycleTrace::new("/nonexistent-dir/trace.jsonl").is_err(),
-        "an unwritable trace opened"
-    );
+    assert_eq!(json::parse_str(lines[0]).unwrap().member_size("rows", 0), 10, "first record");
+    assert!(CycleTrace::new("/nonexistent-dir/trace.jsonl").is_err(), "an unwritable trace opened");
 }

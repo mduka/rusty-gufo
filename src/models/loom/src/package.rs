@@ -50,24 +50,13 @@ pub struct PresetChoice {
 /// other GPU, or a card without the GPU's preset, serves gfx1151's `chat`,
 /// with a warning. Empty lets Loom decide (one preset).
 pub fn choose_preset(card: &Value, gpu: &Gpu) -> Result<PresetChoice> {
-    let Some(presets) = card
-        .find("presets")
-        .filter(|p| p.is_object() && p.len() >= 2)
-    else {
+    let Some(presets) = card.find("presets").filter(|p| p.is_object() && p.len() >= 2) else {
         return Ok(PresetChoice::default());
     };
     let has = |name: &str| presets.find(name).is_some();
-    let names = presets
-        .members()
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let gpu_name = if gpu.target.is_empty() {
-        "unknown GPU"
-    } else {
-        gpu.target.as_str()
-    };
+    let names =
+        presets.members().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+    let gpu_name = if gpu.target.is_empty() { "unknown GPU" } else { gpu.target.as_str() };
     let wanted: Vec<String> = match gpu.target.as_str() {
         "gfx1151" => vec!["chat".into()],
         "gfx1150" | "gfx1152" => vec![format!("chat-{}", gpu.target), "chat".into()],
@@ -157,8 +146,7 @@ pub fn safe_relative(path: &str) -> bool {
     if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains(':') {
         return false;
     }
-    path.split('/')
-        .all(|part| !part.is_empty() && part != "." && part != "..")
+    path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// A parameter file the card names: its group (`model`, `draft`,
@@ -357,9 +345,7 @@ impl Drop for Resolved {
 /// Six random bytes as hex, for a private directory's name.
 fn random_hex() -> Option<String> {
     let mut bytes = [0u8; 6];
-    File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut bytes))
-        .ok()?;
+    File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut bytes)).ok()?;
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -410,11 +396,7 @@ pub fn resolve_in(
             return Err(Error::runtime(format!(
                 "loom: {} replaces the package's {group} file, but this preset has {}",
                 given.option,
-                if count == 0 {
-                    "none".to_owned()
-                } else {
-                    format!("{count} files")
-                }
+                if count == 0 { "none".to_owned() } else { format!("{count} files") }
             )));
         }
         if !given.file.is_file() {
@@ -447,10 +429,7 @@ pub fn resolve_in(
         match locate(file, &root) {
             Some(found) => links.push((file.path.clone(), absolute(&found))),
             None if file.origin.is_empty() => missing.push(file.path.clone()),
-            None => missing.push(format!(
-                "{} (@{}/{})",
-                file.path, file.origin, file.origin_path
-            )),
+            None => missing.push(format!("{} (@{}/{})", file.path, file.origin, file.origin_path)),
         }
     }
     if !missing.is_empty() {
@@ -498,10 +477,7 @@ pub fn resolve_in(
         .filter_map(|(card_path, _)| card_path.split_once('/').map(|(first, _)| first.to_owned()))
         .collect();
     let entries = fs::read_dir(&absolute_root).map_err(|e| {
-        Error::runtime(format!(
-            "loom: cannot read {}: {e}",
-            absolute_root.display()
-        ))
+        Error::runtime(format!("loom: cannot read {}: {e}", absolute_root.display()))
     })?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();

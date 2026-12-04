@@ -58,11 +58,7 @@ fn checked_shape(shape: &RegionShape) -> Option<(usize, usize)> {
         return None;
     }
     let run = shape.rows.checked_mul(shape.row_bytes)?;
-    let stride = if shape.segment_stride != 0 {
-        shape.segment_stride
-    } else {
-        run
-    };
+    let stride = if shape.segment_stride != 0 { shape.segment_stride } else { run };
     if stride < run {
         return None;
     }
@@ -191,9 +187,7 @@ impl<B: StateBackend> Pages<B> {
     /// come only through [`Region::share`] and from existing users, so a
     /// sole owner under the region's lock stays one.
     fn shared_with_others(&self, p: usize) -> bool {
-        self.shared[p]
-            .as_ref()
-            .is_some_and(|page| Arc::strong_count(page) > 1)
+        self.shared[p].as_ref().is_some_and(|page| Arc::strong_count(page) > 1)
     }
 }
 
@@ -294,18 +288,13 @@ impl<B: StateBackend> Region<B> {
         shape: RegionShape,
     ) -> Result<Arc<Self>, RegionError> {
         let (stride, bytes) = checked_shape(&shape).ok_or(RegionError::InvalidShape)?;
-        let whole = backend
-            .allocate_whole(home, bytes)
-            .ok_or(RegionError::AllocationFailed)?;
+        let whole = backend.allocate_whole(home, bytes).ok_or(RegionError::AllocationFailed)?;
         Ok(Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             shape,
             stride,
             bytes,
-            memory: Memory::Whole {
-                backend: backend.clone(),
-                whole,
-            },
+            memory: Memory::Whole { backend: backend.clone(), whole },
             account: None,
             tokens_per_row: 1,
             pages: Mutex::new(Pages::new(0, shape.rows)),
@@ -470,26 +459,17 @@ impl<B: StateBackend> Region<B> {
                 }
             }
         }
-        if !release
-            .iter()
-            .zip(&pages.mapped)
-            .any(|(&release, &mapped)| release && mapped)
-        {
+        if !release.iter().zip(&pages.mapped).any(|(&release, &mapped)| release && mapped) {
             return;
         }
         RemapBarrier::hold();
         self.unmap_marked(mapped, &mut pages, &release, true);
         RemapBarrier::release();
         // Pages that went need no clear any more.
-        let Pages {
-            mapped: still_mapped,
-            uncleared,
-            ..
-        } = &mut *pages;
+        let Pages { mapped: still_mapped, uncleared, .. } = &mut *pages;
         uncleared.retain(|&p| still_mapped[p]);
         pages.requested_rows = pages.requested_rows.min(rows);
-        self.backed_rows
-            .store(self.backed_rows().min(rows), Ordering::Release);
+        self.backed_rows.store(self.backed_rows().min(rows), Ordering::Release);
         self.settle_shared_end(&pages);
     }
 
@@ -633,9 +613,7 @@ impl<B: StateBackend> Region<B> {
             match want {
                 // Already here: the checkpoint came from this page.
                 Some(want)
-                    if pages.shared[p]
-                        .as_ref()
-                        .is_some_and(|own| Arc::ptr_eq(own, want)) =>
+                    if pages.shared[p].as_ref().is_some_and(|own| Arc::ptr_eq(own, want)) =>
                 {
                     adopted[p] = true;
                 }
@@ -680,9 +658,8 @@ impl<B: StateBackend> Region<B> {
             {
                 continue;
             }
-            let mapped_here = want
-                .handle()
-                .is_some_and(|handle| backend.map(range, p, handle).is_ok());
+            let mapped_here =
+                want.handle().is_some_and(|handle| backend.map(range, p, handle).is_ok());
             if !mapped_here {
                 if let Some(account) = &self.account {
                     account.on_unmap(PAGE_BYTES);
@@ -714,8 +691,7 @@ impl<B: StateBackend> Region<B> {
         let backed = self.mapped_prefix_rows(&pages);
         pages.requested_rows = backed;
         self.backed_rows.store(backed, Ordering::Release);
-        self.shared_end
-            .store(self.shared_end_of(&pages), Ordering::Release);
+        self.shared_end.store(self.shared_end_of(&pages), Ordering::Release);
         adopted
     }
 
@@ -732,11 +708,7 @@ impl<B: StateBackend> Region<B> {
         let Memory::Mapped(mapped) = &self.memory else {
             return Ok(());
         };
-        if mapped.pool.settle_remaps() {
-            Ok(())
-        } else {
-            Err(RegionError::SettleFailed)
-        }
+        if mapped.pool.settle_remaps() { Ok(()) } else { Err(RegionError::SettleFailed) }
     }
 
     /// Drops the copies and clears still queued into this region's pages,
@@ -757,9 +729,7 @@ impl<B: StateBackend> Region<B> {
     /// Pages this region maps that another user shares.
     pub fn shared_pages(&self) -> usize {
         let pages = self.lock();
-        (0..pages.mapped.len())
-            .filter(|&p| pages.mapped[p] && pages.shared_with_others(p))
-            .count()
+        (0..pages.mapped.len()).filter(|&p| pages.mapped[p] && pages.shared_with_others(p)).count()
     }
 
     /// Whether a write starting at `first_byte` must first replace page `p`
@@ -782,11 +752,7 @@ impl<B: StateBackend> Region<B> {
     /// First byte of the segment page `p` lies in, in a region whose pages
     /// belong to one segment each (`SegmentStart`).
     fn segment_start(&self, p: usize) -> usize {
-        if self.shape.segments == 1 {
-            0
-        } else {
-            p * PAGE_BYTES / self.stride * self.stride
-        }
+        if self.shape.segments == 1 { 0 } else { p * PAGE_BYTES / self.stride * self.stride }
     }
 
     /// Bytes from its segment's start at which the last page others share
@@ -809,10 +775,7 @@ impl<B: StateBackend> Region<B> {
     /// Lowers `shared_end` to the end of the last page others still share
     /// (`SettleSharedEnd`).
     fn settle_shared_end(&self, pages: &Pages<B>) {
-        let end = self
-            .shared_end
-            .load(Ordering::Relaxed)
-            .min(self.shared_end_of(pages));
+        let end = self.shared_end.load(Ordering::Relaxed).min(self.shared_end_of(pages));
         self.shared_end.store(end, Ordering::Release);
     }
 
@@ -873,9 +836,8 @@ impl<B: StateBackend> Region<B> {
         if copy {
             for attempt in 0.. {
                 while aliases.len() < count {
-                    let source = pages.shared[first + aliases.len()]
-                        .as_ref()
-                        .and_then(|page| page.handle());
+                    let source =
+                        pages.shared[first + aliases.len()].as_ref().and_then(|page| page.handle());
                     match source.and_then(|source| pool.alias_for_copy(source)) {
                         Some(slot) => aliases.push(slot),
                         None => break,
@@ -984,11 +946,7 @@ impl<B: StateBackend> Region<B> {
             ok &= backend.set_access(range, p, end - p);
             p = end;
         }
-        if ok {
-            Ok(())
-        } else {
-            Err(RegionError::MapFailed)
-        }
+        if ok { Ok(()) } else { Err(RegionError::MapFailed) }
     }
 
     /// Unmaps every mapped page marked in `release`, one call per run, and
@@ -1056,9 +1014,7 @@ impl<B: StateBackend> Region<B> {
     /// Rows of segment `segment` that pages ending at `pages_end_bytes` cover.
     fn covered_rows(&self, pages_end_bytes: usize, segment: usize) -> usize {
         let start = segment * self.stride;
-        self.shape
-            .rows
-            .min(pages_end_bytes.saturating_sub(start) / self.shape.row_bytes)
+        self.shape.rows.min(pages_end_bytes.saturating_sub(start) / self.shape.row_bytes)
     }
 
     fn map_pages(
@@ -1163,11 +1119,7 @@ impl<B: StateBackend> Region<B> {
         // barrier ran. The pool's thread never runs it: it goes on only once
         // nothing is left to settle.
         if pages.remap_owed {
-            let settled = if ahead {
-                mapped.pool.settled()
-            } else {
-                mapped.pool.settle_remaps()
-            };
+            let settled = if ahead { mapped.pool.settled() } else { mapped.pool.settle_remaps() };
             if !settled {
                 fail!(RegionError::SettleFailed);
             }

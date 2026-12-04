@@ -42,19 +42,12 @@ impl Fixture {
         let adapter = Arc::new(FakeAdapter::new(4));
         // The slot preserves on the fixture's own delayed FIFO.
         let stream = FakeStream::delayed();
-        let slots = LeasedSlot::new(
-            &ledger,
-            adapter.clone(),
-            Box::new(stream.share()),
-            SlotId(1),
-            None,
-        )
-        .expect("slot");
+        let slots =
+            LeasedSlot::new(&ledger, adapter.clone(), Box::new(stream.share()), SlotId(1), None)
+                .expect("slot");
         let mut lease = slots.acquire(None, &StopToken::none()).expect("lease");
         let tokens = vec![1, 2, 3, 4, 5];
-        adapter
-            .append(lease.execution().expect("execution"), &tokens, &tokens)
-            .expect("append");
+        adapter.append(lease.execution().expect("execution"), &tokens, &tokens).expect("append");
         Self {
             lease: Some(lease),
             slots: Some(slots),
@@ -79,10 +72,7 @@ impl Fixture {
     }
 
     fn save(&mut self, r: &PayloadRequest) -> gufo_cache::Result<Payload> {
-        let pool = self
-            .ledger
-            .reserve(ResourceCategory::BackingFree, r.bytes)?
-            .convert()?;
+        let pool = self.ledger.reserve(ResourceCategory::BackingFree, r.bytes)?.convert()?;
         let mut reservation = pool.reserve_backing(r.category)?;
         self.pools.push(pool);
         let buffer = HostMemory::region(r.bytes);
@@ -101,11 +91,7 @@ impl Fixture {
             r.component,
             r.first,
             r.end,
-            AssignedBacking {
-                reservation,
-                owner: buffer.clone(),
-                bytes: buffer,
-            },
+            AssignedBacking { reservation, owner: buffer.clone(), bytes: buffer },
             None,
         )?;
         Payload::borrowed(rows)
@@ -122,9 +108,7 @@ impl Fixture {
             purpose: CheckpointPurpose::Prompt,
             rank: 1,
         };
-        history
-            .capture(&request, &mut |r| self.save(r), None)
-            .expect("capture")
+        history.capture(&request, &mut |r| self.save(r), None).expect("capture")
     }
 
     fn history(&self) -> ExecutionHistory {
@@ -196,27 +180,17 @@ fn finished_within<T>(handle: &JoinHandle<T>, limit: Duration) -> bool {
 fn observed_rows() {
     let mut fixture = Fixture::new();
     let adapter = fixture.adapter.clone();
-    let view = adapter
-        .borrow_rows_view(fixture.slot(), TARGET, 0, 4)
-        .expect("view");
-    let rows = fixture
-        .lease()
-        .observe(TARGET, 0, 4, view)
-        .expect("observe");
+    let view = adapter.borrow_rows_view(fixture.slot(), TARGET, 0, 4).expect("view");
+    let rows = fixture.lease().observe(TARGET, 0, 4, view).expect("observe");
     assert!(rows.is_valid() && !rows.has_backing());
     let _persistence = rows.pin_persistence().expect("empty pin");
     assert_eq!(fixture.ledger.snapshot().persistence_pinned_bytes, 0);
     assert!(Payload::borrowed(rows.clone()).is_err());
     let pin = rows.pin(&StopToken::none()).expect("pin");
-    assert_eq!(
-        pin.bytes().expect("bytes").len(),
-        4 * std::mem::size_of::<Token>()
-    );
+    assert_eq!(pin.bytes().expect("bytes").len(), 4 * std::mem::size_of::<Token>());
     let mut lease = fixture.lease.take().expect("lease");
     let mutate = std::thread::spawn(move || {
-        adapter
-            .guard_rows(lease.execution().expect("execution"), TARGET, 0, 4)
-            .expect("guard");
+        adapter.guard_rows(lease.execution().expect("execution"), TARGET, 0, 4).expect("guard");
         lease
     });
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -231,13 +205,7 @@ fn observed_rows() {
     drop(pin);
     assert!(finished_within(&mutate, Duration::from_secs(2)));
     fixture.lease = Some(mutate.join().expect("mutate"));
-    assert_eq!(
-        fixture
-            .ledger
-            .snapshot()
-            .category(ResourceCategory::BackingFree),
-        0
-    );
+    assert_eq!(fixture.ledger.snapshot().category(ResourceCategory::BackingFree), 0);
 }
 
 /// Prefill/decode share append; rewind and speculative rollback share the
@@ -263,9 +231,7 @@ fn paths() {
             for p in &mut positions {
                 p.valid_rows = 2;
             }
-            adapter
-                .begin_restore(f.execution(), &positions)
-                .expect("restore");
+            adapter.begin_restore(f.execution(), &positions).expect("restore");
             // Abandon this deliberately incomplete restore; dropping the
             // lease resets.
             f.lease = None;
@@ -275,11 +241,7 @@ fn paths() {
         } else if path == 5 {
             f.lease.take().expect("lease").commit().expect("commit");
             f.lease = Some(
-                f.slots
-                    .as_ref()
-                    .expect("slots")
-                    .acquire(None, &StopToken::none())
-                    .expect("lease"),
+                f.slots.as_ref().expect("slots").acquire(None, &StopToken::none()).expect("lease"),
             );
             assert!(f.lease().location().expect("location").generation > old.generation);
         } else {
@@ -330,20 +292,12 @@ fn every_preservation_conversion() {
         let positions = adapter.positions(f.slot());
         let target = f.read(checkpoint.components()[0].chunks[0].storage(), TARGET, 0, 4);
         let draft = f.read(checkpoint.components()[1].chunks[0].storage(), DRAFT, 0, 4);
-        f.ledger
-            .fail_after(LedgerStep::Convert, failed)
-            .expect("fault");
+        f.ledger.fail_after(LedgerStep::Convert, failed).expect("fault");
         assert!(adapter.append(f.execution(), &[9], &[9]).is_err());
         assert!(checkpoint.is_valid());
         assert_eq!(adapter.positions(f.slot()), positions);
-        assert_eq!(
-            f.read(checkpoint.components()[0].chunks[0].storage(), TARGET, 0, 4),
-            target
-        );
-        assert_eq!(
-            f.read(checkpoint.components()[1].chunks[0].storage(), DRAFT, 0, 4),
-            draft
-        );
+        assert_eq!(f.read(checkpoint.components()[0].chunks[0].storage(), TARGET, 0, 4), target);
+        assert_eq!(f.read(checkpoint.components()[1].chunks[0].storage(), DRAFT, 0, 4), draft);
     }
 }
 
@@ -352,25 +306,16 @@ fn chunk_pins_block_mutation() {
     let mut f = Fixture::new();
     let mut history = f.history();
     let checkpoint = f.capture(&mut history);
-    let mut reader = checkpoint.components()[0].chunks[0]
-        .pin_reader()
-        .expect("reader");
-    let mut persistence = checkpoint.components()[0].chunks[0]
-        .pin_persistence()
-        .expect("persistence");
+    let mut reader = checkpoint.components()[0].chunks[0].pin_reader().expect("reader");
+    let mut persistence =
+        checkpoint.components()[0].chunks[0].pin_persistence().expect("persistence");
     let adapter = f.adapter.clone();
     let mut lease = f.lease.take().expect("lease");
     let worker = std::thread::spawn(move || {
-        adapter
-            .guard_rows(lease.execution().expect("execution"), TARGET, 0, 1)
-            .expect("guard");
+        adapter.guard_rows(lease.execution().expect("execution"), TARGET, 0, 1).expect("guard");
         lease
     });
-    while checkpoint.components()[0].chunks[0]
-        .storage()
-        .borrowed_from()
-        .is_some()
-    {
+    while checkpoint.components()[0].chunks[0].storage().borrowed_from().is_some() {
         std::thread::yield_now();
     }
     // Copying existing pins during mutation must not wait on its own readers.
@@ -413,19 +358,12 @@ fn concurrent_persistence_admission() {
             .collect();
         ready.wait();
         let adapter = f.adapter.clone();
-        adapter
-            .guard_rows(f.execution(), TARGET, 0, 4)
-            .expect("guard");
+        adapter.guard_rows(f.execution(), TARGET, 0, 4).expect("guard");
         for worker in workers {
             worker.join().expect("worker");
         }
         assert!(checkpoint.is_valid());
-        assert!(
-            checkpoint.components()[0].chunks[0]
-                .storage()
-                .borrowed_from()
-                .is_none()
-        );
+        assert!(checkpoint.components()[0].chunks[0].storage().borrowed_from().is_none());
         assert_eq!(f.ledger.snapshot().persistence_pinned_bytes, 0);
     }
 }
@@ -437,17 +375,9 @@ fn retirement() {
     let checkpoint = f.capture(&mut history);
     let mut index = PrefixIndex::new(&f.ledger).expect("index");
     index
-        .register(
-            f.adapter.compatibility_identity(),
-            f.adapter.components(),
-            None,
-        )
+        .register(f.adapter.compatibility_identity(), f.adapter.components(), None)
         .expect("register");
-    let available = |id| ComponentAvailability {
-        id,
-        resident: true,
-        durable: false,
-    };
+    let available = |id| ComponentAvailability { id, resident: true, durable: false };
     index
         .insert_checkpoint(
             checkpoint.clone(),
@@ -468,12 +398,7 @@ fn retirement() {
     };
     assert!(index.lookup(&query).expect("lookup").selected.is_none());
     assert_eq!(index.cached_prefix_tokens(&query).expect("cached"), 0);
-    assert!(
-        checkpoint.components()[0].chunks[0]
-            .storage()
-            .pin_rows(&StopToken::none())
-            .is_err()
-    );
+    assert!(checkpoint.components()[0].chunks[0].storage().pin_rows(&StopToken::none()).is_err());
 }
 
 #[test]
@@ -508,11 +433,7 @@ fn pins_and_cancellation() {
         started.recv().expect("started");
         assert!(running(&worker, MS20));
         // New pins no longer keep a source reader alive after preservation.
-        while checkpoint.components()[0].chunks[0]
-            .storage()
-            .borrowed_from()
-            .is_some()
-        {
+        while checkpoint.components()[0].chunks[0].storage().borrowed_from().is_some() {
             std::thread::yield_now();
         }
         let backing_pin = checkpoint.components()[0].chunks[0]
@@ -527,14 +448,7 @@ fn pins_and_cancellation() {
         let source_bytes = HostMemory::region(4 * std::mem::size_of::<Token>());
         let mut restore_read = f
             .adapter
-            .copy_rows_out_shared(
-                &source_slot,
-                TARGET,
-                0,
-                4,
-                &source_bytes,
-                &mut restore_stream,
-            )
+            .copy_rows_out_shared(&source_slot, TARGET, 0, 4, &source_bytes, &mut restore_stream)
             .expect("restore read");
         assert!(!restore_read.ready());
         assert!(running(&worker, MS20));
@@ -621,22 +535,13 @@ fn restore_and_continue() {
     let mut history = f.history();
     let checkpoint = f.capture(&mut history);
     let mut stream = FakeStream::new();
-    let destination = LeasedSlot::new(
-        &f.ledger,
-        f.adapter.clone(),
-        FakeStream::boxed(),
-        SlotId(2),
-        None,
-    )
-    .expect("slot");
-    let mut restored = destination
-        .acquire(None, &StopToken::none())
-        .expect("lease");
+    let destination =
+        LeasedSlot::new(&f.ledger, f.adapter.clone(), FakeStream::boxed(), SlotId(2), None)
+            .expect("slot");
+    let mut restored = destination.acquire(None, &StopToken::none()).expect("lease");
     let positions: Vec<_> = checkpoint.components().iter().map(|c| c.position).collect();
     let adapter = f.adapter.clone();
-    adapter
-        .begin_restore(restored.execution().expect("execution"), &positions)
-        .expect("restore");
+    adapter.begin_restore(restored.execution().expect("execution"), &positions).expect("restore");
     for c in checkpoint.components() {
         let mut load = |f: &mut Fixture, payload: &Payload, first: Rows, end: Rows| {
             let bytes = f.read(payload, c.descriptor.id, first, end);
@@ -677,9 +582,7 @@ fn restore_and_continue() {
         }
     }
     assert!(
-        adapter
-            .validate(restored.execution().expect("execution"), &positions)
-            .expect("validate")
+        adapter.validate(restored.execution().expect("execution"), &positions).expect("validate")
     );
     assert_eq!(
         adapter.recurrent_hash(restored.slot().expect("slot")),
@@ -687,12 +590,8 @@ fn restore_and_continue() {
     );
     let continuation = ExecutionHistory::restored(&f.ledger, &checkpoint).expect("restored");
     assert_eq!(continuation.lineage(), history.lineage());
-    adapter
-        .append(restored.execution().expect("execution"), &[7, 8], &[7, 8])
-        .expect("append");
-    adapter
-        .append(f.execution(), &[7, 8], &[7, 8])
-        .expect("append");
+    adapter.append(restored.execution().expect("execution"), &[7, 8], &[7, 8]).expect("append");
+    adapter.append(f.execution(), &[7, 8], &[7, 8]).expect("append");
     assert_eq!(
         adapter.recurrent_hash(restored.slot().expect("slot")),
         adapter.recurrent_hash(f.slot())
@@ -709,11 +608,7 @@ fn cancellation_steps() {
         f.lease.take().expect("lease").commit().expect("commit");
         let stop = StopSource::new();
         f.lease = Some(
-            f.slots
-                .as_ref()
-                .expect("slots")
-                .acquire(Some(live), &stop.token())
-                .expect("lease"),
+            f.slots.as_ref().expect("slots").acquire(Some(live), &stop.token()).expect("lease"),
         );
         let adapter = f.adapter.clone();
         let original = adapter.positions(f.slot());
@@ -749,25 +644,17 @@ fn cancellation_steps() {
                 .convert()
                 .expect("convert");
             let buffer = HostMemory::region(16);
-            let reservation = charge
-                .reserve_backing(ResourceCategory::BackingAssigned)
-                .expect("assign");
+            let reservation =
+                charge.reserve_backing(ResourceCategory::BackingAssigned).expect("assign");
             let borrowed = f.lease().borrow(
                 TARGET,
                 0,
                 4,
-                AssignedBacking {
-                    reservation,
-                    owner: buffer.clone(),
-                    bytes: buffer,
-                },
+                AssignedBacking { reservation, owner: buffer.clone(), bytes: buffer },
                 None,
             );
             assert!(borrowed.is_err());
-            assert_eq!(
-                charge.info().expect("info").category,
-                ResourceCategory::BackingFree
-            );
+            assert_eq!(charge.info().expect("info").category, ResourceCategory::BackingFree);
         }
         drop(cancellation);
         assert!(checkpoint.is_valid());
@@ -781,19 +668,11 @@ fn teardown_and_cancelled_admission() {
     let ledger = ResourceLedger::new(LIMITS);
     {
         let adapter = Arc::new(FakeAdapter::new(4));
-        let slot = LeasedSlot::new(
-            &ledger,
-            adapter.clone(),
-            FakeStream::boxed(),
-            SlotId(1),
-            None,
-        )
-        .expect("slot");
+        let slot = LeasedSlot::new(&ledger, adapter.clone(), FakeStream::boxed(), SlotId(1), None)
+            .expect("slot");
         let mut lease = slot.acquire(None, &StopToken::none()).expect("lease");
         let tokens = [1, 2, 3, 4];
-        adapter
-            .append(lease.execution().expect("execution"), &tokens, &tokens)
-            .expect("append");
+        adapter.append(lease.execution().expect("execution"), &tokens, &tokens).expect("append");
         let pool = ledger
             .reserve(ResourceCategory::BackingFree, 16)
             .expect("reserve")
@@ -801,14 +680,8 @@ fn teardown_and_cancelled_admission() {
             .expect("convert");
         let buffer = HostMemory::region(16);
         ledger.fail_after(LedgerStep::Reserve, 0).expect("fault");
-        assert!(
-            pool.reserve_backing(ResourceCategory::BackingAssigned)
-                .is_err()
-        );
-        assert_eq!(
-            pool.info().expect("info").category,
-            ResourceCategory::BackingFree
-        );
+        assert!(pool.reserve_backing(ResourceCategory::BackingAssigned).is_err());
+        assert_eq!(pool.info().expect("info").category, ResourceCategory::BackingFree);
         let rows = lease
             .borrow(
                 TARGET,
@@ -841,9 +714,7 @@ fn concurrent_validity_during_teardown() {
         for _ in 0..20 {
             let mut f = Fixture::new();
             let adapter = f.adapter.clone();
-            let source = adapter
-                .borrow_rows_view(f.slot(), TARGET, 0, 4)
-                .expect("view");
+            let source = adapter.borrow_rows_view(f.slot(), TARGET, 0, 4).expect("view");
             let expected = source.to_vec().expect("bytes");
             let buffer = HostMemory::region(source.len());
             let pool = f
@@ -853,19 +724,14 @@ fn concurrent_validity_during_teardown() {
                 .convert()
                 .expect("convert");
             let rows = if backed {
-                let reservation = pool
-                    .reserve_backing(ResourceCategory::BackingAssigned)
-                    .expect("assign");
+                let reservation =
+                    pool.reserve_backing(ResourceCategory::BackingAssigned).expect("assign");
                 f.lease()
                     .borrow(
                         TARGET,
                         0,
                         4,
-                        AssignedBacking {
-                            reservation,
-                            owner: buffer.clone(),
-                            bytes: buffer,
-                        },
+                        AssignedBacking { reservation, owner: buffer.clone(), bytes: buffer },
                         Some(source),
                     )
                     .expect("borrow")
@@ -897,9 +763,7 @@ fn concurrent_validity_during_teardown() {
             // unbacked observations retire on the first reset.
             for _ in 0..8 {
                 f.lease().reset().expect("reset");
-                adapter
-                    .append(f.execution(), &[9, 8, 7, 6], &[9, 8, 7, 6])
-                    .expect("append");
+                adapter.append(f.execution(), &[9, 8, 7, 6], &[9, 8, 7, 6]).expect("append");
             }
             f.slots = None;
             f.lease = None;
@@ -910,10 +774,7 @@ fn concurrent_validity_during_teardown() {
             if backed {
                 let pin = rows.pin(&StopToken::none()).expect("pin");
                 assert!(pin.owner().is_some() && pin.location().is_none());
-                assert_eq!(
-                    pin.bytes().expect("bytes").to_vec().expect("bytes"),
-                    expected
-                );
+                assert_eq!(pin.bytes().expect("bytes").to_vec().expect("bytes"), expected);
             } else {
                 assert!(rows.pin(&StopToken::none()).is_err());
             }
@@ -932,19 +793,11 @@ fn concurrent_validity_during_teardown() {
 fn missed_guard() {
     let ledger = ResourceLedger::new(LIMITS);
     let adapter = Arc::new(FakeAdapter::new(4));
-    let slot = LeasedSlot::new(
-        &ledger,
-        adapter.clone(),
-        FakeStream::boxed(),
-        SlotId(1),
-        None,
-    )
-    .expect("slot");
+    let slot = LeasedSlot::new(&ledger, adapter.clone(), FakeStream::boxed(), SlotId(1), None)
+        .expect("slot");
     let mut lease = slot.acquire(None, &StopToken::none()).expect("lease");
     let tokens = [1, 2, 3, 4];
-    adapter
-        .append(lease.execution().expect("execution"), &tokens, &tokens)
-        .expect("append");
+    adapter.append(lease.execution().expect("execution"), &tokens, &tokens).expect("append");
     let pool = ledger
         .reserve(ResourceCategory::BackingFree, 16)
         .expect("reserve")

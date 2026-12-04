@@ -33,17 +33,11 @@ pub struct ExtractionResult {
 
 impl ExtractionResult {
     fn found(answer: String) -> Self {
-        Self {
-            status: ExtractionStatus::Found,
-            answer,
-        }
+        Self { status: ExtractionStatus::Found, answer }
     }
 
     fn ambiguous() -> Self {
-        Self {
-            status: ExtractionStatus::Ambiguous,
-            answer: String::new(),
-        }
+        Self { status: ExtractionStatus::Ambiguous, answer: String::new() }
     }
 }
 
@@ -67,15 +61,11 @@ fn lower(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    haystack.windows(needle.len()).any(|window| window == needle)
 }
 
 fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .rposition(|window| window == needle)
+    haystack.windows(needle.len()).rposition(|window| window == needle)
 }
 
 /// The text after the last `</think>`.
@@ -92,10 +82,7 @@ fn last_answer_marker(text: &[u8]) -> Option<usize> {
     let lower = lower(text);
     let (mut fallback, mut with_colon) = (None, None);
     let mut position = 0;
-    while let Some(found) = lower[position..]
-        .windows(6)
-        .position(|window| window == b"answer")
-    {
+    while let Some(found) = lower[position..].windows(6).position(|window| window == b"answer") {
         let at = position + found;
         let after = at + 6;
         let left = at == 0 || !is_word(lower[at - 1]);
@@ -175,10 +162,7 @@ fn has_negation_cue(text: &[u8], letter_position: usize) -> bool {
     while start > 0 && text[start - 1].is_ascii_alphabetic() {
         start -= 1;
     }
-    matches!(
-        lower(&text[start..end]).as_slice(),
-        b"rule" | b"rules" | b"ruled"
-    )
+    matches!(lower(&text[start..end]).as_slice(), b"rule" | b"rules" | b"ruled")
 }
 
 /// "A" or "I" starting prose ("I think", "A cat", "I'll").
@@ -205,11 +189,7 @@ fn looks_like_leading_prose(text: &[u8], position: usize, candidate: u8) -> bool
 fn extract_multiple_choice(eval_case: &EvalCase, text: &[u8]) -> ExtractionResult {
     let visible = visible_text(text);
     let marker = last_answer_marker(visible);
-    let window = if marker.is_some() {
-        answer_window(visible, 160)
-    } else {
-        visible
-    };
+    let window = if marker.is_some() { answer_window(visible, 160) } else { visible };
     let maximum = b'A'.wrapping_add(eval_case.choices.len().wrapping_sub(1) as u8);
     let mut candidates: Vec<(u8, usize)> = Vec::new();
     for (index, &byte) in window.iter().enumerate() {
@@ -239,10 +219,7 @@ fn extract_multiple_choice(eval_case: &EvalCase, text: &[u8]) -> ExtractionResul
         // Without a marker C++ compares each candidate with itself, so only
         // an answer line can be ambiguous.
         let selected_position = if marker.is_some() { first.1 } else { position };
-        let (begin, end) = (
-            selected_position.min(position),
-            selected_position.max(position),
-        );
+        let (begin, end) = (selected_position.min(position), selected_position.max(position));
         let between = lower(&window[begin..end]);
         if contains(&between, b" or ") || between.contains(&b'/') || contains(&between, b" and ") {
             return ExtractionResult::ambiguous();
@@ -254,11 +231,8 @@ fn extract_multiple_choice(eval_case: &EvalCase, text: &[u8]) -> ExtractionResul
 /// `NormalizeInteger`: no thousands separators or dollar signs, no leading
 /// zeros, and no sign on zero.
 fn normalize_integer(value: &[u8]) -> Vec<u8> {
-    let value: Vec<u8> = value
-        .iter()
-        .copied()
-        .filter(|&byte| byte != b',' && byte != b'$')
-        .collect();
+    let value: Vec<u8> =
+        value.iter().copied().filter(|&byte| byte != b',' && byte != b'$').collect();
     let mut negative = false;
     let mut start = 0;
     if let Some(&sign @ (b'-' | b'+')) = value.first() {
@@ -303,11 +277,7 @@ fn integers(text: &[u8]) -> Vec<(Vec<u8>, usize)> {
 fn extract_integer(text: &[u8]) -> ExtractionResult {
     let visible = visible_text(text);
     let marker = last_answer_marker(visible);
-    let mut window = if marker.is_some() {
-        answer_window(visible, 200)
-    } else {
-        visible
-    };
+    let mut window = if marker.is_some() { answer_window(visible, 200) } else { visible };
     let equals = window.iter().rposition(|&byte| byte == b'=');
     if let Some(equals) = equals {
         window = &window[equals + 1..];
@@ -322,11 +292,7 @@ fn extract_integer(text: &[u8]) -> ExtractionResult {
             return ExtractionResult::ambiguous();
         }
     }
-    let answer = if marker.is_some() || equals.is_some() {
-        &first.0
-    } else {
-        &last.0
-    };
+    let answer = if marker.is_some() || equals.is_some() { &first.0 } else { &last.0 };
     ExtractionResult::found(String::from_utf8_lossy(answer).into_owned())
 }
 
@@ -334,10 +300,7 @@ fn extract_integer(text: &[u8]) -> ExtractionResult {
 /// decimal digits; `Err(true)` on overflow, `Err(false)` without digits.
 fn from_chars_int(text: &[u8]) -> Result<(i32, usize), bool> {
     let sign = usize::from(text.first() == Some(&b'-'));
-    let digits = text[sign..]
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
+    let digits = text[sign..].iter().take_while(|byte| byte.is_ascii_digit()).count();
     if digits == 0 {
         return Err(false);
     }
@@ -396,11 +359,7 @@ fn parse_line_set(text: &[u8]) -> Vec<i32> {
 }
 
 fn format_line_set(lines: &[i32]) -> String {
-    lines
-        .iter()
-        .map(i32::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
+    lines.iter().map(i32::to_string).collect::<Vec<_>>().join(",")
 }
 
 fn extract_line_spec(text: &[u8]) -> ExtractionResult {

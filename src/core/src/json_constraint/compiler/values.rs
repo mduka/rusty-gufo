@@ -7,9 +7,7 @@ use super::*;
 
 /// Whether `name` is a Python identifier (`IsIdentifier`).
 pub(super) fn is_identifier(name: &str) -> bool {
-    name.bytes()
-        .next()
-        .is_some_and(|first| !first.is_ascii_digit())
+    name.bytes().next().is_some_and(|first| !first.is_ascii_digit())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
@@ -54,9 +52,7 @@ impl<'a> Compiler<'a> {
         depth: usize,
     ) -> Result<Option<Value>, SchemaError> {
         if depth > 256 {
-            return Err(invalid(
-                "enum/const reference expansion exceeds its resource budget",
-            ));
+            return Err(invalid("enum/const reference expansion exceeds its resource budget"));
         }
         let mut result = value.clone();
         if let Some(reference) = schema.find("$ref") {
@@ -94,10 +90,7 @@ impl<'a> Compiler<'a> {
             }
         }
         if let Some(enumeration) = schema.find("enum")
-            && !enumeration
-                .items()
-                .iter()
-                .any(|item| equal_value(value, item))
+            && !enumeration.items().iter().any(|item| equal_value(value, item))
         {
             return Ok(None);
         }
@@ -124,12 +117,10 @@ impl<'a> Compiler<'a> {
                 return Ok(None);
             }
         } else if value.is_array() {
-            let too_short = schema
-                .find("minItems")
-                .is_some_and(|minimum| value.len() < minimum.as_size(0));
-            let too_long = schema
-                .find("maxItems")
-                .is_some_and(|maximum| value.len() > maximum.as_size(0));
+            let too_short =
+                schema.find("minItems").is_some_and(|minimum| value.len() < minimum.as_size(0));
+            let too_long =
+                schema.find("maxItems").is_some_and(|maximum| value.len() > maximum.as_size(0));
             if too_short || too_long {
                 return Ok(None);
             }
@@ -145,10 +136,7 @@ impl<'a> Compiler<'a> {
             }
         } else if value.is_object() {
             if let Some(required) = schema.find("required")
-                && required
-                    .items()
-                    .iter()
-                    .any(|key| !value.contains(key.str()))
+                && required.items().iter().any(|key| !value.contains(key.str()))
             {
                 return Ok(None);
             }
@@ -199,10 +187,8 @@ impl<'a> Compiler<'a> {
     /// whitespace between tokens (`ValueLiteral`); a `root` value of keyword
     /// arguments may also take Python's spelling.
     pub(super) fn value_literal(&mut self, value: &Value, root: bool) -> Result<u32, SchemaError> {
-        let (open_quote, close_quote) = (
-            self.values.string_open.clone(),
-            self.values.string_close.clone(),
-        );
+        let (open_quote, close_quote) =
+            (self.values.string_open.clone(), self.values.string_close.clone());
         if root && self.values.keyword_root {
             match value {
                 Value::String(text) => {
@@ -232,9 +218,7 @@ impl<'a> Compiler<'a> {
             Value::Array(_) => (b'[', b']'),
             Value::String(text) if !open_quote.is_empty() && !self.values.keyword_root => {
                 if text.contains(close_quote.as_str()) {
-                    return Err(invalid(
-                        "string value cannot be written in this value syntax",
-                    ));
+                    return Err(invalid("string value cannot be written in this value syntax"));
                 }
                 return self.literal(format!("{open_quote}{text}{close_quote}").as_bytes());
             }
@@ -338,9 +322,7 @@ impl<'a> Compiler<'a> {
             }
             start.push(c);
         }
-        pattern.push_str(&format!(
-            r"[^:{{}}\[\],\s{start}](?:[^:{{}}\[\],]*[^:{{}}\[\],\s])?$"
-        ));
+        pattern.push_str(&format!(r"[^:{{}}\[\],\s{start}](?:[^:{{}}\[\],]*[^:{{}}\[\],\s])?$"));
         let predicate = Value::object().with("pattern", pattern);
         Ok(self.lexeme(JsonSchemaLexeme::raw_string(&predicate, ":")?))
     }
@@ -362,25 +344,17 @@ impl<'a> Compiler<'a> {
             return self.literal(dump(&Value::from(name))?.as_bytes());
         }
         if name.contains(self.values.string_close.as_str()) {
-            return Err(invalid(
-                "property name cannot be written in this value syntax",
-            ));
+            return Err(invalid("property name cannot be written in this value syntax"));
         }
-        let quoted = format!(
-            "{}{name}{}",
-            self.values.string_open, self.values.string_close
-        );
+        let quoted = format!("{}{name}{}", self.values.string_open, self.values.string_close);
         self.literal(quoted.as_bytes())
     }
 
     /// The members of `object` in the order the syntax writes them: sorted
     /// keys at every depth, or schema order (`Members`).
     pub(super) fn members<'v>(&self, object: &'v Value) -> Vec<(&'v str, &'v Value)> {
-        let mut members: Vec<(&str, &Value)> = object
-            .members()
-            .iter()
-            .map(|(name, value)| (name.as_str(), value))
-            .collect();
+        let mut members: Vec<(&str, &Value)> =
+            object.members().iter().map(|(name, value)| (name.as_str(), value)).collect();
         if self.values.sorted_keys {
             members.sort_by(|a, b| a.0.cmp(b.0));
         }
@@ -472,11 +446,7 @@ impl<'a> Compiler<'a> {
                 first[0] = b'1';
                 first
             };
-            let end = if length == top.len() {
-                top.clone()
-            } else {
-                vec![b'9'; length]
-            };
+            let end = if length == top.len() { top.clone() } else { vec![b'9'; length] };
             if first <= end {
                 choices.push(self.digits_between(&first, &end)?);
             }
@@ -503,13 +473,7 @@ impl<'a> Compiler<'a> {
             let lower = key.ends_with("Minimum") || key == "minimum";
             let rounded = if lower { number.ceil() } else { number.floor() };
             let bound = if lower { &mut minimum } else { &mut maximum };
-            if bound.is_none_or(|bound| {
-                if lower {
-                    rounded > bound
-                } else {
-                    rounded < bound
-                }
-            }) {
+            if bound.is_none_or(|bound| if lower { rounded > bound } else { rounded < bound }) {
                 *bound = Some(rounded);
             }
         }
@@ -521,17 +485,11 @@ impl<'a> Compiler<'a> {
         let decimal = |value: f64| format!("{:.0}", value.abs()).into_bytes();
         let bound = |value: Option<f64>, exclusive: &str, lower: bool| {
             let value = value?;
-            let mut result = IntegerBound {
-                negative: value < 0.0,
-                digits: decimal(value),
-            };
+            let mut result = IntegerBound { negative: value < 0.0, digits: decimal(value) };
             let excluded = schema.find(exclusive);
             if excluded.is_some_and(|excluded| excluded.as_double(0.0) == value) {
                 if result.digits == b"0" {
-                    result = IntegerBound {
-                        negative: !lower,
-                        digits: b"1".to_vec(),
-                    };
+                    result = IntegerBound { negative: !lower, digits: b"1".to_vec() };
                 } else if lower == result.negative {
                     result.digits = decrement_digits(result.digits);
                     if result.digits == b"0" {
@@ -578,9 +536,7 @@ impl<'a> Compiler<'a> {
                 self.unsigned_interval(start, low.as_ref().map(|l| l.digits.as_slice()))?;
             choices.push(self.seq(vec![byte(b'-'), magnitude])?);
         }
-        if low
-            .as_ref()
-            .is_none_or(|low| low.negative || low.digits == b"0")
+        if low.as_ref().is_none_or(|low| low.negative || low.digits == b"0")
             && high.as_ref().is_none_or(|high| !high.negative)
         {
             choices.push(self.literal(b"-0")?);

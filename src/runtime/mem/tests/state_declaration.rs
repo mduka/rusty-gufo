@@ -9,12 +9,7 @@ use gufo_mem::{
 const MIB: usize = 1 << 20;
 
 fn shape(row_bytes: usize, rows: usize, segments: usize, segment_stride: usize) -> RegionShape {
-    RegionShape {
-        row_bytes,
-        rows,
-        segments,
-        segment_stride,
-    }
+    RegionShape { row_bytes, rows, segments, segment_stride }
 }
 
 #[test]
@@ -59,26 +54,14 @@ fn sizes_and_pages() {
     // Segments back to back: their pages are the union, not one per segment.
     let planes = shape(4096, 384, 8, 0);
     let b = state.context(planes, 1).unwrap();
-    assert_eq!(
-        state.buffer_bytes(b, StateBytes::Size),
-        Some(8 * 384 * 4096)
-    );
-    assert_eq!(
-        state.buffer_bytes(b, StateBytes::Pages),
-        Some(planes.page_bytes(planes.rows))
-    );
-    assert_eq!(
-        state.buffer_bytes(b, StateBytes::Pages),
-        Some(6 * PAGE_BYTES)
-    );
+    assert_eq!(state.buffer_bytes(b, StateBytes::Size), Some(8 * 384 * 4096));
+    assert_eq!(state.buffer_bytes(b, StateBytes::Pages), Some(planes.page_bytes(planes.rows)));
+    assert_eq!(state.buffer_bytes(b, StateBytes::Pages), Some(6 * PAGE_BYTES));
     // Strided segments span every stride but the last's.
     let strided = shape(512, 1024, 3, 4 * MIB);
     assert_eq!(strided.span_bytes(), 2 * 4 * MIB + MIB / 2);
     let c = state.whole(strided).unwrap();
-    assert_eq!(
-        state.buffer_bytes(c, StateBytes::Pages),
-        Some(3 * PAGE_BYTES)
-    );
+    assert_eq!(state.buffer_bytes(c, StateBytes::Pages), Some(3 * PAGE_BYTES));
     let d = state.fixed(3 * MIB + 1);
     assert_eq!(state.buffer_bytes(d, StateBytes::Pages), Some(3 * MIB + 1));
 
@@ -87,10 +70,7 @@ fn sizes_and_pages() {
     let pages = PAGE_BYTES + 6 * PAGE_BYTES + 3 * PAGE_BYTES + 3 * MIB + 1;
     assert_eq!(state.bytes(StateBytes::Pages), pages);
     // Only the buffers that grow with the context are demand-mapped.
-    assert_eq!(
-        state.context_bytes(StateBytes::Size),
-        4097 * 256 + 8 * 384 * 4096
-    );
+    assert_eq!(state.context_bytes(StateBytes::Size), 4097 * 256 + 8 * 384 * 4096);
     assert_eq!(state.context_bytes(StateBytes::Pages), 7 * PAGE_BYTES);
 }
 
@@ -100,9 +80,7 @@ fn sizes_and_pages() {
 fn account_agrees_with_pages() {
     let mut state = StateDeclaration::new(16);
     state.context(RegionShape::new(1024, 5000), 1).unwrap();
-    state
-        .context(RegionShape::new(2048, 5000 / 4 + 2), 4)
-        .unwrap();
+    state.context(RegionShape::new(2048, 5000 / 4 + 2), 4).unwrap();
     state.whole(RegionShape::new(256, 1251)).unwrap();
     state.fixed(4096);
     let account = StateAccount::new(state.margin_tokens());
@@ -117,19 +95,10 @@ fn account_agrees_with_pages() {
 #[test]
 fn invalid_shapes() {
     let mut state = StateDeclaration::new(0);
-    assert_eq!(
-        state.context(RegionShape::new(0, 1), 1),
-        Err(ShapeError::NoRows)
-    );
-    assert_eq!(
-        state.context(RegionShape::new(1, 0), 1),
-        Err(ShapeError::NoRows)
-    );
+    assert_eq!(state.context(RegionShape::new(0, 1), 1), Err(ShapeError::NoRows));
+    assert_eq!(state.context(RegionShape::new(1, 0), 1), Err(ShapeError::NoRows));
     assert_eq!(state.whole(shape(1, 1, 0, 0)), Err(ShapeError::NoRows));
-    assert_eq!(
-        state.context(shape(64, 64, 2, 64), 1),
-        Err(ShapeError::SegmentsOverlap)
-    );
+    assert_eq!(state.context(shape(64, 64, 2, 64), 1), Err(ShapeError::SegmentsOverlap));
     // With two bytes per row, these spans wrap to zero and to the stride.
     let first_overflow = usize::MAX / 2 + 1;
     for rows in [first_overflow, first_overflow + 1] {
@@ -138,10 +107,7 @@ fn invalid_shapes() {
         assert_eq!(state.whole(wrapping), Err(ShapeError::SegmentsOverlap));
     }
     // Back-to-back segments whose span passes the address space.
-    assert_eq!(
-        state.context(shape(2, first_overflow, 1, 0), 1),
-        Err(ShapeError::TooLarge)
-    );
+    assert_eq!(state.context(shape(2, first_overflow, 1, 0), 1), Err(ShapeError::TooLarge));
     assert_eq!(
         state.whole(shape(MIB, MIB, usize::MAX / (MIB * MIB) + 1, 0)),
         Err(ShapeError::TooLarge)

@@ -82,10 +82,7 @@ pub(crate) fn format_general(value: f64) -> String {
     let exponent: i32 = exponent.parse().unwrap_or(0);
     let trim = |digits: &str| -> String {
         if digits.contains('.') {
-            digits
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_owned()
+            digits.trim_end_matches('0').trim_end_matches('.').to_owned()
         } else {
             digits.to_owned()
         }
@@ -109,8 +106,7 @@ fn server_timing(timings: &TranscriptionTimings) -> String {
 }
 
 fn text(part: Option<&Part>) -> String {
-    part.map(|p| String::from_utf8_lossy(&p.body).into_owned())
-        .unwrap_or_default()
+    part.map(|p| String::from_utf8_lossy(&p.body).into_owned()).unwrap_or_default()
 }
 
 fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpResponse> {
@@ -118,17 +114,9 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
     let form = multipart::parse(
         &request.header("content-type"),
         &request.body,
-        Limits {
-            max_fields: MAXIMUM_FIELDS,
-            unique_names: true,
-        },
+        Limits { max_fields: MAXIMUM_FIELDS, unique_names: true },
         &mut |field| {
-            parts.insert(
-                field.name,
-                Part {
-                    body: field.content.to_vec(),
-                },
-            );
+            parts.insert(field.name, Part { body: field.content.to_vec() });
             true
         },
     );
@@ -146,10 +134,9 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
             return Err(Error::runtime("Rust multipart parser failed internally"));
         }
         Err(Failure::TooManyFields) => Some("multipart request contains too many fields".into()),
-        Err(Failure::Duplicate(name)) => Some(format!(
-            "multipart field is duplicated: {}",
-            String::from_utf8_lossy(&name)
-        )),
+        Err(Failure::Duplicate(name)) => {
+            Some(format!("multipart field is duplicated: {}", String::from_utf8_lossy(&name)))
+        }
         Err(Failure::Malformed(message)) => Some(message.to_owned()),
         // The field handler never stops.
         Err(Failure::Stopped) => Some(String::new()),
@@ -170,12 +157,7 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
     if let Some(model) = parts.get("model")
         && !std::str::from_utf8(&model.body).is_ok_and(|model| service.serves_model(model))
     {
-        return Ok(error(
-            400,
-            "Bad Request",
-            "unsupported transcription model",
-            "invalid_model",
-        ));
+        return Ok(error(400, "Bad Request", "unsupported transcription model", "invalid_model"));
     }
     let language = parts.get("language");
     let prompt = parts.get("prompt");
@@ -189,10 +171,9 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
             "field_too_large",
         ));
     }
-    let format = parts.get("response_format").map_or_else(
-        || "json".to_owned(),
-        |f| String::from_utf8_lossy(&f.body).into_owned(),
-    );
+    let format = parts
+        .get("response_format")
+        .map_or_else(|| "json".to_owned(), |f| String::from_utf8_lossy(&f.body).into_owned());
     if format != "json" && format != "text" && format != "verbose_json" {
         return Ok(error(
             400,
@@ -287,12 +268,7 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
                 ));
             }
             if failure.invalid_audio {
-                return Ok(error(
-                    400,
-                    "Bad Request",
-                    &failure.message,
-                    "invalid_audio_input",
-                ));
+                return Ok(error(400, "Bad Request", &failure.message, "invalid_audio_input"));
             }
             return Ok(error(
                 500,
@@ -310,10 +286,7 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         if format == "verbose_json" {
             body.set("task", "transcribe");
             body.set("language", result.language.to_ascii_lowercase());
-            body.set(
-                "duration",
-                result.audio_samples as f64 / f64::from(result.sample_rate),
-            );
+            body.set("duration", result.audio_samples as f64 / f64::from(result.sample_rate));
             body.set("segments", Value::array());
         }
         HttpResponse::new(200, "OK", body.dump()?)
@@ -358,11 +331,8 @@ fn streaming_transcription(
             if !connected.get() {
                 return false;
             }
-            let frame = format!(
-                "event: {}\ndata: {}\n\n",
-                event.member_str("type", ""),
-                dump(&event)
-            );
+            let frame =
+                format!("event: {}\ndata: {}\n\n", event.member_str("type", ""), dump(&event));
             let sent = (write.borrow_mut())(frame.as_bytes());
             connected.set(sent);
             sent
@@ -388,9 +358,7 @@ fn streaming_transcription(
         let stop = || !connected.get() || cancelled.as_ref().is_some_and(|c| c());
         let outcome = service.transcribe(&input, Some(&mut progress), &stop);
         if prefix_changed.get() {
-            return Err(Error::runtime(
-                "ASR transcript changed its committed prefix",
-            ));
+            return Err(Error::runtime("ASR transcript changed its committed prefix"));
         }
         let result = match outcome {
             Ok(result) => result,
@@ -410,26 +378,20 @@ fn streaming_transcription(
                             .with("code", code)
                             .with("message", failure.message),
                     );
-                    log.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .error_event_sent = sent;
+                    log.lock().unwrap_or_else(|e| e.into_inner()).error_event_sent = sent;
                 }
                 return Ok(());
             }
         };
         let committed = progress(&result.text);
         if prefix_changed.get() {
-            return Err(Error::runtime(
-                "ASR transcript changed its committed prefix",
-            ));
+            return Err(Error::runtime("ASR transcript changed its committed prefix"));
         }
         if !committed {
             return Ok(());
         }
         send(
-            Value::object()
-                .with("type", "transcript.text.done")
-                .with("text", result.text.as_str()),
+            Value::object().with("type", "transcript.text.done").with("text", result.text.as_str()),
         );
         log.lock().unwrap_or_else(|e| e.into_inner()).details = format!(
             "model={} chunks={} generated_tokens={}",

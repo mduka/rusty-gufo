@@ -103,11 +103,7 @@ pub fn layout(c: &Config, key_widths: &[u32], vocab: u32) -> Vec<Component> {
     let mut add = |part: Part, layer: u32, mut descriptor: ComponentDescriptor| {
         descriptor.id = ComponentId(components.len() as u32 + 1);
         descriptor.layout_version = 1;
-        components.push(Component {
-            descriptor,
-            part,
-            layer,
-        });
+        components.push(Component { descriptor, part, layer });
     };
     add(
         Part::Tokens,
@@ -117,11 +113,7 @@ pub fn layout(c: &Config, key_widths: &[u32], vocab: u32) -> Vec<Component> {
     let window = Rows::from(c.sliding_window.saturating_sub(1));
     for l in 0..c.num_layers {
         for part in [Part::Key, Part::Value] {
-            let width = if part == Part::Key {
-                key_widths[l as usize]
-            } else {
-                c.kv_dim(l)
-            };
+            let width = if part == Part::Key { key_widths[l as usize] } else { c.kv_dim(l) };
             let row = width as usize * 2;
             add(
                 part,
@@ -134,21 +126,9 @@ pub fn layout(c: &Config, key_widths: &[u32], vocab: u32) -> Vec<Component> {
             );
         }
     }
-    add(
-        Part::Logits,
-        0,
-        ComponentDescriptor::private(0, 1, vocab as usize * 4),
-    );
-    add(
-        Part::Hidden,
-        0,
-        ComponentDescriptor::private(0, 1, c.hidden_size as usize * 4),
-    );
-    add(
-        Part::Metadata,
-        0,
-        ComponentDescriptor::private(0, 1, METADATA_BYTES),
-    );
+    add(Part::Logits, 0, ComponentDescriptor::private(0, 1, vocab as usize * 4));
+    add(Part::Hidden, 0, ComponentDescriptor::private(0, 1, c.hidden_size as usize * 4));
+    add(Part::Metadata, 0, ComponentDescriptor::private(0, 1, METADATA_BYTES));
     components
 }
 
@@ -167,9 +147,7 @@ fn get_u32(bytes: &[u8], at: usize) -> u32 {
 /// reserved word, then the image records, zeros after the last.
 pub fn encode_metadata(position: u32, images: &[ImageSpan]) -> CacheResult<Vec<u8>> {
     if images.len() > CONTINUATION_IMAGES {
-        return Err(CacheError::InvalidArgument(
-            "a Gemma 4 checkpoint holds at most 1024 images",
-        ));
+        return Err(CacheError::InvalidArgument("a Gemma 4 checkpoint holds at most 1024 images"));
     }
     let mut bytes = vec![0; METADATA_BYTES];
     put_u32(&mut bytes, 0, 1);
@@ -200,11 +178,8 @@ pub fn decode_metadata(bytes: &[u8], n: Rows) -> Option<Vec<ImageSpan>> {
         let at = 16 + i * IMAGE_RECORD_BYTES;
         let mut identity = [0; 32];
         identity.copy_from_slice(&bytes[at + 8..at + IMAGE_RECORD_BYTES]);
-        let image = ImageSpan {
-            offset: get_u32(bytes, at),
-            rows: get_u32(bytes, at + 4),
-            identity,
-        };
+        let image =
+            ImageSpan { offset: get_u32(bytes, at), rows: get_u32(bytes, at + 4), identity };
         let end = u64::from(image.offset) + u64::from(image.rows);
         if image.rows == 0 || u64::from(image.offset) < previous_end || end > n {
             return None;
@@ -475,13 +450,7 @@ impl GatherQueue {
         let mut runs = None;
         home.with_stream(&mut |stream| runs = Some(CopyRuns::new(stream, GATHER_RUNS)));
         let runs = runs.ok_or("no gather stream")?.map_err(|e| e.to_string())?;
-        Ok(Self {
-            home,
-            batch: Mutex::new(Batch {
-                runs,
-                jobs: Vec::new(),
-            }),
-        })
+        Ok(Self { home, batch: Mutex::new(Batch { runs, jobs: Vec::new() }) })
     }
 
     /// Queues copies of memory of `fence`'s stream as one copy, behind the
@@ -536,18 +505,14 @@ impl GatherQueue {
                 }
             });
         }
-        Some(Completion::new(Box::new(GatherSignal {
-            queue: self.clone(),
-            job,
-        })))
+        Some(Completion::new(Box::new(GatherSignal { queue: self.clone(), job })))
     }
 
     /// Launches the batch on the model's stream, after the work queued
     /// there.
     fn launch(&self, batch: &mut Batch) {
         if !batch.jobs.is_empty() {
-            self.home
-                .with_stream(&mut |stream| Self::launch_on(batch, stream));
+            self.home.with_stream(&mut |stream| Self::launch_on(batch, stream));
         }
     }
 
@@ -566,10 +531,7 @@ impl GatherQueue {
             }
             Ok(None) | Err(_) => Completion::settled(TransferResult::Failed),
         };
-        let launched = Arc::new(Mutex::new(Launched {
-            completion,
-            result: None,
-        }));
+        let launched = Arc::new(Mutex::new(Launched { completion, result: None }));
         for job in batch.jobs.drain(..) {
             *lock(&job.launched) = Some(launched.clone());
         }
@@ -688,9 +650,7 @@ pub(crate) fn guard_writes(
         return Ok(());
     };
     if !state.component.is_valid() || state.component.pending() {
-        return Err(gufo_core::text::Error::logic(
-            "Gemma 4 slot is not ready for mutation",
-        ));
+        return Err(gufo_core::text::Error::logic("Gemma 4 slot is not ready for mutation"));
     }
     let end = (end as Rows).min(Rows::from(handle.context));
     let first = first as Rows;
@@ -702,9 +662,7 @@ pub(crate) fn guard_writes(
         handle.guard.before_overwrite(state, id, first, end)?;
         // A ring slot held the position one ring earlier.
         if window && end > ring {
-            handle
-                .guard
-                .before_overwrite(state, id, first.saturating_sub(ring), end - ring)?;
+            handle.guard.before_overwrite(state, id, first.saturating_sub(ring), end - ring)?;
         }
     }
     Ok(())
@@ -716,9 +674,7 @@ fn guard_all(state: &Gemma4State) -> CacheResult<()> {
         return Ok(());
     };
     for &(id, _) in handle.rows.iter() {
-        handle
-            .guard
-            .before_overwrite(state, id, 0, Rows::from(handle.context))?;
+        handle.guard.before_overwrite(state, id, 0, Rows::from(handle.context))?;
     }
     Ok(())
 }
@@ -730,9 +686,7 @@ pub(crate) fn release_rows(state: &Gemma4State) {
         return;
     };
     for &(id, _) in handle.rows.iter() {
-        handle
-            .guard
-            .before_release(state, id, 0, Rows::from(handle.context));
+        handle.guard.before_release(state, id, 0, Rows::from(handle.context));
     }
 }
 
@@ -759,11 +713,7 @@ pub(crate) fn reset_slot(state: &mut Gemma4State) -> bool {
     state.in_pass = None;
     state.component.failed = false;
     state.component.restore = None;
-    state
-        .component
-        .tracking
-        .failed
-        .store(false, Ordering::Release);
+    state.component.tracking.failed.store(false, Ordering::Release);
     if let Some(handle) = state.component.guard.clone() {
         handle.guard.after_reset();
     }
@@ -779,9 +729,7 @@ fn hip(error: gufo_hip::HipError) -> CacheError {
 fn transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
     let transfer = stream
         .downcast_mut::<TransferStream>()
-        .ok_or(CacheError::InvalidArgument(
-            "Gemma 4 components need a HIP transfer stream",
-        ))?;
+        .ok_or(CacheError::InvalidArgument("Gemma 4 components need a HIP transfer stream"))?;
     transfer.plain_copies();
     Ok(transfer)
 }
@@ -876,12 +824,7 @@ impl Gemma4Adapter {
         let rows = components
             .iter()
             .filter(|c| c.descriptor.kind.has_rows())
-            .map(|c| {
-                (
-                    c.descriptor.id,
-                    c.descriptor.kind == ComponentKind::WindowRows,
-                )
-            })
+            .map(|c| (c.descriptor.id, c.descriptor.kind == ComponentKind::WindowRows))
             .collect();
         let mut identity = identity;
         for value in [
@@ -984,38 +927,26 @@ impl Gemma4Adapter {
             tracking.pending.fetch_sub(1, Ordering::AcqRel);
         }
         let transfer = transfer(stream)?;
-        let mut second = if pieces.len() == 2 {
-            Some(self.wrap_stream()?)
-        } else {
-            None
-        };
+        let mut second = if pieces.len() == 2 { Some(self.wrap_stream()?) } else { None };
         let mut pieces = pieces.into_iter();
         let head = pieces.next().ok_or(CacheError::Logic("no Gemma 4 rows"))?;
         let head_len = head.len();
-        state
-            .component
-            .tracking
-            .pending
-            .fetch_add(1, Ordering::AcqRel);
+        state.component.tracking.pending.fetch_add(1, Ordering::AcqRel);
         let submitted = (|| {
             let exec = self.model.exec();
             let home = exec.stream();
-            let first = transfer
-                .download(head, home, &destination.sub(0, head_len)?)
-                .map_err(hip)?;
+            let first =
+                transfer.download(head, home, &destination.sub(0, head_len)?).map_err(hip)?;
             let (Some(tail), Some(mut extra)) = (pieces.next(), second.take()) else {
                 return Ok(first);
             };
             let tail_len = tail.len();
-            let rest = extra
-                .download(tail, home, &destination.sub(head_len, tail_len)?)
-                .map_err(hip);
+            let rest =
+                extra.download(tail, home, &destination.sub(head_len, tail_len)?).map_err(hip);
             match rest {
-                Ok(rest) => Ok(Completion::new(Box::new(Wrapped {
-                    first,
-                    second: rest,
-                    _stream: extra,
-                }))),
+                Ok(rest) => {
+                    Ok(Completion::new(Box::new(Wrapped { first, second: rest, _stream: extra })))
+                }
                 Err(error) => {
                     // The first piece may still read the rows: settle it.
                     let mut first = first;
@@ -1027,11 +958,7 @@ impl Gemma4Adapter {
         match submitted {
             Ok(completion) => Ok(self.track(state, false, completion)),
             Err(error) => {
-                state
-                    .component
-                    .tracking
-                    .pending
-                    .fetch_sub(1, Ordering::AcqRel);
+                state.component.tracking.pending.fetch_sub(1, Ordering::AcqRel);
                 Err(error)
             }
         }
@@ -1068,11 +995,7 @@ impl Gemma4Adapter {
         // are ordered after no stream.
         Settled::after(fence).map_err(hip)?;
         let transfer = transfer(stream)?;
-        let mut second = if runs.len() == 2 {
-            Some(self.wrap_stream()?)
-        } else {
-            None
-        };
+        let mut second = if runs.len() == 2 { Some(self.wrap_stream()?) } else { None };
         let mut runs = runs.into_iter();
         let head = runs.next().ok_or(CacheError::Logic("no Gemma 4 rows"))?;
         tracking.pending.fetch_add(1, Ordering::AcqRel);
@@ -1082,11 +1005,9 @@ impl Gemma4Adapter {
                 return Ok(first);
             };
             match extra.download_settled(&[tail]).map_err(hip) {
-                Ok(rest) => Ok(Completion::new(Box::new(Wrapped {
-                    first,
-                    second: rest,
-                    _stream: extra,
-                }))),
+                Ok(rest) => {
+                    Ok(Completion::new(Box::new(Wrapped { first, second: rest, _stream: extra })))
+                }
                 Err(error) => {
                     // The first piece may still read the rows: settle it.
                     let mut first = first;
@@ -1119,9 +1040,7 @@ impl Gemma4Adapter {
     /// all at the same frontier `n` with `0 < n <= context`.
     fn ordered(&self, positions: &[ComponentPosition]) -> CacheResult<Vec<ComponentPosition>> {
         if positions.len() != self.descriptors.len() {
-            return Err(CacheError::InvalidArgument(
-                "incomplete Gemma 4 restore positions",
-            ));
+            return Err(CacheError::InvalidArgument("incomplete Gemma 4 restore positions"));
         }
         let mut ordered = Vec::with_capacity(self.descriptors.len());
         for d in &self.descriptors {
@@ -1137,9 +1056,7 @@ impl Gemma4Adapter {
         }
         let n = ordered[0].valid_rows;
         if n == 0 || n > Rows::from(self.context) || ordered.iter().any(|p| p.valid_rows != n) {
-            return Err(CacheError::InvalidArgument(
-                "inconsistent Gemma 4 component frontiers",
-            ));
+            return Err(CacheError::InvalidArgument("inconsistent Gemma 4 component frontiers"));
         }
         Ok(ordered)
     }
@@ -1155,9 +1072,11 @@ impl Gemma4Adapter {
     ) -> CacheResult<Completion> {
         let component = *self.component(id)?;
         let d = component.descriptor;
-        let restore = state.component.restore.as_mut().ok_or(CacheError::Logic(
-            "Gemma 4 load requires an unfailed restore",
-        ))?;
+        let restore = state
+            .component
+            .restore
+            .as_mut()
+            .ok_or(CacheError::Logic("Gemma 4 load requires an unfailed restore"))?;
         let n = restore.expected[id.0 as usize - 1].valid_rows;
         if !d.kind.has_rows()
             || first > end
@@ -1207,9 +1126,9 @@ impl Gemma4Adapter {
                 let mut runs = Vec::with_capacity(targets.len());
                 let mut offset = 0;
                 for target in targets {
-                    let target = target.cast::<u8>().ok_or(CacheError::Logic(
-                        "Gemma 4 KV cache is not byte addressable",
-                    ))?;
+                    let target = target
+                        .cast::<u8>()
+                        .ok_or(CacheError::Logic("Gemma 4 KV cache is not byte addressable"))?;
                     let len = target.len();
                     runs.push((source.sub(offset, len)?, target));
                     offset += len;
@@ -1224,11 +1143,7 @@ impl Gemma4Adapter {
                 tracking.pending.fetch_sub(1, Ordering::AcqRel);
             }
         }
-        let mut second = if pieces.len() == 2 {
-            Some(self.wrap_stream()?)
-        } else {
-            None
-        };
+        let mut second = if pieces.len() == 2 { Some(self.wrap_stream()?) } else { None };
         let transfer = transfer(stream)?;
         let exec = self.model.exec();
         let home = exec.stream();
@@ -1248,18 +1163,15 @@ impl Gemma4Adapter {
                 let destination: DeviceSliceMut<'_, u8> = buffer
                     .slice_mut(range.clone())
                     .cast::<u8>()
-                    .ok_or(CacheError::Logic(
-                        "Gemma 4 KV cache is not byte addressable",
-                    ))?;
+                    .ok_or(CacheError::Logic("Gemma 4 KV cache is not byte addressable"))?;
                 let len = destination.len();
                 let piece = source.sub(offset, len)?;
                 offset += len;
                 let completion = if i == 0 {
                     transfer.upload(&piece, destination, home)
                 } else {
-                    let extra = second
-                        .as_mut()
-                        .ok_or(CacheError::Logic("no wrapped-row stream"))?;
+                    let extra =
+                        second.as_mut().ok_or(CacheError::Logic("no wrapped-row stream"))?;
                     extra.upload(&piece, destination, home)
                 }
                 .map_err(hip)?;
@@ -1279,9 +1191,7 @@ impl Gemma4Adapter {
             note_window_rows(&mut state.session, first, end);
         }
         let mut completions = completions.into_iter();
-        let first_copy = completions
-            .next()
-            .ok_or(CacheError::Logic("no Gemma 4 row copy"))?;
+        let first_copy = completions.next().ok_or(CacheError::Logic("no Gemma 4 row copy"))?;
         let completion = match (completions.next(), second) {
             (Some(rest), Some(stream)) => Completion::new(Box::new(Wrapped {
                 first: first_copy,
@@ -1310,9 +1220,11 @@ impl Gemma4Adapter {
         {
             return Err(CacheError::InvalidArgument("invalid Gemma 4 private piece"));
         }
-        let restore = state.component.restore.as_mut().ok_or(CacheError::Logic(
-            "Gemma 4 load requires an unfailed restore",
-        ))?;
+        let restore = state
+            .component
+            .restore
+            .as_mut()
+            .ok_or(CacheError::Logic("Gemma 4 load requires an unfailed restore"))?;
         restore.coverage[id.0 as usize - 1].push((offset, offset + len));
         if len == 0 {
             return Ok(Completion::succeeded());
@@ -1349,18 +1261,15 @@ impl Gemma4Adapter {
                 let transfer = transfer(stream)?;
                 let exec = self.model.exec();
                 let hidden = state.session.cache.hidden.as_mut_slice();
-                let destination: DeviceSliceMut<'_, u8> = hidden.cast::<u8>().ok_or(
-                    CacheError::Logic("Gemma 4 hidden state is not byte addressable"),
-                )?;
+                let destination: DeviceSliceMut<'_, u8> = hidden
+                    .cast::<u8>()
+                    .ok_or(CacheError::Logic("Gemma 4 hidden state is not byte addressable"))?;
                 if offset + len > destination.len() {
                     return Err(CacheError::InvalidArgument("invalid Gemma 4 private piece"));
                 }
                 tracking.pending.fetch_add(1, Ordering::AcqRel);
-                let submitted = transfer.upload(
-                    source,
-                    destination.range(offset..offset + len),
-                    exec.stream(),
-                );
+                let submitted =
+                    transfer.upload(source, destination.range(offset..offset + len), exec.stream());
                 drop(exec);
                 match submitted {
                     Ok(completion) => Ok(self.track(state, true, completion)),
@@ -1370,9 +1279,7 @@ impl Gemma4Adapter {
                     }
                 }
             }
-            _ => Err(CacheError::InvalidArgument(
-                "component is not private state",
-            )),
+            _ => Err(CacheError::InvalidArgument("component is not private state")),
         }
     }
 }
@@ -1391,11 +1298,7 @@ impl Adapter for Gemma4Adapter {
         const PAGE: usize = 65536;
         const PER_BLOCK: usize = 1024;
         const HEADER: usize = 4096;
-        let budget = if ram > 4 << 20 {
-            (ram - (4 << 20)) / 10 * 9
-        } else {
-            0
-        };
+        let budget = if ram > 4 << 20 { (ram - (4 << 20)) / 10 * 9 } else { 0 };
         if budget <= HEADER {
             return Vec::new();
         }
@@ -1411,11 +1314,7 @@ impl Adapter for Gemma4Adapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            continuation: true,
-            persistent_encoding: true,
-            shared_restore: false,
-        }
+        Capabilities { continuation: true, persistent_encoding: true, shared_restore: false }
     }
 
     fn components(&self) -> &[ComponentDescriptor] {
@@ -1427,17 +1326,12 @@ impl Adapter for Gemma4Adapter {
     }
 
     fn create_slot(&self, guard: SlotGuard<Gemma4State>) -> CacheResult<Gemma4State> {
-        let session = self
-            .model
-            .create_session(self.context)
-            .map_err(CacheError::Runtime)?;
+        let session = self.model.create_session(self.context).map_err(CacheError::Runtime)?;
         let mut state = Gemma4State::new(session);
-        state.component.gather = Some(Arc::new(
-            GatherQueue::new(self.model.clone()).map_err(CacheError::Runtime)?,
-        ));
-        state.component.capture_gather = Some(Arc::new(
-            GatherQueue::new(self.copies.clone()).map_err(CacheError::Runtime)?,
-        ));
+        state.component.gather =
+            Some(Arc::new(GatherQueue::new(self.model.clone()).map_err(CacheError::Runtime)?));
+        state.component.capture_gather =
+            Some(Arc::new(GatherQueue::new(self.copies.clone()).map_err(CacheError::Runtime)?));
         state.component.guard = Some(GuardHandle {
             guard,
             rows: self.rows.clone(),
@@ -1451,10 +1345,7 @@ impl Adapter for Gemma4Adapter {
         let position = Rows::from(state.session.position());
         self.descriptors
             .iter()
-            .map(|d| ComponentPosition {
-                id: d.id,
-                valid_rows: position,
-            })
+            .map(|d| ComponentPosition { id: d.id, valid_rows: position })
             .collect()
     }
 
@@ -1469,11 +1360,7 @@ impl Adapter for Gemma4Adapter {
         let mut result = Vec::new();
         while first < end {
             let remaining = end - first;
-            first += if remaining <= chunk + Rows::from(SPLIT_ROWS) {
-                remaining
-            } else {
-                chunk
-            };
+            first += if remaining <= chunk + Rows::from(SPLIT_ROWS) { remaining } else { chunk };
             result.push(first);
         }
         result
@@ -1495,10 +1382,7 @@ impl Adapter for Gemma4Adapter {
         }
         self.descriptors
             .iter()
-            .map(|d| ComponentPosition {
-                id: d.id,
-                valid_rows: boundary,
-            })
+            .map(|d| ComponentPosition { id: d.id, valid_rows: boundary })
             .collect()
     }
 
@@ -1522,12 +1406,8 @@ impl Adapter for Gemma4Adapter {
         let vocab = self.model.vocab_size() as usize;
         // Allocate before guarding: a refusal leaves execution valid.
         let session = &mut state.session;
-        session
-            .tokens
-            .reserve(n.saturating_sub(session.tokens.len()));
-        session
-            .logits
-            .reserve(vocab.saturating_sub(session.logits.len()));
+        session.tokens.reserve(n.saturating_sub(session.tokens.len()));
+        session.logits.reserve(vocab.saturating_sub(session.logits.len()));
         // Guard every replaced range while the old rows are still readable.
         guard_all(state)?;
         self.model.exec().stream().synchronize().map_err(hip)?;
@@ -1552,9 +1432,7 @@ impl Adapter for Gemma4Adapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if destination.len() != self.component(id)?.descriptor.state_bytes {
-            return Err(CacheError::InvalidArgument(
-                "incorrect Gemma 4 private buffer size",
-            ));
+            return Err(CacheError::InvalidArgument("incorrect Gemma 4 private buffer size"));
         }
         self.capture_private_piece(state, id, 0, destination, stream)
     }
@@ -1568,9 +1446,7 @@ impl Adapter for Gemma4Adapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if !self.is_valid(state) || state.session.position() == 0 {
-            return Err(CacheError::Logic(
-                "cannot capture an empty or invalid Gemma 4 slot",
-            ));
+            return Err(CacheError::Logic("cannot capture an empty or invalid Gemma 4 slot"));
         }
         let component = *self.component(id)?;
         let total = component.descriptor.state_bytes;
@@ -1609,16 +1485,9 @@ impl Adapter for Gemma4Adapter {
                 if offset + len > source.len() {
                     return Err(CacheError::InvalidArgument("invalid Gemma 4 private piece"));
                 }
-                self.download(
-                    state,
-                    vec![source.range(offset..offset + len)],
-                    destination,
-                    stream,
-                )
+                self.download(state, vec![source.range(offset..offset + len)], destination, stream)
             }
-            _ => Err(CacheError::InvalidArgument(
-                "component is not private state",
-            )),
+            _ => Err(CacheError::InvalidArgument("component is not private state")),
         }
     }
 
@@ -1651,9 +1520,7 @@ impl Adapter for Gemma4Adapter {
         if window {
             let ring = cache.ring_positions.len() as Rows;
             if (first..end).any(|p| Rows::from(cache.ring_positions[(p % ring) as usize]) != p) {
-                return Err(CacheError::InvalidArgument(
-                    "Gemma 4 window rows left the ring",
-                ));
+                return Err(CacheError::InvalidArgument("Gemma 4 window rows left the ring"));
             }
         }
         if first == end {
@@ -1678,9 +1545,12 @@ impl Adapter for Gemma4Adapter {
             if range.end > buffer.len() {
                 return Err(CacheError::InvalidArgument("invalid Gemma 4 row capture"));
             }
-            pieces.push(buffer.slice(range).cast::<u8>().ok_or(CacheError::Logic(
-                "Gemma 4 KV cache is not byte addressable",
-            ))?);
+            pieces.push(
+                buffer
+                    .slice(range)
+                    .cast::<u8>()
+                    .ok_or(CacheError::Logic("Gemma 4 KV cache is not byte addressable"))?,
+            );
         }
         self.download(state, pieces, destination, stream)
     }
@@ -1696,9 +1566,7 @@ impl Adapter for Gemma4Adapter {
     ) -> CacheResult<Completion> {
         state.component.fence.clear();
         if state.component.restore.is_none() || state.component.failed {
-            return Err(CacheError::Logic(
-                "Gemma 4 load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Gemma 4 load requires an unfailed restore"));
         }
         let result = self.copy_rows_in_checked(state, id, first, end, source, stream);
         if result.is_err() {
@@ -1716,16 +1584,12 @@ impl Adapter for Gemma4Adapter {
     ) -> CacheResult<Completion> {
         state.component.fence.clear();
         if state.component.restore.is_none() || state.component.failed {
-            return Err(CacheError::Logic(
-                "Gemma 4 load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Gemma 4 load requires an unfailed restore"));
         }
         let size = self.component(id).map(|c| c.descriptor.state_bytes);
         if size.is_err() || size.ok() != Some(source.len()) {
             state.component.failed = true;
-            return Err(CacheError::InvalidArgument(
-                "incorrect Gemma 4 private buffer size",
-            ));
+            return Err(CacheError::InvalidArgument("incorrect Gemma 4 private buffer size"));
         }
         self.load_private_piece(state, id, 0, source, stream)
     }
@@ -1740,9 +1604,7 @@ impl Adapter for Gemma4Adapter {
     ) -> CacheResult<Completion> {
         state.component.fence.clear();
         if state.component.restore.is_none() || state.component.failed {
-            return Err(CacheError::Logic(
-                "Gemma 4 load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("Gemma 4 load requires an unfailed restore"));
         }
         let result = self.load_piece(state, id, offset, source, stream);
         if result.is_err() {
@@ -1758,9 +1620,7 @@ impl Adapter for Gemma4Adapter {
     ) -> CacheResult<bool> {
         state.component.fence.clear();
         let Some(restore) = state.component.restore.take() else {
-            return Err(CacheError::Logic(
-                "Gemma 4 validation requires an active restore",
-            ));
+            return Err(CacheError::Logic("Gemma 4 validation requires an active restore"));
         };
         let refused = |state: &mut Gemma4State, restore: Restore| {
             state.component.restore = Some(restore);
@@ -1778,10 +1638,7 @@ impl Adapter for Gemma4Adapter {
             let d = &self.descriptors[i];
             let n = expected.valid_rows;
             let (begin, end) = if d.kind.has_rows() {
-                (
-                    first_chunk_row(d, n) as usize * d.row_bytes,
-                    n as usize * d.row_bytes,
-                )
+                (first_chunk_row(d, n) as usize * d.row_bytes, n as usize * d.row_bytes)
             } else {
                 (0, d.state_bytes)
             };
@@ -1815,16 +1672,8 @@ mod tests {
     #[test]
     fn metadata_round_trips_its_image_records() {
         let images = [
-            ImageSpan {
-                offset: 3,
-                rows: 256,
-                identity: [7; 32],
-            },
-            ImageSpan {
-                offset: 300,
-                rows: 70,
-                identity: [9; 32],
-            },
+            ImageSpan { offset: 3, rows: 256, identity: [7; 32] },
+            ImageSpan { offset: 300, rows: 70, identity: [9; 32] },
         ];
         let bytes = encode_metadata(400, &images).unwrap();
         assert_eq!(bytes.len(), 40_976);
@@ -1832,23 +1681,11 @@ mod tests {
         assert_eq!(decode_metadata(&bytes, 400).unwrap(), images);
         // Another frontier, overlapping or empty images are refused.
         assert!(decode_metadata(&bytes, 401).is_none());
-        let overlapping = [
-            images[0],
-            ImageSpan {
-                offset: 200,
-                ..images[1]
-            },
-        ];
+        let overlapping = [images[0], ImageSpan { offset: 200, ..images[1] }];
         assert!(decode_metadata(&encode_metadata(400, &overlapping).unwrap(), 400).is_none());
-        let empty = [ImageSpan {
-            rows: 0,
-            ..images[0]
-        }];
+        let empty = [ImageSpan { rows: 0, ..images[0] }];
         assert!(decode_metadata(&encode_metadata(400, &empty).unwrap(), 400).is_none());
-        let past = [ImageSpan {
-            offset: 380,
-            ..images[1]
-        }];
+        let past = [ImageSpan { offset: 380, ..images[1] }];
         assert!(decode_metadata(&encode_metadata(400, &past).unwrap(), 400).is_none());
         // One record more than a checkpoint holds is not captured.
         let many = vec![images[0]; CONTINUATION_IMAGES + 1];
@@ -1858,10 +1695,7 @@ mod tests {
     #[test]
     fn private_bytes_round_trip_in_any_pieces() {
         let values: Vec<f32> = (0..9).map(|i| i as f32 * 1.25 - 3.0).collect();
-        let all: Vec<u8> = values
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
+        let all: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
         let mut loaded = vec![0; 36];
         load_f32_bytes(&values, 0, &mut loaded);
         assert_eq!(loaded, all);
@@ -1972,9 +1806,7 @@ mod gather_tests {
         target: &mut DeviceBuffer<u8>,
     ) -> Completion {
         queue
-            .queue(1, |runs| {
-                runs.upload(vec![(source.clone(), target.as_mut_slice())])
-            })
+            .queue(1, |runs| runs.upload(vec![(source.clone(), target.as_mut_slice())]))
             .expect("a gatherable copy")
     }
 
@@ -1985,9 +1817,7 @@ mod gather_tests {
 
     fn read(home: &Home, target: &DeviceBuffer<u8>) -> Vec<u8> {
         let mut bytes = vec![0; target.len()];
-        lock(&home.0)
-            .download(target.as_slice(), &mut bytes)
-            .unwrap();
+        lock(&home.0).download(target.as_slice(), &mut bytes).unwrap();
         bytes
     }
 
@@ -2052,11 +1882,7 @@ mod gather_tests {
         let mut done_a = upload(&queue, &large, &mut a);
         assert_eq!(queued(&queue), 0, "an idle stream launches at once");
         let mut done_b = upload(&queue, &small, &mut b);
-        assert_eq!(
-            queued(&queue),
-            1,
-            "a gather in flight gathers the next copy"
-        );
+        assert_eq!(queued(&queue), 1, "a gather in flight gathers the next copy");
         // Waiting for the launched copy launches the batch first.
         assert!(done_a.succeeded_after_wait());
         assert_eq!(queued(&queue), 0, "the wait launched the batch");

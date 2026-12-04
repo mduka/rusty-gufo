@@ -65,17 +65,14 @@ impl VisionInput {
         if *layout == self.layout && (self.table.is_some() || layout.images.is_empty()) {
             return Ok(());
         }
-        let positions: Vec<[i32; 3]> = (0..layout.prefix_length())
-            .map(|token| layout.position(token))
-            .collect();
+        let positions: Vec<[i32; 3]> =
+            (0..layout.prefix_length()).map(|token| layout.position(token)).collect();
         let device = |e| Error::runtime(format!("vision layout upload: {e}"));
         if self.table.is_none() {
             self.table = Some(RowTable::new(stream).map_err(device)?);
         }
         if let Some(table) = &mut self.table {
-            table
-                .set(stream, &positions, layout.delta())
-                .map_err(device)?;
+            table.set(stream, &positions, layout.delta()).map_err(device)?;
         }
         self.layout = layout.clone();
         Ok(())
@@ -151,12 +148,10 @@ impl VisionInput {
                 continue;
             }
             let embedding =
-                self.embeddings[index]
-                    .as_ref()
-                    .ok_or(LaunchError::InvalidArgument {
-                        param: "embedding",
-                        reason: "image rows injected before encoding",
-                    })?;
+                self.embeddings[index].as_ref().ok_or(LaunchError::InvalidArgument {
+                    param: "embedding",
+                    reason: "image rows injected before encoding",
+                })?;
             if embedding.width != width || embedding.rows != grid.height * grid.width {
                 return Err(LaunchError::InvalidArgument {
                     param: "embedding",
@@ -168,12 +163,8 @@ impl VisionInput {
             let source = (begin - grid.offset) as usize * width as usize;
             k::vision_inject_rows(
                 stream,
-                hidden
-                    .reborrow()
-                    .range(target..target + rows as usize * row),
-                embedding
-                    .data
-                    .slice(source..source + rows as usize * width as usize),
+                hidden.reborrow().range(target..target + rows as usize * row),
+                embedding.data.slice(source..source + rows as usize * width as usize),
                 rows,
                 width,
                 hc,
@@ -184,9 +175,10 @@ impl VisionInput {
 
     /// Device bytes held for the session: the table and the embeddings.
     pub fn bytes(&self) -> usize {
-        let table = self.table.as_ref().map_or(0, |t| {
-            16 + t.rows().map_or(0, |r| r.len() * size_of::<i32>())
-        });
+        let table = self
+            .table
+            .as_ref()
+            .map_or(0, |t| 16 + t.rows().map_or(0, |r| r.len() * size_of::<i32>()));
         let embeddings: usize = self
             .embeddings
             .iter()

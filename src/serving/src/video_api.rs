@@ -75,10 +75,7 @@ fn snapshot_response(status: u16, reason: &str, snapshot: &VideoJobSnapshot) -> 
 }
 
 fn has_only_members(value: &Value, allowed: &[&str]) -> bool {
-    value
-        .members()
-        .iter()
-        .all(|(key, _)| allowed.contains(&key.as_str()))
+    value.members().iter().all(|(key, _)| allowed.contains(&key.as_str()))
 }
 
 fn media_type(content_type: &str) -> &str {
@@ -108,10 +105,7 @@ fn parse_multipart_body(request: &HttpRequest) -> Result<Form> {
     let form = multipart::parse(
         &request.header("content-type"),
         &request.body,
-        Limits {
-            max_fields: MAXIMUM_MULTIPART_FIELDS,
-            unique_names: true,
-        },
+        Limits { max_fields: MAXIMUM_MULTIPART_FIELDS, unique_names: true },
         &mut |field| {
             if field.name == "gufo" && !field.has_filename {
                 match gufo_core::json::parse(field.content) {
@@ -128,10 +122,7 @@ fn parse_multipart_body(request: &HttpRequest) -> Result<Form> {
             } else if field.has_filename {
                 result.set(&field.name, "");
             } else {
-                result.set(
-                    &field.name,
-                    String::from_utf8_lossy(field.content).into_owned(),
-                );
+                result.set(&field.name, String::from_utf8_lossy(field.content).into_owned());
             }
             true
         },
@@ -186,12 +177,7 @@ fn create_video(request: &HttpRequest, service: &VideoJobService) -> Result<Http
     let body = match parse_multipart_body(request)? {
         Form::Fields(body) => body,
         Form::Invalid(message) => {
-            return Ok(error(
-                400,
-                "Bad Request",
-                &message,
-                "invalid_multipart_form",
-            ));
+            return Ok(error(400, "Bad Request", &message, "invalid_multipart_form"));
         }
         Form::NotFormData => {
             let content_type = request.header("content-type");
@@ -224,12 +210,7 @@ fn create_video(request: &HttpRequest, service: &VideoJobService) -> Result<Http
 /// The job a request body asks for, or why it is refused.
 fn create_video_job(body: Value, service: &VideoJobService) -> HttpResponse {
     if !body.is_object() {
-        return error(
-            400,
-            "Bad Request",
-            "request body must be a JSON object",
-            "invalid_body",
-        );
+        return error(400, "Bad Request", "request body must be a JSON object", "invalid_body");
     }
     // Unknown members are ignored, as in the other OpenAI-compatible
     // servers; known conditioning fields are refused rather than silently
@@ -275,12 +256,7 @@ fn create_video_job(body: Value, service: &VideoJobService) -> HttpResponse {
         Ok(frames) => frames,
         Err(message) => return error(400, "Bad Request", &message, "invalid_seconds"),
     };
-    let mut preset = if size == "1344x768" {
-        "exact-1344x768"
-    } else {
-        "exact"
-    }
-    .to_owned();
+    let mut preset = if size == "1344x768" { "exact-1344x768" } else { "exact" }.to_owned();
     let model_preset = match model.as_str() {
         "minimax-h3-exact" => "exact",
         "minimax-h3-fast" => "fast",
@@ -289,12 +265,7 @@ fn create_video_job(body: Value, service: &VideoJobService) -> HttpResponse {
         "minimax-h3-fullres" => "exact-1344x768",
         "minimax-h3" => "",
         _ => {
-            return error(
-                400,
-                "Bad Request",
-                "unsupported video model",
-                "invalid_model",
-            );
+            return error(400, "Bad Request", "unsupported video model", "invalid_model");
         }
     };
     if !model_preset.is_empty() {
@@ -309,13 +280,7 @@ fn create_video_job(body: Value, service: &VideoJobService) -> HttpResponse {
         if !extension.is_object()
             || !has_only_members(
                 extension,
-                &[
-                    "preset",
-                    "seed",
-                    "frames",
-                    "output_format",
-                    "selected_frame",
-                ],
+                &["preset", "seed", "frames", "output_format", "selected_frame"],
             )
         {
             return error(
@@ -337,10 +302,7 @@ fn create_video_job(body: Value, service: &VideoJobService) -> HttpResponse {
             preset = value.str().to_owned();
             preset_explicit = true;
         }
-        if extension
-            .find("output_format")
-            .is_some_and(|v| !v.is_string())
-        {
+        if extension.find("output_format").is_some_and(|v| !v.is_string()) {
             return error(
                 400,
                 "Bad Request",
@@ -459,17 +421,9 @@ fn create_video_job(body: Value, service: &VideoJobService) -> HttpResponse {
             let unavailable = created.result == VideoJobResult::IoError;
             return error(
                 if unavailable { 503 } else { 400 },
-                if unavailable {
-                    "Service Unavailable"
-                } else {
-                    "Bad Request"
-                },
+                if unavailable { "Service Unavailable" } else { "Bad Request" },
                 &created.error,
-                if unavailable {
-                    "video_service_unavailable"
-                } else {
-                    "invalid_video_request"
-                },
+                if unavailable { "video_service_unavailable" } else { "invalid_video_request" },
             );
         }
     };
@@ -527,12 +481,7 @@ fn video_content(id: &str, request: &HttpRequest, service: &VideoJobService) -> 
             return error(404, "Not Found", "video job not found", "video_not_found");
         }
         (VideoJobResult::NotReady, _) => {
-            return error(
-                409,
-                "Conflict",
-                "video content is not ready",
-                "video_not_ready",
-            );
+            return error(409, "Conflict", "video content is not ready", "video_not_ready");
         }
         (VideoJobResult::Ok, Some(content)) => content,
         _ => {
@@ -554,22 +503,13 @@ fn video_content(id: &str, request: &HttpRequest, service: &VideoJobService) -> 
                 partial = true;
             }
             None => {
-                return error(
-                    416,
-                    "Range Not Satisfiable",
-                    "invalid byte range",
-                    "invalid_range",
-                )
-                .with_header("Content-Range", format!("bytes */{}", content.bytes))
-                .with_header("Accept-Ranges", "bytes");
+                return error(416, "Range Not Satisfiable", "invalid byte range", "invalid_range")
+                    .with_header("Content-Range", format!("bytes */{}", content.bytes))
+                    .with_header("Accept-Ranges", "bytes");
             }
         }
     }
-    let count = if content.bytes == 0 {
-        0
-    } else {
-        range.1 - range.0 + 1
-    };
+    let count = if content.bytes == 0 { 0 } else { range.1 - range.0 + 1 };
     let Some(body) = read_range(&content.path, range.0, count) else {
         return error(
             503,
@@ -578,11 +518,7 @@ fn video_content(id: &str, request: &HttpRequest, service: &VideoJobService) -> 
             "video_content_unavailable",
         );
     };
-    let extension = if content.media_type == "video/mp4" {
-        ".mp4\""
-    } else {
-        ".ppm\""
-    };
+    let extension = if content.media_type == "video/mp4" { ".mp4\"" } else { ".ppm\"" };
     let mut response = HttpResponse::new(
         if partial { 206 } else { 200 },
         if partial { "Partial Content" } else { "OK" },
@@ -590,10 +526,7 @@ fn video_content(id: &str, request: &HttpRequest, service: &VideoJobService) -> 
     )
     .with_header("Content-Type", content.media_type.as_str())
     .with_header("Accept-Ranges", "bytes")
-    .with_header(
-        "Content-Disposition",
-        format!("attachment; filename=\"{id}{extension}"),
-    );
+    .with_header("Content-Disposition", format!("attachment; filename=\"{id}{extension}"));
     if partial {
         response = response.with_header(
             "Content-Range",
@@ -642,14 +575,8 @@ pub fn handle_video_api_request(
     request: &HttpRequest,
     service: &Arc<VideoJobService>,
 ) -> Result<HttpResponse> {
-    let method_not_allowed = || {
-        error(
-            405,
-            "Method Not Allowed",
-            "method is not allowed",
-            "method_not_allowed",
-        )
-    };
+    let method_not_allowed =
+        || error(405, "Method Not Allowed", "method is not allowed", "method_not_allowed");
     if request.path == VIDEOS_PATH {
         return if request.method == "POST" {
             create_video(request, service)
@@ -658,12 +585,7 @@ pub fn handle_video_api_request(
         };
     }
     let Some((id, content)) = parse_video_path(&request.path) else {
-        return Ok(error(
-            404,
-            "Not Found",
-            "video job not found",
-            "video_not_found",
-        ));
+        return Ok(error(404, "Not Found", "video job not found", "video_not_found"));
     };
     Ok(match (content, request.method.as_str()) {
         (true, "GET") => video_content(id, request, service),
@@ -683,14 +605,9 @@ mod tests {
         assert_eq!(parse_range("bytes=-3", 14), Some((11, 13)));
         assert_eq!(parse_range("bytes=10-", 14), Some((10, 13)));
         assert_eq!(parse_range("bytes=5-100", 14), Some((5, 13)));
-        for invalid in [
-            "bytes=99-100",
-            "bytes=4-2",
-            "bytes=0-1,3-4",
-            "bytes=-0",
-            "items=0-1",
-            "bytes=+1-2",
-        ] {
+        for invalid in
+            ["bytes=99-100", "bytes=4-2", "bytes=0-1,3-4", "bytes=-0", "items=0-1", "bytes=+1-2"]
+        {
             assert_eq!(parse_range(invalid, 14), None, "{invalid}");
         }
     }

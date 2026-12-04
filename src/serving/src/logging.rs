@@ -130,16 +130,8 @@ pub fn log(level: LogLevel, component: &str, message: &str) {
     if captured.is_some() {
         return;
     }
-    if let Some(sink) = GLOBAL_SINK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-    {
-        let line = format!(
-            "[{tag}] [{}] {}",
-            safe_line(component, 64),
-            safe_line(message, 8192)
-        );
+    if let Some(sink) = GLOBAL_SINK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let line = format!("[{tag}] [{}] {}", safe_line(component, 64), safe_line(message, 8192));
         match sink {
             GlobalSink::Capture(lines) => {
                 lines.push_str(&line);
@@ -158,12 +150,7 @@ pub fn log(level: LogLevel, component: &str, message: &str) {
     if color {
         line.push_str("\x1b[0m");
     }
-    let _ = writeln!(
-        line,
-        " [{}] {}",
-        safe_line(component, 64),
-        safe_line(message, 8192)
-    );
+    let _ = writeln!(line, " [{}] {}", safe_line(component, 64), safe_line(message, 8192));
     let _guard = log_mutex().lock();
     let _ = std::io::stderr().write_all(line.as_bytes());
 }
@@ -336,35 +323,16 @@ mod tests {
         }
         let ((), chatty) = capture_at(LogLevel::Debug, || {
             debug("probe", "visible-debug");
-            log_request(
-                "r-poll",
-                "GET",
-                "/health",
-                200,
-                1.0,
-                "",
-                "completed",
-                LogLevel::Debug,
-            );
+            log_request("r-poll", "GET", "/health", 200, 1.0, "", "completed", LogLevel::Debug);
         });
         assert!(chatty.contains("[DEBUG] [probe] visible-debug"), "{chatty}");
-        assert!(
-            chatty.contains("[DEBUG] [http] request=r-poll event=completed"),
-            "{chatty}"
-        );
-        assert_eq!(
-            level(),
-            LogLevel::Info,
-            "the process threshold is untouched"
-        );
+        assert!(chatty.contains("[DEBUG] [http] request=r-poll event=completed"), "{chatty}");
+        assert_eq!(level(), LogLevel::Info, "the process threshold is untouched");
     }
 
     #[test]
     fn capture_collects_this_threads_lines() {
         let ((), lines) = capture(|| warn("cache", "event=snapshot reason=capture_failure"));
-        assert_eq!(
-            lines,
-            "[WARN] [cache] event=snapshot reason=capture_failure\n"
-        );
+        assert_eq!(lines, "[WARN] [cache] event=snapshot reason=capture_failure\n");
     }
 }

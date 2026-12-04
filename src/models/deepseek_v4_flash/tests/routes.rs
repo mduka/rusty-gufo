@@ -56,9 +56,7 @@ fn long_text(paragraphs: usize) -> String {
 
 fn long_prompt(engine: &Engine, paragraphs: usize) -> Vec<i32> {
     let mut tokens = Vec::new();
-    engine
-        .vocab
-        .encode_chat(b"", long_text(paragraphs).as_bytes(), &mut tokens);
+    engine.vocab.encode_chat(b"", long_text(paragraphs).as_bytes(), &mut tokens);
     tokens
 }
 
@@ -91,10 +89,7 @@ fn routes_match_the_recorded_runtime() {
     let long = fixture.find("long").unwrap();
     let prompt = long_prompt(&engine, long.member_size("paragraphs", 0));
     assert_eq!(prompt.len(), long.member_size("prompt_tokens", 0));
-    assert_eq!(
-        common::fnv(&common::token_bytes(&prompt)),
-        long.member_str("prompt", "")
-    );
+    assert_eq!(common::fnv(&common::token_bytes(&prompt)), long.member_str("prompt", ""));
     let (logits, ids) = run(
         &mut engine,
         &prompt,
@@ -113,11 +108,7 @@ fn routes_match_the_recorded_runtime() {
             "long prompt: token {step}"
         );
     }
-    eprintln!(
-        "long prompt: {} tokens, {} steps equal",
-        prompt.len(),
-        ids.len() - 1
-    );
+    eprintln!("long prompt: {} tokens, {} steps equal", prompt.len(), ids.len() - 1);
 
     // Managed memory holds the same values: the forward fixture's bits.
     let forward = json::parse(include_bytes!("fixtures/forward.json")).unwrap();
@@ -131,11 +122,7 @@ fn routes_match_the_recorded_runtime() {
         .clone();
     engine.backend.force_managed_kv_cache();
     let mut prompt = Vec::new();
-    engine.vocab.encode_chat(
-        b"",
-        case.find("text").unwrap().str().as_bytes(),
-        &mut prompt,
-    );
+    engine.vocab.encode_chat(b"", case.find("text").unwrap().str().as_bytes(), &mut prompt);
     let (logits, ids) = run(
         &mut engine,
         &prompt,
@@ -185,14 +172,8 @@ fn record_routes() {
         .with("prompt", common::fnv(&common::token_bytes(&prompt)))
         .with("context", LONG_CONTEXT)
         .with("steps", LONG_STEPS)
-        .with(
-            "logits",
-            Value::from(logits.into_iter().map(Value::from).collect::<Vec<_>>()),
-        )
-        .with(
-            "ids",
-            Value::from(ids.into_iter().map(Value::from).collect::<Vec<_>>()),
-        );
+        .with("logits", Value::from(logits.into_iter().map(Value::from).collect::<Vec<_>>()))
+        .with("ids", Value::from(ids.into_iter().map(Value::from).collect::<Vec<_>>()));
     let fixture = Value::object()
         .with("source", "the Rust runtime on ROCm 10.1 (tests/routes.rs)")
         .with("long", long);

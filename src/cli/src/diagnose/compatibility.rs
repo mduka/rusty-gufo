@@ -37,9 +37,7 @@ pub struct CompatibilityReport {
 
 /// `EscapeJsonString` of this file: quotes, backslashes and newlines.
 fn escape(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+    text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
 fn item(
@@ -52,19 +50,11 @@ fn item(
 ) -> CompatibilityItem {
     CompatibilityItem {
         component: component.into(),
-        verdict: if supported {
-            Verdict::Supported
-        } else {
-            Verdict::Unsupported
-        },
+        verdict: if supported { Verdict::Supported } else { Verdict::Unsupported },
         detected_value: detected,
         required_value: required.into(),
         evidence: evidence.into(),
-        remediation_hint: if supported {
-            "None".into()
-        } else {
-            remediation
-        },
+        remediation_hint: if supported { "None".into() } else { remediation },
     }
 }
 
@@ -96,10 +86,7 @@ pub fn evaluate(inventory: &SystemInventory, section: &str) -> CompatibilityRepo
     if matches!(section, "all" | "inventory") {
         items.push(item(
             "kernel_driver",
-            matches!(
-                inventory.toolchain.amdgpu_status.as_str(),
-                "loaded" | "built-in"
-            ),
+            matches!(inventory.toolchain.amdgpu_status.as_str(), "loaded" | "built-in"),
             format!("amdgpu: {}", inventory.toolchain.amdgpu_status),
             "amdgpu: loaded or built-in",
             "/sys/module/amdgpu",
@@ -111,10 +98,7 @@ pub fn evaluate(inventory: &SystemInventory, section: &str) -> CompatibilityRepo
     } else {
         Verdict::Supported
     };
-    CompatibilityReport {
-        overall_verdict,
-        items,
-    }
+    CompatibilityReport { overall_verdict, items }
 }
 
 impl CompatibilityReport {
@@ -146,10 +130,8 @@ impl CompatibilityReport {
     }
 
     pub fn to_human(&self) -> String {
-        let mut out = format!(
-            "=== Compatibility Verdict: [{}] ===\n\n",
-            self.overall_verdict.as_str()
-        );
+        let mut out =
+            format!("=== Compatibility Verdict: [{}] ===\n\n", self.overall_verdict.as_str());
         for item in &self.items {
             let _ = write!(
                 out,

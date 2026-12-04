@@ -58,9 +58,7 @@ const INNER: usize = 777;
 const DECODED: usize = 6;
 
 fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// Records every guarded overwrite.
@@ -77,10 +75,7 @@ impl MutationGuard<Gemma4State> for Recording {
         first: Rows,
         end: Rows,
     ) -> gufo_cache::Result<()> {
-        self.writes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((id, first, end));
+        self.writes.lock().unwrap_or_else(PoisonError::into_inner).push((id, first, end));
         Ok(())
     }
 
@@ -120,11 +115,7 @@ impl Fixture {
         if let Some(commit) = &resources.commit_backing {
             commit(budget).unwrap();
         }
-        Self {
-            runner,
-            resources,
-            ledger,
-        }
+        Self { runner, resources, ledger }
     }
 
     fn adapter(&self) -> Arc<Gemma4Adapter> {
@@ -230,19 +221,15 @@ impl Fixture {
                     assert!(done.succeeded_after_wait());
                 } else {
                     let mut stream = self.stream();
-                    let mut done = adapter
-                        .load_private(state, d.id, &all, stream.as_mut())
-                        .unwrap();
+                    let mut done =
+                        adapter.load_private(state, d.id, &all, stream.as_mut()).unwrap();
                     assert!(done.succeeded_after_wait());
                 }
             }
             let rows = |state: &mut Gemma4State, first: Rows, end: Rows, payload: &Payload| {
                 let pin = payload.pin_rows(&none).unwrap();
-                let source = pin
-                    .bytes()
-                    .unwrap()
-                    .prefix((end - first) as usize * d.row_bytes)
-                    .unwrap();
+                let source =
+                    pin.bytes().unwrap().prefix((end - first) as usize * d.row_bytes).unwrap();
                 let mut stream = self.stream();
                 let mut done = adapter
                     .copy_rows_in(state, d.id, first, end, &source, stream.as_mut())
@@ -257,24 +244,14 @@ impl Fixture {
                 rows(state, end - end % d.rows_per_chunk, end, tail);
             }
         }
-        assert!(
-            adapter.validate(state, &positions).unwrap(),
-            "restore did not validate"
-        );
-        self.runner
-            .reconcile_state(state, checkpoint.boundary() as usize)
-            .unwrap();
+        assert!(adapter.validate(state, &positions).unwrap(), "restore did not validate");
+        self.runner.reconcile_state(state, checkpoint.boundary() as usize).unwrap();
     }
 
     /// Captures `state` again and requires every chunk, tail and private
     /// state to equal `original`'s byte for byte.
     fn require_same(&self, state: &Gemma4State, original: &Checkpoint) {
-        let tokens: Vec<Token> = state
-            .session()
-            .tokens()
-            .iter()
-            .map(|&t| t as Token)
-            .collect();
+        let tokens: Vec<Token> = state.session().tokens().iter().map(|&t| t as Token).collect();
         let again = self.capture(state, &tokens);
         let (a, b) = (original.components(), again.components());
         assert_eq!(a.len(), b.len(), "recaptured component count differs");
@@ -297,10 +274,7 @@ impl Fixture {
             }
             if let (Some(x), Some(y)) = (&a.tail, &b.tail) {
                 let len = (a.position.valid_rows % d.rows_per_chunk) as usize * d.row_bytes;
-                assert!(
-                    bytes(x, len) == bytes(y, len),
-                    "recaptured tail differs in {i}"
-                );
+                assert!(bytes(x, len) == bytes(y, len), "recaptured tail differs in {i}");
             }
             if let (Some(x), Some(y)) = (&a.private_state, &b.private_state) {
                 assert!(
@@ -328,10 +302,7 @@ impl Fixture {
                 .copy_rows_out(state, c.descriptor.id, first, n, &region, stream.as_mut())
                 .unwrap();
             assert!(done.succeeded_after_wait());
-            assert!(
-                region.to_vec().unwrap() == rows,
-                "joined rows differ in component {i}"
-            );
+            assert!(region.to_vec().unwrap() == rows, "joined rows differ in component {i}");
         }
     }
 
@@ -353,9 +324,7 @@ impl Fixture {
             if let Some(private) = &c.private_state {
                 let pin = private.pin_rows(&StopToken::none()).unwrap();
                 let all = pin.bytes().unwrap().prefix(d.state_bytes).unwrap();
-                let mut done = adapter
-                    .load_private(state, d.id, &all, stream.as_mut())
-                    .unwrap();
+                let mut done = adapter.load_private(state, d.id, &all, stream.as_mut()).unwrap();
                 assert!(done.succeeded_after_wait());
                 continue;
             }
@@ -363,47 +332,27 @@ impl Fixture {
             let region = Self::buffer(rows.len());
             region.copy_from(&rows).unwrap();
             let mut done = adapter
-                .copy_rows_in(
-                    state,
-                    d.id,
-                    first,
-                    c.position.valid_rows,
-                    &region,
-                    stream.as_mut(),
-                )
+                .copy_rows_in(state, d.id, first, c.position.valid_rows, &region, stream.as_mut())
                 .unwrap();
             assert!(done.succeeded_after_wait());
         }
-        assert!(
-            adapter.validate(state, &positions).unwrap(),
-            "joined restore did not validate"
-        );
-        self.runner
-            .reconcile_state(state, checkpoint.boundary() as usize)
-            .unwrap();
+        assert!(adapter.validate(state, &positions).unwrap(), "joined restore did not validate");
+        self.runner.reconcile_state(state, checkpoint.boundary() as usize).unwrap();
     }
 
     /// The hidden state (the drafter's input) of `state`'s frontier, through
     /// a capture: the second-last component.
     fn hidden(&self, state: &Gemma4State) -> Vec<f32> {
-        let tokens: Vec<Token> = state
-            .session()
-            .tokens()
-            .iter()
-            .map(|&t| t as Token)
-            .collect();
+        let tokens: Vec<Token> = state.session().tokens().iter().map(|&t| t as Token).collect();
         let checkpoint = self.capture(state, &tokens);
         let components = checkpoint.components();
         let hidden = &components[components.len() - 2];
-        bytes(
-            hidden.private_state.as_ref().unwrap(),
-            hidden.descriptor.state_bytes,
-        )
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| f32::from_le_bytes(b))
-        .collect()
+        bytes(hidden.private_state.as_ref().unwrap(), hidden.descriptor.state_bytes)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect()
     }
 }
 
@@ -429,11 +378,7 @@ fn joined(c: &CheckpointComponent) -> Option<(Rows, Vec<u8>)> {
 }
 
 fn greedy_config() -> SamplingConfig {
-    SamplingConfig {
-        temperature: 0.0,
-        logprobs: Some(5),
-        ..SamplingConfig::default()
-    }
+    SamplingConfig { temperature: 0.0, logprobs: Some(5), ..SamplingConfig::default() }
 }
 
 /// Tokens, their log probabilities and the logits each was chosen from.
@@ -469,9 +414,7 @@ fn continue_from(
     prompt: &[Token],
     offset: usize,
 ) -> Output {
-    runner
-        .prepare_prefix_reuse(state, &prompt[..offset])
-        .unwrap();
+    runner.prepare_prefix_reuse(state, &prompt[..offset]).unwrap();
     prefill(runner, state, prompt, offset);
     greedy(runner, state, prompt)
 }
@@ -485,9 +428,7 @@ fn compare(name: &str, expected: &Output, actual: &Output) {
     for (i, (e, a)) in expected.iter().zip(actual).enumerate() {
         assert_eq!(e.1, a.1, "{name}: log probabilities of token {i}");
         assert!(
-            e.2.iter()
-                .map(|v| v.to_bits())
-                .eq(a.2.iter().map(|v| v.to_bits())),
+            e.2.iter().map(|v| v.to_bits()).eq(a.2.iter().map(|v| v.to_bits())),
             "{name}: logits of token {i}"
         );
     }
@@ -562,10 +503,7 @@ fn restores_continue_exactly() {
     let prompt = long_prompt(&runner, ring + 700);
     let n = prompt.len();
     prefill(&runner, &mut a, &prompt, 0);
-    assert!(
-        guard_a.count(window.id) > guard_a.count(global.id),
-        "ring evictions were not guarded"
-    );
+    assert!(guard_a.count(window.id) > guard_a.count(global.id), "ring evictions were not guarded");
     let checkpoint = f.capture(&a, &prompt);
     for c in checkpoint.components() {
         if c.descriptor.kind == ComponentKind::WindowRows {
@@ -584,11 +522,7 @@ fn restores_continue_exactly() {
     f.require_same_joined(&b, &checkpoint);
     assert_eq!(b.session().position() as usize, n, "restored position");
     runner.prepare_prefix_reuse(&mut b, &prompt).unwrap();
-    compare(
-        "into another slot",
-        &reference,
-        &greedy(&runner, &mut b, &prompt),
-    );
+    compare("into another slot", &reference, &greedy(&runner, &mut b, &prompt));
     // Joined ranges load across the ring's wrap too.
     let window_first = first_chunk_row(&window, n as Rows);
     let slots = ring as Rows;
@@ -599,11 +533,7 @@ fn restores_continue_exactly() {
     f.restore_joined(&mut b, &checkpoint);
     f.require_same(&b, &checkpoint);
     runner.prepare_prefix_reuse(&mut b, &prompt).unwrap();
-    compare(
-        "joined ranges",
-        &reference,
-        &greedy(&runner, &mut b, &prompt),
-    );
+    compare("joined ranges", &reference, &greedy(&runner, &mut b, &prompt));
 
     // The original slot moves a whole ring further, then restores.
     let mut further = prompt.clone();
@@ -613,11 +543,7 @@ fn restores_continue_exactly() {
     f.restore(&mut a, &checkpoint, true);
     f.require_same(&a, &checkpoint);
     runner.prepare_prefix_reuse(&mut a, &prompt).unwrap();
-    compare(
-        "into the wrapped original slot",
-        &reference,
-        &greedy(&runner, &mut a, &prompt),
-    );
+    compare("into the wrapped original slot", &reference, &greedy(&runner, &mut a, &prompt));
 
     // A boundary inside the prompt, with partial tails: the restored state
     // prefills the rest as the uninterrupted one did, also when it lands on
@@ -643,10 +569,7 @@ fn restores_continue_exactly() {
         let (head, tail) = text.split_at(text.len() - 40);
         let none = |_: usize| Err("no images".to_string());
         let stops = [5usize, 23];
-        b.session_mut()
-            .unwrap()
-            .sync_with(head, &[], &none, tail, &stops)
-            .unwrap();
+        b.session_mut().unwrap().sync_with(head, &[], &none, tail, &stops).unwrap();
         assert_eq!(b.session().lookahead_tokens(), tail.len());
         for stop in stops {
             let prefix = &text[..head.len() + stop];
@@ -702,28 +625,19 @@ fn restores_continue_exactly() {
             .map(|i| {
                 let mut identity = [0u8; 32];
                 identity[..8].copy_from_slice(&(i as u64).to_le_bytes());
-                ImageSpan {
-                    offset: 1 + 2 * i as u32,
-                    rows: 1,
-                    identity,
-                }
+                ImageSpan { offset: 1 + 2 * i as u32, rows: 1, identity }
             })
             .collect();
         let few_tokens = &many_tokens[..2 * CONTINUATION_IMAGES + 2];
         let few = &many[..CONTINUATION_IMAGES];
-        a.session_mut()
-            .unwrap()
-            .sync_with(few_tokens, few, &embed, &[], &[])
-            .unwrap();
+        a.session_mut().unwrap().sync_with(few_tokens, few, &embed, &[], &[]).unwrap();
         let few_cached: Vec<Token> = few_tokens.iter().map(|&t| t as Token).collect();
         let all = f.capture(&a, &few_cached);
         f.restore(&mut b, &all, false);
         assert!(b.session().images() == few, "restore lost image records");
         let many_logits = |state: &mut Gemma4State| {
             let session = state.session_mut().unwrap();
-            session
-                .sync_with(&many_tokens, &many, &embed, &[], &[])
-                .unwrap();
+            session.sync_with(&many_tokens, &many, &embed, &[], &[]).unwrap();
             session.logits().unwrap().to_vec()
         };
         assert!(
@@ -756,9 +670,8 @@ fn restores_continue_exactly() {
         .unwrap();
         let region = buffer.region().prefix(hidden.state_bytes).unwrap();
         let mut stream = f.stream();
-        let mut completion = adapter
-            .capture_private(&doomed, hidden.id, &region, stream.as_mut())
-            .unwrap();
+        let mut completion =
+            adapter.capture_private(&doomed, hidden.id, &region, stream.as_mut()).unwrap();
         drop(doomed);
         assert!(
             completion.succeeded_after_wait(),
@@ -786,23 +699,15 @@ struct Cycles {
 }
 
 fn speculate(state: &mut Gemma4State, cycles: usize) -> Cycles {
-    let mut result = Cycles {
-        tokens: Vec::new(),
-        drafted: Vec::new(),
-        accepted: Vec::new(),
-    };
+    let mut result = Cycles { tokens: Vec::new(), drafted: Vec::new(), accepted: Vec::new() };
     let mut sampler = SamplerState::new(SamplingConfig::default(), &[]).unwrap();
     let session = state.session_mut().unwrap();
     for _ in 0..cycles {
         let before = *session.statistics();
         let decoded = session.decode_step(16, &mut sampler, true).unwrap();
         result.tokens.push(decoded.tokens);
-        result
-            .drafted
-            .push(session.statistics().drafted - before.drafted);
-        result
-            .accepted
-            .push(session.statistics().accepted - before.accepted);
+        result.drafted.push(session.statistics().drafted - before.drafted);
+        result.accepted.push(session.statistics().accepted - before.accepted);
     }
     result
 }
@@ -814,11 +719,7 @@ fn mtp_output(runner: &Gemma4Runner, state: &mut Gemma4State, history: &[Token])
     while output.len() < 4 * DECODED {
         let step = runner.decode_step(state, 16, &mut sampler).unwrap();
         assert!(!step.stop, "MTP decoding stopped");
-        output.extend(
-            step.selections
-                .into_iter()
-                .map(|s| (s.token, s.logprobs, Vec::new())),
-        );
+        output.extend(step.selections.into_iter().map(|s| (s.token, s.logprobs, Vec::new())));
     }
     output
 }
@@ -826,10 +727,9 @@ fn mtp_output(runner: &Gemma4Runner, state: &mut Gemma4State, history: &[Token])
 #[test]
 fn mtp_restores_continue_exactly() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-    let (Some(path), Some(draft)) = (
-        env_path("GUFO_GEMMA4_MODEL"),
-        env_path("GUFO_GEMMA4_MTP_MODEL"),
-    ) else {
+    let (Some(path), Some(draft)) =
+        (env_path("GUFO_GEMMA4_MODEL"), env_path("GUFO_GEMMA4_MTP_MODEL"))
+    else {
         eprintln!("SKIP: GUFO_GEMMA4_MODEL or GUFO_GEMMA4_MTP_MODEL is not set");
         return;
     };
@@ -853,18 +753,11 @@ fn mtp_restores_continue_exactly() {
     prefill(&runner, &mut c, &story, 0);
     let checkpoint = f.capture(&c, &story);
     let expected = speculate(&mut c, 4);
-    assert!(
-        expected.drafted[0] > 0,
-        "the first cycle drafted nothing from the restored state"
-    );
+    assert!(expected.drafted[0] > 0, "the first cycle drafted nothing from the restored state");
     f.restore(&mut d, &checkpoint, true);
     f.require_same(&d, &checkpoint);
     d.session_mut().unwrap().begin_request();
-    assert_eq!(
-        speculate(&mut d, 4),
-        expected,
-        "restored MTP cycles diverge"
-    );
+    assert_eq!(speculate(&mut d, 4), expected, "restored MTP cycles diverge");
     print!("mtp cycles (accepted/drafted):");
     for (accepted, drafted) in expected.accepted.iter().zip(&expected.drafted) {
         print!(" {accepted}/{drafted}");
@@ -878,11 +771,7 @@ fn mtp_restores_continue_exactly() {
     let uninterrupted = mtp_output(&runner, &mut c, &story);
     f.restore(&mut d, &checkpoint, true);
     runner.prepare_prefix_reuse(&mut d, &story).unwrap();
-    compare(
-        "MTP after a restore",
-        &uninterrupted,
-        &mtp_output(&runner, &mut d, &story),
-    );
+    compare("MTP after a restore", &uninterrupted, &mtp_output(&runner, &mut d, &story));
 }
 
 /// One prefill step of a cache slot, driven as the pool drives it: with
@@ -977,22 +866,15 @@ fn in_pass_checkpoints_and_lookahead() {
             "boundary {boundary} admitted with 90 rows after it"
         );
         let mut frozen = None;
-        let done = step(
-            &runner,
-            &mut a,
-            &prompt[..end],
-            offset,
-            &[boundary],
-            &[],
-            &mut |state, index| {
+        let done =
+            step(&runner, &mut a, &prompt[..end], offset, &[boundary], &[], &mut |state, index| {
                 assert_eq!(index, 0);
                 assert!(
                     adapter.positions(state) == predicted,
                     "in-pass positions differ from the admission prediction"
                 );
                 frozen = Some(f.capture(state, &prompt[..boundary]));
-            },
-        );
+            });
         assert!(done.decode_ready && done.consumed_tokens == end - offset);
         assert_eq!(a.session().position() as usize, end);
         let frozen = frozen.expect("the boundary was captured");
@@ -1038,43 +920,22 @@ fn in_pass_checkpoints_and_lookahead() {
     for state in [&mut a, &mut b] {
         assert!(adapter.invalidate(state));
     }
-    let first = step(
-        &runner,
-        &mut a,
-        &prompt[..end],
-        0,
-        &[],
-        &prompt[end..end + ahead],
-        &mut |_, _| unreachable!("no boundary"),
-    );
+    let first =
+        step(&runner, &mut a, &prompt[..end], 0, &[], &prompt[end..end + ahead], &mut |_, _| {
+            unreachable!("no boundary")
+        });
     assert!(first.decode_ready && a.session().position() as usize == end);
-    assert_eq!(
-        a.session().lookahead_tokens(),
-        ahead,
-        "lookahead not evaluated"
-    );
-    let second = step(
-        &runner,
-        &mut a,
-        &prompt[..end + ahead],
-        end,
-        &[],
-        &[],
-        &mut |_, _| unreachable!("no boundary"),
-    );
+    assert_eq!(a.session().lookahead_tokens(), ahead, "lookahead not evaluated");
+    let second = step(&runner, &mut a, &prompt[..end + ahead], end, &[], &[], &mut |_, _| {
+        unreachable!("no boundary")
+    });
     assert!(second.decode_ready && a.session().lookahead_tokens() == 0);
     let tokens = engine_tokens(&prompt[..end + ahead]);
     let session = b.session_mut().unwrap();
-    session
-        .sync_with(&tokens[..end], &[], &none, &tokens[end..], &[])
-        .unwrap();
+    session.sync_with(&tokens[..end], &[], &none, &tokens[end..], &[]).unwrap();
     session.sync(&tokens).unwrap();
-    runner
-        .prepare_prefix_reuse(&mut a, &prompt[..end + ahead])
-        .unwrap();
-    runner
-        .prepare_prefix_reuse(&mut b, &prompt[..end + ahead])
-        .unwrap();
+    runner.prepare_prefix_reuse(&mut a, &prompt[..end + ahead]).unwrap();
+    runner.prepare_prefix_reuse(&mut b, &prompt[..end + ahead]).unwrap();
     compare(
         "adopted lookahead",
         &greedy(&runner, &mut b, &prompt[..end + ahead]),
@@ -1096,16 +957,10 @@ fn in_pass_checkpoints_and_lookahead() {
         runner.begin_prefill(&mut a, pass).unwrap(),
         TextPrefillProgress::Boundary(0)
     ));
-    assert!(
-        runner.begin_prefill(&mut a, pass).is_err(),
-        "a second step ran"
-    );
+    assert!(runner.begin_prefill(&mut a, pass).is_err(), "a second step ran");
     assert!(runner.prefill(&mut a, &prompt[..700], 680, 20).is_err());
     TextRunnerState::invalidate(&mut a);
-    assert!(
-        runner.resume_prefill(&mut a).is_err(),
-        "an invalidated step resumed"
-    );
+    assert!(runner.resume_prefill(&mut a).is_err(), "an invalidated step resumed");
     assert!(adapter.invalidate(&mut a) && a.session().position() == 0);
     println!("in-pass checkpoints and lookahead: PASS");
 }

@@ -62,11 +62,7 @@ pub const INDEXER_SCORE_BUDGET_BYTES: u64 = 256 << 20;
 /// of them when the whole matrix fits.
 pub(crate) fn indexer_slice_tokens(n_comp: u32, n_tokens: u32, budget: u64) -> u32 {
     let fit = budget / (u64::from(n_comp.max(1)) * F32);
-    if fit >= u64::from(n_tokens) {
-        n_tokens
-    } else {
-        16u32.max((fit & !15) as u32)
-    }
+    if fit >= u64::from(n_tokens) { n_tokens } else { 16u32.max((fit & !15) as u32) }
 }
 
 /// The token slices `(first, count)` of a prompt chunk's indexer scores
@@ -115,9 +111,7 @@ pub(crate) struct StateLayout {
 /// [`Graph::alloc`] normalizes them. Without `scores` the score scratch is
 /// not declared: a session that claims no state allocates it whole.
 pub(crate) fn declare_state(context: u32, prefill_cap: u32, scores: bool) -> Result<StateLayout> {
-    let refused = Error {
-        op: "declare session state",
-    };
+    let refused = Error { op: "declare session state" };
     let mut layout = StateLayout {
         declaration: StateDeclaration::new(state_margin_tokens() as usize),
         attn: vec![None; N_LAYER as usize],
@@ -157,10 +151,7 @@ pub(crate) fn declare_state(context: u32, prefill_cap: u32, scores: bool) -> Res
     let rows = indexer_scores_max_bytes(comp_cap, prefill_cap).div_ceil(row_bytes);
     layout.scores = Some(
         state
-            .context(
-                RegionShape::new(row_bytes as usize, rows as usize),
-                min_ratio as usize,
-            )
+            .context(RegionShape::new(row_bytes as usize, rows as usize), min_ratio as usize)
             .map_err(|_| refused)?,
     );
     Ok(layout)
@@ -172,9 +163,8 @@ pub fn demand_mapped_bytes(context: u32) -> u64 {
     if context == 0 {
         return 0;
     }
-    declare_state(context, prefill_capacity(context).max(1), true).map_or(0, |layout| {
-        layout.declaration.context_bytes(StateBytes::Pages) as u64
-    })
+    declare_state(context, prefill_capacity(context).max(1), true)
+        .map_or(0, |layout| layout.declaration.context_bytes(StateBytes::Pages) as u64)
 }
 
 /// How a new session keeps its compressed rows (the engine's settings
@@ -193,10 +183,7 @@ pub struct StatePolicy {
 
 impl Default for StatePolicy {
     fn default() -> Self {
-        Self {
-            regions: true,
-            score_budget: INDEXER_SCORE_BUDGET_BYTES,
-        }
+        Self { regions: true, score_budget: INDEXER_SCORE_BUDGET_BYTES }
     }
 }
 
@@ -259,10 +246,7 @@ pub(crate) fn rows_mut<'a>(
     row_floats: u64,
 ) -> Result<TensorViewMut<'a>> {
     t.into()
-        .view_mut(
-            u64::from(row0) * row_floats * F32,
-            u64::from(n) * row_floats * F32,
-        )
+        .view_mut(u64::from(row0) * row_floats * F32, u64::from(n) * row_floats * F32)
         .ok_or(Error { op: "batch view" })
 }
 
@@ -283,11 +267,7 @@ impl StageScratch {
     pub(crate) fn split(&mut self) -> (ScratchRows<'_>, TensorViewMut<'_>) {
         let hc_bytes = self.hc_bytes;
         let (q, heads) = self.attention();
-        let rows = ScratchRows {
-            q,
-            hc_bytes,
-            rows: None,
-        };
+        let rows = ScratchRows { q, hc_bytes, rows: None };
         (rows, heads)
     }
 
@@ -331,10 +311,7 @@ impl<'a> ScratchRows<'a> {
     /// Rows `row0 .. row0 + n` of all rows.
     pub(crate) fn rows(self, row0: u32, n: u32) -> Self {
         debug_assert!(self.rows.is_none());
-        Self {
-            rows: Some((row0, n)),
-            ..self
-        }
+        Self { rows: Some((row0, n)), ..self }
     }
 
     /// `batch_flat_hc`.
@@ -412,11 +389,8 @@ impl BatchWorkspace {
         let shared_mid_bytes = pc * shared_dim * F32;
         let shared_out_bytes = pc * embd * F32;
         let down_offset = (3 * routed_mid_bytes).max(3 * shared_mid_bytes + shared_out_bytes);
-        let stage_scratch = b.alloc(
-            (2 * q_bytes)
-                .max(hc_bytes)
-                .max(down_offset + routed_down_bytes),
-        )?;
+        let stage_scratch =
+            b.alloc((2 * q_bytes).max(hc_bytes).max(down_offset + routed_down_bytes))?;
         Ok(Self {
             prefill_cap,
             lease: WorkspaceLease(Arc::new(())),
@@ -501,11 +475,7 @@ impl BatchWorkspace {
     /// Stream buffer `cur` and the other one.
     pub(crate) fn hc_pair(&mut self, cur: usize) -> (&mut DeviceTensor, &mut DeviceTensor) {
         let [first, second] = &mut self.hc;
-        if cur == 0 {
-            (first, second)
-        } else {
-            (second, first)
-        }
+        if cur == 0 { (first, second) } else { (second, first) }
     }
 
     /// `lease` names this workspace.
@@ -521,20 +491,13 @@ pub(crate) fn verify_streams(
 ) -> Result<(&mut DeviceTensor, &mut DeviceTensor)> {
     match dspark_verify {
         Some((cur, after, _)) => Ok((cur, after)),
-        None => Err(Error {
-            op: "dspark verify streams",
-        }),
+        None => Err(Error { op: "dspark verify streams" }),
     }
 }
 
 /// The workspace of `workspaces` that `lease` names.
 pub(crate) fn lent(workspaces: &[BatchWorkspace], lease: &WorkspaceLease) -> Result<usize> {
-    workspaces
-        .iter()
-        .position(|ws| ws.lent_by(lease))
-        .ok_or(Error {
-            op: "batch workspace",
-        })
+    workspaces.iter().position(|ws| ws.lent_by(lease)).ok_or(Error { op: "batch workspace" })
 }
 
 /// Workspace `coordinator` of `workspaces` and workspace `own` of a request
@@ -549,11 +512,7 @@ pub(crate) fn lent_pair(
     }
     let (low, high) = workspaces.split_at_mut(coordinator.max(own));
     let (first, second) = (&mut low[coordinator.min(own)], &mut high[0]);
-    if coordinator < own {
-        (first, Some(second))
-    } else {
-        (second, Some(first))
-    }
+    if coordinator < own { (first, Some(second)) } else { (second, Some(first)) }
 }
 
 /// The decode tensors of one session (the per-token set of C++).
@@ -683,11 +642,11 @@ fn kv_cache_bytes(context: u32, raw_cap: u32) -> u64 {
 
 /// The smallest compression ratio of the model (4).
 fn min_ratio(context: u32) -> u32 {
-    (0..N_LAYER)
-        .map(ratio)
-        .filter(|&r| r != 0)
-        .min()
-        .unwrap_or(if context != 0 { context } else { 1 })
+    (0..N_LAYER).map(ratio).filter(|&r| r != 0).min().unwrap_or(if context != 0 {
+        context
+    } else {
+        1
+    })
 }
 
 impl Graph {
@@ -713,9 +672,7 @@ impl Graph {
             keep
         });
         let raw_cap = raw_cap_for_context(context, prefill_cap);
-        let existing = workspaces
-            .iter()
-            .position(|ws| ws.prefill_cap >= prefill_cap);
+        let existing = workspaces.iter().position(|ws| ws.prefill_cap >= prefill_cap);
         let index = match existing {
             Some(index) => index,
             None => {
@@ -725,15 +682,8 @@ impl Graph {
                 0
             }
         };
-        let graph = Self::alloc(
-            b,
-            weights,
-            raw_cap,
-            context,
-            prefill_cap,
-            &workspaces[index],
-            policy,
-        )?;
+        let graph =
+            Self::alloc(b, weights, raw_cap, context, prefill_cap, &workspaces[index], policy)?;
         Ok((graph, existing.is_none()))
     }
 
@@ -779,21 +729,12 @@ impl Graph {
         // regions. Only with state regions on does the session claim them:
         // otherwise (state_unclaimed) its regions charge no account.
         let layout = declare_state(context, prefill_cap, policy.regions)?;
-        let mut state = if managed {
-            None
-        } else {
-            b.session_state(&layout.declaration, policy.regions)
-        };
-        let state_account = state
-            .as_ref()
-            .filter(|_| policy.regions)
-            .and_then(|state| state.account().cloned());
+        let mut state =
+            if managed { None } else { b.session_state(&layout.declaration, policy.regions) };
+        let state_account =
+            state.as_ref().filter(|_| policy.regions).and_then(|state| state.account().cloned());
         let kv_alloc = |bytes: u64| {
-            if managed {
-                b.alloc_managed(bytes)
-            } else {
-                b.alloc(bytes)
-            }
+            if managed { b.alloc_managed(bytes) } else { b.alloc(bytes) }
         };
         // Buffer `id` of the declared state, or without one `initial` rows
         // of `row_bytes` allocated whole (`rocm_graph_alloc_comp_rows`).
@@ -964,9 +905,7 @@ impl Graph {
             logits: b.alloc(vocab_dim * F32)?,
         };
         if ws.prefill_cap < prefill_cap {
-            return Err(gufo_deepseek_v4_flash_kernels::Error {
-                op: "batch workspace too small",
-            });
+            return Err(gufo_deepseek_v4_flash_kernels::Error { op: "batch workspace too small" });
         }
         Ok(Self {
             d,
@@ -989,13 +928,7 @@ impl Graph {
 
     /// Refuses a workspace other than the one this graph leases.
     pub(crate) fn check_workspace(&self, ws: &BatchWorkspace) -> Result<()> {
-        if ws.lent_by(&self.workspace) {
-            Ok(())
-        } else {
-            Err(Error {
-                op: "batch workspace",
-            })
-        }
+        if ws.lent_by(&self.workspace) { Ok(()) } else { Err(Error { op: "batch workspace" }) }
     }
 
     /// `rocm_graph_reset_prefill_state`: no compressed rows, no support
@@ -1040,23 +973,13 @@ impl Graph {
         if self.raw_cap == 0 || n_tokens == 0 {
             return 0;
         }
-        let window = if self.raw_window != 0 {
-            self.raw_window
-        } else {
-            N_SWA
-        };
+        let window = if self.raw_window != 0 { self.raw_window } else { N_SWA };
         let last_pos = pos0 + n_tokens - 1;
         let mut needed = u64::from(n_tokens);
         if window != 0 {
-            needed += if n_tokens == 1 {
-                u64::from(window) - 1
-            } else {
-                u64::from(window)
-            };
+            needed += if n_tokens == 1 { u64::from(window) - 1 } else { u64::from(window) };
         }
-        needed = needed
-            .min(u64::from(last_pos) + 1)
-            .min(u64::from(self.raw_cap));
+        needed = needed.min(u64::from(last_pos) + 1).min(u64::from(self.raw_cap));
         needed as u32
     }
 
@@ -1074,9 +997,7 @@ impl Graph {
     pub fn reserve_compressed_rows(&mut self, b: &Backend, il: u32, required: u32) -> Result<()> {
         let managed = self.managed_kv_cache;
         let cache = &mut self.layers[il as usize];
-        let refuse = gufo_deepseek_v4_flash_kernels::Error {
-            op: "reserve compressed rows",
-        };
+        let refuse = gufo_deepseek_v4_flash_kernels::Error { op: "reserve compressed rows" };
         if required > cache.comp_cap {
             return Err(refuse);
         }
@@ -1103,11 +1024,7 @@ impl Graph {
         }
         let next = u64::from(cache.comp_cap).min(u64::from(required).max(capacity * 2));
         let alloc = |bytes: u64| {
-            if managed {
-                b.alloc_managed(bytes)
-            } else {
-                b.alloc(bytes)
-            }
+            if managed { b.alloc_managed(bytes) } else { b.alloc(bytes) }
         };
         let mut attention = alloc(next * row_bytes)?;
         let (mut mirror, mut indexer) = if indexed {
@@ -1124,11 +1041,7 @@ impl Graph {
                 _ => Ok(()),
             }
         };
-        copy(
-            &mut attention,
-            &cache.attn_comp,
-            u64::from(cache.n_comp) * row_bytes,
-        )?;
+        copy(&mut attention, &cache.attn_comp, u64::from(cache.n_comp) * row_bytes)?;
         if let (Some(mirror), Some(indexer)) = (&mut mirror, &mut indexer) {
             copy(
                 mirror,
@@ -1171,9 +1084,7 @@ impl Graph {
         n_comp: u32,
         n_tokens: u32,
     ) -> Result<()> {
-        let refuse = gufo_deepseek_v4_flash_kernels::Error {
-            op: "reserve indexer scores",
-        };
+        let refuse = gufo_deepseek_v4_flash_kernels::Error { op: "reserve indexer scores" };
         if n_comp == 0 || n_comp > self.comp_cap || n_tokens == 0 || n_tokens > self.prefill_cap {
             return Err(refuse);
         }
@@ -1216,15 +1127,9 @@ mod tests {
         let max = indexer_scores_max_bytes(comp_cap, 4096);
         assert_eq!(max, (256 << 20) + 262_146 * 31 * 4);
         assert!(u64::from(comp_cap) * 4096 * F32 > 4_000_000_000);
-        assert_eq!(
-            indexer_slice_tokens(comp_cap, 4096, INDEXER_SCORE_BUDGET_BYTES),
-            240
-        );
+        assert_eq!(indexer_slice_tokens(comp_cap, 4096, INDEXER_SCORE_BUDGET_BYTES), 240);
         // Shallow chunks stay one pass: up to about 64K tokens of depth.
-        assert_eq!(
-            indexer_slice_tokens(16_384, 4096, INDEXER_SCORE_BUDGET_BYTES),
-            4096
-        );
+        assert_eq!(indexer_slice_tokens(16_384, 4096, INDEXER_SCORE_BUDGET_BYTES), 4096);
         assert!(indexer_slice_tokens(16_385, 4096, INDEXER_SCORE_BUDGET_BYTES) < 4096);
     }
 
@@ -1282,10 +1187,7 @@ mod tests {
             let compressed = (0..N_LAYER).filter(|&il| ratio(il) != 0).count();
             let indexed = (0..N_LAYER).filter(|&il| ratio(il) == 4).count();
             assert_eq!(rows.declaration.buffers().len(), compressed + 2 * indexed);
-            assert_eq!(
-                rows.declaration.margin_tokens(),
-                state_margin_tokens() as usize
-            );
+            assert_eq!(rows.declaration.margin_tokens(), state_margin_tokens() as usize);
 
             let all = declare_state(context, prefill_cap, true).unwrap();
             let scores = all.scores.unwrap();

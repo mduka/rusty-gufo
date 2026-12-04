@@ -31,10 +31,7 @@ fn budget(tokens: usize, forced: &[TokenId], prompt: &[TokenId]) -> ReasoningBud
 }
 
 fn with_budget(budget: ReasoningBudget) -> SamplingConfig {
-    SamplingConfig {
-        reasoning_budget: Some(Arc::new(budget)),
-        ..SamplingConfig::default()
-    }
+    SamplingConfig { reasoning_budget: Some(Arc::new(budget)), ..SamplingConfig::default() }
 }
 
 #[test]
@@ -55,11 +52,7 @@ fn reasoning_budget_forces_the_end() {
     sampler.accept(token).unwrap();
     let token = sampler.sample(&logits(2)).unwrap();
     sampler.accept(token).unwrap();
-    assert_eq!(
-        sampler.forced_token(),
-        Some(3),
-        "two reasoning tokens exhaust a budget of two"
-    );
+    assert_eq!(sampler.forced_token(), Some(3), "two reasoning tokens exhaust a budget of two");
     assert!(
         sampler.needs_constraint_mask().unwrap(),
         "device sampling defers the forced end to the host sampler"
@@ -69,41 +62,22 @@ fn reasoning_budget_forces_the_end() {
             && sampler.can_select_argmax(3, false).unwrap(),
         "only the reasoning end is a selectable argmax"
     );
-    assert_eq!(
-        sampler
-            .distribution(&logits(1))
-            .unwrap()
-            .best_token()
-            .unwrap(),
-        3
-    );
+    assert_eq!(sampler.distribution(&logits(1)).unwrap().best_token().unwrap(), 3);
     let compact = [1.0f32, 0.0, 2.0];
     assert_eq!(
-        sampler
-            .distribution_compact(&compact, &[5, 3, 1])
-            .unwrap()
-            .best_token()
-            .unwrap(),
+        sampler.distribution_compact(&compact, &[5, 3, 1]).unwrap().best_token().unwrap(),
         1,
         "compact distributions index the forced end among their IDs"
     );
     // An MTP draft shortlist may miss the forced end: its proposal follows
     // the shortlist, and target verification rejects it and emits the end.
     assert_eq!(
-        sampler
-            .distribution_compact(&compact, &[5, 4, 1])
-            .unwrap()
-            .best_token()
-            .unwrap(),
+        sampler.distribution_compact(&compact, &[5, 4, 1]).unwrap().best_token().unwrap(),
         2,
         "a shortlist without the forced end keeps its own distribution"
     );
     let mut copy = sampler.clone();
-    assert_eq!(
-        sampler.sample(&logits(1)).unwrap(),
-        3,
-        "sampling returns the forced end"
-    );
+    assert_eq!(sampler.sample(&logits(1)).unwrap(), 3, "sampling returns the forced end");
     copy.accept(3).unwrap();
     assert!(
         copy.forced_token().is_none()
@@ -111,16 +85,9 @@ fn reasoning_budget_forces_the_end() {
             && sampler.forced_token().is_some(),
         "copies advance independently, as speculative verification needs"
     );
-    assert_eq!(
-        copy.sample(&logits(6)).unwrap(),
-        6,
-        "the answer samples normally"
-    );
+    assert_eq!(copy.sample(&logits(6)).unwrap(), 6, "the answer samples normally");
     copy.reset_history(&[]);
-    assert!(
-        copy.forced_token().is_none(),
-        "a restart counts the budget again"
-    );
+    assert!(copy.forced_token().is_none(), "a restart counts the budget again");
 }
 
 #[test]
@@ -133,16 +100,9 @@ fn early_end_and_no_budget() {
     );
     let mut unlimited = SamplerState::new(SamplingConfig::default(), &[]).unwrap();
     unlimited.accept_tokens(&[1; 100]).unwrap();
-    assert!(
-        unlimited.forced_token().is_none(),
-        "requests without a budget are unchanged"
-    );
+    assert!(unlimited.forced_token().is_none(), "requests without a budget are unchanged");
     let zero = SamplerState::new(with_budget(budget(0, &[3], &[])), &[]).unwrap();
-    assert_eq!(
-        zero.forced_token(),
-        Some(3),
-        "a zero budget closes reasoning at once"
-    );
+    assert_eq!(zero.forced_token(), Some(3), "a zero budget closes reasoning at once");
 }
 
 /// Qwen as llama.cpp runs it: the prompt ends with "<think>\n", the forced
@@ -162,10 +122,7 @@ fn reasoning_budget_matches_llama_cpp() {
         let mut expected = vec![1; tokens - 1];
         expected.extend([4, 3]);
         expected.resize(8, 1);
-        assert_eq!(
-            emitted, expected,
-            "the prompt newline counts, the end is forced"
-        );
+        assert_eq!(emitted, expected, "the prompt newline counts, the end is forced");
     }
     let mut zero = SamplerState::new(with_budget(budget(0, &[4, 3], &[4])), &[]).unwrap();
     assert_eq!(
@@ -174,38 +131,23 @@ fn reasoning_budget_matches_llama_cpp() {
         "a zero budget's prompt newline stands for the forced newline"
     );
     zero.accept(3).unwrap();
-    assert!(
-        zero.forced_token().is_none(),
-        "the forced end completes reasoning"
-    );
+    assert!(zero.forced_token().is_none(), "the forced end completes reasoning");
 
     let mut ending = budget(2, &[4, 3], &[]);
     ending.ends.push(7);
     let mut tool = SamplerState::new(with_budget(ending), &[]).unwrap();
     tool.accept(7).unwrap();
     tool.accept_tokens(&[1; 4]).unwrap();
-    assert!(
-        tool.forced_token().is_none(),
-        "a tool call ends reasoning before the budget"
-    );
+    assert!(tool.forced_token().is_none(), "a tool call ends reasoning before the budget");
 
     // Token 5 ends inside a UTF-8 character, token 6 completes it.
     let mut utf8 = budget(2, &[3], &[]);
-    utf8.partial_utf8 = Some(Arc::new(vec![
-        false, false, false, false, false, true, false, false,
-    ]));
+    utf8.partial_utf8 = Some(Arc::new(vec![false, false, false, false, false, true, false, false]));
     let mut split = SamplerState::new(with_budget(utf8), &[]).unwrap();
     split.accept_tokens(&[1, 5, 5]).unwrap();
-    assert!(
-        split.forced_token().is_none(),
-        "a spent budget waits for a whole character"
-    );
+    assert!(split.forced_token().is_none(), "a spent budget waits for a whole character");
     split.accept(6).unwrap();
-    assert_eq!(
-        split.forced_token(),
-        Some(3),
-        "the end follows the completed character"
-    );
+    assert_eq!(split.forced_token(), Some(3), "the end follows the completed character");
 }
 
 #[test]
@@ -227,10 +169,7 @@ fn reasoning_budget_keeps_literal_answer() {
         );
     }
     assert_eq!(
-        build_distribution(&logits(1), &config, &[], &[1])
-            .unwrap()
-            .best_token()
-            .unwrap(),
+        build_distribution(&logits(1), &config, &[], &[1]).unwrap().best_token().unwrap(),
         4,
         "distribution construction enforces an exhausted budget"
     );
@@ -248,20 +187,10 @@ fn reasoning_budget_keeps_literal_answer() {
 /// and the answer after it stays constrained.
 #[test]
 fn reasoning_budget_with_grammar() {
-    let pieces: [&[u8]; 6] = [
-        b"thinking",
-        b"</think>",
-        b"{\"x\":",
-        b"true}",
-        b"prose",
-        b"",
-    ];
+    let pieces: [&[u8]; 6] = [b"thinking", b"</think>", b"{\"x\":", b"true}", b"prose", b""];
     let vocabulary = Arc::new(
         ConstraintVocabulary::new(pieces.len() as u32, |i| {
-            Ok(Piece {
-                text: pieces[i as usize].to_vec(),
-                stop: i == 5,
-            })
+            Ok(Piece { text: pieces[i as usize].to_vec(), stop: i == 5 })
         })
         .unwrap(),
     );
@@ -302,16 +231,10 @@ fn generate(
     reasoning: &[TokenId],
     preferred: &[TokenId],
 ) -> String {
-    let owned: Vec<Vec<u8>> = pieces
-        .iter()
-        .map(|piece| piece.as_bytes().to_vec())
-        .collect();
+    let owned: Vec<Vec<u8>> = pieces.iter().map(|piece| piece.as_bytes().to_vec()).collect();
     let vocabulary = Arc::new(
         ConstraintVocabulary::new(pieces.len() as u32, |i| {
-            Ok(Piece {
-                text: owned[i as usize].clone(),
-                stop: owned[i as usize].is_empty(),
-            })
+            Ok(Piece { text: owned[i as usize].clone(), stop: owned[i as usize].is_empty() })
         })
         .expect("vocabulary"),
     );
@@ -353,9 +276,7 @@ fn generate(
 #[test]
 fn reasoning_budget_follows_grammar_end() {
     let json = JsonConstraint::with_reasoning(JsonConstraint::object().unwrap());
-    let pieces = [
-        "thinking", "</think>", "</", "think>", "{\"x\":", "true}", "",
-    ];
+    let pieces = ["thinking", "</think>", "</", "think>", "{\"x\":", "true}", ""];
     let spelled = generate(json.clone(), &pieces, 4, &[0, 2, 3, 4], &[5, 6]);
     assert_eq!(
         spelled, "thinking</think>{\"x\":true}",
@@ -418,10 +339,7 @@ fn partial_utf8_tokens() {
         &[0x80, 0x80, 0x80, 0x80],
     ];
     let vocabulary = ConstraintVocabulary::new(pieces.len() as u32, |i| {
-        Ok(Piece {
-            text: pieces[i as usize].to_vec(),
-            stop: false,
-        })
+        Ok(Piece { text: pieces[i as usize].to_vec(), stop: false })
     })
     .unwrap();
     assert_eq!(
@@ -451,16 +369,9 @@ fn reasoning_budget_waits_for_the_opener() {
         assert!(sampler.forced_token().is_none(), "before token {token}");
         sampler.accept(token).unwrap();
     }
-    assert!(
-        sampler.forced_token().is_none(),
-        "one token after the opener"
-    );
+    assert!(sampler.forced_token().is_none(), "one token after the opener");
     sampler.accept(2).unwrap();
-    assert_eq!(
-        sampler.forced_token(),
-        Some(3),
-        "two tokens after the opener"
-    );
+    assert_eq!(sampler.forced_token(), Some(3), "two tokens after the opener");
     sampler.accept(3).unwrap();
     assert!(sampler.forced_token().is_none(), "the forced end closes it");
 
@@ -472,10 +383,7 @@ fn reasoning_budget_waits_for_the_opener() {
         assert!(direct.forced_token().is_none(), "after token {token}");
     }
     // A zero budget forces the end right after the opener.
-    let zero = with_budget(ReasoningBudget {
-        opener: Some(5),
-        ..budget(0, &[3], &[])
-    });
+    let zero = with_budget(ReasoningBudget { opener: Some(5), ..budget(0, &[3], &[]) });
     let mut sampler = SamplerState::new(zero, &[]).unwrap();
     assert!(sampler.forced_token().is_none());
     sampler.accept(5).unwrap();

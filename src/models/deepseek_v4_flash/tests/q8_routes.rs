@@ -33,10 +33,7 @@ fn encode(engine: &Engine, text: &str) -> Vec<i32> {
 }
 
 fn named<'a>(items: &'a [Value], name: &str) -> &'a Value {
-    items
-        .iter()
-        .find(|item| item.member_str("name", "") == name)
-        .unwrap()
+    items.iter().find(|item| item.member_str("name", "") == name).unwrap()
 }
 
 /// The engine with the F16 weight cache disabled, and the `forward.json`
@@ -53,9 +50,7 @@ fn setup() -> (Engine, Value, Value) {
 /// Logits digests and greedy IDs of one session, step by step.
 fn single(engine: &mut Engine, case: &Value) -> Value {
     let prompt = encode(engine, case.find("text").unwrap().str());
-    let mut session = engine
-        .create_session(case.member_size("context", 0) as u32, false)
-        .unwrap();
+    let mut session = engine.create_session(case.member_size("context", 0) as u32, false).unwrap();
     session.sync(engine, &prompt).unwrap();
     let (mut logits, mut ids) = (Value::array(), Value::array());
     for step in 0..=STEPS {
@@ -123,10 +118,7 @@ fn q8_routes_match_the_recorded_runtime() {
 fn record_q8_routes() {
     let (mut engine, case, batch) = setup();
     let fixture = Value::object()
-        .with(
-            "source",
-            "the Rust runtime on ROCm 10.1 (tests/q8_routes.rs)",
-        )
+        .with("source", "the Rust runtime on ROCm 10.1 (tests/q8_routes.rs)")
         .with("case", single(&mut engine, &case))
         .with("batch", batched(&mut engine, &batch));
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/q8_routes.json");

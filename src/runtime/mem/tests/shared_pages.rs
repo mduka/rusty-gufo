@@ -85,10 +85,7 @@ impl FakeRange {
     /// (a fault otherwise).
     fn reach(&self, index: usize) -> Arc<PageData> {
         match self.slots().get(index) {
-            Some(Slot::Mapped {
-                page,
-                accessible: true,
-            }) => page.0.clone(),
+            Some(Slot::Mapped { page, accessible: true }) => page.0.clone(),
             _ => panic!("device fault: page {index} is not mapped and accessible"),
         }
     }
@@ -139,18 +136,12 @@ impl StateBackend for Fake {
 
     fn create_page(&self) -> Option<FakePage> {
         self.live.fetch_add(1, Ordering::SeqCst);
-        Some(FakePage(Arc::new(PageData {
-            words: Mutex::new(None),
-            live: self.live.clone(),
-        })))
+        Some(FakePage(Arc::new(PageData { words: Mutex::new(None), live: self.live.clone() })))
     }
 
     fn reserve(&self, pages: usize) -> Option<FakeRange> {
         let base = (self.next_base.fetch_add(pages + 1, Ordering::SeqCst) + 1) * PAGE_BYTES;
-        Some(FakeRange {
-            slots: Mutex::new((0..pages).map(|_| Slot::Never).collect()),
-            base,
-        })
+        Some(FakeRange { slots: Mutex::new((0..pages).map(|_| Slot::Never).collect()), base })
     }
 
     fn address(&self, range: &FakeRange) -> usize {
@@ -166,10 +157,7 @@ impl StateBackend for Fake {
             Some(Slot::Never | Slot::Unmapped) => {}
             _ => return Err(page),
         }
-        slots[index] = Slot::Mapped {
-            page,
-            accessible: false,
-        };
+        slots[index] = Slot::Mapped { page, accessible: false };
         Ok(())
     }
 
@@ -232,14 +220,9 @@ impl StateBackend for Fake {
     fn fix_pages(&self, fixups: &[PageFixup<'_, FakeRange>]) -> bool {
         for fixup in fixups {
             match *fixup {
-                PageFixup::Copy {
-                    destination,
-                    page,
-                    source,
-                    source_page,
-                } => destination
-                    .reach(page)
-                    .copy_from(&source.reach(source_page)),
+                PageFixup::Copy { destination, page, source, source_page } => {
+                    destination.reach(page).copy_from(&source.reach(source_page))
+                }
                 PageFixup::Clear { destination, page } => destination.reach(page).clear(),
             }
             self.fixed.fetch_add(1, Ordering::SeqCst);
@@ -264,13 +247,8 @@ struct Pool(Arc<PagePool<Fake>>);
 impl Pool {
     fn new() -> Self {
         Self(
-            PagePool::new(
-                Arc::new(Fake::default()),
-                Box::new(|_| false),
-                Box::new(|| 0),
-                0,
-            )
-            .expect("pool thread"),
+            PagePool::new(Arc::new(Fake::default()), Box::new(|_| false), Box::new(|| 0), 0)
+                .expect("pool thread"),
         )
     }
 
@@ -294,21 +272,14 @@ impl Drop for Pool {
 }
 
 fn shape(row_bytes: usize, rows: usize, segments: usize) -> RegionShape {
-    RegionShape {
-        segments,
-        ..RegionShape::new(row_bytes, rows)
-    }
+    RegionShape { segments, ..RegionShape::new(row_bytes, rows) }
 }
 
 /// `FillRows`' pattern from word `first` on: word `i` of segment `segment`
 /// holds `salt ^ (segment * 1000003 + i)`.
 fn pattern(segment: usize, first: usize, words: usize, salt: u32) -> Vec<u32> {
     (first..first + words)
-        .map(|i| {
-            salt ^ (segment as u32)
-                .wrapping_mul(1_000_003)
-                .wrapping_add(i as u32)
-        })
+        .map(|i| salt ^ (segment as u32).wrapping_mul(1_000_003).wrapping_add(i as u32))
         .collect()
 }
 
@@ -352,12 +323,7 @@ fn parked_matches(
 }
 
 fn zero(region: &Region<Fake>, offset: usize, words: usize) -> bool {
-    region
-        .range()
-        .unwrap()
-        .read_words(offset, words)
-        .iter()
-        .all(|&word| word == 0)
+    region.range().unwrap().read_words(offset, words).iter().all(|&word| word == 0)
 }
 
 fn fail_flush() -> bool {
@@ -382,19 +348,9 @@ fn shared_pages() {
     let a = pool.region(RegionShape::new(row_bytes, rows));
     let b = pool.region(RegionShape::new(row_bytes, rows));
     assert!(Arc::ptr_eq(&pool.0.find_region(a.address()).unwrap(), &a));
-    assert!(Arc::ptr_eq(
-        &pool.0.find_region(a.address() + a.bytes() - 1).unwrap(),
-        &a
-    ));
-    assert!(Arc::ptr_eq(
-        &pool.0.find_region(b.address() + 5).unwrap(),
-        &b
-    ));
-    assert!(
-        pool.0
-            .find_region(a.address() + a.bytes())
-            .is_none_or(|r| !Arc::ptr_eq(&r, &a))
-    );
+    assert!(Arc::ptr_eq(&pool.0.find_region(a.address() + a.bytes() - 1).unwrap(), &a));
+    assert!(Arc::ptr_eq(&pool.0.find_region(b.address() + 5).unwrap(), &b));
+    assert!(pool.0.find_region(a.address() + a.bytes()).is_none_or(|r| !Arc::ptr_eq(&r, &a)));
     // The writer fills four pages and half of the fifth.
     let frontier = 4 * rows_per_page + rows_per_page / 2;
     a.ensure(frontier).unwrap();
@@ -475,10 +431,7 @@ fn shared_pages() {
     // Pages 0 and 1 are still mapped by the second session; 2, 3 and 4
     // only by the checkpoint.
     assert_eq!(ledger.totals().mapped_bytes, mapped);
-    assert_eq!(
-        ledger.totals().lendable_bytes,
-        before.lendable_bytes + 3 * PAGE_BYTES
-    );
+    assert_eq!(ledger.totals().lendable_bytes, before.lendable_bytes + 3 * PAGE_BYTES);
     a.ensure(frontier).unwrap();
     fill_rows(&a, 0, frontier, 0xcc);
     for (p, at) in parked.iter().enumerate().take(4) {
@@ -509,8 +462,7 @@ fn shared_pages() {
     let mapped_now = ledger.totals().mapped_bytes;
     assert_eq!(a.shared_pages(), 2);
     assert_eq!(b.shared_pages(), 2);
-    a.prepare_write(2 * rows_per_page, 3 * rows_per_page, 2 * rows_per_page)
-        .unwrap();
+    a.prepare_write(2 * rows_per_page, 3 * rows_per_page, 2 * rows_per_page).unwrap();
     assert_eq!(ledger.totals().mapped_bytes, mapped_now);
     // Pages 0 and 1 are still shared by the two sessions: rewriting page 0
     // in place copies it, rows included.
@@ -556,10 +508,7 @@ fn shared_segments() {
         for p in 0..3 {
             let page = s * segment_pages + p;
             let shared = a
-                .share(
-                    page,
-                    s * stride + ((p + 1) * PAGE_BYTES).min(frontier * row_bytes),
-                )
+                .share(page, s * stride + ((p + 1) * PAGE_BYTES).min(frontier * row_bytes))
                 .expect("shared page");
             parked.push(park.park(&shared).expect("parked"));
             if p < 2 {
@@ -591,10 +540,7 @@ fn shared_segments() {
     assert_eq!(pool.0.stats().fixups, segments);
     b.settle_remaps().unwrap();
     assert_eq!(b.shared_pages(), 3);
-    assert_eq!(
-        ledger.totals().mapped_bytes,
-        mapped + 2 * segments * PAGE_BYTES
-    );
+    assert_eq!(ledger.totals().mapped_bytes, mapped + 2 * segments * PAGE_BYTES);
     assert!(rows_match(&b, 0, rewind, 0xaa));
     // Its new rows reach neither the writer nor the checkpoint.
     fill_rows(&b, rewind, frontier, 0xbb);
@@ -643,9 +589,7 @@ fn restored(pool: &Pool, park: &PagePark<Fake>, salt: u32) -> Pair {
     let mut parked = Vec::new();
     let mut plan = Vec::new();
     for p in 0..3 {
-        let at = park
-            .park(&a.share(p, (p + 1) * PAGE_BYTES).unwrap())
-            .unwrap();
+        let at = park.park(&a.share(p, (p + 1) * PAGE_BYTES).unwrap()).unwrap();
         plan.push(Some(at.page().clone()));
         parked.push(at);
     }
@@ -736,10 +680,7 @@ fn flush_after_trim() -> bool {
     if settling == Some(std::thread::current().id()) && !FLUSH_ENTERED.swap(true, Ordering::SeqCst)
     {
         wait_for(&TRIM_STARTED, Duration::from_secs(5));
-        wait_for(
-            &TRIM_DONE,
-            Duration::from_millis(TRIM_WINDOW_MS.load(Ordering::SeqCst) as u64),
-        );
+        wait_for(&TRIM_DONE, Duration::from_millis(TRIM_WINDOW_MS.load(Ordering::SeqCst) as u64));
         TRIM_SEEN.store(TRIM_DONE.load(Ordering::SeqCst), Ordering::SeqCst);
     }
     false
@@ -785,11 +726,7 @@ fn unmap_waits_for_settling_copies() {
         // waits 100 ms for it.
         let pair = rewound(&pool, &park, 0xcc);
         assert_eq!(pool.0.stats().fixups, 1);
-        assert!(!trim_during_failed_settle(
-            &pair,
-            PAIR_ROWS_PER_PAGE,
-            Duration::from_millis(100)
-        ));
+        assert!(!trim_during_failed_settle(&pair, PAIR_ROWS_PER_PAGE, Duration::from_millis(100)));
         assert_eq!(pool.0.stats().fixups, 0);
         pair.a.settle_remaps().unwrap();
         assert!(rows_match(&pair.b, 0, PAIR_ROWS_PER_PAGE, 0xcc));
@@ -798,11 +735,7 @@ fn unmap_waits_for_settling_copies() {
     // Trims page 2 alone: the trim ends while a's call waits for it, and
     // the copy into page 1 runs at the next barrier.
     let pair = rewound(&pool, &park, 0xdd);
-    assert!(trim_during_failed_settle(
-        &pair,
-        2 * PAIR_ROWS_PER_PAGE,
-        Duration::from_secs(5)
-    ));
+    assert!(trim_during_failed_settle(&pair, 2 * PAIR_ROWS_PER_PAGE, Duration::from_secs(5)));
     assert_eq!(pool.0.stats().fixups, 1);
     pair.b.settle_remaps().unwrap();
     assert_eq!(pool.0.stats().fixups, 0);
@@ -840,12 +773,8 @@ fn dropped_copy_after_a_direct_barrier() {
     assert!(kept_rows_match(&pair, 0xef));
     assert_eq!(pool.0.stats().aliases, 0);
     // An alias given back unqueued, as by a replacement that gave up.
-    let alias = pool
-        .0
-        .alias_for_copy(pair.parked[0].page().handle().unwrap())
-        .unwrap();
-    pool.0
-        .return_alias(alias, Some(pair.parked[0].page().clone()));
+    let alias = pool.0.alias_for_copy(pair.parked[0].page().handle().unwrap()).unwrap();
+    pool.0.return_alias(alias, Some(pair.parked[0].page().clone()));
     assert_eq!(pool.0.stats().aliases, 1);
     assert_eq!(pool.0.stats().held_sources, 1);
     // It goes without a barrier.
@@ -857,10 +786,7 @@ fn dropped_copy_after_a_direct_barrier() {
     assert_eq!(pool.0.stats().held_sources, 0);
     assert_eq!(RemapBarrier::stats().settles, settles);
     // One given back with no page to hold counts the same.
-    let alias = pool
-        .0
-        .alias_for_copy(pair.parked[0].page().handle().unwrap())
-        .unwrap();
+    let alias = pool.0.alias_for_copy(pair.parked[0].page().handle().unwrap()).unwrap();
     pool.0.return_alias(alias, None);
     assert_eq!(pool.0.stats().aliases, 1);
     assert_eq!(pool.0.stats().held_sources, 0);
@@ -890,10 +816,7 @@ fn an_unqueued_alias_stays_mapped() {
     let pool = Pool::new();
     let park = pool.park();
     let pair = rewound(&pool, &park, 0xf1);
-    let alias = pool
-        .0
-        .alias_for_copy(pair.parked[0].page().handle().unwrap())
-        .unwrap();
+    let alias = pool.0.alias_for_copy(pair.parked[0].page().handle().unwrap()).unwrap();
     assert_eq!(pool.0.stats().aliases, 2);
     // b's copy runs and its alias goes; the held one stays.
     pair.b.settle_remaps().unwrap();
@@ -903,8 +826,7 @@ fn an_unqueued_alias_stays_mapped() {
     assert!(RemapBarrier::settle());
     pair.a.settle_remaps().unwrap();
     assert_eq!(pool.0.stats().aliases, 1);
-    pool.0
-        .return_alias(alias, Some(pair.parked[0].page().clone()));
+    pool.0.return_alias(alias, Some(pair.parked[0].page().clone()));
     pair.a.settle_remaps().unwrap();
     let stats = pool.0.stats();
     assert_eq!((stats.aliases, stats.held_sources), (0, 0));
@@ -948,12 +870,8 @@ fn a_restore_plan_maps_only_complete_pages() {
     let b = pool.region(RegionShape::new(1024, 4 * rows_per_page));
     a.ensure(4 * rows_per_page).unwrap();
     fill_rows(&a, 0, 4 * rows_per_page, 0x11);
-    let parked: Vec<_> = (0..4)
-        .map(|p| {
-            park.park(&a.share(p, (p + 1) * PAGE_BYTES).unwrap())
-                .unwrap()
-        })
-        .collect();
+    let parked: Vec<_> =
+        (0..4).map(|p| park.park(&a.share(p, (p + 1) * PAGE_BYTES).unwrap()).unwrap()).collect();
     let chunk = PAGE_BYTES / 4;
     let mut plan = RestorePlan::new(&b, Some(&park));
     // Page 0 in four chunks, page 1 only half, page 2 at the wrong offset,
@@ -962,17 +880,9 @@ fn a_restore_plan_maps_only_complete_pages() {
         plan.add(k * chunk, parked[0].address() + k * chunk, chunk);
     }
     plan.add(PAGE_BYTES, parked[1].address(), PAGE_BYTES / 2);
-    plan.add(
-        2 * PAGE_BYTES + 1024,
-        parked[2].address(),
-        PAGE_BYTES - 1024,
-    );
+    plan.add(2 * PAGE_BYTES + 1024, parked[2].address(), PAGE_BYTES - 1024);
     plan.add(3 * PAGE_BYTES, parked[3].address(), PAGE_BYTES / 2);
-    plan.add(
-        3 * PAGE_BYTES + PAGE_BYTES / 2,
-        parked[0].address(),
-        PAGE_BYTES / 2,
-    );
+    plan.add(3 * PAGE_BYTES + PAGE_BYTES / 2, parked[0].address(), PAGE_BYTES / 2);
     let adopted = plan.apply(4 * rows_per_page);
     b.settle_remaps().unwrap();
     assert_eq!(adopted, [true, false, false, false]);
@@ -982,11 +892,7 @@ fn a_restore_plan_maps_only_complete_pages() {
     // Without a park the plan only releases what others share.
     let mut plan = RestorePlan::new(&b, None);
     plan.add(0, parked[0].address(), PAGE_BYTES);
-    assert!(
-        plan.apply(4 * rows_per_page)
-            .iter()
-            .all(|&adopted| !adopted)
-    );
+    assert!(plan.apply(4 * rows_per_page).iter().all(|&adopted| !adopted));
     b.settle_remaps().unwrap();
     assert_eq!(b.shared_pages(), 0);
     assert_eq!(b.backed_rows(), 0);
@@ -1005,24 +911,16 @@ fn parked_rows_share_rows_within_one_page() {
     let a = pool.region(RegionShape::new(1024, 2 * rows_per_page));
     a.ensure(2 * rows_per_page).unwrap();
     fill_rows(&a, 0, 2 * rows_per_page, 0x22);
-    let view = rows
-        .share(a.address() + PAGE_BYTES + 4096, 8192)
-        .expect("rows within page 1");
+    let view = rows.share(a.address() + PAGE_BYTES + 4096, 8192).expect("rows within page 1");
     assert_eq!(view.bytes(), 8192);
     assert!(rows.contains(view.address()));
     assert!(!rows.contains(a.address()));
     let (range, offset) = park.range_of(view.address()).unwrap();
-    assert_eq!(
-        range.read_words(offset, 2048),
-        pattern(0, WORDS + 1024, 2048, 0x22)
-    );
+    assert_eq!(range.read_words(offset, 2048), pattern(0, WORDS + 1024, 2048, 0x22));
     assert_eq!(a.shared_pages(), 1);
     assert!(rows.share(a.address() + PAGE_BYTES - 1024, 2048).is_none());
     assert!(rows.share(a.address(), 0).is_none());
-    assert!(
-        rows.share(a.address() + a.bytes() + PAGE_BYTES, 1024)
-            .is_none()
-    );
+    assert!(rows.share(a.address() + a.bytes() + PAGE_BYTES, 1024).is_none());
     // The same page shares one park address.
     let again = rows.share(a.address() + PAGE_BYTES, 1024).unwrap();
     assert_eq!(again.address(), view.address() - 4096);

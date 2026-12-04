@@ -34,22 +34,10 @@ fn run(b: &Backend, rows: u32) {
     let mut x = b.alloc(bytes.len() as u64).unwrap();
     b.write(&mut x, 0, &bytes).unwrap();
     let mut tokens = b.alloc(u64::from(rows) * 4).unwrap();
-    b.write(&mut tokens, 0, &vec![0u8; rows as usize * 4])
-        .unwrap();
+    b.write(&mut tokens, 0, &vec![0u8; rows as usize * 4]).unwrap();
     let mut probs = b.alloc(bytes.len() as u64).unwrap();
     let mut selection = b.alloc_expert_selection(rows).unwrap();
-    b.router_select_batch(
-        &mut selection,
-        0,
-        &mut probs,
-        &x,
-        &tokens,
-        0,
-        None,
-        None,
-        rows,
-    )
-    .unwrap();
+    b.router_select_batch(&mut selection, 0, &mut probs, &x, &tokens, 0, None, None, rows).unwrap();
     let mut out = vec![0u8; bytes.len()];
     b.read(&probs, 0, &mut out).unwrap();
     let row_bytes = experts as u64 * 4;
@@ -57,8 +45,7 @@ fn run(b: &Backend, rows: u32) {
         let row_logits = x.view(row * row_bytes, row_bytes).unwrap();
         let mut row_probs = b.alloc(row_bytes).unwrap();
         let mut one = b.alloc_expert_selection(1).unwrap();
-        b.router_select(&mut one, &mut row_probs, &row_logits, None, None, 0)
-            .unwrap();
+        b.router_select(&mut one, &mut row_probs, &row_logits, None, None, 0).unwrap();
         let mut single = vec![0u8; row_bytes as usize];
         b.read(&row_probs, 0, &mut single).unwrap();
         let batch = &out[(row * row_bytes) as usize..((row + 1) * row_bytes) as usize];

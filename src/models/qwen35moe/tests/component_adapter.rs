@@ -80,11 +80,7 @@ fn runner<D: ServeDraft>(model: &Path, speculation: Speculation<'_>) -> Arc<Qwen
         // The MTP block is embedded in the target's GGUF.
         Speculation::Mtp => (
             None,
-            Some(MtpOptions {
-                model_path: model.into(),
-                max_draft_tokens: 3,
-                min_draft_tokens: 1,
-            }),
+            Some(MtpOptions { model_path: model.into(), max_draft_tokens: 3, min_draft_tokens: 1 }),
         ),
     };
     Arc::new(
@@ -105,19 +101,11 @@ fn runner<D: ServeDraft>(model: &Path, speculation: Speculation<'_>) -> Arc<Qwen
 fn prompt<D: ServeDraft>(runner: &QwenRunner<D>) -> Vec<Token> {
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..90 {
-        text += &format!(
-            "Entry {i} holds {} units of part {}.\n",
-            i * 7919 % 1009,
-            i * 31 % 97
-        );
+        text += &format!("Entry {i} holds {} units of part {}.\n", i * 7919 % 1009, i * 31 % 97);
     }
     text += "Which part does entry 42 hold? Answer briefly, then list the next three entries.";
     let tokens = runner.tokenize(&text).unwrap();
-    assert!(
-        tokens.len() > INNER + 256,
-        "prompt of {} tokens",
-        tokens.len()
-    );
+    assert!(tokens.len() > INNER + 256, "prompt of {} tokens", tokens.len());
     tokens
 }
 
@@ -144,12 +132,7 @@ fn cache<D: ServeDraft>(runner: &QwenRunner<D>) -> Cache<D> {
         Some(device_copy_engine().expect("gfx1151 has an SDMA copy engine")),
     )
     .unwrap();
-    Cache {
-        resources,
-        ledger,
-        engine,
-        on_engine: std::cell::Cell::new(false),
-    }
+    Cache { resources, ledger, engine, on_engine: std::cell::Cell::new(false) }
 }
 
 impl<D: ServeDraft> Cache<D> {
@@ -166,10 +149,7 @@ impl<D: ServeDraft> Cache<D> {
         if !self.on_engine.get() {
             return self.stream();
         }
-        let stream = self
-            .engine
-            .try_acquire_engine()
-            .expect("a free restore lease");
+        let stream = self.engine.try_acquire_engine().expect("a free restore lease");
         assert!(stream.on_engine());
         Box::new(stream)
     }
@@ -184,14 +164,8 @@ impl<D: ServeDraft> Cache<D> {
             device_idle: Arc::new(|| false),
             reassignment_batch_size: self.resources.reassignment_batch_size,
         };
-        LeasedSlot::new(
-            &self.ledger,
-            self.adapter(),
-            self.stream(),
-            SlotId(id),
-            Some(spill),
-        )
-        .unwrap()
+        LeasedSlot::new(&self.ledger, self.adapter(), self.stream(), SlotId(id), Some(spill))
+            .unwrap()
     }
 
     /// A checkpoint of the lease's frontier: private state copied, rows
@@ -277,9 +251,7 @@ impl<D: ServeDraft> Cache<D> {
     ) {
         let adapter = self.adapter();
         let positions: Vec<_> = checkpoint.components().iter().map(|c| c.position).collect();
-        adapter
-            .begin_restore(lease.execution().unwrap(), &positions)
-            .unwrap();
+        adapter.begin_restore(lease.execution().unwrap(), &positions).unwrap();
         for c in checkpoint.components() {
             let d = c.descriptor;
             if let Some(private) = &c.private_state {
@@ -308,11 +280,7 @@ impl<D: ServeDraft> Cache<D> {
                 .collect();
             let view = |j: usize| {
                 let (first, end, _) = pieces[j];
-                pins[j]
-                    .bytes()
-                    .unwrap()
-                    .prefix((end - first) as usize * d.row_bytes)
-                    .unwrap()
+                pins[j].bytes().unwrap().prefix((end - first) as usize * d.row_bytes).unwrap()
             };
             let mut i = 0;
             while i < pieces.len() {
@@ -339,23 +307,13 @@ impl<D: ServeDraft> Cache<D> {
                 i = next;
             }
         }
-        assert!(
-            adapter
-                .validate(lease.execution().unwrap(), &positions)
-                .unwrap()
-        );
-        runner
-            .reconcile_state(lease.execution().unwrap(), checkpoint.boundary() as usize)
-            .unwrap();
+        assert!(adapter.validate(lease.execution().unwrap(), &positions).unwrap());
+        runner.reconcile_state(lease.execution().unwrap(), checkpoint.boundary() as usize).unwrap();
     }
 }
 
 fn greedy() -> SamplingConfig {
-    SamplingConfig {
-        temperature: 0.0,
-        logprobs: Some(5),
-        ..SamplingConfig::default()
-    }
+    SamplingConfig { temperature: 0.0, logprobs: Some(5), ..SamplingConfig::default() }
 }
 
 /// Tokens and log probabilities of a continuation, and the tokens each
@@ -378,9 +336,7 @@ fn continue_from<D: ServeDraft>(
     if offset != 0 {
         // As a restored state is: reconciled at the boundary, then reused.
         runner.reconcile_state(state, offset).unwrap();
-        runner
-            .prepare_prefix_reuse(state, &prompt[..offset])
-            .unwrap();
+        runner.prepare_prefix_reuse(state, &prompt[..offset]).unwrap();
     }
     let mut position = offset;
     while position < prompt.len() {
@@ -400,13 +356,10 @@ fn decode<D: ServeDraft>(
     let speculative = runner.descriptor().capabilities.multi_token_decode;
     while output.tokens.len() < DECODED {
         if speculative {
-            let step = runner
-                .decode_step(state, DECODED - output.tokens.len(), &mut sampler)
-                .unwrap();
+            let step =
+                runner.decode_step(state, DECODED - output.tokens.len(), &mut sampler).unwrap();
             output.widths.push(step.selections.len());
-            output
-                .tokens
-                .extend(step.selections.into_iter().map(|s| (s.token, s.logprobs)));
+            output.tokens.extend(step.selections.into_iter().map(|s| (s.token, s.logprobs)));
             if step.stop {
                 break;
             }
@@ -445,10 +398,7 @@ fn check_inventory<D: ServeDraft>(
     let positions = adapter.positions(state);
     let descriptors = adapter.components();
     assert_eq!(positions.len(), descriptors.len());
-    let rows = descriptors
-        .iter()
-        .filter(|d| d.kind == ComponentKind::AppendRows)
-        .count();
+    let rows = descriptors.iter().filter(|d| d.kind == ComponentKind::AppendRows).count();
     let private = descriptors.len() - rows;
     // Metadata, logits and frontier, a convolution and DeltaNet state per
     // recurrent layer (30 of 40); with DFlash2 its metadata, two rings per
@@ -503,12 +453,7 @@ fn conformance<D: ServeDraft>(
         let mut position = 0;
         while position < INNER {
             let step = runner
-                .prefill(
-                    lease.execution().unwrap(),
-                    &prompt,
-                    position,
-                    INNER - position,
-                )
+                .prefill(lease.execution().unwrap(), &prompt, position, INNER - position)
                 .unwrap();
             position += step.consumed_tokens;
         }
@@ -534,15 +479,11 @@ fn conformance<D: ServeDraft>(
         .unwrap();
         let mut position = 0;
         while position < prompt.len() {
-            let step = runner
-                .prefill(lease.execution().unwrap(), &prompt, position, 4096)
-                .unwrap();
+            let step = runner.prefill(lease.execution().unwrap(), &prompt, position, 4096).unwrap();
             position += step.consumed_tokens;
         }
         let end = cache.capture(&mut lease, &mut history, &prompt, true);
-        runner
-            .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-            .unwrap();
+        runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
         let end_expected = decode(&**runner, lease.execution().unwrap(), &prompt);
         lease.commit().unwrap();
         (inner_expected, inner, end_expected, end, borrowed)
@@ -551,9 +492,7 @@ fn conformance<D: ServeDraft>(
     // Restores into a fresh slot, then into one holding another frontier.
     let mut lease = b.acquire(None, &stop).unwrap();
     cache.restore(runner, &mut lease, &end);
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} prompt end into a fresh slot"),
         &end_expected,
@@ -574,9 +513,7 @@ fn conformance<D: ServeDraft>(
     // Restoring rows borrowed from a live slot: the end checkpoint's rows
     // still live in slot A, which committed its frontier.
     cache.restore(runner, &mut lease, &end);
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} rows read from a live slot"),
         &end_expected,
@@ -592,9 +529,7 @@ fn conformance<D: ServeDraft>(
         &continue_from(&**runner, lease.execution().unwrap(), &prompt, INNER),
     );
     cache.restore_on_engine(runner, &mut lease, &end);
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} lent rows on the copy engine"),
         &end_expected,
@@ -612,9 +547,7 @@ fn conformance<D: ServeDraft>(
     );
     let mut lease = b.acquire(None, &stop).unwrap();
     cache.restore(runner, &mut lease, &end);
-    runner
-        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
-        .unwrap();
+    runner.prepare_prefix_reuse(lease.execution().unwrap(), &prompt).unwrap();
     compare(
         &format!("{name} preserved prompt end"),
         &end_expected,
@@ -634,14 +567,7 @@ fn payload_bytes(checkpoint: &Checkpoint) -> Vec<Vec<u8>> {
         let d = c.descriptor;
         if let Some(private) = &c.private_state {
             let pin = private.pin_rows(&StopToken::none()).unwrap();
-            bytes.push(
-                pin.bytes()
-                    .unwrap()
-                    .prefix(d.state_bytes)
-                    .unwrap()
-                    .to_vec()
-                    .unwrap(),
-            );
+            bytes.push(pin.bytes().unwrap().prefix(d.state_bytes).unwrap().to_vec().unwrap());
         }
         let mut rows = |first: Rows, end: Rows, payload: &gufo_cache::Payload| {
             let pin = payload.pin_rows(&StopToken::none()).unwrap();
@@ -737,18 +663,13 @@ fn prefill_cancellation<D: ServeDraft>(name: &str, runner: &Arc<QwenRunner<D>>) 
             let prompt = &tokens[..prefix + 129];
             let before = bytes(&mut a, &tokens[..prefix]);
             interrupt(runner, a.execution().unwrap(), prompt, prefix, polls);
-            assert_eq!(
-                runner.checkpoint_position(a.slot().unwrap()).unwrap(),
-                prefix
-            );
+            assert_eq!(runner.checkpoint_position(a.slot().unwrap()).unwrap(), prefix);
             assert!(
                 bytes(&mut a, &tokens[..prefix]) == before,
                 "{case}: the cancelled step changed its frontier"
             );
             for lease in [&mut a, &mut b] {
-                let step = runner
-                    .prefill(lease.execution().unwrap(), prompt, prefix, 129)
-                    .unwrap();
+                let step = runner.prefill(lease.execution().unwrap(), prompt, prefix, 129).unwrap();
                 assert!(step.consumed_tokens == 129 && step.decode_ready);
             }
             assert!(
@@ -782,17 +703,11 @@ fn prefill_cancellation<D: ServeDraft>(name: &str, runner: &Arc<QwenRunner<D>>) 
             runner.select_next(state, &mut sampler).unwrap().token
         };
         pending.push(token);
-        runner
-            .prepare_prefix_reuse(state, &tokens[..prefix])
-            .unwrap();
+        runner.prepare_prefix_reuse(state, &tokens[..prefix]).unwrap();
     }
     assert_eq!(pending[0], pending[1]);
     let mut prompt = tokens[..prefix + 129].to_vec();
-    prompt[prefix] = if fixture[0] == pending[0] {
-        fixture[1]
-    } else {
-        fixture[0]
-    };
+    prompt[prefix] = if fixture[0] == pending[0] { fixture[1] } else { fixture[0] };
     let before = bytes(&mut a, &tokens[..prefix]);
     interrupt(runner, a.execution().unwrap(), &prompt, prefix, 12);
     assert!(
@@ -800,9 +715,7 @@ fn prefill_cancellation<D: ServeDraft>(name: &str, runner: &Arc<QwenRunner<D>>) 
         "{name}: the cancelled step lost the pending token"
     );
     for lease in [&mut a, &mut b] {
-        runner
-            .prefill(lease.execution().unwrap(), &prompt, prefix, 129)
-            .unwrap();
+        runner.prefill(lease.execution().unwrap(), &prompt, prefix, 129).unwrap();
     }
     assert!(
         bytes(&mut a, &prompt) == bytes(&mut b, &prompt),
@@ -820,10 +733,7 @@ fn prefill_cancellation<D: ServeDraft>(name: &str, runner: &Arc<QwenRunner<D>>) 
 fn target_prefill_cancellation_rolls_back() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let model = UD_Q4_K_M.model();
-    prefill_cancellation(
-        "qwen3.6-35b-a3b",
-        &runner::<Draft>(&model, Speculation::None),
-    );
+    prefill_cancellation("qwen3.6-35b-a3b", &runner::<Draft>(&model, Speculation::None));
 }
 
 #[test]
@@ -841,21 +751,14 @@ fn dflash_prefill_cancellation_rolls_back() {
 fn mtp_prefill_cancellation_rolls_back() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let model = UD_Q4_K_M.model();
-    prefill_cancellation(
-        "qwen3.6-35b-a3b-mtp",
-        &runner::<MtpBackend>(&model, Speculation::Mtp),
-    );
+    prefill_cancellation("qwen3.6-35b-a3b-mtp", &runner::<MtpBackend>(&model, Speculation::Mtp));
 }
 
 #[test]
 fn target_restores_continue_exactly() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let model = UD_Q4_K_M.model();
-    conformance(
-        "qwen3.6-35b-a3b",
-        &runner::<Draft>(&model, Speculation::None),
-        Speculation::None,
-    );
+    conformance("qwen3.6-35b-a3b", &runner::<Draft>(&model, Speculation::None), Speculation::None);
 }
 
 #[test]

@@ -207,10 +207,7 @@ impl Backend {
         top_k: u32,
     ) -> Result<()> {
         const OP: &str = "indexer topk";
-        ensure(
-            OP,
-            n_comp != 0 && n_tokens != 0 && top_k != 0 && top_k <= n_comp,
-        )?;
+        ensure(OP, n_comp != 0 && n_tokens != 0 && top_k != 0 && top_k <= n_comp)?;
         let mut selected = typed_mut::<i32>(OP, selected.output())?;
         let scores = typed::<f32>(OP, scores.input())?;
         let stream = self.stream();
@@ -219,11 +216,7 @@ impl Backend {
         // starts, for long decode rows and very long batch rows.
         let seeded = top_k == 512
             && n_comp <= 65536
-            && if n_tokens <= 8 {
-                n_comp > 9216
-            } else {
-                n_comp > 32768
-            };
+            && if n_tokens <= 8 { n_comp > 9216 } else { n_comp > 32768 };
         if seeded {
             let words = u64::from(n_tokens) * 4096;
             let Some(mut scratch) = self.scratch(words * 4, "indexer topk histogram") else {

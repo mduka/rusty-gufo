@@ -166,9 +166,7 @@ impl PathResult {
             self.phases.push(sample.clone());
             return;
         };
-        phase
-            .raw_repetitions
-            .extend_from_slice(&sample.raw_repetitions);
+        phase.raw_repetitions.extend_from_slice(&sample.raw_repetitions);
         phase.faults.add(sample.faults);
         if sample.status != "completed" {
             phase.status.clone_from(&sample.status);
@@ -250,11 +248,7 @@ impl AllocationReport {
             flag(self.all_requested_paths_reported),
             flag(self.checksums_verified),
             flag(self.phases_separated),
-            if self.success() {
-                "completed"
-            } else {
-                "failed"
-            },
+            if self.success() { "completed" } else { "failed" },
             options.warmup,
             options.repetitions,
             options.transfer_chunk_bytes,
@@ -360,11 +354,7 @@ impl AllocationReport {
              ROCm / Kernel   : {} / {}\n\
              GPU / Power     : {} / {}\n\
              Pages           : {} B base, {} huge pages @ {} B\n\n",
-            if self.success() {
-                "completed"
-            } else {
-                "failed"
-            },
+            if self.success() { "completed" } else { "failed" },
             self.fingerprint_id,
             self.engine_revision,
             inventory.toolchain.rocm_version,
@@ -392,11 +382,7 @@ impl AllocationReport {
                 path.allocation_api,
                 path.flags,
                 path.pointer_memory_type,
-                if path.checksum_verified {
-                    "verified"
-                } else {
-                    "n/a"
-                }
+                if path.checksum_verified { "verified" } else { "n/a" }
             );
             for phase in &path.phases {
                 let _ = write!(
@@ -446,11 +432,9 @@ pub fn parse_working_set_sizes(text: &str) -> Result<Vec<usize>, String> {
 /// refusals keep their message.
 fn hip_reason(error: &HipError) -> String {
     match error.kind {
-        ErrorKind::Runtime | ErrorKind::Poisoned => format!(
-            "{}: {}",
-            gufo_hip::error_name(error.code),
-            gufo_hip::error_string(error.code)
-        ),
+        ErrorKind::Runtime | ErrorKind::Poisoned => {
+            format!("{}: {}", gufo_hip::error_name(error.code), gufo_hip::error_string(error.code))
+        }
         _ => error.to_string(),
     }
 }
@@ -469,15 +453,8 @@ fn launch_error(error: LaunchError) -> HipError {
 /// `IsUnsupported`: not supported or an invalid value.
 fn failure_status(error: &HipError) -> &'static str {
     let unsupported = matches!(error.kind, ErrorKind::Runtime)
-        && matches!(
-            error.code,
-            HIP_ERROR_NOT_SUPPORTED | HIP_ERROR_INVALID_VALUE
-        );
-    if unsupported {
-        "unsupported"
-    } else {
-        "unavailable"
-    }
+        && matches!(error.code, HIP_ERROR_NOT_SUPPORTED | HIP_ERROR_INVALID_VALUE);
+    if unsupported { "unsupported" } else { "unavailable" }
 }
 
 /// Minor and major page faults of the process (`getrusage` in C++; the
@@ -493,10 +470,7 @@ fn read_faults() -> Faults {
     };
     let fields: Vec<&str> = rest.split_whitespace().collect();
     let field = |index: usize| fields.get(index).and_then(|v| v.parse().ok()).unwrap_or(0);
-    Faults {
-        minor: field(7),
-        major: field(9),
-    }
+    Faults { minor: field(7), major: field(9) }
 }
 
 fn fault_delta(before: Faults, after: Faults) -> Faults {
@@ -520,19 +494,13 @@ fn meminfo_value(key: &str) -> u64 {
         let Some(value) = fields.next().and_then(|v| v.parse::<u64>().ok()) else {
             continue;
         };
-        return if fields.next() == Some("kB") {
-            value.wrapping_mul(1024)
-        } else {
-            value
-        };
+        return if fields.next() == Some("kB") { value.wrapping_mul(1024) } else { value };
     }
     0
 }
 
 fn expected_checksum(size: usize, seed: u8) -> u64 {
-    let cycle: u64 = (0..256u32)
-        .map(|i| u64::from((i as u8).wrapping_add(seed)))
-        .sum();
+    let cycle: u64 = (0..256u32).map(|i| u64::from((i as u8).wrapping_add(seed))).sum();
     let mut total = (size / 256) as u64 * cycle;
     for index in 0..size % 256 {
         total += u64::from((index as u8).wrapping_add(seed));
@@ -597,17 +565,13 @@ fn measure_gpu(
         synchronization.reason.clone_from(&throughput.reason);
         return false;
     };
-    let enqueued = stream
-        .record(&start)
-        .and_then(|()| launch())
-        .and_then(|()| stream.record(&stop));
+    let enqueued =
+        stream.record(&start).and_then(|()| launch()).and_then(|()| stream.record(&stop));
     let before = read_faults();
     let wait = Instant::now();
     let waited = enqueued.and_then(|()| stop.synchronize());
     synchronization.raw_repetitions.push(milliseconds(wait));
-    synchronization
-        .faults
-        .add(fault_delta(before, read_faults()));
+    synchronization.faults.add(fault_delta(before, read_faults()));
     if let Err(error) = waited {
         throughput.fail(&error);
         synchronization.status.clone_from(&throughput.status);
@@ -619,9 +583,7 @@ fn measure_gpu(
     match elapsed {
         Ok(ms) if ms > 0.0 => {
             let seconds = f64::from(ms) / 1000.0;
-            throughput
-                .raw_repetitions
-                .push(bytes as f64 / 1.0e9 / seconds);
+            throughput.raw_repetitions.push(bytes as f64 / 1.0e9 / seconds);
             throughput.compute_statistics();
             synchronization.compute_statistics();
             true
@@ -647,13 +609,8 @@ enum Kind {
     Async,
 }
 
-const KINDS: [Kind; 5] = [
-    Kind::Malloc,
-    Kind::Managed,
-    Kind::HostMapped,
-    Kind::FileMapped,
-    Kind::Async,
-];
+const KINDS: [Kind; 5] =
+    [Kind::Malloc, Kind::Managed, Kind::HostMapped, Kind::FileMapped, Kind::Async];
 
 /// One allocation under test (`AllocationResource`) with the GPU checksum
 /// scalar of its stream.
@@ -667,27 +624,18 @@ struct Resource {
 
 impl Resource {
     fn buffer(&self) -> &DeviceBuffer<u8> {
-        self.buffer
-            .as_ref()
-            .expect("the buffer exists until cleanup")
+        self.buffer.as_ref().expect("the buffer exists until cleanup")
     }
 
     fn buffer_mut(&mut self) -> &mut DeviceBuffer<u8> {
-        self.buffer
-            .as_mut()
-            .expect("the buffer exists until cleanup")
+        self.buffer.as_mut().expect("the buffer exists until cleanup")
     }
 
     /// `Cleanup`: releases the memory (the free queue synchronises the
     /// device) and the stream. The checksum scalar goes too, because the
     /// stream lives as long as a buffer of it (C++ frees it afterwards).
     fn cleanup(self) {
-        let Resource {
-            buffer,
-            sum,
-            stream,
-            ..
-        } = self;
+        let Resource { buffer, sum, stream, .. } = self;
         drop(buffer);
         let _ = stream.synchronize();
         drop(sum);
@@ -707,9 +655,7 @@ impl Kernels {
         let blocks = gufo_hip::device_properties(0)
             .ok()
             .filter(|p| p.multiprocessor_count > 0)
-            .map_or(160, |p| {
-                (p.multiprocessor_count as u32).saturating_mul(8).max(1)
-            });
+            .map_or(160, |p| (p.multiprocessor_count as u32).saturating_mul(8).max(1));
         Self { blocks }
     }
 
@@ -745,8 +691,7 @@ impl Kernels {
 
     /// `VerifyGpuChecksum`.
     fn verify(&self, resource: &Resource, sum: &mut DeviceBuffer<u64>) -> Option<u64> {
-        self.checksum(&resource.stream, resource.buffer(), sum)
-            .ok()?;
+        self.checksum(&resource.stream, resource.buffer(), sum).ok()?;
         resource.stream.synchronize().ok()?;
         let mut value = [0u64];
         resource.stream.download(sum.as_slice(), &mut value).ok()?;
@@ -882,20 +827,11 @@ fn create_resource(kind: Kind, size: usize, result: &mut PathResult) -> Option<R
         }
         Err(error) => result.pointer_memory_type = format!("unavailable: {}", hip_reason(&error)),
     }
-    Some(Resource {
-        buffer: Some(buffer),
-        sum: None,
-        cpu_accessible,
-        managed,
-        stream,
-    })
+    Some(Resource { buffer: Some(buffer), sum: None, cpu_accessible, managed, stream })
 }
 
 fn is_setup_phase(name: &str) -> bool {
-    matches!(
-        name,
-        "allocation" | "device_alias" | "registration" | "teardown"
-    )
+    matches!(name, "allocation" | "device_alias" | "registration" | "teardown")
 }
 
 /// `MincoreEvidence` of the resource's host mapping.
@@ -920,9 +856,8 @@ fn add_explicit_copies(
     let chunk = size.min(options.transfer_chunk_bytes).max(1);
     let stream = &resource.stream;
     let staging = stream.alloc_persistent::<u8>(chunk).and_then(|device| {
-        let host = HostMemory::pinned(chunk, false)?
-            .into_device(stream)
-            .map_err(|(_, error)| error)?;
+        let host =
+            HostMemory::pinned(chunk, false)?.into_device(stream).map_err(|(_, error)| error)?;
         Ok((device, host))
     });
     let Ok((mut device_staging, mut host_staging)) = staging else {
@@ -935,17 +870,9 @@ fn add_explicit_copies(
     if let Ok(host) = host_staging.host_mut() {
         host.fill(0);
     }
-    let offsets = || {
-        (0..size)
-            .step_by(chunk)
-            .map(move |o| (o, chunk.min(size - o)))
-    };
+    let offsets = || (0..size).step_by(chunk).map(move |o| (o, chunk.min(size - o)));
 
-    let mut h2d = Phase::new(
-        "explicit_h2d_copy",
-        "chunked hipMemcpyAsync(host to device)",
-        "GB/s",
-    );
+    let mut h2d = Phase::new("explicit_h2d_copy", "chunked hipMemcpyAsync(host to device)", "GB/s");
     let mut h2d_sync = Phase::new("explicit_h2d_sync", "hipEventSynchronize after H2D", "ms");
     for _ in 0..options.repetitions {
         measure_gpu(&mut h2d, &mut h2d_sync, size, stream, || {
@@ -963,11 +890,7 @@ fn add_explicit_copies(
     result.phases.push(h2d);
     result.phases.push(h2d_sync);
 
-    let mut d2h = Phase::new(
-        "explicit_d2h_copy",
-        "chunked hipMemcpyAsync(device to host)",
-        "GB/s",
-    );
+    let mut d2h = Phase::new("explicit_d2h_copy", "chunked hipMemcpyAsync(device to host)", "GB/s");
     let mut d2h_sync = Phase::new("explicit_d2h_sync", "hipEventSynchronize after D2H", "ms");
     for _ in 0..options.repetitions {
         measure_gpu(&mut d2h, &mut d2h_sync, size, stream, || {
@@ -994,11 +917,7 @@ fn add_cpu_via_copy(
 ) {
     let chunk = size.min(options.transfer_chunk_bytes).max(1);
     let stream = &resource.stream;
-    let mut phase = Phase::new(
-        "warm_cpu_read_via_d2h",
-        "hipMemcpy D2H plus CPU checksum",
-        "GB/s",
-    );
+    let mut phase = Phase::new("warm_cpu_read_via_d2h", "hipMemcpy D2H plus CPU checksum", "GB/s");
     let staging = HostMemory::pinned(chunk, false)
         .and_then(|memory| memory.into_device(stream).map_err(|(_, error)| error));
     let mut staging = match staging {
@@ -1046,20 +965,13 @@ fn add_cpu_via_copy(
 /// `AddManagedAdvicePhases`.
 fn add_managed_advice(resource: &Resource, result: &mut PathResult) {
     let (buffer, stream) = (resource.buffer(), &resource.stream);
-    let mut advice = Phase::new(
-        "memory_advice",
-        "hipMemAdviseSetPreferredLocation(device 0)",
-        "ms",
-    );
+    let mut advice =
+        Phase::new("memory_advice", "hipMemAdviseSetPreferredLocation(device 0)", "ms");
     let _ = measure_call(&mut advice, || buffer.advise_preferred_location(0));
     result.phases.push(advice);
     for (name, operation, device) in [
         ("prefetch_to_gpu", "hipMemPrefetchAsync(device 0)", Some(0)),
-        (
-            "prefetch_to_cpu",
-            "hipMemPrefetchAsync(hipCpuDeviceId)",
-            None,
-        ),
+        ("prefetch_to_cpu", "hipMemPrefetchAsync(hipCpuDeviceId)", None),
     ] {
         let mut prefetch = Phase::new(name, operation, "ms");
         let _ = measure_call(&mut prefetch, || {
@@ -1126,12 +1038,7 @@ fn run_path(kind: Kind, path_name: &str, size: usize, options: &AllocationOption
         let mut teardown = Phase::new("teardown", "release allocation and mapping", "ms");
         measure_cpu(&mut teardown, || resource.cleanup());
         sample.phases.push(teardown);
-        setup_samples.extend(
-            sample
-                .phases
-                .into_iter()
-                .filter(|phase| is_setup_phase(&phase.name)),
-        );
+        setup_samples.extend(sample.phases.into_iter().filter(|phase| is_setup_phase(&phase.name)));
     }
 
     let Some(mut resource) = create_resource(kind, size, &mut result) else {
@@ -1173,18 +1080,12 @@ fn run_path(kind: Kind, path_name: &str, size: usize, options: &AllocationOption
         let mut sync = Phase::new("first_gpu_touch_sync", "hipEventSynchronize", "ms");
         let Resource { buffer, stream, .. } = &mut resource;
         let buffer = buffer.as_mut().expect("the buffer exists until cleanup");
-        measure_gpu(&mut write, &mut sync, size, stream, || {
-            kernels.fill(stream, buffer)
-        });
+        measure_gpu(&mut write, &mut sync, size, stream, || kernels.fill(stream, buffer));
         result.phases.push(write);
         result.phases.push(sync);
     }
 
-    let mut read = Phase::new(
-        "first_gpu_touch_read",
-        "GPU checksum over every byte",
-        "GB/s",
-    );
+    let mut read = Phase::new("first_gpu_touch_read", "GPU checksum over every byte", "GB/s");
     let mut read_sync = Phase::new("first_gpu_touch_read_sync", "hipEventSynchronize", "ms");
     measure_gpu(&mut read, &mut read_sync, size, &resource.stream, || {
         kernels.checksum(&resource.stream, resource.buffer(), &mut sum)
@@ -1207,9 +1108,7 @@ fn run_path(kind: Kind, path_name: &str, size: usize, options: &AllocationOption
                 result.cpu_checksum = checksum_cpu(host);
                 let seconds = start.elapsed().as_secs_f64();
                 warm_read.faults.add(fault_delta(before, read_faults()));
-                warm_read
-                    .raw_repetitions
-                    .push(size as f64 / 1.0e9 / seconds);
+                warm_read.raw_repetitions.push(size as f64 / 1.0e9 / seconds);
             }
         }
         warm_read.compute_statistics();
@@ -1223,9 +1122,7 @@ fn run_path(kind: Kind, path_name: &str, size: usize, options: &AllocationOption
                 fill_cpu(host, PATTERN_SEED);
                 let seconds = start.elapsed().as_secs_f64();
                 warm_write.faults.add(fault_delta(before, read_faults()));
-                warm_write
-                    .raw_repetitions
-                    .push(size as f64 / 1.0e9 / seconds);
+                warm_write.raw_repetitions.push(size as f64 / 1.0e9 / seconds);
             }
         }
         warm_write.compute_statistics();
@@ -1241,13 +1138,9 @@ fn run_path(kind: Kind, path_name: &str, size: usize, options: &AllocationOption
         let _ = resource.stream.synchronize();
     }
     for _ in 0..options.repetitions {
-        measure_gpu(
-            &mut warm_read,
-            &mut warm_read_sync,
-            size,
-            &resource.stream,
-            || kernels.checksum(&resource.stream, resource.buffer(), &mut sum),
-        );
+        measure_gpu(&mut warm_read, &mut warm_read_sync, size, &resource.stream, || {
+            kernels.checksum(&resource.stream, resource.buffer(), &mut sum)
+        });
     }
     result.phases.push(warm_read);
     result.phases.push(warm_read_sync);
@@ -1384,25 +1277,15 @@ pub fn run(
     report.all_requested_paths_reported =
         report.paths.len() == options.working_set_bytes.len() * PATH_NAMES.len();
     report.checksums_verified = report.paths.iter().all(|path| {
-        if path.status == "completed" {
-            path.checksum_verified
-        } else {
-            !path.reason.is_empty()
-        }
+        if path.status == "completed" { path.checksum_verified } else { !path.reason.is_empty() }
     });
     report.phases_separated = report.paths.iter().all(|path| {
         if path.status != "completed" {
             return !path.reason.is_empty();
         }
-        [
-            "allocation",
-            "first_gpu_touch_read",
-            "warm_gpu_read",
-            "warm_gpu_write",
-            "teardown",
-        ]
-        .iter()
-        .all(|name| path.has_phase(name))
+        ["allocation", "first_gpu_touch_read", "warm_gpu_read", "warm_gpu_write", "teardown"]
+            .iter()
+            .all(|name| path.has_phase(name))
     });
     report
 }
@@ -1414,10 +1297,7 @@ mod tests {
     #[test]
     fn working_set_sizes_parse_like_cpp() {
         assert_eq!(parse_working_set_sizes("64"), Ok(vec![64 << 20]));
-        assert_eq!(
-            parse_working_set_sizes("1,2048"),
-            Ok(vec![1 << 20, 2048 << 20])
-        );
+        assert_eq!(parse_working_set_sizes("1,2048"), Ok(vec![1 << 20, 2048 << 20]));
         for invalid in ["", ",1", "1,", "0", "1,,2", " 1", "+1", "-1", "1x", "1.5"] {
             assert!(parse_working_set_sizes(invalid).is_err(), "{invalid:?}");
         }
@@ -1431,10 +1311,7 @@ mod tests {
         assert_eq!(phase.median, 0.0);
         phase.raw_repetitions = vec![4.0, 1.0, 3.0, 2.0];
         phase.compute_statistics();
-        assert_eq!(
-            (phase.minimum, phase.maximum, phase.median, phase.p95),
-            (1.0, 4.0, 2.5, 4.0)
-        );
+        assert_eq!((phase.minimum, phase.maximum, phase.median, phase.p95), (1.0, 4.0, 2.5, 4.0));
         phase.raw_repetitions = (1..=20).map(f64::from).collect();
         phase.compute_statistics();
         // ceil(0.95 * 20) - 1 = 18.
@@ -1446,11 +1323,7 @@ mod tests {
         for size in [0usize, 1, 255, 256, 257, 1 << 20] {
             let mut bytes = vec![0u8; size];
             fill_cpu(&mut bytes, PATTERN_SEED);
-            assert_eq!(
-                expected_checksum(size, PATTERN_SEED),
-                checksum_cpu(&bytes),
-                "{size}"
-            );
+            assert_eq!(expected_checksum(size, PATTERN_SEED), checksum_cpu(&bytes), "{size}");
         }
     }
 

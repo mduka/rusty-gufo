@@ -37,14 +37,8 @@ impl Default for GpuShare {
 impl GpuShare {
     /// Grants `share` (clamped to `MIN_SHARE..=1`) for `lifetime`.
     pub fn grant(&self, share: f32, lifetime: Duration) {
-        let share = if share.is_nan() {
-            1.0
-        } else {
-            share.clamp(MIN_SHARE, 1.0)
-        };
-        let expires = self
-            .nanos(Instant::now())
-            .saturating_add(saturating_nanos(lifetime));
+        let share = if share.is_nan() { 1.0 } else { share.clamp(MIN_SHARE, 1.0) };
+        let expires = self.nanos(Instant::now()).saturating_add(saturating_nanos(lifetime));
         self.share.store(share.to_bits(), Ordering::Relaxed);
         self.expires.store(expires, Ordering::Release);
     }
@@ -94,8 +88,7 @@ impl GpuShare {
             std::thread::sleep((due - paused).min(slice));
         }
         let paused = started.elapsed();
-        self.yielded
-            .fetch_add(saturating_nanos(paused), Ordering::Relaxed);
+        self.yielded.fetch_add(saturating_nanos(paused), Ordering::Relaxed);
         paused
     }
 
@@ -139,10 +132,7 @@ mod tests {
     fn the_pause_fills_the_rest_of_the_share() {
         let share = GpuShare::default();
         let slice = Duration::from_millis(5);
-        assert_eq!(
-            share.pause_after(Duration::from_millis(10), slice, &|| false),
-            Duration::ZERO
-        );
+        assert_eq!(share.pause_after(Duration::from_millis(10), slice, &|| false), Duration::ZERO);
         share.grant(0.5, Duration::from_secs(60));
         let paused = share.pause_after(Duration::from_millis(20), slice, &|| false);
         assert!(paused >= Duration::from_millis(20), "{paused:?}");

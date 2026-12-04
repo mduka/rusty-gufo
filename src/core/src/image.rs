@@ -42,19 +42,13 @@ impl Image {
         if pixels.len() as u64 != u64::from(width) * u64::from(height) * 3 {
             return Err(Error::invalid("image pixels do not match its dimensions"));
         }
-        Ok(Self {
-            width,
-            height,
-            pixels,
-        })
+        Ok(Self { width, height, pixels })
     }
 }
 
 fn validate_dimensions(width: u64, height: u64) -> Result<()> {
     if width == 0 || height == 0 || width * height > MAX_IMAGE_PIXELS as u64 {
-        return Err(Error::invalid(
-            "image dimensions exceed the decoded pixel limit",
-        ));
+        return Err(Error::invalid("image dimensions exceed the decoded pixel limit"));
     }
     Ok(())
 }
@@ -63,18 +57,13 @@ fn validate_dimensions(width: u64, height: u64) -> Result<()> {
 /// are allocated.
 pub fn decode_image(bytes: &[u8]) -> Result<Image> {
     if bytes.is_empty() || bytes.len() > MAX_ENCODED_IMAGE_BYTES {
-        return Err(Error::invalid(
-            "image exceeds encoded byte limit or is empty",
-        ));
+        return Err(Error::invalid("image exceeds encoded byte limit or is empty"));
     }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Ok(orient(decode_png(bytes)?, png_orientation(bytes)));
     }
     if bytes.starts_with(&[0xff, 0xd8]) {
-        return Ok(orient(
-            decode_jpeg(bytes)?,
-            gufo_jpeg_decode::orientation(bytes),
-        ));
+        return Ok(orient(decode_jpeg(bytes)?, gufo_jpeg_decode::orientation(bytes)));
     }
     if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         return decode_webp(bytes);
@@ -95,31 +84,22 @@ fn decode_webp(bytes: &[u8]) -> Result<Image> {
     let mut pixels = vec![0u8; size];
     decoder.read_image(&mut pixels).map_err(|_| invalid())?;
     if decoder.has_alpha() {
-        pixels = pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|rgba| [rgba[0], rgba[1], rgba[2]])
-            .collect();
+        pixels =
+            pixels.as_chunks::<4>().0.iter().flat_map(|rgba| [rgba[0], rgba[1], rgba[2]]).collect();
     }
     Image::new(width, height, pixels)
 }
 
 /// Reads an image file of at most [`MAX_ENCODED_IMAGE_BYTES`].
 pub fn read_image_file(path: &Path) -> Result<Vec<u8>> {
-    let length = std::fs::metadata(path)
-        .map_err(|_| Error::invalid("cannot open image file"))?
-        .len();
+    let length =
+        std::fs::metadata(path).map_err(|_| Error::invalid("cannot open image file"))?.len();
     if length == 0 || length > MAX_ENCODED_IMAGE_BYTES as u64 {
-        return Err(Error::invalid(
-            "image file exceeds encoded byte limit or is empty",
-        ));
+        return Err(Error::invalid("image file exceeds encoded byte limit or is empty"));
     }
     let bytes = std::fs::read(path).map_err(|_| Error::invalid("cannot read image file"))?;
     if bytes.is_empty() || bytes.len() > MAX_ENCODED_IMAGE_BYTES {
-        return Err(Error::invalid(
-            "image file exceeds encoded byte limit or is empty",
-        ));
+        return Err(Error::invalid("image file exceeds encoded byte limit or is empty"));
     }
     Ok(bytes)
 }
@@ -144,11 +124,7 @@ pub fn decode_image_rgba(bytes: &[u8]) -> Result<RgbaImage> {
             rgba.extend_from_slice(pixel);
             rgba.push(255);
         }
-        return Ok(RgbaImage {
-            width: rgb.width,
-            height: rgb.height,
-            rgba,
-        });
+        return Ok(RgbaImage { width: rgb.width, height: rgb.height, rgba });
     }
     if bytes.len() > MAX_ENCODED_IMAGE_BYTES {
         return Err(Error::invalid("image exceeds encoded byte limit"));
@@ -158,11 +134,7 @@ pub fn decode_image_rgba(bytes: &[u8]) -> Result<RgbaImage> {
     validate_dimensions(u64::from(width), u64::from(height))?;
     let mut rgba = vec![0; width as usize * height as usize * 4];
     png.decode(&mut rgba).map_err(png_error)?;
-    Ok(RgbaImage {
-        width,
-        height,
-        rgba,
-    })
+    Ok(RgbaImage { width, height, rgba })
 }
 
 /// `EncodePngRgba`: packed RGBA8 rows as an sRGB PNG (gufo-png's encoder:
@@ -296,11 +268,7 @@ fn orient(image: Image, orientation: u32) -> Image {
             pixels[target..target + 3].copy_from_slice(&image.pixels[source..source + 3]);
         }
     }
-    Image {
-        width: rw as u32,
-        height: rh as u32,
-        pixels,
-    }
+    Image { width: rw as u32, height: rh as u32, pixels }
 }
 
 #[cfg(test)]
@@ -312,11 +280,7 @@ mod tests {
         for &byte in data {
             crc ^= u32::from(byte);
             for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    0xedb8_8320 ^ (crc >> 1)
-                } else {
-                    crc >> 1
-                };
+                crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
             }
         }
         !crc
@@ -374,10 +338,7 @@ mod tests {
         assert_eq!(gray16.pixels, [200, 200, 200, 255, 255, 255]);
         // 2-bit gray scales to 8 bits and repeats into RGB.
         let gray2 = decode_image(&png(4, 1, 2, 0, &[0, 0b0001_1011], &[])).unwrap();
-        assert_eq!(
-            gray2.pixels,
-            [0, 0, 0, 85, 85, 85, 170, 170, 170, 255, 255, 255]
-        );
+        assert_eq!(gray2.pixels, [0, 0, 0, 85, 85, 85, 170, 170, 170, 255, 255, 255]);
         // Gray with alpha keeps the gray sample.
         let gray_alpha = decode_image(&png(1, 1, 8, 4, &[0, 77, 1], &[])).unwrap();
         assert_eq!(gray_alpha.pixels, [77, 77, 77]);
@@ -394,10 +355,8 @@ mod tests {
         chunk.extend_from_slice(&[0; 4]); // ancillary CRC, not checked here
         let bytes = png(2, 1, 8, 2, &[0, 1, 2, 3, 4, 5, 6], &chunk);
         assert_eq!(png_orientation(&bytes), 6);
-        let image = orient(
-            Image::new(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap(),
-            png_orientation(&bytes),
-        );
+        let image =
+            orient(Image::new(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap(), png_orientation(&bytes));
         assert_eq!((image.width, image.height), (1, 2));
         assert_eq!(image.pixels, [1, 2, 3, 4, 5, 6]);
         let flipped = orient(Image::new(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap(), 2);
@@ -417,9 +376,7 @@ mod tests {
         assert!(decode_image(&[0xff, 0xd8, 0xff, 0xd9]).is_err());
         // Wider than libpng's and Gufo's 1,000,000 columns.
         assert_eq!(
-            decode_image(&png(1_000_001, 1, 8, 0, &[0], &[]))
-                .unwrap_err()
-                .message(),
+            decode_image(&png(1_000_001, 1, 8, 0, &[0], &[])).unwrap_err().message(),
             "invalid PNG image"
         );
     }
@@ -455,9 +412,7 @@ mod tests {
         let mut plte = Vec::new();
         chunk(&mut plte, b"PLTE", &[0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(
-            decode_image(&png(8, 1, 8, 3, &[0; 9], &plte))
-                .unwrap_err()
-                .message(),
+            decode_image(&png(8, 1, 8, 3, &[0; 9], &plte)).unwrap_err().message(),
             "invalid PNG image"
         );
         let mut plte = Vec::new();

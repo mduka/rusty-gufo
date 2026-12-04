@@ -56,10 +56,8 @@ fn range_mut<'a>(
     offset: u64,
     bytes: u64,
 ) -> Result<DeviceSliceMut<'a, u8>> {
-    let end = offset
-        .checked_add(bytes)
-        .filter(|&end| end <= slice.len() as u64)
-        .ok_or(Error { op })?;
+    let end =
+        offset.checked_add(bytes).filter(|&end| end <= slice.len() as u64).ok_or(Error { op })?;
     Ok(slice.range(offset as usize..end as usize))
 }
 
@@ -148,10 +146,7 @@ impl Backend {
         quantize_fp8: bool,
         rms_eps: f32,
     ) -> Result<()> {
-        let norm = typed(
-            op,
-            self.weight_bytes(norm, product(op, &[u64::from(head_dim), F32])?)?,
-        )?;
+        let norm = typed(op, self.weight_bytes(norm, product(op, &[u64::from(head_dim), F32])?)?)?;
         launched(
             op,
             generated::rms_norm_weight_rows_in_place(
@@ -227,10 +222,8 @@ impl Backend {
         let coff = shape(OP, attn.head_dim, ratio, &rope)?;
         let width = coff * attn.head_dim;
         let ape = self.ape(OP, attn.weights.ape, ratio, width)?;
-        let norm = typed(
-            OP,
-            self.weight_bytes(attn.weights.norm, u64::from(attn.head_dim) * F32)?,
-        )?;
+        let norm =
+            typed(OP, self.weight_bytes(attn.weights.norm, u64::from(attn.head_dim) * F32)?)?;
         let mirror = match attn.comp_mirror {
             Some(m) => Some(typed_mut(OP, m.output())?),
             None => None,
@@ -265,15 +258,10 @@ impl Backend {
                 ),
             );
         };
-        ensure(
-            OP,
-            ratio == 4 && index.head_dim == 128 && index.comp_mirror.is_none(),
-        )?;
+        ensure(OP, ratio == 4 && index.head_dim == 128 && index.comp_mirror.is_none())?;
         let index_ape = self.ape(OP, index.weights.ape, ratio, coff * index.head_dim)?;
-        let index_norm = typed(
-            OP,
-            self.weight_bytes(index.weights.norm, u64::from(index.head_dim) * F32)?,
-        )?;
+        let index_norm =
+            typed(OP, self.weight_bytes(index.weights.norm, u64::from(index.head_dim) * F32)?)?;
         launched(
             OP,
             generated::compressor_decode_indexed(
@@ -459,20 +447,12 @@ impl Backend {
         const OP: &str = "compressor prefill";
         let coff = shape(OP, head_dim, ratio, &rope)?;
         let n_comp = n_tokens / ratio;
-        ensure(
-            OP,
-            n_tokens != 0 && (quantize_fp8 || n_comp == 0 || comp_mirror_f16.is_none()),
-        )?;
+        ensure(OP, n_tokens != 0 && (quantize_fp8 || n_comp == 0 || comp_mirror_f16.is_none()))?;
         let width = coff * head_dim;
         let ape = self.ape(OP, w.ape, ratio, width)?;
         let cutoff = n_comp * ratio;
         let rem = n_tokens - cutoff;
-        self.reset_state(
-            OP,
-            state_kv,
-            state_score,
-            u64::from(coff * ratio) * u64::from(width),
-        )?;
+        self.reset_state(OP, state_kv, state_score, u64::from(coff * ratio) * u64::from(width))?;
         // Ratio 4 keeps the last whole window as the previous one, which the
         // next window overlaps.
         if ratio == 4 && cutoff >= ratio {
@@ -529,9 +509,7 @@ impl Backend {
                 false,
             ),
         )?;
-        let mirror = comp_mirror_f16
-            .map(|mirror| typed_mut(OP, mirror.output()))
-            .transpose()?;
+        let mirror = comp_mirror_f16.map(|mirror| typed_mut(OP, mirror.output())).transpose()?;
         self.finish_rows(
             OP,
             typed_mut(OP, comp_cache.output())?,
@@ -571,10 +549,7 @@ impl Backend {
     ) -> Result<()> {
         const OP: &str = "compressor prefill replay";
         let coff = shape(OP, head_dim, ratio, &rope)?;
-        ensure(
-            OP,
-            n_tokens != 0 && n_tokens.is_multiple_of(ratio) && pos0.is_multiple_of(ratio),
-        )?;
+        ensure(OP, n_tokens != 0 && n_tokens.is_multiple_of(ratio) && pos0.is_multiple_of(ratio))?;
         ensure(OP, quantize_fp8 || comp_mirror_f16.is_none())?;
         let width = coff * head_dim;
         let ape = self.ape(OP, w.ape, ratio, width)?;
@@ -597,9 +572,7 @@ impl Backend {
                 true,
             ),
         )?;
-        let mirror = comp_mirror_f16
-            .map(|mirror| typed_mut(OP, mirror.output()))
-            .transpose()?;
+        let mirror = comp_mirror_f16.map(|mirror| typed_mut(OP, mirror.output())).transpose()?;
         self.finish_rows(
             OP,
             typed_mut(OP, comp_cache.output())?,
@@ -617,10 +590,7 @@ impl Backend {
         let last = product(OP, &[u64::from(n_tokens - ratio), row])?;
         let window = product(OP, &[u64::from(ratio), row])?;
         let (kv, sc) = (kv.input(), sc.input());
-        ensure(
-            OP,
-            last + window <= kv.len() as u64 && last + window <= sc.len() as u64,
-        )?;
+        ensure(OP, last + window <= kv.len() as u64 && last + window <= sc.len() as u64)?;
         let window_rows = last as usize..(last + window) as usize;
         launched(
             OP,

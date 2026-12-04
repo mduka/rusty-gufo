@@ -120,21 +120,13 @@ impl IoFaults {
 
     fn event(&self, event: String) {
         if self.record.load(std::sync::atomic::Ordering::SeqCst) {
-            self.events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(event);
+            self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event);
         }
     }
 
     /// Recorded events, emptying the record.
     pub fn take_events(&self) -> Vec<String> {
-        std::mem::take(
-            &mut *self
-                .events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        std::mem::take(&mut *self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 }
 
@@ -238,9 +230,7 @@ impl Io {
         rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno)?;
         #[cfg(feature = "testing")]
         if let Some(faults) = &self.faults
-            && faults
-                .unlink_effect_error
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            && faults.unlink_effect_error.swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             return Err(errno(Errno::IO));
         }
@@ -248,10 +238,8 @@ impl Io {
     }
 }
 
-const DIRECTORY: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW);
+const DIRECTORY: OFlags =
+    OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC).union(OFlags::NOFOLLOW);
 
 /// How a file opens relative to its directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,20 +260,12 @@ pub(crate) fn open_at(dir: &OwnedFd, name: &str, mode: FileMode) -> io::Result<F
             OFlags::RDWR | OFlags::CREATE | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW
         }
     };
-    let mode = if mode == FileMode::Read {
-        Mode::empty()
-    } else {
-        Mode::from_raw_mode(0o600)
-    };
-    rustix::fs::openat(dir, name, flags, mode)
-        .map(File::from)
-        .map_err(errno)
+    let mode = if mode == FileMode::Read { Mode::empty() } else { Mode::from_raw_mode(0o600) };
+    rustix::fs::openat(dir, name, flags, mode).map(File::from).map_err(errno)
 }
 
 pub(crate) fn stat(file: &File) -> io::Result<FileInfo> {
-    rustix::fs::fstat(file)
-        .map(|st| FileInfo::from_stat(&st))
-        .map_err(errno)
+    rustix::fs::fstat(file).map(|st| FileInfo::from_stat(&st)).map_err(errno)
 }
 
 /// Status of `name` without following a symbolic link.
@@ -322,11 +302,7 @@ pub(crate) fn try_lock_exclusive(file: &File) -> io::Result<()> {
 
 /// Best-effort page-cache hint; `len` zero covers the whole file.
 pub(crate) fn advise(file: &File, offset: u64, len: u64, need: bool) {
-    let advice = if need {
-        Advice::WillNeed
-    } else {
-        Advice::DontNeed
-    };
+    let advice = if need { Advice::WillNeed } else { Advice::DontNeed };
     let _ = rustix::fs::fadvise(file, offset, NonZeroU64::new(len), advice);
 }
 

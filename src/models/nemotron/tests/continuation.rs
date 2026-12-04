@@ -74,9 +74,7 @@ fn wait(done: gufo_cache::Completion) {
 
 /// Host pages holding `bytes`, as cache payloads are.
 fn pages(len: usize) -> Region {
-    Region::new(PinnedPages::commit(len.max(1), true).unwrap())
-        .prefix(len)
-        .unwrap()
+    Region::new(PinnedPages::commit(len.max(1), true).unwrap()).prefix(len).unwrap()
 }
 
 fn capture(adapter: &NemotronAdapter, slot: &NemotronState, streams: &TransferPool) -> Checkpoint {
@@ -95,9 +93,7 @@ fn capture(adapter: &NemotronAdapter, slot: &NemotronState, streams: &TransferPo
             while first < rows {
                 let end = rows.min(first + ROW_PIECE);
                 let at = first as usize * component.row_bytes;
-                let piece = region
-                    .sub(at, (end - first) as usize * component.row_bytes)
-                    .unwrap();
+                let piece = region.sub(at, (end - first) as usize * component.row_bytes).unwrap();
                 let mut stream = streams.try_acquire().unwrap();
                 wait(
                     adapter
@@ -137,14 +133,8 @@ fn load(
     omit_last: bool,
 ) {
     adapter.begin_restore(slot, &checkpoint.positions).unwrap();
-    assert!(
-        !adapter.is_valid(slot),
-        "begin_restore exposed executable state"
-    );
-    assert!(
-        runner.select_next(slot, &mut greedy_sampler()).is_err(),
-        "a restoring slot executed"
-    );
+    assert!(!adapter.is_valid(slot), "begin_restore exposed executable state");
+    assert!(runner.select_next(slot, &mut greedy_sampler()).is_err(), "a restoring slot executed");
     for (i, component) in adapter.components().iter().enumerate().rev() {
         let bytes = &checkpoint.bytes[i];
         let source = pages(bytes.len());
@@ -154,9 +144,7 @@ fn load(
             while end != 0 {
                 let first = end.saturating_sub(ROW_PIECE);
                 let at = first as usize * component.row_bytes;
-                let piece = source
-                    .sub(at, (end - first) as usize * component.row_bytes)
-                    .unwrap();
+                let piece = source.sub(at, (end - first) as usize * component.row_bytes).unwrap();
                 let mut stream = streams.try_acquire().unwrap();
                 wait(
                     adapter
@@ -210,14 +198,8 @@ fn snapshot(slot: &NemotronState) -> SessionSnapshot {
 }
 
 fn greedy_sampler() -> SamplerState {
-    SamplerState::new(
-        SamplingConfig {
-            temperature: 0.0,
-            ..SamplingConfig::default()
-        },
-        &[],
-    )
-    .unwrap()
+    SamplerState::new(SamplingConfig { temperature: 0.0, ..SamplingConfig::default() }, &[])
+        .unwrap()
 }
 
 /// Greedy decoding from the slot's frontier.
@@ -237,10 +219,7 @@ fn continue_greedy(runner: &NemotronRunner, slot: &mut NemotronState, count: usi
 fn sync(runner: &NemotronRunner, slot: &mut NemotronState, prompt: &[Token]) {
     let mut offset = 0;
     while offset < prompt.len() {
-        offset += runner
-            .prefill(slot, prompt, offset, prompt.len())
-            .unwrap()
-            .consumed_tokens;
+        offset += runner.prefill(slot, prompt, offset, prompt.len()).unwrap().consumed_tokens;
     }
 }
 
@@ -268,63 +247,35 @@ fn check_round_trip(
 
     // A longer unrelated frontier must be fully replaced by a shorter
     // restore.
-    sync(
-        runner,
-        &mut target,
-        &self::prompt(tokens + 200, 0x2545_f491),
-    );
+    sync(runner, &mut target, &self::prompt(tokens + 200, 0x2545_f491));
 
     let checkpoint = capture(adapter, &source, streams);
     let expected = snapshot(&source);
     load(runner, adapter, &mut target, &checkpoint, streams, false);
     assert!(
-        adapter
-            .validate(&mut target, &checkpoint.positions)
-            .unwrap(),
+        adapter.validate(&mut target, &checkpoint.positions).unwrap(),
         "complete restore failed validation"
     );
     assert!(
-        adapter
-            .validate(&mut target, &checkpoint.positions)
-            .is_err(),
+        adapter.validate(&mut target, &checkpoint.positions).is_err(),
         "validation outside a restore was accepted"
     );
-    assert!(
-        snapshot(&target) == expected,
-        "restored state differs from the source session"
-    );
+    assert!(snapshot(&target) == expected, "restored state differs from the source session");
     assert!(logits(&target) == logits(&source), "restored logits differ");
     assert_eq!(
         continue_greedy(runner, &mut target, 24),
         continue_greedy(runner, &mut source, 24),
         "restored decode diverged from an uninterrupted run"
     );
-    assert!(
-        snapshot(&target) == snapshot(&source),
-        "state diverged after decoding from a restore"
-    );
+    assert!(snapshot(&target) == snapshot(&source), "state diverged after decoding from a restore");
 
     let later = capture(adapter, &source, streams);
     assert!(adapter.invalidate(&mut target), "invalidate failed");
-    assert_eq!(
-        target_guard.resets.load(Ordering::Relaxed),
-        1,
-        "invalidate skipped after_reset"
-    );
-    assert_eq!(
-        adapter.positions(&target)[0].valid_rows,
-        0,
-        "invalidate left a frontier"
-    );
+    assert_eq!(target_guard.resets.load(Ordering::Relaxed), 1, "invalidate skipped after_reset");
+    assert_eq!(adapter.positions(&target)[0].valid_rows, 0, "invalidate left a frontier");
     load(runner, adapter, &mut target, &later, streams, false);
-    assert!(
-        adapter.validate(&mut target, &later.positions).unwrap(),
-        "later restore failed"
-    );
-    assert!(
-        snapshot(&target) == snapshot(&source),
-        "later restore differs"
-    );
+    assert!(adapter.validate(&mut target, &later.positions).unwrap(), "later restore failed");
+    assert!(snapshot(&target) == snapshot(&source), "later restore differs");
     println!("round trip at {tokens} tokens: identical state, logits and decode");
 }
 
@@ -340,11 +291,7 @@ fn check_refusals(runner: &NemotronRunner, adapter: &NemotronAdapter, streams: &
         last.valid_rows += 1;
     }
     assert!(adapter.begin_restore(&mut slot, &inconsistent).is_err());
-    assert_eq!(
-        adapter.positions(&slot),
-        checkpoint.positions,
-        "refused restore changed the slot"
-    );
+    assert_eq!(adapter.positions(&slot), checkpoint.positions, "refused restore changed the slot");
 
     // A missing byte latches failure until the slot is invalidated.
     load(runner, adapter, &mut slot, &checkpoint, streams, true);
@@ -352,26 +299,14 @@ fn check_refusals(runner: &NemotronRunner, adapter: &NemotronAdapter, streams: &
         !adapter.validate(&mut slot, &checkpoint.positions).unwrap(),
         "incomplete restore passed validation"
     );
-    assert!(
-        !adapter.is_valid(&slot),
-        "failed restore left an executable slot"
-    );
+    assert!(!adapter.is_valid(&slot), "failed restore left an executable slot");
     assert!(
         !adapter.validate(&mut slot, &checkpoint.positions).unwrap(),
         "a false validation must stay false"
     );
-    assert!(
-        runner.prefill(&mut slot, &prompt, 0, prompt.len()).is_err(),
-        "a failed slot executed"
-    );
-    assert!(
-        adapter.invalidate(&mut slot),
-        "failed restore cannot be invalidated"
-    );
-    assert!(
-        adapter.is_valid(&slot),
-        "invalidate must leave a usable empty slot"
-    );
+    assert!(runner.prefill(&mut slot, &prompt, 0, prompt.len()).is_err(), "a failed slot executed");
+    assert!(adapter.invalidate(&mut slot), "failed restore cannot be invalidated");
+    assert!(adapter.is_valid(&slot), "invalidate must leave a usable empty slot");
 
     // A cold prefill after failure reproduces the original state.
     sync(runner, &mut slot, &prompt);
@@ -386,10 +321,7 @@ fn check_refusals(runner: &NemotronRunner, adapter: &NemotronAdapter, streams: &
 fn check(model: &Arc<Model>) {
     let runner = NemotronRunner::new(Arc::clone(model), CONTEXT, 0, None).unwrap();
     let adapter = NemotronAdapter::new(Arc::clone(model), CONTEXT, vec![1, 2, 3]).unwrap();
-    assert!(
-        adapter.capabilities().persistent_encoding,
-        "adapter is not persistent"
-    );
+    assert!(adapter.capabilities().persistent_encoding, "adapter is not persistent");
     let streams = TransferPool::new(2).unwrap();
     check_refusals(&runner, &adapter, &streams);
     for tokens in [3, 100, 600, 1031, 2500] {
@@ -411,22 +343,11 @@ fn drafter_path(trunk: &std::path::Path) -> Option<PathBuf> {
 #[test]
 fn continuation() {
     let trunk = common::trunk_path();
-    let mut model = Arc::new(
-        Model::load(
-            &trunk,
-            ModelOptions {
-                max_context: CONTEXT,
-            },
-        )
-        .unwrap(),
-    );
+    let mut model = Arc::new(Model::load(&trunk, ModelOptions { max_context: CONTEXT }).unwrap());
     check(&model);
     match drafter_path(&trunk) {
         Some(path) => {
-            Arc::get_mut(&mut model)
-                .expect("no slot holds the model")
-                .load_drafter(&path)
-                .unwrap();
+            Arc::get_mut(&mut model).expect("no slot holds the model").load_drafter(&path).unwrap();
             println!("drafter rings: checked");
             check(&model);
         }

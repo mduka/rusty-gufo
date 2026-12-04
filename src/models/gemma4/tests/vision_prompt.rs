@@ -36,10 +36,7 @@ fn sizing() {
         let size = resized_size(width, height, budget).unwrap();
         assert_eq!(
             size,
-            ImageSize {
-                width: resized_width,
-                height: resized_height
-            },
+            ImageSize { width: resized_width, height: resized_height },
             "resize of {width}x{height} at {budget}"
         );
         assert!(
@@ -53,10 +50,7 @@ fn sizing() {
         resized.width.is_multiple_of(48) && resized.height.is_multiple_of(48),
         "resized sides are not multiples of 48"
     );
-    assert!(
-        resized.pixels.iter().all(|&v| v == 77),
-        "bicubic resize changed a flat image"
-    );
+    assert!(resized.pixels.iter().all(|&v| v == 77), "bicubic resize changed a flat image");
 }
 
 fn build_tokenizer() -> Tokenizer {
@@ -69,15 +63,9 @@ fn build_tokenizer() -> Tokenizer {
     add("<eos>", TokenType::Control);
     add("<bos>", TokenType::Control);
     add("<unk>", TokenType::Unknown);
-    for special in [
-        "<|turn>",
-        "<turn|>",
-        "<|image>",
-        "<|image|>",
-        "<image|>",
-        "<|channel>",
-        "<channel|>",
-    ] {
+    for special in
+        ["<|turn>", "<turn|>", "<|image>", "<|image|>", "<image|>", "<|channel>", "<channel|>"]
+    {
         add(special, TokenType::Control);
     }
     for b in 0..256 {
@@ -105,11 +93,7 @@ fn png() -> Arc<Vec<u8>> {
 }
 
 fn part(offset: usize, bytes: &Arc<Vec<u8>>) -> ImagePart {
-    ImagePart {
-        offset,
-        bytes: bytes.clone(),
-        detail: ImageDetail::Auto,
-    }
+    ImagePart { offset, bytes: bytes.clone(), detail: ImageDetail::Auto }
 }
 
 #[test]
@@ -122,15 +106,7 @@ fn prompt() {
     let messages = [message];
     let options = ChatOptions::default();
     let prepared = |identity: &str, context: u32, budget: u32| {
-        prepare(
-            &tokenizer,
-            &messages,
-            &[],
-            &options,
-            identity,
-            context,
-            budget,
-        )
+        prepare(&tokenizer, &messages, &[], &options, identity, context, budget)
     };
     let prompt = prepared("encoder", 4096, 280).unwrap();
     assert_eq!(prompt.images.len(), 2, "two images expected");
@@ -146,28 +122,19 @@ fn prompt() {
             "soft tokens are not framed by <|image> and <image|>"
         );
         assert!(
-            prompt.tokens[offset..offset + rows]
-                .iter()
-                .all(|&t| t == tokens.soft),
+            prompt.tokens[offset..offset + rows].iter().all(|&t| t == tokens.soft),
             "image span holds other tokens"
         );
     }
     // "a" (byte), image, "b", image, then the turn close.
     let (first, second) = (prompt.images[0].span, prompt.images[1].span);
-    assert_eq!(
-        second.offset,
-        first.offset + first.rows + 3,
-        "one text token separates the images"
-    );
+    assert_eq!(second.offset, first.offset + first.rows + 3, "one text token separates the images");
     assert!(
         prompt.stable_prefix_tokens > (second.offset + second.rows) as usize
             && prompt.stable_prefix_tokens < prompt.tokens.len(),
         "stable prefix does not cover the images"
     );
-    assert!(
-        !prompt.cache_identity.is_empty(),
-        "image prompt has no identity"
-    );
+    assert!(!prompt.cache_identity.is_empty(), "image prompt has no identity");
     assert!(
         prompt.identity_for_prefix(first.offset as usize).is_empty()
             && prompt.identity_for_prefix(first.offset as usize + 1)
@@ -260,10 +227,7 @@ fn prefill_stops() {
     ] {
         let got_down = prefill_stop(Some(&prompt), position, false);
         let got_up = prefill_stop(Some(&prompt), position, true);
-        assert!(
-            got_down == down && got_up == up,
-            "prefill stop at {position}"
-        );
+        assert!(got_down == down && got_up == up, "prefill stop at {position}");
         for stop in [got_down, got_up] {
             assert!(
                 prefill_stop(Some(&prompt), stop, false) == stop

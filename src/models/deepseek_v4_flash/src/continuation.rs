@@ -159,11 +159,8 @@ impl Layout {
             }
             add(Part::LayerState, 0, 0, state, layer);
             if r != 0 {
-                let chunk = if r == OVERLAPPED_RATIO {
-                    DENSE_CHUNK_ROWS
-                } else {
-                    SPARSE_CHUNK_ROWS
-                };
+                let chunk =
+                    if r == OVERLAPPED_RATIO { DENSE_CHUNK_ROWS } else { SPARSE_CHUNK_ROWS };
                 add(Part::AttentionRows, head_row, chunk, 0, layer);
             }
             if r == OVERLAPPED_RATIO {
@@ -173,11 +170,7 @@ impl Layout {
         for stage in 0..g.draft_stages {
             add(Part::DraftWindow, 0, 0, g.window as usize * head_row, stage);
         }
-        Ok(Self {
-            geometry,
-            context,
-            components,
-        })
+        Ok(Self { geometry, context, components })
     }
 
     pub fn components(&self) -> &[Component] {
@@ -219,10 +212,7 @@ impl Layout {
     }
 
     pub fn private_bytes(&self) -> usize {
-        self.components
-            .iter()
-            .map(|c| c.descriptor.state_bytes)
-            .sum()
+        self.components.iter().map(|c| c.descriptor.state_bytes).sum()
     }
 
     /// Exact row bytes at a frontier; a checkpoint adds
@@ -242,11 +232,7 @@ impl Layout {
         const PAGE: usize = 65536;
         const PER_BLOCK: usize = 1024;
         const HEADER: usize = 4096;
-        let budget = if ram > 4 << 20 {
-            (ram - (4 << 20)) / 10 * 9
-        } else {
-            0
-        };
+        let budget = if ram > 4 << 20 { (ram - (4 << 20)) / 10 * 9 } else { 0 };
         if budget <= HEADER {
             return Vec::new();
         }
@@ -282,12 +268,7 @@ impl Metadata {
             out[at..at + bytes.len()].copy_from_slice(bytes);
             at += bytes.len();
         };
-        for value in [
-            self.version,
-            self.position,
-            self.draft_tokens,
-            self.draft_capture,
-        ] {
+        for value in [self.version, self.position, self.draft_tokens, self.draft_capture] {
             put(&value.to_le_bytes());
         }
         for value in [
@@ -316,12 +297,7 @@ impl Metadata {
         ] {
             put(&value.to_le_bytes());
         }
-        put(&[
-            u8::from(r.plain_only),
-            u8::from(r.force_plain_request),
-            0,
-            0,
-        ]);
+        put(&[u8::from(r.plain_only), u8::from(r.force_plain_request), 0, 0]);
         put(&r.pending_anchor.to_le_bytes());
         out
     }
@@ -448,9 +424,7 @@ pub(crate) struct SlotGuardHandle {
 
 impl std::fmt::Debug for SlotGuardHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SlotGuardHandle")
-            .field("rows", &self.rows.len())
-            .finish_non_exhaustive()
+        f.debug_struct("SlotGuardHandle").field("rows", &self.rows.len()).finish_non_exhaustive()
     }
 }
 
@@ -476,9 +450,7 @@ impl ComponentSlot {
     /// Execution may write: no restore, failure or transfer (`RequireIdle`).
     fn require_idle(&self) -> gufo_core::text::Result<()> {
         if self.restore.is_some() || self.failed || self.pending() {
-            return Err(gufo_core::text::Error::logic(
-                "DeepSeek slot is not ready for execution",
-            ));
+            return Err(gufo_core::text::Error::logic("DeepSeek slot is not ready for execution"));
         }
         Ok(())
     }
@@ -508,9 +480,7 @@ pub(crate) fn guard_writes(
         let ratio = row.ratio as usize;
         let (first, end) = (first / ratio, end / ratio);
         if first < end {
-            handle
-                .guard
-                .before_overwrite(state, row.id, first as Rows, end as Rows)?;
+            handle.guard.before_overwrite(state, row.id, first as Rows, end as Rows)?;
         }
     }
     Ok(())
@@ -524,9 +494,7 @@ pub(crate) fn guard_all(state: &DeepSeekState) -> gufo_core::text::Result<()> {
     };
     state.component.require_idle()?;
     for row in handle.rows.iter() {
-        handle
-            .guard
-            .before_overwrite(state, row.id, 0, Rows::from(handle.context / row.ratio))?;
+        handle.guard.before_overwrite(state, row.id, 0, Rows::from(handle.context / row.ratio))?;
     }
     Ok(())
 }
@@ -538,9 +506,7 @@ pub(crate) fn release_rows(state: &DeepSeekState) {
         return;
     };
     for row in handle.rows.iter() {
-        handle
-            .guard
-            .before_release(state, row.id, 0, Rows::from(handle.context / row.ratio));
+        handle.guard.before_release(state, row.id, 0, Rows::from(handle.context / row.ratio));
     }
 }
 
@@ -570,9 +536,7 @@ fn runtime(error: impl std::fmt::Display) -> CacheError {
 fn transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
     stream
         .downcast_mut::<TransferStream>()
-        .ok_or(CacheError::InvalidArgument(
-            "DeepSeek components need a HIP transfer stream",
-        ))
+        .ok_or(CacheError::InvalidArgument("DeepSeek components need a HIP transfer stream"))
 }
 
 /// Covered when the sorted ranges reach `end` without a gap (`Covered`).
@@ -662,10 +626,7 @@ impl DeepSeekAdapter {
             .components()
             .iter()
             .filter(|c| c.descriptor.kind == ComponentKind::AppendRows)
-            .map(|c| RowComponent {
-                id: c.descriptor.id,
-                ratio: layout.ratio_of(c),
-            })
+            .map(|c| RowComponent { id: c.descriptor.id, ratio: layout.ratio_of(c) })
             .collect();
         Ok(Self {
             exec,
@@ -715,11 +676,7 @@ impl DeepSeekAdapter {
         let mut offset = 0;
         let mut add = |source: Source, bytes: usize, offset: &mut usize| {
             if bytes != 0 {
-                pieces.push(Piece {
-                    source,
-                    offset: *offset,
-                    bytes,
-                });
+                pieces.push(Piece { source, offset: *offset, bytes });
             }
             *offset += bytes;
         };
@@ -742,38 +699,20 @@ impl DeepSeekAdapter {
                 tail as usize * head_row,
                 offset,
             );
-            add(
-                Source::Device(tensor, 0),
-                (live - tail) as usize * head_row,
-                offset,
-            );
+            add(Source::Device(tensor, 0), (live - tail) as usize * head_row, offset);
             Ok(())
         };
         match component.part {
             Part::DraftWindow => {
                 let r = graph.draft_ring(position);
-                ring(
-                    ContinuationTensor::DraftWindow,
-                    r.capacity,
-                    r.live,
-                    &mut offset,
-                    &mut add,
-                )?;
+                ring(ContinuationTensor::DraftWindow, r.capacity, r.live, &mut offset, &mut add)?;
             }
             Part::LayerState => {
                 let r = graph.raw_ring(position);
                 if r.live > self.layout.geometry().window {
-                    return Err(CacheError::Logic(
-                        "DeepSeek raw window exceeds its component",
-                    ));
+                    return Err(CacheError::Logic("DeepSeek raw window exceeds its component"));
                 }
-                ring(
-                    ContinuationTensor::Raw,
-                    r.capacity,
-                    r.live,
-                    &mut offset,
-                    &mut add,
-                )?;
+                ring(ContinuationTensor::Raw, r.capacity, r.live, &mut offset, &mut add)?;
                 offset = self.layout.geometry().window as usize * head_row;
                 let ratio = self.layout.geometry().ratios[component.index as usize];
                 if ratio != 0 {
@@ -792,28 +731,14 @@ impl DeepSeekAdapter {
                 if ratio == OVERLAPPED_RATIO {
                     let indexer =
                         compressor_state_bytes(ratio, self.layout.geometry().indexer_head_dim);
-                    add(
-                        Source::Device(ContinuationTensor::IndexerValues, 0),
-                        indexer,
-                        &mut offset,
-                    );
-                    add(
-                        Source::Device(ContinuationTensor::IndexerScores, 0),
-                        indexer,
-                        &mut offset,
-                    );
+                    add(Source::Device(ContinuationTensor::IndexerValues, 0), indexer, &mut offset);
+                    add(Source::Device(ContinuationTensor::IndexerScores, 0), indexer, &mut offset);
                 }
             }
-            Part::Logits => add(
-                Source::Logits,
-                component.descriptor.state_bytes,
-                &mut offset,
-            ),
+            Part::Logits => add(Source::Logits, component.descriptor.state_bytes, &mut offset),
             Part::Metadata => add(Source::Metadata, METADATA_BYTES, &mut offset),
             _ => {
-                return Err(CacheError::InvalidArgument(
-                    "component is not private state",
-                ));
+                return Err(CacheError::InvalidArgument("component is not private state"));
             }
         }
         Ok(pieces)
@@ -829,9 +754,7 @@ impl DeepSeekAdapter {
         let capture = session.draft_capture();
         let draft_tokens = session.draft_tokens();
         if capture && draft_tokens != position {
-            return Err(CacheError::Runtime(
-                "DSpark prefix lacks complete support state".into(),
-            ));
+            return Err(CacheError::Runtime("DSpark prefix lacks complete support state".into()));
         }
         Ok(Metadata {
             version: 1,
@@ -873,11 +796,7 @@ impl Adapter for DeepSeekAdapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            continuation: true,
-            persistent_encoding: true,
-            shared_restore: false,
-        }
+        Capabilities { continuation: true, persistent_encoding: true, shared_restore: false }
     }
 
     /// A fixed least-squares fit of the retained gfx1151 depth sweep (Gufo's
@@ -907,9 +826,8 @@ impl Adapter for DeepSeekAdapter {
 
     fn create_slot(&self, guard: SlotGuard<DeepSeekState>) -> CacheResult<DeepSeekState> {
         let mut engine = lock(&self.exec);
-        let session = engine
-            .create_session(self.layout.context(), self.speculative)
-            .map_err(runtime)?;
+        let session =
+            engine.create_session(self.layout.context(), self.speculative).map_err(runtime)?;
         // Every session exists once the last one is created: build the
         // weight copies now, at load, not inside the first request
         // (`BindComponentState`).
@@ -928,9 +846,7 @@ impl Adapter for DeepSeekAdapter {
 
     fn positions(&self, state: &DeepSeekState) -> Vec<ComponentPosition> {
         let position = state.session().position() as u32;
-        self.layout
-            .positions(position.min(self.layout.context()))
-            .unwrap_or_default()
+        self.layout.positions(position.min(self.layout.context())).unwrap_or_default()
     }
 
     fn plan_prefill(&self, state: &DeepSeekState, first: Rows, end: Rows) -> Vec<Rows> {
@@ -951,9 +867,7 @@ impl Adapter for DeepSeekAdapter {
     ) -> CacheResult<()> {
         state.component.require_idle().map_err(runtime)?;
         if positions.len() != self.descriptors.len() {
-            return Err(CacheError::InvalidArgument(
-                "incomplete DeepSeek restore positions",
-            ));
+            return Err(CacheError::InvalidArgument("incomplete DeepSeek restore positions"));
         }
         let mut ordered = Vec::with_capacity(self.descriptors.len());
         for d in &self.descriptors {
@@ -969,25 +883,18 @@ impl Adapter for DeepSeekAdapter {
         }
         let target = ordered[0].valid_rows;
         if target > Rows::from(self.layout.context()) {
-            return Err(CacheError::InvalidArgument(
-                "DeepSeek frontier exceeds context",
-            ));
+            return Err(CacheError::InvalidArgument("DeepSeek frontier exceeds context"));
         }
         let target = target as u32;
         if self.layout.positions(target).ok().as_deref() != Some(&ordered[..]) {
-            return Err(CacheError::InvalidArgument(
-                "inconsistent DeepSeek component frontiers",
-            ));
+            return Err(CacheError::InvalidArgument("inconsistent DeepSeek component frontiers"));
         }
         // Reserve first; any refusal leaves execution valid. Guard all
         // ranges while the original state is still readable.
         guard_all(state).map_err(runtime)?;
         {
             let engine = lock(&self.exec);
-            state
-                .session_mut()
-                .begin_component_restore(&engine, target)
-                .map_err(runtime)?;
+            state.session_mut().begin_component_restore(&engine, target).map_err(runtime)?;
         }
         state.begin_component_restore();
         state.component.restore = Some(Restore {
@@ -1006,9 +913,7 @@ impl Adapter for DeepSeekAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if destination.len() != self.component(id)?.descriptor.state_bytes {
-            return Err(CacheError::InvalidArgument(
-                "incorrect DeepSeek private buffer size",
-            ));
+            return Err(CacheError::InvalidArgument("incorrect DeepSeek private buffer size"));
         }
         self.capture_private_piece(state, id, 0, destination, stream)
     }
@@ -1022,9 +927,7 @@ impl Adapter for DeepSeekAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if !self.is_valid(state) {
-            return Err(CacheError::Logic(
-                "cannot capture an invalid DeepSeek frontier",
-            ));
+            return Err(CacheError::Logic("cannot capture an invalid DeepSeek frontier"));
         }
         let component = self.component(id)?;
         let total = component.descriptor.state_bytes;
@@ -1033,16 +936,12 @@ impl Adapter for DeepSeekAdapter {
             || offset > total
             || len > total - offset
         {
-            return Err(CacheError::InvalidArgument(
-                "invalid DeepSeek private piece",
-            ));
+            return Err(CacheError::InvalidArgument("invalid DeepSeek private piece"));
         }
         let session = state.session();
         let position = session.position() as u32;
         if !session.graph.rows_at(position) {
-            return Err(CacheError::Logic(
-                "DeepSeek rows disagree with the frontier",
-            ));
+            return Err(CacheError::Logic("DeepSeek rows disagree with the frontier"));
         }
         let metadata = match component.part {
             Part::Metadata => Some(self.capture_metadata(state, position)?),
@@ -1063,9 +962,7 @@ impl Adapter for DeepSeekAdapter {
         let mut cleared = 0;
         for &(first, end) in spans.iter().chain([(len, len)].iter()) {
             if first > cleared {
-                destination
-                    .sub(cleared, first - cleared)?
-                    .write(&mut |bytes| bytes.fill(0))?;
+                destination.sub(cleared, first - cleared)?.write(&mut |bytes| bytes.fill(0))?;
             }
             cleared = cleared.max(end);
         }
@@ -1077,9 +974,8 @@ impl Adapter for DeepSeekAdapter {
             let target = destination.sub(at, bytes)?;
             match piece.source {
                 Source::Metadata => {
-                    let metadata = metadata
-                        .as_ref()
-                        .ok_or(CacheError::Logic("DeepSeek metadata missing"))?;
+                    let metadata =
+                        metadata.as_ref().ok_or(CacheError::Logic("DeepSeek metadata missing"))?;
                     target.copy_from(&metadata[inside..inside + bytes])?;
                 }
                 Source::Logits => {
@@ -1108,20 +1004,12 @@ impl Adapter for DeepSeekAdapter {
         }
         // The frontier is settled: every runner call ends synchronized.
         let transfer = transfer(stream)?;
-        state
-            .component
-            .tracking
-            .pending
-            .fetch_add(1, Ordering::AcqRel);
+        state.component.tracking.pending.fetch_add(1, Ordering::AcqRel);
         let submitted = transfer.download_settled(&device);
         match submitted {
             Ok(completion) => Ok(self.track(state, false, completion)),
             Err(error) => {
-                state
-                    .component
-                    .tracking
-                    .pending
-                    .fetch_sub(1, Ordering::AcqRel);
+                state.component.tracking.pending.fetch_sub(1, Ordering::AcqRel);
                 Err(runtime(error))
             }
         }
@@ -1144,10 +1032,7 @@ impl Adapter for DeepSeekAdapter {
         }
         let component = self.component(id)?;
         let row = component.descriptor.row_bytes;
-        let valid = self
-            .positions(state)
-            .get(id.0 as usize - 1)
-            .map_or(0, |p| p.valid_rows);
+        let valid = self.positions(state).get(id.0 as usize - 1).map_or(0, |p| p.valid_rows);
         if row == 0
             || first > end
             || end > valid
@@ -1174,20 +1059,12 @@ impl Adapter for DeepSeekAdapter {
             .continuation_bytes(tensor, component.index, offset, bytes)
             .map_err(runtime)?;
         let transfer = transfer(stream)?;
-        state
-            .component
-            .tracking
-            .pending
-            .fetch_add(1, Ordering::AcqRel);
+        state.component.tracking.pending.fetch_add(1, Ordering::AcqRel);
         let submitted = transfer.download_settled(&[(source, destination.clone())]);
         match submitted {
             Ok(completion) => Ok(self.track(state, false, completion)),
             Err(error) => {
-                state
-                    .component
-                    .tracking
-                    .pending
-                    .fetch_sub(1, Ordering::AcqRel);
+                state.component.tracking.pending.fetch_sub(1, Ordering::AcqRel);
                 Err(runtime(error))
             }
         }
@@ -1217,15 +1094,11 @@ impl Adapter for DeepSeekAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if state.component.restore.is_none() || state.component.failed {
-            return Err(CacheError::Logic(
-                "DeepSeek load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("DeepSeek load requires an unfailed restore"));
         }
         if source.len() != self.component(id)?.descriptor.state_bytes {
             state.component.failed = true;
-            return Err(CacheError::InvalidArgument(
-                "incorrect DeepSeek private buffer size",
-            ));
+            return Err(CacheError::InvalidArgument("incorrect DeepSeek private buffer size"));
         }
         self.load_private_piece(state, id, 0, source, stream)
     }
@@ -1239,9 +1112,7 @@ impl Adapter for DeepSeekAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         if state.component.restore.is_none() || state.component.failed {
-            return Err(CacheError::Logic(
-                "DeepSeek load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("DeepSeek load requires an unfailed restore"));
         }
         let result = self.load_piece(state, id, offset, source, stream);
         if result.is_err() {
@@ -1256,9 +1127,7 @@ impl Adapter for DeepSeekAdapter {
         positions: &[ComponentPosition],
     ) -> CacheResult<bool> {
         let Some(restore) = state.component.restore.take() else {
-            return Err(CacheError::Logic(
-                "DeepSeek validation requires an active restore",
-            ));
+            return Err(CacheError::Logic("DeepSeek validation requires an active restore"));
         };
         let refused = |state: &mut DeepSeekState, restore: Restore| {
             state.component.restore = Some(restore);
@@ -1331,14 +1200,10 @@ impl DeepSeekAdapter {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         let Some(restore) = state.component.restore.as_mut() else {
-            return Err(CacheError::Logic(
-                "DeepSeek load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("DeepSeek load requires an unfailed restore"));
         };
         if state.component.failed {
-            return Err(CacheError::Logic(
-                "DeepSeek load requires an unfailed restore",
-            ));
+            return Err(CacheError::Logic("DeepSeek load requires an unfailed restore"));
         }
         let component = self.component(id)?;
         let row = component.descriptor.row_bytes;
@@ -1398,14 +1263,14 @@ impl DeepSeekAdapter {
             || offset > total
             || len > total - offset
         {
-            return Err(CacheError::InvalidArgument(
-                "invalid DeepSeek private piece",
-            ));
+            return Err(CacheError::InvalidArgument("invalid DeepSeek private piece"));
         }
         let position = {
-            let restore = state.component.restore.as_mut().ok_or(CacheError::Logic(
-                "DeepSeek load requires an unfailed restore",
-            ))?;
+            let restore = state
+                .component
+                .restore
+                .as_mut()
+                .ok_or(CacheError::Logic("DeepSeek load requires an unfailed restore"))?;
             restore.coverage[id.0 as usize - 1].push((offset, offset + len));
             if component.part == Part::Metadata {
                 if len != 0 {
@@ -1422,16 +1287,11 @@ impl DeepSeekAdapter {
             // Whole floats around the piece, so a piece may end mid-float.
             let logits = state.session_mut().frontier_logits_mut();
             let (first, end) = (offset / 4, (offset + len).div_ceil(4));
-            let mut encoded: Vec<u8> = logits[first..end]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
+            let mut encoded: Vec<u8> =
+                logits[first..end].iter().flat_map(|v| v.to_le_bytes()).collect();
             let skip = offset % 4;
             source.copy_to(&mut encoded[skip..skip + len])?;
-            for (value, chunk) in logits[first..end]
-                .iter_mut()
-                .zip(encoded.as_chunks::<4>().0)
-            {
+            for (value, chunk) in logits[first..end].iter_mut().zip(encoded.as_chunks::<4>().0) {
                 *value = f32::from_le_bytes(*chunk);
             }
             return Ok(Completion::succeeded());
@@ -1445,12 +1305,7 @@ impl DeepSeekAdapter {
             else {
                 continue;
             };
-            ranges.push((
-                tensor,
-                component.index,
-                tensor_offset + inside as u64,
-                bytes as u64,
-            ));
+            ranges.push((tensor, component.index, tensor_offset + inside as u64, bytes as u64));
             sources.push(source.sub(at, bytes)?);
         }
         if ranges.is_empty() {
@@ -1458,11 +1313,8 @@ impl DeepSeekAdapter {
         }
         let transfer = transfer(stream)?;
         let tracking = state.component.tracking.clone();
-        let destinations = state
-            .session_mut()
-            .graph
-            .continuation_bytes_mut(&ranges)
-            .map_err(runtime)?;
+        let destinations =
+            state.session_mut().graph.continuation_bytes_mut(&ranges).map_err(runtime)?;
         tracking.pending.fetch_add(1, Ordering::AcqRel);
         let submitted = transfer.upload_settled(sources.into_iter().zip(destinations).collect());
         match submitted {
@@ -1497,22 +1349,14 @@ mod tests {
     }
 
     fn count(layout: &Layout, part: Part) -> usize {
-        layout
-            .components()
-            .iter()
-            .filter(|c| c.part == part)
-            .count()
+        layout.components().iter().filter(|c| c.part == part).count()
     }
 
     /// `TestInventory`.
     #[test]
     fn inventory() {
         let layout = Layout::new(production(0), 131072).unwrap();
-        assert_eq!(
-            count(&layout, Part::LayerState),
-            43,
-            "every layer keeps a sliding window"
-        );
+        assert_eq!(count(&layout, Part::LayerState), 43, "every layer keeps a sliding window");
         assert_eq!(
             count(&layout, Part::AttentionRows),
             41,
@@ -1529,11 +1373,7 @@ mod tests {
             "autoregressive sessions carry no draft window"
         );
         for (i, component) in layout.components().iter().enumerate() {
-            assert_eq!(
-                component.descriptor.id.0 as usize,
-                i + 1,
-                "IDs are dense from one"
-            );
+            assert_eq!(component.descriptor.id.0 as usize, i + 1, "IDs are dense from one");
         }
         let speculative = Layout::new(production(3), 131072).unwrap();
         assert_eq!(
@@ -1555,10 +1395,7 @@ mod tests {
     fn private_bytes() {
         assert_eq!(compressor_state_bytes(4, 512), 2 * 512 * 2 * 4 * 4);
         assert_eq!(compressor_state_bytes(128, 512), 512 * 128 * 4);
-        let shape = |ratios: Vec<u32>| Geometry {
-            ratios,
-            ..production(0)
-        };
+        let shape = |ratios: Vec<u32>| Geometry { ratios, ..production(0) };
         let bytes = |ratios| Layout::new(shape(ratios), 4096).unwrap().private_bytes();
         let base = bytes(vec![0]);
         assert_eq!(
@@ -1587,10 +1424,7 @@ mod tests {
             };
             assert_eq!(position.valid_rows, Rows::from(expected));
         }
-        assert!(
-            layout.positions(4097).is_err(),
-            "a frontier beyond context is rejected"
-        );
+        assert!(layout.positions(4097).is_err(), "a frontier beyond context is rejected");
     }
 
     /// `TestRowBytes`.
@@ -1610,10 +1444,7 @@ mod tests {
         for component in layout.components() {
             let d = &component.descriptor;
             if d.kind != ComponentKind::AppendRows {
-                assert!(
-                    d.rows_per_chunk == 0 && d.row_bytes == 0,
-                    "private state has no rows"
-                );
+                assert!(d.rows_per_chunk == 0 && d.row_bytes == 0, "private state has no rows");
             } else if component.part != Part::Tokens {
                 assert!(
                     d.rows_per_chunk as usize * d.row_bytes >= 65536,
@@ -1627,10 +1458,7 @@ mod tests {
     #[test]
     fn backing() {
         let layout = Layout::new(production(0), 4096).unwrap();
-        assert!(
-            layout.backing_plan(1 << 20).is_empty(),
-            "tiny budgets commit nothing"
-        );
+        assert!(layout.backing_plan(1 << 20).is_empty(), "tiny budgets commit nothing");
         let plan = layout.backing_plan(1 << 30);
         assert!(plan.len() == 1 && plan[0].block_bytes == 65536);
         assert!(plan[0].blocks * plan[0].block_bytes + plan[0].metadata_bytes <= 1 << 30);
@@ -1647,13 +1475,8 @@ mod tests {
             pending_anchor: -1,
             ..RequestState::default()
         };
-        let metadata = Metadata {
-            version: 1,
-            position: 97,
-            draft_tokens: 97,
-            draft_capture: 1,
-            request,
-        };
+        let metadata =
+            Metadata { version: 1, position: 97, draft_tokens: 97, draft_capture: 1, request };
         let bytes = metadata.encode();
         assert_eq!(&bytes[0..4], &1u32.to_le_bytes());
         assert_eq!(&bytes[16..24], &7u64.to_le_bytes());
@@ -1718,8 +1541,7 @@ mod gpu {
             first: Rows,
             end: Rows,
         ) -> CacheResult<()> {
-            self.overwrites
-                .fetch_add(usize::from(first < end), Ordering::Relaxed);
+            self.overwrites.fetch_add(usize::from(first < end), Ordering::Relaxed);
             Ok(())
         }
 
@@ -1747,9 +1569,7 @@ mod gpu {
     }
 
     fn pinned(len: usize) -> Region {
-        Region::new(PinnedPages::commit(len.max(1), true).unwrap())
-            .prefix(len)
-            .unwrap()
+        Region::new(PinnedPages::commit(len.max(1), true).unwrap()).prefix(len).unwrap()
     }
 
     impl Harness {
@@ -1767,12 +1587,7 @@ mod gpu {
             let adapter =
                 DeepSeekAdapter::new(runner.engine(), speculative, CONTEXT, vec![1, 2, 3], 1)
                     .unwrap();
-            Self {
-                runner,
-                adapter,
-                streams: TransferPool::new(2).unwrap(),
-                speculative,
-            }
+            Self { runner, adapter, streams: TransferPool::new(2).unwrap(), speculative }
         }
 
         fn slot(&self, guard: &Arc<Guard>) -> DeepSeekState {
@@ -1797,21 +1612,15 @@ mod gpu {
             let mut bytes = Vec::new();
             for d in self.adapter.components() {
                 let rows = positions[d.id.0 as usize - 1].valid_rows;
-                let len = if d.row_bytes != 0 {
-                    rows as usize * d.row_bytes
-                } else {
-                    d.state_bytes
-                };
+                let len =
+                    if d.row_bytes != 0 { rows as usize * d.row_bytes } else { d.state_bytes };
                 let region = pinned(len);
                 if d.row_bytes != 0 {
                     let mut first = 0;
                     while first < rows {
                         let end = rows.min(first + ROW_PIECE);
                         let piece = region
-                            .sub(
-                                first as usize * d.row_bytes,
-                                (end - first) as usize * d.row_bytes,
-                            )
+                            .sub(first as usize * d.row_bytes, (end - first) as usize * d.row_bytes)
                             .unwrap();
                         let mut stream = self.stream();
                         assert!(
@@ -1847,13 +1656,8 @@ mod gpu {
         /// Loads in reverse order: metadata arrives after the device
         /// regions, and the first piece of each tensor arrives last.
         fn load(&self, state: &mut DeepSeekState, checkpoint: &Checkpoint, omit_last: bool) {
-            self.adapter
-                .begin_restore(state, &checkpoint.positions)
-                .unwrap();
-            assert!(
-                !self.adapter.is_valid(state),
-                "BeginRestore exposed executable state"
-            );
+            self.adapter.begin_restore(state, &checkpoint.positions).unwrap();
+            assert!(!self.adapter.is_valid(state), "BeginRestore exposed executable state");
             let descriptors = self.adapter.components().to_vec();
             for (i, d) in descriptors.iter().enumerate().rev() {
                 let bytes = &checkpoint.bytes[i];
@@ -1864,10 +1668,7 @@ mod gpu {
                     while end != 0 {
                         let first = end.saturating_sub(ROW_PIECE);
                         let piece = source
-                            .sub(
-                                first as usize * d.row_bytes,
-                                (end - first) as usize * d.row_bytes,
-                            )
+                            .sub(first as usize * d.row_bytes, (end - first) as usize * d.row_bytes)
                             .unwrap();
                         let mut stream = self.stream();
                         assert!(
@@ -1910,10 +1711,7 @@ mod gpu {
         /// Generates through the mode's own decode path.
         fn decode(&self, state: &mut DeepSeekState, count: usize) -> Vec<Token> {
             let mut sampler = SamplerState::new(
-                SamplingConfig {
-                    temperature: 0.0,
-                    ..SamplingConfig::default()
-                },
+                SamplingConfig { temperature: 0.0, ..SamplingConfig::default() },
                 &[],
             )
             .unwrap();
@@ -1977,15 +1775,8 @@ mod gpu {
         let expected = h.bytes(&source);
         h.load(&mut target, &checkpoint, false);
         h.finish(&mut target, &checkpoint);
-        assert!(
-            h.adapter
-                .validate(&mut target, &checkpoint.positions)
-                .is_err()
-        );
-        assert!(
-            h.bytes(&target) == expected,
-            "{tokens}: restored state differs"
-        );
+        assert!(h.adapter.validate(&mut target, &checkpoint.positions).is_err());
+        assert!(h.bytes(&target) == expected, "{tokens}: restored state differs");
         assert!(
             target.session().frontier_logits() == source.session().frontier_logits(),
             "{tokens}: restored logits differ"
@@ -1995,10 +1786,7 @@ mod gpu {
             h.decode(&mut source, 24),
             "{tokens}: restored decode diverged"
         );
-        assert!(
-            h.bytes(&target) == h.bytes(&source),
-            "{tokens}: state diverged after decoding"
-        );
+        assert!(h.bytes(&target) == h.bytes(&source), "{tokens}: state diverged after decoding");
         // A frontier after decoding is itself a valid checkpoint.
         let later = h.capture(&source);
         assert!(h.adapter.invalidate(&mut target));
@@ -2006,10 +1794,7 @@ mod gpu {
         assert_eq!(h.adapter.positions(&target)[0].valid_rows, 0);
         h.load(&mut target, &later, false);
         h.finish(&mut target, &later);
-        assert!(
-            h.bytes(&target) == h.bytes(&source),
-            "{tokens}: later restore differs"
-        );
+        assert!(h.bytes(&target) == h.bytes(&source), "{tokens}: later restore differs");
     }
 
     /// `CheckRefusals` (a legacy snapshot restore has no runner path left
@@ -2029,25 +1814,11 @@ mod gpu {
         );
         // A missing byte latches failure until the slot is invalidated.
         h.load(&mut slot, &checkpoint, true);
-        assert!(
-            !h.adapter
-                .validate(&mut slot, &checkpoint.positions)
-                .unwrap()
-        );
-        assert!(
-            !h.adapter.is_valid(&slot),
-            "a failed restore left an executable slot"
-        );
-        assert!(
-            !h.adapter
-                .validate(&mut slot, &checkpoint.positions)
-                .unwrap()
-        );
+        assert!(!h.adapter.validate(&mut slot, &checkpoint.positions).unwrap());
+        assert!(!h.adapter.is_valid(&slot), "a failed restore left an executable slot");
+        assert!(!h.adapter.validate(&mut slot, &checkpoint.positions).unwrap());
         assert!(h.adapter.invalidate(&mut slot));
-        assert!(
-            h.adapter.is_valid(&slot),
-            "invalidate must leave a usable empty slot"
-        );
+        assert!(h.adapter.is_valid(&slot), "invalidate must leave a usable empty slot");
         // A cold prefill after the failure reproduces the original state.
         TextRunnerState::invalidate(&mut slot);
         h.prefill(&mut slot, &tokens);
@@ -2063,11 +1834,7 @@ mod gpu {
         }
         println!(
             "{} continuation checks passed",
-            if speculative {
-                "DSpark"
-            } else {
-                "autoregressive"
-            }
+            if speculative { "DSpark" } else { "autoregressive" }
         );
     }
 

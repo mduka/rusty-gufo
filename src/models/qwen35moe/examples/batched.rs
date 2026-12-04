@@ -37,22 +37,16 @@ fn record(model: &Model, st: &Session, out: &mut Vec<String>) -> Result<(), Stri
     let hash = logits
         .iter()
         .flat_map(|v| v.to_le_bytes())
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     let mut order: Vec<u32> = (0..logits.len() as u32).collect();
     let before = |a: &u32, b: &u32| {
         let (x, y) = (logits[*a as usize], logits[*b as usize]);
-        y.partial_cmp(&x)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(b))
+        y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(b))
     };
     order.select_nth_unstable_by(4, before);
     order[..5].sort_by(before);
-    let top: Vec<String> = order[..5]
-        .iter()
-        .map(|&id| format!("[{id}, {:e}]", logits[id as usize]))
-        .collect();
+    let top: Vec<String> =
+        order[..5].iter().map(|&id| format!("[{id}, {:e}]", logits[id as usize])).collect();
     out.push(format!("{hash:016x} [{}]", top.join(", ")));
     Ok(())
 }
@@ -67,9 +61,8 @@ fn mode(
     for prompt in prompts {
         let st = &mut sessions[0];
         model.reset(st)?;
-        let mut next = model
-            .forward_prompt(st, prompt, 0, true)?
-            .ok_or("prefill returned no token")?;
+        let mut next =
+            model.forward_prompt(st, prompt, 0, true)?.ok_or("prefill returned no token")?;
         for step in 0..=STEPS {
             record(model, st, &mut trace)?;
             if step < STEPS {
@@ -86,9 +79,7 @@ fn mode(
         for (st, prompt) in sessions[..width].iter_mut().zip(prompts) {
             model.reset(st)?;
             next.push(
-                model
-                    .forward_prompt(st, prompt, 0, true)?
-                    .ok_or("prefill returned no token")?,
+                model.forward_prompt(st, prompt, 0, true)?.ok_or("prefill returned no token")?,
             );
             positions.push(prompt.len() as u32);
             record(model, st, &mut trace)?;
@@ -117,14 +108,10 @@ fn mode(
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let path = args.get(1).ok_or("usage: batched MODEL [ROUNDS]")?;
-    let rounds = args
-        .get(2)
-        .map_or(Ok(3), |value| value.parse::<usize>())
-        .map_err(|e| e.to_string())?;
+    let rounds =
+        args.get(2).map_or(Ok(3), |value| value.parse::<usize>()).map_err(|e| e.to_string())?;
     let mut model = Model::load(std::path::Path::new(path), 6144)?;
-    let mut sessions = (0..4)
-        .map(|_| model.new_session())
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut sessions = (0..4).map(|_| model.new_session()).collect::<Result<Vec<_>, _>>()?;
     let prompts = [HAIKU.to_vec(), synthetic(7), synthetic(100), synthetic(341)];
     for round in 0..rounds {
         let start = Instant::now();

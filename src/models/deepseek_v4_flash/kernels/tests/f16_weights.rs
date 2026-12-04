@@ -49,9 +49,7 @@ fn make_weights(rows: usize, inp: usize, seed: usize) -> (Vec<u8>, Vec<f64>) {
 }
 
 fn activations(count: usize, seed: usize) -> Vec<f32> {
-    (0..count)
-        .map(|i| (((i * 29 + seed * 11) % 401) as f32 - 200.0) / 256.0)
-        .collect()
+    (0..count).map(|i| (((i * 29 + seed * 11) % 401) as f32 - 200.0) / 256.0).collect()
 }
 
 fn write(b: &Backend, values: &[f32]) -> DeviceTensor {
@@ -64,26 +62,15 @@ fn write(b: &Backend, values: &[f32]) -> DeviceTensor {
 fn read(b: &Backend, t: &impl Input, count: usize) -> Vec<f32> {
     let mut bytes = vec![0u8; count * 4];
     b.read(t, 0, &mut bytes).unwrap();
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect()
+    bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
 }
 
 /// Every layer equals layer 0, which lies within `tolerance` of `reference`
 /// relative to its largest magnitude.
 fn check_layers(name: &str, results: &[Vec<f32>], reference: &[f64], tolerance: f64) {
     for (l, result) in results.iter().enumerate().skip(1) {
-        let same = result
-            .iter()
-            .zip(&results[0])
-            .all(|(a, b)| a.to_bits() == b.to_bits());
-        assert!(
-            same,
-            "{name}: layer {l} matches layer 0 without device memory"
-        );
+        let same = result.iter().zip(&results[0]).all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(same, "{name}: layer {l} matches layer 0 without device memory");
     }
     let (mut max_error, mut max_reference) = (0f64, 0f64);
     for (r, e) in results[0].iter().zip(reference) {
@@ -114,12 +101,7 @@ fn f16_copies_survive_device_memory_exhaustion() {
     file.write_all(&model).unwrap();
     file.flush().unwrap();
     let map = MappedFile::open(file.path()).unwrap();
-    b.set_support(
-        map,
-        len.next_multiple_of(256),
-        &[(0, len, "f16 weight fixture")],
-    )
-    .unwrap();
+    b.set_support(map, len.next_multiple_of(256), &[(0, len, "f16 weight fixture")]).unwrap();
     let a_offset = proj.len() as u64;
     let b_offset = a_offset + attn_a.len() as u64;
     let copies: Vec<F16WeightCopy> = (0..LAYERS)
@@ -170,9 +152,7 @@ fn f16_copies_survive_device_memory_exhaustion() {
     let reference: Vec<f64> = (0..ROWS * OUT)
         .map(|i| {
             let (t, o) = (i / OUT, i % OUT);
-            (0..IN)
-                .map(|k| proj_v[o * IN + k] * f64::from(x[t * IN + k]))
-                .sum()
+            (0..IN).map(|k| proj_v[o * IN + k] * f64::from(x[t * IN + k])).sum()
         })
         .collect();
     check_layers("projection", &results, &reference, 1e-5);
@@ -214,9 +194,7 @@ fn f16_copies_survive_device_memory_exhaustion() {
     let reference: Vec<f64> = (0..TOKENS * ATTN_OUT)
         .map(|i| {
             let (t, o) = (i / ATTN_OUT, i % ATTN_OUT);
-            (0..LOW_DIM)
-                .map(|k| b_v[o * LOW_DIM + k] * low_ref[t * LOW_DIM + k])
-                .sum()
+            (0..LOW_DIM).map(|k| b_v[o * LOW_DIM + k] * low_ref[t * LOW_DIM + k]).sum()
         })
         .collect();
     check_layers("attention output", &results, &reference, 1e-3);

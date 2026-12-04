@@ -130,13 +130,7 @@ impl RowPin {
     }
 
     pub(crate) fn committed(charge: ResourceCharge, owner: Region) -> Self {
-        Self {
-            state: None,
-            location: None,
-            charge,
-            owner: Some(owner.clone()),
-            bytes: Some(owner),
-        }
+        Self { state: None, location: None, charge, owner: Some(owner.clone()), bytes: Some(owner) }
     }
 
     fn release(&mut self) {
@@ -297,11 +291,8 @@ impl BorrowedRows {
         if self.state.buffer.is_none() || self.state.retired() {
             return false;
         }
-        let info = if self.state.materialized() {
-            inner.charge.info()
-        } else {
-            inner.reservation.info()
-        };
+        let info =
+            if self.state.materialized() { inner.charge.info() } else { inner.reservation.info() };
         info.is_ok_and(|info| info.persistence_pinned)
     }
 
@@ -441,10 +432,8 @@ impl<A: Adapter + ?Sized> GuardState<A> {
             let Some(backing) = &r.buffer else {
                 return Err(Error::Logic("discardable rows have no backing"));
             };
-            let buffer = backing.sub(
-                inner.copied as usize * r.row_bytes,
-                (end - first) as usize * r.row_bytes,
-            )?;
+            let buffer = backing
+                .sub(inner.copied as usize * r.row_bytes, (end - first) as usize * r.row_bytes)?;
             let _source = lock(&self.source.mutex);
             if self.source.generation.load(Ordering::Relaxed) != r.location.generation {
                 return Err(Error::Logic("spill source generation mismatch"));
@@ -562,9 +551,7 @@ impl<A: Adapter + ?Sized> GuardState<A> {
             let (_inner, ready) =
                 stop::wait_until(&r.changed, inner, &stop, |inner| inner.readers == 0);
             if !ready {
-                return Err(Error::Cancelled(
-                    "slot lease cancelled while waiting for readers",
-                ));
+                return Err(Error::Cancelled("slot lease cancelled while waiting for readers"));
             }
         }
         Ok(())
@@ -681,10 +668,8 @@ impl<A: Adapter + ?Sized> GuardState<A> {
             let mut inner = lock(&rows.inner);
             let first = rows.first + inner.copied;
             let end = rows.end;
-            let backing = rows
-                .buffer
-                .as_ref()
-                .ok_or(Error::Logic("discardable rows have no backing"))?;
+            let backing =
+                rows.buffer.as_ref().ok_or(Error::Logic("discardable rows have no backing"))?;
             let offset = inner.copied as usize * rows.row_bytes;
             let buffer = backing.sub(offset, backing.len() - offset)?;
             {
@@ -696,20 +681,10 @@ impl<A: Adapter + ?Sized> GuardState<A> {
             inner.readers += 1;
             inner.closing = true;
             drop(inner);
-            Ok(Copy {
-                rows,
-                stream,
-                completion: None,
-                first,
-                end,
-                buffer,
-            })
+            Ok(Copy { rows, stream, completion: None, first, end, buffer })
         };
         let finish_one = |copy: &mut Copy| -> Result<()> {
-            let result = copy
-                .completion
-                .as_mut()
-                .map_or(TransferResult::Failed, |c| c.wait());
+            let result = copy.completion.as_mut().map_or(TransferResult::Failed, |c| c.wait());
             if result != TransferResult::Succeeded {
                 return Err(Error::Transfer("borrowed row preservation failed"));
             }
@@ -799,9 +774,7 @@ impl<A: Adapter + ?Sized> GuardState<A> {
             generation != 0 && generation != u64::MAX,
             "slot generation after a reset of a destroyed slot"
         );
-        self.source
-            .generation
-            .store(generation + 1, Ordering::Release);
+        self.source.generation.store(generation + 1, Ordering::Release);
     }
 
     fn location(&self) -> BorrowedLocation {
@@ -987,14 +960,9 @@ impl<A: Adapter + ?Sized> SlotLease<A> {
 
     /// The slot to execute; refuses once the lease's stop token stopped.
     pub fn execution(&mut self) -> Result<&mut A::Slot> {
-        let state = self
-            .state
-            .as_ref()
-            .ok_or(Error::Logic("empty slot lease"))?;
+        let state = self.state.as_ref().ok_or(Error::Logic("empty slot lease"))?;
         state.guard.check_stop()?;
-        self.slot
-            .as_deref_mut()
-            .ok_or(Error::Logic("empty slot lease"))
+        self.slot.as_deref_mut().ok_or(Error::Logic("empty slot lease"))
     }
 
     /// The slot for host queries.
@@ -1020,15 +988,8 @@ impl<A: Adapter + ?Sized> SlotLease<A> {
         let state = self.state()?.clone();
         let slot = self.execution()?;
         let adapter = &state.guard.adapter;
-        let descriptor = adapter
-            .components()
-            .iter()
-            .find(|d| d.id == component)
-            .copied();
-        let position = adapter
-            .positions(slot)
-            .into_iter()
-            .find(|p| p.id == component);
+        let descriptor = adapter.components().iter().find(|d| d.id == component).copied();
+        let position = adapter.positions(slot).into_iter().find(|p| p.id == component);
         match (descriptor, position) {
             (Some(d), Some(p))
                 if adapter.is_valid(slot)
@@ -1054,11 +1015,7 @@ impl<A: Adapter + ?Sized> SlotLease<A> {
         backing: AssignedBacking,
         source: Option<Region>,
     ) -> Result<Arc<BorrowedRows>> {
-        let AssignedBacking {
-            reservation,
-            owner,
-            bytes: backing,
-        } = backing;
+        let AssignedBacking { reservation, owner, bytes: backing } = backing;
         let (row_bytes, _) = self.checked_component(component, first, end)?;
         let info = reservation.info()?;
         let bytes = crate::error::bytes(end - first, row_bytes)
@@ -1282,10 +1239,7 @@ impl<A: Adapter + ?Sized> LeasedSlot<A> {
             _metadata: metadata,
         });
         let slot = adapter.create_slot(guard.clone())?;
-        let state = Arc::new(LeaseState {
-            guard,
-            slot: Mutex::new(Some(Box::new(slot))),
-        });
+        let state = Arc::new(LeaseState { guard, slot: Mutex::new(Some(Box::new(slot))) });
         let worker = if state.guard.spill.is_some() {
             let source = StopSource::new();
             let token = source.token();
@@ -1298,10 +1252,7 @@ impl<A: Adapter + ?Sized> LeasedSlot<A> {
         } else {
             None
         };
-        Ok(Self {
-            state,
-            worker: Mutex::new(worker),
-        })
+        Ok(Self { state, worker: Mutex::new(worker) })
     }
 
     /// Exclusive execution. `live` reuses the exact live frontier and checks
@@ -1342,9 +1293,7 @@ impl<A: Adapter + ?Sized> LeasedSlot<A> {
                 inner.idle_next = 0;
                 drop(inner);
                 guard.changed.notify_all();
-                return Err(Error::Cancelled(
-                    "slot acquisition cancelled during idle spill",
-                ));
+                return Err(Error::Cancelled("slot acquisition cancelled during idle spill"));
             }
             *lock(&guard.stop) = stop.clone();
         }
@@ -1377,11 +1326,7 @@ impl<A: Adapter + ?Sized> LeasedSlot<A> {
             guard.changed.notify_all();
             return Err(error);
         }
-        Ok(SlotLease {
-            state: Some(self.state.clone()),
-            slot,
-            committed: false,
-        })
+        Ok(SlotLease { state: Some(self.state.clone()), slot, committed: false })
     }
 
     /// Snapshot only: busy slots report false.
@@ -1391,10 +1336,7 @@ impl<A: Adapter + ?Sized> LeasedSlot<A> {
             return false;
         }
         inner.rows.iter().all(|entry| {
-            entry
-                .rows
-                .upgrade()
-                .is_none_or(|rows| rows.completion.load(Ordering::Acquire) != 0)
+            entry.rows.upgrade().is_none_or(|rows| rows.completion.load(Ordering::Acquire) != 0)
         })
     }
 

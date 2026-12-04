@@ -135,10 +135,7 @@ fn runner_tokens(tokens: &[TokenId]) -> Result<Vec<Token>> {
 }
 
 fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The disk cache's compatibility identity (`CompatibilityIdentity`); the
@@ -151,9 +148,7 @@ pub fn compatibility_identity(
     ring: usize,
 ) -> Result<Vec<u8>> {
     if !is_sha256_hex(artifact_fingerprint) || mtp_fingerprint.is_some_and(|f| !is_sha256_hex(f)) {
-        return Err(Error::invalid(
-            "Gemma 4 disk cache requires artifact fingerprints",
-        ));
+        return Err(Error::invalid("Gemma 4 disk cache requires artifact fingerprints"));
     }
     let scheme = gguf_identity::SCHEME;
     let mut identity = format!(
@@ -224,15 +219,10 @@ impl ImageContext {
             .iter()
             .map(|image| ContinuationInputPrefix {
                 token_count: image.span.offset as usize,
-                identity: prompt
-                    .identity_for_prefix(image.span.offset as usize)
-                    .to_vec(),
+                identity: prompt.identity_for_prefix(image.span.offset as usize).to_vec(),
             })
             .collect();
-        Self {
-            prompt: Arc::new(prompt),
-            cache_prefixes,
-        }
+        Self { prompt: Arc::new(prompt), cache_prefixes }
     }
 }
 
@@ -409,15 +399,9 @@ impl Gemma4Runner {
     /// cache, fingerprints the artifacts.
     pub fn load(options: &RunnerOptions) -> Result<Self> {
         if !vision_prompt::is_soft_token_budget(options.image_tokens) {
-            return Err(Error::invalid(
-                "--image-tokens must be 70, 140, 280, 560 or 1120",
-            ));
+            return Err(Error::invalid("--image-tokens must be 70, 140, 280, 560 or 1120"));
         }
-        if options
-            .mtp_model_path
-            .as_ref()
-            .is_some_and(|_| options.draft_tokens == 0)
-        {
+        if options.mtp_model_path.as_ref().is_some_and(|_| options.draft_tokens == 0) {
             return Err(Error::invalid(
                 "Gemma 4 MTP requires --mtp-model and a positive draft limit",
             ));
@@ -431,20 +415,13 @@ impl Gemma4Runner {
         )
         .map_err(|e| runtime(format!("Gemma 4 vision sidecar: {e}")))?
         .map(Arc::new);
-        let max_context = if options.max_context == 0 {
-            model.max_context()
-        } else {
-            options.max_context
-        };
+        let max_context =
+            if options.max_context == 0 { model.max_context() } else { options.max_context };
         if max_context == 0 || max_context > model.max_context() {
-            return Err(Error::invalid(
-                "Gemma 4 HTTP sessions or context exceed the loaded model",
-            ));
+            return Err(Error::invalid("Gemma 4 HTTP sessions or context exceed the loaded model"));
         }
         if options.mtp_model_path.is_some() != model.has_mtp() {
-            return Err(Error::invalid(
-                "Gemma 4 MTP requires a model loaded with its drafter",
-            ));
+            return Err(Error::invalid("Gemma 4 MTP requires a model loaded with its drafter"));
         }
         let identity = if options.persistence {
             let fingerprint = |label: &str, path: &Path| {
@@ -487,10 +464,8 @@ impl Gemma4Runner {
                 runtime(format!("could not upload the Gemma 4 vision sidecar: {e}"))
             })?;
         }
-        let thought_header = thought_header_tokens(
-            &model.tokenize(THOUGHT_START),
-            &model.tokenize(CHANNEL_OPEN),
-        );
+        let thought_header =
+            thought_header_tokens(&model.tokenize(THOUGHT_START), &model.tokenize(CHANNEL_OPEN));
         let id = NEXT_RUNNER.fetch_add(1, Ordering::Relaxed);
         let component_identity = identity.unwrap_or_else(|| {
             process_identity(id, max_context, model.has_mtp(), model.draft_tokens())
@@ -516,11 +491,7 @@ impl Gemma4Runner {
 
     /// `Tools`: none when the request turned tools off.
     fn tools(request: &ChatRequest) -> &[ChatTool] {
-        if request.tool_choice == ToolChoice::None {
-            &[]
-        } else {
-            &request.tools
-        }
+        if request.tool_choice == ToolChoice::None { &[] } else { &request.tools }
     }
 
     /// `Options`.
@@ -613,12 +584,7 @@ impl Gemma4Runner {
         end: usize,
         lookahead: &[TokenId],
     ) -> Result<()> {
-        let Gemma4State {
-            session,
-            images,
-            embeddings,
-            ..
-        } = state;
+        let Gemma4State { session, images, embeddings, .. } = state;
         let mut spans = Vec::new();
         if let Some(prompt) = images {
             for image in &prompt.images {
@@ -638,10 +604,7 @@ impl Gemma4Runner {
                 if let Some(embedding) = cache.get(&index) {
                     return Ok(Arc::clone(embedding));
                 }
-                let encoder = self
-                    .vision
-                    .as_ref()
-                    .ok_or("Gemma 4 image input has no encoder")?;
+                let encoder = self.vision.as_ref().ok_or("Gemma 4 image input has no encoder")?;
                 let image = images
                     .as_ref()
                     .and_then(|prompt| prompt.images.get(index))
@@ -671,10 +634,7 @@ impl Gemma4Runner {
     /// An image starts at or after `position` (`ImageAtOrAfter`).
     fn image_at_or_after(state: &Gemma4State, position: usize) -> bool {
         state.images.as_ref().is_some_and(|images| {
-            images
-                .images
-                .iter()
-                .any(|image| image.span.offset as usize >= position)
+            images.images.iter().any(|image| image.span.offset as usize >= position)
         })
     }
 
@@ -727,17 +687,11 @@ impl Gemma4Runner {
         let prefix = engine_tokens(&prompt[..end])?;
         continuation::guard_writes(state, offset, end + lookahead.len())?;
         self.sync(state, &prefix, end, &lookahead)?;
-        Ok(TextPrefillStep {
-            consumed_tokens: end - offset,
-            decode_ready: end == prompt.len(),
-        })
+        Ok(TextPrefillStep { consumed_tokens: end - offset, decode_ready: end == prompt.len() })
     }
 
     fn stop_step() -> TextDecodeStep {
-        TextDecodeStep {
-            stop: true,
-            ..TextDecodeStep::default()
-        }
+        TextDecodeStep { stop: true, ..TextDecodeStep::default() }
     }
 }
 
@@ -815,32 +769,18 @@ impl TextModelRunner for Gemma4Runner {
     /// would cut the header, so Gemma then declares none.
     fn reasoning_budget_tags(&self) -> ReasoningTags {
         if self.thought_header == 0 {
-            return ReasoningTags {
-                start: "",
-                forced_end: "",
-                ends: &[],
-            };
+            return ReasoningTags { start: "", forced_end: "", ends: &[] };
         }
-        ReasoningTags {
-            start: CHANNEL_OPEN,
-            forced_end: THOUGHT_END,
-            ends: &[THOUGHT_END],
-        }
+        ReasoningTags { start: CHANNEL_OPEN, forced_end: THOUGHT_END, ends: &[THOUGHT_END] }
     }
 
     /// The thought channel the model opens itself (`ReasoningDelimiters`).
     fn reasoning_markup(&self) -> ReasoningMarkup {
-        ReasoningMarkup {
-            start: THOUGHT_START,
-            end: THOUGHT_END,
-            model_opens: true,
-        }
+        ReasoningMarkup { start: THOUGHT_START, end: THOUGHT_END, model_opens: true }
     }
 
     fn render_and_tokenize(&self, request: &ChatRequest) -> Result<Option<Vec<Token>>> {
-        Ok(self
-            .prepare_prompt(request)?
-            .map(|prepared| prepared.tokens))
+        Ok(self.prepare_prompt(request)?.map(|prepared| prepared.tokens))
     }
 
     fn render_prompt(&self, request: &ChatRequest) -> Result<Option<String>> {
@@ -869,11 +809,7 @@ impl TextModelRunner for Gemma4Runner {
                 cache_prefix_tokens = tokens.len() - suffix.len();
             }
         }
-        Ok(Some(TextPreparedPrompt {
-            tokens,
-            context: None,
-            cache_prefix_tokens,
-        }))
+        Ok(Some(TextPreparedPrompt { tokens, context: None, cache_prefix_tokens }))
     }
 
     fn count_prompt_tokens(&self, request: &ChatRequest) -> Result<Option<usize>> {
@@ -926,10 +862,7 @@ impl TextModelRunner for Gemma4Runner {
         let model = &self.model;
         ConstraintVocabulary::new(model.vocab_size(), |id| {
             let token = engine_token(id)?;
-            Ok(Piece {
-                text: model.decode(&[token]),
-                stop: model.is_stop_token(token),
-            })
+            Ok(Piece { text: model.decode(&[token]), stop: model.is_stop_token(token) })
         })
     }
 
@@ -959,9 +892,7 @@ impl TextModelRunner for Gemma4Runner {
     fn prepare_prefix_reuse(&self, state: &mut Gemma4State, prefix: &[Token]) -> Result<()> {
         self.fenced(state, |state| {
             if state.session.position() as usize != prefix.len() {
-                return Err(Error::logic(
-                    "Gemma 4 reused prefix does not match checkpoint",
-                ));
+                return Err(Error::logic("Gemma 4 reused prefix does not match checkpoint"));
             }
             // A fully reused prompt decodes without a sync; it still starts a
             // request.
@@ -977,9 +908,7 @@ impl TextModelRunner for Gemma4Runner {
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep> {
-        self.fenced(state, |state| {
-            self.prefill_step(state, prompt, offset, max_input_tokens, &[])
-        })
+        self.fenced(state, |state| self.prefill_step(state, prompt, offset, max_input_tokens, &[]))
     }
 
     /// `PrefillCheckpointBytes`: a boundary inside the step whose rest rides
@@ -1042,11 +971,7 @@ impl TextModelRunner for Gemma4Runner {
             let prefix = engine_tokens(&prompt[..end])?;
             continuation::guard_writes(state, offset, end)?;
             self.sync(state, &prefix[..boundary], boundary, &prefix[boundary..])?;
-            state.in_pass = Some(InPassStep {
-                prefix,
-                offset,
-                decode_ready: end == prompt.len(),
-            });
+            state.in_pass = Some(InPassStep { prefix, offset, decode_ready: end == prompt.len() });
             Ok(TextPrefillProgress::Boundary(0))
         })
     }
@@ -1075,10 +1000,7 @@ impl TextModelRunner for Gemma4Runner {
     ) -> Result<TextDecodeSelection> {
         self.fenced(state, |state| {
             if state.session.position() >= self.max_context {
-                return Ok(TextDecodeSelection {
-                    stop: true,
-                    ..TextDecodeSelection::default()
-                });
+                return Ok(TextDecodeSelection { stop: true, ..TextDecodeSelection::default() });
             }
             let stop_at_eos = state.stop_at_eos;
             let logits = state
@@ -1149,11 +1071,8 @@ impl TextModelRunner for Gemma4Runner {
                 .map_err(|e| runtime(format!("Gemma 4 MTP decode failed: {e}")))?;
             sampler.copy_draw_state_from(&working);
             let after = *state.session.statistics();
-            StepTokens {
-                runner: self,
-                stop_at_eos: state.stop_at_eos,
-            }
-            .step(decoded, &before, &after)
+            StepTokens { runner: self, stop_at_eos: state.stop_at_eos }
+                .step(decoded, &before, &after)
         })
     }
 
@@ -1192,10 +1111,8 @@ impl TextModelRunner for Gemma4Runner {
             }
             let mut working: Vec<SamplerState> =
                 index.iter().map(|&i| decodes[i].sampler.clone()).collect();
-            let before: Vec<SpeculativeStats> = index
-                .iter()
-                .map(|&i| *decodes[i].state.session.statistics())
-                .collect();
+            let before: Vec<SpeculativeStats> =
+                index.iter().map(|&i| *decodes[i].state.session.statistics()).collect();
             let draft_limit = self.model.draft_tokens() as usize + 1;
             let outcomes: Vec<(DecodeResult, Option<String>, bool)> = {
                 let mut batch: Vec<BatchDecode<'_>> = Vec::with_capacity(index.len());
@@ -1222,10 +1139,7 @@ impl TextModelRunner for Gemma4Runner {
                 if !batch.is_empty() {
                     let _ = Session::decode_batch(&mut batch);
                 }
-                batch
-                    .into_iter()
-                    .map(|b| (b.result, b.error, b.stop_at_eos))
-                    .collect()
+                batch.into_iter().map(|b| (b.result, b.error, b.stop_at_eos)).collect()
             };
             let plan = if index.len() > 1 {
                 TextExecutionPlan::batched(index.len())
@@ -1241,15 +1155,12 @@ impl TextModelRunner for Gemma4Runner {
                 decodes[i].sampler.copy_draw_state_from(&working[k]);
                 let after = *decodes[i].state.session.statistics();
                 steps[i] = Some(
-                    StepTokens {
-                        runner: self,
-                        stop_at_eos,
-                    }
-                    .step(decoded, &before[k], &after)
-                    .map(|mut step| {
-                        step.execution_plan = plan;
-                        step
-                    }),
+                    StepTokens { runner: self, stop_at_eos }.step(decoded, &before[k], &after).map(
+                        |mut step| {
+                            step.execution_plan = plan;
+                            step
+                        },
+                    ),
                 );
             }
             Ok(steps
@@ -1276,10 +1187,8 @@ impl TextModelRunner for Gemma4Runner {
                 let position = advance.state.session.position() as usize;
                 continuation::guard_writes(advance.state, position, position + 1)?;
             }
-            let tokens = advances
-                .iter()
-                .map(|a| engine_token(a.token))
-                .collect::<Result<Vec<_>>>()?;
+            let tokens =
+                advances.iter().map(|a| engine_token(a.token)).collect::<Result<Vec<_>>>()?;
             let result = {
                 let mut sessions: Vec<&mut Session> =
                     advances.iter_mut().map(|a| &mut a.state.session).collect();
@@ -1385,23 +1294,11 @@ mod tests {
             ..SamplingConfig::default()
         };
         let widened = cover_thought_header(&config, 2);
-        assert_eq!(
-            widened.reasoning_budget.as_ref().map(|b| b.tokens),
-            Some(12)
-        );
+        assert_eq!(widened.reasoning_budget.as_ref().map(|b| b.tokens), Some(12));
         // The caller's budget is left alone.
         assert_eq!(config.reasoning_budget.as_ref().map(|b| b.tokens), Some(10));
-        assert_eq!(
-            cover_thought_header(&config, 0)
-                .reasoning_budget
-                .map(|b| b.tokens),
-            Some(10)
-        );
-        assert!(
-            cover_thought_header(&SamplingConfig::default(), 2)
-                .reasoning_budget
-                .is_none()
-        );
+        assert_eq!(cover_thought_header(&config, 0).reasoning_budget.map(|b| b.tokens), Some(10));
+        assert!(cover_thought_header(&SamplingConfig::default(), 2).reasoning_budget.is_none());
     }
 
     #[test]

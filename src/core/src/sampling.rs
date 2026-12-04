@@ -174,9 +174,7 @@ pub fn text_preset(gguf: &crate::gguf::Gguf<'_>) -> TextModelPreset {
         .and_then(|blocks| blocks.checked_sub(gguf.u64(&key("nextn_predict_layers")).unwrap_or(0)));
     let dense_27b = layers == Some(64)
         && gguf.u64(&key("embedding_length")) == Some(5120)
-        && gguf
-            .strings("tokenizer.ggml.tokens")
-            .is_some_and(|tokens| tokens.len() == 248_320);
+        && gguf.strings("tokenizer.ggml.tokens").is_some_and(|tokens| tokens.len() == 248_320);
     if architecture == b"qwen4exp" || dense_27b {
         TextModelPreset::Qwen38
     } else {
@@ -199,11 +197,7 @@ pub fn resolve_text_sampling(
     if model == TextModelPreset::Unspecified {
         return configured.clone();
     }
-    let mut result = SamplingConfig {
-        temperature: 1.0,
-        top_p: 0.95,
-        ..SamplingConfig::default()
-    };
+    let mut result = SamplingConfig { temperature: 1.0, top_p: 0.95, ..SamplingConfig::default() };
     if model == TextModelPreset::Gemma4 {
         result.top_k = 64;
     }
@@ -221,11 +215,7 @@ pub fn resolve_text_sampling(
     SamplingConfig {
         // Like every control without a preset, log probabilities start off.
         logprobs: None,
-        temperature: pick(
-            supplied.temperature,
-            configured.temperature,
-            result.temperature,
-        ),
+        temperature: pick(supplied.temperature, configured.temperature, result.temperature),
         top_k: pick(supplied.top_k, configured.top_k, result.top_k),
         top_p: pick(supplied.top_p, configured.top_p, result.top_p),
         min_p: pick(supplied.min_p, configured.min_p, result.min_p),
@@ -236,11 +226,7 @@ pub fn resolve_text_sampling(
             configured.repeat_penalty,
             result.repeat_penalty,
         ),
-        repeat_last_n: pick(
-            supplied.repeat_last_n,
-            configured.repeat_last_n,
-            result.repeat_last_n,
-        ),
+        repeat_last_n: pick(supplied.repeat_last_n, configured.repeat_last_n, result.repeat_last_n),
         frequency_penalty: pick(
             supplied.frequency_penalty,
             configured.frequency_penalty,
@@ -261,34 +247,21 @@ pub fn resolve_text_sampling(
 impl SamplingConfig {
     /// Greedy defaults with `temperature`.
     pub fn with_temperature(temperature: f32) -> Self {
-        Self {
-            temperature,
-            ..Self::default()
-        }
+        Self { temperature, ..Self::default() }
     }
 
     pub fn validate(&self) -> Result<()> {
         if self.logprobs.is_some_and(|count| count > MAX_LOGPROBS) {
             return Err(Error::invalid("logprobs must be between 0 and 20"));
         }
-        if self
-            .constraint
-            .as_ref()
-            .is_some_and(|constraint| constraint.vocabulary().is_empty())
-        {
+        if self.constraint.as_ref().is_some_and(|constraint| constraint.vocabulary().is_empty()) {
             return Err(Error::invalid("sampling constraint is incomplete"));
         }
-        if self
-            .reasoning_budget
-            .as_ref()
-            .is_some_and(|budget| budget.forced.is_empty())
-        {
+        if self.reasoning_budget.as_ref().is_some_and(|budget| budget.forced.is_empty()) {
             return Err(Error::invalid("reasoning budget has no forced end"));
         }
         if !self.temperature.is_finite() || self.temperature < 0.0 {
-            return Err(Error::invalid(
-                "sampling temperature must be finite and nonnegative",
-            ));
+            return Err(Error::invalid("sampling temperature must be finite and nonnegative"));
         }
         if self.top_k < 0 {
             return Err(Error::invalid("sampling top-k must be nonnegative"));
@@ -303,9 +276,7 @@ impl SamplingConfig {
             return Err(Error::invalid("sampling seed must be -1 or nonnegative"));
         }
         if !self.repeat_penalty.is_finite() || self.repeat_penalty <= 0.0 {
-            return Err(Error::invalid(
-                "sampling repeat penalty must be finite and positive",
-            ));
+            return Err(Error::invalid("sampling repeat penalty must be finite and positive"));
         }
         if !self.frequency_penalty.is_finite() {
             return Err(Error::invalid("sampling frequency penalty must be finite"));
@@ -413,10 +384,7 @@ pub fn collect_logprobs(
         token,
         logprob: (f64::from(logits[token as usize]) - maximum) - log_sum,
     };
-    let mut result = TokenLogprobs {
-        selected: entry(selected),
-        top: Vec::new(),
-    };
+    let mut result = TokenLogprobs { selected: entry(selected), top: Vec::new() };
     if count > 0 {
         // `std::partial_sort` under a strict total order: the same prefix.
         let better = |a: &TokenId, b: &TokenId| {
@@ -551,11 +519,7 @@ fn softmax_weights(candidates: &[Candidate], temperature: f64) -> Result<Vec<f64
 fn penalize(mut logit: f64, config: &SamplingConfig, penalty: &TokenPenalty) -> f64 {
     if penalty.repeated != 0 && config.repeat_penalty != 1.0 {
         let repeat_penalty = f64::from(config.repeat_penalty);
-        logit = if logit <= 0.0 {
-            logit * repeat_penalty
-        } else {
-            logit / repeat_penalty
-        };
+        logit = if logit <= 0.0 { logit * repeat_penalty } else { logit / repeat_penalty };
     }
     logit -= f64::from(config.frequency_penalty) * f64::from(penalty.generated_count);
     if penalty.generated_count != 0 {
@@ -610,9 +574,7 @@ fn adjusted_logit(
     };
     let adjusted = penalize(f64::from(logit), config, penalty);
     if !adjusted.is_finite() {
-        return Err(Error::runtime(
-            "sampling penalties produced a non-finite logit",
-        ));
+        return Err(Error::runtime("sampling penalties produced a non-finite logit"));
     }
     Ok(adjusted)
 }
@@ -635,9 +597,7 @@ fn block_maximum(block: &[f32]) -> f32 {
         }
         return lanes.into_iter().fold(f32::NEG_INFINITY, larger);
     }
-    block
-        .iter()
-        .fold(f32::NEG_INFINITY, |a, &value| larger(a, value))
+    block.iter().fold(f32::NEG_INFINITY, |a, &value| larger(a, value))
 }
 
 fn apply_penalties(
@@ -661,9 +621,7 @@ fn apply_top_k(candidates: &mut Vec<Candidate>, config: &SamplingConfig) {
         return;
     }
     let configured = config.top_k as usize;
-    let keep = candidates
-        .len()
-        .min(configured.max(minimum_kept(config, candidates.len())));
+    let keep = candidates.len().min(configured.max(minimum_kept(config, candidates.len())));
     keep_best(candidates, keep);
 }
 
@@ -717,11 +675,7 @@ fn random_seed() -> u64 {
 }
 
 fn initial_rng_state(seed: i64) -> u64 {
-    if seed >= 0 {
-        seed as u64
-    } else {
-        random_seed()
-    }
+    if seed >= 0 { seed as u64 } else { random_seed() }
 }
 
 /// A normalized, post-filter sampling distribution
@@ -795,10 +749,7 @@ impl SamplingDistribution {
     }
 
     pub fn probability(&self, token: TokenId) -> f64 {
-        self.entries
-            .iter()
-            .find(|entry| entry.token == token)
-            .map_or(0.0, |entry| entry.value)
+        self.entries.iter().find(|entry| entry.token == token).map_or(0.0, |entry| entry.value)
     }
 
     /// Inverse-CDF draw over the entries in their order.
@@ -840,9 +791,7 @@ impl SamplingDistribution {
         let filter_bit = |token: TokenId| (token.wrapping_mul(0x9E37_79B1) >> 22) as usize;
         for (&token, &probability) in candidate_ids.iter().zip(candidate_probabilities) {
             if !probability.is_finite() || probability < 0.0 {
-                return Err(Error::invalid(
-                    "sparse probability row contains an invalid value",
-                ));
+                return Err(Error::invalid("sparse probability row contains an invalid value"));
             }
             *draft.entry(token).or_insert(0.0) += f64::from(probability);
             let bit = filter_bit(token);
@@ -859,10 +808,7 @@ impl SamplingDistribution {
             };
             let value = entry.value - q;
             if value > 0.0 {
-                residual.push(Probability {
-                    token: entry.token,
-                    value,
-                });
+                residual.push(Probability { token: entry.token, value });
                 sum += value;
             }
         }
@@ -896,15 +842,10 @@ fn distribution_with_penalties(
         .iter()
         .enumerate()
         .filter(|(_, logit)| logit.is_finite())
-        .map(|(index, &logit)| Candidate {
-            token: index as TokenId,
-            value: f64::from(logit),
-        })
+        .map(|(index, &logit)| Candidate { token: index as TokenId, value: f64::from(logit) })
         .collect();
     if candidates.is_empty() {
-        return Err(Error::runtime(
-            "logit distribution contains no finite values",
-        ));
+        return Err(Error::runtime("logit distribution contains no finite values"));
     }
     apply_penalties(&mut candidates, config, penalties);
     apply_top_k(&mut candidates, config);
@@ -920,10 +861,7 @@ fn distribution_with_penalties(
     let entries = candidates
         .iter()
         .zip(probabilities)
-        .map(|(candidate, value)| Probability {
-            token: candidate.token,
-            value,
-        })
+        .map(|(candidate, value)| Probability { token: candidate.token, value })
         .collect();
     SamplingDistribution::new(entries)
 }
@@ -1101,9 +1039,7 @@ impl SamplerState {
         if self.forced_token().is_some() {
             return Ok(true);
         }
-        Ok(self
-            .constraint_mask()?
-            .is_some_and(|(_, restricts)| restricts))
+        Ok(self.constraint_mask()?.is_some_and(|(_, restricts)| restricts))
     }
 
     /// The token every sampling path returns next, if any (`ForcedToken`):
@@ -1143,10 +1079,7 @@ impl SamplerState {
         if self.forced_token().is_some() {
             return None;
         }
-        self.config
-            .constraint
-            .as_ref()?
-            .lookup_cached_bitmask(&self.constraint_state)
+        self.config.constraint.as_ref()?.lookup_cached_bitmask(&self.constraint_state)
     }
 
     /// Restarts the budget, counting the reasoning already in the prompt,
@@ -1169,11 +1102,7 @@ impl SamplerState {
     /// Starts counting a budget of `tokens` (`OpenReasoning`).
     fn open_reasoning(&mut self, tokens: usize) {
         self.reasoning = ReasoningProgress {
-            phase: if tokens == 0 {
-                ReasoningPhase::Forcing
-            } else {
-                ReasoningPhase::Counting
-            },
+            phase: if tokens == 0 { ReasoningPhase::Forcing } else { ReasoningPhase::Counting },
             remaining: tokens,
             forced: 0,
         };
@@ -1267,9 +1196,7 @@ impl SamplerState {
             return Ok(true);
         };
         if token as usize >= constraint.vocabulary().len() {
-            return Err(Error::invalid(
-                "target argmax exceeds the constraint vocabulary",
-            ));
+            return Err(Error::invalid("target argmax exceeds the constraint vocabulary"));
         }
         // Closed JSON outputs keep their full masks, which later sampled
         // requests reuse; tool and prose grammars can take a legal argmax.
@@ -1296,17 +1223,11 @@ impl SamplerState {
         if (!ids.is_empty() && ids.len() != logits.len())
             || (ids.is_empty() && logits.len() != mask.len())
         {
-            return Err(Error::invalid(
-                "JSON constraint vocabulary differs from logits",
-            ));
+            return Err(Error::invalid("JSON constraint vocabulary differs from logits"));
         }
         let mut masked = logits.to_vec();
         for (index, value) in masked.iter_mut().enumerate() {
-            let token = if ids.is_empty() {
-                index
-            } else {
-                ids[index] as usize
-            };
+            let token = if ids.is_empty() { index } else { ids[index] as usize };
             match mask.get(token) {
                 Some(true) => {}
                 Some(false) => *value = f32::NEG_INFINITY,
@@ -1345,10 +1266,7 @@ impl SamplerState {
     }
 
     pub fn save_draw_state(&self) -> DrawState {
-        DrawState {
-            rng: self.rng_state,
-            pending: self.pending_sample,
-        }
+        DrawState { rng: self.rng_state, pending: self.pending_sample }
     }
 
     pub fn restore_draw_state(&mut self, state: DrawState) {
@@ -1377,9 +1295,7 @@ impl SamplerState {
         let mut next = self.constraint_state.clone();
         for &token in tokens {
             if let Some(constraint) = &self.config.constraint {
-                next = constraint
-                    .vocabulary()
-                    .accept(constraint.grammar(), &next, token)?;
+                next = constraint.vocabulary().accept(constraint.grammar(), &next, token)?;
             }
             if self.reasoning.phase == ReasoningPhase::Off {
                 continue;
@@ -1401,18 +1317,9 @@ impl SamplerState {
         if self.config.frequency_penalty != 0.0 || self.config.presence_penalty != 0.0 {
             for &token in tokens {
                 let index = self.penalty_counts.partition_point(|p| p.token < token);
-                if self
-                    .penalty_counts
-                    .get(index)
-                    .is_none_or(|p| p.token != token)
-                {
-                    self.penalty_counts.insert(
-                        index,
-                        TokenPenalty {
-                            token,
-                            ..TokenPenalty::default()
-                        },
-                    );
+                if self.penalty_counts.get(index).is_none_or(|p| p.token != token) {
+                    self.penalty_counts
+                        .insert(index, TokenPenalty { token, ..TokenPenalty::default() });
                 }
                 let penalty = &mut self.penalty_counts[index];
                 if penalty.generated_count == u32::MAX {
@@ -1436,10 +1343,7 @@ impl SamplerState {
                 return Err(Error::invalid("forced token exceeds vocabulary"));
             }
             return SamplingDistribution::with_total(
-                vec![Probability {
-                    token: forced,
-                    value: 1.0,
-                }],
+                vec![Probability { token: forced, value: 1.0 }],
                 1.0,
             );
         }
@@ -1482,10 +1386,7 @@ impl SamplerState {
         }
         if self.config.temperature == 0.0 {
             return SamplingDistribution::with_total(
-                vec![Probability {
-                    token: self.sample_greedy(logits)?,
-                    value: 1.0,
-                }],
+                vec![Probability { token: self.sample_greedy(logits)?, value: 1.0 }],
                 1.0,
             );
         }
@@ -1512,9 +1413,7 @@ impl SamplerState {
             || self.config.top_k <= 0
             || self.needs_constraint_mask()?
         {
-            return Err(Error::invalid(
-                "compact target requires unconstrained top-k",
-            ));
+            return Err(Error::invalid("compact target requires unconstrained top-k"));
         }
         let mut candidates = Vec::with_capacity(logits.len());
         for candidate in logits {
@@ -1526,23 +1425,15 @@ impl SamplerState {
                 None => f64::from(candidate.value),
             };
             if !value.is_finite() {
-                return Err(Error::runtime(
-                    "sampling penalties produced a non-finite logit",
-                ));
+                return Err(Error::runtime("sampling penalties produced a non-finite logit"));
             }
-            candidates.push(Candidate {
-                token: candidate.token,
-                value,
-            });
+            candidates.push(Candidate { token: candidate.token, value });
         }
         if candidates.is_empty() {
-            return Err(Error::runtime(
-                "logit distribution contains no finite values",
-            ));
+            return Err(Error::runtime("logit distribution contains no finite values"));
         }
-        let keep = candidates
-            .len()
-            .min((self.config.top_k as usize).max(self.config.min_keep.max(1)));
+        let keep =
+            candidates.len().min((self.config.top_k as usize).max(self.config.min_keep.max(1)));
         candidates.sort_unstable_by(better_first);
         candidates.truncate(keep);
         self.filter_selected(&mut candidates, None);
@@ -1563,10 +1454,7 @@ impl SamplerState {
         self.config.validate()?;
         if let Some(forced) = self.forced_token() {
             return SamplingDistribution::with_total(
-                vec![Probability {
-                    token: forced,
-                    value: 1.0,
-                }],
+                vec![Probability { token: forced, value: 1.0 }],
                 1.0,
             )
             .map(Some);
@@ -1623,14 +1511,9 @@ impl SamplerState {
                 continue;
             }
             if !adjusted.is_finite() {
-                return Err(Error::runtime(
-                    "sampling penalties produced a non-finite logit",
-                ));
+                return Err(Error::runtime("sampling penalties produced a non-finite logit"));
             }
-            candidates.push(Candidate {
-                token: candidate.token,
-                value: adjusted,
-            });
+            candidates.push(Candidate { token: candidate.token, value: adjusted });
         }
         if candidates.is_empty() || (!saw_empty && candidates.len() < keep) {
             return Ok(None);
@@ -1657,13 +1540,9 @@ impl SamplerState {
         }
         let vocabulary = constraint.vocabulary();
         if logits.len() != vocabulary.len() {
-            return Err(Error::invalid(
-                "JSON constraint vocabulary differs from logits",
-            ));
+            return Err(Error::invalid("JSON constraint vocabulary differs from logits"));
         }
-        let limit = logits
-            .len()
-            .min((self.config.top_k as usize).max(self.config.min_keep.max(1)));
+        let limit = logits.len().min((self.config.top_k as usize).max(self.config.min_keep.max(1)));
         let mut mask = self.constraint_mask.0.get().map(|(mask, _)| mask.clone());
         let mut allows_calls = 0usize;
         // The worst kept candidate on top.
@@ -1684,13 +1563,9 @@ impl SamplerState {
                 }
                 let index = begin + offset;
                 let raw = f64::from(logit);
-                let adjusted = walk
-                    .at(index)
-                    .map_or(raw, |penalty| penalize(raw, &self.config, penalty));
-                let candidate = Candidate {
-                    token: index as TokenId,
-                    value: adjusted,
-                };
+                let adjusted =
+                    walk.at(index).map_or(raw, |penalty| penalize(raw, &self.config, penalty));
+                let candidate = Candidate { token: index as TokenId, value: adjusted };
                 if let Some(Worst(worst)) = heap.peek()
                     && heap.len() == limit
                     && adjusted.is_finite()
@@ -1720,9 +1595,7 @@ impl SamplerState {
                     continue;
                 }
                 if !adjusted.is_finite() {
-                    return Err(Error::runtime(
-                        "sampling penalties produced a non-finite logit",
-                    ));
+                    return Err(Error::runtime("sampling penalties produced a non-finite logit"));
                 }
                 if heap.len() == limit {
                     heap.pop();
@@ -1731,9 +1604,7 @@ impl SamplerState {
             }
         }
         if heap.is_empty() {
-            return Err(Error::runtime(
-                "logit distribution contains no finite values",
-            ));
+            return Err(Error::runtime("logit distribution contains no finite values"));
         }
         let mut candidates: Vec<Candidate> = heap.into_iter().map(|Worst(c)| c).collect();
         candidates.sort_unstable_by(better_first);
@@ -1767,10 +1638,7 @@ impl SamplerState {
         if let Some(forced) = self.forced_token() {
             if let Some(index) = token_ids.iter().position(|&token| token == forced) {
                 return SamplingDistribution::with_total(
-                    vec![Probability {
-                        token: index as TokenId,
-                        value: 1.0,
-                    }],
+                    vec![Probability { token: index as TokenId, value: 1.0 }],
                     1.0,
                 );
             }
@@ -1785,23 +1653,17 @@ impl SamplerState {
             && self.needs_constraint_mask()?
         {
             let masked = self.constrained_logits(constraint, logits, token_ids)?;
-            return self
-                .without_constraint()
-                .distribution_compact(&masked, token_ids);
+            return self.without_constraint().distribution_compact(&masked, token_ids);
         }
         if logits.len() != token_ids.len() {
-            return Err(Error::invalid(
-                "compact logits and token IDs differ in size",
-            ));
+            return Err(Error::invalid("compact logits and token IDs differ in size"));
         }
         let penalties: Vec<TokenPenalty> = token_ids
             .iter()
             .enumerate()
             .filter_map(|(index, &token)| {
-                find_penalty(&self.penalty_counts, token).map(|penalty| TokenPenalty {
-                    token: index as TokenId,
-                    ..*penalty
-                })
+                find_penalty(&self.penalty_counts, token)
+                    .map(|penalty| TokenPenalty { token: index as TokenId, ..*penalty })
             })
             .collect();
         distribution_with_penalties(logits, &self.config, &penalties)
@@ -1910,24 +1772,14 @@ impl SamplerState {
         if self.config.repeat_penalty != 1.0 {
             for &token in &self.history {
                 let index = self.penalty_counts.partition_point(|p| p.token < token);
-                if self
-                    .penalty_counts
-                    .get(index)
-                    .is_none_or(|p| p.token != token)
-                {
-                    self.penalty_counts.insert(
-                        index,
-                        TokenPenalty {
-                            token,
-                            ..TokenPenalty::default()
-                        },
-                    );
+                if self.penalty_counts.get(index).is_none_or(|p| p.token != token) {
+                    self.penalty_counts
+                        .insert(index, TokenPenalty { token, ..TokenPenalty::default() });
                 }
                 self.penalty_counts[index].repeated = 1;
             }
         }
-        self.penalty_counts
-            .retain(|p| p.generated_count != 0 || p.repeated != 0);
+        self.penalty_counts.retain(|p| p.generated_count != 0 || p.repeated != 0);
     }
 
     /// The penalized value of the finite `logit` at `index`, the walk
@@ -1957,9 +1809,7 @@ impl SamplerState {
     ) -> Result<TokenId> {
         let mask = constraint.allowed(&self.constraint_state)?;
         if logits.len() != mask.len() {
-            return Err(Error::invalid(
-                "JSON constraint vocabulary differs from logits",
-            ));
+            return Err(Error::invalid("JSON constraint vocabulary differs from logits"));
         }
         let mut best_logit = f64::NEG_INFINITY;
         let mut best = None;
@@ -1980,9 +1830,7 @@ impl SamplerState {
     fn sample_greedy(&self, logits: &[f32]) -> Result<TokenId> {
         let no_finite = || Error::runtime("logit distribution contains no finite values");
         if self.penalty_counts.is_empty() {
-            return first_finite_max(logits)
-                .map(|index| index as TokenId)
-                .ok_or_else(no_finite);
+            return first_finite_max(logits).map(|index| index as TokenId).ok_or_else(no_finite);
         }
         let mut best_logit = f64::NEG_INFINITY;
         let mut best = None;
@@ -2024,25 +1872,17 @@ impl SamplerState {
                     if maximum < value {
                         maximum = value;
                     }
-                    candidates.push(Probability {
-                        token: index as TokenId,
-                        value,
-                    });
+                    candidates.push(Probability { token: index as TokenId, value });
                 }
             }
         } else {
             self.for_each_adjusted(logits, |index, value| {
                 maximum = maximum.max(value);
-                candidates.push(Probability {
-                    token: index as TokenId,
-                    value,
-                });
+                candidates.push(Probability { token: index as TokenId, value });
             })?;
         }
         if candidates.is_empty() {
-            return Err(Error::runtime(
-                "logit distribution contains no finite values",
-            ));
+            return Err(Error::runtime("logit distribution contains no finite values"));
         }
         let temperature = f64::from(self.config.temperature);
         let threshold = if self.config.min_p > 0.0 {
@@ -2070,23 +1910,15 @@ impl SamplerState {
         let mut candidates = Vec::new();
         let mut top_p_keep = None;
         if self.config.top_k > 0 {
-            let limit = logits
-                .len()
-                .min((self.config.top_k as usize).max(minimum_keep));
+            let limit = logits.len().min((self.config.top_k as usize).max(minimum_keep));
             row.collect(limit, &mut candidates, true)?;
         } else if self.config.top_p < 1.0 && logits.len() > 1024 {
-            top_p_keep = Some(logit_row::select_top_p(
-                &mut row,
-                &self.config,
-                &mut candidates,
-            )?);
+            top_p_keep = Some(logit_row::select_top_p(&mut row, &self.config, &mut candidates)?);
         } else {
             row.collect(logits.len(), &mut candidates, true)?;
         }
         if candidates.is_empty() {
-            return Err(Error::runtime(
-                "logit distribution contains no finite values",
-            ));
+            return Err(Error::runtime("logit distribution contains no finite values"));
         }
         self.filter_selected(&mut candidates, top_p_keep);
         Ok(candidates)
@@ -2150,10 +1982,7 @@ fn first_finite_max(logits: &[f32]) -> Option<usize> {
             *lane = larger(*lane, finite(x));
         }
     }
-    let best = tail
-        .iter()
-        .chain(&lanes)
-        .fold(f32::NEG_INFINITY, |a, &x| larger(a, finite(x)));
+    let best = tail.iter().chain(&lanes).fold(f32::NEG_INFINITY, |a, &x| larger(a, finite(x)));
     // Every finite value exceeds -inf.
     if best == f32::NEG_INFINITY {
         return None;
@@ -2163,10 +1992,7 @@ fn first_finite_max(logits: &[f32]) -> Option<usize> {
         .position(|block| block.iter().fold(false, |any, &x| any | (x == best)))
         .unwrap_or(blocks.len());
     let start = block * LANES;
-    logits[start..]
-        .iter()
-        .position(|&x| x == best)
-        .map(|offset| start + offset)
+    logits[start..].iter().position(|&x| x == best).map(|offset| start + offset)
 }
 
 /// One xorshift64* step (`NextRandom`); state zero is remapped.
@@ -2198,11 +2024,7 @@ pub fn sample_logits(
     if temperature > 0.0 && rng_state.is_none() {
         return Err(Error::invalid("sampling requires RNG state"));
     }
-    let config = SamplingConfig {
-        temperature,
-        seed: 0,
-        ..SamplingConfig::default()
-    };
+    let config = SamplingConfig { temperature, seed: 0, ..SamplingConfig::default() };
     let mut sampler = SamplerState::new(config, &[])?;
     if let Some(state) = rng_state.as_deref() {
         sampler.set_rng_state(*state);
@@ -2243,9 +2065,7 @@ pub fn sample_residual(
 mod tests {
 
     fn uniform_entries(count: u32) -> Vec<Probability> {
-        (0..count)
-            .map(|token| Probability { token, value: 1.0 })
-            .collect()
+        (0..count).map(|token| Probability { token, value: 1.0 }).collect()
     }
 
     #[test]
@@ -2272,14 +2092,11 @@ mod tests {
         let half = SamplingDistribution::with_total(uniform_entries(2), 2.0).expect("total");
         let mut rng = 1;
         // One 0.25 leaves token 0 a share; two take all of it.
-        let drawn: std::collections::HashSet<_> = (0..64)
-            .map(|_| half.sample_residual(&[0], &[0.25], &mut rng).expect("draw"))
-            .collect();
+        let drawn: std::collections::HashSet<_> =
+            (0..64).map(|_| half.sample_residual(&[0], &[0.25], &mut rng).expect("draw")).collect();
         assert_eq!(drawn, [0, 1].into());
         for _ in 0..64 {
-            let token = half
-                .sample_residual(&[0, 0], &[0.25, 0.25], &mut rng)
-                .expect("draw");
+            let token = half.sample_residual(&[0, 0], &[0.25, 0.25], &mut rng).expect("draw");
             assert_eq!(token, 1);
         }
     }
@@ -2295,9 +2112,7 @@ mod tests {
         let probabilities = vec![0.001f32; ids.len()];
         let mut rng = 1;
         for _ in 0..8 {
-            let token = target
-                .sample_residual(&ids, &probabilities, &mut rng)
-                .expect("draw");
+            let token = target.sample_residual(&ids, &probabilities, &mut rng).expect("draw");
             assert_eq!(token, count - 1);
         }
     }
@@ -2308,23 +2123,13 @@ mod tests {
         let none = SamplingOverrides::default();
         let thinking = resolve_text_sampling(TextModelPreset::Qwen38, None, &configured, &none);
         assert_eq!(
-            (
-                thinking.temperature,
-                thinking.top_p,
-                thinking.top_k,
-                thinking.presence_penalty
-            ),
+            (thinking.temperature, thinking.top_p, thinking.top_k, thinking.presence_penalty),
             (1.0, 0.95, 20, 0.0)
         );
         let direct =
             resolve_text_sampling(TextModelPreset::Qwen38, Some(false), &configured, &none);
         assert_eq!(
-            (
-                direct.temperature,
-                direct.top_p,
-                direct.top_k,
-                direct.presence_penalty
-            ),
+            (direct.temperature, direct.top_p, direct.top_k, direct.presence_penalty),
             (0.7, 0.8, 20, 1.5)
         );
         let deepseek = resolve_text_sampling(
@@ -2333,24 +2138,15 @@ mod tests {
             &configured,
             &none,
         );
-        assert_eq!(
-            (deepseek.temperature, deepseek.top_p, deepseek.top_k),
-            (1.0, 0.95, 0)
-        );
+        assert_eq!((deepseek.temperature, deepseek.top_p, deepseek.top_k), (1.0, 0.95, 0));
         // An explicit zero overrides the preset; unset fields follow it.
         let greedy = resolve_text_sampling(
             TextModelPreset::Qwen38,
             Some(false),
             &configured,
-            &SamplingOverrides {
-                temperature: true,
-                ..SamplingOverrides::default()
-            },
+            &SamplingOverrides { temperature: true, ..SamplingOverrides::default() },
         );
-        assert_eq!(
-            (greedy.temperature, greedy.top_p, greedy.presence_penalty),
-            (0.0, 0.8, 1.5)
-        );
+        assert_eq!((greedy.temperature, greedy.top_p, greedy.presence_penalty), (0.0, 0.8, 1.5));
         assert_eq!(
             resolve_text_sampling(TextModelPreset::Unspecified, None, &configured, &none),
             configured
@@ -2376,11 +2172,7 @@ mod tests {
         let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
         let preset = |blocks: u32, mtp: Option<u32>| {
             let mut metadata = vec![
-                (
-                    "general.architecture",
-                    8,
-                    [&6u64.to_le_bytes()[..], b"qwen35"].concat(),
-                ),
+                ("general.architecture", 8, [&6u64.to_le_bytes()[..], b"qwen35"].concat()),
                 ("qwen35.block_count", 4, blocks.to_le_bytes().to_vec()),
                 ("qwen35.embedding_length", 4, 5120u32.to_le_bytes().to_vec()),
                 ("tokenizer.ggml.tokens", 9, string_array(&tokens)),
@@ -2400,11 +2192,8 @@ mod tests {
     #[test]
     fn deepseek_artifacts_take_their_preset() {
         use crate::gguf::{Gguf, tests::image};
-        let metadata = vec![(
-            "general.architecture",
-            8,
-            [&9u64.to_le_bytes()[..], b"deepseek4"].concat(),
-        )];
+        let metadata =
+            vec![("general.architecture", 8, [&9u64.to_le_bytes()[..], b"deepseek4"].concat())];
         assert_eq!(
             text_preset(&Gguf::parse(&image(&metadata, &[], 0)).unwrap()),
             TextModelPreset::DeepSeekV4Flash
@@ -2432,21 +2221,15 @@ mod tests {
                 &configured,
                 &none,
             );
-            assert_eq!(
-                (resolved.temperature, resolved.top_p, resolved.top_k),
-                (1.0, 0.95, 0)
-            );
+            assert_eq!((resolved.temperature, resolved.top_p, resolved.top_k), (1.0, 0.95, 0));
         }
     }
 
     #[test]
     fn gemma4_artifacts_take_their_preset() {
         use crate::gguf::{Gguf, tests::image};
-        let metadata = vec![(
-            "general.architecture",
-            8,
-            [&6u64.to_le_bytes()[..], b"gemma4"].concat(),
-        )];
+        let metadata =
+            vec![("general.architecture", 8, [&6u64.to_le_bytes()[..], b"gemma4"].concat())];
         assert_eq!(
             text_preset(&Gguf::parse(&image(&metadata, &[], 0)).unwrap()),
             TextModelPreset::Gemma4
@@ -2456,10 +2239,7 @@ mod tests {
         for thinking in [None, Some(true), Some(false)] {
             let resolved =
                 resolve_text_sampling(TextModelPreset::Gemma4, thinking, &configured, &none);
-            assert_eq!(
-                (resolved.temperature, resolved.top_p, resolved.top_k),
-                (1.0, 0.95, 64)
-            );
+            assert_eq!((resolved.temperature, resolved.top_p, resolved.top_k), (1.0, 0.95, 64));
         }
     }
     use super::*;
@@ -2471,32 +2251,17 @@ mod tests {
         // Taken as given: the caller vouches it is the first finite maximum.
         assert_eq!(greedy.sample_with_argmax(&logits, Some(1)).unwrap(), 1);
         assert_eq!(greedy.sample_with_argmax(&logits, None).unwrap(), 1);
-        assert_eq!(
-            greedy.sample_with_argmax(&logits, Some(9)).unwrap(),
-            1,
-            "out of range"
-        );
+        assert_eq!(greedy.sample_with_argmax(&logits, Some(9)).unwrap(), 1, "out of range");
         greedy.defer_sample(2).unwrap();
         assert_eq!(
             greedy.sample_with_argmax(&logits, Some(1)).unwrap(),
             2,
             "a deferred sample wins"
         );
-        let penalized = SamplingConfig {
-            repeat_penalty: 4.0,
-            ..SamplingConfig::default()
-        };
+        let penalized = SamplingConfig { repeat_penalty: 4.0, ..SamplingConfig::default() };
         let mut penalized = SamplerState::new(penalized, &[1]).unwrap();
-        assert_eq!(
-            penalized.sample_with_argmax(&logits, Some(1)).unwrap(),
-            3,
-            "penalties rescan"
-        );
-        let sampled = SamplingConfig {
-            temperature: 0.8,
-            seed: 5,
-            ..SamplingConfig::default()
-        };
+        assert_eq!(penalized.sample_with_argmax(&logits, Some(1)).unwrap(), 3, "penalties rescan");
+        let sampled = SamplingConfig { temperature: 0.8, seed: 5, ..SamplingConfig::default() };
         let (mut with, mut without) = (
             SamplerState::new(sampled.clone(), &[]).unwrap(),
             SamplerState::new(sampled, &[]).unwrap(),
@@ -2520,15 +2285,7 @@ mod tests {
             }
             at
         };
-        let specials = [
-            f32::NAN,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            0.0,
-            -0.0,
-            f32::MAX,
-            -f32::MAX,
-        ];
+        let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, f32::MAX, -f32::MAX];
         let mut state = 7u64;
         for len in [0, 1, 5, 15, 16, 17, 31, 32, 33, 100, 1000, 4099] {
             for round in 0..40 {
@@ -2564,30 +2321,12 @@ mod tests {
         let invalid = [
             SamplingConfig::with_temperature(-1.0),
             SamplingConfig::with_temperature(f32::NAN),
-            SamplingConfig {
-                top_k: -1,
-                ..SamplingConfig::default()
-            },
-            SamplingConfig {
-                top_p: -0.01,
-                ..SamplingConfig::default()
-            },
-            SamplingConfig {
-                min_p: 1.5,
-                ..SamplingConfig::default()
-            },
-            SamplingConfig {
-                seed: -2,
-                ..SamplingConfig::default()
-            },
-            SamplingConfig {
-                repeat_penalty: 0.0,
-                ..SamplingConfig::default()
-            },
-            SamplingConfig {
-                presence_penalty: f32::INFINITY,
-                ..SamplingConfig::default()
-            },
+            SamplingConfig { top_k: -1, ..SamplingConfig::default() },
+            SamplingConfig { top_p: -0.01, ..SamplingConfig::default() },
+            SamplingConfig { min_p: 1.5, ..SamplingConfig::default() },
+            SamplingConfig { seed: -2, ..SamplingConfig::default() },
+            SamplingConfig { repeat_penalty: 0.0, ..SamplingConfig::default() },
+            SamplingConfig { presence_penalty: f32::INFINITY, ..SamplingConfig::default() },
         ];
         for config in invalid {
             let error = config.validate().expect_err("invalid control");

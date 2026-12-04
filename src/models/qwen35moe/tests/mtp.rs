@@ -53,17 +53,12 @@ fn named_prompt(prefill: &Value, name: &str) -> Vec<u32> {
 }
 
 fn head_matches(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = quant.fixture("mtp-head");
     let prefill = quant.fixture("prefill");
     let max_context = max_context(&fixture);
     let (mut engine, model) = load(quant, max_context);
-    assert_eq!(
-        Value::Bool(model.has_draft_vocab()),
-        fixture["has_draft_vocab"]
-    );
+    assert_eq!(Value::Bool(model.has_draft_vocab()), fixture["has_draft_vocab"]);
     let steps = fixture["steps"].as_u64().unwrap() as usize;
     for case in fixture["cases"].as_array().unwrap() {
         let name = case["prompt"].as_str().unwrap();
@@ -77,26 +72,13 @@ fn head_matches(quant: Quant) {
         engine.set_hidden_capture(false, &[]).unwrap();
         let width = hidden.len() / n;
         assert_eq!(width as u64, case["hidden_width"].as_u64().unwrap());
-        assert_eq!(
-            fnv1a64(&hidden),
-            case["hidden_fnv1a64"],
-            "{name}: prompt hidden rows"
-        );
-        assert_eq!(
-            first as u64,
-            case["target_first"].as_u64().unwrap(),
-            "{name}"
-        );
+        assert_eq!(fnv1a64(&hidden), case["hidden_fnv1a64"], "{name}: prompt hidden rows");
+        assert_eq!(first as u64, case["target_first"].as_u64().unwrap(), "{name}");
 
-        let ctx = MtpContext {
-            stream: engine.model().stream(),
-            model: &model,
-            vision: None,
-        };
+        let ctx = MtpContext { stream: engine.model().stream(), model: &model, vision: None };
         let mut head = MtpHead::new(&ctx, max_context, DEFAULT_PRIME_CHUNK).unwrap();
         // As `PrimeTargetContext` with a non-zero prime chunk.
-        head.prime_batch(&ctx, 0, &prompt[1..], &hidden[..(n - 1) * width])
-            .unwrap();
+        head.prime_batch(&ctx, 0, &prompt[1..], &hidden[..(n - 1) * width]).unwrap();
         let ids = u32s(&case["ids"]);
         let digests = case["logits_fnv1a64"].as_array().unwrap();
         let mut token = first;
@@ -134,30 +116,17 @@ fn small_head_scores_the_full_head(
 ) {
     let rare = [100_000i32, 200_000, 248_000];
     head.append_draft_rows(ctx, &rare).unwrap();
-    let table: Vec<i32> = ctx
-        .model
-        .draft_specials()
-        .iter()
-        .chain(&rare)
-        .copied()
-        .collect();
+    let table: Vec<i32> = ctx.model.draft_specials().iter().chain(&rare).copied().collect();
     assert_eq!(head.draft_rows() as usize, table.len());
     let position = head.next_position();
-    head.forward_target_hidden(ctx, token, row, position, true, false)
-        .unwrap();
+    head.forward_target_hidden(ctx, token, row, position, true, false).unwrap();
     let full = head.logits(ctx.stream).unwrap();
     head.rewind(position).unwrap();
-    let small = head
-        .forward_target_hidden(ctx, token, row, position, true, true)
-        .unwrap();
+    let small = head.forward_target_hidden(ctx, token, row, position, true, true).unwrap();
     let logits = head.logits(ctx.stream).unwrap();
     let prefix = DRAFT_VOCAB as usize;
     let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-    assert_eq!(
-        bits(&logits[..prefix]),
-        bits(&full[..prefix]),
-        "small head prefix"
-    );
+    assert_eq!(bits(&logits[..prefix]), bits(&full[..prefix]), "small head prefix");
     for (index, &id) in table.iter().enumerate() {
         assert_eq!(
             logits[prefix + index].to_bits(),
@@ -169,11 +138,7 @@ fn small_head_scores_the_full_head(
     let best = (0..scored.len())
         .reduce(|best, i| if scored[i] > scored[best] { i } else { best })
         .unwrap();
-    let expected = if best < prefix {
-        best as u32
-    } else {
-        table[best - prefix] as u32
-    };
+    let expected = if best < prefix { best as u32 } else { table[best - prefix] as u32 };
     assert_eq!(small, expected, "small head token");
     head.reset_draft_rows(ctx);
     assert_eq!(head.draft_rows() as usize, ctx.model.draft_specials().len());
@@ -190,18 +155,11 @@ impl Rig {
     fn load(quant: Quant, max_context: u32) -> Self {
         let model = Model::load(&quant.model(), max_context).unwrap();
         let mtp = MtpModel::load(model.stream(), &quant.model(), model.weights()).unwrap();
-        Self {
-            model,
-            mtp,
-            max_context,
-        }
+        Self { model, mtp, max_context }
     }
 
     fn exec(&mut self) -> MtpExec<'_> {
-        MtpExec {
-            model: &mut self.model,
-            mtp: &self.mtp,
-        }
+        MtpExec { model: &mut self.model, mtp: &self.mtp }
     }
 
     /// The probe's `MtpBackend` (7 drafts, prime chunk 1024) under a
@@ -238,9 +196,7 @@ impl Lane {
     /// `Prime` over `prompt` on a session of its own.
     fn prime(rig: &mut Rig, mut verifier: Verifier<MtpBackend>, prompt: &[u32]) -> Self {
         let mut session = rig.model.new_session().unwrap();
-        let first = verifier
-            .prime(&mut rig.exec(), &mut session, prompt, true)
-            .unwrap();
+        let first = verifier.prime(&mut rig.exec(), &mut session, prompt, true).unwrap();
         let mut sequence = prompt.to_vec();
         sequence.push(first);
         Self {
@@ -290,10 +246,7 @@ impl Lane {
     /// The first divergence from a fixture entry.
     fn compare(&self, expected: &Value) -> Option<String> {
         if u64::from(self.first) != expected["first"].as_u64().unwrap() {
-            return Some(format!(
-                "first token {}, C++ {}",
-                self.first, expected["first"]
-            ));
+            return Some(format!("first token {}, C++ {}", self.first, expected["first"]));
         }
         let steps = expected["steps"].as_array().unwrap();
         for (index, (got, want)) in self.steps.iter().zip(steps).enumerate() {
@@ -311,9 +264,7 @@ impl Lane {
 /// The probe's `RunMtp`: per case a fresh backend, `Prime`, then
 /// `VerifyStep` until 64 tokens; steps, tokens and statistics match.
 fn verifier_matches(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = quant.fixture("mtp");
     let prefill = quant.fixture("prefill");
     let tokens = fixture["tokens"].as_u64().unwrap() as usize;
@@ -352,9 +303,7 @@ fn verifier_matches(quant: Quant) {
 /// (`ConcurrentDraftCap(2)` = 1 for MTP), the one left alone through
 /// `VerifyStep` without it.
 fn batch_matches(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = quant.fixture("mtp-batch");
     let prefill = quant.fixture("prefill");
     let tokens = fixture["tokens"].as_u64().unwrap() as usize;
@@ -395,10 +344,7 @@ fn batch_matches(quant: Quant) {
     let mut failures = Vec::new();
     for (lane, entry) in lanes.iter().zip(fixture["sessions"].as_array().unwrap()) {
         if let Some(divergence) = lane.compare(entry) {
-            failures.push(format!(
-                "{} mtp-batch {}: {divergence}",
-                quant.set, entry["prompt"]
-            ));
+            failures.push(format!("{} mtp-batch {}: {divergence}", quant.set, entry["prompt"]));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
@@ -410,9 +356,7 @@ fn batch_matches(quant: Quant) {
 /// sampled proposals (same RNG, same draw; each row a distribution over the
 /// full head's top candidates).
 fn draft_paths(quant: Quant) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefill = quant.fixture("prefill");
     let max_context = 6144;
     let (mut engine, model) = load(quant, max_context);
@@ -423,11 +367,7 @@ fn draft_paths(quant: Quant) {
     let first = engine.forward_prompt(&prompt, 0, true).unwrap().unwrap();
     let hidden = engine.prompt_hidden().unwrap().to_vec();
     engine.set_hidden_capture(false, &[]).unwrap();
-    let ctx = MtpContext {
-        stream: engine.model().stream(),
-        model: &model,
-        vision: None,
-    };
+    let ctx = MtpContext { stream: engine.model().stream(), model: &model, vision: None };
     let primed = || {
         let mut draft = MtpDraft::new(ctx.stream, &model, max_context, 7).unwrap();
         draft.prime(&ctx, &prompt, &hidden).unwrap();
@@ -437,10 +377,7 @@ fn draft_paths(quant: Quant) {
     sequence.push(first);
     let position = n as u32;
     let mut serial = primed();
-    let reference = serial
-        .propose_greedy(&ctx, &sequence, position, 4)
-        .unwrap()
-        .tokens;
+    let reference = serial.propose_greedy(&ctx, &sequence, position, 4).unwrap().tokens;
     assert_eq!(reference.len(), 4);
 
     let (mut a, mut b) = (primed(), primed());
@@ -468,11 +405,7 @@ fn draft_paths(quant: Quant) {
     )
     .unwrap();
     assert_eq!(proposals[0].tokens, reference, "batched proposal");
-    assert_eq!(
-        proposals[1].tokens,
-        reference[..2],
-        "capped batched proposal"
-    );
+    assert_eq!(proposals[1].tokens, reference[..2], "capped batched proposal");
 
     // Feedback: the anchor's row and one accepted draft's, then the next
     // proposal from the committed state matches across a snapshot.
@@ -488,30 +421,20 @@ fn draft_paths(quant: Quant) {
     let mut restored = MtpDraft::new(ctx.stream, &model, max_context, 7).unwrap();
     restored.restore_persistent(&ctx, &payload).unwrap();
     sequence.extend([reference[0], 5]);
-    let next = serial
-        .propose_greedy(&ctx, &sequence, position + 2, 3)
-        .unwrap()
-        .tokens;
+    let next = serial.propose_greedy(&ctx, &sequence, position + 2, 3).unwrap().tokens;
     for (name, draft) in [("in place", &mut a), ("restored", &mut restored)] {
-        let tokens = draft
-            .propose_greedy(&ctx, &sequence, position + 2, 3)
-            .unwrap()
-            .tokens;
+        let tokens = draft.propose_greedy(&ctx, &sequence, position + 2, 3).unwrap().tokens;
         assert_eq!(tokens, next, "proposal after feedback, {name}");
         draft.discard_pending(position + 2).unwrap();
     }
     a.restore(&ctx, &snapshot).unwrap();
-    let tokens = a
-        .propose_greedy(&ctx, &sequence, position + 2, 3)
-        .unwrap()
-        .tokens;
+    let tokens = a.propose_greedy(&ctx, &sequence, position + 2, 3).unwrap().tokens;
     assert_eq!(tokens, next, "proposal after a snapshot restore");
 
     let sampled = |draft: &mut MtpDraft, seed: u64| {
         let mut rng = seed;
-        let proposal = draft
-            .propose_sampled(&ctx, &sequence[..n + 1], position, 3, 0.8, &mut rng)
-            .unwrap();
+        let proposal =
+            draft.propose_sampled(&ctx, &sequence[..n + 1], position, 3, 0.8, &mut rng).unwrap();
         draft.discard_pending(position).unwrap();
         proposal
     };

@@ -71,9 +71,7 @@ fn make_service(fake: &Fake) -> Arc<AsrService> {
     Arc::new(AsrService::new(AsrServiceOptions {
         validate_model: false,
         model_id: "qwen3-asr-1.7b".into(),
-        runner: Some(Box::new(move |request, on_text, _cancelled| {
-            run(&fake, request, on_text)
-        })),
+        runner: Some(Box::new(move |request, on_text, _cancelled| run(&fake, request, on_text))),
         ..AsrServiceOptions::default()
     }))
 }
@@ -124,11 +122,7 @@ fn send_as(service: &Arc<AsrService>, body: Vec<u8>, content_type: &str) -> Http
 }
 
 fn send(service: &Arc<AsrService>, body: Vec<u8>) -> HttpResponse {
-    send_as(
-        service,
-        body,
-        "multipart/form-data; boundary=gufo-test-boundary",
-    )
+    send_as(service, body, "multipart/form-data; boundary=gufo-test-boundary")
 }
 
 /// A form of `parts` (Content-Disposition value, content) with boundary
@@ -136,19 +130,14 @@ fn send(service: &Arc<AsrService>, body: Vec<u8>) -> HttpResponse {
 fn form(parts: &[(&str, &str)], ending: &str) -> Vec<u8> {
     let mut body = String::new();
     for (disposition, content) in parts {
-        body.push_str(&format!(
-            "--b\r\nContent-Disposition: {disposition}\r\n\r\n{content}\r\n"
-        ));
+        body.push_str(&format!("--b\r\nContent-Disposition: {disposition}\r\n\r\n{content}\r\n"));
     }
     body.push_str(ending);
     body.into_bytes()
 }
 
 fn has_header(response: &HttpResponse, name: &str, value: &str) -> bool {
-    response
-        .headers
-        .iter()
-        .any(|(n, v)| n == name && v == value)
+    response.headers.iter().any(|(n, v)| n == name && v == value)
 }
 
 fn body_text(response: &HttpResponse) -> String {
@@ -176,10 +165,7 @@ fn json_request() {
             "multipart fields reach the model contract"
         );
     }
-    assert!(
-        has_header(&response, "X-Gufo-ASR-Backend", "native-hip"),
-        "native backend is exposed"
-    );
+    assert!(has_header(&response, "X-Gufo-ASR-Backend", "native-hip"), "native backend is exposed");
     assert!(
         response.log_details.contains("encoder_ms=")
             && response.log_details.contains("decoder_ms=")
@@ -227,11 +213,7 @@ fn formats_and_validation() {
         400,
         "non-multipart requests fail closed"
     );
-    assert_eq!(
-        fake.lock().expect("fake").calls,
-        3,
-        "invalid requests never invoke inference"
-    );
+    assert_eq!(fake.lock().expect("fake").calls, 3, "invalid requests never invoke inference");
 }
 
 /// `TestFailures`: undecodable audio is the client's error, buffered and
@@ -311,9 +293,7 @@ fn streaming() {
         "disconnected stream cancels inference without a done event"
     );
     assert!(
-        send(&service, multipart("json", "", "false"))
-            .streaming_body
-            .is_none(),
+        send(&service, multipart("json", "", "false")).streaming_body.is_none(),
         "stream=false retains the ordinary JSON contract"
     );
     assert!(
@@ -455,10 +435,7 @@ fn multipart_rfc_7578() {
         let text = body_text(&response);
         assert_eq!(response.status, 400, "{text}");
         assert!(text.contains(&format!("\"code\":\"{code}\"")), "{text}");
-        assert!(
-            text.contains(&format!("\"message\":\"{message}\"")),
-            "{text}"
-        );
+        assert!(text.contains(&format!("\"message\":\"{message}\"")), "{text}");
     };
     // Accepted: a quoted `;` in a filename, a case-insensitive media type, a
     // quoted boundary, an epilogue, a close delimiter without CRLF.
@@ -488,12 +465,7 @@ fn multipart_rfc_7578() {
     }
     let mut preamble = b"preamble\r\n".to_vec();
     preamble.extend(form(&[file], "--b--"));
-    rejected(
-        preamble,
-        content_type,
-        "invalid_multipart",
-        "multipart body has no opening boundary",
-    );
+    rejected(preamble, content_type, "invalid_multipart", "multipart body has no opening boundary");
     rejected(
         form(&[file], "--b--junk"),
         content_type,
@@ -520,9 +492,7 @@ fn multipart_rfc_7578() {
         "invalid_multipart",
         "multipart field is duplicated: file",
     );
-    let names: Vec<String> = (0..12)
-        .map(|index| format!("form-data; name=x{index}"))
-        .collect();
+    let names: Vec<String> = (0..12).map(|index| format!("form-data; name=x{index}")).collect();
     let mut parts: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "v")).collect();
     parts.push(file);
     rejected(

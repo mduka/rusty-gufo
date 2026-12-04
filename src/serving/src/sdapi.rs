@@ -74,9 +74,7 @@ fn integer(body: &Value, name: &str, low: i64, high: i64) -> Result<Option<i64>>
         return Ok(None);
     };
     if value.floor() != value || value < low as f64 || value > high as f64 {
-        return Err(Error::invalid(format!(
-            "{name} must be an integer from {low} to {high}"
-        )));
+        return Err(Error::invalid(format!("{name} must be an integer from {low} to {high}")));
     }
     Ok(Some(value as i64))
 }
@@ -85,9 +83,7 @@ fn integer(body: &Value, name: &str, low: i64, high: i64) -> Result<Option<i64>>
 fn init_image(value: &Value, service: &ImageService) -> Result<Image> {
     if let Value::String(text) = value {
         if text.starts_with("data:") {
-            return service
-                .codec()
-                .decode(&read_image_url(text, &mut ImageReadBudget::default())?);
+            return service.codec().decode(&read_image_url(text, &mut ImageReadBudget::default())?);
         }
         if let Ok(bytes) =
             gufo_base64::decode_to_vec(text.as_bytes(), true, MAX_ENCODED_IMAGE_BYTES)
@@ -95,9 +91,7 @@ fn init_image(value: &Value, service: &ImageService) -> Result<Image> {
             return service.codec().decode(&bytes);
         }
     }
-    Err(Error::invalid(
-        "init_images entries must be base64 images or data URLs",
-    ))
+    Err(Error::invalid("init_images entries must be base64 images or data URLs"))
 }
 
 /// `InitCanvas`: the init image's canvas on the 32-pixel grid, scaled down
@@ -106,17 +100,10 @@ fn init_canvas(width: i32, height: i32) -> (i32, i32) {
     const MAX_PIXELS: f64 = 4_718_592.0;
     const MAX_SIDE: f64 = 4096.0;
     let (w, h) = (f64::from(width), f64::from(height));
-    let scale = 1.0f64
-        .min((MAX_PIXELS / w / h).sqrt())
-        .min(MAX_SIDE / w)
-        .min(MAX_SIDE / h);
+    let scale = 1.0f64.min((MAX_PIXELS / w / h).sqrt()).min(MAX_SIDE / w).min(MAX_SIDE / h);
     let grid = |side: i32, down: bool| {
         let units = f64::from(side) * scale / 32.0;
-        32 * 1.max(if down {
-            units.floor() as i32
-        } else {
-            units.round_ties_even() as i32
-        })
+        32 * 1.max(if down { units.floor() as i32 } else { units.round_ties_even() as i32 })
     };
     let (mut w, mut h) = (grid(width, false), grid(height, false));
     if f64::from(w) > MAX_SIDE
@@ -172,10 +159,7 @@ fn loras(body: &Value, service: &ImageService) -> Result<Vec<ImageLora>> {
                 "lora multiplier must be finite and at most 10 in magnitude",
             ));
         }
-        loras.push(ImageLora {
-            name,
-            scale: multiplier as f32,
-        });
+        loras.push(ImageLora { name, scale: multiplier as f32 });
     }
     Ok(loras)
 }
@@ -188,10 +172,7 @@ struct Generation {
 /// `Parse`: stable-diffusion.cpp's `build_sdapi_img_gen_request`, with the
 /// image service's defaults instead of A1111's processing defaults.
 fn parse(body: &Value, service: &ImageService, img2img: bool) -> Result<Generation> {
-    let mut generation = ImageRequest {
-        prompt: text(body, "prompt")?,
-        ..ImageRequest::default()
-    };
+    let mut generation = ImageRequest { prompt: text(body, "prompt")?, ..ImageRequest::default() };
     if generation.prompt.is_empty() {
         return Err(Error::invalid("prompt required"));
     }
@@ -260,10 +241,7 @@ fn parse(body: &Value, service: &ImageService, img2img: bool) -> Result<Generati
             generation.height = height;
         }
     }
-    Ok(Generation {
-        request: generation,
-        count,
-    })
+    Ok(Generation { request: generation, count })
 }
 
 /// `Info`: stable-diffusion.cpp's `prepare_info_field`, an A1111 `info`
@@ -271,11 +249,8 @@ fn parse(body: &Value, service: &ImageService, img2img: bool) -> Result<Generati
 /// metrics, or are null when it does not report them (`cfg_scale`; `steps`
 /// below full strength).
 fn info(request: &ImageRequest, img2img: bool, images: &[GeneratedImage], model: &str) -> String {
-    let (seed, metrics) = images
-        .first()
-        .map_or((0, ImageMetrics::default()), |image| {
-            (image.seed, image.metrics)
-        });
+    let (seed, metrics) =
+        images.first().map_or((0, ImageMetrics::default()), |image| (image.seed, image.metrics));
     let applied = request.guidance_scale.or(metrics.guidance_scale);
     let cfg_scale = applied.map_or(Value::Null, |scale| Value::from(decimal(scale)));
     let steps = if request.steps != 0 {
@@ -298,13 +273,8 @@ fn info(request: &ImageRequest, img2img: bool, images: &[GeneratedImage], model:
     if img2img {
         info.set("denoising_strength", request.strength);
     }
-    let (mut infotexts, mut prompts, mut negatives, mut seeds, mut details) = (
-        Value::array(),
-        Value::array(),
-        Value::array(),
-        Value::array(),
-        Value::array(),
-    );
+    let (mut infotexts, mut prompts, mut negatives, mut seeds, mut details) =
+        (Value::array(), Value::array(), Value::array(), Value::array(), Value::array());
     for image in images {
         let mut line = format!("{}\n", request.prompt);
         if !request.negative_prompt.is_empty() {
@@ -323,11 +293,7 @@ fn info(request: &ImageRequest, img2img: bool, images: &[GeneratedImage], model:
             image.seed, request.width, request.height
         );
         if img2img {
-            let _ = write!(
-                line,
-                ", Denoising strength: {}",
-                format_number(request.strength)
-            );
+            let _ = write!(line, ", Denoising strength: {}", format_number(request.strength));
         }
         line.push_str(", Version: gufo");
         infotexts.push(line);
@@ -405,13 +371,7 @@ fn generate(request: &HttpRequest, service: &ImageService, img2img: bool) -> Htt
     }
     // Not a mistake: A1111 sends `info` as a JSON string.
     let info = info(&parsed.request, img2img, &images, service.model_id());
-    reply(
-        200,
-        &Value::object()
-            .with("images", encoded)
-            .with("parameters", body)
-            .with("info", info),
-    )
+    reply(200, &Value::object().with("images", encoded).with("parameters", body).with("info", info))
 }
 
 fn named(name: &str) -> Value {
@@ -434,10 +394,7 @@ fn options(request: &HttpRequest, service: &ImageService) -> HttpResponse {
         {
             return error(
                 400,
-                &format!(
-                    "sd_model_checkpoint must name the loaded model {}",
-                    service.model_id()
-                ),
+                &format!("sd_model_checkpoint must name the loaded model {}", service.model_id()),
             );
         }
         return reply(200, &Value::Null);
@@ -499,14 +456,8 @@ pub fn handle_sdapi_request(request: &HttpRequest, service: &ImageService) -> Ht
     if route == "loras" {
         return handle_image_loras_request(request, service);
     }
-    const READ_ROUTES: [&str; 6] = [
-        "sd-models",
-        "samplers",
-        "schedulers",
-        "upscalers",
-        "latent-upscale-modes",
-        "progress",
-    ];
+    const READ_ROUTES: [&str; 6] =
+        ["sd-models", "samplers", "schedulers", "upscalers", "latent-upscale-modes", "progress"];
     if !READ_ROUTES.contains(&route) {
         return error(404, &format!("no sdapi route for {}", request.path));
     }
@@ -531,10 +482,7 @@ pub fn handle_sdapi_request(request: &HttpRequest, service: &ImageService) -> Ht
             200,
             &list(
                 named(SAMPLER)
-                    .with(
-                        "aliases",
-                        Value::from(vec!["euler".into(), "k_euler".into()]),
-                    )
+                    .with("aliases", Value::from(vec!["euler".into(), "k_euler".into()]))
                     .with("options", Value::object()),
             ),
         ),
@@ -576,10 +524,7 @@ pub fn handle_image_loras_request(request: &HttpRequest, service: &ImageService)
         let metadata = Value::object()
             .with("format", info.format.as_str())
             .with("targets", info.targets)
-            .with(
-                "rank",
-                format!("{}-{}", info.min_rank, info.max_rank).as_str(),
-            );
+            .with("rank", format!("{}-{}", info.min_rank, info.max_rank).as_str());
         body.push(
             Value::object()
                 .with("name", name.as_str())

@@ -72,9 +72,7 @@ fn holds(home: &Stream, transfers: &TransferPool, region: &CacheRegion, value: u
     }
     let mut device = home.alloc::<u8>(region.len()).unwrap();
     let mut transfer = transfers.try_acquire().unwrap();
-    let mut up = transfer
-        .upload(region, device.as_mut_slice(), home)
-        .unwrap();
+    let mut up = transfer.upload(region, device.as_mut_slice(), home).unwrap();
     assert_eq!(up.wait(), TransferResult::Succeeded);
     let mut back = vec![0; region.len()];
     home.download(device.as_slice(), &mut back).unwrap();
@@ -154,14 +152,7 @@ fn filled() -> Option<Fixture> {
     }
     assert_eq!(backing.committed_bytes(), CAPACITY);
     assert_eq!(backing.pinned_bytes(), SEGMENT);
-    Some(Fixture {
-        pool,
-        ledger,
-        backing,
-        held,
-        sheds,
-        may_lend,
-    })
+    Some(Fixture { pool, ledger, backing, held, sheds, may_lend })
 }
 
 /// One test at a time, as upstream's run in one thread: the page pool, the
@@ -284,11 +275,8 @@ fn surrender_gives_back_free_state_pages_then_pinned_segments() {
             }),
             lendable: Some(range),
             admit_state_pages: Some({
-                let (room, free, filled) = (
-                    host_has_room.clone(),
-                    state_pages_free.clone(),
-                    filled.clone(),
-                );
+                let (room, free, filled) =
+                    (host_has_room.clone(), state_pages_free.clone(), filled.clone());
                 Arc::new(move |_| {
                     if !room.load(Ordering::SeqCst) || !free.load(Ordering::SeqCst) {
                         return false;
@@ -306,11 +294,7 @@ fn surrender_gives_back_free_state_pages_then_pinned_segments() {
     .unwrap();
     let home = Stream::new().unwrap();
     let transfers = TransferPool::new(2).unwrap();
-    let acquire = || {
-        backing
-            .try_acquire(ResourceCategory::BackingAssigned, PAGE_BYTES)
-            .unwrap()
-    };
+    let acquire = || backing.try_acquire(ResourceCategory::BackingAssigned, PAGE_BYTES).unwrap();
     // One 2 MiB payload per page: the state segment's pages, then the host
     // segment's.
     let pages = CAPACITY / PAGE_BYTES;
@@ -371,9 +355,8 @@ fn surrender_gives_back_free_state_pages_then_pinned_segments() {
     // host segment comes back; the released state pages wait.
     host_has_room.store(true, Ordering::SeqCst);
     state_pages_free.store(false, Ordering::SeqCst);
-    let mut again: Vec<BackingBlock> = (0..SEGMENT / PAGE_BYTES)
-        .map(|_| acquire().expect("block"))
-        .collect();
+    let mut again: Vec<BackingBlock> =
+        (0..SEGMENT / PAGE_BYTES).map(|_| acquire().expect("block")).collect();
     assert_eq!(backing.surrendered_bytes(), surrendered);
     assert!(acquire().is_none());
     again.clear();

@@ -23,10 +23,7 @@ mod tests {
         assert_eq!(round_bf16(1.0), 1.0);
         // Halfway between 1.0 and the next BF16 value rounds to even (1.0).
         assert_eq!(round_bf16(f32::from_bits(0x3F80_8000)), 1.0);
-        assert_eq!(
-            round_bf16(f32::from_bits(0x3F81_8000)).to_bits(),
-            0x3F82_0000
-        );
+        assert_eq!(round_bf16(f32::from_bits(0x3F81_8000)).to_bits(), 0x3F82_0000);
         assert!(round_bf16(f32::NAN).is_nan());
         assert_eq!(round_bf16(f32::INFINITY), f32::INFINITY);
         assert_eq!(bf16_to_f32(0x3F80), 1.0);

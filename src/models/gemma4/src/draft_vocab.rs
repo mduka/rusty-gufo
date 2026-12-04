@@ -56,10 +56,7 @@ pub struct DraftVocab {
 impl DraftVocab {
     /// `rare_rows`: table rows left after the special tokens.
     pub fn new(rare_rows: u32) -> Self {
-        Self {
-            capacity: rare_rows as usize,
-            ..Self::default()
-        }
+        Self { capacity: rare_rows as usize, ..Self::default() }
     }
 
     pub fn reset(&mut self) {
@@ -109,8 +106,7 @@ impl DraftVocab {
     /// Whether the window allows the small head; [`fits`](Self::fits) also
     /// needs the anchor.
     pub fn quiet(&self) -> bool {
-        self.prior_miss
-            .is_none_or(|miss| miss + DRAFT_VOCAB_WINDOW < self.scanned)
+        self.prior_miss.is_none_or(|miss| miss + DRAFT_VOCAB_WINDOW < self.scanned)
     }
 
     pub fn scanned(&self) -> usize {
@@ -123,10 +119,7 @@ impl DraftVocab {
     }
 
     fn knows(&self, id: i32) -> bool {
-        usize::try_from(id)
-            .ok()
-            .and_then(|at| self.known.get(at).copied())
-            .unwrap_or(false)
+        usize::try_from(id).ok().and_then(|at| self.known.get(at).copied()).unwrap_or(false)
     }
 }
 

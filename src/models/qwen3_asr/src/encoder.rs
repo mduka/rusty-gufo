@@ -29,9 +29,7 @@ fn grow<T: DeviceCopy>(
     if buffer.as_ref().is_none_or(|b| b.len() < len) {
         *buffer = None;
         *buffer = Some(
-            stream
-                .alloc_persistent(len)
-                .map_err(|e| format!("Qwen3-ASR encoder buffer: {e}"))?,
+            stream.alloc_persistent(len).map_err(|e| format!("Qwen3-ASR encoder buffer: {e}"))?,
         );
     }
     Ok(())
@@ -73,9 +71,7 @@ pub struct AudioEncoder {
 /// Borrow a grown scratch buffer.
 macro_rules! buf {
     ($field:expr) => {
-        $field
-            .as_mut()
-            .ok_or_else(|| "Qwen3-ASR encoder scratch is missing".to_string())?
+        $field.as_mut().ok_or_else(|| "Qwen3-ASR encoder scratch is missing".to_string())?
     };
 }
 
@@ -92,19 +88,11 @@ impl AudioEncoder {
 
     fn ensure_chunks(&mut self, stream: &Stream, chunks: usize) -> Result<(), String> {
         let s = &mut self.scratch;
-        grow(
-            stream,
-            &mut s.feature_input,
-            chunks * MEL_BINS * CHUNK_FRAMES,
-        )?;
+        grow(stream, &mut s.feature_input, chunks * MEL_BINS * CHUNK_FRAMES)?;
         grow(stream, &mut s.input, chunks * MEL_BINS * CHUNK_FRAMES)?;
         grow(stream, &mut s.conv1, chunks * CONV_CHANNELS * 64 * 50)?;
         grow(stream, &mut s.conv2, chunks * CONV_CHANNELS * 32 * 25)?;
-        grow(
-            stream,
-            &mut s.conv3,
-            chunks * CONV_CHANNELS * 16 * CONV_TIME,
-        )?;
+        grow(stream, &mut s.conv3, chunks * CONV_CHANNELS * 16 * CONV_TIME)?;
         grow(stream, &mut s.layout, chunks * CONV_TIME * CONV_FLATTENED)?;
         grow(stream, &mut s.projected, chunks * CONV_TIME * AUDIO_HIDDEN)?;
         grow(stream, &mut s.compact, chunks * CONV_TIME * AUDIO_HIDDEN)
@@ -144,14 +132,8 @@ impl AudioEncoder {
             .upload(log_mel, feature_input.slice_mut(0..log_mel.len()))
             .map_err(|e| format!("Qwen3-ASR log-mel upload: {e}"))?;
         let input = buf!(s.input);
-        k::chunk_log_mel(
-            stream,
-            feature_input.as_slice(),
-            input.as_mut_slice(),
-            frames,
-            chunks,
-        )
-        .map_err(launch)?;
+        k::chunk_log_mel(stream, feature_input.as_slice(), input.as_mut_slice(), frames, chunks)
+            .map_err(launch)?;
         let conv1 = buf!(s.conv1);
         k::convolution3x3(
             stream,
@@ -262,21 +244,15 @@ impl AudioEncoder {
         checkpoint()?;
         let tokens = self.frontend(stream, w, log_mel, frames)?;
         if let Some(trace) = trace.as_deref_mut() {
-            trace.frontend = download(
-                stream,
-                buf!(self.scratch.compact).as_slice(),
-                tokens * AUDIO_HIDDEN,
-            )?;
+            trace.frontend =
+                download(stream, buf!(self.scratch.compact).as_slice(), tokens * AUDIO_HIDDEN)?;
         }
         self.ensure_tokens(stream, tokens)?;
         let hidden_len = tokens * AUDIO_HIDDEN;
         let s = &mut self.scratch;
         let (hidden, compact) = (buf!(s.hidden), buf!(s.compact));
         stream
-            .copy(
-                compact.slice(0..hidden_len),
-                hidden.slice_mut(0..hidden_len),
-            )
+            .copy(compact.slice(0..hidden_len), hidden.slice_mut(0..hidden_len))
             .map_err(|e| format!("Qwen3-ASR frontend activations: {e}"))?;
         let normalized = buf!(s.normalized);
         let (q, kk, v) = (buf!(s.q), buf!(s.k), buf!(s.v));
@@ -315,11 +291,9 @@ impl AudioEncoder {
                 )
                 .map_err(launch)?;
             }
-            for (out, bias) in [
-                (&mut *q, &layer.q_bias),
-                (&mut *kk, &layer.k_bias),
-                (&mut *v, &layer.v_bias),
-            ] {
+            for (out, bias) in
+                [(&mut *q, &layer.q_bias), (&mut *kk, &layer.k_bias), (&mut *v, &layer.v_bias)]
+            {
                 k::bias_round_bf16(stream, out.as_mut_slice(), bias.view(), tokens, h)
                     .map_err(launch)?;
             }
@@ -346,21 +320,10 @@ impl AudioEncoder {
                 h,
             )
             .map_err(launch)?;
-            k::bias_round_bf16(
-                stream,
-                projection.as_mut_slice(),
-                layer.out_bias.view(),
-                tokens,
-                h,
-            )
-            .map_err(launch)?;
-            k::residual_add_bf16(
-                stream,
-                hidden.as_mut_slice(),
-                projection.as_slice(),
-                hidden_len,
-            )
-            .map_err(launch)?;
+            k::bias_round_bf16(stream, projection.as_mut_slice(), layer.out_bias.view(), tokens, h)
+                .map_err(launch)?;
+            k::residual_add_bf16(stream, hidden.as_mut_slice(), projection.as_slice(), hidden_len)
+                .map_err(launch)?;
 
             k::layer_norm_bf16(
                 stream,
@@ -402,21 +365,10 @@ impl AudioEncoder {
                 f,
             )
             .map_err(launch)?;
-            k::bias_round_bf16(
-                stream,
-                projection.as_mut_slice(),
-                layer.fc2_bias.view(),
-                tokens,
-                h,
-            )
-            .map_err(launch)?;
-            k::residual_add_bf16(
-                stream,
-                hidden.as_mut_slice(),
-                projection.as_slice(),
-                hidden_len,
-            )
-            .map_err(launch)?;
+            k::bias_round_bf16(stream, projection.as_mut_slice(), layer.fc2_bias.view(), tokens, h)
+                .map_err(launch)?;
+            k::residual_add_bf16(stream, hidden.as_mut_slice(), projection.as_slice(), hidden_len)
+                .map_err(launch)?;
             if index == 0
                 && let Some(trace) = trace.as_deref_mut()
             {
@@ -478,13 +430,8 @@ impl AudioEncoder {
         stream
             .fill_bytes(self.finite.as_mut_slice(), 0xFF)
             .map_err(|e| format!("Qwen3-ASR finite flag: {e}"))?;
-        k::all_finite(
-            stream,
-            projection.as_slice(),
-            output_len,
-            self.finite.as_mut_slice(),
-        )
-        .map_err(launch)?;
+        k::all_finite(stream, projection.as_slice(), output_len, self.finite.as_mut_slice())
+            .map_err(launch)?;
         let mut finite = [0u32];
         stream
             .download(self.finite.as_slice(), &mut finite)

@@ -51,10 +51,7 @@ impl Backend {
     ) -> Result<()> {
         const OP: &str = "dspark candidates";
         let requests = previous.len() as u64;
-        ensure(
-            OP,
-            (1..=8).contains(&requests) && vocab != 0 && rank.is_multiple_of(32),
-        )?;
+        ensure(OP, (1..=8).contains(&requests) && vocab != 0 && rank.is_multiple_of(32))?;
         ensure(OP, w1.model == w2.model && w1.model == confidence.model)?;
         // The kernels read the blocks' F16 scales in place.
         ensure(
@@ -117,10 +114,7 @@ impl Backend {
                 && markov_rank.is_multiple_of(32)
                 && markov_rank <= 256,
         )?;
-        ensure(
-            OP,
-            w1.offset.is_multiple_of(2) && w2.offset.is_multiple_of(2),
-        )?;
+        ensure(OP, w1.offset.is_multiple_of(2) && w2.offset.is_multiple_of(2))?;
         ensure(OP, previous_token < vocab && (1..=8).contains(&rows))?;
         let table = product(OP, &[u64::from(vocab), u64::from(markov_rank / 32), 34])?;
         let w1 = self.weight_bytes(w1, table)?;
@@ -162,10 +156,7 @@ impl Backend {
         let n_rows = previous.len() as u64;
         ensure(OP, matches!(n_rows, 2 | 4 | 6 | 8))?;
         ensure(OP, w1.model == w2.model && markov_rank.is_multiple_of(32))?;
-        ensure(
-            OP,
-            w1.offset.is_multiple_of(2) && w2.offset.is_multiple_of(2),
-        )?;
+        ensure(OP, w1.offset.is_multiple_of(2) && w2.offset.is_multiple_of(2))?;
         need(OP, previous_buffer, &[n_rows, I32])?;
         self.write_previous(OP, previous_buffer, previous, vocab)?;
         let table = product(OP, &[u64::from(vocab), u64::from(markov_rank / 32), 34])?;

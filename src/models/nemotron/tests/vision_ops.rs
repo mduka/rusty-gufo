@@ -77,11 +77,8 @@ fn attention(s: &Stream, rng: &mut Rng, op: Operand, tokens: usize) {
     let heads = 16;
     let d = VISION_HEAD_DIM;
     let width = heads * d;
-    let qkv: Vec<F16> = rng
-        .normals(tokens * 3 * width, 1.0)
-        .into_iter()
-        .map(|v| op.encode(v))
-        .collect();
+    let qkv: Vec<F16> =
+        rng.normals(tokens * 3 * width, 1.0).into_iter().map(|v| op.encode(v)).collect();
     let input = up(s, &qkv);
     let mut out = zeros::<F16>(s, tokens * width);
     let scale = 1.0 / (d as f32).sqrt();
@@ -106,10 +103,7 @@ fn attention(s: &Stream, rng: &mut Rng, op: Operand, tokens: usize) {
         for t in 0..tokens {
             let mut scores: Vec<f64> = (0..tokens)
                 .map(|kk| {
-                    (0..d)
-                        .map(|e| at(t, 0, h, e) * at(kk, 1, h, e))
-                        .sum::<f64>()
-                        * f64::from(scale)
+                    (0..d).map(|e| at(t, 0, h, e) * at(kk, 1, h, e)).sum::<f64>() * f64::from(scale)
                 })
                 .collect();
             let m = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -160,23 +154,14 @@ fn layer_norm(s: &Stream, rng: &mut Rng, op: Operand) {
     for r in 0..rows {
         let row = &x[r * width..(r + 1) * width];
         let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / width as f64;
-        let var = row
-            .iter()
-            .map(|&v| (f64::from(v) - mean).powi(2))
-            .sum::<f64>();
+        let var = row.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>();
         let rstd = 1.0 / (var / width as f64 + 1e-6).sqrt();
         for c in 0..width {
             want[r * width + c] =
                 (f64::from(row[c]) - mean) * rstd * f64::from(w[c]) + f64::from(b[c]);
         }
     }
-    compare(
-        &format!("layer norm {}", op.name()),
-        &got,
-        &want,
-        op.epsilon(),
-        1e-2,
-    );
+    compare(&format!("layer norm {}", op.name()), &got, &want, op.epsilon(), 1e-2);
 }
 
 /// PyTorch's bilinear source index (half-pixel centers, clamped at zero).
@@ -228,13 +213,7 @@ fn embed(s: &Stream, rng: &mut Rng, grid_rows: usize, grid_cols: usize) {
                 + ly1 * ((1.0 - lx1) * pos(y1, x0) + lx1 * pos(y1, x1));
         }
     }
-    compare(
-        &format!("embed {grid_rows}x{grid_cols}"),
-        &got,
-        &want,
-        1e-5,
-        1.0,
-    );
+    compare(&format!("embed {grid_rows}x{grid_cols}"), &got, &want, 1e-5, 1.0);
 }
 
 fn merge_norm(s: &Stream, rng: &mut Rng, op: Operand) {
@@ -277,13 +256,7 @@ fn merge_norm(s: &Stream, rng: &mut Rng, op: Operand) {
             want[m * merged_width + kk] = f64::from(w[kk]) * v[kk] * r;
         }
     }
-    compare(
-        &format!("merge norm {}", op.name()),
-        &got,
-        &want,
-        op.epsilon(),
-        1e-2,
-    );
+    compare(&format!("merge norm {}", op.name()), &got, &want, op.epsilon(), 1e-2);
 }
 
 fn erf(x: f64) -> f64 {
@@ -333,16 +306,8 @@ fn elementwise(s: &Stream, rng: &mut Rng, op: Operand) {
         ),
         "vision bias",
     );
-    let want: Vec<f64> = (0..n)
-        .map(|i| f64::from(y[i]) + f64::from(bias[i % cols]))
-        .collect();
-    compare(
-        &format!("bias {}", op.name()),
-        &decoded(s, &out, n, op),
-        &want,
-        op.epsilon(),
-        0.0,
-    );
+    let want: Vec<f64> = (0..n).map(|i| f64::from(y[i]) + f64::from(bias[i % cols])).collect();
+    compare(&format!("bias {}", op.name()), &decoded(s, &out, n, op), &want, op.epsilon(), 0.0);
     ok(
         k::vision_bias_gelu(
             s,
@@ -368,33 +333,16 @@ fn elementwise(s: &Stream, rng: &mut Rng, op: Operand) {
         op.epsilon(),
         1e-3,
     );
-    ok(
-        k::vision_relu2(s, dy.as_slice(), out.as_mut_slice(), n, op.code()),
-        "relu2",
-    );
+    ok(k::vision_relu2(s, dy.as_slice(), out.as_mut_slice(), n, op.code()), "relu2");
     let want: Vec<f64> = y.iter().map(|&v| f64::from(v).max(0.0).powi(2)).collect();
     // FP16 squares below its normal range lose precision.
-    compare(
-        &format!("relu2 {}", op.name()),
-        &decoded(s, &out, n, op),
-        &want,
-        op.epsilon(),
-        1e-4,
-    );
+    compare(&format!("relu2 {}", op.name()), &decoded(s, &out, n, op), &want, op.epsilon(), 1e-4);
     ok(
-        k::vision_residual(
-            s,
-            dx.as_mut_slice(),
-            dy.as_slice(),
-            dbias.as_slice(),
-            rows,
-            cols,
-        ),
+        k::vision_residual(s, dx.as_mut_slice(), dy.as_slice(), dbias.as_slice(), rows, cols),
         "residual",
     );
-    let want: Vec<f64> = (0..n)
-        .map(|i| f64::from(x[i]) + f64::from(y[i]) + f64::from(bias[i % cols]))
-        .collect();
+    let want: Vec<f64> =
+        (0..n).map(|i| f64::from(x[i]) + f64::from(y[i]) + f64::from(bias[i % cols])).collect();
     compare("residual", &down(s, &dx, n), &want, 1e-6, 1.0);
 }
 

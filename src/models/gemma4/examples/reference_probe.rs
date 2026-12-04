@@ -27,11 +27,7 @@ const USAGE: &str = "usage: reference_probe --model GGUF (--text T | --chat M | 
                      [--trace-out F] [--image-embd F]";
 
 fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_le_bytes(*b))
+    bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b))
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -45,9 +41,7 @@ fn run(args: &[String]) -> Result<(), String> {
         let arg = args[i].as_str();
         let mut value = || -> Result<String, String> {
             i += 1;
-            args.get(i)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {arg}"))
+            args.get(i).cloned().ok_or_else(|| format!("missing value for {arg}"))
         };
         match arg {
             "--model" => model = value()?,
@@ -65,10 +59,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let sources = [&text, &chat, &tokens_in]
-        .iter()
-        .filter(|s| !s.is_empty())
-        .count();
+    let sources = [&text, &chat, &tokens_in].iter().filter(|s| !s.is_empty()).count();
     if model.is_empty() || tokens_out.is_empty() || logits_out.is_empty() || sources != 1 {
         return Err(USAGE.into());
     }
@@ -123,15 +114,11 @@ fn run(args: &[String]) -> Result<(), String> {
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect();
-        let soft = find_image_tokens(&tokenizer)
-            .map_err(|e| e.to_string())?
-            .soft;
+        let soft = find_image_tokens(&tokenizer).map_err(|e| e.to_string())?.soft;
         let first = tokens.iter().position(|&t| t == soft);
         let span = first.map(|first| {
-            let end = tokens[first..]
-                .iter()
-                .position(|&t| t != soft)
-                .map_or(tokens.len(), |n| first + n);
+            let end =
+                tokens[first..].iter().position(|&t| t != soft).map_or(tokens.len(), |n| first + n);
             (first, end)
         });
         match span {
@@ -142,11 +129,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let images: Vec<ReferenceImage<'_>> = image_span
-        .map(|(row, count)| ReferenceImage {
-            row,
-            count,
-            embedding: &image_rows,
-        })
+        .map(|(row, count)| ReferenceImage { row, count, embedding: &image_rows })
         .into_iter()
         .collect();
     reference.set_trace(!trace_out.is_empty());
@@ -171,11 +154,7 @@ fn run(args: &[String]) -> Result<(), String> {
     std::fs::write(&logits_out, out).map_err(|e| format!("{logits_out}: {e}"))?;
     if !trace_out.is_empty() {
         let mut out = Vec::new();
-        for word in [
-            weights.config.num_layers,
-            tokens.len() as u32,
-            weights.config.hidden_size,
-        ] {
+        for word in [weights.config.num_layers, tokens.len() as u32, weights.config.hidden_size] {
             out.extend_from_slice(&word.to_le_bytes());
         }
         for value in reference.layer_trace() {

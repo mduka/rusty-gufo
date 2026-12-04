@@ -46,8 +46,7 @@ impl Out {
     fn new(b: &Backend, bytes: u64) -> Self {
         let mut base = b.alloc(bytes + GUARD).unwrap();
         b.write(&mut base, 0, &vec![0u8; bytes as usize]).unwrap();
-        b.write(&mut base, bytes, &vec![PATTERN; GUARD as usize])
-            .unwrap();
+        b.write(&mut base, bytes, &vec![PATTERN; GUARD as usize]).unwrap();
         Self { base, bytes }
     }
 
@@ -68,10 +67,7 @@ impl Out {
         b.synchronize().unwrap();
         let mut guard = vec![0u8; GUARD as usize];
         b.read(&self.base, self.bytes, &mut guard).unwrap();
-        assert!(
-            guard.iter().all(|&g| g == PATTERN),
-            "{what} wrote past its checked extent"
-        );
+        assert!(guard.iter().all(|&g| g == PATTERN), "{what} wrote past its checked extent");
     }
 }
 
@@ -105,12 +101,7 @@ const W: Weight = Weight::target(0);
 fn backend() -> (Backend, tempfile::NamedTempFile, tempfile::NamedTempFile) {
     let mut b = Backend::init().unwrap();
     let target = tempfile::NamedTempFile::new().unwrap();
-    File::options()
-        .write(true)
-        .open(target.path())
-        .unwrap()
-        .set_len(MODEL_BYTES)
-        .unwrap();
+    File::options().write(true).open(target.path()).unwrap().set_len(MODEL_BYTES).unwrap();
     let map: Arc<MappedFile> = MappedFile::open(target.path()).unwrap();
     b.set_model(map).unwrap();
     // The sparse file uploads as zeros.
@@ -139,15 +130,9 @@ fn backend() -> (Backend, tempfile::NamedTempFile, tempfile::NamedTempFile) {
     .unwrap();
     let support = tempfile::NamedTempFile::new().unwrap();
     let support_bytes: u64 = 64 << 20;
-    File::options()
-        .write(true)
-        .open(support.path())
-        .unwrap()
-        .set_len(support_bytes)
-        .unwrap();
+    File::options().write(true).open(support.path()).unwrap().set_len(support_bytes).unwrap();
     let map = MappedFile::open(support.path()).unwrap();
-    b.set_support(map, support_bytes, &[(0, support_bytes, "probe")])
-        .unwrap();
+    b.set_support(map, support_bytes, &[(0, support_bytes, "probe")]).unwrap();
     (b, target, support)
 }
 
@@ -174,13 +159,10 @@ fn attention(b: &Backend) {
     // Stores.
     let mut ring = Out::f32(b, u64::from(raw_cap) * u64::from(HD));
     let mut kv = Out::f32(b, u64::from(HD));
-    b.store_raw_kv(&mut ring.t_mut(), &kv.t(), raw_cap, 300, HD)
-        .unwrap();
-    b.kv_fp8_store_raw(&mut kv.t_mut(), &mut ring.t_mut(), raw_cap, 7, HD, ROT)
-        .unwrap();
+    b.store_raw_kv(&mut ring.t_mut(), &kv.t(), raw_cap, 300, HD).unwrap();
+    b.kv_fp8_store_raw(&mut kv.t_mut(), &mut ring.t_mut(), raw_cap, 7, HD, ROT).unwrap();
     let kv3 = input_f32(b, 3 * u64::from(HD));
-    b.store_raw_kv_batch(&mut ring.t_mut(), &kv3, raw_cap, 254, 3, HD)
-        .unwrap();
+    b.store_raw_kv_batch(&mut ring.t_mut(), &kv3, raw_cap, 254, 3, HD).unwrap();
     ring.check(b, "store raw kv");
     kv.check(b, "kv fp8 store");
 
@@ -268,8 +250,7 @@ fn attention(b: &Backend) {
         .unwrap();
         heads.check(b, "attention indexed mixed batch");
         let chunk = input_f32(b, u64::from(n) * u64::from(HD));
-        b.attention_prefill_raw_heads(&mut heads.t_mut(), W, &q, &chunk, n, 128, HEAD, HD)
-            .unwrap();
+        b.attention_prefill_raw_heads(&mut heads.t_mut(), W, &q, &chunk, n, 128, HEAD, HD).unwrap();
         heads.check(b, "attention prefill raw");
         b.attention_prefill_static_mixed_heads(
             &mut heads.t_mut(),
@@ -431,25 +412,11 @@ fn matmul(b: &Backend) {
     for n in [1u32, 3, 128] {
         let x = input_f32(b, u64::from(n) * u64::from(EMBD));
         let mut out = Out::f32(b, u64::from(n) * u64::from(LORA_Q));
-        b.matmul_q8_0(
-            &mut out.t_mut(),
-            W,
-            u64::from(EMBD),
-            u64::from(LORA_Q),
-            &x,
-            u64::from(n),
-        )
-        .unwrap();
+        b.matmul_q8_0(&mut out.t_mut(), W, u64::from(EMBD), u64::from(LORA_Q), &x, u64::from(n))
+            .unwrap();
         out.check(b, "matmul q8_0");
-        b.matmul_f16(
-            &mut out.t_mut(),
-            W,
-            u64::from(EMBD),
-            u64::from(LORA_Q),
-            &x,
-            u64::from(n),
-        )
-        .unwrap();
+        b.matmul_f16(&mut out.t_mut(), W, u64::from(EMBD), u64::from(LORA_Q), &x, u64::from(n))
+            .unwrap();
         out.check(b, "matmul f16");
         let mut out_b = Out::f32(b, u64::from(n) * u64::from(LORA_Q));
         b.matmul_f16_pair(
@@ -483,11 +450,7 @@ fn matmul(b: &Backend) {
             n,
         )
         .unwrap();
-        for (o, what) in [
-            (&gate, "shared gate"),
-            (&up, "shared up"),
-            (&mid, "shared mid"),
-        ] {
+        for (o, what) in [(&gate, "shared gate"), (&up, "shared up"), (&mid, "shared mid")] {
             o.check(b, what);
         }
         if n >= 2 {
@@ -522,8 +485,7 @@ fn matmul(b: &Backend) {
     out.check(b, "matmul f16 pair narrow");
     let x2 = input_f32(b, 2 * u64::from(EMBD));
     let mut out2 = Out::f32(b, 2 * 4);
-    b.matmul_f32(&mut out2.t_mut(), W, u64::from(EMBD), 4, &x2, 2)
-        .unwrap();
+    b.matmul_f32(&mut out2.t_mut(), W, u64::from(EMBD), 4, &x2, 2).unwrap();
     out2.check(b, "matmul f32");
     let x4 = input_f32(b, 4 * u64::from(EMBD));
     let mut out4 = Out::f32(b, 4 * u64::from(LORA_Q));
@@ -612,8 +574,7 @@ fn hc(b: &Backend) {
         let residual = input_f32(b, r * 4 * embd);
         let mut out = Out::f32(b, r * embd);
         let weights = input_f32(b, r * 4);
-        b.hc_weighted_sum(&mut out.t_mut(), &residual, &weights, EMBD, HC)
-            .unwrap();
+        b.hc_weighted_sum(&mut out.t_mut(), &residual, &weights, EMBD, HC).unwrap();
         out.check(b, "hc weighted sum");
         let mix = input_f32(b, r * 24);
         let mut split = Out::f32(b, r * 24);
@@ -675,24 +636,14 @@ fn hc(b: &Backend) {
         mix_out.check(b, "hc norm mix mix");
         let pre = input_f32(b, r * 4);
         let mut hw = Out::f32(b, r * 4);
-        b.output_hc_weights(&mut hw.t_mut(), &pre, W, W, HC, 1e-6)
-            .unwrap();
+        b.output_hc_weights(&mut hw.t_mut(), &pre, W, W, HC, 1e-6).unwrap();
         hw.check(b, "output hc weights");
         let mut out_hc = Out::f32(b, r * 4 * embd);
         let block = input_f32(b, r * embd);
-        b.hc_expand_split(&mut out_hc.t_mut(), &block, &residual, &mix, EMBD, HC)
-            .unwrap();
+        b.hc_expand_split(&mut out_hc.t_mut(), &block, &residual, &mix, EMBD, HC).unwrap();
         out_hc.check(b, "hc expand split");
-        b.hc_expand_add_split(
-            &mut out_hc.t_mut(),
-            &block,
-            &block,
-            &residual,
-            &mix,
-            EMBD,
-            HC,
-        )
-        .unwrap();
+        b.hc_expand_add_split(&mut out_hc.t_mut(), &block, &block, &residual, &mix, EMBD, HC)
+            .unwrap();
         out_hc.check(b, "hc expand add split");
         let down_h = input(b, r * 6 * embd * F16);
         b.hc_expand_add_split_moesum(
@@ -710,8 +661,7 @@ fn hc(b: &Backend) {
         out_hc.check(b, "hc expand add split moesum");
         let logits = input_f32(b, r * u64::from(VOCAB));
         let mut index = Out::new(b, r * 4);
-        b.spec_row_argmax(&mut index.t_mut(), &logits, VOCAB, rows)
-            .unwrap();
+        b.spec_row_argmax(&mut index.t_mut(), &logits, VOCAB, rows).unwrap();
         index.check(b, "spec row argmax");
         let stride = 3 * EMBD;
         let mut features = Out::f32(b, r * u64::from(stride));
@@ -745,28 +695,22 @@ fn hc(b: &Backend) {
 fn norm(b: &Backend) {
     let embd = u64::from(EMBD);
     let mut out_hc = Out::f32(b, 4 * embd);
-    b.embed_token_hc(&mut out_hc.t_mut(), W, VOCAB, VOCAB - 1, EMBD, HC)
-        .unwrap();
+    b.embed_token_hc(&mut out_hc.t_mut(), W, VOCAB, VOCAB - 1, EMBD, HC).unwrap();
     out_hc.check(b, "embed token hc");
     let tokens = input(b, 3 * 4);
     let mut out3 = Out::f32(b, 3 * 4 * embd);
-    b.embed_tokens_hc(&mut out3.t_mut(), &tokens, W, VOCAB, 3, EMBD, HC)
-        .unwrap();
+    b.embed_tokens_hc(&mut out3.t_mut(), &tokens, W, VOCAB, 3, EMBD, HC).unwrap();
     out3.check(b, "embed tokens hc");
     for rows in [1u32, 3] {
         let r = u64::from(rows);
         let x = input_f32(b, r * 16384);
         let mut out = Out::f32(b, r * 16384);
-        b.rms_norm_plain_rows(&mut out.t_mut(), &x, 16384, rows, 1e-6)
-            .unwrap();
+        b.rms_norm_plain_rows(&mut out.t_mut(), &x, 16384, rows, 1e-6).unwrap();
         out.check(b, "rms norm plain rows");
-        b.rms_norm_weight_rows(&mut out.t_mut(), &x, W, 16384, rows, 1e-6)
-            .unwrap();
+        b.rms_norm_weight_rows(&mut out.t_mut(), &x, W, 16384, rows, 1e-6).unwrap();
         out.check(b, "rms norm weight rows");
-        b.rms_norm_plain_rows_in_place(&mut out.t_mut(), 16384, rows, 1e-6)
-            .unwrap();
-        b.rms_norm_weight_rows_in_place(&mut out.t_mut(), W, 16384, rows, 1e-6)
-            .unwrap();
+        b.rms_norm_plain_rows_in_place(&mut out.t_mut(), 16384, rows, 1e-6).unwrap();
+        b.rms_norm_weight_rows_in_place(&mut out.t_mut(), W, 16384, rows, 1e-6).unwrap();
         out.check(b, "rms norm in place");
         let q = input_f32(b, r * u64::from(LORA_Q));
         let mut q_out = Out::f32(b, r * u64::from(LORA_Q));
@@ -791,40 +735,30 @@ fn norm(b: &Backend) {
     let x = input_f32(b, embd);
     let mut out = Out::f32(b, embd);
     b.rms_norm_plain(&mut out.t_mut(), &x, EMBD, 1e-6).unwrap();
-    b.rms_norm_weight(&mut out.t_mut(), &x, W, EMBD, 1e-6)
-        .unwrap();
+    b.rms_norm_weight(&mut out.t_mut(), &x, W, EMBD, 1e-6).unwrap();
     out.check(b, "rms norm");
     for n in [1u32, 128] {
         let mut heads = Out::f32(b, head_rows(n));
-        b.head_rms_norm(&mut heads.t_mut(), n, HEAD, HD, 1e-6)
-            .unwrap();
-        b.rope_tail(&mut heads.t_mut(), n, HEAD, HD, false, rope(7))
-            .unwrap();
+        b.head_rms_norm(&mut heads.t_mut(), n, HEAD, HD, 1e-6).unwrap();
+        b.rope_tail(&mut heads.t_mut(), n, HEAD, HD, false, rope(7)).unwrap();
         let fused = b
             .head_rms_norm_rope_tail(&mut heads.t_mut(), n, HEAD, HD, false, rope(7), 1e-6)
             .unwrap();
-        assert_eq!(
-            fused,
-            n >= 96,
-            "the fused norm and rotation start at the wide width"
-        );
+        assert_eq!(fused, n >= 96, "the fused norm and rotation start at the wide width");
         heads.check(b, "head norm and rope");
         let mut kv = Out::f32(b, u64::from(n) * u64::from(HD));
         b.fp8_kv_quantize(&mut kv.t_mut(), n, HD, ROT).unwrap();
         let mut mirror = Out::new(b, u64::from(n) * u64::from(HD) * F16);
-        b.fp8_kv_quantize_mirror_f16(&mut kv.t_mut(), &mut mirror.t_mut(), n, HD, ROT)
-            .unwrap();
+        b.fp8_kv_quantize_mirror_f16(&mut kv.t_mut(), &mut mirror.t_mut(), n, HD, ROT).unwrap();
         kv.check(b, "fp8 kv quantize");
         mirror.check(b, "fp8 kv mirror");
     }
     let gate = input_f32(b, 2048);
     let mut swiglu = Out::f32(b, 2048);
-    b.swiglu(&mut swiglu.t_mut(), &gate, &gate, 2048, 10.0, 1.0)
-        .unwrap();
+    b.swiglu(&mut swiglu.t_mut(), &gate, &gate, 2048, 10.0, 1.0).unwrap();
     swiglu.check(b, "swiglu");
     let mut half = Out::new(b, 2048 * F16);
-    b.convert_f32_to_f16(&mut half.t_mut(), &gate, 2048)
-        .unwrap();
+    b.convert_f32_to_f16(&mut half.t_mut(), &gate, 2048).unwrap();
     half.check(b, "convert");
     assert!(b.publish_f16_input(&gate, 2048) || !b.publish_f16_input(&gate, 2048));
     b.clear_f16_input();
@@ -888,8 +822,7 @@ fn indexer(b: &Backend) {
         scores.check(b, "indexer scores prefill");
         scratch.check(b, "indexer score scratch");
         let mut selected = Out::new(b, t * 512 * 4);
-        b.indexer_topk(&mut selected.t_mut(), &scores.t(), n_comp, n, 512)
-            .unwrap();
+        b.indexer_topk(&mut selected.t_mut(), &scores.t(), n_comp, n, 512).unwrap();
         selected.check(b, "indexer topk");
         let mut keys = Out::f32(b, t * hd);
         b.indexer_qat(&mut keys.t_mut(), n, IDX_HD).unwrap();
@@ -1010,15 +943,7 @@ fn moe(b: &Backend) {
         let logits = input_f32(b, t * 256);
         let tokens = input(b, t * 4);
         if n == 1 {
-            b.router_select(
-                &mut selection,
-                &mut probs.t_mut(),
-                &logits,
-                Some(W),
-                None,
-                5,
-            )
-            .unwrap();
+            b.router_select(&mut selection, &mut probs.t_mut(), &logits, Some(W), None, 5).unwrap();
             b.router_select(
                 &mut selection,
                 &mut probs.t_mut(),
@@ -1062,13 +987,8 @@ fn moe(b: &Backend) {
         let mut mid = Out::f32(b, pairs * u64::from(FF));
         let mut down = Out::f32(b, pairs * embd);
         {
-            let (mut out_t, mut gate_t, mut up_t, mut mid_t, mut down_t) = (
-                out.t_mut(),
-                gate.t_mut(),
-                up.t_mut(),
-                mid.t_mut(),
-                down.t_mut(),
-            );
+            let (mut out_t, mut gate_t, mut up_t, mut mid_t, mut down_t) =
+                (out.t_mut(), gate.t_mut(), up.t_mut(), mid.t_mut(), down.t_mut());
             let scratch = RoutedMoe {
                 out: &mut out_t,
                 gate: &mut gate_t,
@@ -1078,11 +998,9 @@ fn moe(b: &Backend) {
             };
             b.set_routed_defer_sum(n >= 128);
             if n == 1 {
-                b.routed_moe_one(scratch, &experts, &mut selection, 10.0, &x, None)
-                    .unwrap();
+                b.routed_moe_one(scratch, &experts, &mut selection, 10.0, &x, None).unwrap();
             } else {
-                b.routed_moe_batch(scratch, &experts, &mut selection, 10.0, &x, n)
-                    .unwrap();
+                b.routed_moe_batch(scratch, &experts, &mut selection, 10.0, &x, n).unwrap();
             }
         }
         for (o, what) in [
@@ -1165,18 +1083,8 @@ fn dspark(b: &Backend) {
     )
     .unwrap();
     assert!(
-        b.dspark_markov_chain(
-            &mut index.t_mut(),
-            &mut key.t_mut(),
-            &rows,
-            s,
-            s,
-            VOCAB,
-            rank,
-            0,
-            9
-        )
-        .is_err(),
+        b.dspark_markov_chain(&mut index.t_mut(), &mut key.t_mut(), &rows, s, s, VOCAB, rank, 0, 9)
+            .is_err(),
         "a chain past eight rows is refused"
     );
     b.dspark_markov_argmax_batch(

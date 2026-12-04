@@ -46,9 +46,8 @@ struct Chain {
 
 impl Chain {
     fn new(stream: &Stream) -> Self {
-        let weight: Vec<f32> = (0..DIM)
-            .map(|i| Bf16::from_f32(1.0 + (i % 5) as f32 / 8.0).to_f32())
-            .collect();
+        let weight: Vec<f32> =
+            (0..DIM).map(|i| Bf16::from_f32(1.0 + (i % 5) as f32 / 8.0).to_f32()).collect();
         let up: Vec<f32> = (0..N).map(|i| (i % 11) as f32 / 11.0).collect();
         Self {
             input: device(stream, &input(0)),
@@ -71,20 +70,12 @@ impl Chain {
             1e-6,
         )?;
         k::bf16_to_f32(s, self.normed.as_slice(), self.widened.as_mut_slice(), N)?;
-        k::swiglu(
-            s,
-            self.widened.as_slice(),
-            self.up.as_slice(),
-            self.output.as_mut_slice(),
-            N,
-        )
+        k::swiglu(s, self.widened.as_slice(), self.up.as_slice(), self.output.as_mut_slice(), N)
     }
 
     fn eager(stream: &Stream, step: usize) -> Vec<Bf16> {
         let mut chain = Self::new(stream);
-        stream
-            .upload(&input(step), chain.input.as_mut_slice())
-            .unwrap();
+        stream.upload(&input(step), chain.input.as_mut_slice()).unwrap();
         chain.step(stream).unwrap();
         host(stream, &chain.output)
     }
@@ -97,15 +88,9 @@ fn graph_replays_match_eager_results_step_by_step() {
     let mut graphs = GraphCache::new().with_validation(true);
     let mut runs = Vec::new();
     for step in 0..5 {
-        stream
-            .upload(&input(step), chain.input.as_mut_slice())
-            .unwrap();
+        stream.upload(&input(step), chain.input.as_mut_slice()).unwrap();
         runs.push(graphs.run(&stream, BATCH, |s| chain.step(s)).unwrap());
-        assert_eq!(
-            host(&stream, &chain.output),
-            Chain::eager(&stream, step),
-            "step {step}"
-        );
+        assert_eq!(host(&stream, &chain.output), Chain::eager(&stream, step), "step {step}");
     }
     use GraphRun::*;
     assert_eq!(runs, [Eager, Captured, Replayed, Replayed, Replayed]);
@@ -122,21 +107,10 @@ fn a_replaced_buffer_makes_the_graph_stale_and_it_is_recaptured() {
     assert!(graphs.retained_bytes() >= N * size_of::<Bf16>());
 
     chain.output = stream.alloc(N).unwrap();
-    assert!(
-        replaced.upgrade().is_some(),
-        "the graph still holds the old buffer"
-    );
-    stream
-        .upload(&input(3), chain.input.as_mut_slice())
-        .unwrap();
-    assert_eq!(
-        graphs.run(&stream, BATCH, |s| chain.step(s)).unwrap(),
-        GraphRun::Recaptured
-    );
-    assert!(
-        replaced.upgrade().is_none(),
-        "the stale graph and its memory are gone"
-    );
+    assert!(replaced.upgrade().is_some(), "the graph still holds the old buffer");
+    stream.upload(&input(3), chain.input.as_mut_slice()).unwrap();
+    assert_eq!(graphs.run(&stream, BATCH, |s| chain.step(s)).unwrap(), GraphRun::Recaptured);
+    assert!(replaced.upgrade().is_none(), "the stale graph and its memory are gone");
     assert_eq!(host(&stream, &chain.output), Chain::eager(&stream, 3));
 }
 
@@ -154,35 +128,24 @@ fn a_per_step_scalar_is_reported_by_validation() {
         )
     };
 
-    let mut validated = GraphCache::new()
-        .with_validation(true)
-        .with_mismatch_policy(MismatchPolicy::Error);
+    let mut validated =
+        GraphCache::new().with_validation(true).with_mismatch_policy(MismatchPolicy::Error);
     validated.run(&stream, 0, |s| body(s, N)).unwrap();
     validated.run(&stream, 0, |s| body(s, N - 1)).unwrap();
     let error = validated.run(&stream, 0, |s| body(s, N - 2)).unwrap_err();
     assert_eq!(
         error,
-        LaunchError::GraphMismatch {
-            launch: 0,
-            launcher: "LaunchTextSwiGLU",
-            argument: "count"
-        }
+        LaunchError::GraphMismatch { launch: 0, launcher: "LaunchTextSwiGLU", argument: "count" }
     );
     assert_eq!(validated.mismatches(), 1);
     // The mismatch was found after the replay; the key never replays again.
-    assert_eq!(
-        validated.run(&stream, 0, |s| body(s, N - 2)).unwrap(),
-        GraphRun::Eager
-    );
+    assert_eq!(validated.run(&stream, 0, |s| body(s, N - 2)).unwrap(), GraphRun::Eager);
 
     // Without validation the graph silently replays the frozen count.
     let mut unchecked = GraphCache::new().with_validation(false);
     unchecked.run(&stream, 0, |s| body(s, N)).unwrap();
     unchecked.run(&stream, 0, |s| body(s, N - 1)).unwrap();
-    assert_eq!(
-        unchecked.run(&stream, 0, |s| body(s, N - 2)).unwrap(),
-        GraphRun::Replayed
-    );
+    assert_eq!(unchecked.run(&stream, 0, |s| body(s, N - 2)).unwrap(), GraphRun::Replayed);
 }
 
 /// Two live output buffers used alternately under one key: ownership checks
@@ -191,14 +154,9 @@ fn a_per_step_scalar_is_reported_by_validation() {
 fn alternating_live_buffers_are_detected_in_release_policy() {
     let stream = Stream::new().unwrap();
     let mut chain = Chain::new(&stream);
-    let mut outputs = [
-        stream.alloc::<Bf16>(N).unwrap(),
-        stream.alloc::<Bf16>(N).unwrap(),
-    ];
+    let mut outputs = [stream.alloc::<Bf16>(N).unwrap(), stream.alloc::<Bf16>(N).unwrap()];
     let mut run_step = |graphs: &mut GraphCache<usize>, step: usize, chain: &mut Chain| {
-        stream
-            .upload(&input(step), chain.input.as_mut_slice())
-            .unwrap();
+        stream.upload(&input(step), chain.input.as_mut_slice()).unwrap();
         let output = &mut outputs[step % 2];
         let run = graphs
             .run(&stream, BATCH, |s| {
@@ -224,17 +182,12 @@ fn alternating_live_buffers_are_detected_in_release_policy() {
         (run, host(&stream, output))
     };
 
-    let mut graphs = GraphCache::new()
-        .with_validation(true)
-        .with_mismatch_policy(MismatchPolicy::Recapture);
+    let mut graphs =
+        GraphCache::new().with_validation(true).with_mismatch_policy(MismatchPolicy::Recapture);
     let mut runs = Vec::new();
     for step in 0..5 {
         let (run, output) = run_step(&mut graphs, step, &mut chain);
-        assert_eq!(
-            output,
-            Chain::eager(&stream, step),
-            "step {step} writes the right buffer"
-        );
+        assert_eq!(output, Chain::eager(&stream, step), "step {step} writes the right buffer");
         runs.push(run);
     }
     use GraphRun::*;
@@ -244,11 +197,7 @@ fn alternating_live_buffers_are_detected_in_release_policy() {
     assert_eq!(graphs.mismatches(), 2);
     assert!(matches!(
         graphs.last_mismatch(),
-        Some(LaunchError::GraphMismatch {
-            launcher: "LaunchTextSwiGLU",
-            argument: "output",
-            ..
-        })
+        Some(LaunchError::GraphMismatch { launcher: "LaunchTextSwiGLU", argument: "output", .. })
     ));
 
     // Without validation the third step silently replays into the other buffer.
@@ -258,11 +207,7 @@ fn alternating_live_buffers_are_detected_in_release_policy() {
     run_step(&mut unchecked, 1, &mut chain);
     let (run, output) = run_step(&mut unchecked, 2, &mut chain);
     assert_eq!(run, Replayed);
-    assert_ne!(
-        output,
-        Chain::eager(&stream, 2),
-        "the frozen graph wrote the wrong buffer"
-    );
+    assert_ne!(output, Chain::eager(&stream, 2), "the frozen graph wrote the wrong buffer");
 }
 
 #[test]
@@ -272,9 +217,7 @@ fn allocating_in_the_body_falls_back_to_eager_execution() {
     let mut graphs = GraphCache::new();
     let mut runs = Vec::new();
     for step in 0..3 {
-        stream
-            .upload(&input(step), chain.input.as_mut_slice())
-            .unwrap();
+        stream.upload(&input(step), chain.input.as_mut_slice()).unwrap();
         let run = graphs.run(&stream, BATCH, |s| {
             let mut scratch = s.alloc::<f32>(N)?;
             k::rms_norm(
@@ -287,20 +230,10 @@ fn allocating_in_the_body_falls_back_to_eager_execution() {
                 1e-6,
             )?;
             k::bf16_to_f32(s, chain.normed.as_slice(), scratch.as_mut_slice(), N)?;
-            k::swiglu(
-                s,
-                scratch.as_slice(),
-                chain.up.as_slice(),
-                chain.output.as_mut_slice(),
-                N,
-            )
+            k::swiglu(s, scratch.as_slice(), chain.up.as_slice(), chain.output.as_mut_slice(), N)
         });
         runs.push(run.unwrap());
-        assert_eq!(
-            host(&stream, &chain.output),
-            Chain::eager(&stream, step),
-            "step {step}"
-        );
+        assert_eq!(host(&stream, &chain.output), Chain::eager(&stream, step), "step {step}");
     }
     assert_eq!(runs, [GraphRun::Eager; 3]);
 }
@@ -344,10 +277,7 @@ fn unsupported_launch_results_are_replayed_by_validation() {
         });
         runs.push(run.unwrap());
     }
-    assert_eq!(
-        runs,
-        [GraphRun::Eager, GraphRun::Captured, GraphRun::Replayed]
-    );
+    assert_eq!(runs, [GraphRun::Eager, GraphRun::Captured, GraphRun::Replayed]);
 }
 
 #[test]
@@ -356,13 +286,7 @@ fn graphs_hold_captured_memory_and_refuse_other_streams() {
     let gate = device(&stream, &vec![1.0f32; N]);
     let mut output = stream.alloc::<Bf16>(N).unwrap();
     let graph = Graph::capture(&stream, |s| {
-        k::swiglu(
-            s,
-            gate.as_slice(),
-            gate.as_slice(),
-            output.as_mut_slice(),
-            N,
-        )
+        k::swiglu(s, gate.as_slice(), gate.as_slice(), output.as_mut_slice(), N)
     })
     .unwrap();
     assert_eq!(graph.launch_count(), 1);
@@ -408,18 +332,12 @@ fn captures_survive_frees_on_other_threads() {
     for round in 0..200 {
         let mut graphs = GraphCache::new().with_validation(true);
         for step in 0..3 {
-            stream
-                .upload(&input(step), chain.input.as_mut_slice())
-                .unwrap();
+            stream.upload(&input(step), chain.input.as_mut_slice()).unwrap();
             let run = graphs.run(&stream, BATCH, |s| chain.step(s)).unwrap();
             let expected = [GraphRun::Eager, GraphRun::Captured, GraphRun::Replayed][step];
             assert_eq!(run, expected, "round {round} step {step}");
         }
-        assert_eq!(
-            host(&stream, &chain.output),
-            Chain::eager(&stream, 2),
-            "round {round}"
-        );
+        assert_eq!(host(&stream, &chain.output), Chain::eager(&stream, 2), "round {round}");
     }
     stop.store(true, Ordering::Relaxed);
     assert!(churn.join().unwrap() > 0);
@@ -431,24 +349,17 @@ fn device_copies_are_captured_validated_and_retained() {
     let stream = Stream::new().unwrap();
     let mut chain = Chain::new(&stream);
     let mut copy: DeviceBuffer<Bf16> = stream.alloc(N).unwrap();
-    let mut graphs = GraphCache::new()
-        .with_validation(true)
-        .with_mismatch_policy(MismatchPolicy::Error);
+    let mut graphs =
+        GraphCache::new().with_validation(true).with_mismatch_policy(MismatchPolicy::Error);
     let mut runs = Vec::new();
     for step in 0..4 {
-        stream
-            .upload(&input(step), chain.input.as_mut_slice())
-            .unwrap();
+        stream.upload(&input(step), chain.input.as_mut_slice()).unwrap();
         let run = graphs.run(&stream, BATCH, |s| {
             chain.step(s)?;
             s.graph_copy(chain.output.as_slice(), copy.as_mut_slice())
         });
         runs.push(run.unwrap());
-        assert_eq!(
-            host(&stream, &copy),
-            Chain::eager(&stream, step),
-            "step {step}"
-        );
+        assert_eq!(host(&stream, &copy), Chain::eager(&stream, step), "step {step}");
     }
     use GraphRun::*;
     assert_eq!(runs, [Eager, Captured, Replayed, Replayed]);
@@ -462,8 +373,5 @@ fn device_copies_are_captured_validated_and_retained() {
         })
         .err()
         .unwrap();
-    assert!(
-        matches!(error, LaunchError::GraphMismatch { .. }),
-        "{error}"
-    );
+    assert!(matches!(error, LaunchError::GraphMismatch { .. }), "{error}");
 }

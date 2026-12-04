@@ -14,9 +14,7 @@ use gufo_qwen_kernels as k;
 fn upload<T: DeviceCopy>(stream: &Stream, values: &[T]) -> DeviceBuffer<T> {
     let mut buffer = stream.alloc::<T>(values.len().max(1)).unwrap();
     if !values.is_empty() {
-        stream
-            .upload(values, buffer.slice_mut(0..values.len()))
-            .unwrap();
+        stream.upload(values, buffer.slice_mut(0..values.len())).unwrap();
     }
     buffer
 }
@@ -77,11 +75,7 @@ fn bounded_candidates_match_the_full_sort() {
                 logits[size - 1] = f32::NEG_INFINITY;
             }
             let finite = |id: usize| {
-                if logits[id].is_finite() {
-                    logits[id]
-                } else {
-                    f32::NEG_INFINITY
-                }
+                if logits[id].is_finite() { logits[id] } else { f32::NEG_INFINITY }
             };
             let mut expected: Vec<usize> = (0..size).collect();
             // A stable sort keeps ascending IDs among equal (and signed-zero)
@@ -111,10 +105,7 @@ fn bounded_candidates_match_the_full_sort() {
             let reference = download(&stream, &sorted, 64);
             let reference_ids = download(&stream, &sorted_ids, 64);
             assert!(
-                reference_ids
-                    .iter()
-                    .zip(&expected)
-                    .all(|(&a, &b)| a as usize == b),
+                reference_ids.iter().zip(&expected).all(|(&a, &b)| a as usize == b),
                 "vocabulary {size}, fixture {fixture}: full sort differs from the CPU order"
             );
             for keep in [1usize, 20, 32, 33, 64] {
@@ -122,10 +113,7 @@ fn bounded_candidates_match_the_full_sort() {
                 let actual = download(&stream, &sorted, keep);
                 let actual_ids = download(&stream, &sorted_ids, keep);
                 assert!(
-                    actual
-                        .iter()
-                        .zip(&reference)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                    actual.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits())
                         && actual_ids[..] == reference_ids[..keep],
                     "vocabulary {size}, fixture {fixture}, keep {keep}: bounded candidates \
                      lost exact scores or tie order"
@@ -183,9 +171,7 @@ fn draft_penalties_match_the_conditional_cpu_distribution() {
         let d_logits = upload(&stream, &logits);
         let hidden = upload(&stream, &vec![0f32; ROWS * RANK]);
         let codebook = upload(&stream, &vec![Bf16(0); VOCAB * RANK]);
-        let anchor = stream
-            .zeroed_indices(stream.alloc::<u32>(1).unwrap(), VOCAB as u32)
-            .unwrap();
+        let anchor = stream.zeroed_indices(stream.alloc::<u32>(1).unwrap(), VOCAB as u32).unwrap();
         let mut tokens = stream.alloc::<u32>(ROWS + 1).unwrap();
         let mut confidences = stream.alloc::<f32>(ROWS).unwrap();
         let mut partial_scores = stream.alloc::<f32>(ROWS * partials).unwrap();
@@ -266,10 +252,7 @@ fn draft_penalties_match_the_conditional_cpu_distribution() {
                 }
                 cumulative += probability;
             }
-            assert!(
-                checked,
-                "policy {policy} row {row}: draft is not one of its candidates"
-            );
+            assert!(checked, "policy {policy} row {row}: draft is not one of its candidates");
             expected.accept(actual[row + 1]).unwrap();
         }
     }

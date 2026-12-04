@@ -64,18 +64,14 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    haystack.windows(needle.len()).position(|window| window == needle)
 }
 
 fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(haystack.len());
     }
-    haystack
-        .windows(needle.len())
-        .rposition(|window| window == needle)
+    haystack.windows(needle.len()).rposition(|window| window == needle)
 }
 
 fn trimmed(text: &[u8]) -> &[u8] {
@@ -173,11 +169,7 @@ impl<E: TextEmbed> LoomRunner<E> {
             grammar_markers: None,
         };
         let close = runner.discover_reasoning_close();
-        let source = if close.is_empty() {
-            "probe"
-        } else {
-            "template"
-        };
+        let source = if close.is_empty() { "probe" } else { "template" };
         runner.model.lock().close_tokens = close;
         if runner.model.lock().close_tokens.is_empty() {
             runner.probe_reasoning_close();
@@ -217,20 +209,15 @@ impl<E: TextEmbed> LoomRunner<E> {
                 runner.native = native_dialect_of(chat);
                 runner.reasoning_ok = true;
             } else {
-                runner.reasoning_ok = close_text
-                    .as_ref()
-                    .is_none_or(|text| trimmed(text) == b"</think>");
+                runner.reasoning_ok =
+                    close_text.as_ref().is_none_or(|text| trimmed(text) == b"</think>");
             }
             let native = &runner.native;
             eprintln!(
                 "loom: logits on ({} floats per row); native tool calls: {}{}; reasoning \
                  markers: {}",
                 runner.model.logits().width,
-                if native.tools.is_some() {
-                    "grammar available"
-                } else {
-                    "no grammar"
-                },
+                if native.tools.is_some() { "grammar available" } else { "no grammar" },
                 if native.known {
                     format!(" ({})", native.call_format)
                 } else {
@@ -241,36 +228,21 @@ impl<E: TextEmbed> LoomRunner<E> {
                 } else if native.reasoning_open.is_empty() {
                     "none".to_owned()
                 } else {
-                    format!(
-                        "'{}' ... '{}'",
-                        native.reasoning_open, native.reasoning_close
-                    )
+                    format!("'{}' ... '{}'", native.reasoning_open, native.reasoning_close)
                 }
             );
             if native.known {
                 runner.grammar_markers = Some(if native.reasoning_open.is_empty() {
                     // No reasoning phase.
-                    let markup = ReasoningMarkup {
-                        start: "",
-                        end: "</think>",
-                        model_opens: false,
-                    };
+                    let markup = ReasoningMarkup { start: "", end: "</think>", model_opens: false };
                     (markup, markup)
                 } else {
                     let start = leak(native.reasoning_open.clone());
                     let close = format!("{}{}", native.reasoning_close, native.after_reasoning);
                     let answer = format!("{close}{}", native.answer_channel);
                     (
-                        ReasoningMarkup {
-                            start,
-                            end: leak(close),
-                            model_opens: true,
-                        },
-                        ReasoningMarkup {
-                            start,
-                            end: leak(answer),
-                            model_opens: true,
-                        },
+                        ReasoningMarkup { start, end: leak(close), model_opens: true },
+                        ReasoningMarkup { start, end: leak(answer), model_opens: true },
                     )
                 });
             }
@@ -335,16 +307,12 @@ impl<E: TextEmbed> LoomRunner<E> {
         let key = sha256(body.as_bytes());
         let capacity = self.model.info().context_capacity as usize;
         let mut inner = self.model.lock();
-        let mut prepared = inner
-            .embed
-            .chat_prepare(body.as_bytes(), Some(capacity), true);
+        let mut prepared = inner.embed.chat_prepare(body.as_bytes(), Some(capacity), true);
         if prepared.is_err() && request.reasoning.effort.is_some() {
             // A package without this effort level: other runners ignore an
             // effort they do not support, so render without it.
             body = chat_body(self.model_id(), request, false);
-            prepared = inner
-                .embed
-                .chat_prepare(body.as_bytes(), Some(capacity), true);
+            prepared = inner.embed.chat_prepare(body.as_bytes(), Some(capacity), true);
         }
         let prepared =
             prepared.map_err(|error| Error::invalid(format!("loom: {}", error.message())))?;
@@ -361,10 +329,8 @@ impl<E: TextEmbed> LoomRunner<E> {
         let constraint_ok = self.model.logits().enabled
             && self.reasoning_ok
             && (request.tools.is_empty() || (self.native.tools.is_some() && !lazy_ambiguous));
-        let reasoning_budget = request
-            .reasoning
-            .budget_tokens
-            .filter(|_| !inner.close_tokens.is_empty());
+        let reasoning_budget =
+            request.reasoning.budget_tokens.filter(|_| !inner.close_tokens.is_empty());
         let media = inner.embed.request_media(&request_handle);
         let mut images = Vec::new();
         let mut cache_prefixes = Vec::new();
@@ -412,22 +378,13 @@ impl<E: TextEmbed> LoomRunner<E> {
         let mut stable = 0;
         if next_turn && !request.messages.is_empty() {
             let mut next = request.clone();
-            next.messages
-                .push(ChatMessage::new(ChatRole::Assistant, "\u{1}"));
-            next.messages
-                .push(ChatMessage::new(ChatRole::User, "\u{1}"));
+            next.messages.push(ChatMessage::new(ChatRole::Assistant, "\u{1}"));
+            next.messages.push(ChatMessage::new(ChatRole::User, "\u{1}"));
             let next_body = chat_body(self.model_id(), &next, true);
             let rendered =
-                self.model
-                    .lock()
-                    .embed
-                    .chat_prepare(next_body.as_bytes(), Some(capacity), false);
+                self.model.lock().embed.chat_prepare(next_body.as_bytes(), Some(capacity), false);
             if let Ok(rendered) = rendered {
-                stable = tokens
-                    .iter()
-                    .zip(&rendered.tokens)
-                    .take_while(|(a, b)| a == b)
-                    .count();
+                stable = tokens.iter().zip(&rendered.tokens).take_while(|(a, b)| a == b).count();
             }
         }
         let count = tokens.len();
@@ -464,16 +421,11 @@ impl<E: TextEmbed> LoomRunner<E> {
         state: &mut LoomState<E>,
         config: &SamplingConfig,
     ) -> Result<()> {
-        let body = sampling_body(
-            self.model_id(),
-            config,
-            state.flag && self.model.logits().enabled,
-        );
+        let body =
+            sampling_body(self.model_id(), config, state.flag && self.model.logits().enabled);
         if body != state.bound {
-            let prepared = check(
-                inner.embed.chat_prepare(body.as_bytes(), None, true),
-                "sampling options",
-            )?;
+            let prepared =
+                check(inner.embed.chat_prepare(body.as_bytes(), None, true), "sampling options")?;
             let request = prepared
                 .request
                 .ok_or_else(|| Error::runtime("loom: sampling options: no request"))?;
@@ -534,12 +486,7 @@ impl<E: TextEmbed> LoomRunner<E> {
         let width = self.model.logits().width as usize;
         state.logits.clear();
         state.logits.resize(width.max(vocabulary), -3e38);
-        check(
-            inner
-                .embed
-                .row_logits(state.row(), &mut state.logits[..width]),
-            "logits",
-        )?;
+        check(inner.embed.row_logits(state.row(), &mut state.logits[..width]), "logits")?;
         // Ids the head has no row for stay at the padding value; ids past
         // the tokenizer are not tokens.
         let row = &state.logits[..vocabulary];
@@ -584,11 +531,7 @@ impl<E: TextEmbed> LoomRunner<E> {
         }
         let token = to_token(inner.embed.row_token(state.row()));
         if state.stop_at_eos && inner.embed.row_is_eos(state.row()) {
-            return Ok(TextDecodeSelection {
-                stop: true,
-                token,
-                ..TextDecodeSelection::default()
-            });
+            return Ok(TextDecodeSelection { stop: true, token, ..TextDecodeSelection::default() });
         }
         Ok(TextDecodeSelection {
             token,
@@ -641,14 +584,10 @@ impl<E: TextEmbed> LoomRunner<E> {
         self.bind_locked(inner, state, &config)?;
         let row = state.row();
         match state.deferred.take() {
-            None => check(
-                inner.embed.decode_batch_tokens(&[row], &[to_loom(token)]),
-                "decode",
-            )?,
-            Some(deferred) => check(
-                inner.embed.row_prefill(row, &[deferred, to_loom(token)]),
-                "advance",
-            )?,
+            None => check(inner.embed.decode_batch_tokens(&[row], &[to_loom(token)]), "decode")?,
+            Some(deferred) => {
+                check(inner.embed.row_prefill(row, &[deferred, to_loom(token)]), "advance")?
+            }
         }
         commit(state);
         if state.flag {
@@ -672,18 +611,10 @@ impl<E: TextEmbed> LoomRunner<E> {
         if state.piece_key == Some(key) {
             return Ok(state.piece.clone());
         }
-        if state
-            .piece_key
-            .is_some_and(|(generated, _)| generated == key.0)
-        {
-            return Err(Error::logic(
-                "loom selection changed before it was consumed",
-            ));
+        if state.piece_key.is_some_and(|(generated, _)| generated == key.0) {
+            return Err(Error::logic("loom selection changed before it was consumed"));
         }
-        let raw = check(
-            inner.embed.decoder_feed(&mut state.decoder, &[token], 256),
-            "decode",
-        )?;
+        let raw = check(inner.embed.decoder_feed(&mut state.decoder, &[token], 256), "decode")?;
         state.tail.extend_from_slice(&raw);
         if state.tail.len() > TAIL_BYTES {
             state.tail.drain(..state.tail.len() - TAIL_BYTES);
@@ -749,10 +680,7 @@ impl<E: TextEmbed> LoomRunner<E> {
             return Ok(());
         }
         let mut tail = output_locked(inner, state, b"", true)?;
-        if let Ok(json) = inner
-            .embed
-            .output_tools(&context.request, !eos, TEXT_BUFFER)
-        {
+        if let Ok(json) = inner.embed.output_tools(&context.request, !eos, TEXT_BUFFER) {
             tail.extend_from_slice(tool_markup(&String::from_utf8_lossy(&json)).as_bytes());
         }
         state.flushed = true;
@@ -842,19 +770,12 @@ impl<E: TextEmbed> LoomRunner<E> {
         let render = |request: &ChatRequest| -> Option<Vec<u8>> {
             let body = chat_body(self.model_id(), request, true);
             let mut inner = self.model.lock();
-            let tokens = inner
-                .embed
-                .chat_prepare(body.as_bytes(), Some(capacity), false)
-                .ok()?
-                .tokens;
+            let tokens =
+                inner.embed.chat_prepare(body.as_bytes(), Some(capacity), false).ok()?.tokens;
             decode_locked(&mut inner, &tokens).ok()
         };
         let tokenize = |close: &[u8]| -> Option<Vec<i32>> {
-            self.model
-                .lock()
-                .embed
-                .tokenize(close, true, close.len() + 16)
-                .ok()
+            self.model.lock().embed.tokenize(close, true, close.len() + 16).ok()
         };
         for trailing_user in [false, true] {
             let mut request = ChatRequest::new(vec![
@@ -865,9 +786,7 @@ impl<E: TextEmbed> LoomRunner<E> {
                 },
             ]);
             if trailing_user {
-                request
-                    .messages
-                    .push(ChatMessage::new(ChatRole::User, "Thanks."));
+                request.messages.push(ChatMessage::new(ChatRole::User, "Thanks."));
             }
             request.reasoning.enabled = Some(true);
             let Some(text) = render(&request) else {
@@ -922,10 +841,7 @@ impl<E: TextEmbed> LoomRunner<E> {
         let body = chat_body(self.model_id(), &request, true);
         let capacity = self.model.info().context_capacity as usize;
         let mut inner = self.model.lock();
-        let Ok(prepared) = inner
-            .embed
-            .chat_prepare(body.as_bytes(), Some(capacity), true)
-        else {
+        let Ok(prepared) = inner.embed.chat_prepare(body.as_bytes(), Some(capacity), true) else {
             return;
         };
         let Some(handle) = prepared.request else {
@@ -938,10 +854,7 @@ impl<E: TextEmbed> LoomRunner<E> {
         };
         if count == 0
             || count + PROBE_TOKENS >= capacity
-            || !inner
-                .embed
-                .row_begin(0, Some(&handle), extent, true)
-                .unwrap_or(false)
+            || !inner.embed.row_begin(0, Some(&handle), extent, true).unwrap_or(false)
         {
             return;
         }
@@ -954,11 +867,7 @@ impl<E: TextEmbed> LoomRunner<E> {
                 let Ok(raw) = inner.embed.decoder_feed(&mut decoder, &[token], 256) else {
                     break;
                 };
-                if inner
-                    .embed
-                    .output_feed(&handle, &raw, false, raw.len() + TEXT_BUFFER)
-                    .is_err()
-                {
+                if inner.embed.output_feed(&handle, &raw, false, raw.len() + TEXT_BUFFER).is_err() {
                     break;
                 }
                 learn_close_locked(&mut inner, &handle);
@@ -1045,10 +954,7 @@ fn decode_locked<E: TextEmbed>(inner: &mut Inner<E>, tokens: &[i32]) -> Result<V
                 capacity *= 4;
             }
             Err(error) => {
-                return Err(Error::runtime(format!(
-                    "loom: detokenize: {}",
-                    error.message()
-                )));
+                return Err(Error::runtime(format!("loom: detokenize: {}", error.message())));
             }
         }
     }
@@ -1083,9 +989,7 @@ fn output_locked<E: TextEmbed>(
         return Ok(raw.to_vec());
     };
     check(
-        inner
-            .embed
-            .output_feed(&context.request, raw, last, raw.len() + TEXT_BUFFER),
+        inner.embed.output_feed(&context.request, raw, last, raw.len() + TEXT_BUFFER),
         "read output",
     )
 }
@@ -1171,10 +1075,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
 
     fn tokenize(&self, text: &str) -> Result<Vec<Token>> {
         let tokens = check(
-            self.model
-                .lock()
-                .embed
-                .tokenize(text.as_bytes(), true, text.len() + 16),
+            self.model.lock().embed.tokenize(text.as_bytes(), true, text.len() + 16),
             "tokenize",
         )?;
         Ok(tokens.into_iter().map(to_token).collect())
@@ -1183,32 +1084,20 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
     /// Reasoning budgets are enforced by the runner, with the package's own
     /// close marker; the server's token-tag budget is not used.
     fn reasoning_budget_tags(&self) -> ReasoningTags {
-        ReasoningTags {
-            start: "",
-            forced_end: "",
-            ends: &[],
-        }
+        ReasoningTags { start: "", forced_end: "", ends: &[] }
     }
 
     /// The canonical markup the output reader streams, for every package;
     /// the model may open its reasoning itself.
     fn reasoning_markup(&self) -> ReasoningMarkup {
-        ReasoningMarkup {
-            start: "<think>",
-            end: "</think>",
-            model_opens: true,
-        }
+        ReasoningMarkup { start: "<think>", end: "</think>", model_opens: true }
     }
 
     /// The model's own reasoning markers (see `dialect`): logits loads of a
     /// package that declares its dialect.
     fn reasoning_grammar_markers(&self, request: &ChatRequest) -> Option<ReasoningMarkup> {
         let (plain, answer) = self.grammar_markers?;
-        Some(if request.response_format.is_some() {
-            answer
-        } else {
-            plain
-        })
+        Some(if request.response_format.is_some() { answer } else { plain })
     }
 
     /// Output is parsed in canonical JSON markup.
@@ -1218,11 +1107,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
 
     /// Grammars constrain the model's own call syntax (logits load only).
     fn tool_grammar_syntax(&self, _request: &ChatRequest) -> Option<ToolSyntax> {
-        if self.model.logits().enabled {
-            self.native.tools.clone()
-        } else {
-            None
-        }
+        if self.model.logits().enabled { self.native.tools.clone() } else { None }
     }
 
     fn render_and_tokenize(&self, request: &ChatRequest) -> Result<Option<Vec<Token>>> {
@@ -1311,11 +1196,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
             && self.native.always_reasons
             && !self.native.reasoning_open.is_empty()
             && constrained;
-        if opens || always {
-            InitialOutputState::Reasoning
-        } else {
-            InitialOutputState::Auto
-        }
+        if opens || always { InitialOutputState::Reasoning } else { InitialOutputState::Auto }
     }
 
     fn supports_images(&self) -> bool {
@@ -1331,11 +1212,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
             .map_err(|_| Error::runtime("loom: invalid vocabulary"))?;
         ConstraintVocabulary::new(size, |id| {
             let stop = inner.embed.is_stop_token(to_loom(id));
-            let text = if stop {
-                Vec::new()
-            } else {
-                decode_locked(&mut inner, &[to_loom(id)])?
-            };
+            let text = if stop { Vec::new() } else { decode_locked(&mut inner, &[to_loom(id)])? };
             Ok(Piece { text, stop })
         })
     }
@@ -1395,10 +1272,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
             // Image prompts run through the request's checked input, whose
             // rows at image positions are projected features.
             if !context.projected.load(Ordering::Relaxed) {
-                check(
-                    inner.embed.request_project(&context.request),
-                    "project images",
-                )?;
+                check(inner.embed.request_project(&context.request), "project images")?;
                 context.projected.store(true, Ordering::Relaxed);
             }
             if let Some(token) = state.deferred {
@@ -1423,30 +1297,21 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
             }
             state.deferred = last.then_some(last_token);
             state.position += count;
-            return Ok(TextPrefillStep {
-                consumed_tokens: count,
-                decode_ready: last,
-            });
+            return Ok(TextPrefillStep { consumed_tokens: count, decode_ready: last });
         }
         // A deferred token from the last prefill (or a restored checkpoint)
         // enters state first; this prompt's final token waits for its
         // sampler.
         let mut input: Vec<i32> = state.deferred.into_iter().collect();
         input.extend(
-            prompt[offset..offset + count - usize::from(last)]
-                .iter()
-                .copied()
-                .map(to_loom),
+            prompt[offset..offset + count - usize::from(last)].iter().copied().map(to_loom),
         );
         state.deferred = last.then_some(last_token);
         if !input.is_empty() {
             check(inner.embed.row_prefill(row, &input), "prefill")?;
         }
         state.position += count;
-        Ok(TextPrefillStep {
-            consumed_tokens: count,
-            decode_ready: last,
-        })
+        Ok(TextPrefillStep { consumed_tokens: count, decode_ready: last })
     }
 
     fn select_next(
@@ -1538,11 +1403,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
         max_tokens: usize,
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeStep> {
-        let mut decodes = [TextRunnerDecode {
-            state,
-            max_tokens,
-            sampler,
-        }];
+        let mut decodes = [TextRunnerDecode { state, max_tokens, sampler }];
         self.decode_batch(&mut decodes)?
             .pop()
             .unwrap_or_else(|| Err(Error::logic("loom decode returned no step")))
@@ -1630,16 +1491,11 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
             }
         }
         if !hosted.is_empty() {
-            let hosted_rows: Vec<u32> = hosted
-                .iter()
-                .map(|&(i, ..)| decodes[i].state.row())
-                .collect();
+            let hosted_rows: Vec<u32> =
+                hosted.iter().map(|&(i, ..)| decodes[i].state.row()).collect();
             let tokens: Vec<i32> = hosted.iter().map(|&(_, token, _)| token).collect();
             let result: Result<()> = (|| {
-                check(
-                    inner.embed.decode_batch_tokens(&hosted_rows, &tokens),
-                    "decode",
-                )?;
+                check(inner.embed.decode_batch_tokens(&hosted_rows, &tokens), "decode")?;
                 let plan = plan_of(hosted.len());
                 for (i, _, probe) in &mut hosted {
                     let max_tokens = decodes[*i].max_tokens;
@@ -1682,10 +1538,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
                     let state = &mut *decodes[i].state;
                     let step = &mut steps[i];
                     commit(state);
-                    let accepted = verified
-                        .get(k)
-                        .map(|v| v.tokens.clone())
-                        .unwrap_or_default();
+                    let accepted = verified.get(k).map(|v| v.tokens.clone()).unwrap_or_default();
                     // Every output but the last entered state; the last stays
                     // pending.
                     for &token in accepted.iter().take(accepted.len().saturating_sub(1)) {
@@ -1755,11 +1608,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
 
 /// The execution an epoch of `rows` rows used.
 fn plan_of(rows: usize) -> TextExecutionPlan {
-    if rows > 1 {
-        TextExecutionPlan::batched(rows)
-    } else {
-        TextExecutionPlan::SERIAL
-    }
+    if rows > 1 { TextExecutionPlan::batched(rows) } else { TextExecutionPlan::SERIAL }
 }
 
 /// Loads the package at `options.model_path` on the Loom runtime, opening

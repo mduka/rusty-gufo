@@ -118,16 +118,10 @@ impl Default for TextExecutionPlan {
 }
 
 impl TextExecutionPlan {
-    pub const SERIAL: Self = Self {
-        kind: TextExecutionPlanKind::Serial,
-        physical_width: 1,
-    };
+    pub const SERIAL: Self = Self { kind: TextExecutionPlanKind::Serial, physical_width: 1 };
 
     pub fn batched(physical_width: usize) -> Self {
-        Self {
-            kind: TextExecutionPlanKind::Batched,
-            physical_width,
-        }
+        Self { kind: TextExecutionPlanKind::Batched, physical_width }
     }
 }
 
@@ -271,11 +265,7 @@ impl Default for TextSchedulingProfile {
     /// Unsplit passes and one decoder per yield step, with no pass width:
     /// a runner sets `pass_tokens`.
     fn default() -> Self {
-        Self {
-            pass_tokens: 0,
-            max_layer_groups: 1,
-            max_yield_decode_width: 1,
-        }
+        Self { pass_tokens: 0, max_layer_groups: 1, max_yield_decode_width: 1 }
     }
 }
 
@@ -485,11 +475,7 @@ pub struct ReasoningTags {
 
 impl Default for ReasoningTags {
     fn default() -> Self {
-        Self {
-            start: "<think>",
-            forced_end: "</think>",
-            ends: &["</think>"],
-        }
+        Self { start: "<think>", forced_end: "</think>", ends: &["</think>"] }
     }
 }
 
@@ -511,11 +497,7 @@ pub struct ReasoningMarkup {
 
 impl Default for ReasoningMarkup {
     fn default() -> Self {
-        Self {
-            start: "<think>",
-            end: "</think>",
-            model_opens: false,
-        }
+        Self { start: "<think>", end: "</think>", model_opens: false }
     }
 }
 
@@ -579,13 +561,11 @@ pub trait TextModelRunner: Send + Sync + 'static {
         if request.messages.iter().any(|m| !m.images.is_empty()) {
             return Err(Error::invalid("model does not support image input"));
         }
-        Ok(self
-            .render_and_tokenize(request)?
-            .map(|tokens| TextPreparedPrompt {
-                tokens,
-                context: None,
-                cache_prefix_tokens: 0,
-            }))
+        Ok(self.render_and_tokenize(request)?.map(|tokens| TextPreparedPrompt {
+            tokens,
+            context: None,
+            cache_prefix_tokens: 0,
+        }))
     }
 
     /// The prompt tokens `request` would use (`CountPromptTokens`), without
@@ -596,9 +576,7 @@ pub trait TextModelRunner: Send + Sync + 'static {
         if request.messages.iter().any(|m| !m.images.is_empty()) {
             return Err(Error::invalid("model does not support image input"));
         }
-        Ok(self
-            .render_and_tokenize(request)?
-            .map(|tokens| tokens.len()))
+        Ok(self.render_and_tokenize(request)?.map(|tokens| tokens.len()))
     }
 
     /// Called before cache restoration, prefill or selection, including a
@@ -762,9 +740,7 @@ pub trait TextModelRunner: Send + Sync + 'static {
         pass: TextPrefillPass<'_>,
     ) -> Result<TextPrefillProgress> {
         if !pass.boundaries.is_empty() {
-            return Err(Error::logic(
-                "text runner does not support in-pass checkpoints",
-            ));
+            return Err(Error::logic("text runner does not support in-pass checkpoints"));
         }
         self.prefill(state, pass.prompt, pass.offset, pass.max_input_tokens)
             .map(TextPrefillProgress::Done)
@@ -879,9 +855,7 @@ pub fn default_decode_step<R: TextModelRunner + ?Sized>(
     sampler: &mut R::Sampler,
 ) -> Result<TextDecodeStep> {
     if max_tokens == 0 {
-        return Err(Error::invalid(
-            "text runner decode step budget must be at least one token",
-        ));
+        return Err(Error::invalid("text runner decode step budget must be at least one token"));
     }
     let selection = runner.select_next(state, sampler)?;
     if selection.stop {
@@ -892,10 +866,7 @@ pub fn default_decode_step<R: TextModelRunner + ?Sized>(
         });
     }
     runner.advance(state, selection.token)?;
-    Ok(TextDecodeStep {
-        selections: vec![selection],
-        ..TextDecodeStep::default()
-    })
+    Ok(TextDecodeStep { selections: vec![selection], ..TextDecodeStep::default() })
 }
 
 /// One `decode_step` per request (`TextModelRunner::DecodeBatch`).
@@ -903,10 +874,7 @@ pub fn default_decode_batch<R: TextModelRunner + ?Sized>(
     runner: &R,
     decodes: &mut [TextRunnerDecode<'_, R::State, R::Sampler>],
 ) -> Vec<Result<TextDecodeStep>> {
-    decodes
-        .iter_mut()
-        .map(|d| runner.decode_step(d.state, d.max_tokens, d.sampler))
-        .collect()
+    decodes.iter_mut().map(|d| runner.decode_step(d.state, d.max_tokens, d.sampler)).collect()
 }
 
 /// One `advance` per request (`TextModelRunner::AdvanceBatch`).
@@ -914,10 +882,7 @@ pub fn default_advance_batch<R: TextModelRunner + ?Sized>(
     runner: &R,
     advances: &mut [TextRunnerAdvance<'_, R::State>],
 ) -> Vec<Result<()>> {
-    advances
-        .iter_mut()
-        .map(|a| runner.advance(a.state, a.token))
-        .collect()
+    advances.iter_mut().map(|a| runner.advance(a.state, a.token)).collect()
 }
 
 /// The value of a `/proc/meminfo` field in KiB, as the kernel prints it.
@@ -963,12 +928,7 @@ pub struct HostMemorySample {
 
 impl Default for HostMemorySample {
     fn default() -> Self {
-        Self {
-            available: 0,
-            cma_free: 0,
-            cgroup_available: u64::MAX,
-            outstanding: 0,
-        }
+        Self { available: 0, cma_free: 0, cgroup_available: u64::MAX, outstanding: 0 }
     }
 }
 
@@ -997,12 +957,8 @@ impl HostMemorySample {
     /// so it is not subtracted twice (#1198). Pins still never count CMA
     /// pages.
     pub fn snapshot_ceiling_bytes(&self) -> u64 {
-        let host = self
-            .available
-            .saturating_sub(self.cma_free.max(HOST_SNAPSHOT_HEADROOM_BYTES));
-        let cgroup = self
-            .cgroup_available
-            .saturating_sub(HOST_SNAPSHOT_HEADROOM_BYTES);
+        let host = self.available.saturating_sub(self.cma_free.max(HOST_SNAPSHOT_HEADROOM_BYTES));
+        let cgroup = self.cgroup_available.saturating_sub(HOST_SNAPSHOT_HEADROOM_BYTES);
         host.min(cgroup).saturating_sub(self.outstanding)
     }
 
@@ -1016,18 +972,14 @@ impl HostMemorySample {
     /// shortfall means memory another process took (Gufo #932). The cgroup
     /// limit is not used: state pages are not charged to it.
     pub fn reserve_shortfall_bytes(&self) -> u64 {
-        self.cma_free
-            .max(HOST_SNAPSHOT_HEADROOM_BYTES)
-            .saturating_sub(self.available)
+        self.cma_free.max(HOST_SNAPSHOT_HEADROOM_BYTES).saturating_sub(self.available)
     }
 
     /// The sample and the ceiling it implies, as space-separated key=value
     /// pairs for refusal logs (`DescribeHostMemory`).
     pub fn describe(&self) -> String {
-        let mut text = format!(
-            "host_available_bytes={} cma_free_bytes={}",
-            self.available, self.cma_free
-        );
+        let mut text =
+            format!("host_available_bytes={} cma_free_bytes={}", self.available, self.cma_free);
         if self.cgroup_available != u64::MAX {
             text += &format!(" cgroup_available_bytes={}", self.cgroup_available);
         }
@@ -1093,13 +1045,8 @@ pub fn cgroup_available_bytes(root: &Path, membership: &str, host_available: u64
     }
     let mut path = root.join(relative);
     loop {
-        let read = |name: &str| {
-            std::fs::read_to_string(path.join(name))
-                .ok()?
-                .trim()
-                .parse::<u64>()
-                .ok()
-        };
+        let read =
+            |name: &str| std::fs::read_to_string(path.join(name)).ok()?.trim().parse::<u64>().ok();
         if let (Some(limit), Some(mut used)) = (read("memory.max"), read("memory.current")) {
             if let Some(reclaimable) = std::fs::read_to_string(path.join("memory.stat"))
                 .ok()
@@ -1151,16 +1098,11 @@ static CACHE_LOG: std::sync::RwLock<Option<(CacheLog, CacheLog)>> = std::sync::R
 /// whole `schema=component-cache-v1` lines. The server sets it once, before
 /// it creates a runner's cache resources.
 pub fn set_cache_log(info: CacheLog, warn: CacheLog) {
-    *CACHE_LOG
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((info, warn));
+    *CACHE_LOG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((info, warn));
 }
 
 fn cache_log(warn: bool, line: &str) {
-    let sinks = CACHE_LOG
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let sinks = CACHE_LOG.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if let Some((info, warning)) = sinks {
         if warn { warning(line) } else { info(line) }
     }

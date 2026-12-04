@@ -6,15 +6,12 @@ use super::*;
 impl OutputBudget {
     pub(super) fn try_reserve(&self, bytes: usize) -> bool {
         let reserved =
-            self.buffered_bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
-                    (current <= self.limit && bytes <= self.limit - current)
-                        .then_some(current + bytes)
-                });
+            self.buffered_bytes.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+                (current <= self.limit && bytes <= self.limit - current).then_some(current + bytes)
+            });
         match reserved {
             Ok(previous) => {
-                self.max_buffered_bytes
-                    .fetch_max(previous + bytes, Ordering::Relaxed);
+                self.max_buffered_bytes.fetch_max(previous + bytes, Ordering::Relaxed);
                 true
             }
             Err(_) => false,
@@ -65,10 +62,7 @@ impl RequestShared {
         if !self.publish_token_pieces {
             return true;
         }
-        let piece = OutputPiece {
-            text,
-            logprobs: logprobs.cloned(),
-        };
+        let piece = OutputPiece { text, logprobs: logprobs.cloned() };
         let bytes = queued_piece_cost(&piece);
         let refused = {
             let mut output = self.output();
@@ -135,30 +129,21 @@ impl SchedulerRequest {
 
     pub fn cancel(&self) {
         if !self.shared.is_terminal() {
-            self.shared
-                .cancellation_requested
-                .store(true, Ordering::Release);
+            self.shared.cancellation_requested.store(true, Ordering::Release);
         }
     }
 
     /// Delivers each output piece to `on_token` (returning false cancels)
     /// and returns the result, or the scheduler's failure.
     pub fn wait(&mut self, on_token: Option<TokenCallback<'_>>) -> Result<GenerationResult> {
-        self.wait_streaming(StreamCallbacks {
-            on_token,
-            ..StreamCallbacks::default()
-        })
+        self.wait_streaming(StreamCallbacks { on_token, ..StreamCallbacks::default() })
     }
 
     /// `wait` that also reports a stream's start, once at admission or
     /// after `stream_start_delay` in the queue, and then the latest prompt
     /// progress of a `return_progress` request, both before any piece.
     pub fn wait_streaming(&mut self, callbacks: StreamCallbacks<'_>) -> Result<GenerationResult> {
-        let StreamCallbacks {
-            mut on_token,
-            mut on_progress,
-            mut on_start,
-        } = callbacks;
+        let StreamCallbacks { mut on_token, mut on_progress, mut on_start } = callbacks;
         if self.waited {
             return Err(Error::logic("text scheduler request was already consumed"));
         }
@@ -213,12 +198,7 @@ impl SchedulerRequest {
                     self.shared.output_budget.release(cost);
                     (false, None, Some(piece), None)
                 } else {
-                    (
-                        false,
-                        None,
-                        None,
-                        Some((output.result.take(), output.failure.take())),
-                    )
+                    (false, None, None, Some((output.result.take(), output.failure.take())))
                 }
             };
             if start {
@@ -242,10 +222,7 @@ impl SchedulerRequest {
             }
             // A token without text still gets its event.
             if let (Some(piece), true, Some(callback)) = (&piece, deliver, on_token.as_mut())
-                && !callback(&TokenPiece::with_logprobs(
-                    &piece.text,
-                    piece.logprobs.as_ref(),
-                ))
+                && !callback(&TokenPiece::with_logprobs(&piece.text, piece.logprobs.as_ref()))
             {
                 consumer_cancelled = true;
                 deliver = false;

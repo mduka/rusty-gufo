@@ -91,22 +91,10 @@ impl VisionRank {
             if self.m <= 1024 {
                 return LARGE_WIDE;
             }
-            return if self.k >= WIDE_FFN * self.m {
-                TALL
-            } else {
-                LARGE_WIDE
-            };
+            return if self.k >= WIDE_FFN * self.m { TALL } else { LARGE_WIDE };
         }
-        let tall_m = if self.batch >= 128 {
-            self.k
-        } else {
-            2 * self.k
-        };
-        if self.m > tall_m || self.k >= WIDE_FFN * self.m {
-            TALL
-        } else {
-            results - 1
-        }
+        let tall_m = if self.batch >= 128 { self.k } else { 2 * self.k };
+        if self.m > tall_m || self.k >= WIDE_FFN * self.m { TALL } else { results - 1 }
     }
 }
 
@@ -211,10 +199,7 @@ impl Encoder {
     /// Lowercase hex SHA-256 of the whole sidecar, computed once.
     pub fn identity(&self) -> &str {
         self.identity.get_or_init(|| {
-            Sha256::digest(self.file.bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect()
+            Sha256::digest(self.file.bytes()).iter().map(|b| format!("{b:02x}")).collect()
         })
     }
 
@@ -226,10 +211,7 @@ impl Encoder {
     /// Uploads the weights now instead of with the first image (upstream
     /// `Encoder::Upload`); an existing upload is kept.
     pub fn prepare(&self) -> Result<()> {
-        let mut guard = self
-            .device
-            .lock()
-            .map_err(|_| Error::logic("vision encoder poisoned"))?;
+        let mut guard = self.device.lock().map_err(|_| Error::logic("vision encoder poisoned"))?;
         if guard.is_none() {
             *guard = Some(self.upload()?);
         }
@@ -260,10 +242,7 @@ impl Encoder {
         {
             return Err(invalid("vision encoder requires a resized RGB32 grid"));
         }
-        let mut guard = self
-            .device
-            .lock()
-            .map_err(|_| Error::logic("vision encoder poisoned"))?;
+        let mut guard = self.device.lock().map_err(|_| Error::logic("vision encoder poisoned"))?;
         if guard.is_none() {
             let device = self.upload()?;
             *guard = Some(device);
@@ -297,9 +276,7 @@ impl Encoder {
         let mut f32s = |loader: &mut WeightLoader<'_>, name: &str| -> Result<_> {
             let t = tensor(name)?;
             bytes += t.bytes;
-            loader
-                .add::<f32>(&self.file, t.offset, t.elements() as usize)
-                .map_err(device_error)
+            loader.add::<f32>(&self.file, t.offset, t.elements() as usize).map_err(device_error)
         };
         let mut pending_f32 = Vec::new();
         let mut pending_bf16 = Vec::new();
@@ -342,11 +319,8 @@ impl Encoder {
             );
         }
         let loaded = loader.finish().map_err(device_error)?;
-        let mut f32_tensors: std::collections::HashMap<String, DeviceTensor<f32>> = names_f32
-            .into_iter()
-            .zip(pending_f32)
-            .map(|(name, p)| (name, loaded.get(p)))
-            .collect();
+        let mut f32_tensors: std::collections::HashMap<String, DeviceTensor<f32>> =
+            names_f32.into_iter().zip(pending_f32).map(|(name, p)| (name, loaded.get(p))).collect();
         let mut bf16_tensors: std::collections::HashMap<String, DeviceTensor<Bf16>> = names_bf16
             .into_iter()
             .zip(pending_bf16)
@@ -371,21 +345,11 @@ impl Encoder {
                     take_f32(&format!("{p}{name}.bias"))?,
                 ))
             };
-            let (qkv, out, up, down) = (
-                pair("attn_qkv")?,
-                pair("attn_out")?,
-                pair("ffn_up")?,
-                pair("ffn_down")?,
-            );
+            let (qkv, out, up, down) =
+                (pair("attn_qkv")?, pair("attn_out")?, pair("ffn_up")?, pair("ffn_down")?);
             blocks.push(Block {
-                ln1: [
-                    take_f32(&format!("{p}ln1.weight"))?,
-                    take_f32(&format!("{p}ln1.bias"))?,
-                ],
-                ln2: [
-                    take_f32(&format!("{p}ln2.weight"))?,
-                    take_f32(&format!("{p}ln2.bias"))?,
-                ],
+                ln1: [take_f32(&format!("{p}ln1.weight"))?, take_f32(&format!("{p}ln1.bias"))?],
+                ln2: [take_f32(&format!("{p}ln2.weight"))?, take_f32(&format!("{p}ln2.bias"))?],
                 qkv,
                 out,
                 up,
@@ -398,17 +362,9 @@ impl Encoder {
             let t = tensor(name)?;
             Ok(&self.file.bytes()[t.offset..t.offset + t.bytes])
         };
-        let (first, second) = (
-            kernel("v.patch_embd.weight")?,
-            kernel("v.patch_embd.weight.1")?,
-        );
+        let (first, second) = (kernel("v.patch_embd.weight")?, kernel("v.patch_embd.weight.1")?);
         let value = |bytes: &[u8], i: usize| {
-            f32::from_le_bytes([
-                bytes[4 * i],
-                bytes[4 * i + 1],
-                bytes[4 * i + 2],
-                bytes[4 * i + 3],
-            ])
+            f32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]])
         };
         let mut patch = vec![Bf16::default(); HIDDEN * PATCH_DIM];
         for hidden in 0..HIDDEN {
@@ -423,9 +379,7 @@ impl Encoder {
             }
         }
         let mut buffer = stream.alloc::<Bf16>(patch.len()).map_err(device_error)?;
-        stream
-            .upload(&patch, buffer.as_mut_slice())
-            .map_err(device_error)?;
+        stream.upload(&patch, buffer.as_mut_slice()).map_err(device_error)?;
         let patch = buffer.freeze(&stream).map_err(device_error)?;
         let weights = Weights {
             patch,
@@ -436,16 +390,8 @@ impl Encoder {
             merger: (take_bf16("mm.0.weight")?, take_f32("mm.0.bias")?),
             projector: (take_bf16("mm.2.weight")?, take_f32("mm.2.bias")?),
         };
-        self.resident.store(
-            bytes + HIDDEN * PATCH_DIM * size_of::<Bf16>(),
-            Ordering::Release,
-        );
-        Ok(Device {
-            stream,
-            lt,
-            blas,
-            weights,
-        })
+        self.resident.store(bytes + HIDDEN * PATCH_DIM * size_of::<Bf16>(), Ordering::Release);
+        Ok(Device { stream, lt, blas, weights })
     }
 }
 
@@ -505,22 +451,14 @@ fn validate(gguf: &Gguf<'_>, width: u32) -> Result<()> {
             ("ffn_up", hidden, ffn),
             ("ffn_down", ffn, hidden),
         ] {
-            require(
-                &format!("{p}{name}.weight"),
-                &[input, output],
-                GgmlType::Bf16,
-            )?;
+            require(&format!("{p}{name}.weight"), &[input, output], GgmlType::Bf16)?;
             require(&format!("{p}{name}.bias"), &[output], GgmlType::F32)?;
         }
     }
     require("v.patch_embd.weight", &[16, 16, 3, hidden], GgmlType::F32)?;
     require("v.patch_embd.weight.1", &[16, 16, 3, hidden], GgmlType::F32)?;
     require("v.patch_embd.bias", &[hidden], GgmlType::F32)?;
-    require(
-        "v.position_embd.weight",
-        &[hidden, POSITIONS as u64],
-        GgmlType::F32,
-    )?;
+    require("v.position_embd.weight", &[hidden, POSITIONS as u64], GgmlType::F32)?;
     require("v.post_ln.weight", &[hidden], GgmlType::F32)?;
     require("v.post_ln.bias", &[hidden], GgmlType::F32)?;
     require("mm.0.weight", &[merge, merge], GgmlType::Bf16)?;
@@ -558,20 +496,9 @@ fn project(
         c: Layout::new(out, rows, out),
         batch: None,
     };
-    let policy = VisionRank {
-        batch: rows,
-        m: out,
-        k: inner,
-    };
+    let policy = VisionRank { batch: rows, m: out, k: inner };
     let launched = lt
-        .matmul(
-            stream,
-            &shape,
-            weight.view(),
-            input,
-            output.reborrow(),
-            &policy,
-        )
+        .matmul(stream, &shape, weight.view(), input, output.reborrow(), &policy)
         .map_err(launch)?;
     if launched == Launch::Launched {
         return Ok(());
@@ -601,29 +528,20 @@ impl Device {
         mut observer: Option<Observer<'_>>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Embedding> {
-        let Device {
-            stream,
-            lt,
-            blas,
-            weights,
-        } = self;
+        let Device { stream, lt, blas, weights } = self;
         let stream = &*stream;
         let (grid_w, grid_h) = (image.width as usize / 16, image.height as usize / 16);
         let count = grid_w * grid_h;
         let merged = count / 4;
         let alloc = |len| stream.alloc(len).map_err(device_error);
         let alloc16 = |len| stream.alloc::<Bf16>(len).map_err(device_error);
-        let mut pixels = stream
-            .alloc::<u8>(image.pixels.len())
-            .map_err(device_error)?;
+        let mut pixels = stream.alloc::<u8>(image.pixels.len()).map_err(device_error)?;
         let mut hidden = alloc(count * HIDDEN)?;
         let mut work = alloc(count * FFN.max(3 * HIDDEN))?;
         let mut normalized = alloc16(count * FFN.max(PATCH_DIM))?;
         let mut qkv = alloc16(3 * count * HIDDEN)?;
         let mut attention = alloc16(count * HIDDEN)?;
-        stream
-            .upload(&image.pixels, pixels.as_mut_slice())
-            .map_err(device_error)?;
+        stream.upload(&image.pixels, pixels.as_mut_slice()).map_err(device_error)?;
         let (count32, grid_w32, grid_h32) = (count as u32, grid_w as u32, grid_h as u32);
         k::vision_patchify(
             stream,
@@ -667,14 +585,8 @@ impl Device {
         let size = (count * HIDDEN) as u32;
         for layer in 0..LAYERS {
             check()?;
-            let Block {
-                ln1,
-                ln2,
-                qkv: qkv_w,
-                out: out_w,
-                up: up_w,
-                down: down_w,
-            } = &weights.blocks[layer];
+            let Block { ln1, ln2, qkv: qkv_w, out: out_w, up: up_w, down: down_w } =
+                &weights.blocks[layer];
             k::vision_layer_norm(
                 stream,
                 hidden.as_slice(),
@@ -851,11 +763,7 @@ impl Device {
         let data = embedding.freeze(stream).map_err(device_error)?;
         check()?;
         observe("embedding", data.view())?;
-        Ok(Embedding {
-            data,
-            rows: merged as u32,
-            width: output_width as u32,
-        })
+        Ok(Embedding { data, rows: merged as u32, width: output_width as u32 })
     }
 }
 

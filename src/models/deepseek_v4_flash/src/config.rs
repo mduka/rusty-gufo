@@ -15,27 +15,22 @@ fn invalid(message: String) -> String {
 }
 
 fn required_u32(m: &Model, key: &str) -> Result<u32, String> {
-    m.get_u32(key)
-        .ok_or_else(|| invalid(format!("ds4: required metadata key is missing: {key}")))
+    m.get_u32(key).ok_or_else(|| invalid(format!("ds4: required metadata key is missing: {key}")))
 }
 
 fn required_f32(m: &Model, key: &str) -> Result<f32, String> {
-    m.get_f32(key)
-        .ok_or_else(|| invalid(format!("ds4: required metadata key is missing: {key}")))
+    m.get_f32(key).ok_or_else(|| invalid(format!("ds4: required metadata key is missing: {key}")))
 }
 
 fn required_bool(m: &Model, key: &str) -> Result<bool, String> {
-    m.get_bool(key)
-        .ok_or_else(|| invalid(format!("ds4: required metadata key is missing: {key}")))
+    m.get_bool(key).ok_or_else(|| invalid(format!("ds4: required metadata key is missing: {key}")))
 }
 
 fn expect_u32(name: &str, got: u32, expected: u32) -> Result<(), String> {
     if got == expected {
         return Ok(());
     }
-    Err(invalid(format!(
-        "ds4: expected {name}={expected} for {MODEL_SHAPE_NAME}, got {got}"
-    )))
+    Err(invalid(format!("ds4: expected {name}={expected} for {MODEL_SHAPE_NAME}, got {got}")))
 }
 
 /// `ds4_config_f32_matches`: within a relative 1e-6 of `expected`, so a
@@ -69,33 +64,21 @@ fn g9(value: f32) -> String {
         let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
         let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
         let exp: i32 = exp.parse().unwrap_or(0);
-        return format!(
-            "{mantissa}e{}{:02}",
-            if exp < 0 { '-' } else { '+' },
-            exp.abs()
-        );
+        return format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
     }
     let decimals = (8 - exponent).max(0) as usize;
     let s = format!("{value:.decimals$}");
-    if s.contains('.') {
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
-    } else {
-        s
-    }
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s }
 }
 
 /// `validate_compress_ratio_metadata`: every layer's ratio is the fixed
 /// layout's ([`expected_compress_ratio`]).
 fn validate_compress_ratios(m: &Model) -> Result<(), String> {
     let key = "deepseek4.attention.compress_ratios";
-    let array = m
-        .get_array(key)
-        .filter(|a| a.ty == VALUE_UINT32 || a.ty == VALUE_INT32)
-        .ok_or_else(|| {
-            invalid(format!(
-                "ds4: required int32/uint32 array metadata key is missing: {key}"
-            ))
-        })?;
+    let array =
+        m.get_array(key).filter(|a| a.ty == VALUE_UINT32 || a.ty == VALUE_INT32).ok_or_else(
+            || invalid(format!("ds4: required int32/uint32 array metadata key is missing: {key}")),
+        )?;
     if array.len < u64::from(N_LAYER) {
         return Err("deepseek4.attention.compress_ratios is shorter than the layer count".into());
     }
@@ -123,24 +106,16 @@ fn validate_compress_ratios(m: &Model) -> Result<(), String> {
 /// `validate_swiglu_clamp_metadata`.
 fn validate_swiglu_clamp(m: &Model) -> Result<(), String> {
     let key = "deepseek4.swiglu_clamp_exp";
-    let array = m
-        .get_array(key)
-        .filter(|a| a.ty == VALUE_FLOAT32 || a.ty == VALUE_FLOAT64)
-        .ok_or_else(|| {
-            invalid(format!(
-                "ds4: required float array metadata key is missing: {key}"
-            ))
-        })?;
+    let array =
+        m.get_array(key).filter(|a| a.ty == VALUE_FLOAT32 || a.ty == VALUE_FLOAT64).ok_or_else(
+            || invalid(format!("ds4: required float array metadata key is missing: {key}")),
+        )?;
     if array.len < u64::from(N_LAYER) {
         return Err("deepseek4.swiglu_clamp_exp is shorter than the layer count".into());
     }
     let mut c = m.array_cursor(array);
     for _ in 0..N_LAYER {
-        let got = if array.ty == VALUE_FLOAT32 {
-            c.f32()?
-        } else {
-            c.f64()? as f32
-        };
+        let got = if array.ty == VALUE_FLOAT32 { c.f32()? } else { c.f64()? as f32 };
         expect_f32("swiglu_clamp_exp", got, SWIGLU_CLAMP_EXP)?;
     }
     Ok(())
@@ -211,25 +186,16 @@ pub fn validate(m: &Model) -> Result<(), String> {
     validate_compress_ratios(m)?;
     validate_swiglu_clamp(m)?;
 
-    let rope_orig_ctx = m
-        .get_u64("deepseek4.rope.scaling.original_context_length")
-        .unwrap_or(ROPE_ORIG_CTX);
+    let rope_orig_ctx =
+        m.get_u64("deepseek4.rope.scaling.original_context_length").unwrap_or(ROPE_ORIG_CTX);
     if rope_orig_ctx != ROPE_ORIG_CTX {
         return Err(invalid(format!(
             "ds4: expected rope.scaling.original_context_length={ROPE_ORIG_CTX} for {MODEL_SHAPE_NAME}, got {rope_orig_ctx}"
         )));
     }
-    expect_f32(
-        "rope.freq_base",
-        required_f32(m, "deepseek4.rope.freq_base")?,
-        ROPE_FREQ_BASE,
-    )?;
+    expect_f32("rope.freq_base", required_f32(m, "deepseek4.rope.freq_base")?, ROPE_FREQ_BASE)?;
     for (key, name, default) in [
-        (
-            "deepseek4.rope.scaling.factor",
-            "rope.scaling.factor",
-            ROPE_SCALE_FACTOR,
-        ),
+        ("deepseek4.rope.scaling.factor", "rope.scaling.factor", ROPE_SCALE_FACTOR),
         (
             "deepseek4.rope.scaling.yarn_beta_fast",
             "rope.scaling.yarn_beta_fast",
@@ -287,22 +253,10 @@ mod tests {
             ("rope.scaling.factor", ROPE_SCALE_FACTOR, 16.0),
             ("rope.scaling.yarn_beta_fast", ROPE_YARN_BETA_FAST, 32.0),
             ("rope.scaling.yarn_beta_slow", ROPE_YARN_BETA_SLOW, 1.0),
-            (
-                "attention.compress_rope_freq_base",
-                COMPRESS_ROPE_FREQ_BASE,
-                160000.0,
-            ),
+            ("attention.compress_rope_freq_base", COMPRESS_ROPE_FREQ_BASE, 160000.0),
             ("expert_weights_scale", EXPERT_WEIGHT_SCALE, 1.5),
-            (
-                "attention.layer_norm_rms_epsilon",
-                RMS_EPS,
-                9.999999974752427e-07_f64 as f32,
-            ),
-            (
-                "hyper_connection.epsilon",
-                HC_EPS,
-                9.999999974752427e-07_f64 as f32,
-            ),
+            ("attention.layer_norm_rms_epsilon", RMS_EPS, 9.999999974752427e-07_f64 as f32),
+            ("hyper_connection.epsilon", HC_EPS, 9.999999974752427e-07_f64 as f32),
             ("swiglu_clamp_exp", SWIGLU_CLAMP_EXP, 10.0),
         ];
         for (key, expected, stored_by_0731) in constants {

@@ -23,38 +23,14 @@ struct Shape {
 }
 
 const SHAPES: [Shape; 5] = [
-    Shape {
-        name: "ratio-4 compressor",
-        inp: 4096,
-        out: 1024,
-    },
-    Shape {
-        name: "ratio-128 compressor",
-        inp: 4096,
-        out: 512,
-    },
-    Shape {
-        name: "indexer compressor (router shape)",
-        inp: 4096,
-        out: 256,
-    },
-    Shape {
-        name: "indexer query",
-        inp: 1024,
-        out: 8192,
-    },
-    Shape {
-        name: "indexer weights",
-        inp: 4096,
-        out: 64,
-    },
+    Shape { name: "ratio-4 compressor", inp: 4096, out: 1024 },
+    Shape { name: "ratio-128 compressor", inp: 4096, out: 512 },
+    Shape { name: "indexer compressor (router shape)", inp: 4096, out: 256 },
+    Shape { name: "indexer query", inp: 1024, out: 8192 },
+    Shape { name: "indexer weights", inp: 4096, out: 64 },
 ];
 
-const HC_MIX: Shape = Shape {
-    name: "HC mix",
-    inp: 16384,
-    out: 24,
-};
+const HC_MIX: Shape = Shape { name: "HC mix", inp: 16384, out: 24 };
 
 /// The packed and the padded copy of two weights of one shape.
 struct Weights {
@@ -77,12 +53,7 @@ fn half(value: i32) -> [u8; 2] {
 fn floats(b: &Backend, t: &impl Input, count: usize) -> Vec<u32> {
     let mut bytes = vec![0u8; count * 4];
     b.read(t, 0, &mut bytes).unwrap();
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| u32::from_le_bytes(c))
-        .collect()
+    bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
 }
 
 fn tensor(b: &Backend, values: &[f32]) -> DeviceTensor {
@@ -93,9 +64,8 @@ fn tensor(b: &Backend, values: &[f32]) -> DeviceTensor {
 }
 
 fn input(b: &Backend, count: usize, seed: usize) -> DeviceTensor {
-    let values: Vec<f32> = (0..count)
-        .map(|i| (((i * 37 + seed * 101) % 509) as f32 - 254.0) / 128.0)
-        .collect();
+    let values: Vec<f32> =
+        (0..count).map(|i| (((i * 37 + seed * 101) % 509) as f32 - 254.0) / 128.0).collect();
     tensor(b, &values)
 }
 
@@ -113,11 +83,7 @@ fn same(
     let mut out_padded = b.alloc(outputs as u64 * 4).unwrap();
     let ran_packed = route(&mut out_packed, w.packed);
     let ran_padded = route(&mut out_padded, w.padded);
-    assert_eq!(
-        ran_packed, ran_padded,
-        "{what} {} n={n}: same route",
-        s.name
-    );
+    assert_eq!(ran_packed, ran_padded, "{what} {} n={n}: same route", s.name);
     if ran_packed {
         assert!(
             floats(b, &out_packed, outputs) == floats(b, &out_padded, outputs),
@@ -193,8 +159,7 @@ fn padded_rows_give_the_packed_bits() {
                     n,
                     outputs,
                     |out, w| {
-                        b.matmul_f16(out, w[0], s.inp.into(), s.out.into(), &x, n.into())
-                            .unwrap();
+                        b.matmul_f16(out, w[0], s.inp.into(), s.out.into(), &x, n.into()).unwrap();
                         true
                     },
                     w,
@@ -284,8 +249,7 @@ fn padded_rows_give_the_packed_bits() {
         for n in [64u32, 96, 128] {
             let x = input(&b, n as usize * s.inp as usize, 3);
             let mut x_h = b.alloc(u64::from(n) * u64::from(s.inp) * 2).unwrap();
-            b.convert_f32_to_f16(&mut x_h, &x, u64::from(n) * u64::from(s.inp))
-                .unwrap();
+            b.convert_f32_to_f16(&mut x_h, &x, u64::from(n) * u64::from(s.inp)).unwrap();
             same(
                 &b,
                 "half input",
@@ -313,8 +277,7 @@ fn padded_rows_give_the_packed_bits() {
         1,
         s.out as usize,
         |out, w| {
-            b.hc_mix_decode(out, &residual, w[0], 4096, 4, s.out, 1e-6)
-                .unwrap();
+            b.hc_mix_decode(out, &residual, w[0], 4096, 4, s.out, 1e-6).unwrap();
             true
         },
         w,
@@ -325,34 +288,17 @@ fn padded_rows_give_the_packed_bits() {
     let x = input(&b, s.inp as usize, 1);
     let mut out = b.alloc(u64::from(s.out) * 8).unwrap();
     assert!(
-        b.matmul_f16(
-            &mut out,
-            w.padded[0],
-            u64::from(s.inp / 2),
-            u64::from(s.out * 2),
-            &x,
-            1
-        )
-        .is_err(),
+        b.matmul_f16(&mut out, w.padded[0], u64::from(s.inp / 2), u64::from(s.out * 2), &x, 1)
+            .is_err(),
         "a padded weight read with another shape is refused"
     );
     assert!(
-        b.matmul_f32(
-            &mut out,
-            w.padded[0],
-            u64::from(s.inp / 2),
-            u64::from(s.out / 2),
-            &x,
-            1
-        )
-        .is_err(),
+        b.matmul_f32(&mut out, w.padded[0], u64::from(s.inp / 2), u64::from(s.out / 2), &x, 1)
+            .is_err(),
         "a packed read of a padded weight is refused"
     );
 }
 
 fn len_of(layout: &[(Shape, [u64; 4])]) -> u64 {
-    layout
-        .iter()
-        .map(|(s, _)| 4 * u64::from(s.inp) * u64::from(s.out) * 2)
-        .sum()
+    layout.iter().map(|(s, _)| 4 * u64::from(s.inp) * u64::from(s.out) * 2).sum()
 }

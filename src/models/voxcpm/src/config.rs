@@ -167,8 +167,7 @@ impl<'a> Fields<'a> {
     }
 
     fn get(&self, key: &str) -> ConfigResult<&'a Value> {
-        self.find(key)
-            .ok_or_else(|| format!("{} lacks \"{key}\"", self.place))
+        self.find(key).ok_or_else(|| format!("{} lacks \"{key}\"", self.place))
     }
 
     fn size(&self, key: &str) -> ConfigResult<usize> {
@@ -179,11 +178,7 @@ impl<'a> Fields<'a> {
     }
 
     fn size_or(&self, key: &str, fallback: usize) -> ConfigResult<usize> {
-        if self.find(key).is_none() {
-            Ok(fallback)
-        } else {
-            self.size(key)
-        }
+        if self.find(key).is_none() { Ok(fallback) } else { self.size(key) }
     }
 
     fn number(&self, key: &str) -> ConfigResult<f64> {
@@ -195,11 +190,7 @@ impl<'a> Fields<'a> {
     }
 
     fn number_or(&self, key: &str, fallback: f64) -> ConfigResult<f64> {
-        if self.find(key).is_none() {
-            Ok(fallback)
-        } else {
-            self.number(key)
-        }
+        if self.find(key).is_none() { Ok(fallback) } else { self.number(key) }
     }
 
     fn string_or(&self, key: &str, fallback: &str) -> ConfigResult<String> {
@@ -357,11 +348,9 @@ fn parse(text: &[u8]) -> ConfigResult<Config> {
             || fields.string_or("cond_type", "scale_bias")? != "scale_bias"
             || fields.bool_or("cond_out_layer", false)?
         {
-            return Err(
-                "config.json: only the depthwise AudioVAE V2 with scale_bias \
+            return Err("config.json: only the depthwise AudioVAE V2 with scale_bias \
                         rate conditioning and no noise blocks is supported"
-                    .into(),
-            );
+                .into());
         }
     }
 
@@ -395,12 +384,7 @@ pub fn load_config(model_root: &Path) -> Result<Config, String> {
 
 /// Whether this build's kernels support the configuration.
 pub fn is_supported(config: &Config) -> Result<(), String> {
-    for stack in [
-        &config.lm,
-        &config.residual_lm,
-        &config.encoder,
-        &config.dit,
-    ] {
+    for stack in [&config.lm, &config.residual_lm, &config.encoder, &config.dit] {
         if stack.head_dim != 128 {
             return Err("the attention kernels need a head size of 128".into());
         }
@@ -419,13 +403,7 @@ pub fn is_supported(config: &Config) -> Result<(), String> {
     if config.feat_dim != config.vae.latent_dim {
         return Err("feat_dim differs from the AudioVAE latent size".into());
     }
-    if config
-        .vae
-        .decoder_dim
-        .checked_shr(config.vae.decoder_rates.len() as u32)
-        .unwrap_or(0)
-        == 0
-    {
+    if config.vae.decoder_dim.checked_shr(config.vae.decoder_rates.len() as u32).unwrap_or(0) == 0 {
         return Err("the AudioVAE decoder halves its channels below one".into());
     }
     if config.dtype != "bfloat16" {

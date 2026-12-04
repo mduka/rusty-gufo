@@ -271,24 +271,17 @@ impl Default for FakeRunner {
 
 impl FakeRunner {
     pub fn with_hooks(hooks: impl Hooks + 'static) -> Self {
-        Self {
-            hooks: Box::new(hooks),
-            ..Self::default()
-        }
+        Self { hooks: Box::new(hooks), ..Self::default() }
     }
 
     /// The adapter the pool's resources hold, once created.
     pub fn adapter(&self) -> Arc<FakeAdapter> {
-        lock(&self.adapter)
-            .clone()
-            .expect("the pool created the fake adapter")
+        lock(&self.adapter).clone().expect("the pool created the fake adapter")
     }
 
     /// The ledger the pool's resources charge, once created.
     pub fn ledger(&self) -> ResourceLedger {
-        lock(&self.ledger)
-            .clone()
-            .expect("the pool created the cache resources")
+        lock(&self.ledger).clone().expect("the pool created the cache resources")
     }
 
     pub fn has_adapter(&self) -> bool {
@@ -315,10 +308,7 @@ impl FakeRunner {
         let tokens = &prompt[offset..offset + count];
         self.adapter().append(state, tokens, tokens)?;
         lock(&self.pass_ends).push(offset + count);
-        Ok(TextPrefillStep {
-            consumed_tokens: count,
-            decode_ready: offset + count == prompt.len(),
-        })
+        Ok(TextPrefillStep { consumed_tokens: count, decode_ready: offset + count == prompt.len() })
     }
 
     /// Advances the in-pass step to its next boundary, or to its end
@@ -354,10 +344,7 @@ impl FakeRunner {
 
     /// The target rows of `state`.
     pub fn position(&self, state: &FakeSlot) -> usize {
-        self.adapter()
-            .positions(state)
-            .first()
-            .map_or(0, |p| p.valid_rows as usize)
+        self.adapter().positions(state).first().map_or(0, |p| p.valid_rows as usize)
     }
 }
 
@@ -449,10 +436,7 @@ impl TextModelRunner for FakeRunner {
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep> {
-        if let Some(step) = self
-            .hooks
-            .prefill(self, state, prompt, offset, max_input_tokens)
-        {
+        if let Some(step) = self.hooks.prefill(self, state, prompt, offset, max_input_tokens) {
             return step;
         }
         self.default_prefill(state, prompt, offset, max_input_tokens)
@@ -466,17 +450,12 @@ impl TextModelRunner for FakeRunner {
         budget: usize,
         boundary: usize,
     ) -> Result<Option<usize>> {
-        if let Some(bytes) = self
-            .hooks
-            .prefill_checkpoint_bytes(prompt, offset, budget, boundary)
-        {
+        if let Some(bytes) = self.hooks.prefill_checkpoint_bytes(prompt, offset, budget, boundary) {
             return bytes;
         }
         let end = offset + budget.min(prompt.len() - offset);
-        Ok(
-            (boundary > offset && boundary < end && end - boundary <= self.max_in_pass_tail)
-                .then_some(1),
-        )
+        Ok((boundary > offset && boundary < end && end - boundary <= self.max_in_pass_tail)
+            .then_some(1))
     }
 
     fn begin_prefill(
@@ -592,8 +571,7 @@ impl TextModelRunner for FakeRunner {
                 ..FakeCacheOptions::default()
             },
         )?;
-        self.hooks
-            .resources(self, &mut resources, ledger, ram_bytes)?;
+        self.hooks.resources(self, &mut resources, ledger, ram_bytes)?;
         Ok(resources)
     }
 
@@ -607,9 +585,7 @@ impl TextModelRunner for FakeRunner {
     }
 
     fn can_continue(&self, state: &FakeSlot, prompt_tokens: usize) -> bool {
-        self.hooks
-            .can_continue(state, prompt_tokens)
-            .unwrap_or(true)
+        self.hooks.can_continue(state, prompt_tokens).unwrap_or(true)
     }
 }
 

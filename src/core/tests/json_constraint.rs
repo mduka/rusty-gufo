@@ -47,10 +47,7 @@ fn prefix_allowed(grammar: &JsonConstraint, text: impl AsRef<[u8]>) -> bool {
 fn vocabulary(pieces: &[&[u8]], stop: usize) -> Arc<ConstraintVocabulary> {
     Arc::new(
         ConstraintVocabulary::new(pieces.len() as u32, |i| {
-            Ok(Piece {
-                text: pieces[i as usize].to_vec(),
-                stop: i as usize == stop,
-            })
+            Ok(Piece { text: pieces[i as usize].to_vec(), stop: i as usize == stop })
         })
         .unwrap(),
     )
@@ -100,18 +97,11 @@ fn json_language() {
         b"{\"x\":\"\xc0\x80\"}",
         b"{\"x\":\"\xed\xa0\x80\"}",
     ] {
-        assert!(
-            !accepts(&grammar, invalid),
-            "{}",
-            String::from_utf8_lossy(invalid)
-        );
+        assert!(!accepts(&grammar, invalid), "{}", String::from_utf8_lossy(invalid));
     }
     assert!(accepts(&grammar, "\n".repeat(32) + "{}"));
     assert!(!accepts(&grammar, "\n".repeat(33) + "{}"));
-    assert!(accepts(
-        &grammar,
-        format!("{{\"text\":\"{}\"}}", " ".repeat(100))
-    ));
+    assert!(accepts(&grammar, format!("{{\"text\":\"{}\"}}", " ".repeat(100))));
 }
 
 #[test]
@@ -127,10 +117,7 @@ fn schema_language() {
   }"#,
     );
     let grammar = JsonConstraint::compile(&schema, true).unwrap();
-    assert!(Arc::ptr_eq(
-        &grammar,
-        &JsonConstraint::compile(&schema, true).unwrap()
-    ));
+    assert!(Arc::ptr_eq(&grammar, &JsonConstraint::compile(&schema, true).unwrap()));
     for valid in [
         r#"{"name":"red","values":[1],"optional":null}"#,
         r#"{"name":"blue","values":[-1,2],"optional":true}"#,
@@ -192,15 +179,11 @@ fn type_unions() {
           "required":["query","args"],"additionalProperties":false}"#,
     );
     let response = JsonConstraint::compile(&schema, true).unwrap();
-    assert!(accepts(
-        &response,
-        r#"{"query":"SELECT ?","args":["a",1,2.5,true,false,null]}"#
-    ));
+    assert!(accepts(&response, r#"{"query":"SELECT ?","args":["a",1,2.5,true,false,null]}"#));
     for strict in [false, true] {
         for format in [ToolFormat::Json, ToolFormat::Qwen, ToolFormat::DeepSeek] {
-            let grammar = JsonConstraint::tool_parameters(&schema, strict, format)
-                .unwrap()
-                .unwrap();
+            let grammar =
+                JsonConstraint::tool_parameters(&schema, strict, format).unwrap().unwrap();
             let arguments = |value: &str| match format {
                 ToolFormat::Json => format!(r#"{{"query":"SELECT ?","args":{value}}}"#),
                 ToolFormat::Qwen => format!(
@@ -215,10 +198,7 @@ fn type_unions() {
                 assert!(accepts(&grammar, arguments(valid)), "{format:?} {valid}");
             }
             for invalid in ["[{}]", "[[]]", "1", r#""text""#, "[1,]"] {
-                assert!(
-                    !accepts(&grammar, arguments(invalid)),
-                    "{format:?} {invalid}"
-                );
+                assert!(!accepts(&grammar, arguments(invalid)), "{format:?} {invalid}");
             }
             assert!(!accepts(&grammar, "{}"));
         }
@@ -269,10 +249,7 @@ fn type_unions() {
             true,
         )
         .unwrap_err();
-        assert!(
-            matches!(error, SchemaError::Invalid(_)),
-            "{invalid}: {error:?}"
-        );
+        assert!(matches!(error, SchemaError::Invalid(_)), "{invalid}: {error:?}");
     }
 }
 
@@ -306,19 +283,13 @@ fn rejected_schemas() {
         true,
     )
     .unwrap_err();
-    assert_eq!(
-        empty,
-        SchemaError::Empty("JSON Schema: schema has no finite value".into())
-    );
+    assert_eq!(empty, SchemaError::Empty("JSON Schema: schema has no finite value".into()));
     let unsupported = JsonConstraint::compile(
         &parse(r#"{"type":"object","properties":{},"additionalProperties":false,"oneOf":[]}"#),
         true,
     )
     .unwrap_err();
-    assert_eq!(
-        unsupported,
-        SchemaError::Invalid("JSON Schema: unsupported keyword: oneOf".into())
-    );
+    assert_eq!(unsupported, SchemaError::Invalid("JSON Schema: unsupported keyword: oneOf".into()));
 }
 
 /// Annotations describe a schema without constraining values, so even strict
@@ -369,20 +340,14 @@ fn schema_annotations() {
         ] {
             assert_eq!(accepts(&actual, text), accepts(&expected, text), "{text}");
         }
-        assert!(accepts(
-            &actual,
-            r#"{"greeting":"hi","sentiment":"neutral","score":null}"#
-        ));
+        assert!(accepts(&actual, r#"{"greeting":"hi","sentiment":"neutral","score":null}"#));
     }
     for invalid in [
         r#"{"$schema":1,"type":"object","properties":{},"additionalProperties":false}"#,
         r#"{"$comment":[],"type":"object","properties":{},"additionalProperties":false}"#,
     ] {
         let error = JsonConstraint::compile(&parse(invalid), true).unwrap_err();
-        assert!(
-            matches!(error, SchemaError::Invalid(_)),
-            "{invalid}: {error:?}"
-        );
+        assert!(matches!(error, SchemaError::Invalid(_)), "{invalid}: {error:?}");
     }
 }
 
@@ -405,10 +370,7 @@ fn schema_intersections() {
   }"##,
         true,
     );
-    assert!(accepts(
-        &grammar,
-        r#"{"tag":"ab","n":7,"record":{"a":1,"b":true},"list":[1, 2]}"#
-    ));
+    assert!(accepts(&grammar, r#"{"tag":"ab","n":7,"record":{"a":1,"b":true},"list":[1, 2]}"#));
     for text in [
         r#"{"tag":"ac","n":7,"record":{"a":1,"b":true},"list":[1,2]}"#,
         r#"{"tag":"ab","n":8,"record":{"a":1,"b":true},"list":[1,2]}"#,
@@ -522,10 +484,7 @@ fn open_response_objects() {
     assert!(JsonConstraint::compile(&person, true).is_err());
     assert!(JsonConstraint::compile(&person, false).is_err());
     assert!(accepts(&implicit, r#"{"name":"Nostradamus","born":1503}"#));
-    for invalid in [
-        r#"{"name":"a","born":1,"occupation":"seer"}"#,
-        r#"{"name":"a"}"#,
-    ] {
+    for invalid in [r#"{"name":"a","born":1,"occupation":"seer"}"#, r#"{"name":"a"}"#] {
         assert!(!accepts(&implicit, invalid), "{invalid}");
     }
 
@@ -584,12 +543,7 @@ fn open_response_objects() {
         r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"boolean"}},
           "required":["a"],"additionalProperties":false}"#,
     );
-    for text in [
-        r#"{"a":1}"#,
-        r#"{"a":1,"b":false}"#,
-        r#"{"a":1,"c":0}"#,
-        r#"{"b":true}"#,
-    ] {
+    for text in [r#"{"a":1}"#, r#"{"a":1,"b":false}"#, r#"{"a":1,"c":0}"#, r#"{"b":true}"#] {
         assert_eq!(
             accepts(&JsonConstraint::compile(&closed, false).unwrap(), text),
             accepts(&response(&closed, false).unwrap(), text),
@@ -600,14 +554,8 @@ fn open_response_objects() {
     // Only undeclared keys open up: strict requirements, untyped leaves,
     // unsupported keywords and a non-object root remain errors.
     for (input, strict) in [
-        (
-            r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#,
-            true,
-        ),
-        (
-            r#"{"type":"object","properties":{"a":{}},"required":["a"]}"#,
-            false,
-        ),
+        (r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#, true),
+        (r#"{"type":"object","properties":{"a":{}},"required":["a"]}"#, false),
         (
             r#"{"type":"object","properties":{},"patternProperties":{"x":{"type":"integer"}}}"#,
             false,
@@ -635,13 +583,7 @@ fn primitive_constraints() {
     for value in [r#""@abc""#, r#""@abc""#, r#""@x_42""#] {
         assert!(accepts(&pattern, x(value)), "{value}");
     }
-    for value in [
-        r#""abc""#,
-        r#""@""#,
-        r#""@abcde!""#,
-        r#""@abcdef""#,
-        r#""@a-b""#,
-    ] {
+    for value in [r#""abc""#, r#""@""#, r#""@abcde!""#, r#""@abcdef""#, r#""@a-b""#] {
         assert!(!accepts(&pattern, x(value)), "{value}");
     }
     let unicode = property(r#"{"type":"string","pattern":"^é😀$","minLength":2,"maxLength":2}"#);
@@ -654,11 +596,7 @@ fn primitive_constraints() {
         "{\"x\":\"é\\uD83D\\uDE0".as_bytes(),
         b"{\"x\":\"\xc3\xa9\xf0\x9f",
     ] {
-        assert!(
-            prefix_allowed(&unicode, prefix),
-            "{}",
-            String::from_utf8_lossy(prefix)
-        );
+        assert!(prefix_allowed(&unicode, prefix), "{}", String::from_utf8_lossy(prefix));
     }
     for prefix in [
         &br#"{"x":"\uD800"#[..],
@@ -666,11 +604,7 @@ fn primitive_constraints() {
         "{\"x\":\"é\\uD83D\\uDF".as_bytes(),
         b"{\"x\":\"\xc3\xa9\xf0\x90",
     ] {
-        assert!(
-            !prefix_allowed(&unicode, prefix),
-            "{}",
-            String::from_utf8_lossy(prefix)
-        );
+        assert!(!prefix_allowed(&unicode, prefix), "{}", String::from_utf8_lossy(prefix));
     }
     assert!(!prefix_allowed(&pattern, r#"{"x":"@\uD800"#));
     let unanchored = property(r#"{"type":"string","pattern":"cat"}"#);
@@ -701,21 +635,11 @@ fn primitive_constraints() {
     assert!(accepts(&spaces, r#"{"x":"a b"}"#));
     assert!(accepts(&spaces, r#"{"x":"a b"}"#));
     let lengths = property(r#"{"type":"string","minLength":2,"maxLength":2}"#);
-    for text in [
-        r#"{"x":"ab"}"#,
-        r#"{"x":"é😀"}"#,
-        r#"{"x":"é😀"}"#,
-        r#"{"x":"\\\""}"#,
-    ] {
+    for text in [r#"{"x":"ab"}"#, r#"{"x":"é😀"}"#, r#"{"x":"é😀"}"#, r#"{"x":"\\\""}"#] {
         assert!(accepts(&lengths, text), "{text}");
     }
-    for text in [
-        r#"{"x":""}"#,
-        r#"{"x":"a"}"#,
-        r#"{"x":"abc"}"#,
-        r#"{"x":"😀"}"#,
-        r#"{"x":"é😀"}"#,
-    ] {
+    for text in [r#"{"x":""}"#, r#"{"x":"a"}"#, r#"{"x":"abc"}"#, r#"{"x":"😀"}"#, r#"{"x":"é😀"}"#]
+    {
         assert!(!accepts(&lengths, text), "{text}");
     }
     for text in [
@@ -725,11 +649,7 @@ fn primitive_constraints() {
         b"{\"x\":\"\xed\xa0\x80a\"}",
         b"{\"x\":\"\xf4\x90\x80\x80a\"}",
     ] {
-        assert!(
-            !accepts(&lengths, text),
-            "{}",
-            String::from_utf8_lossy(text)
-        );
+        assert!(!accepts(&lengths, text), "{}", String::from_utf8_lossy(text));
     }
     assert!(accepts(&lengths, r#"{"x":"𐏿a"}"#));
     let bounded_alternatives =
@@ -787,11 +707,7 @@ fn primitive_constraints() {
     }
     for (format, valid, invalid) in [
         ("date", "2024-02-29", "2023-02-29"),
-        (
-            "date-time",
-            "2026-09-26T23:30:00+02:00",
-            "2026-09-31T23:30:00Z",
-        ),
+        ("date-time", "2026-09-26T23:30:00+02:00", "2026-09-31T23:30:00Z"),
         ("time", "23:59:01.25Z", "24:00:00Z"),
         ("uuid", "12345678-1234-1234-1234-123456789abc", "1234"),
         ("ipv4", "192.168.1.89", "256.168.1.89"),
@@ -824,10 +740,7 @@ fn integer_bounds_and_recursion() {
     }
     let exclusive = scalar(r#""exclusiveMinimum":-2,"exclusiveMaximum":3"#);
     for number in -4..=4 {
-        assert_eq!(
-            accepts(&exclusive, x(&number.to_string())),
-            -2 < number && number < 3
-        );
+        assert_eq!(accepts(&exclusive, x(&number.to_string())), -2 < number && number < 3);
     }
     let fractional = scalar(r#""minimum":-1.2,"maximum":2.8"#);
     assert!(accepts(&fractional, "{\"x\":-1}"));
@@ -856,14 +769,8 @@ fn integer_bounds_and_recursion() {
   }"##,
         true,
     );
-    assert!(accepts(
-        &tree,
-        r#"{"value":1,"children":[{"value":5,"children":[]}]}"#
-    ));
-    assert!(!accepts(
-        &tree,
-        r#"{"value":1,"children":[{"value":6,"children":[]}]}"#
-    ));
+    assert!(accepts(&tree, r#"{"value":1,"children":[{"value":5,"children":[]}]}"#));
+    assert!(!accepts(&tree, r#"{"value":1,"children":[{"value":6,"children":[]}]}"#));
     let list = compile(
         r##"{
     "type":"object","properties":{"head":{"$ref":"#/$defs/node"}},
@@ -948,10 +855,7 @@ fn string_mask_cache() {
       "required":["x"],"additionalProperties":false}"#,
         );
         if pattern {
-            schema
-                .member_mut("properties")
-                .member_mut("x")
-                .set("pattern", "^[a-z]+$");
+            schema.member_mut("properties").member_mut("x").set("pattern", "^[a-z]+$");
         }
         let constraint = TokenConstraint::new(
             JsonConstraint::compile(&schema, true).unwrap(),
@@ -959,9 +863,7 @@ fn string_mask_cache() {
         );
         let grammar = constraint.grammar().clone();
         let at = |count: usize| -> State {
-            let mut state = vocabulary
-                .accept(&grammar, &grammar.start().unwrap(), 0)
-                .unwrap();
+            let mut state = vocabulary.accept(&grammar, &grammar.start().unwrap(), 0).unwrap();
             for _ in 0..count {
                 state = vocabulary.accept(&grammar, &state, 1).unwrap();
             }
@@ -975,10 +877,7 @@ fn string_mask_cache() {
         ));
         let near = at(47);
         let mask = constraint.allowed(&near).unwrap();
-        assert!(
-            mask[1] && !mask[2] && mask[3] && mask[4],
-            "pattern {pattern}"
-        );
+        assert!(mask[1] && !mask[2] && mask[3] && mask[4], "pattern {pattern}");
         assert_eq!(mask[5], !pattern);
         assert!(!mask[9]);
         let last = vocabulary.accept(&grammar, &near, 4).unwrap();
@@ -1003,9 +902,7 @@ fn string_mask_cache() {
             vocabulary.clone(),
         );
         let grammar = constraint.grammar().clone();
-        let mut state = vocabulary
-            .accept(&grammar, &grammar.start().unwrap(), 0)
-            .unwrap();
+        let mut state = vocabulary.accept(&grammar, &grammar.start().unwrap(), 0).unwrap();
         let empty = constraint.allowed(&state).unwrap();
         for _ in 0..16 {
             state = vocabulary.accept(&grammar, &state, 1).unwrap();
@@ -1050,15 +947,9 @@ fn unsupported_patterns() {
       "type":"object","properties":{"x":{"type":"string"}},
       "required":["x"],"additionalProperties":false}"#,
         );
-        schema
-            .member_mut("properties")
-            .member_mut("x")
-            .set("pattern", pattern);
+        schema.member_mut("properties").member_mut("x").set("pattern", pattern);
         assert!(
-            matches!(
-                JsonConstraint::compile(&schema, true),
-                Err(SchemaError::Invalid(_))
-            ),
+            matches!(JsonConstraint::compile(&schema, true), Err(SchemaError::Invalid(_))),
             "{pattern}"
         );
     }
@@ -1092,14 +983,7 @@ fn native_request_mask_reuse() {
     .unwrap();
     let vocabulary = Arc::new(
         ConstraintVocabulary::new(129, |id| {
-            Ok(Piece {
-                text: if id == 128 {
-                    Vec::new()
-                } else {
-                    vec![id as u8]
-                },
-                stop: id == 128,
-            })
+            Ok(Piece { text: if id == 128 { Vec::new() } else { vec![id as u8] }, stop: id == 128 })
         })
         .unwrap(),
     );
@@ -1123,47 +1007,25 @@ fn reasoning_and_tool_constraints() {
     let _serial = serial();
     let plain = JsonConstraint::object().unwrap();
     let grammar = JsonConstraint::with_reasoning(plain.clone());
-    assert!(Arc::ptr_eq(
-        &grammar,
-        &JsonConstraint::with_reasoning(plain.clone())
-    ));
-    assert!(accepts(
-        &grammar,
-        "Think freely <tool_call> and <think>.</think>{\"x\":1}"
-    ));
+    assert!(Arc::ptr_eq(&grammar, &JsonConstraint::with_reasoning(plain.clone())));
+    assert!(accepts(&grammar, "Think freely <tool_call> and <think>.</think>{\"x\":1}"));
     assert!(accepts(&grammar, "</think>{\"x\":\"</think>\"}"));
     assert!(!accepts(&grammar, "thinking only"));
     assert!(!accepts(&grammar, "</think>not JSON"));
     let binding = TokenConstraint::new(
         grammar.clone(),
-        vocabulary(
-            &[
-                b"thinking",
-                b"</thi",
-                b"nk>{\"x\":",
-                b"true}",
-                b"nk>INVALID",
-                b"",
-            ],
-            5,
-        ),
+        vocabulary(&[b"thinking", b"</thi", b"nk>{\"x\":", b"true}", b"nk>INVALID", b""], 5),
     );
     let mask = binding.allowed(&grammar.start().unwrap()).unwrap();
     assert!(!mask[5]);
     let mut state = grammar.start().unwrap();
     for token in [0, 1] {
-        state = binding
-            .vocabulary()
-            .accept(&grammar, &state, token)
-            .unwrap();
+        state = binding.vocabulary().accept(&grammar, &state, token).unwrap();
     }
     let mask = binding.allowed(&state).unwrap();
     assert!(mask[2] && !mask[4] && !mask[5]);
     for token in [2, 3] {
-        state = binding
-            .vocabulary()
-            .accept(&grammar, &state, token)
-            .unwrap();
+        state = binding.vocabulary().accept(&grammar, &state, token).unwrap();
     }
     assert!(binding.allowed(&state).unwrap()[5]);
     let tool = compile(
@@ -1186,22 +1048,13 @@ fn reasoning_and_tool_constraints() {
     .unwrap()
     .unwrap();
     assert!(accepts(&mixed, "{\"final\":true}"));
-    assert!(accepts(
-        &mixed,
-        r#"<tool_call>{"name":"score","arguments":{"value":3}}</tool_call>"#
-    ));
-    assert!(!accepts(
-        &mixed,
-        r#"<tool_call>{"name":"score","arguments":{"value":6}}</tool_call>"#
-    ));
+    assert!(accepts(&mixed, r#"<tool_call>{"name":"score","arguments":{"value":3}}</tool_call>"#));
+    assert!(!accepts(&mixed, r#"<tool_call>{"name":"score","arguments":{"value":6}}</tool_call>"#));
     assert!(!accepts(
         &mixed,
         r#"<tool_call>{"name":"unknown","arguments":{"value":3}}</tool_call>"#
     ));
-    assert!(accepts(
-        &mixed,
-        r#"<tool_call>{"name":"rating","arguments":{"value":4}}</tool_call>"#
-    ));
+    assert!(accepts(&mixed, r#"<tool_call>{"name":"rating","arguments":{"value":4}}</tool_call>"#));
     assert!(!accepts(
         &mixed,
         r#"<tool_call>{"name":"rating","arguments":{"value":0}}</tool_call>"#
@@ -1240,10 +1093,7 @@ fn reasoning_and_tool_constraints() {
         &automatic,
         r#"First: <tool_call>{"name":"score","arguments":{"value":6}}</tool_call>"#
     ));
-    assert!(!accepts(
-        &automatic,
-        r#"<tool_call>{"name":"other","arguments":{}}</tool_call>"#
-    ));
+    assert!(!accepts(&automatic, r#"<tool_call>{"name":"other","arguments":{}}</tool_call>"#));
     let single = JsonConstraint::with_tools(
         None,
         vec![("score".into(), tool.clone())],
@@ -1291,10 +1141,7 @@ fn reasoning_and_tool_constraints() {
                 .unwrap()
                 .unwrap(),
             );
-            assert!(accepts(
-                &native_grammar,
-                format!("Read the file.\n\n{native}")
-            ));
+            assert!(accepts(&native_grammar, format!("Read the file.\n\n{native}")));
             assert!(accepts(
                 &native_grammar,
                 format!("A literal <tool_call> is data.</think>{native}")
@@ -1303,15 +1150,9 @@ fn reasoning_and_tool_constraints() {
                 &native_grammar,
                 format!("Example:\n```xml\n{native}\n```\nNow call it.</think>{native}")
             ));
-            assert!(accepts(
-                &native_grammar,
-                format!("Example: ``{native}``.</think>{native}")
-            ));
+            assert!(accepts(&native_grammar, format!("Example: ``{native}``.</think>{native}")));
             let invalid = native.replacen("42", "43", 1);
-            assert!(!accepts(
-                &native_grammar,
-                format!("Read the file.\n\n{invalid}")
-            ));
+            assert!(!accepts(&native_grammar, format!("Read the file.\n\n{invalid}")));
             // The fast reasoning mask agrees with scalar grammar evaluation,
             // including partial and overlapping markers, quoted headers, and
             // tokens that cross from reasoning into invalid tool output.
@@ -1344,10 +1185,7 @@ fn reasoning_and_tool_constraints() {
                 .collect();
             let vocabulary = ConstraintVocabulary::new(pieces.len() as u32, |id| {
                 let (text, stop) = &pieces[id as usize];
-                Ok(Piece {
-                    text: text.as_bytes().to_vec(),
-                    stop: *stop,
-                })
+                Ok(Piece { text: text.as_bytes().to_vec(), stop: *stop })
             })
             .unwrap();
             let (open_quote, after_call) =
@@ -1399,15 +1237,9 @@ fn reasoning_and_tool_constraints() {
         }
     }
     assert!(
-        JsonConstraint::with_tools(
-            Some(plain.clone()),
-            Vec::new(),
-            true,
-            false,
-            ToolFormat::Json
-        )
-        .unwrap()
-        .is_some_and(|same| Arc::ptr_eq(&same, &plain)),
+        JsonConstraint::with_tools(Some(plain.clone()), Vec::new(), true, false, ToolFormat::Json)
+            .unwrap()
+            .is_some_and(|same| Arc::ptr_eq(&same, &plain)),
         "no tools leave the answer grammar"
     );
     let tool_vocabulary = vocabulary(
@@ -1432,10 +1264,7 @@ fn reasoning_and_tool_constraints() {
     let abandoned = state.clone();
     state = tool_vocabulary.accept(&automatic, &state, 3).unwrap();
     assert!(tool_vocabulary.allowed(&automatic, &state).unwrap()[5]);
-    assert_eq!(
-        tool_vocabulary.allowed(&automatic, &abandoned).unwrap(),
-        allowed
-    );
+    assert_eq!(tool_vocabulary.allowed(&automatic, &abandoned).unwrap(), allowed);
 
     let ready = Barrier::new(8);
     let concurrent: Vec<Arc<JsonConstraint>> = std::thread::scope(|scope| {
@@ -1491,13 +1320,7 @@ fn constrained_sampling() {
     let _serial = serial();
     // The C++ incomplete constraint (no grammar or vocabulary) cannot be
     // built: both are required, and an empty vocabulary is refused.
-    assert!(
-        ConstraintVocabulary::new(0, |_| Ok(Piece {
-            text: Vec::new(),
-            stop: false,
-        }))
-        .is_err()
-    );
+    assert!(ConstraintVocabulary::new(0, |_| Ok(Piece { text: Vec::new(), stop: false })).is_err());
     let pieces: &[&[u8]] = &[
         b"{\"x\":",
         b"true",
@@ -1517,15 +1340,11 @@ fn constrained_sampling() {
         b"]}",
     ];
     let vocabulary = vocabulary(pieces, 5);
-    let constraint = Arc::new(TokenConstraint::new(
-        JsonConstraint::object().unwrap(),
-        vocabulary.clone(),
-    ));
+    let constraint =
+        Arc::new(TokenConstraint::new(JsonConstraint::object().unwrap(), vocabulary.clone()));
     let grammar = constraint.grammar().clone();
-    let constrained = |config: SamplingConfig| SamplingConfig {
-        constraint: Some(constraint.clone()),
-        ..config
-    };
+    let constrained =
+        |config: SamplingConfig| SamplingConfig { constraint: Some(constraint.clone()), ..config };
     let mut sampler = SamplerState::new(
         constrained(SamplingConfig {
             temperature: 0.5,
@@ -1561,12 +1380,7 @@ fn constrained_sampling() {
     greedy.accept(0).unwrap();
     assert_eq!(greedy.sample(&logits).unwrap(), 1);
     assert!(!greedy.config().can_use_unmodified_argmax());
-    assert!(
-        greedy
-            .without_constraint()
-            .config()
-            .can_use_unmodified_argmax()
-    );
+    assert!(greedy.without_constraint().config().can_use_unmodified_argmax());
 
     // An independent pre-masked control for the allocation-free constrained
     // argmax: negative logits, ties, excluded nonfinite values, penalties.
@@ -1599,10 +1413,7 @@ fn constrained_sampling() {
                 .collect();
             let expected = control.sample(&masked).unwrap();
             assert_eq!(subject.sample(&logits).unwrap(), expected);
-            assert_eq!(
-                subject.distribution(&logits).unwrap().probability(expected),
-                1.0
-            );
+            assert_eq!(subject.distribution(&logits).unwrap().probability(expected), 1.0);
         }
     }
     let nothing = vec![f32::NEG_INFINITY; pieces.len()];
@@ -1610,24 +1421,11 @@ fn constrained_sampling() {
     assert!(greedy.sample(&nothing).is_err());
 
     // Reasoning precedes the JSON answer and admits no stop until it ends.
-    let pieces: &[&[u8]] = &[
-        b"thinking",
-        b"</thi",
-        b"nk>{\"x\":",
-        b"true}",
-        b"nk>INVALID",
-        b"",
-    ];
+    let pieces: &[&[u8]] = &[b"thinking", b"</thi", b"nk>{\"x\":", b"true}", b"nk>INVALID", b""];
     let reasoning = JsonConstraint::with_reasoning(JsonConstraint::object().unwrap());
-    let binding = Arc::new(TokenConstraint::new(
-        reasoning.clone(),
-        self::vocabulary(pieces, 5),
-    ));
+    let binding = Arc::new(TokenConstraint::new(reasoning.clone(), self::vocabulary(pieces, 5)));
     let mut sampler = SamplerState::new(
-        SamplingConfig {
-            constraint: Some(binding.clone()),
-            ..SamplingConfig::default()
-        },
+        SamplingConfig { constraint: Some(binding.clone()), ..SamplingConfig::default() },
         &[],
     )
     .unwrap();
@@ -1683,9 +1481,7 @@ fn wide_native_argument_order() {
                 ))
             };
             let compile = |schema: &Value, strict: bool| {
-                JsonConstraint::tool_parameters(schema, strict, format)
-                    .unwrap()
-                    .unwrap()
+                JsonConstraint::tool_parameters(schema, strict, format).unwrap().unwrap()
             };
             let grammar = compile(&schema(r#""p0""#), false);
             let case = format!("{format:?} {count}");
@@ -1694,10 +1490,7 @@ fn wide_native_argument_order() {
             assert!(!accepts(&grammar, p(count - 1)), "{case}: required p0");
             assert!(!accepts(&grammar, p(0) + &p(0)), "{case}: repeated name");
             assert!(!accepts(&grammar, p(0) + &p(count)), "{case}: unknown name");
-            assert!(
-                !accepts(&grammar, p(0) + &parameter(4, "10")),
-                "{case}: bound"
-            );
+            assert!(!accepts(&grammar, p(0) + &parameter(4, "10")), "{case}: bound");
             let optional = compile(&schema(""), false);
             assert!(accepts(&optional, ""), "{case}");
             assert!(accepts(&optional, p(count - 1) + &p(4)), "{case}");
@@ -1706,10 +1499,7 @@ fn wide_native_argument_order() {
             let names: Vec<String> = (0..count).rev().map(|i| format!(r#""p{i}""#)).collect();
             let reverse: String = (0..count).rev().map(p).collect();
             let required = compile(&schema(&names.join(",")), true);
-            assert!(
-                accepts(&required, &reverse),
-                "{case}: all required, reversed"
-            );
+            assert!(accepts(&required, &reverse), "{case}: all required, reversed");
             assert!(
                 !accepts(&required, &reverse[..reverse.len() - p(0).len()]),
                 "{case}: a required member missing"
@@ -1735,14 +1525,8 @@ fn number_digit_limits() {
     ] {
         let grammar = property(schema);
         let sign = if schema.contains("maximum") { "-" } else { "" };
-        assert!(
-            accepts(&grammar, x(&format!("{sign}{}", digits(16)))),
-            "{schema}"
-        );
-        assert!(
-            !accepts(&grammar, x(&format!("{sign}{}", digits(17)))),
-            "{schema}"
-        );
+        assert!(accepts(&grammar, x(&format!("{sign}{}", digits(16)))), "{schema}");
+        assert!(!accepts(&grammar, x(&format!("{sign}{}", digits(17)))), "{schema}");
         if schema.contains("integer") {
             continue;
         }
@@ -1784,9 +1568,8 @@ fn number_digit_limits() {
               "start_line":{"type":"integer"}},"required":["path"]}},
             "revision":{"type":"string"}},"required":["revision","files"]}"#,
     );
-    let tool = JsonConstraint::tool_parameters(&parameters, false, ToolFormat::Qwen)
-        .unwrap()
-        .unwrap();
+    let tool =
+        JsonConstraint::tool_parameters(&parameters, false, ToolFormat::Qwen).unwrap().unwrap();
     let prefix = "<parameter=revision>\n866b7e81f59cc7f2597d29295bc9c487f3e3a9b9\n\
                   </parameter>\n<parameter=files>\n\
                   [{\"path\": \"static/index.html\", \"start_line\": ";
@@ -1806,20 +1589,11 @@ fn number_digit_limits() {
 #[test]
 fn mask_cache_keeps_recent_masks_and_their_bits() {
     let _serial = serial();
-    let literal: String = (0..160)
-        .map(|i| char::from(b'a' + (i % 26) as u8))
-        .collect();
+    let literal: String = (0..160).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
     let grammar = property(&format!(r#"{{"type":"string","enum":["{literal}"]}}"#));
     let vocabulary = Arc::new(
         ConstraintVocabulary::new(129, |id| {
-            Ok(Piece {
-                text: if id == 128 {
-                    Vec::new()
-                } else {
-                    vec![id as u8]
-                },
-                stop: id == 128,
-            })
+            Ok(Piece { text: if id == 128 { Vec::new() } else { vec![id as u8] }, stop: id == 128 })
         })
         .unwrap(),
     );
@@ -1831,11 +1605,7 @@ fn mask_cache_keeps_recent_masks_and_their_bits() {
     assert_eq!(bits.words.len(), 5);
     assert_eq!(bits.restricts, mask.iter().any(|&allowed| !allowed));
     for (token, &allowed) in mask.iter().enumerate() {
-        assert_eq!(
-            bits.words[token / 32] >> (token % 32) & 1 == 1,
-            allowed,
-            "token {token}"
-        );
+        assert_eq!(bits.words[token / 32] >> (token % 32) & 1 == 1, allowed, "token {token}");
     }
     // One distinct state per byte of the constant.
     let mut states = Vec::new();
@@ -1862,10 +1632,6 @@ fn mask_cache_keeps_recent_masks_and_their_bits() {
     let bits = binding.lookup_cached_bitmask(&states[127]).unwrap();
     assert!(bits.restricts);
     for (token, &allowed) in last.iter().enumerate() {
-        assert_eq!(
-            bits.words[token / 32] >> (token % 32) & 1 == 1,
-            allowed,
-            "token {token}"
-        );
+        assert_eq!(bits.words[token / 32] >> (token % 32) & 1 == 1, allowed, "token {token}");
     }
 }

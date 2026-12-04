@@ -32,23 +32,13 @@ fn client_forms() {
             continue;
         }
         let form = std::fs::read(&path).unwrap();
-        let split = form
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .unwrap();
+        let split = form.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
         let content_type = form[..split].strip_prefix(b"Content-Type: ").unwrap();
         let body = &form[split + 4..];
-        let image = Limits {
-            max_fields: 32,
-            unique_names: false,
-        };
+        let image = Limits { max_fields: 32, unique_names: false };
         let fields = read(content_type, body, image).unwrap();
         let names: Vec<&str> = fields.iter().map(|(name, _, _)| name.as_str()).collect();
-        assert_eq!(
-            names,
-            ["model", "prompt", "file", "image[]", "image[]"],
-            "{path:?}"
-        );
+        assert_eq!(names, ["model", "prompt", "file", "image[]", "image[]"], "{path:?}");
         assert_eq!(
             fields.iter().map(|field| field.1).collect::<Vec<_>>(),
             [false, false, true, true, true],
@@ -60,10 +50,7 @@ fn client_forms() {
         assert!(fields[3].2.starts_with(b"\x89PNG\r\n"), "{path:?}");
         assert!(fields[4].2.ends_with(b"~\x7f"), "{path:?}");
         for max_fields in [12, 16] {
-            let unique = Limits {
-                max_fields,
-                unique_names: true,
-            };
+            let unique = Limits { max_fields, unique_names: true };
             assert_eq!(
                 read(content_type, body, unique),
                 Err(Failure::Duplicate(b"image[]".to_vec())),

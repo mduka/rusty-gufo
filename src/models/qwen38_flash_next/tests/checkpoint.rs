@@ -120,10 +120,7 @@ fn check_with(
     suffix: usize,
     borrowed: bool,
 ) {
-    let what = format!(
-        "mode {mode:?} tokens {} warm {warm} suffix {suffix}",
-        prompt.len()
-    );
+    let what = format!("mode {mode:?} tokens {} warm {warm} suffix {suffix}", prompt.len());
     let mut source = model.create_session(mode, CONTEXT).unwrap();
     let mut whole = model.create_session(mode, CONTEXT).unwrap();
     let mut split = model.create_session(mode, CONTEXT).unwrap();
@@ -170,10 +167,7 @@ fn check_with(
     );
     model.sync(&mut split, &prompt[..boundary]).unwrap();
     let ending = model.save_snapshot(&split).unwrap();
-    assert!(
-        checkpoint == ending,
-        "{what}: in-pass boundary differs from a pass ending there"
-    );
+    assert!(checkpoint == ending, "{what}: in-pass boundary differs from a pass ending there");
     model.reset(&mut source);
     model.restore(&mut source, &captured).unwrap();
     assert!(
@@ -280,11 +274,7 @@ fn split_plan(
     let mut pos = start;
     while pos < end {
         let remaining = end - pos;
-        let mut n = if remaining <= whole {
-            remaining
-        } else {
-            capacity.min(remaining)
-        };
+        let mut n = if remaining <= whole { remaining } else { capacity.min(remaining) };
         let over = (pos + n) % ratio;
         if pos + n < end && over != 0 && n > over {
             n -= over;
@@ -318,19 +308,15 @@ fn check_deep(
     warm: usize,
     boundaries: &[usize],
 ) {
-    let what = format!(
-        "mode {mode:?} tokens {} warm {warm} boundaries {boundaries:?}",
-        prompt.len()
-    );
+    let what =
+        format!("mode {mode:?} tokens {} warm {warm} boundaries {boundaries:?}", prompt.len());
     let mut source = model.create_session(mode, DEEP_CONTEXT).unwrap();
     let mut split = model.create_session(mode, DEEP_CONTEXT).unwrap();
     if warm != 0 {
         model.sync(&mut source, &prompt[..warm]).unwrap();
         model.sync(&mut split, &prompt[..warm]).unwrap();
     }
-    let (checkpoints, _) = model
-        .sync_through_all(&mut source, prompt, boundaries)
-        .unwrap();
+    let (checkpoints, _) = model.sync_through_all(&mut source, prompt, boundaries).unwrap();
     assert_eq!(
         checkpoints.len(),
         boundaries.len(),
@@ -416,32 +402,14 @@ fn deep_prefill_checkpoints_equal_split_passes() {
         // 4,096-row passes: the sparse budget's first row and a point off the
         // four-token alignment in the first pass, two in the second, and a
         // deep one off the alignment.
-        check_deep(
-            &mut model,
-            &prompt,
-            mode,
-            0,
-            &[2048, 3074, 6146, 7168, 12290],
-        );
+        check_deep(&mut model, &prompt, mode, 0, &[2048, 3074, 6146, 7168, 12290]);
         // A pass starting off the alignment after a warm prefix.
         check_deep(&mut model, &prompt[..10000], mode, 4095, &[6144, 8190]);
         // Points five rows into the pass (a split there runs a narrow head
         // pass) and four rows apart, closer than the draft depth.
-        check_deep(
-            &mut model,
-            &prompt[..10000],
-            mode,
-            4095,
-            &[4100, 4104, 6144],
-        );
+        check_deep(&mut model, &prompt[..10000], mode, 4095, &[4100, 4104, 6144]);
         // More boundaries than one pass captures: the pass ends at the
         // fourth and the next one takes the fifth.
-        check_deep(
-            &mut model,
-            &prompt[..8000],
-            mode,
-            0,
-            &[512, 1024, 2048, 3072, 3584],
-        );
+        check_deep(&mut model, &prompt[..8000], mode, 0, &[512, 1024, 2048, 3072, 3584]);
     }
 }

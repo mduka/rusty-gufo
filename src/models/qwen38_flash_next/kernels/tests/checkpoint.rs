@@ -100,9 +100,7 @@ fn run(
         stream,
         layer.qkvz.slice(0..(n - 1) * stride + channels),
         stride as u32,
-        layer
-            .qkvz
-            .slice(channels..(n - 1) * stride + channels + value),
+        layer.qkvz.slice(channels..(n - 1) * stride + channels + value),
         stride as u32,
         layer.alpha_beta.slice(0..n * 2 * V_HEADS),
         layer.conv_w.as_slice(),
@@ -167,9 +165,7 @@ fn gated_delta_net_checkpoint_equals_a_pass_ending_there() {
             dt: upload(&stream, &random(&mut seed, V_HEADS, 1.0)),
             norm_w: upload(
                 &stream,
-                &(0..D)
-                    .map(|_| 1.0 + uniform(&mut seed, 0.3))
-                    .collect::<Vec<_>>(),
+                &(0..D).map(|_| 1.0 + uniform(&mut seed, 0.3)).collect::<Vec<_>>(),
             ),
             conv_state: random(&mut seed, (KERNEL - 1) * channels, 1.0),
             state: random(&mut seed, V_HEADS * D * D, 0.1),
@@ -235,9 +231,7 @@ fn gated_delta_net_checkpoints_equal_passes_ending_there() {
             dt: upload(&stream, &random(&mut seed, V_HEADS, 1.0)),
             norm_w: upload(
                 &stream,
-                &(0..D)
-                    .map(|_| 1.0 + uniform(&mut seed, 0.3))
-                    .collect::<Vec<_>>(),
+                &(0..D).map(|_| 1.0 + uniform(&mut seed, 0.3)).collect::<Vec<_>>(),
             ),
             conv_state: random(&mut seed, (KERNEL - 1) * channels, 1.0),
             state: random(&mut seed, V_HEADS * D * D, 0.1),
@@ -307,9 +301,7 @@ fn ssm_projection_keeps_the_rows_before_each_checkpoint() {
     }
     let mut w = stream.alloc::<u8>(host_w.len()).unwrap();
     stream.upload(&host_w, w.as_mut_slice()).unwrap();
-    let x: Vec<F16> = (0..TOKENS * K)
-        .map(|_| F16::from_f32(uniform(&mut seed, 1.0)))
-        .collect();
+    let x: Vec<F16> = (0..TOKENS * K).map(|_| F16::from_f32(uniform(&mut seed, 1.0))).collect();
     let mut dx = stream.alloc::<F16>(x.len()).unwrap();
     stream.upload(&x, dx.as_mut_slice()).unwrap();
     let conv_w = upload(&stream, &random(&mut seed, CHANNELS * KERNEL, 0.5));
@@ -347,10 +339,7 @@ fn ssm_projection_keeps_the_rows_before_each_checkpoint() {
     let checkpoints = [2u32, 130, 515, 1030];
     let (many, many_conv) = project(&checkpoints);
     let (none, none_conv) = project(&[]);
-    assert!(
-        many_conv == none_conv,
-        "checkpoints changed the convolution"
-    );
+    assert!(many_conv == none_conv, "checkpoints changed the convolution");
     let singles: Vec<_> = checkpoints
         .iter()
         .map(|&c| {
@@ -382,11 +371,7 @@ fn ssm_projection_keeps_the_rows_before_each_checkpoint() {
     // Each checkpoint's three rows before it are kept.
     for &c in &checkpoints {
         for tok in (c as usize).saturating_sub(3)..c as usize {
-            assert_ne!(
-                many[tok * M],
-                sentinel,
-                "row {tok} before checkpoint {c} was not kept"
-            );
+            assert_ne!(many[tok * M], sentinel, "row {tok} before checkpoint {c} was not kept");
         }
     }
 }
@@ -412,17 +397,11 @@ fn pass_rows(
     let mut raw = stream.alloc::<f32>(count * value).unwrap();
     let launched = k::gated_delta_net(
         stream,
-        layer
-            .qkvz
-            .slice(base..base + (count - 1) * stride + channels),
+        layer.qkvz.slice(base..base + (count - 1) * stride + channels),
         stride as u32,
-        layer
-            .qkvz
-            .slice(base + channels..base + (count - 1) * stride + channels + value),
+        layer.qkvz.slice(base + channels..base + (count - 1) * stride + channels + value),
         stride as u32,
-        layer
-            .alpha_beta
-            .slice(first * 2 * V_HEADS..(first + count) * 2 * V_HEADS),
+        layer.alpha_beta.slice(first * 2 * V_HEADS..(first + count) * 2 * V_HEADS),
         layer.conv_w.as_slice(),
         layer.a.as_slice(),
         layer.dt.as_slice(),
@@ -484,17 +463,10 @@ fn gated_delta_net_rows_do_not_depend_on_the_prefill_split() {
         conv_w: upload(&stream, &random(&mut seed, channels * KERNEL, 0.5)),
         a: upload(
             &stream,
-            &(0..V_HEADS)
-                .map(|_| uniform(&mut seed, 1.0) - 1.5)
-                .collect::<Vec<_>>(),
+            &(0..V_HEADS).map(|_| uniform(&mut seed, 1.0) - 1.5).collect::<Vec<_>>(),
         ),
         dt: upload(&stream, &random(&mut seed, V_HEADS, 1.0)),
-        norm_w: upload(
-            &stream,
-            &(0..D)
-                .map(|_| 1.0 + uniform(&mut seed, 0.5))
-                .collect::<Vec<_>>(),
-        ),
+        norm_w: upload(&stream, &(0..D).map(|_| 1.0 + uniform(&mut seed, 0.5)).collect::<Vec<_>>()),
         conv_state: random(&mut seed, (KERNEL - 1) * channels, 1.0),
         state: random(&mut seed, V_HEADS * D * D, 0.1),
     };
@@ -509,9 +481,7 @@ fn gated_delta_net_rows_do_not_depend_on_the_prefill_split() {
         let mut conv = upload(&stream, &layer.conv_state);
         let mut state = upload(&stream, &layer.state);
         pass_rows(&stream, &layer, 0, prefix, &mut conv, &mut state, &mut out);
-        pass_rows(
-            &stream, &layer, prefix, tail, &mut conv, &mut state, &mut out,
-        );
+        pass_rows(&stream, &layer, prefix, tail, &mut conv, &mut state, &mut out);
         let split_out = download(&stream, &out);
         assert!(
             split_out[prefix * value..] == full_out[prefix * value..]
@@ -555,11 +525,7 @@ fn history_prefix_is_the_shifted_window() {
                 } else {
                     input[(source - rows) * stride + c]
                 };
-                assert_eq!(
-                    got[j * channels + c],
-                    expected.to_bits(),
-                    "row {j} channel {c}"
-                );
+                assert_eq!(got[j * channels + c], expected.to_bits(), "row {j} channel {c}");
             }
         }
         assert_eq!(

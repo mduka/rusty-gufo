@@ -8,9 +8,7 @@ use gufo_core::image::Image;
 
 /// `tests/fixtures/<name>`.
 pub fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 /// A golden fixture's JSON.
@@ -44,11 +42,7 @@ pub fn synthetic(width: u32, height: u32) -> Image {
             }
         }
     }
-    Image {
-        width,
-        height,
-        pixels,
-    }
+    Image { width, height, pixels }
 }
 
 /// An uncompressed PNG of `image` (stored deflate blocks), enough for the
@@ -58,11 +52,7 @@ pub fn encode_png(image: &Image) -> Vec<u8> {
     for (n, entry) in table.iter_mut().enumerate() {
         let mut c = n as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
         }
         *entry = c;
     }

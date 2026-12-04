@@ -133,11 +133,8 @@ fn generation_error(code: GenerationErrorCode, message: &str) -> HttpResponse {
             .with("type", "server_error")
             .with("code", code.stable_code()),
     );
-    let mut response = HttpResponse::new(
-        code.http_status(),
-        status_reason(code.http_status()),
-        dump(&body),
-    );
+    let mut response =
+        HttpResponse::new(code.http_status(), status_reason(code.http_status()), dump(&body));
     if code.retryable() {
         response = response.with_header("Retry-After", "1");
     }
@@ -253,9 +250,7 @@ fn append_delta(
     match probabilities.borrow_mut().as_mut().filter(|_| !reasoning) {
         Some(probabilities) => {
             let logprobs = probabilities.take(source);
-            output
-                .borrow_mut()
-                .append_logprobs(text, reasoning, logprobs)
+            output.borrow_mut().append_logprobs(text, reasoning, logprobs)
         }
         None => output.borrow_mut().append(text, reasoning),
     }
@@ -283,11 +278,8 @@ fn create_compatibility_response(
     let structured = chat.response_format.is_some();
     let tool_only = chat.constrained_tools && !structured;
     let return_progress = chat.return_progress;
-    let model = if requested_model.is_empty() {
-        backend.model_id()
-    } else {
-        requested_model.to_owned()
-    };
+    let model =
+        if requested_model.is_empty() { backend.model_id() } else { requested_model.to_owned() };
     let count = sampling.logprobs.filter(|_| reports_logprobs);
     let observe = count.is_some();
     let mut generation = start_chat(
@@ -298,11 +290,7 @@ fn create_compatibility_response(
         request.is_cancelled.clone(),
         stream || observe,
     )?;
-    let syntax = tool_syntax(
-        chat,
-        generation.tool_format(),
-        generation.reasoning_markup(),
-    );
+    let syntax = tool_syntax(chat, generation.tool_format(), generation.reasoning_markup());
     if !stream {
         let output = RefCell::new(make(&model, None, chat));
         output.borrow_mut().set_logprobs(count);
@@ -362,11 +350,9 @@ fn create_compatibility_response(
             false,
             observe,
         )?;
-        tools.finish(
-            &generated.tool_calls,
-            interrupted,
-            &mut |call: &ToolDelta<'_>| output.borrow_mut().tool(call),
-        )?;
+        tools.finish(&generated.tool_calls, interrupted, &mut |call: &ToolDelta<'_>| {
+            output.borrow_mut().tool(call)
+        })?;
         filter.finish(
             generated.hide_tool_markup,
             &generated.text,
@@ -442,11 +428,7 @@ fn create_compatibility_response(
                             &mut emit_tool,
                         )
                 }),
-                on_progress: if return_progress {
-                    Some(&mut on_progress)
-                } else {
-                    None
-                },
+                on_progress: if return_progress { Some(&mut on_progress) } else { None },
                 on_start: Some(&mut on_start),
             })?;
             if let Ok(mut log) = log.lock() {
@@ -529,12 +511,7 @@ pub fn create_openai_response(
     // A function per target: the streamed body outlives this call.
     let make: MakeOutput = match target {
         ResponsesReasoningTarget::Summary => |model, writer, chat| {
-            Box::new(ResponsesOutput::new(
-                model,
-                writer,
-                chat,
-                ResponsesReasoningTarget::Summary,
-            ))
+            Box::new(ResponsesOutput::new(model, writer, chat, ResponsesReasoningTarget::Summary))
         },
         ResponsesReasoningTarget::ReasoningText => |model, writer, chat| {
             Box::new(ResponsesOutput::new(
@@ -545,12 +522,7 @@ pub fn create_openai_response(
             ))
         },
         ResponsesReasoningTarget::Reasoning => |model, writer, chat| {
-            Box::new(ResponsesOutput::new(
-                model,
-                writer,
-                chat,
-                ResponsesReasoningTarget::Reasoning,
-            ))
+            Box::new(ResponsesOutput::new(model, writer, chat, ResponsesReasoningTarget::Reasoning))
         },
     };
     create_compatibility_response(
@@ -624,18 +596,12 @@ pub fn handle_openai_chat(
     match outcome {
         Err(failure) => match failure.kind() {
             ErrorKind::Generation(code) => Ok(generation_error(code, failure.message())),
-            ErrorKind::InvalidArgument => Ok(error(
-                400,
-                "Bad Request",
-                failure.message(),
-                "invalid_prompt",
-            )),
-            ErrorKind::Length => Ok(error(
-                400,
-                "Bad Request",
-                failure.message(),
-                "context_length_exceeded",
-            )),
+            ErrorKind::InvalidArgument => {
+                Ok(error(400, "Bad Request", failure.message(), "invalid_prompt"))
+            }
+            ErrorKind::Length => {
+                Ok(error(400, "Bad Request", failure.message(), "context_length_exceeded"))
+            }
             _ => Err(failure),
         },
         ok => ok,
@@ -675,18 +641,12 @@ pub fn count_openai_input_tokens(
         Ok(None) => Ok(not_implemented_on_this_model()),
         Err(failure) => match failure.kind() {
             ErrorKind::Generation(code) => Ok(generation_error(code, failure.message())),
-            ErrorKind::InvalidArgument => Ok(error(
-                400,
-                "Bad Request",
-                failure.message(),
-                "invalid_prompt",
-            )),
-            ErrorKind::Length => Ok(error(
-                400,
-                "Bad Request",
-                failure.message(),
-                "context_length_exceeded",
-            )),
+            ErrorKind::InvalidArgument => {
+                Ok(error(400, "Bad Request", failure.message(), "invalid_prompt"))
+            }
+            ErrorKind::Length => {
+                Ok(error(400, "Bad Request", failure.message(), "context_length_exceeded"))
+            }
             _ => Err(failure),
         },
     }
@@ -724,25 +684,17 @@ pub fn handle_apply_template(
     // As in llama-server, `stream` is ignored: the prompt is one JSON
     // response.
     match backend.render_chat_prompt(&parsed.chat) {
-        Ok(Some(prompt)) => Ok(HttpResponse::new(
-            200,
-            "OK",
-            dump(&Value::object().with("prompt", prompt)),
-        )),
+        Ok(Some(prompt)) => {
+            Ok(HttpResponse::new(200, "OK", dump(&Value::object().with("prompt", prompt))))
+        }
         Ok(None) => Ok(not_implemented_on_this_model()),
         Err(failure) => match failure.kind() {
-            ErrorKind::InvalidArgument => Ok(error(
-                400,
-                "Bad Request",
-                failure.message(),
-                "invalid_prompt",
-            )),
-            ErrorKind::Length => Ok(error(
-                400,
-                "Bad Request",
-                failure.message(),
-                "context_length_exceeded",
-            )),
+            ErrorKind::InvalidArgument => {
+                Ok(error(400, "Bad Request", failure.message(), "invalid_prompt"))
+            }
+            ErrorKind::Length => {
+                Ok(error(400, "Bad Request", failure.message(), "context_length_exceeded"))
+            }
             _ => Err(failure),
         },
     }

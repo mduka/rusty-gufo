@@ -82,10 +82,7 @@ fn invalid(param: &'static str, reason: &'static str) -> LaunchError {
 }
 
 fn unsupported(what: &'static str) -> LaunchError {
-    LaunchError::InvalidArgument {
-        param: "experts",
-        reason: what,
-    }
+    LaunchError::InvalidArgument { param: "experts", reason: what }
 }
 
 /// `Launch::Unsupported` from a launcher C++ requires to run.
@@ -99,15 +96,12 @@ fn launched(launch: Launch, what: &'static str) -> Result<(), LaunchError> {
 /// The F32 values of an F32 weight, for the BLAS and BF16 conversions.
 pub(crate) fn f32_weights(w: &QuantTensor) -> Result<DeviceSlice<'_, f32>, LaunchError> {
     if w.format() != GgmlType::F32 {
-        return Err(invalid(
-            "weights",
-            "the hipBLAS F32 route takes F32 weights",
-        ));
+        return Err(invalid("weights", "the hipBLAS F32 route takes F32 weights"));
     }
-    w.bytes().view().cast::<f32>().ok_or(invalid(
-        "weights",
-        "F32 weights are not whole, aligned floats",
-    ))
+    w.bytes()
+        .view()
+        .cast::<f32>()
+        .ok_or(invalid("weights", "F32 weights are not whole, aligned floats"))
 }
 
 /// `LaunchHipblasGEMM` with F32 weights: `y[batch][m] = x[batch][k] w[m][k]^T`
@@ -239,9 +233,7 @@ impl MoeScratch {
         let tile_capacity = routed_tiles(slots, experts);
         let error = |e| format!("Qwen MoE scratch: {e}");
         let indices = |len: usize, spec: IndexSpec| {
-            stream
-                .zeroed_indices_with(alloc::<u32>(stream, len.max(1))?, spec)
-                .map_err(error)
+            stream.zeroed_indices_with(alloc::<u32>(stream, len.max(1))?, spec).map_err(error)
         };
         let to_u32 = |n: usize| u32::try_from(n).map_err(|_| "Qwen MoE scratch exceeds u32");
         // The decode and row paths: the gated kernel's rows of eight tokens
@@ -251,9 +243,7 @@ impl MoeScratch {
             .max(sizes::mmq_moe_vec_scratch(used, expert_ff));
         let pinned = |len: usize| PinnedBuffer::<u32>::zeroed(len.max(1)).map_err(error);
         let mut router_done = alloc::<u32>(stream, 1)?;
-        stream
-            .fill_bytes(router_done.as_mut_slice(), 0)
-            .map_err(error)?;
+        stream.fill_bytes(router_done.as_mut_slice(), 0).map_err(error)?;
         Ok(Self {
             batch,
             router_done,
@@ -301,13 +291,7 @@ pub(crate) fn decode(
     let used = c.expert_used_count;
     let (e, u) = (experts as usize, used as usize);
     let shared_ff = c.expert_shared_ff_length as usize;
-    if sizes::router_gate_top_k(
-        w.router.format().id(),
-        w.shared_gate.format().id(),
-        e,
-        hidden,
-        u,
-    ) {
+    if sizes::router_gate_top_k(w.router.format().id(), w.shared_gate.format().id(), e, hidden, u) {
         // Router, shared-expert gate and top-k in one launch, same
         // arithmetic.
         k::moe_router_gate_top_k(
@@ -325,22 +309,8 @@ pub(crate) fn decode(
             m.router_done.as_mut_slice(),
         )?;
     } else {
-        k::gemv(
-            s,
-            w.router.view(),
-            x,
-            m.router_logits.slice_mut(0..e),
-            e,
-            hidden,
-        )?;
-        k::gemv(
-            s,
-            w.shared_gate.view(),
-            x,
-            m.shared_gate.slice_mut(0..1),
-            1,
-            hidden,
-        )?;
+        k::gemv(s, w.router.view(), x, m.router_logits.slice_mut(0..e), e, hidden)?;
+        k::gemv(s, w.shared_gate.view(), x, m.shared_gate.slice_mut(0..1), 1, hidden)?;
         k::moe_router_top_k(
             s,
             m.router_logits.slice(0..e),
@@ -412,9 +382,7 @@ fn routed_vec(
         ));
     }
     if !mmq_vec_type(w.down_exps.format()) {
-        return Err(unsupported(
-            "the per-slot GEMV of this down expert format is not ported yet",
-        ));
+        return Err(unsupported("the per-slot GEMV of this down expert format is not ported yet"));
     }
     let scratch_bytes = m.mmq.len();
     let mut row = 0;
@@ -428,8 +396,7 @@ fn routed_vec(
                 w.up_exps.view(),
                 x.range(row * hidden..(row + rows) * hidden),
                 m.ids.slice(slot..slot + count),
-                m.gate_e
-                    .slice_mut(slot * expert_ff..(slot + count) * expert_ff),
+                m.gate_e.slice_mut(slot * expert_ff..(slot + count) * expert_ff),
                 expert_ff as u32,
                 hidden as u32,
                 rows as u32,
@@ -490,24 +457,8 @@ pub(crate) fn rows(
     let (e, u) = (experts as usize, used as usize);
     let shared_ff = c.expert_shared_ff_length as usize;
     let input = normed.range(0..n * hidden);
-    project(
-        s,
-        &w.router,
-        input,
-        m.router_logits.slice_mut(0..n * e),
-        n,
-        e,
-        hidden,
-    )?;
-    project(
-        s,
-        &w.shared_gate,
-        input,
-        m.shared_gate.slice_mut(0..n),
-        n,
-        1,
-        hidden,
-    )?;
+    project(s, &w.router, input, m.router_logits.slice_mut(0..n * e), n, e, hidden)?;
+    project(s, &w.shared_gate, input, m.shared_gate.slice_mut(0..n), n, 1, hidden)?;
     k::moe_router_top_k(
         s,
         m.router_logits.slice(0..n * e),
@@ -528,15 +479,7 @@ pub(crate) fn rows(
         shared_ff,
         hidden,
     )?;
-    project(
-        s,
-        &w.up_shexp,
-        input,
-        up.reborrow().range(0..n * shared_ff),
-        n,
-        shared_ff,
-        hidden,
-    )?;
+    project(s, &w.up_shexp, input, up.reborrow().range(0..n * shared_ff), n, shared_ff, hidden)?;
     k::batched_swiglu(
         s,
         gate.as_const().range(0..n * shared_ff),
@@ -598,9 +541,7 @@ pub(crate) fn prefill(
     // large chunks round the router to BF16 for the WMMA GEMM, the one-row
     // gate and small chunks take hipBLAS FP32.
     if w.router.format() != GgmlType::F32 || w.shared_gate.format() != GgmlType::F32 {
-        return Err(unsupported(
-            "the prefill router takes F32 router and shared-gate weights",
-        ));
+        return Err(unsupported("the prefill router takes F32 router and shared-gate weights"));
     }
     let weight_scratch_bytes = x.packed.len() * 4;
     {
@@ -1012,8 +953,8 @@ pub(crate) fn bf16_staging(
     scratch16: &mut DeviceBuffer<F16>,
     len: usize,
 ) -> Result<DeviceSliceMut<'_, Bf16>, LaunchError> {
-    scratch16.slice_mut(0..len).cast::<Bf16>().ok_or(invalid(
-        "scratch16",
-        "the staging scratch holds BF16 values",
-    ))
+    scratch16
+        .slice_mut(0..len)
+        .cast::<Bf16>()
+        .ok_or(invalid("scratch16", "the staging scratch holds BF16 values"))
 }

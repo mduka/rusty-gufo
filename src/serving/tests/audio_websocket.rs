@@ -30,13 +30,8 @@ struct Client {
 impl Client {
     fn new(port: u16, path: &str, first: &[u8], key: &str, authorization: &str) -> Self {
         let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("timeout");
-        let mut client = Self {
-            stream,
-            headers: String::new(),
-        };
+        stream.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+        let mut client = Self { stream, headers: String::new() };
         let mut request = format!(
             "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: other,\twebsocket\r\n\
              Connection: keep-alive,\tUpgrade\r\nSec-WebSocket-Version: 13\r\n\
@@ -120,12 +115,7 @@ impl Client {
         let (opcode, payload) = self.receive();
         assert_eq!(opcode, 1);
         let event = json::parse(&payload).expect("event");
-        assert_eq!(
-            event.member_str("type", ""),
-            kind,
-            "{}",
-            String::from_utf8_lossy(&payload)
-        );
+        assert_eq!(event.member_str("type", ""), kind, "{}", String::from_utf8_lossy(&payload));
         event
     }
 }
@@ -204,15 +194,8 @@ fn speech_websockets() {
         "127.0.0.1",
         0,
         None,
-        HttpServices {
-            tts: Some(tts),
-            asr: Some(asr),
-            ..HttpServices::default()
-        },
-        HttpServerOptions {
-            api_key: "test".into(),
-            ..HttpServerOptions::default()
-        },
+        HttpServices { tts: Some(tts), asr: Some(asr), ..HttpServices::default() },
+        HttpServerOptions { api_key: "test".into(), ..HttpServerOptions::default() },
     )
     .expect("server");
     server.start().expect("start");
@@ -221,17 +204,9 @@ fn speech_websockets() {
         scope.spawn(|| server.run(false));
         {
             let denied = Client::new(port, "/v1/realtime", b"", KEY, "");
-            assert!(
-                denied.headers.starts_with("HTTP/1.1 401"),
-                "{}",
-                denied.headers
-            );
+            assert!(denied.headers.starts_with("HTTP/1.1 401"), "{}", denied.headers);
             let invalid = Client::new(port, "/v1/realtime", b"", "bad", "Bearer test");
-            assert!(
-                invalid.headers.starts_with("HTTP/1.1 400"),
-                "{}",
-                invalid.headers
-            );
+            assert!(invalid.headers.starts_with("HTTP/1.1 400"), "{}", invalid.headers);
         }
         {
             let first = Client::frame(
@@ -240,18 +215,9 @@ fn speech_websockets() {
                 true,
                 true,
             );
-            let mut client = Client::new(
-                port,
-                "/v1/realtime?intent=transcription",
-                &first,
-                KEY,
-                "Bearer test",
-            );
-            assert!(
-                client.headers.starts_with("HTTP/1.1 101"),
-                "{}",
-                client.headers
-            );
+            let mut client =
+                Client::new(port, "/v1/realtime?intent=transcription", &first, KEY, "Bearer test");
+            assert!(client.headers.starts_with("HTTP/1.1 101"), "{}", client.headers);
             assert!(client.headers.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
             assert!(!client.headers.contains("Connection: close"));
             client.event("session.created");
@@ -302,19 +268,12 @@ fn speech_websockets() {
                 r#"{"type":"session.config","voice":"vivian","response_format":"pcm","stream_audio":true,"split_granularity":"sentence"}"#,
             );
             let message = r#"{"type":"input.text","text":"Hello é. "}"#.as_bytes();
-            let split = message
-                .windows(2)
-                .position(|w| w == "é".as_bytes())
-                .expect("é")
-                + 1;
+            let split = message.windows(2).position(|w| w == "é".as_bytes()).expect("é") + 1;
             client.send(&Client::frame(&message[..split], 1, false, true));
             client.send(&Client::frame(b"ping", 9, true, true));
             assert_eq!(client.receive(), (10, b"ping".to_vec()));
             client.send(&Client::frame(&message[split..], 0, true, true));
-            assert_eq!(
-                client.event("audio.start").member_str("sentence_text", ""),
-                "Hello é."
-            );
+            assert_eq!(client.event("audio.start").member_str("sentence_text", ""), "Hello é.");
             let expected = encode_pcm16(&[-0.5, 0.0, 0.5]);
             assert_eq!(client.receive(), (2, expected.clone()));
             assert_eq!(client.receive(), (2, expected));
@@ -375,12 +334,8 @@ fn listening_client_is_not_idle() {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let mut client = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
     let (server, _) = listener.accept().expect("accept");
-    server
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .expect("idle limit");
-    client
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("client timeout");
+    server.set_read_timeout(Some(Duration::from_millis(300))).expect("idle limit");
+    client.set_read_timeout(Some(Duration::from_secs(3))).expect("client timeout");
     let socket = gufo_serve::http::websocket::WebSocket::new(server, Vec::new()).expect("socket");
     // Unmasked final binary frames with a five-byte payload.
     let streaming_until = Instant::now() + Duration::from_millis(1200);
@@ -405,12 +360,7 @@ fn pcm(seconds: f64, loud: bool) -> Vec<u8> {
         .map(|i| {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let noise = ((state >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.002;
-            noise
-                + if loud {
-                    0.3 * (0.11 * i as f32).sin()
-                } else {
-                    0.0
-                }
+            noise + if loud { 0.3 * (0.11 * i as f32).sin() } else { 0.0 }
         })
         .collect();
     encode_pcm16(&samples)
@@ -427,39 +377,23 @@ fn samples(pcm: &[u8]) -> Vec<f32> {
 #[test]
 fn voice_activity_detects() {
     let mut vad = VoiceActivity::new(
-        VadSettings {
-            threshold: 0.5,
-            silence_duration_ms: 300,
-            ..VadSettings::default()
-        },
+        VadSettings { threshold: 0.5, silence_duration_ms: 300, ..VadSettings::default() },
         24000,
     );
     assert!(vad.push(&samples(&pcm(1.0, false))).is_empty());
     let start = vad.push(&samples(&pcm(0.5, true)));
     assert!(start.len() == 1 && start[0].start, "{start:?}");
     // The first voiced frame, within one frame of the tone's onset.
-    assert!(
-        (24000..=24000 + 480).contains(&start[0].sample),
-        "{start:?}"
-    );
+    assert!((24000..=24000 + 480).contains(&start[0].sample), "{start:?}");
     assert!(vad.speaking());
     let stop = vad.push(&samples(&pcm(0.5, false)));
     assert!(stop.len() == 1 && !stop[0].start, "{stop:?}");
-    assert!(
-        (36000 + 7200..=36000 + 7680).contains(&stop[0].sample),
-        "{stop:?}"
-    );
+    assert!((36000 + 7200..=36000 + 7680).contains(&stop[0].sample), "{stop:?}");
     assert!(!vad.speaking());
     // A 60 ms click starts nothing; 140 ms of speech is too little for a turn.
-    assert!(
-        vad.push(&samples(&[pcm(0.06, true), pcm(0.5, false)].concat()))
-            .is_empty()
-    );
+    assert!(vad.push(&samples(&[pcm(0.06, true), pcm(0.5, false)].concat())).is_empty());
     let burst = vad.push(&samples(&[pcm(0.14, true), pcm(0.5, false)].concat()));
-    assert!(
-        burst.len() == 2 && burst[1].voiced_ms < MIN_SPEECH_MS,
-        "{burst:?}"
-    );
+    assert!(burst.len() == 2 && burst[1].voiced_ms < MIN_SPEECH_MS, "{burst:?}");
     // Steady loud noise is the floor, not speech.
     let mut steady = VoiceActivity::new(VadSettings::default(), 24000);
     let mut started = false;
@@ -540,12 +474,10 @@ fn realtime_live_transcription() {
         validate_model: false,
         model_id: "live".into(),
         runner: Some(Box::new(|_, _, _| Err("no upload path".into()))),
-        live: Some(Box::new(
-            |rate: u32| -> Result<Box<dyn LiveTranscription>, String> {
-                assert_eq!(rate, 24000);
-                Ok(Box::new(FakeLive::default()))
-            },
-        )),
+        live: Some(Box::new(|rate: u32| -> Result<Box<dyn LiveTranscription>, String> {
+            assert_eq!(rate, 24000);
+            Ok(Box::new(FakeLive::default()))
+        })),
         ..AsrServiceOptions::default()
     }));
     assert!(asr.supports_live());
@@ -553,14 +485,8 @@ fn realtime_live_transcription() {
         "127.0.0.1",
         0,
         None,
-        HttpServices {
-            asr: Some(asr),
-            ..HttpServices::default()
-        },
-        HttpServerOptions {
-            api_key: "test".into(),
-            ..HttpServerOptions::default()
-        },
+        HttpServices { asr: Some(asr), ..HttpServices::default() },
+        HttpServerOptions { api_key: "test".into(), ..HttpServerOptions::default() },
     )
     .expect("server");
     server.start().expect("start");
@@ -585,18 +511,12 @@ fn realtime_live_transcription() {
             // A live utterance must end before the session changes.
             client.text(r#"{"type":"session.update","session":{"type":"transcription"}}"#);
             assert_eq!(
-                client
-                    .event("error")
-                    .find("error")
-                    .expect("error")
-                    .member_str("message", ""),
+                client.event("error").find("error").expect("error").member_str("message", ""),
                 "commit or clear audio before session.update"
             );
             client.text(r#"{"type":"input_audio_buffer.commit"}"#);
             assert_eq!(
-                client
-                    .event("input_audio_buffer.committed")
-                    .member_str("item_id", ""),
+                client.event("input_audio_buffer.committed").member_str("item_id", ""),
                 item
             );
             client.event("conversation.item.created");
@@ -637,10 +557,7 @@ fn realtime_live_transcription() {
             client.event("conversation.item.created");
             let failed = client.event("conversation.item.input_audio_transcription.failed");
             assert_eq!(
-                failed
-                    .find("error")
-                    .expect("error")
-                    .member_str("message", ""),
+                failed.find("error").expect("error").member_str("message", ""),
                 "no upload path"
             );
         }
@@ -677,14 +594,9 @@ fn realtime_live_transcription() {
             {
                 event = client.next();
             }
+            assert_eq!(event.member_str("type", ""), "input_audio_buffer.speech_stopped");
             assert_eq!(
-                event.member_str("type", ""),
-                "input_audio_buffer.speech_stopped"
-            );
-            assert_eq!(
-                client
-                    .event("input_audio_buffer.committed")
-                    .member_str("item_id", ""),
+                client.event("input_audio_buffer.committed").member_str("item_id", ""),
                 item
             );
             client.event("conversation.item.created");
@@ -710,10 +622,7 @@ fn realtime_live_transcription() {
             {
                 event = client.next();
             }
-            assert_eq!(
-                event.member_str("type", ""),
-                "input_audio_buffer.speech_stopped"
-            );
+            assert_eq!(event.member_str("type", ""), "input_audio_buffer.speech_stopped");
             client.event("input_audio_buffer.cleared");
         }
         server.stop();

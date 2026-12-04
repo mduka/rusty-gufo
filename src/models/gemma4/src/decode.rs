@@ -70,11 +70,7 @@ fn top_two_shares(c: &MtpCandidateLogits) -> (f32, f32) {
     for &l in &c.logits[..c.size] {
         total += f64::from(l - top).exp();
     }
-    let runner = if c.size > 1 {
-        f64::from(second - top).exp()
-    } else {
-        0.0
-    };
+    let runner = if c.size > 1 { f64::from(second - top).exp() } else { 0.0 };
     ((1.0 / total) as f32, (runner / total) as f32)
 }
 
@@ -100,10 +96,7 @@ struct Alternative {
 
 impl Default for Alternative {
     fn default() -> Self {
-        Self {
-            token: -1,
-            signal: 0.0,
-        }
+        Self { token: -1, signal: 0.0 }
     }
 }
 
@@ -134,11 +127,7 @@ fn greedy_alternative(c: &MtpCandidateLogits, chosen: i32) -> Alternative {
     let rest = 1.0 - 1.0 / total;
     Alternative {
         token: c.ids[best] as i32,
-        signal: if rest > 0.0 {
-            (second / rest) as f32
-        } else {
-            0.0
-        },
+        signal: if rest > 0.0 { (second / rest) as f32 } else { 0.0 },
     }
 }
 
@@ -334,11 +323,7 @@ impl<'c> CycleDraft<'c> {
             }
             draft_sampler = Some(s);
         }
-        let pending = cycle
-            .rows
-            .first()
-            .copied()
-            .ok_or("gemma4 cycle without its pending row")?;
+        let pending = cycle.rows.first().copied().ok_or("gemma4 cycle without its pending row")?;
         Ok(Self {
             lookup,
             policy: options.draft_policy,
@@ -426,8 +411,7 @@ impl<'c> CycleDraft<'c> {
             return false;
         }
         let (found, agreed) =
-            s.lookup
-                .find_agreed(s.tokens, &self.context, MIN_MATCH, |_| true, false);
+            s.lookup.find_agreed(s.tokens, &self.context, MIN_MATCH, |_| true, false);
         if found.length == 0 {
             return false;
         }
@@ -475,30 +459,20 @@ impl<'c> CycleDraft<'c> {
                         draft_ms: 0.0,
                     });
                 }
-                let estimate = if self.trace.is_some() {
-                    self.table.estimate(signal)
-                } else {
-                    0.0
-                };
+                let estimate = if self.trace.is_some() { self.table.estimate(signal) } else { 0.0 };
                 if !self.calibrated.include(signal) {
                     let d = self.calibrated.last_decision();
                     if let Some(t) = self.trace.as_mut()
                         && d.compared
                     {
-                        t.stop = Some(TraceStop {
-                            signal,
-                            estimate,
-                            gain: d.gain,
-                            cost: d.cost,
-                        });
+                        t.stop = Some(TraceStop { signal, estimate, gain: d.gain, cost: d.cost });
                     }
                     return true;
                 }
                 if let Some(t) = self.trace.as_mut() {
                     let d = self.calibrated.last_decision();
                     t.estimates.push(estimate);
-                    t.margins
-                        .push(if d.compared { d.gain - d.cost } else { 0.0 });
+                    t.margins.push(if d.compared { d.gain - d.cost } else { 0.0 });
                 }
                 if let Some(sh) = share.as_deref_mut() {
                     sh.rows += 1;
@@ -512,11 +486,7 @@ impl<'c> CycleDraft<'c> {
                 self.chain *= confidence;
                 kept >= self.min_drafts as usize
                     && self.chain
-                        < if self.sampled {
-                            SAMPLED_CHAIN_FLOOR
-                        } else {
-                            GREEDY_CHAIN_FLOOR
-                        }
+                        < if self.sampled { SAMPLED_CHAIN_FLOOR } else { GREEDY_CHAIN_FLOOR }
             }
             DraftPolicy::Fixed => false,
         }
@@ -536,10 +506,8 @@ impl<'c> CycleDraft<'c> {
             t.proposal_margin.push(top - second);
         }
         if self.sampled {
-            let sampler = self
-                .draft_sampler
-                .as_mut()
-                .ok_or("gemma4 sampled cycle without its sampler")?;
+            let sampler =
+                self.draft_sampler.as_mut().ok_or("gemma4 sampled cycle without its sampler")?;
             let proposal = sample_mtp_proposal(c, sampler, &mut self.draft_rng)?;
             if let Some(t) = self.trace.as_mut() {
                 t.proposal_q.push(proposal.probability);
@@ -548,12 +516,7 @@ impl<'c> CycleDraft<'c> {
                     values: c.logits[..c.size].to_vec(),
                 });
             }
-            if self.stop(
-                self.proposals.len(),
-                proposal.probability,
-                c,
-                share.as_deref_mut(),
-            ) {
+            if self.stop(self.proposals.len(), proposal.probability, c, share.as_deref_mut()) {
                 let _ = self.copy(1, share, s);
                 return Ok(DraftProposal::default());
             }
@@ -565,22 +528,14 @@ impl<'c> CycleDraft<'c> {
             self.proposals.push(proposal);
             self.context.push(proposal.token as i32);
             let last = self.copy(1, share, s);
-            return Ok(DraftProposal {
-                token: Some(proposal.token as i32),
-                last,
-            });
+            return Ok(DraftProposal { token: Some(proposal.token as i32), last });
         }
         if let Some(t) = self.trace.as_mut()
             && let Some(&top) = t.proposal_top.last()
         {
             t.proposal_q.push(top);
         }
-        if self.stop(
-            self.context.len() - 1,
-            top_share(c),
-            c,
-            share.as_deref_mut(),
-        ) {
+        if self.stop(self.context.len() - 1, top_share(c), c, share.as_deref_mut()) {
             let _ = self.copy(1, share, s);
             return Ok(DraftProposal::default());
         }
@@ -588,10 +543,7 @@ impl<'c> CycleDraft<'c> {
         self.alternatives.push(greedy_alternative(c, token));
         self.context.push(token);
         let last = self.copy(1, share, s);
-        Ok(DraftProposal {
-            token: Some(token),
-            last,
-        })
+        Ok(DraftProposal { token: Some(token), last })
     }
 }
 
@@ -660,11 +612,7 @@ fn table<'a>(
     sampled: bool,
     sibling: bool,
 ) -> &'a mut DraftCalibration {
-    let tables = if scope == DraftCalibrationScope::Request {
-        session
-    } else {
-        model
-    };
+    let tables = if scope == DraftCalibrationScope::Request { session } else { model };
     &mut tables[usize::from(sampled) + if sibling { 2 } else { 0 }]
 }
 
@@ -708,10 +656,8 @@ impl Session {
         cycle.done = true;
         cycle.trace = None;
         if self.model.trace.is_some() {
-            cycle.trace = Some(CycleRecord {
-                begin_ns: CycleTrace::now(),
-                ..CycleRecord::default()
-            });
+            cycle.trace =
+                Some(CycleRecord { begin_ns: CycleTrace::now(), ..CycleRecord::default() });
         }
         if cycle.max_tokens == 0 {
             return Ok(None);
@@ -736,9 +682,7 @@ impl Session {
                 return Ok(None);
             }
         }
-        let pending = self
-            .pending
-            .ok_or("gemma4 cycle without its pending token")?;
+        let pending = self.pending.ok_or("gemma4 cycle without its pending token")?;
         let position = self.tokens.len() as u32;
         if position + 1 >= self.cache.max_context {
             return Err("session context is full".into());
@@ -796,8 +740,7 @@ impl Session {
                 .is_some_and(|&row| row < DRAFT_HEAD_ROWS)
         };
         self.draft_added.clear();
-        self.draft_vocab
-            .catch_up(&self.tokens, common, Some(&mut self.draft_added));
+        self.draft_vocab.catch_up(&self.tokens, common, Some(&mut self.draft_added));
         let first = (self.draft_vocab.rare().len() - self.draft_added.len()) as u32;
         exec.load_draft_table(&model.device, &mut self.cache, first, &self.draft_added)?;
         Ok(self.draft_vocab.fits(anchor, common))
@@ -857,9 +800,7 @@ impl Session {
                 let alt = draft.alternatives[i];
                 let before = draft.calibrated.expected();
                 if alt.token < 0
-                    || !draft
-                        .calibrated
-                        .include_sibling(i as u32, rows, hits.estimate(alt.signal))
+                    || !draft.calibrated.include_sibling(i as u32, rows, hits.estimate(alt.signal))
                 {
                     break;
                 }
@@ -928,20 +869,14 @@ impl Session {
             let up = if beside { trace.runner_ups[r] } else { -1 };
             if !cycle.sampled {
                 let t = target(r);
-                trace
-                    .row_acceptance
-                    .push(if t == cycle.rows[r + 1] { 1.0 } else { 0.0 });
+                trace.row_acceptance.push(if t == cycle.rows[r + 1] { 1.0 } else { 0.0 });
                 if beside {
-                    trace
-                        .runner_up_acceptance
-                        .push(if up >= 0 && t == up { 1.0 } else { 0.0 });
+                    trace.runner_up_acceptance.push(if up >= 0 && t == up { 1.0 } else { 0.0 });
                 }
                 continue;
             }
             let q = &cycle.proposals[r];
-            let p = sampler
-                .distribution(&logits[r * vocab..(r + 1) * vocab])
-                .map_err(text)?;
+            let p = sampler.distribution(&logits[r * vocab..(r + 1) * vocab]).map_err(text)?;
             trace
                 .row_acceptance
                 .push((p.probability(q.token) / f64::from(q.probability)).min(1.0) as f32);
@@ -963,22 +898,14 @@ impl Session {
                     .position(|&id| id == token)
                     .map_or(0.0, |i| f64::from(q.probabilities[i]))
             };
-            let total: f64 = p
-                .entries()
-                .iter()
-                .map(|e| (e.value - mass(e.token)).max(0.0))
-                .sum();
+            let total: f64 = p.entries().iter().map(|e| (e.value - mass(e.token)).max(0.0)).sum();
             let rest = 1.0 - f64::from(q.probability);
             let mut hit = 0.0;
             if up >= 0 && total > 0.0 && rest > 0.0 {
                 let sibling = up as SampleToken;
                 let own = mass(sibling) / rest;
                 let residual = (p.probability(sibling) - mass(sibling)).max(0.0) / total;
-                hit = if own > 0.0 {
-                    (residual / own).min(1.0)
-                } else {
-                    0.0
-                };
+                hit = if own > 0.0 { (residual / own).min(1.0) } else { 0.0 };
             }
             trace.runner_up_acceptance.push(hit as f32);
         }
@@ -1007,14 +934,8 @@ impl Session {
         let chain = rows.len() - siblings;
         let first = first_row as usize;
         // The cycle's full logit rows, copied on first use when not given.
-        let mut rows_of = Rows {
-            given,
-            owned: None,
-            first,
-            count: rows.len(),
-            total: total_rows,
-            vocab,
-        };
+        let mut rows_of =
+            Rows { given, owned: None, first, count: rows.len(), total: total_rows, vocab };
         if cycle.trace.is_some() {
             if argmax.is_none() {
                 rows_of.ensure(exec)?;
@@ -1062,13 +983,9 @@ impl Session {
             if cycle.sampled && row + 1 < chain {
                 let is_compact = compact(sampler, row)?;
                 let target: SamplingDistribution = if is_compact {
-                    sampler
-                        .distribution_from_candidates(&candidate_row(row))
-                        .map_err(text)?
+                    sampler.distribution_from_candidates(&candidate_row(row)).map_err(text)?
                 } else {
-                    sampler
-                        .distribution(rows_of.row(exec, row)?)
-                        .map_err(text)?
+                    sampler.distribution(rows_of.row(exec, row)?).map_err(text)?
                 };
                 if beside {
                     let v = verify_with_sibling(
@@ -1094,9 +1011,8 @@ impl Session {
                     }
                     t as TokenId
                 } else if compact(sampler, row)? {
-                    let target = sampler
-                        .distribution_from_candidates(&candidate_row(row))
-                        .map_err(text)?;
+                    let target =
+                        sampler.distribution_from_candidates(&candidate_row(row)).map_err(text)?;
                     target.sample(sampler.mutable_rng_state()).map_err(text)? as TokenId
                 } else {
                     sampler.sample(rows_of.row(exec, row)?).map_err(text)? as TokenId
@@ -1131,14 +1047,8 @@ impl Session {
         }
         let scope = model.options.draft_calibration;
         if row < siblings && row + 1 < chain && !agrees {
-            table(
-                scope,
-                &mut self.calibration,
-                &mut exec.calibration,
-                cycle.sampled,
-                true,
-            )
-            .observe(cycle.sibling_signals[row], sibling);
+            table(scope, &mut self.calibration, &mut exec.calibration, cycle.sampled, true)
+                .observe(cycle.sibling_signals[row], sibling);
             if let Some(t) = cycle.trace.as_mut() {
                 t.sibling_observed = Some(sibling);
             }
@@ -1155,9 +1065,8 @@ impl Session {
                 }
                 t as TokenId
             } else if compact(sampler, last)? {
-                let target = sampler
-                    .distribution_from_candidates(&candidate_row(last))
-                    .map_err(text)?;
+                let target =
+                    sampler.distribution_from_candidates(&candidate_row(last)).map_err(text)?;
                 target.sample(sampler.mutable_rng_state()).map_err(text)? as TokenId
             } else {
                 sampler.sample(rows_of.row(exec, last)?).map_err(text)? as TokenId
@@ -1196,9 +1105,8 @@ impl Session {
             && let Some(logits) = rows_of.get()
         {
             // The distribution the pending token was drawn from.
-            let p = sampler
-                .distribution(&logits[last * vocab..(last + 1) * vocab])
-                .map_err(text)?;
+            let p =
+                sampler.distribution(&logits[last * vocab..(last + 1) * vocab]).map_err(text)?;
             let mut top = 0.0f64;
             let mut entropy = 0.0f64;
             for e in p.entries() {
@@ -1236,13 +1144,8 @@ impl Session {
         // The calibrated policy learns from every draft verification judged.
         if !cycle.signals.is_empty() {
             let judged = (row + usize::from(row + 1 < chain)).min(cycle.signals.len());
-            let t = table(
-                scope,
-                &mut self.calibration,
-                &mut exec.calibration,
-                cycle.sampled,
-                false,
-            );
+            let t =
+                table(scope, &mut self.calibration, &mut exec.calibration, cycle.sampled, false);
             for j in 0..judged {
                 t.observe(cycle.signals[j], j < row || agrees);
             }
@@ -1255,8 +1158,7 @@ impl Session {
         let copies_kept = (accepted as usize).saturating_sub(mtp);
         self.stats.copied_accepted += copies_kept as u64;
         if cycle.copied != 0 {
-            self.lookup
-                .observe(cycle.copy_start, cycle.copied, copies_kept);
+            self.lookup.observe(cycle.copy_start, cycle.copied, copies_kept);
         }
         if cycle.small_head {
             self.stats.small_head_cycles += 1;
@@ -1303,11 +1205,7 @@ impl Session {
         let model = Arc::clone(&self.model);
         let mut guard = model.exec();
         let exec = &mut *guard;
-        let mut cycle = Cycle {
-            max_tokens,
-            stop_at_eos,
-            ..Cycle::default()
-        };
+        let mut cycle = Cycle { max_tokens, stop_at_eos, ..Cycle::default() };
         let result = self.decode_cycle(exec, &mut cycle, sampler);
         if let Err(e) = result {
             self.reset();
@@ -1346,11 +1244,8 @@ impl Session {
                 // token alone without running the drafter.
                 cycle.trace = draft.trace.take();
             } else {
-                let ctx = DraftContext {
-                    lookup: &self.lookup,
-                    tokens: &self.tokens,
-                    model: &model,
-                };
+                let ctx =
+                    DraftContext { lookup: &self.lookup, tokens: &self.tokens, model: &model };
                 // A context that continues an earlier passage verifies at
                 // least three copies without running the drafter.
                 if draft.copy(3, None, &ctx) {
@@ -1359,20 +1254,14 @@ impl Session {
                     let pending = cycle.rows[0];
                     let small = self.prepare_draft_head(exec, pending)?;
                     draft.small_head = small;
-                    let ctx = DraftContext {
-                        lookup: &self.lookup,
-                        tokens: &self.tokens,
-                        model: &model,
-                    };
+                    let ctx =
+                        DraftContext { lookup: &self.lookup, tokens: &self.tokens, model: &model };
                     let job = DraftJob {
                         cache: &self.cache,
                         token: pending,
                         position: cycle.position,
                         steps: draft.steps,
-                        head: DraftHead {
-                            small,
-                            table: self.draft_vocab.rare(),
-                        },
+                        head: DraftHead { small, table: self.draft_vocab.rare() },
                     };
                     let drafts = exec.draft_chains(&model.device, &[job], &mut |_, c| {
                         draft.propose(c, None, &ctx)
@@ -1424,11 +1313,7 @@ impl Session {
             self.finish_cycle(exec, cycle, sampler, None, Some(&argmax), 0, n, None)
         } else if use_candidates {
             let candidates = exec.read_candidates(n, &extra)?;
-            let view = VerifyView {
-                rows: &candidates,
-                first: 0,
-                extra: &extra,
-            };
+            let view = VerifyView { rows: &candidates, first: 0, extra: &extra };
             self.finish_cycle(exec, cycle, sampler, None, None, 0, n, Some(&view))
         } else {
             let logits = exec.read_logits(n)?.to_vec();
@@ -1453,10 +1338,7 @@ impl Session {
             d.error = None;
         }
         let model = Arc::clone(&decodes[0].session.model);
-        if decodes
-            .iter()
-            .any(|d| !Arc::ptr_eq(&d.session.model, &model))
-        {
+        if decodes.iter().any(|d| !Arc::ptr_eq(&d.session.model, &model)) {
             for d in decodes.iter_mut() {
                 d.error = Some("gemma4 batch mixes models".into());
             }
@@ -1469,34 +1351,18 @@ impl Session {
         // rest; calibrated sessions may also take the rows that split
         // leaves over.
         let fair = (SPLIT_ROWS / count).max(1) - 1;
-        let spare = if count > 1 {
-            SPLIT_ROWS.saturating_sub(count * (fair + 1))
-        } else {
-            0
-        };
+        let spare = if count > 1 { SPLIT_ROWS.saturating_sub(count * (fair + 1)) } else { 0 };
         let draft_limit = model.draft_tokens().min(fair + spare);
-        let mut share = DraftShare {
-            sessions: count,
-            rows: count,
-            expected: count as f32,
-            fair,
-            spare,
-        };
-        let others = DraftBatch {
-            rows: count - 1,
-            expected: (count - 1) as f32,
-            draft_ms: 0.0,
-        };
+        let mut share =
+            DraftShare { sessions: count, rows: count, expected: count as f32, fair, spare };
+        let others = DraftBatch { rows: count - 1, expected: (count - 1) as f32, draft_ms: 0.0 };
         let batched = count > 1;
         let mut ok = true;
         let mut cycles: Vec<Cycle> = Vec::with_capacity(decodes.len());
         let mut setups: Vec<Option<DraftSetup>> = Vec::with_capacity(decodes.len());
         for d in decodes.iter_mut() {
-            let mut cycle = Cycle {
-                max_tokens: d.max_tokens,
-                stop_at_eos: d.stop_at_eos,
-                ..Cycle::default()
-            };
+            let mut cycle =
+                Cycle { max_tokens: d.max_tokens, stop_at_eos: d.stop_at_eos, ..Cycle::default() };
             let setup = d.session.begin_cycle(
                 exec,
                 &mut cycle,
@@ -1525,11 +1391,7 @@ impl Session {
             let costs = shared_costs(
                 cycles[i].position,
                 model.config().has_experts(),
-                if alone || !batched {
-                    None
-                } else {
-                    Some(&share)
-                },
+                if alone || !batched { None } else { Some(&share) },
             );
             tables.push((calibration, hits, costs, alone));
         }
@@ -1572,11 +1434,8 @@ impl Session {
                 drafts.push(None);
                 continue;
             }
-            let ctx = DraftContext {
-                lookup: &session.lookup,
-                tokens: &session.tokens,
-                model: &model,
-            };
+            let ctx =
+                DraftContext { lookup: &session.lookup, tokens: &session.tokens, model: &model };
             if draft.copy(3, batched.then_some(&mut share), &ctx) {
                 session.finish_draft(
                     &mut cycles[i],
@@ -1619,10 +1478,7 @@ impl Session {
                             token: cycles[i].rows[0],
                             position: cycles[i].position,
                             steps: drafts[i].as_ref().map_or(0, |d| d.steps),
-                            head: DraftHead {
-                                small: heads[i],
-                                table: s.draft_vocab.rare(),
-                            },
+                            head: DraftHead { small: heads[i], table: s.draft_vocab.rare() },
                         }
                     })
                     .collect();
@@ -1630,19 +1486,13 @@ impl Session {
                     .iter()
                     .map(|&i| {
                         let s = &*decodes[i].session;
-                        DraftContext {
-                            lookup: &s.lookup,
-                            tokens: &s.tokens,
-                            model: &model,
-                        }
+                        DraftContext { lookup: &s.lookup, tokens: &s.tokens, model: &model }
                     })
                     .collect();
                 let share_ref = &mut share;
                 exec.draft_chains(&model.device, &jobs, &mut |j, c| {
                     let i = drafting[j];
-                    let draft = drafts[i]
-                        .as_mut()
-                        .ok_or("gemma4 draft job without its chain")?;
+                    let draft = drafts[i].as_mut().ok_or("gemma4 draft job without its chain")?;
                     draft.propose(c, batched.then_some(&mut *share_ref), &contexts[j])
                 })
             };
@@ -1672,9 +1522,8 @@ impl Session {
                 }
             }
         }
-        let active: Vec<usize> = (0..decodes.len())
-            .filter(|&i| !cycles[i].done && decodes[i].error.is_none())
-            .collect();
+        let active: Vec<usize> =
+            (0..decodes.len()).filter(|&i| !cycles[i].done && decodes[i].error.is_none()).collect();
         for i in 0..decodes.len() {
             if cycles[i].done && decodes[i].error.is_none() {
                 decodes[i].result = std::mem::take(&mut cycles[i].result);
@@ -1750,21 +1599,10 @@ impl Session {
                 exec.forward(&model.device, &mut segments, &tokens, &logit_rows, &[])?;
             }
             let total = tokens.len();
-            let logits = if full {
-                Some(exec.read_logits(total)?.to_vec())
-            } else {
-                None
-            };
-            let argmax = if any_argmax {
-                Some(exec.read_argmax(total)?)
-            } else {
-                None
-            };
-            let candidates = if any_candidates {
-                Some(exec.read_candidates(total, &extra)?)
-            } else {
-                None
-            };
+            let logits = if full { Some(exec.read_logits(total)?.to_vec()) } else { None };
+            let argmax = if any_argmax { Some(exec.read_argmax(total)?) } else { None };
+            let candidates =
+                if any_candidates { Some(exec.read_candidates(total, &extra)?) } else { None };
             if model.trace.is_some() {
                 let now = CycleTrace::now();
                 for &i in &active {
@@ -1778,24 +1616,15 @@ impl Session {
             for &i in &active {
                 let n = cycles[i].rows.len();
                 let d = &mut decodes[i];
-                let given = logits
-                    .as_ref()
-                    .map(|l| &l[row0 * vocab..(row0 + n) * vocab]);
+                let given = logits.as_ref().map(|l| &l[row0 * vocab..(row0 + n) * vocab]);
                 let am = if !full && !sample[i] {
                     argmax.as_ref().map(|a| &a[row0..row0 + n])
                 } else {
                     None
                 };
-                let view = candidates.as_ref().map(|c| VerifyView {
-                    rows: c,
-                    first: row0,
-                    extra: &extra,
-                });
-                let view = if !full && sample[i] {
-                    view.as_ref()
-                } else {
-                    None
-                };
+                let view =
+                    candidates.as_ref().map(|c| VerifyView { rows: c, first: row0, extra: &extra });
+                let view = if !full && sample[i] { view.as_ref() } else { None };
                 d.session.finish_cycle(
                     exec,
                     &mut cycles[i],
@@ -1840,10 +1669,7 @@ impl Session {
         if sessions.iter().any(|s| !Arc::ptr_eq(&s.model, &model)) {
             return Err("gemma4 batch mixes models".into());
         }
-        if sessions
-            .iter()
-            .any(|s| s.tokens.len() >= s.cache.max_context as usize)
-        {
+        if sessions.iter().any(|s| s.tokens.len() >= s.cache.max_context as usize) {
             return Err("session context is full".into());
         }
         let mut guard = model.exec();

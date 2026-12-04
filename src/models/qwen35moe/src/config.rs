@@ -108,10 +108,7 @@ impl ModelConfig {
         read("expert_count", &mut c.expert_count);
         read("expert_used_count", &mut c.expert_used_count);
         read("expert_feed_forward_length", &mut c.expert_ff_length);
-        read(
-            "expert_shared_feed_forward_length",
-            &mut c.expert_shared_ff_length,
-        );
+        read("expert_shared_feed_forward_length", &mut c.expert_shared_ff_length);
 
         // MTP layers count towards block_count but are not part of the stack.
         let names = || gguf.tensors().iter().map(|t| t.name);
@@ -127,7 +124,7 @@ impl ModelConfig {
             n.starts_with("model.visual") || n.starts_with("visual.") || n.starts_with("v.")
         }) {
             return Err(
-                "Model contains vision encoder tensors; text-only contract violation".into(),
+                "Model contains vision encoder tensors; text-only contract violation".into()
             );
         }
         if let Some(name) = gguf.string("general.name") {
@@ -135,9 +132,7 @@ impl ModelConfig {
         }
         if let Some(embedding) = gguf.tensor("token_embd.weight")
             && c.hidden_size > 0
-            && embedding
-                .elements()
-                .is_multiple_of(u64::from(c.hidden_size))
+            && embedding.elements().is_multiple_of(u64::from(c.hidden_size))
         {
             c.vocab_size = (embedding.elements() / u64::from(c.hidden_size)) as u32;
         }

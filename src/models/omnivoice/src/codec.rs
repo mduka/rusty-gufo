@@ -77,9 +77,7 @@ pub(crate) fn require(
 /// `Upload`.
 pub(crate) fn upload(stream: &Stream, data: &[f32]) -> Result<DeviceBuffer<f32>, String> {
     let mut buffer = stream.alloc(data.len().max(1)).map_err(hip)?;
-    stream
-        .upload(data, buffer.slice_mut(0..data.len()))
-        .map_err(hip)?;
+    stream.upload(data, buffer.slice_mut(0..data.len())).map_err(hip)?;
     Ok(buffer)
 }
 
@@ -92,9 +90,7 @@ pub(crate) fn upload_tensor(
 ) -> Result<DeviceBuffer<f32>, String> {
     let tensor = file.expect(name, DType::F32, shape)?;
     let mut buffer = stream.alloc(tensor.elements().max(1)).map_err(hip)?;
-    stream
-        .upload_bytes(file.bytes(tensor), buffer.slice_mut(0..tensor.elements()))
-        .map_err(hip)?;
+    stream.upload_bytes(file.bytes(tensor), buffer.slice_mut(0..tensor.elements())).map_err(hip)?;
     Ok(buffer)
 }
 
@@ -211,14 +207,7 @@ impl Ops {
                 length,
             )?;
         }
-        k::add_channel_bias(
-            stream,
-            output,
-            length,
-            conv.bias.as_slice(),
-            conv.output,
-            length,
-        )
+        k::add_channel_bias(stream, output, length, conv.bias.as_slice(), conv.output, length)
     }
 
     /// `x[c][t] += unit(x)` over `channels` x `length` (`signal` holds
@@ -402,12 +391,8 @@ impl Codec {
                 &format!("{prefix}.project_out.weight"),
                 &[hidden, codec.codebook_dim],
             )?;
-            let bias = upload_tensor(
-                &stream,
-                &file,
-                &format!("{prefix}.project_out.bias"),
-                &[hidden],
-            )?;
+            let bias =
+                upload_tensor(&stream, &file, &format!("{prefix}.project_out.bias"), &[hidden])?;
             let table = c * codec.codebook_size * hidden;
             let table_len = codec.codebook_size * hidden;
             blas.sgemm(
@@ -436,12 +421,8 @@ impl Codec {
             .map_err(launch)?;
             stream.synchronize().map_err(hip)?;
         }
-        let fc2_weight = upload_tensor(
-            &stream,
-            &file,
-            "fc2.weight",
-            &[acoustic.latent_channels, hidden],
-        )?;
+        let fc2_weight =
+            upload_tensor(&stream, &file, "fc2.weight", &[acoustic.latent_channels, hidden])?;
         let fc2_bias = upload_tensor(&stream, &file, "fc2.bias", &[acoustic.latent_channels])?;
         let input_conv = load_conv(
             &stream,
@@ -499,28 +480,13 @@ impl Codec {
                     conv2: load_conv(&stream, &file, &format!("{name}.conv2"), out, out, 1, 1)?,
                 });
             }
-            blocks.push(DecoderBlock {
-                alpha,
-                upsample,
-                units,
-            });
+            blocks.push(DecoderBlock { alpha, upsample, units });
             channels = out;
         }
-        let final_alpha = upload_tensor(
-            &stream,
-            &file,
-            "acoustic_decoder.snake1.alpha",
-            &[1, channels, 1],
-        )?;
-        let output_conv = load_conv(
-            &stream,
-            &file,
-            "acoustic_decoder.conv2",
-            channels,
-            1,
-            RESIDUAL_KERNEL,
-            1,
-        )?;
+        let final_alpha =
+            upload_tensor(&stream, &file, "acoustic_decoder.snake1.alpha", &[1, channels, 1])?;
+        let output_conv =
+            load_conv(&stream, &file, "acoustic_decoder.conv2", channels, 1, RESIDUAL_KERNEL, 1)?;
         let encoder = Encoder::load(config, &file, &stream)?;
         let bound =
             u32::try_from(codec.codebook_size).map_err(|_| "codebook too large".to_string())?;
@@ -538,11 +504,7 @@ impl Codec {
             quantized: one(&stream)?,
             signals: [one(&stream)?, one(&stream)?],
             encoder,
-            scratch: Scratch {
-                y: one(&stream)?,
-                padded: one(&stream)?,
-                columns: one(&stream)?,
-            },
+            scratch: Scratch { y: one(&stream)?, padded: one(&stream)?, columns: one(&stream)? },
             ops: Ops { blas, stream },
         })
     }
@@ -585,8 +547,7 @@ impl Codec {
     /// `codes` is `[codebook][frame]`; yields `frames * frame_samples`
     /// samples.
     pub fn decode(&mut self, codes: &[i32], frames: usize) -> Result<Vec<f32>, String> {
-        self.decode_inner(codes, frames)
-            .map_err(|e| format!("OmniVoice decode: {e}"))
+        self.decode_inner(codes, frames).map_err(|e| format!("OmniVoice decode: {e}"))
     }
 
     fn decode_inner(&mut self, codes: &[i32], frames: usize) -> Result<Vec<f32>, String> {
@@ -626,8 +587,7 @@ impl Codec {
         )
         .map_err(launch)?;
         // fc2 into the input convolution's padded, channel-major buffer.
-        s.fill_bytes(scratch.padded.slice_mut(0..latent * stride), 0)
-            .map_err(hip)?;
+        s.fill_bytes(scratch.padded.slice_mut(0..latent * stride), 0).map_err(hip)?;
         ops.blas
             .sgemm(
                 s,
@@ -665,9 +625,7 @@ impl Codec {
         let mut length = frames;
         let (mut current, mut other) = (first, second);
         for block in &self.blocks {
-            length = ops
-                .block(scratch, block, current, length, other)
-                .map_err(launch)?;
+            length = ops.block(scratch, block, current, length, other).map_err(launch)?;
             std::mem::swap(&mut current, &mut other);
         }
         let output_pad = self.output_conv.pad();
@@ -677,9 +635,7 @@ impl Codec {
             current.slice(0..channels * length),
             length,
             self.final_alpha.as_slice(),
-            scratch
-                .padded
-                .slice_mut(0..channels * (length + 2 * output_pad)),
+            scratch.padded.slice_mut(0..channels * (length + 2 * output_pad)),
             channels,
             length,
             output_pad,
@@ -687,16 +643,13 @@ impl Codec {
         .map_err(launch)?;
         ops.apply(
             &self.output_conv,
-            scratch
-                .padded
-                .slice(0..channels * (length + 2 * output_pad)),
+            scratch.padded.slice(0..channels * (length + 2 * output_pad)),
             length,
             scratch.y.slice_mut(0..length),
         )
         .map_err(launch)?;
         let mut audio = vec![0.0f32; length];
-        s.download_blocking(scratch.y.slice(0..length), &mut audio)
-            .map_err(hip)?;
+        s.download_blocking(scratch.y.slice(0..length), &mut audio).map_err(hip)?;
         Ok(audio)
     }
 }

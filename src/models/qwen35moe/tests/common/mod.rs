@@ -24,16 +24,10 @@ pub struct Quant {
 }
 
 /// `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` (unsloth).
-pub const UD_Q4_K_M: Quant = Quant {
-    set: "ud-q4_k_m",
-    variable: "GUFO_QWEN35MOE_MODEL",
-};
+pub const UD_Q4_K_M: Quant = Quant { set: "ud-q4_k_m", variable: "GUFO_QWEN35MOE_MODEL" };
 
 /// `Qwen3.6-35B-A3B-Q8_0.gguf` (unsloth).
-pub const Q8_0: Quant = Quant {
-    set: "q8_0",
-    variable: "GUFO_QWEN35MOE_Q8_MODEL",
-};
+pub const Q8_0: Quant = Quant { set: "q8_0", variable: "GUFO_QWEN35MOE_Q8_MODEL" };
 
 impl Quant {
     /// The model file. Unset, the variable's name stands in for the path,
@@ -66,29 +60,18 @@ pub fn fnv1a64(values: &[f32]) -> String {
     let hash = values
         .iter()
         .flat_map(|v| v.to_le_bytes())
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")
 }
 
 pub fn u32s(value: &Value) -> Vec<u32> {
-    value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| u32::try_from(v.as_u64().unwrap()).unwrap())
-        .collect()
+    value.as_array().unwrap().iter().map(|v| u32::try_from(v.as_u64().unwrap()).unwrap()).collect()
 }
 
 /// The chat prompt around `body` synthetic tokens: `head + body + tail`.
 pub fn synthetic(prefill: &Value, body: usize) -> Vec<u32> {
     let body = (0..body as u32).map(|i| 1000 + (i * 7919 + 13) % 50_000);
-    u32s(&prefill["head"])
-        .into_iter()
-        .chain(body)
-        .chain(u32s(&prefill["tail"]))
-        .collect()
+    u32s(&prefill["head"]).into_iter().chain(body).chain(u32s(&prefill["tail"])).collect()
 }
 
 /// A case's prompt: its own ids, the synthetic `body`, or the haiku prompt.
@@ -127,10 +110,7 @@ pub fn trace(
         if step > 0 || !skip_first_logits {
             let digest = fnv1a64(&engine.logits().unwrap());
             if digest != digests[step].as_str().unwrap() {
-                return Some(format!(
-                    "step {step}: logits {digest}, C++ {}",
-                    digests[step]
-                ));
+                return Some(format!("step {step}: logits {digest}, C++ {}", digests[step]));
             }
         }
         if step + 1 < ids.len() {

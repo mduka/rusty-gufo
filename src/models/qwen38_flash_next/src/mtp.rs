@@ -61,11 +61,7 @@ pub struct MtpCandidates {
 
 impl Default for MtpCandidates {
     fn default() -> Self {
-        Self {
-            ids: [0; MTP_CANDIDATES],
-            logits: [0.0; MTP_CANDIDATES],
-            size: 0,
-        }
+        Self { ids: [0; MTP_CANDIDATES], logits: [0.0; MTP_CANDIDATES], size: 0 }
     }
 }
 
@@ -172,11 +168,8 @@ impl Executor {
             let mtp = session.mtp.as_ref().ok_or("no MTP block loaded")?;
             (mtp.position, mtp.blocks, mtp.residual_valid)
         };
-        let (token, candidates, kv_only) = (
-            output.token.is_some(),
-            output.candidates.is_some(),
-            output.kv_only,
-        );
+        let (token, candidates, kv_only) =
+            (output.token.is_some(), output.candidates.is_some(), output.kv_only);
         if (hidden_row < 0 && !residual_valid)
             || (kv_only && (hidden_row < 0 || token || candidates))
         {
@@ -194,11 +187,7 @@ impl Executor {
             pos + n,
             pos,
             blocks,
-            if pos + n > c.indexer_top_k {
-                (pos + n) / c.compress_ratio
-            } else {
-                blocks
-            },
+            if pos + n > c.indexer_top_k { (pos + n) / c.compress_ratio } else { blocks },
             blocks,
         )?;
         session.mutation_epoch += 1;
@@ -207,11 +196,7 @@ impl Executor {
         }
         let sparse = pos + n > c.indexer_top_k;
         let complete = (pos + n) / c.compress_ratio;
-        let pool = if sparse {
-            complete.saturating_sub(blocks)
-        } else {
-            0
-        };
+        let pool = if sparse { complete.saturating_sub(blocks) } else { 0 };
         let graph_pool = n / c.compress_ratio + 1;
         let graph = source == HiddenSource::Kept && n <= VEC_BATCH && pool <= graph_pool;
         // Captured graphs bake in the head: key on the one this draft reads.
@@ -240,13 +225,9 @@ impl Executor {
             pool_grid: if graph { graph_pool } else { pool },
             subset,
         };
-        self.run(session, key, graph, |core, stream, session| {
-            core.mtp_body(stream, session, body)
-        })
-        .map_err(|e| e.to_string())?;
-        self.core
-            .read_mtp_outputs(&self.stream, output)
+        self.run(session, key, graph, |core, stream, session| core.mtp_body(stream, session, body))
             .map_err(|e| e.to_string())?;
+        self.core.read_mtp_outputs(&self.stream, output).map_err(|e| e.to_string())?;
         let mtp = session.mtp.as_mut().ok_or("no MTP block loaded")?;
         mtp.position = pos + n;
         mtp.residual_valid = !kv_only;
@@ -416,11 +397,8 @@ impl Executor {
         }
         let vocab = self.config().vocab_size;
         let constrained = sampler.has_constraint();
-        let mut tentative = if constrained {
-            sampler.clone()
-        } else {
-            sampler.without_constraint()
-        };
+        let mut tentative =
+            if constrained { sampler.clone() } else { sampler.without_constraint() };
         let mut constraint_alive = constrained;
         let mut masks = [const { None }; COMPACT_VERIFICATION_ROWS];
         let (mut triples, mut offsets) = (Vec::new(), vec![0u32]);
@@ -431,9 +409,7 @@ impl Executor {
             }
             offsets.push(u32::try_from(triples.len() / 3).map_err(|e| e.to_string())?);
             if constraint_alive && tentative.forced_token().is_none() {
-                masks[row] = tentative
-                    .cached_constraint_bitmask()
-                    .filter(|bits| bits.restricts);
+                masks[row] = tentative.cached_constraint_bitmask().filter(|bits| bits.restricts);
             }
             if row + 1 < rows {
                 let draft = TokenId::try_from(draft).map_err(|e| e.to_string())?;
@@ -454,11 +430,7 @@ impl Executor {
         let workspace = k::mtp_candidate_workspace(vocab) as usize;
         let entries = COMPACT_VERIFICATION_ROWS * MTP_CANDIDATES + capacity;
         let mask_words = vocab.div_ceil(32) as usize;
-        if core
-            .verification
-            .as_ref()
-            .is_none_or(|v| v.candidate_capacity < entries)
-        {
+        if core.verification.as_ref().is_none_or(|v| v.candidate_capacity < entries) {
             let ids = COMPACT_VERIFICATION_ROWS * workspace;
             let masks = COMPACT_VERIFICATION_ROWS * mask_words;
             // Exactly sized, as C++'s `AllocateDevice`: kernels run slower on
@@ -474,10 +446,7 @@ impl Executor {
             });
         }
         let penalty_rows = core.penalty_rows.as_ref().ok_or("penalty rows missing")?;
-        let scratch = core
-            .verification
-            .as_mut()
-            .ok_or("verification scratch missing")?;
+        let scratch = core.verification.as_mut().ok_or("verification scratch missing")?;
         let logits = verification_logits(
             core.selected,
             &core.batch_logits,
@@ -522,9 +491,7 @@ impl Executor {
             e6,
             scratch.ids.slice_mut(0..rows * workspace),
             scratch.scratch_ids.slice_mut(0..rows * workspace),
-            scratch
-                .candidates
-                .slice_mut(0..8 * (rows * MTP_CANDIDATES + capacity)),
+            scratch.candidates.slice_mut(0..8 * (rows * MTP_CANDIDATES + capacity)),
             rows as u32,
             vocab,
             (mask_active != 0).then(|| scratch.allowed_masks.slice(0..rows * mask_words)),
@@ -595,25 +562,16 @@ impl Executor {
         let needed = (triples.len() / 3).max(1);
         let error = |e: gufo_hip::HipError| format!("verification penalty upload: {e}");
         let core = &mut self.core;
-        if core
-            .penalty_rows
-            .as_ref()
-            .is_none_or(|p| p.capacity < needed)
-        {
+        if core.penalty_rows.as_ref().is_none_or(|p| p.capacity < needed) {
             let capacity = needed.max(2 * core.penalty_rows.as_ref().map_or(0, |p| p.capacity));
             core.penalty_rows = Some(PenaltyRows {
-                triples: self
-                    .stream
-                    .alloc_persistent::<u32>(3 * capacity)
-                    .map_err(error)?,
+                triples: self.stream.alloc_persistent::<u32>(3 * capacity).map_err(error)?,
                 capacity,
             });
         }
         let rows = core.penalty_rows.as_mut().ok_or("penalty rows missing")?;
         if !triples.is_empty() {
-            self.stream
-                .upload(triples, rows.triples.slice_mut(0..triples.len()))
-                .map_err(error)?;
+            self.stream.upload(triples, rows.triples.slice_mut(0..triples.len())).map_err(error)?;
         }
         Ok(())
     }
@@ -692,10 +650,7 @@ impl Core {
         let c = self.model.config.clone();
         let model = Arc::clone(&self.model);
         let l = model.mtp.as_ref().ok_or("no MTP block loaded")?;
-        let nextn = l
-            .nextn
-            .as_ref()
-            .ok_or("MTP block without its projections")?;
+        let nextn = l.nextn.as_ref().ok_or("MTP block without its projections")?;
         let Block::Attention(a) = &l.block else {
             return Err("the MTP block has no attention".into());
         };
@@ -729,23 +684,14 @@ impl Core {
         )
         .map_err(launch_error("draft embedding norm"))?;
         let cancelled = session.check_cancelled_in(stream);
-        let Session {
-            mtp,
-            control,
-            max_context,
-            index_capacity,
-            vision,
-            ..
-        } = session;
+        let Session { mtp, control, max_context, index_capacity, vision, .. } = session;
         let (max_context, index_capacity) = (*max_context, *index_capacity);
         let mtp = mtp.as_mut().ok_or("no MTP block loaded")?;
         let source_rows = match b.source {
             HiddenSource::Kept => self.options.max_speculative,
             HiddenSource::Trunk => self.widths.scratch_rows as u32,
         };
-        let row = control
-            .hidden_row(n, source_rows)
-            .ok_or("hidden row not uploaded")?;
+        let row = control.hidden_row(n, source_rows).ok_or("hidden row not uploaded")?;
         if b.source == HiddenSource::Trunk && b.hidden_row >= 0 {
             // Eager catch-up normalizes the trunk rows in place of a copy;
             // captured blocks (kept rows) select theirs on the device, since
@@ -769,11 +715,8 @@ impl Core {
             };
             // The carried residual is read only for one token at row -1; a
             // kept row reads the source instead.
-            let alt = if b.hidden_row < 0 {
-                mtp.h.slice(0..hc)
-            } else {
-                base.range(0..n as usize * hc)
-            };
+            let alt =
+                if b.hidden_row < 0 { mtp.h.slice(0..hc) } else { base.range(0..n as usize * hc) };
             k::mtp_hidden(
                 stream,
                 base,
@@ -842,9 +785,7 @@ impl Core {
             };
             let cache_only = b.kv_only && a.qkv.is_some();
             pass.hc_mix_batch(&l.hc_attn, false, !cache_only, n)?;
-            let position = control
-                .mtp_position(n)
-                .ok_or("draft position not uploaded")?;
+            let position = control.mtp_position(n).ok_or("draft position not uploaded")?;
             if cache_only {
                 // Known trunk rows replace the draft residual on the next
                 // forward: only K/V and the pooled indexer keys survive.
@@ -861,10 +802,10 @@ impl Core {
                     n,
                 )?;
                 // Only K/V: the query and gate views are empty.
-                let ([qg], [q, gate]) = pass.s.phase.views(
-                    [pass.s.qg.at(0)],
-                    [pass.s.q.part(0..0), pass.s.attn_gate.part(0..0)],
-                );
+                let ([qg], [q, gate]) = pass
+                    .s
+                    .phase
+                    .views([pass.s.qg.at(0)], [pass.s.q.part(0..0), pass.s.attn_gate.part(0..0)]);
                 let prepared = k::prepare_attention(
                     stream,
                     qg,
@@ -955,14 +896,11 @@ impl Core {
                         a.v.as_ref().ok_or("missing value projection")?,
                     );
                     let x = at(&pass.s.mixed, 0);
-                    pass.ctx
-                        .dense_batch(q, x, pass.s.phase.slice_mut(pass.s.qg.at(0)), n)?;
+                    pass.ctx.dense_batch(q, x, pass.s.phase.slice_mut(pass.s.qg.at(0)), n)?;
                     let x = at(&pass.s.mixed, 0);
-                    pass.ctx
-                        .dense_batch(kk, x, pass.s.phase.slice_mut(pass.s.k.at(0)), n)?;
+                    pass.ctx.dense_batch(kk, x, pass.s.phase.slice_mut(pass.s.k.at(0)), n)?;
                     let x = at(&pass.s.mixed, 0);
-                    pass.ctx
-                        .dense_batch(v, x, pass.s.phase.slice_mut(pass.s.v.at(0)), n)?;
+                    pass.ctx.dense_batch(v, x, pass.s.phase.slice_mut(pass.s.v.at(0)), n)?;
                 }
             }
             let attention_control = AttentionControl {
@@ -1108,12 +1046,8 @@ impl Core {
             remap(self.s.mtp_ids.slice_mut(0..count), count as u32)?;
         }
         if token {
-            let id = self
-                .s
-                .mtp_token
-                .slice_mut(0..1)
-                .cast::<u32>()
-                .ok_or("misaligned draft token")?;
+            let id =
+                self.s.mtp_token.slice_mut(0..1).cast::<u32>().ok_or("misaligned draft token")?;
             remap(id, 1)?;
         }
         Ok(())
@@ -1152,12 +1086,8 @@ impl Core {
                 vocab,
             )
             .map_err(launch_error("draft argmax"))?;
-            let row = self
-                .s
-                .mtp_token
-                .slice_mut(0..2)
-                .cast::<u32>()
-                .ok_or("misaligned draft token")?;
+            let row =
+                self.s.mtp_token.slice_mut(0..2).cast::<u32>().ok_or("misaligned draft token")?;
             k::argmax_confidence(stream, logits, row, vocab)
                 .map_err(launch_error("draft confidence"))?;
         }

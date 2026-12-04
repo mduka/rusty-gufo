@@ -260,9 +260,7 @@ impl Config {
             r.fail("only one PLE layer is supported");
         } else if let Some(&layer) = layers.first() {
             if layer >= u64::from(c.num_layers) {
-                return Err(r
-                    .error
-                    .unwrap_or_else(|| "PLE layer lies outside the trunk".into()));
+                return Err(r.error.unwrap_or_else(|| "PLE layer lies outside the trunk".into()));
             }
             c.ple_layer = Some(layer as u32);
             c.ple_ngram_size = r.u32("ple.ngram_size", None);
@@ -547,11 +545,7 @@ pub(crate) mod tests_support {
         c.ple_heads = 16;
         c.ple_head_dim = 160;
         c.ple_conv_kernel = 4;
-        c.ple_multipliers = [
-            0x9E37_79B9_7F4A_7C15,
-            0xC2B2_AE3D_27D4_EB4F,
-            0x1656_67B1_9E37_79F9,
-        ];
+        c.ple_multipliers = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9];
         for h in 0..16 {
             c.ple_head_vocab[h] = 1_000_003 + h as u32 * 17;
             c.ple_head_offsets[h] = h as u32 * 2_000_000;
@@ -664,20 +658,11 @@ mod tests {
         ] {
             fields.insert(format!("qwen4exp.{key}"), Field::U32(value));
         }
-        fields.insert(
-            "qwen4exp.attention.layer_norm_rms_epsilon".into(),
-            Field::F32(1e-6),
-        );
+        fields.insert("qwen4exp.attention.layer_norm_rms_epsilon".into(), Field::F32(1e-6));
         fields.insert("qwen4exp.rope.freq_base".into(), Field::F32(1e7));
-        fields.insert(
-            "qwen4exp.rope.dimension_sections".into(),
-            Field::U64s(vec![11, 11, 10, 0]),
-        );
+        fields.insert("qwen4exp.rope.dimension_sections".into(), Field::U64s(vec![11, 11, 10, 0]));
         let ratios = (0..48).map(|i| if i % 4 == 3 { 4 } else { 0 }).collect();
-        fields.insert(
-            "qwen4exp.attention.compress_ratios".into(),
-            Field::U64s(ratios),
-        );
+        fields.insert("qwen4exp.attention.compress_ratios".into(), Field::U64s(ratios));
         fields
     }
 
@@ -693,10 +678,7 @@ mod tests {
         let mut trunk = tests_support::flash_next();
         let mut sidecar = trunk.clone();
         sidecar.nextn_layers = 1;
-        assert!(
-            sidecar.mtp_matches(&trunk),
-            "matching MTP constants rejected"
-        );
+        assert!(sidecar.mtp_matches(&trunk), "matching MTP constants rejected");
         let integers: [fn(&mut Config) -> &mut u32; 5] = [
             |c| &mut c.hc_low_rank,
             |c| &mut c.context_length,
@@ -716,33 +698,21 @@ mod tests {
         for member in floats {
             let mut wrong = sidecar.clone();
             *member(&mut wrong) *= 2.0;
-            assert!(
-                !wrong.mtp_matches(&trunk),
-                "MTP numerical constant mismatch accepted"
-            );
+            assert!(!wrong.mtp_matches(&trunk), "MTP numerical constant mismatch accepted");
         }
         let mut wrong = sidecar.clone();
         wrong.rope_sections.swap(0, 2);
-        assert!(
-            !wrong.mtp_matches(&trunk),
-            "MTP RoPE partition mismatch accepted"
-        );
+        assert!(!wrong.mtp_matches(&trunk), "MTP RoPE partition mismatch accepted");
         sidecar.ple_layer = None;
         trunk.ple_layer = Some(1);
-        assert!(
-            sidecar.mtp_matches(&trunk),
-            "trunk-only PLE incorrectly required in MTP"
-        );
+        assert!(sidecar.mtp_matches(&trunk), "trunk-only PLE incorrectly required in MTP");
     }
 
     #[test]
     fn malformed_metadata_is_refused() {
         let valid = valid();
         parse(&valid, true).unwrap();
-        for key in [
-            "qwen4exp.rope.dimension_sections",
-            "qwen4exp.attention.compress_ratios",
-        ] {
+        for key in ["qwen4exp.rope.dimension_sections", "qwen4exp.attention.compress_ratios"] {
             let mut wrong = valid.clone();
             wrong.remove(key);
             assert!(parse(&wrong, true).is_err(), "missing {key}");
@@ -769,10 +739,7 @@ mod tests {
             vec![u64::MAX, 11, 10, 0],
         ] {
             let mut wrong = valid.clone();
-            wrong.insert(
-                "qwen4exp.rope.dimension_sections".into(),
-                Field::U64s(sections.clone()),
-            );
+            wrong.insert("qwen4exp.rope.dimension_sections".into(), Field::U64s(sections.clone()));
             assert!(parse(&wrong, true).is_err(), "sections {sections:?}");
         }
         for (index, value) in [(0, 4), (3, 0), (7, 8), (3, 4097), (3, u64::MAX)] {
@@ -798,11 +765,7 @@ mod tests {
             wrong.insert(format!("qwen4exp.{key}"), Field::U32(value));
             assert!(parse(&wrong, true).is_err(), "{key} = {value}");
         }
-        for value in [
-            Field::Str("4"),
-            Field::I64s(vec![-1]),
-            Field::U64s(vec![48]),
-        ] {
+        for value in [Field::Str("4"), Field::I64s(vec![-1]), Field::U64s(vec![48])] {
             let mut wrong = valid.clone();
             wrong.insert("qwen4exp.ple.layers".into(), value);
             assert!(parse(&wrong, true).is_err(), "ple.layers");
@@ -816,10 +779,7 @@ mod tests {
         parse(&sparse, false).unwrap();
         *ratios(&mut sparse).last_mut().unwrap() = 8;
         assert!(parse(&sparse, false).is_err(), "MTP ratio 8 accepted");
-        let (draft, trunk) = (
-            parse(&sidecar, false).unwrap(),
-            parse(&valid, true).unwrap(),
-        );
+        let (draft, trunk) = (parse(&sidecar, false).unwrap(), parse(&valid, true).unwrap());
         assert!(draft.mtp_matches(&trunk));
     }
 }

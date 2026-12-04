@@ -45,9 +45,7 @@ fn dialect(path: &str) -> Dialect {
     gufo_hip::MappedFile::open(Path::new(path))
         .ok()
         .and_then(|file| {
-            gufo_core::gguf::Gguf::parse(file.bytes())
-                .ok()
-                .map(|gguf| Dialect::of_gguf(&gguf))
+            gufo_core::gguf::Gguf::parse(file.bytes()).ok().map(|gguf| Dialect::of_gguf(&gguf))
         })
         .unwrap_or_default()
 }
@@ -109,10 +107,7 @@ struct DFlashDraft {
 
 impl Engine {
     fn load(path: &str) -> Result<Self, String> {
-        Ok(Self {
-            target: Target::load(Path::new(path), CONTEXT)?,
-            draft: None,
-        })
+        Ok(Self { target: Target::load(Path::new(path), CONTEXT)?, draft: None })
     }
 
     /// `CreateQwenVerifier`: the requested draft, if any.
@@ -129,12 +124,9 @@ impl Engine {
     fn attach_mtp(&mut self, options: &PromptOptions) -> Result<(), String> {
         let failed = |e: String| format!("Failed to initialize MTP backend: {e}");
         let stream = self.target.model().stream();
-        let model = MtpModel::load(
-            stream,
-            Path::new(&options.mtp_model_path),
-            self.target.weights(),
-        )
-        .map_err(failed)?;
+        let model =
+            MtpModel::load(stream, Path::new(&options.mtp_model_path), self.target.weights())
+                .map_err(failed)?;
         let backend = MtpBackend::new(
             stream,
             &model,
@@ -145,12 +137,8 @@ impl Engine {
             },
         )
         .map_err(failed)?;
-        let mut verifier = Verifier::with_draft(
-            backend,
-            options.min_draft_tokens,
-            options.draft_tokens,
-            true,
-        );
+        let mut verifier =
+            Verifier::with_draft(backend, options.min_draft_tokens, options.draft_tokens, true);
         verifier.set_retain_frontier_logits(false);
         self.draft = Some(Draft::Mtp(Box::new(MtpVerifier { model, verifier })));
         Ok(())
@@ -172,23 +160,15 @@ impl Engine {
         let stream = Stream::new().map_err(|e| failed(format!("HIP stream: {e}")))?;
         let mut scratch = DraftScratch::new(&stream, &model, CONTEXT).map_err(failed)?;
         let mut verifier = Verifier::new(
-            &DraftContext {
-                stream: &stream,
-                model: &model,
-                scratch: &mut scratch,
-            },
+            &DraftContext { stream: &stream, model: &model, scratch: &mut scratch },
             config,
             options.min_draft_tokens,
             options.draft_tokens,
         )
         .map_err(failed)?;
         verifier.set_retain_frontier_logits(false);
-        self.draft = Some(Draft::DFlash(Box::new(DFlashDraft {
-            model,
-            scratch,
-            stream,
-            verifier,
-        })));
+        self.draft =
+            Some(Draft::DFlash(Box::new(DFlashDraft { model, scratch, stream, verifier })));
         Ok(())
     }
 
@@ -218,10 +198,7 @@ impl Engine {
             }
             Some(Draft::Mtp(draft)) => {
                 let (model, session) = self.target.parts_mut();
-                let mut exec = MtpExec {
-                    model,
-                    mtp: &draft.model,
-                };
+                let mut exec = MtpExec { model, mtp: &draft.model };
                 draft.verifier.generate(
                     &mut exec,
                     session,
@@ -233,13 +210,7 @@ impl Engine {
             }
             None => {
                 let (model, session) = self.target.parts_mut();
-                model.generate(
-                    session,
-                    prompt,
-                    options.max_tokens,
-                    &options.sampling,
-                    on_token,
-                )
+                model.generate(session, prompt, options.max_tokens, &options.sampling, on_token)
             }
         }
     }
@@ -249,21 +220,11 @@ impl Engine {
         match &self.draft {
             Some(Draft::DFlash(draft)) => {
                 let s = draft.verifier.stats();
-                Some((
-                    s.acceptance_rate(),
-                    s.draft_tokens,
-                    s.accepted_tokens,
-                    s.verification_steps,
-                ))
+                Some((s.acceptance_rate(), s.draft_tokens, s.accepted_tokens, s.verification_steps))
             }
             Some(Draft::Mtp(draft)) => {
                 let s = draft.verifier.stats();
-                Some((
-                    s.acceptance_rate(),
-                    s.draft_tokens,
-                    s.accepted_tokens,
-                    s.verification_steps,
-                ))
+                Some((s.acceptance_rate(), s.draft_tokens, s.accepted_tokens, s.verification_steps))
             }
             None => None,
         }
@@ -308,11 +269,7 @@ fn respond(
                 cpp_double(f64::from(acceptance))
             );
         }
-        let rate = if seconds > 0.0 {
-            generated.len() as f64 / seconds
-        } else {
-            0.0
-        };
+        let rate = if seconds > 0.0 { generated.len() as f64 / seconds } else { 0.0 };
         println!(
             "Generated {} tokens on GPU in {}s ({} tok/s)",
             generated.len(),
@@ -347,11 +304,7 @@ fn print_prompt(
         text.extend_from_slice(b"'] ");
     }
     text.extend_from_slice(
-        format!(
-            "\nMax tokens: {}\n--- Generation Output ---\n",
-            options.max_tokens
-        )
-        .as_bytes(),
+        format!("\nMax tokens: {}\n--- Generation Output ---\n", options.max_tokens).as_bytes(),
     );
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(&text);
@@ -441,17 +394,15 @@ pub(super) fn run_chat(o: &PromptOptions, load_start: Instant) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let encoder = match engine
-        .load_vision(o)
-        .and_then(|encoder| engine.attach_draft(o).map(|()| encoder))
-    {
-        Ok(encoder) => encoder,
-        Err(error) => {
-            eprintln!("{error}");
-            load_time(load_start, false);
-            return ExitCode::from(1);
-        }
-    };
+    let encoder =
+        match engine.load_vision(o).and_then(|encoder| engine.attach_draft(o).map(|()| encoder)) {
+            Ok(encoder) => encoder,
+            Err(error) => {
+                eprintln!("{error}");
+                load_time(load_start, false);
+                return ExitCode::from(1);
+            }
+        };
     if o.verbose {
         println!("[Engine]: AMD Strix Halo gfx1151 GPU Executor");
     }

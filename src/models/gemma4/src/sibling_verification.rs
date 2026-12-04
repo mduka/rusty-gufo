@@ -27,11 +27,7 @@ pub fn verify_with_sibling(
     sampler: &mut SamplerState,
 ) -> Result<SiblingVerification, String> {
     if sampler.uniform() * f64::from(q.probability) < target.probability(q.token) {
-        return Ok(SiblingVerification {
-            token: q.token,
-            accepted: true,
-            sibling: false,
-        });
+        return Ok(SiblingVerification { token: q.token, accepted: true, sibling: false });
     }
     let draft = |token: TokenId| {
         q.ids[..q.size]
@@ -44,47 +40,26 @@ pub fn verify_with_sibling(
     for entry in target.entries() {
         let value = (entry.value - draft(entry.token)).max(0.0);
         if value > 0.0 {
-            residual.push(Probability {
-                token: entry.token,
-                value,
-            });
+            residual.push(Probability { token: entry.token, value });
             total += value;
         }
     }
-    let rejected = |token| SiblingVerification {
-        token,
-        accepted: false,
-        sibling: false,
-    };
+    let rejected = |token| SiblingVerification { token, accepted: false, sibling: false };
     if !total.is_finite() || total <= 0.0 {
-        return target
-            .sample(sampler.mutable_rng_state())
-            .map(rejected)
-            .map_err(|e| e.to_string());
+        return target.sample(sampler.mutable_rng_state()).map(rejected).map_err(|e| e.to_string());
     }
     let rest = 1.0 - f64::from(q.probability);
     let own = draft(sibling) / rest;
     let r = (target.probability(sibling) - draft(sibling)).max(0.0) / total;
     if sampler.uniform() * own < r {
-        return Ok(SiblingVerification {
-            token: sibling,
-            accepted: false,
-            sibling: true,
-        });
+        return Ok(SiblingVerification { token: sibling, accepted: false, sibling: true });
     }
     let mut second = Vec::new();
     for entry in &residual {
-        let other = if entry.token == q.token {
-            0.0
-        } else {
-            draft(entry.token) / rest
-        };
+        let other = if entry.token == q.token { 0.0 } else { draft(entry.token) / rest };
         let value = (entry.value / total - other).max(0.0);
         if value > 0.0 {
-            second.push(Probability {
-                token: entry.token,
-                value,
-            });
+            second.push(Probability { token: entry.token, value });
         }
     }
     let remaining = if second.is_empty() { residual } else { second };

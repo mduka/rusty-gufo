@@ -80,10 +80,7 @@ pub(crate) fn pointer_attributes(pointer: *const c_void) -> Result<PointerAttrib
         5 => MemoryType::Unified,
         _ => MemoryType::Unknown,
     };
-    Ok(PointerAttributes {
-        memory_type,
-        managed: managed != 0,
-    })
+    Ok(PointerAttributes { memory_type, managed: managed != 0 })
 }
 
 /// The fields of `hipDeviceProp_t` gufo reports.
@@ -146,16 +143,12 @@ pub fn device_properties(device: i32) -> Result<DeviceProperties, HipError> {
 pub fn error_string(code: i32) -> String {
     // SAFETY: hipGetErrorString returns a static NUL-terminated string for
     // every code, including unknown ones.
-    unsafe { CStr::from_ptr(sys::hipGetErrorString(code)) }
-        .to_string_lossy()
-        .into_owned()
+    unsafe { CStr::from_ptr(sys::hipGetErrorString(code)) }.to_string_lossy().into_owned()
 }
 
 /// `hipGetErrorName` of a HIP status code, e.g. `hipErrorNoDevice`.
 pub fn error_name(code: i32) -> String {
     // SAFETY: hipGetErrorName returns a static NUL-terminated string for
     // every code, including unknown ones.
-    unsafe { CStr::from_ptr(sys::hipGetErrorName(code)) }
-        .to_string_lossy()
-        .into_owned()
+    unsafe { CStr::from_ptr(sys::hipGetErrorName(code)) }.to_string_lossy().into_owned()
 }

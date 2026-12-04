@@ -84,11 +84,7 @@ fn prior_pass_seconds(width: usize) -> f64 {
 }
 
 fn measure(mean: &mut f64, value: f64, first: bool) {
-    *mean = if first {
-        value
-    } else {
-        *mean + RATE_WEIGHT * (value - *mean)
-    };
+    *mean = if first { value } else { *mean + RATE_WEIGHT * (value - *mean) };
 }
 
 /// Decayed means of a state's recent LiLiCorr rounds: the tokens each
@@ -122,9 +118,7 @@ pub struct RunnerOptions {
 pub fn persistent_identity(context: u32, artifact: &str, drafter: Option<&str>) -> Result<Vec<u8>> {
     let valid = |fingerprint: &str| {
         fingerprint.len() == 64
-            && fingerprint
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && fingerprint.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     };
     if !valid(artifact) || drafter.is_some_and(|d| !valid(d)) {
         return Err(Error::invalid("invalid Nemotron artifact fingerprint"));
@@ -322,9 +316,7 @@ impl NemotronState {
     /// slot that is restoring or failed (`GetSession`).
     fn require_unpaused(&self) -> Result<()> {
         if self.paused.is_some() {
-            return Err(Error::logic(
-                "Nemotron state waits between prefill layer groups",
-            ));
+            return Err(Error::logic("Nemotron state waits between prefill layer groups"));
         }
         if self.component.restoring_or_failed() {
             return Err(Error::logic("Nemotron slot is not ready for execution"));
@@ -373,18 +365,12 @@ impl NemotronRunner {
     /// The provider's factory (`CreateNemotronTextRunner`): loads the
     /// trunk, the LiLiCorr drafter and the vision projector.
     pub fn load(options: &RunnerOptions) -> Result<Self> {
-        let mut model = Model::load(
-            &options.model_path,
-            ModelOptions {
-                max_context: options.max_context,
-            },
-        )
-        .map_err(Error::runtime)?;
+        let mut model =
+            Model::load(&options.model_path, ModelOptions { max_context: options.max_context })
+                .map_err(Error::runtime)?;
         let context = model.max_context();
         if context < 2 {
-            return Err(Error::invalid(
-                "Nemotron needs a context of at least two tokens",
-            ));
+            return Err(Error::invalid("Nemotron needs a context of at least two tokens"));
         }
         if let Some(path) = &options.draft_model_path {
             model.load_drafter(path).map_err(Error::runtime)?;
@@ -440,9 +426,7 @@ impl NemotronRunner {
         draft_tokens: u32,
         vision: Option<Arc<VisionEncoder>>,
     ) -> Result<Self> {
-        let draft_tokens = model
-            .drafter()
-            .map_or(0, |d| draft_tokens.min(d.config().slots()));
+        let draft_tokens = model.drafter().map_or(0, |d| draft_tokens.min(d.config().slots()));
         let (framing, vision_identity) = match &vision {
             Some(encoder) => {
                 let framing = find_image_framing(model.tokenizer()).map_err(Error::invalid)?;
@@ -517,15 +501,8 @@ impl NemotronRunner {
         if unmeasured {
             return true;
         }
-        let measured = self
-            .pass_seconds
-            .lock()
-            .map_or(0.0, |passes| passes[decodes.len()]);
-        let pass = if measured > 0.0 {
-            measured
-        } else {
-            prior_pass_seconds(decodes.len())
-        };
+        let measured = self.pass_seconds.lock().map_or(0.0, |passes| passes[decodes.len()]);
+        let pass = if measured > 0.0 { measured } else { prior_pass_seconds(decodes.len()) };
         tokens * pass > decodes.len() as f64 * seconds
     }
 
@@ -623,11 +600,7 @@ impl NemotronRunner {
         generation_prompt: bool,
     ) -> Result<Vec<TokenId>> {
         let (rendered, spans) = self.render(request, generation_prompt)?;
-        Ok(chat_template::tokenize_chat(
-            self.model.tokenizer(),
-            &rendered,
-            &spans,
-        ))
+        Ok(chat_template::tokenize_chat(self.model.tokenizer(), &rendered, &spans))
     }
 
     /// Where the prompt agrees with both ways a conversation goes on. A
@@ -639,12 +612,8 @@ impl NemotronRunner {
     fn stable_boundary(&self, request: &ChatRequest, rendered: &[TokenId]) -> Result<usize> {
         let history = self.rendered_tokens(request, false)?;
         let mut continuation = request.clone();
-        continuation
-            .messages
-            .push(text::ChatMessage::new(ChatRole::Assistant, ""));
-        continuation
-            .messages
-            .push(text::ChatMessage::new(ChatRole::User, ""));
+        continuation.messages.push(text::ChatMessage::new(ChatRole::Assistant, ""));
+        continuation.messages.push(text::ChatMessage::new(ChatRole::User, ""));
         let continued = self.rendered_tokens(&continuation, true)?;
         Ok(agree(rendered, &history).min(agree(rendered, &continued)))
     }
@@ -697,17 +666,11 @@ impl NemotronRunner {
                 identity: identity.clone(),
             })
             .collect();
-        let cache_prefix_tokens = if common == rendered.len() {
-            0
-        } else {
-            prompt.expanded(common)
-        };
+        let cache_prefix_tokens =
+            if common == rendered.len() { 0 } else { prompt.expanded(common) };
         Ok(TextPreparedPrompt {
             tokens: prompt.tokens.clone(),
-            context: Some(Arc::new(VisionContext {
-                prompt,
-                cache_prefixes,
-            })),
+            context: Some(Arc::new(VisionContext { prompt, cache_prefixes })),
             cache_prefix_tokens,
         })
     }
@@ -719,10 +682,7 @@ impl NemotronRunner {
     ) -> Result<TextDecodeSelection> {
         state.require_unpaused()?;
         if state.session.position() >= self.context {
-            return Ok(TextDecodeSelection {
-                stop: true,
-                ..TextDecodeSelection::default()
-            });
+            return Ok(TextDecodeSelection { stop: true, ..TextDecodeSelection::default() });
         }
         if state.session.position() == 0 {
             return Err(Error::logic("Nemotron selection before its frontier"));
@@ -751,9 +711,7 @@ impl NemotronRunner {
     fn advance_shared(&self, advances: &mut [TextRunnerAdvance<'_, NemotronState>]) -> Result<()> {
         let n = advances.len();
         if !(2..=MAX_BATCH).contains(&n) {
-            return Err(Error::invalid(
-                "Nemotron batched decode requires two to eight sessions",
-            ));
+            return Err(Error::invalid("Nemotron batched decode requires two to eight sessions"));
         }
         let mut tokens = Vec::with_capacity(n);
         let mut filters = Vec::with_capacity(n);
@@ -808,9 +766,7 @@ impl NemotronRunner {
         if offset >= prompt.len() {
             return Err(Error::logic("Nemotron prefill has no remaining input"));
         }
-        let consumed = max_input_tokens
-            .min(prompt.len() - offset)
-            .min(PREFILL_CHUNK);
+        let consumed = max_input_tokens.min(prompt.len() - offset).min(PREFILL_CHUNK);
         if consumed == 0 {
             return Err(Error::invalid("Nemotron prefill budget must be positive"));
         }
@@ -856,10 +812,7 @@ impl NemotronRunner {
                     };
                     let (Some(encoder), Some(patches), Some(grid)) = (
                         &self.vision,
-                        state
-                            .vision
-                            .as_ref()
-                            .and_then(|v| v.images[image].patches.clone()),
+                        state.vision.as_ref().and_then(|v| v.images[image].patches.clone()),
                         state.vision.as_ref().map(|v| v.images[image].grid),
                     ) else {
                         return Err(Error::logic("Nemotron image prompt without its pixels"));
@@ -899,10 +852,7 @@ impl NemotronRunner {
         }
         let rows: Vec<InputRows<'_>> = reached
             .iter()
-            .map(|(position, embedding)| InputRows {
-                position: *position,
-                rows: embedding.data(),
-            })
+            .map(|(position, embedding)| InputRows { position: *position, rows: embedding.data() })
             .collect();
         let progress = state.session.begin_pass(&step.tokens, &rows, step.groups);
         drop(rows);
@@ -998,10 +948,7 @@ impl TextModelRunner for NemotronRunner {
         TextRunnerDescriptor {
             model_id: MODEL_ID.into(),
             // States of a drafting runner also carry the drafter's context.
-            state_abi: format!(
-                "{STATE_ABI}{}",
-                if drafting { ";draft=lilicorr" } else { "" }
-            ),
+            state_abi: format!("{STATE_ABI}{}", if drafting { ";draft=lilicorr" } else { "" }),
             max_context: self.context,
             capabilities: TextRunnerCapabilities {
                 incremental_prefill: true,
@@ -1058,11 +1005,7 @@ impl TextModelRunner for NemotronRunner {
     /// llama.cpp forces "\n</think>" for this template, the newline after
     /// "<think>" in the generation prompt counting toward the budget.
     fn reasoning_budget_tags(&self) -> ReasoningTags {
-        ReasoningTags {
-            start: "<think>",
-            forced_end: "\n</think>",
-            ends: &["</think>"],
-        }
+        ReasoningTags { start: "<think>", forced_end: "\n</think>", ends: &["</think>"] }
     }
 
     fn render_and_tokenize(&self, request: &ChatRequest) -> Result<Option<Vec<Token>>> {
@@ -1089,18 +1032,12 @@ impl TextModelRunner for NemotronRunner {
         // Zero keeps the complete prompt as the stable checkpoint rather
         // than as an optional retry copy.
         let cache_prefix_tokens = if common == tokens.len() { 0 } else { common };
-        Ok(Some(TextPreparedPrompt {
-            tokens,
-            context: None,
-            cache_prefix_tokens,
-        }))
+        Ok(Some(TextPreparedPrompt { tokens, context: None, cache_prefix_tokens }))
     }
 
     fn count_prompt_tokens(&self, request: &ChatRequest) -> Result<Option<usize>> {
         if !has_images(request) {
-            return self
-                .render_and_tokenize(request)
-                .map(|t| t.map(|t| t.len()));
+            return self.render_and_tokenize(request).map(|t| t.map(|t| t.len()));
         }
         // Sized as generation prepares it, without resizing the pixels.
         Ok(Some(self.expand_request(request, false)?.tokens.len()))
@@ -1152,10 +1089,7 @@ impl TextModelRunner for NemotronRunner {
     fn build_constraint_vocabulary(&self) -> Result<ConstraintVocabulary> {
         let tokenizer = self.model.tokenizer();
         ConstraintVocabulary::new(tokenizer.vocab_size() as u32, |id| {
-            Ok(Piece {
-                text: tokenizer.token_bytes(id).to_vec(),
-                stop: tokenizer.is_stop(id),
-            })
+            Ok(Piece { text: tokenizer.token_bytes(id).to_vec(), stop: tokenizer.is_stop(id) })
         })
     }
 
@@ -1178,9 +1112,7 @@ impl TextModelRunner for NemotronRunner {
     fn prepare_prefix_reuse(&self, state: &mut NemotronState, prefix: &[Token]) -> Result<()> {
         state.require_unpaused()?;
         if state.session.position() as usize != prefix.len() {
-            return Err(Error::logic(
-                "Nemotron reused prefix does not match its state",
-            ));
+            return Err(Error::logic("Nemotron reused prefix does not match its state"));
         }
         // A prompt served whole from the cache ends here; prefill overrides
         // it when more of the prompt follows.
@@ -1217,9 +1149,7 @@ impl TextModelRunner for NemotronRunner {
         pass: TextPrefillPass<'_>,
     ) -> Result<TextPrefillProgress> {
         if !pass.boundaries.is_empty() {
-            return Err(Error::logic(
-                "text runner does not support in-pass checkpoints",
-            ));
+            return Err(Error::logic("text runner does not support in-pass checkpoints"));
         }
         self.start_prefill(
             state,
@@ -1283,10 +1213,7 @@ impl TextModelRunner for NemotronRunner {
         }
         state.require_unpaused()?;
         if state.session.position() >= self.context {
-            return Ok(TextDecodeStep {
-                stop: true,
-                ..TextDecodeStep::default()
-            });
+            return Ok(TextDecodeStep { stop: true, ..TextDecodeStep::default() });
         }
         if state.session.position() == 0 {
             return Err(Error::logic("Nemotron selection before its frontier"));
@@ -1370,11 +1297,12 @@ impl TextModelRunner for NemotronRunner {
             return Ok(decodes
                 .iter_mut()
                 .map(|decode| {
-                    self.decode_step(decode.state, decode.max_tokens, decode.sampler)
-                        .map(|mut step| {
+                    self.decode_step(decode.state, decode.max_tokens, decode.sampler).map(
+                        |mut step| {
                             step.execution_plan = TextExecutionPlan::SERIAL;
                             step
-                        })
+                        },
+                    )
                 })
                 .collect());
         }
@@ -1407,10 +1335,7 @@ impl TextModelRunner for NemotronRunner {
                     && index == i
                 {
                     next.next();
-                    advances.push(TextRunnerAdvance {
-                        state: &mut *decode.state,
-                        token,
-                    });
+                    advances.push(TextRunnerAdvance { state: &mut *decode.state, token });
                 }
             }
             match advances.len() {
@@ -1488,9 +1413,7 @@ impl TextModelRunner for NemotronRunner {
         .map_err(Error::invalid)?;
         let adapter: Arc<dyn gufo_cache::Adapter<Slot = NemotronState>> = Arc::new(adapter);
         let hooks = text::component_cache_hooks();
-        Ok(gufo_hip::cache_backing::component_cache_resources(
-            adapter, ledger, hooks,
-        )?)
+        Ok(gufo_hip::cache_backing::component_cache_resources(adapter, ledger, hooks)?)
     }
 
     /// `ReconcileComponentState`: the frontier changed under this state, so

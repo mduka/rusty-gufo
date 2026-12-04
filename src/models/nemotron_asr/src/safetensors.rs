@@ -96,19 +96,9 @@ impl Tensor {
     /// A copy of an F32 tensor's values (little-endian payload).
     pub fn f32_values(&self) -> Result<Vec<f32>, String> {
         if self.dtype != DType::F32 {
-            return Err(format!(
-                "{} is {}, expected F32",
-                self.name,
-                self.dtype.name()
-            ));
+            return Err(format!("{} is {}, expected F32", self.name, self.dtype.name()));
         }
-        Ok(self
-            .data()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| f32::from_le_bytes(*word))
-            .collect())
+        Ok(self.data().as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect())
     }
 }
 
@@ -248,11 +238,7 @@ impl SafetensorsFile {
                 mapping: mapping.clone(),
             })
             .collect();
-        Ok(Self {
-            path: path.to_owned(),
-            mapping,
-            tensors,
-        })
+        Ok(Self { path: path.to_owned(), mapping, tensors })
     }
 
     pub fn path(&self) -> &Path {

@@ -41,11 +41,8 @@ fn prompt() -> Vec<i32> {
 fn batched_forwards_match_isolated_ones() {
     let files = GgufFiles::open(&trunk_path()).unwrap();
     let model = ModelTensors::bind(&files.parse().unwrap()).unwrap();
-    let mapped: Vec<Arc<MappedFile>> = files
-        .paths
-        .iter()
-        .map(|p| MappedFile::open(p).unwrap())
-        .collect();
+    let mapped: Vec<Arc<MappedFile>> =
+        files.paths.iter().map(|p| MappedFile::open(p).unwrap()).collect();
     let stream = Stream::new().unwrap();
     let device = DeviceModel::upload(&stream, &model, &mapped, None).unwrap();
     let table = model.ple_table.as_ref().unwrap();
@@ -72,23 +69,11 @@ fn batched_forwards_match_isolated_ones() {
     .unwrap();
     let vocab = ex.config().vocab_size as usize;
     let prompt = prompt();
-    let mut a = ex
-        .create_session(SessionMode::Autoregressive, 4096)
-        .unwrap();
-    let mut b = ex
-        .create_session(SessionMode::Autoregressive, 4096)
-        .unwrap();
+    let mut a = ex.create_session(SessionMode::Autoregressive, 4096).unwrap();
+    let mut b = ex.create_session(SessionMode::Autoregressive, 4096).unwrap();
     let mut last = vec![0f32; vocab];
-    ex.forward(&mut a, &prompt, 1, Some(&mut last), ForwardMode::Prefill)
-        .unwrap();
-    ex.forward(
-        &mut b,
-        &prompt[..43],
-        1,
-        Some(&mut last),
-        ForwardMode::Prefill,
-    )
-    .unwrap();
+    ex.forward(&mut a, &prompt, 1, Some(&mut last), ForwardMode::Prefill).unwrap();
+    ex.forward(&mut b, &prompt[..43], 1, Some(&mut last), ForwardMode::Prefill).unwrap();
     // Each case runs the chains alone, restores both contexts, runs them
     // together and restores again.
     for (label, na, nb, spec) in [
@@ -107,17 +92,11 @@ fn batched_forwards_match_isolated_ones() {
         let snap_b = ex.snapshot_bytes(&b, 0);
         let mut pb = vec![0u8; snap_b as usize];
         ex.save_snapshot(&b, 0, &mut pb).unwrap();
-        let mode = if spec {
-            ForwardMode::Verify
-        } else {
-            ForwardMode::Decode
-        };
+        let mode = if spec { ForwardMode::Verify } else { ForwardMode::Decode };
         let mut single_a = vec![0f32; na * vocab];
         let mut single_b = vec![0f32; nb * vocab];
-        ex.forward(&mut a, &ta, na as u32, Some(&mut single_a), mode)
-            .unwrap();
-        ex.forward(&mut b, &tb, nb as u32, Some(&mut single_b), mode)
-            .unwrap();
+        ex.forward(&mut a, &ta, na as u32, Some(&mut single_a), mode).unwrap();
+        ex.forward(&mut b, &tb, nb as u32, Some(&mut single_b), mode).unwrap();
         if spec {
             ex.rollback(&mut a, na as u32, None).unwrap();
             ex.rollback(&mut b, nb as u32, None).unwrap();
@@ -126,35 +105,21 @@ fn batched_forwards_match_isolated_ones() {
         ex.restore_snapshot(&mut b, &pb, Some(7)).unwrap();
         {
             let mut items = vec![
-                BatchItem {
-                    session: &mut a,
-                    tokens: &ta,
-                    speculative: spec,
-                },
-                BatchItem {
-                    session: &mut b,
-                    tokens: &tb,
-                    speculative: spec,
-                },
+                BatchItem { session: &mut a, tokens: &ta, speculative: spec },
+                BatchItem { session: &mut b, tokens: &tb, speculative: spec },
             ];
             ex.forward_batch(&mut items).unwrap();
         }
         let mut batch_a = vec![0f32; na * vocab];
         let mut batch_b = vec![0f32; nb * vocab];
-        ex.select_batch_logits(0, na as u32, Some(&mut batch_a))
-            .unwrap();
-        ex.select_batch_logits(na as u32, nb as u32, Some(&mut batch_b))
-            .unwrap();
+        ex.select_batch_logits(0, na as u32, Some(&mut batch_a)).unwrap();
+        ex.select_batch_logits(na as u32, nb as u32, Some(&mut batch_b)).unwrap();
         if spec {
             ex.rollback(&mut a, na as u32, None).unwrap();
             ex.rollback(&mut b, nb as u32, None).unwrap();
         }
         for (name, s, bt) in [("a", &single_a, &batch_a), ("b", &single_b, &batch_b)] {
-            let differ = s
-                .iter()
-                .zip(bt)
-                .filter(|(x, y)| x.to_bits() != y.to_bits())
-                .count();
+            let differ = s.iter().zip(bt).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
             assert_eq!(differ, 0, "{label}, session {name}: logits differ");
         }
         ex.restore_snapshot(&mut a, &pa, Some(7)).unwrap();

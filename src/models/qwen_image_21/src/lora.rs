@@ -56,11 +56,7 @@ fn block_index(module: &str, prefix: &str) -> Option<usize> {
 fn schema<'a>(base: impl Fn(&str) -> Vec<usize> + 'a) -> Schema<'a> {
     let whole = |module: &str| vec![Slice::whole(format!("transformer.{module}.weight"))];
     let mut blocks = 0;
-    while !base(&format!(
-        "transformer.transformer_blocks.{blocks}.attn.to_q.weight"
-    ))
-    .is_empty()
-    {
+    while !base(&format!("transformer.transformer_blocks.{blocks}.attn.to_q.weight")).is_empty() {
         blocks += 1;
     }
     let mut modules = BTreeMap::new();

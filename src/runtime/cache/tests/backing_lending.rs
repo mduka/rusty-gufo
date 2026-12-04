@@ -193,14 +193,7 @@ fn fixture(idle: Option<Duration>) -> Fixture {
         },
     )
     .expect("pool");
-    Fixture {
-        ledger,
-        range,
-        pool,
-        sheds,
-        may_lend,
-        held,
-    }
+    Fixture { ledger, range, pool, sheds, may_lend, held }
 }
 
 fn free(ledger: &ResourceLedger) -> usize {
@@ -272,18 +265,9 @@ fn state_pages_go_back_only_under_host_pressure() {
     // Two pages are lent; the other six go back.
     let state_pages = SEGMENT / PAGE_BYTES;
     assert_eq!(fixture.range.lend(2), 2);
-    assert_eq!(
-        fixture.pool.releasable_bytes(),
-        (state_pages - 2) * PAGE_BYTES
-    );
-    assert_eq!(
-        fixture.pool.surrender(CAPACITY),
-        (state_pages - 2) * PAGE_BYTES
-    );
-    assert_eq!(
-        fixture.pool.surrendered_bytes(),
-        (state_pages - 2) * PAGE_BYTES
-    );
+    assert_eq!(fixture.pool.releasable_bytes(), (state_pages - 2) * PAGE_BYTES);
+    assert_eq!(fixture.pool.surrender(CAPACITY), (state_pages - 2) * PAGE_BYTES);
+    assert_eq!(fixture.pool.surrendered_bytes(), (state_pages - 2) * PAGE_BYTES);
     assert_eq!(fixture.pool.releasable_bytes(), 0);
     assert_eq!(fixture.pool.lent_pages(), 2);
     // The segment stays; only its pages left.
@@ -327,11 +311,8 @@ fn surrendered_state_pages_come_back_before_new_segments() {
             }),
             lendable: Some(range.clone()),
             admit_state_pages: Some({
-                let (room, free, filled) = (
-                    host_has_room.clone(),
-                    state_pages_free.clone(),
-                    filled.clone(),
-                );
+                let (room, free, filled) =
+                    (host_has_room.clone(), state_pages_free.clone(), filled.clone());
                 Arc::new(move |_| {
                     if !room.load(Ordering::SeqCst) || !free.load(Ordering::SeqCst) {
                         return false;
@@ -347,10 +328,8 @@ fn surrendered_state_pages_come_back_before_new_segments() {
         },
     )
     .expect("pool");
-    let acquire = || {
-        pool.try_acquire(ResourceCategory::BackingAssigned, PAGE_BYTES)
-            .expect("acquire")
-    };
+    let acquire =
+        || pool.try_acquire(ResourceCategory::BackingAssigned, PAGE_BYTES).expect("acquire");
     let pages = CAPACITY / PAGE_BYTES;
     let mut held: Vec<_> = (0..pages).map(|_| acquire()).collect();
     assert!(held.iter().all(Option::is_some));

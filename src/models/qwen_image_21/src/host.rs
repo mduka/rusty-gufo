@@ -6,9 +6,7 @@
 /// `width` elements each, on up to one thread per core.
 pub fn fill_rows<T: Send>(data: &mut [T], width: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
     let rows = data.len().checked_div(width).unwrap_or(0);
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(rows.max(1));
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(rows.max(1));
     // Small tables are not worth a thread.
     if threads <= 1 || data.len() < 1 << 16 {
         fill(0, data);
