@@ -1,7 +1,7 @@
-//! safetensors headers: Gufo 0.38.1's `src/core/safetensors`, whose
+//! safetensors headers: Gufo 0.39.0's `src/formats/safetensors`, whose
 //! `dtype.rs`, `entry.rs`, `header.rs` and `layout.rs` are taken verbatim,
 //! with the reasons of its C interface and the reading `gufo::safetensors`
-//! (`src/core/safetensors.cpp`) does for the model loaders: [`parse_file`]
+//! (`cpp/safetensors.cpp`) does for the model loaders: [`parse_file`]
 //! checks the length prefix and the header against the file, and
 //! [`Error`]'s message is the C++ `safetensors::Error`'s. Only the header is
 //! read; the tensor data stays in the caller's file or mapping.

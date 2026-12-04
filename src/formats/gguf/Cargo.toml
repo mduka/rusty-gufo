@@ -1,14 +1,14 @@
 [package]
 name = "gufo-gguf"
 version = "0.1.0"
-description = "GGUF headers (versions 2 and 3): version, typed metadata and tensor index under a descriptor budget (Gufo 0.36.0's src/core/gguf: header.rs verbatim)"
+description = "GGUF headers (versions 2 and 3): version, typed metadata and tensor index under a descriptor budget (Gufo 0.39.0's src/formats/gguf: header.rs verbatim)"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
 # The workspace lints, and an allowance: the verbatim module stays Gufo
-# 0.36.0's, whose clippy predates the lint.
+# 0.39.0's, whose clippy predates the lint.
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

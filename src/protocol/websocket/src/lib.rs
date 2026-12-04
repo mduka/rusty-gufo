@@ -1,6 +1,6 @@
 //! The frames a WebSocket client sends (RFC 6455, section 5) and the
-//! server's `Sec-WebSocket-Accept` key (section 4.2.2): Gufo 0.38.1's
-//! `src/core/websocket`, whose `frames.rs` and `handshake.rs` are taken
+//! server's `Sec-WebSocket-Accept` key (section 4.2.2): Gufo 0.39.0's
+//! `src/protocol/websocket`, whose `frames.rs` and `handshake.rs` are taken
 //! verbatim, without its C ABI. The server's connection reads its frames
 //! through `Reader` and owns the transport, the rest of the handshake and the
 //! frames it sends.

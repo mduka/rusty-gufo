@@ -1,6 +1,6 @@
 //! JPEG bytes to packed RGB8 as Pillow's `convert("RGB")` does with
 //! libjpeg-turbo, apart from IDCT and chroma upsampling rounding: Gufo
-//! 0.36.0's `src/core/jpeg_decode`, whose `decode.rs` and `orientation.rs`
+//! 0.39.0's `src/formats/jpeg_decode`, whose `decode.rs` and `orientation.rs`
 //! are taken verbatim, without its C ABI. zune-jpeg decodes in strict mode
 //! (pinned as upstream pins it). A JPEG without EOI is rejected, as
 //! libjpeg-turbo's warnings rejected it; arithmetic coding, lossless frames

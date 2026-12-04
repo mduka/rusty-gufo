@@ -20,6 +20,12 @@ ffmpeg -v error -f lavfi \
 The test concatenates the streams in memory and checks that only the first
 stream is returned, matching libsndfile.
 
+`opus.webm` is the `kWebm` input of Gufo 0.39.0's
+`tests/formats/audio_decode/audio_decode_test.cpp`: 20 ms of a 440 Hz sine
+in Ogg Opus remuxed to WebM as a live stream, as browsers' MediaRecorder
+writes it (`ffmpeg -i opus.ogg -c copy -map_metadata -1 -fflags +bitexact
+-live 1 -f webm opus.webm`).
+
 `mono-8k.mp3` is the `kMp3` input of Gufo's `tests/core/audio_decode_test.cpp`:
 1.66 s of a 440 Hz sine at 8 kHz, mono MP3 at 8 kbit/s without a Xing/Info
 header.

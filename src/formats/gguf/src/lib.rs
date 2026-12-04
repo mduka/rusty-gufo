@@ -1,5 +1,6 @@
-//! GGUF headers (versions 2 and 3) read without copying: Gufo 0.36.0's
-//! `src/core/gguf`, whose `header.rs` is taken verbatim, without its C ABI.
+//! GGUF headers (versions 2 and 3) read without copying: Gufo 0.39.0's
+//! `src/formats/gguf`, whose `header.rs` is taken verbatim, without its C
+//! ABI.
 //! The checks, their order, the descriptor budget and the messages are the
 //! C++ `GgufReader`'s, so a file opens or fails as it does there.
 //!

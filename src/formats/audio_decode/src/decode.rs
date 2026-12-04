@@ -1,11 +1,12 @@
 //! Encoded audio to interleaved float samples. `Formats::PcmWav` reads WAV
 //! strictly through gufo-wav-decode; `Formats::All` reads WAV (integer PCM,
 //! float, A-law, µ-law, IMA and Microsoft ADPCM), FLAC, MPEG audio layers I
-//! to III and Ogg Vorbis through symphonia, which converts integer samples to
-//! floats with the same power-of-two scale as libsndfile. Ogg Opus, which Gufo
-//! decodes through symphonia's demuxer and libopus, is refused: this build
-//! does not link libopus. WAV integer PCM, float, A-law and mu-law packets are
-//! converted to symphonia's floats here, without its PCM decoder.
+//! to III and Ogg or WebM Vorbis through symphonia, which converts integer
+//! samples to floats with the same power-of-two scale as libsndfile. Ogg or
+//! WebM Opus, which Gufo decodes through symphonia's demuxers and libopus, is
+//! refused: this build does not link libopus. WAV integer PCM, float, A-law
+//! and mu-law packets are converted to symphonia's floats here, without its
+//! PCM decoder.
 
 use std::io::Cursor;
 

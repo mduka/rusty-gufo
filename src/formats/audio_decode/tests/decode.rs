@@ -2,8 +2,8 @@
 //! Gufo 0.34.0's `tests/core/audio_decode_test.cpp` checks them: libsndfile's
 //! float values for each WAV encoding, the strict PCM WAV path, the channel
 //! mean, also while decoding, the resampler's response and output length,
-//! and the status of each rejection. Ogg Opus is refused here (Gufo decodes
-//! it with libopus).
+//! and the status of each rejection. Ogg and WebM Opus are refused here (Gufo
+//! decodes them with libopus).
 //!
 //! cargo test -p gufo-audio-decode --test decode
 
@@ -411,16 +411,20 @@ fn mp3() {
     expect_status("MP3 past max_seconds", decode(&mp3, &limits), Error::TooLong);
 }
 
-/// Gufo decodes Ogg Opus with libopus; this build refuses it.
+/// Gufo decodes Ogg and WebM Opus with libopus; this build refuses them. The
+/// WebM demuxer finds the Opus track: an unsupported codec, not an
+/// unrecognized container.
 #[test]
 fn opus_is_refused() {
-    let opus = fixture("mono-opus.ogg");
-    expect_status("Opus", decode(&opus, &ALL), Error::UnsupportedCodec);
-    expect_status(
-        "Opus on the strict path",
-        decode(&opus, &AudioLimits::default()),
-        Error::Unrecognized,
-    );
+    for (name, file) in [("Ogg Opus", "mono-opus.ogg"), ("WebM Opus", "opus.webm")] {
+        let opus = fixture(file);
+        expect_status(name, decode(&opus, &ALL), Error::UnsupportedCodec);
+        expect_status(
+            &format!("{name} on the strict path"),
+            decode(&opus, &AudioLimits::default()),
+            Error::Unrecognized,
+        );
+    }
 }
 
 /// libsndfile returns only the first physical stream of a chained Ogg file.

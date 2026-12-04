@@ -71,44 +71,44 @@ publish = false
 gufo-cache = { path = "src/runtime/cache" }
 gufo-cli-kernels = { path = "src/cli/kernels" }
 gufo-core = { path = "src/core" }
-# Gufo 0.34.0's audio decoder (symphonia) without Ogg Opus: EmbeddingGemma 2
+# Gufo 0.39.0's audio decoder (symphonia) without Opus: EmbeddingGemma 2
 # audio, Nemotron ASR uploads, and the strict WAV reader of serve, Qwen3-ASR
 # and Qwen3-TTS.
 gufo-audio-decode = { path = "src/formats/audio_decode" }
-# Gufo 0.34.0's resampler (soxr HQ response), verbatim: audio inputs and
+# Gufo 0.39.0's resampler (soxr HQ response), verbatim: audio inputs and
 # VoxCPM2 references.
 gufo-resample = { path = "src/formats/resample" }
-# Gufo 0.34.0's strict WAV reader, verbatim, behind gufo-audio-decode.
+# Gufo 0.39.0's strict WAV reader, verbatim, behind gufo-audio-decode.
 gufo-wav-decode = { path = "src/formats/wav_decode" }
-# Gufo 0.38.1's base64 codec, verbatim: audio, image and embedding payloads
+# Gufo 0.39.0's base64 codec, verbatim: audio, image and embedding payloads
 # and the WebSocket handshake.
 gufo-base64 = { path = "src/formats/base64" }
-# Gufo 0.35.0's request heads, query parameters and header tokens, verbatim.
+# Gufo 0.39.0's request heads, query parameters and header tokens, verbatim.
 gufo-http = { path = "src/protocol/http" }
-# Gufo 0.38.1's PNG codec, verbatim: chat and image-edit inputs, generated
+# Gufo 0.39.0's PNG codec, verbatim: chat and image-edit inputs, generated
 # images.
 gufo-png = { path = "src/formats/png" }
-# Gufo 0.38.1's safetensors header reader, verbatim: the checkpoints of
+# Gufo 0.39.0's safetensors header reader, verbatim: the checkpoints of
 # Qwen3-ASR, Qwen3-TTS, EmbeddingGemma 2, Qwen-Image and its LoRA adapters.
 gufo-safetensors = { path = "src/formats/safetensors" }
-# Gufo 0.38.1's SHA-1: the WebSocket accept key and Git blob IDs.
+# Gufo 0.39.0's SHA-1: the WebSocket accept key and Git blob IDs.
 gufo-sha1 = { path = "src/platform/sha1" }
-# Gufo 0.38.1's tokenizer.json reader, verbatim: EmbeddingGemma 2 and
+# Gufo 0.39.0's tokenizer.json reader, verbatim: EmbeddingGemma 2 and
 # Qwen-Image tokenizers.
 gufo-tokenizer-json = { path = "src/formats/tokenizer_json" }
-# Gufo 0.38.1's WebSocket frame reader and accept key, verbatim.
+# Gufo 0.39.0's WebSocket frame reader and accept key, verbatim.
 gufo-websocket = { path = "src/protocol/websocket" }
-# Gufo 0.36.0's disk manifest codec and CRC-64 of the component cache.
+# Gufo 0.39.0's disk manifest codec and CRC-64 of the component cache.
 gufo-cache-manifest = { path = "src/runtime/cache/cache_manifest" }
-# Gufo 0.36.0's GGUF header reader, verbatim.
+# Gufo 0.39.0's GGUF header reader, verbatim.
 gufo-gguf = { path = "src/formats/gguf" }
-# Gufo 0.36.0's JPEG decoder and EXIF orientation, verbatim: chat and
+# Gufo 0.39.0's JPEG decoder and EXIF orientation, verbatim: chat and
 # image-edit inputs.
 gufo-jpeg-decode = { path = "src/formats/jpeg_decode" }
-# Gufo 0.38.1's JSON parser, value tree and writer, verbatim: requests, tool
+# Gufo 0.39.0's JSON parser, value tree and writer, verbatim: requests, tool
 # calls and model files.
 gufo-json = { path = "src/formats/json" }
-# Gufo 0.36.0's JSON Schema compiler (patterns, string keywords and formats,
+# Gufo 0.39.0's JSON Schema compiler (patterns, string keywords and formats,
 # the number lexeme), verbatim: constrained decoding.
 gufo-json-schema = { path = "src/runtime/constraint/json_schema" }
 gufo-deepseek-v4-flash-kernels = { path = "src/models/deepseek_v4_flash/kernels" }
@@ -135,7 +135,7 @@ libc = "0.2"
 # Substring search for the tokenizer's added tokens (`std::string_view::find`
 # in C++); already in the build through serde_json.
 memchr = "2.8.3"
-# The PNG codec of gufo-png (as Gufo 0.38.1). Pinned as
+# The PNG codec of gufo-png (as Gufo 0.39.0). Pinned as
 # upstream pins it: its palette guard is written against png 0.18.1.
 png = "=0.18.1"
 # Safe POSIX calls: effective UID, file modes, MSG_PEEK, uname, page size.
@@ -143,7 +143,7 @@ rustix = { version = "1", features = ["event", "fs", "net", "param", "process", 
 # Safe wrappers of the x86 intrinsics a build enables by target feature:
 # PCLMUL folding of the disk cache's CRC-64 (x86-64-v3 plus `+pclmulqdq`).
 safe_arch = "1.2"
-# Request heads per RFC 9112 in gufo-http (Gufo 0.35.0 parses with it too),
+# Request heads per RFC 9112 in gufo-http (Gufo 0.39.0 parses with it too),
 # pinned as upstream pins it.
 httparse = "=1.10.1"
 serde = { version = "1", features = ["derive"] }
@@ -160,7 +160,7 @@ unicode-normalization = "0.1.25"
 # with the platform's trust store. The image guard uses
 # the resolver of `ureq::unversioned`, outside ureq's semver promise.
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
-# JPEG decoding of chat images (gufo-jpeg-decode, as Gufo 0.36.0), pinned
+# JPEG decoding of chat images (gufo-jpeg-decode, as Gufo 0.39.0), pinned
 # and with the features as upstream sets them.
 zune-core = { version = "=0.5.3", default-features = false }
 zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std", "x86"] }

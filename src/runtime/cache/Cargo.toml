@@ -12,7 +12,7 @@ publish.workspace = true
 testing = []
 
 [dependencies]
-# The disk manifest codec and CRC-64 (Gufo 0.36.0's).
+# The disk manifest codec and CRC-64 (Gufo 0.39.0's).
 gufo-cache-manifest.workspace = true
 # State pages the backing may commit and lend (Gufo's src/mem/lendable.hpp)
 # and the host floors their admission keeps.

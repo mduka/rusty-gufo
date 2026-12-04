@@ -1,6 +1,6 @@
-//! The JSON Schema compiler of constrained decoding: Gufo 0.36.0's
-//! `src/core/json_schema`, whose modules are taken verbatim, without its C
-//! ABI (its ABI tests are ported to this interface). String `pattern`s
+//! The JSON Schema compiler of constrained decoding: Gufo 0.39.0's
+//! `src/runtime/constraint/json_schema`, whose modules are taken verbatim,
+//! without its C ABI (its ABI tests are ported to this interface). String `pattern`s
 //! (ECMA-262 without backreferences, lookbehind or flags) compile to the
 //! tables of an immutable Unicode DFA for their intersection; the string
 //! keywords and formats become length bounds and patterns; numbers are

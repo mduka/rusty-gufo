@@ -15,7 +15,7 @@ pub const MAX_COMPONENTS: usize = 256;
 pub const MAX_REFERENCES: usize = 65536;
 pub const MAX_INPUT_BYTES: usize = 65536;
 
-/// `ComponentKind` in src/cache/types.hpp.
+/// `ComponentKind` in src/runtime/cache/types.hpp.
 pub const APPEND_ROWS: u8 = 0;
 pub const PRIVATE_STATE: u8 = 1;
 pub const WINDOW_ROWS: u8 = 2;
@@ -169,7 +169,7 @@ fn has_rows(kind: u8) -> bool {
     kind == APPEND_ROWS || kind == WINDOW_ROWS
 }
 
-/// `FirstChunkRow` in src/cache/types.hpp: the first row of the first chunk a
+/// `FirstChunkRow` in src/runtime/cache/types.hpp: the first row of the first chunk a
 /// checkpoint at `rows` retains.
 fn first_chunk_row<C>(c: &Component<C>, rows: u64) -> u64 {
     let first =

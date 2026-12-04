@@ -1,11 +1,11 @@
-//! Encoded audio to float samples: Gufo 0.34.0's `src/core/audio_decode`
-//! with the C++ glue of `src/core/audio.{hpp,cpp}` (`DecodeAudio`,
+//! Encoded audio to float samples: Gufo 0.39.0's `src/formats/audio_decode`
+//! with the C++ glue of its `cpp/audio.{hpp,cpp}` (`DecodeAudio`,
 //! `DownmixMono`, `Resample`) as its Rust interface instead of the C ABI.
 //!
-//! `decode.rs` and `pcm.rs` are Gufo's, verbatim except that Ogg Opus, which
-//! Gufo hands to libopus, is refused as an unsupported codec. With the same
-//! symphonia release (0.6.1, pinned) every other input decodes to Gufo's
-//! samples bit for bit.
+//! `decode.rs` and `pcm.rs` are Gufo's, verbatim except that Ogg and WebM
+//! Opus, which Gufo hands to libopus, are refused as an unsupported codec.
+//! With the same symphonia release (0.6.1, pinned) every other input decodes
+//! to Gufo's samples bit for bit.
 
 #![forbid(unsafe_code)]
 

@@ -1,5 +1,6 @@
-//! PNG images in and out: Gufo 0.38.1's `src/core/png`, whose `decode.rs`,
-//! `rgba.rs` and `encode.rs` are taken verbatim, without its C ABI.
+//! PNG images in and out: Gufo 0.39.0's `src/formats/png`, whose
+//! `decode.rs`, `rgba.rs` and `encode.rs` are taken verbatim, without its C
+//! ABI.
 //!
 //! - [`Format::Rgb8`] decodes to packed RGB8 as Pillow's `convert("RGB")`
 //!   does: palettes and low bit depths expand, 16-bit samples keep their high

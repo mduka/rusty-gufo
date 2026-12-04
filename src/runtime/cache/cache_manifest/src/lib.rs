@@ -1,5 +1,5 @@
 //! The `GUFOMNF2` disk manifest of the component cache and its CRC-64:
-//! Gufo 0.36.0's `src/core/cache_manifest`, without its C ABI.
+//! Gufo 0.39.0's `src/runtime/cache/cache_manifest`, without its C ABI.
 //! `manifest.rs` is taken verbatim; `crc.rs` too, but for its folding path,
 //! which this build compiles in by target feature (PCLMULQDQ and SSSE3)
 //! instead of detecting the CPU, so that it needs no `unsafe`. The checksum

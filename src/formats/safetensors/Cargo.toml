@@ -1,7 +1,7 @@
 [package]
 name = "gufo-safetensors"
 version = "0.1.0"
-description = "safetensors headers checked against their file within Gufo's limits (Gufo 0.38.1's src/core/safetensors: dtype.rs, entry.rs, header.rs and layout.rs verbatim)"
+description = "safetensors headers checked against their file within Gufo's limits (Gufo 0.39.0's src/formats/safetensors: dtype.rs, entry.rs, header.rs and layout.rs verbatim)"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

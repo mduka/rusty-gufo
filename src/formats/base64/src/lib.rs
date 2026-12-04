@@ -1,8 +1,9 @@
-//! Standard base64 (RFC 4648, section 4): Gufo 0.38.1's `src/core/base64`,
-//! whose `codec.rs` is taken verbatim, with the Rust interface of
-//! `src/core/base64.{hpp,cpp}` (`EncodeBase64`, `DecodeBase64` into a
-//! vector) instead of its C ABI. The serving APIs map `Error` to their own
-//! messages.
+//! Standard base64 (RFC 4648, section 4): Gufo 0.39.0's `src/formats/base64`,
+//! whose `codec.rs` is taken verbatim but for `decode_uninit` (#1501), which
+//! only fills the C ABI's uninitialized output with an unsafe copy, with the
+//! Rust interface of `src/formats/base64/cpp/base64.{hpp,cpp}`
+//! (`EncodeBase64`, `DecodeBase64` into a vector) instead of its C ABI. The
+//! serving APIs map `Error` to their own messages.
 
 #![forbid(unsafe_code)]
 

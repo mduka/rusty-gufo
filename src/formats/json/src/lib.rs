@@ -1,12 +1,12 @@
 //! JSON text to events in document order, as `gufo::json::parse` reads it,
 //! a value tree built from them and a writer that spells values as C++
-//! `json::Value::dump` does: Gufo 0.38.1's `src/core/json`, whose `parse.rs`
-//! (but for its allocation-failure test, which needs an unsafe global
-//! allocator), `value.rs` and `write.rs` are taken verbatim, without its C
-//! ABI (`write_abi.rs` and the event interface). RFC 8259 with strict UTF-8, paired
-//! surrogate escapes, unique object keys, at most [`MAX_DEPTH`] nested
-//! arrays and objects, and finite numbers in the range of a double;
-//! rejections carry the C++ parser's reasons.
+//! `json::Value::dump` does: Gufo 0.39.0's `src/formats/json`, whose
+//! `parse.rs` (but for its allocation-failure test, which needs an unsafe
+//! global allocator), `value.rs`, `write.rs` and `access.rs` are taken
+//! verbatim, without its C ABI (`write_abi.rs` and the event interface).
+//! RFC 8259 with strict UTF-8, paired surrogate escapes, unique object keys,
+//! at most [`MAX_DEPTH`] nested arrays and objects, and finite numbers in the
+//! range of a double; rejections carry the C++ parser's reasons.
 //!
 //! The caller builds its values from the events a [`Sink`] receives:
 //! strings and keys arrive decoded, numbers with the token they were read
@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod access;
 mod parse;
 mod value;
 mod write;
