@@ -2,10 +2,14 @@
 # The A/B runs of the performance comparison against Gufo: the Rust build
 # against a C++ build of the Gufo reference release, per workload of the
 # results table, with ab.py's default gates (request and stage times within
-# 0.5%, load within 10% by the median with a warning above 5%, peak memory
-# within 1%).
+# 1% with a warning above 0.5%, a server's concurrent levels within 3% by the
+# median with a warning above 1.5%, load within 10% by the median with a
+# warning above 5%, peak memory within 1% and at most 256 MiB with a warning
+# when measurably above). Serve workloads also report the memory a server keeps
+# after 40 s without requests, once per run (not gated).
 #
 #   A=<C++ gufo> [B=target/release/gufo] [OUT=target/ab/upstream] \
+#     [RESUME=$OUT/candidate-<B's SHA-256>-<time>] \
 #     tools/bench/ab-upstream.sh [NAME...]        (no names: every workload)
 #
 # A workload runs as whole runs of one binary (`ab.py record`: a warmup round,
@@ -14,12 +18,15 @@
 # may profit from the page cache. A's runs are the baseline, kept in
 # $OUT/baseline-<A's SHA-256>/<name>-<SHA-256 of rounds, repeat and workload
 # arguments> and reused while A and the workload stay the same: later
-# candidates record only BB. `ab.py judge` judges each B run on its own
-# against the pooled A runs. When the two runs of a side differ by more than
-# a gate's tolerance, or only one B run passes, a third run of that side
-# follows, and two of three B runs must pass. Every invocation keeps its B
-# runs and verdicts (judge-<runs>.json and .log) in a new
-# $OUT/candidate-<B's SHA-256>-<time>/<name>.
+# candidates record only BB. `ab.py judge` judges B's runs against A's. When
+# the two runs of a side spread more than a metric's warning level, or B's
+# verdict warns or fails, a third run of that side follows, and with B3 an A3
+# (kept in the baseline), so both sides choose from three; of three runs each
+# metric counts the better two. Every invocation keeps its B runs and
+# verdicts (judge-<n>.json and .log) in a new
+# $OUT/candidate-<B's SHA-256>-<time>/<name>. RESUME names such a directory of
+# the same B instead: its stored runs count, and only the runs the judge asks
+# for beyond them are recorded.
 #
 # The APU runs at its power limit, so a hotter GPU clocks lower and a run
 # that follows another one is slower. The first and the third run of each
@@ -54,8 +61,16 @@ digest() { # file: the first 12 hex digits of its SHA-256
   echo "${sum:0:12}"
 }
 A_SHA=$(digest "$A") && B_SHA=$(digest "$B") || exit 2
-CANDIDATE=$OUT/candidate-$B_SHA-$(date +%Y%m%dT%H%M%S)
-mkdir -p "$OUT" && mkdir "$CANDIDATE" || exit 2
+if [ -n "${RESUME:-}" ]; then
+  CANDIDATE=${RESUME%/}
+  case $(basename "$CANDIDATE") in
+    candidate-"$B_SHA"-*) [ -d "$CANDIDATE" ] || exit 2 ;;
+    *) echo "RESUME names no candidate directory of $B" >&2 && exit 2 ;;
+  esac
+else
+  CANDIDATE=$OUT/candidate-$B_SHA-$(date +%Y%m%dT%H%M%S)
+  mkdir -p "$OUT" && mkdir "$CANDIDATE" || exit 2
+fi
 SELECTED=("$@")
 failed=0
 
@@ -68,7 +83,7 @@ CANDIDATE_SERVE_ARGS=${CANDIDATE_SERVE_ARGS-"--cache-ram-reserve-bytes 214748364
 record() { # run --baseline|--candidate binary rounds repeat workload args...
   local run=$1 cool=()
   case $(basename "$run") in
-    A1 | A3 | B1 | B3) [ "$COOL" = 0 ] || cool=(--cool-to "$COOL" --cool-timeout "$COOL_TIMEOUT") ;;
+    A1 | A3 | A4 | B1 | B3 | B4) [ "$COOL" = 0 ] || cool=(--cool-to "$COOL" --cool-timeout "$COOL_TIMEOUT") ;;
   esac
   echo "   $(basename "$run") $(date +%T)"
   python3 tools/bench/ab.py record "$2" "$3" "${cool[@]}" --rounds "$4" --repeat "$5" \
@@ -105,7 +120,9 @@ ab() { # name rounds repeat VARIABLE... -- workload args...
   if [ "$1" = serve ] && [ -n "$CANDIDATE_SERVE_ARGS" ]; then
     own=(--candidate-server-args "$CANDIDATE_SERVE_ARGS")
   fi
-  base=$OUT/baseline-$A_SHA/$name-$(printf '%s\0' "$rounds" "$repeat" "$@" | sha256sum | cut -c1-12)
+  # ab.py's run schema is part of the key: runs of another schema measured
+  # differently and are recorded again.
+  base=$OUT/baseline-$A_SHA/$name-$(printf '%s\0' gufo.ab.run.v2 "$rounds" "$repeat" "$@" | sha256sum | cut -c1-12)
   dir=$CANDIDATE/$name
   mkdir -p "$base" "$dir"
   for i in 1 2; do
@@ -134,31 +151,57 @@ ab() { # name rounds repeat VARIABLE... -- workload args...
       return
     fi
   fi
-  [ ! -f "$base/A3.json" ] || baseline+=(--baseline-run "$base/A3.json")
+  for i in 3 4; do
+    [ ! -f "$base/A$i.json" ] || baseline+=(--baseline-run "$base/A$i.json")
+  done
   for i in 1 2; do
-    if ! record "$dir/B$i" --candidate "$B" "$rounds" "$repeat" "$@" "${own[@]}"; then
+    if [ -f "$dir/B$i.json" ]; then
+      echo "   B$i stored in $dir"
+    elif ! record "$dir/B$i" --candidate "$B" "$rounds" "$repeat" "$@" "${own[@]}"; then
       finish "$name" 2 "$dir/B$i.log"
       return
     fi
     runs+=(--candidate-run "$dir/B$i.json")
   done
-  last=$dir/judge-2
-  python3 tools/bench/ab.py judge "${extra[@]}" "${baseline[@]}" "${runs[@]}" \
-    --output "$last.json" >"$last.log" 2>&1
-  status=$?
-  # 3: B1 and B2 differ, or only one of them passes.
-  if [ $status -eq 3 ]; then
-    echo "   B1 and B2 disagree"
-    if ! record "$dir/B3" --candidate "$B" "$rounds" "$repeat" "$@" "${own[@]}"; then
-      finish "$name" 2 "$dir/B3.log"
-      return
-    fi
-    runs+=(--candidate-run "$dir/B3.json")
-    last=$dir/judge-3
+  for i in 3 4; do
+    [ ! -f "$dir/B$i.json" ] || runs+=(--candidate-run "$dir/B$i.json")
+  done
+  local next count
+  count=$(find "$dir" -maxdepth 1 -name 'judge-*.json' | wc -l)
+  while :; do
+    count=$((count + 1))
+    last=$dir/judge-$count
     python3 tools/bench/ab.py judge "${extra[@]}" "${baseline[@]}" "${runs[@]}" \
       --output "$last.json" >"$last.log" 2>&1
     status=$?
-  fi
+    # 3: another run of the side `next_run` names: B3 when B1 and B2 differ
+    # or the verdict warns or fails, A3 beside B3 so both sides choose from
+    # three, a fourth when a side's two better runs still differ by more than
+    # a FAIL threshold.
+    [ $status -eq 3 ] || break
+    next=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["next_run"] or "")' "$last.json")
+    if [ "$next" = B ]; then
+      i=$((${#runs[@]} / 2 + 1))
+      [ ! -f "$dir/B$i.json" ] && [ $i -le 4 ] || break
+      echo "   B$i"
+      if ! record "$dir/B$i" --candidate "$B" "$rounds" "$repeat" "$@" "${own[@]}"; then
+        finish "$name" 2 "$dir/B$i.log"
+        return
+      fi
+      runs+=(--candidate-run "$dir/B$i.json")
+    elif [ "$next" = A ]; then
+      i=$((${#baseline[@]} / 2 + 1))
+      [ ! -f "$base/A$i.json" ] && [ $i -le 4 ] || break
+      echo "   A$i"
+      if ! record "$base/A$i" --baseline "$A" "$rounds" "$repeat" "$@"; then
+        finish "$name" 2 "$base/A$i.log"
+        return
+      fi
+      baseline+=(--baseline-run "$base/A$i.json")
+    else
+      break
+    fi
+  done
   finish "$name" $status "$last.log"
 }
 

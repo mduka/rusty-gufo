@@ -268,7 +268,7 @@ class AbTest(unittest.TestCase):
         argv = ["--baseline", str(baseline), "--candidate", str(candidate), "--rounds", "4", "--repeat", "2",
                 "--output", str(output), *self.counters, *timing,
                 "serve", "--model", "m.gguf", "--concurrency", "1,2", "--port", str(port),
-                "--server-args", "--speculative dflash2", *extra]
+                "--server-args", "--speculative dflash2", "--idle-seconds", "0.05", *extra]
         code = ab.main(argv)
         return code, json.loads(output.read_text()) if output.exists() else None
 
@@ -284,6 +284,18 @@ class AbTest(unittest.TestCase):
         self.assertNotEqual(ab.workload_digest(workload(temperature=0.8)), digest)
         # The candidate's own arguments leave the baseline's key alone.
         self.assertEqual(ab.workload_digest(workload(candidate_args=["--cache-ram-reserve-bytes", "1"])), digest)
+        # So does the idle sample.
+        idle = workload()
+        idle.idle_seconds, idle.idle_round = 40.0, 5
+        self.assertEqual(ab.workload_digest(idle), digest)
+
+    def test_idle_memory_is_reported_when_both_sides_have_samples(self) -> None:
+        def inv(side: str, idle: int | None) -> ab.Invocation:
+            return ab.Invocation(side=side, round=0, request_ms=[1.0], load_ms=1.0, stages={}, identity={},
+                                 idle_memory_bytes=idle)
+        self.assertIsNone(ab.idle_memory({"A": [inv("A", None)], "B": [inv("B", 5)]}))
+        found = ab.idle_memory({"A": [inv("A", None), inv("A", 2 * 2**30)], "B": [inv("B", 2**30)]})
+        self.assertEqual((found["A"]["median"], found["B"]["median"], found["B"]["count"]), (2 * 2**30, 2**30, 1))
 
     def test_candidate_server_args_reach_the_candidate_only(self) -> None:
         argv_log = self.dir / "argv"
@@ -310,6 +322,11 @@ class AbTest(unittest.TestCase):
                           "decode_ms_per_token"])
         self.assertEqual(len(report["identity"]["completions"]), 2)
         self.assertAlmostEqual(report["peak_memory_bytes"]["A"]["median"], 1e9, delta=1024)
+        # One idle sample per side, in the last round, while the server still runs.
+        idle = [(inv["side"], inv["round"]) for inv in report["invocations"] if inv["idle_memory_bytes"] is not None]
+        self.assertEqual(sorted(idle), [("A", 3), ("B", 3)])
+        self.assertEqual((report["idle_memory_bytes"]["A"]["count"], report["idle_memory_bytes"]["B"]["count"]), (1, 1))
+        self.assertAlmostEqual(report["idle_memory_bytes"]["B"]["median"], 1e9, delta=1024)
         code, report = self.run_serve(self.fake_server("A"), self.fake_server("B", FAKE_SCALE=SLOWER))
         self.assertEqual(code, 1)
         self.assertFalse(report["verdict"]["stages"]["c2_ms_per_output_token"]["pass"])
@@ -636,14 +653,17 @@ class AbTest(unittest.TestCase):
         self.assertNotEqual(a1["key"], b1["key"])
         code, report = self.judge(runs[:2], runs[2:])
         self.assertEqual(code, 0)
-        self.assertEqual((report["next_run"], report["verdict"]), (None, {"passed": 2, "runs": 2, "pass": True}))
+        self.assertEqual((report["next_run"], report["verdict"]),
+                         (None, {"pass": True, "warnings": [], "unstable": {}, "runs": {"A": 2, "B": 2},
+                              "abba_recommended": []}))
         self.assertTrue(report["baseline"]["consistency"]["consistent"])
         self.assertTrue(report["candidate"]["consistency"]["consistent"])
-        first = report["candidate"]["runs"][0]
-        self.assertEqual(first["label"], "B1")
-        request = first["verdict"]["request"]
-        self.assertEqual((request["median_ratio"], request["rounds"], request["baseline_rounds"]), (1.0, 4, 8))
-        self.assertAlmostEqual(first["verdict"]["memory"]["median_ratio"], 1.0, places=5)
+        self.assertEqual([run["label"] for run in report["candidate"]["runs"]], ["B1", "B2"])
+        # Two runs a side both count, pooled.
+        request = report["judged"]["verdict"]["request"]
+        self.assertEqual((request["median_ratio"], request["rounds"], request["baseline_rounds"]), (1.0, 8, 8))
+        self.assertEqual(report["selection"]["request"], {"A": ["A1", "A2"], "B": ["B1", "B2"]})
+        self.assertAlmostEqual(report["judged"]["verdict"]["memory"]["median_ratio"], 1.0, places=5)
 
     def test_unpaired_verdict_resamples_each_side(self) -> None:
         baseline = [100.0, 100.2, 99.8, 100.1, 99.9, 100.0, 100.3, 99.7]
@@ -661,40 +681,127 @@ class AbTest(unittest.TestCase):
         self.assertEqual(ab.unpaired_interval(baseline, baseline), ab.unpaired_interval(baseline, baseline))
         self.assertEqual(ab.unpaired_interval([2.0] * 3, [1.0] * 5), (2.0, 2.0))
 
+    def three(self, side: str, *requests: float, load: float | list[float] = 300.0) -> list[Path]:
+        """Stored runs 1..n of `side`, the k-th with request time `requests[k]`."""
+        return [self.stored_run(f"{side}{k}", side, request, load=load) for k, request in enumerate(requests, 1)]
+
     def test_consistent_candidate_runs_decide_alone(self) -> None:
-        baseline = [self.stored_run("A1", "A"), self.stored_run("A2", "A")]
-        code, report = self.judge(baseline, [self.stored_run("B1", "B"), self.stored_run("B2", "B")])
+        baseline = self.three("A", 1000.0, 1000.0)
+        code, report = self.judge(baseline, self.three("B", 1000.0, 1000.0))
         self.assertEqual((code, report["verdict"]["pass"], report["next_run"]), (0, True, None))
-        slow = [self.stored_run("B1", "B", 1050.0), self.stored_run("B2", "B", 1050.0)]
-        code, report = self.judge(baseline, slow)
-        self.assertEqual(code, 1)
-        self.assertEqual((report["verdict"], report["next_run"]), ({"passed": 0, "runs": 2, "pass": False}, None))
+        # Two consistent but failing runs: a failure may be a disturbance, so B3.
+        code, report = self.judge(baseline, self.three("B", 1050.0, 1050.0))
+        self.assertEqual((code, report["next_run"], report["verdict"]["pass"]), (3, "B", None))
         self.assertTrue(report["candidate"]["consistency"]["consistent"])
 
-    def test_differing_candidate_runs_call_for_a_third_and_the_majority_decides(self) -> None:
-        baseline = [self.stored_run("A1", "A"), self.stored_run("A2", "A")]
-        runs = [self.stored_run("B1", "B"), self.stored_run("B2", "B", 1050.0)]
-        code, report = self.judge(baseline, runs)
+    def test_a_third_candidate_run_brings_a_third_baseline_run_and_the_better_two_count(self) -> None:
+        two = self.three("A", 1000.0, 1000.0)
+        runs = self.three("B", 1000.0, 1050.0)
+        code, report = self.judge(two, runs)
         self.assertEqual((code, report["next_run"], report["verdict"]["pass"]), (3, "B", None))
         self.assertEqual(report["candidate"]["consistency"]["differ"], ["request"])
-        code, report = self.judge(baseline, [*runs, self.stored_run("B3", "B")])
-        self.assertEqual((code, report["next_run"]), (0, None))
-        self.assertEqual(report["verdict"], {"passed": 2, "runs": 3, "pass": True})
-        code, report = self.judge(baseline, [*runs, self.stored_run("B3", "B", 1050.0)])
-        self.assertEqual((code, report["verdict"]), (1, {"passed": 1, "runs": 3, "pass": False}))
+        # B chooses from three: A must too.
+        code, report = self.judge(two, self.three("B", 1000.0, 1050.0, 1000.0))
+        self.assertEqual((code, report["next_run"], report["verdict"]["pass"]), (3, "A", None))
+        baseline = self.three("A", 1000.0, 1000.0, 1000.0)
+        code, report = self.judge(baseline, self.three("B", 1000.0, 1050.0, 1000.0))
+        self.assertEqual((code, report["next_run"], report["verdict"]["pass"]), (0, None, True))
+        self.assertEqual(report["selection"]["request"]["B"], ["B1", "B3"])
+        self.assertEqual(report["judged"]["verdict"]["request"]["rounds"], 16)
+        # The better two of three can still fail.
+        code, report = self.judge(baseline, self.three("B", 1015.0, 1050.0, 1012.0))
+        self.assertEqual((code, report["verdict"]["pass"]), (1, False))
+        self.assertEqual(report["selection"]["request"]["B"], ["B1", "B3"])
 
-    def test_one_failing_run_of_two_consistent_ones_calls_for_a_third(self) -> None:
-        # 0.4% apart, within the tolerance of 0.5%, but only B1 is within 0.5% of A.
-        baseline = [self.stored_run("A1", "A"), self.stored_run("A2", "A")]
-        code, report = self.judge(baseline, [self.stored_run("B1", "B", 1003.0), self.stored_run("B2", "B", 1007.0)])
+    def test_better_two_choose_per_metric(self) -> None:
+        # A3's request is the slowest but its load the fastest.
+        baseline = [self.stored_run("A1", "A", 1000.0, load=330.0), self.stored_run("A2", "A", 1000.0, load=300.0),
+                    self.stored_run("A3", "A", 1010.0, load=300.0)]
+        code, report = self.judge(baseline, self.three("B", 1000.0, 1000.0, 1000.0))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["selection"]["request"]["A"], ["A1", "A2"])
+        self.assertEqual(report["selection"]["load"]["A"], ["A2", "A3"])
+        self.assertEqual(ab.better_two([], lambda inv: 1.0), [])
+
+    def test_a_warning_calls_for_a_third_run_and_may_recommend_abba(self) -> None:
+        baseline = self.three("A", 1000.0, 1000.0)
+        code, report = self.judge(baseline, self.three("B", 1007.0, 1007.0))
         self.assertEqual((code, report["next_run"]), (3, "B"))
         self.assertTrue(report["candidate"]["consistency"]["consistent"])
-        self.assertEqual([run["verdict"]["pass"] for run in report["candidate"]["runs"]], [True, False])
+        self.assertEqual(report["verdict"]["warnings"], ["request"])
+        # Every B run slower than every A run: worth an interleaved re-check.
+        code, report = self.judge(self.three("A", 1000.0, 1000.0, 1000.0), self.three("B", 1007.0, 1007.0, 1006.0))
+        self.assertEqual((code, report["verdict"]["pass"], report["verdict"]["warnings"]), (0, True, ["request"]))
+        self.assertEqual(report["verdict"]["abba_recommended"], ["request"])
+        # One B run as fast as A: noise may explain the rest.
+        code, report = self.judge(self.three("A", 1000.0, 1000.0, 1000.0), self.three("B", 1007.0, 1007.0, 1000.0))
+        self.assertEqual(report["verdict"]["abba_recommended"], [])
+
+    def test_unsettled_runs_get_a_fourth_and_then_no_verdict(self) -> None:
+        baseline = self.three("A", 1000.0, 1000.0, 1000.0)
+        # The better two of three, 1000 and 1030, differ by more than 1%.
+        code, report = self.judge(baseline, self.three("B", 1000.0, 1030.0, 1050.0))
+        self.assertEqual((code, report["next_run"], report["verdict"]["unstable"]), (3, "B", {"B": ["request"]}))
+        code, report = self.judge(baseline, self.three("B", 1000.0, 1030.0, 1050.0, 1001.0))
+        self.assertEqual((code, report["next_run"], report["verdict"]["pass"]), (0, None, True))
+        self.assertEqual(report["selection"]["request"]["B"], ["B1", "B4"])
+        code, report = self.judge(baseline, self.three("B", 1000.0, 1030.0, 1050.0, 1040.0))
+        self.assertEqual((code, report["next_run"], report["verdict"]["pass"]), (1, None, None))
+        self.assertEqual(report["verdict"]["unstable"], {"B": ["request"]})
+
+    def test_runs_record_the_machine_at_start_and_end(self) -> None:
+        kfd = self.dir / "sys/class/kfd/kfd/proc"
+        kfd.mkdir(parents=True)
+        (kfd / str(os.getpid())).mkdir()
+        state = ab.machine_state(self.dir / "sys", self.meminfo)
+        self.assertEqual([p["pid"] for p in state["gpu_processes"]], [os.getpid()])
+        self.assertEqual(len(state["load_average"]), 3)
+        self.assertIn("gpu_temperature_c", state)
+        text = ab.machine_text({"start": {**state, "gpu_temperature_c": 47.0},
+                                "end": {**state, "gpu_temperature_c": 61.4, "gpu_processes": []}})
+        self.assertTrue(text.startswith("47→61 °C, load "), text)
+        self.assertIn(f"other GPU processes: {state['gpu_processes'][0]['name']} ({os.getpid()})", text)
+
+    def test_time_passes_within_one_percent_and_warns_above_half_a_percent(self) -> None:
+        baseline = self.three("A", 1000.0, 1000.0, 1000.0)
+        for request, passes, warns in ((1003.0, True, False), (1007.0, True, True), (1013.0, False, True)):
+            code, report = self.judge(baseline, self.three("B", request, request, request))
+            verdict = report["judged"]["verdict"]["request"]
+            self.assertEqual((verdict["pass"], verdict["warning"], code), (passes, warns, 0 if passes else 1), request)
+        self.assertEqual(ab.limit_text(1.005), "1.005")
+        self.assertEqual(ab.limit_text(1.01), "1.01")
+        self.assertEqual(ab.limit_text(1.10), "1.1")
+
+    def test_free_pages_on_the_per_cpu_lists_count_as_available(self) -> None:
+        page = os.sysconf("SC_PAGE_SIZE")
+        meminfo = self.dir / "proc" / "meminfo"
+        meminfo.parent.mkdir(exist_ok=True)
+        meminfo.write_text("MemTotal: 1000000 kB\nMemFree: 100000 kB\nMemAvailable: 400000 kB\n")
+        counters = ab.MemoryCounters(self.dir / "nosys", meminfo)
+        self.assertEqual(counters.sample().total, 600000 * 1024)
+        (meminfo.parent / "zoneinfo").write_text(
+            "Node 0, zone   Normal\n  pagesets\n    cpu: 0\n              count: 100\n"
+            "              high:  500\n    cpu: 1\n              count:    28\n"
+            "  vm stats threshold: 12\n")
+        self.assertEqual(ab.per_cpu_free(meminfo.parent / "zoneinfo"), 128 * page)
+        self.assertEqual(counters.sample().total, 600000 * 1024 - 128 * page)
+        self.assertEqual(ab.per_cpu_free(self.dir / "missing"), 0)
+
+    def test_memory_passes_within_the_smaller_of_one_percent_and_256_mib(self) -> None:
+        # 1% of 1 GB is less than 256 MiB; of 100 GiB it is more.
+        self.assertEqual(ab.memory_tolerance(10**9, 0.01, 256 * 2**20), 0.01)
+        self.assertAlmostEqual(ab.memory_tolerance(100 * 2**30, 0.01, 256 * 2**20), 0.0025)
+        self.assertEqual(ab.memory_tolerance(0, 0.01, 256 * 2**20), 0.01)
+        same = ab.memory_verdict({"ci95": [0.999, 1.001], "tolerance": 0.0025, "pass": True}, 0.01, 256 * 2**20)
+        more = ab.memory_verdict({"ci95": [1.0002, 1.001], "tolerance": 0.0025, "pass": True}, 0.01, 256 * 2**20)
+        self.assertEqual((same["warning"], more["warning"]), (False, True))
+        self.assertIn("at most +256 MiB", ab.gate_text(more))
+        self.assertIn("PASS (warning: lower bound > 1)", ab.gate_text(more))
 
     def test_differing_baseline_runs_call_for_a_third(self) -> None:
         first, second, third = (self.stored_run("A1", "A"), self.stored_run("A2", "A", load=340.0),
                                 self.stored_run("A3", "A"))
-        candidate = [self.stored_run("B1", "B"), self.stored_run("B2", "B")]
+        candidate = self.three("B", 1000.0, 1000.0)
         code, report = self.judge([first, second], [])
         self.assertEqual((code, report["next_run"], report["verdict"]), (3, "A", None))
         self.assertEqual(report["baseline"]["consistency"]["differ"], ["load"])
@@ -705,22 +812,76 @@ class AbTest(unittest.TestCase):
         self.assertEqual((code, report["next_run"], report["verdict"]), (0, None, None))
         code, report = self.judge([first, second, third], candidate)
         self.assertEqual(code, 0)
-        self.assertEqual(report["candidate"]["runs"][0]["verdict"]["load"]["baseline_rounds"], 24)
+        # The slow load of A2 does not count.
+        self.assertEqual(report["selection"]["load"]["A"], ["A1", "A3"])
+        self.assertEqual(report["judged"]["verdict"]["load"]["baseline_rounds"], 16)
 
     def test_load_passes_by_the_median_within_ten_percent_and_warns_above_five(self) -> None:
-        baseline = [self.stored_run("A1", "A"), self.stored_run("A2", "A")]
+        baseline = self.three("A", 1000.0, 1000.0, 1000.0)
         for load, passes, warns in ((309.0, True, False), (321.0, True, True), (336.0, False, True)):
-            code, report = self.judge(baseline, [self.stored_run("B1", "B", load=load),
-                                                 self.stored_run("B2", "B", load=load)])
-            verdict = report["candidate"]["runs"][0]["verdict"]["load"]
+            code, report = self.judge(baseline, self.three("B", 1000.0, 1000.0, 1000.0, load=load))
+            verdict = report["judged"]["verdict"]["load"]
             self.assertEqual((verdict["pass"], verdict["warning"], code), (passes, warns, 0 if passes else 1), load)
         # Two slow loads of eight widen the interval past 10%; the median decides.
         noisy = [300.0] * 6 + [450.0, 450.0]
-        code, report = self.judge(baseline, [self.stored_run("B1", "B", load=noisy),
-                                             self.stored_run("B2", "B", load=noisy)])
-        verdict = report["candidate"]["runs"][0]["verdict"]["load"]
+        code, report = self.judge(baseline[:2], self.three("B", 1000.0, 1000.0, load=noisy))
+        verdict = report["judged"]["verdict"]["load"]
         self.assertGreater(verdict["ci95"][1], 1.10)
         self.assertEqual((verdict["pass"], verdict["warning"], code), (True, False, 0))
+
+    def serve_run(self, name: str, side: str, c4: list[float], c1: float = 30.0) -> Path:
+        """A recorded serve run of eight rounds (levels 1 and 4) whose
+        concurrent level takes `c4[i]` ms per output token in round i."""
+        workload = ab.serve_workload(argparse.Namespace(
+            concurrency="1,4", model=Path("m.gguf"), context=8192, server_args="", prompt_repeat=1, name="",
+            port=1, max_tokens=128, warmup=1, repeat=1, temperature=0.0, candidate_server_args="",
+            idle_seconds=0.0, rounds=8, sysfs_root=self.dir / "sys", meminfo=self.meminfo))
+        invocations = [
+            ab.Invocation(side=side, round=i, request_ms=[4000.0], load_ms=300.0,
+                          stages={"client_ttft_ms": 400.0, "decode_ms_per_token": 20.0,
+                                  "c1_ms_per_output_token": c1, "c4_ms_per_output_token": c4[i]},
+                          identity={"completions": ["same"]}, peak_memory_bytes=10**9,
+                          peak_device_memory_bytes=10**9)
+            for i in range(8)
+        ]
+        binary = {"path": f"/{side}", "sha256": side * 64, "git_revision": None,
+                  "library": "/rocm/lib/libamdhip64.so", "hip_version": None}
+        procedure = {"rounds": 8, "warmup_rounds": 1, "warmup": 1, "repeat": 1}
+        path = self.dir / f"{name}.json"
+        path.write_text(json.dumps(ab.run_report(side, workload, binary, procedure, invocations, None)))
+        return path
+
+    def test_concurrent_levels_pass_by_the_median_within_three_percent_and_warn_above_one_and_a_half(self) -> None:
+        self.assertEqual([ab.concurrent_stage(name) for name in (
+            "c1_ms_per_output_token", "c2_ms_per_output_token", "c4_ms_per_output_token", "client_ttft_ms",
+            "c16_ms_per_output_token")], [False, True, True, False, True])
+        # Two modes on both sides (as c4 with speculative rounds): the interval
+        # spans far more than 3%, the medians agree.
+        modes = [15.7, 21.5] * 4
+        baseline = [self.serve_run(f"A{k}", "A", modes) for k in (1, 2)]
+        code, report = self.judge(baseline, [self.serve_run(f"B{k}", "B", modes) for k in (1, 2)])
+        verdict = report["judged"]["verdict"]["stages"]["c4_ms_per_output_token"]
+        self.assertGreater(verdict["ci95"][1], 1.10)
+        self.assertEqual((verdict["pass"], verdict["warning"], verdict["by"], code), (True, False, "median", 0))
+        self.assertIn("≤ 1.03", ab.gate_text(verdict))
+        steady = [20.0] * 8
+        baseline = [self.serve_run(f"A{k}", "A", steady) for k in (1, 2, 3)]
+        for scale, passes, warns in ((1.01, True, False), (1.02, True, True), (1.04, False, True)):
+            candidate = [self.serve_run(f"B{k}", "B", [v * scale for v in steady]) for k in (1, 2, 3)]
+            code, report = self.judge(baseline, candidate)
+            verdict = report["judged"]["verdict"]["stages"]["c4_ms_per_output_token"]
+            self.assertEqual((verdict["pass"], verdict["warning"], code), (passes, warns, 0 if passes else 1), scale)
+        # One request at a time keeps the time gate: 1.02 fails there.
+        candidate = [self.serve_run(f"B{k}", "B", steady, c1=30.6) for k in (1, 2, 3)]
+        code, report = self.judge(baseline, candidate)
+        self.assertFalse(report["judged"]["verdict"]["stages"]["c1_ms_per_output_token"]["pass"])
+        self.assertTrue(report["judged"]["verdict"]["stages"]["c4_ms_per_output_token"]["pass"])
+        # Runs of a side may spread up to the concurrent warning level before a third is recorded.
+        code, report = self.judge(baseline[:1] + [self.serve_run("A2", "A", [v * 1.012 for v in steady])], [])
+        self.assertEqual((code, report["next_run"]), (0, None))
+        code, report = self.judge(baseline[:1] + [self.serve_run("A2", "A", [v * 1.02 for v in steady])], [])
+        self.assertEqual((code, report["next_run"], report["baseline"]["consistency"]["differ"]),
+                         (3, "A", ["c4_ms_per_output_token"]))
 
     def test_judge_refuses_other_workloads_binaries_sides_and_runtimes(self) -> None:
         baseline = [self.stored_run("A1", "A"), self.stored_run("A2", "A")]
@@ -798,19 +959,36 @@ class AbTest(unittest.TestCase):
         self.assertTrue(baseline.name.startswith("asr-"))
         self.assertEqual(sorted(path.name for path in baseline.glob("A*.json")), ["A1.json", "A2.json"])
         (first,) = out.glob("candidate-*")
-        self.assertTrue(json.loads((first / "asr/judge-2.json").read_text())["verdict"]["pass"])
+        self.assertTrue(json.loads((first / "asr/judge-1.json").read_text())["verdict"]["pass"])
         # The next candidate reuses the stored baseline. Its second run is 5%
-        # slower than its first, so a third follows, slow as well.
+        # slower than its first, so a third follows, slow as well, and then a
+        # third baseline run, so both sides choose from three. B's better two
+        # still differ by 5%: a fourth run, slow too, leaves them unsettled.
         self.log.unlink()
         upstream(a, self.fake("C", FAKE_SLOW_AFTER="9"), 1)
-        self.assertEqual(self.log.read_text().split(), ["C"] * 27)
+        self.assertEqual(self.log.read_text().split(), ["C"] * 27 + ["A"] * 9 + ["C"] * 9)
         (second,) = set(out.glob("candidate-*")) - {first}
         self.assertEqual(sorted(path.name for path in (second / "asr").glob("*.json")),
-                         ["B1.json", "B2.json", "B3.json", "judge-2.json", "judge-3.json"])
-        report = json.loads((second / "asr/judge-3.json").read_text())
-        self.assertEqual(report["verdict"], {"passed": 1, "runs": 3, "pass": False})
-        self.assertEqual(len(report["baseline"]["runs"]), 2)
+                         ["B1.json", "B2.json", "B3.json", "B4.json", "judge-1.json", "judge-2.json",
+                          "judge-3.json", "judge-4.json"])
+        report = json.loads((second / "asr/judge-4.json").read_text())
+        self.assertEqual((report["verdict"]["pass"], report["verdict"]["runs"], report["verdict"]["unstable"]),
+                         (None, {"A": 3, "B": 4}, {"B": ["request"]}))
+        self.assertEqual(sorted(path.name for path in baseline.glob("A*.json")), ["A1.json", "A2.json", "A3.json"])
         self.assertTrue((first / "asr/B2.json").exists())
+        # RESUME judges a stored candidate again and records nothing it has.
+        self.log.unlink()
+        env = {**os.environ, "A": str(a), "B": str(self.fake("C", FAKE_SLOW_AFTER="9")), "OUT": str(out),
+               "RESUME": str(second), "GUFO_QWEN3_ASR_MODEL": "m", "GUFO_QWEN3_ASR_AUDIO": str(self.audio)}
+        completed = subprocess.run(["bash", str(tree / "ab-upstream.sh"), "asr"], env=env,
+                                   capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertTrue((second / "asr/judge-5.json").exists())
+        env["RESUME"] = str(first)
+        completed = subprocess.run(["bash", str(tree / "ab-upstream.sh"), "asr"], env=env,
+                                   capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
 
 
 if __name__ == "__main__":

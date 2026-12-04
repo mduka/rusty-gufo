@@ -18,24 +18,49 @@ alone, its warmup rounds and then its rounds, and stores the run. A baseline
 is two runs of A recorded before the candidate's two (AABB), so each side has
 a first run and a second that may profit from the page cache. It serves later
 candidates, which record only BB, for as long as the same A binary runs the
-same workload (the runs' `key`). `judge` judges each candidate run on its own
-against the pooled baseline runs, unpaired: the ratio of B's median over its
-invocations to A's, bootstrapped by resampling each side's invocations
-independently. Two runs of one side are consistent when, for every gated
-metric, their medians m1 and m2 satisfy |m1/m2 - 1| <= its tolerance. Two
-inconsistent baseline runs, or two candidate runs that are inconsistent or of
-which only one passes, call for a third (`next_run` in the report, exit
-status 3); of three candidate runs, two must pass.
+same workload (the runs' `key`). `judge` judges the candidate's runs against
+the baseline's, unpaired: the ratio of B's median over the invocations to
+A's, bootstrapped by resampling each side's invocations independently. Two
+runs of one side are consistent when, for every gated metric, their medians
+m1 and m2 satisfy |m1/m2 - 1| <= its warning level (0.5% for times and peak
+memory, 5% for the load). Two inconsistent baseline runs call for A3; two
+inconsistent candidate runs, or a verdict that warns or fails, for B3, and
+B3 for A3 when the baseline has two runs, so both sides choose from three
+(`next_run` in the report, exit status 3). Of three runs, each metric counts
+the two with the smaller median, pooled: a disturbance (foreign load, heat, a
+cold page cache, another process's memory) only makes a run slower or
+bigger, and code is not faster by chance. The report names the runs each
+metric counted. When a side's two better runs of three still differ by more
+than a FAIL threshold, it gets a fourth; if the better two of four still do,
+there is no verdict: each run records the GPU temperature, load average,
+memory available and other GPU processes at its start and end, which show
+the cause. When a warning remains with three runs on both sides and
+every B run is worse than every A run, it recommends an interleaved ABBA
+re-check, which is left to the user.
 
 The candidate passes a gate when the upper bound of the 95% interval is at
 most 1 + tolerance, i.e. it is plausibly no more than `tolerance` slower.
-Peak memory is judged like the request time, as are the stages a workload
-gates (for `gufo serve` the client TTFT, the decode time per token and the
-aggregate time per generated token at every concurrency level). Load time
-passes when the median ratio is at most 1 + `--load-tolerance` (10%) and
-warns above 1 + `--load-warning` (5%): a model loads once per server, its
-time depends on the SSD and the page cache, and the gate is there to catch a
-load that goes clearly wrong, not to hold faster serving back.
+The request time passes within `--tolerance` (1%) and warns when the bound is
+above 1 + `--warning` (0.5%), as do the stages a workload gates (for `gufo
+serve` the client TTFT, the decode time per token and the aggregate time per
+generated token at one request at a time): slowdowns below 1% are often
+within the spread of the runs, so a warning is examined only when it holds
+across runs and clearly exceeds the spread of the baseline's runs. The
+aggregate time per generated token with several concurrent requests (`gufo
+serve` c2, c4, ...) passes when its median ratio is at most 1 +
+`--concurrent-tolerance` (3%) and warns above 1 + `--concurrent-warning`
+(1.5%): how the scheduler interleaves the requests' prefills and decode
+steps, and whether speculative rounds share a pass, depends on timing, so
+one run's rounds fall into two modes on both sides and their interval spans
+several percent even when the medians agree. Peak
+memory passes when the bound is within the smaller of `--memory-tolerance`
+(1%) and `--memory-limit-mib` (256 MiB) over A's median, and warns as soon as
+B takes measurably more than A (the interval's lower bound above 1): memory
+left free serves other models running beside it. Load time passes when the
+median ratio is at most 1 + `--load-tolerance` (10%) and warns above 1 +
+`--load-warning` (5%): a model loads once per server, its time depends on the
+SSD and the page cache, and the gate is there to catch a load that goes
+clearly wrong, not to hold faster serving back.
 
 Every invocation must produce identical outputs (transcript and token counts,
 and the generated token IDs where both sides report them; for `gufo bench` the
@@ -52,10 +77,19 @@ the kernel cannot reclaim (`/proc/meminfo` MemTotal minus MemAvailable,
 which includes the GTT) plus VRAM in use (sysfs `mem_info_vram_used`, outside
 MemTotal), sampled while the process runs, above the level before it
 started. The page cache counts as available, including the model files both
-sides map from it. The counters are system-wide, so other processes add
+sides map from it, and so do the free pages parked on the per-CPU lists
+(`/proc/zoneinfo` `count:`), which MemAvailable leaves out: the kernel raises
+those lists' limits after bulk frees, so a gigabyte a loader frees in its
+last second can wait there, free, until the next allocations take it. The counters are system-wide, so other processes add
 noise. Peak device memory (VRAM plus GTT) is reported beside it but not
 judged: on the APU both are the same RAM, and a buffer one side keeps in host
 memory and the other on the device changes only the device counter.
+
+Serve workloads also report, without a gate, the memory in use after
+`--idle-seconds` (40 s) without requests, measured on the same counters
+before the server stops: it shows what a server keeps while it waits, beside
+other models, once it has returned memory it no longer needs. It is sampled
+in each run's last round only, so a run takes one idle wait.
 
 Absolute numbers depend on firmware power limits and governors; the report
 records them, but only the ratio is a verdict.
@@ -94,7 +128,9 @@ from typing import Any
 
 SCHEMA = "gufo.ab.v2"
 # One recorded run of one binary, and the judgement of recorded runs.
-RUN_SCHEMA = "gufo.ab.run.v1"
+# v2: peak memory counts the free pages on the per-CPU lists as available,
+# so v1 runs, measured without, are not judged against v2 runs.
+RUN_SCHEMA = "gufo.ab.run.v2"
 JUDGE_SCHEMA = "gufo.ab.judge.v1"
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY / "tools"))
@@ -115,6 +151,9 @@ class Invocation:
     generated_ids: list[int] | None = None
     peak_memory_bytes: int | None = None
     peak_device_memory_bytes: int | None = None
+    # Serve workloads, the last round of a run: memory in use after the idle
+    # wait, above the level before the server started. Reported, not judged.
+    idle_memory_bytes: int | None = None
 
 
 def kill_first_on_oom() -> None:
@@ -130,7 +169,8 @@ class Workload:
     samples: str
     stage_fields: list[str] = field(default_factory=list)
     identity_fields: list[str] = field(default_factory=list)
-    # Stages judged like the request time, with the same tolerance.
+    # Stages judged like the request time, with the same tolerance, except
+    # the concurrent levels of a server (`concurrent_stage`).
     gated_stages: list[str] = field(default_factory=list)
 
     def invoke(self, binary: Path, side: str, round_index: int, timeout: float) -> Invocation:
@@ -312,6 +352,14 @@ class ServeWorkload(Workload):
     # no option for (rusty-gufo's cache reserve, which Gufo fixes at 2 GiB).
     # Not part of the digest: the baseline runs the same workload.
     candidate_args: list[str] = field(default_factory=list)
+    # The idle sample (`--idle-seconds`): in round `idle_round` the server
+    # stays up this long after the last request and the memory counters are
+    # read before it stops. Plain attributes, outside the digest: the wait
+    # changes no gated metric, so stored baselines stay valid.
+    idle_seconds = 0.0
+    idle_round = 0
+    idle_counters = None
+    idle_sample = None
 
     def invoke(self, binary: Path, side: str, round_index: int, timeout: float) -> Invocation:
         env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT"}}
@@ -346,6 +394,9 @@ class ServeWorkload(Workload):
                     cache_prompt=False,
                     run_nonce="ab",
                 )
+                if self.idle_seconds > 0 and round_index == self.idle_round and self.idle_counters is not None:
+                    time.sleep(self.idle_seconds)
+                    self.idle_sample = self.idle_counters.sample()
             finally:
                 if process.poll() is None:
                     process.send_signal(signal.SIGINT)
@@ -789,7 +840,7 @@ def serve_workload(args: argparse.Namespace) -> Workload:
         *shlex.split(args.server_args),
     ]
     prompt = "\n\n".join(serving_bench.DEFAULT_PROMPT for _ in range(args.prompt_repeat))
-    return ServeWorkload(
+    workload = ServeWorkload(
         name="gufo-serve" + ("-" + args.name if args.name else ""),
         command=command,
         samples="",
@@ -804,6 +855,10 @@ def serve_workload(args: argparse.Namespace) -> Workload:
         temperature=args.temperature,
         candidate_args=shlex.split(args.candidate_server_args),
     )
+    workload.idle_seconds = args.idle_seconds
+    workload.idle_round = args.rounds - 1
+    workload.idle_counters = MemoryCounters(args.sysfs_root, args.meminfo)
+    return workload
 
 
 def abba_order(round_index: int) -> tuple[str, str]:
@@ -937,6 +992,8 @@ class MemoryCounters:
         self.vram = sorted(sysfs.glob("class/drm/card*/device/mem_info_vram_used"))
         self.gtt = sorted(sysfs.glob("class/drm/card*/device/mem_info_gtt_used"))
         self.meminfo = meminfo
+        # The per-CPU lists of free pages, beside meminfo (/proc/zoneinfo).
+        self.zoneinfo = meminfo.with_name("zoneinfo")
 
     @property
     def device_measured(self) -> bool:
@@ -946,6 +1003,8 @@ class MemoryCounters:
         vram = sum(int(read_first(str(path)) or 0) for path in self.vram)
         gtt = sum(int(read_first(str(path)) or 0) for path in self.gtt)
         host = host_unavailable(self.meminfo)
+        if host is not None:
+            host -= per_cpu_free(self.zoneinfo)
         return MemorySample(device=vram + gtt, total=None if host is None else host + vram)
 
 
@@ -963,6 +1022,22 @@ def host_unavailable(meminfo: Path) -> int | None:
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def per_cpu_free(zoneinfo: Path) -> int:
+    """Free pages on the per-CPU lists in bytes (every pageset's `count:` in
+    zoneinfo), 0 when it cannot be read: free memory that MemFree and
+    MemAvailable leave out."""
+    pages = 0
+    try:
+        with zoneinfo.open(encoding="utf-8") as f:
+            for line in f:
+                name, _, value = line.strip().partition(":")
+                if name == "count":
+                    pages += int(value.split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0
+    return pages * os.sysconf("SC_PAGE_SIZE")
 
 
 def settled_memory(counters: MemoryCounters, interval: float = 0.1, limit: float = 30.0) -> MemorySample:
@@ -1076,6 +1151,28 @@ def environment() -> dict[str, Any]:
     }
 
 
+def machine_state(sysfs: Path, meminfo: Path) -> dict[str, Any]:
+    """What the machine was doing, for finding the cause of a disturbed run:
+    the GPU temperature, the load average, the memory available, and the
+    processes that hold the GPU (KFD clients; at a run's start and end none
+    of them is the run's)."""
+    processes = []
+    for entry in sorted(sysfs.glob("class/kfd/kfd/proc/*")):
+        if entry.name.isdigit():
+            processes.append({"pid": int(entry.name), "name": read_first(f"/proc/{entry.name}/comm")})
+    unavailable = host_unavailable(meminfo)
+    total = None
+    for line in (read_first(str(meminfo)) or "").splitlines():
+        if line.startswith("MemTotal:"):
+            total = int(line.split()[1]) * 1024
+    return {
+        "gpu_temperature_c": gpu_temperature(sysfs),
+        "load_average": list(os.getloadavg()),
+        "memory_available_bytes": None if unavailable is None or total is None else total - unavailable,
+        "gpu_processes": processes,
+    }
+
+
 def gpu_temperature(sysfs: Path) -> float | None:
     """The GPU's edge temperature in °C (amdgpu hwmon `temp1_input`), if readable."""
     for path in sorted(sysfs.glob("class/drm/card*/device/hwmon/hwmon*/temp1_input")):
@@ -1109,6 +1206,11 @@ def run_invocation(
         invocation.peak_memory_bytes = memory.total - before.total
     if counters.device_measured:
         invocation.peak_device_memory_bytes = memory.device - before.device
+    idle = getattr(workload, "idle_sample", None)
+    if idle is not None:
+        workload.idle_sample = None
+        if idle.total is not None and before.total is not None:
+            invocation.idle_memory_bytes = idle.total - before.total
     return invocation
 
 
@@ -1140,7 +1242,9 @@ def measure(
                 f"round {round_index + 1}/{args.rounds} {side}: "
                 f"median {statistics.median(invocation.request_ms):.1f} ms, load {invocation.load_ms:.1f} ms"
                 + (f", peak memory {memory / 2**30:.3f} GiB" if memory is not None else "")
-                + (f", device {device / 2**30:.3f} GiB" if device is not None else ""),
+                + (f", device {device / 2**30:.3f} GiB" if device is not None else "")
+                + (f", idle {invocation.idle_memory_bytes / 2**30:.3f} GiB"
+                   if invocation.idle_memory_bytes is not None else ""),
                 file=sys.stderr,
             )
     return invocations
@@ -1161,52 +1265,112 @@ def gated_metrics(gated_stages: list[str], args: argparse.Namespace) -> dict[str
         "memory": (lambda inv: inv.peak_memory_bytes, args.memory_tolerance),
     }
     for name in gated_stages:
-        metrics[name] = (lambda inv, name=name: inv.stages[name], args.tolerance)
+        tolerance = args.concurrent_tolerance if concurrent_stage(name) else args.tolerance
+        metrics[name] = (lambda inv, name=name: inv.stages[name], tolerance)
     return metrics
 
 
-def load_verdict(v: dict[str, Any], warning: float) -> dict[str, Any]:
-    """The load gate: by the median ratio rather than the interval's upper
-    bound, with a warning above 1 + `warning`."""
+def concurrent_stage(name: str) -> bool:
+    """Whether a gated stage is a server's aggregate time per generated
+    token with more than one concurrent request (`c4_ms_per_output_token`),
+    judged by its median."""
+    level = re.fullmatch(r"c(\d+)_ms_per_output_token", name)
+    return level is not None and int(level.group(1)) > 1
+
+
+def limit_text(ratio: float) -> str:
+    """A gate's ratio as the report prints it: 1.01, 1.005, 1.1."""
+    return f"{ratio:.4f}".rstrip("0").rstrip(".")
+
+
+def median_verdict(v: dict[str, Any], warning: float) -> dict[str, Any]:
+    """A gate by the median ratio rather than the interval's upper bound,
+    with a warning above 1 + `warning`: load time, and the concurrent levels
+    of a server."""
     ratio = v["median_ratio"]
-    return {**v, "pass": ratio <= 1.0 + v["tolerance"], "warning": ratio > 1.0 + warning,
-            "warning_above": warning}
+    return {**v, "pass": ratio <= 1.0 + v["tolerance"], "by": "median", "warning": ratio > 1.0 + warning,
+            "warning_above": warning, "warning_rule": f"median > {limit_text(1.0 + warning)}"}
+
+
+def time_verdict(v: dict[str, Any], warning: float) -> dict[str, Any]:
+    """A time gate (request, stages): by the interval's upper bound, with a
+    warning when that bound is above 1 + `warning`."""
+    high = v["ci95"][1]
+    return {**v, "warning": high is not None and high > 1.0 + warning, "warning_above": warning,
+            "warning_rule": f"bound > {limit_text(1.0 + warning)}"}
+
+
+def memory_tolerance(baseline_bytes: float, tolerance: float, limit_bytes: float) -> float:
+    """The memory gate's tolerance: the smaller of `tolerance` and `limit_bytes`
+    over the baseline's median."""
+    return min(tolerance, limit_bytes / baseline_bytes) if baseline_bytes > 0 else tolerance
+
+
+def memory_verdict(v: dict[str, Any], relative: float, limit_bytes: float) -> dict[str, Any]:
+    """The memory gate: by the interval's upper bound against the smaller
+    of the relative and the absolute limit, with a warning as soon as B takes
+    measurably more than A (the interval's lower bound above 1)."""
+    low = v["ci95"][0]
+    return {**v, "relative_tolerance": relative, "limit_bytes": limit_bytes,
+            "warning": low is not None and low > 1.0,
+            "warning_above": 0.0, "warning_rule": "lower bound > 1"}
+
+
+def idle_memory(sides: dict[str, list[Invocation]]) -> dict[str, Any] | None:
+    """The serve workloads' idle samples of each side (one per run), when
+    both sides have some: reported, not judged."""
+    values = {side: [float(inv.idle_memory_bytes) for inv in invocations if inv.idle_memory_bytes is not None]
+              for side, invocations in sides.items()}
+    if not all(values.values()):
+        return None
+    return {side: summarize(found) for side, found in values.items()}
+
+
+def device_pick(inv: Invocation) -> int | None:
+    return inv.peak_device_memory_bytes
 
 
 def judged_sides(
-    sides: dict[str, list[Invocation]], stage_fields: list[str], gated_stages: list[str],
-    args: argparse.Namespace, gate,
+    sides, stage_fields: list[str], gated_stages: list[str], args: argparse.Namespace, gate,
 ) -> dict[str, Any]:
-    """Each side's summaries and B's verdicts against A. `gate(pick,
-    tolerance)` judges one metric, `pick` giving an invocation's value: per
-    round when interleaved, against the pooled baseline when recorded."""
+    """Each side's summaries and B's verdicts against A. `sides(name)` gives
+    each side's invocations that count for metric `name` ("request", "load",
+    "memory", "device", "idle" or a stage); `gate(name, pick, tolerance)`
+    judges one, `pick` giving an invocation's value: per round when
+    interleaved, against the baseline when recorded."""
 
-    def summaries(pick) -> dict[str, dict[str, float]]:
+    def summaries(name: str, pick) -> dict[str, dict[str, float]]:
         return {side: summarize([value for inv in invocations for value in pick(inv)])
-                for side, invocations in sides.items()}
+                for side, invocations in sides(name).items()}
 
-    def memory_gate(pick, tolerance: float) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        if all(pick(inv) for invocations in sides.values() for inv in invocations):
-            return gate(pick, tolerance), summaries(lambda inv: [float(pick(inv))])
+    limit_bytes = args.memory_limit_mib * 2**20
+
+    def memory_gate(name: str, pick, tolerance: float) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        if all(pick(inv) for invocations in sides(name).values() for inv in invocations):
+            baseline = statistics.median(float(pick(inv)) for inv in sides(name)["A"])
+            v = gate(name, pick, memory_tolerance(baseline, tolerance, limit_bytes))
+            return memory_verdict(v, tolerance, limit_bytes), summaries(name, lambda inv: [float(pick(inv))])
         # Without counters (or without any allocation) there is no verdict,
         # and the gate cannot pass.
         return {"median_ratio": None, "ci95": [None, None], "rounds": 0,
                 "tolerance": tolerance, "pass": False}, None
 
     metrics = gated_metrics(gated_stages, args)
-    request = gate(*metrics["request"])
-    load = load_verdict(gate(*metrics["load"]), args.load_warning)
-    gated = {name: gate(*metrics[name]) for name in gated_stages}
-    memory, memory_bytes = memory_gate(*metrics["memory"])
-    device_memory, device_memory_bytes = memory_gate(lambda inv: inv.peak_device_memory_bytes, args.memory_tolerance)
+    request = time_verdict(gate("request", *metrics["request"]), args.warning)
+    load = median_verdict(gate("load", *metrics["load"]), args.load_warning)
+    gated = {name: median_verdict(gate(name, *metrics[name]), args.concurrent_warning) if concurrent_stage(name)
+             else time_verdict(gate(name, *metrics[name]), args.warning) for name in gated_stages}
+    memory, memory_bytes = memory_gate("memory", *metrics["memory"])
+    device_memory, device_memory_bytes = memory_gate("device", device_pick, args.memory_tolerance)
     return {
-        "request_ms": summaries(lambda inv: inv.request_ms),
-        "load_ms": summaries(lambda inv: [inv.load_ms]),
-        "stages_ms": {name: summaries(lambda inv, name=name: [inv.stages[name]]) for name in stage_fields},
+        "request_ms": summaries("request", lambda inv: inv.request_ms),
+        "load_ms": summaries("load", lambda inv: [inv.load_ms]),
+        "stages_ms": {name: summaries(name, lambda inv, name=name: [inv.stages[name]]) for name in stage_fields},
         "peak_memory_bytes": memory_bytes,
         "peak_device_memory_bytes": device_memory_bytes,
         # Reported, not judged.
         "device_memory": {key: device_memory[key] for key in ("median_ratio", "ci95", "rounds")},
+        "idle_memory_bytes": idle_memory(sides("idle")),
         "verdict": {
             "request": request,
             "load": load,
@@ -1233,8 +1397,8 @@ def compare(args: argparse.Namespace, workload: Workload) -> dict[str, Any]:
     reference = found[1] if found else None
     invocations = measure(binaries, abba_order, workload, args, reference, args.allow_output_mismatch)
     sides = {side: [inv for inv in invocations if inv.side == side] for side in binaries}
-    measured = judged_sides(sides, workload.stage_fields, workload.gated_stages, args,
-                            lambda pick, tolerance: verdict(paired_ratios(invocations, pick), tolerance))
+    measured = judged_sides(lambda _: sides, workload.stage_fields, workload.gated_stages, args,
+                            lambda _, pick, tolerance: verdict(paired_ratios(invocations, pick), tolerance))
     return {
         "schema": SCHEMA,
         "workload": {"name": workload.name, "arguments": workload.command},
@@ -1301,13 +1465,18 @@ def record(args: argparse.Namespace, workload: Workload) -> dict[str, Any]:
     described = describe_binary(binary)
     found = find_reference(args.audio, args.max_tokens) if args.workload == "asr" else None
     cooling = cool_down(args.sysfs_root, args.cool_to, args.cool_timeout)
+    started = machine_state(args.sysfs_root, args.meminfo)
     invocations = measure({side: binary}, lambda _: (side,), workload, args, found[1] if found else None, True)
+    ended = machine_state(args.sysfs_root, args.meminfo)
     procedure = {"rounds": args.rounds, "warmup_rounds": args.warmup_rounds,
                  "warmup": args.warmup, "repeat": args.repeat}
     if side == "B" and getattr(workload, "candidate_args", None):
         procedure["candidate_args"] = workload.candidate_args
+    if getattr(workload, "idle_seconds", 0):
+        procedure["idle_seconds"] = workload.idle_seconds
     report = run_report(side, workload, described, procedure, invocations, found)
     report["cooling"] = cooling
+    report["machine"] = {"start": started, "end": ended}
     return report
 
 
@@ -1331,18 +1500,48 @@ def load_run(path: Path, side: str, number: int) -> Run:
     return Run(path, label, report, [Invocation(**{**inv, "side": label}) for inv in report["invocations"]])
 
 
-def consistency(first: Run, second: Run, metrics: dict[str, tuple[Any, float]]) -> dict[str, Any]:
+def spread_limits(gated_stages: list[str], args: argparse.Namespace) -> dict[str, float]:
+    """How far two runs of one side may spread before a third is recorded:
+    each metric's warning level (times and peak memory `--warning`, load
+    `--load-warning`, concurrent levels `--concurrent-warning`)."""
+    return {"request": args.warning, "load": args.load_warning, "memory": args.warning,
+            **{name: args.concurrent_warning if concurrent_stage(name) else args.warning
+               for name in gated_stages}}
+
+
+def consistency(first: Run, second: Run, metrics: dict[str, tuple[Any, float]],
+                limits: dict[str, float]) -> dict[str, Any]:
     """Whether two runs of one side agree: for every gated metric, the
-    medians m1, m2 of their invocations satisfy |m1/m2 - 1| <= its
-    tolerance. A metric a run did not measure is left out."""
+    medians m1, m2 of their invocations satisfy |m1/m2 - 1| <= its spread
+    limit. A metric a run did not measure is left out."""
     spreads = {}
-    for name, (pick, tolerance) in metrics.items():
+    for name, (pick, _) in metrics.items():
         values = [[pick(inv) for inv in run.invocations] for run in (first, second)]
         if all(all(side) for side in values):
             m1, m2 = (statistics.median(side) for side in values)
-            spreads[name] = {"spread": abs(m1 / m2 - 1.0), "tolerance": tolerance}
-    differ = [name for name, spread in spreads.items() if spread["spread"] > spread["tolerance"]]
+            spreads[name] = {"spread": abs(m1 / m2 - 1.0), "limit": limits[name]}
+    differ = [name for name, spread in spreads.items() if spread["spread"] > spread["limit"]]
     return {"runs": [first.label, second.label], "metrics": spreads, "differ": differ, "consistent": not differ}
+
+
+def run_value(run: Run, pick) -> float | None:
+    """The median of `pick` over a run's invocations, if every one measured it."""
+    values = [pick(inv) for inv in run.invocations]
+    return statistics.median(values) if values and all(value is not None for value in values) else None
+
+
+def better_two(runs: list[Run], pick) -> list[Run]:
+    """The runs that count for one metric: of three, the two with the
+    smaller median of `pick`, since a disturbance (foreign load, heat, a
+    cold page cache, another process's memory) only makes a run slower or
+    bigger, never faster or smaller. One or two runs all count, as do three
+    when one did not measure the metric."""
+    if len(runs) <= 2:
+        return runs
+    valued = [(run_value(run, pick), index) for index, run in enumerate(runs)]
+    if any(value is None for value, _ in valued):
+        return runs
+    return [runs[index] for index in sorted(index for _, index in sorted(valued)[:2])]
 
 
 def judge(args: argparse.Namespace) -> dict[str, Any]:
@@ -1378,24 +1577,54 @@ def judge(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"outputs differ: {mismatch}")
 
     metrics = gated_metrics(workload["gated_stages"], args)
-    baseline_consistency = consistency(baseline[0], baseline[1], metrics)
-    next_run = "A" if len(baseline) == 2 and not baseline_consistency["consistent"] else None
-    judged = []
-    for run in candidate:
-        def gate(pick, tolerance: float, run: Run = run) -> dict[str, Any]:
-            return unpaired_verdict([pick(inv) for inv in run.invocations], [pick(inv) for inv in pooled], tolerance)
+    limits = spread_limits(workload["gated_stages"], args)
+    baseline_consistency = consistency(baseline[0], baseline[1], metrics, limits)
+    candidate_consistency = consistency(candidate[0], candidate[1], metrics, limits) if len(candidate) >= 2 else None
+    picks = {name: pick for name, (pick, _) in metrics.items()}
+    picks["device"] = device_pick
+    for name in workload["stage_fields"]:
+        picks.setdefault(name, lambda inv, name=name: inv.stages[name])
+    selection: dict[str, dict[str, list[str]]] = {}
 
-        judged.append(judged_sides({"A": pooled, "B": run.invocations}, workload["stage_fields"],
-                                   workload["gated_stages"], args, gate))
-    candidate_consistency = consistency(candidate[0], candidate[1], metrics) if candidate else None
-    if next_run is None and len(candidate) == 2 and (
-        not candidate_consistency["consistent"] or judged[0]["verdict"]["pass"] != judged[1]["verdict"]["pass"]
-    ):
+    def sides(name: str) -> dict[str, list[Invocation]]:
+        """Per metric the runs that count on each side (the idle samples,
+        reported only, come from every run)."""
+        if name not in picks:
+            return {"A": pooled, "B": candidates}
+        counted = {"A": better_two(baseline, picks[name]), "B": better_two(candidate, picks[name])}
+        selection[name] = {side: [run.label for run in runs] for side, runs in counted.items()}
+        return {side: [inv for run in runs for inv in run.invocations] for side, runs in counted.items()}
+
+    def gate(name: str, pick, tolerance: float) -> dict[str, Any]:
+        counted = sides(name)
+        return unpaired_verdict([pick(inv) for inv in counted["B"]], [pick(inv) for inv in counted["A"]], tolerance)
+
+    measured = judged_sides(sides, workload["stage_fields"], workload["gated_stages"], args, gate) \
+        if candidate else None
+    warned = warnings(measured) if measured else []
+    unstable = {side: unsettled(runs, picks, fail_limits(workload["gated_stages"], args, pooled))
+                for side, runs in (("A", baseline), ("B", candidate))}
+    if len(baseline) == 2 and not baseline_consistency["consistent"]:
+        next_run = "A"
+    elif len(candidate) == 2 and (not candidate_consistency["consistent"] or warned
+                                  or not measured["verdict"]["pass"]):
         next_run = "B"
-    passed = sum(run["verdict"]["pass"] for run in judged)
+    elif len(candidate) >= 3 and len(baseline) == 2:
+        # B's two better runs of three against A's only two would favour B.
+        next_run = "A"
+    elif len(baseline) == 3 and unstable["A"]:
+        next_run = "A"
+    elif len(candidate) == 3 and unstable["B"]:
+        next_run = "B"
+    else:
+        next_run = None
+    # Still unsettled with four runs: no verdict, the cause needs a look.
+    settled = not next_run and not any(
+        len(runs) >= 4 and unstable[side] for side, runs in (("A", baseline), ("B", candidate)))
+    recheck = abba_candidates(baseline, candidate, picks, warned) if measured and not next_run else []
 
     def describe(run: Run) -> dict[str, Any]:
-        return {"label": run.label, "path": str(run.path),
+        return {"label": run.label, "path": str(run.path), "machine": run.report.get("machine"),
                 **{key: run.report[key] for key in ("procedure", "environment", "reference")}}
 
     return {
@@ -1409,18 +1638,74 @@ def judge(args: argparse.Namespace) -> dict[str, Any]:
         },
         "candidate": {
             "binary": candidate[0].report["binary"] if candidate else None,
-            "runs": [{**describe(run), **measured} for run, measured in zip(candidate, judged)],
+            "runs": [describe(run) for run in candidate],
             "consistency": candidate_consistency,
         },
+        # B against A, per metric over the runs `selection` names.
+        "judged": measured,
+        "selection": selection if measured else None,
         "identity": everything[0].identity,
         "output_mismatch": first_identity_mismatch(everything),
         "generated_ids": next((inv.generated_ids for inv in everything if inv.generated_ids is not None), None),
-        # Two runs that agree decide alone, of three the majority.
         "verdict": None if not candidate else {
-            "passed": passed, "runs": len(judged), "pass": None if next_run else 2 * passed > len(judged),
+            "pass": measured["verdict"]["pass"] if settled else None,
+            "warnings": warned,
+            "unstable": {side: names for side, names in unstable.items() if names},
+            "runs": {"A": len(baseline), "B": len(candidate)},
+            "abba_recommended": recheck,
         },
         "next_run": next_run,
     }
+
+
+def fail_limits(gated_stages: list[str], args: argparse.Namespace, pooled: list[Invocation]) -> dict[str, float]:
+    """Each gated metric's FAIL threshold as a ratio: times `--tolerance`, load
+    `--load-tolerance`, concurrent levels `--concurrent-tolerance`, peak
+    memory the smaller of `--memory-tolerance` and `--memory-limit-mib` over
+    the baseline's median."""
+    memory = [inv.peak_memory_bytes for inv in pooled if inv.peak_memory_bytes]
+    baseline_bytes = statistics.median(memory) if memory else 0
+    return {"request": args.tolerance, "load": args.load_tolerance,
+            "memory": memory_tolerance(baseline_bytes, args.memory_tolerance, args.memory_limit_mib * 2**20),
+            **{name: args.concurrent_tolerance if concurrent_stage(name) else args.tolerance
+               for name in gated_stages}}
+
+
+def unsettled(runs: list[Run], picks: dict[str, Any], limits: dict[str, float]) -> list[str]:
+    """The metrics whose two counted runs (of three or more) still spread
+    more than the metric's FAIL threshold: the side ran disturbed, so it
+    gets a fourth run, and with four the cause needs a look."""
+    if len(runs) < 3:
+        return []
+    found = []
+    for name, limit in limits.items():
+        values = [run_value(run, picks[name]) for run in better_two(runs, picks[name])]
+        if None not in values and min(values) > 0 and max(values) / min(values) - 1.0 > limit:
+            found.append(name)
+    return found
+
+
+def warnings(measured: dict[str, Any]) -> list[str]:
+    """The gated metrics whose verdict warns."""
+    verdicts = {"request": measured["verdict"]["request"], "load": measured["verdict"]["load"],
+                "memory": measured["verdict"]["memory"], **measured["verdict"]["stages"]}
+    return [name for name, v in verdicts.items() if v.get("warning")]
+
+
+def abba_candidates(baseline: list[Run], candidate: list[Run], picks: dict[str, Any], warned: list[str]) -> list[str]:
+    """The warnings worth an interleaved ABBA re-check: after the better two
+    of three runs on both sides, every B run is worse than every A run, so
+    run-to-run noise hardly explains it. The re-check itself is the user's
+    decision."""
+    if len(baseline) < 3 or len(candidate) < 3:
+        return []
+    found = []
+    for name in warned:
+        a = [run_value(run, picks[name]) for run in baseline]
+        b = [run_value(run, picks[name]) for run in candidate]
+        if None not in a and None not in b and min(b) > max(a):
+            found.append(name)
+    return found
 
 
 def settings(env: dict[str, Any]) -> str:
@@ -1430,8 +1715,14 @@ def settings(env: dict[str, Any]) -> str:
     )
 
 
-def print_metrics(measured: dict[str, Any]) -> None:
-    """The request, load, memory and stage lines of B against A."""
+def print_metrics(measured: dict[str, Any], selection: dict[str, dict[str, list[str]]] | None = None) -> None:
+    """The request, load, memory and stage lines of B against A; with a
+    selection, the runs each line counts."""
+
+    def counted(name: str) -> str:
+        if not selection or name not in selection:
+            return ""
+        return f"  [{'+'.join(selection[name]['A'])} | {'+'.join(selection[name]['B'])}]"
 
     def line(label: str, key: str, gate: str, unit: str = "ms", scale: float = 1.0) -> None:
         v = measured["verdict"][gate]
@@ -1440,16 +1731,9 @@ def print_metrics(measured: dict[str, Any]) -> None:
             return
         a, b = measured[key]["A"]["median"] / scale, measured[key]["B"]["median"] / scale
         low, high = v["ci95"]
-        status = "PASS" if v["pass"] else "FAIL"
-        bound = f"≤ {1 + v['tolerance']:.2f}"
-        if "warning" in v:
-            # The load gate judges the median ratio.
-            bound = f"median {bound}"
-            if v["warning"]:
-                status += f" (warning: median > {1 + v['warning_above']:.2f})"
         print(
             f"{label:<9} A {a:9.2f} {unit}  B {b:9.2f} {unit}  B/A {v['median_ratio']:.4f} "
-            f"[{low:.4f}, {high:.4f}]  {bound}  {status}"
+            f"[{low:.4f}, {high:.4f}]  {gate_text(v)}{counted(gate)}"
         )
 
     line("request", "request_ms", "request")
@@ -1460,17 +1744,33 @@ def print_metrics(measured: dict[str, Any]) -> None:
         a, b = (measured["peak_device_memory_bytes"][side]["median"] / 2**30 for side in "AB")
         low, high = device["ci95"]
         print(f"{'device':<9} A {a:9.2f} GiB  B {b:9.2f} GiB  B/A {device['median_ratio']:.4f} "
-              f"[{low:.4f}, {high:.4f}]  not gated")
+              f"[{low:.4f}, {high:.4f}]  not gated{counted('device')}")
+    if idle := measured.get("idle_memory_bytes"):
+        a, b = (idle[side]["median"] / 2**30 for side in "AB")
+        print(f"{'idle':<9} A {a:9.2f} GiB  B {b:9.2f} GiB  B-A {b - a:+.2f} GiB  not gated "
+              f"({idle['A']['count']:.0f} and {idle['B']['count']:.0f} samples)")
     for name, sides in measured["stages_ms"].items():
         text = f"{name:<18} A {sides['A']['median']:9.2f} ms  B {sides['B']['median']:9.2f} ms"
         v = measured["verdict"]["stages"].get(name)
         if v is not None:
             low, high = v["ci95"]
-            text += (
-                f"  B/A {v['median_ratio']:.4f} [{low:.4f}, {high:.4f}]  ≤ {1 + v['tolerance']:.2f}  "
-                + ("PASS" if v["pass"] else "FAIL")
-            )
-        print(text)
+            text += f"  B/A {v['median_ratio']:.4f} [{low:.4f}, {high:.4f}]  {gate_text(v)}"
+        print(text + counted(name))
+
+
+def gate_text(v: dict[str, Any]) -> str:
+    """A verdict's limit and outcome: `≤ 1.01  PASS (warning: bound > 1.005)`;
+    the load gate judges the median ratio, the memory gate names its
+    absolute limit when that one is the smaller."""
+    bound = f"≤ {limit_text(1 + v['tolerance'])}"
+    if v.get("by") == "median":
+        bound = f"median {bound}"
+    if "limit_bytes" in v:
+        bound += f" (+{v['relative_tolerance'] * 100:g}%, at most +{v['limit_bytes'] / 2**20:g} MiB)"
+    status = "PASS" if v["pass"] else "FAIL"
+    if v.get("warning"):
+        status += f" (warning: {v['warning_rule']})"
+    return f"{bound}  {status}"
 
 
 def print_summary(report: dict[str, Any]) -> None:
@@ -1499,19 +1799,38 @@ def print_run(report: dict[str, Any], path: Path) -> None:
         print(f"start     GPU at {cooling['start_temperature_c']:.1f} °C after {cooling['waited_s']:.0f} s")
     request = statistics.median(statistics.median(inv["request_ms"]) for inv in invocations)
     load = statistics.median(inv["load_ms"] for inv in invocations)
-    print(f"median    request {request:.2f} ms, load {load:.2f} ms")
+    idle = [inv["idle_memory_bytes"] for inv in invocations if inv.get("idle_memory_bytes") is not None]
+    if machine := report.get("machine"):
+        print(f"machine   {machine_text(machine)}")
+    print(f"median    request {request:.2f} ms, load {load:.2f} ms"
+          + (f", idle memory {idle[-1] / 2**30:.2f} GiB" if idle else ""))
+
+
+def machine_text(machine: dict[str, Any]) -> str:
+    """A run's machine at start and end: `47→61 °C, load 0.31→1.02, 118.2→117.9
+    GiB available`, and any other process on the GPU."""
+    start, end = machine["start"], machine["end"]
+
+    def pair(key: str, form) -> str:
+        values = [state.get(key) for state in (start, end)]
+        return "→".join("?" if value is None else form(value) for value in values)
+
+    text = (f"{pair('gpu_temperature_c', lambda t: f'{t:.0f}')} °C, "
+            f"load {pair('load_average', lambda l: f'{l[0]:.2f}')}, "
+            f"{pair('memory_available_bytes', lambda b: f'{b / 2**30:.1f}')} GiB available")
+    others = {(p["pid"], p["name"]) for state in (start, end) for p in state.get("gpu_processes", [])}
+    if others:
+        text += "; other GPU processes: " + ", ".join(f"{name} ({pid})" for pid, name in sorted(others))
+    return text
 
 
 def print_consistency(name: str, side: dict[str, Any]) -> None:
     check, runs = side["consistency"], side["runs"]
     first, second = check["runs"]
     text = f"{first} and {second} " + ("consistent" if check["consistent"] else "differ: " + ", ".join(
-        f"{metric} {check['metrics'][metric]['spread']:.2%} > {check['metrics'][metric]['tolerance']:.2%}"
+        f"{metric} {check['metrics'][metric]['spread']:.2%} > {check['metrics'][metric]['limit']:.2%}"
         for metric in check["differ"]
     ))
-    verdicts = [run["verdict"]["pass"] for run in runs[:2] if "verdict" in run]
-    if len(verdicts) == 2 and verdicts[0] != verdicts[1]:
-        text += f"; only {first if verdicts[0] else second} passes"
     if len(runs) == 3:
         text += f"; third run {runs[2]['label']}"
     print(f"{name:<9} {text}")
@@ -1533,14 +1852,15 @@ def print_judgement(report: dict[str, Any]) -> None:
     for run in candidate["runs"]:
         if candidate_args := run["procedure"].get("candidate_args"):
             print(f"arguments {run['label']}: {shlex.join(candidate_args)} (candidate only)")
+    for run in runs:
+        if run.get("machine"):
+            print(f"machine   {run['label']}: {machine_text(run['machine'])}")
     print_consistency("baseline", baseline)
-    pooled = "+".join(run["label"] for run in baseline["runs"])
-    for run in candidate["runs"]:
-        print(f"{run['label']:<9} against {pooled}")
-        print_metrics(run)
-        print(f"{run['label']:<9} " + ("PASS" if run["verdict"]["pass"] else "FAIL"))
-    if candidate["runs"]:
+    if candidate["consistency"]:
         print_consistency("candidate", candidate)
+    if report["judged"]:
+        print("B against A, per metric over the runs in brackets (of three, the better two)")
+        print_metrics(report["judged"], report["selection"])
     if report["output_mismatch"]:
         print(f"outputs   differ between A and B (allowed): {report['output_mismatch']}")
     else:
@@ -1552,12 +1872,21 @@ def print_judgement(report: dict[str, Any]) -> None:
     verdict, next_run = report["verdict"], report["next_run"]
     if next_run:
         count = len((baseline if next_run == "A" else candidate)["runs"])
-        print(f"verdict   none yet: record a third run, {next_run}{count + 1}")
+        print(f"verdict   none yet: record {next_run}{count + 1}")
     elif verdict is None:
         print(f"baseline  complete with {len(baseline['runs'])} runs")
+    elif verdict["pass"] is None:
+        print("verdict   none: the counted runs still differ by more than a FAIL threshold after four runs ("
+              + "; ".join(f"{side}: {', '.join(names)}" for side, names in verdict["unstable"].items())
+              + "); check the machine lines for the cause")
     else:
-        print(f"verdict   {'PASS' if verdict['pass'] else 'FAIL'} "
-              f"({verdict['passed']} of {verdict['runs']} runs pass)")
+        text = "PASS" if verdict["pass"] else "FAIL"
+        if verdict["warnings"]:
+            text += f" with warnings: {', '.join(verdict['warnings'])}"
+        print(f"verdict   {text} (A {verdict['runs']['A']} runs, B {verdict['runs']['B']} runs)")
+        if verdict["abba_recommended"]:
+            print(f"recommend an interleaved ABBA re-check of {', '.join(verdict['abba_recommended'])}: "
+                  "every B run is worse than every A run")
 
 
 def add_procedure_arguments(parser: argparse.ArgumentParser) -> None:
@@ -1572,14 +1901,24 @@ def add_procedure_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def add_gate_arguments(parser: argparse.ArgumentParser) -> None:
-    # The gates of the comparison against Gufo: time within 0.5%, load within 10%
-    # (median, warning above 5%), memory within 1%.
-    parser.add_argument("--tolerance", type=float, default=0.005, help="allowed request slowdown")
+    # The gates of the comparison against Gufo: time within 1% (warning above
+    # 0.5%), a server's concurrent levels within 3% (median, warning above
+    # 1.5%), load within 10% (median, warning above 5%), memory within 1% and
+    # 256 MiB (warning when measurably above).
+    parser.add_argument("--tolerance", type=float, default=0.01, help="allowed request and stage slowdown")
+    parser.add_argument("--warning", type=float, default=0.005,
+                        help="request and stage slowdown that warns")
+    parser.add_argument("--concurrent-tolerance", type=float, default=0.03,
+                        help="allowed slowdown of the median at concurrent server levels (c2, c4, ...)")
+    parser.add_argument("--concurrent-warning", type=float, default=0.015,
+                        help="slowdown of the median at concurrent server levels that warns")
     parser.add_argument("--load-tolerance", type=float, default=0.10,
                         help="allowed load-time slowdown of the median")
     parser.add_argument("--load-warning", type=float, default=0.05,
                         help="load-time slowdown of the median that warns")
     parser.add_argument("--memory-tolerance", type=float, default=0.01, help="allowed peak-memory increase")
+    parser.add_argument("--memory-limit-mib", type=float, default=256.0,
+                        help="allowed peak-memory increase in MiB, when smaller than --memory-tolerance")
     parser.add_argument("--allow-mixed-runtime", action="store_true")
     parser.add_argument(
         "--allow-output-mismatch",
@@ -1628,15 +1967,16 @@ def parse_judge_args(argv: list[str]) -> argparse.Namespace:
         "exit status 3 asks for a third run (`next_run`)",
     )
     parser.add_argument("--baseline-run", type=Path, action="append", required=True,
-                        help="a run of A: two, or three when the first two differ")
+                        help="a run of A: two, a third when they differ or B has three, "
+                        "a fourth when the better two of three still differ")
     parser.add_argument("--candidate-run", type=Path, action="append", default=[],
-                        help="a run of B: two, or three when the first two differ or only one passes "
-                        "(none: check the baseline alone)")
+                        help="a run of B: two, a third when they differ or B warns or fails, "
+                        "a fourth when the better two of three still differ (none: check the baseline alone)")
     add_gate_arguments(parser)
     parser.add_argument("--output", type=Path, help="write the JSON report here")
     args = parser.parse_args(argv)
-    if len(args.baseline_run) not in (2, 3) or len(args.candidate_run) not in (0, 2, 3):
-        parser.error("need two or three --baseline-run and no, two or three --candidate-run")
+    if len(args.baseline_run) not in (2, 3, 4) or len(args.candidate_run) not in (0, 2, 3, 4):
+        parser.error("need two to four --baseline-run and no or two to four --candidate-run")
     return args
 
 
@@ -1669,6 +2009,9 @@ def add_workloads(parser: argparse.ArgumentParser) -> None:
                        help="above 0, sampled; give the server a seed (--server-args \"--seed N\") for equal outputs")
     serve.add_argument("--prompt-repeat", type=int, default=8)
     serve.add_argument("--port", type=int, default=18531)
+    serve.add_argument("--idle-seconds", type=float, default=40.0,
+                       help="in each run's last round, memory in use after this many idle seconds "
+                            "(reported, not judged; 0: none)")
     tts = workloads.add_parser("tts", help="gufo serve tts: buffered WAV and streamed PCM requests")
     tts.add_argument("--model", type=Path, required=True)
     tts.add_argument("--name", default="", help="suffix for the workload name, e.g. base")

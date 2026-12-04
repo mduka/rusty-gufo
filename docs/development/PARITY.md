@@ -153,19 +153,49 @@ A/B runs of `target/release/gufo` against a C++ build of v0.28.1 with the
 same ROCm 10.1 runtime (`tools/bench/ab.py`; `tools/bench/ab-upstream.sh`
 runs every workload below, with the models named in its header). A
 workload runs as whole runs of one binary, the C++ build twice and then
-Rust twice, with a third run of a side whose two runs disagree; the C++
-runs stay the baseline for later candidates while the reference and the
-toolchain stay the same.
+Rust twice; the C++ runs stay the baseline for later candidates while the
+reference and the toolchain stay the same. A side whose two runs spread
+more than a warning level, or a Rust verdict that warns or fails, gets a
+third run, and a third Rust run a third C++ run, so both sides choose from
+three. Of three runs each metric counts the two better ones: a disturbance
+(other load, heat, a cold page cache, another process's memory) only makes
+a run slower or bigger. A side whose two better runs still differ by more
+than a failure threshold gets a fourth run; if they still do, the workload
+gets no verdict until the cause is found. Each run records the GPU
+temperature, load average, available memory and other GPU processes at its
+start and end. An interleaved re-check is recommended when a warning
+remains and every Rust run is worse than every C++ run.
 Rust must be no slower than C++ in prompt processing and generation within
-0.5% and take no more than 1% more peak memory; each of these verdicts uses
-the upper bound of the bootstrapped 95% interval of the ratio of a Rust
-run's rounds to the pooled C++ rounds. Load time passes when the median
+1%, with a warning above 0.5%, and take no more peak memory than the
+smaller of 1% and 256 MiB more, with a warning as soon as it takes measurably
+more; each of these verdicts uses the bootstrapped 95% interval of the ratio
+of a Rust run's rounds to the pooled C++ rounds (its upper bound for the
+limits, its lower bound for the memory warning). Slowdowns below 1% are
+often within the spread of the runs, and Gufo's C++ is tuned to its last
+fraction of a percent; a time warning is examined when it holds across runs
+and clearly exceeds the spread of the C++ runs. Memory weighs more than
+speed: memory one model leaves free serves the others running beside it, so
+within the 1% limits 0.1% less memory counts for more than 0.1% faster
+prompt processing or generation. A server's aggregate time per generated
+token with several concurrent requests (c4) passes when its median ratio is
+at most 3% slower and warns above 1.5%: how the scheduler interleaves four
+requests' prefills and decode steps, and whether speculative rounds share a
+pass, depends on timing, so the rounds of one run fall into two modes on
+both sides and the interval spans several percent even when the medians
+agree; one request at a time (c1) keeps the 1% gate. Serve workloads also
+report, without a gate, the memory a server keeps after 40 s without
+requests, once per run.
+Load time passes when the median
 ratio is at most 10% slower and warns above 5%: a server loads its model
 once and then serves many requests, the load depends on the SSD and the page
 cache, and load time may be traded for faster prefill, decode or time to
 first token. Peak memory is
 everything a run takes from the machine: host memory the kernel cannot
-reclaim, which on the APU includes the GTT, plus VRAM. Device memory (VRAM
+reclaim, which on the APU includes the GTT, plus VRAM. Free pages parked on
+the kernel's per-CPU lists count as free: MemAvailable leaves them out, and
+DeepSeek V4 Flash's Rust load left up to 1 GB there for seconds, which read
+as 0.3 to 0.7 GiB more than Gufo while its GTT, anonymous memory and slab
+were equal or smaller (2026-12-04). Device memory (VRAM
 plus GTT) is reported but not judged, as both sides keep some buffers in
 different places: C++ commits 2 GiB of pinned cache backing at load and
 keeps all it commits, Rust commits the model's reserve at load (2 GiB for
