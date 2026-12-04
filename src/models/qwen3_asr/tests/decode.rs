@@ -137,7 +137,7 @@ fn encoded_uploads_decode() {
     assert!(best > 0.99, "MP3 waveform matches the WAV: {best}");
 
     let vorbis = decode(&read(
-        workspace().join("src/core/audio_decode/tests/fixtures/vorbis-first.ogg"),
+        workspace().join("src/formats/audio_decode/tests/fixtures/vorbis-first.ogg"),
     ));
     assert!(
         vorbis.sample_rate == 48_000 && vorbis.channels == 1 && vorbis.samples.len() > 48_000 * 2,

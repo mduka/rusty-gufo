@@ -134,8 +134,14 @@
       "paths": [
         "src/core/**",
         "src/cli/**",
-        "src/hip/**",
+        "src/serving/**",
         "src/formats/**",
+        "src/protocol/**",
+        "src/platform/**",
+        "src/runtime/hip/**",
+        "src/runtime/quant/**",
+        "src/runtime/constraint/**",
+        "src/runtime/cache/cache_manifest/**",
         "src/kernel_build/**"
       ],
       "priority": 10,
@@ -320,11 +326,11 @@
     {
       "id": "text-continuation",
       "paths": [
-        "src/cache/*",
-        "src/cli/serve/src/component_text_cache.rs",
-        "src/cli/serve/src/continuation_types.rs",
-        "src/cli/serve/src/pool/*",
-        "src/cli/serve/src/publication_wait.rs"
+        "src/runtime/cache/*",
+        "src/serving/src/component_text_cache.rs",
+        "src/serving/src/continuation_types.rs",
+        "src/serving/src/pool/*",
+        "src/serving/src/publication_wait.rs"
       ],
       "priority": 20,
       "profiles": [
@@ -348,7 +354,7 @@
       "paths": [
         "src/core/src/json_constraint.rs",
         "src/core/src/json_constraint/**",
-        "src/cli/serve/src/response_format.rs"
+        "src/serving/src/response_format.rs"
       ],
       "priority": 20,
       "profiles": [
@@ -373,7 +379,7 @@
       "paths": [
         "src/core/src/sampling.rs",
         "src/cli/src/sampling_options.rs",
-        "src/cli/serve/src/sampling_request.rs"
+        "src/serving/src/sampling_request.rs"
       ],
       "priority": 20,
       "profiles": [
@@ -395,8 +401,8 @@
     {
       "id": "framing-and-stops",
       "paths": [
-        "src/cli/serve/src/quote_tracker.rs",
-        "src/cli/serve/src/stop_sequences.rs"
+        "src/serving/src/quote_tracker.rs",
+        "src/serving/src/stop_sequences.rs"
       ],
       "priority": 20,
       "profiles": [

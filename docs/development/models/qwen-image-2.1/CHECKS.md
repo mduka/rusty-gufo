@@ -27,8 +27,8 @@ and fail without them.
 | Adapter switches rebuild from the checkpoint (`lora_dump --switch-check`) | `tests/lora_merge.rs` `adapter_switches_rebuild_from_the_checkpoint` | No |
 | Turbo generations, and base generations with a published DoRA adapter (scales 0.8, 1, −0.5, the default set, switching back to none), guided, image to image and two-reference edits, against Gufo 0.35.0's server | `tests/checkpoints.rs` | No |
 | A large request beyond the free device memory is refused (the 503) before its caches fill and leaves the model usable | `tests/memory.rs` | No |
-| Request, `loras` field, flat guidance and strength fields, start images, capability refusals, the 503, `/sdapi/v1/loras` and Turbo step contracts | `src/cli/serve/tests/image_api.rs` | Yes |
-| A1111 routes (Gufo's `sdapi_test.cpp`) | `src/cli/serve/tests/sdapi.rs` | Yes |
+| Request, `loras` field, flat guidance and strength fields, start images, capability refusals, the 503, `/sdapi/v1/loras` and Turbo step contracts | `src/serving/tests/image_api.rs` | Yes |
+| A1111 routes (Gufo's `sdapi_test.cpp`) | `src/serving/tests/sdapi.rs` | Yes |
 
 The synthetic adapters of `tests/lora_merge.rs` cover every merge path:
 low-rank pairs of ranks 1 to 16 (`hipblasSgemm` without atomics), 2-D and

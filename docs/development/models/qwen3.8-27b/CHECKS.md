@@ -135,6 +135,6 @@ In-pass prompt checkpoints, as Gufo 0.35.0's (`PrefillThrough`, Gufo #1224):
 - `src/prefill_groups.rs`: the layer groups' placement over passes of
   different cost equals Gufo's `prefill_groups_test.cpp`, and the runner's
   unit is the scheduler's.
-- `src/cli/serve/tests/component_text_cache.rs`: a step whose later pass is
+- `src/serving/tests/component_text_cache.rs`: a step whose later pass is
   cancelled keeps the prompt target it stopped at
   (`in_pass_prompt_target_survives_a_cancelled_later_pass`).

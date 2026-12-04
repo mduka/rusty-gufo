@@ -149,7 +149,7 @@ other ranks or per-shape tuning was never measured. The F32 and Q8_K
 projection routes of the dense Qwen engine (hipBLAS/hipBLASLt) are not
 ported at all; no published checkpoint needs them.
 
-**B2. `Placement::Map` as the default** (`src/hip/src/weights.rs`;
+**B2. `Placement::Map` as the default** (`src/runtime/hip/src/weights.rs`;
 bit-exact). Mapping the GGUF instead of copying it loaded the ASR
 checkpoint in 0.002 s against 0.21 s, and a streaming kernel read mapped
 weights at the same 77 GB/s; it avoids a second copy of the weights in RAM
@@ -186,7 +186,7 @@ compressor pools (1,040 B) and the indexer top-k (528 B) use scratch by
 design (private arrays). Each fix needs the kernel's bitwise test and an ISA
 check; `--compare` against the previous binary shows the effect.
 
-### Serving (`src/cli/serve`, `gufo-core`)
+### Serving (`src/serving`, `gufo-core`)
 
 **S1. Grammar masks on the device** (changes bits unless host sampling is
 reproduced exactly). Constrained requests download the logits, mask and

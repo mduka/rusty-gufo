@@ -1,11 +1,11 @@
-//! Host checks of transient pass scratch (`src/mem/src/scratch_arena.rs`,
+//! Host checks of transient pass scratch (`src/runtime/mem/src/scratch_arena.rs`,
 //! the bookkeeping of Gufo's `tests/mem/scratch_arena_test.cpp`) with a fake
 //! backend: resident runs stay mapped while transient ones come and go,
 //! carving stops at the reservation and while transient pages are mapped,
 //! a remapped address settles the remap barrier first, a failed map leaves
 //! only the resident pages, holds keep the pages, and the arena's end hands
 //! every run back. Whether the device then reaches the pages is gufo-hip's
-//! GPU test (`src/hip/tests/scratch_arena.rs`).
+//! GPU test (`src/runtime/hip/tests/scratch_arena.rs`).
 
 #![allow(clippy::unwrap_used)]
 

@@ -11,7 +11,7 @@
 # load, which a new container would otherwise link again.
 #
 # ROCm comes from AMD's package repository in the qualified release that
-# src/hip/build.rs checks, installed at the same paths as on a host. The build
+# src/runtime/hip/build.rs checks, installed at the same paths as on a host. The build
 # and runtime stages share one Ubuntu release: gufo opens FFmpeg by the
 # versioned file names the build found.
 

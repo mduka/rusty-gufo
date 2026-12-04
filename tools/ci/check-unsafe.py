@@ -3,7 +3,7 @@
 check-unsafe.py — Rust `unsafe` policy for gufo (docs/development/DESIGN.md)
 
 Validates that:
-1. Hand-written `unsafe` appears only in src/hip (gufo-hip), in src/ffmpeg
+1. Hand-written `unsafe` appears only in src/runtime/hip (gufo-hip), in src/ffmpeg
    (gufo-ffmpeg, the FFmpeg boundary), in src/models/loom/embed
    (gufo-loom-embed, the Loom runtime's C API) and in the jobserver handoff
    of src/kernel_build/src/compile.rs.
@@ -18,12 +18,12 @@ import sys
 from pathlib import Path
 from typing import List
 
-# The gufo-hip crate itself; other crates below src/hip (e.g. smoke) are checked.
+# The gufo-hip crate itself; other crates below src/runtime/hip (e.g. smoke) are checked.
 # gufo-ffmpeg holds the FFmpeg calls of video decoding, gufo-loom-embed the
 # calls into the Loom runtime (libloom_text_embed).
-UNSAFE_ANYWHERE = ("src/hip/src/", "src/hip/build.rs", "src/ffmpeg/src/",
+UNSAFE_ANYWHERE = ("src/runtime/hip/src/", "src/runtime/hip/build.rs", "src/ffmpeg/src/",
                    "src/models/loom/embed/src/")
-UNSAFE_CRATE_ROOTS = {"src/hip/src/lib.rs", "src/ffmpeg/src/lib.rs",
+UNSAFE_CRATE_ROOTS = {"src/runtime/hip/src/lib.rs", "src/ffmpeg/src/lib.rs",
                       "src/models/loom/embed/src/lib.rs"}
 UNSAFE_FILES = {"src/kernel_build/src/compile.rs"}
 DENY_ROOTS = {"src/kernel_build/src/lib.rs"}

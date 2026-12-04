@@ -21,12 +21,12 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Resource ledger, committed backing | `gufo-cache`: `ledger.rs`, `backing.rs`, `resources.rs` |
 | Disk format, store, catalog | `gufo-cache`: `disk/` (manifests v2/v3, `DiskStore`, `DiskCatalog`); the manifest codec and CRC-64 are `gufo-cache-manifest`'s |
 | Disk staging, restores, persistence queue | `gufo-cache`: `streaming.rs` (`StreamedStore`, `PersistenceQueue`, `PrefetchCursor`) |
-| Pinned pages, transfer streams, copies | `gufo-hip`: `src/hip/src/cache_backing.rs` (feature `cache`; `PinnedPages`, `TransferPool`, `TransferStream`, `Settled`, `DeviceRows`, `CopyRuns`), Gufo's snapshot copy kernel in `src/hip/shim/snapshot_copy.hip` |
-| Serving cache: slots, leases, captures, persistence, logs | `ComponentTextCache`, `src/cli/serve/src/component_text_cache.rs` |
-| Request logic: alignment, stops, planned and in-pass captures, commit and cancel | `PoolRequest`, `src/cli/serve/src/pool/` (`component.rs`, `acquire.rs`, `batch.rs`) |
-| Shared types (purposes, lookup, input identity) | `src/cli/serve/src/continuation_types.rs` |
-| Waiting for a peer's prefix | `wait_for_shared_prefix`, `src/cli/serve/src/scheduler/admission.rs` |
-| Waiting for a disk write | `wait_for_publication`, `src/cli/serve/src/scheduler/admission.rs`; `PublicationWaitEstimate`, `src/cli/serve/src/publication_wait.rs` |
+| Pinned pages, transfer streams, copies | `gufo-hip`: `src/runtime/hip/src/cache_backing.rs` (feature `cache`; `PinnedPages`, `TransferPool`, `TransferStream`, `Settled`, `DeviceRows`, `CopyRuns`), Gufo's snapshot copy kernel in `src/runtime/hip/shim/snapshot_copy.hip` |
+| Serving cache: slots, leases, captures, persistence, logs | `ComponentTextCache`, `src/serving/src/component_text_cache.rs` |
+| Request logic: alignment, stops, planned and in-pass captures, commit and cancel | `PoolRequest`, `src/serving/src/pool/` (`component.rs`, `acquire.rs`, `batch.rs`) |
+| Shared types (purposes, lookup, input identity) | `src/serving/src/continuation_types.rs` |
+| Waiting for a peer's prefix | `wait_for_shared_prefix`, `src/serving/src/scheduler/admission.rs` |
+| Waiting for a disk write | `wait_for_publication`, `src/serving/src/scheduler/admission.rs`; `PublicationWaitEstimate`, `src/serving/src/publication_wait.rs` |
 | Runner contract | `TextModelRunner`, `src/core/src/text/runner.rs` |
 | Host budget | `host_snapshot_budget_bytes`, `host_snapshot_ceiling_bytes`, `src/core/src/text/runner.rs` |
 | Model adapters | `src/models/<model>/src/continuation.rs` |

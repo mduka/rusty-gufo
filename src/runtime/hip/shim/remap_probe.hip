@@ -4,7 +4,7 @@
 // it sees which page an address reaches by the device's own translation (a
 // runtime copy can disagree with a kernel after a remap).
 //
-// Callers (src/hip/src/remap_probe.rs) pass only memory that is mapped and
+// Callers (src/runtime/hip/src/remap_probe.rs) pass only memory that is mapped and
 // accessible: Fill writes words [0, words) of `data`; Read reads
 // data[i * stride_words] for i < count, count at most 64, and writes
 // out[0, count).

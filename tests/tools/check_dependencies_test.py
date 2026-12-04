@@ -16,7 +16,7 @@ SPEC.loader.exec_module(DEPENDENCIES)
 NOTICES = ROOT / "THIRD_PARTY_NOTICES.md"
 LOCK = ROOT / "Cargo.lock"
 REQUIREMENTS = ROOT / "tools/requirements.txt"
-BUILD_SCRIPT = ROOT / "src/hip/build.rs"
+BUILD_SCRIPT = ROOT / "src/runtime/hip/build.rs"
 CONTAINERFILE = ROOT / "Containerfile"
 
 

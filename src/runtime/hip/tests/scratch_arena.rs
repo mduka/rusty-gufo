@@ -1,4 +1,4 @@
-//! Device checks of transient pass scratch (`src/hip/src/scratch_arena.rs`,
+//! Device checks of transient pass scratch (`src/runtime/hip/src/scratch_arena.rs`,
 //! Gufo's `tests/mem/scratch_arena_test.cpp`): the resident pages of every
 //! buffer stay backed and keep their contents while the transient pages are
 //! mapped and released again, transient pages are usable while mapped

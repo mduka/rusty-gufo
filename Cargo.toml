@@ -1,34 +1,34 @@
 [workspace]
 resolver = "3"
 members = [
-  "src/cache",
+  "src/runtime/cache",
   "src/cli",
   "src/cli/kernels",
   "src/cli/model",
-  "src/cli/serve",
+  "src/serving",
   "src/core",
-  "src/core/audio_decode",
-  "src/core/base64",
-  "src/core/cache_manifest",
-  "src/core/gguf",
-  "src/core/http",
-  "src/core/jpeg_decode",
-  "src/core/json",
-  "src/core/json_schema",
-  "src/core/png",
-  "src/core/resample",
-  "src/core/safetensors",
-  "src/core/sha1",
-  "src/core/tokenizer_json",
-  "src/core/wav_decode",
-  "src/core/websocket",
-  "src/eval",
+  "src/formats/audio_decode",
+  "src/formats/base64",
+  "src/runtime/cache/cache_manifest",
+  "src/formats/gguf",
+  "src/protocol/http",
+  "src/formats/jpeg_decode",
+  "src/formats/json",
+  "src/runtime/constraint/json_schema",
+  "src/formats/png",
+  "src/formats/resample",
+  "src/formats/safetensors",
+  "src/platform/sha1",
+  "src/formats/tokenizer_json",
+  "src/formats/wav_decode",
+  "src/protocol/websocket",
+  "src/tooling/eval",
   "src/ffmpeg",
-  "src/formats",
-  "src/hip",
-  "src/hip/smoke",
+  "src/runtime/quant",
+  "src/runtime/hip",
+  "src/runtime/hip/smoke",
   "src/kernel_build",
-  "src/mem",
+  "src/runtime/mem",
   "src/models/deepseek_v4_flash",
   "src/models/deepseek_v4_flash/kernels",
   "src/models/embedding_gemma2",
@@ -68,64 +68,64 @@ publish = false
 
 [workspace.dependencies]
 # Gufo 0.34.0's component cache (`src/cache`): lineage, retention, disk tier.
-gufo-cache = { path = "src/cache" }
+gufo-cache = { path = "src/runtime/cache" }
 gufo-cli-kernels = { path = "src/cli/kernels" }
 gufo-core = { path = "src/core" }
 # Gufo 0.34.0's audio decoder (symphonia) without Ogg Opus: EmbeddingGemma 2
 # audio, Nemotron ASR uploads, and the strict WAV reader of serve, Qwen3-ASR
 # and Qwen3-TTS.
-gufo-audio-decode = { path = "src/core/audio_decode" }
+gufo-audio-decode = { path = "src/formats/audio_decode" }
 # Gufo 0.34.0's resampler (soxr HQ response), verbatim: audio inputs and
 # VoxCPM2 references.
-gufo-resample = { path = "src/core/resample" }
+gufo-resample = { path = "src/formats/resample" }
 # Gufo 0.34.0's strict WAV reader, verbatim, behind gufo-audio-decode.
-gufo-wav-decode = { path = "src/core/wav_decode" }
+gufo-wav-decode = { path = "src/formats/wav_decode" }
 # Gufo 0.38.1's base64 codec, verbatim: audio, image and embedding payloads
 # and the WebSocket handshake.
-gufo-base64 = { path = "src/core/base64" }
+gufo-base64 = { path = "src/formats/base64" }
 # Gufo 0.35.0's request heads, query parameters and header tokens, verbatim.
-gufo-http = { path = "src/core/http" }
+gufo-http = { path = "src/protocol/http" }
 # Gufo 0.38.1's PNG codec, verbatim: chat and image-edit inputs, generated
 # images.
-gufo-png = { path = "src/core/png" }
+gufo-png = { path = "src/formats/png" }
 # Gufo 0.38.1's safetensors header reader, verbatim: the checkpoints of
 # Qwen3-ASR, Qwen3-TTS, EmbeddingGemma 2, Qwen-Image and its LoRA adapters.
-gufo-safetensors = { path = "src/core/safetensors" }
+gufo-safetensors = { path = "src/formats/safetensors" }
 # Gufo 0.38.1's SHA-1: the WebSocket accept key and Git blob IDs.
-gufo-sha1 = { path = "src/core/sha1" }
+gufo-sha1 = { path = "src/platform/sha1" }
 # Gufo 0.38.1's tokenizer.json reader, verbatim: EmbeddingGemma 2 and
 # Qwen-Image tokenizers.
-gufo-tokenizer-json = { path = "src/core/tokenizer_json" }
+gufo-tokenizer-json = { path = "src/formats/tokenizer_json" }
 # Gufo 0.38.1's WebSocket frame reader and accept key, verbatim.
-gufo-websocket = { path = "src/core/websocket" }
+gufo-websocket = { path = "src/protocol/websocket" }
 # Gufo 0.36.0's disk manifest codec and CRC-64 of the component cache.
-gufo-cache-manifest = { path = "src/core/cache_manifest" }
+gufo-cache-manifest = { path = "src/runtime/cache/cache_manifest" }
 # Gufo 0.36.0's GGUF header reader, verbatim.
-gufo-gguf = { path = "src/core/gguf" }
+gufo-gguf = { path = "src/formats/gguf" }
 # Gufo 0.36.0's JPEG decoder and EXIF orientation, verbatim: chat and
 # image-edit inputs.
-gufo-jpeg-decode = { path = "src/core/jpeg_decode" }
+gufo-jpeg-decode = { path = "src/formats/jpeg_decode" }
 # Gufo 0.38.1's JSON parser, value tree and writer, verbatim: requests, tool
 # calls and model files.
-gufo-json = { path = "src/core/json" }
+gufo-json = { path = "src/formats/json" }
 # Gufo 0.36.0's JSON Schema compiler (patterns, string keywords and formats,
 # the number lexeme), verbatim: constrained decoding.
-gufo-json-schema = { path = "src/core/json_schema" }
+gufo-json-schema = { path = "src/runtime/constraint/json_schema" }
 gufo-deepseek-v4-flash-kernels = { path = "src/models/deepseek_v4_flash/kernels" }
-gufo-eval = { path = "src/eval" }
+gufo-eval = { path = "src/tooling/eval" }
 gufo-ffmpeg = { path = "src/ffmpeg" }
-gufo-formats = { path = "src/formats" }
-gufo-hip = { path = "src/hip" }
+gufo-formats = { path = "src/runtime/quant" }
+gufo-hip = { path = "src/runtime/hip" }
 gufo-kernel-build = { path = "src/kernel_build" }
 # Gufo 0.36.0's demand-mapped state memory (`src/mem`): the state ledger, host
 # floors, state declarations, session accounts and the remap barrier.
-gufo-mem = { path = "src/mem" }
+gufo-mem = { path = "src/runtime/mem" }
 # The Loom runtime (libloom_text_embed), loaded on first use.
 gufo-loom-embed = { path = "src/models/loom/embed" }
 # `gufo model`: the catalog, store and downloads of model weights.
 gufo-model = { path = "src/cli/model" }
 gufo-qwen35moe-kernels = { path = "src/models/qwen35moe/kernels" }
-gufo-serve = { path = "src/cli/serve" }
+gufo-serve = { path = "src/serving" }
 # Local time for server log lines (`localtime_r` in C++).
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # WebP decoding of chat images (libwebp in C++), pure Rust.

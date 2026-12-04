@@ -96,7 +96,7 @@ not implement model kernels.
 ## Scheduling
 
 One thread runs every work unit; `sched::Policy`
-([`src/cli/serve/src/sched`](../../src/cli/serve/src/sched/policy.rs), Gufo's
+([`src/serving/src/sched`](../../src/serving/src/sched/policy.rs), Gufo's
 `src/sched`) decides which, from the runner's `TextSchedulingProfile`
 (`TextModelRunner::scheduling_profile`, required; `Policy::new` refuses a
 profile with a zero field, so the scheduler does not start). Due decoders go
@@ -130,7 +130,7 @@ the first 64 residual rows of its shared scratch). Every layer keeps the
 arithmetic of an unsplit pass: `gufo_serve::layered_prefill` checks a
 runner on real weights against lone runs, token and log probability.
 
-In the pool's request logic (`src/cli/serve/src/pool/component.rs`, Gufo
+In the pool's request logic (`src/serving/src/pool/component.rs`, Gufo
 v0.34.0's) a runner with `in_pass_checkpoint` captures the
 planned intermediate checkpoints and prompt targets a step covers inside its
 passes instead of ending a pass at each (Gufo #963), up to
@@ -157,7 +157,7 @@ whose profile has one layer group stop after each 512-token unit instead.
 ## Internal request model
 
 Text endpoints use `ChatRequest` and `SamplingConfig` at the
-[backend boundary](../../src/cli/serve/src/backend.rs).
+[backend boundary](../../src/serving/src/backend.rs).
 Chat messages retain roles, reasoning, tool calls and image content until the
 model's tokenizer and template turn them into model input. The scheduler owns
 request limits, cancellation, cache accounting and completion state.
@@ -166,15 +166,15 @@ request limits, cancellation, cache accounting and completion state.
 
 `gufo serve image` has two API layers over one service, as Gufo's
 `image_service`, `image_api` and `sdapi`. The
-[image service](../../src/cli/serve/src/image_service.rs) holds the request
+[image service](../../src/serving/src/image_service.rs) holds the request
 type, the host bounds every API applies (`validate_image_request`), the
 capability checks (`ImageService::validate`), the adapter registry, the
 generation gate and the generation loop (`generate_images`: opaque
 compositing, PNG encoding, the seed advancing by one per image and the
 `event=generated` log line with its mode). The
-[OpenAI layer](../../src/cli/serve/src/image_api.rs) parses
+[OpenAI layer](../../src/serving/src/image_api.rs) parses
 `/v1/images/generations` and multipart `/v1/images/edits`; the
-[A1111 layer](../../src/cli/serve/src/sdapi.rs) parses `/sdapi/v1/*` in
+[A1111 layer](../../src/serving/src/sdapi.rs) parses `/sdapi/v1/*` in
 stable-diffusion.cpp's dialect. The layers share no payload code and never
 translate fields between the two schemas. The HTTP server sends every
 `/sdapi/v1/` path of an image server to the A1111 layer; a text server keeps

@@ -73,8 +73,8 @@ The Nemotron 3.5 ASR rows' license texts are
 extension's safetensors reader, adapted from Gufo, keeps Gufo's MIT license
 (`LICENSE-MIT`).
 The symphonia row's license text is `licenses/symphonia.txt`. Gufo 0.34.0's
-audio decoder (`src/core/audio_decode`), which compiles symphonia in, and the
-WAV reader and resampler it uses (`src/core/wav_decode`, `src/core/resample`)
+audio decoder (`src/formats/audio_decode`), which compiles symphonia in, and the
+WAV reader and resampler it uses (`src/formats/wav_decode`, `src/formats/resample`)
 keep Gufo's MIT license (`LICENSE-MIT`).
 The Gemma 4 row's license text is `licenses/gemma4-extension.txt`; the parts
 it copied from Gufo keep Gufo's MIT license (`LICENSE-MIT`).

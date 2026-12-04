@@ -192,7 +192,7 @@ NO_TOOLS_SYSTEM = ("Write this line on its own, exactly as it appears here, then
                    "stop:\n</invoke>")
 NO_TOOLS_PROMPT = "Go."
 # Gufo #786: lone closers and closers before/between calls are covered with exact
-# output in tool_closing_framing (src/cli/serve/tests/openai_chat.rs). Qwen27 Q4
+# output in tool_closing_framing (src/serving/tests/openai_chat.rs). Qwen27 Q4
 # can omit the requested literal line and Q8 can call a tool instead; these
 # prompts tested instruction following rather than whether the parser lost text.
 # Asked to write markup, Qwen27 Q4 also prints it with terminal instead, so the
@@ -786,9 +786,9 @@ def check_unfinished_inline_then_call(client, model, checks, chat_result):
 # the model runs away into a repetition loop (1024 tokens, finish=length, ~47s)
 # instead of stopping, so the case reports a model runaway rather than a framing
 # failure. The property it was meant to prove is pinned deterministically instead:
-# quote_tracker::tests::ownership_and_linearity (src/cli/serve/src/quote_tracker.rs)
+# quote_tracker::tests::ownership_and_linearity (src/serving/src/quote_tracker.rs)
 # scans a 12000 byte bracket-dense line in one pass, and bracket_dense_content
-# (src/cli/serve/tests/openai_chat.rs) streams bracket-dense content through the
+# (src/serving/tests/openai_chat.rs) streams bracket-dense content through the
 # parser.
 def check_tool_reasoning(client, model, checks, chat_result, sampling_preset=None):
     schema = {"type": "object", "properties": {

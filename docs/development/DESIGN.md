@@ -62,20 +62,20 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | Crate | Path | Role |
 | --- | --- | --- |
 | `gufo` | `src/cli` | The binary: every command and the model bindings of `serve` |
-| `gufo-serve` | `src/cli/serve` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side |
-| `gufo-cache` | `src/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
-| `gufo-mem` | `src/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), pages shared with checkpoints (the park, restores by mapping, page copies behind the barrier), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, the scratch arena of wide passes, and the traits that backend implements |
+| `gufo-serve` | `src/serving` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side |
+| `gufo-cache` | `src/runtime/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
+| `gufo-mem` | `src/runtime/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), pages shared with checkpoints (the park, restores by mapping, page copies behind the barrier), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, the scratch arena of wide passes, and the traits that backend implements |
 | `gufo-core` | `src/core` | GGUF, tokenizers, sampling, grammars, the text runner interface |
-| `gufo-audio-decode`, `gufo-base64`, `gufo-cache-manifest`, `gufo-gguf`, `gufo-http`, `gufo-jpeg-decode`, `gufo-json`, `gufo-json-schema`, `gufo-png`, `gufo-resample`, `gufo-safetensors`, `gufo-sha1`, `gufo-tokenizer-json`, `gufo-wav-decode`, `gufo-websocket` | `src/core/<component>` | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
-| `gufo-eval` | `src/eval` | `gufo eval` against an OpenAI-compatible server |
+| `gufo-audio-decode`, `gufo-base64`, `gufo-gguf`, `gufo-jpeg-decode`, `gufo-json`, `gufo-png`, `gufo-resample`, `gufo-safetensors`, `gufo-tokenizer-json`, `gufo-wav-decode` (`src/formats/<component>`); `gufo-http`, `gufo-websocket` (`src/protocol/<component>`); `gufo-sha1` (`src/platform/sha1`); `gufo-cache-manifest` (`src/runtime/cache/cache_manifest`); `gufo-json-schema` (`src/runtime/constraint/json_schema`) | Gufo's layout | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
+| `gufo-eval` | `src/tooling/eval` | `gufo eval` against an OpenAI-compatible server |
 | `gufo-model` | `src/cli/model` | `gufo model`: the catalog of pinned weights (each model crate's `models.json` and `models.lock.json`), the store, Hugging Face downloads, model sources; host-only |
-| `gufo-formats` | `src/formats` | GGML storage formats and block geometry |
-| `gufo-hip` | `src/hip` | Streams, memory, graphs, weights, BLAS: the hand-written `unsafe` of the GPU |
+| `gufo-formats` | `src/runtime/quant` | GGML storage formats and block geometry |
+| `gufo-hip` | `src/runtime/hip` | Streams, memory, graphs, weights, BLAS: the hand-written `unsafe` of the GPU |
 | `gufo-ffmpeg` | `src/ffmpeg` | Video decoding through FFmpeg, loaded on the first video: the `unsafe` of the FFmpeg calls |
 | `gufo-loom-embed` | `src/models/loom/embed` | The Loom runtime (`libloom_text_embed`), loaded when the first Loom package opens: the `unsafe` of its C API, behind a safe trait |
 | `gufo-kernel-build` | `src/kernel_build` | `launch.toml` to C++ shim and Rust wrappers, `hipcc` |
 | `gufo-cli-kernels` | `src/cli/kernels` | The binary's own kernels (the allocation benchmark of `gufo diagnose`) |
-| `gufo-hip-smoke` | `src/hip/smoke` | Starts the HIP runtime as a `gufo` executable does; the template for executables' build scripts |
+| `gufo-hip-smoke` | `src/runtime/hip/smoke` | Starts the HIP runtime as a `gufo` executable does; the template for executables' build scripts |
 | `gufo-<model>`, `gufo-<model>-kernels` | `src/models/<model>` | A model's engine (`#![forbid(unsafe_code)]`) and its kernels with their contract |
 
 The models are `qwen35` (the `qwen35` architecture: Qwen3.8 27B and the
@@ -121,14 +121,14 @@ or speed.
   decoder or checkpoint handle is accepted only by its own model and freed
   only by it (a dropped handle waits for the model's next call), and output
   counts are never trusted beyond the buffer passed.
-- Changes to `src/hip/`, `src/ffmpeg/` and `src/models/loom/embed/` need
+- Changes to `src/runtime/hip/`, `src/ffmpeg/` and `src/models/loom/embed/` need
   human review: that is where a mistake becomes memory corruption.
 
 A safe launch wrapper is only as sound as its contract, so the **trusted
 base** is `gufo-hip`, `gufo-kernel-build`, every `launch.toml` (a wrong
 extent compiles and lets a kernel overrun a buffer that passed the check),
 the C++ launchers and kernels behind them, the BLAS, device-property,
-pointer-attribute and copy-engine shims in `src/hip/shim/`, `gufo-ffmpeg`
+pointer-attribute and copy-engine shims in `src/runtime/hip/shim/`, `gufo-ffmpeg`
 with its field shim, and `gufo-loom-embed` with its layout checks. Changes
 there get the same
 review as `unsafe` code. Every launcher declares `probes`: the generated
@@ -183,13 +183,13 @@ remain a review item.
   huge-page copy, registered read-only). Tensors exist only after `finish()`,
   so no stream reads a weight still being copied.
 - BLAS: `Blas` (hipBLAS) and `BlasLt` (hipBLASLt with per-shape plans and
-  workspace) behind `src/hip/shim/blas.cpp`, whose `static_assert`s check
+  workspace) behind `src/runtime/hip/shim/blas.cpp`, whose `static_assert`s check
   every call and struct against the installed ROCm headers. Operands are
   checked like launch arguments; the model's `AlgoPolicy` chooses the
   algorithm, since that decides the accumulation order.
 - Cache transfers (feature `cache`): `cache_backing.rs` with pinned pages,
   transfer streams and Gufo's snapshot copy, whose kernel is copied verbatim
-  into `src/hip/shim/snapshot_copy.hip` behind a C launcher; the transfer
+  into `src/runtime/hip/shim/snapshot_copy.hip` behind a C launcher; the transfer
   stream calls it only for ranges inside one registration and one device
   allocation, 16-byte aligned and at least 4 KiB long. Rows a slot lends to
   the cache (`DeviceRows`) need a `Settled` proof, a host synchronization of
@@ -201,7 +201,7 @@ remain a review item.
   with one `hipMemcpy2DAsync` per plane, after checking that every plane and
   the host range hold the same whole rows.
 - Copy engine (feature `cache`): `copy_engine.rs` over
-  `src/hip/shim/copy_engine.cpp`, Gufo's HSA copy engine compiled against
+  `src/runtime/hip/shim/copy_engine.cpp`, Gufo's HSA copy engine compiled against
   the installed ROCr headers, with ROCr resolved by `dlopen(RTLD_NOLOAD)`
   from the runtime HIP loaded (never a second one); none where the runtime,
   the device's agents or an SDMA engine is missing. A transfer pool may give
@@ -225,7 +225,7 @@ remain a review item.
   region runs before the rows are used, and a region created after another
   freed its addresses settles first.
   The barrier's kernel-read probes (`remap_probe.rs` over the two kernels of
-  `src/hip/shim/remap_probe.hip`, built with `gpu`) run as the GPU tests
+  `src/runtime/hip/shim/remap_probe.hip`, built with `gpu`) run as the GPU tests
   `tests/remap_probes.rs` and show whether the barrier holds on a host.
   The barrier's device drain (`hipDeviceSynchronize`) and its flush run
   under the deferred queue's gate, since a device synchronisation during

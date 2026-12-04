@@ -5,7 +5,7 @@ use gufo_core::json::{self, Value};
 /// The pinned Antirez DS4 capability questions, compiled into the binary
 /// (C++ reads the same file from the source tree or `share/gufo/eval`).
 pub const PINNED_SUITE: &[u8] =
-    include_bytes!("../../../tests/models/deepseek_v4_flash/fixtures/antirez-ds4.json");
+    include_bytes!("../../../../tests/models/deepseek_v4_flash/fixtures/antirez-ds4.json");
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AnswerKind {

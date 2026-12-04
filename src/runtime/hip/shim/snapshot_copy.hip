@@ -1,6 +1,6 @@
 // C ABI over the snapshot copy kernel of Gufo v0.34.0
 // (src/core/hip/snapshot_copy.hip; the kernel is copied verbatim, the host
-// side is in src/hip/src/cache_backing.rs).
+// side is in src/runtime/hip/src/cache_backing.rs).
 //
 // The kernel copies between device memory and registered host pages through
 // their device alias, faster than hipMemcpyAsync's copy engine on gfx1151.

@@ -1,8 +1,8 @@
 // C ABI over the copy engine of Gufo v0.36.0 (src/core/hip/copy_engine.cpp:
 // the HSA class nearly verbatim) and its EngineReadable
 // (src/core/hip/snapshot_copy.hip, verbatim). The Rust handle is in
-// src/hip/src/copy_engine.rs, the transfer leases that copy on it in
-// src/hip/src/cache_backing.rs.
+// src/runtime/hip/src/copy_engine.rs, the transfer leases that copy on it in
+// src/runtime/hip/src/cache_backing.rs.
 //
 // Copies into device memory on one of the GPU's SDMA copy engines (HSA async
 // copy), outside every HIP stream and compute queue. Beside running decode

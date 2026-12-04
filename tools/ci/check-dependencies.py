@@ -109,7 +109,7 @@ def verify_dependencies(
     cargo_lock_file: Path,
     requirements_file: Path,
     json_report_path: Path = None,
-    qualified_rocm_file: Path = Path("src/hip/build.rs"),
+    qualified_rocm_file: Path = Path("src/runtime/hip/build.rs"),
     containerfile: Path = Path("Containerfile"),
 ) -> int:
     errors: List[str] = []

@@ -50,13 +50,14 @@ Model tests need the models' weights ([model files](TESTING.md#model-files)).
 
 | Path | Contents |
 | --- | --- |
-| `src/cli` | The `gufo` binary: commands, terminal interfaces, the server (`src/cli/serve`, crate `gufo-serve`) and `gufo model` (`src/cli/model`, crate `gufo-model`) |
+| `src/cli` | The `gufo` binary: commands, terminal interfaces and `gufo model` (`src/cli/model`, crate `gufo-model`) |
+| `src/serving` | `gufo-serve`: the server, its APIs, scheduler, runner pool and the continuation cache's serving side |
 | `src/core` | Shared host code: GGUF loading, tokenizers, sampling, grammars, the text runner interface, diagnostics |
-| `src/hip` | `gufo-hip`: the HIP runtime layer (memory, streams, graphs, weights, BLAS) |
+| `src/formats`, `src/protocol`, `src/platform` | Gufo's Rust components at Gufo's paths: file formats (JSON, GGUF, PNG, JPEG, audio, safetensors, tokenizer.json), HTTP and WebSocket, SHA-1 |
+| `src/runtime` | The HIP runtime layer (`hip`, crate `gufo-hip`: memory, streams, graphs, weights, BLAS), the component cache (`cache`), state memory (`mem`), GGML storage formats and host dequantisation (`quant`, crate `gufo-formats`), the JSON Schema compiler (`constraint/json_schema`) |
 | `src/ffmpeg` | `gufo-ffmpeg`: video decoding through FFmpeg, loaded on the first video |
 | `src/kernel_build` | `gufo-kernel-build`: compiles a kernel crate's HIP sources from its `launch.toml` and generates checked launchers |
-| `src/formats` | GGML storage formats and host dequantisation |
-| `src/eval` | `gufo eval`: HTTP capability evaluation |
+| `src/tooling/eval` | `gufo-eval`: HTTP capability evaluation |
 | `src/models/<model>` | One model package (config, weights, engine, sessions, runner) and its kernel crate under `kernels/` |
 | `tests` | Fixtures shared across packages, the [functional suites](../../tests/functional/README.md), the DeepSeek operator checks, shared reference tools and the tool tests |
 | `tools` | The gate, profiling, benchmarks, offline evaluation and reference runners ([tools](../../tools/README.md)) |
@@ -102,7 +103,7 @@ are set at build time.
 - **`unsafe`** lives in `gufo-hip`, `gufo-ffmpeg`, `gufo-loom-embed` (the
   Loom runtime's C API), the generated launcher modules of the kernel crates
   and the kernel build's one call into Cargo's jobserver; every other crate
-  forbids it (`tools/ci/check-unsafe.py`). Changes to `src/hip/`,
+  forbids it (`tools/ci/check-unsafe.py`). Changes to `src/runtime/hip/`,
   `src/ffmpeg/`, `src/models/loom/embed/`, the shims and any `launch.toml` get
   the review of `unsafe` code ([safety model](DESIGN.md#safety-model)).
 - **Qwen control-token spellings** live in `src/core/src/qwen_tokenizer.rs`
