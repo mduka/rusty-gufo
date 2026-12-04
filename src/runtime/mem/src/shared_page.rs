@@ -528,7 +528,7 @@ impl<B: StateBackend> SharedRows for ParkedRows<B> {
     }
 
     fn settle_remaps(&self) -> bool {
-        self.park.pool().settle_remaps()
+        self.park.pool().settle_barrier()
     }
 }
 

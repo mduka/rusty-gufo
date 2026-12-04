@@ -363,10 +363,10 @@ An unchanged retry restores the complete prompt while its stable fallback is
 retained, or else the stable boundary, prefilling only the assistant opening,
 such as `<|im_start|>assistant\n<think>\n`, again. If the prompt ends with a
 text-only user turn after a tool result or another user turn, Qwen templates
-place the stable boundary before that turn, so the retry prefills it too. A
-capture the budget refused is logged as
-`schema=component-cache-v1 event=capture_refused reason=byte_capacity` with
-that prompt's length.
+place the stable boundary before that turn, so the retry prefills it too.
+The server logs `event=retention action=1` (refused) or
+`event=capture_refused` (with its `reason`), each with that prompt's length
+in `tokens`.
 
 The original resume point stays protected during intermediate and retry
 admission. Earlier checkpoints remain best-effort: under pressure, edits and
@@ -413,12 +413,19 @@ line reports as `disk_backing_bytes`; without it no cache backing is
 committed. The startup line reports `ram_cache=off capacity_bytes=0`.
 Disk-only serving also needs metadata for its retained disk index and
 in-flight publications; it is accounted without an aggregate RAM admission
-limit, and persistence pins stay within the 512 MiB backing. Each disk
+limit or a disk metadata allowance (`disk_metadata_allowance_bytes=0`), and
+persistence pins stay within the 512 MiB backing. Each disk
 capture is queued as soon as it is staged, before its request publishes it,
 so the backing returns as each write ends. A prompt capture that finds the
 backing full waits up to 20 s for queued writes to release it
 (`event=staging_waited`); exact-frontier captures stay optional and do not
-wait. A capture that still finds no room logs `event=staging_exhausted`.
+wait. A capture that still finds no room logs `event=staging_exhausted` with
+its staged bytes, the bytes other captures hold (RAM checkpoints included
+when the RAM cache is on), how long it waited and the tokens of the disk
+ancestor it inherits chunks from. A capture inherits chunk files from a
+shallower checkpoint of its conversation that is still being written, not
+only from a published one: its write then waits for that write and fails
+with it (Gufo #1549).
 
 `--cache-ram-bytes 0` selects automatic sizing. Zero does not disable reuse.
 A positive value replaces the automatic budget and may exceed it: it trades the
@@ -450,6 +457,43 @@ Memory that another process claims after startup is not subtracted. When
 other GPU servers share the machine, such as an image or speech server, set an
 explicit `--cache-ram-bytes` that leaves room for their peak use; starting
 them first only accounts for what they hold at that moment.
+The RAM budget includes the cache's own metadata, including the disk tier's:
+the in-RAM manifests, catalog records, dependency maps and token tries of
+every disk checkpoint, recovered ones included. The **disk metadata
+allowance** bounds that disk share at `max(budget / 32, 16 MiB)`, so a 1 GiB
+budget allows 32 MiB and a 16 GiB budget 512 MiB; the startup line reports it
+as `disk_metadata_allowance_bytes` (Gufo #1471).
+Disk checkpoint tokens live only in **token tries**, compressed prefix trees
+that store a shared prefix once: the catalog keeps one per compatibility
+digest, and the prefix index keeps one for the loaded model. The serving
+store's manifests hold no tokens: recovery hands each manifest's tokens to the
+catalog's trie as it decodes it, and a new publication's store copy is
+released once it is tracked and indexed. A conversation's tokens therefore
+grow linearly with its checkpoints, and the allowance counts the trie bytes.
+The catalog keeps its own trie rather than ranking on the index's, because it
+tracks digests the index has not loaded, tracks publications before they are
+indexed and keeps records the index drops; the loaded digest's tokens are
+held twice, both linear and charged. What still grows with each checkpoint is
+its chunk references: manifest chunks and the dependency map. Manifests on
+disk keep their full token lists (Gufo #1476).
+When a publication would take the tracked metadata over the allowance, other
+disk checkpoints retire first, in the disk eviction order below, until the
+publication fits with an eighth of the allowance to spare, at most 16 per
+publication; the new checkpoint is never a candidate. Startup retires
+recovered checkpoints over the allowance to the same mark before indexing
+them. The allowance leaves the rest of the roughly 10% metadata room for
+RAM-tier metadata, index nodes and in-flight persistence, which it does not
+count: up to 16 captures held for the persistence queue (twice its depth),
+each holding its tokens in its capture and in its write job, or 32 MiB at
+262144 tokens. One ranking compares every pair of records under the serving
+lock, each pair without comparing tokens, from a depth-first numbering of the
+tries, so a pass ranks once and retires along that order; the spare eighth
+lets several later publications fit without ranking. Disk checkpoints
+restored within one `--cache-disk-bytes` turnover rank above every unrestored
+one, so a new or RAM-served conversation's disk checkpoints retire first; the
+allowance binds only on chunk-reference growth, so this matters only for
+many or very long conversations. With the RAM cache off there is no
+allowance.
 The RAM budget excludes weights, execution states and Qwen's separate CPU
 image-preprocessing cache (up to 128 MiB of retained encoded/RGB vectors plus
 bounded metadata); this is not a limit on total server memory.
@@ -497,6 +541,47 @@ conversations:
   disk. Checkpoints of any size stream through the internal buffer.
 
 See Gufo #343.
+
+A checkpoint that cannot fit in the RAM budget is kept on disk only, or not
+at all without `--cache-disk`. A capture whose new payload (`bytes`, the rows
+and state no RAM checkpoint already holds) is larger than the whole RAM
+budget is never held in RAM: it is captured for disk only, its completed rows
+read in place from the session. Its metadata and its staged private state and
+tails both reclaim RAM checkpoints on a full ledger and retry. This disk-only
+capture, and the disk fallback of one that found no RAM room after eviction,
+take RAM checkpoints in this order (Gufo #1479):
+
+1. Unused generated copies, as any pressure does.
+2. RAM checkpoints whose tokens the capture extends and that already have a
+   disk copy at the same tokens, input identity and purpose, shallowest
+   first. The next turn restores the deeper disk checkpoint, and another
+   prompt that reaches one of them restores it from disk.
+3. All other checkpoints, in the usual pressure order. That order keeps a
+   shared system/tools prefix with no disk copy longer than stale leaves.
+
+They never take the checkpoint the turn restored from, this turn's edit
+boundaries, branch points or forks, or a checkpoint a disk write still pins.
+With the RAM cache on, staging does not wait for queued writes: a write
+cannot start while the capturing request keeps the model busy until its
+500 ms yield runs out. In Gufo, as of November 2026, the CPU agent-loop test
+measured a 544 ms stall from such a wait and no gain in reuse.
+
+When the disk capture finds no room on disk either,
+`capture_refused reason=over_budget` names the `site`. A deeper checkpoint
+that shares chunks with an earlier one can have a new payload that fits the
+budget and a total that no longer does. It tries RAM, finds no room after
+eviction and logs `reason=byte_capacity`, with the disk fallback's outcome in
+`site` (Gufo #1478). Either way the budget bounds the deepest conversation
+RAM keeps, not just how many: size an explicit `--cache-ram-bytes` to at
+least the bytes per token times the longest conversation, plus the private
+state and about 10% headroom. Flash-Next with MTP holds about 27.5 KiB per
+token ([load and run](models/qwen3.8-flash-next/README.md#load-and-run)), so
+262,144 tokens need about 7 GiB before that headroom. When an explicit budget
+cannot hold the whole context (`--context`, or the model's native context),
+the server warns once at startup with `event=ram_budget_below_context` and
+the `covered_tokens` it can hold. `covered_tokens` is an upper bound: it
+ignores metadata the ledger already charges and assumes a single
+conversation.
 
 Checkpoint size scales with retained tokens and differs sharply between
 models: roughly 0.5 GB at 5k tokens on Flash-Next, and 3.7 GB at 24k tokens on
@@ -606,6 +691,32 @@ before any prefill was measured. Agent loops whose next turn arrives while the
 previous checkpoint is written to disk restore it instead of prefilling the
 conversation again.
 
+**A turn also waits for a smaller write that reads its session in place**
+(Gufo #1480). A disk-only capture of a checkpoint larger than the RAM budget
+reads its rows from the session, so its write fails if the session is taken
+for another prompt first: an agent's next turn that re-renders the reply, or
+another conversation that needs the only free session. Before that happens,
+the request waits for each such pending write that saves more prefill than
+restoring it from disk costs, by the model's cost estimate; models without a
+cost estimate do not wait. A write of its own conversation is worth at most
+5 s, another conversation's at most 1.5 s, and when another conversation's
+write saves the most, only the writes the writer runs now or next are
+awaited, not a backlog behind them (Gufo #1482). Each time a write settles,
+the request checks again what the rest still save and stops once none is
+worth it. It then restores what the writes published, and drops the queued
+writes of the session it takes before their disk admission evicts anything
+(`event=persistence_incomplete reason=retired`). In Gufo, as of November
+2026, Flash-Next replays of branch switches published a 2.1 GB side-branch
+write about 0.9 s into such a wait, which kept that branch's 34 s of
+prefill. Running requests keep decoding beside the wait; a cancelled
+request stops waiting after their next decode round or the next finished
+write ([implemented differently](development/PARITY.md#implemented-differently)).
+`event=disk_write_awaited` logs each wait
+with its `outcome`; after a timeout, the next 1, 3, 7, then 15 waits for that
+session are skipped (`outcome=backoff`), so a write that never finishes in
+time costs at most 5 s per 16 turns. In Gufo, as of November 2026, the CPU
+agent-loop test waited 43 to 78 ms per turn for its 3.7 to 6.3 MB writes.
+
 A finished request retains its exact executed frontier, generated tokens
 included, as a generated checkpoint when the budgets allow it; the disk tier
 writes it during idle work, so it survives RAM eviction and restarts. The
@@ -647,7 +758,8 @@ prefix no other branch shares, so a prefix published after its leaf ranks
 with the leaf instead of outliving it (a restored prefix lends nothing);
 within one recency covered entries go before leaves and forks, and ties free
 the most unique bytes. Each eviction for a new write logs
-`event=disk_entry_evicted`. Use history lives in
+`event=disk_entry_evicted reason=admission`, each one for the disk metadata
+allowance `reason=metadata`. Use history lives in
 checksummed 40-byte files under `v2/uses`, counts against the budget and
 survives a clean restart.
 
@@ -695,9 +807,9 @@ Cache lines start with `schema=component-cache-v1`:
 
 | Log line | Meaning |
 | --- | --- |
-| `event=configured` | RAM, staging and disk budgets at startup, with the automatic budget and the most an explicit `--cache-ram-bytes` may claim; `owned_manifest_bytes` of recovered disk manifests; `ram_cache=on` or `ram_cache=off`, and `disk_backing_bytes` for the backing an off cache keeps for disk captures; `borrowable_bytes` of promised session state the cache may hold, and `own_grant_bytes`, its own share |
+| `event=configured` | RAM, staging and disk budgets at startup and the `disk_metadata_allowance_bytes` (0: none), with the automatic budget and the most an explicit `--cache-ram-bytes` may claim; `owned_manifest_bytes` of recovered disk manifests; `ram_cache=on` or `ram_cache=off`, and `disk_backing_bytes` for the backing an off cache keeps for disk captures; `borrowable_bytes` of promised session state the cache may hold, and `own_grant_bytes`, its own share |
 | `event=ram_admission` | the startup RAM sizing: requested and granted bytes, the host ceiling, recovered `owned_manifest_bytes` (counted once inside the budget), slot pins, staging, the ledger, `borrowable_bytes` and the `additional_bytes` still to allocate |
-| `event=state_lending` | at shutdown, with state pages: `sheds`, the checkpoints evicted so sessions could borrow their pages back |
+| `event=state_lending` | at shutdown, with state pages: `sheds`, the checkpoints evicted so sessions could borrow their pages back; a shed skips the checkpoints an in-flight RAM restore found, since the restore pins their pages |
 | `event=ram_cache_refused` | warning before a load refusal for RAM: the sessions leave the cache nothing above the host reserve. Reports `sessions`, `budget_bytes` when the slots could not allocate under the budget, and the host sample before they allocated: `host_available_bytes` (`MemAvailable`), `cma_free_bytes`, `cgroup_available_bytes` under a container limit, `outstanding_state_bytes`, `host_reserve_bytes` and `host_ceiling_bytes` |
 | `event=host_pressure_release` | warning: the idle scheduler found `MemAvailable` below the host reserve (the larger of `CmaFree` and 4 GiB; another process took memory) and the RAM cache gave memory back. Reports `shortfall_bytes`, `wanted_bytes` (shortfall + 2 GiB), `released_bytes`, `evicted` checkpoints, `ms` and the host sample. Logged on each release, and once when nothing more can go |
 | `event=ram_cache_trimmed` | an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
@@ -706,26 +818,39 @@ Cache lines start with `schema=component-cache-v1`:
 | `event=backing_limited reason=own_share` | with state pages: a segment of pinned host pages would take the cache past its own share (`own_grant_bytes`); it grows on state pages only |
 | `event=backing_limited reason=host_reserve` or `reason=device_heap_reserve` | the backing stopped growing below its budget, because the host would keep less than 4 GiB available or the device heap less than its dispatch reserve |
 | `event=acquire` | a request's reuse (`live`, `ram`, `disk` or `none`), the restored tokens and bytes, the `remapped_bytes` of them a restore took by mapping the pages a checkpoint keeps instead of copying, and `restore_ms` |
+| `event=restore_failed` | restoring the candidate at `tokens` failed with `reason`; the request tries a shallower candidate or prefills from the start |
+| `event=restore_source_evicted` | another capture evicted the checkpoint at `tokens` while it was being restored; the restore is kept |
 | `event=row_storage` | at startup: `mode=shared_pages` where checkpoints of a model that supports it keep the session pages their rows live in instead of copies (demand-mapped session state and a GPU heap that covers host memory), else `mode=backing` |
 | `event=remap_barrier` | at shutdown, once a remap barrier ran: `settles`, those that gave up waiting for a quiet device (`unquiet`), those whose translation flush failed (`unflushed`), and `total_us` |
-| `event=cost_estimate` | Qwen 27B and dense Qwen3.5, Flash-Next and DeepSeek V4 Flash: the fixed calibration's estimated `prefill_ms` for the prompt rows after `from` and `restore_ms` for the restored bytes, beside the measured times; diagnostic only, it changes no policy (Gufo #1183) |
-| `event=captured`, `event=capture_refused`, `event=capture_failed` | a checkpoint was captured (`capture_ms`), refused by the RAM budget, or failed |
-| `event=snapshot_skipped` | a planned checkpoint was not retained: `reason=0` byte capacity, `1` capture failure, `2` a payload that does not match its reservation |
+| `event=cost_estimate` | Qwen 27B and dense Qwen3.5, Flash-Next and DeepSeek V4 Flash: the fixed calibration's estimated `prefill_ms` for the prompt rows after `from` and `restore_ms` for the restored bytes, beside the measured times; it changes no retention or capture policy (Gufo #1183), and the same calibration bounds the wait for an in-place disk write (Gufo #1480) |
+| `event=captured`, `event=capture_failed` | a checkpoint was captured (`capture_ms`) or failed |
+| `event=capture_refused` | a checkpoint capture found no room. `reason` says where it was meant to go: `byte_capacity` (its new payload fit the RAM budget, but RAM had no room after eviction), `over_budget` (its new payload is larger than the RAM budget, so disk only) or `ram_off` (`--cache-ram-bytes off`, disk only). Then `tokens`, `bytes` (the capture's payload), `budget_bytes` (the RAM budget), `site`, `requested_bytes` (what that site asked for) and `ledger_ram_bytes` (RAM the cache had charged). `site` is where it stopped: `ram` (no disk fallback: no disk cache, or a grid kept in RAM only), `disk_step` (the disk fallback already holds a checkpoint within its step, so only RAM was refused), `not_persisted` (no disk cache, with `over_budget` or `ram_off` only; the request is not persisted; the runner cannot lend rows to a disk write; or a grid is not the request's disk grid), `metadata` (the disk capture's metadata admission), `pending_full` (the metadata or staging admission found no room while every pending-write slot was taken, so it evicted nothing; defensive, see [KV cache internals](development/KV-CACHE-INTERNALS.md#generated-frontiers-and-retention)), `staging` (staging private states and tails, after eviction and, with the RAM cache off, after waiting) or `other` (any other resource refusal) |
+| `event=snapshot_skipped` | a request did not keep a checkpoint at `tokens`: `reason=0` byte capacity, `1` capture failure (including a refused capture), `2` a payload that does not match its reservation; `bytes` is the capture's payload |
 | `event=retention` | a record admitted, refused, removed or touched, with numeric `action`, `reason` and `purpose`, its `tokens` and the bytes freed |
 | `event=disk_restore` | a disk restore's bytes and pieces with its stream, filesystem, checksum and staging times; `filesystem_ms` and `checksum_ms` add up the parallel readers' time, so they can exceed the restore's wall time, and `stream_wait_ms` is the restoring thread's wait for copies |
 | `event=disk_warm` | a request admitted while another prompt prefilled, or while others ran, found its checkpoint only on disk; a worker read its `bytes` into the page cache in `ms`. `skipped=floor` when free pages would drop below the host floor; `skipped=beside` when nothing else waited and the restore copies beside the running requests instead |
 | `event=disk_warm_wait` | the request waited `wait_ms` for that read (`read=1`) or for the scheduler to go idle (`read=0`) before restoring |
 | `event=published` | a checkpoint finished disk publication; `checkpoint_id` identifies the capture, `tokens` its boundary, `purpose` its kind (0 prompt, 1 generated, 2 grid, 3 learned) and `spacing_exempt=1` one the disk step did not apply to |
-| `event=frontier_capture_refused` | the optional generated-frontier capture after a request did not run (`reason=headroom` when it would leave no room for the next capture); the live frontier stays usable |
+| `event=frontier_capture_refused` | the optional generated-frontier capture after a request did not run: `reason=headroom` when it would leave no room for the next capture, otherwise the `reason` and `site` of its `capture_refused`, or the error as `reason`; the live frontier stays usable |
 | `event=persistence_refused reason=min_step` | a captured checkpoint is too close to an existing publication; includes `checkpoint_id` and `tokens` |
+| `event=persistence_skipped` | a checkpoint was not queued for writing to disk. `source`: `capture` (a disk capture), `checkpoint` (a RAM checkpoint written through) or `demotion` (a RAM checkpoint demoted under pressure, which is then dropped). `reason`: `disk_step` (captures only: another checkpoint landed within its disk step first), `pending_full` (every pending-write slot is taken), `ancestor_failed` (captures only: the queued write it inherits chunks from failed or was dropped) or `queue_refused` (the persistence queue declined it: stopped, a duplicate of a queued write, a dependency no queued write holds, rows retired since capture, or no room); with `tokens` |
+| `event=disk_write_awaited` | a cold acquire waited for disk writes that read its session in place: the deepest-saving write's `tokens`, whether it is a prefix of the prompt (`own`), `writes` (in-place component writes, one per append-row component of each checkpoint), `checkpoints` (the checkpoints awaited), `limit_ms`, `waited_ms` and `outcome`: `published` (at least one awaited checkpoint is on disk), `failed` (none is; also a write that published and was evicted at once), `timeout` (none published within the limit), `cancelled`, `backoff` (skipped after a timeout) or `error` (the wait could not run; a warning with `error`) |
+| `event=persistence_incomplete` | a queued disk write did not complete: it was superseded, its sources were retired, the write failed, or the queue stopped at shutdown. Reports `checkpoint_id` and `tokens` (0 when the cache no longer tracks the job), plus `reason=retired` when a cold acquire or a state reclaim discarded it before it started because it read the session's retired rows in place |
 | `event=persistence_refused reason=allocation` | the disk write's job metadata could not be allocated, for example because metadata filled the byte budget; the reply completes without that checkpoint |
 | `event=live_frontier_refused reason=allocation` | the live frontier's index record could not be allocated even after reclaiming; the reply completes and the next turn restores from a retained checkpoint, if any, or prefills |
 | `event=in_pass_unsupported` | the adapter could not take a checkpoint at `tokens` inside a prefill pass (`cached_tokens` is the reused prefix); the pass ends there and the checkpoint is captured after it |
 | `event=staging_waited` | `--cache-ram-bytes off`: a disk capture waited `waited_ms` for queued writes to release the capture backing |
-| `event=staging_exhausted` | `--cache-ram-bytes off`: a disk capture found no room in the capture backing; reports `staged_bytes`, `held_bytes` by other captures, `backing_bytes`, `waited_ms` and whether it was an exact `frontier` |
+| `event=staging_exhausted` | a disk capture found no room in the capture backing after eviction and, with the RAM cache off, after waiting. Reports `tokens`, `staged_bytes`, `held_bytes` (backing captures hold, RAM checkpoints included when the RAM cache is on), `backing_bytes` (the pool staging allocates from: the RAM budget with the RAM cache on, else the disk-only capture backing), `waited_ms`, whether it was an exact `frontier`, `ram` (1 with the RAM cache on) and `ancestor_tokens` (the disk ancestor it inherits chunks from, 0 for none) |
+| `event=ram_budget_below_context` | warning at startup: an explicit `--cache-ram-bytes` cannot hold a checkpoint of the whole context, so deeper checkpoints are captured for disk only (see [Component-cache budgets](#component-cache-budgets)). Reports `budget_bytes`, `covered_tokens` (the deepest checkpoint the budget holds), `context_tokens`, `bytes_per_token` (append rows) and `needed_bytes` for the whole context, private states and windows included. `covered_tokens` is an upper bound: it ignores metadata the ledger already charges and assumes one conversation |
 | `event=disk_evicted reason=budget` | startup applied the lineage-aware eviction order with the persisted use history to fit a lowered `--cache-disk-bytes` |
+| `event=disk_evicted reason=metadata` | startup retired `entries` recovered disk checkpoints to fit the disk metadata allowance; reports `metadata_bytes` and `allowance_bytes` |
+| `event=disk_over_metadata_allowance` | warning: recovered disk metadata still exceeds the allowance after startup eviction, for example because entries are pinned |
 | `event=disk_entry_evicted reason=admission` | a disk write needed room and retired one entry: its `tokens`, `checkpoint_id`, `purpose`, `payload_bytes`, and whether it was `superseded` history or `reused` within one disk turnover |
+| `event=disk_entry_evicted reason=metadata` | a disk checkpoint was retired so a publication or recovered entries fit the disk metadata allowance; same fields as `reason=admission` |
 | `event=disk_over_budget` | the directory still exceeds `--cache-disk-bytes` after startup reclamation and eviction; publication is refused until it fits |
+| `event=disk_reclamation_failed` | warning, once: startup orphan reclamation failed with `reason`; publications and eviction go on |
+| `event=disk_metadata_retirement_skipped` | warning: disk metadata still exceeds the allowance after a publication was tracked and the retirements it allows ran, for example because entries are pinned; reports `metadata_bytes` and `allowance_bytes` |
+| `event=disk_use_history_flush_skipped` | warning at shutdown: `entries` disk checkpoints' use history could not be written; eviction then ranks them by their older history |
 
 Per-request outcomes appear in the completion log as `cache` (`memory`,
 `disk` or `miss`), `cached_tokens`, `cache_restore_ms`,

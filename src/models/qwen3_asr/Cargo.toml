@@ -26,6 +26,9 @@ gufo-kernel-build.workspace = true
 [dev-dependencies]
 # The transcription test's expected-output fixture.
 serde_json.workspace = true
+# The upload decoding serve does for every provider, compared with this
+# crate's (`tests/serve_decode.rs`).
+gufo-serve.workspace = true
 
 [lints]
 workspace = true

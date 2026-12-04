@@ -2,8 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
 use gufo_core::cancellable_gate::CancellableGate;
 
+use crate::asr_metrics::{AsrMetrics, AsrRequestScope, MeteredLiveTranscription};
 use crate::asr_model::{
     AsrRunner, LiveTranscriber, LiveTranscription, TextSink, TranscriptionError,
     TranscriptionRequest, TranscriptionResult,
@@ -67,6 +70,7 @@ pub struct AsrService {
     native: bool,
     initialization_error: String,
     transcription_gate: CancellableGate,
+    metrics: Arc<AsrMetrics>,
     ready: bool,
 }
 
@@ -91,6 +95,7 @@ impl AsrService {
             native: false,
             initialization_error: error.into(),
             transcription_gate: CancellableGate::default(),
+            metrics: Arc::default(),
             ready: false,
         };
         if validate_model && !model_validator.is_some_and(|valid| valid(&model_root)) {
@@ -121,6 +126,7 @@ impl AsrService {
             native,
             initialization_error: String::new(),
             transcription_gate: CancellableGate::default(),
+            metrics: Arc::default(),
             ready: true,
         }
     }
@@ -155,10 +161,32 @@ impl AsrService {
         "native-hip".into()
     }
 
+    /// The service's `/metrics` text (`RenderMetrics`).
+    pub fn render_metrics(&self) -> String {
+        self.metrics.registry.render()
+    }
+
     /// Transcribes after FIFO admission (cancellable while queued), which
     /// the native runtime does per chunk itself. `on_text` receives the
-    /// cumulative transcript.
+    /// cumulative transcript. Every call counts in the service's metrics.
     pub fn transcribe(
+        &self,
+        request: &TranscriptionRequest,
+        on_text: Option<TextSink<'_>>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<TranscriptionResult, TranscriptionError> {
+        let mut scope = AsrRequestScope::new(&self.metrics);
+        let outcome = self.transcribe_admitted(request, on_text, is_cancelled);
+        match &outcome {
+            Ok(result) => scope.succeeded(result),
+            Err(_) if is_cancelled() => scope.cancelled(),
+            Err(error) if error.invalid_audio => scope.invalid_audio(),
+            Err(_) => {}
+        }
+        outcome
+    }
+
+    fn transcribe_admitted(
         &self,
         request: &TranscriptionRequest,
         on_text: Option<TextSink<'_>>,
@@ -185,7 +213,10 @@ impl AsrService {
         rate: u32,
     ) -> Result<Box<dyn LiveTranscription + '_>, String> {
         match self.live.as_ref().filter(|_| self.ready) {
-            Some(live) => live.create(rate),
+            Some(live) => {
+                let live = live.create(rate)?;
+                Ok(Box::new(MeteredLiveTranscription::new(live, self.metrics.clone(), rate)))
+            }
             None => Err("live transcription is not supported by this model".into()),
         }
     }

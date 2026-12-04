@@ -96,9 +96,26 @@ pub struct ChatMessage {
     pub tool_call_id: String,
     pub images: Vec<ImagePart>,
     pub tool_calls: Vec<ToolCall>,
+    /// The text and thought parts in the order the client sent them, when
+    /// that order says more than `thought` followed by `content`: several
+    /// text parts (each its own block in templates that render parts as
+    /// blocks), or a thought after text, as a turn written as blocks replays
+    /// it. A text part ends at `end` bytes of `content`, a thought part at
+    /// `end` bytes of `thought`; ends grow, and the last of each kind is that
+    /// string's size. Images keep their content offsets. Empty: the legacy
+    /// order. `content` and `thought` hold the parts joined, so a renderer may
+    /// ignore this.
+    pub parts: Vec<MessagePart>,
     /// Server-authored instructions after a system message's content: chat
     /// template framing, never supplied by a client.
     pub framing_suffix: String,
+}
+
+/// One text or thought part of a message (`ChatMessage::Part`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MessagePart {
+    pub thought: bool,
+    pub end: usize,
 }
 
 impl ChatMessage {

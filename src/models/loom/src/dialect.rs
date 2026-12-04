@@ -33,6 +33,11 @@ pub struct NativeDialect {
     pub answer_channel: String,
     /// Glimmer's channel format.
     pub atem: bool,
+    /// A lazy grammar cannot tell this format's calls from its other output
+    /// where it starts, so automatic tool use stays on the device (the
+    /// package parses the calls); required and named calls are still
+    /// constrained.
+    pub auto_on_device: bool,
     /// The model reasons whatever the request says (`chat.thinking`
     /// `always`).
     pub always_reasons: bool,
@@ -114,6 +119,10 @@ pub fn native_dialect_of(chat: &Value) -> NativeDialect {
                 ..ToolSyntax::default()
             });
             dialect.after_reasoning = "<|start|>assistant".into();
+            // gpt-oss may also write the recipient before the channel (the
+            // order its template renders history in); the package's parser
+            // reads either.
+            dialect.auto_on_device = true;
             dialect.answer_channel = "<|channel|>final<|message|>".into();
         }
         // Llama 3.x: {"name": "NAME", "parameters": {...}}
@@ -179,6 +188,9 @@ pub fn native_dialect_of(chat: &Value) -> NativeDialect {
                 ..ToolSyntax::default()
             });
             dialect.atem = true;
+            // The call header (" to=NAME") starts like the answer's
+            // (" to=user").
+            dialect.auto_on_device = true;
         }
         // none (no tool calls): no descriptor.
         _ => {}
@@ -236,6 +248,8 @@ mod tests {
         assert_eq!(harmony.tools.as_ref().unwrap().close, "<|call|>");
         assert!(harmony.always_reasons);
         assert_eq!(harmony.after_reasoning, "<|start|>assistant");
+        assert!(harmony.auto_on_device);
+        assert!(!qwen.auto_on_device && !gemma.auto_on_device);
 
         let never = native_dialect_of(
             &json::parse_str(r#"{"call_format":"json","think_open":"<think>"}"#).unwrap(),
@@ -247,6 +261,7 @@ mod tests {
                 .unwrap(),
         );
         assert!(atem.atem);
+        assert!(atem.auto_on_device);
         assert_eq!(atem.reasoning_open, " to=self<|message|>");
         assert_eq!(atem.answer_channel, " to=user<|message|>");
     }

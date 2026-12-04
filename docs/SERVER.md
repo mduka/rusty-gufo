@@ -670,10 +670,12 @@ and supports `json`, `text`, and `verbose_json`. `stream=true` with JSON emits
 OpenAI transcript delta/done events. Long uploads are split within model
 capacity; `max_tokens` applies per chunk. Timestamp (`timestamp_granularities[]`)
 and logprobs (`include[]`) requests are rejected; unknown fields are ignored.
-Qwen3-ASR takes WAV, FLAC, MP3 and Ogg Vorbis uploads (Ogg Opus is refused).
-A `file` it cannot decode returns 400 `invalid_audio_input` (an
-`invalid_audio_input` error event when streaming); other failures return 500
-`transcription_failed`.
+Serve decodes the `file` (WAV, FLAC, MP3, Ogg Vorbis or WebM Vorbis; Opus is
+refused; up to 8 channels, 192 kHz and 30 minutes) and passes every model
+16 kHz mono PCM, so all ASR models take the same uploads. A `file` that cannot
+be decoded returns 400 `invalid_audio_input` before the model runs; a model
+that rejects its audio does too (an `invalid_audio_input` error event when
+streaming). Other failures return 500 `transcription_failed`.
 
 `GET /v1/realtime?intent=transcription` upgrades to OpenAI's realtime
 transcription WebSocket interface. [ASR streaming examples](models/qwen3-asr/README.md#streaming)
@@ -701,8 +703,8 @@ when `--model` names its Hugging Face directory: model id
 `nemotron-3.5-asr-streaming-0.6b`, the same multipart fields and response
 formats, and the same realtime WebSocket. `language` also takes a locale or
 an English name and may be left out for automatic detection, which
-`verbose_json` reports. Uploads may be WAV, FLAC, MP3 or Ogg Vorbis (Ogg
-Opus is refused), up to four hours of audio within `--max-request-bytes`; `prompt`
+`verbose_json` reports. Uploads are decoded as for every model, up to 30
+minutes of audio within `--max-request-bytes`; `prompt`
 and `max_tokens` have no effect and `--context` is unused. Realtime
 sessions with the language unset or English and without a prompt are
 transcribed live, text every 0.56 s while audio arrives; the others after
@@ -1007,9 +1009,13 @@ candidates. Streamed Messages send Anthropic SSE events: `message_start`,
 (`input_json_delta`) blocks, then `message_delta` with `stop_reason` and the
 complete usage, and `message_stop`. `message_start` reports zero usage because
 prompt accounting is final only at the end. A failure after the headers sends
-an `error` event. Responses and Messages honor the server's thinking defaults.
-Messages accepts `thinking.type` (`enabled`, `adaptive` or `disabled`);
-`adaptive` keeps the server's thinking default. With `enabled`,
+an `error` event. A prompt that does not fit the context is refused with 400
+`context_length_exceeded`; Messages words it as Anthropic does, `prompt is too
+long: N tokens > M maximum`, where M is the context minus the one position
+generation needs; clients such as Claude Code answer that message by
+compacting the conversation. Responses and Messages honor the server's
+thinking defaults. Messages accepts `thinking.type` (`enabled`, `adaptive` or
+`disabled`); `adaptive` keeps the server's thinking default. With `enabled`,
 `budget_tokens` caps the reasoning (see Reasoning controls), and the answer
 follows. The effort stays the server's unless `output_config.effort`
 sets it. Reasoning is returned as a `thinking` block
@@ -1174,7 +1180,12 @@ the backend cannot constrain sampling, an unmet `required` choice still returns
 Stops and token limits terminate normally. Responses streams may retain a partial
 call with `status: "incomplete"`; clients must execute only completed calls.
 With no tools or `tool_choice:"none"`, tool markers are ordinary text and do
-not interrupt reasoning or delay streaming.
+not interrupt reasoning or delay streaming. Once the history holds a call, a
+request that allows none (no tools, as Open WebUI sends to end a tool loop, or
+`tool_choice:"none"`) keeps its prompt, but the grammar bans the selected
+dialect's call marker from the answer: a model primed by the earlier calls
+answers in text instead of returning raw call markup as content. Reasoning may
+still mention the marker.
 
 Stop sequences match accepted output bytes, including reasoning and tool
 markup, before streaming or response parsing. Partial prefixes are buffered;
@@ -1312,30 +1323,40 @@ limits can leave it incomplete. `finish_reason: "stop"` includes matched stop
 sequences and does not guarantee complete JSON. Token limits return `"length"`
 in Chat or `status: "incomplete"` with reason `max_output_tokens` in Responses.
 
-Supported: objects, arrays, type unions (including nullable types), `enum`/`const`,
-`anyOf`, recursive local `$ref`/`$defs`, numeric bounds/`multipleOf`, string
-patterns/lengths/formats and array length bounds. Formats include date/time,
-duration, email, hostname, IP addresses and UUID. Annotations that do not
-constrain values (`$schema`, `$comment`, `title`, `description`, `default`,
-`examples`, `deprecated`, `readOnly` and `writeOnly`) are accepted and ignored,
-including in strict schemas. As in llama.cpp, a number has at most 16 digits
-before and 16 after its decimal point, and an exponent at most 16 digits
-without leading zeros; bounds and `multipleOf` values that need longer numbers
-widen the limit to one digit past their own.
+Supported: objects, arrays, type unions (including nullable types),
+`enum`/`const`, `anyOf`, a discriminated `oneOf`, recursive local
+`$ref`/`$defs`, numeric bounds/`multipleOf`, string patterns/lengths/formats and
+array length bounds. Formats include date/time, duration, email, hostname, IP
+addresses and UUID. Annotations that do not constrain values (`$schema`,
+`$comment`, `title`, `description`, `default`, `examples`, `deprecated`,
+`readOnly`, `writeOnly` and OpenAPI's `discriminator`) are accepted and ignored,
+including in strict schemas. A `oneOf` is accepted when it is discriminated: its
+branches are objects that each require one property whose `const`/`enum` values
+no other branch shares, as Pydantic writes unions. No value can then match two
+branches, so it compiles as the same `anyOf`; any other `oneOf` is refused. As
+in llama.cpp, a number has at most 16 digits before and 16 after its decimal
+point, and an exponent at most 16 digits without leading zeros; bounds and
+`multipleOf` values that need longer numbers widen the limit to one digit past
+their own.
 
-The root must resolve to an object. As in llama.cpp, an object that declares
-`properties` admits no other keys unless `additionalProperties` is `true` or a
-schema for their values; extra keys then follow the declared properties. An
-object without `properties` admits any keys unless `additionalProperties` is
-`false`. Strict schemas require every property (use null for optional values).
-Tool parameter schemas keep their separate rules below.
-Unsupported keywords, external references and unusable cycles are rejected.
-Schemas are limited to 2 MiB, 5,000 properties, 1,000 enum values and 120,000
-characters in names and enum/const strings. Patterns use ECMA-262 Unicode
-semantics; lookbehind, backreferences, inline flags and unbounded repetition
-of assertions are unsupported. Unicode property escapes cover the General
-Categories, `Any`, `ASCII`, `Assigned` and the binary properties Alphabetic,
-Lowercase, Uppercase, White_Space, ASCII_Hex_Digit, Hex_Digit,
+The root must resolve to an object (`"type": "object"` or `["object"]`), or to
+an `anyOf` (or discriminated `oneOf`) whose every branch is an object, as agent
+frameworks send one branch per tool; a branch without `type` takes the object
+type of the root, and the root's shared properties come before the branch's. A
+`const` or `enum` without `type` takes the types of its values, also in native
+tool tags, and keywords of other types do not apply to it. As in llama.cpp, an
+object that declares `properties` admits no other keys unless
+`additionalProperties` is `true` or a schema for their values; extra keys then
+follow the declared properties. An object without `properties` admits any keys
+unless `additionalProperties` is `false`. Strict schemas require every property
+(use null for optional values). Tool parameter schemas keep their separate rules
+below. Unsupported keywords, external references and unusable cycles are
+rejected. Schemas are limited to 2 MiB, 5,000 properties, 1,000 enum values and
+120,000 characters in names and enum/const strings. Patterns use ECMA-262
+Unicode semantics; lookbehind, backreferences, inline flags and unbounded
+repetition of assertions are unsupported. Unicode property escapes cover the
+General Categories, `Any`, `ASCII`, `Assigned` and the binary properties
+Alphabetic, Lowercase, Uppercase, White_Space, ASCII_Hex_Digit, Hex_Digit,
 Noncharacter_Code_Point, Join_Control, Regional_Indicator and
 Pattern_White_Space; scripts, blocks and other properties are rejected (the
 Gufo's C++ server resolves them through ICU).
@@ -1641,6 +1662,29 @@ executes, so their rates show live throughput; prompt tokens exclude cache
 hits. `llamacpp:requests_processing` counts admitted requests, including cache
 preparation and cleanup; `llamacpp:requests_deferred` counts requests waiting
 for a session. The speed gauges retain the latest nonzero request rates.
+`gufo_request_queue_seconds` and `gufo_time_to_first_token_seconds` are
+histograms with buckets from 1 ms to 1,200 s. Both start at `request_start`,
+when the HTTP handler hands the request to the backend. The scheduler
+observes queue time once at admission by a session, including cache
+preparation (state wait and cache restore), which is the `queue_ms` value in
+the request log, and time to first token at the first generated token.
+Requests that end before admission or before a token are not observed.
+For each request that ends successfully, the scheduler also observes
+`gufo_e2e_request_latency_seconds` (arrival to completion),
+`gufo_request_prefill_time_seconds` and `gufo_request_decode_time_seconds`
+(timed work), `gufo_request_prompt_tokens` (cached tokens included),
+`gufo_request_generation_tokens`, `gufo_request_params_n` (always 1),
+`gufo_request_params_max_tokens` (a positive requested `max_tokens` before
+the context caps it) and, with at least two generated tokens,
+`gufo_time_per_output_token_seconds` (their mean interval), and counts it in
+`gufo_request_success_total{finished_reason="stop"|"length"}`.
+`gufo_inter_token_latency_seconds` observes every interval between generated
+tokens. At admission, `gufo_prompt_tokens_total` adds the whole prompt and,
+unless `cache_prompt` is off, `gufo_prefix_cache_queries_total` the prompt
+and `gufo_prefix_cache_hits_total` the tokens reused.
+`gufo_request_preemptions_total` counts requests stopped to free shared
+session state. These families follow Gufo 0.39.0, whose GPUStack dashboards
+read them.
 When the scheduler finishes or cancels a request, whether or not the client
 reads the result, it adds the request's cached prompt tokens
 (`llamacpp:prompt_tokens_cached_total`), prefill and decode seconds
@@ -1663,9 +1707,71 @@ report the shared state, what sessions are charged, what idle sessions and
 mapped tails hold that reclaim could free, and the longest prompt it holds;
 `gufo_shared_state_waits_total`, `gufo_shared_state_pauses_total` and
 `gufo_shared_state_preemptions_total` count the requests that waited, paused
-and were stopped with `memory_pressure`.
+and were stopped with `memory_pressure`. Gufo's
+`gufo_prompt_state_budget_bytes`, `gufo_prompt_state_reserved_bytes` and
+`gufo_prompt_state_available_bytes` appear only for runners that claim host
+prompt state, which only Gufo's extensions declare; rusty-gufo's runners
+claim none, so the gauges never appear.
 `Server-Timing`, generation `timings`, and Chat Completions `usage.gufo`
 provide request-level measurements.
+
+The families live in a registry (gufo-metrics, Gufo 0.39.0's
+`src/serving/metrics`) and render in registration order with
+`Content-Type: text/plain; version=0.0.4`. Integer samples print as integers
+and fractional ones with 17 significant digits, so 0.1 reads
+`0.10000000000000001`. A histogram renders cumulative `_bucket{le="..."}`
+lines with `_sum` and `_count`; its bounds and sum print in the shortest form
+that reads back exactly, and a non-finite observation counts in `+Inf` and
+`_count` but not in `_sum`. A scrape sets the gauges and renders them under
+one mutex. [`metrics_golden.rs`](../src/serving/tests/metrics_golden.rs)
+compares the text server's body with Gufo's golden byte for byte.
+
+A process serves one model class, and `/metrics` (alias `/v1/metrics`)
+answers from that class's registry: the text backend's, else the embedding
+service's, else the ASR service's. Embedding and ASR servers export no
+`llamacpp:*` family; servers without a registry, such as the TTS and image
+servers, answer 404.
+The embedding service owns its registry and records where calls reach the
+service, so HTTP requests and direct callers count alike; the readiness and
+device-lost gates (503) and the handler's 400 rejections of a malformed body
+run before the service and count nowhere. A call counts once, as `ok`,
+`invalid` (`InputTooLong`, `InvalidInput`, `InvalidAudioInput`,
+`InvalidVideoInput`), `error` (`Failed`, a service that is not ready, or a
+runner that panics), `cancelled` or `device_lost`. The service decides
+whether a result is usable before it ends the call, so the status matches
+the HTTP answer: after the runner reports `Ok` it still returns `Cancelled`
+when the caller's cancellation check is true, and `Failed` when the batch
+does not hold one non-empty finite embedding and one token count per input
+or a requested `dimensions` prefix has no usable norm.
+
+| Family | Type | Meaning |
+|---|---|---|
+| `gufo_embedding_requests_total{status}` | counter | Requests by outcome (`ok`, `error`, `invalid`, `cancelled`, `device_lost`) |
+| `gufo_embedding_inputs_total{modality}` | counter | Input parts received before the runner runs, by `text`, `image`, `audio` or `video`; parts of a request that is then rejected still count |
+| `gufo_embedding_input_tokens_total` | counter | Tokens embedded by successful requests, after truncation |
+| `gufo_embedding_request_seconds` | histogram | Time from admission to the end of a request, in buckets from 5 ms to 30 s |
+| `gufo_embedding_requests_in_flight` | gauge | Requests admitted and not yet finished |
+| `gufo_device_lost_total` | counter | Confirmed GPU context losses, counted when the service first reports a lost device |
+
+The ASR service owns its registry the same way and records in its
+`transcribe` and where it creates live transcriptions, so the HTTP and
+WebSocket paths count alike. A `transcribe` call counts once: `ok`,
+`cancelled` when it fails and the caller's cancellation check is true
+afterwards, `invalid` when it fails on undecodable audio, or `error`
+otherwise, including a service that is not ready and a runner that panics.
+The readiness gate (503) and the handlers' 400 rejections of a malformed
+request run before the service and count nowhere. The ASR path does not
+detect a lost device, so an ASR server exports no `gufo_device_lost_total`.
+
+| Family | Type | Meaning |
+|---|---|---|
+| `gufo_asr_requests_total{status}` | counter | `transcribe` calls by `ok`, `error`, `cancelled` or `invalid` |
+| `gufo_asr_audio_seconds_total{kind}` | counter | Seconds of audio transcribed: `batch` adds the audio of each successful call, `live` the samples of each push of a live transcription that succeeds |
+| `gufo_asr_request_seconds` | histogram | Wall time from admission to the end of a call, queueing included, in buckets from 50 ms to 120 s |
+| `gufo_asr_real_time_factor` | histogram | Processing seconds per audio second of successful calls (the runner's `total_ms`, or wall time when it reports none), in buckets from 0.01 to 2 |
+| `gufo_asr_requests_in_flight` | gauge | Calls admitted and not yet finished |
+| `gufo_asr_live_sessions`, `gufo_asr_voice_sessions` | gauge | Open realtime sessions; voice conversations are not served here, so the voice gauge stays 0 |
+| `gufo_asr_sessions_total{kind}` | counter | Realtime sessions opened, by `live` or `voice` |
 
 ### Shared session state
 
@@ -1825,7 +1931,12 @@ Loading logs report elapsed time, model, context and session capacity,
 speculative mode and memory. `rss_mib` is process resident memory;
 `host_available_mib` is available system memory. At load completion,
 `gpu_device_used_mib` is device-wide HIP usage. These overlap on unified memory
-and must not be added together. Where sessions map their state as rows are
+and must not be added together. A failed load adds `gpu_device_free_mib` and
+`gpu_device_total_mib`, read after the partial upload is freed, and
+`gtt_used_mib` and `gtt_total_mib`. The free value counts GPU memory held by
+other processes, which `host_available_mib` can miss: a small free value with
+plenty of host memory available means another GPU process holds the memory.
+Where sessions map their state as rows are
 written, the line also reports `state_reserved_mib` (promised to sessions at
 full context), `state_mapped_mib`, `state_pooled_mib` (pages made ahead) and
 `state_outstanding_mib` (promised but not committed, which budgets leave

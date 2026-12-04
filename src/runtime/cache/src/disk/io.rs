@@ -16,6 +16,14 @@ use std::sync::Arc;
 use rustix::fs::{Advice, AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
+/// Filesystem types whose `syncfs` flushes what `fsync` would
+/// ([`Io::sync_filesystem`]).
+const EXT4: u32 = 0x0000_EF53;
+const XFS: u32 = 0x5846_5342;
+const BTRFS: u32 = 0x9123_683E;
+const F2FS: u32 = 0xF2F5_2010;
+const TMPFS: u32 = 0x0102_1994;
+
 /// What a file's status says about its identity (C++ `FileInfo`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileInfo {
@@ -67,6 +75,20 @@ pub struct IoFaults {
     pub fail_sync: std::sync::atomic::AtomicI64,
     /// The next `fsync` reports `EINTR` once.
     pub interrupt_sync: std::sync::atomic::AtomicBool,
+    /// Fails the call after this many more `syncfs` calls with
+    /// `syncfs_errno`. With faults the store never calls the host's
+    /// `syncfs`, which a sandbox may refuse: the tests check ordering and
+    /// error handling, not that data reached the disk.
+    pub fail_syncfs: std::sync::atomic::AtomicI64,
+    pub syncfs_errno: std::sync::atomic::AtomicI32,
+    /// The next `syncfs` reports `EINTR` once.
+    pub interrupt_syncfs: std::sync::atomic::AtomicBool,
+    /// The filesystem type `fstatfs` reports, so `syncfs` runs wherever the
+    /// test does (ext4 by default).
+    pub filesystem_type: std::sync::atomic::AtomicU32,
+    /// A thread other than the one that made these faults wrote a file.
+    pub helper_wrote: std::sync::atomic::AtomicBool,
+    owner: std::thread::ThreadId,
     /// Fails the call after this many more `write` calls with `ENOSPC`.
     pub fail_write: std::sync::atomic::AtomicI64,
     /// Writes at most two bytes per call.
@@ -93,6 +115,12 @@ impl Default for IoFaults {
         Self {
             fail_sync: AtomicI64::new(-1),
             interrupt_sync: AtomicBool::new(false),
+            fail_syncfs: AtomicI64::new(-1),
+            syncfs_errno: std::sync::atomic::AtomicI32::new(Errno::IO.raw_os_error()),
+            interrupt_syncfs: AtomicBool::new(false),
+            filesystem_type: std::sync::atomic::AtomicU32::new(EXT4),
+            helper_wrote: AtomicBool::new(false),
+            owner: std::thread::current().id(),
             fail_write: AtomicI64::new(-1),
             short_writes: AtomicBool::new(false),
             fail_unlink: AtomicBool::new(false),
@@ -170,6 +198,44 @@ impl Io {
         }
     }
 
+    /// Flushes the filesystem holding `dir` in one barrier (`syncfs`,
+    /// Gufo's `SyncFilesystem`), retried on `EINTR`. `Unsupported` on all
+    /// but ext2/3/4, XFS, Btrfs, F2FS and tmpfs, whose `syncfs` commits like
+    /// `fsync` and reports writeback errors: FUSE, network and stacked
+    /// filesystems may return without flushing. Callers then sync each
+    /// file.
+    pub(crate) fn sync_filesystem(&self, dir: BorrowedFd<'_>) -> io::Result<()> {
+        #[allow(unused_mut)]
+        let mut kind = rustix::fs::fstatfs(dir).map_err(errno)?.f_type as u32;
+        #[cfg(feature = "testing")]
+        if let Some(faults) = &self.faults {
+            kind = faults.filesystem_type.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        if !matches!(kind, EXT4 | XFS | BTRFS | F2FS | TMPFS) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        loop {
+            #[cfg(feature = "testing")]
+            if let Some(faults) = &self.faults {
+                use std::sync::atomic::Ordering;
+                if IoFaults::countdown(&faults.fail_syncfs) {
+                    return Err(io::Error::from_raw_os_error(
+                        faults.syncfs_errno.load(Ordering::SeqCst),
+                    ));
+                }
+                if faults.interrupt_syncfs.swap(false, Ordering::SeqCst) {
+                    continue;
+                }
+                faults.event(format!("syncfs:{}", fd_path(dir)));
+                return Ok(());
+            }
+            match rustix::fs::syncfs(dir) {
+                Err(Errno::INTR) => continue,
+                result => return result.map_err(errno),
+            }
+        }
+    }
+
     /// One `write` call: the bytes written; `Interrupted` errors are the
     /// caller's to retry.
     pub(crate) fn write(&self, file: &File, bytes: &[u8]) -> io::Result<usize> {
@@ -178,6 +244,9 @@ impl Io {
         #[cfg(feature = "testing")]
         if let Some(faults) = &self.faults {
             use std::sync::atomic::Ordering;
+            if std::thread::current().id() != faults.owner {
+                faults.helper_wrote.store(true, Ordering::SeqCst);
+            }
             if IoFaults::countdown(&faults.fail_write) {
                 return Err(errno(Errno::NOSPC));
             }

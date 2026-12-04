@@ -88,10 +88,10 @@ fn batched_forwards_match_isolated_ones() {
         let tb: Vec<i32> = (0..nb as i32).map(|i| 2000 + i).collect();
         let snap_a = ex.snapshot_bytes(&a, 0);
         let mut pa = vec![0u8; snap_a as usize];
-        ex.save_snapshot(&a, 0, &mut pa).unwrap();
+        ex.save_snapshot(&mut a, 0, &mut pa).unwrap();
         let snap_b = ex.snapshot_bytes(&b, 0);
         let mut pb = vec![0u8; snap_b as usize];
-        ex.save_snapshot(&b, 0, &mut pb).unwrap();
+        ex.save_snapshot(&mut b, 0, &mut pb).unwrap();
         let mode = if spec { ForwardMode::Verify } else { ForwardMode::Decode };
         let mut single_a = vec![0f32; na * vocab];
         let mut single_b = vec![0f32; nb * vocab];

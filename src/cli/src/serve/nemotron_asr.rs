@@ -3,11 +3,13 @@
 //! requests transcribed in cache-aware streaming passes on the Rust engine,
 //! and live transcriptions.
 //!
-//! Uploads go through Gufo 0.34.0's audio decoder and resampler, as the
-//! extension decodes them (`core::DecodeAudio` with all formats, mixed to
-//! mono, then `core::Resample` to 16 kHz): WAV, FLAC, MP3 and Ogg Vorbis at
-//! any rate with up to 8 channels decode to the extension's samples. Ogg
-//! Opus, which Gufo decodes through libopus, is refused. Realtime sessions
+//! Serve decodes uploads itself and passes 16 kHz PCM, as Gufo 0.39.0 does
+//! (#1419). The files `gufo transcribe` passes go through Gufo 0.34.0's
+//! audio decoder and resampler, as the extension decodes them
+//! (`core::DecodeAudio` with all formats, mixed to mono, then
+//! `core::Resample` to 16 kHz): WAV, FLAC, MP3 and Ogg Vorbis at any rate
+//! with up to 8 channels decode to the extension's samples. Ogg Opus, which
+//! Gufo decodes through libopus, is refused. Realtime sessions
 //! with the language unset or English and no prompt are transcribed live,
 //! while audio arrives ([`Live`]); the others after the commit, as in Gufo.
 

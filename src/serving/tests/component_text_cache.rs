@@ -218,6 +218,55 @@ fn restore_from_busy_borrowed_source() {
     assert_eq!(hash(&runner, &peer), expected);
 }
 
+/// A restore makes session pages; at the host's free floor the state pool
+/// sheds checkpoints for them. The shed must not evict the checkpoint being
+/// restored, which frees nothing while the restore pins it, nor may the
+/// restore be thrown away afterwards (Gufo #1444).
+#[test]
+fn session_shed_keeps_the_restoring_checkpoint() {
+    type Installed = Arc<std::sync::Mutex<Option<gufo_cache::backing::Shed>>>;
+    struct InstallShed(Installed);
+    impl component_fixture::Hooks for InstallShed {
+        fn resources(
+            &self,
+            _runner: &FakeRunner,
+            resources: &mut component_fixture::FakeResources,
+            _ledger: &gufo_cache::ResourceLedger,
+            _ram: usize,
+        ) -> gufo_core::text::Result<()> {
+            let installed = self.0.clone();
+            resources.set_shed =
+                Some(Arc::new(move |shed| *installed.lock().expect("shed") = shed));
+            Ok(())
+        }
+    }
+    let installed = Installed::default();
+    let runner = Arc::new(FakeRunner::with_hooks(InstallShed(installed.clone())));
+    let cache = cache(&runner, 2);
+    let prompt = iota(40, 10);
+    let mut source = acquire(&cache, &prompt, true);
+    append(&runner, &mut source, &prompt);
+    let expected = hash(&runner, &source);
+    assert!(publish(&mut source, &prompt) != 0);
+    let shed = installed.lock().expect("shed").clone().expect("a shed is installed");
+    let shed_result = Arc::new(std::sync::Mutex::new(None));
+    {
+        let (shed, shed_result) = (shed.clone(), shed_result.clone());
+        runner
+            .adapter()
+            .before_copy_in(Box::new(move || *shed_result.lock().expect("result") = Some(shed())));
+    }
+    let mut peer = acquire(&cache, &prompt, true);
+    // The only checkpoint was being restored: nothing to shed.
+    assert_eq!(*shed_result.lock().expect("result"), Some(false));
+    assert_eq!(peer.cached_tokens(), prompt.len());
+    assert_eq!(hash(&runner, &peer), expected);
+    peer.invalidate();
+    // The restore is over, so the checkpoint is evictable again, and kept
+    // until then.
+    assert!(shed());
+}
+
 #[test]
 fn cold_assignment_prefers_preserved_slot() {
     let runner = Arc::new(FakeRunner::default());
@@ -1910,6 +1959,117 @@ fn unpersisted_over_ram_capture_is_refused() {
     assert_eq!(managed_bytes(temp.path()), 0);
 }
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gufo_cache::disk::{DiskReadPin, DiskStore};
+use gufo_serve::component_text_cache::DiskMetadataTesting;
+
+/// What this thread logs at info level or above while `body` runs, and what
+/// the other threads log meanwhile: the persistence worker tracks
+/// publications on its own thread. The second part also holds concurrent
+/// tests' lines, so only lines no other test can log are checked there.
+fn capture_logs_and_workers(body: impl FnOnce()) -> (String, String) {
+    gufo_serve::logging::capture_all(|| capture_logs(body))
+}
+
+#[test]
+fn disk_metadata_allowance_retires_older_conversations() {
+    // Over the allowance, each publication retires older disk checkpoints
+    // instead of filling the ledger, and never itself (Gufo #1329).
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk_options(temp.path(), 0, 1);
+    let first = iota(9, 10);
+    let mut second = first.clone();
+    second[0] = 999;
+    let (published, workers) = capture_logs_and_workers(|| {
+        // Startup orphan reclamation holds the store lock on a worker, and a
+        // publication's retirement only tries that lock: join it first
+        // (Gufo #1482).
+        let store: Rc<RefCell<Option<Arc<DiskStore>>>> = Rc::default();
+        let hook = {
+            let store = store.clone();
+            move |recovered: &Arc<DiskStore>| *store.borrow_mut() = Some(recovered.clone())
+        };
+        let _allowance = DiskMetadataTesting::new(1, Some(Box::new(hook)));
+        let runner = Arc::new(FakeRunner::default());
+        let cache =
+            ComponentTextCache::new(runner.clone(), 1, 1 << 22, Some(&disk), false, 0, true)
+                .expect("cache");
+        store.borrow_mut().take().expect("disk store").wait_for_reclamation().expect("reclamation");
+        // Each conversation's checkpoint publishes before the next one's
+        // acquire, so the order of acquires and publications does not
+        // depend on timing.
+        for prompt in [&first, &second] {
+            let mut lease = acquire(&cache, prompt, true);
+            append(&runner, &mut lease, prompt);
+            let bytes = lease.capture_bytes().expect("capture bytes");
+            assert!(lease.try_reserve_snapshot(
+                bytes,
+                prompt.len(),
+                false,
+                SnapshotPurpose::Continuation,
+                prompt
+            ));
+            let snapshot = lease.capture().expect("capture");
+            lease.commit(prompt.clone(), Some(Arc::new(snapshot)), prompt.clone()).expect("commit");
+            drop(lease);
+            cache.flush_disk();
+        }
+    });
+    assert!(published.contains("disk_metadata_allowance_bytes=1 "), "{published}");
+    assert!(
+        workers.contains("event=disk_entry_evicted reason=metadata tokens=9"),
+        "{published}{workers}"
+    );
+    assert!(!published.contains("event=capture_refused"), "{published}");
+    {
+        let runner = Arc::new(FakeRunner::default());
+        let pool = disk_pool(&runner, 1, &disk);
+        let mut retained = request(&pool, &second, options(true, 0));
+        assert!(retained.cache_disk_hit());
+        retained.invalidate();
+        let mut evicted = request(&pool, &first, options(true, 0));
+        assert!(!evicted.cache_hit());
+        evicted.invalidate();
+    }
+    // Recovered checkpoints that are pinned stay over the allowance and warn.
+    let pins: Rc<RefCell<Vec<DiskReadPin>>> = Rc::default();
+    let pinned = capture_logs(|| {
+        let hook = {
+            let pins = pins.clone();
+            move |store: &Arc<DiskStore>| {
+                for entry in store.entries() {
+                    pins.borrow_mut().push(store.pin(entry.manifest().checkpoint, entry.epoch()));
+                }
+            }
+        };
+        let _allowance = DiskMetadataTesting::new(1, Some(Box::new(hook)));
+        let runner = Arc::new(FakeRunner::default());
+        let _cache = ComponentTextCache::new(runner, 1, 1 << 22, Some(&disk), false, 0, true)
+            .expect("cache");
+        assert!(pins.borrow().len() == 1 && pins.borrow()[0].is_active());
+        pins.borrow_mut().clear();
+    });
+    assert!(!pinned.contains("event=disk_evicted reason=metadata"), "{pinned}");
+    assert!(pinned.contains("event=disk_over_metadata_allowance metadata_bytes="), "{pinned}");
+    assert!(pinned.contains(" allowance_bytes=1"), "{pinned}");
+    // Unpinned, recovered checkpoints over the allowance retire at startup.
+    let recovered = capture_logs(|| {
+        let _allowance = DiskMetadataTesting::new(1, None);
+        let runner = Arc::new(FakeRunner::default());
+        let _cache = ComponentTextCache::new(runner, 1, 1 << 22, Some(&disk), false, 0, true)
+            .expect("cache");
+    });
+    assert!(
+        recovered.contains(
+            "event=disk_evicted reason=metadata entries=1 metadata_bytes=0 allowance_bytes=1"
+        ),
+        "{recovered}"
+    );
+    assert_eq!(managed_bytes(temp.path()), 0);
+}
+
 #[test]
 fn lowered_disk_budget_evicts_oldest_at_startup() {
     let temp = tempfile::tempdir().expect("temporary directory");
@@ -1918,7 +2078,27 @@ fn lowered_disk_budget_evicts_oldest_at_startup() {
     let mut second = first.clone();
     second[0] = 999;
     for prompt in [&first, &second] {
-        persist_prompt(&disk, prompt);
+        // Startup orphan reclamation holds the store lock on a worker, and
+        // the catalog writes each checkpoint's 40-byte use history at
+        // teardown only when it gets that lock. A pool torn down during
+        // reclamation would leave a smaller directory and a recency that
+        // depend on timing, so join reclamation before any write (Gufo
+        // #1482). The allowance is the default one, far above these
+        // checkpoints.
+        let store: Rc<RefCell<Option<Arc<DiskStore>>>> = Rc::default();
+        let hook = {
+            let store = store.clone();
+            move |recovered: &Arc<DiskStore>| *store.borrow_mut() = Some(recovered.clone())
+        };
+        let _allowance = DiskMetadataTesting::new(1 << 24, Some(Box::new(hook)));
+        let runner = Arc::new(FakeRunner::default());
+        let pool = disk_pool(&runner, 1, &disk);
+        store.borrow_mut().take().expect("disk store").wait_for_reclamation().expect("reclamation");
+        let mut request = request(&pool, prompt, options(true, 0));
+        prefill(&mut request);
+        let _ = generate(&mut request);
+        assert!(request.commit().expect("commit").disk_queued_bytes > 0);
+        pool.flush_disk();
     }
     // Restarting below the retained bytes keeps the budget's meaning: the
     // oldest conversation leaves at startup instead of failing to start.
@@ -2750,6 +2930,11 @@ fn capture_logs(body: impl FnOnce()) -> String {
     gufo_serve::logging::capture_at(gufo_serve::logging::LogLevel::Info, body).1
 }
 
+/// The log lines that contain `needle`.
+fn log_lines(log: &str, needle: &str) -> Vec<String> {
+    log.lines().filter(|line| line.contains(needle)).map(str::to_owned).collect()
+}
+
 fn over_ram_capture_stages_private_state_under_pressure(protect: bool) {
     // An over-RAM checkpoint is captured for disk only: its rows are read
     // from the live slot, its private state staged in RAM backing, which
@@ -2817,8 +3002,26 @@ fn over_ram_capture_stages_private_state_under_pressure(protect: bool) {
         }
         lease.invalidate();
     });
-    let refused = log.contains("event=capture_refused reason=byte_capacity tokens=65536");
+    // Larger than the budget, so disk only; staging found no room to
+    // reclaim.
+    let refused = log.contains("event=capture_refused reason=over_budget tokens=65536 bytes=");
     assert_eq!(protect, refused, "{log}");
+    assert_eq!(
+        protect,
+        log.contains(&format!(" budget_bytes={RAM} site=staging requested_bytes=")),
+        "{log}"
+    );
+    // Staging allocates from the RAM budget with the RAM cache on, and this
+    // capture inherits no disk ancestor.
+    let exhausted = log_lines(&log, "event=staging_exhausted ");
+    assert_eq!(protect, !exhausted.is_empty(), "{log}");
+    if protect {
+        assert_eq!(exhausted.len(), 1, "{log}");
+        let line = &exhausted[0][exhausted[0].find("event=staging_exhausted ").expect("event")..];
+        assert!(line.starts_with("event=staging_exhausted tokens=65536 staged_bytes="), "{line}");
+        assert!(line.contains(&format!(" backing_bytes={RAM} waited_ms=")), "{line}");
+        assert!(line.ends_with(" frontier=0 ram=1 ancestor_tokens=0"), "{line}");
+    }
     // Only the other conversation's history is reclaimed.
     let reclaimed = format!(
         "event=retention action={} reason={}",
@@ -2837,6 +3040,435 @@ fn over_ram_capture_stages_private_state_under_pressure_protected() {
 #[test]
 fn over_ram_capture_stages_private_state_under_pressure_reclaimed() {
     over_ram_capture_stages_private_state_under_pressure(false);
+}
+
+/// Refuses capture allocations, or the commit of staged buffers, on demand,
+/// to reach each refusal site (the C++ tests' `RefusingRunner`). The C++
+/// runner's stream source throws an exhaustion past staging; Rust's returns
+/// no stream instead, a runtime failure, so a staged buffer that refuses to
+/// commit stands in for it.
+#[derive(Default)]
+struct Refusals {
+    allocations: std::sync::atomic::AtomicBool,
+    commits: std::sync::atomic::AtomicBool,
+}
+
+struct RefusingRunner(Arc<Refusals>);
+
+/// A staged buffer that refuses to commit for lack of room.
+struct RefusedStorage(#[allow(dead_code)] CaptureBuffer<FakeDyn>);
+
+impl CaptureStorage<FakeDyn> for RefusedStorage {
+    fn finish(self: Box<Self>) -> gufo_cache::Result<Payload> {
+        Err(gufo_cache::Error::Exhausted)
+    }
+
+    fn borrow(
+        self: Box<Self>,
+        _lease: &mut SlotLease<FakeDyn>,
+        _source: Option<Region>,
+    ) -> gufo_cache::Result<Payload> {
+        Err(gufo_cache::Error::Exhausted)
+    }
+
+    fn can_borrow(&self) -> bool {
+        false
+    }
+}
+
+impl Hooks for RefusingRunner {
+    fn resources(
+        &self,
+        _runner: &FakeRunner,
+        resources: &mut FakeResources,
+        _ledger: &ResourceLedger,
+        _ram: usize,
+    ) -> gufo_core::text::Result<()> {
+        let refusals = self.0.clone();
+        let allocate = resources.allocate.clone();
+        resources.allocate = Arc::new(move |request: &PayloadRequest| {
+            if refusals.allocations.load(Ordering::Relaxed) {
+                return Err(gufo_cache::Error::Exhausted);
+            }
+            let buffer = allocate(request)?;
+            if !refusals.commits.load(Ordering::Relaxed) {
+                return Ok(buffer);
+            }
+            let region = buffer.region().clone();
+            Ok(CaptureBuffer::new(region, Box::new(RefusedStorage(buffer))))
+        });
+        Ok(())
+    }
+}
+
+/// `disk_options` with room for large checkpoints.
+fn large_disk(directory: &std::path::Path, step: usize) -> TextRunnerDiskCacheOptions {
+    TextRunnerDiskCacheOptions { capacity_bytes: 1 << 28, ..disk_options(directory, 0, step) }
+}
+
+/// The number that follows `key` in `line`.
+fn field(line: &str, key: &str) -> usize {
+    let at = line.find(key).unwrap_or_else(|| panic!("{key} in {line}")) + key.len();
+    let digits: String = line[at..].chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap_or_else(|_| panic!("a number after {key} in {line}"))
+}
+
+#[test]
+fn disk_only_capture_refusals_name_their_site() {
+    // A capture larger than the RAM budget, or any capture with the RAM
+    // cache off, goes to disk only. Without persistence it is refused
+    // before any staging, and its event says so with the bytes it needed
+    // and the budget. With persistence, a refusal past staging names no
+    // specific site (Gufo #1478).
+    struct Case {
+        ram_enabled: bool,
+        persist: bool,
+        reason: &'static str,
+        site: &'static str,
+    }
+    for c in [
+        Case { ram_enabled: true, persist: false, reason: "over_budget", site: "not_persisted" },
+        Case { ram_enabled: false, persist: false, reason: "ram_off", site: "not_persisted" },
+        Case { ram_enabled: true, persist: true, reason: "over_budget", site: "other" },
+    ] {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let disk = TextRunnerDiskCacheOptions {
+            capacity_bytes: 1 << 20,
+            ..disk_options(temp.path(), 0, 1)
+        };
+        let refusals = Arc::new(Refusals::default());
+        let runner = Arc::new(FakeRunner {
+            private_blocks: 2,
+            rows_per_chunk: 4096,
+            ..FakeRunner::with_hooks(RefusingRunner(refusals.clone()))
+        });
+        const RAM: usize = 448 << 10;
+        let prompt = iota(65536, 10);
+        let mut bytes = 0;
+        let mut reason = String::new();
+        let log = capture_logs(|| {
+            let cache = ComponentTextCache::new(
+                runner.clone(),
+                1,
+                RAM,
+                Some(&disk),
+                false,
+                0,
+                c.ram_enabled,
+            )
+            .expect("cache");
+            let mut lease = cache
+                .acquire(&prompt, None, None, true, 0, true, c.persist)
+                .expect("acquire")
+                .expect("not cancelled");
+            append(&runner, &mut lease, &prompt);
+            bytes = lease.capture_bytes().expect("capture bytes");
+            assert!(bytes > RAM);
+            assert!(lease.try_reserve_snapshot(
+                bytes,
+                prompt.len(),
+                false,
+                SnapshotPurpose::Continuation,
+                &prompt
+            ));
+            // With persistence, staging fits and its buffer then refuses to
+            // commit. Without it, the capture is refused before it stages.
+            refusals.commits.store(true, Ordering::Relaxed);
+            match lease.capture() {
+                Ok(_) => panic!("the capture was not refused"),
+                Err(error) => reason = error.message().to_owned(),
+            }
+            refusals.commits.store(false, Ordering::Relaxed);
+            lease.invalidate();
+        });
+        assert_eq!(reason, c.reason, "{log}");
+        let refused = log_lines(&log, "event=capture_refused");
+        assert_eq!(refused.len(), 1, "{log}");
+        let budget = field(&refused[0], " budget_bytes=");
+        if c.ram_enabled {
+            assert_eq!(budget, RAM);
+        }
+        assert!(
+            refused[0].contains(&format!(
+                "event=capture_refused reason={} tokens=65536 bytes={bytes} budget_bytes={budget} \
+                 site={} requested_bytes=0 ledger_ram_bytes=",
+                c.reason, c.site
+            )),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn ram_refusal_names_ram_or_disk_step() {
+    // A capture that fits the RAM budget but finds no room after eviction
+    // falls back to disk. Without a disk cache RAM was its only place, so
+    // the event names `ram` and asks for the whole payload. With one, a disk
+    // checkpoint already sits within the step of this boundary, so the
+    // event names `disk_step` and asks the disk for nothing (Gufo #1478).
+    for disk_on in [false, true] {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let disk = TextRunnerDiskCacheOptions {
+            capacity_bytes: 1 << 20,
+            ..disk_options(temp.path(), 0, 64)
+        };
+        let refusals = Arc::new(Refusals::default());
+        let runner = Arc::new(FakeRunner::with_hooks(RefusingRunner(refusals.clone())));
+        let prompt = iota(72, 10);
+        const RAM: usize = 1 << 22;
+        let mut bytes = 0;
+        let mut reason = String::new();
+        let log = capture_logs(|| {
+            let cache = ComponentTextCache::new(
+                runner.clone(),
+                1,
+                RAM,
+                disk_on.then_some(&disk),
+                false,
+                0,
+                true,
+            )
+            .expect("cache");
+            let mut lease = acquire(&cache, &prompt, true);
+            let head = &prompt[..64];
+            append(&runner, &mut lease, head);
+            let head_bytes = lease.capture_bytes().expect("capture bytes");
+            assert!(lease.try_reserve_snapshot(
+                head_bytes,
+                head.len(),
+                false,
+                SnapshotPurpose::Continuation,
+                &[]
+            ));
+            let snapshot = lease.capture().expect("capture");
+            assert!(lease.publish_snapshot(head.to_vec(), Arc::new(snapshot), false) != 0);
+            append(&runner, &mut lease, &prompt[64..]);
+            bytes = lease.capture_bytes().expect("capture bytes");
+            assert!(bytes != 0 && bytes <= RAM);
+            assert!(lease.try_reserve_snapshot(
+                bytes,
+                prompt.len(),
+                false,
+                SnapshotPurpose::Continuation,
+                &[]
+            ));
+            refusals.allocations.store(true, Ordering::Relaxed);
+            match lease.capture() {
+                Ok(_) => panic!("the capture was not refused"),
+                Err(error) => reason = error.message().to_owned(),
+            }
+            refusals.allocations.store(false, Ordering::Relaxed);
+            lease.invalidate();
+        });
+        assert_eq!(reason, "byte_capacity", "{log}");
+        let refused = log_lines(&log, "event=capture_refused");
+        assert_eq!(refused.len(), 1, "{log}");
+        let site = if disk_on {
+            " site=disk_step requested_bytes=0".to_owned()
+        } else {
+            format!(" site=ram requested_bytes={bytes}")
+        };
+        assert!(
+            refused[0].contains(&format!(
+                "event=capture_refused reason=byte_capacity tokens=72 bytes={bytes} \
+                 budget_bytes={RAM}{site} ledger_ram_bytes="
+            )),
+            "{log}"
+        );
+    }
+}
+
+/// The runner's maximum context (the C++ tests' `LongRunner`).
+struct LongContext(u32);
+
+impl Hooks for LongContext {
+    fn descriptor(
+        &self,
+        _runner: &FakeRunner,
+        mut base: gufo_core::text::TextRunnerDescriptor,
+    ) -> gufo_core::text::TextRunnerDescriptor {
+        base.max_context = self.0;
+        base
+    }
+}
+
+#[test]
+fn ram_budget_below_context_warns() {
+    // An explicit RAM budget that cannot hold a checkpoint of the whole
+    // context warns once at startup with the tokens it covers. A budget that
+    // covers the context, an automatic one, or the RAM cache off does not
+    // warn (Gufo #1478).
+    const CONTEXT: usize = 1 << 20;
+    const TOKEN: usize = std::mem::size_of::<Token>();
+    // The fake keeps two append-row components of one token each per row
+    // and a 32-byte private state. With a 6-row window in 4-row chunks, a
+    // checkpoint also holds up to 6 + 4 - 1 window rows.
+    for window in [false, true] {
+        let mut runner = FakeRunner::with_hooks(LongContext(CONTEXT as u32));
+        if window {
+            runner.window_rows = 6;
+            runner.ring_rows = 12;
+        }
+        let runner = Arc::new(runner);
+        let per_token = 2 * TOKEN;
+        let fixed = 32 + if window { 9 * TOKEN } else { 0 };
+        let needed = fixed + CONTEXT * per_token;
+        let warnings = |ram: usize, automatic: bool, enabled: bool| {
+            log_lines(
+                &capture_logs(|| {
+                    ComponentTextCache::new(runner.clone(), 1, ram, None, automatic, 0, enabled)
+                        .expect("cache");
+                }),
+                "event=ram_budget_below_context",
+            )
+        };
+        assert!(warnings(1 << 22, true, true).is_empty());
+        assert!(warnings(1 << 22, false, false).is_empty());
+        assert!(warnings(needed, false, true).is_empty());
+        // One token short leaves the last token uncovered.
+        let below = warnings(needed - per_token, false, true);
+        assert_eq!(below.len(), 1);
+        assert!(
+            below[0].ends_with(&format!(
+                "schema=component-cache-v1 event=ram_budget_below_context \
+                 option=--cache-ram-bytes budget_bytes={} covered_tokens={} context_tokens={CONTEXT} \
+                 bytes_per_token={per_token} needed_bytes={needed}",
+                needed - per_token,
+                CONTEXT - 1
+            )),
+            "{}",
+            below[0]
+        );
+    }
+}
+
+/// Holds all but `spare` of what the ledger has left, as a full RAM cache
+/// does.
+fn hold(runner: &FakeRunner, spare: usize) -> gufo_cache::ResourceReservation {
+    let ledger = runner.ledger();
+    let room = ledger.limits().ram_bytes - ledger.snapshot().ram_bytes - spare;
+    ledger.reserve(ResourceCategory::Metadata, room).expect("hold the ledger")
+}
+
+/// Waits until `pending` turns false, at most 10 s, as a tool call's gap
+/// does for a disk write.
+fn await_settled(pending: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while pending() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(!pending());
+}
+
+#[test]
+fn over_budget_capture_reclaims_for_its_metadata() {
+    // A disk-only capture admits its metadata as its staging does: on a full
+    // ledger it reclaims RAM checkpoints and retries. It takes the RAM
+    // checkpoint of its own conversation that it supersedes, which is also
+    // on disk, not another conversation's, and keeps the checkpoint its turn
+    // restored from (Gufo #1479).
+    const RAM: usize = 4 << 20;
+    let make_runner = || {
+        Arc::new(FakeRunner {
+            rows_per_chunk: 128,
+            row_bytes: 1024,
+            row_backing_bytes: 128 * 1024,
+            total_row_bytes: 24 * 128 * 1024,
+            ..FakeRunner::default()
+        })
+    };
+    let reserve = |lease: &mut ComponentLease<FakeRunner>, tokens: &[Token]| {
+        let bytes = lease.capture_bytes().expect("capture bytes");
+        assert!(lease.try_reserve_snapshot(
+            bytes,
+            tokens.len(),
+            false,
+            SnapshotPurpose::Continuation,
+            tokens
+        ));
+        bytes
+    };
+    // 2176 tokens past the restored 256 cost 4.25 MiB, more than the budget.
+    let prompt = iota(2432, 10);
+    let other = iota(128, 90000);
+    // The bytes the capture's metadata asks for, from a cache that has no
+    // RAM checkpoint to reclaim.
+    let requested = {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let disk = large_disk(temp.path(), 1);
+        let runner = make_runner();
+        let log = capture_logs(|| {
+            let cache =
+                ComponentTextCache::new(runner.clone(), 1, RAM, Some(&disk), false, 0, true)
+                    .expect("cache");
+            let mut lease = acquire(&cache, &prompt, true);
+            append(&runner, &mut lease, &prompt);
+            assert!(reserve(&mut lease, &prompt) > RAM);
+            let _full = hold(&runner, 0);
+            assert!(lease.capture().is_err());
+            lease.invalidate();
+        });
+        let lines = log_lines(&log, "event=capture_refused");
+        assert_eq!(lines.len(), 1, "{log}");
+        let requested = field(&lines[0], " site=metadata requested_bytes=");
+        assert_ne!(requested, 0);
+        requested
+    };
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = large_disk(temp.path(), 1);
+    let runner = make_runner();
+    let log = capture_logs(|| {
+        let cache = ComponentTextCache::new(runner.clone(), 1, RAM, Some(&disk), false, 0, true)
+            .expect("cache");
+        // Another conversation's checkpoint, then this one's at 128 and at
+        // 256 tokens. Only the one at 128 is written to disk, and its write
+        // ends before the capture, so no write changes the ledger meanwhile.
+        for (tokens, end, persist) in
+            [(&other[..], 0, false), (&prompt[..128], 0, true), (&prompt[..256], 128, false)]
+        {
+            let mut lease = cache
+                .acquire(tokens, None, None, true, 0, true, persist)
+                .expect("acquire")
+                .expect("not cancelled");
+            assert_eq!(lease.cached_tokens(), end);
+            append(&runner, &mut lease, &tokens[end..]);
+            reserve(&mut lease, tokens);
+            let snapshot = lease.capture().expect("capture");
+            assert!(lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false) != 0);
+            lease.commit(Vec::new(), None, tokens.to_vec()).expect("commit");
+            let ids = lease.metrics().captured_checkpoint_ids;
+            assert_eq!(ids.len(), 1);
+            let ledger = runner.ledger();
+            await_settled(|| {
+                (persist && cache.pending_publication(tokens, None, ids[0]).is_some())
+                    || ledger.snapshot().persistence_pinned_bytes != 0
+            });
+        }
+        let mut lease = acquire(&cache, &prompt, true);
+        assert!(lease.cached_tokens() == 256 && !lease.restored_from_disk());
+        append(&runner, &mut lease, &prompt[256..]);
+        assert!(reserve(&mut lease, &prompt) > RAM);
+        let snapshot = {
+            // One byte short: one reclaimed checkpoint is enough.
+            let _full = hold(&runner, requested - 1);
+            lease.capture().expect("capture")
+        };
+        assert!(snapshot.payload_bytes() > RAM);
+        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
+        lease.commit(Vec::new(), None, prompt.clone()).expect("commit");
+        assert_eq!(cache.cached_prefix_tokens(&other, None, false), other.len());
+        assert_eq!(cache.cached_prefix_tokens(&prompt[..300], None, false), 256);
+    });
+    assert!(log_lines(&log, "event=capture_refused").is_empty(), "{log}");
+    let removed = log_lines(
+        &log,
+        &format!(
+            "event=retention action={} reason={}",
+            gufo_cache::retention::RetentionAction::Removed as u8,
+            gufo_cache::retention::RetentionReason::ByteCapacity as u8
+        ),
+    );
+    assert!(removed.len() == 1 && removed[0].contains(" tokens=128 "), "{log}");
 }
 
 /// Counts backing commits, preparations and claims.
@@ -3037,6 +3669,32 @@ fn retokenized_answer_continues_the_live_frontier() {
         resumed.invalidate();
         let mut edited = vec![1, 2, 22, 34, 50, 6];
         assert!(!cache.align_to_live_frontier(&mut edited, &mut stable, 4096, false));
+    }
+    {
+        // After a restart the frontier is durable only, and its tokens live
+        // only in the index tree: alignment rebuilds them for one callback
+        // and must keep its own copy of the selection (Gufo #1329, #1476).
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let disk = disk_options(temp.path(), 0, 2048);
+        let frontier = [1, 2, 20, 21, 50];
+        {
+            let cache =
+                ComponentTextCache::new(runner.clone(), 1, 1 << 22, Some(&disk), false, 0, true)
+                    .expect("cache");
+            commit(&cache, &frontier, 2);
+            acquire(&cache, &[90, 91], true).invalidate();
+        }
+        let cache =
+            ComponentTextCache::new(runner.clone(), 1, 1 << 22, Some(&disk), false, 0, true)
+                .expect("cache");
+        let mut prompt = vec![1, 2, 22, 50, 6];
+        let mut stable = 0;
+        assert!(cache.align_to_live_frontier(&mut prompt, &mut stable, 4096, false));
+        assert_eq!(prompt, [1, 2, 20, 21, 50, 6]);
+        let mut resumed = acquire(&cache, &prompt, true);
+        assert!(resumed.restored_from_disk());
+        assert_eq!(resumed.cached_tokens(), frontier.len());
+        resumed.invalidate();
     }
     {
         // An unchanged retry after the interrupted turn's continuation: the

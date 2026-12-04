@@ -17,6 +17,7 @@ mod prompt;
 mod sampling_options;
 mod serve;
 mod serve_cli;
+mod speculative;
 mod transcribe;
 
 use std::ffi::OsString;
@@ -39,7 +40,7 @@ fn print_help(program: &str) {
          chat           Start an interactive terminal conversation\n  \
          bench          Benchmark prompt processing and token generation\n  \
          eval           Evaluate an OpenAI-compatible text server\n  \
-         transcribe     Transcribe WAV audio with Qwen3-ASR-1.7B\n  \
+         transcribe     Transcribe WAV audio with a speech recognition model\n  \
          diagnose       Inspect system hardware, memory, and drivers\n  \
          model          Download, list, update and remove model weights\n  \
          help           Print help for a specific command\n\n\

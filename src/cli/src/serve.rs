@@ -55,6 +55,9 @@ struct ModelLoadLog {
     kind: String,
     start: Instant,
     completed: bool,
+    /// Whether a failure may ask HIP for device memory; false for a Loom
+    /// package, whose process makes no HIP call.
+    hip: bool,
 }
 
 impl ModelLoadLog {
@@ -67,7 +70,7 @@ impl ModelLoadLog {
                 logging::memory_status()
             ),
         );
-        Self { kind: kind.into(), start: Instant::now(), completed: false }
+        Self { kind: kind.into(), start: Instant::now(), completed: false, hip: true }
     }
 
     fn complete(&mut self, details: &str, gpu_loaded: bool) {
@@ -109,10 +112,40 @@ impl Drop for ModelLoadLog {
         if !self.completed {
             logging::error(
                 "loader",
-                &format!("event=load_failed kind={} {}", self.kind, logging::memory_status()),
+                &format!(
+                    "event=load_failed kind={} {}{}",
+                    self.kind,
+                    logging::memory_status(),
+                    gpu_memory_status(self.hip)
+                ),
             );
         }
     }
+}
+
+/// GPU memory at a failed load, after its partial allocations are freed.
+/// HIP's free bytes are what the kernel still lets this process map (GTT,
+/// TTM and the system-wide GPU limit, which counts other processes); with
+/// plenty of host memory available, a small value names another GPU user.
+/// The GTT counters come from amdgpu sysfs. Gufo asks HIP even for a
+/// provider without HIP; here `hip` false leaves the device values out.
+fn gpu_memory_status(hip: bool) -> String {
+    let mut out = String::new();
+    if hip && let Ok((free, total)) = gufo_hip::device_memory_raw() {
+        out.push_str(&format!(
+            " gpu_device_free_mib={} gpu_device_total_mib={}",
+            free / (1024 * 1024),
+            total / (1024 * 1024)
+        ));
+    }
+    if let Some(gtt) = crate::diagnose::sysfs::LinuxSysfs::default().query_gtt() {
+        out.push_str(&format!(
+            " gtt_used_mib={} gtt_total_mib={}",
+            gtt.used_bytes / (1024 * 1024),
+            gtt.total_bytes / (1024 * 1024)
+        ));
+    }
+    out
 }
 
 /// Asks the HIP runtime for no more hardware compute queues than the
@@ -1248,16 +1281,11 @@ fn start_gemma4(
 /// kernels through libloom_text_embed (`CreateLoomRunner`): `--sessions`
 /// rows, each able to reach `--context` (the package's own when zero), and
 /// `--mmproj` or the draft model in place of the card's vision or draft
-/// file. It makes no HIP call.
+/// file; `--speculative` needs the package's drafter. It makes no HIP call.
 fn start_loom(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<Arc<dyn TextGenerationBackend>> {
-    let draft_option = match options.speculative {
-        serve_cli::SpeculativeBackend::DFlash => "--dflash-model",
-        serve_cli::SpeculativeBackend::DSpark => "--dspark-model",
-        _ => "--mtp-model",
-    };
     let runner = gufo_loom::load(&gufo_loom::LoomOptions {
         model_path: options.model.clone(),
         sessions: session_count,
@@ -1270,8 +1298,9 @@ fn start_loom(
         },
         vision_model_path: (!options.vision_model.is_empty())
             .then(|| options.vision_model.clone().into()),
+        speculative: crate::speculative::loom_backend(options.speculative),
         draft_model: (!options.draft_model_path.is_empty())
-            .then(|| (options.draft_model_path.clone().into(), draft_option.to_owned())),
+            .then(|| options.draft_model_path.clone().into()),
     })?;
     let disk_cache = (!options.cache_disk_directory.as_os_str().is_empty()).then(|| {
         TextRunnerDiskCacheOptions {
@@ -1348,6 +1377,7 @@ fn load_text_stages(
     // share the device with HIP in one process: the server then makes no
     // HIP call at all (Gufo's `serving.hip: false`).
     let loom = gufo_loom::probe(Path::new(&options.model));
+    load_log.hip = !loom;
     let context = if loom { Ok(options.max_context) } else { resolve_context(options) };
     let options = &match context {
         Ok(max_context) => LlmOptions { max_context, ..options.clone() },

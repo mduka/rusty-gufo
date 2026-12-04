@@ -209,11 +209,17 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
         }
         let context = self.pool.descriptor().max_context as usize;
         if prompt.len() >= context {
-            return Err(Error::length(format!(
-                "prompt has {} tokens but the context is {context}; increase --context or \
-                 shorten the conversation",
-                prompt.len()
-            )));
+            // Generation needs one free position, so the longest accepted
+            // prompt is one token shorter than the context.
+            return Err(Error::prompt_too_long(
+                prompt.len(),
+                context.saturating_sub(1),
+                format!(
+                    "prompt has {} tokens but the context is {context}; increase --context or \
+                     shorten the conversation",
+                    prompt.len()
+                ),
+            ));
         }
         // Zero generates until EOS or the context is full.
         let available = context - prompt.len();
@@ -306,6 +312,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             cache_prefix_tokens: metadata.cache_prefix_tokens,
             align_frontier,
             stop_at_eos: metadata.stop_at_eos,
+            requested_max_tokens: max_tokens,
             token_limit,
             sampling: sampling.clone(),
             request_start: metadata.request_start,
@@ -316,6 +323,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             inter_token_total: Duration::ZERO,
             inter_token_samples: 0,
             decode_due: false,
+            decode_waits_for_capture: false,
             preview_token: None,
             advance_pending: false,
             preview_stops: false,
@@ -330,6 +338,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             prefix_wait_start: None,
             publication_considered: false,
             publication: None,
+            publication_exhausted: 0,
             disk_warm: None,
             disk_warm_start: None,
             state_ticket: None,

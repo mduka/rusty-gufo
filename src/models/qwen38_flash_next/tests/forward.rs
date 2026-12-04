@@ -178,14 +178,19 @@ fn logits_match_the_cpp_executor() {
     }
     let mut loaded = load(4096);
     let executor = &mut loaded.executor;
-    // Decode under both shared-expert layouts: the overlapped one forks onto
-    // the side stream inside its captured graphs.
-    let calibrated = executor.decode_overlap();
+    // Decode under both shared-expert layouts, with and without the weight
+    // prefetch: the overlapped layout forks onto the side stream inside its
+    // captured graphs, the prefetch onto its own stream for the whole pass.
+    let calibrated = (executor.decode_overlap(), executor.decode_prefetch());
     for overlap in [false, true] {
-        executor.set_decode_overlap(overlap);
-        run(executor, "decode12", "prompt12.bin", "decode", 1, false);
+        for prefetch in [false, true] {
+            executor.set_decode_overlap(overlap);
+            executor.set_decode_prefetch(prefetch);
+            run(executor, "decode12", "prompt12.bin", "decode", 1, false);
+        }
     }
-    executor.set_decode_overlap(calibrated);
+    executor.set_decode_overlap(calibrated.0);
+    executor.set_decode_prefetch(calibrated.1);
     run(executor, "prefill50", "prompt50.bin", "prefill", 2048, false);
     // Two chunks: the fused and wide routes, then sparse attention with a
     // pooling backlog, then sparse decode graphs; once more with the second

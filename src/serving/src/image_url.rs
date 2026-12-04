@@ -1,19 +1,12 @@
-//! Chat `image_url` inputs (`ReadImageUrl`, `src/core/image.cpp`): base64
-//! PNG/JPEG data URLs, and downloads from public HTTPS destinations over
-//! ureq and rustls with the platform's trust store.
+//! Chat `image_url` inputs (`ReadImageUrl`, `src/formats/image/image.cpp`):
+//! base64 PNG/JPEG data URLs, and downloads from public HTTPS destinations
+//! over `gufo-http-client`.
 
-use std::io::Read;
-use std::net::SocketAddr;
-use std::sync::LazyLock;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use gufo_core::text::{Error, Result};
-use ureq::Agent;
-use ureq::config::{AutoHeaderValue, Config};
-use ureq::http::Uri;
-use ureq::tls::{RootCerts, TlsConfig};
-use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use gufo_http_client::{Abort, Hooks, Method, Request, fetch};
 
 pub const MAX_ENCODED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
@@ -67,99 +60,78 @@ pub fn is_public_image_address(address: &[u8]) -> bool {
     !(address[0] == 0x3f && address[1] == 0xff && address[2] & 0xf0 == 0)
 }
 
-/// The check of libcurl's socket callback: a public address, and no IPv6
-/// scope.
-fn is_public_socket_address(address: &SocketAddr) -> bool {
-    match address {
-        SocketAddr::V4(v4) => is_public_image_address(&v4.ip().octets()),
-        SocketAddr::V6(v6) => v6.scope_id() == 0 && is_public_image_address(&v6.ip().octets()),
-    }
+/// Whether a download may connect to an address (`AddressFilter`): its
+/// octets, 4 or 16.
+pub type AddressFilter = fn(&[u8]) -> bool;
+
+/// The client's address check of an image download: `allow` accepts the
+/// address, and it has no IPv6 scope.
+fn allowed(allow: AddressFilter, address: IpAddr, scope: u32) -> bool {
+    scope == 0
+        && match address {
+            IpAddr::V4(v4) => allow(&v4.octets()),
+            IpAddr::V6(v6) => allow(&v6.octets()),
+        }
 }
 
-/// Resolves only to public addresses, so every connection of an image
-/// download, redirects included, reaches one; refuses user names in the
-/// URL like `CURLOPT_DISALLOW_USERNAME_IN_URL`, also after a redirect.
-#[derive(Debug, Default)]
-struct PublicAddresses(DefaultResolver);
-
-impl Resolver for PublicAddresses {
-    fn resolve(
-        &self,
-        uri: &Uri,
-        config: &Config,
-        timeout: NextTimeout,
-    ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
-        if uri.authority().is_some_and(|authority| authority.as_str().contains('@')) {
-            return Err(ureq::Error::BadUri("user name in an image URL".into()));
-        }
-        let mut public = self.empty();
-        for address in self.0.resolve(uri, config, timeout)?.iter() {
-            if is_public_socket_address(address) {
-                public.push(*address);
-            }
-        }
-        if public.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(public) }
+/// `FetchMediaUrl`: downloads `url` within `budget`, connecting only to
+/// addresses `allow` accepts, charging its bytes to `budget` as they arrive;
+/// a failed download stays charged. [`read_image_url`] passes
+/// [`is_public_image_address`], tests a loopback filter.
+pub fn fetch_media_url(
+    url: &str,
+    budget: &mut ImageReadBudget,
+    allow: AddressFilter,
+) -> Result<Vec<u8>> {
+    if !url.starts_with("https://") || url.len() > 8192 {
+        return Err(Error::invalid("image URL must use HTTPS or a base64 data URL"));
     }
-}
-
-/// The client of image downloads: HTTPS only, also for at most three
-/// redirects; no proxy, which would hide the destination from the address
-/// check; HTTP errors fail; and every download connects anew, like a
-/// libcurl handle per image.
-static IMAGE_AGENT: LazyLock<Agent> = LazyLock::new(|| {
-    let config = Agent::config_builder()
-        .https_only(true)
-        .proxy(None)
-        .max_redirects(3)
-        .max_idle_connections(0)
-        .max_idle_connections_per_host(0)
-        .user_agent(AutoHeaderValue::None)
-        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
-        .build();
-    Agent::with_parts(config, DefaultConnector::new(), PublicAddresses::default())
-});
-
-/// libcurl's connection timeout of an image download, within the deadline.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// libcurl's largest write callback (`CURL_MAX_WRITE_SIZE`): the unit in
-/// which a download is charged.
-const CHUNK_BYTES: usize = 16 * 1024;
-
-/// Downloads `url` within `remaining` (whole milliseconds), charging its
-/// bytes to `budget` as they arrive; a failed download stays charged.
-fn download(url: &str, remaining: Duration, budget: &mut ImageReadBudget) -> Result<Vec<u8>> {
-    let failed = || Error::invalid("cannot download image within size/time limits");
-    let mut response = IMAGE_AGENT
-        .get(url)
-        .config()
-        .timeout_global(Some(remaining))
-        .timeout_connect(Some(remaining.min(CONNECT_TIMEOUT)))
-        .build()
-        .call()
-        .map_err(|_| failed())?;
-    // `CURLOPT_MAXFILESIZE`: a declared size beyond the budget fails first.
-    if response.body().content_length().is_some_and(|length| length > budget.remaining_bytes as u64)
-    {
-        return Err(failed());
+    let remaining_ms =
+        u64::try_from(budget.deadline.saturating_duration_since(Instant::now()).as_millis())
+            .unwrap_or(u64::MAX);
+    if budget.remaining_bytes == 0 || remaining_ms == 0 {
+        return Err(Error::invalid("request image byte or time budget exceeded"));
     }
-    let mut reader = response.body_mut().as_reader();
+    let request = Request {
+        method: Method::Get,
+        url,
+        headers: &[],
+        body: &[],
+        connect_timeout: Duration::from_millis(remaining_ms.min(5000)),
+        total_timeout: Some(Duration::from_millis(remaining_ms)),
+        max_body_bytes: budget.remaining_bytes as u64,
+        // A proxy would hide the destination address from the filter.
+        https_only: true,
+        direct: true,
+        max_redirects: 3,
+        low_speed: None,
+    };
     let mut bytes = Vec::new();
-    let mut chunk = vec![0; CHUNK_BYTES];
-    loop {
-        let read = reader.read(&mut chunk).map_err(|_| failed())?;
-        if read == 0 {
-            break;
+    // Statuses from 400 fail before any body is delivered.
+    let mut head =
+        |head: &gufo_http_client::Head| if head.status >= 400 { Err(Abort) } else { Ok(()) };
+    let mut sink = |data: &[u8]| {
+        if data.len() > budget.remaining_bytes {
+            return Err(Abort);
         }
-        if read > budget.remaining_bytes {
-            return Err(failed());
+        budget.remaining_bytes -= data.len();
+        bytes.try_reserve(data.len()).map_err(|_| Abort)?;
+        bytes.extend_from_slice(data);
+        Ok(())
+    };
+    let filter = |address: IpAddr, scope: u32| allowed(allow, address, scope);
+    let fetched = fetch(
+        &request,
+        Hooks { head: Some(&mut head), body: &mut sink, allow: Some(&filter), cancelled: None },
+    );
+    match fetched {
+        // A bug in the client, not a refused or unreachable image.
+        Err(gufo_http_client::Error::InternalError) => {
+            Err(Error::runtime("image download failed: internal_error"))
         }
-        budget.remaining_bytes -= read;
-        bytes.extend_from_slice(&chunk[..read]);
+        Ok(_) if !bytes.is_empty() => Ok(bytes),
+        _ => Err(Error::invalid("cannot download image within size/time limits")),
     }
-    if bytes.is_empty() {
-        return Err(failed());
-    }
-    Ok(bytes)
 }
 
 /// Canonical base64 of an encoded image (`DecodeBase64` of
@@ -287,10 +259,7 @@ fn read_media_url(url: &str, budget: &mut ImageReadBudget, kind: MediaKind) -> R
         budget.remaining_bytes -= bytes.len();
         return Ok(bytes);
     }
-    if !url.starts_with("https://") || url.len() > 8192 {
-        return Err(Error::invalid("image URL must use HTTPS or a base64 data URL"));
-    }
-    download(url, remaining, budget)
+    fetch_media_url(url, budget, is_public_image_address)
 }
 
 #[cfg(test)]
@@ -381,8 +350,9 @@ mod tests {
         for address in ["1.1.1.1", "8.8.8.8", "2001:4860:4860::8888"] {
             assert!(is_public_image_address(&octets(address)), "{address}");
         }
-        let scoped: SocketAddr = "[2001:4860:4860::8888%2]:443".parse().expect("address");
-        assert!(!is_public_socket_address(&scoped));
+        let public: IpAddr = "2001:4860:4860::8888".parse().expect("address");
+        assert!(allowed(is_public_image_address, public, 0));
+        assert!(!allowed(is_public_image_address, public, 2));
     }
 
     /// Private destinations fail before any connection, so no network is

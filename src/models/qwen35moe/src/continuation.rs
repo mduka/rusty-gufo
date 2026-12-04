@@ -1233,7 +1233,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
     /// rows then read the state without the lock and without waiting behind
     /// another session's work on the shared stream. The cache holds the
     /// state until it drops the scope, so no work for it is queued meanwhile.
-    fn begin_capture(&self, state: &QwenState<D>) -> CacheResult<CaptureScope> {
+    fn begin_capture(&self, state: &mut QwenState<D>) -> CacheResult<CaptureScope> {
         // The state's own work, fenced after its last runner call; other
         // sessions may run meanwhile. Without the fences, everything queued
         // on the shared streams, behind the runner's lock.

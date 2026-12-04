@@ -19,6 +19,7 @@ struct FakeRunner {
     invalid_audio: bool,
     calls: usize,
     wav_bytes: usize,
+    pcm: Vec<f32>,
     context: String,
     language: Option<String>,
     maximum_tokens: usize,
@@ -35,6 +36,7 @@ fn run(
         let mut fake = fake.lock().expect("fake");
         fake.calls += 1;
         fake.wav_bytes = request.wav.len();
+        fake.pcm.clone_from(&request.pcm16k);
         fake.context = request.context.clone();
         fake.language = request.language.clone();
         fake.maximum_tokens = request.max_new_tokens;
@@ -76,10 +78,35 @@ fn make_service(fake: &Fake) -> Arc<AsrService> {
     }))
 }
 
+/// 0.1 s of PCM16 silence at 8 kHz: 1,600 samples once resampled to
+/// 16 kHz (`Wav`).
+fn wav() -> Vec<u8> {
+    const RATE: u32 = 8000;
+    const SAMPLES: u32 = 800;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + 2 * SAMPLES).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(RATE.to_le_bytes());
+    wav.extend((2 * RATE).to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((2 * SAMPLES).to_le_bytes());
+    wav.resize(wav.len() + 2 * SAMPLES as usize, 0);
+    wav
+}
+
 fn multipart(response_format: &str, extra_field: &str, stream: &str) -> Vec<u8> {
+    multipart_file(response_format, extra_field, stream, &wav())
+}
+
+fn multipart_file(response_format: &str, extra_field: &str, stream: &str, file: &[u8]) -> Vec<u8> {
     const BOUNDARY: &str = "gufo-test-boundary";
     let mut body = Vec::new();
-    let mut append = |name: &str, value: &str, filename: &str| {
+    let mut append = |name: &str, value: &[u8], filename: &str| {
         body.extend_from_slice(
             format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"").as_bytes(),
         );
@@ -87,21 +114,21 @@ fn multipart(response_format: &str, extra_field: &str, stream: &str) -> Vec<u8> 
             body.extend_from_slice(format!("; filename=\"{filename}\"").as_bytes());
         }
         body.extend_from_slice(b"\r\n\r\n");
-        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(value);
         body.extend_from_slice(b"\r\n");
     };
-    append("file", "RIFFfake", "sample.wav");
-    append("model", "qwen3-asr", "");
-    append("language", "en", "");
-    append("prompt", "Names: Gufo.", "");
-    append("response_format", response_format, "");
-    append("max_tokens", "42", "");
-    append("temperature", "0", "");
+    append("file", file, "sample.wav");
+    append("model", b"qwen3-asr", "");
+    append("language", b"en", "");
+    append("prompt", b"Names: Gufo.", "");
+    append("response_format", response_format.as_bytes(), "");
+    append("max_tokens", b"42", "");
+    append("temperature", b"0", "");
     if !stream.is_empty() {
-        append("stream", stream, "");
+        append("stream", stream.as_bytes(), "");
     }
     if !extra_field.is_empty() {
-        append(extra_field, "logprobs", "");
+        append(extra_field, b"logprobs", "");
     }
     body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
     body
@@ -127,13 +154,15 @@ fn send(service: &Arc<AsrService>, body: Vec<u8>) -> HttpResponse {
 
 /// A form of `parts` (Content-Disposition value, content) with boundary
 /// `b`, followed by `ending`.
-fn form(parts: &[(&str, &str)], ending: &str) -> Vec<u8> {
-    let mut body = String::new();
+fn form(parts: &[(&str, &[u8])], ending: &str) -> Vec<u8> {
+    let mut body = Vec::new();
     for (disposition, content) in parts {
-        body.push_str(&format!("--b\r\nContent-Disposition: {disposition}\r\n\r\n{content}\r\n"));
+        body.extend(format!("--b\r\nContent-Disposition: {disposition}\r\n\r\n").as_bytes());
+        body.extend(*content);
+        body.extend(b"\r\n");
     }
-    body.push_str(ending);
-    body.into_bytes()
+    body.extend(ending.as_bytes());
+    body
 }
 
 fn has_header(response: &HttpResponse, name: &str, value: &str) -> bool {
@@ -158,7 +187,8 @@ fn json_request() {
         let fake = fake.lock().expect("fake");
         assert!(
             fake.calls == 1
-                && fake.wav_bytes == 8
+                && fake.wav_bytes == 0
+                && fake.pcm.len() == 1600
                 && fake.context == "Names: Gufo."
                 && fake.language.as_deref() == Some("en")
                 && fake.maximum_tokens == 42,
@@ -222,6 +252,35 @@ fn formats_and_validation() {
 fn failures() {
     let fake = Fake::default();
     let service = make_service(&fake);
+    // Serve decodes the upload, so undecodable audio never reaches a
+    // provider.
+    let unreadable = send(&service, multipart_file("json", "", "", b"RIFFfake"));
+    let unreadable_stream = send(&service, multipart_file("json", "", "true", b"not audio"));
+    assert!(
+        unreadable.status == 400
+            && unreadable_stream.status == 400
+            && body_text(&unreadable).contains("\"code\":\"invalid_audio_input\"")
+            && body_text(&unreadable_stream).contains("audio must be WAV, FLAC, MP3")
+            && fake.lock().expect("fake").calls == 0,
+        "undecodable uploads are client errors before inference"
+    );
+    // Gufo decodes Opus through libopus; this build refuses it.
+    for opus in ["opus.webm", "mono-opus.ogg"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../formats/audio_decode/tests/fixtures")
+            .join(opus);
+        let file = std::fs::read(&path).expect("fixture");
+        let refused = send(&service, multipart_file("json", "", "", &file));
+        assert_eq!(refused.status, 400, "{opus}");
+        assert!(
+            body_text(&refused).contains(
+                "\"message\":\"audio must be WAV, FLAC, MP3, Ogg Vorbis or WebM Vorbis\""
+            ),
+            "{opus}: {}",
+            body_text(&refused)
+        );
+    }
+    assert_eq!(fake.lock().expect("fake").calls, 0);
     {
         let mut fake = fake.lock().expect("fake");
         fake.fail = true;
@@ -428,7 +487,8 @@ fn the_native_runtime_is_created_after_validation_and_admits_per_chunk() {
 fn multipart_rfc_7578() {
     let fake = Fake::default();
     let service = make_service(&fake);
-    let file = (r#"form-data; name="file"; filename="a.wav""#, "RIFFfake");
+    let wav = wav();
+    let file = (r#"form-data; name="file"; filename="a.wav""#, wav.as_slice());
     let content_type = "multipart/form-data; boundary=b";
     let rejected = |body: Vec<u8>, content_type: &str, code: &str, message: &str| {
         let response = send_as(&service, body, content_type);
@@ -441,7 +501,7 @@ fn multipart_rfc_7578() {
     // quoted boundary, an epilogue, a close delimiter without CRLF.
     for (parts, ending, content_type) in [
         (
-            vec![(r#"form-data; filename="a;name=x"; name="file""#, "RIFFfake")],
+            vec![(r#"form-data; filename="a;name=x"; name="file""#, wav.as_slice())],
             "--b--\r\n",
             content_type,
         ),
@@ -487,13 +547,14 @@ fn multipart_rfc_7578() {
         "multipart part headers are malformed",
     );
     rejected(
-        form(&[file, ("form-data; name=file", "RIFFfake")], "--b--"),
+        form(&[file, ("form-data; name=file", b"RIFFfake".as_slice())], "--b--"),
         content_type,
         "invalid_multipart",
         "multipart field is duplicated: file",
     );
     let names: Vec<String> = (0..12).map(|index| format!("form-data; name=x{index}")).collect();
-    let mut parts: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "v")).collect();
+    let mut parts: Vec<(&str, &[u8])> =
+        names.iter().map(|name| (name.as_str(), b"v".as_slice())).collect();
     parts.push(file);
     rejected(
         form(&parts, "--b--"),

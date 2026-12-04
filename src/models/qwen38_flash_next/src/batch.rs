@@ -697,6 +697,11 @@ impl Executor {
         if items.is_empty() || items.len() > BATCH_SESSIONS {
             return Err("decode batch must contain 1..8 sessions".into());
         }
+        // These passes read the recurrent state as it is: each session's
+        // chain is applied first (`MaterializeGdn`), and they store theirs.
+        for item in items.iter_mut() {
+            self.materialize_gdn(item.session)?;
+        }
         // Snapshots borrowing rows the batch writes copy them out first.
         for item in items.iter() {
             let mtp_position = item.session.mtp.as_ref().map_or(0, |m| m.position);
@@ -798,6 +803,8 @@ impl Executor {
                 s.mutation_epoch += 1;
                 s.spec_base = s.position;
                 s.spec_tokens = if item.speculative { item.tokens.len() as u32 } else { 0 };
+                // Its verification, if any, rolls back from the rollback rows.
+                s.chain.stored();
                 let at = offsets[i] as usize;
                 for (slot, &t) in host[at..].iter_mut().zip(item.tokens) {
                     *slot = t as u32;
@@ -1090,7 +1097,10 @@ impl Executor {
                 pass.hc_mix(head, 0, true, false, 1, false, false)?;
                 match (draft, items[0].session.mtp.as_ref().and_then(|m| m.draft.as_ref())) {
                     (Some(draft), Some(table)) if subset_rows == 1 => {
-                        pass.draft_logits(draft, table, 0)?;
+                        // `MtpHead`'s greedy sketch route (Gufo #1459).
+                        let output = &items[0].output;
+                        let sketch = output.token.is_some() && output.candidates.is_none();
+                        pass.draft_logits(draft, table, 0, sketch)?;
                     }
                     _ => pass.ctx.dense(
                         &model.output,
@@ -1445,6 +1455,8 @@ impl Core {
                             item.speculative,
                             true,
                             false,
+                            None,
+                            None,
                         )?;
                     }
                 }
@@ -1487,7 +1499,7 @@ impl Core {
                         };
                         self.use_scratch();
                         let mut pass = self.pass(stream, r);
-                        pass.attention(a, cache, &attention_control, n, false, true, false)?;
+                        pass.attention(a, cache, &attention_control, n, false, true, false, None)?;
                     }
                 }
             }
@@ -2004,7 +2016,7 @@ impl Core {
             };
             self.use_scratch();
             let mut pass = self.pass(stream, r);
-            pass.attention(a, &mut mtp.attention, &attention_control, n, false, true, false)?;
+            pass.attention(a, &mut mtp.attention, &attention_control, n, false, true, false, None)?;
         }
         // Attention kept every catch-up row; only each final residual feeds
         // the next proposal, so those rows move to the front before the

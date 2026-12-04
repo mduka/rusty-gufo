@@ -184,6 +184,7 @@ impl<R: TextModelRunner> Worker<R> {
             return;
         };
         self.shared.state_preemptions.fetch_add(1, Ordering::Relaxed);
+        metrics::metrics().request_preemptions.add(1);
         self.log_state_wait(&work, "state_preempted");
         self.complete_failure(
             &mut work,

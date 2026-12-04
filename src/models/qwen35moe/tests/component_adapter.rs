@@ -179,7 +179,7 @@ impl<D: ServeDraft> Cache<D> {
         borrow: bool,
     ) -> Arc<Checkpoint> {
         let adapter = self.adapter();
-        let _scope = borrow.then(|| adapter.begin_capture(lease.slot().unwrap()).unwrap());
+        let _scope = borrow.then(|| adapter.begin_capture(lease.capture_slot().unwrap()).unwrap());
         let positions = adapter.positions(lease.slot().unwrap());
         let request = CheckpointRequest {
             tokens,

@@ -198,6 +198,9 @@ impl<R: TextModelRunner> Worker<R> {
         } else if available >= wait.pending_tokens {
             "available"
         } else if waited >= wait.limit {
+            // Its write is not worth waiting for longer: admission does not
+            // wait for it again.
+            work.publication_exhausted = wait.checkpoint_id;
             if wait.limit >= PublicationWaitEstimate::MAXIMUM_WAIT { "cap" } else { "cost_bound" }
         } else {
             return;
@@ -218,15 +221,26 @@ impl<R: TextModelRunner> Worker<R> {
         work.publication = None;
     }
 
-    /// How long a restore may stop running decoders and captures before it
-    /// copies beside them; `Duration::MAX` when it never does: nothing runs,
-    /// or restores copy where decode work holds them up.
-    pub(super) fn restore_beside_after(&self, decoders: usize) -> Duration {
-        if decoders == 0 || !self.pool.restores_beside_decode() {
+    /// How long work beside running decoders and captures may stop them
+    /// before it runs beside them; `Duration::MAX` when nothing runs. The
+    /// pool runs a restore's copies beside them only with a copy engine
+    /// ([`Self::restore_beside_after`]), but its wait for a disk write
+    /// always (Gufo #1480).
+    pub(super) fn beside_after(&self, decoders: usize) -> Duration {
+        if decoders == 0 {
             return Duration::MAX;
         }
         self.restore_beside_decoders_after
             .max(self.decode_round_estimate(decoders).mul_f64(self.restore_beside_rounds))
+    }
+
+    /// [`Self::beside_after`] for a restore's copies; `Duration::MAX` also
+    /// when restores copy where decode work holds them up.
+    pub(super) fn restore_beside_after(&self, decoders: usize) -> Duration {
+        if !self.pool.restores_beside_decode() {
+            return Duration::MAX;
+        }
+        self.beside_after(decoders)
     }
 
     /// Parks a request, once, while others run and its checkpoint is only
@@ -365,7 +379,8 @@ impl<R: TextModelRunner> Worker<R> {
             // prompts' prefill and admission: when any wait or prefill, or
             // the restore would stop running work, read its files first so
             // they proceed meanwhile.
-            let beside_after = self.restore_beside_after(decoding.len() + capturing.len());
+            let beside_after = self.beside_after(decoding.len() + capturing.len());
+            let restore_beside_after = self.restore_beside_after(decoding.len() + capturing.len());
             let alone = prefilling.is_empty() && waiting.is_empty() && self.queued_count() == 0;
             if self.wait_for_shared_prefix(&mut work, prefilling, capturing, waiting.len())
                 || self.wait_for_publication(&mut work)
@@ -373,7 +388,7 @@ impl<R: TextModelRunner> Worker<R> {
                     &mut work,
                     busy(prefilling, decoding, capturing),
                     alone,
-                    beside_after,
+                    restore_beside_after,
                 )
             {
                 waiting.push_back(work);
@@ -443,15 +458,25 @@ impl<R: TextModelRunner> Worker<R> {
         });
         let pool = self.pool.clone();
         let this = &mut *self;
-        // A restore's copies use restore streams only, so running decoders
-        // keep stepping while they run.
+        // A restore's copies use restore streams only, and a wait for a disk
+        // write uses none, so running decoders keep stepping while they run.
+        // That wait does not poll its cancellation: between the rounds,
+        // wake it once this request is cancelled.
+        let wake_pool = pool.clone();
+        let wake_check = check.clone();
         let mut beside_decoders = (beside_after != Duration::MAX).then_some(
             move |estimate: Duration,
                   copies: &mut (dyn FnMut() -> gufo_cache::Result<()> + Send)| {
                 if estimate < beside_after {
                     copies()
                 } else {
-                    this.run_beside_decoders(copies, decoding, capturing)
+                    let mut woken = false;
+                    this.run_beside_decoders(copies, decoding, capturing, &mut || {
+                        if !woken && wake_check() {
+                            woken = true;
+                            wake_pool.wake_write_waits();
+                        }
+                    })
                 }
             },
         );
@@ -467,6 +492,12 @@ impl<R: TextModelRunner> Worker<R> {
                 stop_at_eos: work.stop_at_eos,
                 // What the session does not claim returns to the budget.
                 state: work.state_ticket.take(),
+                // A publication wait that ran out already decided how long
+                // its write is worth: admission does not wait for it again.
+                // One released for a small remaining gain (`available`) or
+                // without an estimate leaves the decision to the cache's own
+                // cost bound.
+                waited_checkpoint: work.publication_exhausted,
             },
             beside_decoders.as_mut().map(|run| run as crate::pool::RestoreRunner<'_>),
         )?;
@@ -484,12 +515,19 @@ impl<R: TextModelRunner> Worker<R> {
         result.cache_common_prefix_tokens = lookup.common_prefix_tokens;
         result.cache_checkpoint_tokens = lookup.checkpoint_tokens;
         result.cached_prompt_tokens = request.cached_prompt_tokens();
+        let m = metrics::metrics();
+        m.logical_prompt_tokens.add(result.prompt_tokens as u64);
+        if work.cache_prompt {
+            m.prefix_cache_queries.add(result.prompt_tokens as u64);
+            m.prefix_cache_hits.add(result.cached_prompt_tokens.min(result.prompt_tokens) as u64);
+        }
         work.shared.live_cached_prompt_tokens.store(result.cached_prompt_tokens, Ordering::Relaxed);
         result.cache_restore_bytes = request.cache_restore_bytes();
         result.cache_restore_ms = request.cache_restore_ms();
         result.cache_disk_hit = request.cache_disk_hit();
         result.incremental_prefill_supported = self.incremental_prefill_supported;
         result.queue_ms = elapsed_ms(work.request_start);
+        m.queue_seconds.observe(result.queue_ms / 1e3);
         result.resident_requests_at_admission = resident + 1;
         let prefill_complete = request.prefill_complete();
         work.runner_request = Some(request);

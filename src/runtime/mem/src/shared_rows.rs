@@ -72,8 +72,8 @@ pub trait SharedRows: Send + Sync {
     fn release_free(&self, bytes: usize) -> usize;
 
     /// Lets the device reach memory mapped where other memory was unmapped
-    /// (the page pool's settle of remaps). Two atomic reads when nothing
-    /// waits.
+    /// ([`crate::PagePool::settle_barrier`]); false when it could not. Two
+    /// atomic reads when nothing waits.
     fn settle_remaps(&self) -> bool;
 }
 

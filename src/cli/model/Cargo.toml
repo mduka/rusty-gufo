@@ -1,7 +1,7 @@
 [package]
 name = "gufo-model"
 version = "0.1.0"
-description = "`gufo model`: the catalog of model weights, their store and resumable Hugging Face downloads (Gufo 0.36.0's src/cli/model)"
+description = "`gufo model`'s host: the built-in catalog, console, store lock, SHA-256, model sources and resumable Hugging Face downloads (Gufo 0.39.0's src/cli/model and src/cli/extension/host.cpp) for gufo-extension-manager"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,19 +9,25 @@ publish.workspace = true
 include = ["Cargo.toml", "src/**/*.rs", "tests/*.rs"]
 
 [dependencies]
-# Manifests, locks, installed.json, download state and Hub listings parse as
-# Gufo's `json::parse` does.
+# The commands: Gufo 0.39.0's `gufo model` in Rust.
+gufo-extension-manager.workspace = true
+# Download state parses as Gufo's `json::parse` does.
 gufo-core.workspace = true
-gufo-sha1.workspace = true
-# Reflinks (FICLONE) and the free space of the store (statvfs).
+# The built-in catalog and resolved models handed to the commands.
+gufo-json.workspace = true
+# Reflinks (FICLONE).
 rustix.workspace = true
-# The JSON gufo model writes: installed.json, download state, `--json`.
+# Download state.
 serde_json = { workspace = true, features = ["preserve_order"] }
-# Git object IDs of files a model source pins from the Hub.
+# SHA-256 of downloads and of the commands' hashes.
 sha2.workspace = true
-ureq.workspace = true
+gufo-http-client.workspace = true
 
 [dev-dependencies]
+# Git object IDs of the fake Hub's files.
+gufo-sha1.workspace = true
+# The HTTPS fixtures of the download golden test, at gufo-http-client's pin.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile.workspace = true
 
 [lints]

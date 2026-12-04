@@ -95,8 +95,8 @@ available download revision metadata. Response bodies, generated WAVs, evaluator
 transcripts and server logs stay beside it. Embedding subreports retain individual
 requests. Exceptions leave a failed report and return a nonzero exit code.
 Timings are observations; this runner does not perform matched baseline timing
-qualification. WebSocket streaming, long recordings, broad language/voice quality
-and speaker-similarity scoring remain separate coverage.
+qualification. Long recordings, broad language/voice quality and
+speaker-similarity scoring remain separate coverage.
 
 Speed comparisons use a pinned main revision and candidate, matching the
 runner, toolchain, weights, settings and request histories. `service_phases.py`
@@ -104,10 +104,14 @@ uses server-emitted request timings and work counters: ASR `Server-Timing`
 phases, TTS synthesis time and codec/audio work, image prompt encoding, denoising
 and VAE decoding with the size and step count (a first image, which loads the
 weights, and a warm replay), and embedding request duration and token/input
-counts. Client latency and first-output observations remain
+counts. ASR and TTS arms also time each event of one WebSocket session: each
+transcript delta and the completion from the commit, and each sentence's start,
+binary audio frames and done from the `input.text` send (`websocket.jsonl` keeps
+the events). Other client latency and first-output observations remain
 separate. Each request and phase retains every paired repeat at the existing
 5% and 10 ms thresholds, with the first revision alternating per repeat;
-mismatched work stays inconclusive.
+mismatched work stays inconclusive. A phase slower in every repeat gets more
+balanced pairs, as in `phases.py`.
 
 ```sh
 python3 tests/functional/service_phases.py tts --variant base \
@@ -308,7 +312,11 @@ python3 tests/functional/cluster.py --plan /tmp/functional-plan.json \
 `phases.py` alternates base and candidate servers (two arms each, after GPU
 cool-down, the first revision alternating per repeat so an order effect reads as
 noise) through startup and a cold, long and follow-up MTP request; a phase is
-slower or faster only when every repeat moves by more than 5% and 10 ms. These
+slower or faster only when every repeat moves by more than 5% and 10 ms. A phase
+slower in every repeat gets two more balanced pairs (one base-first, one
+candidate-first), up to `--max-repeats` (six), until it clears or holds in all
+of them, so one stalled candidate arm reads as inconclusive instead of slower;
+`--timing-checks` limits the confirmation to the listed phase patterns. These
 are observations, not qualified timing regressions.
 
 Install the client from the pinned `requirements.txt`, because newer
@@ -542,6 +550,11 @@ writes, so the budget must hold what the suite publishes before the restart: abo
 checkpoints on Qwen27, which takes `--cache-disk-bytes` 24 GiB.
 Staging bounds queued captures, writes and each read; it allocates nothing
 upfront, and a checkpoint is staged whole.
+A model that can't switch thinking off (Gufo's Inkling 2 Mini: its lowest
+effort still thinks) runs with `--thinking-off-reasons`. Suites then bound a
+thinking-off request's thought with a reasoning budget, give replies that must
+finish room for it, accept a thought where they asserted none, and replay it
+where they check reuse of the generated frontier (`thinking.py`).
 For timing controls on revisions predating progress, use `--allow-missing-progress`
 with `--record-baseline`. Candidate qualification always requires progress events.
 Model runs stay outside hosted CI; CI checks the runner and measurement logic.

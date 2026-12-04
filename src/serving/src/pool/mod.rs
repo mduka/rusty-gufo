@@ -169,6 +169,11 @@ pub struct AcquireOptions<C> {
     /// the ticket's tokens from its reservation, and what it does not claim
     /// returns to the budget with the ticket.
     pub state: Option<StateTicket>,
+    /// A disk write admission does not wait for
+    /// ([`PendingPublication::checkpoint_id`](crate::publication_wait::PendingPublication)):
+    /// set it only when the caller already waited for that write as long as
+    /// it is worth, else 0 (Gufo #1480).
+    pub waited_checkpoint: u64,
 }
 
 impl<C> Default for AcquireOptions<C> {
@@ -182,6 +187,7 @@ impl<C> Default for AcquireOptions<C> {
             stop_at_eos: true,
             persist: true,
             state: None,
+            waited_checkpoint: 0,
         }
     }
 }

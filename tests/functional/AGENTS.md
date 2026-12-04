@@ -10,7 +10,8 @@ change they cover. [README.md](README.md) describes each suite.
   end: cache restores and checkpoints, scheduling and batching, speculative
   decoding, model output under grammars or sampling, model-specific framing.
 - Parsing, serialization, HTTP shapes and validation belong in the Rust tests
-  of `src/serving/tests/` with deterministic fixtures.
+  of their component (`src/serving/tests/`, `src/protocol/<crate>/`) with
+  deterministic fixtures.
 - Prefer a case in an existing suite with the same setup over a new suite.
 - Name the regression a case guards (issue or PR number) in its comment or
   docstring. A case that guards nothing is a candidate for removal.

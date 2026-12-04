@@ -2,12 +2,15 @@
 //! directory ownership, startup discovery and the metadata index.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gufo_cache::disk::{
     DISK_FORMAT_VERSION, DISK_WINDOW_FORMAT_VERSION, DiskComponent, DiskDescription, DiskFileId,
-    DiskManifest, DiskPayload, DiskRetireResult, DiskStore, DiskWriteBuffer, DiskWriteSource,
-    IoFaults, MAX_MANIFEST_BYTES, decode_manifest, disk_checksum, disk_file_name, encode_manifest,
+    DiskManifest, DiskPayload, DiskPublicationStats, DiskPublicationStep, DiskRetireResult,
+    DiskStagingAccess, DiskStore, DiskTokenStorage, DiskWriteBuffer, DiskWriteSource, DurableEntry,
+    IoFaults, MAX_MANIFEST_BYTES, decode_manifest, disk_checksum, disk_file_hash, disk_file_key,
+    disk_file_name, encode_manifest,
 };
 use gufo_cache::{
     CheckpointId, ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Error,
@@ -432,6 +435,7 @@ fn manifest_charged_once() {
     }
     // The description keeps the retired manifest, and its charge, alive.
     assert_eq!(description.manifest().tokens, m.tokens);
+    assert_eq!(description.token_count(), m.tokens.len() as u64);
     assert!(metadata() >= manifest_storage(&m) + description_bytes);
     drop(description);
     // The last holder releases the shared charge.
@@ -1207,6 +1211,47 @@ fn verified_dependencies() {
     assert_eq!(retire(&store), settled);
 }
 
+/// A descendant inherits its ancestor's chunk id, so one payload file has
+/// two owners. Retiring either owner must keep the file, and retiring the
+/// last must remove it (Gufo #1472).
+#[test]
+fn retire_keeps_inherited_payload() {
+    let ledger = ledger();
+    let (_dir, path) = temp();
+    let store = open(&ledger, &path, 1 << 30);
+    let chunk = vec![42u8; 8];
+    let publish = |checkpoint: u32, write_chunk: bool| {
+        let mut m = manifest();
+        m.checkpoint = CheckpointId(u64::from(checkpoint));
+        m.tokens.resize(2, 0);
+        m.components[0].chunks[0] = payload(id(20), chunk.len() as u64, disk_checksum(&chunk, 0));
+        m.components[0].tail = None;
+        m.components[0].position.valid_rows = 2;
+        m.components[1].position.valid_rows = 2;
+        let mut state = [0u8; 16];
+        state[0] = checkpoint as u8;
+        m.components[1].private_state =
+            Some(payload(id(checkpoint + 100), 16, disk_checksum(&state, 0)));
+        let buffers = [
+            DiskWriteBuffer { private_file: false, file: id(20), bytes: &chunk },
+            DiskWriteBuffer { private_file: true, file: id(checkpoint + 100), bytes: &state },
+        ];
+        let skip = usize::from(!write_chunk);
+        store.publish(id(checkpoint), &m, &buffers[skip..]).expect("publish");
+    };
+    let chunk_path = path.join("v2/chunks").join(disk_file_name(id(20)));
+    let private_path =
+        |checkpoint: u32| path.join("v2/private").join(disk_file_name(id(checkpoint + 100)));
+    publish(7, true);
+    publish(8, false);
+    assert_eq!(store.try_retire(CheckpointId(7), 0).expect("retire"), DiskRetireResult::Retired);
+    assert!(chunk_path.exists() && private_path(8).exists());
+    assert!(!private_path(7).exists());
+    assert_eq!(store.try_retire(CheckpointId(8), 0).expect("retire"), DiskRetireResult::Retired);
+    assert!(!chunk_path.exists() && !private_path(8).exists());
+    assert_eq!(store.stats().managed_bytes, 0);
+}
+
 /// A window manifest lists the chunks from its window's first row, uses the
 /// window format version and size, and shares chunk files with other
 /// manifests at different list positions. Window 3 rows, chunks of 2.
@@ -1354,6 +1399,231 @@ fn validation_independent_of_stored_references() {
     assert_eq!(full.snapshot().total_bytes, 0);
 }
 
+/// The private state of [`token_manifest`] checkpoints.
+const TOKEN_STATE: [u8; 16] = [5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// A checkpoint of `count` tokens whose only payload is its own private
+/// state.
+fn token_manifest(checkpoint: u64, count: usize) -> DiskManifest {
+    DiskManifest {
+        checkpoint: CheckpointId(checkpoint),
+        lineage: LineageId(3),
+        compatibility: [0x42; 32],
+        tokens: (0..count as Token).map(|i| checkpoint as Token * 1000 + i).collect(),
+        components: vec![component(
+            ComponentDescriptor::private(2, 5, TOKEN_STATE.len()),
+            count as Rows,
+            vec![],
+            None,
+            Some(payload(
+                id(100 + checkpoint as u32),
+                TOKEN_STATE.len() as u64,
+                disk_checksum(&TOKEN_STATE, 0),
+            )),
+        )],
+        ..DiskManifest::default()
+    }
+}
+
+/// Publishes through host buffers, or streamed with a checksum the store
+/// computes and re-encodes into the final manifest.
+fn publish_tokens(store: &DiskStore, m: &DiskManifest, stream: bool) {
+    let file = m.components[0].private_state.expect("private state").file;
+    let name = id(m.checkpoint.0 as u32);
+    if !stream {
+        let buffers = [DiskWriteBuffer { private_file: true, file, bytes: &TOKEN_STATE }];
+        store.publish(name, m, &buffers).expect("publish");
+        return;
+    }
+    let mut streamed = m.clone();
+    if let Some(state) = streamed.components[0].private_state.as_mut() {
+        state.checksum = 0;
+    }
+    let mut sources = [DiskWriteSource {
+        private_file: true,
+        file,
+        bytes: TOKEN_STATE.len() as u64,
+        read: Box::new(|offset, destination: &mut [u8]| {
+            let offset = offset as usize;
+            destination.copy_from_slice(&TOKEN_STATE[offset..offset + destination.len()]);
+            Ok(())
+        }),
+        alignment: 1,
+    }];
+    let mut staging = [0u8; 4096];
+    store
+        .publish_stream(name, &streamed, &mut sources, &mut staging, None, None, &StopToken::none())
+        .expect("publish");
+}
+
+fn manifest_file(root: &Path, checkpoint: u32) -> Vec<u8> {
+    std::fs::read(root.join("v2/manifests").join(disk_file_name(id(checkpoint))))
+        .unwrap_or_default()
+}
+
+fn open_separate(ledger: &ResourceLedger, path: &Path) -> DiskStore {
+    DiskStore::open_with_token_storage(ledger, path, u64::MAX, DiskTokenStorage::Separate, None)
+        .expect("open store")
+}
+
+/// Separate token storage changes what RAM holds, never what is written:
+/// both modes write byte-identical manifests, buffered or streamed, and each
+/// reads the other's directory (Gufo #1476).
+#[test]
+fn separate_token_storage_round_trip() {
+    let ledger = ledger();
+    let m = token_manifest(7, 300);
+    let seven = CheckpointId(7);
+    for stream in [false, true] {
+        let (_manifest_dir, manifest_path) = temp();
+        let (_separate_dir, separate_path) = temp();
+        {
+            let manifest_store = open(&ledger, &manifest_path, u64::MAX);
+            let separate = open_separate(&ledger, &separate_path);
+            publish_tokens(&manifest_store, &m, stream);
+            publish_tokens(&separate, &m, stream);
+            assert_eq!(separate.token_storage(), DiskTokenStorage::Separate);
+            let entry = separate.entries().remove(0);
+            assert!(entry.manifest().tokens.is_empty() && entry.token_count() == 300);
+            assert_eq!(&separate.tokens(seven, 0)[..], &m.tokens[..]);
+            let description = separate.describe(seven).expect("describe").expect("description");
+            assert_eq!(&description.tokens()[..], &m.tokens[..]);
+            let snapshot = separate.open_snapshot(seven).expect("open").expect("snapshot");
+            assert!(snapshot.manifest().tokens.is_empty() && snapshot.token_count() == 300);
+        }
+        let bytes = manifest_file(&manifest_path, 7);
+        assert!(!bytes.is_empty() && bytes == manifest_file(&separate_path, 7));
+        assert_eq!(decode_manifest(&bytes).expect("decode").tokens, m.tokens);
+        // Each directory reopens in the other mode.
+        {
+            let separate = open_separate(&ledger, &manifest_path);
+            assert!(separate.entries()[0].manifest().tokens.is_empty());
+            assert_eq!(separate.entries()[0].token_count(), 300);
+            assert_eq!(&separate.tokens(seven, 0)[..], &m.tokens[..]);
+            let manifest_store = open(&ledger, &separate_path, u64::MAX);
+            assert_eq!(manifest_store.entries()[0].manifest().tokens, m.tokens);
+            assert_eq!(manifest_store.entries()[0].token_count(), 300);
+            assert_eq!(&manifest_store.tokens(seven, 0)[..], &m.tokens[..]);
+        }
+        // Recovery hands the tokens off and holds none of them.
+        let mut handed = Vec::new();
+        let mut epoch = 0;
+        let recovered = DiskStore::open_with_token_storage(
+            &ledger,
+            &separate_path,
+            u64::MAX,
+            DiskTokenStorage::Separate,
+            Some(&mut |entry: &DurableEntry, tokens: &[Token]| {
+                handed = tokens.to_vec();
+                epoch = entry.epoch();
+                Ok(())
+            }),
+        )
+        .expect("open store");
+        assert!(handed == m.tokens && epoch == recovered.entries()[0].epoch());
+        assert!(recovered.tokens(seven, 0).is_empty());
+        assert_eq!(recovered.entries()[0].token_count(), 300);
+        assert_eq!(
+            recovered.owned_manifest_bytes().expect("owned"),
+            manifest_storage(&m) - m.tokens.len() * std::mem::size_of::<Token>()
+        );
+    }
+    let (_dir, path) = temp();
+    let refused = DiskStore::open_with_token_storage(
+        &ledger,
+        &path,
+        u64::MAX,
+        DiskTokenStorage::Manifest,
+        Some(&mut |_: &DurableEntry, _: &[Token]| Ok(())),
+    );
+    assert!(matches!(refused, Err(Error::InvalidArgument(_))), "{refused:?}");
+    assert_eq!(ledger.snapshot().total_bytes, 0);
+}
+
+/// Released tokens leave empty handles and keep their count; release is
+/// idempotent, exact in its charge, and a no-op for a `Manifest` store.
+#[test]
+fn released_tokens_are_empty_not_dangling() {
+    let ledger = ledger();
+    let (_dir, path) = temp();
+    let m = token_manifest(7, 1000);
+    let (seven, eight) = (CheckpointId(7), CheckpointId(8));
+    let metadata = || ledger.snapshot().bytes[ResourceCategory::Metadata.index()];
+    let token_bytes = 1000 * std::mem::size_of::<Token>();
+    {
+        let store = open_separate(&ledger, &path);
+        publish_tokens(&store, &m, false);
+        publish_tokens(&store, &token_manifest(8, 10), false);
+        let description = store.describe(seven).expect("describe").expect("description");
+        assert_eq!(
+            store.owned_manifest_bytes().expect("owned"),
+            manifest_storage(&m) + manifest_storage(&token_manifest(8, 10))
+        );
+        let before = metadata();
+        store.release_tokens(seven);
+        assert_eq!(metadata(), before - token_bytes);
+        assert!(store.tokens(seven, 0).is_empty() && description.tokens().is_empty());
+        assert!(description.token_count() == 1000 && store.entries()[0].token_count() == 1000);
+        assert_eq!(
+            store.open_snapshot(seven).expect("open").expect("snapshot").token_count(),
+            1000
+        );
+        store.release_tokens(seven);
+        assert_eq!(metadata(), before - token_bytes);
+        assert_eq!(
+            store.owned_manifest_bytes().expect("owned"),
+            manifest_storage(&m) - token_bytes + manifest_storage(&token_manifest(8, 10))
+        );
+        // The other entry keeps its tokens; retirement drops them.
+        assert_eq!(store.tokens(eight, 0).len(), 10);
+        assert!(store.retire(eight).expect("retire") && store.tokens(eight, 0).is_empty());
+        let retired = metadata();
+        store.release_all_tokens();
+        assert_eq!(metadata(), retired);
+    }
+    let store = open(&ledger, &path, u64::MAX);
+    let before = metadata();
+    store.release_tokens(seven);
+    store.release_all_tokens();
+    assert!(metadata() == before && store.tokens(seven, 0)[..] == m.tokens[..]);
+    assert_eq!(store.entries()[0].manifest().tokens, m.tokens);
+    drop(store);
+    assert_eq!(ledger.snapshot().total_bytes, 0);
+}
+
+/// A publication is in flight until durable: releasing every entry's
+/// tokens meanwhile must not empty the manifest it still has to encode.
+#[test]
+fn in_flight_publication_keeps_its_tokens() {
+    let ledger = ledger();
+    let m = token_manifest(7, 200);
+    let (_reference_dir, reference_path) = temp();
+    let (_dir, path) = temp();
+    {
+        let reference = open(&ledger, &reference_path, u64::MAX);
+        publish_tokens(&reference, &m, true);
+    }
+    let store = Arc::new(open_separate(&ledger, &path));
+    let released = Arc::new(AtomicBool::new(false));
+    {
+        let (weak, released) = (Arc::downgrade(&store), released.clone());
+        store.set_crash_hook(Box::new(move |step| {
+            if step == DiskPublicationStep::DependenciesSynced
+                && let Some(store) = weak.upgrade()
+            {
+                store.release_all_tokens();
+                store.release_tokens(CheckpointId(7));
+                released.store(true, Ordering::SeqCst);
+            }
+        }));
+    }
+    publish_tokens(&store, &m, true);
+    store.set_crash_hook(Box::new(|_| {}));
+    assert!(released.load(Ordering::SeqCst));
+    assert_eq!(manifest_file(&path, 7), manifest_file(&reference_path, 7));
+    assert_eq!(&store.tokens(CheckpointId(7), 0)[..], &m.tokens[..]);
+}
+
 #[test]
 fn ledger_drains() {
     // Every handle a store hands out returns its charges.
@@ -1376,4 +1646,130 @@ fn ledger_drains() {
         drop(open(&ledger, &path, u64::MAX));
     }
     assert_eq!(ledger.snapshot().total_bytes, 0);
+}
+
+#[test]
+fn double_buffered_stream_write_and_empty_source_inheritance() {
+    let ledger = ledger();
+    let (_dir, path) = temp();
+    let store = open(&ledger, &path, 4 << 20);
+    // Three 64 KiB lanes and a short last piece.
+    const CHUNK_BYTES: usize = (192 << 10) + 64;
+    let payload: Vec<u8> = (0..CHUNK_BYTES).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let expected_crc = disk_checksum(&payload, 0);
+    let mut parent = DiskManifest {
+        checkpoint: CheckpointId(10),
+        lineage: LineageId(1),
+        tokens: vec![1, 2, 3, 4],
+        components: vec![component(
+            ComponentDescriptor::append(1, 4, CHUNK_BYTES / 4, 4),
+            4,
+            vec![DiskPayload { file: id(100), bytes: CHUNK_BYTES as u64, checksum: 0 }],
+            None,
+            None,
+        )],
+        ..DiskManifest::default()
+    };
+    parent.compatibility[0] = 1;
+    let mut staging = vec![0u8; 128 << 10];
+    let mut sources = [DiskWriteSource {
+        private_file: false,
+        file: id(100),
+        bytes: CHUNK_BYTES as u64,
+        read: Box::new(|offset, destination: &mut [u8]| {
+            let offset = offset as usize;
+            destination.copy_from_slice(&payload[offset..offset + destination.len()]);
+            Ok(())
+        }),
+        alignment: 16,
+    }];
+    // The lease is held across both lanes and released only after the helper
+    // has written them, as often as it is taken.
+    let acquired = AtomicUsize::new(0);
+    let released = AtomicUsize::new(0);
+    let held = AtomicBool::new(false);
+    let temporary = path.join("v2/tmp").join(disk_file_name(id(100)));
+    let acquire = || {
+        assert!(!held.swap(true, Ordering::SeqCst));
+        acquired.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let release = || {
+        assert!(held.swap(false, Ordering::SeqCst));
+        let released = released.fetch_add(1, Ordering::SeqCst) + 1;
+        // Both lanes are on file by then.
+        let size = std::fs::metadata(&temporary).expect("temporary payload").len();
+        assert_eq!(size, if released == 1 { 128 << 10 } else { CHUNK_BYTES as u64 });
+    };
+    let access = DiskStagingAccess { acquire: &acquire, release: &release };
+    let mut stats = DiskPublicationStats::default();
+    store
+        .publish_stream(
+            id(10),
+            &parent,
+            &mut sources,
+            &mut staging,
+            Some(&mut stats),
+            Some(&access),
+            &StopToken::none(),
+        )
+        .expect("publish");
+    assert!(!held.load(Ordering::SeqCst));
+    assert_eq!(acquired.load(Ordering::SeqCst), 2);
+    assert_eq!(released.load(Ordering::SeqCst), 2);
+    let parent_description =
+        store.describe(CheckpointId(10)).expect("describe").expect("description");
+    assert_eq!(parent_description.manifest().components[0].chunks[0].checksum, expected_crc);
+    let written = std::fs::read(path.join("v2/chunks").join(disk_file_name(id(100))))
+        .expect("published chunk");
+    assert_eq!(written, payload);
+    // A streamed continuation that inherits all chunks with checksum 0 and
+    // adds no new sources must still resolve inherited checksums and publish
+    // cleanly.
+    let mut child = parent.clone();
+    child.checkpoint = CheckpointId(11);
+    store
+        .publish_stream(id(11), &child, &mut [], &mut staging, None, None, &StopToken::none())
+        .expect("publish");
+    let child_description =
+        store.describe(CheckpointId(11)).expect("describe").expect("description");
+    assert_eq!(child_description.manifest().components[0].chunks[0].checksum, expected_crc);
+    drop(parent_description);
+    drop(child_description);
+    drop(store);
+    assert_eq!(ledger.snapshot().total_bytes, 0);
+}
+
+/// File id keys order ids exactly as their sixteen bytes do, and the id
+/// hash tells sequential counters apart (Gufo #1551's `DiskFileIdKey` and
+/// `DiskFileHash` contracts; Gufo has no test of its own).
+#[test]
+fn file_id_keys_order_as_bytes() {
+    let mut ids: Vec<DiskFileId> = vec![[0; 16], [255; 16]];
+    for at in [0usize, 7, 8, 15] {
+        for value in [1u8, 127, 128, 255] {
+            let mut id = [0u8; 16];
+            id[at] = value;
+            ids.push(id);
+            let mut high = [255u8; 16];
+            high[at] = value - 1;
+            ids.push(high);
+        }
+    }
+    for a in &ids {
+        for b in &ids {
+            assert_eq!(disk_file_key(a).cmp(&disk_file_key(b)), a.cmp(b), "{a:?} {b:?}");
+        }
+    }
+    let hashes: std::collections::BTreeSet<u64> = (1..=4096u32)
+        .flat_map(|n| {
+            [id(n), {
+                let mut high = DiskFileId::default();
+                high[8..12].copy_from_slice(&n.to_be_bytes());
+                high
+            }]
+        })
+        .map(|id| disk_file_hash(&id))
+        .collect();
+    assert_eq!(hashes.len(), 2 * 4096);
 }

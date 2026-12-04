@@ -19,7 +19,7 @@ use gufo_core::text::{
     ErrorKind, InitialOutputState, NoPromptContext, OutputGrammar, ReasoningMarkup,
     ReasoningOptions, ReasoningTags, Result, Sampler, TextDecodeSelection, TextExecutionPlan,
     TextModelRunner, TextPrefillStep, TextRunnerDescriptor, TextRunnerResourceClaim,
-    TextRunnerState, TextSchedulingProfile, Token, ToolChoice,
+    TextRunnerState, TextSchedulingProfile, Token, ToolCall, ToolChoice,
 };
 use gufo_serve::backend::{self, FinishReason, TextGenerationBackend, TokenPiece};
 use gufo_serve::pool::TextRunnerPool;
@@ -58,6 +58,11 @@ struct EchoRunner {
     budget: Mutex<Option<Arc<ReasoningBudget>>>,
     /// The grammar of the last sampler created.
     constraint: Mutex<Option<Arc<TokenConstraint>>>,
+    /// The parser's reasoning markup, instead of `<think>` and `</think>`.
+    markup: Option<ReasoningMarkup>,
+    /// The reasoning markers the model writes, when they differ from the
+    /// parser's ([`TextModelRunner::reasoning_grammar_markers`]).
+    grammar_markers: Option<ReasoningMarkup>,
 }
 
 impl Default for EchoRunner {
@@ -71,6 +76,8 @@ impl Default for EchoRunner {
             normalize: false,
             budget: Mutex::new(None),
             constraint: Mutex::new(None),
+            markup: None,
+            grammar_markers: None,
         }
     }
 }
@@ -164,7 +171,12 @@ impl TextModelRunner for EchoRunner {
     }
 
     fn reasoning_markup(&self) -> ReasoningMarkup {
-        ReasoningMarkup { model_opens: self.opens, ..ReasoningMarkup::default() }
+        self.markup
+            .unwrap_or(ReasoningMarkup { model_opens: self.opens, ..ReasoningMarkup::default() })
+    }
+
+    fn reasoning_grammar_markers(&self, _: &ChatRequest) -> Option<ReasoningMarkup> {
+        self.grammar_markers
     }
 
     fn initial_output_state(&self, _: &ChatRequest) -> InitialOutputState {
@@ -636,24 +648,8 @@ fn accepts(grammar: &JsonConstraint, text: &str) -> bool {
 /// #1303, upstream's `RawRunner`).
 #[test]
 fn a_grammar_syntax_spells_the_calls() {
-    let runner = Arc::new(EchoRunner {
-        grammar_syntax: Some(ToolSyntax {
-            open: "<<invoke:".into(),
-            name_suffix: ">>".into(),
-            close: "<</invoke>>".into(),
-            name_delimiters: ">".into(),
-            values: ValueSyntax {
-                string_open: "«".into(),
-                string_close: "»".into(),
-                bare_keys: true,
-                whitespace: false,
-                sorted_keys: true,
-                keyword_root: false,
-            },
-            ..ToolSyntax::default()
-        }),
-        ..EchoRunner::default()
-    });
+    let runner =
+        Arc::new(EchoRunner { grammar_syntax: Some(raw_syntax()), ..EchoRunner::default() });
     let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
     let backend: Arc<dyn TextGenerationBackend> =
         Arc::new(ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend"));
@@ -677,6 +673,122 @@ fn a_grammar_syntax_spells_the_calls() {
         grammar,
         r#"<tool_call>{"name":"record","arguments":{"text":"hi"}}</tool_call>"#
     ));
+}
+
+/// The call syntax of upstream's `RawRunner`.
+fn raw_syntax() -> ToolSyntax {
+    ToolSyntax {
+        open: "<<invoke:".into(),
+        name_suffix: ">>".into(),
+        close: "<</invoke>>".into(),
+        name_delimiters: ">".into(),
+        values: ValueSyntax {
+            string_open: "«".into(),
+            string_close: "»".into(),
+            bare_keys: true,
+            whitespace: false,
+            sorted_keys: true,
+            keyword_root: false,
+        },
+        ..ToolSyntax::default()
+    }
+}
+
+/// A conversation whose assistant called `record` and got an error back.
+fn after_a_call() -> ChatRequest {
+    let mut request = chat("");
+    request.messages = vec![ChatMessage::new(ChatRole::User, "go")];
+    let mut assistant = ChatMessage::new(ChatRole::Assistant, "");
+    assistant.tool_calls.push(ToolCall {
+        id: "c1".into(),
+        name: "record".into(),
+        ..ToolCall::default()
+    });
+    request.messages.push(assistant);
+    request.messages.push(ChatMessage::new(ChatRole::Tool, "error"));
+    request
+}
+
+/// A request that allows no calls after earlier ones (Open WebUI ends tool
+/// loops with tools [] and tool_choice "none") keeps its prompt and bans the
+/// dialect's call marker; without calls in the history it stays
+/// unconstrained (Gufo #1440, upstream's `ConstrainChatRequest` test).
+#[test]
+fn no_calls_after_earlier_ones() {
+    const CALL: &str = "<<invoke:record>>{text:«hi»}<</invoke>>";
+    let runner =
+        Arc::new(EchoRunner { grammar_syntax: Some(raw_syntax()), ..EchoRunner::default() });
+    let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
+    let backend = ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend");
+    let mut request = chat("go");
+    request.tool_choice = ToolChoice::None;
+    request.tools = vec![ChatTool {
+        name: "record".into(),
+        parameters_json: r#"{"type":"object"}"#.into(),
+        ..ChatTool::default()
+    }];
+    backend.chat(&request, 4, &SamplingConfig::default(), None, None).expect("chat");
+    assert!(
+        runner.constraint.lock().expect("constraint").is_none(),
+        "tool_choice none without earlier calls leaves the output unconstrained"
+    );
+    for declared in [true, false] {
+        let mut request = after_a_call();
+        if declared {
+            request.tool_choice = ToolChoice::None;
+            request.tools = vec![ChatTool {
+                name: "record".into(),
+                parameters_json: r#"{"type":"object"}"#.into(),
+                ..ChatTool::default()
+            }];
+        }
+        let result =
+            backend.chat(&request, 64, &SamplingConfig::default(), None, None).expect("chat");
+        assert_eq!(result.text, b"goerror", "a history with calls keeps the prompt: {declared}");
+        let constraint = runner.constraint.lock().expect("constraint").take().expect("a grammar");
+        let grammar = constraint.grammar();
+        assert!(accepts(grammar, "Plain answer.") && accepts(grammar, "A <<invoke is only text."));
+        assert!(!accepts(grammar, CALL) && !accepts(grammar, &format!("See {CALL}")));
+    }
+    // Under the ban, a grammar close that extends the parser's is strict,
+    // the thought is required and the parser's close ends the answer: a call
+    // would otherwise pass as reasoning or follow the answer.
+    let runner = Arc::new(EchoRunner {
+        grammar_syntax: Some(raw_syntax()),
+        opens: true,
+        markup: Some(ReasoningMarkup { start: "[[raw>>", end: "<<raw]]", model_opens: true }),
+        grammar_markers: Some(ReasoningMarkup {
+            start: "[[raw>>",
+            end: "<<raw]]<<text>>",
+            model_opens: true,
+        }),
+        ..EchoRunner::default()
+    });
+    let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
+    let backend = ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend");
+    backend.chat(&after_a_call(), 4, &SamplingConfig::default(), None, None).expect("chat");
+    let constraint = runner.constraint.lock().expect("constraint").take().expect("a grammar");
+    let grammar = constraint.grammar();
+    assert!(
+        accepts(grammar, "[[raw>>Use <<invoke: again?<<raw]]<<text>>No.")
+            && accepts(grammar, "[[raw>>Plan.<<raw]]<<text>>"),
+        "a banned answer is a thought, then a text block"
+    );
+    assert!(
+        accepts(grammar, "[[raw>>Plan.<<raw]]<<text>>No.<<raw]]")
+            && !accepts(grammar, "[[raw>>Plan.<<raw]]<<text>>No.<<raw]]record")
+            && !accepts(grammar, &format!("[[raw>>Plan.<<raw]]<<text>>No.<<raw]]{CALL}")),
+        "the parser's close ends the banned answer"
+    );
+    for text in [
+        format!("[[raw>>Plan.<<raw]]record{CALL}"),
+        format!("[[raw>>Plan.<<raw]]{CALL}"),
+        format!("[[raw>>Plan.<<raw]]<<text>>Now {CALL}"),
+        format!("record{CALL}"),
+        "Plain answer.".to_owned(),
+    ] {
+        assert!(!accepts(grammar, &text), "a call block is banned around the thought: {text}");
+    }
 }
 
 /// A model that opens its reasoning itself (Gemma 4's thought channel):

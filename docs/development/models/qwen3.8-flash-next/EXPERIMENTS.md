@@ -65,17 +65,6 @@ the restore's copies into one transfer (no gain: the pageable transfer
 dominates, not its 87 synchronisations). Matching C++ needs pinned memory held
 from load, which this engine does not reserve.
 
-**Snapshot settle and restore** (serving with MTP; 2026-11-01). A repeated
-prompt restores its snapshot's frozen state (about 118 MB) from pageable host
-memory in 3.5 to 4.6 ms, C++ from pinned memory in 2.2 to 2.8 ms
-([results](../../PARITY.md#results)). Tried and dropped: settling the snapshot
-into host memory at prefill start (the staged copy during the prefill added 6
-to 10 ms of GPU wait); a pinned buffer allocated per settle (a 236 MB
-`hipHostMalloc` per request, 35 to 55 ms more to the first token); batching
-the restore's copies into one transfer (no gain: the pageable transfer
-dominates, not its 87 synchronisations). Matching C++ needs pinned memory held
-from load, which this engine does not reserve.
-
 ## In the code
 
 - **F8 and F9** (fewer and latency-bound decode kernels): Gufo's #518, in
@@ -104,6 +93,73 @@ from load, which this engine does not reserve.
   snapshot state moves into pageable huge-page host memory on a thread, in
   16 MiB pieces (`SETTLE_AFTER_TOKENS` in `src/runner.rs`), and a serving
   restore keeps the MTP rollback rows and graphs (`restore_reusing_mtp`).
+- **Decode weight prefetch** (Gufo's #1433 and #1453; exact, the reads only
+  warm the 32 MiB MALL): in decode passes of one to eight rows a read-only
+  stream beside the pass reads the first 12 MiB of each layer's output
+  projection and 4 MiB of its FFN mixer's down projection once the input
+  projections are queued, and the next layer's attention mixer down
+  projection after the MoE, in 16 blocks; the body's end waits for the
+  reads. Sparse attention reads nothing ahead: its KV and indexer reads
+  need DRAM at deep contexts. Only where the executor chose the decode
+  overlap, whose cross-stream dependencies it shares. Upstream measured
+  tg128 30.5 → 31.2 tok/s (#1433) and tg64 at depth 16,384 29.32 → 29.67
+  (#1453); 12 blocks instead of 40 lost 3.3% at depth 0. Not measured on
+  this engine yet.
+- **Batched verification rollback** (Gufo's #1433): one launch restores
+  every linear layer's recurrent state and convolution history with the
+  per-layer arithmetic (`restore_gdn_layers`), layer by layer only where
+  that launch declines (misaligned rows, more than 40 layers). Since the
+  chained state below, only verifications that stored their state (batched
+  decode) restore it.
+- **Fused decode launches** (Gufo's #1459; exact, `fused_decode.rs` and
+  `hc_mix.rs` compare every byte with the launches they replace): a decode
+  pass's Gated DeltaNet runs its convolution, norms, recurrence, epilogue
+  and alpha/beta projection in one launch (`gated_delta_net_fused*`); the
+  router projects and selects in one (`router_fused`); a sparse decode
+  pass's indexer projections, key store, query norm and rotation and block
+  pooling in one (`indexer_decode_fused`); the MoE's F32 epilogue runs as
+  the first phase of the next layer's fused mixer when the combine joins it
+  (`hc_mix_q8_fused_moe`), and the mixer's idle blocks load the first MiB of
+  the projection after it (`MIX_NEXT_BYTES`). Upstream measured, per step,
+  AR tg128 30.49 → 30.67 tok/s for the GDN launch, 30.89 → 30.96 for the
+  router and the projection inside it, d4096 30.45 → 30.54 for the
+  indexer, 31.35–31.38 → 31.53–31.56 for the MoE epilogue and 31.20 →
+  31.39 for the mixer's next-projection loads (`gufo bench -p 128 -n 256
+  -r 1`). Not measured on this engine yet.
+- **Sketched greedy draft head and the lone-request gate** (Gufo's #1459;
+  drafts and scheduling only, verified text unchanged): see
+  [MTP](MTP.md). Upstream measured the head at 602 → 361 µs per draft, MTP
+  71.27–71.29 → 72.19–72.25 tok/s (+1.3%), and the 0.75 gate MTP 73.41 →
+  75.67 (+3.1%) with greedy hashes unchanged. Not measured on this engine yet.
+- **Kernel changes taken with Gufo 0.39.0** (#1459, exact): non-temporal
+  stores of the recurrent state, its first rollback row and the restored
+  state; one-row HC down tiles with four iterations of loads in flight;
+  `mul_mat_vec_q8_ahead` for one-row Q8_0 GEMVs (five iterations ahead at
+  K 2560, four at K 6144), which the decode GEMV's dispatch selects by
+  shape; the recurrence publishing its raw rows before its state stores.
+  Upstream: AR +0.4%, +0.3% and +0.2%.
+- **Deferred and chained recurrent state** (Gufo's #1459 `GdnChainWords`;
+  exact, `fused_decode.rs` compares chained sequences, with readers between
+  passes, against stored ones): decode passes of one to eight rows append
+  their update rows to a 24-slot ring per linear layer instead of storing
+  the 3.1 MB state, and the pass that would grow the chain past 16 rows
+  stores it first; a verification's rollback drops its rejected rows from
+  the chain and leaves the kept history to the next pass. Every other
+  reader applies both first (`Session::materialize_gdn`, Gufo's
+  `MaterializeGdn`): prefill, wide and checkpointed passes, batched decode,
+  snapshot saves and cache captures (in `begin_capture`); restores and
+  resets drop them. Gufo's pending rollback of a verification that stored
+  its state (the `GdnPending` keep word) follows only its wide copy
+  verification, which this engine does not run: the word stays 0. Upstream
+  measured MTP 70.61–70.68 → 71.23–71.28 tok/s for the deferred rollback,
+  and AR 31.38–31.55 → 31.76–31.98 and MTP 72.02–72.27 → 72.96–73.45 for
+  the chain. Not measured on this engine yet.
+- **Kept the n-gram reads buffered** (Gufo's #1459 `NgramTable::KeepWarm`
+  not taken): upstream reads one page every 10 ms while decode gathers
+  arrive, to keep the SSD out of its idle power state, but only for its
+  `O_DIRECT` table; this engine reads through the page cache, where upstream
+  starts no such reads either, and a long-lived timed wakeup costs GPU clock
+  on Strix Halo.
 
 ## Not tried yet
 

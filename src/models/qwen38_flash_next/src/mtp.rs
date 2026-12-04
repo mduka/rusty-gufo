@@ -17,7 +17,7 @@ use crate::device::Block;
 use crate::executor::{
     Core, Executor, PenaltyRows, ROPE_KEY_BIT, VerificationScratch, verification_logits,
 };
-use crate::forward::{AttentionControl, at, at_mut};
+use crate::forward::{AttentionControl, PrefetchWeights, at, at_mut};
 use crate::routes::{Error, launch_error};
 use crate::state::{DraftTable, PENALTY_ROWS, Session, VEC_BATCH};
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
@@ -646,6 +646,16 @@ impl Core {
         session: &mut Session,
         b: MtpBody,
     ) -> Result<(), Error> {
+        self.with_prefetch(stream, |core, ahead| core.mtp_body_with(stream, session, b, ahead))
+    }
+
+    fn mtp_body_with(
+        &mut self,
+        stream: &Stream,
+        session: &mut Session,
+        b: MtpBody,
+        ahead: Option<&dyn PrefetchWeights>,
+    ) -> Result<(), Error> {
         self.use_yarn(session);
         let c = self.model.config.clone();
         let model = Arc::clone(&self.model);
@@ -743,6 +753,7 @@ impl Core {
         let skipped;
         {
             let mut pass = self.pass(stream, 0);
+            pass.weights_ahead = ahead;
             // These projections determine the persistent draft K/V: prompt
             // chunks and decode share the row-wise activation quantization
             // and reduction, so sampled replay survives cache reuse.
@@ -921,6 +932,7 @@ impl Core {
                 last_only,
                 true,
                 skipped == 0,
+                Some(&l.hc_ffn.down),
             )?;
             let inject_parts = pass.ctx.route.inject_parts as usize;
             let tail_rows = n - skipped;
@@ -995,7 +1007,7 @@ impl Core {
             pass.hc_mix(head, res_at, false, false, 1, false, false)?;
             match small {
                 Some((table, draft)) => {
-                    pass.draft_logits(draft, table, 0)?;
+                    pass.draft_logits(draft, table, 0, token && !candidates)?;
                     draft.prefix.rows + DRAFT_VOCAB_EXTRA_ROWS
                 }
                 None => {

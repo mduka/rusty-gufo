@@ -422,6 +422,11 @@ impl Model {
             }
             return Ok(());
         }
+        // A capture of the live session reads its recurrent state as it is
+        // (a decode-mode feed chains it).
+        if live && !captured.is_empty() && !matches!(feed.captures, Captures::None) {
+            self.executor.materialize_gdn(&mut s.native)?;
+        }
         let result = (|| {
             for i in captured.clone() {
                 let view = if live {

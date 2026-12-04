@@ -12,12 +12,22 @@ Q8_0 output head (141.6 MiB more device memory), quantized once at load on
 the GPU with ggml's reference `quantize_row_q4_K_ref` arithmetic (Gufo #1209;
 the kernel is built without fast math or contraction); the table rows and
 every target head stay Q8_0. At one to eight rows the copy projects through
-the dense Q4_K decode kernel (Gufo #1321), as the C++ engine does: two to
-eight rows reproduce the routed-expert projection of earlier releases bit
-for bit, while the one-row form, compiled apart under fast math, rounds
-differently in the last bits. A draft row's logits are thus the same in
-every batch of two or more subset rows, but a lone draft can differ from a
-batched one; sampled text can follow, as in the C++ engine.
+the dense Q4_K decode kernel (Gufo #1321), as the C++ engine does; every
+width reproduces the routed-expert projection of earlier releases bit for
+bit. Its one-row form, compiled apart under fast math, had contracted the
+accumulation differently and rounded apart in the last bits until Gufo
+#1397 wrote the two FMAs out. A row's draft logits are thus the same alone
+and in any batch, so seeded sampled requests replay independently of
+scheduling. A greedy draft step of one session reads a two-bit sketch of the
+Q4_K rows instead (Gufo #1459, 71.2 MB, built at load): rows whose sketch
+logit lies within 10 of the largest get the dense kernel's logit bit for
+bit, the others their sketch logit. The argmax is the dense head's, and the
+confidence gate sums sketch terms for the tail (upstream: 0.2% of measured
+gate decisions differed); sampled drafts keep the dense head.
+
+A greedy chain ends after its first proposal whose head confidence is below
+0.85, or 0.75 for a request decoding alone with no planned batch (Gufo #1459,
+`policy::greedy_gate`).
 
 Single-session sampling, including the default thinking-on and thinking-off
 presets, can use this smaller head with the existing acceptance/length

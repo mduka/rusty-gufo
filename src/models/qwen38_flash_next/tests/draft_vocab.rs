@@ -142,8 +142,8 @@ fn snapshots_replay_drafts(model: &mut Model, english: &[i32], thai: &[i32]) {
             let mut sampler = SamplerState::new(config.clone(), &history).unwrap();
             let trained = decode(model, &mut live, &mut sampler, 128);
             assert!(trained.drafted > 0, "{preset} {name}: no drafts");
-            let snapshot = model.snapshot(&live).unwrap();
-            let bytes = model.save_snapshot(&live).unwrap();
+            let snapshot = model.snapshot(&mut live).unwrap();
+            let bytes = model.save_snapshot(&mut live).unwrap();
             let saved = sampler.clone();
             let expected = decode(model, &mut live, &mut sampler, 64);
             let logits = live.logits().to_vec();

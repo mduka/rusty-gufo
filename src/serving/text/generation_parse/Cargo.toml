@@ -1,0 +1,14 @@
+[package]
+name = "gufo-generation-parse"
+version = "0.1.0"
+description = "Generated text parsed into reasoning, content and tool calls as Gufo's endpoints report them (Gufo 0.39.0's src/serving/text/generation_parse: every module but its C ABI verbatim)"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+gufo-json.workspace = true
+
+[lints]
+workspace = true

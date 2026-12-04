@@ -49,6 +49,8 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 signal-hook.workspace = true
 
 [dev-dependencies]
+# Byte arguments and replies of the CLI parity goldens.
+gufo-base64.workspace = true
 tempfile.workspace = true
 
 [build-dependencies]

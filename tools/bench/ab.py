@@ -314,7 +314,7 @@ class ServeWorkload(Workload):
     candidate_args: list[str] = field(default_factory=list)
 
     def invoke(self, binary: Path, side: str, round_index: int, timeout: float) -> Invocation:
-        env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT", "GUFO_HOST", "GUFO_PORT"}}
+        env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT"}}
         env["NO_COLOR"] = "1"
         base_url = f"http://127.0.0.1:{self.port}"
         deadline = time.monotonic() + timeout
@@ -435,7 +435,7 @@ class TtsWorkload(Workload):
         return b"".join(chunks), ((first or finished) - started) * 1000.0, (finished - started) * 1000.0
 
     def invoke(self, binary: Path, side: str, round_index: int, timeout: float) -> Invocation:
-        env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT", "GUFO_HOST", "GUFO_PORT"}}
+        env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT"}}
         env["NO_COLOR"] = "1"
         base_url = f"http://127.0.0.1:{self.port}"
         deadline = time.monotonic() + timeout
@@ -519,7 +519,7 @@ class EmbeddingWorkload(Workload):
         return vectors, elapsed
 
     def invoke(self, binary: Path, side: str, round_index: int, timeout: float) -> Invocation:
-        env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT", "GUFO_HOST", "GUFO_PORT"}}
+        env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT"}}
         env["NO_COLOR"] = "1"
         base_url = f"http://127.0.0.1:{self.port}"
         deadline = time.monotonic() + timeout
@@ -664,7 +664,7 @@ class ImageWorkload(Workload):
         return base64.b64decode(payload["data"][0]["b64_json"]), (finished - started) * 1000.0
 
     def invoke(self, binary: Path, side: str, round_index: int, timeout: float) -> Invocation:
-        env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT", "GUFO_HOST", "GUFO_PORT"}}
+        env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT"}}
         env["NO_COLOR"] = "1"
         base_url = f"http://127.0.0.1:{self.port}"
         deadline = time.monotonic() + timeout

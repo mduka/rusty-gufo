@@ -1,0 +1,21 @@
+[package]
+name = "gufo-embedding-request"
+version = "0.1.0"
+description = "Embedding request bodies decoded as Gufo's server reads them (Gufo 0.39.0's src/protocol/embedding_request: its decoder verbatim)"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+gufo-json.workspace = true
+
+# The workspace lints, and an allowance: the source stays byte-identical to
+# Gufo 0.39.0's, whose clippy predates `chunks_exact_to_as_chunks`.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+chunks_exact_to_as_chunks = "allow"

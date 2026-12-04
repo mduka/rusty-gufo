@@ -21,6 +21,27 @@ pub struct HostMemInfo {
     pub free_bytes: u64,
 }
 
+/// The amdgpu GTT pool: the system memory the GPU can map
+/// (`mem_info_gtt_total`, `mem_info_gtt_used`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GttInfo {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+}
+
+/// The GTT size the README's memory settings recommend: RAM less 4 GiB.
+pub const fn recommended_gtt_bytes(ram_bytes: u64) -> u64 {
+    const SYSTEM_SHARE: u64 = 4 << 30;
+    ram_bytes.saturating_sub(SYSTEM_SHARE)
+}
+
+/// True when `gtt_bytes` is more than 1 GiB below the recommended size; the
+/// slack absorbs MiB rounding of `amdgpu.gttsize`. The sum wraps as Gufo's
+/// unsigned arithmetic does.
+pub const fn gtt_below_recommended(gtt_bytes: u64, ram_bytes: u64) -> bool {
+    gtt_bytes.wrapping_add(1 << 30) < recommended_gtt_bytes(ram_bytes)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SysfsGpuDevice {
     pub card_name: String,
@@ -38,6 +59,8 @@ pub struct SysfsGpuDevice {
     /// The current core and memory clock levels (`pp_dpm_sclk`,
     /// `pp_dpm_mclk`), e.g. "sclk 2900Mhz, mclk 1000Mhz".
     pub clock_state: Option<String>,
+    /// Absent when the driver does not expose the GTT counters.
+    pub gtt: Option<GttInfo>,
     pub hwmon_sensors: BTreeMap<String, String>,
 }
 
@@ -79,6 +102,15 @@ fn parse_pci_slot(slot: &str) -> Option<(u32, u32, u32, u32)> {
     let (device, rest) = scan_hex(rest.strip_prefix(':')?)?;
     let (function, _) = scan_hex(rest.strip_prefix('.')?)?;
     Some((domain, bus, device, function))
+}
+
+/// `std::from_chars` into `uint64_t` over all of `text`: digits only, `None`
+/// when there are none, anything follows them or they overflow.
+fn parse_uint64(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// `std::istream >> std::uint64_t`: an optional sign and digits; a negative
@@ -271,6 +303,7 @@ impl LinuxSysfs {
                 }
             }
             gpu.compute_units = self.query_kfd_compute_units(&gpu.pci_slot).unwrap_or(0);
+            gpu.gtt = self.read_gtt(&device);
             gpu.power_mode = self
                 .read_file(&device.join("power_dpm_force_performance_level"))
                 .unwrap_or_else(|| "unavailable (unreadable or not exposed)".into());
@@ -301,6 +334,44 @@ impl LinuxSysfs {
             devices.push(gpu);
         }
         devices
+    }
+
+    /// The `device` directories of the DRM cards, `card0` before `card1`.
+    fn drm_card_devices(&self) -> Vec<PathBuf> {
+        let mut devices = Vec::new();
+        let Ok(entries) = fs::read_dir(self.sys_root.join("class/drm")) else {
+            return devices;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                break;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let device = entry.path().join("device");
+            if device.exists() {
+                devices.push(device);
+            }
+        }
+        // read_dir order is unspecified.
+        devices.sort();
+        devices
+    }
+
+    fn read_gtt(&self, device: &Path) -> Option<GttInfo> {
+        let total = self.read_file(&device.join("mem_info_gtt_total"))?;
+        let used = self.read_file(&device.join("mem_info_gtt_used"))?;
+        let total_bytes = parse_uint64(&total)?;
+        let used_bytes = parse_uint64(&used)?;
+        (total_bytes != 0).then_some(GttInfo { total_bytes, used_bytes })
+    }
+
+    /// GTT of the first DRM card that reports it; `None` without amdgpu
+    /// sysfs. Reads only the counters, so a log line can afford it.
+    pub fn query_gtt(&self) -> Option<GttInfo> {
+        self.drm_card_devices().iter().find_map(|device| self.read_gtt(device))
     }
 }
 
@@ -422,6 +493,57 @@ mod tests {
             gpus.len() == 1 && gpus[0].compute_units == 40,
             "the DRM card carries its KFD compute units"
         );
+
+        assert!(
+            gpus[0].gtt.is_none() && sysfs.query_gtt().is_none(),
+            "a card without GTT counters reports no GTT"
+        );
+
+        // The amdgpu default GTT on a 128 GB Strix Halo (62.5 GiB), and a
+        // card without counters listed first that query_gtt skips.
+        write(&sys, "class/drm/card1/device/mem_info_gtt_total", "67147419648\n");
+        write(&sys, "class/drm/card1/device/mem_info_gtt_used", "19386368\n");
+        write(&sys, "class/drm/card0/device/uevent", "DRIVER=simpledrm\n");
+        assert_eq!(
+            sysfs.query_gtt(),
+            Some(GttInfo { total_bytes: 67_147_419_648, used_bytes: 19_386_368 }),
+            "query_gtt reads the first card with GTT counters"
+        );
+        assert!(
+            sysfs.query_drm_gpu_devices().iter().any(|gpu| gpu.card_name == "card1"
+                && gpu.gtt.is_some_and(|gtt| gtt.total_bytes == 67_147_419_648)),
+            "the DRM card carries its GTT counters"
+        );
+        write(&sys, "class/drm/card1/device/mem_info_gtt_used", "not-a-number\n");
+        assert_eq!(sysfs.query_gtt(), None, "unparsable GTT counters report no GTT");
+    }
+
+    /// `linux_sysfs_test.cpp`'s static assertions: MemTotal 128073 MiB
+    /// recommends 123977 MiB of GTT.
+    #[test]
+    fn gtt_recommendation_leaves_four_gib() {
+        const MIB: u64 = 1 << 20;
+        const RAM: u64 = 128_073 * MIB;
+        const _: () = {
+            assert!(recommended_gtt_bytes(RAM) == 123_977 * MIB);
+            assert!(gtt_below_recommended(67_147_419_648, RAM));
+            assert!(!gtt_below_recommended(123_977 * MIB, RAM));
+            assert!(!gtt_below_recommended(126_976 * MIB, RAM));
+            assert!(!gtt_below_recommended(123_977 * MIB - 1000 * MIB, RAM));
+            assert!(recommended_gtt_bytes(1 << 30) == 0);
+        };
+        for (text, expected) in [
+            ("67147419648", Some(67_147_419_648)),
+            ("0", Some(0)),
+            ("", None),
+            ("+1", None),
+            ("-1", None),
+            ("1 ", None),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("18446744073709551616", None),
+        ] {
+            assert_eq!(parse_uint64(text), expected, "{text:?}");
+        }
     }
 
     #[test]

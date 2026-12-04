@@ -166,26 +166,26 @@ fn check_with(
         "{what}: in-pass sampled continuation changed logits"
     );
     model.sync(&mut split, &prompt[..boundary]).unwrap();
-    let ending = model.save_snapshot(&split).unwrap();
+    let ending = model.save_snapshot(&mut split).unwrap();
     assert!(checkpoint == ending, "{what}: in-pass boundary differs from a pass ending there");
     model.reset(&mut source);
     model.restore(&mut source, &captured).unwrap();
     assert!(
-        model.save_snapshot(&source).unwrap() == checkpoint,
+        model.save_snapshot(&mut source).unwrap() == checkpoint,
         "{what}: in-pass checkpoint did not survive source reset"
     );
     let mut raw = model.create_session(mode, CONTEXT).unwrap();
     model.restore_snapshot(&mut raw, &checkpoint).unwrap();
     model.sync(&mut raw, prompt).unwrap();
     model.sync(&mut source, prompt).unwrap();
-    let resumed = model.save_snapshot(&source).unwrap();
+    let resumed = model.save_snapshot(&mut source).unwrap();
     assert!(
-        model.save_snapshot(&raw).unwrap() == resumed,
+        model.save_snapshot(&mut raw).unwrap() == resumed,
         "{what}: borrowed and serialized boundaries resumed differently"
     );
     model.sync(&mut split, prompt).unwrap();
     assert!(
-        model.save_snapshot(&split).unwrap() == resumed,
+        model.save_snapshot(&mut split).unwrap() == resumed,
         "{what}: restored boundary did not resume exactly"
     );
     println!("in-pass checkpoint {what}: restore exact, capture {capture_ms:.1} ms");
@@ -332,7 +332,7 @@ fn check_deep(
             at += 1;
         }
         assert!(
-            checkpoint.to_bytes().unwrap() == model.save_snapshot(&split).unwrap(),
+            checkpoint.to_bytes().unwrap() == model.save_snapshot(&mut split).unwrap(),
             "{what}: deep checkpoint at {boundary} differs from a pass ending there"
         );
     }
@@ -344,7 +344,7 @@ fn check_deep(
         "{what}: deep checkpoints changed split-pass logits"
     );
     assert!(
-        model.save_snapshot(&source).unwrap() == model.save_snapshot(&split).unwrap(),
+        model.save_snapshot(&mut source).unwrap() == model.save_snapshot(&mut split).unwrap(),
         "{what}: deep checkpoints changed the live frontier"
     );
     // A resumed checkpoint continues like the prompt split at it and at the
@@ -363,7 +363,8 @@ fn check_deep(
         model.sync(&mut reference, prompt).unwrap();
         model.sync(&mut restored, prompt).unwrap();
         assert!(
-            model.save_snapshot(&restored).unwrap() == model.save_snapshot(&reference).unwrap(),
+            model.save_snapshot(&mut restored).unwrap()
+                == model.save_snapshot(&mut reference).unwrap(),
             "{what}: deep checkpoint at {boundary} did not resume exactly"
         );
     }

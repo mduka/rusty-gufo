@@ -99,6 +99,9 @@ pub struct Config {
     pub snapshots: bool,
     /// Runs as each capture reads the private state.
     pub snapshot_callback: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Like `snapshot_callback`, with the label of the request that
+    /// captures.
+    pub labeled_snapshot_callback: Option<Arc<dyn Fn(Token) + Send + Sync>>,
     /// Runs with the prompt's label after a prefill enters, past the prefill
     /// gate, and before it updates the state.
     pub before_prefill: Option<Arc<dyn Fn(Token) + Send + Sync>>,
@@ -127,7 +130,9 @@ pub const FAKE_STATE_ROW_BYTES: usize = gufo_mem::PAGE_BYTES / 1024;
 impl Config {
     /// The runner retains continuations (`Retains`).
     pub fn retains(&self) -> bool {
-        self.snapshots || self.snapshot_callback.is_some()
+        self.snapshots
+            || self.snapshot_callback.is_some()
+            || self.labeled_snapshot_callback.is_some()
     }
 }
 
@@ -150,6 +155,7 @@ impl Default for Config {
             eos_after: None,
             snapshots: false,
             snapshot_callback: None,
+            labeled_snapshot_callback: None,
             before_prefill: None,
             scheduling: None,
             yield_advance_delay: Duration::ZERO,
@@ -347,6 +353,10 @@ impl SlotFields for FakeFields {
         self.frontier = FakeFrontier::default();
         self.pass = None;
     }
+
+    fn label(&self) -> Token {
+        self.frontier.label
+    }
 }
 
 pub type FakeState = ObservedSlot<FakeFields>;
@@ -392,9 +402,12 @@ impl Observer for ControlObserver {
         }
     }
 
-    fn private_captured(&self) {
+    fn private_captured(&self, label: Token) {
         if let Some(callback) = &self.0.config.snapshot_callback {
             callback();
+        }
+        if let Some(callback) = &self.0.config.labeled_snapshot_callback {
+            callback(label);
         }
     }
 

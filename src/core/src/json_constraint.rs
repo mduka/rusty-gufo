@@ -769,7 +769,7 @@ impl JsonConstraint {
     /// (`WithReasoning`). The phase lives in the grammar stack, so it
     /// follows sampler copies, draft rejection and request restarts.
     pub fn with_reasoning(answer: Arc<Self>) -> Arc<Self> {
-        Self::reasoning_grammar(answer, "</think>", "")
+        Self::reasoning_grammar(answer, "</think>", "", 0, false)
     }
 
     /// Unconstrained reasoning up to and including `end` (the model's
@@ -783,17 +783,47 @@ impl JsonConstraint {
         end: &str,
         start: &str,
     ) -> std::result::Result<Arc<Self>, SchemaError> {
+        Self::with_reasoning_strict(answer, end, start, 0, false)
+    }
+
+    /// [`JsonConstraint::with_reasoning_markup`] with its strict options
+    /// (`WithReasoning(answer, end, start, strict, open_required)`): a
+    /// non-zero `strict` is a length of `end`; once the phase has written
+    /// that much of it, it must write the rest. `open_required` drops the
+    /// direct answer, so the output must open its reasoning with `start`.
+    /// The server uses both for a banned call after earlier ones on a runner
+    /// whose grammar close extends the parser's: the thought, then a text
+    /// block. A `strict` past the end or a required empty `start` is invalid.
+    pub fn with_reasoning_strict(
+        answer: Arc<Self>,
+        end: &str,
+        start: &str,
+        strict: usize,
+        open_required: bool,
+    ) -> std::result::Result<Arc<Self>, SchemaError> {
         if end.is_empty() {
             return Err(SchemaError::invalid("reasoning end marker is empty"));
         }
-        Ok(Self::reasoning_grammar(answer, end, start))
+        if strict >= end.len() {
+            return Err(SchemaError::invalid("strict reasoning close must end inside it"));
+        }
+        if open_required && start.is_empty() {
+            return Err(SchemaError::invalid("a required reasoning opener must not be empty"));
+        }
+        Ok(Self::reasoning_grammar(answer, end, start, strict, open_required))
     }
 
-    fn reasoning_grammar(answer: Arc<Self>, end: &str, start: &str) -> Arc<Self> {
-        type Key = (usize, String, String);
+    fn reasoning_grammar(
+        answer: Arc<Self>,
+        end: &str,
+        start: &str,
+        strict: usize,
+        open_required: bool,
+    ) -> Arc<Self> {
+        type Key = (usize, String, String, usize, bool);
         type Cache = BTreeMap<Key, (Arc<JsonConstraint>, Arc<JsonConstraint>)>;
         static CACHE: Mutex<Cache> = Mutex::new(BTreeMap::new());
-        let key: Key = (address(&answer), end.to_owned(), start.to_owned());
+        let key: Key = (address(&answer), end.to_owned(), start.to_owned(), strict, open_required);
         if let Some((_, found)) = lock(&CACHE).get(&key) {
             return found.clone();
         }
@@ -837,7 +867,11 @@ impl JsonConstraint {
                 for (matched, transitions) in
                     prefix_transitions(end, prefix).into_iter().enumerate()
                 {
-                    if transitions.none() {
+                    // Past `strict` bytes of the close, only its next byte
+                    // continues.
+                    if transitions.none()
+                        || (strict != 0 && prefix >= strict && matched != prefix + 1)
+                    {
                         continue;
                     }
                     let terminal = TERMINAL | grammar.classes.len() as u32;
@@ -850,12 +884,16 @@ impl JsonConstraint {
             grammar.root = base;
         }
         if !start.is_empty() {
-            // The output either opens its reasoning with `start` or answers
-            // directly.
+            // The output either opens its reasoning with `start` or (unless
+            // the opener is required) answers directly.
             let mut opened: Sequence = start.bytes().map(|b| TERMINAL | u32::from(b)).collect();
             opened.push(grammar.root);
             grammar.root = grammar.rules.len() as u32;
-            grammar.rules.push(vec![vec![answer.root], opened]);
+            if open_required {
+                grammar.rules.push(vec![opened]);
+            } else {
+                grammar.rules.push(vec![vec![answer.root], opened]);
+            }
         }
         let mut cache = lock(&CACHE);
         if let Some((_, found)) = cache.get(&key) {
@@ -881,7 +919,7 @@ impl JsonConstraint {
         parallel: bool,
         format: ToolFormat,
     ) -> std::result::Result<Option<Arc<Self>>, SchemaError> {
-        Self::cached_tools(answer, tools, required, parallel, format.syntax())
+        Self::cached_tools(answer, tools, required, parallel, format.syntax(), false, "")
     }
 
     /// Tool choice for a provider-described call syntax (`WithTools` with a
@@ -897,7 +935,33 @@ impl JsonConstraint {
         if syntax.open.is_empty() || syntax.close.is_empty() {
             return Err(SchemaError::invalid("a tool syntax needs open and close literals"));
         }
-        Self::cached_tools(answer, tools, required, parallel, Some(syntax))
+        Self::cached_tools(answer, tools, required, parallel, Some(syntax), false, "")
+    }
+
+    /// Free text that never writes the call marker of `format`
+    /// (`WithoutTools`): a request that allows no calls after earlier ones,
+    /// where a model that still reaches for a tool must answer in text
+    /// instead of returning raw call markup as content. A non-empty `end`
+    /// ends the text: nothing may follow it.
+    pub fn without_tools(
+        format: ToolFormat,
+        end: &str,
+    ) -> std::result::Result<Arc<Self>, SchemaError> {
+        Self::cached_tools(None, Vec::new(), false, false, format.syntax(), true, end)?
+            .ok_or_else(|| SchemaError::runtime("a call ban always has a grammar"))
+    }
+
+    /// [`JsonConstraint::without_tools`] for a provider-described call
+    /// syntax.
+    pub fn without_tools_syntax(
+        syntax: &ToolSyntax,
+        end: &str,
+    ) -> std::result::Result<Arc<Self>, SchemaError> {
+        if syntax.open.is_empty() {
+            return Err(SchemaError::invalid("a tool syntax needs an open literal"));
+        }
+        Self::cached_tools(None, Vec::new(), false, false, Some(syntax), true, end)?
+            .ok_or_else(|| SchemaError::runtime("a call ban always has a grammar"))
     }
 
     fn cached_tools(
@@ -906,11 +970,13 @@ impl JsonConstraint {
         required: bool,
         parallel: bool,
         syntax: Option<&ToolSyntax>,
+        forbid_calls: bool,
+        forbid_end: &str,
     ) -> std::result::Result<Option<Arc<Self>>, SchemaError> {
-        if tools.is_empty() {
+        if tools.is_empty() && !forbid_calls {
             return Ok(answer);
         }
-        type Key = (usize, Vec<(String, usize)>, bool, bool, Option<ToolSyntax>);
+        type Key = (usize, Vec<(String, usize)>, bool, bool, Option<ToolSyntax>, bool, String);
         type Entry = (Option<Arc<JsonConstraint>>, Vec<Tool>, Arc<JsonConstraint>);
         static CACHE: Mutex<BTreeMap<Key, Entry>> = Mutex::new(BTreeMap::new());
         let key: Key = (
@@ -919,11 +985,21 @@ impl JsonConstraint {
             required,
             parallel,
             syntax.cloned(),
+            forbid_calls,
+            forbid_end.to_owned(),
         );
         if let Some((_, _, found)) = lock(&CACHE).get(&key) {
             return Ok(Some(found.clone()));
         }
-        let grammar = Self::build_tools(answer.as_ref(), &tools, required, parallel, syntax)?;
+        let grammar = Self::build_tools(
+            answer.as_ref(),
+            &tools,
+            required,
+            parallel,
+            syntax,
+            forbid_calls,
+            forbid_end.as_bytes(),
+        )?;
         let mut cache = lock(&CACHE);
         if let Some((_, _, found)) = cache.get(&key) {
             return Ok(Some(found.clone()));
@@ -938,12 +1014,16 @@ impl JsonConstraint {
 
     /// The tool-choice grammar (`BuildTools`). Without a syntax, calls use
     /// the JSON envelope a non-native model is instructed to write.
+    /// `forbid_calls` builds the text of [`JsonConstraint::without_tools`]
+    /// instead, ended by a complete `forbid_end` when it is not empty.
     fn build_tools(
         answer: Option<&Arc<Self>>,
         tools: &[Tool],
         required: bool,
         parallel: bool,
         syntax: Option<&ToolSyntax>,
+        forbid_calls: bool,
+        forbid_end: &[u8],
     ) -> std::result::Result<Self, SchemaError> {
         let plain_answer = answer.is_none();
         let mut grammar = match answer {
@@ -971,7 +1051,15 @@ impl JsonConstraint {
         // canonical call marker. The small prefix automaton is carried by the
         // request grammar, across tokens, speculative rollback and sampler
         // copies.
-        let prose = if plain_answer { grammar.tool_text(marker, Some(calls))? } else { u32::MAX };
+        let prose = if plain_answer && !forbid_calls {
+            grammar.tool_text(marker, Some(calls))?
+        } else {
+            u32::MAX
+        };
+        if forbid_calls {
+            grammar.root = grammar.forbidden_marker_text(marker, forbid_end)?;
+            return Ok(grammar);
+        }
         // As in llama.cpp's DeepSeek V4 and Qwen3-Coder parsers, calls end
         // the output: parallel calls share one DeepSeek block, Qwen calls may
         // follow each other, and no text may follow them.
@@ -1180,6 +1268,60 @@ impl JsonConstraint {
 
     /// Unconstrained text that continues at `target` after `marker`, or
     /// never contains it when `target` is `None`.
+    /// Text whose automaton never completes `marker`; a complete `end`
+    /// ends it (`BuildTools` with `forbid_calls`). The states are the proper
+    /// prefixes of both literals, each byte moving to the longest suffix that
+    /// is one.
+    fn forbidden_marker_text(
+        &mut self,
+        marker: &[u8],
+        end: &[u8],
+    ) -> std::result::Result<u32, SchemaError> {
+        let mut states: Vec<&[u8]> = vec![b""];
+        for literal in [marker, end] {
+            for length in 1..literal.len() {
+                if !states.contains(&&literal[..length]) {
+                    states.push(&literal[..length]);
+                }
+            }
+        }
+        self.check_capacity(states.len() + 1, states.len() * 256, 0, 0)?;
+        let base = self.rules.len() as u32;
+        self.rules.resize(self.rules.len() + states.len(), Vec::new());
+        let ended = self.rules.len() as u32;
+        self.rules.push(vec![Vec::new()]);
+        let mut candidate = Vec::new();
+        for (state, prefix) in states.iter().enumerate() {
+            self.rules[base as usize + state].push(Vec::new());
+            let mut transitions: BTreeMap<u32, ByteClass> = BTreeMap::new();
+            for byte in 0..=255u8 {
+                candidate.clear();
+                candidate.extend_from_slice(prefix);
+                candidate.push(byte);
+                if candidate.ends_with(marker) {
+                    continue;
+                }
+                if !end.is_empty() && candidate.ends_with(end) {
+                    transitions.entry(ended).or_default().set(byte);
+                    continue;
+                }
+                let mut next = 0;
+                for (other, suffix) in states.iter().enumerate().skip(1) {
+                    if suffix.len() > states[next].len() && candidate.ends_with(suffix) {
+                        next = other;
+                    }
+                }
+                transitions.entry(base + next as u32).or_default().set(byte);
+            }
+            for (target, bytes) in transitions {
+                let terminal = TERMINAL | self.classes.len() as u32;
+                self.classes.push(bytes);
+                self.rules[base as usize + state].push(vec![terminal, target]);
+            }
+        }
+        Ok(base)
+    }
+
     fn tool_text(
         &mut self,
         marker: &[u8],

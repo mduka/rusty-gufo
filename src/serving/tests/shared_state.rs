@@ -163,6 +163,7 @@ fn shared_state_reclaim_waits_for_disk_writes() {
                 true,
                 None,
                 Some(StateClaim { tokens: prompt.len(), reservation: &mut reservation }),
+                0,
             )
             .expect("acquire")
             .expect("not cancelled");

@@ -236,6 +236,16 @@ pub struct SharedState {
     pub preemptions: u64,
 }
 
+/// Host RAM that prompt state may claim before admission refuses
+/// (`TextGenerationBackend::PromptAdmissionBudget`); Gufo's extensions
+/// declare it in their resource claim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PromptAdmissionBudget {
+    pub budget_bytes: usize,
+    pub used_bytes: usize,
+    pub available_bytes: usize,
+}
+
 /// llama-server `prompt_progress`; `processed` includes cached tokens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PromptProgress {
@@ -371,6 +381,11 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
     /// Sessions sharing their demand-mapped state (Gufo #715), when they
     /// do.
     fn shared_state(&self) -> Option<SharedState> {
+        None
+    }
+
+    /// The host prompt-state budget, when the backend has one.
+    fn prompt_admission_budget(&self) -> Option<PromptAdmissionBudget> {
         None
     }
 

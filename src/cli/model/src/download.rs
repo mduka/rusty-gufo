@@ -5,11 +5,10 @@
 //! others keep downloading. Files already in the store or in the Hugging Face
 //! cache are not downloaded again.
 //!
-//! Gufo drives libcurl's multi interface from one thread; here each transfer
-//! and each hash runs on a thread of its own over ureq, and the calling
-//! thread schedules them and handles their results in the same order of
-//! decisions: ranges in file order, retries with backoff, a fresh download
-//! after one SHA-256 mismatch.
+//! As in Gufo, each transfer runs on a worker thread of its own over
+//! `gufo-http-client`, one connection each, and so does each hash; the
+//! calling thread schedules them and handles their results: ranges in file
+//! order, retries with backoff, a fresh download after one SHA-256 mismatch.
 
 use std::fmt;
 use std::fs;
@@ -19,28 +18,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use gufo_http_client::{Abort, Head, Hooks, Method, Request};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
-use ureq::Agent;
-use ureq::config::RedirectAuthHeaders;
-use ureq::tls::{RootCerts, TlsConfig};
-use ureq::unversioned::resolver::DefaultResolver;
-use ureq::unversioned::transport::time::Duration as NextDuration;
-use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
-};
 
 use crate::store;
 use crate::{Console, Environment, Error, Result};
 
 const MAXIMUM_ATTEMPTS: u32 = 10;
-/// The bytes one read of a transfer writes at once.
-const READ_BYTES: usize = 1 << 20;
-/// libcurl's low-speed abort (`CURLOPT_LOW_SPEED_TIME`): a connection that
-/// delivers nothing for this long fails and is retried.
-const STALL: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A transfer that receives fewer than 1024 bytes a second over any 60 s,
+/// also while connecting and waiting for the head, fails and is retried.
+const LOW_SPEED: (u64, Duration) = (1024 * 60, Duration::from_secs(60));
+const MAXIMUM_REDIRECTS: u32 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -102,11 +95,12 @@ pub fn hub_cache(environment: &Environment) -> Option<PathBuf> {
     environment.path("HF_HUB_CACHE").or_else(|| hf_home(environment).map(|home| home.join("hub")))
 }
 
-/// `path` with each '/'-separated part URL-escaped as `curl_easy_escape`
-/// does: every byte but `A-Za-z0-9-._~` as `%XX`.
-pub fn escape_path(path: &str) -> String {
+/// `EscapePath`: RFC 3986 unreserved bytes and '/' stay; the rest become
+/// `%XX`.
+pub fn escape_path(path: impl AsRef<[u8]>) -> String {
+    let path = path.as_ref();
     let mut escaped = String::with_capacity(path.len());
-    for byte in path.bytes() {
+    for &byte in path {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
             escaped.push(char::from(byte));
         } else {
@@ -138,72 +132,13 @@ pub fn sha256_file(path: &Path, abort: Option<&AtomicBool>) -> io::Result<String
     }
 }
 
-/// A transport whose reads and writes give up after [`STALL`] without
-/// progress, whatever the request's own deadline: ureq has no low-speed
-/// limit, and a download's body has no total deadline.
-#[derive(Debug)]
-struct Stalling(Box<dyn Transport>);
-
-impl Stalling {
-    fn limit(timeout: NextTimeout) -> NextTimeout {
-        if *timeout.after > STALL {
-            NextTimeout { after: NextDuration::Exact(STALL), reason: timeout.reason }
-        } else {
-            timeout
-        }
-    }
-}
-
-impl Transport for Stalling {
-    fn buffers(&mut self) -> &mut dyn Buffers {
-        self.0.buffers()
-    }
-
-    fn transmit_output(
-        &mut self,
-        amount: usize,
-        timeout: NextTimeout,
-    ) -> std::result::Result<(), ureq::Error> {
-        self.0.transmit_output(amount, Self::limit(timeout))
-    }
-
-    fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
-        self.0.await_input(Self::limit(timeout))
-    }
-
-    fn is_open(&mut self) -> bool {
-        self.0.is_open()
-    }
-
-    fn is_tls(&self) -> bool {
-        self.0.is_tls()
-    }
-}
-
-/// Wraps every connection of the default connector in [`Stalling`].
-#[derive(Debug)]
-struct StallLimit;
-
-impl Connector<Box<dyn Transport>> for StallLimit {
-    type Out = Stalling;
-
-    fn connect(
-        &self,
-        _: &ConnectionDetails,
-        chained: Option<Box<dyn Transport>>,
-    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
-        Ok(chained.map(Stalling))
-    }
-}
-
 /// The Hugging Face Hub as `gufo model` reaches it: the endpoint, the token,
-/// the Hugging Face cache and an HTTP client.
+/// the Hugging Face cache and the options of its transfers.
 pub struct Client {
     options: Options,
     endpoint: String,
     token: String,
     hub_cache: Option<PathBuf>,
-    agent: Agent,
 }
 
 impl fmt::Debug for Client {
@@ -216,37 +151,16 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    /// HTTPS only, unless HF_ENDPOINT is plain HTTP (then redirects may be
-    /// either); one connection per transfer, up to `options.connections`
-    /// kept open. A redirect to another host drops the token, as libcurl
-    /// does with a bearer token.
     pub fn new(environment: &Environment, options: Options) -> Self {
         let options = Options {
             connections: options.connections.max(1),
             chunk_bytes: options.chunk_bytes.max(1),
         };
-        let connections = options.connections;
-        let endpoint = endpoint(environment);
-        let config = Agent::config_builder()
-            .https_only(!endpoint.starts_with("http://"))
-            .http_status_as_error(false)
-            .redirect_auth_headers(RedirectAuthHeaders::SameHost)
-            .user_agent("gufo-model")
-            .timeout_connect(Some(Duration::from_secs(30)))
-            .max_idle_connections(connections)
-            .max_idle_connections_per_host(connections)
-            .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
-            .build();
         Self {
             options,
+            endpoint: endpoint(environment),
             token: token(environment),
             hub_cache: hub_cache(environment),
-            agent: Agent::with_parts(
-                config,
-                DefaultConnector::new().chain(StallLimit),
-                DefaultResolver::default(),
-            ),
-            endpoint,
         }
     }
 
@@ -254,48 +168,69 @@ impl Client {
         &self.endpoint
     }
 
-    /// A GET with the token, when there is one; ureq drops it on a redirect
-    /// to another host.
-    fn request(
-        &self,
-        url: &str,
-        authenticate: bool,
-    ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
-        let request = self.agent.get(url);
-        if authenticate && !self.token.is_empty() {
-            request.header("Authorization", format!("Bearer {}", self.token))
-        } else {
-            request
-        }
+    /// HTTPS only, unless HF_ENDPOINT is plain HTTP: then redirects may go
+    /// between http and https.
+    fn https_only(&self) -> bool {
+        !self.endpoint.starts_with("http://")
     }
 
     /// The body of a GET of a Hub `url`, at most `limit` bytes. Fails on a
-    /// transfer or HTTP error (`Get`).
+    /// transfer or HTTP error (`Get`). The client sends the token only while
+    /// redirects keep the first request's scheme, host and port.
     pub fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
-        let fail = |reason: String| Error::new(format!("cannot read {url}: {reason}"));
-        let response = self
-            .request(url, true)
-            .config()
-            .timeout_global(Some(Duration::from_secs(300)))
-            .build()
-            .call()
-            .map_err(|error| fail(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status >= 400 {
-            return Err(fail(format!("HTTP {status}")));
+        let authorization = format!("Bearer {}", self.token);
+        let mut headers: Vec<(&[u8], &[u8])> = vec![(b"User-Agent", b"gufo-model")];
+        if !self.token.is_empty() {
+            headers.push((b"Authorization", authorization.as_bytes()));
         }
+        let request = Request {
+            method: Method::Get,
+            url,
+            headers: &headers,
+            body: &[],
+            connect_timeout: CONNECT_TIMEOUT,
+            total_timeout: Some(Duration::from_secs(300)),
+            max_body_bytes: limit,
+            https_only: self.https_only(),
+            direct: false,
+            max_redirects: MAXIMUM_REDIRECTS,
+            low_speed: None,
+        };
         let mut body = Vec::new();
-        response
-            .into_body()
-            .into_reader()
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut body)
-            .map_err(|error| fail(error.to_string()))?;
-        if body.len() as u64 > limit {
-            return Err(fail(format!("more than {limit} bytes")));
+        let mut append = |bytes: &[u8]| {
+            body.extend_from_slice(bytes);
+            Ok(())
+        };
+        let hooks = Hooks { head: None, body: &mut append, allow: None, cancelled: None };
+        let fail = |reason: &str| Error::new(format!("cannot read {url}: {reason}"));
+        let status =
+            gufo_http_client::fetch(&request, hooks).map_err(|error| fail(failure(error)))?;
+        if status >= 400 {
+            return Err(fail(&format!("HTTP {status}")));
         }
         Ok(body)
     }
+}
+
+/// The client's name of a failure; a callback that stopped the transfer is
+/// "internal_error", as Gufo's C interface reports it.
+fn failure(error: gufo_http_client::Error) -> &'static str {
+    match error {
+        gufo_http_client::Error::Aborted => "internal_error",
+        error => error.code().to_str().unwrap_or("internal_error"),
+    }
+}
+
+/// The total of a `Content-Range` value: what follows its last '/', read
+/// as `strtoull` reads it.
+fn range_total(value: &[u8]) -> Option<u64> {
+    let slash = value.iter().rposition(|&byte| byte == b'/')?;
+    let rest = value[slash + 1..].trim_ascii_start();
+    let digits = &rest[..rest.iter().position(|byte| !byte.is_ascii_digit()).unwrap_or(rest.len())];
+    if digits.is_empty() {
+        return Some(0);
+    }
+    Some(std::str::from_utf8(digits).ok()?.parse().unwrap_or(u64::MAX))
 }
 
 /// `%.2f GB` or `%.1f MB`.
@@ -340,22 +275,14 @@ struct Job {
 enum Event {
     Resolved {
         job: usize,
-        status: u16,
-        error: Option<String>,
-        /// The Content-Range total.
-        total: u64,
-        /// Where the redirects led.
-        url: String,
+        outcome: Outcome,
     },
     Range {
         job: usize,
         chunk: usize,
         /// The location the request went to.
         url: String,
-        status: u16,
-        error: Option<String>,
-        /// A wrong status, or more bytes than requested.
-        rejected: bool,
+        outcome: Outcome,
         /// A failed write of the part file.
         write_error: Option<String>,
         cursor: u64,
@@ -366,12 +293,85 @@ enum Event {
     },
 }
 
+/// One GET of a transfer on its worker thread (`Work`), over a connection
+/// of its own.
+struct Transfer {
+    url: String,
+    /// `<first>-<last>` of the Range header.
+    range: String,
+    /// The bearer token, for a request to the endpoint.
+    token: Option<String>,
+    https_only: bool,
+    /// Set when the downloader goes: the transfer stops within a second.
+    abort: Arc<AtomicBool>,
+}
+
+/// How a transfer ended.
+#[derive(Default)]
+struct Outcome {
+    /// The transfer completed.
+    ok: bool,
+    status: u16,
+    /// Where the redirects led.
+    url: String,
+    /// The Content-Range total.
+    total: u64,
+    /// The client's name of a failure, unless a callback stopped it.
+    error: Option<String>,
+}
+
+impl Transfer {
+    /// Sends the request: `accept` decides from the final status whether its
+    /// body is wanted, and `body` takes it.
+    fn run(&self, accept: impl Fn(u16) -> bool, body: gufo_http_client::Sink<'_>) -> Outcome {
+        let range = format!("bytes={}", self.range);
+        let authorization = self.token.as_ref().map(|token| format!("Bearer {token}"));
+        let mut headers: Vec<(&[u8], &[u8])> =
+            vec![(b"User-Agent", b"gufo-model"), (b"Range", range.as_bytes())];
+        if let Some(authorization) = &authorization {
+            headers.push((b"Authorization", authorization.as_bytes()));
+        }
+        let request = Request {
+            method: Method::Get,
+            url: &self.url,
+            headers: &headers,
+            body: &[],
+            connect_timeout: CONNECT_TIMEOUT,
+            total_timeout: None,
+            // The body's sink checks the range.
+            max_body_bytes: u64::MAX,
+            https_only: self.https_only,
+            direct: false,
+            max_redirects: MAXIMUM_REDIRECTS,
+            low_speed: Some(LOW_SPEED),
+        };
+        let mut outcome = Outcome::default();
+        let mut head = |head: &Head| {
+            outcome.status = head.status;
+            outcome.url = head.url.to_owned();
+            for value in head.headers.get_all("content-range") {
+                if let Some(total) = range_total(value.as_bytes()) {
+                    outcome.total = total;
+                }
+            }
+            if accept(head.status) { Ok(()) } else { Err(Abort) }
+        };
+        let cancelled = || self.abort.load(Ordering::Relaxed);
+        let hooks = Hooks { head: Some(&mut head), body, allow: None, cancelled: Some(&cancelled) };
+        match gufo_http_client::fetch(&request, hooks) {
+            Ok(_) => outcome.ok = true,
+            Err(gufo_http_client::Error::Aborted) => {}
+            Err(error) => outcome.error = Some(failure(error).to_owned()),
+        }
+        outcome
+    }
+}
+
 /// One ranged GET into the part file, written as it arrives.
 struct Range {
-    request: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    transfer: Transfer,
     job: usize,
     chunk: usize,
-    url: String,
     /// The request covers the whole file: a server that ignores the range
     /// may answer 200.
     whole: bool,
@@ -386,74 +386,40 @@ struct Sink {
     /// Exclusive.
     end: u64,
     written: Arc<AtomicU64>,
-    abort: Arc<AtomicBool>,
-}
-
-/// How a transfer's body ended: a transfer error, too many bytes, or a
-/// failed write of the part file.
-#[derive(Default)]
-struct Received {
-    error: Option<String>,
-    rejected: bool,
     write_error: Option<String>,
 }
 
 impl Range {
     fn run(self) -> Event {
-        let Self { request, job, chunk, url, whole, mut sink } = self;
-        let request = request.header("Range", format!("bytes={}-{}", sink.cursor, sink.end - 1));
-        let mut status = 0;
-        let received = match request.call() {
-            Err(error) => Received { error: Some(error.to_string()), ..Received::default() },
-            Ok(response) => {
-                status = response.status().as_u16();
-                // A server that ignores the range must not overwrite other
-                // ranges.
-                let rejected = status < 400 && status != 206 && !(status == 200 && whole);
-                if status >= 400 || rejected {
-                    Received { rejected, ..Received::default() }
-                } else {
-                    sink.receive(response.into_body())
-                }
-            }
-        };
+        let Self { transfer, job, chunk, whole, mut sink } = self;
+        // A server that ignores the range must not overwrite other ranges.
+        let accept = |status| status == 206 || (status == 200 && whole);
+        let outcome = transfer.run(accept, &mut |bytes| sink.receive(bytes));
         Event::Range {
             job,
             chunk,
-            url,
-            status,
-            error: received.error,
-            rejected: received.rejected,
-            write_error: received.write_error,
+            url: transfer.url,
+            outcome,
+            write_error: sink.write_error,
             cursor: sink.cursor,
         }
     }
 }
 
 impl Sink {
-    fn receive(&mut self, body: ureq::Body) -> Received {
-        let mut reader = body.into_reader();
-        let mut buffer = vec![0; READ_BYTES];
-        loop {
-            if self.abort.load(Ordering::Relaxed) {
-                return Received { error: Some("download aborted".into()), ..Received::default() };
-            }
-            let read = match reader.read(&mut buffer) {
-                Ok(0) => return Received::default(),
-                Ok(read) => read,
-                Err(error) => {
-                    return Received { error: Some(error.to_string()), ..Received::default() };
-                }
-            };
-            if self.cursor + read as u64 > self.end {
-                return Received { rejected: true, ..Received::default() };
-            }
-            if let Err(error) = self.file.write_all_at(&buffer[..read], self.cursor) {
-                return Received { write_error: Some(error.to_string()), ..Received::default() };
-            }
-            self.cursor += read as u64;
-            self.written.fetch_add(read as u64, Ordering::Relaxed);
+    /// Writes `bytes` at the cursor; more bytes than the range holds, or a
+    /// failed write, stop the transfer.
+    fn receive(&mut self, bytes: &[u8]) -> std::result::Result<(), Abort> {
+        if self.cursor + bytes.len() as u64 > self.end {
+            return Err(Abort);
         }
+        if let Err(error) = self.file.write_all_at(bytes, self.cursor) {
+            self.write_error = Some(error.to_string());
+            return Err(Abort);
+        }
+        self.cursor += bytes.len() as u64;
+        self.written.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -466,9 +432,11 @@ struct Downloader<'a> {
     active: usize,
     sender: Sender<Event>,
     events: Receiver<Event>,
-    /// Set when the downloader goes: transfers and hashes still running stop
+    /// Set when the downloader goes: transfers stop within a second, hashes
     /// at their next read.
     abort: Arc<AtomicBool>,
+    /// The transfer and hash threads not yet known to have ended.
+    threads: Vec<JoinHandle<()>>,
     written: Arc<AtomicU64>,
     reused_files: usize,
     reused_bytes: u64,
@@ -478,17 +446,13 @@ struct Downloader<'a> {
 }
 
 impl Drop for Downloader<'_> {
+    /// Stops and joins every thread (`~Downloader`).
     fn drop(&mut self) {
         self.abort.store(true, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
     }
-}
-
-fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<()> {
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(work)
-        .map(|_| ())
-        .map_err(|error| Error::io("cannot start a download thread", &error))
 }
 
 fn backoff(attempts: u32) -> Instant {
@@ -527,6 +491,7 @@ impl<'a> Downloader<'a> {
             sender,
             events,
             abort: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
             written: Arc::new(AtomicU64::new(0)),
             reused_files: 0,
             reused_bytes: 0,
@@ -754,6 +719,28 @@ impl<'a> Downloader<'a> {
         store::rename(&temporary, &job.progress)
     }
 
+    fn spawn(&mut self, name: &str, work: impl FnOnce() + Send + 'static) -> Result<()> {
+        self.threads.retain(|thread| !thread.is_finished());
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(work)
+            .map_err(|error| Error::io("cannot start a download thread", &error))?;
+        self.threads.push(thread);
+        Ok(())
+    }
+
+    /// A transfer of `range` from `url`, with the token when `authenticate`.
+    fn transfer(&self, url: String, range: String, authenticate: bool) -> Transfer {
+        let token = &self.client.token;
+        Transfer {
+            url,
+            range,
+            token: (authenticate && !token.is_empty()).then(|| token.clone()),
+            https_only: self.client.https_only(),
+            abort: Arc::clone(&self.abort),
+        }
+    }
+
     fn start_hash(&mut self, index: usize) -> Result<()> {
         let job = &mut self.jobs[index];
         job.file = None;
@@ -761,7 +748,7 @@ impl<'a> Downloader<'a> {
         let part = job.part.clone();
         let sender = self.sender.clone();
         let abort = Arc::clone(&self.abort);
-        spawn("gufo-model-hash", move || {
+        self.spawn("gufo-model-hash", move || {
             let digest = sha256_file(&part, Some(&abort)).map_err(|error| error.to_string());
             let _ = sender.send(Event::Hashed { job: index, digest });
         })
@@ -800,42 +787,15 @@ impl<'a> Downloader<'a> {
     fn start_resolve(&mut self, index: usize) -> Result<()> {
         let job = &mut self.jobs[index];
         job.resolving = true;
+        let url = job.resolve_url.clone();
         self.active += 1;
-        // One byte proves access and gives the size and the CDN location.
-        let request = self.client.request(&job.resolve_url, true).header("Range", "bytes=0-0");
+        // One byte proves access and gives the size and the CDN location;
+        // the body is dropped.
+        let transfer = self.transfer(url, "0-0".into(), true);
         let sender = self.sender.clone();
-        spawn("gufo-model-resolve", move || {
-            let event = match request.call() {
-                Err(error) => Event::Resolved {
-                    job: index,
-                    status: 0,
-                    error: Some(error.to_string()),
-                    total: 0,
-                    url: String::new(),
-                },
-                Ok(response) => {
-                    use ureq::ResponseExt as _;
-                    let total = response
-                        .headers()
-                        .get("content-range")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.rsplit('/').next())
-                        .map(|total| {
-                            let digits: String =
-                                total.trim().chars().take_while(char::is_ascii_digit).collect();
-                            digits.parse().unwrap_or(0)
-                        })
-                        .unwrap_or(0);
-                    let url = response.get_uri().to_string();
-                    let status = response.status().as_u16();
-                    // Read the byte, so the connection can serve again; a
-                    // server that ignores the range is cut off.
-                    let mut rest = Vec::new();
-                    let _ = response.into_body().into_reader().take(1 << 16).read_to_end(&mut rest);
-                    Event::Resolved { job: index, status, error: None, total, url }
-                }
-            };
-            let _ = sender.send(event);
+        self.spawn("gufo-model-resolve", move || {
+            let outcome = transfer.run(|_| true, &mut |_| Ok(()));
+            let _ = sender.send(Event::Resolved { job: index, outcome });
         })
     }
 
@@ -855,26 +815,22 @@ impl<'a> Downloader<'a> {
         // A ranged file goes straight to its CDN location, without the
         // token.
         let url = if job.ranged { job.url.clone() } else { job.resolve_url.clone() };
+        let authenticate = !job.ranged;
         let state = &mut job.chunks[chunk];
         state.active = true;
+        let (cursor, end) = (state.cursor, state.end);
+        let whole = cursor == 0 && end == job.item.size;
         job.active += 1;
         self.active += 1;
         let range = Range {
-            request: self.client.request(&url, !job.ranged),
+            transfer: self.transfer(url, format!("{cursor}-{}", end - 1), authenticate),
             job: index,
             chunk,
-            url,
-            whole: state.cursor == 0 && state.end == job.item.size,
-            sink: Sink {
-                file,
-                cursor: state.cursor,
-                end: state.end,
-                written: Arc::clone(&self.written),
-                abort: Arc::clone(&self.abort),
-            },
+            whole,
+            sink: Sink { file, cursor, end, written: Arc::clone(&self.written), write_error: None },
         };
         let sender = self.sender.clone();
-        spawn("gufo-model-range", move || {
+        self.spawn("gufo-model-range", move || {
             let _ = sender.send(range.run());
         })
     }
@@ -913,15 +869,16 @@ impl<'a> Downloader<'a> {
     fn complete(&mut self, event: Event, console: &mut Console) -> Result<()> {
         match event {
             Event::Hashed { job, digest } => self.finish_hash(job, digest, console),
-            Event::Resolved { job: index, status, error, total, url } => {
+            Event::Resolved { job: index, outcome } => {
                 self.active -= 1;
                 let job = &mut self.jobs[index];
                 job.resolving = false;
-                if error.is_none() && (status == 206 || status == 200) {
+                let Outcome { ok, status, url, total, error } = outcome;
+                if ok && (status == 206 || status == 200) {
                     if status == 206 && total != job.item.size {
                         return Err(Error::new(format!(
-                            "{}the file is {total} bytes; the lock says {}",
-                            location(&job.item),
+                            "{} is {total} bytes; the lock says {}",
+                            describe(&job.item, error.as_deref(), status),
                             job.item.size
                         )));
                     }
@@ -935,16 +892,7 @@ impl<'a> Downloader<'a> {
                 job.resolve_not_before = backoff(job.resolve_attempts);
                 Ok(())
             }
-            Event::Range {
-                job: index,
-                chunk,
-                url,
-                status,
-                error,
-                rejected,
-                write_error,
-                cursor,
-            } => {
+            Event::Range { job: index, chunk, url, outcome, write_error, cursor } => {
                 self.active -= 1;
                 let job = &mut self.jobs[index];
                 job.active -= 1;
@@ -957,7 +905,7 @@ impl<'a> Downloader<'a> {
                         job.part.display()
                     )));
                 }
-                let ok = error.is_none() && !rejected;
+                let Outcome { ok, status, error, .. } = outcome;
                 if ok && state.cursor == state.end {
                     state.done = true;
                     job.done += 1;

@@ -1,13 +1,11 @@
-//! The pinned suite, the answer extraction and the offline regrade: the
-//! cases of `tests/models/deepseek_v4_flash/eval_test.cpp` and
-//! `tests/quality/eval_regrade_test.cpp`, plus edge cases of the C++
-//! extractor.
+//! The pinned suite and the answer extraction: the cases of
+//! `tests/models/deepseek_v4_flash/eval_test.cpp`, plus edge cases of the
+//! C++ extractor.
 
 #![allow(clippy::unwrap_used)]
 
 use gufo_eval::dataset::{self, AnswerKind, EvalCase};
 use gufo_eval::extract::{ExtractionStatus, extract_answer, grade_answer};
-use gufo_eval::regrade::{EvalCaseTrace, EvalTraceReport, regrade_trace};
 
 fn multiple_choice(answer: &str, choices: usize) -> EvalCase {
     EvalCase {
@@ -125,29 +123,4 @@ fn line_spec_extraction() {
     assert_eq!(extract_answer(&eval_case, "Answer: 12 - 10, 3").answer, "3,10,11,12");
     assert_eq!(extract_answer(&eval_case, "Answer: 30000000001").answer, "1");
     assert_eq!(extract_answer(&eval_case, "Answer: 123456").status, ExtractionStatus::NoAnswer);
-}
-
-#[test]
-fn regrade_counts_passed_and_matching_cases() {
-    let trace = |expected: &str, extracted: &str, passed: bool| EvalCaseTrace {
-        expected_answer: expected.into(),
-        extracted_answer: extracted.into(),
-        passed,
-        ..EvalCaseTrace::default()
-    };
-    let all = EvalTraceReport {
-        model_id: "qwen35-4b".into(),
-        cases: vec![trace("Paris", "Paris", true), trace("Tokyo", "Tokyo", true)],
-        ..EvalTraceReport::default()
-    };
-    let summary = regrade_trace(&all);
-    assert_eq!((summary.total_cases, summary.passed_cases, summary.failed_cases), (2, 2, 0));
-    assert_eq!(summary.pass_rate, 1.0);
-    let partial = EvalTraceReport {
-        cases: vec![trace("Paris", "London", false), trace("Tokyo", "Tokyo", true)],
-        ..EvalTraceReport::default()
-    };
-    let summary = regrade_trace(&partial);
-    assert_eq!((summary.passed_cases, summary.failed_cases), (1, 1));
-    assert_eq!(summary.pass_rate, 0.5);
 }

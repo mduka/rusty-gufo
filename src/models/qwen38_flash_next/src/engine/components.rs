@@ -159,6 +159,8 @@ impl Model {
         self.executor.stream().synchronize().map_err(|e| format!("restore drain: {e}"))?;
         s.native.preserve(0, 0)?;
         s.valid = false;
+        // The loads overwrite the recurrent state and history.
+        s.native.chain.discard();
         // Greedy anchors and the draft table follow the rewritten history.
         s.anchor_hint = None;
         // The restore rewrites the tokens in place, not through a snapshot.

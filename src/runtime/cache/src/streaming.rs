@@ -10,12 +10,12 @@
 //! Restores divide staging into pieces: reader threads read and check files
 //! straight into them while the restoring thread copies earlier pieces into
 //! the slot, each piece rewritten only after its copy settled. The disk
-//! store writes from host byte slices, so writers gather each piece in a
-//! host buffer of one piece beside the (pinned) staging region.
+//! store writes from host byte slices, so writers gather pieces in a host
+//! buffer of two pieces beside the (pinned) staging region.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,13 +31,13 @@ use crate::disk::{
 use crate::error::{Error, Result};
 use crate::ledger::{PersistencePin, ResourceCategory, ResourceCharge, ResourceLedger};
 use crate::memory::Region;
-use crate::slot::{BorrowedRows, RowPin};
+use crate::slot::{self, BorrowedRows, RowPin};
 use crate::stop::{StopSource, StopToken};
 use crate::types::{ComponentDescriptor, ComponentPosition, Rows, Token, first_chunk_row};
 
-/// Disk writes move one piece at a time. A restore reads and checks files
-/// into [`DISK_RESTORE_READERS`] pieces in parallel while it copies others
-/// out.
+/// Disk writes move two pieces at a time, reading one while writing the
+/// other. A restore reads and checks files into [`DISK_RESTORE_READERS`]
+/// pieces in parallel while it copies others out.
 pub const DISK_STAGING_PIECE_BYTES: usize = 1 << 20;
 pub const DISK_RESTORE_READERS: usize = 8;
 pub const DEFAULT_DISK_STAGING_BYTES: usize = DISK_RESTORE_READERS * DISK_STAGING_PIECE_BYTES;
@@ -231,12 +231,101 @@ enum Reader {
     },
 }
 
+const DEPENDENCY_PENDING: u8 = 0;
+const DEPENDENCY_WRITTEN: u8 = 1;
+const DEPENDENCY_LOST: u8 = 2;
+
+/// [`DependencyState::heir`] values besides a pending slot's index.
+const NO_HEIR: usize = usize::MAX;
+const INCOMING_HEIR: usize = usize::MAX - 1;
+
+/// The state behind a [`PersistenceDependency`] (Gufo #1549).
+struct DependencyState {
+    file: DiskFileId,
+    /// Set before `value` becomes written (release), read after (acquire).
+    writer: AtomicU64,
+    value: AtomicU8,
+    // The rest is accessed only under the queue mutex; atomics give the
+    // shared state interior mutability without `unsafe`.
+    /// Set once the queue takes the source; a pending state stays held until
+    /// it is written or lost.
+    held: AtomicBool,
+    /// Release scratch: the source is in a job being coalesced, displaced,
+    /// discarded or failed, and the remaining job that inherits it (a
+    /// pending slot, [`INCOMING_HEIR`] or [`NO_HEIR`]).
+    releasing: AtomicBool,
+    heir: AtomicUsize,
+    /// How many queued jobs, and the incoming one, still require it.
+    required: AtomicUsize,
+}
+
+impl DependencyState {
+    fn written(&self) -> bool {
+        self.value.load(Ordering::Acquire) == DEPENDENCY_WRITTEN
+    }
+
+    fn lost(&self) -> bool {
+        self.value.load(Ordering::Acquire) == DEPENDENCY_LOST
+    }
+
+    /// Marks a pending state lost; written stays written.
+    fn lose(&self) {
+        let _ = self.value.compare_exchange(
+            DEPENDENCY_PENDING,
+            DEPENDENCY_LOST,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// A later job may reference a shared chunk file that an earlier queued job
+/// still has to write. The writer's source hands out a dependency on that
+/// file: pending until the queue publishes the writer, written after, and
+/// lost once the source is dropped unwritten (a failed write, or a
+/// discarded, coalesced or displaced job that no queued job needs the file
+/// from). Such a job's source otherwise moves to the earliest remaining job
+/// that requires it (Gufo #1549). The default is empty.
+#[derive(Clone, Default)]
+pub struct PersistenceDependency {
+    state: Option<Arc<DependencyState>>,
+}
+
+impl PersistenceDependency {
+    /// No dependency: a private file's.
+    pub fn is_empty(&self) -> bool {
+        self.state.is_none()
+    }
+
+    pub fn file(&self) -> DiskFileId {
+        self.state.as_ref().map_or_else(DiskFileId::default, |state| state.file)
+    }
+
+    /// The checkpoint whose publication wrote the file; the default until
+    /// written.
+    pub fn writer(&self) -> CheckpointId {
+        match &self.state {
+            Some(state) if state.written() => CheckpointId(state.writer.load(Ordering::Relaxed)),
+            _ => CheckpointId::default(),
+        }
+    }
+
+    pub fn written(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| state.written())
+    }
+
+    pub fn lost(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| state.lost())
+    }
+}
+
 /// One file of a durable checkpoint and where its bytes come from. Sources
 /// retain immutable storage, assigned spill backing or discardable
 /// observations. Backed borrowers wait for preservation before disk work
 /// unless they read live pieces; live reads and observations pin one piece
 /// until its transfer completes. Capture supplies private state and tails
-/// before submitting a job.
+/// before submitting a job. Dropping a source marks its unwritten
+/// dependency lost.
 pub struct PersistenceSource {
     reader: Reader,
     rows: Option<Arc<BorrowedRows>>,
@@ -250,6 +339,18 @@ pub struct PersistenceSource {
     file: DiskFileId,
     bytes: u64,
     alignment: usize,
+    /// Pinned bytes the owning job counted for this source (its capacity
+    /// then).
+    counted: usize,
+    dependency: Option<Arc<DependencyState>>,
+}
+
+impl Drop for PersistenceSource {
+    fn drop(&mut self) {
+        if let Some(dependency) = &self.dependency {
+            dependency.lose();
+        }
+    }
 }
 
 impl PersistenceSource {
@@ -293,6 +394,8 @@ impl PersistenceSource {
             file,
             bytes,
             alignment,
+            counted: 0,
+            dependency: None,
         })
     }
 
@@ -342,6 +445,8 @@ impl PersistenceSource {
             file,
             bytes,
             alignment,
+            counted: 0,
+            dependency: None,
         })
     }
 
@@ -377,6 +482,8 @@ impl PersistenceSource {
             file,
             bytes,
             alignment,
+            counted: 0,
+            dependency: None,
         })
     }
 
@@ -386,6 +493,28 @@ impl PersistenceSource {
 
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// The dependency later jobs take on this source's shared file; empty
+    /// for private files. Call before submitting the job that owns the
+    /// source (Gufo #1549).
+    pub fn dependency(&mut self) -> PersistenceDependency {
+        if self.private_file {
+            return PersistenceDependency::default();
+        }
+        let file = self.file;
+        let state = self.dependency.get_or_insert_with(|| {
+            Arc::new(DependencyState {
+                file,
+                writer: AtomicU64::new(0),
+                value: AtomicU8::new(DEPENDENCY_PENDING),
+                held: AtomicBool::new(false),
+                releasing: AtomicBool::new(false),
+                heir: AtomicUsize::new(NO_HEIR),
+                required: AtomicUsize::new(0),
+            })
+        });
+        PersistenceDependency { state: Some(state.clone()) }
     }
 
     fn pin_persistence(&self) -> Result<PersistencePin> {
@@ -866,8 +995,11 @@ impl StreamedStore {
                 alignment: source.alignment,
             });
         }
-        // Writes take one piece at a time, as before restores had several.
-        let mut host = vec![0; self.staging.len().min(self.piece_bytes)];
+        // Writes use two pieces of staging, reading one while the other is
+        // checksummed and written, and still release the staging access and
+        // recheck `model_idle` every two pieces for foreground restores
+        // (Gufo #1549).
+        let mut host = vec![0; self.staging.len().min(2 * self.piece_bytes)];
         lock(timing).allocator_ns += elapsed(start);
         let mut costs = DiskPublicationStats::default();
         let published = self.disk.publish_stream(
@@ -1646,6 +1778,13 @@ fn manifest_capacity(manifest: &DiskManifest) -> Result<usize> {
 pub struct PersistenceJob {
     manifest: Arc<DiskManifest>,
     sources: Vec<PersistenceSource>,
+    /// Shared files the manifest inherits from jobs that may still be
+    /// queued.
+    requires: Vec<Arc<DependencyState>>,
+    /// Metadata for sources moved in from coalesced, displaced, discarded or
+    /// failed jobs, and how many.
+    transferred_metadata: ResourceCharge,
+    transferred_sources: usize,
     file: DiskFileId,
     pinned_bytes: usize,
     submitted: u64,
@@ -1659,25 +1798,92 @@ impl PersistenceJob {
         manifest: &DiskManifest,
         sources: Vec<PersistenceSource>,
     ) -> Result<Self> {
+        Self::with_dependencies(ledger, file, manifest, sources, Vec::new())
+    }
+
+    /// A job whose manifest inherits shared files named by `dependencies`
+    /// from jobs that may still be queued: the queue writes it only after
+    /// each is written, and drops it once one is lost.
+    /// [`PersistenceQueue::try_submit`] refuses a dependency that is lost,
+    /// or pending without a queued job holding it (Gufo #1549).
+    pub fn with_dependencies(
+        ledger: &ResourceLedger,
+        file: DiskFileId,
+        manifest: &DiskManifest,
+        mut sources: Vec<PersistenceSource>,
+        dependencies: Vec<PersistenceDependency>,
+    ) -> Result<Self> {
+        // Dependency states are charged to the job whose sources create
+        // them, though dependents may keep them, a few dozen bytes each, a
+        // little longer.
+        let states = sources.iter().filter(|source| source.dependency.is_some()).count();
         let mut reservation = ledger.reserve(
             ResourceCategory::Metadata,
             add(
-                add(std::mem::size_of::<Self>(), manifest_capacity(manifest)?)?,
-                multiply(sources.capacity(), std::mem::size_of::<PersistenceSource>())?,
+                add(
+                    add(std::mem::size_of::<Self>(), manifest_capacity(manifest)?)?,
+                    multiply(sources.capacity(), std::mem::size_of::<PersistenceSource>())?,
+                )?,
+                add(
+                    multiply(states, std::mem::size_of::<DependencyState>())?,
+                    multiply(
+                        dependencies.capacity(),
+                        std::mem::size_of::<PersistenceDependency>(),
+                    )?,
+                )?,
             )?,
         )?;
         let mut pinned_bytes = 0;
-        for source in &sources {
-            pinned_bytes = add(pinned_bytes, source.capacity())?;
+        for source in &mut sources {
+            source.counted = source.capacity();
+            pinned_bytes = add(pinned_bytes, source.counted)?;
         }
         Ok(Self {
             manifest: Arc::new(manifest.clone()),
             sources,
+            requires: dependencies.into_iter().filter_map(|dependency| dependency.state).collect(),
+            transferred_metadata: ResourceCharge::default(),
+            transferred_sources: 0,
             file,
             pinned_bytes,
             submitted: 0,
             _metadata: reservation.convert()?,
         })
+    }
+
+    /// Whether every dependency is written.
+    fn ready(&self) -> bool {
+        self.requires.iter().all(|dependency| dependency.written())
+    }
+
+    /// Whether backed borrowed rows are preserved, unless read live: false
+    /// while one still lives in its slot. Retired or failed rows count as
+    /// preserved: the write fails at once.
+    fn preserved(&self) -> bool {
+        for source in &self.sources {
+            let Some(rows) = source.rows.as_ref().filter(|rows| rows.has_backing()) else {
+                continue;
+            };
+            if source.live_reads {
+                continue;
+            }
+            if !rows.is_valid() || rows.preservation_failed() {
+                return true;
+            }
+            if rows.location().is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Marks the shared sources a leaving job kept (no heir took them) lost
+    /// while still under the queue mutex, so no submission in between sees
+    /// them held.
+    fn lose_kept(&self) {
+        for dependency in self.sources.iter().filter_map(|source| source.dependency.as_ref()) {
+            dependency.lose();
+        }
     }
 
     pub fn manifest(&self) -> &DiskManifest {
@@ -1764,15 +1970,23 @@ fn extends(next: &DiskManifest, prior: &DiskManifest) -> bool {
         && next.tokens[..prior.tokens.len()] == prior.tokens[..]
 }
 
-/// Marks in `chosen` the pending jobs `job` coalesces or displaces. Returns
-/// the slot the job takes over, if any, and whether it coalesces redundant
-/// work; `None` when the queue refuses the job.
+/// What [`choose_replaced`] chose: the slot the job takes over, if any,
+/// whether it coalesces redundant work, and how many jobs it releases.
+struct Replacement {
+    slot: Option<usize>,
+    redundant: bool,
+    displaced: usize,
+}
+
+/// Marks in `chosen` the pending jobs `job` coalesces or displaces; `None`
+/// when the queue refuses the job. The caller checks that the job then fits
+/// with the exact sizes of [`QueueState::mark`].
 fn choose_replaced(
     state: &QueueState,
     chosen: &mut [bool],
     job: &PersistenceJob,
     max_bytes: usize,
-) -> Option<(Option<usize>, bool)> {
+) -> Option<Replacement> {
     chosen.fill(false);
     let pending = &state.pending;
     let stats = &state.stats;
@@ -1837,6 +2051,44 @@ fn choose_replaced(
                         .is_some_and(|earlier| extends(&other.manifest, &earlier.manifest))
             })
     };
+    // A released job's shared sources that a queued job, or this one, still
+    // requires stay pinned by their heir: count requirers, so the choice
+    // below credits coalescing only with what it frees (Gufo #1549).
+    let clear = |item: &PersistenceJob| {
+        for dependency in item.sources.iter().filter_map(|source| source.dependency.as_ref()) {
+            dependency.required.store(0, Ordering::Relaxed);
+        }
+        for dependency in &item.requires {
+            dependency.required.store(0, Ordering::Relaxed);
+        }
+    };
+    pending.iter().flatten().for_each(|item| clear(item));
+    clear(job);
+    let require = |requirer: &PersistenceJob, more: bool| {
+        for dependency in &requirer.requires {
+            if more {
+                dependency.required.fetch_add(1, Ordering::Relaxed);
+            } else {
+                dependency.required.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    };
+    pending.iter().flatten().for_each(|item| require(item, true));
+    require(job, true);
+    let frees = |item: &PersistenceJob| {
+        let kept: usize = item
+            .sources
+            .iter()
+            .filter(|source| {
+                source
+                    .dependency
+                    .as_ref()
+                    .is_some_and(|dependency| dependency.required.load(Ordering::Relaxed) != 0)
+            })
+            .map(|source| source.counted)
+            .sum();
+        item.pinned_bytes - kept.min(item.pinned_bytes)
+    };
     let fits = |released: usize, displaced: usize| {
         let pinned = stats.pinned_bytes - released;
         stats.pending - displaced < pending.len()
@@ -1846,12 +2098,20 @@ fn choose_replaced(
     // A larger turn end can need more than one covered turn end to make
     // room, so a full queue keeps coalescing until it fits instead of
     // skipping the newest turn end.
-    let (mut released, mut displaced) = (0, 0);
+    let mut displaced = 0;
     let mut replacement = None;
     while let Some(i) = (0..pending.len()).find(|&i| covered(chosen, i)) {
         replacement.get_or_insert(i);
         chosen[i] = true;
-        released += pending[i].as_ref().map_or(0, |job| job.pinned_bytes);
+        if let Some(item) = &pending[i] {
+            require(item, false);
+        }
+        // A choice can free what earlier ones kept for it.
+        let released = (0..pending.len())
+            .filter(|&j| chosen[j])
+            .filter_map(|j| pending[j].as_deref())
+            .map(&frees)
+            .sum();
         displaced += 1;
         if !generated || !full || fits(released, displaced) {
             break;
@@ -1886,11 +2146,10 @@ fn choose_replaced(
         }
         if let Some(r) = replacement {
             chosen[r] = true;
-            released = pending[r].as_ref().map_or(0, |job| job.pinned_bytes);
             displaced = 1;
         }
     }
-    fits(released, displaced).then_some((replacement, redundant))
+    Some(Replacement { slot: replacement, redundant, displaced })
 }
 
 struct QueueState {
@@ -1898,6 +2157,8 @@ struct QueueState {
     /// `try_submit` scratch, sized with `pending` so submission allocates
     /// no table.
     chosen: Vec<bool>,
+    /// Per pending slot: the sources it inherits from released jobs.
+    extra: Vec<usize>,
     /// The manifest the writer is publishing.
     active: Option<Arc<DiskManifest>>,
     stats: PersistenceQueueStats,
@@ -1907,38 +2168,332 @@ struct QueueState {
     sequence: u64,
 }
 
+/// Pinned bytes the released jobs free, and those the incoming job takes.
+#[derive(Default)]
+struct Release {
+    freed: usize,
+    incoming_bytes: usize,
+    incoming_sources: usize,
+}
+
+/// Charges metadata for `count` more moved-in sources and reserves room for
+/// them, so [`QueueState::move_sources`] allocates nothing. A later failure
+/// leaves only spare capacity and a larger charge behind.
+fn make_room(ledger: &ResourceLedger, heir: &mut PersistenceJob, count: usize) -> Result<()> {
+    let mut reservation = ledger.reserve(
+        ResourceCategory::Metadata,
+        multiply(add(heir.transferred_sources, count)?, std::mem::size_of::<PersistenceSource>())?,
+    )?;
+    heir.sources.try_reserve(count).map_err(|_| Error::Alloc)?;
+    heir.transferred_metadata = reservation.convert()?;
+    Ok(())
+}
+
+/// Releasing jobs (`chosen`, and `failed` once out of `pending`) hand each
+/// shared source to the earliest remaining pending job that requires it,
+/// else to the incoming job when it does, so a capture that inherited the
+/// source still has its rows written. Jobs only require states that earlier
+/// jobs hold, so an heir never waits on its own dependents. Under the
+/// mutex: `mark`, then `reserve`, then `move_sources`; `unmark` on any exit
+/// that does not move (Gufo #1549).
+impl QueueState {
+    fn for_released_jobs(
+        &self,
+        failed: Option<&PersistenceJob>,
+        mut visit: impl FnMut(&PersistenceJob),
+    ) {
+        for (job, _) in self.pending.iter().zip(&self.chosen).filter(|(_, chosen)| **chosen) {
+            if let Some(job) = job {
+                visit(job);
+            }
+        }
+        if let Some(job) = failed {
+            visit(job);
+        }
+    }
+
+    fn for_released(
+        &self,
+        failed: Option<&PersistenceJob>,
+        mut visit: impl FnMut(&DependencyState),
+    ) {
+        self.for_released_jobs(failed, |job| {
+            for dependency in job.sources.iter().filter_map(|source| source.dependency.as_ref()) {
+                visit(dependency);
+            }
+        });
+    }
+
+    fn unmark(&self, failed: Option<&PersistenceJob>) {
+        self.for_released(failed, |dependency| {
+            dependency.releasing.store(false, Ordering::Relaxed);
+            dependency.heir.store(NO_HEIR, Ordering::Relaxed);
+        });
+    }
+
+    fn mark(
+        &mut self,
+        failed: Option<&PersistenceJob>,
+        incoming: Option<&PersistenceJob>,
+    ) -> Release {
+        self.for_released(failed, |dependency| {
+            dependency.releasing.store(true, Ordering::Relaxed);
+            dependency.heir.store(NO_HEIR, Ordering::Relaxed);
+        });
+        for (i, job) in self.pending.iter().enumerate() {
+            let Some(job) = job.as_ref().filter(|_| !self.chosen[i]) else {
+                continue;
+            };
+            for dependency in &job.requires {
+                if !dependency.releasing.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let heir = dependency.heir.load(Ordering::Relaxed);
+                let earlier = heir == NO_HEIR
+                    || self.pending[heir]
+                        .as_ref()
+                        .is_none_or(|heir| job.submitted < heir.submitted);
+                if earlier {
+                    dependency.heir.store(i, Ordering::Relaxed);
+                }
+            }
+        }
+        if let Some(incoming) = incoming {
+            for dependency in &incoming.requires {
+                if dependency.releasing.load(Ordering::Relaxed)
+                    && dependency.heir.load(Ordering::Relaxed) == NO_HEIR
+                {
+                    dependency.heir.store(INCOMING_HEIR, Ordering::Relaxed);
+                }
+            }
+        }
+        let mut extra = std::mem::take(&mut self.extra);
+        extra.fill(0);
+        let mut result = Release::default();
+        self.for_released_jobs(failed, |item| {
+            let mut kept = 0;
+            for source in &item.sources {
+                let Some(dependency) = &source.dependency else {
+                    continue;
+                };
+                match dependency.heir.load(Ordering::Relaxed) {
+                    NO_HEIR => {}
+                    INCOMING_HEIR => {
+                        result.incoming_bytes += source.counted;
+                        result.incoming_sources += 1;
+                    }
+                    heir => {
+                        kept += source.counted;
+                        extra[heir] += 1;
+                    }
+                }
+            }
+            result.freed += item.pinned_bytes - kept;
+        });
+        self.extra = extra;
+        result
+    }
+
+    fn reserve(
+        &mut self,
+        ledger: &ResourceLedger,
+        incoming: Option<&mut PersistenceJob>,
+        release: &Release,
+    ) -> Result<()> {
+        if let Some(incoming) = incoming
+            && release.incoming_sources != 0
+        {
+            make_room(ledger, incoming, release.incoming_sources)?;
+        }
+        for (job, &extra) in self.pending.iter_mut().zip(&self.extra) {
+            if extra != 0
+                && let Some(job) = job
+            {
+                make_room(ledger, job, extra)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves `item`'s marked sources to their heirs; `item` is out of
+    /// `pending`. Allocates nothing.
+    fn move_sources(
+        &mut self,
+        item: &mut PersistenceJob,
+        mut incoming: Option<&mut PersistenceJob>,
+    ) {
+        let moving = item.sources.extract_if(.., |source| {
+            source.dependency.as_ref().is_some_and(|dependency| {
+                dependency.releasing.store(false, Ordering::Relaxed);
+                dependency.heir.load(Ordering::Relaxed) != NO_HEIR
+            })
+        });
+        for source in moving {
+            let Some(dependency) = source.dependency.clone() else {
+                continue;
+            };
+            let at = dependency.heir.swap(NO_HEIR, Ordering::Relaxed);
+            let heir = if at == INCOMING_HEIR {
+                incoming.as_deref_mut()
+            } else {
+                self.pending.get_mut(at).and_then(Option::as_deref_mut)
+            };
+            let Some(heir) = heir else {
+                continue;
+            };
+            heir.requires.retain(|required| !Arc::ptr_eq(required, &dependency));
+            heir.pinned_bytes += source.counted;
+            heir.transferred_sources += 1;
+            if at != INCOMING_HEIR {
+                self.stats.pinned_bytes += source.counted;
+            }
+            heir.sources.push(source);
+        }
+    }
+
+    /// A job that leaves the queue unwritten for its own reasons (a failed
+    /// write, a lost dependency) still hands its shared sources to the
+    /// earliest queued job requiring each. `job` is not pending.
+    fn hand_over(&mut self, ledger: &ResourceLedger, job: &mut PersistenceJob) {
+        self.chosen.fill(false);
+        let release = self.mark(Some(job), None);
+        match self.reserve(ledger, None, &release) {
+            Ok(()) => self.move_sources(job, None),
+            Err(_) => self.unmark(Some(job)),
+        }
+        job.lose_kept();
+    }
+}
+
 struct QueueShared {
     store: Arc<StreamedStore>,
+    ledger: ResourceLedger,
     config: PersistenceQueueConfig,
     state: Mutex<QueueState>,
     wake: Condvar,
     stop: StopSource,
+    /// Advances, under the state mutex, on every queue event the writer may
+    /// wait for.
+    generation: AtomicU64,
+    /// The writer sleeps on slot preservation (set under the state mutex).
+    preservation_wait: AtomicBool,
 }
 
 impl QueueShared {
+    /// Advances the generation; call under the state mutex, then
+    /// [`QueueShared::notify`].
+    fn advance(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Wakes the writer and [`PersistenceQueue::drain`], also while the
+    /// writer sleeps on slot preservation. Call after releasing the state
+    /// mutex.
+    fn notify(&self) {
+        self.wake.notify_all();
+        if self.preservation_wait.load(Ordering::SeqCst) {
+            slot::wake_preservation_waiters();
+        }
+    }
+
+    /// Runs `change` and advances the generation under the mutex, then
+    /// wakes the writer and drain.
+    fn change(&self, change: impl FnOnce(&mut QueueState)) {
+        {
+            let mut state = lock(&self.state);
+            change(&mut state);
+            self.advance();
+        }
+        self.notify();
+    }
+
+    /// The next job to write, or one that fails unwritten (`Err`): jobs run
+    /// oldest first among those ready, with preserved sources and written
+    /// dependencies. `None` once stopped.
+    fn next(&self) -> Option<std::result::Result<Box<PersistenceJob>, Box<PersistenceJob>>> {
+        let mut state = lock(&self.state);
+        loop {
+            while !state.stopped && state.stats.pending == 0 {
+                state = self.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.stopped {
+                return None;
+            }
+            // A lost dependency fails its job unwritten. Its own sources go
+            // to the earliest queued job requiring each (`hand_over`), which
+            // follows in turn if it needs the lost file too; the rest are
+            // lost.
+            let lost = state.pending.iter().position(|job| {
+                job.as_ref().is_some_and(|job| job.requires.iter().any(|d| d.lost()))
+            });
+            if let Some(mut doomed) = lost.and_then(|i| state.pending[i].take()) {
+                state.hand_over(&self.ledger, &mut doomed);
+                state.stats.pinned_bytes -= doomed.pinned_bytes;
+                state.stats.pending -= 1;
+                state.stats.failed += 1;
+                state.discard_callbacks += 1;
+                return Some(Err(doomed));
+            }
+            // Read before checking rows, so a transition after the check
+            // ends the wait below.
+            let epoch = slot::preservation_epoch();
+            let mut preserving = false;
+            let mut oldest: Option<usize> = None;
+            for (i, job) in state.pending.iter().enumerate() {
+                let Some(job) = job.as_ref().filter(|job| job.ready()) else {
+                    continue;
+                };
+                if !job.preserved() {
+                    preserving = true;
+                    continue;
+                }
+                let older = oldest
+                    .and_then(|o| state.pending[o].as_ref())
+                    .is_none_or(|current| job.submitted < current.submitted);
+                if older {
+                    oldest = Some(i);
+                }
+            }
+            if let Some(job) = oldest.and_then(|i| state.pending[i].take()) {
+                state.active = Some(job.manifest.clone());
+                return Some(Ok(job));
+            }
+            // Dependencies change only through queue events, which notify.
+            // Preservation completes outside the queue: Gufo #1549 polls it
+            // (1 ms, backing off to 16 ms); this sleeps until a slot
+            // announces a transition or a queue event.
+            let seen = self.generation.load(Ordering::SeqCst);
+            if preserving {
+                self.preservation_wait.store(true, Ordering::SeqCst);
+                drop(state);
+                slot::wait_for_preservation(epoch, || {
+                    self.generation.load(Ordering::SeqCst) == seen
+                });
+                state = lock(&self.state);
+                self.preservation_wait.store(false, Ordering::SeqCst);
+            } else {
+                while !state.stopped && self.generation.load(Ordering::SeqCst) == seen {
+                    state = self.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
     fn run(&self) {
         let token = self.stop.token();
         loop {
-            let mut job = {
-                let mut state = lock(&self.state);
-                while !state.stopped && state.stats.pending == 0 {
-                    state = self.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
-                }
-                if state.stopped {
-                    return;
-                }
-                let oldest = state
-                    .pending
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, job)| job.as_ref().map(|job| (job.submitted, i)))
-                    .min()
-                    .map(|(_, i)| i);
-                let Some(job) = oldest.and_then(|i| state.pending[i].take()) else {
+            let mut job = match self.next() {
+                None => return,
+                Some(Ok(job)) => job,
+                Some(Err(doomed)) => {
+                    let id = doomed.manifest.checkpoint;
+                    drop(doomed);
+                    if let Some(completed) = &self.config.completed {
+                        completed(id, false);
+                    }
+                    self.change(|state| state.discard_callbacks -= 1);
                     continue;
-                };
-                state.active = Some(job.manifest.clone());
-                job
+                }
             };
             let mut succeeded = false;
             let mut timing = TransferTiming::default();
@@ -1961,6 +2516,12 @@ impl QueueShared {
                 ) {
                     Ok(()) => {
                         succeeded = true;
+                        for dependency in
+                            job.sources.iter().filter_map(|source| source.dependency.as_ref())
+                        {
+                            dependency.writer.store(job.manifest.checkpoint.0, Ordering::Relaxed);
+                            dependency.value.store(DEPENDENCY_WRITTEN, Ordering::Release);
+                        }
                         break;
                     }
                     Err(Error::DiskExhausted) => {
@@ -1978,13 +2539,25 @@ impl QueueShared {
                     Err(_) => break,
                 }
             }
+            // As for discarded jobs, dependents take over or see the loss
+            // before the completion runs. Its pins leave the stats here,
+            // with the move, so the heirs' share is never counted twice.
+            if !succeeded {
+                self.change(|state| {
+                    state.hand_over(&self.ledger, &mut job);
+                    // Its pins go with its budget: what no heir took is
+                    // dropped.
+                    job.sources.clear();
+                    state.stats.pinned_bytes -= job.pinned_bytes;
+                    job.pinned_bytes = 0;
+                });
+            }
             if let Some(completed) = &self.config.completed {
                 // Publication stays durable and discoverable at restart even
                 // if optional serving metadata cannot be admitted now.
                 completed(job.manifest.checkpoint, succeeded);
             }
-            {
-                let mut state = lock(&self.state);
+            self.change(|state| {
                 if succeeded {
                     state.stats.completed += 1;
                 } else {
@@ -1996,8 +2569,7 @@ impl QueueShared {
                 state.active = None;
                 // Free the job before its admission and pins can be reused.
                 drop(job);
-            }
-            self.wake.notify_all();
+            });
         }
     }
 }
@@ -2009,6 +2581,8 @@ impl QueueShared {
 /// their newest descendant. Generated frontiers coalesce only when the queue
 /// has no room, keeping two newer ones. Under pressure, recent jobs may
 /// replace the oldest pending non-learned job; active writes are untouched.
+/// Jobs run oldest first among those ready: preserved sources and written
+/// dependencies. A job whose dependency is lost fails without a write.
 pub struct PersistenceQueue {
     shared: Arc<QueueShared>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -2026,7 +2600,7 @@ impl PersistenceQueue {
                 ResourceCategory::Metadata,
                 add(
                     std::mem::size_of::<QueueShared>(),
-                    multiply(config.max_depth, std::mem::size_of::<usize>() + 1)?,
+                    multiply(config.max_depth, 2 * std::mem::size_of::<usize>() + 1)?,
                 )?,
             )?
             .convert()?;
@@ -2035,9 +2609,11 @@ impl PersistenceQueue {
         }
         let shared = Arc::new(QueueShared {
             store,
+            ledger: ledger.clone(),
             state: Mutex::new(QueueState {
                 pending: (0..config.max_depth).map(|_| None).collect(),
                 chosen: vec![false; config.max_depth],
+                extra: vec![0; config.max_depth],
                 active: None,
                 stats: PersistenceQueueStats::default(),
                 stopped: false,
@@ -2047,6 +2623,8 @@ impl PersistenceQueue {
             config,
             wake: Condvar::new(),
             stop: StopSource::new(),
+            generation: AtomicU64::new(0),
+            preservation_wait: AtomicBool::new(false),
         });
         let worker = {
             let shared = shared.clone();
@@ -2059,10 +2637,18 @@ impl PersistenceQueue {
     }
 
     /// Queues `job` without waiting. False when stopped, coalesced into an
-    /// equal job, or refused for want of depth or pinned bytes.
+    /// equal job, refused for want of depth or pinned bytes, for rows
+    /// retired since capture, or for a dependency that is lost or that no
+    /// queued job holds.
     pub fn try_submit(&self, job: PersistenceJob) -> bool {
-        let mut state = lock(&self.shared.state);
-        if state.stopped {
+        let shared = &*self.shared;
+        let mut state = lock(&shared.state);
+        // A lost dependency can never be written, and one no queued job
+        // holds never will be: the job would only fail, or wait forever.
+        let unheld = job.requires.iter().any(|dependency| {
+            dependency.lost() || (!dependency.written() && !dependency.held.load(Ordering::Relaxed))
+        });
+        if state.stopped || unheld {
             state.stats.skipped += 1;
             return false;
         }
@@ -2073,74 +2659,126 @@ impl PersistenceQueue {
             return false;
         }
         let mut slot = state.pending.iter().position(Option::is_none);
+        let max_bytes = shared.config.max_pinned_bytes;
         let mut chosen = std::mem::take(&mut state.chosen);
-        let plan = choose_replaced(&state, &mut chosen, &job, self.shared.config.max_pinned_bytes);
-        let Some((replacement, redundant)) = plan else {
-            state.chosen = chosen;
+        let plan = choose_replaced(&state, &mut chosen, &job, max_bytes);
+        state.chosen = chosen;
+        let Some(Replacement { slot: replacement, redundant, displaced }) = plan else {
             state.stats.skipped += 1;
             return false;
         };
-        let mut next = Box::new(job);
+        // Exact sizes for the released set, before changing anything.
+        let release = state.mark(None, Some(&job));
+        {
+            // Rows retired since capture cannot be pinned or written: refuse
+            // before changing anything, so no job is released for one that
+            // fails.
+            let retired = job
+                .sources
+                .iter()
+                .any(|source| source.rows.as_ref().is_some_and(|rows| !rows.is_valid()));
+            let generated = job.manifest.purpose == CheckpointPurpose::Generated;
+            let frontier_budget = max_bytes / 2;
+            let stats = &state.stats;
+            let pinned = stats.pinned_bytes - release.freed;
+            let incoming = job.pinned_bytes + release.incoming_bytes;
+            if retired
+                || stats.pending - displaced >= state.pending.len()
+                || incoming > max_bytes - pinned
+                || (generated && incoming > frontier_budget - frontier_budget.min(pinned))
+            {
+                state.unmark(None);
+                state.stats.skipped += 1;
+                return false;
+            }
+        }
         let mut superseded = Vec::new();
+        // Allocate room for moved sources before discarding anything.
         // Release the old pins before admitting new ones, also when the new
         // admission then fails.
-        for (i, _) in chosen.iter().enumerate().filter(|(_, chosen)| **chosen) {
-            let Some(old) = state.pending[i].take() else {
-                continue;
-            };
-            superseded.push(old.manifest.checkpoint);
-            let stats = &mut state.stats;
-            stats.pinned_bytes -= old.pinned_bytes;
-            stats.pending -= 1;
-            stats.superseded += 1;
-            if redundant {
-                stats.coalesced += 1;
-            }
-        }
-        state.chosen = chosen;
-        if replacement.is_some() {
-            slot = replacement;
-        }
-        let pinned = next.sources.iter_mut().try_for_each(|source| -> Result<()> {
-            source.held_pin = source.pin_persistence()?;
-            Ok(())
-        });
-        let accepted = match (pinned, slot) {
-            (Ok(()), Some(slot)) => {
-                state.sequence += 1;
-                next.submitted = state.sequence;
-                let pinned_bytes = next.pinned_bytes;
-                state.pending[slot] = Some(next);
-                let stats = &mut state.stats;
-                stats.accepted += 1;
-                stats.pending += 1;
-                stats.pinned_bytes += pinned_bytes;
-                stats.peak_pending = stats.peak_pending.max(stats.pending);
-                stats.peak_pinned_bytes = stats.peak_pinned_bytes.max(stats.pinned_bytes);
-                true
-            }
-            _ => {
-                state.stats.skipped += 1;
+        let mut next = Box::new(job);
+        // Moved-in sources keep the pins their jobs took.
+        let own_sources = next.sources.len();
+        let accepted = match state.reserve(&shared.ledger, Some(&mut next), &release) {
+            Err(_) => {
+                state.unmark(None);
                 false
             }
+            Ok(()) => {
+                for i in 0..state.chosen.len() {
+                    if !state.chosen[i] {
+                        continue;
+                    }
+                    let Some(mut item) = state.pending[i].take() else {
+                        continue;
+                    };
+                    state.move_sources(&mut item, Some(&mut next));
+                    superseded.push(item.manifest.checkpoint);
+                    let stats = &mut state.stats;
+                    stats.pinned_bytes -= item.pinned_bytes;
+                    stats.pending -= 1;
+                    stats.superseded += 1;
+                    if redundant {
+                        stats.coalesced += 1;
+                    }
+                }
+                if replacement.is_some() {
+                    slot = replacement;
+                }
+                let pinned =
+                    next.sources[..own_sources].iter_mut().try_for_each(|source| -> Result<()> {
+                        source.held_pin = source.pin_persistence()?;
+                        if let Some(dependency) = &source.dependency {
+                            dependency.held.store(true, Ordering::Relaxed);
+                        }
+                        Ok(())
+                    });
+                match (pinned, slot) {
+                    (Ok(()), Some(slot)) => {
+                        state.sequence += 1;
+                        next.submitted = state.sequence;
+                        let pinned_bytes = next.pinned_bytes;
+                        state.pending[slot] = Some(next);
+                        let stats = &mut state.stats;
+                        stats.accepted += 1;
+                        stats.pending += 1;
+                        stats.pinned_bytes += pinned_bytes;
+                        stats.peak_pending = stats.peak_pending.max(stats.pending);
+                        stats.peak_pinned_bytes = stats.peak_pinned_bytes.max(stats.pinned_bytes);
+                        true
+                    }
+                    // Pinning rows retired since capture. Superseded jobs
+                    // still report their completion below.
+                    _ => false,
+                }
+            }
         };
+        if !accepted {
+            state.stats.skipped += 1;
+        }
+        // Accepted, or moves may already have readied a pending heir.
+        shared.advance();
         drop(state);
-        if let Some(completed) = &self.shared.config.completed {
+        if let Some(completed) = &shared.config.completed {
             for id in superseded {
                 completed(id, false);
             }
         }
-        self.shared.wake.notify_all();
+        shared.notify();
         accepted
     }
 
     /// Discards one queued (never active) write and releases its source
-    /// pins. Reports a false completion outside the queue lock before
+    /// pins. Queued jobs that inherited its shared files take over those
+    /// sources. Reports a false completion outside the queue lock before
     /// returning; counted as superseded work. [`PersistenceQueue::drain`]
-    /// also waits for that callback.
-    pub fn discard_pending(&self, id: CheckpointId) -> bool {
+    /// also waits for that callback. With `keep_heirs`, a job holding
+    /// sources moved in from another job is kept: a capture not yet
+    /// submitted may inherit them (Gufo #1549).
+    pub fn discard_pending(&self, id: CheckpointId, keep_heirs: bool) -> bool {
+        let shared = &*self.shared;
         let discarded = {
-            let mut state = lock(&self.shared.state);
+            let mut state = lock(&shared.state);
             let found = state
                 .pending
                 .iter()
@@ -2148,21 +2786,78 @@ impl PersistenceQueue {
             let Some(found) = found else {
                 return false;
             };
-            let job = state.pending[found].take();
-            let pinned = job.as_ref().map_or(0, |job| job.pinned_bytes);
-            state.stats.pinned_bytes -= pinned;
+            if keep_heirs
+                && state.pending[found].as_ref().is_some_and(|job| job.transferred_sources != 0)
+            {
+                return false;
+            }
+            // Queued writes that inherited its shared chunks keep them: they
+            // take over the sources. Without room for that, they fail with
+            // it.
+            state.chosen.fill(false);
+            state.chosen[found] = true;
+            let release = state.mark(None, None);
+            let reserved = state.reserve(&shared.ledger, None, &release);
+            if reserved.is_err() {
+                state.unmark(None);
+            }
+            let Some(mut job) = state.pending[found].take() else {
+                return false;
+            };
+            if reserved.is_ok() {
+                state.move_sources(&mut job, None);
+            }
+            job.lose_kept();
+            shared.advance();
+            state.stats.pinned_bytes -= job.pinned_bytes;
             state.stats.pending -= 1;
             state.stats.superseded += 1;
             state.discard_callbacks += 1;
             job
         };
+        // A heir may be ready now: wake the writer before the callback runs.
+        shared.notify();
         drop(discarded);
-        if let Some(completed) = &self.shared.config.completed {
+        if let Some(completed) = &shared.config.completed {
             completed(id, false);
         }
-        lock(&self.shared.state).discard_callbacks -= 1;
-        self.shared.wake.notify_all();
+        shared.change(|state| state.discard_callbacks -= 1);
         true
+    }
+
+    /// Writes the writer runs before `id`'s: 0 while active. `None` when
+    /// `id` is not queued, or waits on slot preservation (directly or
+    /// through an earlier job's dependency), which completes outside the
+    /// queue (Gufo #1549's `SIZE_MAX`).
+    pub fn writes_ahead(&self, id: CheckpointId) -> Option<usize> {
+        let state = lock(&self.shared.state);
+        if state.active.as_ref().is_some_and(|active| active.checkpoint == id) {
+            return Some(0);
+        }
+        let target = state
+            .pending
+            .iter()
+            .flatten()
+            .find(|job| job.manifest.checkpoint == id)
+            .filter(|job| job.preserved())?;
+        // Earlier jobs hold every unwritten dependency, so they run first;
+        // only preservation, which completes outside the queue, can hold
+        // them back.
+        let waits = !target.ready();
+        let mut ahead = usize::from(state.active.is_some());
+        for job in state.pending.iter().flatten() {
+            if job.submitted >= target.submitted {
+                continue;
+            }
+            if !job.preserved() {
+                if waits {
+                    return None;
+                }
+                continue;
+            }
+            ahead += 1;
+        }
+        Some(ahead)
     }
 
     /// Waits until no job is pending or active and no discard callback runs.
@@ -2179,11 +2874,10 @@ impl PersistenceQueue {
         // Joining is serialized separately from the state, which the worker
         // needs while settling.
         let mut worker = lock(&self.worker);
-        {
-            let mut state = lock(&self.shared.state);
+        self.shared.change(|state| {
             state.stopped = true;
             self.shared.stop.request_stop();
-            let QueueState { pending, stats, .. } = &mut *state;
+            let QueueState { pending, stats, .. } = state;
             for job in pending.iter_mut() {
                 if let Some(job) = job.take() {
                     stats.pending -= 1;
@@ -2191,8 +2885,7 @@ impl PersistenceQueue {
                     stats.skipped += 1;
                 }
             }
-        }
-        self.shared.wake.notify_all();
+        });
         if let Some(handle) = worker.take() {
             let _ = handle.join();
         }

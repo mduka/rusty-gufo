@@ -6,22 +6,26 @@
 
 use gufo_formats::GgmlType;
 use gufo_hip::{
-    DeviceBuffer, DeviceCopy, DeviceSlice, DeviceSliceMut, DeviceTensor, F16, Fork, IndexSlice,
-    QuantSlice, RowTable,
+    DeviceBuffer, DeviceCopy, DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, F16, Fork,
+    IndexSlice, QuantSlice, RowTable,
 };
 use gufo_qwen38_flash_next_kernels as k;
 
 use crate::checkpoint::CheckpointStorage;
 use crate::config::Config;
 use crate::device::{Attention, DraftHead, Linear, Matrix, Mixer, Moe, Ple};
-use crate::executor::PlePrefetch;
+use crate::executor::{
+    DRAFT_SKETCH_MARGIN, MIX_NEXT_BYTES, PREFETCH_BLOCKS, PREFETCH_MIXER_BYTES,
+    PREFETCH_OUTPUT_BYTES, PlePrefetch, Side,
+};
 use crate::ngram::NgramTable;
 use crate::routes::{
     Ctx, Error, PendingCombine, Q8Input, Result, launch_error, launched, routed_tile_rows,
+    unrouted_slots,
 };
 use crate::state::{
-    ATTN_SPLITS, AttentionState, DraftTable, Host, LinearState, Q8tKey, RollbackRow, SELECT_CHUNK,
-    Scratch, VEC_BATCH,
+    ATTN_SPLITS, AttentionState, DraftTable, Host, LinearState, Q8tKey, ROLLBACK_ROWS, RollbackRow,
+    SELECT_CHUNK, Scratch, VEC_BATCH,
 };
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
@@ -32,6 +36,7 @@ mod moe;
 mod ple;
 
 pub(crate) use attention::*;
+pub(crate) use linear::GdnPending;
 pub(crate) use ple::*;
 
 pub(crate) fn at<T: DeviceCopy>(b: &DeviceBuffer<T>, offset: usize) -> DeviceSlice<'_, T> {
@@ -136,6 +141,79 @@ pub(crate) struct Pass<'e> {
     pub wide_mixer: bool,
     /// The prefill checkpoints the pass captures on its way, ascending.
     pub checkpoints: Vec<Checkpoint<'e>>,
+    /// The body's decode weight prefetch ([`Pass::prefetch`]); `None` in
+    /// bodies that read nothing ahead.
+    pub weights_ahead: Option<&'e dyn PrefetchWeights>,
+    /// The projection after the mixer `hc_mix` runs next, whose head a
+    /// fused decode mixer's idle blocks load into the cache (Gufo #1459,
+    /// `mix_next_`).
+    pub mix_next: Option<&'e Matrix>,
+}
+
+/// Queues reads of weight bytes beside the main stream.
+pub(crate) trait PrefetchWeights {
+    /// Reads `a` and `b` on the prefetch stream once the main stream reaches
+    /// this point; nothing waits for them before the body ends.
+    fn prefetch(&self, a: DeviceSlice<'_, u8>, b: Option<DeviceSlice<'_, u8>>) -> Result<()>;
+}
+
+/// The decode weight prefetch of one graph body (`Executor::Prefetch`,
+/// `JoinPrefetch`): a read-only side stream that warms the last-level cache
+/// (MALL) with the weights a later kernel of the pass reads, while short
+/// latency-bound kernels leave DRAM idle. The first prefetch forks the side
+/// stream, each later one orders it after the main stream's work so far,
+/// and dropping this at the body's end orders the main stream after the
+/// reads, so every pass, and every capture, ends with them joined. A fork
+/// that fails skips the reads, as the C++ executor's failed event record
+/// does; the values the kernels compute never depend on them.
+pub(crate) struct DecodePrefetch<'s> {
+    stream: &'s gufo_hip::Stream,
+    side: &'s Side,
+    fork: std::cell::RefCell<Option<Fork<'s>>>,
+}
+
+impl<'s> DecodePrefetch<'s> {
+    pub fn new(stream: &'s gufo_hip::Stream, side: &'s Side) -> Self {
+        Self { stream, side, fork: std::cell::RefCell::new(None) }
+    }
+}
+
+impl PrefetchWeights for DecodePrefetch<'_> {
+    fn prefetch(&self, a: DeviceSlice<'_, u8>, b: Option<DeviceSlice<'_, u8>>) -> Result<()> {
+        let mut fork = self.fork.borrow_mut();
+        let ordered = match fork.as_ref() {
+            Some(fork) => fork.sync().is_ok(),
+            None => match self.stream.fork(&self.side.stream, &self.side.start, &self.side.done) {
+                Ok(started) => {
+                    *fork = Some(started);
+                    true
+                }
+                Err(_) => false,
+            },
+        };
+        let Some(fork) = fork.as_ref().filter(|_| ordered) else {
+            return Ok(());
+        };
+        let (a_bytes, b_bytes) = (a.len(), b.as_ref().map_or(0, DeviceSlice::len));
+        // Misaligned ranges are not read (Unsupported).
+        k::prefetch_ranges(fork.side(), a, a_bytes, b, b_bytes, PREFETCH_BLOCKS)
+            .map(|_| ())
+            .map_err(launch_error("weight prefetch"))
+    }
+}
+
+/// The first `bytes` of `w` the prefetch reads: at most its stored bytes
+/// (`WeightBytes`, none for a format it skips), whole 16-byte words.
+fn prefetch_range(w: &Matrix, bytes: usize) -> Option<DeviceSlice<'_, u8>> {
+    let n = w.rows as usize * w.cols as usize * w.experts as usize;
+    let stored = match w.format() {
+        GgmlType::Q8_0 => n / 32 * 34,
+        GgmlType::F16 | GgmlType::Bf16 => n * 2,
+        GgmlType::F32 => n * 4,
+        _ => 0,
+    };
+    let bytes = bytes.min(stored) / 16 * 16;
+    (bytes != 0).then(|| w.view().bytes().range(0..bytes))
 }
 
 /// A checkpoint after the first `tokens` rows of a prefill pass and the
@@ -152,5 +230,30 @@ impl Pass<'_> {
 
     fn inject_offset(&self) -> usize {
         self.inject_at.unwrap_or(self.row * self.w.inject)
+    }
+
+    /// Reads the first bytes of up to two weights a later kernel of the pass
+    /// reads into the last-level cache, beside the main stream
+    /// (`Executor::Prefetch`): in decode passes of up to `VEC_BATCH` rows of
+    /// a body that prefetches, and only with `decode_prefetch`. Each weight
+    /// gives at most its stored bytes, whole 16-byte words.
+    pub fn prefetch(
+        &self,
+        n: u32,
+        a: Option<(&Matrix, usize)>,
+        b: Option<(&Matrix, usize)>,
+    ) -> Result<()> {
+        let Some(ahead) = self.weights_ahead else {
+            return Ok(());
+        };
+        if !self.ctx.decode_prefetch || self.ctx.route.prefill || n > VEC_BATCH {
+            return Ok(());
+        }
+        let mut ranges =
+            [a, b].into_iter().flatten().filter_map(|(w, bytes)| prefetch_range(w, bytes));
+        match ranges.next() {
+            Some(first) => ahead.prefetch(first, ranges.next()),
+            None => Ok(()),
+        }
     }
 }

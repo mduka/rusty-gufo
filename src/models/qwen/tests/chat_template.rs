@@ -11,8 +11,8 @@ use std::sync::Arc;
 use gufo_core::gguf::Gguf;
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_core::text::{
-    ChatMessage, ChatRequest, ChatRole, ChatTool, ImageDetail, ImagePart, ReasoningEffort,
-    ReasoningOptions, ToolArgument, ToolCall,
+    ChatMessage, ChatRequest, ChatRole, ChatTool, ImageDetail, ImagePart, PromptTooLong,
+    ReasoningEffort, ReasoningOptions, ToolArgument, ToolCall,
 };
 use gufo_qwen::chat_template::{
     self, ChatTemplate, ChatTemplateOptions, OFFICIAL_TEMPLATE_SHA256, Profile,
@@ -999,6 +999,21 @@ fn vision_preparation_reads_content_as_text() {
     assert!(
         prepared.tokens.contains(&tokenizer.special("<|im_start|>").unwrap()),
         "template framing still tokenizes as control tokens"
+    );
+
+    // A prompt one token over the context reports its length and the
+    // longest prompt the context accepts, which the Messages API names to
+    // the client.
+    let size = prepared.tokens.len();
+    let Err(error) =
+        vision::prepare(&tokenizer, &messages, &[], &no_thinking(), "", size as u32 - 1, None)
+    else {
+        panic!("a prompt longer than the context is rejected");
+    };
+    assert_eq!(
+        error.too_long(),
+        Some(PromptTooLong { tokens: size, maximum: size - 2 }),
+        "the rejection reports the prompt and accepted sizes"
     );
 }
 

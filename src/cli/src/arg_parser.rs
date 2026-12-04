@@ -9,6 +9,20 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+/// The group of the options model providers add to a command
+/// (`ProviderOptions::Register`): in Gufo those of installed extensions,
+/// here those of the built-in models that Gufo runs as extensions.
+pub const PROVIDER_OPTIONS: &str = "Provider options";
+
+/// A provider option's integer as Gufo's `ext::ParseOptions` reads it
+/// (`std::from_chars`: an optional `-`, then digits only).
+pub fn provider_integer(value: &str) -> Option<i64> {
+    if value.starts_with('+') {
+        return None;
+    }
+    value.parse().ok()
+}
+
 /// Receives `(name as typed, value)`; the error is the message C++ stores.
 pub type ParseFn<'a> = Box<dyn FnMut(&str, &str) -> Result<(), String> + 'a>;
 type PositionalFn<'a> = Box<dyn FnMut(&str) -> Result<(), String> + 'a>;

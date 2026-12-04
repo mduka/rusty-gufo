@@ -936,7 +936,7 @@ class FunctionalRunnerTest(unittest.TestCase):
     def test_cache_concurrency_admits_distinct_tasks_in_a_fixed_order(self):
         requests, _ = self.run_cache_concurrency()
         tasks = [body["messages"][-1]["content"] for body in requests
-                 if body["messages"][0]["content"].startswith("cache_concurrency_fanout\n")
+                 if body["messages"][0]["content"].startswith("Session label: cache_concurrency_fanout\n")
                  and not body.get("extra_body", {}).get("cache_prompt") is False]
         self.assertEqual(tasks, [f"Task {index}. Reply with only the code {code}."
                                  for index, code in enumerate(("ALPHA", "BETA", "GAMMA", "DELTA"))])
@@ -2286,6 +2286,97 @@ class ClaudeCodeAgentTest(unittest.TestCase):
                     self.validate_usage({"input_tokens": 10, "cache_read_input_tokens": 8,
                                          "cache_creation_input_tokens": 0, "output_tokens": 2},
                                         streaming)
+
+
+class PhaseTimingTest(unittest.TestCase):
+    """phases.py and service_phases.py, from Gufo's Devlab tests."""
+
+    def confirm(self, verdicts, patterns=None, checked=True):
+        """Run repeat_paired with one phase whose verdict follows the repeats run."""
+        import phases
+        arms = []
+
+        def evaluate():
+            return [{"key": "long.prompt_ms", "verdict": verdicts(len(arms) // 2),
+                     "checked": checked}]
+        with patch("builtins.print"):
+            repeats, rounds = phases.repeat_paired(lambda repeat, side: arms.append((repeat, side)),
+                                                   2, phases.MAX_REPEATS, evaluate, patterns)
+        return repeats, rounds, arms
+
+    def test_suspected_slowdown_confirms_with_balanced_pairs(self):
+        # One stalled candidate arm per pair must not read as a slowdown
+        # (Gufo #1385, #1389).
+        repeats, rounds, arms = self.confirm(lambda done: "slower" if done < 4 else "noisy")
+        self.assertEqual(repeats, 4)
+        self.assertEqual(rounds, [{"after_repeats": 2, "phases": ["long.prompt_ms"]}])
+        self.assertEqual([side for _, side in arms], ["base", "head", "head", "base"] * 2)
+
+    def test_persistent_slowdown_runs_every_confirmation_pair(self):
+        import phases
+        repeats, rounds, arms = self.confirm(lambda done: "slower")
+        self.assertEqual(repeats, phases.MAX_REPEATS)
+        self.assertEqual(len(arms), 2 * phases.MAX_REPEATS)
+        self.assertEqual([round_["after_repeats"] for round_ in rounds], [2, 4])
+
+    def test_ungated_or_unchecked_slowdown_needs_no_confirmation(self):
+        self.assertEqual(self.confirm(lambda done: "slower", patterns=["*.predicted_ms"])[:2], (2, []))
+        self.assertEqual(self.confirm(lambda done: "slower", patterns=[])[:2], (2, []))
+        self.assertEqual(self.confirm(lambda done: "slower", checked=False)[:2], (2, []))
+        self.assertEqual(self.confirm(lambda done: "faster")[:2], (2, []))
+
+    def service_arms(self):
+        import service_phases
+        return [{"revision": side, "startup": {"init": 1, "weights": 100,
+                 "vision": None, "structured": None, "listen": 1},
+                 "requests": {label: {"work": {"tokens": 10}, "metrics": {"server_ms": value}}
+                              for label in service_phases.REQUESTS}}
+                for side, value in [("base", 100), ("head", 120), ("base", 100), ("head", 120)]]
+
+    def test_websocket_events_are_timed_from_their_send(self):
+        # ASR and TTS WebSocket rows (Gufo #1507): one cumulative phase per event.
+        import service_phases
+        delta = service_phases.ASR_DELTA
+        events = [{"time": 9.0, "sent": "input_audio_buffer.commit"},
+                  {"time": 10.0, "type": "input_audio_buffer.committed", "event": {}},
+                  {"time": 10.25, "type": delta, "event": {}}, {"time": 10.5, "type": delta, "event": {}},
+                  {"time": 11.0, "type": service_phases.ASR_COMPLETED, "event": {}}]
+        self.assertEqual(service_phases.websocket_metrics(events, 10.0),
+                         {"delta_1_ms": 250, "delta_2_ms": 500, "completed_ms": 1000})
+        events = [{"time": 1.0, "sent": "input.text"},
+                  {"time": 1.5, "type": "audio.start", "event": {"sentence_index": 0}},
+                  {"time": 2.0, "type": "audio", "bytes": 2}, {"time": 2.5, "type": "audio", "bytes": 2},
+                  {"time": 3.0, "type": "audio.done", "event": {"sentence_index": 0}},
+                  {"time": 3.5, "type": "audio.start", "event": {"sentence_index": 1}},
+                  {"time": 4.0, "type": "audio", "bytes": 2},
+                  {"time": 4.5, "type": "audio.done", "event": {"sentence_index": 1}},
+                  {"time": 5.0, "type": "session.done", "event": {"total_sentences": 2}}]
+        self.assertEqual(service_phases.websocket_metrics(events, 1.0), {
+            "start_0_ms": 500, "audio_0_1_ms": 1000, "audio_0_2_ms": 1500, "done_0_ms": 2000,
+            "start_1_ms": 2500, "audio_1_1_ms": 3000, "done_1_ms": 3500, "session_done_ms": 4000})
+
+    def test_websocket_row_with_different_work_is_inconclusive(self):
+        import service_phases
+        arms = self.service_arms()
+        for arm, deltas in zip(arms, (2, 2, 2, 3)):
+            metrics = {f"delta_{k}_ms": 10.0 * k for k in range(1, deltas + 1)}
+            arm["requests"]["websocket"] = {"work": {"deltas": deltas},
+                                            "metrics": {**metrics, "completed_ms": 100.0}}
+        phases, diverged = service_phases.summarize(arms)
+        self.assertIn("websocket", diverged)
+        rows = {p["key"]: p for p in phases if p["group"] == "websocket"}
+        self.assertEqual(set(rows), {"websocket.delta_1_ms", "websocket.delta_2_ms",
+                                     "websocket.completed_ms"})
+        self.assertEqual({p["verdict"] for p in rows.values()}, {"noisy"})
+        # The first head arm's third delta has no base to compare.
+        arms[1]["requests"]["websocket"]["metrics"]["delta_3_ms"] = 30.0
+        arms[3]["requests"]["websocket"]["metrics"].pop("delta_3_ms")
+        arms[1]["requests"]["websocket"]["work"]["deltas"] = 3
+        phases, _ = service_phases.summarize(arms)
+        third = next(p for p in phases if p["key"] == "websocket.delta_3_ms")
+        self.assertEqual((third["base"], third["head"], third["verdict"]),
+                         ([None, None], [30.0, None], "noisy"))
+
 
 if __name__ == "__main__":
     unittest.main()

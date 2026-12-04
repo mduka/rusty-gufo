@@ -26,20 +26,21 @@ use std::time::{Duration, Instant};
 
 use crate::checkpoint::CheckpointId;
 use crate::error::{Error, Result};
-use crate::ledger::{ResourceCategory, ResourceCharge, ResourceLedger};
+use crate::ledger::{ResourceCategory, ResourceCharge, ResourceLedger, ResourceReservation};
 use crate::memory::Region;
 use crate::stop::StopToken;
-use crate::types::{ComponentDescriptor, Rows, first_chunk_row};
+use crate::types::{ComponentDescriptor, Rows, Token, first_chunk_row};
 
 use super::format::{
-    decode_manifest, disk_checksum, disk_file_name, encode_manifest, invalid, parse_name,
-    plan_metadata,
+    MetadataPlan, decode_manifest, disk_checksum, disk_file_name, encode, encode_manifest, invalid,
+    parse_name, plan_metadata,
 };
 use super::io::{self as fsio, FileInfo, FileMode, Io, ReadKind};
 use super::{
-    DiskAvailability, DiskFileId, DiskManifest, DiskPayload, DiskPublicationStats, DiskReadPin,
-    DiskReadStats, DiskRetireResult, DiskStagingAccess, DiskStartupStats, DiskUseHistory,
-    DiskWriteBuffer, DiskWriteSource, MAX_MANIFEST_BYTES,
+    DiskAvailability, DiskFileId, DiskFileIdKey, DiskManifest, DiskPayload, DiskPublicationStats,
+    DiskReadPin, DiskReadStats, DiskRecoveredTokens, DiskRetireResult, DiskStagingAccess,
+    DiskStartupStats, DiskTokenStorage, DiskTokens, DiskUseHistory, DiskWriteBuffer,
+    DiskWriteSource, HeldTokens, MAX_MANIFEST_BYTES, disk_file_hash, disk_file_key,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -163,6 +164,87 @@ impl Drop for ConcurrentSync {
     }
 }
 
+/// The time one payload write spent, on whichever thread wrote it.
+#[derive(Debug, Default)]
+struct WriteCost {
+    filesystem_ns: u64,
+    metadata_lock_ns: u64,
+    checksum_ns: u64,
+}
+
+impl WriteCost {
+    fn add_to(&self, stats: &mut DiskPublicationStats) {
+        stats.filesystem_ns += self.filesystem_ns;
+        stats.metadata_lock_ns += self.metadata_lock_ns;
+        stats.checksum_ns += self.checksum_ns;
+    }
+}
+
+/// One `syncfs` barrier over the temporary directory's filesystem: on a
+/// helper thread while the next batch is written, or done inline when no
+/// thread could start. Yields its outcome and duration.
+enum FilesystemSync {
+    Running(Option<JoinHandle<(io::Result<()>, u64)>>),
+    Done(Option<(io::Result<()>, u64)>),
+}
+
+impl FilesystemSync {
+    fn start(io: &Io, dir: &OwnedFd) -> Self {
+        let run = |io: &Io, dir: std::os::fd::BorrowedFd<'_>| {
+            let begin = Instant::now();
+            let synced = io.sync_filesystem(dir);
+            (synced, nanoseconds(begin))
+        };
+        let spawned = dir.try_clone().ok().and_then(|owned| {
+            let io = io.clone();
+            std::thread::Builder::new()
+                .name("cache-disk-syncfs".into())
+                .spawn(move || run(&io, owned.as_fd()))
+                .ok()
+        });
+        match spawned {
+            Some(worker) => Self::Running(Some(worker)),
+            // No thread to spare: sync here, without the overlap.
+            None => Self::Done(Some(run(io, dir.as_fd()))),
+        }
+    }
+
+    fn wait(&mut self) -> (io::Result<()>, u64) {
+        let done = match self {
+            Self::Running(worker) => worker.take().map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|_| (Err(io::Error::other("cache syncfs helper panicked")), 0))
+            }),
+            Self::Done(done) => done.take(),
+        };
+        done.unwrap_or_else(|| (Err(io::Error::other("cache syncfs already waited")), 0))
+    }
+}
+
+impl Drop for FilesystemSync {
+    fn drop(&mut self) {
+        // Joined before the publication unwinds, as Gufo joins its worker.
+        if let Self::Running(Some(_)) = self {
+            let _ = self.wait();
+        }
+    }
+}
+
+/// How a batch of written payloads becomes durable.
+enum BatchSync {
+    Filesystem(FilesystemSync),
+    Files(ConcurrentSync),
+}
+
+/// A batch of written payloads on its way to durability, with their final
+/// names; `files` stays empty while a [`ConcurrentSync`] holds them.
+struct SyncBatch {
+    files: Vec<File>,
+    names: Vec<(Area, String)>,
+    sync: BatchSync,
+}
+
 fn difference(after: &DiskPublicationStats, before: &DiskPublicationStats) -> DiskPublicationStats {
     DiskPublicationStats {
         fsync_calls: after.fsync_calls - before.fsync_calls,
@@ -185,6 +267,135 @@ fn contains(manifest: &DiskManifest, private_file: bool, payload: &DiskPayload) 
     })
 }
 
+/// The live ids of the manifest, chunk and private directories
+/// ([`StoreShared::live_ids`]).
+struct LiveIds {
+    manifests: IdSet,
+    chunks: IdSet,
+    private: IdSet,
+}
+
+const ID_USED: u8 = 1;
+const ID_MARKED: u8 = 2;
+const ID_MAX_LOAD_PERCENT: usize = 70;
+const ID_INITIAL_SLOTS: usize = 16;
+
+/// The set of file ids one directory must keep (`IdSet`, Gufo #1551).
+///
+/// The manifest set is a DAG: a descendant inherits its ancestor's chunks,
+/// so one id appears once per manifest that carries it. A vector of every
+/// reference therefore holds a copy per manifest (a million copies over a
+/// thousand checkpoints that share a thousand chunks), and sorting it
+/// orders all of them to answer questions about a thousand distinct ids.
+/// Open addressing costs one probe per reference and one slot per distinct
+/// id, and the sweep's answers are the same; only the order it visits them
+/// in differs.
+struct IdSet {
+    slots: Vec<DiskFileId>,
+    /// Per slot: [`ID_USED`] and [`ID_MARKED`]. An all-zero id is a legal
+    /// file id, so the state, not the key, tells a free slot from an
+    /// occupied one.
+    state: Vec<u8>,
+    size: usize,
+}
+
+impl IdSet {
+    fn new() -> Self {
+        Self {
+            slots: vec![DiskFileId::default(); ID_INITIAL_SLOTS],
+            state: vec![0; ID_INITIAL_SLOTS],
+            size: 0,
+        }
+    }
+
+    /// Holds `expected` ids below the load factor in one allocation, for a
+    /// caller that knows how many distinct ids it will insert. Sizing for
+    /// anything larger is worse than growing: doubling rehashes only the
+    /// ids already present, while an oversized table pays in the pages it
+    /// touches.
+    fn reserve(&mut self, expected: usize) {
+        let mut wanted = ID_INITIAL_SLOTS;
+        while wanted < Self::min_slots(expected) {
+            wanted *= 2;
+        }
+        if wanted > self.slots.len() {
+            self.rehash(wanted);
+        }
+    }
+
+    fn insert(&mut self, id: &DiskFileId) {
+        if self.size + 1 > self.capacity() {
+            self.rehash(self.slots.len() * 2);
+        }
+        let slot = self.probe(id);
+        if self.state[slot] & ID_USED != 0 {
+            return;
+        }
+        self.slots[slot] = *id;
+        self.state[slot] = ID_USED;
+        self.size += 1;
+    }
+
+    fn contains(&self, id: &DiskFileId) -> bool {
+        self.state[self.probe(id)] & ID_USED != 0
+    }
+
+    /// Marks distinguish the ids a retirement asks about, so the same table
+    /// serves a sweep (`contains`) and a retirement (`mark`, then
+    /// `unmarked`). A slot starts unmarked and keeps its mark across a
+    /// rehash.
+    fn mark(&mut self, id: &DiskFileId) {
+        let slot = self.probe(id);
+        if self.state[slot] & ID_USED != 0 {
+            self.state[slot] |= ID_MARKED;
+        }
+    }
+
+    fn unmarked(&self) -> impl Iterator<Item = &DiskFileId> {
+        self.slots.iter().zip(&self.state).filter(|(_, state)| **state == ID_USED).map(|(id, _)| id)
+    }
+
+    /// Ids the table holds at the load factor. Both the growth test and the
+    /// reserve arithmetic read the percent through these helpers, so the two
+    /// cannot disagree about its scale: an insert past the capacity would
+    /// leave no free slot to end a probe run.
+    fn capacity(&self) -> usize {
+        self.slots.len() * ID_MAX_LOAD_PERCENT / 100
+    }
+
+    fn min_slots(ids: usize) -> usize {
+        ids.saturating_mul(100).div_ceil(ID_MAX_LOAD_PERCENT)
+    }
+
+    /// The slot holding `id`, or the free slot its probe run ends on.
+    fn probe(&self, id: &DiskFileId) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut slot = disk_file_hash(id) as usize & mask;
+        while self.state[slot] & ID_USED != 0 && self.slots[slot] != *id {
+            slot = (slot + 1) & mask;
+        }
+        slot
+    }
+
+    fn rehash(&mut self, wider: usize) {
+        let mut slots = vec![DiskFileId::default(); wider];
+        let mut state = vec![0u8; wider];
+        for (id, &used) in self.slots.iter().zip(&self.state) {
+            if used & ID_USED == 0 {
+                continue;
+            }
+            let mut target = disk_file_hash(id) as usize & (wider - 1);
+            while state[target] & ID_USED != 0 {
+                target = (target + 1) & (wider - 1);
+            }
+            slots[target] = *id;
+            state[target] = used;
+        }
+        self.slots = slots;
+        self.state = state;
+    }
+}
+
 /// Every payload a manifest references, with its kind.
 fn references(manifest: &DiskManifest) -> impl Iterator<Item = (bool, &DiskPayload)> {
     manifest.components.iter().flat_map(|c| {
@@ -205,9 +416,52 @@ fn reference_count(manifest: &DiskManifest) -> usize {
         .sum()
 }
 
-/// The geometry a shared file must have in every manifest that names it:
-/// lineage, component layout, first row, size, checksum and window.
-type Geometry = [u64; 9];
+/// The nine values that must agree before two manifests may share one
+/// payload file: one lineage, one component layout, the same rows, bytes
+/// and checksum (Gufo #1551). Recovery checks them between every pair
+/// already on disk and publication checks them against the candidate, so
+/// the rule has one definition; comparison stops at the first difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Geometry {
+    lineage: u64,
+    descriptor: u64,
+    layout_version: u64,
+    row_bytes: u64,
+    rows_per_chunk: u64,
+    first: u64,
+    bytes: u64,
+    checksum: u64,
+    window_rows: u64,
+}
+
+impl Geometry {
+    fn of(
+        manifest: &DiskManifest,
+        descriptor: &ComponentDescriptor,
+        payload: &DiskPayload,
+        first: Rows,
+    ) -> Self {
+        Self {
+            lineage: manifest.lineage.0,
+            descriptor: u64::from(descriptor.id.0),
+            layout_version: u64::from(descriptor.layout_version),
+            row_bytes: descriptor.row_bytes as u64,
+            rows_per_chunk: descriptor.rows_per_chunk,
+            first,
+            bytes: payload.bytes,
+            checksum: payload.checksum,
+            window_rows: descriptor.window_rows,
+        }
+    }
+}
+
+/// An in-memory map key of a payload: whether it is private, and its id
+/// as [`disk_file_key`], which orders as the id's bytes do (Gufo #1551).
+type PayloadKey = (bool, DiskFileIdKey);
+
+fn payload_key(private_file: bool, file: &DiskFileId) -> PayloadKey {
+    (private_file, disk_file_key(file))
+}
 
 /// Visits each reference with its geometry.
 fn each_reference(
@@ -217,25 +471,12 @@ fn each_reference(
     for c in &manifest.components {
         let d = &c.descriptor;
         let mut first = first_chunk_row(d, c.position.valid_rows);
-        let geometry = |p: &DiskPayload, first: u64| {
-            [
-                manifest.lineage.0,
-                u64::from(d.id.0),
-                u64::from(d.layout_version),
-                d.row_bytes as u64,
-                d.rows_per_chunk,
-                first,
-                p.bytes,
-                p.checksum,
-                d.window_rows,
-            ]
-        };
         for p in &c.chunks {
-            visit(false, p.file, geometry(p, first))?;
+            visit(false, p.file, Geometry::of(manifest, d, p, first))?;
             first = checked_add(first, d.rows_per_chunk)?;
         }
         for p in [&c.tail, &c.private_state].into_iter().flatten() {
-            visit(true, p.file, geometry(p, first))?;
+            visit(true, p.file, Geometry::of(manifest, d, p, first))?;
         }
     }
     Ok(())
@@ -250,6 +491,7 @@ pub struct DurableEntry {
     pub(crate) durable: bool,
     pub(crate) payload_verified: bool,
     pub(crate) epoch: u64,
+    pub(crate) token_count: u64,
 }
 
 impl DurableEntry {
@@ -275,6 +517,11 @@ impl DurableEntry {
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
+
+    /// The checkpoint's token count in either token storage.
+    pub fn token_count(&self) -> u64 {
+        self.token_count
+    }
 }
 
 /// An indexed checkpoint with its charges.
@@ -293,6 +540,22 @@ struct Entry {
     /// reference blocks retirement.
     pin: Arc<ResourceCharge>,
     metadata: ResourceCharge,
+    /// `Separate` only: the tokens until released, with their charge.
+    tokens: Option<Arc<HeldTokens>>,
+    token_count: u64,
+}
+
+impl Entry {
+    fn view(&self) -> DurableEntry {
+        DurableEntry {
+            file: self.file,
+            manifest: self.manifest.clone(),
+            durable: self.durable,
+            payload_verified: self.payload_verified,
+            epoch: self.epoch,
+            token_count: self.token_count,
+        }
+    }
 }
 
 /// Admitted immutable metadata without a dependency pin or any RAM payload.
@@ -305,6 +568,7 @@ pub struct DiskDescription {
     pub(crate) availability: Arc<DiskAvailability>,
     pub(crate) store: Weak<StoreShared>,
     pub(crate) epoch: u64,
+    pub(crate) token_count: u64,
     pub(crate) _metadata: ResourceCharge,
 }
 
@@ -324,6 +588,20 @@ impl DiskDescription {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// The checkpoint's token count in either token storage.
+    pub fn token_count(&self) -> u64 {
+        self.token_count
+    }
+
+    /// [`DiskStore::tokens`] for this publication's ID and epoch; empty once
+    /// its store closed.
+    pub fn tokens(&self) -> DiskTokens {
+        self.store
+            .upgrade()
+            .map(|store| store.tokens(self.manifest.checkpoint, self.epoch))
+            .unwrap_or_default()
     }
 
     /// Both descriptions belong to the same store.
@@ -354,12 +632,18 @@ pub struct DiskSnapshot {
     pub(crate) manifest: Arc<DiskManifest>,
     pub(crate) pin: DiskReadPin,
     pub(crate) store: Weak<StoreShared>,
+    pub(crate) token_count: u64,
     pub(crate) _metadata: ResourceCharge,
 }
 
 impl DiskSnapshot {
     pub fn manifest(&self) -> &DiskManifest {
         &self.manifest
+    }
+
+    /// The checkpoint's token count in either token storage.
+    pub fn token_count(&self) -> u64 {
+        self.token_count
     }
 
     pub fn epoch(&self) -> u64 {
@@ -399,6 +683,10 @@ pub(crate) struct IoState {
     /// Durability of an earlier deletion or manifest rename is uncertain:
     /// publication and retirement wait for orphan recovery.
     recovery_required: bool,
+    /// Publications batch durability with one `syncfs` until it fails other
+    /// than with a writeback error; from then on they fsync each payload
+    /// (Gufo #1549).
+    syncfs_disabled: bool,
     #[cfg(feature = "testing")]
     crash_hook: Option<Box<dyn Fn(super::DiskPublicationStep) + Send + Sync>>,
 }
@@ -449,7 +737,7 @@ pub(crate) struct StoreShared {
     state: Mutex<IoState>,
     index: Mutex<IndexState>,
     stats: Mutex<DiskStartupStats>,
-    verified: Mutex<HashMap<(bool, DiskFileId), VerifiedFile>>,
+    verified: Mutex<HashMap<PayloadKey, VerifiedFile>>,
     ledger: ResourceLedger,
     io: Io,
     manifests: OwnedFd,
@@ -462,6 +750,7 @@ pub(crate) struct StoreShared {
     _lock: File,
     _root: OwnedFd,
     budget_bytes: u64,
+    token_storage: DiskTokenStorage,
     _metadata: ResourceCharge,
 }
 
@@ -479,7 +768,32 @@ type ReadPiece<'a> =
 /// reclamation brings it back within the budget.
 pub struct DiskStore {
     shared: Arc<StoreShared>,
-    reclamation: Mutex<Option<JoinHandle<Result<()>>>>,
+    /// Held while scheduling or joining orphan reclamation, so both are
+    /// safe to call concurrently and wait for a running worker.
+    reclamation: Mutex<Reclamation>,
+}
+
+/// Orphan reclamation's worker and the failure it left (Gufo #1549): kept
+/// for every later [`DiskStore::wait_for_reclamation`] until the next
+/// [`DiskStore::reclaim_orphans`], which reports it unless a wait has.
+#[derive(Default)]
+struct Reclamation {
+    worker: Option<JoinHandle<Result<()>>>,
+    error: Option<Error>,
+    reported: bool,
+}
+
+impl Reclamation {
+    /// Joins a scheduled run, keeping its failure.
+    fn join(&mut self) {
+        if let Some(worker) = self.worker.take()
+            && let Err(error) = worker
+                .join()
+                .unwrap_or_else(|_| Err(Error::Runtime("cache reclamation panicked".into())))
+        {
+            self.error = Some(error);
+        }
+    }
 }
 
 impl std::fmt::Debug for DiskStore {
@@ -494,9 +808,78 @@ struct Discovered {
     availability: Arc<DiskAvailability>,
     pin: Arc<ResourceCharge>,
     metadata: ResourceCharge,
+    tokens: Option<Arc<HeldTokens>>,
+    token_count: u64,
 }
 
 impl StoreShared {
+    /// The charge a decoded manifest of `plan` keeps beside its tokens, and
+    /// the tokens' own, which `Separate` holds apart: retained = manifest +
+    /// tokens.
+    fn reserve_retained(
+        &self,
+        plan: &MetadataPlan,
+    ) -> Result<(ResourceReservation, Option<ResourceReservation>)> {
+        let tokens = if self.token_storage == DiskTokenStorage::Separate {
+            plan.tokens.checked_mul(std::mem::size_of::<Token>()).map_or_else(invalid, Ok)?
+        } else {
+            0
+        };
+        let manifest = self.ledger.reserve(ResourceCategory::Metadata, plan.retained - tokens)?;
+        let separate = if tokens != 0 {
+            Some(self.ledger.reserve(ResourceCategory::Metadata, tokens)?)
+        } else {
+            None
+        };
+        Ok((manifest, separate))
+    }
+
+    /// The token count and, under `Separate`, the decoded tokens moved out
+    /// of the not yet shared manifest, under their own charge.
+    fn separate_tokens(
+        &self,
+        manifest: &mut DiskManifest,
+        reservation: Option<ResourceReservation>,
+    ) -> Result<(Option<Arc<HeldTokens>>, u64)> {
+        let count = manifest.tokens.len() as u64;
+        if self.token_storage != DiskTokenStorage::Separate {
+            return Ok((None, count));
+        }
+        let tokens = std::mem::take(&mut manifest.tokens);
+        let held = match reservation {
+            Some(mut reservation) => {
+                Some(Arc::new(HeldTokens { tokens, _metadata: reservation.convert()? }))
+            }
+            None => None,
+        };
+        Ok((held, count))
+    }
+
+    fn held(&self, entry: &Entry) -> DiskTokens {
+        match self.token_storage {
+            DiskTokenStorage::Manifest => DiskTokens::of_manifest(entry.manifest.clone()),
+            DiskTokenStorage::Separate => {
+                entry.tokens.clone().map(DiskTokens::held).unwrap_or_default()
+            }
+        }
+    }
+
+    /// The tokens of the durable publication `id` (at `epoch` when
+    /// nonzero).
+    fn tokens(&self, id: CheckpointId, epoch: u64) -> DiskTokens {
+        let index = lock(&self.index);
+        index
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.durable
+                    && entry.manifest.checkpoint == id
+                    && (epoch == 0 || epoch == entry.epoch)
+            })
+            .map(|entry| self.held(entry))
+            .unwrap_or_default()
+    }
+
     fn dir(&self, area: Area) -> &OwnedFd {
         match area {
             Area::Manifests => &self.manifests,
@@ -512,11 +895,11 @@ impl StoreShared {
         Ok(Arc::new(DiskAvailability { _metadata: metadata, quarantined: Default::default() }))
     }
 
-    fn verification_cached(&self, key: (bool, DiskFileId), identity: &FileIdentity) -> bool {
+    fn verification_cached(&self, key: PayloadKey, identity: &FileIdentity) -> bool {
         lock(&self.verified).get(&key).is_some_and(|verified| verified.identity == *identity)
     }
 
-    fn remember_verified(&self, key: (bool, DiskFileId), identity: FileIdentity) {
+    fn remember_verified(&self, key: PayloadKey, identity: FileIdentity) {
         let mut verified = lock(&self.verified);
         if let Some(existing) = verified.get_mut(&key) {
             existing.identity = identity;
@@ -528,7 +911,7 @@ impl StoreShared {
         }
     }
 
-    fn forget_verified(&self, key: (bool, DiskFileId)) {
+    fn forget_verified(&self, key: PayloadKey) {
         let removed = lock(&self.verified).remove(&key);
         // The charge returns to the ledger outside the verification lock.
         drop(removed);
@@ -575,7 +958,7 @@ impl StoreShared {
         if matches!(area, Area::Chunks | Area::Private)
             && let Some(id) = parse_name(name.as_bytes())
         {
-            self.forget_verified((area == Area::Private, id));
+            self.forget_verified(payload_key(area == Area::Private, &id));
         }
         self.io
             .unlink(self.dir(area), name)
@@ -585,20 +968,30 @@ impl StoreShared {
         Ok(true)
     }
 
-    fn referenced(&self, area: Area, id: DiskFileId) -> bool {
+    /// The ids the manifest, chunk and private directories keep
+    /// (`IndexLiveIds`). [`StoreShared::reclaim`] builds them once: asking
+    /// the question per file costs O(files x references), and a full cache
+    /// held the store lock for hours (Gufo #1472).
+    fn live_ids(&self) -> LiveIds {
         let index = lock(&self.index);
-        index.entries.iter().any(|entry| match area {
-            Area::Manifests | Area::Uses => entry.file == id,
-            Area::Chunks => {
-                entry.manifest.components.iter().any(|c| c.chunks.iter().any(|p| p.file == id))
+        let mut live =
+            LiveIds { manifests: IdSet::new(), chunks: IdSet::new(), private: IdSet::new() };
+        // The manifest set knows its own size. The payload sets are not
+        // sized: how many distinct ids they hold depends on how much the
+        // checkpoints share, and reserving for every reference would size
+        // the table for the duplicates the set exists to drop (Gufo #1551).
+        live.manifests.reserve(index.entries.len());
+        for entry in &index.entries {
+            live.manifests.insert(&entry.file);
+            for (private_file, p) in references(&entry.manifest) {
+                if private_file {
+                    live.private.insert(&p.file)
+                } else {
+                    live.chunks.insert(&p.file)
+                }
             }
-            Area::Private => {
-                entry.manifest.components.iter().any(|c| {
-                    [&c.tail, &c.private_state].into_iter().flatten().any(|p| p.file == id)
-                })
-            }
-            Area::Temporary => false,
-        })
+        }
+        live
     }
 
     fn require_recovered(st: &IoState) -> Result<()> {
@@ -625,16 +1018,31 @@ impl StoreShared {
         // An incomplete cleanup must establish deletion durability before
         // its released capacity can fund another publication.
         st.recovery_required = true;
-        for area in [Area::Manifests, Area::Chunks, Area::Private, Area::Temporary, Area::Uses] {
+        // One pass over the manifests, then every directory sweep below is a
+        // lookup. The per-file query was O(entries x references): in Gufo, a
+        // 700k-file cache over 1.8k manifests spent ~5e11 comparisons and was
+        // still running after 15 minutes, holding the store lock the
+        // publisher waits for (Gufo #1472).
+        let live = self.live_ids();
+        let sweep = |st: &mut IoState, area: Area, live: Option<&IdSet>| -> Result<()> {
             for (name, _) in self.scan(area)? {
+                // No manifest references a temporary: each is a publication
+                // that never renamed, so every one is an orphan and needs no
+                // lookup.
                 if let Some(id) = parse_name(&name)
-                    && !self.referenced(area, id)
+                    && live.is_none_or(|live| !live.contains(&id))
                 {
                     let _ = self.remove(area, &disk_file_name(id))?;
                 }
             }
-            self.sync(st, self.dir(area))?;
-        }
+            self.sync(st, self.dir(area))
+        };
+        sweep(st, Area::Manifests, Some(&live.manifests))?;
+        sweep(st, Area::Chunks, Some(&live.chunks))?;
+        sweep(st, Area::Private, Some(&live.private))?;
+        // `uses/` is keyed by the manifest file id.
+        sweep(st, Area::Uses, Some(&live.manifests))?;
+        sweep(st, Area::Temporary, None)?;
         // A failed unlink can leave its outcome uncertain. Reconcile the
         // conservative charge with the actual namespace.
         let mut managed = 0u64;
@@ -657,22 +1065,136 @@ impl StoreShared {
         .map_err(|error| io_error("publish cache file", error))
     }
 
-    fn write_file(&self, st: &mut IoState, file: &File, mut bytes: &[u8]) -> Result<()> {
+    fn write_file(&self, st: &mut IoState, file: &File, bytes: &[u8]) -> Result<()> {
+        let mut cost = WriteCost::default();
+        let written = self.write_all(&mut cost, file, bytes);
+        cost.add_to(&mut st.publication_stats);
+        written
+    }
+
+    /// Writes `bytes` whole, counting them as managed as they land; on any
+    /// thread, with its time in `cost`.
+    fn write_all(&self, cost: &mut WriteCost, file: &File, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
-            let written =
-                timed(&mut st.publication_stats.filesystem_ns, || self.io.write(file, bytes));
+            let written = timed(&mut cost.filesystem_ns, || self.io.write(file, bytes));
             let n = match written {
                 Ok(0) => return Err(io_error("write cache file", ErrorKind::WriteZero.into())),
                 Ok(n) => n,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(io_error("write cache file", error)),
             };
-            let mut stats = timed(&mut st.publication_stats.metadata_lock_ns, || lock(&self.stats));
+            let mut stats = timed(&mut cost.metadata_lock_ns, || lock(&self.stats));
             stats.managed_bytes += n as u64;
             drop(stats);
             bytes = &bytes[n..];
         }
         Ok(())
+    }
+
+    /// Streams `source` into `target` through two lanes of `staging`
+    /// (`half` bytes each): a helper thread checksums and writes one lane
+    /// while this thread reads the next, and `access` is held across both
+    /// (Gufo #1549). The payload's checksum, or `None` when no helper
+    /// thread could start, before anything was read: the caller then writes
+    /// one piece at a time. Gufo keeps one helper for the whole publication;
+    /// this one lives for one payload, so lanes borrow staging only while
+    /// it is written.
+    #[allow(clippy::too_many_arguments)]
+    fn write_lanes(
+        &self,
+        st: &mut IoState,
+        target: &File,
+        source: &mut DiskWriteSource<'_>,
+        total: u64,
+        staging: &mut [u8],
+        half: usize,
+        access: Option<&DiskStagingAccess<'_>>,
+    ) -> Result<Option<u64>> {
+        type Done<'l> = (&'l mut [u8], u64, Result<()>, WriteCost);
+        // Takes the written lane back, with its checksum and its write's
+        // outcome.
+        fn settle<'l>(
+            st: &mut IoState,
+            done: &std::sync::mpsc::Receiver<Done<'l>>,
+            lanes: &mut [Option<&'l mut [u8]>; 2],
+            in_flight: &mut Option<usize>,
+            crc: &mut u64,
+        ) -> Result<()> {
+            let Some(lane) = in_flight.take() else {
+                return Ok(());
+            };
+            let (bytes, next, written, cost) =
+                done.recv().map_err(|_| Error::Runtime("cache write helper stopped".into()))?;
+            lanes[lane] = Some(bytes);
+            cost.add_to(&mut st.publication_stats);
+            *crc = next;
+            written
+        }
+        std::thread::scope(|scope| {
+            let (work, work_rx) = std::sync::mpsc::channel::<(&mut [u8], usize, u64)>();
+            let (done_tx, done) = std::sync::mpsc::channel::<Done<'_>>();
+            let helper = std::thread::Builder::new().name("cache-disk-write".into()).spawn_scoped(
+                scope,
+                move || {
+                    for (lane, len, crc) in work_rx {
+                        let mut cost = WriteCost::default();
+                        let crc = timed(&mut cost.checksum_ns, || disk_checksum(&lane[..len], crc));
+                        let written = self.write_all(&mut cost, target, &lane[..len]);
+                        if done_tx.send((lane, crc, written, cost)).is_err() {
+                            return;
+                        }
+                    }
+                },
+            );
+            if helper.is_err() {
+                return Ok(None);
+            }
+            let (first, rest) = staging.split_at_mut(half);
+            let mut lanes = [Some(first), Some(&mut rest[..half])];
+            let mut crc = 0u64;
+            let mut offset = 0u64;
+            let mut current = 0usize;
+            // The lane the helper writes, if any.
+            let mut in_flight: Option<usize> = None;
+            while offset < total {
+                if let Some(access) = access
+                    && let Err(error) = (access.acquire)()
+                {
+                    (access.release)();
+                    return Err(error);
+                }
+                let filled = (|| -> Result<()> {
+                    loop {
+                        let piece = (half as u64).min(total - offset) as usize;
+                        let lane = lanes[current]
+                            .take()
+                            .ok_or(Error::Logic("cache write lane in flight"))?;
+                        let read = (source.read)(offset, &mut lane[..piece]);
+                        if let Err(error) = read {
+                            lanes[current] = Some(lane);
+                            return Err(error);
+                        }
+                        offset += piece as u64;
+                        settle(st, &done, &mut lanes, &mut in_flight, &mut crc)?;
+                        work.send((lane, piece, crc))
+                            .map_err(|_| Error::Runtime("cache write helper stopped".into()))?;
+                        in_flight = Some(current);
+                        current ^= 1;
+                        if current == 0 || offset >= total {
+                            return Ok(());
+                        }
+                    }
+                })();
+                // Both lanes are on file before the staging access goes.
+                let settled = settle(st, &done, &mut lanes, &mut in_flight, &mut crc);
+                if let Some(access) = access {
+                    (access.release)();
+                }
+                filled?;
+                settled?;
+            }
+            Ok(Some(crc))
+        })
     }
 
     fn create(&self, st: &mut IoState, name: &str) -> Result<File> {
@@ -721,19 +1243,6 @@ impl StoreShared {
         access: Option<&DiskStagingAccess<'_>>,
     ) -> Result<()> {
         let private_file = area == Area::Private;
-        // Reject a caller's conflicting claim without poisoning existing
-        // owners. Only a failure against the attested checksum quarantines.
-        {
-            let index = lock(&self.index);
-            for entry in &index.entries {
-                for (kind, existing) in references(&entry.manifest) {
-                    if kind == private_file && existing.file == payload.file && existing != payload
-                    {
-                        return invalid();
-                    }
-                }
-            }
-        }
         let opened = timed(&mut st.publication_stats.filesystem_ns, || {
             fsio::open_at(self.dir(area), &disk_file_name(payload.file), FileMode::Read)
         });
@@ -746,7 +1255,7 @@ impl StoreShared {
             _ => return self.dependency_failure(private_file, payload.file),
         };
         // Each publication inherits the chunks of earlier checkpoints.
-        let key = (private_file, payload.file);
+        let key = payload_key(private_file, &payload.file);
         let identity = FileIdentity { info, checksum: payload.checksum };
         if self.verification_cached(key, &identity) {
             return Ok(());
@@ -820,14 +1329,14 @@ impl StoreShared {
         let count = reference_count(candidate);
         let _working = charge(
             &self.ledger,
-            (count * (std::mem::size_of::<((bool, DiskFileId), Geometry)>() + 64)).max(1),
+            (count * (std::mem::size_of::<(PayloadKey, Geometry)>() + 64)).max(1),
         )?;
-        let mut claims: BTreeMap<(bool, DiskFileId), Geometry> = BTreeMap::new();
+        let mut claims: BTreeMap<PayloadKey, Geometry> = BTreeMap::new();
         each_reference(candidate, &mut |private_file, file, geometry| match claims
-            .get(&(private_file, file))
+            .get(&payload_key(private_file, &file))
         {
             None => {
-                claims.insert((private_file, file), geometry);
+                claims.insert(payload_key(private_file, &file), geometry);
                 Ok(())
             }
             Some(existing) if private_file || *existing != geometry => invalid(),
@@ -840,7 +1349,7 @@ impl StoreShared {
             }
             let compatible = m.compatibility == candidate.compatibility;
             each_reference(m, &mut |private_file, file, geometry| match claims
-                .get(&(private_file, file))
+                .get(&payload_key(private_file, &file))
             {
                 Some(claim) if private_file || !compatible || *claim != geometry => invalid(),
                 _ => Ok(()),
@@ -880,8 +1389,9 @@ impl StoreShared {
         )?;
         let mut bytes = encode_manifest(m)?;
         let plan = plan_metadata(&bytes)?;
-        let mut retained = self.ledger.reserve(ResourceCategory::Metadata, plan.retained)?;
-        let candidate_manifest = decode_manifest(&bytes)?;
+        let (mut retained, tokens) = self.reserve_retained(&plan)?;
+        let mut candidate_manifest = decode_manifest(&bytes)?;
+        let (held, token_count) = self.separate_tokens(&mut candidate_manifest, tokens)?;
         let availability = self.new_availability()?;
         let pin = Arc::new(charge(&self.ledger, std::mem::size_of::<ResourceCharge>())?);
         let metadata = retained.convert()?;
@@ -895,69 +1405,86 @@ impl StoreShared {
             epoch: 0,
             pin,
             metadata,
+            tokens: held,
+            token_count,
         });
         let name = disk_file_name(file);
         if self.exists(st, Area::Manifests, &name)? || self.exists(st, Area::Temporary, &name)? {
             return invalid();
         }
-        let mut dependencies: BTreeMap<(bool, DiskFileId), DiskPayload> = BTreeMap::new();
+        let mut dependencies: BTreeMap<PayloadKey, Dependency> = BTreeMap::new();
         for (private_file, p) in references(m) {
-            dependencies.entry((private_file, p.file)).or_insert(*p);
+            dependencies
+                .entry(payload_key(private_file, &p.file))
+                .or_insert_with(|| Dependency::new(*p));
         }
         // Reject surplus or duplicate buffers; a reused chunk may come with a
         // buffer, but its existing immutable file is still verified.
         for (i, b) in buffers.iter().enumerate() {
-            match dependencies.get(&(b.private_file, b.file)) {
-                Some(p)
-                    if b.bytes.len() as u64 == p.bytes
-                        && disk_checksum(b.bytes, 0) == p.checksum => {}
+            match dependencies.get_mut(&payload_key(b.private_file, &b.file)) {
+                Some(d)
+                    if d.buffer.is_none()
+                        && b.bytes.len() as u64 == d.payload.bytes
+                        && disk_checksum(b.bytes, 0) == d.payload.checksum =>
+                {
+                    d.buffer = Some(i);
+                }
                 _ => return invalid(),
             }
-            if buffers[..i]
-                .iter()
-                .any(|other| other.file == b.file && other.private_file == b.private_file)
-            {
-                return invalid();
-            }
         }
-        for i in 0..sources.len() {
-            let source = &sources[i];
-            match dependencies.get(&(source.private_file, source.file)) {
-                Some(p)
-                    if source.bytes == p.bytes
+        for (i, source) in sources.iter().enumerate() {
+            match dependencies.get_mut(&payload_key(source.private_file, &source.file)) {
+                Some(d)
+                    if d.source.is_none()
+                        && source.bytes == d.payload.bytes
                         && source.alignment != 0
                         && staging.len() >= source.alignment
-                        && source.bytes.is_multiple_of(source.alignment as u64) => {}
+                        && source.bytes.is_multiple_of(source.alignment as u64) =>
+                {
+                    d.source = Some(i);
+                }
                 _ => return invalid(),
             }
-            if sources[..i]
-                .iter()
-                .any(|other| other.file == source.file && other.private_file == source.private_file)
-            {
-                return invalid();
+        }
+        // Collect only this publication's claims in one pass over retained
+        // manifests. The I/O lock keeps ownership stable until publication
+        // ends.
+        if !dependencies.is_empty() {
+            let index = lock(&self.index);
+            for entry in &index.entries {
+                for (private_file, payload) in references(&entry.manifest) {
+                    if let Some(d) = dependencies.get_mut(&payload_key(private_file, &payload.file))
+                    {
+                        match d.attested {
+                            None => d.attested = Some(*payload),
+                            Some(attested) if attested != *payload => d.conflicting = true,
+                            Some(_) => {}
+                        }
+                    }
+                }
             }
         }
-        // Most writes fit even if every payload were new. Inspect stored
-        // ownership only when that upper bound exceeds the remaining
-        // capacity.
+        // Most writes fit even if every payload were new. Use that upper
+        // bound to skip calculating the exact new bytes when capacity is
+        // sufficient.
         let managed = lock(&self.stats).managed_bytes;
         let mut remaining = self.budget_bytes.saturating_sub(managed);
         let mut check_capacity = bytes.len() as u64 > remaining;
         if !check_capacity {
             remaining -= bytes.len() as u64;
-            for payload in dependencies.values() {
-                if payload.bytes > remaining {
+            for d in dependencies.values() {
+                if d.payload.bytes > remaining {
                     check_capacity = true;
                     break;
                 }
-                remaining -= payload.bytes;
+                remaining -= d.payload.bytes;
             }
         }
         if check_capacity {
             let mut required = bytes.len() as u64;
-            for (&(private_file, _), payload) in &dependencies {
-                if !self.referenced(payload_area(private_file), payload.file) {
-                    required = checked_add(required, payload.bytes)?;
+            for d in dependencies.values() {
+                if d.attested.is_none() {
+                    required = checked_add(required, d.payload.bytes)?;
                 }
             }
             // Eviction can retry this publication many times. Refuse it
@@ -966,44 +1493,28 @@ impl StoreShared {
                 return Err(Error::DiskExhausted);
             }
         }
+        // A streamed publication may leave a published chunk's checksum at 0,
+        // with or without new sources (Gufo #1549).
+        let streamed = !staging.is_empty();
         let mut additional = bytes.len() as u64;
-        let keys: Vec<(bool, DiskFileId)> = dependencies.keys().copied().collect();
-        for key in &keys {
-            let (private_file, id) = *key;
+        for (&(private_file, _), d) in dependencies.iter_mut() {
+            let id = d.payload.file;
             let area = payload_area(private_file);
-            let streamed = sources.iter().any(|s| s.private_file == private_file && s.file == id);
-            if self.referenced(area, id) {
-                let mut p = dependencies[key];
+            if let Some(attested) = d.attested {
                 // Streamed captures do not hash immutable sources up front. A
                 // queued continuation may reuse a chunk an earlier job
                 // published: resolve its checksum from the store's
                 // attestation, then verify the file against it.
-                if p.checksum == 0 && streamed {
-                    {
-                        let index = lock(&self.index);
-                        for entry in &index.entries {
-                            for (kind, existing) in references(&entry.manifest) {
-                                if kind != private_file || existing.file != id {
-                                    continue;
-                                }
-                                if existing.bytes != p.bytes {
-                                    return invalid();
-                                }
-                                p.checksum = existing.checksum;
-                            }
-                        }
-                    }
-                    if let Some(candidate) = candidate.as_mut() {
-                        set_checksum(
-                            Arc::make_mut(&mut candidate.manifest),
-                            private_file,
-                            id,
-                            p.checksum,
-                        );
-                    }
-                    dependencies.insert(*key, p);
+                if d.payload.checksum == 0 && streamed {
+                    d.payload.checksum = attested.checksum;
+                    d.inherited_checksum = true;
                 }
-                self.verify(st, area, &p, staging, access)?;
+                // Reject conflicting claims before I/O can quarantine valid
+                // owners.
+                if d.conflicting || d.payload != attested {
+                    return invalid();
+                }
+                self.verify(st, area, &d.payload, staging, access)?;
                 continue;
             }
             let payload_name = disk_file_name(id);
@@ -1016,11 +1527,10 @@ impl StoreShared {
                 // The temporary namespace is shared.
                 return invalid();
             }
-            let buffered = buffers.iter().any(|b| b.private_file == private_file && b.file == id);
-            if !buffered && !streamed {
+            if d.buffer.is_none() && d.source.is_none() {
                 return invalid();
             }
-            additional = checked_add(additional, dependencies[key].bytes)?;
+            additional = checked_add(additional, d.payload.bytes)?;
         }
         // A directory opened above its budget admits nothing until
         // retirement or reclamation brings it back within the budget.
@@ -1028,10 +1538,13 @@ impl StoreShared {
         if managed > self.budget_bytes || additional > self.budget_bytes - managed {
             return Err(Error::DiskExhausted);
         }
+        if streamed && let Some(candidate) = candidate.as_mut() {
+            apply_checksums(Arc::make_mut(&mut candidate.manifest), &dependencies, true);
+        }
         let mut index = timed(&mut st.publication_stats.metadata_lock_ns, || lock(&self.index));
         for entry in index.entries.iter().filter(|entry| !entry.available) {
             for (private_file, p) in references(&entry.manifest) {
-                if dependencies.contains_key(&(private_file, p.file)) {
+                if dependencies.contains_key(&payload_key(private_file, &p.file)) {
                     return Err(Error::DiskDependency { private_file, file: p.file });
                 }
             }
@@ -1057,19 +1570,23 @@ impl StoreShared {
             // The candidate is invisible to pinned snapshots until committed.
             // Reuse comes from filesystem existence after validating claims,
             // never from this candidate.
-            // Each payload is renamed into place only after its own sync. A
-            // batch syncs on helper threads while the next one is written.
-            type Names = Vec<(Area, String)>;
-            let mut written: (Vec<File>, Names) =
-                (Vec::with_capacity(PAYLOAD_SYNC_BATCH), Vec::with_capacity(PAYLOAD_SYNC_BATCH));
-            let mut syncing: Option<(ConcurrentSync, Names)> = None;
-            let finish_sync =
-                |st: &mut IoState, syncing: &mut Option<(ConcurrentSync, Names)>| -> Result<()> {
-                    let Some((sync, names)) = syncing.take() else {
-                        return Ok(());
-                    };
-                    let job = self.wait_sync(st, sync)?;
-                    for (target, (area, payload_name)) in job.files.iter().zip(&names) {
+            // Each payload is renamed into place only after its batch is
+            // durable. A batch syncs on helper threads while the next one is
+            // written: one `syncfs` barrier, or an `fsync` per payload where
+            // `syncfs` does not work (Gufo #1549).
+            let mut written = SyncBatch {
+                files: Vec::with_capacity(PAYLOAD_SYNC_BATCH),
+                names: Vec::with_capacity(PAYLOAD_SYNC_BATCH),
+                sync: BatchSync::Filesystem(FilesystemSync::Done(None)),
+            };
+            let mut syncing: Option<SyncBatch> = None;
+            // A failed `syncfs` may have reported, and so consumed, the
+            // writeback error of a payload written beside it: fsync each
+            // payload from then on, which reports each file's own errors.
+            let mut syncfs_failed = false;
+            let finish_written =
+                |st: &mut IoState, files: &[File], names: &[(Area, String)]| -> Result<()> {
+                    for (target, (area, payload_name)) in files.iter().zip(names) {
                         // The payload is durable; drop its clean pages so large
                         // snapshots don't accumulate in the page cache.
                         timed(&mut st.publication_stats.filesystem_ns, || {
@@ -1081,87 +1598,162 @@ impl StoreShared {
                     }
                     Ok(())
                 };
-            let start_sync = |st: &mut IoState,
-                              written: &mut (Vec<File>, Names),
-                              syncing: &mut Option<(ConcurrentSync, Names)>|
+            let finish_sync = |st: &mut IoState,
+                               syncing: &mut Option<SyncBatch>,
+                               syncfs_failed: &mut bool|
              -> Result<()> {
-                finish_sync(st, syncing)?;
-                let (files, names) = std::mem::replace(
-                    written,
-                    (
-                        Vec::with_capacity(PAYLOAD_SYNC_BATCH),
-                        Vec::with_capacity(PAYLOAD_SYNC_BATCH),
-                    ),
-                );
-                if !files.is_empty() {
-                    let sync = ConcurrentSync::new(&self.io, files, PAYLOAD_SYNC_THREADS);
-                    *syncing = Some((sync, names));
+                let Some(mut batch) = syncing.take() else {
+                    return Ok(());
+                };
+                let sync = match &mut batch.sync {
+                    BatchSync::Filesystem(sync) => {
+                        let (synced, ns) = sync.wait();
+                        st.publication_stats.fsync_ns += ns;
+                        match synced {
+                            Ok(()) => {
+                                st.publication_stats.fsync_calls += 1;
+                                return finish_written(st, &batch.files, &batch.names);
+                            }
+                            Err(error) => {
+                                // `syncfs` also reports other files' writeback
+                                // errors on this filesystem, and sandboxes or
+                                // filesystems may refuse it. Settle this batch
+                                // with an fsync per file, which reports only its
+                                // own errors. An I/O error may not recur;
+                                // anything else means `syncfs` does not work
+                                // here.
+                                if !matches!(
+                                    error.raw_os_error(),
+                                    Some(code) if code == rustix::io::Errno::IO.raw_os_error()
+                                        || code == rustix::io::Errno::NOSPC.raw_os_error()
+                                ) {
+                                    st.syncfs_disabled = true;
+                                }
+                                *syncfs_failed = true;
+                                ConcurrentSync::new(
+                                    &self.io,
+                                    std::mem::take(&mut batch.files),
+                                    PAYLOAD_SYNC_THREADS,
+                                )
+                            }
+                        }
+                    }
+                    BatchSync::Files(_) => {
+                        let BatchSync::Files(sync) = std::mem::replace(
+                            &mut batch.sync,
+                            BatchSync::Filesystem(FilesystemSync::Done(None)),
+                        ) else {
+                            return Err(Error::Logic("cache sync batch changed"));
+                        };
+                        sync
+                    }
+                };
+                let job = self.wait_sync(st, sync)?;
+                finish_written(st, &job.files, &batch.names)
+            };
+            let start_sync = |st: &mut IoState,
+                              written: &mut SyncBatch,
+                              syncing: &mut Option<SyncBatch>,
+                              syncfs_failed: &mut bool|
+             -> Result<()> {
+                finish_sync(st, syncing, syncfs_failed)?;
+                if written.files.is_empty() {
+                    return Ok(());
                 }
+                let files =
+                    std::mem::replace(&mut written.files, Vec::with_capacity(PAYLOAD_SYNC_BATCH));
+                let names =
+                    std::mem::replace(&mut written.names, Vec::with_capacity(PAYLOAD_SYNC_BATCH));
+                *syncing = Some(if !st.syncfs_disabled && !*syncfs_failed {
+                    SyncBatch {
+                        files,
+                        names,
+                        sync: BatchSync::Filesystem(FilesystemSync::start(
+                            &self.io,
+                            &self.temporary,
+                        )),
+                    }
+                } else {
+                    SyncBatch {
+                        files: Vec::new(),
+                        names,
+                        sync: BatchSync::Files(ConcurrentSync::new(
+                            &self.io,
+                            files,
+                            PAYLOAD_SYNC_THREADS,
+                        )),
+                    }
+                });
                 Ok(())
             };
-            for key in &keys {
-                let (private_file, id) = *key;
+            for (&(private_file, _), d) in dependencies.iter_mut() {
+                let id = d.payload.file;
                 let area = payload_area(private_file);
                 let payload_name = disk_file_name(id);
                 if self.exists(st, area, &payload_name)? {
                     continue;
                 }
                 let target = self.create(st, &payload_name)?;
-                if let Some(buffer) =
-                    buffers.iter().find(|b| b.private_file == private_file && b.file == id)
-                {
-                    self.write_file(st, &target, buffer.bytes)?;
+                if let Some(buffer) = d.buffer {
+                    self.write_file(st, &target, buffers[buffer].bytes)?;
                 } else {
-                    let source = sources
-                        .iter_mut()
-                        .find(|s| s.private_file == private_file && s.file == id)
+                    let source = d
+                        .source
+                        .and_then(|source| sources.get_mut(source))
                         .ok_or(Error::Logic("missing publication source"))?;
-                    let total = dependencies[key].bytes;
-                    let piece_bytes = staging.len() / source.alignment * source.alignment;
-                    let mut offset = 0u64;
-                    let mut crc = 0;
-                    while offset < total {
-                        if let Some(access) = access
-                            && let Err(error) = (access.acquire)()
-                        {
-                            (access.release)();
-                            return Err(error);
-                        }
-                        let piece = (piece_bytes as u64).min(total - offset) as usize;
-                        let result = (|| -> Result<()> {
-                            (source.read)(offset, &mut staging[..piece])?;
-                            crc = timed(&mut st.publication_stats.checksum_ns, || {
-                                disk_checksum(&staging[..piece], crc)
-                            });
-                            self.write_file(st, &target, &staging[..piece])
-                        })();
-                        if let Some(access) = access {
-                            (access.release)();
-                        }
-                        result?;
-                        offset += piece as u64;
+                    let total = d.payload.bytes;
+                    let half = (staging.len() / 2) / source.alignment * source.alignment;
+                    // With room for two pieces of 64 KiB or more, read one
+                    // while the other is checksummed and written.
+                    let mut crc = None;
+                    if half >= 64 << 10 && total > half as u64 {
+                        crc =
+                            self.write_lanes(st, &target, source, total, staging, half, access)?;
                     }
-                    let expected = dependencies[key].checksum;
-                    if expected != 0 && expected != crc {
+                    let crc = match crc {
+                        Some(crc) => crc,
+                        None => {
+                            let piece_bytes = staging.len() / source.alignment * source.alignment;
+                            let mut offset = 0u64;
+                            let mut crc = 0;
+                            while offset < total {
+                                if let Some(access) = access
+                                    && let Err(error) = (access.acquire)()
+                                {
+                                    (access.release)();
+                                    return Err(error);
+                                }
+                                let piece = (piece_bytes as u64).min(total - offset) as usize;
+                                let result = (|| -> Result<()> {
+                                    (source.read)(offset, &mut staging[..piece])?;
+                                    crc = timed(&mut st.publication_stats.checksum_ns, || {
+                                        disk_checksum(&staging[..piece], crc)
+                                    });
+                                    self.write_file(st, &target, &staging[..piece])
+                                })();
+                                if let Some(access) = access {
+                                    (access.release)();
+                                }
+                                result?;
+                                offset += piece as u64;
+                            }
+                            crc
+                        }
+                    };
+                    if d.payload.checksum != 0 && d.payload.checksum != crc {
                         return invalid();
                     }
-                    if let Some(p) = dependencies.get_mut(key) {
-                        p.checksum = crc;
-                    }
-                    let mut index = lock(&self.index);
-                    if let Some(entry) = index.entries.last_mut() {
-                        set_checksum(Arc::make_mut(&mut entry.manifest), private_file, id, crc);
-                    }
+                    d.payload.checksum = crc;
                 }
                 st.step(Step::PayloadWritten);
-                written.0.push(target);
-                written.1.push((area, payload_name));
-                if written.0.len() == PAYLOAD_SYNC_BATCH {
-                    start_sync(st, &mut written, &mut syncing)?;
+                written.files.push(target);
+                written.names.push((area, payload_name));
+                if written.files.len() == PAYLOAD_SYNC_BATCH {
+                    start_sync(st, &mut written, &mut syncing, &mut syncfs_failed)?;
                 }
             }
-            start_sync(st, &mut written, &mut syncing)?;
-            finish_sync(st, &mut syncing)?;
+            start_sync(st, &mut written, &mut syncing, &mut syncfs_failed)?;
+            finish_sync(st, &mut syncing, &mut syncfs_failed)?;
             self.sync(st, &self.temporary)?;
             st.step(Step::TemporaryDirectorySynced);
             self.sync(st, &self.chunks)?;
@@ -1169,18 +1761,24 @@ impl StoreShared {
             self.sync(st, &self.private_files)?;
             st.step(Step::DependenciesSynced);
             let final_manifest = {
-                let index = lock(&self.index);
-                let entry =
-                    index.entries.last().ok_or(Error::Logic("missing publication candidate"))?;
+                let mut index = lock(&self.index);
+                let entry = index
+                    .entries
+                    .last_mut()
+                    .ok_or(Error::Logic("missing publication candidate"))?;
                 if !entry.available {
                     return Err(Error::Runtime("checkpoint dependency quarantined".into()));
                 }
-                (!sources.is_empty()).then(|| entry.manifest.clone())
+                if streamed {
+                    apply_checksums(Arc::make_mut(&mut entry.manifest), &dependencies, false);
+                }
+                // Releases skip the candidate until it is durable.
+                streamed.then(|| (entry.manifest.clone(), self.held(entry)))
             };
-            if let Some(manifest) = final_manifest {
+            if let Some((manifest, tokens)) = final_manifest {
                 // Free the provisional encoding before allocating the final.
                 drop(std::mem::take(&mut bytes));
-                bytes = encode_manifest(&manifest)?;
+                bytes = encode(&manifest, &tokens)?;
             }
             let target = self.create(st, &name)?;
             self.write_file(st, &target, &bytes)?;
@@ -1210,10 +1808,29 @@ impl StoreShared {
             if manifest_attempted {
                 st.recovery_required = true;
             }
-            // Conservatively keep every byte as an orphan, including an
-            // uncertain manifest rename. Recovery removes manifests durably
-            // before payloads.
             index.entries.pop();
+            drop(index);
+            // Conservatively keep every byte as an orphan once the manifest
+            // may be durable. Recovery removes manifests durably before
+            // payloads. Before that, no manifest refers to the payloads this
+            // publication created, nor to its temporary manifest (existing
+            // files were refused above, and publications are serialized):
+            // remove them, so a later write of the same shared chunk, which
+            // the persistence queue hands to a dependent, does not find it
+            // taken. Outside the index lock, as retirement removes files.
+            // Best effort: what stays is reclaimed as an orphan at startup
+            // (Gufo #1549).
+            if !manifest_attempted {
+                let _ = self.remove(Area::Temporary, &name);
+                for (&(private_file, _), d) in &dependencies {
+                    if d.attested.is_some() || (d.buffer.is_none() && d.source.is_none()) {
+                        continue;
+                    }
+                    let payload_name = disk_file_name(d.payload.file);
+                    let _ = self.remove(Area::Temporary, &payload_name);
+                    let _ = self.remove(payload_area(private_file), &payload_name);
+                }
+            }
             return Err(error);
         }
         Ok(())
@@ -1249,7 +1866,7 @@ impl StoreShared {
             }
         }
         let plan = plan_metadata(&bytes)?;
-        let mut retained = self.ledger.reserve(ResourceCategory::Metadata, plan.retained)?;
+        let (mut retained, tokens) = self.reserve_retained(&plan)?;
         let _validation = if plan.references != 0 {
             Some(charge(
                 &self.ledger,
@@ -1259,7 +1876,7 @@ impl StoreShared {
         } else {
             None
         };
-        let manifest = decode_manifest(&bytes)?;
+        let mut manifest = decode_manifest(&bytes)?;
         let availability = self.new_availability()?;
         // Decoding reserves exact capacities.
         let mut actual = manifest.input.capacity()
@@ -1273,7 +1890,8 @@ impl StoreShared {
         }
         let pin = Arc::new(charge(&self.ledger, std::mem::size_of::<ResourceCharge>())?);
         let metadata = retained.convert()?;
-        Ok(Discovered { manifest, availability, pin, metadata })
+        let (tokens, token_count) = self.separate_tokens(&mut manifest, tokens)?;
+        Ok(Discovered { manifest, availability, pin, metadata, tokens, token_count })
     }
 
     /// Rejects every side of a conflicting claim at startup: shared files
@@ -1302,20 +1920,9 @@ impl StoreShared {
             regular: bool,
             conflict: bool,
         }
-        type Key = (bool, DiskFileId);
+        type Key = PayloadKey;
         let geometry = |c: &Claim<'_>| -> Option<Geometry> {
-            let (m, d, p) = (c.manifest?, c.descriptor?, c.payload?);
-            Some([
-                m.lineage.0,
-                u64::from(d.id.0),
-                u64::from(d.layout_version),
-                d.row_bytes as u64,
-                d.rows_per_chunk,
-                c.first,
-                p.bytes,
-                p.checksum,
-                d.window_rows,
-            ])
+            Some(Geometry::of(c.manifest?, c.descriptor?, c.payload?, c.first))
         };
         let mut decoded = 0u64;
         for entry in entries.iter() {
@@ -1348,7 +1955,7 @@ impl StoreShared {
             let mut claims: BTreeMap<Key, Claim<'_>> = BTreeMap::new();
             for (i, entry) in entries.iter().enumerate() {
                 for (private_file, p) in references(&entry.manifest) {
-                    let observed = match claims.entry((private_file, p.file)) {
+                    let observed = match claims.entry(payload_key(private_file, &p.file)) {
                         std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
                         std::collections::btree_map::Entry::Vacant(slot) => {
                             stats.dependency_stats += 1;
@@ -1403,7 +2010,7 @@ impl StoreShared {
                             ..Claim::default()
                         };
                         let previous = claims
-                            .get_mut(&(private_file, p.file))
+                            .get_mut(&payload_key(private_file, &p.file))
                             .ok_or(Error::Logic("missing dependency observation"))?;
                         match previous.manifest {
                             None => {
@@ -1432,7 +2039,7 @@ impl StoreShared {
                     continue;
                 }
                 rejected[i] = references(&entry.manifest)
-                    .any(|(private_file, p)| claims[&(private_file, p.file)].conflict);
+                    .any(|(private_file, p)| claims[&payload_key(private_file, &p.file)].conflict);
             }
             let checkpoint = |i: usize| entries[i].manifest.checkpoint.0;
             checkpoints.sort_by_key(|&i| checkpoint(i));
@@ -1500,10 +2107,31 @@ impl StoreShared {
         let removed = (|| -> Result<()> {
             self.remove(Area::Manifests, &disk_file_name(retired.file))?;
             self.sync(st, &self.manifests)?;
+            // The retired manifest's payload ids, and which of them a
+            // manifest that remains still references (a descendant inherits
+            // its ancestor's chunks). One pass marks all of them: asking
+            // every manifest per file is O(retired files x references),
+            // seconds per eviction on a full cache (Gufo #1472).
+            let mut retired_ids = [IdSet::new(), IdSet::new()];
+            let owned_chunks = retired.manifest.components.iter().map(|c| c.chunks.len()).sum();
+            retired_ids[0].reserve(owned_chunks);
             for (private_file, p) in references(&retired.manifest) {
-                let area = payload_area(private_file);
-                if !self.referenced(area, p.file) {
-                    self.remove(area, &disk_file_name(p.file))?;
+                retired_ids[usize::from(private_file)].insert(&p.file);
+            }
+            for entry in &lock(&self.index).entries {
+                for (private_file, p) in references(&entry.manifest) {
+                    retired_ids[usize::from(private_file)].mark(&p.file);
+                }
+            }
+            // Unlinked in id order, as before: the order is what the
+            // filesystem sees, and sorting the distinct ids is cheap (Gufo
+            // #1551).
+            for private_file in [false, true] {
+                let mut gone: Vec<DiskFileId> =
+                    retired_ids[usize::from(private_file)].unmarked().copied().collect();
+                gone.sort_unstable_by_key(disk_file_key);
+                for id in gone {
+                    self.remove(payload_area(private_file), &disk_file_name(id))?;
                 }
             }
             if self.remove(Area::Uses, &disk_file_name(retired.file))? {
@@ -1522,21 +2150,50 @@ impl StoreShared {
     }
 }
 
-/// Sets the checksum of every reference to `file` of the given kind.
-fn set_checksum(manifest: &mut DiskManifest, private_file: bool, file: DiskFileId, checksum: u64) {
+/// One payload a publication depends on: the caller's claim, the buffer or
+/// source that writes it, and what the retained manifests attest for it.
+struct Dependency {
+    payload: DiskPayload,
+    buffer: Option<usize>,
+    source: Option<usize>,
+    attested: Option<DiskPayload>,
+    conflicting: bool,
+    inherited_checksum: bool,
+}
+
+impl Dependency {
+    fn new(payload: DiskPayload) -> Self {
+        Self {
+            payload,
+            buffer: None,
+            source: None,
+            attested: None,
+            conflicting: false,
+            inherited_checksum: false,
+        }
+    }
+}
+
+/// Sets every reference's checksum from its dependency: only inherited
+/// checksums, or all of them once the sources were hashed.
+fn apply_checksums(
+    manifest: &mut DiskManifest,
+    dependencies: &BTreeMap<PayloadKey, Dependency>,
+    inherited_only: bool,
+) {
+    let apply = |private_file: bool, payload: &mut DiskPayload| {
+        if let Some(d) = dependencies.get(&payload_key(private_file, &payload.file))
+            && (!inherited_only || d.inherited_checksum)
+        {
+            payload.checksum = d.payload.checksum;
+        }
+    };
     for c in &mut manifest.components {
-        if private_file {
-            for p in [&mut c.tail, &mut c.private_state].into_iter().flatten() {
-                if p.file == file {
-                    p.checksum = checksum;
-                }
-            }
-        } else {
-            for p in &mut c.chunks {
-                if p.file == file {
-                    p.checksum = checksum;
-                }
-            }
+        for p in &mut c.chunks {
+            apply(false, p);
+        }
+        for p in [&mut c.tail, &mut c.private_state].into_iter().flatten() {
+            apply(true, p);
         }
     }
 }
@@ -1549,7 +2206,32 @@ impl DiskStore {
     /// Opens (creating as needed) the store at `directory` with a budget of
     /// `budget_bytes` managed bytes, taking ownership of the directory.
     pub fn open(ledger: &ResourceLedger, directory: &Path, budget_bytes: u64) -> Result<Self> {
-        Self::open_with(ledger, directory, budget_bytes, Io::default())
+        Self::open_with(
+            ledger,
+            directory,
+            budget_bytes,
+            Io::default(),
+            DiskTokenStorage::Manifest,
+            None,
+        )
+    }
+
+    /// As [`DiskStore::open`], keeping decoded tokens as `storage` says.
+    /// `recovered` requires `Separate`: recovered entries then hand their
+    /// tokens to it instead of holding them (Gufo #1476).
+    pub fn open_with_token_storage(
+        ledger: &ResourceLedger,
+        directory: &Path,
+        budget_bytes: u64,
+        storage: DiskTokenStorage,
+        recovered: Option<&mut DiskRecoveredTokens<'_>>,
+    ) -> Result<Self> {
+        if recovered.is_some() && storage != DiskTokenStorage::Separate {
+            return Err(Error::InvalidArgument(
+                "recovered disk tokens require separate token storage",
+            ));
+        }
+        Self::open_with(ledger, directory, budget_bytes, Io::default(), storage, recovered)
     }
 
     /// As [`DiskStore::open`], with injected I/O faults and observations.
@@ -1560,7 +2242,14 @@ impl DiskStore {
         budget_bytes: u64,
         faults: Arc<super::io::IoFaults>,
     ) -> Result<Self> {
-        Self::open_with(ledger, directory, budget_bytes, Io { faults: Some(faults) })
+        Self::open_with(
+            ledger,
+            directory,
+            budget_bytes,
+            Io { faults: Some(faults) },
+            DiskTokenStorage::Manifest,
+            None,
+        )
     }
 
     fn open_with(
@@ -1568,6 +2257,8 @@ impl DiskStore {
         directory: &Path,
         budget_bytes: u64,
         io: Io,
+        token_storage: DiskTokenStorage,
+        recovered: Option<&mut DiskRecoveredTokens<'_>>,
     ) -> Result<Self> {
         let metadata = charge(ledger, std::mem::size_of::<StoreShared>())?;
         let open_error = |error: io::Error| {
@@ -1622,26 +2313,17 @@ impl DiskStore {
             _lock: lock_file,
             _root: root,
             budget_bytes,
+            token_storage,
             _metadata: metadata,
         };
-        shared.discover()?;
-        Ok(Self { shared: Arc::new(shared), reclamation: Mutex::new(None) })
+        shared.discover(recovered)?;
+        Ok(Self { shared: Arc::new(shared), reclamation: Mutex::new(Reclamation::default()) })
     }
 
     /// A snapshot of the indexed checkpoints, sorted by manifest file at
     /// startup and in publication order after it.
     pub fn entries(&self) -> Vec<DurableEntry> {
-        lock(&self.shared.index)
-            .entries
-            .iter()
-            .map(|entry| DurableEntry {
-                file: entry.file,
-                manifest: entry.manifest.clone(),
-                durable: entry.durable,
-                payload_verified: entry.payload_verified,
-                epoch: entry.epoch,
-            })
-            .collect()
+        lock(&self.shared.index).entries.iter().map(Entry::view).collect()
     }
 
     /// The advisory use history of `id`, independently checksummed and
@@ -1770,7 +2452,8 @@ impl DiskStore {
     }
 
     /// Initialized, retained manifest storage the RAM ledger holds (inputs,
-    /// tokens, components and chunk references of every entry), for the
+    /// tokens, components and chunk references of every entry, including
+    /// tokens a `Separate` store holds beside its manifests), for the
     /// startup RAM sizing; not an RSS measurement. Excludes spare capacity,
     /// owner and index estimates, temporary validation, payloads and
     /// reservations. Use at quiescence with the host observation.
@@ -1798,6 +2481,17 @@ impl DiskStore {
             let retained = entry.metadata.info().map(|info| info.bytes).unwrap_or(0);
             if !entry.metadata.is_active() || bytes > retained {
                 return Err(Error::Logic("manifest storage exceeds retained charge"));
+            }
+            let mut bytes = bytes;
+            if let Some(held) = entry.tokens.as_ref().filter(|held| !held.tokens.is_empty()) {
+                let tokens = held.tokens.len() * std::mem::size_of::<Token>();
+                let charged = held._metadata.info().map(|info| info.bytes).unwrap_or(0);
+                if !held._metadata.is_active() || tokens > charged {
+                    return Err(Error::Logic("held tokens exceed their retained charge"));
+                }
+                bytes = bytes
+                    .checked_add(tokens)
+                    .ok_or(Error::Overflow("owned manifest storage overflows"))?;
             }
             owned = owned
                 .checked_add(bytes)
@@ -1881,6 +2575,7 @@ impl DiskStore {
             manifest: entry.manifest.clone(),
             pin: DiskReadPin { token: Some(entry.pin.clone()), epoch: entry.epoch },
             store: Arc::downgrade(&self.shared),
+            token_count: entry.token_count,
             _metadata: entry.metadata.clone(),
         }))
     }
@@ -1900,8 +2595,45 @@ impl DiskStore {
             availability: entry.availability.clone(),
             store: Arc::downgrade(&self.shared),
             epoch: entry.epoch,
+            token_count: entry.token_count,
             _metadata: metadata,
         })))
+    }
+
+    pub fn token_storage(&self) -> DiskTokenStorage {
+        self.shared.token_storage
+    }
+
+    /// The tokens of the durable publication with this ID (and this epoch
+    /// when nonzero): its `manifest().tokens` under `Manifest`, the held
+    /// tokens under `Separate`. Empty when missing, retired, in flight or
+    /// released. A linear scan of the entries under a short lock, like
+    /// [`Self::describe`].
+    pub fn tokens(&self, checkpoint: CheckpointId, epoch: u64) -> DiskTokens {
+        self.shared.tokens(checkpoint, epoch)
+    }
+
+    /// `Separate`: frees the held tokens of that durable publication. An
+    /// in-flight publication keeps its tokens until it is durable, as it
+    /// still encodes them into its manifest. Idempotent; a no-op under
+    /// `Manifest`.
+    pub fn release_tokens(&self, checkpoint: CheckpointId) {
+        let mut index = lock(&self.shared.index);
+        for entry in &mut index.entries {
+            if entry.durable && entry.manifest.checkpoint == checkpoint {
+                entry.tokens = None;
+            }
+        }
+    }
+
+    /// [`Self::release_tokens`] of every durable publication.
+    pub fn release_all_tokens(&self) {
+        let mut index = lock(&self.shared.index);
+        for entry in &mut index.entries {
+            if entry.durable {
+                entry.tokens = None;
+            }
+        }
     }
 
     fn owns(&self, snapshot: &DiskSnapshot) -> bool {
@@ -2096,7 +2828,7 @@ impl DiskStore {
             };
             let identity = FileIdentity { info: before, checksum: payload.checksum };
             stats.filesystem_ns += nanoseconds(begin);
-            let key = (private_file, payload.file);
+            let key = payload_key(private_file, &payload.file);
             stats.verification_cached = shared.verification_cached(key, &identity);
             let mut offset = 0u64;
             let mut checksum = 0;
@@ -2193,10 +2925,18 @@ impl DiskStore {
     }
 
     /// Schedules orphan reclamation on a worker after complete startup
-    /// discovery. Reports the previous run's unobserved failure first; this
-    /// run's result arrives through [`DiskStore::wait_for_reclamation`].
+    /// discovery. A run's failure is reported by every
+    /// [`DiskStore::wait_for_reclamation`] until this call, which clears it
+    /// and schedules a new run; when no wait has reported it, this call
+    /// reports it instead of scheduling (Gufo #1549).
     pub fn reclaim_orphans(&self) -> Result<()> {
-        self.wait_for_reclamation()?;
+        let mut reclamation = lock(&self.reclamation);
+        reclamation.join();
+        if let Some(error) = reclamation.error.take()
+            && !std::mem::take(&mut reclamation.reported)
+        {
+            return Err(error);
+        }
         let shared = self.shared.clone();
         let worker = std::thread::Builder::new()
             .name("cache-disk-reclaim".into())
@@ -2205,18 +2945,20 @@ impl DiskStore {
                 shared.reclaim(&mut st)
             })
             .map_err(Error::Io)?;
-        *lock(&self.reclamation) = Some(worker);
+        reclamation.worker = Some(worker);
         Ok(())
     }
 
+    /// Waits for a scheduled reclamation; reports its failure, and keeps
+    /// reporting it until the next [`DiskStore::reclaim_orphans`].
     pub fn wait_for_reclamation(&self) -> Result<()> {
-        let worker = lock(&self.reclamation).take();
-        match worker {
-            None => Ok(()),
-            Some(worker) => worker
-                .join()
-                .unwrap_or_else(|_| Err(Error::Runtime("cache reclamation panicked".into()))),
+        let mut reclamation = lock(&self.reclamation);
+        reclamation.join();
+        let error = reclamation.error.as_ref().map(Error::duplicate);
+        if error.is_some() {
+            reclamation.reported = true;
         }
+        error.map_or(Ok(()), Err)
     }
 
     /// Called at every publication step, for crash tests.
@@ -2235,7 +2977,7 @@ impl Drop for DiskStore {
 impl StoreShared {
     /// Startup discovery: managed bytes, manifests and their dependency
     /// sizes, reference conflicts, then a namespace barrier.
-    fn discover(&self) -> Result<()> {
+    fn discover(&self, mut recovered: Option<&mut DiskRecoveredTokens<'_>>) -> Result<()> {
         let mut stats = DiskStartupStats::default();
         let mut manifest_count = 0usize;
         for area in [Area::Manifests, Area::Chunks, Area::Private, Area::Temporary, Area::Uses] {
@@ -2262,7 +3004,7 @@ impl StoreShared {
             let name = disk_file_name(id);
             match self.read_manifest(&name, &info, &mut stats) {
                 Ok(discovered) => {
-                    entries.push(Entry {
+                    let mut entry = Entry {
                         manifest: Arc::new(discovered.manifest),
                         file: id,
                         durable: true,
@@ -2272,8 +3014,20 @@ impl StoreShared {
                         epoch: next_epoch,
                         pin: discovered.pin,
                         metadata: discovered.metadata,
-                    });
+                        tokens: discovered.tokens,
+                        token_count: discovered.token_count,
+                    };
                     next_epoch += 1;
+                    if let Some(recovered) = recovered.as_deref_mut() {
+                        // Hand the tokens off now, so recovery holds one
+                        // manifest's tokens at a time rather than every
+                        // checkpoint's. The sink's failures are its own,
+                        // never a rejected manifest.
+                        let tokens = entry.tokens.take();
+                        let held: &[Token] = tokens.as_ref().map_or(&[], |held| &held.tokens);
+                        recovered(&entry.view(), held)?;
+                    }
+                    entries.push(entry);
                 }
                 Err(Error::InvalidArgument(_)) => stats.rejected_manifests += 1,
                 Err(error) => return Err(error),
@@ -2290,7 +3044,7 @@ impl StoreShared {
         for area in [Area::Manifests, Area::Chunks, Area::Private, Area::Temporary] {
             sync_startup(&self.io, self.dir(area))?;
         }
-        entries.sort_by_key(|entry| entry.file);
+        entries.sort_by_key(|entry| disk_file_key(&entry.file));
         *lock(&self.stats) = stats;
         let mut index = lock(&self.index);
         index.entries = entries;

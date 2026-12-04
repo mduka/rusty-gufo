@@ -53,12 +53,18 @@ pub fn validate_image_grids(images: &[ImageGrid], max_context: u32) -> Result<()
 /// The preprocessing version in the cache identity.
 pub(super) const PREPROCESSING: &[u8] = b"qwen38-image-bicubic-rgb8-bf16-v1";
 
-/// A prompt longer than the session context.
-pub(crate) fn context_exceeded(max_context: u32) -> Error {
-    Error::length(format!(
-        "prompt exceeds the {max_context}-token context; increase --context or shorten the \
-         conversation"
-    ))
+/// A prompt of at least `tokens` longer than the session context. The
+/// scheduler rejects a prompt that fills the context, so the longest
+/// accepted one is a token shorter.
+pub(crate) fn context_exceeded(tokens: usize, max_context: u32) -> Error {
+    Error::prompt_too_long(
+        tokens,
+        (max_context as usize).saturating_sub(1),
+        format!(
+            "prompt exceeds the {max_context}-token context; increase --context or shorten the \
+             conversation"
+        ),
+    )
 }
 
 /// Request-owned position state: enough to restore RoPE without pixels or
@@ -177,7 +183,9 @@ pub fn prepare(
     let append = |prompt: &mut Prompt, begin: usize, end: usize| -> Result<()> {
         let tokens = encode_rendered(tokenizer, text, begin, end, &rendered.content_spans);
         if tokens.len() > max_context as usize - prompt.tokens.len() {
-            return Err(context_exceeded(max_context));
+            // Tokenization stops at the first part that overflows, so the
+            // count is a lower bound.
+            return Err(context_exceeded(prompt.tokens.len() + tokens.len(), max_context));
         }
         prompt.tokens.extend_from_slice(&tokens);
         Ok(())
@@ -204,7 +212,11 @@ pub fn prepare(
         };
         let count = grid.height as usize * grid.width as usize;
         if count > max_context as usize - prompt.tokens.len() {
-            return Err(Error::length("image tokens exceed model context"));
+            return Err(Error::prompt_too_long(
+                prompt.tokens.len() + count,
+                (max_context as usize).saturating_sub(1),
+                "image tokens exceed model context",
+            ));
         }
         for value in [grid.offset, grid.height, grid.width] {
             identity.update(value.to_le_bytes());

@@ -10,7 +10,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_core::sampling::SamplingConfig;
-use gufo_core::text::{ErrorKind, GenerationErrorCode, TextSchedulingProfile, Token};
+use gufo_core::text::{
+    ErrorKind, GenerationErrorCode, PromptTooLong, TextSchedulingProfile, Token,
+};
 use gufo_serve::backend::{
     FinishReason, GenerationResult, PromptProgress, StreamCallbacks, TokenPiece,
 };
@@ -1198,9 +1200,14 @@ fn limits_follow_the_remaining_context() {
             );
             for size in [256, 257] {
                 let rejected = stopping.submit_simple(vec![1; size], 0, 0.0);
-                assert!(
-                    rejected.is_err_and(|e| e.kind() == ErrorKind::Length),
-                    "a full context is rejected before generation"
+                let Err(error) = rejected else {
+                    panic!("a full context is rejected before generation");
+                };
+                assert_eq!(error.kind(), ErrorKind::Length);
+                assert_eq!(
+                    error.too_long(),
+                    Some(PromptTooLong { tokens: size, maximum: 255 }),
+                    "the rejection reports the prompt and accepted sizes"
                 );
             }
         }
@@ -1547,6 +1554,65 @@ fn snapshot_does_not_block_other_requests() {
             "asynchronous capture retains the immutable prompt frontier"
         );
     }
+}
+
+/// A speculative runner that batches only plain advances defers a published
+/// token while its snapshot captures. When that request later decodes alone,
+/// the multi-token step must advance the deferred token first instead of
+/// failing with a pending token.
+#[test]
+fn deferred_advance_resumes_multi_token_decode() {
+    let entered = Arc::new(Semaphore::default());
+    let release = Arc::new(Semaphore::default());
+    let captures = Arc::new(AtomicUsize::new(0));
+    // Both prompts capture concurrently, so gate the first request's capture
+    // by its label: gating the peer's would keep the peer from finishing.
+    let callback = {
+        let (entered, release, captures) = (entered.clone(), release.clone(), captures.clone());
+        Arc::new(move |label: Token| {
+            if label == 1 && captures.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered.release();
+                assert!(release.try_acquire_for(TEST_TIMEOUT), "snapshot gate timed out");
+            }
+        }) as Arc<dyn Fn(Token) + Send + Sync>
+    };
+    let control = FakeControl::with_gate(
+        Config {
+            max_context: 4096,
+            multi_token_decode: true,
+            batched_multi_token_decode: false,
+            supports_batched_advance: true,
+            labeled_snapshot_callback: Some(callback),
+            ..Config::default()
+        },
+        |g| g.block_prefill_label = Some(1),
+    );
+    let scheduler = chunked(&control, 2, 2);
+    let mut first = submit(&scheduler, &[1, 10], 7);
+    control.wait_for_prefill(1);
+    let mut second = submit(&scheduler, &[2, 20], 2);
+    control.release_prefill();
+    let started = entered.try_acquire_for(TEST_TIMEOUT);
+    // The peer finishes while the first request still captures, so the
+    // first returns to decoding alone with its published token not yet
+    // advanced.
+    let (sender, receiver) = mpsc::channel();
+    let second_result = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = sender.send(second.wait(None));
+        });
+        let peer = receiver.recv_timeout(TEST_TIMEOUT);
+        release.release();
+        assert!(started && peer.is_ok(), "the peer finishes during the first capture");
+        peer.expect("peer").expect("second result")
+    });
+    assert_eq!(second_result.tokens, expected_tokens(2, 2), "peer finishes during the capture");
+    let first_result = wait(&mut first);
+    assert_eq!(
+        first_result.tokens,
+        expected_tokens(1, 7),
+        "deferred advance resumes multi-token decode exactly"
+    );
 }
 
 /// A request leaving its capture decodes before another bounded chunk of a
@@ -3362,6 +3428,13 @@ fn shared_state_waits_in_order() {
 #[test]
 fn shared_state_pauses_then_preempts() {
     let _serial = shared_state_serial();
+    let preemptions = || -> u64 {
+        gufo_serve::metrics::sample("gufo_request_preemptions_total")
+            .expect("sample")
+            .parse()
+            .expect("count")
+    };
+    let before = preemptions();
     const PAGE: usize = gufo_mem::PAGE_BYTES;
     let control = FakeControl::with_gate(
         Config {
@@ -3404,7 +3477,17 @@ fn shared_state_pauses_then_preempts() {
         after.pauses >= 2 && after.preemptions == 1,
         "both requests paused before one was stopped"
     );
+    assert_eq!(
+        preemptions() - before,
+        1,
+        "only the stopped request increments the process preemption counter"
+    );
     drop(scheduler);
+    assert_eq!(
+        preemptions() - before,
+        1,
+        "stopping the scheduler preserves the process preemption counter"
+    );
     control.accounts.lock().expect("accounts").clear();
     assert_eq!(gufo_mem::StateLedger::process().charged_bytes(), 0);
 }

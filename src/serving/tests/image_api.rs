@@ -255,6 +255,20 @@ fn turbo_steps_are_resolved_by_the_runner() {
     http.body = edit_body(&[], &[("prompt", "x"), ("steps", "8")]);
     assert_eq!(status(&http), 400);
     assert_eq!(seen.lock().unwrap().len(), accepted);
+    // The framing follows the request checks, as Gufo's provider applies it
+    // (`ConditionPrompt`): the 64 KiB limit counts the prompt alone.
+    http.path = "/v1/images/generations".into();
+    http.headers = vec![("Content-Type".into(), "application/json".into())];
+    let prompt = "p".repeat(64 << 10);
+    for (extra, expected) in [("", 200), ("p", 400)] {
+        http.body = format!(
+            r#"{{"prompt":"{prompt}{extra}","size":"256x256","background":"transparent"}}"#
+        )
+        .into_bytes();
+        assert_eq!(status(&http), expected, "{}", prompt.len() + extra.len());
+    }
+    let framed = seen.lock().unwrap().last().expect("generated").prompt.clone();
+    assert!(framed.starts_with("This is an RGBA image") && framed.contains(&prompt));
 }
 
 /// Records every registration; reports a fixed active set.

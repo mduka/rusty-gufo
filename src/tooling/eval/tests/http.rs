@@ -1,5 +1,5 @@
 //! Request deadlines of the eval client against a loopback fixture
-//! (`tests/quality/eval_http_client_test.cpp`), and the base URL checks.
+//! (`tests/tooling/eval/eval_http_client_test.cpp`), and the base URL checks.
 
 #![allow(clippy::unwrap_used)]
 

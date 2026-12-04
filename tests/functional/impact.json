@@ -140,7 +140,6 @@
         "src/platform/**",
         "src/runtime/hip/**",
         "src/runtime/quant/**",
-        "src/runtime/constraint/**",
         "src/runtime/cache/cache_manifest/**",
         "src/kernel_build/**"
       ],
@@ -354,6 +353,7 @@
       "paths": [
         "src/core/src/json_constraint.rs",
         "src/core/src/json_constraint/**",
+        "src/runtime/constraint/**",
         "src/serving/src/response_format.rs"
       ],
       "priority": 20,
@@ -401,7 +401,8 @@
     {
       "id": "framing-and-stops",
       "paths": [
-        "src/serving/src/quote_tracker.rs",
+        "src/serving/src/generation_parse.rs",
+        "src/serving/text/generation_parse/**",
         "src/serving/src/stop_sequences.rs"
       ],
       "priority": 20,

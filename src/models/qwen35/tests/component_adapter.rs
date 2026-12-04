@@ -177,7 +177,7 @@ impl Cache {
         scoped: bool,
     ) -> Arc<Checkpoint> {
         let adapter = self.adapter();
-        let _scope = scoped.then(|| adapter.begin_capture(lease.slot().unwrap()).unwrap());
+        let _scope = scoped.then(|| adapter.begin_capture(lease.capture_slot().unwrap()).unwrap());
         let positions = adapter.positions(lease.slot().unwrap());
         let request = CheckpointRequest {
             tokens,

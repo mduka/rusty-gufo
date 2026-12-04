@@ -16,7 +16,7 @@ use gufo_serve::http::HttpServerOptions;
 use gufo_serve::logging::{self, LogLevel};
 
 use common::Semaphore;
-use http_fixture::{RunningServer, expect_status};
+use http_fixture::{RunningServer, expect_status, response_request_id};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -39,10 +39,8 @@ fn capture_traffic(level: LogLevel) -> (String, String) {
                 r#"{"model":"test","messages":[{"role":"user","content":"private-prompt"}],"stream":true}"#,
             );
             expect_status(&response, 200);
-            let begin =
-                response.find("X-Request-ID: ").expect("request ID") + "X-Request-ID: ".len();
-            let end = begin + response[begin..].find("\r\n").expect("header end");
-            let request_id = response[begin..end].to_owned();
+            let request_id = response_request_id(&response).to_owned();
+            assert!(!request_id.is_empty(), "{response}");
             expect_status(&server.send("GET /not-a-route HTTP/1.1\r\n\r\n", false), 404);
             let failed = server.post("/stream-error", "");
             expect_status(&failed, 200);

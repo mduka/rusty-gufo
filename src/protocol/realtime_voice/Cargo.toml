@@ -1,0 +1,22 @@
+[package]
+name = "gufo-realtime-voice"
+version = "0.1.0"
+description = "OpenAI Realtime transcription sessions as Gufo's server runs them (Gufo 0.39.0's src/protocol/realtime_voice: its sessions verbatim)"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+gufo-base64.workspace = true
+gufo-json.workspace = true
+
+# The workspace lints, and an allowance: transcription/turns.rs stays Gufo
+# 0.39.0's, whose clippy predates `chunks_exact_to_as_chunks`.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+chunks_exact_to_as_chunks = "allow"

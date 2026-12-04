@@ -15,6 +15,7 @@ use crate::disk::{CompatibilityDigest, DiskDescription, DiskReadPin};
 use crate::error::{Error, Result};
 use crate::identity::{Identity, InputIdentity};
 use crate::ledger::{ResourceCategory, ResourceCharge, ResourceLedger};
+use crate::token_trie::{self, NodeId, TokenTrie, mismatch};
 use crate::types::{
     BorrowedLocation, ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Rows,
     Token, first_chunk_row,
@@ -194,8 +195,6 @@ pub struct PrefixLookup {
     pub candidates: Vec<PrefixCandidate>,
 }
 
-type NodeId = usize;
-
 struct Record {
     id: IndexEntryId,
     checkpoint: Option<Arc<Checkpoint>>,
@@ -216,7 +215,7 @@ impl Record {
         if let Some(live) = &self.live {
             return live.tokens.len() as Rows;
         }
-        self.durable.as_ref().map_or(0, |durable| durable.manifest().tokens.len() as Rows)
+        self.durable.as_ref().map_or(0, |durable| durable.token_count() as Rows)
     }
 
     fn input(&self) -> &[u8] {
@@ -230,54 +229,34 @@ impl Record {
     }
 }
 
-struct Node {
-    parent: Option<NodeId>,
-    edge: Vec<Token>,
-    children: BTreeMap<Token, NodeId>,
-    records: BTreeMap<u64, Record>,
-    bytes: usize,
-    _metadata: ResourceCharge,
-}
+type Trie = TokenTrie<BTreeMap<u64, Record>>;
+type Node = token_trie::Node<BTreeMap<u64, Record>>;
 
 struct Tree {
     descriptors: Vec<ComponentDescriptor>,
     digest: Option<CompatibilityDigest>,
+    /// The immutable all-durable plan the tree's disk-only records share,
+    /// made once at the first durable attachment, so demotion under memory
+    /// pressure allocates nothing and lookups keep their old plans.
+    disk_availability: Option<Arc<CandidateAvailability>>,
+    /// Records with a durable description; the shared disk plan goes with
+    /// the last of them.
+    durable_records: usize,
     root: NodeId,
     bytes: usize,
     _metadata: ResourceCharge,
 }
 
-/// The index. Trees are never removed; nodes live in an arena whose IDs
-/// stay stable across edge splits and merges.
+/// The index. Trees are never removed; their roots share one token trie
+/// (Gufo #1474) whose node IDs stay stable across edge splits and merges.
 pub struct PrefixIndex {
     ledger: ResourceLedger,
     trees: Vec<Tree>,
     identities: BTreeMap<Identity, usize>,
-    nodes: Vec<Option<Node>>,
-    free: Vec<NodeId>,
+    trie: Trie,
     directory: BTreeMap<u64, NodeId>,
     next: u64,
     _metadata: ResourceCharge,
-}
-
-fn node_bytes(token_capacity: usize) -> Result<usize> {
-    add(
-        std::mem::size_of::<Node>() + std::mem::size_of::<(Token, NodeId)>(),
-        bytes(token_capacity as u64, std::mem::size_of::<Token>())?,
-    )
-}
-
-/// An exact-capacity copy of an edge.
-fn edge(tokens: &[Token]) -> Result<Vec<Token>> {
-    let edge = tokens.to_vec();
-    if edge.capacity() != tokens.len() {
-        return Err(Error::Logic("unexpected prefix edge capacity"));
-    }
-    Ok(edge)
-}
-
-fn mismatch(a: &[Token], b: &[Token]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 impl PrefixIndex {
@@ -287,8 +266,7 @@ impl PrefixIndex {
             ledger: ledger.clone(),
             trees: Vec::new(),
             identities: BTreeMap::new(),
-            nodes: Vec::new(),
-            free: Vec::new(),
+            trie: Trie::new(),
             directory: BTreeMap::new(),
             next: 1,
             _metadata: metadata,
@@ -297,48 +275,6 @@ impl PrefixIndex {
 
     pub fn ledger(&self) -> &ResourceLedger {
         &self.ledger
-    }
-
-    fn node(&self, id: NodeId) -> &Node {
-        self.nodes[id].as_ref().expect("live prefix index node")
-    }
-
-    fn node_mut(&mut self, id: NodeId) -> &mut Node {
-        self.nodes[id].as_mut().expect("live prefix index node")
-    }
-
-    fn insert_node(&mut self, node: Node) -> NodeId {
-        match self.free.pop() {
-            Some(id) => {
-                self.nodes[id] = Some(node);
-                id
-            }
-            None => {
-                self.nodes.push(Some(node));
-                self.nodes.len() - 1
-            }
-        }
-    }
-
-    fn remove_node(&mut self, id: NodeId) -> Option<Node> {
-        let node = self.nodes[id].take();
-        self.free.push(id);
-        node
-    }
-
-    /// A detached node; admitted before it exists.
-    fn make_node(&self, tokens: &[Token], parent: Option<NodeId>) -> Result<Node> {
-        let size = node_bytes(tokens.len())?;
-        let mut reservation = self.ledger.reserve(ResourceCategory::Metadata, size)?;
-        let edge = edge(tokens)?;
-        Ok(Node {
-            parent,
-            edge,
-            children: BTreeMap::new(),
-            records: BTreeMap::new(),
-            bytes: size,
-            _metadata: reservation.convert()?,
-        })
     }
 
     fn tree_of(&self, identity: &[u8]) -> Result<usize> {
@@ -353,7 +289,11 @@ impl PrefixIndex {
             .directory
             .get(&id.0)
             .ok_or(Error::InvalidArgument("unknown prefix index entry"))?;
-        self.node(*node).records.get(&id.0).ok_or(Error::Logic("prefix index directory is stale"))
+        self.trie
+            .node(*node)
+            .records
+            .get(&id.0)
+            .ok_or(Error::Logic("prefix index directory is stale"))
     }
 
     fn record_mut(&mut self, id: IndexEntryId) -> Result<&mut Record> {
@@ -361,123 +301,11 @@ impl PrefixIndex {
             .directory
             .get(&id.0)
             .ok_or(Error::InvalidArgument("unknown prefix index entry"))?;
-        self.node_mut(node)
+        self.trie
+            .node_mut(node)
             .records
             .get_mut(&id.0)
             .ok_or(Error::Logic("prefix index directory is stale"))
-    }
-
-    /// The node of `tokens` in `tree`. Every admission happens before an
-    /// existing edge changes.
-    fn place(&mut self, tree: usize, tokens: &[Token]) -> Result<NodeId> {
-        let mut node = self.trees[tree].root;
-        let mut tokens = tokens;
-        while let Some(&first) = tokens.first() {
-            let Some(&old) = self.node(node).children.get(&first) else {
-                let fresh = self.make_node(tokens, Some(node))?;
-                let id = self.insert_node(fresh);
-                self.node_mut(node).children.insert(first, id);
-                return Ok(id);
-            };
-            let common = mismatch(&self.node(old).edge, tokens);
-            if common == self.node(old).edge.len() {
-                tokens = &tokens[common..];
-                node = old;
-                continue;
-            }
-            let split = self.make_node(&tokens[..common], Some(node))?;
-            let remainder = self.node(old).edge[common..].to_vec();
-            let narrowed_bytes = node_bytes(remainder.len())?;
-            let mut narrowed = self.ledger.reserve(ResourceCategory::Metadata, narrowed_bytes)?;
-            let suffix = edge(&remainder)?;
-            let narrowed_charge = narrowed.convert()?;
-            let fresh = if common < tokens.len() {
-                Some(self.make_node(&tokens[common..], None)?)
-            } else {
-                None
-            };
-            // Every admission succeeded: link without failure.
-            let split_id = self.insert_node(split);
-            let mut result = split_id;
-            if let Some(mut fresh) = fresh {
-                fresh.parent = Some(split_id);
-                let fresh_id = self.insert_node(fresh);
-                self.node_mut(split_id).children.insert(tokens[common], fresh_id);
-                result = fresh_id;
-            }
-            let old_key = suffix[0];
-            {
-                // Release the former edge before its charge.
-                let old_node = self.node_mut(old);
-                old_node.edge = suffix;
-                old_node._metadata = narrowed_charge;
-                old_node.bytes = narrowed_bytes;
-                old_node.parent = Some(split_id);
-            }
-            self.node_mut(split_id).children.insert(old_key, old);
-            self.node_mut(node).children.insert(first, split_id);
-            return Ok(result);
-        }
-        Ok(node)
-    }
-
-    /// Removes empty nodes up the path and compacts unary ones. Compaction
-    /// is skipped when its temporary admission is refused; a later erasure
-    /// retries it.
-    fn prune(&mut self, mut node: NodeId) {
-        loop {
-            let (parent, empty_records, children, key) = {
-                let n = self.node(node);
-                (n.parent, n.records.is_empty(), n.children.len(), n.edge.first().copied())
-            };
-            let Some(parent) = parent else {
-                return;
-            };
-            if !empty_records {
-                return;
-            }
-            let Some(key) = key else {
-                return;
-            };
-            if children == 0 {
-                self.node_mut(parent).children.remove(&key);
-                self.remove_node(node);
-            } else if children == 1 {
-                let child = *self.node(node).children.values().next().expect("one child");
-                let count = match add(self.node(node).edge.len(), self.node(child).edge.len()) {
-                    Ok(count) => count,
-                    Err(_) => return,
-                };
-                let Ok(size) = node_bytes(count) else {
-                    return;
-                };
-                let Ok(mut reservation) = self.ledger.reserve(ResourceCategory::Metadata, size)
-                else {
-                    return;
-                };
-                let mut merged = Vec::with_capacity(count);
-                merged.extend_from_slice(&self.node(node).edge);
-                merged.extend_from_slice(&self.node(child).edge);
-                if merged.capacity() != count {
-                    return;
-                }
-                let Ok(charge) = reservation.convert() else {
-                    return;
-                };
-                {
-                    let c = self.node_mut(child);
-                    c.edge = merged;
-                    c.bytes = size;
-                    c._metadata = charge;
-                    c.parent = Some(parent);
-                }
-                self.node_mut(parent).children.insert(key, child);
-                self.remove_node(node);
-            } else {
-                return;
-            }
-            node = parent;
-        }
     }
 
     fn publish(
@@ -491,8 +319,8 @@ impl PrefixIndex {
         }
         let id = self.next;
         record.id = IndexEntryId(id);
-        let node = self.place(tree, tokens)?;
-        self.node_mut(node).records.insert(id, record);
+        let node = self.trie.place(&self.ledger, self.trees[tree].root, tokens, None)?;
+        self.trie.node_mut(node).records.insert(id, record);
         self.directory.insert(id, node);
         self.next += 1;
         Ok(IndexEntryId(id))
@@ -580,7 +408,7 @@ impl PrefixIndex {
             manifest.components.iter().any(|component| {
                 same(descriptor, &component.descriptor)
                     && (descriptor.kind != ComponentKind::PrivateState
-                        || component.position.valid_rows == manifest.tokens.len() as Rows)
+                        || component.position.valid_rows == description.token_count())
             })
         })
     }
@@ -662,7 +490,10 @@ impl PrefixIndex {
         if use_ram {
             result.checkpoint = r.checkpoint.clone();
         }
-        result.availability = Some(availability.clone());
+        result.availability = match &tree.disk_availability {
+            Some(disk) if need_disk && !use_ram => Some(disk.clone()),
+            _ => Some(availability.clone()),
+        };
         if resolve_plan && use_ram {
             let checkpoint = r.checkpoint.as_ref().ok_or(Error::Logic("resident record"))?;
             let mut admission = self.ledger.reserve(
@@ -724,14 +555,14 @@ impl PrefixIndex {
         tokens: &[Token],
         mut visit: impl FnMut(&Node) -> Result<()>,
     ) -> Result<()> {
-        let mut node = self.node(tree.root);
+        let mut node = self.trie.node(tree.root);
         visit(node)?;
         let mut tokens = tokens;
         while let Some(first) = tokens.first() {
             let Some(&child) = node.children.get(first) else {
                 return Ok(());
             };
-            node = self.node(child);
+            node = self.trie.node(child);
             if mismatch(&node.edge, tokens) != node.edge.len() {
                 return Ok(());
             }
@@ -804,10 +635,18 @@ impl PrefixIndex {
         if descriptors.capacity() != descriptors.len() {
             return Err(Error::Logic("unexpected prefix inventory capacity"));
         }
-        let root = self.make_node(&[], None)?;
+        let root = Trie::make_node(&self.ledger, &[], None)?;
         let metadata = reservation.convert()?;
-        let root = self.insert_node(root);
-        self.trees.push(Tree { descriptors, digest, root, bytes: size, _metadata: metadata });
+        let root = self.trie.insert_root(root);
+        self.trees.push(Tree {
+            descriptors,
+            digest,
+            disk_availability: None,
+            durable_records: 0,
+            root,
+            bytes: size,
+            _metadata: metadata,
+        });
         self.identities.insert(identity, self.trees.len() - 1);
         Ok(())
     }
@@ -864,26 +703,49 @@ impl PrefixIndex {
         self.publish(tree, &tokens, record)
     }
 
-    /// Indexes a durable description without a resident copy.
+    /// Indexes a durable description without a resident copy, at its
+    /// store's tokens, which must not be released yet
+    /// ([`crate::disk::DiskStore::release_tokens`]).
     pub fn insert_durable(
         &mut self,
         compatibility: &[u8],
         durable: Arc<DiskDescription>,
         established_stable_prefix: Rows,
     ) -> Result<IndexEntryId> {
+        let tokens = durable.tokens();
+        if tokens.len() as u64 != durable.token_count() {
+            return Err(Error::InvalidArgument("durable checkpoint tokens released"));
+        }
+        self.insert_durable_tokens(compatibility, durable, &tokens, established_stable_prefix)
+    }
+
+    /// [`Self::insert_durable`] at `tokens`, which the caller attests are the
+    /// publication's, for one whose store no longer holds them; the token
+    /// count must match (Gufo #1476).
+    pub fn insert_durable_tokens(
+        &mut self,
+        compatibility: &[u8],
+        durable: Arc<DiskDescription>,
+        tokens: &[Token],
+        established_stable_prefix: Rows,
+    ) -> Result<IndexEntryId> {
         let tree = self.tree_of(compatibility)?;
-        if established_stable_prefix > durable.manifest().tokens.len() as Rows
+        if tokens.len() as u64 != durable.token_count()
+            || established_stable_prefix > durable.token_count()
             || !Self::durable_coherent(&self.trees[tree], &durable)
             || !description_pin(&durable).is_active()
         {
             return Err(Error::InvalidArgument("invalid durable checkpoint description"));
         }
-        let availability = self.durable_availability(&self.trees[tree], None)?;
+        let disk_availability = match &self.trees[tree].disk_availability {
+            Some(disk) => disk.clone(),
+            None => self.durable_availability(&self.trees[tree], None)?,
+        };
         let mut record = Record {
             id: IndexEntryId(0),
             checkpoint: None,
             live: None,
-            availability: Some(availability),
+            availability: Some(disk_availability.clone()),
             durable: Some(durable.clone()),
             tree,
             stable: established_stable_prefix,
@@ -892,11 +754,17 @@ impl PrefixIndex {
         };
         record.bytes = Self::record_bytes(&record)?;
         record._metadata = charge(&self.ledger, record.bytes)?;
-        self.publish(tree, &durable.manifest().tokens, record)
+        let id = self.publish(tree, tokens, record)?;
+        self.trees[tree].disk_availability = Some(disk_availability);
+        self.trees[tree].durable_records += 1;
+        Ok(id)
     }
 
     /// Binds a durable publication to a resident checkpoint (same identity)
     /// or replaces the description of a durable record (same publication).
+    /// A resident checkpoint's record compares the store's tokens, so attach
+    /// it before [`crate::disk::DiskStore::release_tokens`]; a durable record
+    /// needs none.
     pub fn attach_durable(
         &mut self,
         id: IndexEntryId,
@@ -912,10 +780,15 @@ impl PrefixIndex {
         }
         let manifest = durable.manifest();
         if let Some(checkpoint) = &record.checkpoint {
+            // A RAM checkpoint attaches before the store releases the tokens.
+            let tokens = durable.tokens();
+            if tokens.len() as u64 != durable.token_count() {
+                return Err(Error::InvalidArgument("durable checkpoint tokens released"));
+            }
             if checkpoint.id() != manifest.checkpoint
                 || checkpoint.lineage() != manifest.lineage
                 || checkpoint.input()[..] != manifest.input[..]
-                || checkpoint.tokens() != &manifest.tokens[..]
+                || checkpoint.tokens() != &tokens[..]
                 || checkpoint.components().len() != manifest.components.len()
             {
                 return Err(Error::InvalidArgument("durable checkpoint identity mismatch"));
@@ -934,18 +807,33 @@ impl PrefixIndex {
         }) {
             return Err(Error::InvalidArgument("durable publication identity mismatch"));
         }
-        let admitted = self.durable_availability(tree, record.availability.as_deref())?;
+        let disk_availability = match &tree.disk_availability {
+            Some(disk) => disk.clone(),
+            None => self.durable_availability(tree, None)?,
+        };
+        let admitted = if record.checkpoint.is_some() {
+            self.durable_availability(tree, record.availability.as_deref())?
+        } else {
+            disk_availability.clone()
+        };
+        let tree = record.tree;
+        if record.durable.is_none() {
+            self.trees[tree].durable_records += 1;
+        }
+        self.trees[tree].disk_availability = Some(disk_availability);
         let record = self.record_mut(id)?;
         record.availability = Some(admitted);
         record.durable = Some(durable);
         Ok(())
     }
 
-    /// Whether a record's complete published copy can still be pinned.
+    /// Whether a record's complete, unquarantined published copy can still
+    /// be pinned.
     fn record_durable(&self, record: &Record) -> bool {
         match (&record.durable, &record.availability) {
             (Some(durable), Some(availability)) => {
-                description_pin(durable).is_active()
+                !durable.quarantined()
+                    && description_pin(durable).is_active()
                     && self.trees[record.tree].descriptors.iter().all(|d| {
                         availability
                             .components
@@ -963,30 +851,103 @@ impl PrefixIndex {
         self.record(id).is_ok_and(|record| self.record_durable(record))
     }
 
+    /// The same for any record at the checkpoint's tokens, compatibility,
+    /// input identity and purpose: its own entry or a disk-only one.
+    /// Charges no metadata, so it can run while pressure finds the ledger
+    /// full (Gufo #1479).
+    pub fn has_durable_copy(&self, checkpoint: &Checkpoint) -> bool {
+        let Ok(tree) = self.tree_of(checkpoint.compatibility()) else {
+            return false;
+        };
+        let mut found = false;
+        let _ = self.path(&self.trees[tree], checkpoint.tokens(), |node| {
+            found = found
+                || node.records.values().any(|record| {
+                    record.live.is_none()
+                        && record
+                            .durable
+                            .as_ref()
+                            .is_some_and(|d| d.manifest().purpose == checkpoint.purpose())
+                        && record.boundary() == checkpoint.boundary()
+                        && record.input() == &checkpoint.input()[..]
+                        && self.record_durable(record)
+                });
+            Ok(())
+        });
+        found
+    }
+
     /// Visits the usable generated frontiers of `compatibility` that carry
-    /// no non-text input identity. The visitor must not reenter the index.
+    /// no non-text input identity, in entry order. The tokens are valid only
+    /// during the callback; copy them to retain. Durable-only frontiers are
+    /// rebuilt from the tree into a charged buffer and skipped when the
+    /// ledger cannot admit it (Gufo #1476).
     pub fn visit_generated(&self, compatibility: &[u8], visit: &mut dyn FnMut(&[Token])) {
         let Ok(tree) = self.tree_of(compatibility) else {
             return;
         };
-        for id in self.directory.keys() {
-            let Ok(record) = self.record(IndexEntryId(*id)) else {
+        let resident = |record: &Record| {
+            record
+                .checkpoint
+                .as_ref()
+                .is_some_and(|c| c.is_valid() && c.purpose() == CheckpointPurpose::Generated)
+        };
+        let durable_only = |record: &Record| {
+            !resident(record)
+                && record.durable.as_ref().is_some_and(|d| {
+                    d.manifest().purpose == CheckpointPurpose::Generated
+                        && description_pin(d).is_active()
+                })
+        };
+        // Durable-only records keep their tokens only in this tree: rebuild
+        // each path into one local buffer, charged for the deepest one.
+        // Alignment is best effort, so a full ledger skips them.
+        let mut deepest = 0usize;
+        let mut any = false;
+        for &id in self.directory.keys() {
+            let Ok(record) = self.record(IndexEntryId(id)) else {
+                continue;
+            };
+            if record.tree == tree && record.input().is_empty() && durable_only(record) {
+                any = true;
+                deepest = deepest.max(record.boundary() as usize);
+            }
+        }
+        // The buffer frees before its charge.
+        let mut _charge = ResourceCharge::default();
+        let mut scratch: Vec<Token> = Vec::new();
+        if any && deepest != 0 {
+            let admitted = bytes(deepest as u64, std::mem::size_of::<Token>())
+                .and_then(|size| self.ledger.reserve(ResourceCategory::Metadata, size));
+            match admitted {
+                Ok(mut admission) => {
+                    scratch.reserve_exact(deepest);
+                    match admission.convert() {
+                        Ok(charge) => _charge = charge,
+                        Err(_) => any = false,
+                    }
+                }
+                Err(_) => any = false,
+            }
+        }
+        // RAM validity and pins can change on other threads between the
+        // passes, so a record can turn durable-only here without having been
+        // measured: skip any path deeper than the charged buffer rather than
+        // grow it.
+        for (&id, &node) in &self.directory {
+            let Ok(record) = self.record(IndexEntryId(id)) else {
                 continue;
             };
             if record.tree != tree || !record.input().is_empty() {
                 continue;
             }
-            if let Some(checkpoint) = record
-                .checkpoint
-                .as_ref()
-                .filter(|c| c.is_valid() && c.purpose() == CheckpointPurpose::Generated)
-            {
+            if let Some(checkpoint) = record.checkpoint.as_ref().filter(|_| resident(record)) {
                 visit(checkpoint.tokens());
-            } else if let Some(durable) = record.durable.as_ref().filter(|d| {
-                description_pin(d).is_active()
-                    && d.manifest().purpose == CheckpointPurpose::Generated
-            }) {
-                visit(&durable.manifest().tokens);
+            } else if any && record.boundary() as usize <= deepest && durable_only(record) {
+                scratch.resize(record.boundary() as usize, 0);
+                if self.trie.copy_path(node, &mut scratch).is_ok() {
+                    visit(&scratch);
+                }
             }
         }
     }
@@ -1001,7 +962,13 @@ impl PrefixIndex {
             self.erase(id);
             return;
         }
+        // Demotion runs under memory pressure. Reuse the immutable disk plan
+        // retained at attachment so lookups can keep their old plans.
+        let disk_availability = self.trees[record.tree].disk_availability.clone();
         if let Ok(record) = self.record_mut(id) {
+            if disk_availability.is_some() {
+                record.availability = disk_availability;
+            }
             record.checkpoint = None;
         }
     }
@@ -1026,8 +993,12 @@ impl PrefixIndex {
             }
             if corrupt || record.checkpoint.is_none() {
                 self.erase(id);
-            } else if let Ok(record) = self.record_mut(id) {
-                record.durable = None;
+            } else {
+                let tree = record.tree;
+                if let Ok(record) = self.record_mut(id) {
+                    record.durable = None;
+                }
+                self.forget_durable(tree);
             }
         }
     }
@@ -1062,9 +1033,24 @@ impl PrefixIndex {
         let Some(node) = self.directory.remove(&id.0) else {
             return;
         };
-        let record = self.node_mut(node).records.remove(&id.0);
+        let record = self.trie.node_mut(node).records.remove(&id.0);
+        if let Some(record) = &record
+            && record.durable.is_some()
+        {
+            self.forget_durable(record.tree);
+        }
         drop(record);
-        self.prune(node);
+        self.trie.prune(&self.ledger, node, None);
+    }
+
+    /// One durable record of `tree` is gone; the shared disk plan goes with
+    /// the last.
+    fn forget_durable(&mut self, tree: usize) {
+        let tree = &mut self.trees[tree];
+        tree.durable_records = tree.durable_records.saturating_sub(1);
+        if tree.durable_records == 0 {
+            tree.disk_availability = None;
+        }
     }
 
     pub fn lookup(&self, query: &PrefixQuery<'_>) -> Result<PrefixLookup> {
@@ -1246,7 +1232,7 @@ impl PrefixIndex {
         let mut pending =
             vec![Pending { node: self.trees[tree].root, depth: 0, common: 0, diverged: false }];
         while let Some(current) = pending.pop() {
-            let node = self.node(current.node);
+            let node = self.trie.node(current.node);
             for r in node.records.values() {
                 let input = if r.boundary() <= query.tokens.len() as Rows {
                     query.input.at(r.boundary())?
@@ -1258,7 +1244,7 @@ impl PrefixIndex {
                 }
             }
             for &child in node.children.values() {
-                let child_node = self.node(child);
+                let child_node = self.trie.node(child);
                 let mut common = current.common;
                 let mut diverged = current.diverged;
                 if !diverged {
@@ -1288,14 +1274,23 @@ impl PrefixIndex {
         let mut pending = Vec::new();
         for tree in &self.trees {
             total += tree.bytes;
+            if let Some(disk) = &tree.disk_availability {
+                total += disk.metadata.info().map_or(0, |info| info.bytes);
+            }
             pending.push(tree.root);
         }
         while let Some(id) = pending.pop() {
-            let node = self.node(id);
+            let node = self.trie.node(id);
             total += node.bytes;
             for r in node.records.values() {
                 total += r.bytes;
-                if let Some(availability) = &r.availability {
+                // Records share their tree's disk plan: it counts once, above.
+                if let Some(availability) = &r.availability
+                    && !self.trees[r.tree]
+                        .disk_availability
+                        .as_ref()
+                        .is_some_and(|disk| Arc::ptr_eq(disk, availability))
+                {
                     total += availability.metadata.info().map_or(0, |info| info.bytes);
                 }
             }

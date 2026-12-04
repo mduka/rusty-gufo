@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arbiter;
+pub mod asr_metrics;
 pub mod asr_model;
 pub mod asr_service;
 pub mod audio_asr_api;
@@ -15,11 +16,14 @@ pub mod audio_stream;
 pub mod audio_tts_api;
 pub mod audio_websocket;
 pub mod backend;
+pub mod chat_request;
 pub mod component_text_cache;
 pub mod continuation_types;
+pub mod embedding_metrics;
 pub mod embedding_service;
 pub mod embeddings_api;
 pub mod generation_metrics;
+pub mod generation_parse;
 pub mod gpu_share;
 pub mod http;
 pub mod image_api;
@@ -33,7 +37,6 @@ pub mod multipart;
 pub mod openai_chat;
 pub mod pool;
 pub mod publication_wait;
-pub mod quote_tracker;
 pub mod response_format;
 pub mod sampling_request;
 pub mod sched;
@@ -41,6 +44,7 @@ pub mod scheduled_backend;
 pub mod scheduler;
 pub mod sdapi;
 pub mod stop_sequences;
+pub mod tool_dialects;
 pub mod tts_model;
 pub mod tts_service;
 pub mod util;

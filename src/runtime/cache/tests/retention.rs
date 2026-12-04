@@ -1013,7 +1013,7 @@ fn pressure_demotion_respects_disk_opt_out() {
     let allowed = f.add_plain(&conversation(2, 16));
     let demoted: Arc<std::sync::Mutex<Option<Arc<Checkpoint>>>> = Arc::default();
     let sink = demoted.clone();
-    f.policy.set_demotion(Some(Box::new(move |checkpoint| {
+    f.policy.set_demotion(Some(Box::new(move |checkpoint, _| {
         *sink.lock().expect("demotion") = Some(checkpoint);
     })));
     assert_eq!(f.reclaim(), opted_out);
@@ -1771,4 +1771,42 @@ fn record_turnover_admits_optional_copies() {
         assert!(!f.admit(&[6, 6, 6], History));
         assert_eq!(f.policy.size(), 4);
     }
+}
+
+/// A disk-only capture takes ahead of other conversations only the RAM
+/// records its tokens extend that have a disk copy (`tiered` covers those).
+/// Without one, a record keeps the plain pressure order: a shared tools
+/// root that no other branch extends yet outlives another conversation's
+/// stale leaf, since the next conversation needs it and evicting it would
+/// demote it (Gufo #1479).
+#[test]
+fn disk_capture_keeps_prefixes_without_disk_copy() {
+    let capture: Vec<Token> = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    // Each run's removals, as positions in the order the records were added.
+    let mut orders: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    for supersedes in [false, true] {
+        // The fixture has no disk, so no record has a disk copy.
+        let mut f = Fixture::new(8);
+        let other = f.add(&[9, 9, 9, 9]);
+        let root = f.add_as(&[1, 2], History);
+        let deeper = f.add(&[1, 2, 3, 4]);
+        let source = f.add(&[1, 2, 3, 4, 5, 6]);
+        let mut r = RetentionRequest::new(&capture, vec![1], Vec::new());
+        r.source = source;
+        r.preserve_source = true;
+        r.new_payload_bytes = 1;
+        let protect = [source];
+        r.protected_checkpoints = &protect;
+        r.supersedes_prefixes = supersedes;
+        let added = [other, root, deeper];
+        let order = &mut orders[usize::from(supersedes)];
+        while f.policy.reclaim(&r) {
+            let event = f.log.last();
+            assert_eq!(event.action, RetentionAction::Removed);
+            let at = added.iter().position(|&id| id == event.checkpoint).expect("an added record");
+            order.push(at);
+        }
+        assert!(order.len() == 3 && order[0] == 0, "{order:?}");
+    }
+    assert_eq!(orders[0], orders[1]);
 }

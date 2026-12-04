@@ -55,6 +55,33 @@ impl Error {
     }
 }
 
+impl Error {
+    /// An equal error for another waiter: a failure kept to report more
+    /// than once (C++ copies the `exception_ptr`).
+    pub(crate) fn duplicate(&self) -> Self {
+        match self {
+            Self::Exhausted => Self::Exhausted,
+            Self::DiskExhausted => Self::DiskExhausted,
+            Self::Alloc => Self::Alloc,
+            Self::InvalidArgument(message) => Self::InvalidArgument(message),
+            Self::Logic(message) => Self::Logic(message),
+            Self::Overflow(message) => Self::Overflow(message),
+            Self::Cancelled(message) => Self::Cancelled(message),
+            Self::Busy => Self::Busy,
+            Self::Transfer(message) => Self::Transfer(message),
+            Self::Runtime(message) => Self::Runtime(message.clone()),
+            Self::DiskDependency { private_file, file } => {
+                Self::DiskDependency { private_file: *private_file, file: *file }
+            }
+            Self::Corrupt(message) => Self::Corrupt(message.clone()),
+            Self::Io(error) => Self::Io(match error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::new(error.kind(), error.to_string()),
+            }),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

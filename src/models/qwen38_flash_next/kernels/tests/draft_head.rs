@@ -4,9 +4,10 @@
 //! rows stay close to those values, and a row's routed projection is the
 //! same at every batch width. The dense Q4_K kernel (`mmq_q4k_dense_vec`,
 //! the C++ draft head at decode widths since Gufo 0.36) reproduces the
-//! routed projection bit for bit at two to eight rows; its one-row form,
-//! compiled apart, rounds differently and stays within a few ulps (as in
-//! the C++ build: the kernels' instructions are the same):
+//! routed projection bit for bit at every width from one to eight rows and
+//! every row offset: its one-row form rounds like the wider ones since
+//! Gufo #1397, so a seeded sampled draft does not depend on concurrent
+//! sessions:
 //! cargo test -p gufo-qwen38-flash-next-kernels --features gpu --test draft_head
 
 #![cfg(feature = "gpu")]
@@ -288,7 +289,9 @@ fn q4k_draft_head_matches_the_reference_and_any_batch_width() {
         batched.iter().zip(&rows).all(|(a, b)| a.to_bits() == b.to_bits()),
         "Q4_K draft logits depend on the batch width"
     );
-    // The dense kernel over the caller's Q8_1 rows, at every width.
+    // The executor projects the draft head with the dense kernel at 1..8
+    // rows; every width must round each row like the routed single-row
+    // projection, or a seeded sampled draft depends on concurrent sessions.
     let mut q8_1 = stream.alloc::<u8>(k::q8_1_bytes(TOKENS, COLS)).unwrap();
     let launched = k::mmq_quantize_q8_1(
         &stream,
@@ -323,22 +326,15 @@ fn q4k_draft_head_matches_the_reference_and_any_batch_width() {
         host.truncate(count);
         host
     };
-    let scale = rows.iter().fold(1f32, |m, v| m.max(v.abs()));
-    for t in 0..TOKENS {
-        let alone = dense(1, t);
-        for (i, (a, b)) in alone.iter().zip(&rows[t * ROWS..]).enumerate() {
-            assert!(
-                a.is_finite() && (a - b).abs() <= 1e-6 * scale,
-                "one-row dense Q4_K draft head far from the routed projection at {t}/{i}: {a} vs {b}"
+    for width in 1..=TOKENS {
+        for start in (0..=TOKENS - width).step_by(width) {
+            let got = dense(width, start);
+            let first =
+                got.iter().zip(&rows[start * ROWS..]).position(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(
+                first, None,
+                "dense Q4_K draft logits of width {width} at row {start} differ from the single-row projection"
             );
         }
-    }
-    for width in 2..=TOKENS {
-        let wide = dense(width, 0);
-        let first = wide.iter().zip(&rows).position(|(a, b)| a.to_bits() != b.to_bits());
-        assert_eq!(
-            first, None,
-            "dense Q4_K draft head differs from the routed projection at width {width}"
-        );
     }
 }

@@ -1037,12 +1037,15 @@ pub fn sample_host_memory() -> HostMemorySample {
 /// ignored.
 pub fn cgroup_available_bytes(root: &Path, membership: &str, host_available: u64) -> u64 {
     let mut available = host_available;
-    let Some(relative) = membership.lines().find_map(|l| l.strip_prefix("0::/")) else {
+    // A rooted remainder or a parent step would leave `root` (Gufo #1489):
+    // such a line supplies no limit.
+    let Some(relative) = membership
+        .lines()
+        .filter_map(|l| l.strip_prefix("0::/"))
+        .find(|r| !Path::new(r).has_root() && !r.split('/').any(|part| part == ".."))
+    else {
         return available;
     };
-    if relative.split('/').any(|part| part == "..") {
-        return available;
-    }
     let mut path = root.join(relative);
     loop {
         let read =

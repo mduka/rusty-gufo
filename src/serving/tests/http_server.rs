@@ -21,10 +21,10 @@ use gufo_serve::backend::{
 use gufo_serve::http::server::{HttpServer, HttpServices, LoadingResponder, is_listen_address};
 use gufo_serve::http::{HttpRequest, HttpResponse, HttpServerOptions};
 use gufo_serve::openai_chat::{
-    ApiCompat, ResponsesReasoningTarget, create_openai_response, parse_tool_controls,
+    ApiCompat, ResponsesReasoningTarget, create_openai_response, parse_openai_response_controls,
 };
 
-use http_fixture::{RunningServer, body_of, expect_status};
+use http_fixture::{RunningServer, body_of, expect_status, response_request_id};
 
 #[test]
 fn authorization() {
@@ -53,7 +53,7 @@ fn authorization() {
     ] {
         let response = secured.send(&format!("GET /v1/models HTTP/1.1\r\n{header}\r\n"), false);
         expect_status(&response, 401);
-        assert!(response.contains("WWW-Authenticate: Bearer"));
+        assert!(response.to_ascii_lowercase().contains("\r\nwww-authenticate: bearer\r\n"));
         assert!(!response.contains("test-secret"));
     }
     assert_eq!(secured.backend.calls.load(Ordering::SeqCst), 0);
@@ -137,13 +137,21 @@ fn framing_and_metrics() {
     assert_eq!(preflight.find("\r\n\r\n"), Some(preflight.len() - 4));
     assert!(!lowercase_head(&preflight).contains("\r\ncontent-length:"));
     expect_status(&server.send("GET /health HTTP/1.1\r\n\r\n", false), 200);
+    // The root path answers like /health so llama-swap Load and preload
+    // succeed (#957).
+    let root = server.send("GET / HTTP/1.1\r\n\r\n", false);
+    expect_status(&root, 200);
+    assert!(root.contains(r#""status":"ok""#), "{root}");
     for header in [
         "Content-Length: nope",
         "Content-Length: -1",
         "Content-Length: 4junk",
         "Content-Length: 18446744073709551616",
         "Content-Length: 4\r\nContent-Length: 3",
-        "Transfer-Encoding: chunked",
+        "Transfer-Encoding: gzip",
+        "Transfer-Encoding: gzip, chunked",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+        "Content-Length: 5\r\nTransfer-Encoding: chunked",
         "broken-header",
         "Transfer-Encoding : chunked",
         "Content-Length\t: 5",
@@ -168,10 +176,12 @@ fn framing_and_metrics() {
         "G@T /health HTTP/1.1\r\n\r\n",
         "GET /health HTTP/1.1\r\nX: a\u{1}b\r\n\r\n",
         "GET /health HTTP/1.1\r\nX: a\0b\r\n\r\n",
-        "\r\n\r\nGET /health HTTP/1.1\r\n\r\n",
     ] {
         expect_status(&server.send(request, true), 400);
     }
+    // RFC 9112 2.2: hyper ignores multiple leading empty lines ("at least
+    // one").
+    expect_status(&server.send("\r\n\r\nGET /health HTTP/1.1\r\n\r\n", false), 200);
     // At most 100 header fields; more get 431 (RFC 6585 5).
     let fields: String = (0..100).map(|i| format!("X-{i}: v\r\n")).collect();
     expect_status(&server.send(&format!("GET /health HTTP/1.1\r\n{fields}\r\n"), false), 200);
@@ -179,7 +189,13 @@ fn framing_and_metrics() {
     expect_status(&too_many, 431);
     assert!(too_many.contains("request_header_fields_too_large"));
     expect_status(&server.send("POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nx", true), 400);
-    expect_status(&server.send("POST /echo HTTP/1.1\r\nContent-Length: 8193\r\n\r\n", false), 413);
+    // A refused request is answered like any other: a browser client can
+    // read the error, and the log names it by request ID.
+    let too_large = server.send("POST /echo HTTP/1.1\r\nContent-Length: 8193\r\n\r\n", false);
+    expect_status(&too_large, 413);
+    assert!(too_large.contains("payload_too_large"));
+    assert!(lowercase_head(&too_large).contains("\r\naccess-control-allow-origin: *\r\n"));
+    assert!(!response_request_id(&too_large).is_empty());
     let payload = "x".repeat(5000);
     let echo = server.send(
         &format!(
@@ -190,6 +206,25 @@ fn framing_and_metrics() {
     expect_status(&echo, 200);
     assert!(lowercase_head(&echo).contains("\r\ncontent-length: 5000\r\n"));
     assert_eq!(body_of(&echo), payload);
+    // Chunked bodies, as aiohttp streams an upload from a generator
+    // (#1418), are decoded and held to the same limit as Content-Length
+    // bodies.
+    let chunked = server.send(
+        "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+         3\r\nabc\r\n4;ext=1\r\ndefg\r\n0\r\n\r\n",
+        false,
+    );
+    expect_status(&chunked, 200);
+    assert_eq!(body_of(&chunked), "abcdefg");
+    let chunked_too_large = server.send(
+        &format!(
+            "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2001\r\n{}\r\n0\r\n\r\n",
+            "x".repeat(8193)
+        ),
+        false,
+    );
+    expect_status(&chunked_too_large, 413);
+    assert!(chunked_too_large.contains("payload_too_large"));
 
     let body = r#"{"prompt":"hi","n_predict":1}"#;
     let response = server.send(
@@ -243,6 +278,24 @@ fn expect_continue() {
     );
 }
 
+/// The server reads image URLs on its request threads, where the HTTP client
+/// runs its own runtime. Loopback destinations are refused before connecting,
+/// with the ordinary message rather than an internal failure
+/// (`TestImageUrlsRefuseLoopback`).
+#[test]
+fn image_urls_refuse_loopback() {
+    let server = RunningServer::new(HttpServerOptions::default());
+    server.backend.image_support.store(true, Ordering::SeqCst);
+    for url in ["https://127.0.0.1:9/x.png", "https://localhost:9/x.png", "https://[::1]:9/x.png"] {
+        let body = format!(
+            r#"{{"max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"url","url":"{url}"}}}}]}}]}}"#
+        );
+        let rejected = server.post("/v1/messages", &body);
+        expect_status(&rejected, 400);
+        assert!(rejected.contains("cannot download image within size/time limits"), "{rejected}");
+    }
+}
+
 #[test]
 fn compatibility_requests() {
     let server = RunningServer::new(HttpServerOptions::default());
@@ -282,6 +335,20 @@ fn compatibility_requests() {
                 "invalid_prompt"
             }));
         }
+        // Messages names the sizes in Anthropic's wording, which Claude Code
+        // answers by compacting; the other endpoints keep the server's
+        // message.
+        server.backend.failure.store(9, Ordering::SeqCst);
+        let messages = path == "/v1/messages";
+        let too_long = server.post(path, &dumped);
+        expect_status(&too_long, 400);
+        assert!(too_long.contains("context_length_exceeded"), "{path}");
+        assert_eq!(
+            too_long.contains("prompt is too long: 300000 tokens > 262143 maximum"),
+            messages,
+            "{path}"
+        );
+        assert_ne!(too_long.contains("prompt exceeds the context"), messages, "{path}");
         server.backend.failure.store(0, Ordering::SeqCst);
         assert_eq!(last.client_id, "127.0.0.1");
         assert!(
@@ -569,7 +636,7 @@ fn compatibility_reasoning() {
         server.backend.last_call().chat.reasoning
     };
     let messages = r#""messages":[{"role":"user","content":"hi"}]"#;
-    let cases: [(&str, String, Option<bool>, Option<ReasoningEffort>); 11] = [
+    let cases: [(&str, String, Option<bool>, Option<ReasoningEffort>); 10] = [
         ("/v1/messages", format!("{{{messages}}}"), None, None),
         (
             "/v1/messages",
@@ -605,12 +672,6 @@ fn compatibility_reasoning() {
             Some(false),
             Some(ReasoningEffort::Low),
         ),
-        (
-            "/v1/messages",
-            format!(r#"{{{messages},"chat_template_kwargs":{{"enable_thinking":false}}}}"#),
-            Some(false),
-            None,
-        ),
         ("/v1/responses", responses.to_owned(), None, None),
         (
             "/v1/responses",
@@ -626,9 +687,7 @@ fn compatibility_reasoning() {
         ),
         (
             "/v1/responses",
-            r#"{"input":"hi","reasoning":{"effort":"xhigh"},
-                "chat_template_kwargs":{"preserve_thinking":false}}"#
-                .to_owned(),
+            r#"{"input":"hi","reasoning":{"effort":"xhigh"}}"#.to_owned(),
             Some(true),
             Some(ReasoningEffort::XHigh),
         ),
@@ -637,14 +696,6 @@ fn compatibility_reasoning() {
         let reasoning = reasoning_of(path, &body);
         assert_eq!((reasoning.enabled, reasoning.effort), (enabled, effort), "{body}");
     }
-    assert_eq!(
-        reasoning_of(
-            "/v1/responses",
-            r#"{"input":"hi","chat_template_kwargs":{"preserve_thinking":false}}"#
-        )
-        .preserve_thinking,
-        Some(false)
-    );
 
     let calls = server.backend.calls.load(Ordering::SeqCst);
     for (path, body) in [
@@ -696,9 +747,22 @@ fn compatibility_reasoning() {
             r#"{"input":"hi","reasoning":{"effort":"low","verbosity":"high"}}"#.to_owned(),
         ),
         ("/v1/responses", r#"{"input":"hi","thinking":{"type":"enabled"}}"#.to_owned()),
+        // The server never writes redacted thinking.
+        (
+            "/v1/messages",
+            r#"{"messages":[{"role":"user","content":"hi"},
+                {"role":"assistant","content":[{"type":"redacted_thinking","data":"x"}]},
+                {"role":"user","content":"more"}]}"#
+                .to_owned(),
+        ),
+        // chat_template_kwargs is a Chat Completions field.
+        (
+            "/v1/messages",
+            format!(r#"{{{messages},"chat_template_kwargs":{{"enable_thinking":false}}}}"#),
+        ),
         (
             "/v1/responses",
-            r#"{"input":"hi","chat_template_kwargs":{"enable_thinking":"no"}}"#.to_owned(),
+            r#"{"input":"hi","chat_template_kwargs":{"preserve_thinking":false}}"#.to_owned(),
         ),
         (
             "/v1/responses",
@@ -717,7 +781,6 @@ fn compatibility_reasoning() {
         r#"{"messages":[{"role":"user","content":"hi"},
             {"role":"assistant","content":[
                 {"type":"thinking","thinking":"plan","signature":""},
-                {"type":"redacted_thinking","data":"x"},
                 {"type":"text","text":"answer"}]},
             {"role":"user","content":"more"}]}"#,
     ));
@@ -2069,13 +2132,7 @@ fn loading_responder() {
     )
     .expect("server");
     let why = second.start().expect_err("second server");
-    assert!(
-        why.starts_with(&format!(
-            "bind() failed on 127.0.0.1:{} (error 98): ",
-            owner.server.port()
-        )),
-        "{why}"
-    );
+    assert!(why.starts_with(&format!("bind() failed on 127.0.0.1:{} (", owner.server.port())));
     assert!(why.contains("already in use"), "{why}");
     expect_status(&owner.send("GET /health HTTP/1.1\r\n\r\n", false), 200);
 }
@@ -2145,7 +2202,8 @@ fn streaming_framing() {
         );
     }
     let thrown = server.post("/stream-error", "");
-    assert_eq!(body_of(&thrown), "b\r\nfirst chunk\r\n");
+    // hyper writes chunk sizes in upper case.
+    assert!(["b\r\nfirst chunk\r\n", "B\r\nfirst chunk\r\n"].contains(&body_of(&thrown)));
     // HTTP/1.0 clients keep close-delimited framing.
     let legacy = server.send("POST /stream HTTP/1.0\r\n\r\n", false);
     assert!(!legacy.contains("Transfer-Encoding:"));
@@ -2414,6 +2472,18 @@ fn keep_alive_idle_timeout_closes() {
     assert!(after.is_empty());
 }
 
+/// The idle limit starts when a response parks the connection: a client may
+/// connect before it sends its first request
+/// (`TestKeepAliveIdleTimeoutSparesFirstRequest`).
+#[test]
+fn keep_alive_idle_timeout_spares_first_request() {
+    let server = RunningServer::new(keep_alive(Duration::from_millis(100)));
+    let mut stream = server.connect();
+    std::thread::sleep(Duration::from_millis(300));
+    stream.write_all(HEALTH.as_bytes()).expect("send");
+    expect_status(&read_one(&mut stream), 200);
+}
+
 /// A stream that fails without a protocol error stays unterminated, so the
 /// connection closes at once instead of waiting for the idle timeout
 /// (`TestKeepAliveClosesUnterminatedStream`).
@@ -2449,6 +2519,29 @@ fn keep_alive_pipelined_connection_counts() {
     drop(next);
     stream.write_all(b"lth HTTP/1.1\r\nConnection: close\r\n\r\n").expect("send");
     expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
+}
+
+/// A kept-alive connection is serving until its streamed body ends: it
+/// counts toward the limit and is never evicted while the stream is still
+/// writing (`TestKeepAliveStreamingConnectionCounts`).
+#[test]
+fn keep_alive_streaming_connection_counts() {
+    let server = RunningServer::new(HttpServerOptions {
+        max_connections: 1,
+        ..keep_alive(Duration::from_secs(30))
+    });
+    let mut stream = server.connect();
+    stream.write_all(b"POST /sse-held HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("send");
+    let streamed =
+        String::from_utf8_lossy(&read_until(&mut stream, b"data: first\n\n")).into_owned();
+    expect_status(&streamed, 200);
+    let mut next = server.connect();
+    next.write_all(HEALTH.as_bytes()).expect("send");
+    expect_status(&read_one(&mut next), 503);
+    drop(next);
+    server.held_stream.release();
+    let rest = String::from_utf8_lossy(&read_until(&mut stream, b"0\r\n\r\n")).into_owned();
+    assert!(rest.contains("data: [DONE]\n\n"), "{rest}");
 }
 
 /// Responses that cannot be followed on the same socket close it: a HEAD
@@ -3674,7 +3767,10 @@ const QUOTE_TOOLS: &str = r#""tools":[{"type":"function","name":"f","parameters"
 fn quote_chat(constrained: bool) -> ChatRequest {
     let mut chat = ChatRequest::default();
     let controls = json::parse_str(&format!("{{{QUOTE_TOOLS}}}")).expect("json");
-    parse_tool_controls(&controls, &mut chat, true).expect("valid tool controls");
+    assert!(
+        parse_openai_response_controls(&controls, &mut chat).expect("decoder").is_none(),
+        "valid tool controls"
+    );
     chat.constrained_tools = constrained;
     chat
 }

@@ -15,7 +15,7 @@ mod compatibility;
 mod fingerprint;
 mod inventory;
 mod report;
-mod sysfs;
+pub(crate) mod sysfs;
 mod validator;
 
 use std::path::Path;
@@ -79,6 +79,43 @@ fn stoul_u32(text: &str) -> Option<u32> {
     let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
     let value: u64 = digits[..end].parse().ok()?;
     Some(if negative { value.wrapping_neg() } else { value } as u32)
+}
+
+/// `std::fixed << std::setprecision(1)` of `bytes` in GiB.
+fn format_gib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// Whether the GTT limit reaches RAM less 4 GiB, with the boot parameters
+/// that would.
+fn gtt_check(gtt: sysfs::GttInfo, ram_bytes: u64) -> Check {
+    let recommended = sysfs::recommended_gtt_bytes(ram_bytes);
+    let (status, message) = if sysfs::gtt_below_recommended(gtt.total_bytes, ram_bytes) {
+        let recommended_mib = recommended >> 20;
+        (
+            Status::Warn,
+            format!(
+                "GTT limit {} GiB is well below RAM less 4 GiB ({} GiB); boot with \
+                 amdgpu.gttsize={recommended_mib} ttm.pages_limit={} (see README.md)",
+                format_gib(gtt.total_bytes),
+                format_gib(recommended),
+                recommended_mib * 256
+            ),
+        )
+    } else {
+        (
+            Status::Pass,
+            format!(
+                "GTT limit {} GiB reaches RAM less 4 GiB ({} GiB)",
+                format_gib(gtt.total_bytes),
+                format_gib(recommended)
+            ),
+        )
+    };
+    Check::new("gtt", status, message)
+        .detail("totalBytes", gtt.total_bytes)
+        .detail("usedBytes", gtt.used_bytes)
+        .detail("recommendedBytes", recommended)
 }
 
 /// The report of `section`: inventory, compatibility, fingerprint and the
@@ -149,6 +186,15 @@ fn collect_diagnostics(sysfs: &LinuxSysfs, section: &str) -> DiagnosticReport {
                 .detail("pciId", &gpu.pci_id)
                 .detail("powerMode", &gpu.power_mode),
         );
+
+        // The GTT pool caps how much system memory the GPU can map. The
+        // amdgpu default is half of RAM; the README recommends RAM less
+        // 4 GiB.
+        if let Some(gtt) = gpu.gtt
+            && inventory.memory.total_bytes != 0
+        {
+            report.add_check(gtt_check(gtt, inventory.memory.total_bytes));
+        }
     }
     if matches!(section, "all" | "inventory") {
         let toolchain = &inventory.toolchain;
@@ -439,6 +485,32 @@ mod tests {
         ] {
             assert_eq!(stoul_u32(text), expected, "{text:?}");
         }
+    }
+
+    /// A 128 GB Strix Halo at the amdgpu default warns with the boot
+    /// parameters for RAM less 4 GiB; at those parameters it passes.
+    #[test]
+    fn gtt_check_names_the_boot_parameters() {
+        const MIB: u64 = 1 << 20;
+        let ram = 128_073 * MIB;
+        let low =
+            gtt_check(sysfs::GttInfo { total_bytes: 67_147_419_648, used_bytes: 19_386_368 }, ram);
+        assert_eq!(low.status, Status::Warn);
+        assert_eq!(
+            low.message,
+            "GTT limit 62.5 GiB is well below RAM less 4 GiB (121.1 GiB); boot with \
+             amdgpu.gttsize=123977 ttm.pages_limit=31738112 (see README.md)"
+        );
+        assert_eq!(
+            low.details.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+            ["recommendedBytes=129999306752", "totalBytes=67147419648", "usedBytes=19386368"]
+        );
+        let set = gtt_check(sysfs::GttInfo { total_bytes: 123_977 * MIB, used_bytes: 0 }, ram);
+        assert_eq!(set.status, Status::Pass);
+        assert_eq!(set.message, "GTT limit 121.1 GiB reaches RAM less 4 GiB (121.1 GiB)");
+        // Exact ties round to even as printf does.
+        assert_eq!(format_gib((1 << 30) / 4), "0.2");
+        assert_eq!(format_gib(3 * (1 << 30) / 4), "0.8");
     }
 
     #[test]

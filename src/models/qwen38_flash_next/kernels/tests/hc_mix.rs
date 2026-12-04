@@ -4,7 +4,9 @@
 //! projection and the epilogue with mixed's Q8_1 rows and the inject
 //! partials, for 1 to 8 rows, on repeated launches and graph replays (its
 //! counters reset), against the session route and the batched route at small
-//! and large inputs (`CheckFusedDecodeMixer`):
+//! and large inputs (`CheckFusedDecodeMixer`), and with the MoE epilogue
+//! that writes its block output as the launch's first phase (Gufo #1459,
+//! `hc_mix_q8_fused_moe`):
 //! cargo test --profile gpu-test -p gufo-qwen38-flash-next-kernels --features gpu --test hc_mix
 
 #![cfg(feature = "gpu")]
@@ -80,6 +82,8 @@ struct Outputs {
     mixed: DeviceBuffer<f32>,
     mixed_q8: DeviceBuffer<u8>,
     inject: DeviceBuffer<f32>,
+    /// What the MoE epilogue of `hc_mix_q8_fused_moe` writes.
+    block_out: DeviceBuffer<f32>,
 }
 
 impl Outputs {
@@ -96,6 +100,7 @@ impl Outputs {
             mixed: alloc_f32(n * HIDDEN as usize),
             mixed_q8: alloc_u8(k::q8_1_bytes(n, HIDDEN as usize)),
             inject: alloc_f32(n * (STREAMS * k::inject_parts(HIDDEN)) as usize),
+            block_out: alloc_f32(n * HIDDEN as usize),
         }
     }
 
@@ -108,6 +113,7 @@ impl Outputs {
         stream.fill_bytes(self.lo_q8.as_mut_slice(), poison).unwrap();
         stream.fill_bytes(self.mixed.as_mut_slice(), poison).unwrap();
         stream.fill_bytes(self.mixed_q8.as_mut_slice(), poison).unwrap();
+        stream.fill_bytes(self.block_out.as_mut_slice(), poison).unwrap();
         stream.upload(res, self.res.as_mut_slice()).unwrap();
         stream.upload(inject, self.inject.as_mut_slice()).unwrap();
     }
@@ -123,7 +129,16 @@ enum Reference {
     Batch,
 }
 
-fn check_fused_decode_mixer(n: u32, with_inject: bool, input_scale: f32, reference: Reference) {
+/// With `with_moe`, the fused launch also runs the MoE epilogue that writes
+/// block_out (`hc_mix_q8_fused_moe`; reference: moe_epilogue, then the
+/// mixer reading it).
+fn check_fused_decode_mixer(
+    n: u32,
+    with_inject: bool,
+    input_scale: f32,
+    reference: Reference,
+    with_moe: bool,
+) {
     let stream = Stream::new().unwrap();
     let rows = n as usize;
     let parts = k::inject_parts(HIDDEN);
@@ -134,7 +149,42 @@ fn check_fused_decode_mixer(n: u32, with_inject: bool, input_scale: f32, referen
     let down = || QuantSlice::new(down.as_slice(), GgmlType::Q8_0);
     let up = || QuantSlice::new(up.as_slice(), GgmlType::Q8_0);
     let res = make_values(rows * DIM as usize, 0x0123_ABCD + n, input_scale);
-    let block_out = upload(&stream, &make_values(mixed_count, 0x0BAD_F00D + n, 0.25 * input_scale));
+    let mut block_out =
+        upload(&stream, &make_values(mixed_count, 0x0BAD_F00D + n, 0.25 * input_scale));
+    // The MoE epilogue's operands: ten slot rows per token, their weights,
+    // the shared expert's rows and its gate logit, one of 513 router columns.
+    const SLOTS: u32 = 10;
+    const GATE_STRIDE: u32 = 513;
+    let moe_rows = upload(
+        &stream,
+        &make_values(mixed_count * SLOTS as usize, 0x0E0E_0000 + n, 0.5 * input_scale),
+    );
+    let moe_w: Vec<f32> = make_values(rows * SLOTS as usize, 0x0E0E_1000 + n, 0.05)
+        .into_iter()
+        .map(|v| v + 0.1)
+        .collect();
+    let moe_w = upload(&stream, &moe_w);
+    let moe_shared =
+        upload(&stream, &make_values(mixed_count, 0x0E0E_2000 + n, 0.25 * input_scale));
+    let moe_gate = upload(&stream, &make_values(rows * GATE_STRIDE as usize, 0x0E0E_3000 + n, 2.0));
+    let gate_len = (rows - 1) * GATE_STRIDE as usize + 1;
+    let moe_gate = || moe_gate.slice(GATE_STRIDE as usize - 1..GATE_STRIDE as usize - 1 + gate_len);
+    if with_moe {
+        k::moe_epilogue(
+            &stream,
+            moe_rows.as_slice(),
+            moe_w.as_slice(),
+            moe_shared.as_slice(),
+            moe_gate(),
+            GATE_STRIDE,
+            block_out.as_mut_slice(),
+            n,
+            SLOTS,
+            HIDDEN,
+        )
+        .unwrap();
+    }
+    let block_out = block_out;
     let inject = make_values(inject_count, 0xC0FF_EE00 + n, 0.05);
     let gamma: Vec<f32> =
         make_values(DIM as usize, 0x6A6A_6A6A, 0.25).into_iter().map(|g| g + 1.0).collect();
@@ -305,33 +355,74 @@ fn check_fused_decode_mixer(n: u32, with_inject: bool, input_scale: f32, referen
     let mut out = Outputs::new(&stream, rows);
     let inject_len = inject_count;
     let fused = |stream: &Stream, out: &mut Outputs, state: &mut DeviceBuffer<u32>| {
-        k::hc_mix_q8_fused(
-            stream,
-            down(),
-            up(),
-            out.res.as_mut_slice(),
-            block_out.as_slice(),
-            out.inject.as_mut_slice(),
-            parts,
-            gamma.as_slice(),
-            out.xn.as_mut_slice(),
-            out.xn_q8.as_mut_slice(),
-            out.lo.as_mut_slice(),
-            out.lo_q8.as_mut_slice(),
-            lo_cols(),
-            inject_w(),
-            out.mixed.as_mut_slice(),
-            Some(out.mixed_q8.as_mut_slice()),
-            HIDDEN,
-            STREAMS,
-            RANK,
-            EPS,
-            scale,
-            state.as_mut_slice(),
-            k::HC_MIX_Q8_FUSED_STATE_WORDS,
-            n,
-            inject_len,
-        )
+        if with_moe {
+            k::hc_mix_q8_fused_moe(
+                stream,
+                down(),
+                up(),
+                out.res.as_mut_slice(),
+                out.block_out.as_mut_slice(),
+                out.inject.as_mut_slice(),
+                parts,
+                gamma.as_slice(),
+                out.xn.as_mut_slice(),
+                out.xn_q8.as_mut_slice(),
+                out.lo.as_mut_slice(),
+                out.lo_q8.as_mut_slice(),
+                lo_cols(),
+                inject_w(),
+                out.mixed.as_mut_slice(),
+                Some(out.mixed_q8.as_mut_slice()),
+                HIDDEN,
+                STREAMS,
+                RANK,
+                EPS,
+                scale,
+                // The down weights stand in for the next projection's.
+                Some(down().bytes().range(0..4096)),
+                4096,
+                moe_rows.as_slice(),
+                moe_w.as_slice(),
+                moe_shared.as_slice(),
+                moe_gate(),
+                GATE_STRIDE,
+                SLOTS,
+                state.as_mut_slice(),
+                k::HC_MIX_Q8_FUSED_STATE_WORDS,
+                n,
+                inject_len,
+            )
+        } else {
+            k::hc_mix_q8_fused(
+                stream,
+                down(),
+                up(),
+                out.res.as_mut_slice(),
+                block_out.as_slice(),
+                out.inject.as_mut_slice(),
+                parts,
+                gamma.as_slice(),
+                out.xn.as_mut_slice(),
+                out.xn_q8.as_mut_slice(),
+                out.lo.as_mut_slice(),
+                out.lo_q8.as_mut_slice(),
+                lo_cols(),
+                inject_w(),
+                out.mixed.as_mut_slice(),
+                Some(out.mixed_q8.as_mut_slice()),
+                HIDDEN,
+                STREAMS,
+                RANK,
+                EPS,
+                scale,
+                None,
+                0,
+                state.as_mut_slice(),
+                k::HC_MIX_Q8_FUSED_STATE_WORDS,
+                n,
+                inject_len,
+            )
+        }
     };
     let what = format!("{n} rows, inject {with_inject}, scale {input_scale}, {reference:?}");
     let compare = |out: &Outputs, when: &str| {
@@ -354,6 +445,9 @@ fn check_fused_decode_mixer(n: u32, with_inject: bool, input_scale: f32, referen
         same(&bytes(&stream, &r.mixed), &bytes(&stream, &out.mixed), "mixed");
         same(&bytes(&stream, &r.mixed_q8), &bytes(&stream, &out.mixed_q8), "mixed Q8_1");
         same(&bytes(&stream, &r.inject), &bytes(&stream, &out.inject), "inject partials");
+        if with_moe {
+            same(&bytes(&stream, &block_out), &bytes(&stream, &out.block_out), "MoE block_out");
+        }
     };
     // Eager launches, then a captured graph replayed from poisoned outputs.
     for launch in 0..3u8 {
@@ -389,10 +483,10 @@ fn check_fused_decode_mixer(n: u32, with_inject: bool, input_scale: f32, referen
 #[test]
 fn fused_decode_mixer_equals_the_session_route() {
     for n in 1..=8 {
-        check_fused_decode_mixer(n, true, 1.0, Reference::Session);
+        check_fused_decode_mixer(n, true, 1.0, Reference::Session, false);
     }
-    check_fused_decode_mixer(1, false, 1.0, Reference::Session);
-    check_fused_decode_mixer(5, false, 1.0, Reference::Session);
+    check_fused_decode_mixer(1, false, 1.0, Reference::Session, false);
+    check_fused_decode_mixer(5, false, 1.0, Reference::Session, false);
 }
 
 #[test]
@@ -400,8 +494,19 @@ fn fused_decode_mixer_equals_the_batched_route() {
     for n in 1..=8 {
         for with_inject in [false, true] {
             for scale in [1e-4, 1.0, 1e4] {
-                check_fused_decode_mixer(n, with_inject, scale, Reference::Batch);
+                check_fused_decode_mixer(n, with_inject, scale, Reference::Batch, false);
             }
+        }
+    }
+}
+
+/// Gufo #1459: the MoE epilogue as the fused mixer's first phase, and the
+/// next projection's head loaded by idle blocks.
+#[test]
+fn fused_decode_mixer_runs_the_moe_epilogue() {
+    for n in 1..=8 {
+        for scale in [1e-4, 1.0, 1e4] {
+            check_fused_decode_mixer(n, n % 2 == 1, scale, Reference::Session, true);
         }
     }
 }

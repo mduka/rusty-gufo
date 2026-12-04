@@ -13,7 +13,7 @@ use gufo_serve::audio_tts_api::handle_audio_tts_api_request;
 use gufo_serve::http::{HttpRequest, HttpResponse};
 use gufo_serve::tts_model::{
     AudioBuffer, AudioSink, ConditioningCapabilities, ConditioningMode, ModelVariant,
-    SynthesisRequest, SynthesisResult, take_speech_segments,
+    SynthesisRequest, SynthesisResult,
 };
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions, TtsVoicePreset};
 
@@ -284,16 +284,6 @@ fn streaming_pcm_and_sse() {
             && decode_audio_base64(b"AAAA", 2).is_none(),
         "base64 rejects noncanonical padding and oversized audio"
     );
-    let text = "Value 3.14 is fine. Next phrase! Then 中文。";
-    let mut pending = text.to_owned();
-    let expected = take_speech_segments(&mut pending, "sentence", true);
-    for split in (0..=text.len()).filter(|&s| text.is_char_boundary(s)) {
-        pending = text[..split].to_owned();
-        let mut actual = take_speech_segments(&mut pending, "sentence", false);
-        pending.push_str(&text[split..]);
-        actual.extend(take_speech_segments(&mut pending, "sentence", true));
-        assert_eq!(actual, expected, "text splitting is independent of packet boundaries");
-    }
 }
 
 #[test]

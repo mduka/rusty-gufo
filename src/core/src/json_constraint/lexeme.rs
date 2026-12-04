@@ -302,6 +302,13 @@ impl StringLexeme {
         let Some(mut state) = decode_state(encoded.as_slice()) else {
             return;
         };
+        self.canonicalize(&mut state, token_bytes);
+        encode_state(&state, encoded);
+    }
+
+    /// [`StringLexeme::canonical_mask_state`] of a decoded state
+    /// (`Canonicalize`).
+    fn canonicalize(&self, state: &mut StringState, token_bytes: usize) {
         // A token can complete at most one Unicode character per byte. If
         // even its longest accepting suffix fits, the upper bound cannot
         // affect its mask.
@@ -316,7 +323,6 @@ impl StringLexeme {
         } else if count >= self.minimum && u64::from(self.maximum - count) >= window {
             state[COUNT] = self.minimum;
         }
-        encode_state(&state, encoded);
     }
 
     fn check(&self, bytes: &[u8]) -> Match {
@@ -332,186 +338,206 @@ impl StringLexeme {
     }
 
     fn advance(&self, encoded: &mut LexemeState, byte: u8) -> Match {
-        let mut state: StringState = [0; 5];
         if encoded.is_empty() {
             if byte != b'"' {
                 return Match::REJECT;
             }
-            state[DFA] = self.regex.start();
-        } else {
-            let Some(decoded) = decode_state(encoded.as_slice()) else {
-                return Match::REJECT;
-            };
-            state = decoded;
-            match state[MODE] {
-                phase::BODY => {
-                    if byte == b'"' {
-                        return Match::new(
-                            false,
-                            state[COUNT] >= self.minimum && self.regex.accepting(state[DFA]),
-                        );
-                    }
-                    if byte == b'\\' {
-                        state[MODE] = phase::ESCAPE;
-                    } else if byte < 0x20 {
+            encode_state(&self.start(), encoded);
+            return Match::new(true, false);
+        }
+        let Some(mut state) = decode_state(encoded.as_slice()) else {
+            return Match::REJECT;
+        };
+        let result = self.advance_state(&mut state, byte);
+        if result.prefix {
+            encode_state(&state, encoded);
+        }
+        result
+    }
+
+    /// The state after the opening quote (`Start`).
+    fn start(&self) -> StringState {
+        let mut state = [0; 5];
+        state[DFA] = self.regex.start();
+        state
+    }
+
+    /// Whether a closing quote may end the string here (`CanClose`).
+    fn can_close(&self, state: &StringState) -> bool {
+        state[MODE] == phase::BODY
+            && state[COUNT] >= self.minimum
+            && self.regex.accepting(state[DFA])
+    }
+
+    /// Advances a string state past its opening quote by `byte`
+    /// (`AdvanceState`); a rejected byte leaves the state unspecified.
+    fn advance_state(&self, state: &mut StringState, byte: u8) -> Match {
+        match state[MODE] {
+            phase::BODY => {
+                if byte == b'"' {
+                    return Match::new(
+                        false,
+                        state[COUNT] >= self.minimum && self.regex.accepting(state[DFA]),
+                    );
+                }
+                if byte == b'\\' {
+                    state[MODE] = phase::ESCAPE;
+                } else if byte < 0x20 {
+                    return Match::REJECT;
+                } else if byte < 0x80 {
+                    if !self.character(state, u32::from(byte)) {
                         return Match::REJECT;
-                    } else if byte < 0x80 {
-                        if !self.character(&mut state, u32::from(byte)) {
-                            return Match::REJECT;
-                        }
-                    } else {
-                        let width: u32 = match byte {
-                            0xc2..=0xdf => 2,
-                            0xe0..=0xef => 3,
-                            0xf0..=0xf4 => 4,
-                            _ => return Match::REJECT,
+                    }
+                } else {
+                    let width: u32 = match byte {
+                        0xc2..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        0xf0..=0xf4 => 4,
+                        _ => return Match::REJECT,
+                    };
+                    state[MODE] = phase::UTF8;
+                    if self.scalar_only {
+                        let low: u32 = match byte {
+                            0xe0 => 0xa0,
+                            0xf0 => 0x90,
+                            _ => 0x80,
                         };
-                        state[MODE] = phase::UTF8;
-                        if self.scalar_only {
-                            let low: u32 = match byte {
-                                0xe0 => 0xa0,
-                                0xf0 => 0x90,
-                                _ => 0x80,
-                            };
-                            let high: u32 = match byte {
-                                0xed => 0x9f,
-                                0xf4 => 0x8f,
-                                _ => 0xbf,
-                            };
-                            state[VALUE] = (low << 8) | high;
-                            state[EXTRA] = width - 1;
-                        } else {
-                            state[VALUE] = u32::from(byte) & ((1 << (7 - width)) - 1);
-                            state[EXTRA] = (width << 8) | (width - 1);
-                        }
-                    }
-                }
-                phase::ESCAPE => {
-                    if byte == b'u' {
-                        state[MODE] = phase::HEX;
-                        state[EXTRA] = 4;
-                    } else {
-                        let Some(index) = b"\"\\/bfnrt".iter().position(|&b| b == byte) else {
-                            return Match::REJECT;
+                        let high: u32 = match byte {
+                            0xed => 0x9f,
+                            0xf4 => 0x8f,
+                            _ => 0xbf,
                         };
-                        const VALUES: [u8; 8] =
-                            [b'"', b'\\', b'/', 0x08, 0x0c, b'\n', b'\r', b'\t'];
-                        if !self.character(&mut state, u32::from(VALUES[index])) {
-                            return Match::REJECT;
-                        }
+                        state[VALUE] = (low << 8) | high;
+                        state[EXTRA] = width - 1;
+                    } else {
+                        state[VALUE] = u32::from(byte) & ((1 << (7 - width)) - 1);
+                        state[EXTRA] = (width << 8) | (width - 1);
                     }
                 }
-                phase::LOW_SLASH => {
-                    if byte != b'\\' {
-                        return Match::REJECT;
-                    }
-                    state[MODE] = phase::LOW_U;
-                }
-                phase::LOW_U => {
-                    if byte != b'u' {
-                        return Match::REJECT;
-                    }
-                    state[MODE] = phase::LOW_HEX;
-                    state[EXTRA] = (state[VALUE] << 8) | 4;
-                    state[VALUE] = 0;
-                }
-                phase::HEX | phase::LOW_HEX => {
-                    let Some(digit) = char::from(byte).to_digit(16) else {
+            }
+            phase::ESCAPE => {
+                if byte == b'u' {
+                    state[MODE] = phase::HEX;
+                    state[EXTRA] = 4;
+                } else {
+                    let Some(index) = b"\"\\/bfnrt".iter().position(|&b| b == byte) else {
                         return Match::REJECT;
                     };
-                    if self.scalar_only {
-                        let remaining = state[EXTRA] & 0xff;
-                        if state[MODE] == phase::LOW_HEX {
-                            if (remaining == 4 && digit != 13) || (remaining == 3 && digit < 12) {
-                                return Match::REJECT;
-                            }
-                        } else if remaining == 4 {
-                            state[VALUE] = u32::from(digit == 13);
-                        } else if remaining == 3 && state[VALUE] == 1 {
-                            if digit >= 12 {
-                                return Match::REJECT;
-                            }
-                            state[VALUE] = if digit >= 8 { 2 } else { 0 };
-                        }
-                        state[EXTRA] -= 1;
-                        if state[EXTRA] & 0xff == 0 {
-                            if state[MODE] == phase::HEX && state[VALUE] == 2 {
-                                state[VALUE] = 0xd800;
-                                state[MODE] = phase::LOW_SLASH;
-                            } else if !self.character(&mut state, 0) {
-                                return Match::REJECT;
-                            }
-                        }
-                    } else {
-                        state[VALUE] = (state[VALUE] << 4) | digit;
-                        state[EXTRA] -= 1;
-                        if state[EXTRA] & 0xff == 0 {
-                            let mut code_point = state[VALUE];
-                            if state[MODE] == phase::LOW_HEX {
-                                if !(0xdc00..=0xdfff).contains(&code_point) {
-                                    return Match::REJECT;
-                                }
-                                code_point =
-                                    0x10000 + ((state[EXTRA] >> 8) - 0xd800) * 1024 + code_point
-                                        - 0xdc00;
-                            } else if (0xd800..=0xdbff).contains(&code_point) {
-                                state[MODE] = phase::LOW_SLASH;
-                                state[EXTRA] = 0;
-                                return self.finish(state, encoded);
-                            }
-                            if !self.character(&mut state, code_point) {
-                                return Match::REJECT;
-                            }
-                        }
+                    const VALUES: [u8; 8] = [b'"', b'\\', b'/', 0x08, 0x0c, b'\n', b'\r', b'\t'];
+                    if !self.character(state, u32::from(VALUES[index])) {
+                        return Match::REJECT;
                     }
                 }
-                phase::UTF8 => {
-                    if self.scalar_only {
-                        if u32::from(byte) < (state[VALUE] >> 8)
-                            || u32::from(byte) > (state[VALUE] & 0xff)
-                        {
-                            return Match::REJECT;
-                        }
-                        state[EXTRA] -= 1;
-                        if state[EXTRA] == 0 {
-                            if !self.character(&mut state, 0) {
-                                return Match::REJECT;
-                            }
-                        } else {
-                            state[VALUE] = (0x80 << 8) | 0xbf;
-                        }
-                    } else {
-                        if !(0x80..=0xbf).contains(&byte) {
-                            return Match::REJECT;
-                        }
-                        state[VALUE] = (state[VALUE] << 6) | u32::from(byte & 0x3f);
-                        state[EXTRA] -= 1;
-                        if state[EXTRA] & 0xff == 0 {
-                            let width = state[EXTRA] >> 8;
-                            let minimum = match width {
-                                2 => 0x80,
-                                3 => 0x800,
-                                _ => 0x10000,
-                            };
-                            let value = state[VALUE];
-                            if value < minimum || !self.character(&mut state, value) {
-                                return Match::REJECT;
-                            }
-                        }
-                    }
-                }
-                _ => return Match::REJECT,
             }
+            phase::LOW_SLASH => {
+                if byte != b'\\' {
+                    return Match::REJECT;
+                }
+                state[MODE] = phase::LOW_U;
+            }
+            phase::LOW_U => {
+                if byte != b'u' {
+                    return Match::REJECT;
+                }
+                state[MODE] = phase::LOW_HEX;
+                state[EXTRA] = (state[VALUE] << 8) | 4;
+                state[VALUE] = 0;
+            }
+            phase::HEX | phase::LOW_HEX => {
+                let Some(digit) = char::from(byte).to_digit(16) else {
+                    return Match::REJECT;
+                };
+                if self.scalar_only {
+                    let remaining = state[EXTRA] & 0xff;
+                    if state[MODE] == phase::LOW_HEX {
+                        if (remaining == 4 && digit != 13) || (remaining == 3 && digit < 12) {
+                            return Match::REJECT;
+                        }
+                    } else if remaining == 4 {
+                        state[VALUE] = u32::from(digit == 13);
+                    } else if remaining == 3 && state[VALUE] == 1 {
+                        if digit >= 12 {
+                            return Match::REJECT;
+                        }
+                        state[VALUE] = if digit >= 8 { 2 } else { 0 };
+                    }
+                    state[EXTRA] -= 1;
+                    if state[EXTRA] & 0xff == 0 {
+                        if state[MODE] == phase::HEX && state[VALUE] == 2 {
+                            state[VALUE] = 0xd800;
+                            state[MODE] = phase::LOW_SLASH;
+                        } else if !self.character(state, 0) {
+                            return Match::REJECT;
+                        }
+                    }
+                } else {
+                    state[VALUE] = (state[VALUE] << 4) | digit;
+                    state[EXTRA] -= 1;
+                    if state[EXTRA] & 0xff == 0 {
+                        let mut code_point = state[VALUE];
+                        if state[MODE] == phase::LOW_HEX {
+                            if !(0xdc00..=0xdfff).contains(&code_point) {
+                                return Match::REJECT;
+                            }
+                            code_point =
+                                0x10000 + ((state[EXTRA] >> 8) - 0xd800) * 1024 + code_point
+                                    - 0xdc00;
+                        } else if (0xd800..=0xdbff).contains(&code_point) {
+                            state[MODE] = phase::LOW_SLASH;
+                            state[EXTRA] = 0;
+                            return self.keep(state);
+                        }
+                        if !self.character(state, code_point) {
+                            return Match::REJECT;
+                        }
+                    }
+                }
+            }
+            phase::UTF8 => {
+                if self.scalar_only {
+                    if u32::from(byte) < (state[VALUE] >> 8)
+                        || u32::from(byte) > (state[VALUE] & 0xff)
+                    {
+                        return Match::REJECT;
+                    }
+                    state[EXTRA] -= 1;
+                    if state[EXTRA] == 0 {
+                        if !self.character(state, 0) {
+                            return Match::REJECT;
+                        }
+                    } else {
+                        state[VALUE] = (0x80 << 8) | 0xbf;
+                    }
+                } else {
+                    if !(0x80..=0xbf).contains(&byte) {
+                        return Match::REJECT;
+                    }
+                    state[VALUE] = (state[VALUE] << 6) | u32::from(byte & 0x3f);
+                    state[EXTRA] -= 1;
+                    if state[EXTRA] & 0xff == 0 {
+                        let width = state[EXTRA] >> 8;
+                        let minimum = match width {
+                            2 => 0x80,
+                            3 => 0x800,
+                            _ => 0x10000,
+                        };
+                        let value = state[VALUE];
+                        if value < minimum || !self.character(state, value) {
+                            return Match::REJECT;
+                        }
+                    }
+                }
+            }
+            _ => return Match::REJECT,
         }
-        self.finish(state, encoded)
+        self.keep(state)
     }
 
     /// Keeps a state that still has a completing continuation.
-    fn finish(&self, state: StringState, encoded: &mut LexemeState) -> Match {
-        if state[MODE] != phase::BODY && !self.pending(&state) {
+    fn keep(&self, state: &StringState) -> Match {
+        if state[MODE] != phase::BODY && !self.pending(state) {
             return Match::REJECT;
         }
-        encode_state(&state, encoded);
         Match::new(true, false)
     }
 
@@ -619,6 +645,9 @@ impl StringLexeme {
 pub(crate) struct RawStringLexeme {
     string: StringLexeme,
     delimiter: Vec<u8>,
+    /// The delimiter's failure function: the longest proper prefix of its
+    /// first `i + 1` bytes that is also their suffix.
+    failure: Vec<usize>,
     /// Whether the value may end with `i` delimiter bytes already matched:
     /// the first delimiter must begin after the value, not inside a trailing
     /// prefix of it.
@@ -628,31 +657,48 @@ pub(crate) struct RawStringLexeme {
 impl RawStringLexeme {
     fn new(string: StringLexeme, delimiter: &str) -> Self {
         let delimiter = delimiter.as_bytes().to_vec();
-        let mut can_close = vec![true; delimiter.len()];
-        for (matched, close) in can_close.iter_mut().enumerate().skip(1) {
-            let mut suffix = delimiter[..matched].to_vec();
-            suffix.extend_from_slice(&delimiter);
-            *close =
-                suffix.windows(delimiter.len()).position(|window| window == delimiter.as_slice())
-                    == Some(matched);
+        let mut lexeme = Self {
+            string,
+            failure: vec![0; delimiter.len()],
+            can_close: vec![true; delimiter.len()],
+            delimiter,
+        };
+        for i in 1..lexeme.delimiter.len() {
+            lexeme.failure[i] =
+                lexeme.advance_delimiter(lexeme.failure[i - 1], lexeme.delimiter[i]);
+            let mut suffix = lexeme.delimiter[..i].to_vec();
+            suffix.extend_from_slice(&lexeme.delimiter);
+            lexeme.can_close[i] = suffix
+                .windows(lexeme.delimiter.len())
+                .position(|window| window == lexeme.delimiter.as_slice())
+                == Some(i);
         }
-        Self { string, delimiter, can_close }
+        lexeme
     }
 
-    fn canonical_mask_state(&self, state: &mut LexemeState, token_bytes: usize) {
-        let Some((&matched, inner)) = state.as_slice().split_first() else {
+    /// The delimiter bytes matched after `matched` of them and `byte`
+    /// (`AdvanceDelimiter`).
+    fn advance_delimiter(&self, mut matched: usize, byte: u8) -> usize {
+        while matched != 0 && self.delimiter[matched] != byte {
+            matched = self.failure[matched - 1];
+        }
+        matched + usize::from(self.delimiter[matched] == byte)
+    }
+
+    fn canonical_mask_state(&self, encoded: &mut LexemeState, token_bytes: usize) {
+        let Some((&matched, inner)) = encoded.as_slice().split_first() else {
             return;
         };
-        let mut inner = LexemeState::from(inner);
-        self.string.canonical_mask_state(&mut inner, token_bytes);
-        let mut encoded = vec![matched];
-        encoded.extend_from_slice(inner.as_slice());
-        *state = LexemeState::from(encoded.as_slice());
+        let Some(mut state) = decode_state(inner) else {
+            return;
+        };
+        self.string.canonicalize(&mut state, token_bytes);
+        store(encoded, matched, &state);
     }
 
     fn check(&self, bytes: &[u8]) -> Match {
         let mut state = LexemeState::default();
-        let mut result = Match::new(true, self.string.check(b"\"\"").complete);
+        let mut result = Match::new(true, self.string.can_close(&self.string.start()));
         for &byte in bytes {
             result = self.advance(&mut state, byte);
             if !result.prefix {
@@ -663,54 +709,58 @@ impl RawStringLexeme {
     }
 
     fn advance(&self, encoded: &mut LexemeState, byte: u8) -> Match {
-        let (matched, mut state) = match encoded.as_slice().split_first() {
-            None => (0, LexemeState::default()),
-            Some((&matched, inner)) => (usize::from(matched), LexemeState::from(inner)),
-        };
-        let mut suffix = self.delimiter[..matched].to_vec();
-        suffix.push(byte);
-        let mut matched = suffix.len().min(self.delimiter.len());
-        while matched != 0 && !suffix.ends_with(&self.delimiter[..matched]) {
-            matched -= 1;
+        if self.delimiter.is_empty() {
+            return Match::REJECT;
         }
+        let (matched, state) = match encoded.as_slice().split_first() {
+            None => (0, Some(self.string.start())),
+            Some((&matched, inner)) => (usize::from(matched), decode_state(inner)),
+        };
+        let matched = self.advance_delimiter(matched, byte);
         if matched == self.delimiter.len() {
             return Match::REJECT;
         }
-        if state.is_empty() {
-            self.string.advance(&mut state, b'"');
-        }
+        let Some(mut state) = state else {
+            return Match::REJECT;
+        };
         let result = if byte == b'"' || byte == b'\\' {
-            let escape = self.string.advance(&mut state, b'\\');
-            if escape.prefix { self.string.advance(&mut state, byte) } else { escape }
+            let escape = self.string.advance_state(&mut state, b'\\');
+            if escape.prefix { self.string.advance_state(&mut state, byte) } else { escape }
         } else if byte < 0x20 {
             const HEX: &[u8; 16] = b"0123456789abcdef";
             let mut result = Match::REJECT;
             for part in
                 [b'\\', b'u', b'0', b'0', HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]
             {
-                result = self.string.advance(&mut state, part);
+                result = self.string.advance_state(&mut state, part);
                 if !result.prefix {
                     return Match::REJECT;
                 }
             }
             result
         } else {
-            self.string.advance(&mut state, byte)
+            self.string.advance_state(&mut state, byte)
         };
         if !result.prefix {
             return Match::REJECT;
         }
-        let mut closing = state.clone();
-        let mut next = vec![matched as u8];
-        next.extend_from_slice(state.as_slice());
-        *encoded = LexemeState::from(next.as_slice());
-        // For "\n</parameter>\n", a value ending in "\n</parameter>" would
-        // otherwise admit duplicated closers and disagree with the parser.
-        Match::new(
-            true,
-            self.can_close[matched] && self.string.advance(&mut closing, b'"').complete,
-        )
+        store(encoded, matched as u8, &state);
+        // The first delimiter must begin after the value, not inside a
+        // trailing prefix. A value ending in a partial closer must not admit
+        // two closers.
+        Match::new(true, self.can_close[matched] && self.string.can_close(&state))
     }
+}
+
+/// A raw string state: the delimiter bytes matched, then the inner string
+/// state.
+fn store(encoded: &mut LexemeState, matched: u8, state: &StringState) {
+    let mut bytes = [0u8; 1 + STATE_BYTES];
+    bytes[0] = matched;
+    for (field, out) in state.iter().zip(bytes[1..].as_chunks_mut::<4>().0) {
+        *out = field.to_le_bytes();
+    }
+    encoded.set(&bytes);
 }
 
 /// Where native reasoning may end (`JsonSchemaLexeme::ReasoningEnd`).

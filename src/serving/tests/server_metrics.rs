@@ -366,3 +366,152 @@ fn parked_followers_reserve_visible_sessions() {
     drop(scheduler);
     expect_gauges_balanced(&before);
 }
+
+fn histogram(name: &str) -> (u64, f64) {
+    let sample = |suffix: &str| metrics::sample(&format!("{name}{suffix}")).expect("sample");
+    (sample("_count").parse().expect("count"), sample("_sum").parse().expect("sum"))
+}
+
+fn unsigned(name: &str) -> u64 {
+    metrics::sample(name).expect("sample").parse().expect("count")
+}
+
+/// Gufo's `TestRequestLatencyMetrics`.
+#[test]
+fn request_latency_metrics() {
+    let _serial = serial();
+    let names = [
+        "gufo_request_queue_seconds",
+        "gufo_time_to_first_token_seconds",
+        "gufo_e2e_request_latency_seconds",
+        "gufo_time_per_output_token_seconds",
+        "gufo_inter_token_latency_seconds",
+        "gufo_request_prefill_time_seconds",
+        "gufo_request_decode_time_seconds",
+    ];
+    let before = names.map(histogram);
+    let control = FakeControl::with_gate(Config::default(), |gate| {
+        gate.block_prefill_label = Some(1);
+    });
+    let scheduler = scheduler(&control, 1);
+    let mut first = submit(&scheduler, &[1], 2);
+    control.wait_for_prefill(1);
+    let mut second = submit(&scheduler, &[2], 1);
+    let held_from = Instant::now();
+    std::thread::sleep(Duration::from_millis(10));
+    let held_ms = held_from.elapsed().as_secs_f64() * 1e3;
+    control.release_prefill();
+    let first = wait(&mut first);
+    let second = wait(&mut second);
+    let after = names.map(histogram);
+    let delta = |index: usize| (after[index].0 - before[index].0, after[index].1 - before[index].1);
+    let close = |value: f64, expected: f64| (value - expected).abs() < 1e-6;
+    let expected_queue = (first.queue_ms + second.queue_ms) / 1e3;
+    let expected_first = (first.ttft_ms + second.ttft_ms) / 1e3;
+    assert!(
+        delta(0).0 == 2 && delta(1).0 == 2,
+        "each request is observed once in each latency histogram"
+    );
+    assert!(
+        close(delta(0).1, expected_queue) && close(delta(1).1, expected_first),
+        "histogram sums match the per-request queue and first-token times"
+    );
+    assert!(
+        second.queue_ms >= held_ms,
+        "the request that waited for the only session queued at least as long as the prefill \
+         was held"
+    );
+    assert!(
+        delta(2).0 == 2 && delta(2).1 >= expected_first - 1e-6,
+        "end-to-end latency includes time to first token for both requests"
+    );
+    let expected_interval = first.mean_inter_token_ms / 1e3;
+    assert!(
+        delta(3).0 == 1
+            && delta(4).0 == 1
+            && close(delta(3).1, expected_interval)
+            && close(delta(4).1, expected_interval),
+        "only the two-token request contributes an interval and TPOT"
+    );
+    assert!(
+        delta(5).0 == 2
+            && delta(6).0 == 2
+            && close(delta(5).1, (first.prefill_ms + second.prefill_ms) / 1e3)
+            && close(delta(6).1, (first.decode_ms + second.decode_ms) / 1e3),
+        "prefill and decode histograms record measured phase times"
+    );
+}
+
+/// Gufo's `TestRequestDistributionMetrics`.
+#[test]
+fn request_distribution_metrics() {
+    let _serial = serial();
+    let histograms = [
+        "gufo_request_prompt_tokens",
+        "gufo_request_generation_tokens",
+        "gufo_request_params_n",
+        "gufo_request_params_max_tokens",
+    ];
+    let counters = [
+        "gufo_prompt_tokens_total",
+        "gufo_prefix_cache_queries_total",
+        "gufo_prefix_cache_hits_total",
+        "gufo_request_success_total{finished_reason=\"length\"}",
+        "gufo_request_success_total{finished_reason=\"stop\"}",
+    ];
+    let histograms_before = histograms.map(histogram);
+    let counters_before = counters.map(unsigned);
+    let control =
+        FakeControl::new(Config { snapshots: true, stop_after: Some(3), ..Config::default() });
+    let scheduler = scheduler(&control, 1);
+    let cold = wait(&mut submit(&scheduler, &[7, 70], 2));
+    let warm = wait(&mut submit(&scheduler, &[7, 70, 700, 701, 71], 999));
+    let mut uncached = scheduler
+        .submit(
+            vec![8],
+            0,
+            &gufo_core::sampling::SamplingConfig::default(),
+            None,
+            false,
+            gufo_serve::scheduler::RequestMetadata {
+                cache_prompt: false,
+                ..gufo_serve::scheduler::RequestMetadata::default()
+            },
+        )
+        .expect("submit");
+    let uncached = wait(&mut uncached);
+    assert!(
+        cold.cached_prompt_tokens == 0
+            && warm.cached_prompt_tokens == 4
+            && uncached.cached_prompt_tokens == 0,
+        "the requests exercise a miss, a hit and disabled prefix reuse"
+    );
+    let histograms_after = histograms.map(histogram);
+    let h = |index: usize| {
+        (
+            histograms_after[index].0 - histograms_before[index].0,
+            histograms_after[index].1 - histograms_before[index].1,
+        )
+    };
+    let c = |index: usize| unsigned(counters[index]) - counters_before[index];
+    let generated =
+        (cold.completion_tokens + warm.completion_tokens + uncached.completion_tokens) as f64;
+    assert!(
+        h(0) == (3, 8.0) && h(1) == (3, generated),
+        "completed request lengths include cached prompt and actual output"
+    );
+    assert!(
+        h(2) == (3, 3.0) && h(3) == (2, 1001.0),
+        "max tokens preserves positive limits before engine caps"
+    );
+    assert!(
+        c(0) == 8 && c(1) == 7 && c(2) == 4,
+        "prefix metrics count cache-enabled admissions and actual reuse"
+    );
+    assert!(c(3) == 1 && c(4) == 2, "each successful request contributes its engine finish reason");
+    assert_eq!(
+        unsigned("gufo_request_preemptions_total"),
+        0,
+        "ordinary scheduling exposes an initial zero preemption counter"
+    );
+}

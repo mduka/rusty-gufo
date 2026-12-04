@@ -92,6 +92,11 @@ included (`src/models/qwen35/tests/vision.rs` with `GUFO_VISION_DUMP` naming a
 dump of `src/models/qwen/tests/reference/cpp_vision_dump.cpp`), and the fused
 kernel has the ISA of the C++ v0.35.0 build.
 
+The FP16 prefill GEMM (`src/models/qwen/hip/kernels/prefill_fp16.hip`) keeps
+each A fragment in a struct of its own, as Gufo 0.39.0 does (#1410), so that
+clang 24 does not extract the fragments from one wide vector; each WMMA takes
+the operands it took before. Not rerun on the device since.
+
 Snapshots keep only the images their context consumed, so a request that
 appends an image restores the earlier checkpoint
 (`src/models/qwen/src/vision/prompt.rs`). A prefill cancellation check that

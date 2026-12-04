@@ -61,15 +61,17 @@ live transcription and prints the text as it arrives.
 - `language` takes a code (`de`), a locale (`de-DE`), an English name
   (`German`) or nothing for automatic detection; other values are rejected.
   `verbose_json` reports the detected language.
-- Uploads are WAV (integer PCM, float, A-law, µ-law, IMA or Microsoft
-  ADPCM), FLAC, MP3 (MPEG audio layers I to III) or Ogg Vorbis, at any sample
-  rate and with up to eight channels; the server decodes them with Gufo
-  0.34.0's audio decoder, mixes them to mono and resamples them to 16 kHz
-  with Gufo's resampler, as the extension does. Ogg Opus is refused. They
-  are transcribed at the widest lookahead (1.12 s), the most accurate, in
-  passes of up to 16 chunks (18 s of audio). A request may hold up to four
-  hours of audio, but the server accepts request bodies up to 8 MiB by
-  default, about 4.4 minutes of 16 kHz mono 16-bit WAV; raise
+- The server decodes uploads as for every ASR model, as Gufo 0.39.0 does:
+  WAV, FLAC, MP3, Ogg Vorbis or WebM Vorbis with up to eight channels,
+  192 kHz and 30 minutes, mixed to mono and resampled to 16 kHz with the
+  windowed-sinc resampler Qwen3-ASR uses. `gufo transcribe` decodes the file
+  as the extension does: WAV (integer PCM, float, A-law, µ-law, IMA or
+  Microsoft ADPCM), FLAC, MP3 (MPEG audio layers I to III) or Ogg Vorbis at
+  any sample rate with up to eight channels and four hours, through Gufo
+  0.34.0's audio decoder and resampler. Opus is refused. Recordings are
+  transcribed at the widest lookahead (1.12 s), the most accurate, in passes
+  of up to 16 chunks (18 s of audio). The server accepts request bodies up
+  to 8 MiB by default, about 4.4 minutes of 16 kHz mono 16-bit WAV; raise
   `--max-request-bytes` for longer recordings.
 - `stream=true` sends the text pass by pass, in passes of about 4.5 s of
   audio.

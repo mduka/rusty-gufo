@@ -21,14 +21,17 @@ use crate::borrowed::{Pool, SPARE_BLOCKS};
 use crate::checkpoint::{CheckpointStorage, MAX_PASS_CHECKPOINTS, PrefillCheckpoint};
 use crate::config::Config;
 use crate::device::{Block, DeviceModel, Layer};
-use crate::forward::{AttentionControl, Checkpoint, Pass, Widths, at, at_mut, inject_weights};
+use crate::forward::{
+    AttentionControl, Checkpoint, DecodePrefetch, GdnPending, Pass, PrefetchWeights, Widths, at,
+    at_mut, inject_weights,
+};
 use crate::mtp::{HiddenSource, MtpOutput};
 use crate::ngram::{NgramCounters, NgramGatherOwner, NgramHistory, NgramTable, hash_ngram_rows};
 use crate::rope_scaling::{RopeScaling, YarnRope, make_yarn_rope};
 use crate::routes::{Ctx, Error, Route, launch_error};
 use crate::state::{
-    Host, Q8tKey, ROLLBACK_ROWS, RowMemory, RowScratch, Scratch, Session, Stage, VEC_BATCH,
-    gdn_rollback_row_floats,
+    GDN_TABLE_STRIDE, Host, Q8tKey, ROLLBACK_ROWS, RowMemory, RowScratch, Scratch, Session, Stage,
+    VEC_BATCH, gdn_ring_floats, gdn_rollback_row_floats,
 };
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
@@ -41,6 +44,27 @@ const ARENA_ROW_BYTES_BOUND: usize = 1 << 20;
 /// Memory a wide pass needs beyond its row set (`kWidePassSpare`): its own
 /// K/V, indexer and checkpoint pages.
 const WIDE_PASS_SPARE: usize = 1 << 30;
+
+// Decode weight prefetch (`Pass::prefetch`), ROCm 10.1, Flash-Next UD-Q4
+// (Gufo #1433): 12 MiB of each attention output projection (16.5 MiB) during
+// the recurrence or attention, with the FFN mixer's down projection
+// (3.5 MiB), and the next attention mixer's down projection after the MoE
+// (tg128 30.5 -> 31.2 tok/s). 24 or 60 blocks, the input projections, and
+// the mixers' up projections with the router measured no better; 16 blocks
+// since Gufo #1453 (12 lost 3.3% at depth 0).
+pub(crate) const PREFETCH_OUTPUT_BYTES: usize = 12 << 20;
+pub(crate) const PREFETCH_MIXER_BYTES: usize = 4 << 20;
+pub(crate) const PREFETCH_BLOCKS: u32 = 16;
+/// Head of the next projection that a fused decode mixer's idle blocks load
+/// into the cache once its down tiles are done (Gufo #1459,
+/// `kMixNextBytes`): 512 KiB and 2 MiB measured the same, 3 MiB slower.
+pub(crate) const MIX_NEXT_BYTES: usize = 1 << 20;
+/// Draft head rows whose sketch logit lies within this margin of the largest
+/// get their exact logit (Gufo #1459, `kDraftSketchMargin`). Over 3,500 real
+/// greedy drafts the exact argmax lay at most 5.9 below the largest sketch
+/// logit; a row outside the margin only changes a draft, never verified
+/// text.
+pub(crate) const DRAFT_SKETCH_MARGIN: f32 = 10.0;
 
 /// The wide passes' row set in the scratch arena and when its pages may be
 /// mapped (`AcquireWidePasses`, `ReleaseWidePasses`, `pass_rows`). The
@@ -149,9 +173,14 @@ pub enum ForwardMode {
 }
 
 /// The bit of a graph key that says whether the session has an mRoPE
-/// table (decode and MTP graphs share the cache; bits 0 to 35 and 40 to 44
-/// carry their other launch-shaping inputs).
+/// table (decode and MTP graphs share the cache; bits 0 to 35, 37, 40 to 46
+/// and 48 to 50 carry their other launch-shaping inputs).
 pub(crate) const ROPE_KEY_BIT: u32 = 36;
+/// Graph key bit of a chained forward pass (Gufo's bit 36), and the first of
+/// the three bits that hold its rollback row count, which its launches
+/// pass.
+const CHAIN_KEY_BIT: u32 = 37;
+const CHAIN_ROWS_KEY_SHIFT: u32 = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMode {
@@ -192,6 +221,10 @@ pub(crate) struct Core {
     /// Runs the Z rows of the fused SSM projection and the shared expert of
     /// wide batches beside the main stream.
     pub side: Side,
+    /// The read-only stream of the decode weight prefetch (`prefetch_stream_`,
+    /// `prefetch_fork_`, `prefetch_done_`). A body that prefetches takes it
+    /// while it runs and forks it ([`Core::with_prefetch`]).
+    pub prefetch_side: Option<Side>,
     pub ngram: Option<Arc<NgramTable>>,
     pub options: Options,
     pub blaslt: BlasLt,
@@ -218,6 +251,8 @@ pub(crate) struct Core {
     /// The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for
     /// the W8A8 down projection) fits the model's geometry.
     pub wide_mixer: bool,
+    /// Decode passes chain their recurrent state ([`crate::state::chains_gdn`]).
+    pub chains_gdn: bool,
     /// Decode passes (1 to 8 rows) run the shared expert on the side
     /// stream. Their graphs then fork and join once per MoE layer, and what
     /// those cross-stream dependencies cost depends on the runtime: the
@@ -225,6 +260,11 @@ pub(crate) struct Core {
     /// (`calibrate_decode_overlap`). Wide and prefill passes always overlap
     /// (`decode_overlap_`).
     pub decode_overlap: bool,
+    /// Decode passes read weights ahead into the last-level cache on
+    /// `prefetch_side` (`decode_prefetch_`). Set with `decode_overlap` when
+    /// the executor is created: both depend on cheap cross-stream
+    /// dependencies inside decode graphs.
+    pub decode_prefetch: bool,
     pub ple_pending: bool,
     /// The n-gram rows of the next prefill chunk.
     pub prefetch: PlePrefetch,
@@ -357,6 +397,10 @@ pub(crate) struct Body {
     embeddings_ready: bool,
     /// The prefill checkpoints the body captures.
     checkpoints: PassRows,
+    /// The pass chains its recurrent state (Gufo #1459): its fused Gated
+    /// DeltaNet launches read the session's chain words, ring and rollback
+    /// table.
+    chain: bool,
 }
 
 /// The in-pass checkpoints of a body, in their storage slots: the rows
@@ -424,6 +468,8 @@ struct ForwardPlan {
     key: u64,
     /// Complete selection blocks after the forward.
     complete: u32,
+    /// A chained pass's words ([`k::GdnChain::begin`]).
+    chain: Option<[u32; 4]>,
 }
 
 /// Rows of the shared scratch every decode route stays below: single and
@@ -680,6 +726,7 @@ impl Executor {
             options.max_speculative,
             Arc::clone(&pool),
         )?;
+        let chains_gdn = crate::state::chains_gdn(&model.config);
         let mut executor = Self {
             id,
             stream,
@@ -691,6 +738,11 @@ impl Executor {
                     start: Event::new().map_err(|e| format!("side stream fork event: {e}"))?,
                     done: Event::new().map_err(|e| format!("side stream join event: {e}"))?,
                 },
+                prefetch_side: Some(Side {
+                    stream: Stream::new().map_err(|e| format!("prefetch stream: {e}"))?,
+                    start: Event::new().map_err(|e| format!("prefetch fork event: {e}"))?,
+                    done: Event::new().map_err(|e| format!("prefetch join event: {e}"))?,
+                }),
                 model,
                 ngram,
                 options,
@@ -706,7 +758,9 @@ impl Executor {
                 dynamic_yarn,
                 yarn_max,
                 wide_mixer,
+                chains_gdn,
                 decode_overlap: false,
+                decode_prefetch: false,
                 ple_pending: false,
                 prefetch: PlePrefetch::default(),
                 ple_cold: false,
@@ -722,6 +776,10 @@ impl Executor {
             },
         };
         executor.calibrate_decode_overlap()?;
+        // The weight prefetch adds cross-stream dependencies of the same kind
+        // as the shared-expert overlap; where those cost more than the
+        // overlap saves (Gufo issue #1107), the prefetch would too.
+        executor.core.decode_prefetch = executor.core.decode_overlap;
         Ok(executor)
     }
 
@@ -877,6 +935,18 @@ impl Executor {
     /// identical.
     pub fn set_decode_overlap(&mut self, overlap: bool) {
         self.core.decode_overlap = overlap;
+    }
+
+    /// Whether decode passes read weights ahead into the last-level cache,
+    /// as the load-time calibration chose with the overlap.
+    pub fn decode_prefetch(&self) -> bool {
+        self.core.decode_prefetch
+    }
+
+    /// Turns the decode weight prefetch on or off, so checks cover both;
+    /// the outputs are identical.
+    pub fn set_decode_prefetch(&mut self, prefetch: bool) {
+        self.core.decode_prefetch = prefetch;
     }
 
     /// Device bytes of the weights.
@@ -1432,7 +1502,7 @@ impl Executor {
         self.core.route.prefill = plan.prefill;
         let result = self
             .core
-            .upload_inputs(&self.stream, session, tokens, plan.body.start_pos)
+            .upload_inputs(&self.stream, session, tokens, plan.body.start_pos, plan.chain)
             .and_then(|()| {
                 // PLE first reads the disk rows at its layer: the layers before
                 // it are queued (or replayed) before the wait.
@@ -1583,6 +1653,18 @@ impl Executor {
                 });
             }
         }
+        // A decode pass leaves its recurrent state as update rows for the
+        // next one and stores it only when the chain is full (Gufo #1459);
+        // every other pass reads the state as it is, so it applies the chain
+        // first (`MaterializeGdn`).
+        let chain = !prefill && checkpoints.is_empty() && n <= VEC_BATCH && self.core.chains_gdn;
+        let chain = if chain {
+            session.ensure_gdn_ring(&self.stream, &c)?;
+            Some(session.chain.begin(n))
+        } else {
+            session.materialize_gdn(&self.stream, &c)?;
+            None
+        };
         // Sparse selection only matters once a query sees more than the
         // token budget; every layer shares one ratio.
         let sparse = start_pos + n > c.indexer_top_k;
@@ -1596,12 +1678,16 @@ impl Executor {
         let download = logits_len.is_some();
         // A session's first image creates its mRoPE table, which the
         // attention launches then read: graphs from before it do not apply.
+        // A chained pass's launches take the session's rollback rows.
+        let chain_rows = if chain.is_some() { session.rollback.len() as u64 } else { 0 };
         let key = u64::from(n)
             | (u64::from(n_logits) << 16)
             | (u64::from(speculative) << 32)
             | (u64::from(sparse) << 33)
             | (u64::from(download) << 34)
-            | (u64::from(session.vision.rope().is_some()) << ROPE_KEY_BIT);
+            | (u64::from(session.vision.rope().is_some()) << ROPE_KEY_BIT)
+            | (u64::from(chain.is_some()) << CHAIN_KEY_BIT)
+            | (chain_rows << CHAIN_ROWS_KEY_SHIFT);
         Ok(ForwardPlan {
             body: Body {
                 n,
@@ -1614,11 +1700,13 @@ impl Executor {
                 end_layer: c.num_layers,
                 embeddings_ready: false,
                 checkpoints: PassRows::new(checkpoints),
+                chain: chain.is_some(),
             },
             prefill,
             graph,
             key,
             complete,
+            chain,
         })
     }
 
@@ -1634,6 +1722,12 @@ impl Executor {
     ) -> Result<(), String> {
         let c = self.config().clone();
         let (n, n_logits) = (plan.body.n, plan.body.n_logits);
+        // The pass ran: a chained one's rows follow the chain (a flush
+        // stored it first).
+        match plan.chain {
+            Some(words) => session.chain.end(words, n, plan.body.speculative),
+            None => session.chain.stored(),
+        }
         for checkpoint in checkpoints {
             let storage = self
                 .core
@@ -1729,7 +1823,7 @@ impl Executor {
         self.core.route.prefill = true;
         let started = self
             .core
-            .upload_inputs(&self.stream, session, tokens, pass.plan.body.start_pos)
+            .upload_inputs(&self.stream, session, tokens, pass.plan.body.start_pos, pass.plan.chain)
             .and_then(|()| self.core.body_start(&self.stream, session, pass.plan.body));
         self.core.route.prefill = false;
         if let Err(e) = started {
@@ -1805,6 +1899,7 @@ impl Executor {
                 pass.next_layer..end,
                 &mut pass.normed,
                 &mut storage,
+                None,
             )
             .and_then(|()| {
                 if end == num_layers {
@@ -2001,6 +2096,10 @@ impl Executor {
         if n == 0 || keep == 0 || keep > n {
             return Err("rollback outside the pending speculative batch".into());
         }
+        // A chained verification drops its rejected rows from the chain and
+        // leaves the kept history to the next pass (Gufo #1459); one that
+        // stored its state restores it from the rollback rows below.
+        let chained = session.chain.rollback(n, keep)?;
         session.spec_tokens = 0;
         let vocab = c.vocab_size as usize;
         if keep < n {
@@ -2019,43 +2118,61 @@ impl Executor {
                 first_block,
             )?;
             let slot = (keep - 1) as usize;
-            let conv_len = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
-            let state_len = c.ssm_num_v_heads as usize * (c.ssm_head_dim as usize).pow(2);
-            let rest_len = gdn_rollback_row_floats(1, &c);
-            for (il, layer) in session.linear.iter_mut().enumerate() {
-                let Some(layer) = layer else { continue };
-                let (first, rest) =
-                    session.rollback.split_first().ok_or("missing rollback rows")?;
-                let (_, state_first) = first.layers[il].ok_or("rollback row of a linear layer")?;
-                let rest: Vec<_> = rest[..slot]
-                    .iter()
-                    .map(|row| {
-                        let (_, state_at) = row.layers[il].expect("rollback row of a linear layer");
-                        row.buffer.slice(state_at..state_at + rest_len)
-                    })
-                    .collect();
-                crate::routes::launched(
-                    k::restore_gdn_state(
-                        &self.stream,
-                        layer.state.as_mut_slice(),
-                        first.buffer.slice(state_first..state_first + state_len),
-                        &rest,
-                        rest.len() as u32,
-                        keep,
-                        c.ssm_num_k_heads,
-                        c.ssm_num_v_heads,
-                    ),
-                    "state rollback failed",
+            if !chained {
+                let conv_len = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
+                let state_len = c.ssm_num_v_heads as usize * (c.ssm_head_dim as usize).pow(2);
+                let rest_len = gdn_rollback_row_floats(1, &c);
+                // One launch restores every layer's state and history when it
+                // can (Gufo #1433), with each layer's arithmetic.
+                let batched = restore_linear_layers(
+                    &self.stream,
+                    session,
+                    keep,
+                    &c,
+                    (conv_len, state_len, rest_len),
                 )
                 .map_err(|e| e.to_string())?;
-                let row = &session.rollback[slot];
-                let (conv_at, _) = row.layers[il].ok_or("rollback row of a linear layer")?;
-                self.stream
-                    .copy(
-                        row.buffer.slice(conv_at..conv_at + conv_len),
-                        layer.conv_state.as_mut_slice(),
-                    )
-                    .map_err(|e| format!("conv rollback: {e}"))?;
+                // Otherwise layer by layer.
+                if !batched {
+                    for (il, layer) in session.linear.iter_mut().enumerate() {
+                        let Some(layer) = layer else { continue };
+                        let (first, rest) =
+                            session.rollback.split_first().ok_or("missing rollback rows")?;
+                        let (_, state_first) =
+                            first.layers[il].ok_or("rollback row of a linear layer")?;
+                        let rest: Vec<_> = rest[..slot]
+                            .iter()
+                            .map(|row| {
+                                let (_, state_at) =
+                                    row.layers[il].expect("rollback row of a linear layer");
+                                row.buffer.slice(state_at..state_at + rest_len)
+                            })
+                            .collect();
+                        crate::routes::launched(
+                            k::restore_gdn_state(
+                                &self.stream,
+                                layer.state.as_mut_slice(),
+                                first.buffer.slice(state_first..state_first + state_len),
+                                &rest,
+                                rest.len() as u32,
+                                keep,
+                                c.ssm_num_k_heads,
+                                c.ssm_num_v_heads,
+                            ),
+                            "state rollback failed",
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let row = &session.rollback[slot];
+                        let (conv_at, _) =
+                            row.layers[il].ok_or("rollback row of a linear layer")?;
+                        self.stream
+                            .copy(
+                                row.buffer.slice(conv_at..conv_at + conv_len),
+                                layer.conv_state.as_mut_slice(),
+                            )
+                            .map_err(|e| format!("conv rollback: {e}"))?;
+                    }
+                }
             }
             if let Some(history) = &mut session.ple_history {
                 let row = &session.rollback[slot];
@@ -2089,11 +2206,87 @@ impl Executor {
         }
     }
 
+    /// Applies the session's chained recurrent state on the executor's
+    /// stream ([`Session::materialize_gdn`], `MaterializeGdn`).
+    pub(crate) fn materialize_gdn(&self, session: &mut Session) -> Result<(), String> {
+        if session.owner != self.id {
+            return Err("session belongs to another executor".into());
+        }
+        session.materialize_gdn(&self.stream, self.config())
+    }
+
     /// Allocates rollback rows for batches of up to `depth + 1` tokens.
     pub fn ensure_rollback(&self, session: &mut Session, depth: u32) -> Result<(), String> {
         let limit = self.core.options.max_speculative.min(ROLLBACK_ROWS + 1);
         session.ensure_rollback(&self.stream, self.config(), depth, limit)
     }
+}
+
+/// Restores every linear layer of `session` to its state and convolution
+/// history after the first `keep` rows of the last speculative batch in one
+/// launch (`RestoreGdnLayers`). False, with nothing queued, when that launch
+/// does not take them (too many layers, misaligned rows); the caller then
+/// restores the layers one by one. `lens`: the history, full state and
+/// update row floats of a layer.
+fn restore_linear_layers(
+    stream: &Stream,
+    session: &mut Session,
+    keep: u32,
+    c: &Config,
+    (conv_len, state_len, rest_len): (usize, usize, usize),
+) -> Result<bool, Error> {
+    let Ok(conv_elems) = u32::try_from(conv_len) else {
+        return Ok(false);
+    };
+    let Session { linear, rollback, .. } = session;
+    let slot = (keep - 1) as usize;
+    let (mut states, mut convs, mut sources) = (Vec::new(), Vec::new(), Vec::new());
+    let mut rows: [Vec<Option<gufo_hip::DeviceSlice<'_, f32>>>; ROLLBACK_ROWS as usize] =
+        Default::default();
+    for (il, layer) in linear.iter_mut().enumerate() {
+        let Some(layer) = layer else { continue };
+        for (r, list) in rows.iter_mut().enumerate() {
+            let row = rollback.get(r).filter(|_| r < keep as usize);
+            list.push(match row {
+                Some(row) => {
+                    let (_, state_at) = row.layers[il].ok_or("rollback row of a linear layer")?;
+                    let len = if r == 0 { state_len } else { rest_len };
+                    Some(row.buffer.slice(state_at..state_at + len))
+                }
+                None => None,
+            });
+        }
+        let row = rollback.get(slot).ok_or("missing rollback rows")?;
+        let (conv_at, _) = row.layers[il].ok_or("rollback row of a linear layer")?;
+        sources.push(row.buffer.slice(conv_at..conv_at + conv_len));
+        states.push(layer.state.as_mut_slice());
+        convs.push(layer.conv_state.as_mut_slice());
+    }
+    let Some(first) = rows[0].iter().copied().collect::<Option<Vec<_>>>() else {
+        return Err("missing rollback rows".into());
+    };
+    let [_, r1, r2, r3, r4, r5, r6] = &rows;
+    let layers = states.len() as u32;
+    let launched = k::restore_gdn_layers(
+        stream,
+        &mut states,
+        &mut convs,
+        &sources,
+        &first,
+        r1,
+        r2,
+        r3,
+        r4,
+        r5,
+        r6,
+        layers,
+        keep,
+        c.ssm_num_k_heads,
+        c.ssm_num_v_heads,
+        conv_elems,
+    )
+    .map_err(launch_error("state rollback"))?;
+    Ok(launched == gufo_hip::Launch::Launched)
 }
 
 /// The state a pass leaves for the next launches: producer readiness and
@@ -2194,13 +2387,15 @@ impl Core {
         Ok(())
     }
 
-    /// Uploads the tokens and the device control values of a forward.
+    /// Uploads the tokens and the device control values of a forward, with
+    /// a chained pass's chain words.
     fn upload_inputs(
         &mut self,
         stream: &Stream,
         session: &mut Session,
         tokens: &[i32],
         start_pos: u32,
+        chain: Option<[u32; 4]>,
     ) -> Result<(), Error> {
         let n = tokens.len();
         let host = self.host.tokens.host_mut()?;
@@ -2210,6 +2405,9 @@ impl Core {
         stream.upload_indices_async(&mut self.host.tokens, n, &mut self.s.tokens)?;
         session.control.set_position(stream, n as u32, start_pos)?;
         session.control.set_blocks(stream, session.blocks)?;
+        if let Some(words) = chain {
+            session.control.set_gdn_chain(stream, words)?;
+        }
         Ok(())
     }
 
@@ -2239,6 +2437,7 @@ impl Core {
         self.stage.half_src = None;
         self.route.xn_half = false;
         self.route.moe_pending = false;
+        self.route.moe_vec_pending = false;
     }
 
     /// Puts the wide row set into the scratch (`UseScratch(wide_s_)`); its
@@ -2277,6 +2476,7 @@ impl Core {
                 scratch_rows: self.widths.scratch_rows as u32,
                 yarn: self.yarn,
                 decode_overlap: self.decode_overlap,
+                decode_prefetch: self.decode_prefetch,
             },
             s: &mut self.s,
             host: &mut self.host,
@@ -2289,6 +2489,8 @@ impl Core {
             mask_words: self.mask_words,
             wide_mixer: self.wide_mixer,
             checkpoints: Vec::new(),
+            weights_ahead: None,
+            mix_next: None,
         }
     }
 
@@ -2335,13 +2537,40 @@ impl Core {
         b: Body,
         storage: &mut [CheckpointStorage],
     ) -> Result<(), Error> {
-        self.body_start(stream, session, b)?;
-        let mut normed = false;
-        self.body_layers(stream, session, b, b.first_layer..b.end_layer, &mut normed, storage)?;
-        if b.end_layer < self.model.config.num_layers {
-            return Ok(());
-        }
-        self.body_finish(stream, session, b, storage)
+        self.with_prefetch(stream, |core, ahead| {
+            core.body_start(stream, session, b)?;
+            let mut normed = false;
+            core.body_layers(
+                stream,
+                session,
+                b,
+                b.first_layer..b.end_layer,
+                &mut normed,
+                storage,
+                ahead,
+            )?;
+            if b.end_layer < core.model.config.num_layers {
+                return Ok(());
+            }
+            core.body_finish(stream, session, b, storage)
+        })
+    }
+
+    /// Runs `body` with the decode weight prefetch of `stream`
+    /// ([`DecodePrefetch`]): every body ends with its prefetches joined, as
+    /// `Run` joins them. The prefetch stream leaves the core meanwhile; a
+    /// body nested in another reads nothing ahead.
+    pub(crate) fn with_prefetch<T>(
+        &mut self,
+        stream: &Stream,
+        body: impl FnOnce(&mut Self, Option<&dyn PrefetchWeights>) -> T,
+    ) -> T {
+        let side = self.prefetch_side.take();
+        let ahead = side.as_ref().map(|side| DecodePrefetch::new(stream, side));
+        let result = body(self, ahead.as_ref().map(|ahead| ahead as &dyn PrefetchWeights));
+        drop(ahead);
+        self.prefetch_side = side;
+        result
     }
 
     /// The start of a body: the route restarts, and the first layer's body
@@ -2388,7 +2617,9 @@ impl Core {
     }
 
     /// Layers `layers` of a body. `normed`: the last combine normed the
-    /// residual for the next layer's mixer.
+    /// residual for the next layer's mixer. `ahead` takes the decode weight
+    /// prefetches.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn body_layers(
         &mut self,
         stream: &Stream,
@@ -2397,6 +2628,7 @@ impl Core {
         layers: std::ops::Range<u32>,
         normed: &mut bool,
         storage: &mut [CheckpointStorage],
+        ahead: Option<&dyn PrefetchWeights>,
     ) -> Result<(), Error> {
         let c = self.model.config.clone();
         let model = Arc::clone(&self.model);
@@ -2414,8 +2646,19 @@ impl Core {
                 return Err("generation cancelled".into());
             }
             let layer: &Layer = &model.layers[il as usize];
-            let Session { linear, attention, ple_history, rollback, control, vision, .. } = session;
+            let Session {
+                linear,
+                attention,
+                ple_history,
+                rollback,
+                control,
+                vision,
+                gdn_ring,
+                gdn_tables,
+                ..
+            } = session;
             let mut pass = self.pass(stream, 0);
+            pass.weights_ahead = ahead;
             pass.checkpoints = storage
                 .iter_mut()
                 .zip(b.checkpoints.tokens())
@@ -2440,11 +2683,53 @@ impl Core {
                 }
                 Block::Attention(_) => false,
             };
-            pass.hc_mix(&layer.hc_attn, 0, *normed, true, n, half_only, false)?;
+            // Idle blocks of a fused decode mixer load the head of the
+            // projection after it (Gufo #1459, `mix_next_`).
+            pass.mix_next = match &layer.block {
+                Block::Linear(l) => l.ssm_in.as_ref(),
+                Block::Attention(a) => a.qkv.as_ref(),
+            };
+            let mixed = pass.hc_mix(&layer.hc_attn, 0, *normed, true, n, half_only, false);
+            pass.mix_next = None;
+            mixed?;
             match &layer.block {
                 Block::Linear(l) => {
+                    // A chained pass's launch reads the chain words, this
+                    // layer's ring and its rollback table.
+                    let pending = if b.chain {
+                        let ordinal = linear[..il as usize].iter().flatten().count();
+                        let ring_len = gdn_ring_floats(&c);
+                        let ring = gdn_ring
+                            .as_mut()
+                            .ok_or("chained pass without its ring")?
+                            .slice_mut(ordinal * ring_len..(ordinal + 1) * ring_len);
+                        let at = ordinal * GDN_TABLE_STRIDE;
+                        let table = gdn_tables
+                            .as_mut()
+                            .ok_or("chained pass without its rollback tables")?
+                            .slice_mut(at..at + k::GDN_PENDING_TABLE_BYTES);
+                        Some(GdnPending {
+                            keep: control.gdn_keep(),
+                            chain: control.gdn_chain(),
+                            ring,
+                            table,
+                        })
+                    } else {
+                        None
+                    };
                     let state = linear[il as usize].as_mut().ok_or("linear layer without state")?;
-                    pass.linear(l, state, rollback, il as usize, n, b.speculative, false, true)?;
+                    pass.linear(
+                        l,
+                        state,
+                        rollback,
+                        il as usize,
+                        n,
+                        b.speculative,
+                        false,
+                        true,
+                        Some(&layer.hc_ffn.down),
+                        pending,
+                    )?;
                 }
                 Block::Attention(a) => {
                     let cache =
@@ -2465,7 +2750,16 @@ impl Core {
                         && n > VEC_BATCH
                         && b.n_logits == 1
                         && b.checkpoints.is_empty();
-                    pass.attention(a, cache, &attention_control, n, last_only, false, true)?;
+                    pass.attention(
+                        a,
+                        cache,
+                        &attention_control,
+                        n,
+                        last_only,
+                        false,
+                        true,
+                        Some(&layer.hc_ffn.down),
+                    )?;
                 }
             }
             // Without the draft block, only requested head rows and each
@@ -2514,7 +2808,8 @@ impl Core {
                     inject_weights(&layer.hc_ffn),
                     true,
                 )?;
-                pass.hc_mix(
+                pass.mix_next = Some(&layer.moe.router);
+                let mixed = pass.hc_mix(
                     &layer.hc_ffn,
                     first as usize * hc_dim,
                     true,
@@ -2522,8 +2817,26 @@ impl Core {
                     rows,
                     false,
                     no_f32,
-                )?;
-                pass.moe(&layer.moe, rows, false)?;
+                );
+                pass.mix_next = None;
+                mixed?;
+                // A decode pass's MoE epilogue runs in the next layer's fused
+                // mixer when the combine below joins it (Gufo #1459).
+                pass.ctx.route.moe_defer_ok = !pass.ctx.route.prefill
+                    && next_mixer.is_some()
+                    && il + 1 < b.end_layer
+                    && pass.fused_mixer(&model.layers[il as usize + 1].hc_attn, rows);
+                let moe = pass.moe(&layer.moe, rows, false);
+                pass.ctx.route.moe_defer_ok = false;
+                if moe.is_err() {
+                    pass.ctx.route.moe_vec_pending = false;
+                }
+                moe?;
+                // The next layer's attention mixer follows the MoE epilogue.
+                if il + 1 < b.end_layer {
+                    let next = &model.layers[il as usize + 1].hc_attn.down;
+                    pass.prefetch(rows, Some((next, PREFETCH_MIXER_BYTES)), None)?;
+                }
                 // The next layer's mixer follows in this pass (without a PLE
                 // step: next_norm is None before a PLE layer).
                 pass.combine(next_norm, next_mixer, rows, next_inject, il + 1 < b.end_layer)?;

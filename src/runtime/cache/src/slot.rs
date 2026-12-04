@@ -36,6 +36,48 @@ fn wait<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T>
     condvar.wait(guard).unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Process-wide notification of borrowed-row preservation transitions: rows
+/// materialized or retired, a failed idle copy, a slot generation change.
+/// The persistence queue's writer sleeps on it while every job it could run
+/// waits for preservation, where Gufo #1549 polls (1 ms, backing off to
+/// 16 ms); a timed poll costs GPU clock on gfx1151. The mutex is a leaf:
+/// nothing is locked while holding it.
+struct PreservationSignal {
+    epoch: Mutex<u64>,
+    changed: Condvar,
+}
+
+static PRESERVATION: PreservationSignal =
+    PreservationSignal { epoch: Mutex::new(0), changed: Condvar::new() };
+
+/// The count of preservation transitions so far. Read it before checking
+/// rows, then wait with [`wait_for_preservation`].
+pub(crate) fn preservation_epoch() -> u64 {
+    *lock(&PRESERVATION.epoch)
+}
+
+/// Announces a preservation transition, after its state is published.
+fn preservation_changed() {
+    *lock(&PRESERVATION.epoch) += 1;
+    PRESERVATION.changed.notify_all();
+}
+
+/// Wakes [`wait_for_preservation`] callers to recheck their condition,
+/// which the caller changed before.
+pub(crate) fn wake_preservation_waiters() {
+    drop(lock(&PRESERVATION.epoch));
+    PRESERVATION.changed.notify_all();
+}
+
+/// Sleeps until a preservation transition after epoch `seen`, or until
+/// `waiting` (which may only read atomics) turns false.
+pub(crate) fn wait_for_preservation(seen: u64, waiting: impl Fn() -> bool) {
+    let mut epoch = lock(&PRESERVATION.epoch);
+    while *epoch == seen && waiting() {
+        epoch = wait(&PRESERVATION.changed, epoch);
+    }
+}
+
 fn nanoseconds(start: Instant) -> u64 {
     start.elapsed().as_nanos() as u64
 }
@@ -409,6 +451,7 @@ impl<A: Adapter + ?Sized> GuardState<A> {
         inner.idle_copy_failed = false;
         inner.closing = false;
         r.changed.notify_all();
+        preservation_changed();
         Ok(())
     }
 
@@ -513,6 +556,7 @@ impl<A: Adapter + ?Sized> GuardState<A> {
             r.completion.fetch_or(RETIRED, Ordering::Release);
             inner.closing = false;
             r.changed.notify_all();
+            preservation_changed();
         }
         if !r.materialized() && !r.retired() {
             inner.closing = true;
@@ -536,6 +580,7 @@ impl<A: Adapter + ?Sized> GuardState<A> {
                     r.completion.fetch_or(RETIRED, Ordering::Release);
                 }
                 r.changed.notify_all();
+                preservation_changed();
                 if !release {
                     return Err(error);
                 }
@@ -768,13 +813,15 @@ impl<A: Adapter + ?Sized> GuardState<A> {
     }
 
     fn after_reset_now(&self) {
-        let _source = lock(&self.source.mutex);
+        let source = lock(&self.source.mutex);
         let generation = self.source.generation.load(Ordering::Relaxed);
         assert!(
             generation != 0 && generation != u64::MAX,
             "slot generation after a reset of a destroyed slot"
         );
         self.source.generation.store(generation + 1, Ordering::Release);
+        drop(source);
+        preservation_changed();
     }
 
     fn location(&self) -> BorrowedLocation {
@@ -834,8 +881,10 @@ impl<A: Adapter + ?Sized> Drop for LeaseState<A> {
         // matches its borrowers.
         let slot = lock(&self.slot).take();
         drop(slot);
-        let _source = lock(&self.guard.source.mutex);
+        let source = lock(&self.guard.source.mutex);
         self.guard.source.generation.store(0, Ordering::Release);
+        drop(source);
+        preservation_changed();
     }
 }
 
@@ -919,6 +968,7 @@ impl<A: Adapter + ?Sized> LeaseState<A> {
                         failed = true;
                         lock(&candidate.inner).idle_copy_failed = true;
                         candidate.changed.notify_all();
+                        preservation_changed();
                         lock(&guard.metrics).idle_failures += 1;
                     }
                 }
@@ -968,6 +1018,13 @@ impl<A: Adapter + ?Sized> SlotLease<A> {
     /// The slot for host queries.
     pub fn slot(&self) -> Result<&A::Slot> {
         self.slot.as_deref().ok_or(Error::Logic("empty slot lease"))
+    }
+
+    /// The slot for the start of a capture ([`Adapter::begin_capture`]),
+    /// which leaves its contents as they are: unlike
+    /// [`execution`](Self::execution), also after a stop request.
+    pub fn capture_slot(&mut self) -> Result<&mut A::Slot> {
+        self.slot.as_deref_mut().ok_or(Error::Logic("empty slot lease"))
     }
 
     pub fn location(&mut self) -> Result<BorrowedLocation> {

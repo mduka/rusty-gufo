@@ -330,58 +330,6 @@ pub fn decode_base64_wav(encoded: &str) -> Result<AudioBuffer, String> {
     decode_wav(&decode_base64(encoded)?)
 }
 
-/// `TakeSpeechSegments`: splits complete sentences (or clauses) off
-/// `pending`; with `flush` the rest too. Boundaries depend on the text, not
-/// on packet sizes: Latin punctuation waits for whitespace so a decimal
-/// point does not split. Opt-in, since splitting changes the model's
-/// future context.
-pub fn take_speech_segments(pending: &mut String, granularity: &str, flush: bool) -> Vec<String> {
-    let mut result = Vec::new();
-    if granularity != "none" {
-        let bytes = pending.as_bytes();
-        let clause = granularity == "clause";
-        let mut start = 0;
-        let mut i = 0;
-        while i < bytes.len() {
-            let c = bytes[i];
-            let latin =
-                matches!(c, b'.' | b'!' | b'?') || (clause && matches!(c, b',' | b';' | b':'));
-            let mut end = 0;
-            if c == b'\n' {
-                end = i + 1;
-            }
-            if latin && i + 1 < bytes.len() && matches!(bytes[i + 1], b' ' | b'\n' | b'\t') {
-                end = i + 1;
-            }
-            let tail = &bytes[i..];
-            for mark in ["。", "！", "？", "।"] {
-                if tail.starts_with(mark.as_bytes()) {
-                    end = i + mark.len();
-                }
-            }
-            if clause {
-                for mark in ["，", "；", "：", "،"] {
-                    if tail.starts_with(mark.as_bytes()) {
-                        end = i + mark.len();
-                    }
-                }
-            }
-            if end != 0 {
-                result.push(pending[start..end].to_owned());
-                start = end;
-                i = end;
-                continue;
-            }
-            i += 1;
-        }
-        pending.drain(..start);
-    }
-    if flush && !pending.is_empty() {
-        result.push(std::mem::take(pending));
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,9 +3,11 @@
 //! SharedPages, SharedSegments, SharedCopiesSurviveFailedBarrier,
 //! UnmapWaitsForSettlingCopies, DroppedCopyAfterDirectBarrier,
 //! UnqueuedAliasStaysMapped, FullScratch), plus the park, the restore plan
-//! and the cache's view of the park ([`ParkedRows`]). The fake cannot model
-//! a stale translation: the GPU versions in gufo-hip's `tests/state_region.rs`
-//! read through kernels.
+//! and the cache's view of the park ([`ParkedRows`]), and the failure paths
+//! of gufo-org/gufo#1531's `tests/mem/region_fault_test.cpp` with failing
+//! maps, access changes, unmaps and clears. The fake cannot model a stale
+//! translation: the GPU versions in gufo-hip's `tests/state_region.rs` read
+//! through kernels.
 
 #![allow(clippy::unwrap_used)]
 
@@ -67,8 +69,46 @@ struct FakePage(Arc<PageData>);
 
 enum Slot {
     Never,
-    Mapped { page: FakePage, accessible: bool },
+    Mapped {
+        page: FakePage,
+        accessible: bool,
+    },
     Unmapped,
+    /// Unmapped by a run's unmap that failed partway, while the backend
+    /// still holds its page: the driver refuses to unmap it again, and says
+    /// nothing is mapped there.
+    Ghost(FakePage),
+}
+
+/// Calls of a kind left to succeed before `count` of them fail (`Fault`);
+/// `None`: none fails.
+#[derive(Default)]
+struct Fault(Mutex<Option<(usize, usize)>>);
+
+impl Fault {
+    fn set(&self, before: usize, count: usize) {
+        *self.0.lock().unwrap() = Some((before, count));
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    fn fails(&self) -> bool {
+        let mut fault = self.0.lock().unwrap();
+        let Some((before, count)) = fault.as_mut() else {
+            return false;
+        };
+        if *before > 0 {
+            *before -= 1;
+            return false;
+        }
+        *count -= 1;
+        if *count == 0 {
+            *fault = None;
+        }
+        true
+    }
 }
 
 struct FakeRange {
@@ -126,6 +166,17 @@ struct Fake {
     fixed: AtomicUsize,
     /// The base of a range whose maps fail; 0 for none.
     refuse_map_at: AtomicUsize,
+    map_fault: Fault,
+    access_fault: Fault,
+    /// Every unmap fails and unmaps nothing.
+    fail_unmaps: AtomicBool,
+    /// An unmap of more than one page unmaps the first and then fails.
+    fail_runs_partway: AtomicBool,
+    /// Asking whether a refused page is mapped fails otherwise than for an
+    /// address with nothing mapped.
+    fail_access_queries: AtomicBool,
+    /// Clears fail, the region's and the pool's.
+    fail_clears: AtomicBool,
 }
 
 impl StateBackend for Fake {
@@ -148,8 +199,12 @@ impl StateBackend for Fake {
         range.base
     }
 
+    fn page_key(&self, page: &FakePage) -> Option<usize> {
+        Some(Arc::as_ptr(&page.0) as usize)
+    }
+
     fn map(&self, range: &FakeRange, index: usize, page: FakePage) -> Result<(), FakePage> {
-        if self.refuse_map_at.load(Ordering::SeqCst) == range.base {
+        if self.refuse_map_at.load(Ordering::SeqCst) == range.base || self.map_fault.fails() {
             return Err(page);
         }
         let mut slots = range.slots();
@@ -162,6 +217,9 @@ impl StateBackend for Fake {
     }
 
     fn set_access(&self, range: &FakeRange, first: usize, count: usize) -> bool {
+        if self.access_fault.fails() {
+            return false;
+        }
         let mut slots = range.slots();
         let Some(run) = slots.get_mut(first..first + count) else {
             return false;
@@ -180,7 +238,15 @@ impl StateBackend for Fake {
         let Some(run) = slots.get_mut(first..first + count) else {
             return Vec::new();
         };
-        if !run.iter().all(|slot| matches!(slot, Slot::Mapped { .. })) {
+        if !run.iter().all(|slot| matches!(slot, Slot::Mapped { .. }))
+            || self.fail_unmaps.load(Ordering::SeqCst)
+        {
+            return Vec::new();
+        }
+        if count > 1 && self.fail_runs_partway.load(Ordering::SeqCst) {
+            if let Slot::Mapped { page, .. } = std::mem::replace(&mut run[0], Slot::Unmapped) {
+                run[0] = Slot::Ghost(page);
+            }
             return Vec::new();
         }
         run.iter_mut()
@@ -191,7 +257,29 @@ impl StateBackend for Fake {
             .collect()
     }
 
+    fn unmap_page(&self, range: &FakeRange, index: usize) -> Option<FakePage> {
+        {
+            let mut slots = range.slots();
+            let slot = slots.get_mut(index)?;
+            if matches!(slot, Slot::Ghost(_)) {
+                // The driver refuses the unmap, and says nothing is mapped
+                // there unless the question fails.
+                if self.fail_access_queries.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let Slot::Ghost(page) = std::mem::replace(slot, Slot::Unmapped) else {
+                    unreachable!()
+                };
+                return Some(page);
+            }
+        }
+        self.unmap(range, index, 1).pop()
+    }
+
     fn clear(&self, range: &FakeRange, pages: &[usize]) -> bool {
+        if self.fail_clears.load(Ordering::SeqCst) {
+            return false;
+        }
         for &p in pages {
             range.reach(p).clear();
         }
@@ -223,7 +311,12 @@ impl StateBackend for Fake {
                 PageFixup::Copy { destination, page, source, source_page } => {
                     destination.reach(page).copy_from(&source.reach(source_page))
                 }
-                PageFixup::Clear { destination, page } => destination.reach(page).clear(),
+                PageFixup::Clear { destination, page } => {
+                    if self.fail_clears.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    destination.reach(page).clear()
+                }
             }
             self.fixed.fetch_add(1, Ordering::SeqCst);
         }
@@ -958,4 +1051,276 @@ fn a_refused_map_unbacks_the_replaced_rows() {
     assert_eq!(pair.b.backed_rows(), PAIR_ROWS);
     assert!(rows_match(&pair.b, 0, PAIR_ROWS_PER_PAGE, 0x33));
     assert!(zero(&pair.b, PAGE_BYTES, WORDS));
+}
+
+// The failure paths of gufo-org/gufo#1531 (`region_fault_test.cpp`).
+
+const FAULT_ROW_BYTES: usize = 4096;
+const FAULT_ROWS_PER_PAGE: usize = PAGE_BYTES / FAULT_ROW_BYTES;
+const FAULT_ROWS: usize = 2 * FAULT_ROWS_PER_PAGE;
+
+/// Two pages of `source` in the park, as a checkpoint keeps them, the plan
+/// that maps them, and a `target` that maps nothing yet (`SharedPages`).
+struct Parked {
+    _source: Arc<Region<Fake>>,
+    target: Arc<Region<Fake>>,
+    _parked: Vec<Arc<ParkedPage<Fake>>>,
+    plan: Vec<Option<Arc<SharedPage<Fake>>>>,
+}
+
+fn park_two_pages(pool: &Pool, park: &PagePark<Fake>) -> Parked {
+    let source = pool.region(RegionShape::new(FAULT_ROW_BYTES, FAULT_ROWS));
+    let target = pool.region(RegionShape::new(FAULT_ROW_BYTES, FAULT_ROWS));
+    source.ensure(FAULT_ROWS).unwrap();
+    let parked: Vec<_> = (0..2)
+        .map(|p| park.park(&source.share(p, (p + 1) * PAGE_BYTES).unwrap()).unwrap())
+        .collect();
+    let plan = parked.iter().map(|parked| Some(parked.page().clone())).collect();
+    Parked { _source: source, target, _parked: parked, plan }
+}
+
+/// A map that fails partway keeps the pages it mapped at dirty addresses
+/// before it unpublished, and owes their barrier and clear to the next
+/// call, which backs the rows zeroed (`FailedMapGivesBackUnsettledPages`;
+/// Gufo gives them back).
+#[test]
+fn a_failed_map_owes_the_barrier_and_clear_of_its_pages() {
+    let _serial = serial();
+    let pool = Pool::new();
+    let rows = 4 * FAULT_ROWS_PER_PAGE;
+    let region = pool.region(RegionShape::new(FAULT_ROW_BYTES, rows));
+    region.ensure(rows).unwrap();
+    fill_rows(&region, 0, rows, 0x5a);
+    // Every address is dirty now; its old page comes back recycled.
+    region.trim_to(0);
+    pool.fake().map_fault.set(2, 1);
+    assert_eq!(region.ensure(rows), Err(RegionError::MapFailed));
+    pool.fake().map_fault.clear();
+    assert_eq!(region.backed_rows(), 0);
+    region.ensure(rows).unwrap();
+    assert!(zero(&region, 0, rows * FAULT_ROW_BYTES / 4));
+}
+
+/// A failed access change leaves the pages it covered owed: the next call
+/// makes them accessible before it publishes their rows, instead of finding
+/// them mapped and leaving the device without access
+/// (`FailedAccessGivesBackPages`; Gufo gives them back).
+#[test]
+fn a_failed_access_change_is_owed_to_the_next_call() {
+    let _serial = serial();
+    let pool = Pool::new();
+    let region = pool.region(RegionShape::new(FAULT_ROW_BYTES, FAULT_ROWS));
+    region.ensure(FAULT_ROWS_PER_PAGE).unwrap();
+    pool.fake().access_fault.set(0, 1);
+    assert_eq!(region.ensure(FAULT_ROWS), Err(RegionError::AccessFailed));
+    pool.fake().access_fault.clear();
+    assert_eq!(region.backed_rows(), FAULT_ROWS_PER_PAGE);
+    region.ensure(FAULT_ROWS).unwrap();
+    fill_rows(&region, 0, FAULT_ROWS, 0x3c);
+    assert!(rows_match(&region, 0, FAULT_ROWS, 0x3c));
+}
+
+/// A restore whose access change fails keeps none of those pages: the loads
+/// copy their rows instead of the device meeting pages it cannot reach
+/// (`FailedRestoreAccessLeavesRowsForLoads`).
+#[test]
+fn a_failed_restore_access_leaves_rows_for_loads() {
+    let _serial = serial();
+    let pool = Pool::new();
+    let park = pool.park();
+    let pages = park_two_pages(&pool, &park);
+    pool.fake().access_fault.set(0, 1);
+    let adopted = pages.target.restore(&pages.plan, FAULT_ROWS);
+    pool.fake().access_fault.clear();
+    assert_eq!(adopted, [false, false]);
+    assert_eq!((pages.target.mapped_bytes(), pages.target.shared_pages()), (0, 0));
+    pages.target.settle_remaps().unwrap();
+    pages.target.ensure(FAULT_ROWS).unwrap();
+    assert!(zero(&pages.target, 0, FAULT_ROWS * FAULT_ROW_BYTES / 4));
+}
+
+/// A rewrite whose access change fails gives back the pages that replaced
+/// the shared ones, with the clears queued into them
+/// (`FailedReplaceAccessGivesBackPages`).
+#[test]
+fn a_failed_replace_access_gives_back_its_pages() {
+    let _serial = serial();
+    let pool = Pool::new();
+    let park = pool.park();
+    let pages = park_two_pages(&pool, &park);
+    assert_eq!(pages.target.restore(&pages.plan, FAULT_ROWS), [true, true]);
+    pages.target.settle_remaps().unwrap();
+    assert_eq!(pages.target.shared_pages(), 2);
+    pool.fake().access_fault.set(0, 1);
+    assert_eq!(pages.target.prepare_write(0, FAULT_ROWS, 0), Err(RegionError::MapFailed));
+    pool.fake().access_fault.clear();
+    assert_eq!((pages.target.mapped_bytes(), pages.target.backed_rows()), (0, 0));
+    assert_eq!(pool.0.stats().fixups, 0);
+    pages.target.settle_remaps().unwrap();
+    pages.target.ensure(FAULT_ROWS).unwrap();
+    assert!(zero(&pages.target, 0, FAULT_ROWS * FAULT_ROW_BYTES / 4));
+}
+
+/// A clear this thread queued and another thread's settle gave up fails
+/// this thread's next settle_remaps, once: not a settle_barrier, and also
+/// when that call fails for its own barrier (`GivenUpWorkFailsItsOwner`).
+#[test]
+fn given_up_work_fails_its_owner() {
+    let _serial = serial();
+    let pool = Pool::new();
+    let fake = pool.fake();
+    let target = Arc::new(fake.reserve(1).unwrap());
+    assert!(fake.map(&target, 0, fake.create_page().unwrap()).is_ok());
+    assert!(fake.set_access(&target, 0, 1));
+    let given_up_elsewhere = || {
+        pool.0.queue_clear(&target, 0);
+        fake.fail_clears.store(true, Ordering::SeqCst);
+        let other = std::thread::scope(|s| s.spawn(|| pool.0.settle_remaps()).join().unwrap());
+        fake.fail_clears.store(false, Ordering::SeqCst);
+        assert!(!other);
+        assert_eq!(pool.0.stats().fixups, 0);
+    };
+    given_up_elsewhere();
+    assert!(pool.0.settle_barrier());
+    assert!(!pool.0.settle_remaps());
+    assert!(pool.0.settle_remaps());
+    given_up_elsewhere();
+    RemapBarrier::note_remap();
+    RemapBarrier::set_translation_flush(Some(fail_flush));
+    assert!(!pool.0.settle_remaps());
+    RemapBarrier::set_translation_flush(None);
+    assert!(pool.0.settle_remaps());
+    drop(fake.unmap(&target, 0, 1));
+}
+
+/// An alias whose unmap the driver refused stays out of use until a later
+/// call unmaps it, also one a run's unmap left unmapped when asking whether
+/// it is mapped fails; the next copy gets another scratch address
+/// (`StuckAliasIsNotHandedOut`).
+#[test]
+fn a_stuck_alias_is_not_handed_out() {
+    let _serial = serial();
+    let pool = Pool::new();
+    let fake = pool.fake();
+    let first = pool.0.acquire().unwrap().0;
+    let second = pool.0.acquire().unwrap().0;
+    let alias = pool.0.alias_for_copy(fake.share_page(&first).unwrap()).unwrap();
+    pool.0.return_alias(alias, None);
+    fake.fail_unmaps.store(true, Ordering::SeqCst);
+    assert!(pool.0.settle_remaps());
+    fake.fail_unmaps.store(false, Ordering::SeqCst);
+    assert_eq!(pool.0.stats().aliases, 1);
+    let next = pool.0.alias_for_copy(fake.share_page(&second).unwrap()).unwrap();
+    assert_ne!(next, alias);
+    pool.0.return_alias(next, None);
+    // A call that runs work unmaps both.
+    assert!(pool.0.settle_remaps());
+    assert_eq!(pool.0.stats().aliases, 0);
+
+    // A run that fails partway: the page it unmapped counts as unmapped
+    // only where the driver says so.
+    let a = pool.0.alias_for_copy(fake.share_page(&first).unwrap()).unwrap();
+    let b = pool.0.alias_for_copy(fake.share_page(&second).unwrap()).unwrap();
+    assert_eq!(b, a + 1);
+    pool.0.return_alias(a, None);
+    pool.0.return_alias(b, None);
+    fake.fail_runs_partway.store(true, Ordering::SeqCst);
+    fake.fail_access_queries.store(true, Ordering::SeqCst);
+    assert!(pool.0.settle_remaps());
+    fake.fail_runs_partway.store(false, Ordering::SeqCst);
+    fake.fail_access_queries.store(false, Ordering::SeqCst);
+    assert_eq!(pool.0.stats().aliases, 1);
+    let next = pool.0.alias_for_copy(fake.share_page(&second).unwrap()).unwrap();
+    assert_ne!(next, a);
+    pool.0.return_alias(next, None);
+    assert!(pool.0.settle_remaps());
+    assert_eq!(pool.0.stats().aliases, 0);
+    pool.0.release(first);
+    pool.0.release(second);
+}
+
+/// A run of aliases whose unmap failed partway frees every slot it did
+/// unmap, and they serve again: the driver refuses to unmap those again
+/// (`PartlyUnmappedRunFreesItsAliases`).
+#[test]
+fn a_partly_unmapped_run_frees_its_aliases() {
+    let _serial = serial();
+    let pool = Pool::new();
+    let fake = pool.fake();
+    let first = pool.0.acquire().unwrap().0;
+    let second = pool.0.acquire().unwrap().0;
+    let a = pool.0.alias_for_copy(fake.share_page(&first).unwrap()).unwrap();
+    let b = pool.0.alias_for_copy(fake.share_page(&second).unwrap()).unwrap();
+    assert_eq!(b, a + 1);
+    pool.0.return_alias(a, None);
+    pool.0.return_alias(b, None);
+    fake.fail_runs_partway.store(true, Ordering::SeqCst);
+    assert!(pool.0.settle_remaps());
+    fake.fail_runs_partway.store(false, Ordering::SeqCst);
+    assert_eq!(pool.0.stats().aliases, 0);
+    let again = pool.0.alias_for_copy(fake.share_page(&first).unwrap());
+    assert_eq!(again, Some(a));
+    pool.0.return_alias(a, None);
+    assert!(pool.0.settle_remaps());
+    pool.0.release(first);
+    pool.0.release(second);
+}
+
+/// A page that comes back to the pool while a stuck alias maps it goes back
+/// only once the alias is unmapped, which release_free tries: one the
+/// device got no access to, and one a copy-on-write short of scratch
+/// addresses gave back unqueued, after the region and every other holder
+/// let go of it. Until then it is not pooled: no region can take it
+/// (`StuckAliasesKeepTheirPages`).
+#[test]
+fn stuck_aliases_keep_their_pages() {
+    let _serial = serial();
+    let pool = Pool::new();
+    let fake = pool.fake();
+    let _ = pool.0.release_free(usize::MAX);
+    let pooled = StateLedger::process().totals().pooled_bytes;
+    let page = pool.0.acquire().unwrap().0;
+    fake.access_fault.set(0, 1);
+    assert!(pool.0.alias_for_copy(fake.share_page(&page).unwrap()).is_none());
+    fake.fail_unmaps.store(true, Ordering::SeqCst);
+    assert!(pool.0.settle_remaps());
+    fake.fail_unmaps.store(false, Ordering::SeqCst);
+    let in_use = pool.0.stats().pages_in_use;
+    pool.0.release(page);
+    let stats = pool.0.stats();
+    assert_eq!((stats.aliases, stats.held_sources, stats.pages_in_use), (1, 1, in_use));
+    assert_eq!(StateLedger::process().totals().pooled_bytes, pooled);
+    // Giving free pages back to the host tries the unmap again first.
+    let _ = pool.0.release_free(0);
+    let stats = pool.0.stats();
+    assert_eq!((stats.aliases, stats.held_sources, stats.pages_in_use), (0, 0, in_use - 1));
+    // The page was pooled once it came back, and is given back with the
+    // rest.
+    let _ = pool.0.release_free(usize::MAX);
+    assert_eq!(StateLedger::process().totals().pooled_bytes, pooled);
+
+    let park = pool.park();
+    let pages = park_two_pages(&pool, &park);
+    assert_eq!(pages.target.restore(&pages.plan, FAULT_ROWS), [true, true]);
+    pages.target.settle_remaps().unwrap();
+    // The first page gets its scratch address, the second none in either
+    // attempt; the unmap of the first is refused.
+    fake.map_fault.set(1, 2);
+    fake.fail_unmaps.store(true, Ordering::SeqCst);
+    assert_eq!(
+        pages.target.prepare_write(0, FAULT_ROWS, FAULT_ROWS),
+        Err(RegionError::SettleFailed)
+    );
+    fake.map_fault.clear();
+    fake.fail_unmaps.store(false, Ordering::SeqCst);
+    let stats = pool.0.stats();
+    assert_eq!((stats.aliases, stats.held_sources), (1, 0));
+    drop(pages);
+    let stats = pool.0.stats();
+    assert_eq!((stats.aliases, stats.held_sources), (1, 1));
+    RemapBarrier::hold();
+    pool.0.unmap_done_aliases();
+    RemapBarrier::release();
+    let stats = pool.0.stats();
+    assert_eq!((stats.aliases, stats.held_sources), (0, 0));
 }

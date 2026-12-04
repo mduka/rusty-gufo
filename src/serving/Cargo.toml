@@ -12,20 +12,34 @@ include = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]
 [dependencies]
 chrono.workspace = true
 gufo-cache.workspace = true
+gufo-chat-request.workspace = true
+gufo-embedding-request.workspace = true
+gufo-speech-request.workspace = true
+gufo-image-request.workspace = true
+gufo-speech-stream.workspace = true
+gufo-realtime-voice.workspace = true
+gufo-metrics.workspace = true
+gufo-chat-response.workspace = true
+gufo-generation-parse.workspace = true
 gufo-audio-decode.workspace = true
 gufo-base64.workspace = true
 gufo-core.workspace = true
 gufo-http.workspace = true
+gufo-http-client.workspace = true
+gufo-http-server.workspace = true
 # Host free-page floors for disk warm-ups; shared session state.
 gufo-mem.workspace = true
+gufo-json.workspace = true
 gufo-websocket.workspace = true
+memchr.workspace = true
 rustix.workspace = true
 sha2.workspace = true
 signal-hook.workspace = true
 toml.workspace = true
-ureq.workspace = true
 
 [dev-dependencies]
+# The HTTPS origin of the image download tests, at gufo-http-client's pin.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 gufo-cache = { workspace = true, features = ["testing"] }
 gufo-core = { workspace = true, features = ["cache-testing"] }
 tempfile.workspace = true

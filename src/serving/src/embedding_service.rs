@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gufo_core::json;
 use gufo_core::text::CancellationCheck;
 
+use crate::embedding_metrics::{EmbeddingMetrics, EmbeddingRequestScope};
 use crate::image_url::{ImageReadBudget, read_audio_url, read_image_url, read_video_url};
 use crate::logging;
 
@@ -375,6 +376,37 @@ pub fn load_sentence_transformer_prompts(
     Ok(prompts)
 }
 
+fn has_usable_prefix_norm(values: &[f32], dimensions: usize) -> bool {
+    let sum: f64 = values[..dimensions].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    sum > 0.0 && sum.is_finite()
+}
+
+/// Why a runner's batch is unusable (`BatchProblem`).
+fn batch_problem(
+    inputs: usize,
+    batch: &EmbeddingBatch,
+    truncate_to: usize,
+) -> Option<&'static str> {
+    if batch.embeddings.len() != inputs || batch.token_counts.len() != inputs {
+        return Some("embedding runtime returned an inconsistent batch");
+    }
+    for values in &batch.embeddings {
+        if values.is_empty() {
+            return Some("embedding runtime returned an empty embedding");
+        }
+        if values.iter().any(|value| !value.is_finite()) {
+            return Some("embedding runtime returned a non-finite value");
+        }
+        if truncate_to != 0
+            && truncate_to < values.len()
+            && !has_usable_prefix_norm(values, truncate_to)
+        {
+            return Some("embedding cannot be truncated to the requested size");
+        }
+    }
+    None
+}
+
 /// Native HIP EmbeddingGemma 2 text, image, video and audio embedding
 /// service.
 pub struct EmbeddingService {
@@ -390,6 +422,7 @@ pub struct EmbeddingService {
     /// Serialises the injected runner, which has no device turns of its own.
     runner_lock: Mutex<()>,
     device_lost: AtomicBool,
+    metrics: EmbeddingMetrics,
     initialization_error: String,
     ready: bool,
 }
@@ -422,6 +455,7 @@ impl EmbeddingService {
             video_processor_error: String::new(),
             runner_lock: Mutex::new(()),
             device_lost: AtomicBool::new(false),
+            metrics: EmbeddingMetrics::new(),
             initialization_error: String::new(),
             ready: false,
         };
@@ -530,13 +564,29 @@ impl EmbeddingService {
             .iter()
             .map(|text| EmbeddingInput { content: vec![EmbeddingPart::text(text.clone())] })
             .collect();
-        self.embed_inputs(&inputs, is_cancelled, batch, error, &EmbeddingRequestOptions::default())
+        self.embed_inputs(
+            &inputs,
+            is_cancelled,
+            batch,
+            error,
+            &EmbeddingRequestOptions::default(),
+            0,
+        )
+    }
+
+    /// The service's `/metrics` text (`RenderMetrics`).
+    pub fn render_metrics(&self) -> String {
+        self.metrics.registry.render()
     }
 
     /// Embeds `inputs` as one request. Concurrent requests share device
     /// batches in arrival order, and a long request does not block shorter
     /// ones until it finishes. Returns `Cancelled` for a request cancelled
-    /// before one of its batches reaches the device. `batch` is reset first.
+    /// before one of its batches reaches the device or before its result is
+    /// returned. A nonzero `truncate_to` is the dimension count the caller
+    /// keeps; the call fails when an embedding's prefix of that length has
+    /// no usable norm. `batch` is reset first. Every call counts in the
+    /// service's metrics.
     pub fn embed_inputs(
         &self,
         inputs: &[EmbeddingInput],
@@ -544,29 +594,62 @@ impl EmbeddingService {
         batch: &mut EmbeddingBatch,
         error: &mut String,
         request: &EmbeddingRequestOptions,
+        truncate_to: usize,
+    ) -> EmbeddingStatus {
+        let mut scope = EmbeddingRequestScope::new(&self.metrics);
+        let status =
+            self.embed_admitted(inputs, is_cancelled, batch, error, request, truncate_to, &scope);
+        scope.finish(status, batch);
+        status
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn embed_admitted(
+        &self,
+        inputs: &[EmbeddingInput],
+        is_cancelled: Option<CancellationCheck>,
+        batch: &mut EmbeddingBatch,
+        error: &mut String,
+        request: &EmbeddingRequestOptions,
+        truncate_to: usize,
+        scope: &EmbeddingRequestScope,
     ) -> EmbeddingStatus {
         *batch = EmbeddingBatch::default();
         if !self.ready {
             *error = self.initialization_error.clone();
             return EmbeddingStatus::Failed;
         }
+        scope.accepted(inputs);
+        let cancelled = || is_cancelled.as_ref().is_some_and(|cancelled| cancelled());
         let status = if let Some(runner) = &self.runner {
             let _lock = self.runner_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if is_cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
+            if cancelled() {
                 *error = "embedding request cancelled".into();
                 return EmbeddingStatus::Cancelled;
             }
             runner(inputs, request, batch, error)
         } else if let Some(engine) = &self.engine {
-            self.run_native(engine.as_ref(), inputs, request, is_cancelled, batch, error)
+            self.run_native(engine.as_ref(), inputs, request, is_cancelled.clone(), batch, error)
         } else {
             EmbeddingStatus::Failed
         };
         if status == EmbeddingStatus::DeviceLost && !self.device_lost.swap(true, Ordering::AcqRel) {
+            self.metrics.device_lost.add(1);
             logging::error(
                 "embedding",
                 &format!("event=device_lost remedy=restart reason={error}"),
             );
+        }
+        if status != EmbeddingStatus::Ok {
+            return status;
+        }
+        if cancelled() {
+            *error = "embedding request cancelled".into();
+            return EmbeddingStatus::Cancelled;
+        }
+        if let Some(problem) = batch_problem(inputs.len(), batch, truncate_to) {
+            *error = problem.into();
+            return EmbeddingStatus::Failed;
         }
         status
     }

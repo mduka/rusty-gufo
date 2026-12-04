@@ -99,7 +99,7 @@ fn snapshot_during_graph_capture(model: &mut Model) {
     model.sync(&mut decoding, &prompt).unwrap();
     model.sync(&mut reference, &prompt).unwrap();
     model.sync(&mut frozen.lock().unwrap(), &prompt).unwrap();
-    let expected = model.save_snapshot(&frozen.lock().unwrap()).unwrap();
+    let expected = model.save_snapshot(&mut frozen.lock().unwrap()).unwrap();
     // Warm the one-token shape; its next execution records the decode graph.
     model.evaluate(&mut decoding, prompt[0]).unwrap();
     model.evaluate(&mut reference, prompt[0]).unwrap();
@@ -146,8 +146,8 @@ fn execution_modes(model: &mut Model) {
     model.sync(&mut ar, &prompt).unwrap();
     model.sync(&mut mtp, &prompt).unwrap();
     exact(ar.logits(), mtp.logits(), "execution mode changes target prefill logits");
-    let ar_snapshot = model.save_snapshot(&ar).unwrap();
-    let mtp_snapshot = model.save_snapshot(&mtp).unwrap();
+    let ar_snapshot = model.save_snapshot(&mut ar).unwrap();
+    let mtp_snapshot = model.save_snapshot(&mut mtp).unwrap();
     assert!(ar_snapshot.len() < mtp_snapshot.len(), "AR snapshot includes predictor state");
     let anchor = argmax(ar.logits());
     let results = model.evaluate_batch(&mut [
@@ -286,7 +286,7 @@ fn mtp_cache_replay(model: &mut Model) {
             let mut session = model.create_session(SessionMode::Speculative, CONTEXT).unwrap();
             model.sync(&mut session, &prompt[..boundary]).unwrap();
             model.sync(&mut session, &prompt).unwrap();
-            let snapshot = model.save_snapshot(&session).unwrap();
+            let snapshot = model.save_snapshot(&mut session).unwrap();
             for restore in [false, true] {
                 if restore {
                     model.restore_snapshot(&mut session, &snapshot).unwrap();
@@ -336,7 +336,7 @@ fn failure_recovery(model: &mut Model) {
     let prompt = repeat(&pattern, 2048);
     model.sync(&mut session, &prompt).unwrap();
     let expected = session.logits().to_vec();
-    let snapshot = model.save_snapshot(&session).unwrap();
+    let snapshot = model.save_snapshot(&mut session).unwrap();
     assert!(
         snapshot.len() < 200 << 20,
         "short prompt snapshot retains a full prefill hidden buffer"
@@ -349,7 +349,7 @@ fn failure_recovery(model: &mut Model) {
     assert!(
         session.tokens().is_empty()
             && session.logits().is_empty()
-            && model.save_snapshot(&session).is_err(),
+            && model.save_snapshot(&mut session).is_err(),
         "poisoned state exposed reusable tokens, logits or a snapshot"
     );
     session.set_cancellation_check(None);
@@ -383,7 +383,7 @@ fn rollback_reuse(model: &mut Model) {
         "rollback allocation exceeded its configured bound"
     );
     session.reset_draft_policy();
-    let warm = model.save_snapshot(&session).unwrap();
+    let warm = model.save_snapshot(&mut session).unwrap();
     model.restore_snapshot(&mut session, &warm).unwrap();
     assert_eq!(
         session.allocated_bytes(),
@@ -403,7 +403,7 @@ fn rollback_reuse(model: &mut Model) {
     while session.position() < context {
         model.evaluate(&mut session, prompt[0]).unwrap();
     }
-    let full = model.save_snapshot(&session).unwrap();
+    let full = model.save_snapshot(&mut session).unwrap();
     model.restore_snapshot(&mut session, &full).unwrap();
     assert_eq!(
         session.allocated_bytes(),
@@ -447,7 +447,7 @@ fn image_snapshot_attachment(model: &mut Model) {
     let mut text = model.create_session(mode, 64).unwrap();
     model.configure_vision(&mut origin, Some(Arc::clone(&red))).unwrap();
     model.sync(&mut origin, &tokens[..2]).unwrap();
-    let snapshot = model.save_snapshot(&origin).unwrap();
+    let snapshot = model.save_snapshot(&mut origin).unwrap();
     assert!(
         model.restore_snapshot(&mut restored, &snapshot).is_err(),
         "image snapshot restored without pixels"
@@ -468,7 +468,7 @@ fn image_snapshot_attachment(model: &mut Model) {
         "attached image snapshot changed continuation logits",
     );
     model.sync(&mut text, &[42, 43]).unwrap();
-    let text_snapshot = model.save_snapshot(&text).unwrap();
+    let text_snapshot = model.save_snapshot(&mut text).unwrap();
     model.restore_snapshot(&mut restored, &text_snapshot).unwrap();
     model.evaluate(&mut text, 44).unwrap();
     model.evaluate(&mut restored, 44).unwrap();
@@ -483,7 +483,7 @@ fn batch_failure_isolation(model: &mut Model) {
         let mut first = model.create_session(mode, 256).unwrap();
         let mut second = model.create_session(mode, 256).unwrap();
         model.sync(&mut first, &prompt).unwrap();
-        let snapshot = model.save_snapshot(&first).unwrap();
+        let snapshot = model.save_snapshot(&mut first).unwrap();
         model.restore_snapshot(&mut second, &snapshot).unwrap();
         let advance = |model: &mut Model, first: &mut Session, second: &mut Session, a: i32| {
             model.evaluate_batch(&mut [
@@ -609,7 +609,7 @@ fn batched_sessions(model: &mut Model) {
         let mut s = model.create_session(mode, CONTEXT).unwrap();
         let mut b = model.create_session(mode, CONTEXT).unwrap();
         model.sync(&mut s, &prompt).unwrap();
-        let snapshot = model.save_snapshot(&s).unwrap();
+        let snapshot = model.save_snapshot(&mut s).unwrap();
         model.restore_snapshot(&mut b, &snapshot).unwrap();
         let mut config = cases[(i * 3) % cases.len()].clone();
         // Greedy members with penalties verify on the device.
@@ -758,8 +758,10 @@ fn batched_sessions(model: &mut Model) {
          sampled_small_head_cycles={sampled_small_head} history_and_residual_exact=1"
     );
     for i in 0..serial.len() {
-        let (a, b) =
-            (model.save_snapshot(&serial[i]).unwrap(), model.save_snapshot(&batched[i]).unwrap());
+        let (a, b) = (
+            model.save_snapshot(&mut serial[i]).unwrap(),
+            model.save_snapshot(&mut batched[i]).unwrap(),
+        );
         assert!(a == b, "batched snapshot state differs: {i}");
     }
     println!("batch independent_state_exact=1");
@@ -802,7 +804,7 @@ fn lookup_batch(model: &mut Model) {
         let mut s = model.create_session(SessionMode::Speculative, 2048).unwrap();
         let mut b = model.create_session(SessionMode::Speculative, 2048).unwrap();
         model.sync(&mut s, &prompt).unwrap();
-        let snapshot = model.save_snapshot(&s).unwrap();
+        let snapshot = model.save_snapshot(&mut s).unwrap();
         model.restore_snapshot(&mut b, &snapshot).unwrap();
         let mut config = SamplingConfig {
             temperature: if i % 2 != 0 { 0.7 } else { 0.0 },
@@ -895,7 +897,7 @@ fn lookup_batch(model: &mut Model) {
         println!("lookup C{width} tokens_logits_RNG_exact=1");
     }
     let (mut sampled_copies, mut greedy_copies) = (0u64, 0u64);
-    for (i, (s, b)) in serial.iter().zip(&batched).enumerate() {
+    for (i, (s, b)) in serial.iter_mut().zip(batched.iter_mut()).enumerate() {
         let copies = s.statistics().lookup_accepted;
         if i % 2 != 0 {
             sampled_copies += copies;
@@ -940,7 +942,7 @@ fn lookup_batch(model: &mut Model) {
     // Reuse a session whose old lookup index holds another passage, then
     // rewind both into the middle of a sampled copy: a restore into a fresh
     // session alone would miss stale index and resume state.
-    let checkpoint = model.save_snapshot(&serial[1]).unwrap();
+    let checkpoint = model.save_snapshot(&mut serial[1]).unwrap();
     let saved = samplers[1].clone();
     for _ in 0..2 {
         model.restore_snapshot(&mut serial[1], &checkpoint).unwrap();

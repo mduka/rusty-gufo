@@ -7,7 +7,24 @@ impl<'a> Compiler<'a> {
     /// The JSON value kinds a parameter admits (`ValueTypes`), as llama.cpp
     /// `common/json-schema.cpp` `value_types()`: unions add, untyped schemas
     /// admit all.
-    pub(super) fn value_types(&self, schema: &Value, depth: usize) -> ValueTypes {
+    pub(super) fn value_types(&self, schema: &Value) -> ValueTypes {
+        self.value_types_at(schema, 0, &mut HashMap::new())
+    }
+
+    /// [`Compiler::value_types`] of `schema` reached at `depth`. `memo` holds
+    /// the kinds already computed for a union or intersection during one
+    /// call, by schema node and depth (`ValueTypeMemo`): within a call the
+    /// result is a function of these alone, so a definition that a union or
+    /// intersection names many times (or that names itself) is classified
+    /// once per depth instead of once per path. The work stays polynomial in
+    /// the schema size and every answer, the depth cap's included, is
+    /// unchanged.
+    fn value_types_at(
+        &self,
+        schema: &Value,
+        depth: usize,
+        memo: &mut HashMap<(usize, usize), ValueTypes>,
+    ) -> ValueTypes {
         let of = |value: &Value| -> ValueTypes {
             1 << match value {
                 Value::String(_) => 0,
@@ -26,7 +43,7 @@ impl<'a> Compiler<'a> {
         }
         if let Some(reference) = schema.find("$ref") {
             return match self.reference(reference) {
-                Ok(target) => self.value_types(target, depth + 1),
+                Ok(target) => self.value_types_at(target, depth + 1, memo),
                 Err(_) => ALL_VALUE_TYPES,
             };
         }
@@ -54,11 +71,17 @@ impl<'a> Compiler<'a> {
             }
             return types;
         }
-        for key in ["anyOf", "oneOf"] {
-            if let Some(Value::Array(choices)) = schema.find(key) {
-                return choices
+        let key = (address(schema), depth);
+        for name in ["anyOf", "oneOf"] {
+            if let Some(Value::Array(choices)) = schema.find(name) {
+                if let Some(&types) = memo.get(&key) {
+                    return types;
+                }
+                let types = choices
                     .iter()
-                    .fold(0, |types, choice| types | self.value_types(choice, depth + 1));
+                    .fold(0, |types, choice| types | self.value_types_at(choice, depth + 1, memo));
+                memo.insert(key, types);
+                return types;
             }
         }
         // Untyped schemas imply a kind through their keywords.
@@ -70,9 +93,14 @@ impl<'a> Compiler<'a> {
             return 1 << 5;
         }
         if let Some(Value::Array(parts)) = schema.find("allOf") {
-            return parts
-                .iter()
-                .fold(ALL_VALUE_TYPES, |types, part| types & self.value_types(part, depth + 1));
+            if let Some(&types) = memo.get(&key) {
+                return types;
+            }
+            let types = parts.iter().fold(ALL_VALUE_TYPES, |types, part| {
+                types & self.value_types_at(part, depth + 1, memo)
+            });
+            memo.insert(key, types);
+            return types;
         }
         if schema.contains("items") || schema.contains("prefixItems") {
             return 1 << 4;
@@ -84,6 +112,244 @@ impl<'a> Compiler<'a> {
             return STRING_TYPE;
         }
         ALL_VALUE_TYPES
+    }
+
+    /// Whether `node` is an object, or an `anyOf` (or discriminated `oneOf`)
+    /// whose every branch is one, as a response format's root must be. Agent
+    /// frameworks send one branch per tool, Pydantic a discriminated `oneOf`.
+    /// A branch without a type takes the object type of the schema around
+    /// it (`inherited`), as `visit` conjoins them. References make the schema
+    /// a DAG: `known` memoizes each node, so the walk stays linear in the
+    /// schema, not exponential in its depth.
+    pub(super) fn object_root<'s>(
+        &self,
+        node: &'s Value,
+        inherited: bool,
+        depth: usize,
+        known: &mut HashMap<(usize, bool, usize), bool>,
+    ) -> Result<bool, SchemaError>
+    where
+        'a: 's,
+    {
+        let mut schema = node;
+        let mut seen: HashSet<usize> = HashSet::new();
+        while schema.is_object() {
+            let Some(reference) = schema.find("$ref") else {
+                break;
+            };
+            if !seen.insert(address(schema)) {
+                return Err(invalid("root reference cycle"));
+            }
+            schema = self.reference(reference)?;
+        }
+        if depth > 16 || !schema.is_object() {
+            return Ok(false);
+        }
+        let key = (address(schema), inherited, depth);
+        if let Some(&object) = known.get(&key) {
+            return Ok(object);
+        }
+        let ty = schema.find("type");
+        let object = if ty.is_some_and(|ty| !is_object_type(ty)) {
+            false
+        } else {
+            let typed = ty.is_some() || inherited;
+            let mut any = schema.find("anyOf");
+            if any.is_none()
+                && let Some(one) = schema.find("oneOf")
+                && self.discriminated(one, typed)
+            {
+                any = Some(one);
+            }
+            match any {
+                None => typed,
+                Some(Value::Array(branches)) if !branches.is_empty() => {
+                    let mut all = true;
+                    for branch in branches {
+                        if !self.object_root(branch, typed, depth + 1, known)? {
+                            all = false;
+                            break;
+                        }
+                    }
+                    all
+                }
+                Some(_) => false,
+            }
+        };
+        known.insert(key, object);
+        Ok(object)
+    }
+
+    /// The schema behind plain references, or `None` when a reference has
+    /// sibling constraints, is malformed or cycles (`Resolved`).
+    fn resolved<'s>(&self, schema: &'s Value) -> Option<&'s Value>
+    where
+        'a: 's,
+    {
+        let mut result = schema;
+        let mut seen: HashSet<usize> = HashSet::new();
+        while result.is_object() {
+            let Some(reference) = result.find("$ref") else {
+                break;
+            };
+            if !seen.insert(address(result))
+                || !constraints(&without(result, &["$ref", "$defs"])).is_empty()
+            {
+                return None;
+            }
+            result = self.reference(reference).ok()?;
+        }
+        Some(result)
+    }
+
+    /// Whether `choices` is a discriminated union (`Discriminated`): objects
+    /// (typeless ones only when `object`) that each require one property
+    /// whose `const`/`enum` values no other branch shares, as Pydantic and
+    /// one-branch-per-tool frameworks write it. As a `oneOf` it admits
+    /// exactly what the same `anyOf` admits: no value can match two
+    /// branches.
+    pub(super) fn discriminated(&self, choices: &Value, object: bool) -> bool {
+        let Value::Array(choices) = choices else {
+            return false;
+        };
+        if choices.is_empty() {
+            return false;
+        }
+        let mut branches = Vec::with_capacity(choices.len());
+        for choice in choices {
+            let Some(branch) = self.resolved(choice) else {
+                return false;
+            };
+            if !branch.is_object() {
+                return false;
+            }
+            let typed = match branch.find("type") {
+                Some(ty) => is_object_type(ty),
+                None => object,
+            };
+            if !typed {
+                return false;
+            }
+            branches.push(branch);
+        }
+        let Some(Value::Array(names)) = branches[0].find("required") else {
+            return false;
+        };
+        for name in names {
+            let Value::String(field) = name else {
+                continue;
+            };
+            let mut tags: Vec<&[Value]> = Vec::with_capacity(branches.len());
+            let mut total = 0;
+            for branch in &branches {
+                let property = branch
+                    .find("properties")
+                    .filter(|properties| properties.is_object())
+                    .and_then(|properties| properties.find(field));
+                let (Some(property), Some(Value::Array(required))) =
+                    (property, branch.find("required"))
+                else {
+                    break;
+                };
+                if !required.iter().any(|required| equal_value(required, name)) {
+                    break;
+                }
+                let Some(schema) = self.resolved(property).filter(|schema| schema.is_object())
+                else {
+                    break;
+                };
+                if let Some(value) = schema.find("const") {
+                    tags.push(std::slice::from_ref(value));
+                } else if let Some(Value::Array(values)) = schema.find("enum")
+                    && !values.is_empty()
+                {
+                    tags.push(values);
+                } else {
+                    break;
+                }
+                total += tags[tags.len() - 1].len();
+            }
+            if tags.len() != branches.len() || total > 1000 {
+                continue;
+            }
+            let disjoint = tags.iter().enumerate().all(|(i, left)| {
+                tags[i + 1..]
+                    .iter()
+                    .all(|right| left.iter().all(|a| right.iter().all(|b| !equal_value(a, b))))
+            });
+            if disjoint {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `schema`'s `oneOf` is a discriminated union
+    /// (`DiscriminatedOneOf`).
+    pub(super) fn discriminated_one_of(&self, schema: &Value) -> bool {
+        schema.find("oneOf").is_some_and(|one| {
+            !schema.contains("anyOf")
+                && self.discriminated(one, schema.find("type").is_some_and(is_object_type))
+        })
+    }
+
+    /// A `const` or `enum` without a type with the types of its values, as
+    /// JSON Schema allows (`ValueTyped`): a branch per tool often names its
+    /// tool `{"const":"t3"}`. Keywords for other types do not apply to those
+    /// values and are dropped, so `{"const":5,"minLength":2}` is the number
+    /// 5. `None` keeps `schema` as it is.
+    pub(super) fn value_typed(&mut self, schema: &Value) -> Result<Option<Rc<Value>>, SchemaError> {
+        if !schema.is_object()
+            || schema.contains("type")
+            || (!schema.contains("const") && !schema.contains("enum"))
+        {
+            return Ok(None);
+        }
+        let mut inferred: Vec<&'static str> = Vec::new();
+        let mut add = |value: &Value| {
+            let name = match value {
+                Value::Object(_) => "object",
+                Value::Array(_) => "array",
+                Value::String(_) => "string",
+                Value::Bool(_) => "boolean",
+                Value::Number(..) => "number",
+                Value::Null => "null",
+            };
+            if !inferred.contains(&name) {
+                inferred.push(name);
+            }
+        };
+        if let Some(value) = schema.find("const") {
+            add(value);
+        }
+        if let Some(Value::Array(values)) = schema.find("enum") {
+            values.iter().for_each(&mut add);
+        }
+        if inferred.is_empty() {
+            return Ok(None);
+        }
+        let has = |name: &str| inferred.contains(&name);
+        let mut typed = Value::object();
+        for (key, value) in schema.members() {
+            let applies = match key.as_str() {
+                "properties" | "required" | "additionalProperties" => has("object"),
+                "items" | "minItems" | "maxItems" => has("array"),
+                "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => {
+                    has("number")
+                }
+                "pattern" | "format" | "minLength" | "maxLength" => has("string"),
+                _ => true,
+            };
+            if applies {
+                typed.append_member(key.clone(), value.clone());
+            }
+        }
+        let ty = match inferred.as_slice() {
+            [name] => Value::from(*name),
+            names => Value::Array(names.iter().map(|name| Value::from(*name)).collect()),
+        };
+        typed.set("type", ty);
+        self.store(typed).map(Some)
     }
 
     /// The schema a native parameter follows through `$ref`s whose siblings
@@ -134,6 +400,10 @@ impl<'a> Compiler<'a> {
         if depth > 64 {
             return Err(invalid("schema intersection exceeds its reference budget"));
         }
+        self.conjunctions.set(self.conjunctions.get() + 1);
+        if self.conjunctions.get() > MAX_CONJUNCTIONS {
+            return Err(invalid("schema intersection exceeds its resource budget"));
+        }
         self.keys(left)?;
         self.keys(right)?;
         if let Some(reference) = left.find("$ref") {
@@ -151,7 +421,7 @@ impl<'a> Compiler<'a> {
             let mut branches = Value::array();
             let siblings = self.conjoin(&without(left, &["anyOf"]), right, depth + 1)?;
             for branch in any.items() {
-                match self.conjoin(branch, &siblings, depth + 1) {
+                match self.conjoin(&siblings, branch, depth + 1) {
                     Ok(branch) => branches.push(branch),
                     Err(SchemaError::Empty(_)) => {}
                     Err(error) => return Err(error),
@@ -323,5 +593,18 @@ impl<'a> Compiler<'a> {
             result.set("properties", allowed);
         }
         Ok(result)
+    }
+}
+
+/// Whether `type` names only objects (`IsObjectType`): `"object"` or a
+/// non-empty list of it.
+fn is_object_type(ty: &Value) -> bool {
+    match ty {
+        Value::String(name) => name == "object",
+        Value::Array(names) => {
+            !names.is_empty()
+                && names.iter().all(|name| matches!(name, Value::String(name) if name == "object"))
+        }
+        _ => false,
     }
 }

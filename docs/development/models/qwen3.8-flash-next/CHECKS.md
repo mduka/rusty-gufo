@@ -6,7 +6,8 @@ serving checks live in
 (`quality.rs`, `serving.rs`, `snapshot.rs`; `GUFO_FLASH_NEXT_QUALITY=batch`,
 `prefill`, `cache` or `replay` selects a part of `quality.rs`), its unit checks
 (metadata, n-gram hashing, reads and each sequence's row counts, the MTP
-policy and proposal sampling) next to the code. In-pass prompt checkpoints (`checkpoint.rs`) equal passes
+policy and proposal sampling, the routed batch's report of non-finite router
+logits) next to the code. In-pass prompt checkpoints (`checkpoint.rs`) equal passes
 ending at their boundaries: one near a pass end, behind tails the selection
 block alignment lengthens, and without device headroom for their storage;
 with `--ignored` also several deep inside long passes at 32K context
@@ -57,8 +58,22 @@ SSM projection keeps for them (`checkpoint.rs`), dynamic YaRN's key
 re-rotation against keys written at the target factor (`rope_yarn.rs`,
 `CheckRerotation`), every row of a routed gate/up batch over eight rows (the
 wave32 expert groups) against the row projected alone with the contract's
-exact scratch (`moe_gated.rs`), and the dense Q4_K draft head against the
-routed one at one to eight rows (`draft_head.rs`):
+exact scratch (`moe_gated.rs`), the dense Q4_K draft head against the
+routed one bit for bit at every width from one to eight rows and every row
+offset (`draft_head.rs`, Gufo #1397), and the one-launch verification
+rollback of every linear layer against the per-layer restore at every kept
+row count, and the decode weight prefetch on a forked stream
+(`rollback.rs`), and the fused decode launches of Gufo #1459 against the
+launches they replace, byte for byte: Gated DeltaNet at one to eight rows
+with and without rollback rows and its alpha/beta projection inside
+(`CheckFusedDecode`), a verification cut back and rebuilt by the next pass
+(`CheckPendingRollback`), chained passes kept by the executor's chain
+words (`GdnChain`), flushed, and applied before readers between them and at
+the end, with and without rollback rows and alpha/beta projected or given
+(`CheckChainedPasses`), the router (`CheckRouterFused`), the sparse
+indexer, the sketched draft head's exact candidate rows, argmax and counters
+(`CheckQ4KSketch`) (`fused_decode.rs`), and the fused mixer with the MoE
+epilogue as its first phase (`hc_mix.rs`):
 
 ```sh
 cargo test --profile gpu-test -p gufo-qwen38-flash-next-kernels --features gpu

@@ -6,18 +6,36 @@ impl<R: TextModelRunner> Worker<R> {
     pub(super) fn step_decode(&mut self, work: &mut Work<R>) {
         self.consecutive_active_prefill_chunks = 0;
         if self.multi_token_decode {
+            // A batched plain advance can defer a published token for
+            // snapshot capture. The multi-token step rejects a pending token,
+            // so advance it first, as the plain path below does through
+            // `prepare_decode`.
+            if work.advance_pending && !self.advance_pending(work) {
+                return;
+            }
             self.step_multi_token_decode(work);
             return;
         }
+        self.advance_pending(work);
+    }
+
+    /// Advances the token `prepare_decode` publishes, or one it published
+    /// and then deferred; whether the request can keep decoding.
+    fn advance_pending(&mut self, work: &mut Work<R>) -> bool {
         let stepped = (|| {
             let Some(decode_start) = self.prepare_decode(work)? else {
-                return Ok(());
+                return Ok(false);
             };
             work.runner()?.advance()?;
-            self.finish_advanced(work, decode_start)
+            self.finish_advanced(work, decode_start)?;
+            Ok(true)
         })();
-        if let Err(failure) = stepped {
-            self.fail_unless_stopped(work, failure);
+        match stepped {
+            Ok(advanced) => advanced && !work.is_terminal(),
+            Err(failure) => {
+                self.fail_unless_stopped(work, failure);
+                false
+            }
         }
     }
 
@@ -91,6 +109,7 @@ impl<R: TextModelRunner> Worker<R> {
             return Ok(false);
         }
         if !work.runner()?.prepare_prompt_snapshot() {
+            work.decode_waits_for_capture = true;
             return Ok(false);
         }
         if work.preview_stops {

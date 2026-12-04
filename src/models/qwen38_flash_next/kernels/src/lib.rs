@@ -12,6 +12,10 @@ mod generated {
 
 pub use generated::*;
 
+mod chain;
+
+pub use chain::{GdnChain, GdnChainApply};
+
 /// Bytes of tiled Q8 activations of `batch` rows of `k` values: whole
 /// 128-token macro tiles of 16-token, 32-value tiles of 576 bytes
 /// (`Q8TiledBytes`).
@@ -37,10 +41,40 @@ pub const fn inject_parts_vec4(hidden: u32) -> u32 {
     hidden.div_ceil(4).div_ceil(256)
 }
 
-/// `u32` words of `hc_mix_q8_fused`'s state: its counters, the down
-/// projection's outputs and the epilogue's inject sums for up to eight rows
-/// of the 4 x 2560-stream, rank-320 mixer (`HcMixQ8FusedStateBytes() / 4`).
-pub const HC_MIX_Q8_FUSED_STATE_WORDS: usize = 6 + 2560 / 256 + 8 * 320 + 8 * 4 * (2560 / 32);
+/// `u32` words of `hc_mix_q8_fused`'s state: its counters (nine since Gufo
+/// 0.39), the down projection's outputs and the epilogue's inject sums for
+/// up to eight rows of the 4 x 2560-stream, rank-320 mixer
+/// (`HcMixQ8FusedStateBytes() / 4`).
+pub const HC_MIX_Q8_FUSED_STATE_WORDS: usize = 9 + 2560 / 256 + 8 * 320 + 8 * 4 * (2560 / 32);
+
+/// `u32` words of `gated_delta_net_fused*`'s counters: three phase counters,
+/// the exit and alpha/beta counters and the decays and betas of up to eight
+/// rows of 64 value heads (`GdnFusedStateBytes() / 4`).
+pub const GDN_FUSED_STATE_WORDS: usize = 5 + 8 * 2 * 64;
+
+/// `u32` words of `router_fused`'s counters (`RouterFusedStateBytes() / 4`).
+pub const ROUTER_FUSED_STATE_WORDS: usize = 2;
+
+/// `u32` words of `indexer_decode_fused`'s counters
+/// (`IndexerFusedStateBytes() / 4`).
+pub const INDEXER_FUSED_STATE_WORDS: usize = 4;
+
+/// Slots of a layer's chained update rows (`kGdnChainSlots`), and the most
+/// rows a chain holds before a pass flushes it (`kGdnChainRows`); a pass of
+/// up to eight rows writes after a full chain.
+pub const GDN_CHAIN_SLOTS: u32 = 24;
+pub const GDN_CHAIN_ROWS: u32 = 16;
+
+/// Bytes of `gated_delta_net_fused_pending`'s rollback table
+/// (`kGdnPendingTableWords` pointers).
+pub const GDN_PENDING_TABLE_BYTES: usize = 8 * 31;
+
+/// Most layers one `apply_gdn_chains` launch stores
+/// (`GdnChainLayers::kMax`).
+pub const GDN_CHAIN_LAYERS: u32 = 40;
+
+/// Most routed slots `hc_mix_q8_fused_moe` sums (`kFusedMoeSlots`).
+pub const FUSED_MOE_SLOTS: u32 = 16;
 
 /// Most checkpoints one prefill pass captures in place: the checkpoint slots
 /// of `gated_delta_net*` and `dense_f16_ssm_gemm` (`kMaxPassCheckpoints`).
@@ -128,7 +162,7 @@ mod tests {
         assert_eq!(q8_1_bytes(1, 640), 32 * 36);
         assert_eq!(inject_parts(2560), 10);
         assert_eq!(inject_parts_vec4(2560), 3);
-        assert_eq!(HC_MIX_Q8_FUSED_STATE_WORDS * 4, 20_544);
+        assert_eq!(HC_MIX_Q8_FUSED_STATE_WORDS * 4, 20_556);
         assert_eq!(inject_parts_vec4(10), 1);
         assert_eq!(routed_compact_rows(20480, 512), 20480 + 7680);
         assert_eq!(mtp_candidate_workspace(248_320), 243 * 64);

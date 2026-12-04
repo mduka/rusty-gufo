@@ -15,7 +15,7 @@ not part of the binary; the HIP microbenchmarks build with
 | `serving/` | HTTP serving benchmarks; `gufo-interface-bench.py` measures the HTTP/SSE interface (connect, first byte, token-arrival gaps, events per read) apart from generation; `serve-diff.py` replays one HTTP session against two servers and compares their replies |
 | `ds4/` | DeepSeek-specific validation and experiments |
 | `qwen27b/` | Qwen27B/DFlash2 kernels, reference checks, and vision validation |
-| `qwen-flash/` | Flash-Next projection and MoE microbenchmarks |
+| `qwen-flash/` | Flash-Next projection microbenchmarks |
 | `audio/` | Audio reference and quality tools |
 | `ci/` | Repository, dependency, and documentation checks |
 | `cargo/` | `rustc-wrapper.sh`, cargo's rustc wrapper (`.cargo/config.toml`): per-crate codegen flags |

@@ -225,6 +225,20 @@ pub struct DraftHead {
     pub specials: Vec<i32>,
     /// Bytes of one output row.
     pub row_bytes: usize,
+    /// The two-bit sketch of a Q4_K prefix (Gufo #1459), when its rows are
+    /// at most 3,072 wide.
+    pub sketch: Option<DraftSketch>,
+}
+
+/// A two-bit sketch of the Q4_K draft head (`SketchQ4K`, 2.25 bits per
+/// weight): per 32 weights eight bytes of codes and one scale byte, and one
+/// scale per row. Greedy draft steps find their argmax candidates in it and
+/// rescore only those (`DeviceModel::draft_sketch`); each executor keeps the
+/// two counters of its launches.
+pub struct DraftSketch {
+    pub codes: DeviceTensor<u8>,
+    pub scales: DeviceTensor<u8>,
+    pub row_scales: DeviceTensor<f32>,
 }
 
 impl DraftHead {
@@ -261,6 +275,7 @@ impl DeviceModel {
         if specials.iter().any(|&id| id < prefix_rows as i32 || id as u32 >= self.output.rows) {
             return Err("draft special tokens must lie above the prefix".into());
         }
+        let mut sketch = None;
         if self.output.format() == GgmlType::Q8_0 && self.output.cols.is_multiple_of(256) {
             // Drafts read a Q4_K copy of the Q8_0 prefix: the head is the
             // larger part of each draft step's weight traffic, and its
@@ -284,6 +299,41 @@ impl DeviceModel {
             stream
                 .fill_bytes(q4k.slice_mut(bytes..bytes + TAIL), 0)
                 .map_err(|e| failed(e.to_string()))?;
+            // Greedy drafts find their argmax candidates in a two-bit
+            // sketch of these rows and rescore only those (`DraftLogits`).
+            if cols <= 3072 {
+                let groups = rows * (cols as usize / 32);
+                let sketch_failed = |e: String| format!("draft head sketch failed: {e}");
+                let alloc = |len| {
+                    stream.alloc_persistent::<u8>(len).map_err(|e| {
+                        format!("device allocation failed for the draft head sketch: {e}")
+                    })
+                };
+                let (mut codes, mut scales) = (alloc(groups * 8)?, alloc(groups)?);
+                let mut row_scales = stream.alloc_persistent::<f32>(rows).map_err(|e| {
+                    format!("device allocation failed for the draft head sketch: {e}")
+                })?;
+                let launched = k::sketch_q4k(
+                    stream,
+                    q4k.slice(0..bytes),
+                    codes.as_mut_slice(),
+                    scales.as_mut_slice(),
+                    row_scales.as_mut_slice(),
+                    prefix_rows,
+                    cols,
+                )
+                .map_err(|e| sketch_failed(e.to_string()))?;
+                if launched != gufo_hip::Launch::Launched {
+                    return Err(sketch_failed("unsupported shape".into()));
+                }
+                let freeze = |e: gufo_hip::HipError| sketch_failed(e.to_string());
+                sketch = Some(DraftSketch {
+                    codes: codes.freeze(stream).map_err(freeze)?,
+                    scales: scales.freeze(stream).map_err(freeze)?,
+                    row_scales: row_scales.freeze(stream).map_err(freeze)?,
+                });
+                self.resident_bytes += groups * 9 + rows * 4;
+            }
             let tensor = q4k.freeze(stream).map_err(|e| failed(e.to_string()))?;
             self.resident_bytes += bytes + TAIL;
             prefix = Matrix::quant(
@@ -293,7 +343,7 @@ impl DeviceModel {
                 1,
             );
         }
-        self.draft = Some(DraftHead { prefix, specials, row_bytes });
+        self.draft = Some(DraftHead { prefix, specials, row_bytes, sketch });
         Ok(())
     }
 

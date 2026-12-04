@@ -437,7 +437,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
 
     /// A structured request with its instructions in the system message,
     /// `sampling` bound to its grammar and the tool format it admits; `None`
-    /// when neither a response format nor tool calls apply
+    /// when neither a response format, tool calls nor a call ban apply
     /// (`ConstrainChatRequest`). Every tool request is constrained: calls take
     /// the model's native syntax, or the JSON envelope when a schema cannot be
     /// spelled in native parameter tags.
@@ -448,12 +448,47 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
     ) -> Result<Option<Constrained>> {
         let tools_apply = !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
         let response_format = request.response_format.as_ref().map(|f| f.0.clone());
-        if response_format.is_none() && !tools_apply {
+        // A request that allows no calls (no tools, or tool_choice "none")
+        // after earlier calls keeps the prompt but bans the call marker: a
+        // model primed by the history still reaches for a tool, and must
+        // answer in text instead (Gufo #1232; Open WebUI ends tool loops
+        // with tools [] and tool_choice "none"). Without calls in the
+        // history the marker stays ordinary text.
+        let forbid_calls = response_format.is_none()
+            && !tools_apply
+            && request.messages.iter().any(|message| !message.tool_calls.is_empty());
+        if response_format.is_none() && !tools_apply && !forbid_calls {
             return Ok(None);
         }
         let mut instruction =
             response_format.as_ref().map_or_else(String::new, |format| format.prompt().to_owned());
         let mut grammar = response_format.clone();
+        // The reasoning phase uses the model's delimiters, as the response
+        // parsers do (or the ones its model writes, when the runner
+        // publishes others).
+        let runner = self.scheduler.runner();
+        let markup =
+            runner.reasoning_grammar_markers(request).unwrap_or_else(|| runner.reasoning_markup());
+        // Under the ban, a grammar close that extends the parser's is
+        // strict, the thought is required and the parser's close ends the
+        // answer: the model thinks, then answers in one text block. A call
+        // block before, after or instead of the thought would otherwise reach
+        // the client as content.
+        let mut strict_close = 0;
+        if forbid_calls {
+            let parsed = runner.reasoning_markup().end;
+            if !parsed.is_empty()
+                && markup.end.len() > parsed.len()
+                && markup.end.starts_with(parsed)
+            {
+                strict_close = parsed.len();
+            }
+            let end = if strict_close != 0 { parsed } else { "" };
+            grammar = Some(match runner.tool_grammar_syntax(request) {
+                Some(syntax) => JsonConstraint::without_tools_syntax(&syntax, end)?,
+                None => JsonConstraint::without_tools(runner.tool_format(), end)?,
+            });
+        }
         if tools_apply {
             let required = request.tool_choice == ToolChoice::Required;
             // A native model keeps its call syntax for every schema: what the tags cannot carry is best effort.
@@ -518,19 +553,26 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         }
         let mut grammar =
             grammar.ok_or_else(|| Error::logic("structured request has no grammar"))?;
-        // The reasoning phase uses the model's delimiters, as the response
-        // parsers do (or the ones its model writes, when the runner
-        // publishes others); output that may open it itself keeps that
-        // choice.
-        let runner = self.scheduler.runner();
-        let markup =
-            runner.reasoning_grammar_markers(request).unwrap_or_else(|| runner.reasoning_markup());
+        // Output that may open its reasoning itself keeps that choice, unless
+        // the call ban requires the thought.
         match runner.initial_output_state(request) {
             InitialOutputState::Reasoning => {
-                grammar = JsonConstraint::with_reasoning_markup(grammar, markup.end, "")?;
+                grammar = JsonConstraint::with_reasoning_strict(
+                    grammar,
+                    markup.end,
+                    "",
+                    strict_close,
+                    false,
+                )?;
             }
             InitialOutputState::Auto if model_opens_reasoning(&markup, request) => {
-                grammar = JsonConstraint::with_reasoning_markup(grammar, markup.end, markup.start)?;
+                grammar = JsonConstraint::with_reasoning_strict(
+                    grammar,
+                    markup.end,
+                    markup.start,
+                    strict_close,
+                    strict_close != 0,
+                )?;
             }
             _ => {}
         }

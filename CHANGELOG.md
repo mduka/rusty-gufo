@@ -5,7 +5,7 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
-* `gufo model`, as in Gufo 0.36.0: `list`, `install <ID>`, `update`,
+* `gufo model`, as in Gufo 0.39.0 (#1522): `list`, `install <ID>`, `update`,
   `remove` and `verify` the weights every model pins by Hugging Face revision,
   size and SHA-256, downloaded over parallel, resumable connections with the
   Hugging Face cache reused; `--model <ID>` then names an installed model in
@@ -26,10 +26,10 @@ Notable user-facing changes are recorded here. Versions follow
   a HIP model run in separate servers.
 * Nemotron 3.5 ASR Streaming 0.6B (NVIDIA) speech recognition in 40
   languages through `gufo serve asr`, from the Nemotron ASR extension for
-  Gufo: language detection or a requested language, WAV, FLAC, MP3 and Ogg
-  Vorbis uploads of any sample rate up to four hours long, text streamed pass
-  by pass, live transcription on the realtime WebSocket (text every 0.56 s
-  while audio arrives) and `gufo transcribe`, `--live` included.
+  Gufo: language detection or a requested language, uploads decoded as for
+  every ASR model (up to 30 minutes), text streamed pass by pass, live
+  transcription on the realtime WebSocket (text every 0.56 s while audio
+  arrives) and `gufo transcribe`, `--live` included.
 * The realtime transcription WebSocket finds turns itself with
   `turn_detection: {"type": "server_vad"}`, as in Gufo 0.34.0.
 * VoxCPM2 (OpenBMB) text-to-speech in 30 languages through `gufo serve
@@ -218,8 +218,7 @@ Notable user-facing changes are recorded here. Versions follow
 * Serving follows Gufo 0.36.0: HTTP/1.1 connections stay open for
   sequential requests (until 5 s idle or 100 requests, or until a new client
   needs the slot, since idle connections do not count toward
-  `--max-connections`), and each SSE frame goes out in one send with Nagle
-  off. While `gufo serve llm` loads, its 503 body reports the load stage as
+  `--max-connections`), and SSE frames go out with Nagle off. While `gufo serve llm` loads, its 503 body reports the load stage as
   `progress` and `message`, which llama-swap v269 and later show. A prompt
   prefilling alone takes the pass width the model uses beside decoders while
   a session is free, so a request arriving meanwhile waits for one such pass
@@ -293,9 +292,7 @@ Notable user-facing changes are recorded here. Versions follow
 * Qwen3.8 Flash-Next decodes with Gufo 0.36.0's MoE, quantizer and MTP
   draft-head kernels and their host side: batched decoding reuses rows
   already quantized, and MTP drafts under a grammar are verified with the
-  cached token masks on the GPU, downloading only the row a check needs. A
-  lone MTP draft now rounds differently in the last bits from a batched one,
-  as in Gufo, so seeded sampled MTP text can change.
+  cached token masks on the GPU, downloading only the row a check needs.
 * Qwen3.8 Flash-Next prefills a prompt with nothing decoding beside it and
   no session free for another request in passes of up to 14,336 tokens
   instead of 4,224 when the host has the memory, as in Gufo 0.36.0 (served prompts of 28K to 85K tokens 2 to 7%
@@ -305,6 +302,96 @@ Notable user-facing changes are recorded here. Versions follow
   live for the next request, as Gufo's does: a disconnect seen while a
   replayed decoding step was being checked failed that step after it had
   run, and the session's state was dropped.
+* **Breaking:** `gufo serve` runs on Gufo 0.39.0's HTTP transport, hyper
+  over tokio (Gufo #1366): chunked request bodies are accepted and held to
+  `--max-request-bytes` while they arrive (413 past it), refusals carry the
+  CORS headers and a request ID, header names go out in title case
+  (`X-Request-Id`) with a `Date` header, and a connection counts toward
+  `--max-connections` while it reads a request, waits for its handler or
+  streams a body, as does an open WebSocket session (past the limit 503
+  `overloaded`). A request body or response write without progress for
+  120 s fails its connection, and a WebSocket session with nothing sent
+  either way for 120 s closes with 1001.
+* **Breaking:** `gufo model` downloads, `gufo eval` and the image, audio and
+  video URLs a request names go through Gufo 0.39.0's HTTP client (hyper and
+  rustls, Gufo #1542, #1546) instead of ureq. Proxies are read as curl reads
+  them (`http_proxy`, `https_proxy` or `HTTPS_PROXY`, `all_proxy`,
+  `no_proxy`; `HTTP_PROXY` is ignored; HTTP and SOCKS5 proxies), HTTPS
+  servers are verified against `SSL_CERT_FILE`, `SSL_CERT_DIR` or the
+  system's certificates instead of built-in roots, and `gufo eval` reports a
+  request that failed before a status as `transport_error` with the
+  client's `error_code`. Media URLs are fetched without a proxy, over HTTPS
+  only and through at most three redirects; a status from 400 on is refused
+  before its body, and a loopback address gets the ordinary refusal.
+* **Breaking:** `gufo serve asr` decodes uploads itself for every ASR model,
+  as Gufo 0.39.0 does (Gufo #1419): WAV, FLAC, MP3, Ogg Vorbis or WebM Vorbis
+  with up to 8 channels, 192 kHz and 30 minutes, resampled to 16 kHz before
+  the model runs, an undecodable file 400 `invalid_audio_input`. Nemotron 3.5
+  ASR uploads are thus limited to 30 minutes; `gufo transcribe` still takes
+  four hours. Audio inputs elsewhere also take WebM Vorbis; Opus stays
+  refused.
+* **Breaking:** the CLI's help texts, usage errors and exit codes are Gufo
+  0.39.0's (Gufo #1518): `gufo bench` takes the model only as `--model`,
+  `prompt` and `chat` accept `--speculative none` and no longer take `-d`
+  (the deprecated `--draft-tokens`), and the `GUFO_HOST` and `GUFO_PORT`
+  aliases of `--host` and `--port` are gone (Gufo #1406). A built-in model
+  given `--speculative` without its draft model is refused before it loads
+  (Gufo #1374), and a Loom package drafts with its own drafter (Gufo #1373).
+* **Breaking:** Chat Completions, Responses and Messages requests are decoded
+  and their replies and streams encoded by Gufo 0.39.0's Rust components
+  (Gufo #1380, #1381, #1398). Responses and Messages refuse
+  `chat_template_kwargs` and Messages refuses `redacted_thinking` blocks, as
+  Gufo does; a Responses reasoning item with an empty summary replays as an
+  empty thought; response, message, reasoning and call IDs carry 20 random
+  characters instead of 12; and a generation error's body names the
+  required and remaining bytes where known.
+* Chat requests follow Gufo 0.39.0's fixes: a `response_format` whose root
+  is an `anyOf` of objects or a discriminated `oneOf`, and a `const` or
+  `enum` without `type` (Gufo #1439); native tool schemas honour required
+  alternatives (Gufo #1343) and recursive schema checks are bounded (Gufo
+  #1387, #1388); null compatibility flags read as unset (Gufo #1462);
+  Messages takes `tool_reference` results and tools that change mid-session
+  (Gufo #1404) and words an over-long prompt as Anthropic does, `prompt is
+  too long: N tokens > M maximum` (Gufo #1438), which clients such as Claude
+  Code answer by compacting; once the history holds a call, a request that
+  allows none bans the call marker from the answer (Gufo #1440); and a
+  deferred token is advanced before a multi-token decode step (Gufo #1369).
+* `/metrics` follows Gufo 0.39.0: the text server's families in Gufo's
+  order with the request queue and first-token histograms (Gufo #1411,
+  #1430) and the request latency, token, finish-reason, prefix-cache and
+  preemption families GPUStack's dashboards read (Gufo #1521); embedding
+  servers export `gufo_embedding_*` (Gufo #1416) and ASR servers
+  `gufo_asr_*` (Gufo #1456).
+* `gufo diagnose` warns when the GTT limit is below RAM less 4 GiB, and a
+  failed load logs the GPU's free and total memory and the GTT in use, as in
+  Gufo 0.39.0 (Gufo #1396); the README describes the memory settings.
+* The prompt cache follows Gufo 0.39.0: disk checkpoint metadata is held to
+  the larger of a 32nd of the disk budget and 16 MiB, evicting the oldest
+  checkpoints first (Gufo #1471); disk writes batch their syncs and
+  double-buffer, captures inherit the chunks of queued writes, and disk
+  maintenance and orphan cleanup scale with the operation instead of the
+  cache (Gufo #1472, #1549, #1551); the next turn waits for a deeper pending
+  write of its conversation and a branch switch for another conversation's
+  writes 1.5 s at most (Gufo #1480, #1482); over-budget conversation
+  captures evict superseded prefixes to be admitted (Gufo #1479), every
+  refused capture names its reason (Gufo #1478), and a restore keeps its
+  checkpoint out of state-page sheds (Gufo #1444).
+* A failed map, copy or unmap of session state pages no longer leaves a page
+  that cannot be used, as in Gufo 0.39.0 (Gufo #1531), and a request whose
+  decode step found its prompt capture still running decodes again as due
+  once the capture resumes (Gufo #1486).
+* Qwen3.8 Flash-Next follows Gufo 0.39.0 and is checked on Unsloth's
+  Dynamic 3.1 upload of 2026-11-04 (`d9620119`), the revision `gufo model`
+  installs: single-user decoding is faster with fused Gated DeltaNet, router
+  and indexer launches, chained recurrent state writes, a sketched draft
+  head and an MTP gate for a lone request (Gufo #1459), decode weights are
+  prefetched into the GPU's cache and rollbacks are batched (Gufo #1433,
+  #1453), a lone MTP draft rounds like a batched one again (Gufo #1397), and
+  non-finite router logits are reported as such (Gufo #1399). Its outputs
+  equal Gufo 0.39.0's on the checked prompts.
+* Safetensors headers and tokenizer.json files are read, and PNG outputs
+  encoded, by Gufo's Rust components with Gufo's limits and messages (Gufo
+  #1390, #1393, #1400). The serving benchmark tools follow Gufo 0.39.0.
 
 ## 0.1.0 (2026-11-12)
 

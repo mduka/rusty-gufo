@@ -17,6 +17,12 @@ Gufo v0.34.0's, with the stripped launch helpers mirrored in the tests: the
 two-launch decode attention, the seeded top-k to 65,536 keys and the
 projections with padded F16 rows. Keep full-logit captures outside Git; do not relax quality gates.
 
+Gufo 0.39.0's arithmetic IQ2_XXS sign fold (#1342) equals the removed
+`hip_ksigns_iq2xs` table at all 128 indices, and folding a table byte
+returns the byte, so the gate and MoE kernels read the same signs as
+before; the MMQ code that #1406 removed was not reachable from the C ABI the
+kernel crate binds.
+
 `tests/quality.rs` gates the target as Gufo v0.34.0's `ds4.target` does: the
 target file must be the pinned Flash 0731 one, and over the 100 official
 continuations (2,313 teacher-forced tokens) the token-weighted NLL must be at

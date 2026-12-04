@@ -17,8 +17,9 @@ use gufo_core::text::{
 };
 use gufo_serve::backend::InitialOutputState;
 use gufo_serve::backend::{
-    FinishReason, GenerationRequest, GenerationResult, PromptProgress, SamplingDefaults,
-    SessionState, StreamCallbacks, TextGenerationBackend, TokenCallback, TokenPiece, ToolFormat,
+    FinishReason, GenerationRequest, GenerationResult, PromptAdmissionBudget, PromptProgress,
+    SamplingDefaults, SessionState, SharedState, StreamCallbacks, TextGenerationBackend,
+    TokenCallback, TokenPiece, ToolFormat,
 };
 use gufo_serve::http::server::{HttpServer, HttpServices};
 use gufo_serve::http::{HttpResponse, HttpServerOptions, StreamLog};
@@ -59,6 +60,8 @@ pub struct FakeBackend {
     pub last_cache_prompt: AtomicBool,
     pub last_cache_persist: AtomicBool,
     pub sessions: Mutex<Vec<SessionState>>,
+    pub shared: Mutex<Option<SharedState>>,
+    pub prompt_budget: Mutex<Option<PromptAdmissionBudget>>,
     /// Prompt progress that started requests report before generating.
     pub progress: Mutex<Vec<PromptProgress>>,
     pub image_support: AtomicBool,
@@ -111,6 +114,8 @@ impl FakeBackend {
             last_cache_prompt: AtomicBool::new(true),
             last_cache_persist: AtomicBool::new(true),
             sessions: Mutex::new(Vec::new()),
+            shared: Mutex::new(None),
+            prompt_budget: Mutex::new(None),
             progress: Mutex::new(Vec::new()),
             image_support: AtomicBool::new(false),
             served_path: Mutex::new(String::new()),
@@ -293,6 +298,14 @@ impl TextGenerationBackend for FakeBackend {
         self.sessions.lock().expect("sessions").clone()
     }
 
+    fn shared_state(&self) -> Option<SharedState> {
+        *self.shared.lock().expect("shared")
+    }
+
+    fn prompt_admission_budget(&self) -> Option<PromptAdmissionBudget> {
+        *self.prompt_budget.lock().expect("prompt budget")
+    }
+
     fn supports_images(&self) -> bool {
         self.image_support.load(Ordering::SeqCst)
     }
@@ -398,6 +411,9 @@ impl TextGenerationBackend for FakeBackend {
         match self.failure.load(Ordering::SeqCst) {
             1 => return Err(Error::length("context exceeded")),
             2 => return Err(Error::invalid("invalid prompt")),
+            9 => {
+                return Err(Error::prompt_too_long(300_000, 262_143, "prompt exceeds the context"));
+            }
             // A failed probe: the backend reports device loss from then on.
             3 => {
                 self.lost.store(true, Ordering::SeqCst);
@@ -530,6 +546,8 @@ pub struct RunningServer {
     pub server: Arc<HttpServer>,
     /// Released when the accept loop returns.
     pub run_finished: Arc<Semaphore>,
+    /// Holds `/sse-held` open after its first event until released.
+    pub held_stream: Arc<Semaphore>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -616,6 +634,27 @@ impl RunningServer {
                 })
             }),
         );
+        // Streams one event, then holds the response open until the test
+        // releases `held_stream`.
+        let held_stream = Arc::new(Semaphore::default());
+        let held = held_stream.clone();
+        server.add(
+            "POST",
+            "/sse-held",
+            Arc::new(move |_, _| {
+                let held = held.clone();
+                Ok(HttpResponse {
+                    headers: event_stream(),
+                    streaming_body: Some(Box::new(move |write| {
+                        let _ = write(b"data: first\n\n");
+                        held.acquire();
+                        let _ = write(b"data: [DONE]\n\n");
+                        Ok(())
+                    })),
+                    ..HttpResponse::default()
+                })
+            }),
+        );
         server.add(
             "POST",
             "/sse-finish",
@@ -643,7 +682,7 @@ impl RunningServer {
             running.run(handle_signals);
             finished.release();
         });
-        Self { backend, server, run_finished, worker: Some(worker) }
+        Self { backend, server, run_finished, held_stream, worker: Some(worker) }
     }
 
     pub fn connect(&self) -> TcpStream {
@@ -684,6 +723,18 @@ impl Drop for RunningServer {
 
 pub fn expect_status(response: &str, status: u16) {
     assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "expected {status}:\n{response}");
+}
+
+/// The `X-Request-ID` a response carries, whatever case the transport
+/// writes its name in (`ResponseRequestId`); empty when absent.
+pub fn response_request_id(response: &str) -> &str {
+    const NAME: &str = "\r\nx-request-id: ";
+    let head = response.find("\r\n\r\n").map_or(response, |end| &response[..end + 2]);
+    head.to_ascii_lowercase().find(NAME).map_or("", |at| {
+        let begin = at + NAME.len();
+        let end = head[begin..].find("\r\n").map_or(head.len(), |end| begin + end);
+        &response[begin..end]
+    })
 }
 
 pub fn body_of(response: &str) -> &str {

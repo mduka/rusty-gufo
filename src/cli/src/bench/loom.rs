@@ -23,7 +23,9 @@ fn median(mut values: Vec<f64>) -> f64 {
 
 pub(super) fn run(o: &CliOptions) -> ExitCode {
     let model = o.model_path.borrow().clone();
-    let Some(backend) = crate::prompt::loom::load_backend(&model, "", Instant::now()) else {
+    let Some(backend) =
+        crate::prompt::loom::load_backend(&model, "", o.speculative(), Instant::now())
+    else {
         return ExitCode::from(1);
     };
     // A prompt of exactly `tokens` tokens, from repeated text.

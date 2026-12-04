@@ -252,6 +252,11 @@ pub struct RetentionRequest<'a> {
     /// A speculative generated copy may replace only another unused
     /// frontier.
     pub optional_frontier: bool,
+    /// A disk-only capture (over budget, or refused RAM after eviction): the
+    /// RAM records its tokens extend that have a disk copy are superseded by
+    /// it, so byte pressure reclaims those before any other conversation's
+    /// (see `RetentionPolicy::victim`; Gufo #1479).
+    pub supersedes_prefixes: bool,
 }
 
 impl<'a> RetentionRequest<'a> {
@@ -273,6 +278,7 @@ impl<'a> RetentionRequest<'a> {
             turn: 0,
             persistable: true,
             optional_frontier: false,
+            supersedes_prefixes: false,
         }
     }
 
@@ -371,9 +377,10 @@ impl Record {
     }
 }
 
-/// Called before pressure removes a RAM-only record; may pin one bounded
-/// demotion and must not reenter the policy.
-pub type Demotion = Box<dyn FnMut(Arc<Checkpoint>) + Send>;
+/// Called before pressure removes a RAM-only record, with the policy's
+/// index to query (it may not change it); may pin one bounded demotion and
+/// must not reenter the policy.
+pub type Demotion = Box<dyn FnMut(Arc<Checkpoint>, &PrefixIndex) + Send>;
 
 /// RAM retention of checkpoints, up to [`RetentionPolicy::RECORD_LIMIT`]
 /// records. Lookup and reader pins handed out earlier stay valid after
@@ -1040,6 +1047,50 @@ impl RetentionPolicy {
                 target = i;
             }
         }
+        // A disk-only capture supersedes the RAM records its tokens extend
+        // that already have a disk copy: the next turn restores the deeper
+        // disk checkpoint, and any other prompt that reaches one of them
+        // still restores it from disk. Take the shallowest of those, which
+        // saves the least prefill, before another conversation's last copy,
+        // but after disposable rank-0 copies. A record with no disk copy
+        // keeps the plain order: it may be a shared system/tools root that
+        // the next conversation needs, or another conversation's leaf that
+        // this one extends, and evicting it would demote it, pinning its
+        // backing until the write ends. Forks and branch points serve other
+        // continuations and are not taken; the caller protects the source
+        // and this turn's edit boundaries.
+        if r.supersedes_prefixes && !record_pressure && (target == limit || priority(target) != 0) {
+            let mut superseded = limit;
+            for i in 0..limit {
+                if i == source
+                    || !eligible(i)
+                    || self.records[i].forked
+                    || self.branch(i)
+                    || self.records[i].purpose == RetentionPurpose::BranchPoint
+                {
+                    continue;
+                }
+                let checkpoint = self.checkpoint(i);
+                if checkpoint.compatibility()[..] != r.compatibility[..]
+                    || checkpoint.input()[..] != r.input[..]
+                    || checkpoint.boundary() >= tokens
+                    || !prefix(checkpoint.tokens(), r.tokens)
+                    || !self.index.has_durable_copy(checkpoint)
+                {
+                    continue;
+                }
+                if superseded == limit
+                    || checkpoint.boundary() < self.checkpoint(superseded).boundary()
+                    || (checkpoint.boundary() == self.checkpoint(superseded).boundary()
+                        && self.records[i].last_used < self.records[superseded].last_used)
+                {
+                    superseded = i;
+                }
+            }
+            if superseded != limit {
+                return superseded;
+            }
+        }
         if target == limit && replaces_source {
             return source;
         }
@@ -1115,7 +1166,7 @@ impl RetentionPolicy {
             && let Some(demote) = self.demote.as_mut()
         {
             // Demotion is optional; pressure still releases the record.
-            demote(checkpoint);
+            demote(checkpoint, &self.index);
         }
         let record = std::mem::take(&mut self.records[i]);
         let (id, boundary) = record

@@ -16,9 +16,22 @@ impl Drop for ZJoin<'_> {
     }
 }
 
+/// What a chained pass's fused launch of one linear layer reads besides
+/// its state (Gufo #1459's `GdnPending`): the session's pending-rollback and
+/// chain words, the layer's ring of update rows and its rollback table.
+pub(crate) struct GdnPending<'a> {
+    pub keep: &'a DeviceIndices,
+    pub chain: &'a DeviceIndices,
+    pub ring: DeviceSliceMut<'a, f32>,
+    pub table: DeviceSliceMut<'a, u8>,
+}
+
 impl Pass<'_> {
     /// Gated DeltaNet for one linear layer over `mixed` into `block_out`
-    /// (`LinearAttention`).
+    /// (`LinearAttention`). With the output projection, the decode weight
+    /// prefetch reads it and `ffn_down`, the layer's FFN mixer down
+    /// projection, once the input projections are queued. With `pending` the
+    /// pass chains the layer's recurrent state (one fused launch).
     #[allow(clippy::too_many_arguments)]
     pub fn linear(
         &mut self,
@@ -30,6 +43,8 @@ impl Pass<'_> {
         speculative: bool,
         projections_ready: bool,
         project_output: bool,
+        ffn_down: Option<&Matrix>,
+        pending: Option<GdnPending<'_>>,
     ) -> Result<()> {
         let c = self.c().clone();
         let (r, w) = (self.row, self.w);
@@ -128,12 +143,11 @@ impl Pass<'_> {
             let z_len = z_part.len();
             self.ctx.dense_q(gate, &q, z_part.range(r * w.value..z_len))?;
         }
-        if !projections_ready {
-            self.ctx.dense(
-                &l.alpha_beta,
-                at(&self.s.mixed, r * w.hidden),
-                self.s.phase.slice_mut(self.s.alpha_beta.at(r * w.alpha_beta)),
+        if project_output {
+            self.prefetch(
                 n,
+                ffn_down.map(|down| (down, PREFETCH_MIXER_BYTES)),
+                Some((&l.out, PREFETCH_OUTPUT_BYTES)),
             )?;
         }
         // One activation precision across prefill chunk boundaries.
@@ -144,9 +158,45 @@ impl Pass<'_> {
         // F32 scratch has room for the slightly padded rows.
         let half_stride = if half_output && n >= 1024 { l.out.cols + 32 } else { 0 };
         let row_split = self.ctx.matrix_rows(n) && !speculative;
+        let (kh, vh, kernel, eps) =
+            (c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_conv_kernel, c.rms_eps);
+        // A decode pass runs as one launch (Gufo #1459, `GatedDeltaNet`'s
+        // `fused_decode`: four taps, F32 rows, no in-pass checkpoint, no Z
+        // wait), which also runs its alpha/beta projection (`GdnAlphaBeta`)
+        // for the formats `small_gemm` takes; same bytes as the separate
+        // launches.
+        let fused = n <= VEC_BATCH
+            && !row_split
+            && !tiled
+            && capture_count == 0
+            && z_join.event.is_none()
+            && !convolved
+            && kernel == 4
+            && channels.is_multiple_of(256)
+            && vh <= 64;
+        let ab = &l.alpha_beta;
+        let project_inside = fused
+            && !projections_ready
+            && !self.ctx.matrix_rows(n)
+            && ab.rows == 2 * vh
+            && matches!(ab.format(), GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16);
+        if !projections_ready && !project_inside {
+            self.ctx.dense(
+                ab,
+                at(&self.s.mixed, r * w.hidden),
+                self.s.phase.slice_mut(self.s.alpha_beta.at(r * w.alpha_beta)),
+                n,
+            )?;
+        }
         let saved = if speculative { n.saturating_sub(1) as usize } else { 0 };
+        // Only the fused launch reads and writes a chain; it takes every
+        // rollback row, which the history word may name.
+        if pending.is_some() && !fused {
+            return Err("a chained pass needs the fused Gated DeltaNet launch".into());
+        }
+        let given = if pending.is_some() { rows.len() } else { saved };
         let (first, rest) =
-            rows[..saved].split_first_mut().map_or((None, &mut [][..]), |(f, r)| (Some(f), r));
+            rows[..given].split_first_mut().map_or((None, &mut [][..]), |(f, r)| (Some(f), r));
         fn slices(
             row: &mut RollbackRow,
             layer: usize,
@@ -186,9 +236,10 @@ impl Pass<'_> {
         }
         let [s0, s1, s2, s3] = states;
         let [h0, h1, h2, h3] = histories;
-        let ([qkv, z, alpha_beta], [conv_scratch, qn, kn, raw, gdn_out]) = self.s.phase.views(
-            [self.s.qkvz.at(qkv_at), self.s.qkvz.at(z_at), self.s.alpha_beta.at(r * w.alpha_beta)],
+        let ([qkv, z], [alpha_beta, conv_scratch, qn, kn, raw, gdn_out]) = self.s.phase.views(
+            [self.s.qkvz.at(qkv_at), self.s.qkvz.at(z_at)],
             [
+                self.s.alpha_beta.at(r * w.alpha_beta),
                 self.s.conv_scratch.at(0),
                 self.s.qn.at(r * w.key),
                 self.s.kn.at(r * w.key),
@@ -196,8 +247,6 @@ impl Pass<'_> {
                 self.s.gdn_out.at(r * w.value),
             ],
         );
-        let (kh, vh, kernel, eps) =
-            (c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_conv_kernel, c.rms_eps);
         let q8_bytes = k::q8_tiled_bytes(n as usize, w.value);
         // The decode output projection reads the epilogue's Q8_1 rows.
         let rows = project_output
@@ -212,14 +261,220 @@ impl Pass<'_> {
             // `x_q8t`, with or without that projection.
             self.ctx.stage.q8t_src = None;
         }
-        let result = if half_stride != 0 {
+        let result = if fused {
+            let rows_q8 = rows.then(|| {
+                let (slot, rows_q8) = self.ctx.claim_q8(n, l.out.cols);
+                rows_slot = Some(slot);
+                rows_q8
+            });
+            let mut states: [Option<DeviceSliceMut<'_, f32>>; ROLLBACK_ROWS as usize] =
+                Default::default();
+            let mut convs: [Option<DeviceSliceMut<'_, f32>>; ROLLBACK_ROWS as usize] =
+                Default::default();
+            states[0] = state_first;
+            convs[0] = conv_first;
+            for (i, (s, h)) in state_rest.into_iter().zip(conv_rest).enumerate() {
+                states[i + 1] = Some(s);
+                convs[i + 1] = Some(h);
+            }
+            let [s0, s1, s2, s3, s4, s5, s6] = states;
+            let [h0, h1, h2, h3, h4, h5, h6] = convs;
+            let x = at(&self.s.mixed, r * w.hidden);
+            let fused_state = self.s.gdn_fused_state.as_mut_slice();
+            let snapshot_rows = saved as u32;
+            let result = match (pending, project_inside) {
+                (Some(p), true) => k::gated_delta_net_fused_project_pending(
+                    stream,
+                    qkv,
+                    qkv_stride,
+                    z,
+                    z_stride,
+                    alpha_beta,
+                    l.conv1d.view(),
+                    l.a.view(),
+                    l.dt.view(),
+                    l.norm.view(),
+                    state.conv_state.as_mut_slice(),
+                    conv_scratch,
+                    qn,
+                    kn,
+                    raw,
+                    state.state.as_mut_slice(),
+                    gdn_out,
+                    rows_q8,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                    s4,
+                    s5,
+                    s6,
+                    h0,
+                    h1,
+                    h2,
+                    h3,
+                    h4,
+                    h5,
+                    h6,
+                    snapshot_rows,
+                    ab.view(),
+                    x,
+                    ab.cols,
+                    p.keep.view(),
+                    p.chain.view(),
+                    Some(p.ring),
+                    p.table,
+                    given as u32,
+                    n,
+                    kh,
+                    vh,
+                    eps,
+                    fused_state,
+                    k::GDN_FUSED_STATE_WORDS,
+                ),
+                (Some(p), false) => k::gated_delta_net_fused_pending(
+                    stream,
+                    qkv,
+                    qkv_stride,
+                    z,
+                    z_stride,
+                    alpha_beta,
+                    l.conv1d.view(),
+                    l.a.view(),
+                    l.dt.view(),
+                    l.norm.view(),
+                    state.conv_state.as_mut_slice(),
+                    conv_scratch,
+                    qn,
+                    kn,
+                    raw,
+                    state.state.as_mut_slice(),
+                    gdn_out,
+                    rows_q8,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                    s4,
+                    s5,
+                    s6,
+                    h0,
+                    h1,
+                    h2,
+                    h3,
+                    h4,
+                    h5,
+                    h6,
+                    snapshot_rows,
+                    p.keep.view(),
+                    p.chain.view(),
+                    Some(p.ring),
+                    p.table,
+                    given as u32,
+                    n,
+                    kh,
+                    vh,
+                    eps,
+                    fused_state,
+                    k::GDN_FUSED_STATE_WORDS,
+                ),
+                (None, true) => k::gated_delta_net_fused_project(
+                    stream,
+                    qkv,
+                    qkv_stride,
+                    z,
+                    z_stride,
+                    alpha_beta,
+                    l.conv1d.view(),
+                    l.a.view(),
+                    l.dt.view(),
+                    l.norm.view(),
+                    state.conv_state.as_mut_slice(),
+                    conv_scratch,
+                    qn,
+                    kn,
+                    raw,
+                    state.state.as_mut_slice(),
+                    gdn_out,
+                    rows_q8,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                    s4,
+                    s5,
+                    s6,
+                    h0,
+                    h1,
+                    h2,
+                    h3,
+                    h4,
+                    h5,
+                    h6,
+                    snapshot_rows,
+                    ab.view(),
+                    x,
+                    ab.cols,
+                    n,
+                    kh,
+                    vh,
+                    eps,
+                    fused_state,
+                    k::GDN_FUSED_STATE_WORDS,
+                ),
+                (None, false) => k::gated_delta_net_fused(
+                    stream,
+                    qkv,
+                    qkv_stride,
+                    z,
+                    z_stride,
+                    alpha_beta,
+                    l.conv1d.view(),
+                    l.a.view(),
+                    l.dt.view(),
+                    l.norm.view(),
+                    state.conv_state.as_mut_slice(),
+                    conv_scratch,
+                    qn,
+                    kn,
+                    raw,
+                    state.state.as_mut_slice(),
+                    gdn_out,
+                    rows_q8,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                    s4,
+                    s5,
+                    s6,
+                    h0,
+                    h1,
+                    h2,
+                    h3,
+                    h4,
+                    h5,
+                    h6,
+                    snapshot_rows,
+                    n,
+                    kh,
+                    vh,
+                    eps,
+                    fused_state,
+                    k::GDN_FUSED_STATE_WORDS,
+                ),
+            };
+            // The host checks above are the launch's own: it declines
+            // nothing here.
+            result
+        } else if half_stride != 0 {
             k::gated_delta_net_half_strided(
                 stream,
                 qkv,
                 qkv_stride,
                 z,
                 z_stride,
-                alpha_beta,
+                alpha_beta.as_const(),
                 l.conv1d.view(),
                 l.a.view(),
                 l.dt.view(),
@@ -266,7 +521,7 @@ impl Pass<'_> {
                 qkv_stride,
                 z,
                 z_stride,
-                alpha_beta,
+                alpha_beta.as_const(),
                 l.conv1d.view(),
                 l.a.view(),
                 l.dt.view(),
@@ -312,7 +567,7 @@ impl Pass<'_> {
                 qkv_stride,
                 z,
                 z_stride,
-                alpha_beta,
+                alpha_beta.as_const(),
                 l.conv1d.view(),
                 l.a.view(),
                 l.dt.view(),
@@ -360,7 +615,7 @@ impl Pass<'_> {
                 qkv_stride,
                 z,
                 z_stride,
-                alpha_beta,
+                alpha_beta.as_const(),
                 l.conv1d.view(),
                 l.a.view(),
                 l.dt.view(),
@@ -407,7 +662,7 @@ impl Pass<'_> {
                 qkv_stride,
                 z,
                 z_stride,
-                alpha_beta,
+                alpha_beta.as_const(),
                 l.conv1d.view(),
                 l.a.view(),
                 l.dt.view(),

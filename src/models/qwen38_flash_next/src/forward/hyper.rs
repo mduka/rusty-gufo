@@ -46,7 +46,10 @@ impl Pass<'_> {
                 return self.hc_mix_fused(m, p, with_inject);
             }
             // Another use of the mixer after all: run the combine that was
-            // left.
+            // left, after the MoE epilogue it would have run.
+            if p.moe {
+                self.pending_moe_epilogue(p.n)?;
+            }
             launched(
                 k::hc_combine_q8_1(
                     self.ctx.stream,
@@ -358,9 +361,57 @@ impl Pass<'_> {
         let inject_len = p.n as usize
             * c.hc_count as usize
             * (p.inject_parts.max(k::inject_parts(hidden)) as usize);
-        launched(
+        // Blocks left idle once the down tiles are done load the head of the
+        // projection after this mixer (Gufo #1459, `HcFusedMix::next`).
+        let next = self.mix_next.and_then(|next| prefetch_range(next, MIX_NEXT_BYTES));
+        let next_bytes = next.as_ref().map_or(0, |next| next.len());
+        let mixed_q8 = Some(mixed_q8.slice_mut(0..k::q8_1_bytes(p.n as usize, w.hidden)));
+        let xn_q8 = xn_q8.slice_mut(0..k::q8_1_bytes(p.n as usize, w.hc));
+        let stream = self.ctx.stream;
+        let result = if p.moe {
+            // The MoE epilogue the combine waits for, as the launch's first
+            // phase (`HcFusedMix::moe_out`).
+            let used = c.num_experts_used;
+            let e1 = c.num_experts + 1;
+            let slots = p.n as usize * used as usize * w.hidden;
+            k::hc_mix_q8_fused_moe(
+                stream,
+                m.down.view(),
+                m.up.view(),
+                at_mut(&mut self.s.res, p.res_at),
+                at_mut(&mut self.s.block_out, r * w.hidden),
+                at_mut(&mut self.s.inject, p.inject_at),
+                p.inject_parts,
+                m.norm.view(),
+                at_mut(&mut self.s.xn, r * w.hc),
+                xn_q8,
+                at_mut(&mut self.s.lo, r * w.lo),
+                self.s.lo_q8.as_mut_slice(),
+                lo_q8_cols,
+                fused_inject,
+                at_mut(&mut self.s.mixed, r * w.hidden),
+                mixed_q8,
+                hidden,
+                c.hc_count,
+                c.hc_low_rank,
+                c.rms_eps,
+                1.0 / c.hc_count as f32,
+                next,
+                next_bytes,
+                self.s.phase.slice(self.s.down_e.at(r * w.used * w.hidden)).range(0..slots),
+                at(&self.s.weights, r * w.used),
+                at(&self.s.shexp_out, r * w.hidden),
+                at(&self.s.router, r * w.router + c.num_experts as usize),
+                e1,
+                used,
+                self.s.hc_fused_state.as_mut_slice(),
+                k::HC_MIX_Q8_FUSED_STATE_WORDS,
+                p.n,
+                inject_len,
+            )
+        } else {
             k::hc_mix_q8_fused(
-                self.ctx.stream,
+                stream,
                 m.down.view(),
                 m.up.view(),
                 at_mut(&mut self.s.res, p.res_at),
@@ -369,25 +420,27 @@ impl Pass<'_> {
                 p.inject_parts,
                 m.norm.view(),
                 at_mut(&mut self.s.xn, r * w.hc),
-                xn_q8.slice_mut(0..k::q8_1_bytes(p.n as usize, w.hc)),
+                xn_q8,
                 at_mut(&mut self.s.lo, r * w.lo),
                 self.s.lo_q8.as_mut_slice(),
                 lo_q8_cols,
                 fused_inject,
                 at_mut(&mut self.s.mixed, r * w.hidden),
-                Some(mixed_q8.slice_mut(0..k::q8_1_bytes(p.n as usize, w.hidden))),
+                mixed_q8,
                 hidden,
                 c.hc_count,
                 c.hc_low_rank,
                 c.rms_eps,
                 1.0 / c.hc_count as f32,
+                next,
+                next_bytes,
                 self.s.hc_fused_state.as_mut_slice(),
                 k::HC_MIX_Q8_FUSED_STATE_WORDS,
                 p.n,
                 inject_len,
-            ),
-            "fused HC mixer failed",
-        )?;
+            )
+        };
+        launched(result, "fused HC mixer failed")?;
         self.ctx.route.inject_fused = None;
         self.ctx.stage.q8t_src = None;
         self.ctx.stage.half_src = None;
@@ -466,6 +519,23 @@ impl Pass<'_> {
         let c = self.c().clone();
         let (r, w) = (self.row, self.w);
         let stream = self.ctx.stream;
+        // A decode batch's next mixer quantizes xn for its down projection:
+        // the combine joins that mixer's single launch, which also runs the
+        // F32 MoE epilogue the MoE left (Gufo #1459); otherwise that epilogue
+        // runs first.
+        let fuse_next = fuse
+            && !self.ctx.matrix_rows(n)
+            && match (gamma, next) {
+                (Some(gamma), Some(next)) => {
+                    gamma.view().address() == next.norm.view().address()
+                        && self.fused_mixer(next, n)
+                }
+                _ => false,
+            };
+        let moe_vec = std::mem::take(&mut self.ctx.route.moe_vec_pending);
+        if moe_vec && !fuse_next {
+            self.pending_moe_epilogue(n)?;
+        }
         let xn_half = self.wide_mixer && self.ctx.matrix_rows(n) && gamma.is_some();
         self.ctx.route.xn_half = xn_half;
         self.ctx.route.xn_q8 = None;
@@ -645,11 +715,7 @@ impl Pass<'_> {
         // A decode batch's next mixer quantizes xn for its down projection:
         // the combine writes those rows as well, or joins that mixer's
         // single launch.
-        if fuse
-            && let (Some(gamma), Some(next)) = (gamma, next)
-            && gamma.view().address() == next.norm.view().address()
-            && self.fused_mixer(next, n)
-        {
+        if fuse_next && let (Some(gamma), Some(next)) = (gamma, next) {
             let (slot, _) = self.ctx.claim_q8(n, next.down.cols);
             self.ctx.record_q8(slot, at(&self.s.xn, r * w.hc), n, next.down.cols);
             self.ctx.route.xn_q8 = Some(slot);
@@ -662,6 +728,7 @@ impl Pass<'_> {
                 inject_parts: parts,
                 n,
                 xn_slot: slot,
+                moe: moe_vec,
             });
             return Ok(());
         }

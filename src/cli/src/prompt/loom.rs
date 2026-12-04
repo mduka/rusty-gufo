@@ -9,7 +9,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gufo_core::text::{ChatMessage, ChatRequest, ChatRole, ReasoningMarkup, TextModelRunner as _};
+use gufo_core::text::{
+    ChatMessage, ChatRequest, ChatRole, Error, ReasoningMarkup, TextModelRunner as _,
+};
 use gufo_loom::{LoomOptions, LoomRunner};
 use gufo_serve::backend::{GenerationResult, TextGenerationBackend, TokenPiece};
 use gufo_serve::pool::{TextRunnerPool, TextRunnerRamCacheOptions};
@@ -17,6 +19,7 @@ use gufo_serve::scheduled_backend::ScheduledBackend;
 use gufo_serve::scheduler::TextSchedulerPolicy;
 
 use super::{PromptOptions, cpp_double};
+use crate::speculative::{SpeculativeConfig, loom_backend};
 
 type Backend = ScheduledBackend<LoomRunner<gufo_loom::embed::Model>>;
 
@@ -39,13 +42,25 @@ pub(super) fn refuse_directory(options: &PromptOptions) -> Option<ExitCode> {
     refuse_directory_path(&options.model_path)
 }
 
-/// The server's backend with one session for the package (`LoadBackend`).
-pub(crate) fn load_backend(model: &str, vision_model: &str, start: Instant) -> Option<Backend> {
+/// The server's backend with one session for the package (`LoadBackend`),
+/// with the command line's speculative backend and draft model, as `gufo
+/// serve` gives them (`PrepareRunnerOptions`): the package decides whether
+/// it can draft.
+pub(crate) fn load_backend(
+    model: &str,
+    vision_model: &str,
+    speculative: Result<SpeculativeConfig, String>,
+    start: Instant,
+) -> Option<Backend> {
     let loaded = (|| {
+        let speculative = speculative.map_err(Error::invalid)?;
         let runner = gufo_loom::load(&LoomOptions {
             model_path: model.to_owned(),
             sessions: 1,
             vision_model_path: (!vision_model.is_empty()).then(|| vision_model.into()),
+            speculative: loom_backend(speculative.backend),
+            draft_model: (!speculative.draft_model_path.is_empty())
+                .then(|| speculative.draft_model_path.into()),
             ..LoomOptions::default()
         })?;
         let pool = TextRunnerPool::with_ram_cache(
@@ -95,6 +110,17 @@ fn print_stats(result: &GenerationResult) {
         cpp_double(prefill),
         cpp_double(decode)
     );
+    if result.draft_rounds > 0 {
+        eprintln!(
+            "[Speculative]: cycles={} drafted={} accepted={} lookup_proposed={} \
+             lookup_accepted={}",
+            result.draft_rounds,
+            result.draft_tokens,
+            result.draft_accepted_tokens,
+            result.lookup_tokens,
+            result.lookup_accepted_tokens
+        );
+    }
 }
 
 /// Writes each piece as it arrives.
@@ -124,7 +150,9 @@ fn split_reasoning(text: &str, markup: &ReasoningMarkup) -> (String, String) {
 }
 
 pub(super) fn run_prompt(options: &PromptOptions, start: Instant) -> ExitCode {
-    let Some(backend) = load_backend(&options.model_path, &options.vision_model_path, start) else {
+    let Some(backend) =
+        load_backend(&options.model_path, &options.vision_model_path, options.speculative(), start)
+    else {
         return ExitCode::from(1);
     };
     let result = if options.use_chat_template {
@@ -166,7 +194,9 @@ pub(super) fn run_prompt(options: &PromptOptions, start: Instant) -> ExitCode {
 }
 
 pub(super) fn run_chat(options: &PromptOptions, start: Instant) -> ExitCode {
-    let Some(backend) = load_backend(&options.model_path, &options.vision_model_path, start) else {
+    let Some(backend) =
+        load_backend(&options.model_path, &options.vision_model_path, options.speculative(), start)
+    else {
         return ExitCode::from(1);
     };
     let mut request = ChatRequest::default();

@@ -110,6 +110,10 @@ struct Pages<B: StateBackend> {
     /// Recycled pages a failed call mapped but did not clear: the next call
     /// clears them before it publishes their rows.
     uncleared: Vec<usize>,
+    /// Pages a failed call mapped but could not make accessible: the next
+    /// call does that before it publishes their rows (Rust only; Gufo #1531
+    /// gives them back).
+    unaccessed: Vec<usize>,
     /// [`Region::ensure`] mapped a page at a dirty address and no settle
     /// answered it yet: no row of it is published before one does (Rust
     /// only).
@@ -179,6 +183,7 @@ impl<B: StateBackend> Pages<B> {
             written_here: vec![false; pages],
             requested_rows,
             uncleared: Vec::new(),
+            unaccessed: Vec::new(),
             remap_owed: false,
         }
     }
@@ -465,9 +470,10 @@ impl<B: StateBackend> Region<B> {
         RemapBarrier::hold();
         self.unmap_marked(mapped, &mut pages, &release, true);
         RemapBarrier::release();
-        // Pages that went need no clear any more.
-        let Pages { mapped: still_mapped, uncleared, .. } = &mut *pages;
+        // Pages that went need no clear or access any more.
+        let Pages { mapped: still_mapped, uncleared, unaccessed, .. } = &mut *pages;
         uncleared.retain(|&p| still_mapped[p]);
+        unaccessed.retain(|&p| still_mapped[p]);
         pages.requested_rows = pages.requested_rows.min(rows);
         self.backed_rows.store(self.backed_rows().min(rows), Ordering::Release);
         self.settle_shared_end(&pages);
@@ -580,7 +586,8 @@ impl<B: StateBackend> Region<B> {
     /// and every other page of those rows is private to the region or
     /// unmapped, so a load may write it. Pages past the rows stay as they
     /// are. Returns, per page of `plan`, whether the region now maps the
-    /// planned page; a page that could not be mapped is left for a copy.
+    /// planned page; a page that could not be mapped, or the device not
+    /// given access to, is left for a copy.
     /// Rows are backed afterwards only as far as [`Region::backed_rows`]
     /// says: [`Region::ensure`] before loading. Same thread rule as
     /// [`Region::prepare_write`], and [`Region::settle_remaps`] once after
@@ -638,10 +645,14 @@ impl<B: StateBackend> Region<B> {
         // can back them ahead instead of each load doing it behind the
         // model's work.
         let mut remapped = dropped;
+        // Pages the device got no access to: given back below, for the
+        // loads.
+        let mut refused = Vec::new();
         let (mut run_begin, mut run_end) = (0usize, 0usize);
-        let flush = |begin: &mut usize, end: &mut usize| {
-            if *end != *begin {
-                let _ = backend.set_access(range, *begin, *end - *begin);
+        let flush = |begin: &mut usize, end: &mut usize, refused: &mut Vec<bool>| {
+            if *end != *begin && !backend.set_access(range, *begin, *end - *begin) {
+                refused.resize(mapped.pages, false);
+                refused[*begin..*end].fill(true);
             }
             *begin = 0;
             *end = 0;
@@ -677,14 +688,24 @@ impl<B: StateBackend> Region<B> {
             self.mapped_bytes.fetch_add(PAGE_BYTES, Ordering::Relaxed);
             adopted[p] = true;
             if run_end != p {
-                flush(&mut run_begin, &mut run_end);
+                flush(&mut run_begin, &mut run_end, &mut refused);
             }
             if run_end == run_begin {
                 run_begin = p;
             }
             run_end = p + 1;
         }
-        flush(&mut run_begin, &mut run_end);
+        flush(&mut run_begin, &mut run_end, &mut refused);
+        if !refused.is_empty() {
+            // As above: held until the caller's settle_remaps, whose barrier
+            // then also cleans these addresses for the loads.
+            RemapBarrier::hold();
+            self.unmap_marked(mapped, &mut pages, &refused, true);
+            remapped = true;
+            for (adopted, &refused) in adopted.iter_mut().zip(&refused) {
+                *adopted &= !refused;
+            }
+        }
         if remapped {
             RemapBarrier::note_remap();
         }
@@ -699,8 +720,10 @@ impl<B: StateBackend> Region<B> {
     /// pages: lets the device reach them ([`RemapBarrier`]), then fills or
     /// clears the replaced pages (`SettleRemaps`). One call serves every
     /// region of the device; without remaps it costs two atomic reads.
-    /// [`RegionError::SettleFailed`] when the barrier or a page copy failed:
-    /// then the rows of the write or restore are not to be used, and every
+    /// [`RegionError::SettleFailed`] when the barrier or a page copy failed,
+    /// also one this thread queued that another call ran and gave up
+    /// ([`PagePool::settle_remaps`]): then the rows of the write or restore
+    /// are not to be used, and every
     /// later write or restore must settle again before the device uses
     /// them, as each one's own call does. Same thread rule as
     /// [`Region::prepare_write`].
@@ -845,7 +868,7 @@ impl<B: StateBackend> Region<B> {
                 }
                 // No scratch address free: run what is queued, which unmaps
                 // the aliases of the copies it runs. These stay handed out.
-                if aliases.len() == count || attempt == 1 || !pool.settle_remaps() {
+                if aliases.len() == count || attempt == 1 || !pool.settle_barrier() {
                     break;
                 }
             }
@@ -927,12 +950,11 @@ impl<B: StateBackend> Region<B> {
         // The new pages reach the device, and get their copies, in the
         // caller's settle_remaps, before it launches the write.
         RemapBarrier::note_remap();
-        if !ok {
-            let backed = self.backed_rows().min(self.mapped_prefix_rows(pages));
-            pages.requested_rows = pages.requested_rows.min(backed);
-            self.backed_rows.store(backed, Ordering::Release);
-        }
-        // Make the pages that did map accessible, one call per run.
+        // Make the pages that did map accessible, one call per run. The
+        // device may not reach a run whose access change failed: it goes
+        // back, with the copies and clears queued into it (Gufo #1531 gives
+        // the whole run back after any failure).
+        let mut refused = vec![false; mapped.pages];
         let mut p = first;
         while p < first + count {
             if !pages.mapped[p] {
@@ -943,8 +965,19 @@ impl<B: StateBackend> Region<B> {
             while end < first + count && pages.mapped[end] {
                 end += 1;
             }
-            ok &= backend.set_access(range, p, end - p);
+            if !backend.set_access(range, p, end - p) {
+                refused[p..end].fill(true);
+                ok = false;
+            }
             p = end;
+        }
+        if !ok {
+            // Still within this thread's hold.
+            self.unmap_marked(mapped, pages, &refused, true);
+            // The rows from the first page that went are no longer backed.
+            let backed = self.backed_rows().min(self.mapped_prefix_rows(pages));
+            pages.requested_rows = pages.requested_rows.min(backed);
+            self.backed_rows.store(backed, Ordering::Release);
         }
         if ok { Ok(()) } else { Err(RegionError::MapFailed) }
     }
@@ -1030,24 +1063,49 @@ impl<B: StateBackend> Region<B> {
         };
         let ledger = StateLedger::process();
         // Pages mapped since the last hipMemSetAccess, made accessible in one
-        // call per run.
+        // call per run; a run the backend refuses stays owed.
         let (mut run_begin, mut run_end) = (0usize, 0usize);
-        let flush = |begin: &mut usize, end: &mut usize| {
+        let flush = |begin: &mut usize, end: &mut usize, unaccessed: &mut Vec<usize>| {
             let ok = *end == *begin || backend.set_access(range, *begin, *end - *begin);
+            if !ok {
+                unaccessed.extend(*begin..*end);
+            }
             *begin = 0;
             *end = 0;
             ok
         };
-        // Pages an earlier call mapped but could not clear come first.
+        // Pages an earlier call mapped but could not clear or make
+        // accessible come first.
         let mut recycled = std::mem::take(&mut pages.uncleared);
+        let mut unaccessed = std::mem::take(&mut pages.unaccessed);
         let mut backed = self.shape.rows;
         // Every return after a page was mapped keeps what is still owed:
-        // the clears of recycled pages, and the barrier of remapped ones.
+        // the clears of recycled pages, the access of pages that did not get
+        // it, and the barrier of remapped ones. None of their rows is
+        // published before.
         macro_rules! fail {
             ($error:expr) => {{
                 pages.uncleared = recycled;
+                pages.unaccessed = unaccessed;
                 return Err($error);
             }};
+        }
+        if !unaccessed.is_empty() {
+            let mut owed = std::mem::take(&mut unaccessed);
+            owed.sort_unstable();
+            let mut i = 0;
+            while i < owed.len() {
+                let mut j = i + 1;
+                while j < owed.len() && owed[j] == owed[j - 1] + 1 {
+                    j += 1;
+                }
+                let (mut begin, mut end) = (owed[i], owed[j - 1] + 1);
+                let _ = flush(&mut begin, &mut end, &mut unaccessed);
+                i = j;
+            }
+            if !unaccessed.is_empty() {
+                fail!(RegionError::AccessFailed);
+            }
         }
         for segment in 0..self.shape.segments {
             let start = segment * self.stride;
@@ -1071,14 +1129,14 @@ impl<B: StateBackend> Region<B> {
                 if let Some(account) = &self.account
                     && !account.on_map(PAGE_BYTES)
                 {
-                    let _ = flush(&mut run_begin, &mut run_end);
+                    let _ = flush(&mut run_begin, &mut run_end, &mut unaccessed);
                     fail!(RegionError::Exhausted);
                 }
                 let Some((page, reused)) = mapped.pool.acquire() else {
                     if let Some(account) = &self.account {
                         account.on_unmap(PAGE_BYTES);
                     }
-                    let _ = flush(&mut run_begin, &mut run_end);
+                    let _ = flush(&mut run_begin, &mut run_end, &mut unaccessed);
                     fail!(RegionError::Exhausted);
                 };
                 if let Err(page) = backend.map(range, p, page) {
@@ -1086,7 +1144,7 @@ impl<B: StateBackend> Region<B> {
                     if let Some(account) = &self.account {
                         account.on_unmap(PAGE_BYTES);
                     }
-                    let _ = flush(&mut run_begin, &mut run_end);
+                    let _ = flush(&mut run_begin, &mut run_end, &mut unaccessed);
                     fail!(RegionError::MapFailed);
                 }
                 pages.mapped[p] = true;
@@ -1101,7 +1159,7 @@ impl<B: StateBackend> Region<B> {
                 }
                 ledger.add_mapped(PAGE_BYTES);
                 self.mapped_bytes.fetch_add(PAGE_BYTES, Ordering::Relaxed);
-                if run_end != p && !flush(&mut run_begin, &mut run_end) {
+                if run_end != p && !flush(&mut run_begin, &mut run_end, &mut unaccessed) {
                     fail!(RegionError::AccessFailed);
                 }
                 if run_end == run_begin {
@@ -1111,15 +1169,16 @@ impl<B: StateBackend> Region<B> {
             }
             backed = backed.min(self.covered_rows((end * PAGE_BYTES).max(start), segment));
         }
-        if !flush(&mut run_begin, &mut run_end) {
+        if !flush(&mut run_begin, &mut run_end, &mut unaccessed) {
             fail!(RegionError::AccessFailed);
         }
         // Remapped pages, also those of an earlier call whose settle was
         // refused (this thread captured a graph), publish no row before the
         // barrier ran. The pool's thread never runs it: it goes on only once
-        // nothing is left to settle.
+        // nothing is left to settle. Only the barrier counts here: work
+        // another call gave up fails its owner's settle_remaps.
         if pages.remap_owed {
-            let settled = if ahead { mapped.pool.settled() } else { mapped.pool.settle_remaps() };
+            let settled = if ahead { mapped.pool.settled() } else { mapped.pool.settle_barrier() };
             if !settled {
                 fail!(RegionError::SettleFailed);
             }

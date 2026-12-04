@@ -23,7 +23,7 @@ use gufo_serve::http::{HttpRequest, HttpResponse};
 use gufo_serve::logprobs::{DecodedLogprob, LogprobDecoder};
 use gufo_serve::openai_chat::{
     ResponsesReasoningTarget, create_anthropic_message, create_openai_response, handle_openai_chat,
-    parse_tool_controls,
+    parse_openai_response_controls,
 };
 use gufo_serve::response_format::parse_response_format;
 
@@ -373,7 +373,10 @@ fn responses(
     }
     let mut chat = ChatRequest::default();
     chat.reasoning.enabled = Some(reasoning);
-    parse_tool_controls(&body, &mut chat, true).expect("valid Responses tool controls");
+    assert!(
+        parse_openai_response_controls(&body, &mut chat).expect("decoder").is_none(),
+        "valid Responses tool controls"
+    );
     let dynamic: Arc<dyn TextGenerationBackend> = backend.clone();
     create_openai_response(
         &request(&body.dump().expect("dump")),
@@ -2576,7 +2579,10 @@ fn schema_checked_numbers_keep_spelling() {
         for stream in [false, true] {
             let mut chat = ChatRequest::default();
             chat.reasoning.enabled = Some(true);
-            parse_tool_controls(&body, &mut chat, true).expect("valid controls");
+            assert!(
+                parse_openai_response_controls(&body, &mut chat).expect("decoder").is_none(),
+                "valid controls"
+            );
             chat.constrained_tools = false;
             let backend = FakeBackend::new();
             backend.config().tool_format = Some(ToolFormat::Qwen);
@@ -5620,7 +5626,10 @@ fn tool_boundary_request_with(
                 .collect();
             flat.set("tools", tools);
             let mut chat = ChatRequest::default();
-            parse_tool_controls(&flat, &mut chat, true).expect("tool controls");
+            assert!(
+                parse_openai_response_controls(&flat, &mut chat).expect("decoder").is_none(),
+                "tool controls"
+            );
             let dynamic: Arc<dyn TextGenerationBackend> = backend.clone();
             create_anthropic_message(
                 &request("{}"),
@@ -6283,7 +6292,12 @@ fn incremental_tool_arguments() {
                         flat.set("tools", tools);
                         let mut chat = ChatRequest::default();
                         chat.reasoning.enabled = Some(reasoning);
-                        parse_tool_controls(&flat, &mut chat, true).expect("tool controls");
+                        assert!(
+                            parse_openai_response_controls(&flat, &mut chat)
+                                .expect("decoder")
+                                .is_none(),
+                            "tool controls"
+                        );
                         let dynamic: Arc<dyn TextGenerationBackend> = backend.clone();
                         create_anthropic_message(
                             &request("{}"),
@@ -6927,7 +6941,12 @@ fn responses_logprobs() {
                         r#"{"tools":[{"type":"function","name":"record","parameters":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}}]}"#,
                     )
                     .expect("json");
-                    parse_tool_controls(&body, &mut chat, true).expect("tool fixture parses");
+                    assert!(
+                        parse_openai_response_controls(&body, &mut chat)
+                            .expect("decoder")
+                            .is_none(),
+                        "tool fixture parses"
+                    );
                 }
                 if fixture.structured {
                     let format = json::parse_str(r#"{"type":"json_object"}"#).expect("json");

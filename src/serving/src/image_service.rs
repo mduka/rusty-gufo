@@ -1,8 +1,9 @@
 //! Image serving shared by the HTTP API layers (the OpenAI
-//! [`crate::image_api`] and the A1111 [`crate::sdapi`]): adapters, request
-//! bounds, capabilities, the generation gate and the generation loop
-//! (`src/cli/serve/image_service.cpp`). The API layers own their payloads
-//! and never share them.
+//! [`crate::image_api`] and the A1111 [`crate::sdapi`]): request decoding
+//! ([`decode_image_request`] over gufo-image-request, which reads either
+//! API's body), adapters, request bounds, capabilities, the generation gate
+//! and the generation loop (`src/serving/vision/image_service.cpp`). The API
+//! layers own their responses and never share them.
 //!
 //! Generation ([`ImageRunner`]), adapter registration ([`ImageLoras`]) and
 //! the PNG/JPEG codec ([`ImageCodec`]: `qwen_image_21::DecodeImage` and
@@ -16,7 +17,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use gufo_core::text::{CancellationCheck, Error, Result};
+use gufo_image_request::{Api, Failure, GufoImageLora, GufoImageOptions, Loras, Outcome, Source};
 
+use crate::http::HttpRequest;
+use crate::image_url::{ImageReadBudget, read_image_url};
 use crate::logging;
 use crate::metrics::format_general;
 
@@ -686,6 +690,203 @@ fn lora_list(loras: &[ImageLora]) -> String {
         .map(|lora| format!("{}:{}", lora.name, format_general(f64::from(lora.scale))))
         .collect();
     if list.is_empty() { "none".to_owned() } else { list.join(",") }
+}
+
+/// The background a request asks for (`ext::ImageBackground`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ImageBackground {
+    #[default]
+    Auto,
+    /// Remaining alpha is composited over white before encoding.
+    Opaque,
+    /// The prompt asks Qwen-Image for an RGBA image with a transparent
+    /// background.
+    Transparent,
+}
+
+/// `DecodedImageRequest`: an accepted request with the service's defaults
+/// applied, the number of images it asks for and its background.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedImageRequest {
+    pub request: ImageRequest,
+    pub count: usize,
+    pub background: ImageBackground,
+}
+
+/// `ImageRequestRejection`: a request the decoder refused, a 400 or a 404
+/// for a model the service does not serve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRequestRejection {
+    pub status: u16,
+    pub message: String,
+}
+
+/// What the image request decoder asks and reports (`ImageDecoder`).
+struct ImageDecoder<'s> {
+    service: &'s ImageService,
+    request: ImageRequest,
+    loras: Vec<GufoImageLora>,
+    /// Why a callback failed; returned in place of the decoder's status.
+    failure: Option<Error>,
+}
+
+impl ImageDecoder<'_> {
+    /// `LoadImage`: an upload's bytes, or base64 or a data URL inline; URLs
+    /// are never fetched. `None` for inline text that is not base64.
+    fn load(&self, source: Source, bytes: &[u8]) -> Result<Option<Image>> {
+        let codec = self.service.codec();
+        if source == Source::Upload {
+            return codec.decode(bytes).map(Some);
+        }
+        if bytes.starts_with(b"data:") {
+            // Inline images are JSON strings, so UTF-8.
+            let url = String::from_utf8_lossy(bytes);
+            let mut budget = ImageReadBudget::default();
+            return codec.decode(&read_image_url(&url, &mut budget)?).map(Some);
+        }
+        match gufo_base64::decode_to_vec(bytes, true, MAX_ENCODED_IMAGE_BYTES) {
+            Ok(decoded) => codec.decode(&decoded).map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+impl gufo_image_request::Host for ImageDecoder<'_> {
+    fn serves_model(&mut self, name: &[u8]) -> Outcome<bool> {
+        // Model IDs are UTF-8; other bytes name no model.
+        Ok(std::str::from_utf8(name).is_ok_and(|name| self.service.serves_model(name)))
+    }
+
+    fn load_image(&mut self, source: Source, bytes: &[u8]) -> Outcome<Option<(i32, i32)>> {
+        let image = match self.load(source, bytes) {
+            Ok(Some(image)) => image,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                self.failure = Some(error);
+                return Err(Failure::Stopped);
+            }
+        };
+        let size = (image.width, image.height);
+        match source {
+            Source::Upload => self.request.images.push(image),
+            Source::Inline => self.request.init_image = Some(image),
+        }
+        Ok(Some(size))
+    }
+
+    fn accept(&mut self, prompt: &[u8], negative: &[u8], loras: &[GufoImageLora]) -> Outcome<()> {
+        // Prompts are text here; bytes that are not UTF-8 (form fields)
+        // become U+FFFD, as the handlers before the decoder read them.
+        self.request.prompt = String::from_utf8_lossy(prompt).into_owned();
+        self.request.negative_prompt = String::from_utf8_lossy(negative).into_owned();
+        self.loras = loras.to_vec();
+        Ok(())
+    }
+}
+
+/// `DecodeImageRequest`: reads `request`'s body for `api` with
+/// gufo-image-request, which checks it as the API handlers did and loads
+/// its images through the service's codec. Image decoding errors keep
+/// their kind, so each handler maps them as before.
+pub fn decode_image_request(
+    api: Api,
+    request: &HttpRequest,
+    service: &ImageService,
+) -> Result<std::result::Result<DecodedImageRequest, ImageRequestRejection>> {
+    // sdapi selects adapters by listing path, OpenAI by name.
+    let files = &service.loras().files;
+    let sdapi = matches!(api, Api::Txt2img | Api::Img2img);
+    let listings = if sdapi { service.lora_listings() } else { Vec::new() };
+    let names: Vec<&[u8]> = files.iter().map(|(name, _)| name.as_bytes()).collect();
+    let paths: Vec<&[u8]> = listings.iter().map(|listing| listing.path.as_bytes()).collect();
+    let content_type = request.header("content-type");
+    // The request defaults go in; the decoded values come out.
+    let mut decoder = ImageDecoder {
+        service,
+        request: ImageRequest::default(),
+        loras: Vec::new(),
+        failure: None,
+    };
+    let mut options = GufoImageOptions {
+        width: decoder.request.width,
+        height: decoder.request.height,
+        strength: decoder.request.strength,
+        ..GufoImageOptions::default()
+    };
+    let loras = Loras { names: &names, paths: &paths };
+    // A panic is an internal failure, as Gufo's C boundary (`gufo_ffi::guard`)
+    // reports it: with overflow checks, an sdapi side derived from an extreme
+    // aspect ratio overflows `i32` in `size::other`, which release builds
+    // wrap, as the C++ handler's `int` arithmetic did. The decoder's state is
+    // discarded.
+    let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let body = &request.body;
+        gufo_image_request::decode(
+            api,
+            content_type.as_bytes(),
+            body,
+            &loras,
+            &mut options,
+            &mut decoder,
+        )
+    }))
+    .unwrap_or(Err(Failure::Internal));
+    if let Some(error) = decoder.failure {
+        return Err(error);
+    }
+    match status {
+        Ok(()) => {}
+        Err(Failure::Rejected(status @ (400 | 404), message)) => {
+            let message = String::from_utf8_lossy(&message).into_owned();
+            return Ok(Err(ImageRequestRejection { status: status as u16, message }));
+        }
+        Err(Failure::Rejected(..)) => {
+            return Err(Error::logic("image decoder rejected with a status it does not answer"));
+        }
+        // libstdc++'s `std::bad_alloc::what()`.
+        Err(Failure::NoMemory) => return Err(Error::runtime("std::bad_alloc")),
+        Err(Failure::MultipartInternal) => {
+            return Err(Error::runtime("Rust multipart parser failed internally"));
+        }
+        Err(Failure::Stopped | Failure::Internal) => {
+            return Err(Error::logic("image request decoder failed"));
+        }
+    }
+    let mut generation = decoder.request;
+    generation.width = options.width;
+    generation.height = options.height;
+    generation.steps = options.steps;
+    generation.strength = options.strength;
+    if options.has_guidance != 0 {
+        generation.guidance_scale = Some(options.guidance_scale as f32);
+    }
+    generation.seed = if options.random_seed != 0 { random_image_seed() } else { options.seed };
+    if options.default_loras != 0 {
+        generation.loras = service.loras().defaults.clone();
+    }
+    for lora in &decoder.loras {
+        let Some((name, _)) = files.get(lora.index) else {
+            return Err(Error::logic("image decoder chose a missing adapter"));
+        };
+        // The decoder bounds every scale to 10 in magnitude, a float's
+        // range.
+        generation.loras.push(ImageLora { name: name.clone(), scale: lora.scale as f32 });
+    }
+    if options.init_from_upload != 0 {
+        // Below full strength, the first upload is the start image; any
+        // further images stay references.
+        if generation.images.is_empty() {
+            return Err(Error::logic("image decoder chose a missing upload"));
+        }
+        generation.init_image = Some(generation.images.remove(0));
+    }
+    let background = match options.background {
+        gufo_image_request::BACKGROUND_AUTO => ImageBackground::Auto,
+        gufo_image_request::BACKGROUND_OPAQUE => ImageBackground::Opaque,
+        gufo_image_request::BACKGROUND_TRANSPARENT => ImageBackground::Transparent,
+        _ => return Err(Error::logic("image decoder returned an unknown background")),
+    };
+    Ok(Ok(DecodedImageRequest { request: generation, count: options.count, background }))
 }
 
 /// `path.filename().string()`.

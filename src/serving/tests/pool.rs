@@ -105,7 +105,7 @@ impl Observer for StatsObserver {
         lock(&self.0).invalidations += 1;
     }
 
-    fn private_captured(&self) {
+    fn private_captured(&self, _label: Token) {
         lock(&self.0).snapshot_captures += 1;
     }
 

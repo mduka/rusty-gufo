@@ -334,6 +334,47 @@ impl VirtualRange {
             .collect()
     }
 
+    /// Unmaps page `index`, mapped, and returns its page; also when the
+    /// driver refuses because nothing is mapped there any more and says so
+    /// when asked for the page's access (Gufo #1531's `UnmapAliases`): a
+    /// run's failed unmap may have unmapped some of its pages. Any other
+    /// answer leaves it mapped.
+    fn unmap_page(&self, index: usize) -> Option<PhysicalPage> {
+        let mut slots = self.slots();
+        let slot = slots.get_mut(index)?;
+        if !matches!(slot, Slot::Mapped { .. }) {
+            return None;
+        }
+        let address = self.page_address(index);
+        // SAFETY: page `index` lies inside this reservation and is mapped
+        // as far as this range knows. HIP waits for the device's work in
+        // flight first.
+        let status = unsafe { sys::hipMemUnmap(address, PAGE_BYTES) };
+        if let Err(err) = check(status, "hipMemUnmap") {
+            // hipErrorInvalidValue on ROCm 10.1, for the unmap and the
+            // question alike.
+            let not_mapped = |code: i32| {
+                code == sys::HIP_ERROR_INVALID_VALUE || code == sys::HIP_ERROR_NOT_MAPPED
+            };
+            if !not_mapped(err.code) {
+                return None;
+            }
+            let mut flags = 0u64;
+            let location = access().location;
+            // SAFETY: valid out-pointer and location; the address lies
+            // inside this reservation.
+            let answer = unsafe { sys::hipMemGetAccess(&mut flags, &location, address) };
+            match check(answer, "hipMemGetAccess") {
+                Err(err) if not_mapped(err.code) => {}
+                _ => return None,
+            }
+        }
+        match std::mem::replace(slot, Slot::Unmapped) {
+            Slot::Mapped { page, .. } => Some(page),
+            _ => None,
+        }
+    }
+
     /// The range locked: no page maps or unmaps while it lives. For the GPU
     /// tests' kernel checks.
     #[cfg(feature = "gpu")]
@@ -556,6 +597,10 @@ impl StateBackend for HipStateBackend {
 
     fn unmap(&self, range: &VirtualRange, first: usize, count: usize) -> Vec<PhysicalPage> {
         range.unmap(first, count)
+    }
+
+    fn unmap_page(&self, range: &VirtualRange, index: usize) -> Option<PhysicalPage> {
+        range.unmap_page(index)
     }
 
     fn clear(&self, range: &VirtualRange, pages: &[usize]) -> bool {
@@ -1141,5 +1186,37 @@ impl SessionState {
     /// as [`StateDeclaration::bytes`] counts them without demand mapping.
     pub fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod tests {
+    use super::*;
+
+    /// A page a run's failed unmap already unmapped counts as unmapped
+    /// (Gufo #1531's `PartlyUnmappedRunFreesItsAliases`): the driver
+    /// refuses to unmap it again and to tell its access, as for any address
+    /// with nothing mapped. An unmap whose check reports another error
+    /// stands for that run: the page stays mapped as far as the range
+    /// knows, while the driver unmapped it.
+    #[test]
+    fn a_page_the_driver_unmapped_counts_as_unmapped() {
+        if !demand_mapping_supported() {
+            return;
+        }
+        let range = VirtualRange::reserve(2).expect("range");
+        for index in 0..2 {
+            let page = PhysicalPage::create().expect("page");
+            assert!(range.map(index, page).is_ok());
+        }
+        assert!(range.set_access(0, 2));
+        // hipErrorUnknown, after the real unmap.
+        crate::fault::inject("hipMemUnmap", 999);
+        assert!(range.unmap_page(0).is_none());
+        assert_eq!(range.mapped_pages(), 2);
+        // The driver's own answers now.
+        assert!(range.unmap_page(0).is_some());
+        assert!(range.unmap_page(1).is_some());
+        assert_eq!(range.mapped_pages(), 0);
     }
 }

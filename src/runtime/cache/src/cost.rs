@@ -1,11 +1,15 @@
-//! Fixed per-model cost estimates (`src/cache/cost.hpp`): diagnostic only,
-//! they change no policy.
+//! Fixed per-model cost estimates (`src/cache/cost.hpp`). Retention and
+//! capture thresholds do not use them.
 
 use crate::error::{Error, Result};
 use crate::types::Rows;
 
 /// Calibration for one model and mode on gfx1151. Coefficients are seconds;
-/// depth is normalized to 100,000 tokens.
+/// depth is normalized to 100,000 tokens. Retention and capture thresholds
+/// do not use it. The component cache uses it to decide whether, and bound
+/// how long, a cold acquire waits for pending disk writes that read its slot
+/// in place: the prefill a write saves minus restoring it from disk, at most
+/// 5 s. Without an estimate, it does not wait (Gufo #1480).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CostEstimate {
     pub d: f64,

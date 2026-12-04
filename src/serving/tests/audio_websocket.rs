@@ -1,6 +1,10 @@
-//! Port of `tests/cli/audio_websocket_test.cpp`: both speech WebSockets end
-//! to end through a running server, server turn detection, and live
-//! transcription against a fake stream.
+//! Port of `tests/serving/audio/audio_websocket_test.cpp`: both speech
+//! WebSockets end to end through a running server, server turn detection,
+//! live transcription against a fake stream, and the speech stream session's
+//! segments compared with a frozen copy of the segmenter it replaced.
+
+mod common;
+mod http_fixture;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -14,11 +18,11 @@ use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::audio_stream::{encode_audio_base64, encode_pcm16};
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices};
+use gufo_serve::http::websocket::{WebSocket, upgrade_websocket};
 use gufo_serve::tts_model::SynthesisResult;
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
-use gufo_serve::voice_activity::{
-    MIN_SPEECH_MS, VadSettings, VoiceActivity, parse_turn_detection, turn_detection_json,
-};
+use gufo_serve::voice_activity::{MIN_SPEECH_MS, VadSettings, VoiceActivity};
+use http_fixture::RunningServer;
 
 const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 
@@ -327,30 +331,84 @@ fn speech_websockets() {
     });
 }
 
-/// The server's receive timeout is an idle limit. A client that only listens
-/// to streamed output must stay connected; a silent session closes cleanly.
+/// A client that only listens to streamed output stays connected while the
+/// server sends binary frames.
 #[test]
 fn listening_client_is_not_idle() {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-    let mut client = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
-    let (server, _) = listener.accept().expect("accept");
-    server.set_read_timeout(Some(Duration::from_millis(300))).expect("idle limit");
-    client.set_read_timeout(Some(Duration::from_secs(3))).expect("client timeout");
-    let socket = gufo_serve::http::websocket::WebSocket::new(server, Vec::new()).expect("socket");
-    // Unmasked final binary frames with a five-byte payload.
-    let streaming_until = Instant::now() + Duration::from_millis(1200);
-    while Instant::now() < streaming_until {
-        assert!(socket.send_binary(b"audio"));
-        let mut frame = [0u8; 7];
-        client.read_exact(&mut frame).expect("frame");
-        assert_eq!(&frame, b"\x82\x05audio");
-        std::thread::sleep(Duration::from_millis(50));
+    let server = RunningServer::new(HttpServerOptions::default());
+    server.server.add(
+        "GET",
+        "/ws-stream",
+        Arc::new(|request, _| {
+            Ok(upgrade_websocket(
+                request,
+                Box::new(|socket: &WebSocket| {
+                    for i in 0..10 {
+                        assert!(socket.send_binary(b"audio"));
+                        assert!(!socket.cancelled());
+                        if i + 1 < 10 {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    socket.close(1000);
+                }),
+            ))
+        }),
+    );
+    let mut client = Client::connect(server.server.port(), "/ws-stream");
+    assert!(client.headers.contains("101 "), "{}", client.headers);
+    for _ in 0..10 {
+        let (opcode, payload) = client.receive();
+        assert!(opcode == 2 && payload == b"audio");
     }
-    assert!(!socket.cancelled());
-    let mut close = [0u8; 4];
-    client.read_exact(&mut close).expect("close frame");
-    assert_eq!(&close, b"\x88\x02\x03\xe9");
-    assert!(socket.cancelled());
+}
+
+/// An upgraded session keeps its connection slot until it ends, so open
+/// WebSockets count toward the connection limit like any request in
+/// progress.
+#[test]
+fn websocket_holds_connection_slot() {
+    let server = RunningServer::new(HttpServerOptions {
+        max_connections: 1,
+        ..HttpServerOptions::default()
+    });
+    server.server.add(
+        "GET",
+        "/ws-echo",
+        Arc::new(|request, _| {
+            Ok(upgrade_websocket(
+                request,
+                Box::new(|socket: &WebSocket| {
+                    while let Some(text) = socket.receive() {
+                        if text == "bye" {
+                            break;
+                        }
+                        assert!(socket.send_text(&text));
+                    }
+                }),
+            ))
+        }),
+    );
+    let missing = || server.send("GET /missing HTTP/1.1\r\n\r\n", false);
+    {
+        let mut client = Client::connect(server.server.port(), "/ws-echo");
+        assert!(client.headers.starts_with("HTTP/1.1 101"), "{}", client.headers);
+        client.text("ping");
+        let (opcode, payload) = client.receive();
+        assert!(opcode == 1 && payload == b"ping");
+        assert!(missing().starts_with("HTTP/1.1 503"));
+        client.text("bye");
+        assert_eq!(client.receive().0, 8);
+    }
+    // The slot frees once the session has closed.
+    let admitted = (0..200).any(|_| {
+        let admitted = missing().starts_with("HTTP/1.1 404");
+        if !admitted {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        admitted
+    });
+    assert!(admitted);
 }
 
 /// 24 kHz PCM16 of silence (quiet noise) or a speech-loud tone.
@@ -403,43 +461,6 @@ fn voice_activity_detects() {
         }
     }
     assert!(!started);
-
-    let parse = |text: &str| parse_turn_detection(&json::parse(text.as_bytes()).expect("json"));
-    assert_eq!(parse("null"), Ok(None));
-    assert_eq!(
-        parse(r#"{"type":"semantic_vad"}"#).expect_err("refused"),
-        "turn_detection.type must be server_vad (semantic_vad is not supported)"
-    );
-    assert_eq!(
-        parse(r#"{"threshold":0.5}"#).expect_err("refused"),
-        "turn_detection needs type server_vad"
-    );
-    assert_eq!(
-        parse(r#"{"type":"server_vad","threshold":1.5}"#).expect_err("refused"),
-        "turn_detection.threshold is in [0, 1]"
-    );
-    assert_eq!(
-        parse(r#"{"type":"server_vad","silence_duration_ms":2.5}"#).expect_err("refused"),
-        "turn_detection.silence_duration_ms is an integer in [0, 10000]"
-    );
-    assert_eq!(
-        parse(r#"{"type":"server_vad","create_response":1}"#).expect_err("refused"),
-        "turn_detection.create_response must be a boolean"
-    );
-    assert_eq!(
-        parse(r#"{"type":"server_vad","idle_timeout_ms":5}"#).expect_err("refused"),
-        "unsupported turn_detection field: idle_timeout_ms"
-    );
-    let settings = parse(
-        r#"{"type":"server_vad","threshold":0.25,"prefix_padding_ms":100,"silence_duration_ms":200,"create_response":false,"idle_timeout_ms":null}"#,
-    )
-    .expect("settings")
-    .expect("server_vad");
-    assert_eq!(
-        turn_detection_json(Some(&settings)).dump().expect("dump"),
-        r#"{"type":"server_vad","threshold":0.25,"prefix_padding_ms":100,"silence_duration_ms":200,"create_response":false,"interrupt_response":true}"#
-    );
-    assert!(turn_detection_json(None).is_null());
 }
 
 /// Text of every pushed piece of nonzero audio; the transcript of a stream
@@ -565,11 +586,14 @@ fn realtime_live_transcription() {
             // Transcription with server turn detection commits by itself.
             let mut client = Client::connect(port, "/v1/realtime?intent=transcription");
             client.event("session.created");
-            client.text(
-                r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{"turn_detection":{"type":"server_vad","silence_duration_ms":200}}}}}"#,
-            );
-            let updated = client.event("session.updated");
-            assert_eq!(
+            let update = |detection: &str| {
+                format!(
+                    "{}{detection}{}",
+                    r#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":"#,
+                    "}}}}"
+                )
+            };
+            let turn_detection = |updated: &Value| {
                 updated
                     .find("session")
                     .and_then(|session| session.find("audio"))
@@ -577,7 +601,53 @@ fn realtime_live_transcription() {
                     .and_then(|input| input.find("turn_detection"))
                     .expect("turn_detection")
                     .dump()
-                    .expect("dump"),
+                    .expect("dump")
+            };
+            for (detection, message) in [
+                (
+                    r#"{"type":"semantic_vad"}"#,
+                    "turn_detection.type must be server_vad (semantic_vad is not supported)",
+                ),
+                (r#"{"threshold":0.5}"#, "turn_detection needs type server_vad"),
+                (
+                    r#"{"type":"server_vad","threshold":1.5}"#,
+                    "turn_detection.threshold is in [0, 1]",
+                ),
+                (
+                    r#"{"type":"server_vad","silence_duration_ms":2.5}"#,
+                    "turn_detection.silence_duration_ms is an integer in [0, 10000]",
+                ),
+                (
+                    r#"{"type":"server_vad","create_response":1}"#,
+                    "turn_detection.create_response must be a boolean",
+                ),
+                (
+                    r#"{"type":"server_vad","idle_timeout_ms":5}"#,
+                    "unsupported turn_detection field: idle_timeout_ms",
+                ),
+            ] {
+                client.text(&update(detection));
+                let error = client.event("error");
+                assert_eq!(
+                    error.find("error").expect("error").member_str("message", ""),
+                    message,
+                    "{detection}"
+                );
+            }
+            client.text(&update(
+                r#"{"type":"server_vad","threshold":0.25,"prefix_padding_ms":100,"silence_duration_ms":200,"create_response":false,"idle_timeout_ms":null}"#,
+            ));
+            assert_eq!(
+                turn_detection(&client.event("session.updated")),
+                r#"{"type":"server_vad","threshold":0.25,"prefix_padding_ms":100,"silence_duration_ms":200,"create_response":false,"interrupt_response":true}"#
+            );
+            client.text(&update("null"));
+            assert_eq!(turn_detection(&client.event("session.updated")), "null");
+            client.text(
+                r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{"turn_detection":{"type":"server_vad","silence_duration_ms":200}}}}}"#,
+            );
+            assert_eq!(
+                turn_detection(&client.event("session.updated")),
                 r#"{"type":"server_vad","threshold":0.5,"prefix_padding_ms":300,"silence_duration_ms":200,"create_response":true,"interrupt_response":true}"#
             );
             let audio = [pcm(0.3, false), pcm(0.6, true), pcm(0.4, false)].concat();
@@ -627,4 +697,237 @@ fn realtime_live_transcription() {
         }
         server.stop();
     });
+}
+
+/// A frozen copy of `take_speech_segments`, the segmenter the speech stream
+/// session (`gufo-speech-stream`) replaced, as Gufo 0.39.0 freezes its C++
+/// `TakeSpeechSegments`.
+fn frozen_take_speech_segments(
+    pending: &mut String,
+    granularity: &str,
+    flush: bool,
+) -> Vec<String> {
+    let mut result = Vec::new();
+    if granularity != "none" {
+        let bytes = pending.as_bytes();
+        let clause = granularity == "clause";
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            let latin =
+                matches!(c, b'.' | b'!' | b'?') || (clause && matches!(c, b',' | b';' | b':'));
+            let mut end = 0;
+            if c == b'\n' {
+                end = i + 1;
+            }
+            if latin && i + 1 < bytes.len() && matches!(bytes[i + 1], b' ' | b'\n' | b'\t') {
+                end = i + 1;
+            }
+            let tail = &bytes[i..];
+            for mark in ["。", "！", "？", "।"] {
+                if tail.starts_with(mark.as_bytes()) {
+                    end = i + mark.len();
+                }
+            }
+            if clause {
+                for mark in ["，", "；", "：", "،"] {
+                    if tail.starts_with(mark.as_bytes()) {
+                        end = i + mark.len();
+                    }
+                }
+            }
+            if end != 0 {
+                result.push(pending[start..end].to_owned());
+                start = end;
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        pending.drain(..start);
+    }
+    if flush && !pending.is_empty() {
+        result.push(std::mem::take(pending));
+    }
+    result
+}
+
+/// `std::mt19937`, so seed 1507 draws the texts Gufo's
+/// `SegmenterMatchesFrozenCopy` draws.
+struct Mt19937 {
+    state: [u32; 624],
+    index: usize,
+}
+
+impl Mt19937 {
+    fn new(seed: u32) -> Self {
+        let mut state = [0u32; 624];
+        state[0] = seed;
+        for i in 1..624 {
+            let previous = state[i - 1];
+            state[i] =
+                1_812_433_253u32.wrapping_mul(previous ^ (previous >> 30)).wrapping_add(i as u32);
+        }
+        Self { state, index: 624 }
+    }
+
+    fn next(&mut self) -> usize {
+        if self.index == 624 {
+            for i in 0..624 {
+                let bits =
+                    (self.state[i] & 0x8000_0000) | (self.state[(i + 1) % 624] & 0x7FFF_FFFF);
+                let mut twisted = bits >> 1;
+                if bits & 1 != 0 {
+                    twisted ^= 0x9908_B0DF;
+                }
+                self.state[i] = self.state[(i + 397) % 624] ^ twisted;
+            }
+            self.index = 0;
+        }
+        let mut y = self.state[self.index];
+        self.index += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9D2C_5680;
+        y ^= (y << 15) & 0xEFC6_0000;
+        y ^= y >> 18;
+        y as usize
+    }
+}
+
+type Starts = Vec<(i64, String)>;
+
+/// Accepts every body and records each `audio.start`.
+#[derive(Default)]
+struct RecordingHost {
+    starts: std::cell::RefCell<Starts>,
+}
+
+impl gufo_speech_stream::Host for RecordingHost {
+    fn send_text(&self, text: &str) -> bool {
+        let event = json::parse(text.as_bytes()).expect("event");
+        if event.member_str("type", "") == "audio.start" {
+            self.starts.borrow_mut().push((
+                event.member_double("sentence_index", -1.0) as i64,
+                event.member_str("sentence_text", ""),
+            ));
+        }
+        true
+    }
+
+    fn send_binary(&self, _: &[u8]) -> bool {
+        true
+    }
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    fn log_info(&self, _: &str) {}
+
+    fn validate(&self, _: &str) -> gufo_speech_stream::Call {
+        gufo_speech_stream::Call::Ok
+    }
+
+    fn synthesize(
+        &self,
+        _: &str,
+        _: &std::cell::Cell<bool>,
+        _: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> gufo_speech_stream::Call {
+        gufo_speech_stream::Call::Ok
+    }
+}
+
+/// Gufo 0.39.0's `SegmenterMatchesFrozenCopy`: streams seeded random texts
+/// through the speech stream session, with a service that accepts every
+/// body, and compares each `audio.start` with the frozen segmenter. Splits
+/// fall on character boundaries, as WebSocket text frames must be UTF-8.
+#[test]
+fn segmenter_matches_frozen_copy() {
+    use gufo_speech_stream::{KEEP_READING, Service, Session};
+
+    let mut check = Mt19937::new(5489);
+    let tenth_thousand = (0..10_000).map(|_| check.next()).last();
+    assert_eq!(tenth_thousand, Some(4_123_659_995), "std::mt19937 as the standard defines it");
+
+    let alphabet = [
+        "a", "B", "z", ".", "!", "?", ",", ";", ":", " ", "\t", "\n", "。", "！", "？", "।", "，",
+        "；", "：", "،", "3", ".", "1", "4",
+    ];
+    let host = RecordingHost::default();
+    let mut random = Mt19937::new(1507);
+    let (mut texts, mut segments) = (0, 0);
+    for granularity in ["none", "sentence", "clause"] {
+        let mut session = Session::new(Service { sample_rate: 24000, ..Service::default() });
+        let mut handle = |message: &str| {
+            assert_eq!(
+                session.handle(&host, message.as_bytes()),
+                KEEP_READING,
+                "speech stream closed on {message}"
+            );
+        };
+        handle(
+            &Value::object()
+                .with("type", "session.config")
+                .with("response_format", "pcm")
+                .with("split_granularity", granularity)
+                .dump()
+                .expect("dump"),
+        );
+        for n in 0..100 {
+            let mut parts = vec![String::new()];
+            let (mut pending, mut text) = (String::new(), String::new());
+            let mut expected = Starts::new();
+            let mut take = |pending: &mut String, flush: bool| {
+                for part in frozen_take_speech_segments(pending, granularity, flush) {
+                    if part.bytes().any(|b| !matches!(b, b' ' | b'\r' | b'\n' | b'\t')) {
+                        expected.push((expected.len() as i64, part));
+                    }
+                }
+            };
+            let each_character = n < 20;
+            while text.len() < 200 - 4 {
+                let mut unit = alphabet[random.next() % alphabet.len()];
+                if random.next().is_multiple_of(16) {
+                    unit = "3.14";
+                }
+                text.push_str(unit);
+                if !parts.last().expect("part").is_empty()
+                    && (each_character || random.next().is_multiple_of(24))
+                {
+                    parts.push(String::new());
+                }
+                parts.last_mut().expect("part").push_str(unit);
+            }
+            for part in &parts {
+                pending.push_str(part);
+                take(&mut pending, false);
+            }
+            take(&mut pending, true);
+            if expected.len() > 64 {
+                continue;
+            }
+            host.starts.borrow_mut().clear();
+            for part in &parts {
+                handle(
+                    &Value::object()
+                        .with("type", "input.text")
+                        .with("text", part.as_str())
+                        .dump()
+                        .expect("dump"),
+                );
+            }
+            handle(r#"{"type":"input.done"}"#);
+            assert_eq!(
+                *host.starts.borrow(),
+                expected,
+                "segments differ ({granularity}): {text:?}"
+            );
+            texts += 1;
+            segments += expected.len();
+        }
+    }
+    eprintln!("segmenter differential: {texts} texts, {segments} segments");
+    assert!(texts > 200, "{texts}");
 }

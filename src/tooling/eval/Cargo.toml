@@ -11,7 +11,7 @@ include = ["Cargo.toml", "src/**/*.rs", "tests/*.rs"]
 
 [dependencies]
 gufo-core.workspace = true
-ureq.workspace = true
+gufo-http-client.workspace = true
 
 [lints]
 workspace = true

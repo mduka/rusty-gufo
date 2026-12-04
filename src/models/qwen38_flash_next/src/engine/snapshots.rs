@@ -18,7 +18,9 @@ impl Snapshotter {
 
     /// The whole context (tokens, device caches and recurrent state, the
     /// draft block's state, the last logits and the length policy) in host
-    /// memory; the same bytes persist to disk (`SaveSnapshot`).
+    /// memory; the same bytes persist to disk (`SaveSnapshot`). Refused
+    /// while chained recurrent rows wait to be applied, which needs the
+    /// executor's stream: [`Model::save_snapshot`] applies them first.
     pub fn save(&self, s: &Session) -> Result<Vec<u8>, String> {
         if !s.valid
             || s.tokens.is_empty()
@@ -341,15 +343,30 @@ impl Model {
         self.snapshots.bytes(s)
     }
 
-    /// The whole context in host memory (`SaveSnapshot`, `kMaterialized`).
-    pub fn save_snapshot(&self, s: &Session) -> Result<Vec<u8>, String> {
+    /// The whole context in host memory (`SaveSnapshot`, `kMaterialized`),
+    /// the chained recurrent state applied first.
+    pub fn save_snapshot(&self, s: &mut Session) -> Result<Vec<u8>, String> {
+        self.materialize_gdn(s)?;
         self.snapshots.save(s)
     }
 
     /// The context as a snapshot that borrows the session's append-only rows
-    /// ([`Snapshotter::capture`]).
-    pub fn snapshot(&self, s: &Session) -> Result<SessionSnapshot, String> {
+    /// ([`Snapshotter::capture`]), the chained recurrent state applied
+    /// first.
+    pub fn snapshot(&self, s: &mut Session) -> Result<SessionSnapshot, String> {
+        self.materialize_gdn(s)?;
         self.snapshots.capture(s)
+    }
+
+    /// Applies a valid session's chained recurrent state (`MaterializeGdn`)
+    /// for a reader that reads the state as it is: the [`Snapshotter`]'s
+    /// captures refuse a session with chained rows still to apply.
+    pub(crate) fn materialize_gdn(&self, s: &mut Session) -> Result<(), String> {
+        if !s.valid || s.native.spec_tokens != 0 {
+            // Readers refuse such a session themselves.
+            return Ok(());
+        }
+        self.executor.materialize_gdn(&mut s.native)
     }
 
     /// [`restore_snapshot`](Self::restore_snapshot) of a [`SessionSnapshot`]:

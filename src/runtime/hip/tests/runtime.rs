@@ -349,6 +349,114 @@ fn forks_join_graph_captures_and_validations() {
     assert_eq!(nested.launch_count(), 3, "a copy, the fork and the join");
 }
 
+/// Buffers of a body with two forks at once: the long fork's side copies
+/// `a` into `p1`, the short fork's side copies `b` into `c` and joins, and
+/// after a sync the long fork's side copies the parent's later `d` into
+/// `p2`, which the parent reads once the long fork joins.
+struct SyncBody {
+    source: gufo_hip::DeviceBuffer<u32>,
+    a: gufo_hip::DeviceBuffer<u32>,
+    p1: gufo_hip::DeviceBuffer<u32>,
+    b: gufo_hip::DeviceBuffer<u32>,
+    c: gufo_hip::DeviceBuffer<u32>,
+    d: gufo_hip::DeviceBuffer<u32>,
+    p2: gufo_hip::DeviceBuffer<u32>,
+    e: gufo_hip::DeviceBuffer<u32>,
+}
+
+fn sync_body(
+    b: &mut SyncBody,
+    s: &Stream,
+    sides: (&Stream, &Stream),
+    events: [&Event; 4],
+) -> Result<(), LaunchError> {
+    s.graph_copy(b.source.as_slice(), b.a.as_mut_slice())?;
+    let long = s.fork(sides.0, events[0], events[1])?;
+    long.lend(b.a.allocation())?;
+    long.hand_over(b.p1.allocation())?;
+    long.hand_over(b.p2.allocation())?;
+    long.side().graph_copy(b.a.as_slice(), b.p1.as_mut_slice())?;
+    s.graph_copy(b.source.as_slice(), b.b.as_mut_slice())?;
+    let short = s.fork(sides.1, events[2], events[3])?;
+    short.lend(b.b.allocation())?;
+    short.hand_over(b.c.allocation())?;
+    short.side().graph_copy(b.b.as_slice(), b.c.as_mut_slice())?;
+    short.join()?;
+    s.graph_copy(b.c.as_slice(), b.d.as_mut_slice())?;
+    long.sync()?;
+    long.lend(b.d.allocation())?;
+    long.side().graph_copy(b.d.as_slice(), b.p2.as_mut_slice())?;
+    long.join()?;
+    s.graph_copy(b.p2.as_slice(), b.e.as_mut_slice())
+}
+
+/// Forks of one stream onto two sides run at once, in a graph body too,
+/// and a fork's sync orders its side's later work after the parent's work
+/// so far without ending the fork: every copy lands, eagerly, captured and
+/// replayed. A second fork onto a side that records is still refused.
+#[test]
+fn concurrent_forks_and_syncs_replay_in_order() {
+    let (parent, long_side, short_side) =
+        (Stream::new().unwrap(), Stream::new().unwrap(), Stream::new().unwrap());
+    let events = [
+        Event::new().unwrap(),
+        Event::new().unwrap(),
+        Event::new().unwrap(),
+        Event::new().unwrap(),
+    ];
+    let events = [&events[0], &events[1], &events[2], &events[3]];
+    let n = 4096;
+    let alloc = || parent.alloc::<u32>(n).unwrap();
+    let mut b = SyncBody {
+        source: alloc(),
+        a: alloc(),
+        p1: alloc(),
+        b: alloc(),
+        c: alloc(),
+        d: alloc(),
+        p2: alloc(),
+        e: alloc(),
+    };
+    let mut graphs = GraphCache::new().with_validation(true);
+    let mut runs = Vec::new();
+    for step in 0..4u32 {
+        let values: Vec<u32> = (0..n as u32).map(|i| i * 13 + step).collect();
+        parent.upload(&values, b.source.as_mut_slice()).unwrap();
+        for buffer in [&mut b.a, &mut b.p1, &mut b.b, &mut b.c, &mut b.d, &mut b.p2, &mut b.e] {
+            parent.fill_bytes(buffer.as_mut_slice(), 0xA5).unwrap();
+        }
+        let run = graphs
+            .run_with(
+                &parent,
+                0u32,
+                &mut b,
+                |b, s| sync_body(b, s, (&long_side, &short_side), events),
+                |_| Ok(()),
+            )
+            .unwrap();
+        runs.push(run);
+        for buffer in [&b.a, &b.p1, &b.b, &b.c, &b.d, &b.p2, &b.e] {
+            let mut back = vec![0u32; n];
+            parent.download(buffer.as_slice(), &mut back).unwrap();
+            assert_eq!(back, values, "step {step}");
+        }
+    }
+    use GraphRun::*;
+    assert_eq!(runs, [Eager, Captured, Replayed, Replayed]);
+    assert!(!parent.is_recording() && !long_side.is_recording() && !short_side.is_recording());
+    let refused = Graph::capture(&parent, |s| {
+        let _fork = s.fork(&long_side, events[0], events[1])?;
+        let error = s.fork(&long_side, events[2], events[3]).err();
+        assert!(
+            matches!(error, Some(HipError { kind: ErrorKind::CaptureViolation, .. })),
+            "a second fork onto a recording side"
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(refused.launch_count(), 2, "the fork and the join");
+}
+
 /// A fork inside a capture joins its side stream to HIP's capture, and HIP
 /// keeps the side in it after the join until the capture ends: work queued
 /// on the side meanwhile would enter the graph without being recorded or

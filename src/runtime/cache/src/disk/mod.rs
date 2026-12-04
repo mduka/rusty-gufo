@@ -15,7 +15,11 @@ use crate::identity::Identity;
 use crate::ledger::ResourceCharge;
 use crate::types::{ComponentDescriptor, ComponentPosition, Token};
 
-pub use catalog::{DiskCatalog, DiskEviction};
+#[cfg(feature = "testing")]
+pub use catalog::DiskCatalogRankForTesting;
+pub use catalog::{
+    DiskCatalog, DiskCatalogTokens, DiskEviction, DiskEvictionVisitor, disk_metadata_allowance,
+};
 pub use format::{decode_manifest, disk_checksum, disk_file_name, encode_manifest};
 pub use store::DiskStore;
 
@@ -27,6 +31,46 @@ pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 
 /// A payload or manifest file name: 16 bytes, written in hex.
 pub type DiskFileId = [u8; 16];
+
+/// The hash for any container keyed by a file id: the catalog's reverse
+/// index and the sets the maintenance sweeps build (`DiskFileHash`, Gufo
+/// #1551). Ids are digests or counters, so the two words are finalised
+/// rather than merely combined: a family of sequential counters must not
+/// land in neighbouring buckets. Ordering is a separate question, so this
+/// reads the words as they are stored.
+pub fn disk_file_hash(id: &DiskFileId) -> u64 {
+    let mut words = [[0u8; 8]; 2];
+    words[0].copy_from_slice(&id[..8]);
+    words[1].copy_from_slice(&id[8..]);
+    let finalise = |mut x: u64| {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    finalise(u64::from_ne_bytes(words[0]))
+        ^ finalise(u64::from_ne_bytes(words[1]).wrapping_add(0x9e37_79b9_7f4a_7c15))
+}
+
+/// The two 64-bit words of a file id, each read big-endian
+/// (`DiskFileIdKey`, Gufo #1551): comparing keys orders ids exactly as their
+/// sixteen bytes do, so ordered maps keyed by them compare two words instead
+/// of the bytes. Used only in memory: the id itself stays what the manifest
+/// codec carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DiskFileIdKey {
+    pub high: u64,
+    pub low: u64,
+}
+
+/// The key of `id` (`DiskFileKey`).
+pub fn disk_file_key(id: &DiskFileId) -> DiskFileIdKey {
+    let mut words = [[0u8; 8]; 2];
+    words[0].copy_from_slice(&id[..8]);
+    words[1].copy_from_slice(&id[8..]);
+    DiskFileIdKey { high: u64::from_be_bytes(words[0]), low: u64::from_be_bytes(words[1]) }
+}
 
 /// SHA-256 of the adapter's canonical compatibility identity, supplied by
 /// the caller. Display names never take part in the persistent key.
@@ -58,6 +102,72 @@ pub struct DiskManifest {
     pub components: Vec<DiskComponent>,
     pub purpose: CheckpointPurpose,
     pub rank: u32,
+}
+
+/// Where a store keeps the tokens of the checkpoints it decodes (Gufo
+/// #1476). `Manifest` keeps them in `manifest().tokens` for the entry's
+/// lifetime. `Separate` keeps every entry's, description's and snapshot's
+/// `manifest().tokens` empty from the start: the tokens are held beside the
+/// manifest, charged to the ledger separately, until
+/// [`DiskStore::release_tokens`], or are handed to the recovery sink at
+/// startup and never held. `token_count()` reports them in both modes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiskTokenStorage {
+    #[default]
+    Manifest,
+    Separate,
+}
+
+/// Receives each recovered entry's tokens once while a `Separate` store
+/// opens, right after its manifest is decoded; the store holds none of these
+/// tokens afterwards. Entries that recovery rejects later are passed too:
+/// keep only what [`DiskStore::entries`] lists. An error fails the opening.
+pub type DiskRecoveredTokens<'a> = dyn FnMut(&DurableEntry, &[Token]) -> crate::Result<()> + 'a;
+
+/// Tokens a `Separate` store holds beside one manifest, with their charge:
+/// the vector frees before the charge.
+#[derive(Debug)]
+pub(crate) struct HeldTokens {
+    pub(crate) tokens: Vec<Token>,
+    pub(crate) _metadata: ResourceCharge,
+}
+
+#[derive(Debug, Clone, Default)]
+enum TokenSource {
+    #[default]
+    Empty,
+    Manifest(Arc<DiskManifest>),
+    Held(Arc<HeldTokens>),
+}
+
+/// A durable publication's tokens from [`DiskStore::tokens`]: its
+/// manifest's under `Manifest`, the held ones under `Separate`, empty when
+/// missing, retired, in flight or released. Where Gufo returns a span valid
+/// until the release, the handle keeps the tokens and their charge alive
+/// while it is held; a later `tokens` call after the release reads empty.
+#[derive(Debug, Clone, Default)]
+pub struct DiskTokens(TokenSource);
+
+impl DiskTokens {
+    pub(crate) fn of_manifest(manifest: Arc<DiskManifest>) -> Self {
+        Self(TokenSource::Manifest(manifest))
+    }
+
+    pub(crate) fn held(held: Arc<HeldTokens>) -> Self {
+        Self(TokenSource::Held(held))
+    }
+}
+
+impl std::ops::Deref for DiskTokens {
+    type Target = [Token];
+
+    fn deref(&self) -> &[Token] {
+        match &self.0 {
+            TokenSource::Empty => &[],
+            TokenSource::Manifest(manifest) => &manifest.tokens,
+            TokenSource::Held(held) => &held.tokens,
+        }
+    }
 }
 
 /// The logical availability of one publication, shared by its descriptions:

@@ -4,7 +4,7 @@
 // forwards of 2, 2, 1 and 1 tokens (ForwardBatch plus SelectBatchLogits of
 // every chain), and ROUNDS single-token forwards of session 0 (captured
 // decode graphs). Prints the upload time and the mean time of each after
-// ROUNDS / 4 warm-up rounds. Build like cpp_forward_dump.cpp:
+// ROUNDS / 4 warm-up rounds. Build like cpp_forward_dump.cpp (build.sh):
 //   ./cpp_batch_timing MODEL PROMPT ROUNDS
 #include <chrono>
 #include <cstdint>
@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"

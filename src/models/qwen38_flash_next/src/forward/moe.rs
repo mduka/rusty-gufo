@@ -11,25 +11,50 @@ impl Pass<'_> {
         let stream = self.ctx.stream;
         let used = c.num_experts_used;
         let slots = (n * used) as usize;
-        // Router logits and the shared-expert gate come out of one GEMM.
-        self.ctx.dense(
-            &m.router,
-            at(&self.s.mixed, r * w.hidden),
-            at_mut(&mut self.s.router, r * w.router),
-            n,
-        )?;
+        // Router logits and the shared-expert gate come out of one GEMM. A
+        // decode pass projects and selects in one launch (Gufo #1459,
+        // `RouterFusedKernel`), with the same bytes.
         let ids_at = r * w.used;
-        k::router_top_k(
-            stream,
-            at(&self.s.router, r * w.router),
-            c.num_experts + 1,
-            self.s.ids.slice_mut(ids_at..ids_at + slots),
-            at_mut(&mut self.s.weights, r * w.used),
-            n,
-            c.num_experts,
-            used,
-        )
-        .map_err(launch_error("router"))?;
+        let router = &m.router;
+        let fused = !self.ctx.matrix_rows(n)
+            && router.rows == c.num_experts + 1
+            && matches!(router.format(), GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+            && k::router_fused(
+                stream,
+                router.view(),
+                at(&self.s.mixed, r * w.hidden).range(0..(n * router.cols) as usize),
+                at_mut(&mut self.s.router, r * w.router).range(0..(n * router.rows) as usize),
+                self.s.ids.slice_mut(ids_at..ids_at + slots),
+                at_mut(&mut self.s.weights, r * w.used),
+                n,
+                router.rows,
+                router.cols,
+                c.num_experts,
+                used,
+                self.s.router_fused_state.as_mut_slice(),
+                k::ROUTER_FUSED_STATE_WORDS,
+            )
+            .map_err(launch_error("fused router"))?
+                == gufo_hip::Launch::Launched;
+        if !fused {
+            self.ctx.dense(
+                &m.router,
+                at(&self.s.mixed, r * w.hidden),
+                at_mut(&mut self.s.router, r * w.router),
+                n,
+            )?;
+            k::router_top_k(
+                stream,
+                at(&self.s.router, r * w.router),
+                c.num_experts + 1,
+                self.s.ids.slice_mut(ids_at..ids_at + slots),
+                at_mut(&mut self.s.weights, r * w.used),
+                n,
+                c.num_experts,
+                used,
+            )
+            .map_err(launch_error("router"))?;
+        }
         if self.ctx.route.expert_matrix_rows(n) {
             k::expert_counts(
                 stream,
@@ -40,6 +65,7 @@ impl Pass<'_> {
                 used,
             )
             .map_err(launch_error("expert counts"))?;
+            self.host.counts_tokens = n;
             stream.download_async(self.s.expert_counts.view().values(), &mut self.host.counts)?;
         }
         // The shared expert does not depend on routing: queued after the
@@ -187,6 +213,11 @@ impl Pass<'_> {
         }
         let counts: Vec<u32> = self.host.counts.host()?.to_vec();
         let tile_rows = routed_tile_rows((n * c.num_experts_used) as usize, &c);
+        self.ctx.route.hints.tile_rows = tile_rows;
+        if let Some(error) = unrouted_slots(&counts, n, c.num_experts_used, self.host.counts_tokens)
+        {
+            return Err(error.into());
+        }
         let tiles = self.host.tiles.host_mut()?;
         let mut n_tiles = 0usize;
         let mut append = |tiles: &mut [u32], rows: u32| {
@@ -200,7 +231,6 @@ impl Pass<'_> {
         };
         let wide = self.ctx.wide_prefill(n);
         let h = &mut self.ctx.route.hints;
-        h.tile_rows = tile_rows;
         h.max_rows = counts.iter().copied().max().unwrap_or(0).max(1);
         if wide {
             // Prefill: one map of 128-token tiles serves the paired gate/up
@@ -247,7 +277,14 @@ impl Pass<'_> {
         let stream = self.ctx.stream;
         let used = c.num_experts_used;
         let slots = (n * used) as usize;
-        self.route_hints(n)?;
+        if let Err(e) = self.route_hints(n) {
+            let layers = &self.ctx.model.layers;
+            return Err(match layers.iter().position(|l| std::ptr::eq(&l.moe, m)) {
+                Some(index) => format!("{e} (layer {index})"),
+                None => format!("{e} (MTP layer)"),
+            }
+            .into());
+        }
         // Tiled batches: assignments compacted by expert into 16-row padded
         // buckets, token rows narrowed to F16 once, then the F16 matrix-core
         // GEMM per (expert, row tile).
@@ -448,9 +485,34 @@ impl Pass<'_> {
         let down = self.s.phase.slice(self.s.down_e.at(r * w.used * w.hidden));
         if self.ctx.matrix_rows(n) {
             k::moe_epilogue_vec4(stream, down, weights, shared, gate, e1, out, n, used, hidden)
+        } else if self.ctx.route.moe_defer_ok && used <= k::FUSED_MOE_SLOTS {
+            // The combine that follows computes it inside the next fused
+            // mixer, or launches it there (Gufo #1459).
+            self.ctx.route.moe_vec_pending = true;
+            Ok(())
         } else {
             k::moe_epilogue(stream, down, weights, shared, gate, e1, out, n, used, hidden)
         }
+        .map_err(launch_error("MoE epilogue"))
+    }
+
+    /// The F32 epilogue `moe` left to the combine, into `block_out`
+    /// (`PendingMoeEpilogue`).
+    pub(crate) fn pending_moe_epilogue(&mut self, n: u32) -> Result<()> {
+        let c = self.c().clone();
+        let (r, w) = (self.row, self.w);
+        k::moe_epilogue(
+            self.ctx.stream,
+            self.s.phase.slice(self.s.down_e.at(r * w.used * w.hidden)),
+            at(&self.s.weights, r * w.used),
+            at(&self.s.shexp_out, r * w.hidden),
+            at(&self.s.router, r * w.router + c.num_experts as usize),
+            c.num_experts + 1,
+            at_mut(&mut self.s.block_out, r * w.hidden),
+            n,
+            c.num_experts_used,
+            c.hidden_size,
+        )
         .map_err(launch_error("MoE epilogue"))
     }
 }

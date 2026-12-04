@@ -5,14 +5,15 @@
 //! siblings live in reference-counted storage whose addresses stay fixed
 //! until compilation ends.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use super::lexeme::{self, JsonSchemaLexeme, dump};
 use super::{
-    ARGUMENTS, ArgumentSet, ByteClass, JsonConstraint, LEAF, LEXEME, MAX_DEPTH, MAX_RULES, Rule,
-    SchemaError, Sequence, TERMINAL, TaggedArguments, ValueSyntax,
+    ARGUMENTS, ArgumentSet, ByteClass, JsonConstraint, LEAF, LEXEME, MAX_DEPTH, MAX_RULES,
+    MAX_STATES, Rule, SchemaError, Sequence, TERMINAL, TaggedArguments, ValueSyntax,
 };
 use crate::json::Value;
 
@@ -25,6 +26,13 @@ mod values;
 use values::*;
 
 static EMPTY_OBJECT: Value = Value::Object(Vec::new());
+
+/// Schema intersections one compiler may form (`kMaxConjunctions`). Each
+/// distributes sibling constraints into a copy of its operands, so a chain of
+/// definitions that reference one another several times expands
+/// exponentially before the rule limit can see it. Schemas within the rule
+/// limit form a few per rule.
+const MAX_CONJUNCTIONS: usize = 8 * MAX_RULES;
 
 fn invalid(reason: &str) -> SchemaError {
     SchemaError::invalid(reason)
@@ -42,7 +50,9 @@ fn byte(value: u8) -> u32 {
 
 /// Keywords that describe a schema without constraining its values (JSON
 /// Schema 2020-12 core 8.1.1/8.3 and meta-data vocabulary 9), accepted even
-/// in strict mode (`Annotation`). The Vercel AI SDK always sends `$schema`.
+/// in strict mode (`Annotation`). The Vercel AI SDK always sends `$schema`;
+/// OpenAPI's `discriminator` (written by Pydantic) names the property a
+/// discriminated `oneOf` already constrains.
 fn annotation(key: &str) -> bool {
     matches!(
         key,
@@ -55,6 +65,7 @@ fn annotation(key: &str) -> bool {
             | "deprecated"
             | "readOnly"
             | "writeOnly"
+            | "discriminator"
     )
 }
 
@@ -257,6 +268,9 @@ pub(super) struct Compiler<'a> {
     properties: usize,
     enum_values: usize,
     string_characters: usize,
+    /// Schema intersections formed so far (`conjunctions_`), bounded by
+    /// [`MAX_CONJUNCTIONS`].
+    conjunctions: Cell<usize>,
     /// Non-strict tool parameters: objects with `additionalProperties: true`
     /// or a schema, or without declared properties, stay open (as for
     /// response formats), and untyped leaves admit any value.
@@ -301,6 +315,7 @@ impl<'a> Compiler<'a> {
             properties: 0,
             enum_values: 0,
             string_characters: 0,
+            conjunctions: Cell::new(0),
             open_objects: tool && !strict,
             open_response_objects: false,
             ignore_unknown_keys: false,
@@ -442,11 +457,8 @@ impl<'a> Compiler<'a> {
                 }
                 root = self.reference(reference)?;
             }
-            if !root.is_object()
-                || root.member_str("type", "") != "object"
-                || root.contains("anyOf")
-            {
-                return Err(invalid("the root must have type object"));
+            if !self.object_root(root, false, 0, &mut HashMap::new())? {
+                return Err(invalid("the root must have type object, or be an anyOf of objects"));
             }
             let body = self.visit(self.schema, 0)?;
             self.grammar.root = self.seq(vec![self.ws, body, self.ws])?;

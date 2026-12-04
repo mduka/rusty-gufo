@@ -46,11 +46,16 @@ pub fn device_memory() -> Result<(usize, usize), HipError> {
 }
 
 /// Free and total bytes of the current device as HIP reports them
-/// (`hipMemGetInfo`).
+/// (`hipMemGetInfo`). A failed query leaves no error on the thread for a
+/// later check to read.
 pub fn device_memory_raw() -> Result<(usize, usize), HipError> {
     let (mut free, mut total) = (0, 0);
     // SAFETY: valid out-pointers.
     let status = unsafe { sys::hipMemGetInfo(&mut free, &mut total) };
+    if status != sys::HIP_SUCCESS {
+        // SAFETY: reads and clears the thread's last HIP error.
+        let _ = unsafe { sys::hipGetLastError() };
+    }
     check(status, "hipMemGetInfo")?;
     Ok((free.min(REPORTED_FREE_CAP.load(Ordering::Relaxed)), total))
 }
@@ -134,11 +139,14 @@ impl StreamInner {
 }
 
 /// Where a stream's launches go while a graph is captured or validated: its
-/// own recording, or, while a [`Fork`] made during that recording runs, the
-/// recording the parent shares with the side.
+/// own recording, or, while [`Fork`]s made during that recording run, the
+/// recording the parent shares with their sides.
 enum RecorderSlot {
     Own(Recorder),
+    /// The recording stream's while at least one of its forks runs.
     Shared(Arc<Mutex<Recorder>>),
+    /// A fork's side: it records into its parent's recording.
+    Side(Arc<Mutex<Recorder>>),
 }
 
 // SAFETY: HIP stream handles may be used from any thread. Launch order is
@@ -267,7 +275,7 @@ impl Stream {
     pub(crate) fn take_recorder(&self) -> Option<Recorder> {
         match self.recorder.borrow_mut().take()? {
             RecorderSlot::Own(recorder) => Some(recorder),
-            RecorderSlot::Shared(shared) => Arc::try_unwrap(shared)
+            RecorderSlot::Shared(shared) | RecorderSlot::Side(shared) => Arc::try_unwrap(shared)
                 .ok()
                 .map(|recorder| recorder.into_inner().unwrap_or_else(PoisonError::into_inner)),
         }
@@ -276,7 +284,7 @@ impl Stream {
     pub(crate) fn with_recorder<R>(&self, f: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
         match self.recorder.borrow_mut().as_mut()? {
             RecorderSlot::Own(recorder) => Some(f(recorder)),
-            RecorderSlot::Shared(shared) => {
+            RecorderSlot::Shared(shared) | RecorderSlot::Side(shared) => {
                 Some(f(&mut shared.lock().unwrap_or_else(PoisonError::into_inner)))
             }
         }
@@ -457,8 +465,10 @@ impl Stream {
     /// ends, so until then `side` counts as capturing (its frees wait) and as
     /// recording: work queued on it outside a fork would enter the graph
     /// unrecorded and is refused, while a later fork in the same body joins
-    /// it again. A validation enqueues nothing. Refused while `side` records
-    /// already (nested forks) or belongs to another capture.
+    /// it again. A validation enqueues nothing. Forks of one stream onto
+    /// different sides may run at once, in a recording too; refused while
+    /// `side` records already (a fork of a side, or a second fork onto the
+    /// same side) or belongs to another capture.
     pub fn fork<'f>(
         &'f self,
         side: &'f Stream,
@@ -484,6 +494,7 @@ impl Stream {
         Ok(Fork {
             parent: self,
             side,
+            start,
             done,
             lent: RefCell::new(Vec::new()),
             ended: Cell::new(false),
@@ -511,12 +522,15 @@ impl Stream {
             let mut slot = self.recorder.borrow_mut();
             let shared = match slot.take() {
                 Some(RecorderSlot::Own(recorder)) => Arc::new(Mutex::new(recorder)),
+                // Another fork of this stream still runs: the new side
+                // shares the same recording.
+                Some(RecorderSlot::Shared(shared)) => shared,
                 other => {
                     *slot = other;
                     return Err(HipError::capture_violation("nested stream fork"));
                 }
             };
-            *side.recorder.borrow_mut() = Some(RecorderSlot::Shared(Arc::clone(&shared)));
+            *side.recorder.borrow_mut() = Some(RecorderSlot::Side(Arc::clone(&shared)));
             *slot = Some(RecorderSlot::Shared(shared));
         }
         let joined = (|| {
@@ -558,17 +572,21 @@ impl Stream {
         let _ = self.with_recorder(|recorder| recorder.record(event, self.id(), &args));
     }
 
-    /// Ends `side`'s share of this stream's recording.
+    /// Ends `side`'s share of this stream's recording; the stream owns it
+    /// again once no fork shares it.
     fn unshare_recording(&self, side: &Stream) {
         *side.recorder.borrow_mut() = None;
         let mut slot = self.recorder.borrow_mut();
-        if let Some(RecorderSlot::Shared(shared)) = slot.take() {
-            *slot = Some(match Arc::try_unwrap(shared) {
-                Ok(recorder) => {
-                    RecorderSlot::Own(recorder.into_inner().unwrap_or_else(PoisonError::into_inner))
-                }
-                Err(shared) => RecorderSlot::Shared(shared),
-            });
+        match slot.take() {
+            Some(RecorderSlot::Shared(shared)) => {
+                *slot = Some(match Arc::try_unwrap(shared) {
+                    Ok(recorder) => RecorderSlot::Own(
+                        recorder.into_inner().unwrap_or_else(PoisonError::into_inner),
+                    ),
+                    Err(shared) => RecorderSlot::Shared(shared),
+                });
+            }
+            other => *slot = other,
         }
     }
 
@@ -1601,6 +1619,7 @@ unsafe impl Send for Event {}
 pub struct Fork<'f> {
     parent: &'f Stream,
     side: &'f Stream,
+    start: &'f Event,
     done: &'f Event,
     /// What the fork hands over or lends: kept allocated until the parent
     /// waited for the side.
@@ -1646,6 +1665,31 @@ impl<'f> Fork<'f> {
             return Err(HipError::refused("lending of a handed-over buffer"));
         }
         self.lent.borrow_mut().push(Arc::clone(memory));
+        Ok(())
+    }
+
+    /// Orders the work queued on the side from now on after the parent's
+    /// work so far as well, as a fork made here would, while the fork goes
+    /// on: the side's earlier work still runs beside the parent, and the
+    /// parent waits for the side only when the fork ends. Recorded like the
+    /// fork in a graph body.
+    pub fn sync(&self) -> Result<(), HipError> {
+        if self.ended.get() {
+            return Err(HipError::refused("sync of an ended fork"));
+        }
+        let Some(capturing) = self.recording else {
+            self.parent.record(self.start)?;
+            return self.side.wait_event(self.start);
+        };
+        if capturing {
+            // SAFETY: both handles are live.
+            let status = unsafe { sys::hipEventRecord(self.start.raw, self.parent.inner.raw) };
+            self.parent.observe(check(status, "hipEventRecord"))?;
+            // SAFETY: both handles are live.
+            let status = unsafe { sys::hipStreamWaitEvent(self.side.inner.raw, self.start.raw, 0) };
+            self.side.observe(check(status, "hipStreamWaitEvent"))?;
+        }
+        self.parent.mark("<sync>", self.side);
         Ok(())
     }
 

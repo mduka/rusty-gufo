@@ -1,8 +1,10 @@
 //! `gufo model` end to end against a private store and a local server that
 //! answers like Hugging Face: `/resolve` redirects to a CDN host that serves
-//! byte ranges, `/api/models/<repo>/tree` lists a repository (Gufo's
+//! byte ranges, `/api/models/<repo>/tree` lists a repository (Gufo 0.39.0's
 //! `tests/extensions/model_cli_test.py`, without its extension store and
-//! registry). Nothing leaves 127.0.0.1:
+//! registry). Each test runs again in a child process whose environment
+//! names its store, as gufo-extension-manager reads `GUFO_MODELS_DIR` from
+//! the process. Nothing leaves 127.0.0.1:
 //! cargo test -p gufo-model --test model_cli
 
 #![allow(clippy::unwrap_used)]
@@ -11,7 +13,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +34,44 @@ fn sha256(data: &[u8]) -> String {
 }
 
 fn git_blob_id(data: &[u8]) -> String {
-    gufo_model::source::git_blob_id(data)
+    let mut hasher = gufo_sha1::Sha1::new();
+    hasher.update(format!("blob {}\0", data.len()).as_bytes());
+    hasher.update(data);
+    hasher.finish().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The child process's root directory, set by its parent.
+const CHILD: &str = "GUFO_MODEL_CLI_TEST_ROOT";
+
+/// A test's private directory, its store `<root>/<store>`.
+struct Root(PathBuf);
+
+impl Root {
+    /// In the child, the root of `test`. Here, `None` once `test` passed in
+    /// a child process started with `GUFO_MODELS_DIR` at `<root>/<store>`.
+    fn new(test: &str, store: &str) -> Option<Self> {
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            assert_eq!(std::env::var_os("GUFO_MODELS_DIR"), Some(root.join(store).into()));
+            return Some(Self(root));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD, root.path())
+            .env("GUFO_MODELS_DIR", root.path().join(store))
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{test} failed in its child process:\n{report}{errors}");
+        assert!(report.contains("1 passed"), "{test} did not run:\n{report}");
+        None
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
 /// Deterministic bytes.
@@ -285,7 +325,6 @@ fn manifest(
 
 fn context(root: &Path, hub: &FakeHub, builtins: Builtins) -> Context {
     let mut environment = Environment::default();
-    environment.set("GUFO_MODELS_DIR", root.join("models"));
     environment.set("HF_ENDPOINT", format!("http://127.0.0.1:{}", hub.port));
     environment.set("HF_HOME", root.join("hf"));
     environment.set("HOME", root);
@@ -303,6 +342,21 @@ fn gufo(context: &Context, args: &[&str]) -> Output {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let status = gufo_model::run(context, &args, &mut Console::new(&mut out, &mut err, false));
     Output { status, out: String::from_utf8(out).unwrap(), err: String::from_utf8(err).unwrap() }
+}
+
+/// The exit status, standard output and standard error.
+fn exactly(output: Output, status: i32, out: &str, err: &str) {
+    assert_eq!((output.status, output.out.as_str()), (status, out), "{}", output.err);
+    assert_eq!(output.err, err);
+}
+
+/// The table row of `id`, its cells separated by one space.
+fn table_row(text: &str, id: &str) -> String {
+    text.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|cells| cells.first() == Some(&id))
+        .unwrap_or_else(|| panic!("no row {id}:\n{text}"))
+        .join(" ")
 }
 
 fn ok(context: &Context, args: &[&str]) -> Output {
@@ -340,6 +394,9 @@ fn blobs(store: &Path) -> Vec<String> {
 
 #[test]
 fn install_verify_and_remove() {
+    let Some(root) = Root::new("install_verify_and_remove", "models") else {
+        return;
+    };
     let files: BTreeMap<String, Vec<u8>> = [
         // Four of the tests' ranges, the first cut once.
         ("weights/big.bin", noise(1, (3 * CHUNK + 4321) as usize)),
@@ -374,31 +431,53 @@ fn install_verify_and_remove() {
         models,
         lock.replace("\"include\":[\"extra.json\"]", "\"include\":[\"other\"]"),
     );
-    let root = tempfile::tempdir().unwrap();
     let store = root.path().join("models");
     let mut context = context(root.path(), &hub, builtins);
 
     let report = listing(&context);
     assert_eq!(report["store"], store.to_str().unwrap());
-    let fixture = row(&report, "fixture-model");
-    assert_eq!(fixture["extension"], "fixture_models");
-    assert_eq!(fixture["status"], "available");
-    assert_eq!(fixture["extensionStatus"], "built-in");
-    assert_eq!(fixture["downloadable"], true);
+    let source = format!("owner/repo@{REVISION}");
+    let big = files["weights/big.bin"].len() + files["weights/config.json"].len();
     assert_eq!(
-        fixture["defaultBytes"],
-        files["weights/big.bin"].len() + files["weights/config.json"].len()
+        *row(&report, "fixture-model"),
+        json!({
+            "id": "fixture-model", "extension": "fixture_models", "description": "Fixture fixture-model",
+            "status": "available", "downloadable": true, "extensionStatus": "built-in",
+            "extensionVersion": "1.0.0", "provider": "fixture", "license": "mit", "defaultBytes": big,
+            "components": [
+                {"role": "weights", "option": "--model", "install": "required", "source": source,
+                 "bytes": big, "installed": false},
+                {"role": "extra", "option": "--extra-model", "install": "optional", "source": source,
+                 "bytes": files["extra.json"].len(), "installed": false}]})
     );
     assert!(report["models"].as_array().unwrap().iter().all(|row| row["id"] != "stale-model"));
-    let problems = report["problems"].as_array().unwrap();
-    assert!(
-        problems.iter().any(|p| p
-            .as_str()
-            .unwrap()
-            .starts_with("fixture_stale: model stale-model: ")
-            && p.as_str().unwrap().contains("stale")),
-        "{problems:?}"
+    let problem = "fixture_stale: model stale-model: component weights: models.lock.json is stale; \
+                   run tools/models/lock.py";
+    assert_eq!(report["problems"], json!([problem]));
+    let table = ok(&context, &["list"]);
+    assert!(table.out.starts_with(&format!("Models (installed in {}):\n", store.display())));
+    assert_eq!(
+        table_row(&table.out, "fixture-model"),
+        "fixture-model fixture_models 3 MB available Fixture fixture-model"
     );
+    assert_eq!(table.err, format!("Warning: {problem}\n"));
+    assert!(!store.join("installed.json").exists());
+
+    // The usage and the refused command lines.
+    let usage = gufo(&context, &[]);
+    assert_eq!(usage.status, 2);
+    assert!(usage.out.starts_with("Usage: gufo model <COMMAND> [OPTIONS]\n"));
+    exactly(gufo(&context, &["--help"]), 0, &usage.out, "");
+    for (args, error) in [
+        (&["list", "x"][..], "usage: gufo model list [--json]"),
+        (&["list", "--registry"], "unexpected argument --registry; see gufo model --help"),
+        (&["install", "--json"], "unexpected argument --json; see gufo model --help"),
+        (&["update", "--connections", "65"], "--connections takes a number from 1 to 64"),
+        (&["bogus"], "unknown model command bogus"),
+        (&["verify", "fixture-model"], "model fixture-model is not installed"),
+    ] {
+        exactly(gufo(&context, args), 1, "", &format!("Error: {error}\n"));
+    }
     assert!(!store.join("installed.json").exists());
 
     let missing = resolve(&context, &["prompt", "--model", "fixture-model"]).unwrap_err();
@@ -411,31 +490,33 @@ fn install_verify_and_remove() {
 
     // Without a token the gated file is refused, with a hint.
     let denied = gufo(&context, &["install", "gated-model"]);
-    assert_eq!(denied.status, 1);
-    assert_eq!(
-        denied.err,
+    exactly(
+        denied,
+        1,
+        "Installing gated-model from fixture_models 1.0.0, license mit: weights (0 MB)\n",
         "Downloading 0.0 MB over 16 connections\nError: owner/repo@0123456789ab gated.bin: access denied \
-         (HTTP 401). Accept the model's terms on Hugging Face and set HF_TOKEN.\n"
+         (HTTP 401). Accept the model's terms on Hugging Face and set HF_TOKEN.\n",
     );
+    // Its partial download is all a remove finds.
+    let gated_part = store.join("downloads").join(format!("{}.part", sha256(&files["gated.bin"])));
+    std::fs::create_dir_all(store.join("downloads")).unwrap();
+    std::fs::write(&gated_part, b"x").unwrap();
+    let removed = gufo(&context, &["remove", "gated-model"]);
+    exactly(removed, 0, "Removed the partial download of gated-model\n", "");
+    let removed = gufo(&context, &["remove", "gated-model"]);
+    exactly(removed, 1, "", "Error: model gated-model is not installed\n");
 
     context.environment.set("HF_TOKEN", TOKEN);
     hub.clear();
     let installed = ok(&context, &["install", "fixture-model", "--connections", "4"]);
-    assert!(
-        installed.out.starts_with(
-            "Installing fixture-model from fixture_models 1.0.0, license mit: weights (3 MB)\n"
-        ),
-        "{}",
-        installed.out
-    );
     let directory = store.join("fixture-model");
-    assert!(
-        installed.out.contains(&format!(
-            "Installed fixture-model in {}\nUse it with --model fixture-model\n",
+    assert_eq!(
+        installed.out,
+        format!(
+            "Installing fixture-model from fixture_models 1.0.0, license mit: weights (3 MB)\n\
+             Installed fixture-model in {}\nUse it with --model fixture-model\n",
             directory.display()
-        )),
-        "{}",
-        installed.out
+        )
     );
     assert!(installed.err.contains("Downloading 3.2 MB over 4 connections\n"), "{}", installed.err);
     assert!(installed.err.contains("Downloaded 3.2 MB in "), "{}", installed.err);
@@ -473,19 +554,27 @@ fn install_verify_and_remove() {
         "{partials:?}"
     );
 
-    ok(&context, &["install", "fixture-model", "--component", "extra"]);
+    let extra = ok(&context, &["install", "fixture-model", "--component", "extra"]);
+    assert_eq!(
+        extra.out,
+        format!(
+            "Installing fixture-model from fixture_models 1.0.0, license mit: weights, extra (3 MB)\n\
+             Installed fixture-model in {}\nUse it with --model fixture-model\n  --extra-model {}\n",
+            directory.display(),
+            directory.join("extra.json").display()
+        )
+    );
     assert_eq!(std::fs::read(directory.join("extra.json")).unwrap(), files["extra.json"]);
     let report = listing(&context);
     let fixture = row(&report, "fixture-model");
     assert_eq!(fixture["status"], "installed");
     assert_eq!(fixture["path"], directory.join("weights/big.bin").to_str().unwrap());
-    assert_eq!(fixture["components"][1]["installed"], true);
+    let components = fixture["components"].as_array().unwrap();
+    assert_eq!(components.iter().map(|c| &c["installed"]).collect::<Vec<_>>(), [true, true]);
     let table = ok(&context, &["list"]).out;
-    assert!(
-        table.contains("fixture-model")
-            && table.contains("fixture_models")
-            && table.contains("installed (weights, extra)"),
-        "{table}"
+    assert_eq!(
+        table_row(&table, "fixture-model"),
+        "fixture-model fixture_models 3 MB installed (weights, extra) Fixture fixture-model"
     );
 
     let unknown = gufo(&context, &["install", "fixture-model", "--component", "nope"]);
@@ -522,7 +611,8 @@ fn install_verify_and_remove() {
         ["model", "--model", "fixture-model"]
     );
 
-    assert_eq!(ok(&context, &["verify"]).out, "fixture-model: ok\n");
+    exactly(gufo(&context, &["verify"]), 0, "fixture-model: ok\n", "");
+    exactly(gufo(&context, &["update"]), 0, "fixture-model is up to date\n", "");
 
     // A damaged file is reported, its blob dropped, and install repairs it.
     std::fs::write(directory.join("weights/config.json"), b"{\"fixture\": fals}\n").unwrap();
@@ -551,19 +641,45 @@ fn install_verify_and_remove() {
     ok(&context, &["remove", "gated-model"]);
     assert!(blobs(&store).is_empty());
     let absent = gufo(&context, &["remove", "gated-model"]);
+    exactly(absent, 1, "", "Error: model gated-model is not installed\n");
+}
+
+/// A store path with a character outside ASCII.
+#[test]
+fn accented_store() {
+    let Some(root) = Root::new("accented_store", "modèles") else {
+        return;
+    };
+    let files: BTreeMap<String, Vec<u8>> =
+        [("gated.bin".to_owned(), b"gated\n".to_vec())].into_iter().collect();
+    let mut state = State::default();
+    state.repos.insert("owner/repo".into(), files.clone());
+    let hub = FakeHub::start(state);
+    let gated = component("weights", "--model", "required", &["gated.bin"], None);
+    let mut builtins = Builtins::default();
+    let (models, lock) =
+        manifest("fixture_models", "1.0.0", &[("gated-model", vec![gated])], &files);
+    builtins.add_catalog(models, lock);
+    let mut context = context(root.path(), &hub, builtins);
+    context.environment.set("HF_TOKEN", TOKEN);
+    ok(&context, &["install", "gated-model"]);
+    let accented = root.path().join("modèles/gated-model/gated.bin");
+    assert_eq!(std::fs::read(&accented).unwrap(), files["gated.bin"]);
+    let path = accented.display().to_string();
     assert_eq!(
-        (absent.status, absent.err.as_str()),
-        (1, "Error: model gated-model is not installed\n")
+        resolve(&context, &["prompt", "--model", "gated-model"]).unwrap(),
+        ["prompt", "--model", path.as_str()]
     );
-    let usage = gufo(&context, &[]);
-    assert_eq!(usage.status, 2);
-    assert!(usage.out.starts_with("Usage: gufo model <COMMAND> [OPTIONS]\n"));
-    let wrong = gufo(&context, &["list", "--registry"]);
-    assert_eq!(wrong.err, "Error: unexpected argument --registry; see gufo model --help\n");
+    let report = listing(&context);
+    assert_eq!(report["store"], root.path().join("modèles").to_str().unwrap());
+    assert_eq!(row(&report, "gated-model")["path"], path);
 }
 
 #[test]
 fn resume_reuse_and_mismatch() {
+    let Some(root) = Root::new("resume_reuse_and_mismatch", "models") else {
+        return;
+    };
     let files: BTreeMap<String, Vec<u8>> = [
         ("big.bin", noise(2, (2 * CHUNK + 77) as usize)),
         ("cached.bin", noise(3, 5000)),
@@ -595,7 +711,6 @@ fn resume_reuse_and_mismatch() {
     let wrong = "f".repeat(64);
     lock = lock.replace(&sha256(&files["bad.bin"]), &wrong);
     builtins.add_catalog(models, lock);
-    let root = tempfile::tempdir().unwrap();
     let store = root.path().join("models");
     let context = context(root.path(), &hub, builtins);
 
@@ -728,6 +843,9 @@ fn fixture_source() -> ModelSource {
 
 #[test]
 fn model_sources() {
+    let Some(root) = Root::new("model_sources", "models") else {
+        return;
+    };
     let package: BTreeMap<String, Vec<u8>> = [
         ("card.json", b"{\"id\": \"pkg-model\"}".to_vec()),
         ("model.bin", noise(6, 3000)),
@@ -752,7 +870,6 @@ fn model_sources() {
     let hub = FakeHub::start(state);
     let mut builtins = Builtins::default();
     builtins.add_source(fixture_source());
-    let root = tempfile::tempdir().unwrap();
     let store = root.path().join("models");
     let context = context(root.path(), &hub, builtins);
 
@@ -818,6 +935,9 @@ fn model_sources() {
 
 #[test]
 fn update_follows_the_pins() {
+    let Some(root) = Root::new("update_follows_the_pins", "models") else {
+        return;
+    };
     let files: BTreeMap<String, Vec<u8>> =
         [("a.bin", noise(7, 100)), ("b.bin", noise(8, 200)), ("mmproj.bin", noise(10, 50))]
             .into_iter()
@@ -826,7 +946,6 @@ fn update_follows_the_pins() {
     let mut state = State::default();
     state.repos.insert("owner/repo".into(), files.clone());
     let hub = FakeHub::start(state);
-    let root = tempfile::tempdir().unwrap();
     let store = root.path().join("models");
     let catalog = |version: &str, file: &str, offered: bool| {
         let mut builtins = Builtins::default();

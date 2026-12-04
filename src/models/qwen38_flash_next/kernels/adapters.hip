@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <climits>
+#include <cstdint>
+#include <cstring>
 #include <iterator>
+#include <utility>
 
 #include "src/models/qwen38_flash_next/kernels/adapters.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
@@ -86,6 +89,16 @@ bool CheckpointRows(const std::uint32_t (&tokens)[kMaxPassCheckpoints],
   }
   rows->count = count;
   return true;
+}
+
+/// HcFusedMix::next when the kernel can load it in 16-byte words; it only
+/// warms the cache, so another range is left out.
+void SetMixNext(HcFusedMix* mix, const void* next, std::size_t bytes) {
+  if (next != nullptr && bytes != 0 &&
+      reinterpret_cast<std::uintptr_t>(next) % 16 == 0 && bytes % 16 == 0) {
+    mix->next = next;
+    mix->next_bytes = bytes;
+  }
 }
 
 }  // namespace
@@ -238,19 +251,20 @@ bool HcMixQ8FusedRows(const void* down, const void* up, float* res,
                       std::uint32_t lo_q8_cols, const float* inject_w,
                       float* mixed, void* mixed_q8, std::uint32_t hidden,
                       std::uint32_t streams, std::uint32_t rank, float eps,
-                      float scale, std::uint32_t* state,
-                      std::size_t state_words, std::uint32_t n_tokens,
-                      hipStream_t stream) {
+                      float scale, const void* next, std::size_t next_bytes,
+                      std::uint32_t* state, std::size_t state_words,
+                      std::uint32_t n_tokens, hipStream_t stream) {
   if (state_words * sizeof(std::uint32_t) < HcMixQ8FusedStateBytes()) {
     return false;
   }
-  const HcFusedMix mix{
+  HcFusedMix mix{
       down,     up,           res,      block_out,
       inject,   inject_parts, gamma,    xn,
       xn_q8,    lo,           lo_q8,    lo_q8_cols,
       inject_w, mixed,        mixed_q8, inject_w != nullptr ? inject : nullptr,
       hidden,   streams,      rank,     eps,
       scale};
+  SetMixNext(&mix, next, next_bytes);
   return HcMixQ8Fused(state, mix, n_tokens, stream);
 }
 
@@ -424,6 +438,58 @@ bool RestoreGdnStateRows(float* state, const float* first,
     rows.rows[i + 1] = const_cast<float*>(rest[i]);
   }
   RestoreGdnState(state, rows, keep, k_heads, v_heads, stream);
+  return true;
+}
+
+bool RestoreGdnLayersRows(
+    float* const* state, float* const* conv_state, const float* const* conv_src,
+    const float* const* state_0, const float* const* state_1,
+    const float* const* state_2, const float* const* state_3,
+    const float* const* state_4, const float* const* state_5,
+    const float* const* state_6, std::uint32_t layers, std::uint32_t keep,
+    std::uint32_t k_heads, std::uint32_t v_heads, std::uint32_t conv_elems,
+    hipStream_t stream) {
+  if (layers > static_cast<std::uint32_t>(GdnRestoreLayers::kMax) ||
+      keep == 0 || keep > kRollbackCapacity) {
+    return false;
+  }
+  const float* const* rows[] = {state_0, state_1, state_2, state_3,
+                                state_4, state_5, state_6};
+  static_assert(std::size(rows) == kRollbackCapacity);
+  GdnRestoreLayers batch;
+  for (std::uint32_t l = 0; l < layers; ++l) {
+    batch.state[l] = state[l];
+    batch.conv[l] = conv_state[l];
+    batch.conv_src[l] = conv_src[l];
+    // The kernel reads the rows before `keep`, and only reads them.
+    for (std::uint32_t r = 0; r < keep; ++r) {
+      if (rows[r][l] == nullptr) {
+        return false;
+      }
+      batch.rows[l].rows[r] = const_cast<float*>(rows[r][l]);
+    }
+  }
+  batch.count = static_cast<int>(layers);
+  return RestoreGdnLayers(batch, keep, k_heads, v_heads, conv_elems, stream);
+}
+
+bool PrefetchRangesRows(const void* a, std::size_t a_bytes, const void* b,
+                        std::size_t b_bytes, std::uint32_t blocks,
+                        hipStream_t stream) {
+  PrefetchRanges ranges;
+  for (const auto& [data, bytes] :
+       {std::pair{a, a_bytes}, std::pair{b, b_bytes}}) {
+    if (data == nullptr || bytes == 0) {
+      continue;
+    }
+    // The kernel reads 16-byte words.
+    if (reinterpret_cast<std::uintptr_t>(data) % 16 != 0 || bytes % 16 != 0) {
+      return false;
+    }
+    ranges.data[ranges.count] = data;
+    ranges.bytes[ranges.count++] = bytes;
+  }
+  PrefetchRangesKernelLaunch(ranges, blocks, stream);
   return true;
 }
 
@@ -753,6 +819,216 @@ void RerotateKeysYarn(const __half* source, __half* destination,
       pos_stride, theta, rope,
       Yarn(from_enabled, from_low, from_high, from_inv_factor, from_mscale),
       Yarn(to_enabled, to_low, to_high, to_inv_factor, to_mscale), stream);
+}
+
+bool GatedDeltaNetFusedRows(
+    const float* qkv, std::uint32_t qkv_stride, const float* z,
+    std::uint32_t z_stride, float* alpha_beta, const float* conv_w,
+    const float* a, const float* dt, const float* norm_w, float* conv_state,
+    float* conv_scratch, float* qn, float* kn, float* raw, float* state,
+    float* out, void* out_rows, float* state_0, float* state_1, float* state_2,
+    float* state_3, float* state_4, float* state_5, float* state_6,
+    float* conv_0, float* conv_1, float* conv_2, float* conv_3, float* conv_4,
+    float* conv_5, float* conv_6, std::uint32_t snapshot_rows, const void* ab_w,
+    WeightType ab_type, const float* ab_x, std::uint32_t ab_k,
+    const std::uint32_t* keep, const std::uint32_t* chain, float* ring,
+    void* table, std::uint32_t pending_rows, std::uint32_t n_tokens,
+    std::uint32_t k_heads, std::uint32_t v_heads, float eps,
+    std::uint32_t* fused_state, std::size_t fused_state_words,
+    hipStream_t stream) {
+  constexpr std::uint32_t kDim = 128;
+  const std::uint32_t channels = (2 * k_heads + v_heads) * kDim;
+  // The shapes GatedDeltaNet gives its fused decode route.
+  if (fused_state == nullptr ||
+      fused_state_words * sizeof(std::uint32_t) < GdnFusedStateBytes() ||
+      n_tokens == 0 || n_tokens > 8 || channels % 256 != 0 || v_heads > 64 ||
+      (out_rows != nullptr && (v_heads * kDim) % 512 != 0)) {
+    return false;
+  }
+  float* const states[] = {state_0, state_1, state_2, state_3,
+                           state_4, state_5, state_6};
+  float* const convs[] = {conv_0, conv_1, conv_2, conv_3,
+                          conv_4, conv_5, conv_6};
+  static_assert(std::size(states) == kRollbackCapacity);
+  std::uint32_t present = 0;
+  while (present < kRollbackCapacity && states[present] != nullptr &&
+         convs[present] != nullptr) {
+    ++present;
+  }
+  for (std::uint32_t r = present; r < kRollbackCapacity; ++r) {
+    if (states[r] != nullptr || convs[r] != nullptr) {
+      return false;
+    }
+  }
+  if ((snapshot_rows != 0 &&
+       (snapshot_rows + 1 < n_tokens || snapshot_rows > present)) ||
+      (keep != nullptr && present < pending_rows) ||
+      (keep == nullptr && ring != nullptr)) {
+    return false;
+  }
+  RollbackRows state_rows;
+  RollbackRows conv_rows;
+  for (std::uint32_t r = 0; r < snapshot_rows; ++r) {
+    state_rows.rows[r] = states[r];
+    conv_rows.rows[r] = convs[r];
+  }
+  GdnPending pending;
+  if (keep != nullptr) {
+    // Every row a word may name, read at run time: the kernel reads the
+    // state rows before `keep` and history row `keep` - 1 or `chain[0]` - 1.
+    // The host addresses the table at its device address (checked by the
+    // launcher) and no queued work reads other rows from it (the contract).
+    // Any history word within its bound names memory of the launch: past
+    // the given rows the last one, without rows (a session that never
+    // verifies, whose words stay 0) the history itself.
+    float* words[kGdnPendingTableWords];
+    for (std::uint32_t r = 0; r < kRollbackCapacity; ++r) {
+      words[r] = r < present ? states[r] : nullptr;
+    }
+    for (std::size_t r = 0; r < kGdnChainSlots; ++r) {
+      words[kRollbackCapacity + r] =
+          present == 0 ? conv_state
+                       : convs[std::min<std::size_t>(r, present - 1)];
+    }
+    static_assert(sizeof(words) ==
+                  sizeof(RollbackRows) + kGdnChainSlots * sizeof(float*));
+    std::memcpy(table, words, sizeof(words));
+    const auto* rows = static_cast<const RollbackRows*>(table);
+    pending = {keep, rows, rows + 1,
+               ring != nullptr ? reinterpret_cast<const GdnChainWords*>(chain)
+                               : nullptr,
+               ring};
+  }
+  const GdnAlphaBeta projection =
+      ab_w != nullptr ? GdnAlphaBeta{ab_w, ab_type, ab_x, alpha_beta, ab_k}
+                      : GdnAlphaBeta{};
+  return GatedDeltaNet(qkv, qkv_stride, z, z_stride, alpha_beta, conv_w, a, dt,
+                       norm_w, conv_state, conv_scratch, qn, kn, raw, state,
+                       out, nullptr, state_rows, conv_rows, n_tokens, k_heads,
+                       v_heads, kDim, 4, false, false, eps, stream, nullptr, {},
+                       0, out_rows, nullptr, fused_state, projection, pending);
+}
+
+bool ApplyGdnChainsRows(float* const* state, const float* const* ring,
+                        std::uint32_t layers, std::uint32_t start,
+                        std::uint32_t rows, std::uint32_t k_heads,
+                        std::uint32_t v_heads, hipStream_t stream) {
+  if (layers > static_cast<std::uint32_t>(GdnChainLayers::kMax)) {
+    return false;
+  }
+  GdnChainLayers chains;
+  for (std::uint32_t l = 0; l < layers; ++l) {
+    chains.state[l] = state[l];
+    chains.ring[l] = ring[l];
+  }
+  chains.count = static_cast<int>(layers);
+  ApplyGdnChains(chains, start, rows, k_heads, v_heads, stream);
+  return true;
+}
+
+bool RouterFusedRows(const void* w, WeightType type, const float* x,
+                     float* logits, std::int32_t* ids, float* weights,
+                     std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
+                     std::uint32_t n_experts, std::uint32_t top_k,
+                     std::uint32_t* state, std::size_t state_words,
+                     hipStream_t stream) {
+  return state_words * sizeof(std::uint32_t) >= RouterFusedStateBytes() &&
+         RouterFused(w, type, x, logits, ids, weights, n_tokens, m, k,
+                     n_experts, top_k, state, stream);
+}
+
+bool IndexerDecodeFusedRows(
+    const void* wk, const void* wq, WeightType type, const float* x,
+    std::uint32_t k, float* ik, float* iq, float* ring, const float* q_gamma,
+    const float* k_gamma, __half* blocks, const std::uint32_t* first_block,
+    const std::uint32_t* start_pos, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t dim, std::uint32_t ratio, std::uint32_t rotary_dim,
+    float theta, float eps, std::uint32_t capacity, std::uint32_t pool_blocks,
+    const qwen::vision::DeviceRope* rope, std::uint32_t yarn_enabled,
+    float yarn_low, float yarn_high, float yarn_inv_factor, float yarn_mscale,
+    std::uint32_t* state, std::size_t state_words, hipStream_t stream) {
+  if (state_words * sizeof(std::uint32_t) < IndexerFusedStateBytes()) {
+    return false;
+  }
+  return IndexerDecodeFused({.wk = wk,
+                             .wq = wq,
+                             .type = type,
+                             .x = x,
+                             .k = k,
+                             .ik = ik,
+                             .iq = iq,
+                             .ring = ring,
+                             .q_gamma = q_gamma,
+                             .k_gamma = k_gamma,
+                             .blocks = blocks,
+                             .first_block = first_block,
+                             .start_pos = start_pos,
+                             .n_tokens = n_tokens,
+                             .heads = heads,
+                             .dim = dim,
+                             .ratio = ratio,
+                             .rotary_dim = rotary_dim,
+                             .theta = theta,
+                             .eps = eps,
+                             .capacity = capacity,
+                             .pool_blocks = pool_blocks,
+                             .rope = rope,
+                             .yarn = Yarn(yarn_enabled, yarn_low, yarn_high,
+                                          yarn_inv_factor, yarn_mscale),
+                             .state = state},
+                            stream);
+}
+
+bool HcMixQ8FusedMoeRows(
+    const void* down, const void* up, float* res, float* block_out,
+    float* inject, std::uint32_t inject_parts, const float* gamma, float* xn,
+    void* xn_q8, float* lo, void* lo_q8, std::uint32_t lo_q8_cols,
+    const float* inject_w, float* mixed, void* mixed_q8, std::uint32_t hidden,
+    std::uint32_t streams, std::uint32_t rank, float eps, float scale,
+    const void* next, std::size_t next_bytes, const float* moe_out,
+    const float* moe_weights, const float* moe_shared, const float* moe_gate,
+    std::uint32_t moe_gate_stride, std::uint32_t moe_k, std::uint32_t* state,
+    std::size_t state_words, std::uint32_t n_tokens, hipStream_t stream) {
+  if (state_words * sizeof(std::uint32_t) < HcMixQ8FusedStateBytes()) {
+    return false;
+  }
+  HcFusedMix mix{
+      down,     up,           res,      block_out,
+      inject,   inject_parts, gamma,    xn,
+      xn_q8,    lo,           lo_q8,    lo_q8_cols,
+      inject_w, mixed,        mixed_q8, inject_w != nullptr ? inject : nullptr,
+      hidden,   streams,      rank,     eps,
+      scale};
+  SetMixNext(&mix, next, next_bytes);
+  mix.moe_out = moe_out;
+  mix.moe_block_out = block_out;
+  mix.moe_weights = moe_weights;
+  mix.moe_shared = moe_shared;
+  mix.moe_gate = moe_gate;
+  mix.moe_gate_stride = moe_gate_stride;
+  mix.moe_k = moe_k;
+  return HcMixQ8Fused(state, mix, n_tokens, stream);
+}
+
+bool SketchQ4KRows(const void* q4k, void* codes, void* scales,
+                   float* row_scales, std::uint32_t rows, std::uint32_t cols,
+                   hipStream_t stream) {
+  // One thread per 32-weight group, one block per row.
+  if (cols % 256 != 0 || cols / 32 > 256 || rows == 0) {
+    return false;
+  }
+  SketchQ4K(q4k, codes, scales, row_scales, rows, cols, stream);
+  return true;
+}
+
+bool MmqQ4KSketchVec(const void* codes, const void* scales,
+                     const float* row_scales, const void* w, const void* x_q8,
+                     float* out, std::uint32_t* counters, std::uint32_t m,
+                     std::uint32_t k, float margin, hipStream_t stream) {
+  return MmqReady() && FitsInt(m) && FitsInt(k) &&
+         qfn_mmq_q4_K_sketch_vec_preq(codes, scales, row_scales, w, x_q8, out,
+                                      counters, static_cast<int>(m),
+                                      static_cast<int>(k), margin, stream) == 0;
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

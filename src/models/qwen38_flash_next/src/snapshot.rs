@@ -404,6 +404,12 @@ fn view<'a>(
         }
     }
     match s.buffer {
+        // The chained recurrent state lacks rows until it is applied
+        // (`Executor::materialize_gdn`, `MaterializeGdn`): never read it
+        // stale.
+        Buffer::Conv(_) | Buffer::State(_) if session.gdn_deferred() => {
+            Err("snapshot of a recurrent state whose chained rows are not applied".into())
+        }
         Buffer::Conv(il) => f32s(&linear(il)?.conv_state),
         Buffer::State(il) => f32s(&linear(il)?.state),
         Buffer::Ple => f32s(session.ple_history.as_ref().ok_or_else(missing)?),
@@ -744,13 +750,18 @@ impl Executor {
         self.saver.bytes(session, hidden_rows)
     }
 
-    /// [`Saver::save`] on the executor's own capture context.
+    /// [`Saver::save`] on the executor's own capture context, the chained
+    /// recurrent state applied first (`SaveSnapshot`'s `MaterializeGdn`).
     pub fn save_snapshot(
         &self,
-        session: &Session,
+        session: &mut Session,
         hidden_rows: u32,
         payload: &mut [u8],
     ) -> Result<(), String> {
+        if session.spec_tokens != 0 {
+            return Err("snapshot with a pending speculative batch; roll back first".into());
+        }
+        self.materialize_gdn(session)?;
         self.saver.save(session, hidden_rows, payload)
     }
 
@@ -780,6 +791,8 @@ impl Executor {
             self.prepare_restore(session, &h, grids, payload.len(), next_drafts)?;
         // Every row is overwritten: snapshots borrowing them copy them out.
         session.preserve(0, 0)?;
+        // The copies overwrite the recurrent state and history.
+        session.chain.discard();
         let result = (|| -> Result<(), String> {
             for s in &sections {
                 if session.check_cancelled() {
@@ -851,6 +864,8 @@ impl Executor {
             t.preserve_locked(state, Keep::default())?;
         }
         let entry = source_state.entry(snapshot.id()).ok_or("snapshot is no longer registered")?;
+        // The copies overwrite the recurrent state and history.
+        session.chain.discard();
         let stream = &self.stream;
         let result = (|| -> Result<(), String> {
             let copy = |source: DeviceSlice<'_, u8>, target: DeviceSliceMut<'_, u8>| {

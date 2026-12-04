@@ -45,10 +45,11 @@ pub(crate) const KV_TILE_ROWS: usize = 2048;
 /// (`kKvAheadRows`), off the scheduler thread: a prefill pass and more, so
 /// a writer normally finds its pages mapped.
 const KV_AHEAD_ROWS: usize = 8192;
-/// Bytes of Gufo's session control block, which its declared state holds;
-/// rusty keeps the control values in their own index buffers ([`Control`]),
-/// counted as Gufo counts its block.
-pub(crate) const CONTROL_BYTES: usize = 20;
+/// Bytes of Gufo's session control block, which its declared state holds:
+/// five position and block words, the pending-rollback word and the four
+/// chain words (Gufo #1459). Rusty keeps the control values in their own
+/// index buffers ([`Control`]), counted as Gufo counts its block.
+pub(crate) const CONTROL_BYTES: usize = 40;
 
 /// The buffers of one attention layer, or of the MTP block, in a session's
 /// declared state.
@@ -92,7 +93,7 @@ pub(crate) struct SessionStateLayout {
 /// session's account; the raw indexer ring; the pooled block keys, one row
 /// per compressed block, backed whole; the PLE history; and for an MTP
 /// session the kept trunk rows, the MTP block's caches, its residual and the
-/// draft table. Gufo also declares its 20-byte control block
+/// draft table. Gufo also declares its 40-byte control block
 /// ([`CONTROL_BYTES`]) and keeps `max(max_speculative, max_copy_rows)` trunk
 /// rows for its wide copy verification, which rusty does not run: it keeps
 /// `max_speculative`.
@@ -208,6 +209,31 @@ pub(crate) fn gdn_rollback_row_floats(row: u32, c: &Config) -> usize {
     let (k, v, d) =
         (c.ssm_num_k_heads as usize, c.ssm_num_v_heads as usize, c.ssm_head_dim as usize);
     if row == 0 { v * d * d } else { k * d + v * (d + 2) }
+}
+
+/// Floats of one linear layer's ring of chained update rows (Gufo #1459's
+/// `Session::LinearState::ring`): [`k::GDN_CHAIN_SLOTS`] rows shaped as the
+/// later rollback rows.
+pub(crate) fn gdn_ring_floats(c: &Config) -> usize {
+    k::GDN_CHAIN_SLOTS as usize * gdn_rollback_row_floats(1, c)
+}
+
+/// Stride of a linear layer's rollback table in [`Session::gdn_tables`]:
+/// its [`k::GDN_PENDING_TABLE_BYTES`] rounded to 256 bytes.
+pub(crate) const GDN_TABLE_STRIDE: usize = k::GDN_PENDING_TABLE_BYTES.div_ceil(256) * 256;
+
+/// Whether this geometry's decode passes chain their recurrent state (Gufo
+/// #1459, `lazy_rollback_` with the GGUF stages): the shapes the fused Gated
+/// DeltaNet launch takes, which alone writes and reads the chain, and few
+/// enough linear layers for one `apply_gdn_chains`.
+pub(crate) fn chains_gdn(c: &Config) -> bool {
+    let linear = (0..c.num_layers).filter(|&il| c.is_linear_layer(il)).count();
+    c.ssm_conv_kernel == 4
+        && c.ssm_head_dim == 128
+        && c.ssm_conv_channels().is_multiple_of(256)
+        && c.ssm_num_v_heads <= 64
+        && 2 * c.ssm_num_v_heads <= c.ssm_num_k_heads * 128
+        && linear <= k::GDN_CHAIN_LAYERS as usize
 }
 
 /// Activation staging of the projections, owned by the executor: the F16
@@ -341,6 +367,15 @@ pub(crate) struct Scratch {
     /// The fused decode mixer's counters and intermediates, zeroed once:
     /// every launch leaves its counters zero again (`hc_fused_state_`).
     pub hc_fused_state: DeviceBuffer<u32>,
+    /// The counters of the fused decode launches of Gated DeltaNet, the
+    /// router and the sparse indexer (Gufo #1459), zeroed once alike
+    /// (`gdn_fused_state_`, `router_fused_state_`, `indexer_fused_state_`).
+    pub gdn_fused_state: DeviceBuffer<u32>,
+    pub router_fused_state: DeviceBuffer<u32>,
+    pub indexer_fused_state: DeviceBuffer<u32>,
+    /// The two counters of the sketched draft head's launches
+    /// (`DraftSketch::counters`), zeroed once alike; this executor's own.
+    pub draft_sketch_counters: DeviceBuffer<u32>,
     /// The fused decode mixer's Q8_1 rows of `lo`, which nothing reads
     /// back: the separate route's up projection reads them from an `x_q8`
     /// slot.
@@ -404,6 +439,8 @@ pub(crate) struct Host {
     pub ple: Option<PinnedBuffer<f32>>,
     pub ple_rows: Vec<u32>,
     pub counts: PinnedBuffer<u32>,
+    /// Token rows the last expert-count download covers (`counts_tokens_`).
+    pub counts_tokens: u32,
     pub tiles: PinnedBuffer<u32>,
     /// Logit rows on their way to the caller (`max_logit_rows` of them).
     pub logits: PinnedBuffer<f32>,
@@ -818,6 +855,10 @@ impl Scratch {
             block_out,
             hc_defer_w,
             hc_fused_state: alloc::<u32>(stream, k::HC_MIX_Q8_FUSED_STATE_WORDS)?,
+            gdn_fused_state: alloc::<u32>(stream, k::GDN_FUSED_STATE_WORDS)?,
+            router_fused_state: alloc::<u32>(stream, k::ROUTER_FUSED_STATE_WORDS)?,
+            indexer_fused_state: alloc::<u32>(stream, k::INDEXER_FUSED_STATE_WORDS)?,
+            draft_sketch_counters: alloc::<u32>(stream, 2)?,
             lo_q8: alloc::<u8>(stream, k::q8_1_bytes(VEC_BATCH as usize, c.hc_low_rank as usize))?,
             qkvz,
             alpha_beta,
@@ -909,6 +950,7 @@ impl Scratch {
             },
             ple_rows: vec![0; if ple { t * c.ple_heads as usize } else { 0 }],
             counts: PinnedBuffer::zeroed(experts)?,
+            counts_tokens: 0,
             tiles: PinnedBuffer::zeroed(3 * tile_capacity)?,
             logits: PinnedBuffer::zeroed(max_logit_rows as usize * c.vocab_size as usize)?,
             draft_tokens: Vec::new(),
@@ -975,37 +1017,37 @@ pub(crate) struct DraftTable {
     pub host: PinnedBuffer<u32>,
 }
 
-/// One device control value and the pinned host word it is uploaded from,
-/// so uploads of different values never wait for each other.
-struct Slot {
+/// `N` device control values and the pinned host words they are uploaded
+/// from, so uploads of different values never wait for each other.
+struct Slot<const N: usize = 1> {
     indices: DeviceIndices,
     host: PinnedBuffer<u32>,
-    /// The value the last enqueued upload writes: only these uploads write
-    /// the device word, in stream order, so an equal value needs none.
-    uploaded: Option<u32>,
+    /// The values the last enqueued upload writes: only these uploads write
+    /// the device words, in stream order, so equal values need none.
+    uploaded: Option<[u32; N]>,
 }
 
-impl Slot {
+impl<const N: usize> Slot<N> {
     fn new(stream: &Stream, spec: IndexSpec) -> Result<Self, HipError> {
         Ok(Self {
-            indices: zeroed_indices(stream, 1, spec)?,
-            host: PinnedBuffer::zeroed(1)?,
+            indices: zeroed_indices(stream, N, spec)?,
+            host: PinnedBuffer::zeroed(N)?,
             uploaded: None,
         })
     }
 
-    /// Checks `value` against the slot's spec and enqueues its upload.
-    fn set(&mut self, stream: &Stream, value: u32) -> Result<(), String> {
-        if self.uploaded == Some(value) {
+    /// Checks `values` against the slot's spec and enqueues their upload.
+    fn set(&mut self, stream: &Stream, values: [u32; N]) -> Result<(), String> {
+        if self.uploaded == Some(values) {
             return Ok(());
         }
         self.uploaded = None;
         let upload = |slot: &mut Self| -> Result<(), HipError> {
-            slot.host.host_mut()?[0] = value;
-            stream.upload_indices_async(&mut slot.host, 1, &mut slot.indices)
+            slot.host.host_mut()?[..N].copy_from_slice(&values);
+            stream.upload_indices_async(&mut slot.host, N, &mut slot.indices)
         };
         upload(self).map_err(|e| format!("control upload: {e}"))?;
-        self.uploaded = Some(value);
+        self.uploaded = Some(values);
         Ok(())
     }
 }
@@ -1023,6 +1065,14 @@ pub(crate) struct Control {
     /// Kept trunk row the draft reads (-1: its own carried residual), by
     /// (rows, rows of the hidden source).
     hidden_rows: HashMap<(u32, u32), Slot>,
+    /// The pending-rollback word of the fused Gated DeltaNet launches
+    /// (`gdn_keep`): always 0, since this engine's verifications never
+    /// leave their rollback to the next pass (Gufo's do so only after a
+    /// wide verification, `ForwardWide`, which is not ported).
+    gdn_keep: DeviceIndices,
+    /// The chain words of a chained decode pass (`gdn_chain`,
+    /// [`k::GdnChain::begin`]).
+    gdn_chain: Slot<4>,
 }
 
 impl Control {
@@ -1035,6 +1085,8 @@ impl Control {
             blocks: Slot::new(stream, blocks)?,
             mtp_blocks: Slot::new(stream, blocks)?,
             hidden_rows: HashMap::new(),
+            gdn_keep: zeroed_indices(stream, 1, IndexSpec::below(1))?,
+            gdn_chain: Slot::new(stream, IndexSpec::below(k::GDN_CHAIN_SLOTS + 1))?,
         })
     }
 
@@ -1054,20 +1106,33 @@ impl Control {
     /// Uploads the first trunk position of an `n`-row launch.
     pub fn set_position(&mut self, stream: &Stream, n: u32, value: u32) -> Result<(), String> {
         let spec = IndexSpec::below(self.position_bound(n)?);
-        Self::slot(stream, &mut self.positions, n, spec)?.set(stream, value)
+        Self::slot(stream, &mut self.positions, n, spec)?.set(stream, [value])
     }
 
     pub fn set_mtp_position(&mut self, stream: &Stream, n: u32, value: u32) -> Result<(), String> {
         let spec = IndexSpec::below(self.position_bound(n)?);
-        Self::slot(stream, &mut self.mtp_positions, n, spec)?.set(stream, value)
+        Self::slot(stream, &mut self.mtp_positions, n, spec)?.set(stream, [value])
     }
 
     pub fn set_blocks(&mut self, stream: &Stream, value: u32) -> Result<(), String> {
-        self.blocks.set(stream, value)
+        self.blocks.set(stream, [value])
     }
 
     pub fn set_mtp_blocks(&mut self, stream: &Stream, value: u32) -> Result<(), String> {
-        self.mtp_blocks.set(stream, value)
+        self.mtp_blocks.set(stream, [value])
+    }
+
+    /// Uploads the chain words of a chained decode pass.
+    pub fn set_gdn_chain(&mut self, stream: &Stream, words: [u32; 4]) -> Result<(), String> {
+        self.gdn_chain.set(stream, words)
+    }
+
+    pub fn gdn_keep(&self) -> &DeviceIndices {
+        &self.gdn_keep
+    }
+
+    pub fn gdn_chain(&self) -> &DeviceIndices {
+        &self.gdn_chain.indices
     }
 
     /// Uploads the kept trunk row of an `n`-row draft launch over a source
@@ -1084,7 +1149,8 @@ impl Control {
             .map(|b| b + 1)
             .ok_or("draft rows exceed the hidden source")?;
         let spec = IndexSpec::below(bound).padded();
-        Self::slot(stream, &mut self.hidden_rows, (n, source_rows), spec)?.set(stream, value as u32)
+        Self::slot(stream, &mut self.hidden_rows, (n, source_rows), spec)?
+            .set(stream, [value as u32])
     }
 
     pub fn position(&self, n: u32) -> Option<&DeviceIndices> {
@@ -1149,6 +1215,17 @@ pub struct Session {
     pub(crate) blocks: u32,
     pub(crate) graphs: GraphCache<u64>,
     pub(crate) rollback: Vec<RollbackRow>,
+    /// The chained recurrent state (Gufo #1459): what the state and history
+    /// in memory lack, which every reader but a chained decode pass applies
+    /// first ([`Session::materialize_gdn`]).
+    pub(crate) chain: k::GdnChain,
+    /// Every linear layer's ring of chained update rows, [`gdn_ring_floats`]
+    /// each in layer order; allocated by the first chained pass.
+    pub(crate) gdn_ring: Option<DeviceBuffer<f32>>,
+    /// Every linear layer's rollback table of the fused launch
+    /// ([`GDN_TABLE_STRIDE`] bytes each, host-visible), which its launcher
+    /// writes from the host; allocated with the ring.
+    pub(crate) gdn_tables: Option<DeviceBuffer<u8>>,
     pub(crate) mutation_epoch: u64,
     pub(crate) cancelled: bool,
     cancel: Option<Cancel>,
@@ -1278,6 +1355,9 @@ impl Session {
             blocks: 0,
             graphs: GraphCache::new(),
             rollback: Vec::new(),
+            chain: k::GdnChain::default(),
+            gdn_ring: None,
+            gdn_tables: None,
             mutation_epoch: 0,
             cancelled: false,
             cancel: None,
@@ -1486,6 +1566,8 @@ impl Session {
     /// overwrites them, and their stable addresses keep its graphs, which
     /// would otherwise be allocated and recorded again (`Reset`).
     pub fn reset(&mut self, stream: &Stream, reuse_mtp: bool) -> Result<(), HipError> {
+        // The state is cleared below.
+        self.chain.discard();
         if !reuse_mtp || !self.mtp_enabled {
             self.trim_rollback(0);
         }
@@ -1509,8 +1591,10 @@ impl Session {
     }
 
     /// Releases rollback rows from `depth` on; graphs that captured one are
-    /// captured again (the graph cache sees the freed buffers).
+    /// captured again (the graph cache sees the freed buffers). Every caller
+    /// clears or overwrites the recurrent state: its chain goes.
     pub(crate) fn trim_rollback(&mut self, depth: u32) {
+        self.chain.discard();
         self.rollback.truncate(depth as usize);
         self.ngram_snapshots.truncate(depth as usize);
     }
@@ -1557,6 +1641,87 @@ impl Session {
         }
         Ok(())
     }
+
+    /// Whether the recurrent state or history in memory lacks chained work:
+    /// a reader that cannot apply it ([`materialize_gdn`](Self::materialize_gdn))
+    /// refuses the session.
+    pub(crate) fn gdn_deferred(&self) -> bool {
+        self.chain.deferred()
+    }
+
+    /// Allocates the ring and rollback tables of the chained passes once
+    /// (`AllocateGdnRing`, `UploadRollbackTable`). Like Gufo's, they are
+    /// not part of the declared state: every session that decodes has them.
+    pub(crate) fn ensure_gdn_ring(&mut self, stream: &Stream, c: &Config) -> Result<(), String> {
+        if self.gdn_ring.is_some() && self.gdn_tables.is_some() {
+            return Ok(());
+        }
+        let layers = self.linear.iter().flatten().count();
+        let ring = alloc::<f32>(stream, layers * gdn_ring_floats(c))
+            .map_err(|e| format!("recurrent chain allocation: {e}"))?;
+        let tables = stream
+            .alloc_managed::<u8>(layers * GDN_TABLE_STRIDE)
+            .map_err(|e| format!("rollback table allocation: {e}"))?;
+        self.gdn_ring = Some(ring);
+        self.gdn_tables = Some(tables);
+        Ok(())
+    }
+
+    /// Applies the chained work to the recurrent state and history in
+    /// memory and synchronizes `stream` (`MaterializeGdn`): the chain's
+    /// update rows (`apply_gdn_chains`), then the history a chained
+    /// verification's rollback left. Every reader of them but a chained
+    /// decode pass calls it first: prefill, wide and checkpointed passes,
+    /// batches, snapshots and cache captures. Refused while a chained
+    /// verification waits for its rollback. The session must be idle.
+    pub(crate) fn materialize_gdn(&mut self, stream: &Stream, c: &Config) -> Result<(), String> {
+        let Some(apply) = self.chain.take()? else {
+            return Ok(());
+        };
+        if apply.rows != 0 {
+            let ring = self.gdn_ring.as_ref().ok_or("chained recurrent state without its ring")?;
+            let ring_len = gdn_ring_floats(c);
+            let mut states = Vec::new();
+            let mut rings = Vec::new();
+            for (i, l) in self.linear.iter_mut().flatten().enumerate() {
+                states.push(l.state.as_mut_slice());
+                rings.push(ring.slice(i * ring_len..(i + 1) * ring_len));
+            }
+            let layers = states.len() as u32;
+            crate::routes::launched(
+                k::apply_gdn_chains(
+                    stream,
+                    &mut states,
+                    &rings,
+                    layers,
+                    apply.start,
+                    apply.rows,
+                    c.ssm_num_k_heads,
+                    c.ssm_num_v_heads,
+                ),
+                "recurrent chain",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if apply.conv != 0 {
+            let row = self
+                .rollback
+                .get(apply.conv as usize - 1)
+                .ok_or("chained history without its rollback row")?;
+            let conv_len = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
+            for (il, l) in self.linear.iter_mut().enumerate() {
+                let Some(l) = l else { continue };
+                let (conv_at, _) = row.layers[il].ok_or("rollback row of a linear layer")?;
+                stream
+                    .copy(
+                        row.buffer.slice(conv_at..conv_at + conv_len),
+                        l.conv_state.as_mut_slice(),
+                    )
+                    .map_err(|e| format!("conv rollback: {e}"))?;
+            }
+        }
+        stream.synchronize().map_err(|e| format!("recurrent chain: {e}"))
+    }
 }
 
 impl Drop for Session {
@@ -1576,6 +1741,25 @@ mod tests {
 
     use super::*;
     use crate::config::tests_support::flash_next;
+
+    /// The model's decode passes chain their recurrent state (the fused
+    /// launch takes its geometry, one `apply_gdn_chains` its linear layers),
+    /// and each rollback table is pointer-aligned in its stride.
+    #[test]
+    fn flash_next_decode_chains_its_recurrent_state() {
+        let c = flash_next();
+        assert!(chains_gdn(&c));
+        const {
+            assert!(
+                GDN_TABLE_STRIDE >= k::GDN_PENDING_TABLE_BYTES
+                    && GDN_TABLE_STRIDE.is_multiple_of(8)
+            )
+        };
+        assert_eq!(gdn_ring_floats(&c), 24 * (16 * 128 + 48 * 130));
+        let mut other = c.clone();
+        other.ssm_conv_kernel = 3;
+        assert!(!chains_gdn(&other), "a geometry the fused launch declines chained");
+    }
 
     /// The declared state holds exactly the bytes the sessions allocated and
     /// the hand-written size counted before (Gufo #1333 keeps them

@@ -33,7 +33,11 @@ impl<'a> Compiler<'a> {
             "maxLength",
         ];
         for (key, value) in schema.members() {
-            if !ALLOWED.contains(&key.as_str()) && !annotation(key) && !self.ignore_unknown_keys {
+            if !ALLOWED.contains(&key.as_str())
+                && !annotation(key)
+                && !self.ignore_unknown_keys
+                && !(key == "oneOf" && self.discriminated_one_of(schema))
+            {
                 return Err(invalid(&format!("unsupported keyword: {key}")));
             }
             if matches!(key.as_str(), "title" | "description" | "$schema" | "$comment")
@@ -104,6 +108,14 @@ impl<'a> Compiler<'a> {
                 self.visit(value, depth)?;
             }
         }
+        // A discriminated oneOf is its anyOf; `keys` refused any other oneOf
+        // unless unknown keys are ignored.
+        if self.discriminated_one_of(schema) {
+            let mut any = without(schema, &["oneOf", "$defs"]);
+            any.set("anyOf", schema.find("oneOf").cloned().unwrap_or_default());
+            let stored = self.store(any)?;
+            return self.visit(&stored, depth);
+        }
         if let Some(reference) = schema.find("$ref") {
             let siblings = constraints(&without(schema, &["$ref", "$defs"]));
             let target = self.reference(reference)?;
@@ -124,7 +136,9 @@ impl<'a> Compiler<'a> {
                 let branch = if siblings.is_empty() {
                     self.visit(value, depth + 1)
                 } else {
-                    match self.conjoin(value, &siblings, 0) {
+                    // The shared properties come first, as the schema
+                    // declares them.
+                    match self.conjoin(&siblings, value, 0) {
                         Ok(conjoined) => {
                             let stored = self.store(conjoined)?;
                             self.visit(&stored, depth + 1)
@@ -139,6 +153,9 @@ impl<'a> Compiler<'a> {
                 }
             }
             return self.alt(branches);
+        }
+        if let Some(typed) = self.value_typed(schema)? {
+            return self.visit(&typed, depth);
         }
         let ty = schema.find("type");
         // An unconstrained leaf is a valid schema, not a reason to discard

@@ -35,12 +35,13 @@ pub(crate) mod loom;
 mod nemotron;
 mod qwen35moe;
 
-use crate::arg_parser::ArgParser;
+use crate::arg_parser::{ArgParser, PROVIDER_OPTIONS, provider_integer};
 use crate::bench::cpp_double;
 use crate::sampling_options::{
     register_sampling_options, sampling_options_supplied, text_preset_of,
 };
 use crate::serve_cli::DEPRECATED_DRAFT_OPTIONS;
+use crate::speculative::{SpeculativeConfig, refuse_driver_without_draft, speculative_config_for};
 
 /// `kDefaultContext`, the context `QwenGpuExecutor::CreateFromGguf` takes.
 const CONTEXT: u32 = 4096;
@@ -83,6 +84,32 @@ struct PromptOptions {
     image_tokens: Option<i64>,
 }
 
+impl PromptOptions {
+    /// The backend and draft model a runner loads with
+    /// (`SpeculativeConfigFor`).
+    fn speculative(&self) -> Result<SpeculativeConfig, String> {
+        speculative_config_for(
+            &self.speculative_backend,
+            &self.mtp_model_path,
+            &self.dflash_model_path,
+            &self.dspark_model_path,
+        )
+    }
+
+    /// A model's own driver reads the draft model from the command line,
+    /// so it needs one (`PrepareForProvider` with `driver`).
+    fn refuse_driver_without_draft(&self, start: Instant) -> Option<ExitCode> {
+        refuse_driver_without_draft(
+            &self.model_path,
+            &self.speculative_backend,
+            &self.mtp_model_path,
+            &self.dflash_model_path,
+            &self.dspark_model_path,
+            start,
+        )
+    }
+}
+
 impl Default for PromptOptions {
     fn default() -> Self {
         Self {
@@ -116,14 +143,6 @@ impl Default for PromptOptions {
             image_tokens: None,
         }
     }
-}
-
-/// `std::from_chars` for a count.
-fn count(value: &str) -> Option<u32> {
-    if value.starts_with('+') {
-        return None;
-    }
-    value.parse().ok()
 }
 
 /// `RegisterTextOptions`.
@@ -179,7 +198,7 @@ fn register<'a>(
             "",
             "--mmproj",
             "PATH",
-            "Qwen or Gemma 4 BF16 vision sidecar (auto-discovered beside model)",
+            "Qwen BF16 vision sidecar (auto-discovered beside model)",
             "Model",
             vision_model_path,
         )
@@ -248,7 +267,7 @@ fn register<'a>(
         "-n",
         "--max-tokens",
         "N",
-        "Maximum number of new tokens to generate (default: 128)",
+        "Maximum tokens to generate (default: 128)",
         "Sampling",
         max_tokens,
     );
@@ -265,16 +284,16 @@ fn register<'a>(
         .add_option(
             "",
             "--reasoning-effort",
-            "LEVEL",
-            "Effort: auto, minimal, low, medium, high, xhigh, or max",
+            "auto|minimal|low|medium|high",
+            "Reasoning effort budget selector (default: auto)",
             "Reasoning",
             reasoning_effort,
         )
         .add_option(
             "",
             "--preserve-thinking",
-            "MODE",
-            "Replay prior reasoning: on, off, or auto",
+            "auto|off|on",
+            "Preserve thinking trace tokens across turns (default: auto)",
             "Reasoning",
             preserve_thinking,
         );
@@ -282,24 +301,37 @@ fn register<'a>(
         .add_custom_option(
             "",
             "--speculative",
-            "MODE",
-            "Draft backend: dspark (DeepSeek V4 Flash), dflash2, mtp, or off",
+            "none|mtp|dflash2|dspark",
+            "Speculative decoding backend (default: none)",
             "Speculative",
-            move |_, value| {
+            move |flag, value| {
                 *speculative_explicit = true;
                 match value {
-                    "off" => speculative_backend.clear(),
+                    "none" | "off" => speculative_backend.clear(),
                     "dspark" | "dflash2" | "mtp" => *speculative_backend = value.to_owned(),
-                    _ => return Err(format!("Unknown speculative backend: {value}")),
+                    _ => {
+                        return Err(format!(
+                            "Unknown speculative backend '{value}' for {flag} (must be 'none', \
+                             'off', 'mtp', 'dflash2', or 'dspark')"
+                        ));
+                    }
                 }
                 Ok(())
             },
         )
         .add_option(
             "",
+            "--mtp-model",
+            "PATH",
+            "Path to GGUF model containing MTP draft weights",
+            "Speculative",
+            mtp_model_path,
+        )
+        .add_option(
+            "",
             "--dflash-model",
             "PATH",
-            "Path to Qwen DFlash2 GGUF file",
+            "Path to GGUF model containing DFlash draft weights",
             "Speculative",
             dflash_model_path,
         )
@@ -315,89 +347,68 @@ fn register<'a>(
             "",
             "--dspark-model",
             "PATH",
-            "Path to the DeepSeek V4 Flash DSpark support GGUF file",
+            "Path to GGUF model containing DSpark support weights",
             "Speculative",
             dspark_model_path,
         )
         .add_option(
             "",
-            "--mtp-model",
-            "PATH",
-            "Path to quantized Qwen MTP draft head GGUF file, or Gemma 4's gemma4-assistant \
-             drafter",
-            "Speculative",
-            mtp_model_path,
-        )
-        .add_custom_option(
-            "-d",
             "--draft-tokens",
             "N",
             "Deprecated and ignored: each model sets its draft length",
             "Speculative",
-            move |_, value| {
-                *draft_tokens = count(value)
-                    .ok_or_else(|| format!("Invalid integer for draft-tokens: {value}"))?;
-                Ok(())
-            },
+            draft_tokens,
         )
-        .add_custom_option(
+        .add_option(
             "",
             "--min-draft-tokens",
             "N",
             "Deprecated and ignored: each model sets its draft length",
             "Speculative",
-            move |_, value| {
-                *min_draft_tokens = count(value)
-                    .ok_or_else(|| format!("Invalid integer for min-draft-tokens: {value}"))?;
-                Ok(())
-            },
+            min_draft_tokens,
         )
+        .add_flag("-v", "--verbose", "Enable verbose diagnostic output", "General", verbose);
+    // The Gemma 4 provider's options, as Gufo lists an installed extension's
+    // (`ProviderOptions::Register`, the gemma4 extension's manifest).
+    parser
         .add_option(
             "",
             "--draft-calibration",
-            "SCOPE",
-            "Gemma 4 MTP: where the calibrated policy learns, shared or request (exact seeded \
-             replay; default: shared)",
-            "Gemma 4",
+            "VALUE",
+            "Where the calibrated policy learns: shared or request (exact seeded replay; \
+             default: shared) (gemma4)",
+            PROVIDER_OPTIONS,
             draft_calibration,
         )
         .add_option(
             "",
             "--draft-trace",
             "PATH",
-            "Gemma 4 MTP: append one JSON line per verification cycle to this file",
-            "Gemma 4",
+            "Append one JSON line per MTP verification cycle to this file (gemma4)",
+            PROVIDER_OPTIONS,
             draft_trace,
-        )
-        .add_option(
-            "",
-            "--prefill-weights",
-            "LAYOUT",
-            "Gemma 4: prefill copies of the projections, off, compact, or decoded (default: off)",
-            "Gemma 4",
-            prefill_weights,
         )
         .add_custom_option(
             "",
             "--image-tokens",
             "N",
-            "Gemma 4: soft tokens per image, 70, 140, 280, 560, or 1120 (default: 280)",
-            "Gemma 4",
-            move |_, value| {
+            "Soft tokens per image: 70, 140, 280, 560 or 1120 (default: 280) (gemma4)",
+            PROVIDER_OPTIONS,
+            move |flag, value| {
                 *image_tokens = Some(
-                    value
-                        .parse()
-                        .map_err(|_| format!("Invalid integer for image-tokens: {value}"))?,
+                    provider_integer(value)
+                        .ok_or_else(|| format!("invalid value for {flag}: {value}"))?,
                 );
                 Ok(())
             },
         )
-        .add_flag(
-            "-v",
-            "--verbose",
-            "Print detailed timing, latency breakdown, and tok/s metrics",
-            "General",
-            verbose,
+        .add_option(
+            "",
+            "--prefill-weights",
+            "VALUE",
+            "Prefill copies of the projections: off, compact or decoded (default: off) (gemma4)",
+            PROVIDER_OPTIONS,
+            prefill_weights,
         );
     if prompt {
         // `JoinPositionals`.
@@ -510,12 +521,8 @@ fn parse(args: &[String], command: &str) -> Result<Option<PromptOptions>, String
     if !explicit && !o.dspark_model_path.is_empty() {
         o.speculative_backend = "dspark".into();
     }
-    if o.speculative_backend == "dflash2" && o.dflash_model_path.is_empty() {
-        return Err("DFlash2 requires --dflash-model".into());
-    }
-    if o.speculative_backend == "mtp" && o.mtp_model_path.is_empty() {
-        return Err("MTP requires --mtp-model".into());
-    }
+    // The selected model decides whether the backend needs its draft model.
+    o.speculative()?;
     if !matches!(o.reasoning_mode.as_str(), "on" | "off" | "auto") {
         return Err("--think must be on, off, or auto".into());
     }
@@ -992,20 +999,27 @@ pub fn run_prompt(args: &[String]) -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    let model_load_start = Instant::now();
     // A model directory the Loom provider claims runs on the server's
     // backend (`RunRunnerPrompt`).
     if loom::supports(&o) {
         resolve_sampling(&mut o);
-        return loom::run_prompt(&o, Instant::now());
+        return loom::run_prompt(&o, model_load_start);
     }
     if let Some(code) = loom::refuse_directory(&o) {
         return code;
     }
     if gemma4::supports(&o) {
+        if let Some(code) = o.refuse_driver_without_draft(model_load_start) {
+            return code;
+        }
         resolve_sampling(&mut o);
         return gemma4::run_prompt(&o, Instant::now());
     }
     if let Some(code) = refuse_gemma4_options(&o) {
+        return code;
+    }
+    if let Some(code) = o.refuse_driver_without_draft(model_load_start) {
         return code;
     }
     if deepseek::supports(&o) {
@@ -1193,18 +1207,25 @@ pub fn run_chat(args: &[String]) -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    let model_load_start = Instant::now();
     if loom::supports(&o) {
         resolve_sampling(&mut o);
-        return loom::run_chat(&o, Instant::now());
+        return loom::run_chat(&o, model_load_start);
     }
     if let Some(code) = loom::refuse_directory(&o) {
         return code;
     }
     if gemma4::supports(&o) {
+        if let Some(code) = o.refuse_driver_without_draft(model_load_start) {
+            return code;
+        }
         resolve_sampling(&mut o);
         return gemma4::run_chat(&o, Instant::now());
     }
     if let Some(code) = refuse_gemma4_options(&o) {
+        return code;
+    }
+    if let Some(code) = o.refuse_driver_without_draft(model_load_start) {
         return code;
     }
     if deepseek::supports(&o) {
@@ -1386,6 +1407,58 @@ mod tests {
     fn parse_prompt(list: &[&str]) -> PromptOptions {
         let args: Vec<String> = list.iter().map(|s| s.to_string()).collect();
         parse(&args, "prompt").unwrap().unwrap()
+    }
+
+    /// The selected model decides whether a backend needs its draft model
+    /// (upstream's `prompt_test.cpp`).
+    #[test]
+    fn a_backend_parses_without_its_draft_model() {
+        for command in ["prompt", "chat"] {
+            for backend in ["dflash2", "mtp", "dspark"] {
+                let args = ["--speculative".to_owned(), backend.to_owned()];
+                let o = parse(&args, command).unwrap().unwrap();
+                assert_eq!(o.speculative_backend, backend, "{command}");
+            }
+            let args = ["--speculative".to_owned(), "eagle".to_owned()];
+            assert!(parse(&args, command).is_err(), "{command}");
+        }
+    }
+
+    /// A Loom package loads with the speculative configuration `gufo serve`
+    /// gives it: the backend and the draft model of that backend's option,
+    /// or none, so speculation is never dropped silently (upstream's
+    /// `CheckRunnerSpeculative` and `CheckMissingDraftModel`).
+    #[test]
+    fn runners_receive_the_speculative_settings() {
+        use crate::serve_cli::SpeculativeBackend as Backend;
+        for command in ["prompt", "chat"] {
+            for (flags, backend, draft) in [
+                (
+                    &["--speculative", "mtp", "--mtp-model", "mtp.gguf", "--dflash-model", "f"][..],
+                    Backend::Mtp,
+                    "mtp.gguf",
+                ),
+                (
+                    &["--speculative", "dflash2", "--dflash-model", "dflash.gguf"],
+                    Backend::DFlash,
+                    "dflash.gguf",
+                ),
+                (&["--dspark-model", "dspark.gguf"], Backend::DSpark, "dspark.gguf"),
+                (&["--dflash-model", "dflash.gguf"], Backend::Disabled, ""),
+                (&[], Backend::Disabled, ""),
+                (&["--speculative", "mtp"], Backend::Mtp, ""),
+                (&["--speculative", "dflash2"], Backend::DFlash, ""),
+                (&["--speculative", "dspark"], Backend::DSpark, ""),
+            ] {
+                let args: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+                let o = parse(&args, command).unwrap().unwrap();
+                assert_eq!(
+                    o.speculative(),
+                    Ok(SpeculativeConfig { backend, draft_model_path: draft.into() }),
+                    "{command} {flags:?}"
+                );
+            }
+        }
     }
 
     /// `--image` has no count limit, but needs a path.

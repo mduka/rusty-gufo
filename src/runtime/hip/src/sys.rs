@@ -12,6 +12,9 @@ pub type HipMemPool = *mut c_void;
 pub type HipFunction = *mut c_void;
 
 pub const HIP_SUCCESS: HipError = 0;
+pub const HIP_ERROR_INVALID_VALUE: HipError = 1;
+/// `hipErrorNotMapped`.
+pub const HIP_ERROR_NOT_MAPPED: HipError = 211;
 pub const HIP_ERROR_NOT_READY: HipError = 600;
 pub const HIP_STREAM_NON_BLOCKING: u32 = 0x1;
 pub const HIP_EVENT_DEFAULT: u32 = 0x0;
@@ -228,6 +231,11 @@ unsafe extern "C" {
         flags: u64,
     ) -> HipError;
     pub fn hipMemUnmap(ptr: *mut c_void, size: usize) -> HipError;
+    pub fn hipMemGetAccess(
+        flags: *mut u64,
+        location: *const HipMemLocation,
+        ptr: *mut c_void,
+    ) -> HipError;
     pub fn hipMemSetAccess(
         ptr: *mut c_void,
         size: usize,

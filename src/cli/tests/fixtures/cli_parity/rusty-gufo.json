@@ -1,0 +1,330 @@
+{
+  "unported": {
+    "video": "MiniMax H3 video generation: not ported (docs/development/PARITY.md, Not carried over)",
+    "serve-video": "MiniMax H3 video generation: not ported (docs/development/PARITY.md, Not carried over)",
+    "speak": "Speech models' gufo speak: not ported (docs/development/PARITY.md, Not carried over)",
+    "decide": "Decision models: not ported (docs/development/PARITY.md, Not carried over)",
+    "serve-decision": "Decision models: not ported (docs/development/PARITY.md, Not carried over)",
+    "serve-rerank": "Reranking models: not ported (docs/development/PARITY.md, Not carried over)"
+  },
+  "help": {
+    "prompt": [
+      {
+        "old": "Execution:\n      --cpu                  Force CPU execution even when GPU is available\n\n",
+        "new": "",
+        "reason": "--cpu is not ported: without a device, loading fails (docs/development/PARITY.md, Not carried over)"
+      }
+    ],
+    "chat": [
+      {
+        "old": "Execution:\n      --cpu                  Force CPU execution even when GPU is available\n\n",
+        "new": "",
+        "reason": "--cpu is not ported: without a device, loading fails (docs/development/PARITY.md, Not carried over)"
+      }
+    ],
+    "bench": [
+      {
+        "old": "      --enable-yarn          Flash-Next: YaRN, required when depth + prompt or generation exceeds the native 262144\n",
+        "new": "",
+        "reason": "bench --enable-yarn is not ported: gufo bench measures the native context (docs/development/PARITY.md, Not carried over)"
+      }
+    ],
+    "transcribe": [
+      {
+        "old": "      --mmproj <GGUF>        Audio projector sidecar of models that take one (default: the model's own lookup)\n",
+        "new": "",
+        "reason": "--mmproj for speech models (Gufo #942) is not ported: no ported speech model takes an audio projector (docs/development/PARITY.md, Not carried over)"
+      },
+      {
+        "old": "WAV, FLAC, MP3, Ogg Vorbis or Ogg Opus\n",
+        "new": "WAV, FLAC, MP3 or Ogg Vorbis\n",
+        "reason": "No Opus audio: rusty-gufo links no libopus (docs/development/PARITY.md, Not carried over)"
+      }
+    ],
+    "serve": [
+      {
+        "old": "  video     Serve MiniMax H3 video generation endpoint (/v1/video/generations)\n",
+        "new": "",
+        "reason": "MiniMax H3 video generation is not ported (docs/development/PARITY.md, Not carried over)"
+      },
+      {
+        "old": "  decision  Serve decision models (/v1/systemone)\n",
+        "new": "",
+        "reason": "Decision models are not ported (docs/development/PARITY.md, Not carried over)"
+      },
+      {
+        "old": "  rerank    Serve reranking models (/v1/rerank, /v1/reranking, /rerank)\n",
+        "new": "",
+        "reason": "Reranking models are not ported (docs/development/PARITY.md, Not carried over)"
+      },
+      {
+        "old": "      --max-request-bytes <N>\n                         Maximum HTTP request body bytes (default: 8388608)\n",
+        "new": "      --max-request-bytes <N>\n                         Maximum HTTP request body bytes (default: 8388608)\n      --api-key <KEY>    Require Bearer or X-Api-Key authorization outside health routes\n",
+        "reason": "rusty-gufo's --api-key (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --api-key <KEY>    Require Bearer or X-Api-Key authorization outside health routes\n\nLogging:\n",
+        "new": "      --api-key <KEY>    Require Bearer or X-Api-Key authorization outside health routes\n      --sse-ping-interval <N>\n                         Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n\nLogging:\n",
+        "reason": "rusty-gufo's --sse-ping-interval (docs/development/PARITY.md, Only in rusty-gufo)"
+      }
+    ],
+    "serve-llm": [
+      {
+        "old": "      --reasoning-budget <N> Reasoning tokens before </think> is forced: -1 unlimited, 0 none (default: -1)\n",
+        "new": "      --reasoning-budget <N> Reasoning tokens before </think> is forced: -1 unlimited, 0 none (default: -1)\n      --responses-reasoning-target <TARGET> Responses reasoning field: summary, reasoning-text, or reasoning (default: summary)\n",
+        "reason": "rusty-gufo's --responses-reasoning-target (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --cache-disk <DIR>     Opt-in restart-safe continuation cache directory (Flash-Next: owned by one process)\n",
+        "new": "      --cache-ram-reserve-bytes <N> Free RAM-cache memory committed before the server is ready and kept when idle, within the RAM-cache budget, so the first requests and those after a pause find it ready (default: the model's, 536870912 unless it sets one; 0 commits it as prefills need it and returns it after 30 s idle)\n      --cache-disk <DIR>     Opt-in restart-safe continuation cache directory (Flash-Next: owned by one process)\n",
+        "reason": "rusty-gufo's --cache-ram-reserve-bytes (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --trace <PATH>         Append text request bodies, rendered prompts, generated text and replies to PATH as JSON Lines; the file holds client content\n",
+        "new": "",
+        "reason": "serve llm --trace is not ported, by decision: it writes client content to disk (docs/development/PARITY.md, Not carried over)"
+      },
+      {
+        "old": "      --max-request-bytes <N> Maximum HTTP request body bytes\n",
+        "new": "      --max-request-bytes <N> Maximum HTTP request body bytes\n      --api-key <KEY>        API key\n",
+        "reason": "rusty-gufo's --api-key (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --api-key <KEY>        API key\n",
+        "new": "      --api-key <KEY>        API key\n      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n",
+        "reason": "rusty-gufo's --arbiter (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n",
+        "new": "      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N> Seconds a stream may stay silent before a ping (-1 disables)\n",
+        "reason": "rusty-gufo's --sse-ping-interval (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --sse-ping-interval <N> Seconds a stream may stay silent before a ping (-1 disables)\n",
+        "new": "      --sse-ping-interval <N> Seconds a stream may stay silent before a ping (-1 disables)\n      --api-compat <MODE>    Request semantics where Gufo and llama.cpp differ: gufo or llama.cpp (default: gufo)\n",
+        "reason": "rusty-gufo's --api-compat (docs/development/PARITY.md, Only in rusty-gufo)"
+      }
+    ],
+    "serve-tts": [
+      {
+        "old": "      --mmproj <GGUF>        Audio projector sidecar of models that take one (default: the model's own lookup)\n",
+        "new": "",
+        "reason": "--mmproj for speech models (Gufo #942) is not ported: no ported speech model takes an audio projector (docs/development/PARITY.md, Not carried over)"
+      },
+      {
+        "old": "      --max-request-bytes <N> Maximum HTTP request body bytes\n",
+        "new": "      --max-request-bytes <N> Maximum HTTP request body bytes\n      --api-key <KEY>        API key\n",
+        "reason": "rusty-gufo's --api-key (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --api-key <KEY>        API key\n",
+        "new": "      --api-key <KEY>        API key\n      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n",
+        "reason": "rusty-gufo's --arbiter (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n",
+        "new": "      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N> Seconds a stream may stay silent before a ping (-1 disables)\n",
+        "reason": "rusty-gufo's --sse-ping-interval (docs/development/PARITY.md, Only in rusty-gufo)"
+      }
+    ],
+    "serve-asr": [
+      {
+        "old": "      --mmproj <GGUF>        Audio projector sidecar of models that take one (default: the model's own lookup)\n",
+        "new": "",
+        "reason": "--mmproj for speech models (Gufo #942) is not ported: no ported speech model takes an audio projector (docs/development/PARITY.md, Not carried over)"
+      },
+      {
+        "old": "      --max-request-bytes <N> Maximum HTTP request body bytes\n",
+        "new": "      --max-request-bytes <N> Maximum HTTP request body bytes\n      --api-key <KEY>        API key\n",
+        "reason": "rusty-gufo's --api-key (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --api-key <KEY>        API key\n",
+        "new": "      --api-key <KEY>        API key\n      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n",
+        "reason": "rusty-gufo's --arbiter (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n",
+        "new": "      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N> Seconds a stream may stay silent before a ping (-1 disables)\n",
+        "reason": "rusty-gufo's --sse-ping-interval (docs/development/PARITY.md, Only in rusty-gufo)"
+      }
+    ],
+    "serve-image": [
+      {
+        "old": "      --max-request-bytes <N> Maximum HTTP request body bytes\n",
+        "new": "      --max-request-bytes <N> Maximum HTTP request body bytes\n      --api-key <KEY>        API key\n",
+        "reason": "rusty-gufo's --api-key (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --api-key <KEY>        API key\n",
+        "new": "      --api-key <KEY>        API key\n      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n",
+        "reason": "rusty-gufo's --arbiter (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n",
+        "new": "      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N> Seconds a stream may stay silent before a ping (-1 disables)\n",
+        "reason": "rusty-gufo's --sse-ping-interval (docs/development/PARITY.md, Only in rusty-gufo)"
+      }
+    ],
+    "serve-embedding": [
+      {
+        "old": "      --max-request-bytes <N> Maximum HTTP request body bytes\n",
+        "new": "      --max-request-bytes <N> Maximum HTTP request body bytes\n      --api-key <KEY>        API key\n",
+        "reason": "rusty-gufo's --api-key (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --api-key <KEY>        API key\n",
+        "new": "      --api-key <KEY>        API key\n      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n",
+        "reason": "rusty-gufo's --arbiter (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n",
+        "new": "      --arbiter <HOST:PORT>  Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N> Seconds a stream may stay silent before a ping (-1 disables)\n",
+        "reason": "rusty-gufo's --sse-ping-interval (docs/development/PARITY.md, Only in rusty-gufo)"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "argv": [
+        "help",
+        "zz"
+      ],
+      "reason": "rusty-gufo's commands: the main help lists what this binary has",
+      "edits": [
+        {
+          "old": "Fast LLM & DiT video inference engine",
+          "new": "Fast LLM & DiT inference engine",
+          "reason": "MiniMax H3 video generation is not ported (docs/development/PARITY.md, Not carried over)"
+        },
+        {
+          "old": "  serve          Start the OpenAI-compatible HTTP server\n",
+          "new": "  serve          Start the OpenAI-compatible HTTP server\n  arbiter        Share the GPU between serve processes\n",
+          "reason": "rusty-gufo's --arbiter (docs/development/PARITY.md, Only in rusty-gufo)"
+        },
+        {
+          "old": "  video          Generate MiniMax H3 text-to-video\n",
+          "new": "",
+          "reason": "MiniMax H3 video generation is not ported (docs/development/PARITY.md, Not carried over)"
+        },
+        {
+          "old": "  speak          Synthesize speech or voice-chat with a speech model\n",
+          "new": "",
+          "reason": "gufo speak is not ported (docs/development/PARITY.md, Not carried over)"
+        },
+        {
+          "old": "  decide         Answer typed decision questions with a decision model\n",
+          "new": "",
+          "reason": "Decision models are not ported (docs/development/PARITY.md, Not carried over)"
+        },
+        {
+          "old": "  extension      Install, list, rebuild and remove extension modules\n",
+          "new": "",
+          "reason": "Gufo's extension system is not ported: every model is built into gufo (docs/development/PARITY.md, Not carried over)"
+        }
+      ]
+    },
+    {
+      "argv": [
+        "prompt",
+        "--cpu=1",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "Error: Unknown option: --cpu=1\n",
+      "reason": "--cpu is not ported: without a device, loading fails (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "chat",
+        "--cpu=1",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "Error: Unknown option: --cpu=1\n",
+      "reason": "--cpu is not ported: without a device, loading fails (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "bench",
+        "--enable-yarn=1",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "Error: Unknown option: --enable-yarn=1\n",
+      "reason": "bench --enable-yarn is not ported: gufo bench measures the native context (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "bench",
+        "--enable-yarn",
+        "-h",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "exit": 2,
+      "stderr": "Error: Unknown option: --enable-yarn\n",
+      "reason": "bench --enable-yarn is not ported: gufo bench measures the native context (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "transcribe",
+        "--mmproj",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "Error: Unknown option: --mmproj\n",
+      "reason": "--mmproj for speech models (Gufo #942) is not ported: no ported speech model takes an audio projector (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "tts",
+        "--mmproj",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "Error: Unknown option: --mmproj\n",
+      "reason": "--mmproj for speech models (Gufo #942) is not ported: no ported speech model takes an audio projector (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "asr",
+        "--mmproj",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "Error: Unknown option: --mmproj\n",
+      "reason": "--mmproj for speech models (Gufo #942) is not ported: no ported speech model takes an audio projector (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--trace",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "Error: Unknown option: --trace\n",
+      "reason": "serve llm --trace is not ported, by decision: it writes client content to disk (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "-p",
+        "80",
+        "--api-key",
+        "k",
+        "tts"
+      ],
+      "stdout": "",
+      "stderr": "Error: --model <DIR> is required for tts server\n",
+      "reason": "rusty-gufo's --api-key is a server option before the modality, as the serve help lists it (docs/development/PARITY.md, Only in rusty-gufo)"
+    }
+  ]
+}

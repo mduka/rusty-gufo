@@ -905,7 +905,7 @@ pub fn prepare_prompt(
     let tokens =
         encode_rendered(tokenizer, &rendered.text, 0, rendered.text.len(), &rendered.content_spans);
     if tokens.len() > max_context as usize {
-        return Err(crate::vision::context_exceeded(max_context));
+        return Err(crate::vision::context_exceeded(tokens.len(), max_context));
     }
     let cache_prefix_tokens = stable_prefix_tokens(tokenizer, &rendered, &tokens)?;
     Ok(PreparedPrompt { tokens, cache_prefix_tokens })

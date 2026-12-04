@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_cache::testing::{FakeAdapter, FakeSlot};
-use gufo_cache::{Adapter, Completion, ResourceLedger, Rows};
+use gufo_cache::{Adapter, Completion, CostEstimate, ResourceLedger, Rows};
 use gufo_core::sampling::SamplingConfig;
 use gufo_core::text::{
     ChatRequest, ComponentCacheResources, ContinuationInputPrefix, Error, PromptContext, Result,
@@ -235,6 +235,13 @@ pub struct FakeRunner {
     pub private_state: bool,
     pub rows_per_chunk: Rows,
     pub row_backing_bytes: usize,
+    /// Wide rows (`FakeAdapter::wide`) when not one token, the rows they
+    /// hold at most, and the fake backing's row pool.
+    pub row_bytes: usize,
+    pub max_rows: Rows,
+    pub total_row_bytes: usize,
+    /// The adapter's prefill and restore costs (`FakeAdapter::set_cost`).
+    pub cost: Option<CostEstimate>,
     pub through_calls: AtomicUsize,
     /// Longest prefill tail an in-pass checkpoint may leave after it.
     pub max_in_pass_tail: usize,
@@ -262,6 +269,10 @@ impl Default for FakeRunner {
             private_state: true,
             rows_per_chunk: 4,
             row_backing_bytes: 16,
+            row_bytes: std::mem::size_of::<Token>(),
+            max_rows: 8192,
+            total_row_bytes: 2048 * 16,
+            cost: None,
             through_calls: AtomicUsize::new(0),
             max_in_pass_tail: 8,
             hooks: Box::new(NoHooks),
@@ -554,9 +565,12 @@ impl TextModelRunner for FakeRunner {
     ) -> Result<FakeResources> {
         let adapter = Arc::new(if self.window_rows != 0 {
             FakeAdapter::windowed(self.window_rows, self.ring_rows, self.private_state)?
+        } else if self.row_bytes != std::mem::size_of::<Token>() {
+            FakeAdapter::wide(self.rows_per_chunk, self.row_bytes, self.max_rows)?
         } else {
             FakeAdapter::new(self.rows_per_chunk)
         });
+        adapter.set_cost(self.cost);
         *lock(&self.adapter) = Some(adapter.clone());
         *lock(&self.ledger) = Some(ledger.clone());
         let mut resources = make_fake_cache_resources(
@@ -565,6 +579,7 @@ impl TextModelRunner for FakeRunner {
             FakeCacheOptions {
                 private_blocks: self.private_blocks,
                 row_backing_bytes: self.row_backing_bytes,
+                total_row_bytes: self.total_row_bytes,
                 defer_idle: Some(self.defer_idle.clone()),
                 captures: Some(self.captures.clone()),
                 check_capacity: self.check_capacity,

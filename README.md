@@ -94,6 +94,41 @@ publishers' licenses. Current speed: [performance](docs/PERFORMANCE.md).
 `gufo diagnose` checks the platform, the GPU, the ROCm runtime and device
 access.
 
+### Memory settings
+
+The GPU shares system RAM. Let it use almost all of it, through the kernel's
+**GTT** (the system memory the GPU can map), rather than reserving it in the
+BIOS:
+
+1. In the BIOS, set the GPU's dedicated memory (UMA frame buffer or iGPU
+   memory size) to its minimum, 512 MiB.
+2. Add these kernel parameters to the boot command line: the GPU gets all
+   the memory the kernel manages (`MemTotal`, less than the installed RAM)
+   except 4 GiB for the system. With 128 GiB of RAM and a `MemTotal` of
+   125,635 MiB, that is `amdgpu.gttsize=121539 ttm.pages_limit=31113984`.
+   For another `MemTotal`:
+
+   ```sh
+   gtt=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024 - 4096 ))
+   echo "amdgpu.gttsize=$gtt ttm.pages_limit=$(( gtt * 256 ))"
+   ```
+3. Allow unlimited locked memory: `LimitMEMLOCK=infinity` for a systemd
+   service, or `memlock unlimited` in `/etc/security/limits.d/` for your
+   user.
+
+Reboot and check (`gufo diagnose` warns on a low GTT and prints these values):
+
+```sh
+cat /sys/class/drm/card*/device/mem_info_vram_total   # 536870912 (512 MiB)
+cat /sys/class/drm/card*/device/mem_info_gtt_total    # MemTotal minus 4 GiB, in bytes
+ulimit -l                                             # unlimited
+```
+
+`gufo` runs with other values, but with a GTT limit well below your RAM the
+RAM cache cannot borrow memory that sessions have reserved and not used yet,
+and with locked memory limited, GPU work can stall for seconds while the
+kernel compacts memory.
+
 ## Build from source
 
 The build needs the Rust toolchain, a C/C++ toolchain for linking, FFmpeg's

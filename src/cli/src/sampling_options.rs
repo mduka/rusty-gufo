@@ -92,8 +92,13 @@ pub fn register_sampling_options<'a>(
             "",
             "--min-p",
             "P",
-            "Keep tokens with probability at least P times the best token \
-             (default: 0.0 = disabled)",
+            if model_defaults {
+                "Keep tokens with probability at least P times the best token \
+                 (default: model preset, otherwise 0.0 = disabled)"
+            } else {
+                "Keep tokens with probability at least P times the best token \
+                 (default: 0.0 = disabled)"
+            },
             group,
             min_p,
         )
@@ -101,7 +106,12 @@ pub fn register_sampling_options<'a>(
             "",
             "--min-keep",
             "N",
-            "Minimum candidates retained by enabled sampling filters (default: 0)",
+            if model_defaults {
+                "Minimum candidates retained by enabled sampling filters \
+                 (default: model preset, otherwise 0)"
+            } else {
+                "Minimum candidates retained by enabled sampling filters (default: 0)"
+            },
             group,
             min_keep,
         )
@@ -117,7 +127,12 @@ pub fn register_sampling_options<'a>(
             "",
             "--repeat-penalty",
             "N",
-            "Multiplicative penalty for recently used tokens (default: 1.0 = disabled)",
+            if model_defaults {
+                "Multiplicative penalty for recently used tokens \
+                 (default: model preset, otherwise 1.0 = disabled)"
+            } else {
+                "Multiplicative penalty for recently used tokens (default: 1.0 = disabled)"
+            },
             group,
             repeat_penalty,
         )
@@ -125,7 +140,12 @@ pub fn register_sampling_options<'a>(
             "",
             "--repeat-last-n",
             "N",
-            "Trailing token window used by repetition penalties (default: 64; 0 = disabled)",
+            if model_defaults {
+                "Trailing token window used by repetition penalties \
+                 (default: model preset, otherwise 64; 0 = disabled)"
+            } else {
+                "Trailing token window used by repetition penalties (default: 64; 0 = disabled)"
+            },
             group,
             repeat_last_n,
         )
@@ -133,8 +153,13 @@ pub fn register_sampling_options<'a>(
             "",
             "--frequency-penalty",
             "N",
-            "Penalty multiplied by each token's generated occurrence count \
-             (default: 0.0 = disabled)",
+            if model_defaults {
+                "Penalty multiplied by each token's generated occurrence count \
+                 (default: model preset, otherwise 0.0 = disabled)"
+            } else {
+                "Penalty multiplied by each token's generated occurrence count \
+                 (default: 0.0 = disabled)"
+            },
             group,
             frequency_penalty,
         )

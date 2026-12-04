@@ -127,7 +127,8 @@ seed. Speed depends on acceptance and verification cost.
 - `--speculative` — `dflash2` for Qwen3.8 27B and for Nemotron 3.5 Bolt with
   its LiLiCorr drafter, `dspark` for DeepSeek V4 Flash, `mtp` for Flash-Next
   and Gemma 4, or `off`. Every mode works in `prompt`, `chat`, `bench` and
-  HTTP serving.
+  HTTP serving. A Loom package drafts with its own drafter, so it needs no
+  draft model option, and refuses `--speculative` without one.
 - `--dflash-model` — path to the DFlash2 companion draft.
 - `--dspark-model` — path to the DSpark support GGUF.
 - `--mtp-model` — path to the MTP draft model.
@@ -336,13 +337,26 @@ gufo eval --base-url http://127.0.0.1:8080/v1 --questions 75 --greedy \
 The result file is sanitized: the API key, the server address and home
 directory paths are redacted.
 
+When a request fails before an HTTP status arrives, the report sets that
+question's `execution.status` to `transport_error` and `execution.error_code`
+to one of: `request_timeout`, `invalid_request`, `resolve_failed`,
+`connect_failed`, `proxy_unsupported`, `proxy_failed`, `tls_failed`,
+`certificate_invalid`, `tls_roots_unavailable`, `transfer_failed`,
+`response_incomplete`, `protocol_error`, `response_too_large` or
+`internal_error`. Redirects are not followed.
+
+`gufo eval` uses [proxies and certificates](#proxies-and-certificates) as
+the other commands do.
+
 ### Diagnose
 
 `gufo diagnose` checks that the system can run the engine: the GPU and its
 driver, the ROCm runtime the binary loads, access to `/dev/kfd` and
-`/dev/dri`, memory, and the toolchain the build pinned. `--json` writes the
-result in a fixed schema, `--section` selects a part, and `--benchmark
-bandwidth` or `allocation` measures memory bandwidth or HIP allocation.
+`/dev/dri`, memory, the GTT limit against RAM less 4 GiB
+([memory settings](../README.md#memory-settings)), and the toolchain the
+build pinned. `--json` writes the result in a fixed schema, `--section`
+selects a part, and `--benchmark bandwidth` or `allocation` measures memory
+bandwidth or HIP allocation.
 
 ### Model files
 
@@ -372,7 +386,9 @@ for weights you download yourself, and an ID that is known but not installed
 is an error. `install` also fetches a model's default companions, such as an
 image projector or a draft model, and prints their paths for options such as
 `--dflash-model`; `--component ROLE` adds an optional one. `gufo model list
---json` reports each model's components, sizes and installed path.
+--json` reports each model's components, sizes and installed path. The
+commands, their messages and the store are Gufo's; Gufo's `list --registry`
+is not offered, since every model is built in.
 
 Downloads run over 16 parallel connections (`--connections`), resume after an
 interruption and reuse files already in the Hugging Face cache. Models live in
@@ -383,4 +399,19 @@ the files no other model uses.
 
 A Hugging Face token is optional. Set `HF_TOKEN`, or run `hf auth login`, for
 gated models and higher rate limits; it is sent only to Hugging Face, never to
-the download servers it redirects to. `HF_ENDPOINT` selects a mirror.
+the download servers it redirects to. `HF_ENDPOINT` selects a mirror; see
+[proxies and certificates](#proxies-and-certificates).
+
+## Proxies and certificates
+
+`gufo eval` and `gufo model` read proxies as curl does: `http_proxy` for
+`http://` servers (`HTTP_PROXY` is ignored), `https_proxy` or `HTTPS_PROXY`
+for `https://` servers, then `all_proxy` or `ALL_PROXY`, and skip hosts
+listed in `no_proxy` or `NO_PROXY`. `http://` and SOCKS5 proxies work: `socks5://`
+resolves names locally and `socks5h://` leaves that to the proxy. SOCKS4 and
+HTTPS proxies fail with `proxy_unsupported`. The server fetches image URLs
+without a proxy.
+
+HTTPS servers are verified against `NIX_SSL_CERT_FILE` when it is set,
+otherwise `SSL_CERT_FILE` or `SSL_CERT_DIR`, otherwise the system's
+certificates.

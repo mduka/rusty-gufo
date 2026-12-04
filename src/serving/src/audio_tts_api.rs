@@ -2,16 +2,20 @@
 //! (`src/cli/serve/audio_tts_api.cpp`): request validation, buffered WAV,
 //! streamed PCM and OpenAI-style SSE audio events.
 
+use std::cell::OnceCell;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use gufo_core::json::{self, Value};
+use gufo_core::json::Value;
 use gufo_core::text::Result;
+use gufo_speech_request::{
+    Conditioning, Failure, GufoSpeechOptions, GufoSpeechStrings, Host, Outcome, Voices,
+};
 
 use crate::audio_stream::{encode_audio_base64, encode_pcm16};
 use crate::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
 use crate::tts_model::{self, AudioBuffer, ConditioningMode, SamplingOptions, SynthesisRequest};
-use crate::tts_service::{INVALID_SYNTHESIS_RESULT_ERROR, TtsService};
+use crate::tts_service::{INVALID_SYNTHESIS_RESULT_ERROR, TtsService, TtsVoicePreset};
 
 pub const AUDIO_TTS_API_SCHEMA: &str = "gufo.audio-tts-api.v1";
 
@@ -27,9 +31,6 @@ fn audio_duration_ms(samples: usize, sample_rate: u32) -> u64 {
     count / rate * 1000 + count % rate * 1000 / rate
 }
 
-const MAXIMUM_INPUT_BYTES: usize = 16 << 10;
-const MAXIMUM_NEW_TOKENS: usize = 8192;
-
 fn dump(value: &Value) -> String {
     value.dump().unwrap_or_default()
 }
@@ -43,34 +44,6 @@ fn error(status: u16, reason: &str, message: &str, code: &str) -> HttpResponse {
             .with("code", code),
     );
     HttpResponse::new(status, reason, dump(&root))
-}
-
-/// `default` when absent; `None` unless a nonnegative integer up to
-/// `maximum`.
-fn read_unsigned(body: &Value, name: &str, default: usize, maximum: usize) -> Option<usize> {
-    let Some(value) = body.find(name) else {
-        return Some(default);
-    };
-    if !value.is_number() {
-        return None;
-    }
-    let number = value.as_double(0.0);
-    if !number.is_finite() || number < 0.0 || number.floor() != number || number > maximum as f64 {
-        return None;
-    }
-    Some(number as usize)
-}
-
-/// Leaves `output` unchanged when absent; false unless a finite `f32`.
-fn read_float(body: &Value, name: &str, output: &mut f32) -> bool {
-    let Some(value) = body.find(name) else {
-        return true;
-    };
-    if !value.is_number() {
-        return false;
-    }
-    *output = value.as_double(0.0) as f32;
-    output.is_finite()
 }
 
 /// Mono PCM16 WAV; empty for a non-finite sample or an impossible size.
@@ -134,347 +107,204 @@ pub(crate) struct PreparedSpeech {
     pub sse: bool,
 }
 
+/// The mode as the decoder numbers it (`GufoSpeechMode`).
+fn mode(mode: ConditioningMode) -> u8 {
+    match mode {
+        ConditioningMode::Unsupported => gufo_speech_request::UNSUPPORTED,
+        ConditioningMode::Optional => 1,
+        ConditioningMode::Required => gufo_speech_request::REQUIRED,
+    }
+}
+
+/// The accepted strings, owned.
+#[derive(Default)]
+struct Strings {
+    text: String,
+    speaker: String,
+    language: String,
+    instruct: String,
+    reference_text: String,
+}
+
+/// What the Rust decoder (gufo-speech-request) asks and reports. `'h`
+/// lends the reference audio's error back to the decoder.
+struct Decoder<'s, 'h> {
+    service: &'s TtsService,
+    preset: Option<&'s TtsVoicePreset>,
+    reference_audio: AudioBuffer,
+    audio_error: &'h OnceCell<String>,
+    strings: Strings,
+}
+
+/// The decoder passes the body's strings and the service's voices, all
+/// UTF-8.
+fn text<'h>(bytes: &[u8]) -> Outcome<'h, String> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| Failure::Internal)
+}
+
+impl<'h> Host<'h> for Decoder<'_, 'h> {
+    fn serves_model(&mut self, name: &str) -> Outcome<'h, bool> {
+        Ok(self.service.serves_model(name))
+    }
+
+    fn preset(&mut self, voice: &[u8]) -> Outcome<'h, bool> {
+        self.preset = self.service.voice_preset(&text(voice)?);
+        Ok(self.preset.is_some())
+    }
+
+    fn reference_audio(&mut self, base64: &str) -> Outcome<'h, std::result::Result<(), &'h [u8]>> {
+        match tts_model::decode_base64_wav(base64) {
+            Ok(audio) => {
+                self.reference_audio = audio;
+                Ok(Ok(()))
+            }
+            // The decoder asks once per request.
+            Err(message) => {
+                self.audio_error.set(message).map_err(|_| Failure::Internal)?;
+                let message = self.audio_error.get().ok_or(Failure::Internal)?;
+                Ok(Err(message.as_bytes()))
+            }
+        }
+    }
+
+    fn accept(&mut self, strings: &GufoSpeechStrings<'_>) -> Outcome<'h, ()> {
+        self.strings = Strings {
+            text: text(strings.text)?,
+            speaker: text(strings.speaker)?,
+            language: text(strings.language)?,
+            instruct: text(strings.instruct)?,
+            reference_text: text(strings.reference_text)?,
+        };
+        Ok(())
+    }
+}
+
 /// Validates a speech request into a synthesis request, or the error
 /// response.
 pub(crate) fn prepare_speech(
     request: &HttpRequest,
     service: &TtsService,
 ) -> std::result::Result<PreparedSpeech, Box<HttpResponse>> {
-    let Ok(body) = json::parse(&request.body) else {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "request body must be valid JSON",
-            "parse_error",
-        )));
-    };
-    // As in vLLM and the other OpenAI-compatible servers, unknown members
-    // are ignored.
-    if !body.is_object() {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "request body must be a JSON object",
-            "invalid_body",
-        )));
-    }
-    let model = body.find("model");
-    let input = body.find("input");
-    let voice = body.find("voice");
-    let (Some(model), Some(input)) =
-        (model.filter(|m| m.is_string()), input.filter(|i| i.is_string()))
-    else {
-        return Err(Box::new(invalid_types()));
-    };
-    if voice.is_some_and(|v| !v.is_string()) {
-        return Err(Box::new(invalid_types()));
-    }
-    if !service.serves_model(model.str()) {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "unsupported audio speech model",
-            "invalid_model",
-        )));
-    }
-    if input.str().is_empty() {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "'input' must not be empty",
-            "missing_input",
-        )));
-    }
-    if input.str().len() > MAXIMUM_INPUT_BYTES {
-        return Err(Box::new(error(
-            413,
-            "Payload Too Large",
-            "audio speech input exceeds 16384 UTF-8 bytes",
-            "input_too_large",
-        )));
-    }
-    let conditioning = service.conditioning();
+    // The Rust decoder checks the body and reports its strings; the
+    // conditioning and the request defaults go in, the decoded values come
+    // out.
+    let capabilities = service.conditioning();
     let voices = service.voices();
-    if conditioning.require_voice && voice.is_none() {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "this TTS model requires a 'voice' speaker",
-            "missing_voice",
-        )));
-    }
-    let fallback_voice =
-        if conditioning.default_voice.is_empty() || !voices.contains(&conditioning.default_voice) {
-            voices.first().cloned().unwrap_or_else(|| conditioning.default_voice.clone())
-        } else {
-            conditioning.default_voice.clone()
+    let voice_texts: Vec<&[u8]> = voices.iter().map(|voice| voice.as_bytes()).collect();
+    let conditioning = Conditioning {
+        voices: Voices::new(&voice_texts),
+        default_voice: capabilities.default_voice.as_bytes(),
+        unconditioned: capabilities.unconditioned,
+        require_voice: capabilities.require_voice,
+        reference_presets: capabilities.reference_presets,
+        reference_audio: mode(capabilities.reference_audio),
+        instructions: mode(capabilities.instructions),
+    };
+    // The request defaults go in; the flags are out only.
+    let defaults = SynthesisRequest::default();
+    let sampling = defaults.sampling;
+    let decoded = GufoSpeechOptions {
+        seed: sampling.seed,
+        max_new_tokens: defaults.max_new_tokens,
+        top_k: sampling.top_k,
+        predictor_top_k: sampling.predictor_top_k,
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+        predictor_temperature: sampling.predictor_temperature,
+        predictor_top_p: sampling.predictor_top_p,
+        repetition_penalty: sampling.repetition_penalty,
+        ..GufoSpeechOptions::default()
+    };
+    let audio_error = OnceCell::new();
+    let mut decoder = Decoder {
+        service,
+        preset: None,
+        reference_audio: AudioBuffer::default(),
+        audio_error: &audio_error,
+        strings: Strings::default(),
+    };
+    let decoded =
+        match gufo_speech_request::decode(&request.body, &conditioning, decoded, &mut decoder) {
+            Ok(decoded) => decoded,
+            Err(Failure::Rejected(rejection)) => {
+                let reason = match rejection.status {
+                    400 => "Bad Request",
+                    413 => "Payload Too Large",
+                    _ => return Err(Box::new(decoder_failure())),
+                };
+                let message = String::from_utf8_lossy(&rejection.message);
+                return Err(Box::new(error(
+                    rejection.status as u16,
+                    reason,
+                    &message,
+                    rejection.code,
+                )));
+            }
+            Err(Failure::Stopped | Failure::Internal) => return Err(Box::new(decoder_failure())),
         };
-    let selected_voice = match voice {
-        Some(voice) => voice.str().to_owned(),
-        None => fallback_voice,
-    };
-    if !voices.contains(&selected_voice) {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "unsupported Qwen3-TTS voice",
-            "invalid_voice",
-        )));
-    }
-    for name in ["language", "instructions"] {
-        if body.find(name).is_some_and(|v| !v.is_string()) {
-            return Err(Box::new(error(
-                400,
-                "Bad Request",
-                &format!("'{name}' must be a string"),
-                "invalid_parameter_type",
-            )));
-        }
-    }
-    let instructions = body.member_str("instructions", "");
-    if conditioning.instructions == ConditioningMode::Required && instructions.is_empty() {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "VoiceDesign requests require non-empty 'instructions'",
-            "missing_instruction",
-        )));
-    }
-    if conditioning.instructions == ConditioningMode::Unsupported
-        && body.contains("instructions")
-        && !instructions.is_empty()
-    {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "instructions are not supported by this TTS model",
-            "unsupported_field",
-        )));
-    }
-    let mut reference_audio = AudioBuffer::default();
-    let mut reference_text = String::new();
-    let mut speaker_embedding_only = false;
-    let preset = service.voice_preset(&selected_voice);
-    let has_reference_fields = body.contains("reference_audio")
-        || body.contains("reference_text")
-        || body.contains("voice_clone_mode");
-    if let Some(preset) = preset {
-        if !conditioning.reference_presets {
-            return Err(Box::new(error(
-                400,
-                "Bad Request",
-                "voice presets are not supported by this TTS model",
-                "unsupported_field",
-            )));
-        }
-        // The preset already carries reference audio: accepting per-request
-        // reference fields too would leave which one wins ambiguous.
-        if has_reference_fields {
-            return Err(Box::new(error(
-                400,
-                "Bad Request",
-                &format!(
-                    "voice '{selected_voice}' is a preset that already supplies reference audio"
-                ),
-                "unsupported_field",
-            )));
-        }
-        reference_audio = preset.reference_audio.clone();
-        reference_text = preset.reference_text.clone();
-        speaker_embedding_only = preset.speaker_embedding_only;
-    } else if has_reference_fields
-        || conditioning.reference_audio == ConditioningMode::Required
-        || !conditioning.unconditioned
-    {
-        if conditioning.reference_audio == ConditioningMode::Unsupported {
-            return Err(Box::new(error(
-                400,
-                "Bad Request",
-                "reference audio fields are not supported by this TTS model",
-                "unsupported_field",
-            )));
-        }
-        let encoded_audio = body.find("reference_audio");
-        let clone_text = body.find("reference_text");
-        let clone_mode = body.find("voice_clone_mode");
-        let Some(encoded_audio) = encoded_audio.filter(|a| a.is_string()) else {
-            return Err(Box::new(error(
-                400,
-                "Bad Request",
-                "voice cloning requires base64 WAV 'reference_audio'",
-                "missing_reference_audio",
-            )));
-        };
-        if clone_mode.is_some_and(|m| {
-            !m.is_string() || (m.str() != "icl" && m.str() != "speaker_embedding_only")
-        }) {
-            return Err(Box::new(error(
-                400,
-                "Bad Request",
-                "'voice_clone_mode' must be 'icl' or 'speaker_embedding_only'",
-                "invalid_voice_clone_mode",
-            )));
-        }
-        speaker_embedding_only = clone_mode.is_some_and(|m| m.str() == "speaker_embedding_only");
-        if !speaker_embedding_only
-            && !clone_text.is_some_and(|t| t.is_string() && !t.str().is_empty())
-        {
-            return Err(Box::new(error(
-                400,
-                "Bad Request",
-                "ICL voice cloning requires non-empty 'reference_text'",
-                "missing_reference_text",
-            )));
-        }
-        if clone_text.is_some_and(|t| !t.is_string()) {
-            return Err(Box::new(error(
-                400,
-                "Bad Request",
-                "'reference_text' must be a string",
-                "invalid_parameter_type",
-            )));
-        }
-        reference_audio = tts_model::decode_base64_wav(encoded_audio.str()).map_err(|message| {
-            Box::new(error(400, "Bad Request", &message, "invalid_reference_audio"))
-        })?;
-        reference_text = clone_text.map(|t| t.str().to_owned()).unwrap_or_default();
-    }
-    let stream_format = body.find("stream_format");
-    if stream_format.is_some_and(|f| !f.is_string() || (f.str() != "audio" && f.str() != "sse")) {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "'stream_format' must be 'audio' or 'sse'",
-            "invalid_stream_format",
-        )));
-    }
-    let sse = stream_format.is_some_and(|f| f.str() == "sse");
-    let format = body.find("response_format");
-    let pcm = format.map_or(sse, |f| f.str() == "pcm");
-    if format.is_some_and(|f| !f.is_string() || (f.str() != "wav" && f.str() != "pcm")) {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "'response_format' must be 'wav' or 'pcm'",
-            "invalid_response_format",
-        )));
-    }
-    if sse && !pcm {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "SSE audio requires response_format 'pcm'",
-            "invalid_response_format",
-        )));
-    }
-    if body.find("speed").is_some_and(|s| !s.is_number() || s.as_double(0.0) != 1.0) {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "Qwen3-TTS currently supports speed 1.0 only",
-            "invalid_speed",
-        )));
-    }
-    let Some(max_new_tokens) =
-        read_unsigned(&body, "max_new_tokens", 3000, MAXIMUM_NEW_TOKENS).filter(|&n| n != 0)
-    else {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "'max_new_tokens' must be between 1 and 8192",
-            "invalid_max_new_tokens",
-        )));
-    };
-    let Some(seed) = read_unsigned(&body, "seed", 42, u32::MAX as usize) else {
-        return Err(Box::new(error(400, "Bad Request", "'seed' must be a uint32", "invalid_seed")));
-    };
-    let mut greedy = false;
-    if let Some(value) = body.find("greedy") {
-        if !value.is_bool() {
-            return Err(Box::new(error(
-                400,
-                "Bad Request",
-                "'greedy' must be a boolean",
-                "invalid_greedy",
-            )));
-        }
-        greedy = value.as_bool(false);
-    }
-    let mut sampling = SamplingOptions {
-        seed: seed as u32,
-        sample: !greedy,
-        predictor_sample: !greedy,
-        ..SamplingOptions::default()
-    };
-    if let Some(value) = body.find("subtalker_dosample") {
-        if !value.is_bool() {
-            return Err(Box::new(error(
-                400,
-                "Bad Request",
-                "'subtalker_dosample' must be boolean",
-                "invalid_sampling",
-            )));
-        }
-        sampling.predictor_sample = value.as_bool(false);
-    }
-    let top_k = read_unsigned(&body, "top_k", sampling.top_k, u32::MAX as usize);
-    let predictor_top_k = top_k.and_then(|_| {
-        read_unsigned(&body, "subtalker_top_k", sampling.predictor_top_k, u32::MAX as usize)
-    });
-    let valid = match (top_k, predictor_top_k) {
-        (Some(top_k), Some(predictor_top_k)) => {
-            sampling.top_k = top_k;
-            sampling.predictor_top_k = predictor_top_k;
-            read_float(&body, "temperature", &mut sampling.temperature)
-                && read_float(&body, "top_p", &mut sampling.top_p)
-                && read_float(&body, "repetition_penalty", &mut sampling.repetition_penalty)
-                && read_float(&body, "subtalker_temperature", &mut sampling.predictor_temperature)
-                && read_float(&body, "subtalker_top_p", &mut sampling.predictor_top_p)
-                && tts_model::valid_sampling_options(&sampling)
-        }
-        _ => false,
-    };
-    if !valid {
-        return Err(Box::new(error(
-            400,
-            "Bad Request",
-            "invalid Qwen3-TTS sampling options",
-            "invalid_sampling",
-        )));
-    }
-    // A registered voice may declare the language it speaks, sparing callers
-    // from repeating it; an explicit request language still wins.
-    let mut language = body.member_str("language", "");
+    // A registered voice may declare the language it speaks, which spares
+    // callers from repeating it: naming an Italian voice without a language
+    // would otherwise synthesize it as English. An explicit request language
+    // still wins, so one voice can be driven in another language on purpose.
+    let preset = decoder.preset;
+    let strings = decoder.strings;
+    let mut language = strings.language;
     if language.is_empty() {
         language = match preset {
             Some(preset) if !preset.language.is_empty() => preset.language.clone(),
             _ => "english".into(),
         };
     }
+    // A preset carries its reference; otherwise it is the body's.
+    let (reference_audio, reference_text, speaker_embedding_only) = match preset {
+        Some(preset) => (
+            preset.reference_audio.clone(),
+            preset.reference_text.clone(),
+            preset.speaker_embedding_only,
+        ),
+        None => {
+            (decoder.reference_audio, strings.reference_text, decoded.speaker_embedding_only != 0)
+        }
+    };
     Ok(PreparedSpeech {
         synthesis: SynthesisRequest {
-            text: input.str().to_owned(),
-            speaker: selected_voice,
+            text: strings.text,
+            speaker: strings.speaker,
             language,
-            instruct: instructions,
+            instruct: strings.instruct,
             reference_audio,
             reference_text,
             speaker_embedding_only,
-            max_new_tokens,
-            sampling,
+            max_new_tokens: decoded.max_new_tokens,
+            sampling: SamplingOptions {
+                sample: decoded.sample != 0,
+                seed: decoded.seed,
+                top_k: decoded.top_k,
+                temperature: decoded.temperature,
+                top_p: decoded.top_p,
+                predictor_sample: decoded.predictor_sample != 0,
+                predictor_top_k: decoded.predictor_top_k,
+                predictor_temperature: decoded.predictor_temperature,
+                predictor_top_p: decoded.predictor_top_p,
+                repetition_penalty: decoded.repetition_penalty,
+            },
         },
-        pcm,
-        sse,
+        pcm: decoded.pcm != 0,
+        sse: decoded.sse != 0,
     })
 }
 
-fn invalid_types() -> HttpResponse {
-    error(
-        400,
-        "Bad Request",
-        "'model' and 'input' must be strings; 'voice' must be a string when supplied",
-        "invalid_parameter_type",
-    )
+/// A decoder bug, which C++ throws as an exception: the server's answer to
+/// one.
+fn decoder_failure() -> HttpResponse {
+    let root = Value::object().with(
+        "error",
+        Value::object()
+            .with("message", "speech decoder failed")
+            .with("type", "internal_error")
+            .with("code", "server_exception"),
+    );
+    HttpResponse::new(500, "Internal Server Error", dump(&root))
 }
 
 /// Synthesizes into `write` as raw PCM16 or SSE audio events and returns

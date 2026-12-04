@@ -71,7 +71,14 @@ impl<'a> Compiler<'a> {
             if qwen && (name.starts_with(TRIMMED) || name.ends_with(TRIMMED)) {
                 return Ok(None);
             }
-            let schema = self.native_schema(original)?;
+            // A typeless const/enum takes the types of its values, as in
+            // `visit`.
+            let native = self.native_schema(original)?;
+            let value_typed = match native {
+                Some(native) => self.value_typed(native)?,
+                None => None,
+            };
+            let schema = value_typed.as_deref().or(native);
             let typed = schema.filter(|schema| !schema.contains("anyOf")).and_then(|schema| {
                 match schema.find("type") {
                     Some(Value::String(ty)) => Some((schema, ty.as_str())),
@@ -90,7 +97,7 @@ impl<'a> Compiler<'a> {
                 if self.strict {
                     return Ok(None);
                 }
-                let types = self.value_types(original, 0);
+                let types = self.value_types(original);
                 if types == 0 {
                     return Ok(None);
                 }
@@ -166,7 +173,7 @@ impl<'a> Compiler<'a> {
             let end = self.literal(end_tag.as_bytes())?;
             members.push((name.clone(), self.seq(vec![tag, value, end])?));
         }
-        let body = self.arguments(&members, &required)?;
+        let body = self.arguments(&members, &required, &BTreeSet::new())?;
         self.grammar.root = if open {
             let wildcard = self.open_tool_parameter(tags, properties)?;
             let wildcards = self.repeat(wildcard)?;
@@ -206,10 +213,19 @@ impl<'a> Compiler<'a> {
                 Err(_) => break,
             }
         }
-        let properties = root.find("properties").filter(|properties| {
+        let mut properties = root.find("properties").filter(|properties| {
             properties.is_object()
-                && !["anyOf", "oneOf", "const", "enum"].iter().any(|key| root.contains(key))
+                && !["oneOf", "const", "enum"].iter().any(|key| root.contains(key))
         });
+        let mut required_alternatives = BTreeSet::new();
+        if let Some(any) = root.find("anyOf") {
+            if let Some(properties) = properties {
+                required_alternatives = Self::required_alternatives(any, properties, &key_end);
+            }
+            if required_alternatives.is_empty() {
+                properties = None;
+            }
+        }
         let mut required = BTreeSet::new();
         if let (Some(properties), Some(Value::Array(fields))) = (properties, root.find("required"))
         {
@@ -228,7 +244,7 @@ impl<'a> Compiler<'a> {
                 required.remove(name);
                 continue;
             }
-            let mut types = self.value_types(original, 0);
+            let mut types = self.value_types(original);
             if types == 0 {
                 types = ALL_VALUE_TYPES;
             }
@@ -260,8 +276,48 @@ impl<'a> Compiler<'a> {
             let end = self.literal(format!("{close}{}", tags.parameter_separator).as_bytes())?;
             members.push((name.clone(), self.seq(vec![value, end])?));
         }
-        self.grammar.root = self.arguments(&members, &required)?;
+        self.grammar.root = self.arguments(&members, &required, &required_alternatives)?;
         self.finish()
+    }
+
+    /// The fields a root `anyOf` requires in each branch
+    /// (`RequiredAlternatives`). Tagged parsers take the field types from the
+    /// root properties, so branches may only change which of those fields
+    /// must occur; any other branch gives none.
+    fn required_alternatives(
+        any: &Value,
+        properties: &Value,
+        key_end: &[char],
+    ) -> BTreeSet<BTreeSet<String>> {
+        let Value::Array(branches) = any else {
+            return BTreeSet::new();
+        };
+        let mut alternatives = BTreeSet::new();
+        for branch in branches {
+            if !branch.is_object()
+                || branch.members().iter().any(|(key, _)| key != "required" && !annotation(key))
+            {
+                return BTreeSet::new();
+            }
+            let mut names = BTreeSet::new();
+            if let Some(fields) = branch.find("required") {
+                let Value::Array(fields) = fields else {
+                    return BTreeSet::new();
+                };
+                for name in fields {
+                    if !name.is_string()
+                        || !properties.contains(name.str())
+                        || name.str().is_empty()
+                        || name.str().contains(key_end)
+                    {
+                        return BTreeSet::new();
+                    }
+                    names.insert(name.str().to_owned());
+                }
+            }
+            alternatives.insert(names);
+        }
+        alternatives
     }
 
     /// The raw value of a plain string parameter with its finite values,
@@ -271,9 +327,12 @@ impl<'a> Compiler<'a> {
         original: &'a Value,
         close: &str,
     ) -> Result<Option<u32>, SchemaError> {
-        let Some(schema) = self.native_schema(original)? else {
+        let Some(native) = self.native_schema(original)? else {
             return Ok(None);
         };
+        // A typeless const/enum takes the types of its values, as in `visit`.
+        let value_typed = self.value_typed(native)?;
+        let schema = value_typed.as_deref().unwrap_or(native);
         if schema.member_str("type", "") != "string"
             || !schema.find("type").is_some_and(Value::is_string)
             || schema.contains("anyOf")
@@ -311,13 +370,38 @@ impl<'a> Compiler<'a> {
     /// Native arguments in any order (`Arguments`): small objects share
     /// subset suffixes; wide ones are a request-local subset instead of all
     /// 2^N subsets or a forced declaration order.
-    /// Required fields and one use per parameter name hold in both forms.
+    /// Required fields and one use per parameter name hold in both forms;
+    /// `required_alternatives`, when given, adds the fields one of its sets
+    /// requires.
     pub(super) fn arguments(
         &mut self,
         members: &[(String, u32)],
         required: &BTreeSet<String>,
+        required_alternatives: &BTreeSet<BTreeSet<String>>,
     ) -> Result<u32, SchemaError> {
         if members.len() > 10 {
+            if !required_alternatives.is_empty() {
+                let mut remaining = BTreeSet::new();
+                for names in required_alternatives {
+                    let names: BTreeSet<String> = names.difference(required).cloned().collect();
+                    if names.is_empty() {
+                        return self.arguments(members, required, &BTreeSet::new());
+                    }
+                    remaining.insert(names);
+                }
+                // Wide lists have a request-local state per alternative.
+                // Bound the initial expansion to the same budget as the
+                // ordinary matcher.
+                if remaining.len() > MAX_STATES / members.len() {
+                    return Err(invalid("native argument alternatives exceed the state limit"));
+                }
+                let mut alternatives = Vec::with_capacity(remaining.len());
+                for mut names in remaining {
+                    names.extend(required.iter().cloned());
+                    alternatives.push(self.arguments(members, &names, &BTreeSet::new())?);
+                }
+                return self.alt(alternatives);
+            }
             let mut set = ArgumentSet {
                 members: Vec::with_capacity(members.len()),
                 required: vec![0; members.len().div_ceil(64)],
@@ -332,15 +416,29 @@ impl<'a> Compiler<'a> {
             self.grammar.argument_sets.push(set);
             return self.seq(vec![ARGUMENTS | id]);
         }
+        let mask = |names: &BTreeSet<String>| {
+            members
+                .iter()
+                .enumerate()
+                .filter(|(_, (name, _))| names.contains(name))
+                .fold(0_u32, |mask, (i, _)| mask | (1 << i))
+        };
+        let common = mask(required);
+        let mut requirements: BTreeSet<u32> =
+            required_alternatives.iter().map(|names| common | mask(names)).collect();
+        if requirements.is_empty() {
+            requirements.insert(common);
+        }
         let mut suffixes = BTreeMap::new();
-        self.native_suffix(members, required, 0, &mut suffixes)
+        self.native_suffix(members, &requirements, 0, &mut suffixes)
     }
 
-    /// The members not yet in `used`, in any order, each at most once.
+    /// The members not yet in `used`, in any order, each at most once; the
+    /// list may end once `used` covers one of the `requirements` masks.
     pub(super) fn native_suffix(
         &mut self,
         members: &[(String, u32)],
-        required: &BTreeSet<String>,
+        requirements: &BTreeSet<u32>,
         used: u32,
         suffixes: &mut BTreeMap<u32, u32>,
     ) -> Result<u32, SchemaError> {
@@ -348,16 +446,14 @@ impl<'a> Compiler<'a> {
             return Ok(id);
         }
         let mut alternatives: Rule = Vec::new();
-        let mut complete = true;
-        for (i, (name, rule)) in members.iter().enumerate() {
+        for (i, (_, rule)) in members.iter().enumerate() {
             if used & (1 << i) != 0 {
                 continue;
             }
-            complete &= !required.contains(name);
-            let rest = self.native_suffix(members, required, used | (1 << i), suffixes)?;
+            let rest = self.native_suffix(members, requirements, used | (1 << i), suffixes)?;
             alternatives.push(vec![*rule, rest]);
         }
-        if complete {
+        if requirements.iter().any(|&needed| used & needed == needed) {
             alternatives.push(Vec::new());
         }
         let id = self.new_rule(alternatives)?;

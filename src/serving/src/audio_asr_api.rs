@@ -1,15 +1,19 @@
-//! `/v1/audio/transcriptions` over Qwen3-ASR
-//! (`src/cli/serve/audio_asr_api.cpp`): multipart validation, JSON, text and
-//! verbose JSON responses, and streamed SSE transcript deltas.
+//! `/v1/audio/transcriptions` (`src/serving/api/audio_asr_api.cpp`):
+//! multipart validation, the upload decoded to 16 kHz mono for every
+//! provider, JSON, text and verbose JSON responses, and streamed SSE
+//! transcript deltas.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use gufo_core::json::Value;
 use gufo_core::text::{Error, Result};
 
-use crate::asr_model::{TranscriptionRequest, TranscriptionTimings};
+use crate::asr_model::{
+    TranscriptionRequest, TranscriptionTimings, decode_transcription_audio, resample_mono_16k,
+};
 use crate::asr_service::AsrService;
 use crate::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
 use crate::multipart::{self, Failure, Limits};
@@ -243,20 +247,38 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
             }
         }
     }
+    // Every provider gets 16 kHz mono PCM, whatever the client uploaded:
+    // Open WebUI sends MP3, browsers record WebM (Gufo #1418).
+    let cancelled = || request.is_cancelled.as_ref().is_some_and(|c| c());
+    let decode_begin = Instant::now();
+    let pcm = match decode_transcription_audio(&file.body, &mut || cancelled()) {
+        Ok(audio) => resample_mono_16k(&audio).map_err(Error::runtime)?,
+        Err(message) => {
+            if cancelled() {
+                return Ok(error(
+                    499,
+                    "Client Closed Request",
+                    "transcription cancelled",
+                    "cancelled",
+                ));
+            }
+            return Ok(error(400, "Bad Request", &message, "invalid_audio_input"));
+        }
+    };
+    let decode_ms = decode_begin.elapsed().as_secs_f64() * 1000.0;
     let input = TranscriptionRequest {
-        wav: file.body.clone(),
+        wav: Vec::new(),
         context: text(prompt),
         language: language
             .filter(|l| !l.body.is_empty())
             .map(|l| String::from_utf8_lossy(&l.body).into_owned()),
         max_new_tokens: maximum_tokens,
-        pcm16k: Vec::new(),
+        pcm16k: pcm,
     };
     if stream {
         return Ok(streaming_transcription(request, service, input));
     }
-    let cancelled = || request.is_cancelled.as_ref().is_some_and(|c| c());
-    let result = match service.transcribe(&input, None, &cancelled) {
+    let mut result = match service.transcribe(&input, None, &cancelled) {
         Ok(result) => result,
         Err(failure) => {
             if cancelled() {
@@ -278,6 +300,7 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
             ));
         }
     };
+    result.timings.decode_audio_ms += decode_ms;
     let mut response = if format == "text" {
         HttpResponse::new(200, "OK", result.text.clone())
             .with_header("Content-Type", "text/plain; charset=utf-8")

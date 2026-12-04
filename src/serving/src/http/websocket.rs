@@ -1,24 +1,16 @@
-//! RFC 6455 server connections (`src/cli/serve/websocket.cpp`): one reader
-//! thread reads frames through gufo-websocket's `Reader` and answers ping
-//! and close while the handler consumes a bounded queue of complete text
-//! messages.
+//! RFC 6455 server connections (`src/protocol/websocket/cpp/websocket.cpp`):
+//! the handshake, and a thin wrapper over gufo-http-server's session, whose
+//! reader answers ping and close while the handler consumes a bounded queue
+//! of complete messages.
 
-use std::collections::VecDeque;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-use gufo_websocket::{Event, Reader, accept_key};
+use gufo_http_server::{
+    GufoWsSession, ws_session_close, ws_session_is_closed, ws_session_receive,
+    ws_session_send_binary, ws_session_send_text,
+};
+use gufo_websocket::accept_key;
 
 use super::{HttpRequest, HttpResponse, WebSocketHandler, has_token};
 use crate::audio_stream::decode_audio_base64;
-
-const MAXIMUM_MESSAGE: usize = 4 << 20;
-const MAXIMUM_QUEUE: usize = 8 << 20;
-const MAXIMUM_QUEUED_MESSAGES: usize = 128;
 
 /// Whether the comma-separated header `value` lists `token` (lowercase),
 /// ignoring ASCII case and the blanks around each item.
@@ -60,255 +52,49 @@ pub fn upgrade_websocket(request: &HttpRequest, handler: WebSocketHandler) -> Ht
     response
 }
 
-struct Queue {
-    messages: VecDeque<String>,
-    bytes: usize,
+/// One upgraded connection, for the duration of its handler.
+pub struct WebSocket<'a> {
+    session: &'a GufoWsSession,
 }
 
-struct Shared {
-    closed: AtomicBool,
-    send: Mutex<TcpStream>,
-    queue: Mutex<Queue>,
-    ready: Condvar,
-    opened: Instant,
-    /// Microseconds after `opened` when the last frame was sent: the session
-    /// is idle only when neither side sent anything within the server's
-    /// receive timeout.
-    last_send: AtomicU64,
-}
-
-impl Shared {
-    fn queue(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn now(&self) -> u64 {
-        u64::try_from(self.opened.elapsed().as_micros()).unwrap_or(u64::MAX)
-    }
-
-    fn since_send(&self) -> Duration {
-        Duration::from_micros(self.now().saturating_sub(self.last_send.load(Ordering::SeqCst)))
-    }
-
-    /// True for the call that closed the connection. Changing the flag
-    /// under the queue lock keeps a close from racing a waiting receive.
-    fn mark_closed(&self) -> bool {
-        let changed = {
-            let _queue = self.queue();
-            !self.closed.swap(true, Ordering::SeqCst)
-        };
-        self.ready.notify_all();
-        changed
-    }
-
-    fn send(&self, opcode: u8, bytes: &[u8]) -> bool {
-        let mut stream = self.send.lock().unwrap_or_else(|e| e.into_inner());
-        if self.closed.load(Ordering::SeqCst) && opcode != 8 {
-            return false;
-        }
-        let mut header = vec![0x80 | opcode];
-        if bytes.len() < 126 {
-            header.push(bytes.len() as u8);
-        } else if bytes.len() <= 65535 {
-            header.push(126);
-            header.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-        } else {
-            header.push(127);
-            header.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-        }
-        let sent = stream.write_all(&header).and_then(|()| stream.write_all(bytes));
-        if sent.is_err() {
-            drop(stream);
-            self.mark_closed();
-            let stream = self.send.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = stream.shutdown(Shutdown::Both);
-            return false;
-        }
-        self.last_send.store(self.now(), Ordering::SeqCst);
-        true
-    }
-
-    fn close(&self, code: u16) {
-        if !self.mark_closed() {
-            return;
-        }
-        self.send(8, &code.to_be_bytes());
-        let stream = self.send.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = stream.shutdown(Shutdown::Read);
-    }
-}
-
-/// One upgraded connection.
-pub struct WebSocket {
-    shared: Arc<Shared>,
-    reader: Option<JoinHandle<()>>,
-}
-
-impl WebSocket {
-    /// Takes over `stream`; `buffered` holds bytes read past the handshake.
-    pub fn new(stream: TcpStream, buffered: Vec<u8>) -> std::io::Result<Self> {
-        // Frame headers and audio payloads are separate writes: do not wait
-        // for a delayed acknowledgement. Bound backpressure from a client
-        // that stops reading; the read timeout stays the server's.
-        stream.set_nodelay(true)?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let reader_stream = stream.try_clone()?;
-        let shared = Arc::new(Shared {
-            closed: AtomicBool::new(false),
-            send: Mutex::new(stream),
-            queue: Mutex::new(Queue { messages: VecDeque::new(), bytes: 0 }),
-            ready: Condvar::new(),
-            opened: Instant::now(),
-            last_send: AtomicU64::new(0),
-        });
-        let reader_shared = shared.clone();
-        let reader =
-            std::thread::Builder::new().name("gufo-websocket".into()).spawn(move || {
-                let mut reader = FrameReader {
-                    shared: reader_shared,
-                    stream: reader_stream,
-                    buffered,
-                    offset: 0,
-                };
-                reader.run();
-                reader.shared.mark_closed();
-            })?;
-        Ok(Self { shared, reader: Some(reader) })
+impl<'a> WebSocket<'a> {
+    pub(crate) fn new(session: &'a GufoWsSession) -> Self {
+        Self { session }
     }
 
     /// The next complete text message; `None` once the connection closed.
+    /// The frame reader hands out UTF-8 text only; anything else closes the
+    /// session as invalid data.
     pub fn receive(&self) -> Option<String> {
-        let mut queue = self.shared.queue();
-        while !self.shared.closed.load(Ordering::SeqCst) && queue.messages.is_empty() {
-            queue = self.shared.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+        let message = ws_session_receive(self.session)?;
+        match String::from_utf8(message) {
+            Ok(text) => Some(text),
+            Err(_) => {
+                self.close(gufo_websocket::INVALID_DATA);
+                None
+            }
         }
-        if self.shared.closed.load(Ordering::SeqCst) {
-            return None;
-        }
-        let message = queue.messages.pop_front()?;
-        queue.bytes -= message.len();
-        Some(message)
     }
 
     pub fn send_text(&self, text: &str) -> bool {
-        self.shared.send(1, text.as_bytes())
+        ws_session_send_text(self.session, text.as_bytes())
     }
 
     pub fn send_binary(&self, bytes: &[u8]) -> bool {
-        self.shared.send(2, bytes)
+        ws_session_send_binary(self.session, bytes)
     }
 
     pub fn close(&self, code: u16) {
-        self.shared.close(code);
+        ws_session_close(self.session, code);
     }
 
     pub fn cancelled(&self) -> bool {
-        self.shared.closed.load(Ordering::SeqCst)
+        ws_session_is_closed(self.session)
     }
 }
 
-impl Drop for WebSocket {
+impl Drop for WebSocket<'_> {
     fn drop(&mut self) {
-        self.shared.close(1000);
-        // Cancellation can wake the consumer before the reader finished its
-        // close reply: let that write complete before closing the send half.
-        {
-            let stream = self.shared.send.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = stream.shutdown(Shutdown::Read);
-        }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-        let stream = self.shared.send.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = stream.shutdown(Shutdown::Both);
-    }
-}
-
-struct FrameReader {
-    shared: Arc<Shared>,
-    stream: TcpStream,
-    buffered: Vec<u8>,
-    offset: usize,
-}
-
-impl FrameReader {
-    fn read(&mut self, data: &mut [u8]) -> bool {
-        let mut filled = 0;
-        while filled < data.len() && !self.shared.closed.load(Ordering::SeqCst) {
-            if self.offset < self.buffered.len() {
-                let count = (data.len() - filled).min(self.buffered.len() - self.offset);
-                data[filled..filled + count]
-                    .copy_from_slice(&self.buffered[self.offset..self.offset + count]);
-                self.offset += count;
-                filled += count;
-                continue;
-            }
-            match self.stream.read(&mut data[filled..]) {
-                Ok(0) => return false,
-                Ok(count) => filled += count,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    // The receive timeout is the server's idle limit; a
-                    // client that only listens to streamed output is not
-                    // idle.
-                    let idle = self.stream.read_timeout().ok().flatten();
-                    if idle.is_some_and(|idle| self.shared.since_send() < idle) {
-                        continue;
-                    }
-                    self.shared.close(1001);
-                    return false;
-                }
-                Err(_) => return false,
-            }
-        }
-        filled == data.len()
-    }
-
-    /// Reads frames through `gufo_websocket::Reader` until the connection
-    /// ends: messages go to the queue, pings get pongs, a close frame is
-    /// echoed and a protocol violation closes with its code.
-    fn run(&mut self) {
-        let mut reader = Reader::new(MAXIMUM_MESSAGE);
-        while !self.shared.closed.load(Ordering::SeqCst) {
-            let event = reader.next(&mut |buffer| self.read(buffer));
-            match event {
-                Event::End => break,
-                Event::Error(code) => {
-                    self.shared.close(code);
-                    return;
-                }
-                Event::Close(payload) => {
-                    if self.shared.mark_closed() {
-                        self.shared.send(8, payload);
-                    }
-                    break;
-                }
-                Event::Ping(payload) => {
-                    if !self.shared.send(10, payload) {
-                        break;
-                    }
-                }
-                Event::Message(message) => {
-                    // The reader hands out only UTF-8 messages.
-                    let Ok(text) = std::str::from_utf8(message) else {
-                        self.shared.close(gufo_websocket::INVALID_DATA);
-                        return;
-                    };
-                    {
-                        let mut queue = self.shared.queue();
-                        if queue.messages.len() >= MAXIMUM_QUEUED_MESSAGES
-                            || text.len() > MAXIMUM_QUEUE - queue.bytes
-                        {
-                            drop(queue);
-                            self.shared.close(gufo_websocket::TOO_BIG);
-                            return;
-                        }
-                        queue.bytes += text.len();
-                        queue.messages.push_back(text.to_owned());
-                    }
-                    self.shared.ready.notify_one();
-                }
-            }
-        }
+        self.close(1000);
     }
 }

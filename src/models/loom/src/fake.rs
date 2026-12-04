@@ -34,6 +34,8 @@ pub struct FakeState {
     pub epochs: Vec<Epoch>,
     pub declares_logits: bool,
     pub reasoning_close: String,
+    /// Verified tokens per step of the package's drafter; 0 without one.
+    pub draft_depth: u32,
 }
 
 impl Default for FakeState {
@@ -43,6 +45,7 @@ impl Default for FakeState {
             epochs: Vec::new(),
             declares_logits: true,
             reasoning_close: "</think>".into(),
+            draft_depth: 0,
         }
     }
 }
@@ -86,7 +89,7 @@ impl Runtime for FakeRuntime {
                 context_capacity: 4096,
                 prefill_capacity: 64,
                 rows,
-                draft_depth: 0,
+                draft_depth: self.state().draft_depth,
                 max_epoch_spans: rows,
                 max_images: 0,
             },

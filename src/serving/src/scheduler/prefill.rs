@@ -106,7 +106,7 @@ impl<R: TextModelRunner> Worker<R> {
         result.prefill_ms += step_ms;
         result.prefill_tokens += step.consumed_tokens;
         work.shared.live_prefill_tokens.store(result.prefill_tokens, Ordering::Relaxed);
-        metrics::add_prompt_tokens(step.consumed_tokens);
+        metrics::metrics().prompt_tokens.add(step.consumed_tokens as u64);
         result.prefill_chunks += 1;
         result.max_prefill_chunk_tokens = result.max_prefill_chunk_tokens.max(step.consumed_tokens);
         self.log_prefill_progress(work, step.consumed_tokens, step_ms);
@@ -141,6 +141,7 @@ impl<R: TextModelRunner> Worker<R> {
             }
             if work.advance_pending {
                 if !work.runner()?.prepare_prompt_snapshot() {
+                    work.decode_waits_for_capture = true;
                     return Ok(None);
                 }
                 work.advance_pending = false;
@@ -178,20 +179,6 @@ impl<R: TextModelRunner> Worker<R> {
         work: &mut Work<R>,
         selection: &TextDecodeSelection,
     ) -> bool {
-        let now = Instant::now();
-        match work.previous_token {
-            None => {
-                work.result.ttft_ms = (now - work.request_start).as_secs_f64() * 1e3;
-            }
-            Some(previous) => {
-                let inter_token = now - previous;
-                work.inter_token_total += inter_token;
-                work.result.max_inter_token_ms =
-                    work.result.max_inter_token_ms.max(inter_token.as_secs_f64() * 1e3);
-                work.inter_token_samples += 1;
-            }
-        }
-        work.previous_token = Some(now);
         if selection.piece.len() > work.max_output_bytes - work.generated_output_bytes {
             self.complete_failure(
                 work,
@@ -202,6 +189,22 @@ impl<R: TextModelRunner> Worker<R> {
             );
             return false;
         }
+        let now = Instant::now();
+        match work.previous_token {
+            None => {
+                work.result.ttft_ms = (now - work.request_start).as_secs_f64() * 1e3;
+                metrics::metrics().first_token_seconds.observe(work.result.ttft_ms / 1e3);
+            }
+            Some(previous) => {
+                let inter_token = now - previous;
+                metrics::metrics().inter_token_seconds.observe(inter_token.as_secs_f64());
+                work.inter_token_total += inter_token;
+                work.result.max_inter_token_ms =
+                    work.result.max_inter_token_ms.max(inter_token.as_secs_f64() * 1e3);
+                work.inter_token_samples += 1;
+            }
+        }
+        work.previous_token = Some(now);
         work.generated_output_bytes += selection.piece.len();
         let logprobs = match self.retain_logprobs(work, selection.logprobs.as_ref()) {
             Ok(logprobs) => logprobs,
@@ -216,7 +219,7 @@ impl<R: TextModelRunner> Worker<R> {
             ends.push(ends.last().copied().unwrap_or(0) + selection.piece.len());
         }
         work.shared.live_generated_tokens.store(work.result.tokens.len(), Ordering::Relaxed);
-        metrics::add_generated_tokens(1);
+        metrics::metrics().gen_tokens.add(1);
         let piece = if work.stop_filter.enabled() {
             work.stop_filter.push(&selection.piece)
         } else {

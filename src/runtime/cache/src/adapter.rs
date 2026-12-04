@@ -110,8 +110,10 @@ pub trait Adapter: Send + Sync + 'static {
     }
 
     /// An optional fixed model and mode estimate. Adapters without one keep
-    /// the token-based behavior; estimates are diagnostic until
-    /// independently qualified.
+    /// the token-based behavior. Retention and capture thresholds stay
+    /// token-based; the component cache uses the estimate only to bound how
+    /// long a cold acquire waits for in-place disk writes, and without one
+    /// it does not wait (Gufo #1480).
     fn cost(&self) -> Option<crate::cost::CostEstimate> {
         None
     }
@@ -181,9 +183,11 @@ pub trait Adapter: Send + Sync + 'static {
     /// no work on it until it drops the returned scope, after the capture's
     /// last transfer was submitted. An adapter may settle the work queued for
     /// the slot here, once, so that the capture's reads need no ordering of
-    /// their own (Gufo synchronizes the slot's own stream per copy instead).
-    /// The default does nothing.
-    fn begin_capture(&self, _slot: &Self::Slot) -> Result<CaptureScope> {
+    /// their own (Gufo synchronizes the slot's own stream per copy instead),
+    /// and may complete work its execution deferred, leaving the state the
+    /// capture reads equal in content (Gufo's Flash-Next applies its chained
+    /// recurrent state). The default does nothing.
+    fn begin_capture(&self, _slot: &mut Self::Slot) -> Result<CaptureScope> {
         Ok(CaptureScope::default())
     }
 

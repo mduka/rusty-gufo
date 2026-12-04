@@ -38,7 +38,7 @@ pub fn vision_sidecar() -> PathBuf {
         || {
             PathBuf::from(std::env::var_os("HOME").unwrap()).join(
                 ".cache/huggingface/hub/models--unsloth--Qwen3.8-Flash-Next-GGUF/snapshots/\
-                 38bb39ee97821de2c9009abb7e93950eec396e66/mmproj-BF16.gguf",
+                 d96201194f103c906994f283f504209dc8d2a10c/mmproj-BF16.gguf",
             )
         },
         PathBuf::from,

@@ -29,6 +29,8 @@ and fail without them.
 | A large request beyond the free device memory is refused (the 503) before its caches fill and leaves the model usable | `tests/memory.rs` | No |
 | Request, `loras` field, flat guidance and strength fields, start images, capability refusals, the 503, `/sdapi/v1/loras` and Turbo step contracts | `src/serving/tests/image_api.rs` | Yes |
 | A1111 routes (Gufo's `sdapi_test.cpp`) | `src/serving/tests/sdapi.rs` | Yes |
+| The request decoder against frozen copies of the handlers it replaced, over seeded, mutated and edge bodies under three settings (Gufo's `image_request_test.cpp`) | `src/serving/tests/image_request.rs` | Yes |
+| The decoder's own edges (Gufo's crate tests without the C ABI) | `src/protocol/image_request/src/tests.rs` | Yes |
 
 The synthetic adapters of `tests/lora_merge.rs` cover every merge path:
 low-rank pairs of ranks 1 to 16 (`hipblasSgemm` without atomics), 2-D and
@@ -71,6 +73,12 @@ apart from its timings) and request-log fields (`event=generated`,
 The 18 requests repeated from the comparison with Gufo 0.34.0 (2026-11-15,
 local reference fixtures `qwen-image-0.34`) give Gufo 0.34.0's pixels on
 both servers.
+
+The packed 3x3 convolution (`src/models/qwen_image_21/hip/convolution.hip`)
+keeps each weight fragment in a struct of its own, as Gufo 0.39.0 does
+(#1410), so that clang 24 does not rebuild the fragments' register halves on
+every load; each WMMA takes the operands it took before. Not rerun on the
+device since.
 
 Not checked: merges of the other published layouts Gufo qualified
 (`prithivMLmods/Qwen-Image-2.1-Voxel-Style`, `Danrisi/samsung_qwen2.1`,

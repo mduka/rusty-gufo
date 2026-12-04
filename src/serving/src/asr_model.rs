@@ -1,10 +1,13 @@
 //! The Qwen3-ASR model contract the serving layer needs
-//! (`src/models/qwen3_asr/transcription.hpp`, `ResampleMono16k` of
-//! `audio.cpp`). Transcription is injected: the Rust engine
-//! (`gufo-qwen3-asr`) is wired in by the binary, since this crate has no GPU
-//! dependency.
+//! (`src/models/qwen3_asr/transcription.hpp`), and the uploads' decoding and
+//! resampling every provider receives (`DecodeTranscriptionAudio` and
+//! `ResampleMono16k` of `src/serving/audio/audio_buffer.cpp`).
+//! Transcription is injected: the Rust engine (`gufo-qwen3-asr`) is wired in
+//! by the binary, since this crate has no GPU dependency.
 
 use std::collections::HashMap;
+
+use gufo_audio_decode::{AudioLimits, Error as AudioError, Formats, decode_audio};
 
 /// Sample rate of the model frontend.
 pub const AUDIO_SAMPLE_RATE: u32 = 16_000;
@@ -157,6 +160,76 @@ pub struct AudioBuffer {
     pub sample_rate: u32,
     pub channels: u32,
     pub samples: Vec<f32>,
+}
+
+/// Uploads are at most 30 minutes (`kMaximumTranscriptionSeconds`).
+const MAXIMUM_TRANSCRIPTION_SECONDS: u64 = 30 * 60;
+
+/// What the strict WAV reader accepts of uploads
+/// (`kTranscriptionWavLimits`).
+const TRANSCRIPTION_WAV_LIMITS: AudioLimits = AudioLimits {
+    formats: Formats::PcmWav,
+    max_channels: 8,
+    min_sample_rate: 1,
+    max_sample_rate: 192_000,
+    max_seconds: MAXIMUM_TRANSCRIPTION_SECONDS,
+    max_pcm_bits: 32,
+    downmix_mono: false,
+};
+
+/// Everything else the shared decoder reads (`kTranscriptionEncodedLimits`).
+/// Transcription only needs mono, so the channels are mixed down while
+/// decoding.
+const TRANSCRIPTION_ENCODED_LIMITS: AudioLimits = AudioLimits {
+    formats: Formats::All,
+    max_pcm_bits: 16,
+    downmix_mono: true,
+    ..TRANSCRIPTION_WAV_LIMITS
+};
+
+/// The message of a rejected upload (`TranscriptionMessage`). Gufo also
+/// names Ogg Opus and WebM Opus, which this build refuses (no libopus).
+fn transcription_message(error: AudioError) -> &'static str {
+    match error {
+        AudioError::Unrecognized | AudioError::UnsupportedCodec | AudioError::UnsupportedLayout => {
+            "audio must be WAV, FLAC, MP3, Ogg Vorbis or WebM Vorbis"
+        }
+        AudioError::MalformedHeader => "audio header is invalid",
+        AudioError::OutOfBounds => "audio must have 1 to 8 channels and at most 192 kHz",
+        AudioError::NoAudio => "audio contains no samples",
+        AudioError::TooLong => "audio must be at most 30 minutes",
+        AudioError::Truncated => "audio is truncated",
+        AudioError::NonFinite => "audio contains non-finite samples",
+        AudioError::Stopped => "audio decoding was cancelled",
+    }
+}
+
+/// Decodes an uploaded transcription file (`DecodeTranscriptionAudio`):
+/// WAV, FLAC, MP3, Ogg Vorbis or WebM Vorbis, at most 30 minutes and 8
+/// channels. PCM16, PCM24, PCM32 and float32 WAV keep every channel, as
+/// Qwen3-ASR has always read them; other inputs are mixed down to mono while
+/// decoding. Fails with an English message when the input cannot be decoded,
+/// or when `should_stop` returns true.
+pub fn decode_transcription_audio(
+    bytes: &[u8],
+    should_stop: &mut dyn FnMut() -> bool,
+) -> Result<AudioBuffer, String> {
+    let decoded = match decode_audio(bytes, &TRANSCRIPTION_WAV_LIMITS, should_stop) {
+        Ok(wav) => wav,
+        // Only a container, codec or sample width the strict reader does not
+        // take goes on to the shared decoder; a WAV it rejected for any other
+        // reason, such as its length, would be rejected there too.
+        Err(
+            AudioError::Unrecognized | AudioError::UnsupportedCodec | AudioError::UnsupportedLayout,
+        ) => decode_audio(bytes, &TRANSCRIPTION_ENCODED_LIMITS, should_stop)
+            .map_err(|error| transcription_message(error).to_string())?,
+        Err(error) => return Err(transcription_message(error).to_string()),
+    };
+    Ok(AudioBuffer {
+        sample_rate: decoded.sample_rate,
+        channels: decoded.channels,
+        samples: decoded.samples,
+    })
 }
 
 const RESAMPLER_RADIUS: i64 = 24;

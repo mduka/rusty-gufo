@@ -312,6 +312,9 @@ struct PendingDecode {
     /// The chain stops after a proposal below its gate
     /// ([`PendingDecode::gate_stops`]).
     gated: bool,
+    /// The greedy gate: [`policy::ALONE_GATE_PROBABILITY`] for a request
+    /// decoding alone.
+    gate: f32,
     /// The head's probability of `draft`.
     draft_confidence: f32,
     draft_sampler: Option<SamplerState>,
@@ -350,6 +353,7 @@ impl Default for PendingDecode {
             gpu_verification: false,
             width: 0,
             gated: false,
+            gate: policy::GATE_PROBABILITY,
             draft_confidence: 1.0,
             draft_sampler: None,
             draft_rng: 0,

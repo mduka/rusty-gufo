@@ -304,7 +304,10 @@ impl Fixture {
         (state, guard)
     }
 
-    fn capture(&self, state: &FlashNextState) -> Checkpoint {
+    /// A capture of `state` in the adapter's capture scope, as the serving
+    /// cache's (which applies the chained recurrent state first).
+    fn capture(&self, state: &mut FlashNextState) -> Checkpoint {
+        let _scope = self.adapter.begin_capture(state).unwrap();
         capture(self.adapter.as_ref(), state, &self.streams)
     }
 
@@ -379,19 +382,19 @@ fn check(mtp: bool) {
     assert!(adapter.plan_prefill(&a, 2, 1).is_empty());
     assert!(adapter.plan_prefill(&a, 0, Rows::from(CONTEXT) + 1).is_empty());
 
-    let empty = f.capture(&a);
+    let empty = f.capture(&mut a);
     f.restore(&mut b, &empty);
-    assert!(f.capture(&b) == empty, "{name}: empty state differs");
+    assert!(f.capture(&mut b) == empty, "{name}: empty state differs");
 
     for boundary in [2047usize, 8203] {
         println!("{name},boundary,{boundary}");
         let sampled = boundary == 8203;
         f.sync(&mut a, &prompt[..boundary], 0);
-        let checkpoint = f.capture(&a);
+        let checkpoint = f.capture(&mut a);
         guard_a.borrow(&checkpoint);
         f.restore(&mut b, &checkpoint);
         assert!(
-            f.capture(&b) == checkpoint,
+            f.capture(&mut b) == checkpoint,
             "{name}: component round trip differs, including the chronological raw ring"
         );
         same_logits(&a, &b);
@@ -417,9 +420,9 @@ fn check(mtp: bool) {
         }
         assert!(guard_a.lock().overwrites > before, "{name}: decode did not guard its writes");
         // The carried draft residual and the trained length policy.
-        let mid_decode = f.capture(&a);
+        let mid_decode = f.capture(&mut a);
         f.restore(&mut b, &mid_decode);
-        assert!(f.capture(&b) == mid_decode, "{name}: mid-decode state changed during restore");
+        assert!(f.capture(&mut b) == mid_decode, "{name}: mid-decode state changed during restore");
         assert_eq!(
             f.decode(&mut a, 16, sampled),
             f.decode(&mut b, 16, sampled),
@@ -429,7 +432,10 @@ fn check(mtp: bool) {
         // A shorter checkpoint replaces every recurrent component; an edit
         // then restarts from it rather than truncating recurrence.
         f.restore(&mut a, &checkpoint);
-        assert!(f.capture(&a) == checkpoint, "{name}: earlier recurrent boundary was truncated");
+        assert!(
+            f.capture(&mut a) == checkpoint,
+            "{name}: earlier recurrent boundary was truncated"
+        );
         // A step from the boundary whose prompt differs before it: the
         // session restarts and the guard sees every row.
         let mut edited = prompt[..boundary + 5].to_vec();
@@ -445,12 +451,12 @@ fn check(mtp: bool) {
 
     println!("{name},earlier_edit");
     f.sync(&mut a, &prompt[..1023], 0);
-    let earlier = f.capture(&a);
+    let earlier = f.capture(&mut a);
     f.sync(&mut a, &prompt[..8203], 1023);
     let mut edited = prompt[..8203].to_vec();
     edited[2048] = if edited[2048] == 1 { 2 } else { 1 };
     f.restore(&mut b, &earlier);
-    assert!(f.capture(&b) == earlier);
+    assert!(f.capture(&mut b) == earlier);
     // The edited branch against an uninterrupted run with the same passes.
     assert!(adapter.invalidate(&mut a));
     f.sync(&mut a, &edited[..1023], 0);
@@ -466,7 +472,7 @@ fn check(mtp: bool) {
     println!("{name},pending_and_failure");
     assert!(adapter.invalidate(&mut a));
     f.sync(&mut a, &prompt[..8203], 0);
-    let checkpoint = f.capture(&a);
+    let checkpoint = f.capture(&mut a);
     f.restore(&mut b, &checkpoint);
     let mut stream = f.streams.try_acquire().unwrap();
     let region = pages(checkpoint.bytes[3].len());
@@ -501,7 +507,7 @@ fn check(mtp: bool) {
     assert!(adapter.invalidate(&mut b));
 
     // A reset preserves every borrowed component first.
-    let reset = f.capture(&a);
+    let reset = f.capture(&mut a);
     guard_a.borrow(&reset);
     TextRunnerState::invalidate(&mut a);
     {
@@ -513,12 +519,15 @@ fn check(mtp: bool) {
         }
     }
     guard_a.forget();
-    let empty_state = f.capture(&a);
+    let empty_state = f.capture(&mut a);
     f.restore(&mut b, &empty_state);
-    assert!(f.capture(&b) == empty_state, "{name}: reset state was captured before its zero fills");
+    assert!(
+        f.capture(&mut b) == empty_state,
+        "{name}: reset state was captured before its zero fills"
+    );
     // So does the slot's end.
     f.sync(&mut a, &prompt[..8203], 0);
-    let destroyed = f.capture(&a);
+    let destroyed = f.capture(&mut a);
     guard_a.borrow(&destroyed);
     drop(a);
     {
@@ -648,7 +657,7 @@ fn check_in_pass(mtp: bool) {
         model.lock().unwrap().restore(engine.unguarded_session(&mut b).unwrap(), &native).unwrap();
         f.runner.reconcile_state(&mut b, boundary).unwrap();
         assert!(
-            frozen == f.capture(&b),
+            frozen == f.capture(&mut b),
             "{name}: component in-pass bytes at {boundary} differ from the native restore"
         );
         f.restore(&mut a, &frozen);
@@ -779,7 +788,7 @@ fn check_in_pass_many(mtp: bool) {
             f.runner.prefill(&mut b, &prompt[..s], at, s - at).unwrap();
             at = s;
         }
-        let reference = f.capture(&b);
+        let reference = f.capture(&mut b);
         let checkpoint = frozen[i].as_ref().unwrap();
         let differing: Vec<usize> = (0..reference.bytes.len())
             .filter(|&c| reference.bytes[c] != checkpoint.bytes[c])
@@ -795,7 +804,7 @@ fn check_in_pass_many(mtp: bool) {
     }
     same_logits(&a, &b);
     assert!(
-        f.capture(&a) == f.capture(&b),
+        f.capture(&mut a) == f.capture(&mut b),
         "{name}: in-pass checkpoints changed the live frontier"
     );
     // The unaligned checkpoint resumes as the split does.
@@ -1138,8 +1147,9 @@ impl Cache {
     }
 
     /// A checkpoint of the lease's frontier: private state copied, rows
-    /// borrowed from the live slot or copied. A borrowing capture runs in
-    /// the adapter's capture scope, as the serving cache's.
+    /// borrowed from the live slot or copied, in the adapter's capture
+    /// scope as the serving cache's (which applies the chained recurrent
+    /// state first).
     fn capture(
         &self,
         lease: &mut SlotLease<FlashAdapter>,
@@ -1148,7 +1158,7 @@ impl Cache {
         borrow: bool,
     ) -> Arc<gufo_cache::Checkpoint> {
         let adapter = self.adapter();
-        let _scope = borrow.then(|| adapter.begin_capture(lease.slot().unwrap()).unwrap());
+        let _scope = adapter.begin_capture(lease.capture_slot().unwrap()).unwrap();
         let positions = adapter.positions(lease.slot().unwrap());
         let request = CheckpointRequest {
             tokens,
@@ -1466,9 +1476,9 @@ fn check_engine(mtp: bool) {
     let (mut a, _guard_a) = f.slot();
     let (mut b, _guard_b) = f.slot();
     f.sync(&mut a, &prompt[..2047], 0);
-    let checkpoint = f.capture(&a);
+    let checkpoint = f.capture(&mut a);
     f.restore(&mut b, &checkpoint);
-    assert!(f.capture(&b) == checkpoint, "{name}: engine restore round trip differs");
+    assert!(f.capture(&mut b) == checkpoint, "{name}: engine restore round trip differs");
     same_logits(&a, &b);
     assert_eq!(
         f.decode(&mut a, 24, false),

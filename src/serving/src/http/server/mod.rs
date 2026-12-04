@@ -1,36 +1,26 @@
-//! The bounded HTTP/1.1 server for trusted-LAN model serving
-//! (`src/cli/serve/http_server.cpp`): one blocking thread per connection up
-//! to `max_connections` serving a request (503 beyond), sequential requests
-//! on a kept-alive connection when the options enable it (else one request
-//! per connection), API-key authentication on every route except `OPTIONS`
-//! and the health probes, `Content-Length` framing only
-//! (`Transfer-Encoding` is rejected), chunked streaming for HTTP/1.1 and
-//! close-delimited streaming for HTTP/1.0.
+//! The bounded HTTP/1.1 server for trusted-LAN model serving (Gufo's
+//! `HttpServer` in `src/serving/api/api_routes.cpp`) on gufo-http-server's
+//! hyper transport: up to `max_connections` connections serving a request
+//! (503 beyond), sequential requests on a kept-alive connection when the
+//! options enable it (else one request per connection), API-key
+//! authentication on every route except `OPTIONS` and the health probes,
+//! `Content-Length` or chunked request bodies, chunked streaming for
+//! HTTP/1.1 and close-delimited streaming for HTTP/1.0.
 
-use std::io::{Read, Write};
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener,
-    TcpStream,
-};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::Instant;
 
 use gufo_core::json::{self, Value};
 use gufo_core::sampling::SamplingConfig;
-use gufo_core::text::{
-    CancellationCheck, ChatMessage, ChatRequest, ChatRole, Error, ErrorKind as TextErrorKind,
-    GenerationErrorCode, ReasoningOptions, Result, Token,
-};
+use gufo_core::text::{Error, ErrorKind as TextErrorKind, GenerationErrorCode, Result, Token};
 use gufo_core::utf8::Utf8Decoder;
-use rustix::event::{PollFd, PollFlags};
-use rustix::net::RecvFlags;
+use gufo_http_server::GufoHttpServerConfig;
 use sha2::{Digest, Sha256};
 
 use super::websocket::{WebSocket, is_websocket_upgrade};
-use super::{Handler, HttpRequest, HttpResponse, HttpServerOptions, StreamLog, has_token};
+use super::{Handler, HttpRequest, HttpResponse, HttpServerOptions, StreamLog};
 use crate::arbiter::ArbiterService;
 use crate::asr_service::AsrService;
 use crate::audio_asr_api::{handle_audio_asr_api_request, is_audio_asr_api_path};
@@ -47,19 +37,12 @@ use crate::generation_metrics::{
     server_timing,
 };
 use crate::image_api::{ImageService, handle_image_api_request};
-use crate::image_url::ImageReadBudget;
 use crate::logging::{self, LogLevel};
-use crate::logprobs::{
-    completion_logprobs, parse_logprobs, parse_responses_logprobs, unicode_length,
-};
-use crate::metrics::{prometheus_text, record_server_metrics, shared_state_metrics};
+use crate::logprobs::{completion_logprobs, parse_logprobs, unicode_length};
+use crate::metrics::{record_server_metrics, render_text_metrics};
 use crate::openai_chat::{
     ApiCompat, ResponsesReasoningTarget, count_openai_input_tokens, handle_apply_template,
-    handle_openai_chat, handle_openai_chat_input_tokens, parse_anthropic_image,
-    parse_anthropic_tool_controls, parse_anthropic_tool_message, parse_openai_response_format,
-    parse_openai_response_message, parse_reasoning_budget, parse_reasoning_effort_name,
-    parse_reasoning_options, parse_response_function_call, parse_response_function_output,
-    parse_response_tool_controls, sse,
+    handle_openai_chat, handle_openai_chat_input_tokens, sse,
 };
 use crate::sampling_request::{parse_sampling_config, read_integer};
 use crate::sdapi;
@@ -86,13 +69,9 @@ mod requests;
 
 use completions::*;
 pub use connection::*;
-use gufo_http::request::{MAXIMUM_FIELDS, Parsed as HeadParse, parse_head};
+use gufo_http::request::MAXIMUM_FIELDS;
 use llama::*;
 use requests::*;
-
-const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
-const SOCKET_TIMEOUT: Duration = Duration::from_secs(120);
-const LISTEN_BACKLOG: i32 = 16;
 
 /// The model services a server fronts besides the text backend.
 #[derive(Default, Clone)]
@@ -110,91 +89,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn send_all(stream: &mut TcpStream, data: &[u8]) -> bool {
-    stream.write_all(data).is_ok()
-}
-
-/// A payload above this size already fills segments: it is sent without
-/// copying it into a frame.
-const COALESCE_LIMIT: usize = 16 * 1024;
-
-/// Sends `prefix` (deferred headers, or nothing) and `data` as one chunk of
-/// a chunked body (`SendChunk`); an empty `data` sends only the prefix.
-fn send_chunk(stream: &mut TcpStream, prefix: &[u8], data: &[u8]) -> bool {
-    if data.is_empty() {
-        return prefix.is_empty() || send_all(stream, prefix);
-    }
-    let header = format!("{:x}\r\n", data.len());
-    if data.len() > COALESCE_LIMIT {
-        // Copying a large payload (audio, images) into a frame would only
-        // cost a memcpy and keep the buffer's high-water size for the life
-        // of the connection.
-        let mut lead = Vec::with_capacity(prefix.len() + header.len());
-        lead.extend_from_slice(prefix);
-        lead.extend_from_slice(header.as_bytes());
-        return send_all(stream, &lead) && send_all(stream, data) && send_all(stream, b"\r\n");
-    }
-    // One frame, one send: headers, chunk header, payload and terminator as
-    // separate writes would make one SSE event three segments and three
-    // syscalls.
-    thread_local! {
-        static FRAME: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    FRAME.with(|frame| {
-        let mut frame = frame.borrow_mut();
-        frame.clear();
-        frame.reserve(prefix.len() + header.len() + data.len() + 2);
-        frame.extend_from_slice(prefix);
-        frame.extend_from_slice(header.as_bytes());
-        frame.extend_from_slice(data);
-        frame.extend_from_slice(b"\r\n");
-        send_all(stream, &frame)
-    })
-}
-
-/// Records SIGINT and SIGTERM in `signal` (a second one exits with
-/// `128 + signal`) and makes `listener` non-blocking for the polling loop.
-fn watch_shutdown_signals(
-    listener: &TcpListener,
-    signal: &Arc<AtomicUsize>,
-) -> std::io::Result<()> {
+/// Delivers SIGINT and SIGTERM to the returned iterator, which blocks
+/// until one arrives (no polling); a second one exits with `128 + signal`.
+fn watch_shutdown_signals() -> std::io::Result<signal_hook::iterator::Signals> {
     use signal_hook::consts::{SIGINT, SIGTERM};
     let received = Arc::new(AtomicBool::new(false));
     for number in [SIGINT, SIGTERM] {
         // Checked before the flag is set: only a repeated signal exits.
         signal_hook::flag::register_conditional_shutdown(number, 128 + number, received.clone())?;
         signal_hook::flag::register(number, received.clone())?;
-        signal_hook::flag::register_usize(number, signal.clone(), number as usize)?;
     }
-    listener.set_nonblocking(true)
-}
-
-/// Whether the client closed its side: a readable socket with nothing to
-/// peek, or an error or hang-up (a non-blocking check).
-fn is_peer_disconnected(stream: &TcpStream) -> bool {
-    let mut descriptor =
-        [PollFd::new(stream, PollFlags::IN | PollFlags::ERR | PollFlags::HUP | PollFlags::RDHUP)];
-    let zero = rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 };
-    match rustix::event::poll(&mut descriptor, Some(&zero)) {
-        Ok(ready) if ready > 0 => {}
-        _ => return false,
-    }
-    let events = descriptor[0].revents();
-    if events.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL | PollFlags::RDHUP) {
-        return true;
-    }
-    if !events.contains(PollFlags::IN) {
-        return false;
-    }
-    let mut byte = [0u8; 1];
-    match rustix::net::recv(stream, &mut byte[..], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
-        Ok((count, _)) => count == 0,
-        Err(errno) => {
-            errno != rustix::io::Errno::AGAIN
-                && errno != rustix::io::Errno::WOULDBLOCK
-                && errno != rustix::io::Errno::INTR
-        }
-    }
+    signal_hook::iterator::Signals::new([SIGINT, SIGTERM])
 }
 
 /// Routes that answer without the API key, as llama-server's public
@@ -259,53 +164,9 @@ fn is_authorized(request: &HttpRequest, key_hash: &str) -> bool {
             .is_some_and(matches)
 }
 
-/// The status line and headers; `keep_alive` promises the connection for
-/// another request unless the response names its own `Connection`.
-fn build_response_head(
-    response: &HttpResponse,
-    content_length: Option<usize>,
-    keep_alive: bool,
-) -> Vec<u8> {
-    let mut out = format!("HTTP/1.1 {} {}\r\n", response.status, response.reason);
-    if response.status != 101 && !response.has_header("content-type") {
-        out.push_str("Content-Type: application/json\r\n");
-    }
-    if let Some(length) = content_length {
-        out.push_str(&format!("Content-Length: {length}\r\n"));
-    }
-    out.push_str("Access-Control-Allow-Origin: *\r\n");
-    out.push_str("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
-    out.push_str("Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Range\r\n");
-    for (name, value) in &response.headers {
-        out.push_str(name);
-        out.push_str(": ");
-        out.push_str(value);
-        out.push_str("\r\n");
-    }
-    if !response.has_header("connection") {
-        out.push_str(if keep_alive {
-            "Connection: keep-alive\r\n"
-        } else {
-            "Connection: close\r\n"
-        });
-    }
-    out.push_str("\r\n");
-    out.into_bytes()
-}
-
-/// Whether `status` forbids a body and `Content-Length`, even zero (RFC
-/// 9110 section 8.6): 1xx and 204.
-fn bodiless_status(status: u16) -> bool {
-    (100..200).contains(&status) || status == 204
-}
-
-fn build_response(response: &HttpResponse, keep_alive: bool) -> Vec<u8> {
-    if bodiless_status(response.status) {
-        return build_response_head(response, None, keep_alive);
-    }
-    let mut out = build_response_head(response, Some(response.body.len()), keep_alive);
-    out.extend_from_slice(&response.body);
-    out
+/// A Prometheus scrape (`PrometheusText`).
+fn prometheus_text(body: String) -> HttpResponse {
+    HttpResponse::new(200, "OK", body).with_header("Content-Type", "text/plain; version=0.0.4")
 }
 
 fn dump(value: &Value) -> Vec<u8> {
@@ -353,40 +214,6 @@ fn with_timing(mut response: HttpResponse, result: &GenerationResult) -> HttpRes
     response
 }
 
-/// What the listener and a connection's thread share about its state.
-pub(super) struct ConnectionState {
-    /// Set after the final response is written, or while the connection
-    /// waits parked for its next request: the server reads nothing for a
-    /// request, so the connection no longer counts toward the limit.
-    pub(super) response_sent: AtomicBool,
-    /// Set while a kept-alive connection waits for its next request. It
-    /// holds no request, so it does not count toward the limit, and the
-    /// listener may close it to admit a new connection. Changed only under
-    /// the workers lock.
-    pub(super) parked: AtomicBool,
-    /// When `parked` was last set; written under the workers lock.
-    pub(super) parked_since: Mutex<Instant>,
-}
-
-impl Default for ConnectionState {
-    fn default() -> Self {
-        Self {
-            response_sent: AtomicBool::new(false),
-            parked: AtomicBool::new(false),
-            parked_since: Mutex::new(Instant::now()),
-        }
-    }
-}
-
-struct Worker {
-    /// A clone of the connection for shutdown; the connection thread drops
-    /// it when done, so the socket closes when the response ends.
-    stream: Arc<Mutex<Option<TcpStream>>>,
-    state: Arc<ConnectionState>,
-    done: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
-}
-
 struct Shared {
     backend: Option<Arc<dyn TextGenerationBackend>>,
     services: HttpServices,
@@ -394,7 +221,6 @@ struct Shared {
     api_key_hash: String,
     routes: RwLock<Vec<(String, String, Handler)>>,
     stopped: AtomicBool,
-    workers: Mutex<Vec<Worker>>,
     next_request: AtomicU64,
     /// Runs once when the backend reports a failure only a restart recovers.
     fatal_failure_hook: OnceLock<Box<dyn Fn(GenerationErrorCode) + Send + Sync>>,
@@ -442,7 +268,7 @@ pub struct HttpServer {
     host: String,
     requested_port: i32,
     port: AtomicU16,
-    listener: OnceLock<TcpListener>,
+    server: OnceLock<gufo_http_server::GufoHttpServer>,
     shared: Arc<Shared>,
 }
 
@@ -470,7 +296,7 @@ impl HttpServer {
             host: host.into(),
             requested_port: port,
             port: AtomicU16::new(u16::try_from(port).unwrap_or(0)),
-            listener: OnceLock::new(),
+            server: OnceLock::new(),
             shared: Arc::new(Shared {
                 backend,
                 services,
@@ -478,7 +304,6 @@ impl HttpServer {
                 api_key_hash,
                 routes: RwLock::new(Vec::new()),
                 stopped: AtomicBool::new(false),
-                workers: Mutex::new(Vec::new()),
                 next_request: AtomicU64::new(0),
                 fatal_failure_hook: OnceLock::new(),
                 fatal_failure_reported: AtomicBool::new(false),
@@ -538,16 +363,15 @@ impl HttpServer {
         );
         self.add_fn("POST", "/v1/embeddings", not_implemented);
         // Anthropic
-        let compat = semantics.compat;
         self.add(
             "POST",
             "/v1/messages",
-            Arc::new(move |request, backend| anthropic_messages(request, backend, compat)),
+            Arc::new(move |request, backend| anthropic_messages(request, backend, semantics)),
         );
         self.add(
             "POST",
             "/v1/messages/count_tokens",
-            Arc::new(move |request, backend| anthropic_count_tokens(request, backend, compat)),
+            Arc::new(move |request, backend| anthropic_count_tokens(request, backend, semantics)),
         );
         // llama-server
         self.add_fn("POST", "/v1/rerank", not_implemented);
@@ -561,46 +385,39 @@ impl HttpServer {
         self.add_fn("GET", "/props", llama_props);
         self.add_fn("GET", "/slots", llama_slots);
         self.add_fn("GET", "/v1/slots", llama_slots);
-        self.add_fn("GET", "/metrics", llama_metrics);
-        self.add_fn("GET", "/v1/metrics", llama_metrics);
         // sdapi
         self.add_fn("POST", "/sdapi/v1/txt2img", not_implemented);
         self.add_fn("POST", "/sdapi/v1/img2img", not_implemented);
         self.add_fn("GET", "/sdapi/v1/loras", not_implemented);
     }
 
-    /// Binds and listens (backlog 16).
+    /// Binds and listens (backlog 128).
     pub fn start(&self) -> std::result::Result<(), String> {
-        if self.listener.get().is_some() || self.shared.stopped.load(Ordering::Acquire) {
+        if self.server.get().is_some() || self.shared.stopped.load(Ordering::Acquire) {
             return Err("HTTP server has already been started or stopped".into());
         }
-        let address = u16::try_from(self.requested_port)
-            .ok()
-            .and_then(|port| parse_listen_address(&self.host, port));
-        let Some(address) = address else {
-            return Err(
-                "host must be an IPv4 or IPv6 address and port must be between 0 and 65535".into(),
-            );
-        };
-        let listener = bind_listener(&address).map_err(|error| match error.step {
-            "bind()" => {
-                let mut message = format!(
-                    "bind() failed on {}:{} (error {})",
-                    self.host,
-                    self.requested_port,
-                    error.errno.raw_os_error()
-                );
-                if error.errno == rustix::io::Errno::ADDRINUSE {
-                    message += ": the port is already in use, another server (gufo?) listens on it";
-                }
-                message
-            }
-            step => format!("{step} failed"),
+        let options = &self.shared.options;
+        let handler_shared = self.shared.clone();
+        let failure_shared = self.shared.clone();
+        let server = gufo_http_server::server_start(GufoHttpServerConfig {
+            host: self.host.clone(),
+            port: self.requested_port,
+            max_request_body_bytes: options.max_request_body_bytes,
+            max_connections: options.max_connections,
+            sse_heartbeat_interval: options.sse_heartbeat_interval,
+            keep_alive: options.keep_alive,
+            keep_alive_idle_timeout: options.keep_alive_idle_timeout,
+            max_requests_per_connection: options.max_requests_per_connection,
+            handler: Box::new(move |request, responder| {
+                dispatch_request(&handler_shared, request, responder);
+            }),
+            // Polled even while every request worker blocks writing to a
+            // slow client, so a lost device is acted on.
+            device_lost: Some(Box::new(move || fatal_failure(&failure_shared).is_some())),
         })?;
-        let bound = listener.local_addr().map_err(|_| "getsockname() failed".to_owned())?;
-        self.port.store(bound.port(), Ordering::Release);
-        self.listener
-            .set(listener)
+        self.port.store(gufo_http_server::server_port(&server), Ordering::Release);
+        self.server
+            .set(server)
             .map_err(|_| "HTTP server has already been started or stopped".to_owned())
     }
 
@@ -608,27 +425,23 @@ impl HttpServer {
         self.port.load(Ordering::Acquire)
     }
 
-    /// The blocking accept loop, until `stop`. With `handle_signals` (the
-    /// CLI), SIGINT or SIGTERM stops the server and cancels active requests,
-    /// so dropping the backend afterwards drains accepted disk writes; the
+    /// Serves until `stop`, then returns once every connection and the
+    /// handlers it started have finished. With `handle_signals` (the CLI),
+    /// SIGINT or SIGTERM stops the server and cancels active requests, so
+    /// dropping the backend afterwards drains accepted disk writes; the
     /// handlers stay for the rest of the process, and a second signal exits
     /// at once. Embedded callers keep their own handlers and call `stop`.
     pub fn run(&self, handle_signals: bool) {
-        let Some(listener) = self.listener.get() else {
+        let Some(server) = self.server.get() else {
             return;
         };
-        let signal = Arc::new(AtomicUsize::new(0));
-        if handle_signals && let Err(error) = watch_shutdown_signals(listener, &signal) {
-            logging::error("server", &format!("event=signal_setup_failed error=\"{error}\""));
-            return;
-        }
-        // Polled even without signal handling, so a lost device is seen while
-        // a request worker blocks writing to a slow client; non-blocking, so
-        // a connection that vanishes between poll and accept cannot block.
-        if let Err(error) = listener.set_nonblocking(true) {
-            logging::error("server", &format!("event=listener_setup_failed error=\"{error}\""));
-            return;
-        }
+        let signals = match handle_signals.then(watch_shutdown_signals).transpose() {
+            Ok(signals) => signals,
+            Err(error) => {
+                logging::error("server", &format!("event=signal_setup_failed error=\"{error}\""));
+                return;
+            }
+        };
         let options = &self.shared.options;
         logging::info(
             "server",
@@ -641,136 +454,34 @@ impl HttpServer {
                 options.max_request_body_bytes
             ),
         );
-        while !self.shared.stopped.load(Ordering::Acquire) {
-            fatal_failure(&self.shared);
-            if handle_signals {
-                let received = signal.load(Ordering::Relaxed);
-                if received != 0 {
-                    logging::info("server", &format!("event=shutdown_requested signal={received}"));
-                    self.stop();
-                    break;
-                }
-            }
-            let mut descriptor = [PollFd::new(listener, PollFlags::IN)];
-            let tick = rustix::event::Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
-            if !matches!(rustix::event::poll(&mut descriptor, Some(&tick)), Ok(ready) if ready > 0)
-            {
-                continue;
-            }
-            let stream = match listener.accept() {
-                Ok((stream, _)) if stream.set_nonblocking(false).is_ok() => stream,
-                Ok(_) => continue,
-                Err(_) => {
-                    if self.shared.stopped.load(Ordering::Acquire) {
-                        break;
+        std::thread::scope(|scope| {
+            let closer = signals.as_ref().map(signal_hook::iterator::Signals::handle);
+            if let Some(mut signals) = signals {
+                scope.spawn(move || {
+                    if let Some(received) = signals.forever().next() {
+                        logging::info(
+                            "server",
+                            &format!("event=shutdown_requested signal={received}"),
+                        );
+                        self.stop();
                     }
-                    continue;
-                }
-            };
-            if self.shared.stopped.load(Ordering::Acquire) {
-                break;
+                });
             }
-            self.reap_workers();
-            self.dispatch(stream);
-        }
-        self.reap_workers();
-    }
-
-    fn dispatch(&self, mut stream: TcpStream) {
-        let mut workers = lock(&self.shared.workers);
-        let serving = workers
-            .iter()
-            .filter(|existing| !existing.state.response_sent.load(Ordering::Acquire))
-            .count();
-        let parked =
-            workers.iter().filter(|existing| existing.state.parked.load(Ordering::Acquire)).count();
-        let limit = self.shared.options.max_connections;
-        let overloaded = self.shared.stopped.load(Ordering::Acquire) || serving >= limit;
-        // Parked keep-alive connections are bounded by the same limit, but
-        // they never refuse a new client: the one idle longest is closed to
-        // make room. Its thread sees the shutdown as an idle close.
-        if !overloaded && serving + parked >= limit {
-            let idlest = workers
-                .iter()
-                .filter(|existing| {
-                    existing.state.parked.load(Ordering::Acquire)
-                        && lock(&existing.stream).is_some()
-                })
-                .min_by_key(|existing| *lock(&existing.state.parked_since));
-            if let Some(idlest) = idlest {
-                idlest.state.parked.store(false, Ordering::Release);
-                if let Some(stream) = lock(&idlest.stream).as_ref() {
-                    let _ = stream.shutdown(Shutdown::Both);
-                }
+            if let Err(error) = gufo_http_server::server_run(server) {
+                logging::error("server", &format!("event=run_failed error=\"{error}\""));
             }
-        }
-        let clone = if overloaded { None } else { stream.try_clone().ok() };
-        let Some(clone) = clone else {
-            drop(workers);
-            let response = err(
-                503,
-                "Service Unavailable",
-                "connection limit reached",
-                "server_error",
-                "overloaded",
-            )
-            .with_header("Retry-After", "1");
-            let _ = stream.write_all(&build_response(&response, false));
-            return;
-        };
-        let handle = Arc::new(Mutex::new(Some(clone)));
-        let state = Arc::new(ConnectionState::default());
-        let done = Arc::new(AtomicBool::new(false));
-        let shared = self.shared.clone();
-        let thread_handle = handle.clone();
-        let thread_state = state.clone();
-        let thread_done = done.clone();
-        let spawned = std::thread::Builder::new().name("gufo-http".into()).spawn(move || {
-            handle_connection(&shared, stream, &thread_state);
-            // Under the workers lock, as the listener reads the stream
-            // there to evict a parked connection.
-            {
-                let _workers = lock(&shared.workers);
-                thread_state.parked.store(false, Ordering::Release);
-                lock(&thread_handle).take();
+            if let Some(closer) = closer {
+                closer.close();
             }
-            thread_state.response_sent.store(true, Ordering::Release);
-            thread_done.store(true, Ordering::Release);
         });
-        if let Ok(thread) = spawned {
-            workers.push(Worker { stream: handle, state, done, thread });
-        }
     }
 
+    /// Closes the listener and every connection; `run` returns once their
+    /// handlers have finished.
     pub fn stop(&self) {
         let was_stopped = self.shared.stopped.swap(true, Ordering::AcqRel);
-        if !was_stopped && let Some(listener) = self.listener.get() {
-            // Keep the listener owned until drop: `run` may still be inside
-            // accept.
-            let _ = rustix::net::shutdown(listener, rustix::net::Shutdown::Both);
-        }
-        let workers: Vec<Worker> = std::mem::take(&mut *lock(&self.shared.workers));
-        for worker in &workers {
-            if let Some(stream) = lock(&worker.stream).as_ref() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        }
-        for worker in workers {
-            let _ = worker.thread.join();
-        }
-    }
-
-    fn reap_workers(&self) {
-        let finished: Vec<Worker> = {
-            let mut workers = lock(&self.shared.workers);
-            let (finished, running) = std::mem::take(&mut *workers)
-                .into_iter()
-                .partition(|w| w.done.load(Ordering::Acquire));
-            *workers = running;
-            finished
-        };
-        for worker in finished {
-            let _ = worker.thread.join();
+        if !was_stopped && let Some(server) = self.server.get() {
+            gufo_http_server::server_stop(server);
         }
     }
 }
@@ -922,6 +633,20 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
         }
         return Ok(response);
     }
+    // One model class per process: the text backend's registry, else the
+    // embedding service's, else the ASR service's (`MetricsEndpoint`); other
+    // servers answer 404.
+    if method == "GET" && (path == "/metrics" || path == "/v1/metrics") {
+        if let Some(backend) = &shared.backend {
+            return llama_metrics(request, backend);
+        }
+        if let Some(embeddings) = &services.embeddings {
+            return Ok(prometheus_text(embeddings.render_metrics()));
+        }
+        if let Some(asr) = &services.asr {
+            return Ok(prometheus_text(asr.render_metrics()));
+        }
+    }
     if let Some(backend) = &shared.backend {
         let handler = shared
             .routes
@@ -941,37 +666,4 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
         }
     }
     Ok(err(404, "Not Found", "no route for this path", "invalid_request_error", "not_found"))
-}
-
-/// A listening socket on `address` (backlog 16), or the step that failed.
-/// The step of `bind_listener` that failed, and why; displayed as the step.
-struct ListenError {
-    step: &'static str,
-    errno: rustix::io::Errno,
-}
-
-impl std::fmt::Display for ListenError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.step)
-    }
-}
-
-fn bind_listener(address: &SocketAddr) -> std::result::Result<TcpListener, ListenError> {
-    use rustix::net::{AddressFamily, SocketType};
-    let failed = |step| move |errno| ListenError { step, errno };
-    let family = if address.is_ipv6() { AddressFamily::INET6 } else { AddressFamily::INET };
-    let socket =
-        rustix::net::socket(family, SocketType::STREAM, None).map_err(failed("socket()"))?;
-    // A restart binds through TIME_WAIT; a port another socket listens on
-    // still fails at bind() on Linux (Gufo binds exclusively on Windows).
-    let _ = rustix::net::sockopt::set_socket_reuseaddr(&socket, true);
-    // `::` serves IPv4 clients too. Set it explicitly: the kernel default
-    // follows net.ipv6.bindv6only, which differs between hosts.
-    if address.is_ipv6() {
-        rustix::net::sockopt::set_ipv6_v6only(&socket, false)
-            .map_err(failed("setsockopt(IPV6_V6ONLY)"))?;
-    }
-    rustix::net::bind(&socket, address).map_err(failed("bind()"))?;
-    rustix::net::listen(&socket, LISTEN_BACKLOG).map_err(failed("listen()"))?;
-    Ok(TcpListener::from(socket))
 }

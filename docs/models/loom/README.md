@@ -46,6 +46,9 @@ Useful options:
   then travel as host images).
 - `--mmproj FILE` or a draft model option replaces the package's vision or
   draft file.
+- `--speculative` drafts with the package's drafter, so it needs no draft
+  model option; a package without a drafter refuses it instead of decoding
+  without drafts.
 
 ## The Loom runtime
 

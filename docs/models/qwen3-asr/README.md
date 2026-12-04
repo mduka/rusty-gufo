@@ -26,14 +26,18 @@ curl -sS http://127.0.0.1:8080/v1/audio/transcriptions \
 ```
 
 Inputs: WAV, FLAC, MP3 and Ogg Vorbis files, up to eight channels and
-192 kHz. Ogg Opus, which Gufo 0.36.0 decodes through libopus, and M4A/AAC
-are refused. PCM16/24/32 and float32 WAV go through Gufo's strict WAV reader
-exactly as before the other formats were accepted; the other inputs through
-the shared audio decoder, mixed to mono while decoding. The frontend mixes to
-mono and uses windowed-sinc resampling to 16 kHz. A recording can be up to
-30 minutes long; HTTP request-byte limits and the CLI's 256-MiB input limit
-still apply. The server answers an upload it cannot decode with 400
-`invalid_audio_input`.
+192 kHz; the server also takes WebM Vorbis. Opus, which Gufo 0.39.0 decodes
+through libopus, and M4A/AAC are refused. PCM16/24/32 and float32 WAV go
+through Gufo's strict WAV reader exactly as before the other formats were
+accepted; the other inputs through the shared audio decoder, mixed to mono
+while decoding. The frontend mixes to mono and uses windowed-sinc resampling
+to 16 kHz; the server decodes and resamples uploads the same way for every
+ASR model before Qwen3-ASR sees them. A recording can be up to 30 minutes
+long; HTTP request-byte limits and the CLI's 256-MiB input limit still apply.
+The server answers an upload it cannot decode with 400 `invalid_audio_input`.
+`GET /metrics` returns Prometheus `gufo_asr_*` metrics: requests by outcome,
+audio seconds transcribed, request latency, real-time factor, requests in
+flight and open live sessions ([metrics](../../SERVER.md#metrics)).
 HTTP supports `json`, `text`, `verbose_json`, optional `language` and `prompt`,
 and temperature zero. Long recordings are split at low-energy boundaries
 within the configured context capacity, then transcribed and merged. CLI

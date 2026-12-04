@@ -14,12 +14,13 @@ use std::sync::{Arc, Barrier};
 
 use gufo_cache::disk::{
     DiskComponent, DiskFileId, DiskManifest, DiskPayload, DiskPublicationStep, DiskStore,
-    DiskWriteBuffer, IoFaults, disk_checksum, disk_file_name, encode_manifest,
+    DiskWriteBuffer, DiskWriteSource, IoFaults, disk_checksum, disk_file_name, encode_manifest,
 };
 use gufo_cache::{
-    CheckpointId, ComponentDescriptor, ComponentPosition, LedgerStep, LineageId, ResourceLedger,
-    ResourceLimits, Rows,
+    CheckpointId, ComponentDescriptor, ComponentPosition, Error, LedgerStep, LineageId,
+    ResourceLedger, ResourceLimits, Rows, StopToken,
 };
+use rustix::io::Errno;
 
 fn ledger() -> ResourceLedger {
     ResourceLedger::new(ResourceLimits::new(1 << 32, 1 << 32, 0, 0))
@@ -262,6 +263,7 @@ fn io_ordering_and_short_writes() {
     let store = open(&ledger, &path, 100_000, &faults);
     faults.short_writes.store(true, Ordering::SeqCst);
     faults.interrupt_sync.store(true, Ordering::SeqCst);
+    faults.interrupt_syncfs.store(true, Ordering::SeqCst);
     faults.take_events();
     faults.record.store(true, Ordering::SeqCst);
     store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
@@ -269,21 +271,16 @@ fn io_ordering_and_short_writes() {
     faults.short_writes.store(false, Ordering::SeqCst);
     // Independently observe the actual fsync descriptors. Crash tests alone
     // cannot model loss of the kernel page cache on a power failure.
-    // Payloads synchronize concurrently, in any order, before the directories.
+    // Payloads synchronize in one filesystem barrier before the directories.
     let sync = |relative: &str| format!("sync:{}", path.join(relative).display());
-    let mut expected: Vec<String> = [id(1), id(11), id(21)]
-        .into_iter()
-        .map(|file| sync(&format!("v2/tmp/{}", disk_file_name(file))))
-        .collect();
-    expected.sort();
+    let mut expected = vec![format!("syncfs:{}", path.join("v2/tmp").display())];
     for name in ["tmp", "chunks", "private"] {
         expected.push(sync(&format!("v2/{name}")));
     }
     expected.push(sync(&format!("v2/tmp/{}", disk_file_name(id(100)))));
     expected.push(sync("v2/manifests"));
     expected.push(sync("v2/tmp"));
-    let mut events = faults.take_events();
-    events[..3].sort();
+    let events = faults.take_events();
     assert_eq!(events, expected);
     check_published(&store, &path);
     faults.record.store(true, Ordering::SeqCst);
@@ -296,17 +293,18 @@ fn io_ordering_and_short_writes() {
     );
     assert_eq!(events[1], sync("v2/manifests"));
     assert!(events[2].starts_with("unlink:"));
-    // Partial writes are counted, kept as orphans and reclaimed later.
+    // Partial writes are counted, and removed with a publication that fails
+    // before its manifest: nothing refers to them.
     faults.short_writes.store(true, Ordering::SeqCst);
     faults.fail_write.store(1, Ordering::SeqCst);
     assert!(store.publish(id(100), &f.manifest, &f.buffers()).is_err());
     faults.short_writes.store(false, Ordering::SeqCst);
     faults.fail_write.store(-1, Ordering::SeqCst);
-    assert_eq!(store.stats().managed_bytes, 2);
-    assert_eq!(managed(&path), 2);
-    store.reclaim_orphans().expect("reclaim");
-    store.wait_for_reclamation().expect("reclaimed");
     assert_eq!(store.stats().managed_bytes, 0);
+    assert_eq!(managed(&path), 0);
+    // The same payloads then publish.
+    store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
+    check_published(&store, &path);
 }
 
 #[test]
@@ -354,9 +352,10 @@ fn uncertain_manifest_barrier() {
     {
         let store = open(&ledger, &path, 100_000, &faults);
         store.publish(id(100), &a.manifest, &a.buffers()).expect("publish");
-        // Two new private payloads: fail the final temporary-directory sync,
-        // after B's manifest rename has become durable.
-        faults.fail_sync.store(7, Ordering::SeqCst);
+        // Two new private payloads (one syncfs barrier, not counted): fail
+        // the final temporary-directory sync, after B's manifest rename has
+        // become durable.
+        faults.fail_sync.store(5, Ordering::SeqCst);
         assert!(store.publish(id(101), &b.manifest, &b.buffers()[1..]).is_err());
         faults.fail_sync.store(-1, Ordering::SeqCst);
         assert!(path.join("v2/manifests").join(disk_file_name(id(101))).exists());
@@ -387,6 +386,31 @@ fn uncertain_manifest_barrier() {
     check_published(&reopened, &path);
 }
 
+/// A failure no wait reported is reported by the next `reclaim_orphans`,
+/// which then schedules nothing; the one after schedules again (Gufo
+/// #1549).
+#[test]
+fn unobserved_reclamation_failure() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let (_dir, path) = temp();
+    let f = Fixture::new(1);
+    let store = open(&ledger, &path, 100_000, &faults);
+    store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
+    faults.fail_sync.store(0, Ordering::SeqCst);
+    assert!(store.retire(CheckpointId(1)).is_err());
+    assert_eq!(managed(&path), 28);
+    faults.fail_sync.store(0, Ordering::SeqCst);
+    store.reclaim_orphans().expect("reclaim");
+    assert!(store.reclaim_orphans().is_err());
+    faults.fail_sync.store(-1, Ordering::SeqCst);
+    store.wait_for_reclamation().expect("nothing scheduled");
+    assert_eq!(managed(&path), 28);
+    store.reclaim_orphans().expect("reclaim");
+    store.wait_for_reclamation().expect("reclaimed");
+    assert_eq!(managed(&path), 0);
+}
+
 #[test]
 fn retirement_failure() {
     let ledger = ledger();
@@ -407,6 +431,8 @@ fn retirement_failure() {
         assert!(store.publish(id(101), &retry.manifest, &retry.buffers()).is_err());
         faults.fail_sync.store(0, Ordering::SeqCst);
         store.reclaim_orphans().expect("reclaim");
+        // Every waiter sees the failure.
+        assert!(store.wait_for_reclamation().is_err());
         assert!(store.wait_for_reclamation().is_err());
         faults.fail_sync.store(-1, Ordering::SeqCst);
         assert!(store.publish(id(101), &retry.manifest, &retry.buffers()).is_err());
@@ -641,7 +667,8 @@ fn failures() {
         assert!(store.publish(id(100), &f.manifest, &f.buffers()).is_err());
         assert_eq!(managed(&path), 0);
     }
-    for sync in 0..9 {
+    // Each fsync of a directory or the manifest; payloads share one syncfs.
+    for sync in 0..6 {
         let (_dir, path) = temp();
         {
             let store = open(&ledger, &path, total, &faults);
@@ -657,6 +684,152 @@ fn failures() {
         store.wait_for_reclamation().expect("reclaimed");
         assert_eq!(store.stats().managed_bytes, managed(&path));
     }
+    {
+        // Exactly the six fsyncs above.
+        let (_dir, path) = temp();
+        let store = open(&ledger, &path, total, &faults);
+        faults.fail_sync.store(6, Ordering::SeqCst);
+        store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
+        assert_eq!(faults.fail_sync.load(Ordering::SeqCst), 0);
+        faults.fail_sync.store(-1, Ordering::SeqCst);
+    }
+    {
+        // A filesystem whose syncfs may not flush (here FUSE) fsyncs each
+        // payload instead.
+        let (_dir, path) = temp();
+        let store = open(&ledger, &path, total, &faults);
+        faults.filesystem_type.store(0x6573_5546, Ordering::SeqCst);
+        faults.fail_syncfs.store(0, Ordering::SeqCst);
+        faults.fail_sync.store(100, Ordering::SeqCst);
+        store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
+        assert_eq!(faults.fail_syncfs.load(Ordering::SeqCst), 0);
+        assert_eq!(faults.fail_sync.load(Ordering::SeqCst), 100 - 6 - f.buffers().len() as i64);
+        faults.fail_sync.store(-1, Ordering::SeqCst);
+        faults.fail_syncfs.store(-1, Ordering::SeqCst);
+        faults.filesystem_type.store(0xEF53, Ordering::SeqCst);
+        check_published(&store, &path);
+    }
+    {
+        // A failed syncfs, which may report other files' errors, falls back
+        // to fsyncing each payload: the publication fails only if one of
+        // those does. An EIO may not recur; any other error disables syncfs
+        // for the store.
+        let payloads = f.buffers().len() as i64;
+        let eio = Errno::IO.raw_os_error();
+        for error in [eio, Errno::PERM.raw_os_error()] {
+            let (_dir, path) = temp();
+            let store = open(&ledger, &path, total * 2, &faults);
+            faults.syncfs_errno.store(error, Ordering::SeqCst);
+            faults.fail_syncfs.store(0, Ordering::SeqCst);
+            faults.fail_sync.store(100, Ordering::SeqCst);
+            store.publish(id(100), &f.manifest, &f.buffers()).expect("publish");
+            assert!(faults.fail_syncfs.load(Ordering::SeqCst) < 0);
+            assert_eq!(faults.fail_sync.load(Ordering::SeqCst), 100 - 6 - payloads);
+            check_published(&store, &path);
+            // Its two private payloads; the shared chunk is already
+            // published.
+            let next = Fixture::new(2);
+            faults.fail_syncfs.store(5, Ordering::SeqCst);
+            faults.fail_sync.store(100, Ordering::SeqCst);
+            store.publish(id(101), &next.manifest, &next.buffers()).expect("publish");
+            if error == eio {
+                assert_eq!(faults.fail_syncfs.load(Ordering::SeqCst), 4);
+                assert_eq!(faults.fail_sync.load(Ordering::SeqCst), 100 - 6);
+            } else {
+                assert_eq!(faults.fail_syncfs.load(Ordering::SeqCst), 5);
+                assert_eq!(faults.fail_sync.load(Ordering::SeqCst), 100 - 6 - 2);
+            }
+            faults.fail_sync.store(-1, Ordering::SeqCst);
+            faults.fail_syncfs.store(-1, Ordering::SeqCst);
+            faults.syncfs_errno.store(eio, Ordering::SeqCst);
+        }
+        {
+            // A payload write failing on the double-buffer helper fails the
+            // streamed publication.
+            const BYTES: usize = (192 << 10) + 64;
+            let payload = vec![5u8; BYTES];
+            let manifest = DiskManifest {
+                checkpoint: CheckpointId(30),
+                lineage: LineageId(1),
+                compatibility: {
+                    let mut c = [0u8; 32];
+                    c[0] = 1;
+                    c
+                },
+                tokens: vec![1, 2, 3, 4],
+                components: vec![component(
+                    ComponentDescriptor::append(1, 4, BYTES / 4, 4),
+                    4,
+                    vec![DiskPayload { file: id(300), bytes: BYTES as u64, checksum: 0 }],
+                    None,
+                    None,
+                )],
+                ..DiskManifest::default()
+            };
+            let sources = || {
+                vec![DiskWriteSource {
+                    private_file: false,
+                    file: id(300),
+                    bytes: BYTES as u64,
+                    read: Box::new(|offset: u64, destination: &mut [u8]| {
+                        let start = offset as usize;
+                        destination.copy_from_slice(&payload[start..start + destination.len()]);
+                        Ok(())
+                    }),
+                    alignment: 16,
+                }]
+            };
+            let mut staging = vec![0u8; 128 << 10];
+            let (_streamed_dir, streamed) = temp();
+            let store = open(&ledger, &streamed, 1 << 20, &faults);
+            faults.fail_write.store(1, Ordering::SeqCst);
+            faults.helper_wrote.store(false, Ordering::SeqCst);
+            assert!(
+                store
+                    .publish_stream(
+                        id(301),
+                        &manifest,
+                        &mut sources(),
+                        &mut staging,
+                        None,
+                        None,
+                        &StopToken::none(),
+                    )
+                    .is_err()
+            );
+            faults.fail_write.store(-1, Ordering::SeqCst);
+            assert!(faults.helper_wrote.load(Ordering::SeqCst));
+            // Nothing refers to what it wrote: it is gone, manifest included.
+            assert!(store.entries().is_empty());
+            assert_eq!(store.stats().managed_bytes, 0);
+            assert_eq!(managed(&streamed), 0);
+            // Written by the helper, which publishes once nothing fails.
+            let (_clean_dir, clean) = temp();
+            let published = open(&ledger, &clean, 1 << 20, &faults);
+            faults.helper_wrote.store(false, Ordering::SeqCst);
+            published
+                .publish_stream(
+                    id(301),
+                    &manifest,
+                    &mut sources(),
+                    &mut staging,
+                    None,
+                    None,
+                    &StopToken::none(),
+                )
+                .expect("publish");
+            assert!(faults.helper_wrote.load(Ordering::SeqCst));
+            assert_eq!(published.entries().len(), 1);
+        }
+        let (_dir, path) = temp();
+        let store = open(&ledger, &path, total, &faults);
+        faults.fail_syncfs.store(0, Ordering::SeqCst);
+        faults.fail_sync.store(0, Ordering::SeqCst);
+        assert!(store.publish(id(100), &f.manifest, &f.buffers()).is_err());
+        faults.fail_sync.store(-1, Ordering::SeqCst);
+        faults.fail_syncfs.store(-1, Ordering::SeqCst);
+        assert!(store.entries().is_empty());
+    }
     let (_dir, path) = temp();
     let store = open(&ledger, &path, total * 4, &faults);
     let bad = vec![0u8; 8];
@@ -670,6 +843,30 @@ fn failures() {
     conflict.manifest.lineage = LineageId(2);
     assert!(store.publish(id(101), &conflict.manifest, &conflict.buffers()).is_err());
     assert_eq!(store.entries().len(), 1);
+    check_published(&store, &path);
+}
+
+/// A publication whose claim on a stored file disagrees with the store's
+/// attestation is refused before any I/O, and the file's owner stays
+/// available: only a failure against the attested checksum quarantines
+/// (Gufo #1448 checks every claim in one pass over the manifests).
+#[test]
+fn conflicting_claim_spares_the_owner() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let (_dir, path) = temp();
+    let store = open(&ledger, &path, u64::MAX, &faults);
+    let owner = Fixture::new(1);
+    store.publish(id(100), &owner.manifest, &owner.buffers()).expect("publish");
+    let mut claim = Fixture::new(2);
+    claim.manifest.components[0].chunks[0].checksum ^= 1;
+    let buffers: Vec<_> = claim.buffers().into_iter().skip(1).collect();
+    assert!(matches!(
+        store.publish(id(101), &claim.manifest, &buffers),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(store.entries().len(), 1);
+    assert!(store.pin(owner.manifest.checkpoint, 0).is_active());
     check_published(&store, &path);
 }
 
@@ -769,17 +966,19 @@ fn many_payloads() {
         assert_eq!(store.entries().len(), 1);
         assert_eq!(store.stats().managed_bytes, managed(&path));
         assert!(is_empty_dir(&path.join("v2/tmp")));
-        // One sync per payload, all before the dependency directories.
+        // Batched filesystem syncs (128 payloads per batch), all before the
+        // dependency directories.
         let events = faults.take_events();
         let payloads = ManyFixture::CHUNKS as usize + 2;
-        assert_eq!(events.len(), payloads + 6);
-        let tmp = format!("sync:{}/", path.join("v2/tmp").display());
-        assert!(events[..payloads].iter().all(|e| e.starts_with(&tmp)));
-        assert_eq!(events[payloads], format!("sync:{}", path.join("v2/tmp").display()));
+        let batches = payloads.div_ceil(128);
+        assert_eq!(events.len(), batches + 6);
+        let syncfs = format!("syncfs:{}", path.join("v2/tmp").display());
+        assert!(events[..batches].iter().all(|e| *e == syncfs));
+        assert_eq!(events[batches], format!("sync:{}", path.join("v2/tmp").display()));
     }
-    // Crashes and sync failures in a later batch leave only reclaimable
-    // orphans, including payloads an earlier batch already renamed into
-    // place.
+    // Crashes in a later batch leave only reclaimable orphans, including
+    // payloads an earlier batch already renamed into place; a sync failure
+    // before the manifest removes them instead.
     for (step, occurrence) in [
         (DiskPublicationStep::PayloadWritten, 200),
         (DiskPublicationStep::PayloadSynced, 150),
@@ -811,11 +1010,31 @@ fn many_payloads() {
     {
         let store = open(&ledger, &path, 100_000, &faults);
         let f = ManyFixture::new();
-        faults.fail_sync.store(200, Ordering::SeqCst);
+        // The second batch's syncfs fails, and so does its per-file
+        // fallback.
+        faults.fail_syncfs.store(1, Ordering::SeqCst);
+        faults.fail_sync.store(0, Ordering::SeqCst);
         assert!(store.publish(id(2000), &f.manifest, &f.buffers()).is_err());
         faults.fail_sync.store(-1, Ordering::SeqCst);
+        faults.fail_syncfs.store(-1, Ordering::SeqCst);
         assert!(store.entries().is_empty());
         assert_eq!(store.stats().managed_bytes, managed(&path));
+    }
+    {
+        // After the first batch's syncfs fails, every later payload is
+        // fsynced on its own: that failure may have consumed one of theirs.
+        let (_other, other) = temp();
+        let store = open(&ledger, &other, 100_000, &faults);
+        let f = ManyFixture::new();
+        faults.fail_syncfs.store(0, Ordering::SeqCst);
+        faults.fail_sync.store(100_000, Ordering::SeqCst);
+        store.publish(id(2000), &f.manifest, &f.buffers()).expect("publish");
+        assert_eq!(faults.fail_syncfs.load(Ordering::SeqCst), -1);
+        assert_eq!(
+            faults.fail_sync.load(Ordering::SeqCst),
+            100_000 - 6 - (ManyFixture::CHUNKS as i64 + 2)
+        );
+        faults.fail_sync.store(-1, Ordering::SeqCst);
     }
     let store = open(&ledger, &path, 100_000, &faults);
     assert!(store.entries().is_empty());

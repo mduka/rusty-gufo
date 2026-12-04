@@ -1574,8 +1574,18 @@ impl Adapter for FlashNextAdapter {
     /// proves the capture's lent rows settled; the copies are settled
     /// already (the runner's calls end synchronized). The cache holds the
     /// slot until it drops the scope, so no work for it is queued meanwhile.
-    fn begin_capture(&self, state: &FlashNextState) -> CacheResult<CaptureScope> {
-        let settled = Settled::new(lock(&self.model).stream()).map_err(hip)?;
+    /// First the recurrent state a chained decode pass left gets its rows
+    /// (Gufo's `CaptureState` calls `MaterializeGdn`): the capture reads it
+    /// as it is. A slot the capture refuses anyway (invalid, transfers
+    /// pending, a verification not rolled back) is left as it is.
+    fn begin_capture(&self, state: &mut FlashNextState) -> CacheResult<CaptureScope> {
+        let model = lock(&self.model);
+        if self.is_valid(state) && !state.component.pending() {
+            // Model::materialize_gdn skips a pending verification.
+            model.materialize_gdn(&mut state.session).map_err(runtime)?;
+        }
+        let settled = Settled::new(model.stream()).map_err(hip)?;
+        drop(model);
         *state.component.capture.lock().unwrap_or_else(PoisonError::into_inner) = Some(settled);
         Ok(CaptureScope::new(CaptureEnd(state.component.capture.clone())))
     }
@@ -1618,6 +1628,16 @@ impl Adapter for FlashNextAdapter {
             || len > total - offset
         {
             return Err(CacheError::InvalidArgument("invalid Flash-Next private piece"));
+        }
+        // The live recurrent state lacks a chained decode pass's rows until
+        // the capture's scope applies them (`begin_capture`).
+        if view.checkpoint.is_none()
+            && matches!(component.part, Part::Convolution | Part::Recurrent)
+            && view.native.gdn_deferred()
+        {
+            return Err(CacheError::Logic(
+                "Flash-Next recurrent state with chained rows not applied; captures begin with begin_capture",
+            ));
         }
         if len == 0 {
             return Ok(Completion::succeeded());

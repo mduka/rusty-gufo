@@ -99,7 +99,9 @@ pub struct TextSchedulerPolicy {
     pub idle_interval: Duration,
     /// A restore that would stop running decoders longer than this, and
     /// longer than `restore_beside_rounds` of their decode rounds, copies
-    /// beside them instead (`RunBesideDecoders`). Shorter ones run inline: a
+    /// beside them instead (`RunBesideDecoders`) where a copy engine copies
+    /// it; an admission's wait for disk writes that read its slot in place
+    /// always does, since it touches no stream. Shorter ones run inline: a
     /// worker hands them back only after the current decode round, so a
     /// restore shorter than a round would wait longer for it than it stops
     /// the decoders. In Gufo a 224 MB DeepSeek restore beside its decode
@@ -340,6 +342,8 @@ struct Work<R: TextModelRunner> {
     /// says whether a chat template trimmed reply whitespace.
     align_frontier: Option<bool>,
     stop_at_eos: bool,
+    /// `max_tokens` as requested, before the context caps it.
+    requested_max_tokens: usize,
     token_limit: usize,
     sampling: SamplingConfig,
     request_start: Instant,
@@ -350,6 +354,9 @@ struct Work<R: TextModelRunner> {
     inter_token_total: Duration,
     inter_token_samples: usize,
     decode_due: bool,
+    /// The last decode step found the prompt snapshot still capturing, so
+    /// the request did not step and waits for the capture.
+    decode_waits_for_capture: bool,
     preview_token: Option<Token>,
     advance_pending: bool,
     preview_stops: bool,
@@ -368,6 +375,10 @@ struct Work<R: TextModelRunner> {
     /// disk that saves more than its prefill costs.
     publication_considered: bool,
     publication: Option<PublicationWait>,
+    /// The checkpoint of a publication wait that ran out (`cost_bound` or
+    /// `cap`), else 0: its write is not worth waiting for longer, so
+    /// admission does not wait for it again (Gufo #1480).
+    publication_exhausted: u64,
     /// A disk restore runs on the scheduler thread and stops every resident
     /// request while it reads. While others run, a request whose checkpoint
     /// is only on disk waits, once, until a worker has read it into the page
@@ -446,7 +457,7 @@ impl<R: TextModelRunner> Work<R> {
         // Retired before the waiter wakes, so its result never sees itself
         // still processing.
         if std::mem::take(&mut self.counted_processing) {
-            metrics::add_requests_processing(-1);
+            metrics::metrics().requests_processing.add(-1);
         }
         if let Some(session) = self.session.take() {
             lock(&self.sessions)[session] = None;
@@ -492,7 +503,7 @@ struct Queue<R: TextModelRunner> {
 impl<R: TextModelRunner> Queue<R> {
     /// Keeps the process-wide deferred gauge in step with `count`.
     fn set_count(&mut self, count: usize) {
-        metrics::add_requests_deferred(count as i64 - self.count as i64);
+        metrics::metrics().requests_deferred.add(count as i64 - self.count as i64);
         self.count = count;
     }
 }
@@ -546,7 +557,7 @@ impl<R: TextModelRunner> SchedulerShared<R> {
         if self.device_lost.swap(true, Ordering::AcqRel) {
             return;
         }
-        metrics::add_device_lost();
+        metrics::metrics().device_lost.add(1);
         logging::error("scheduler", &format!("event=device_lost remedy=restart reason={reason}"));
     }
 

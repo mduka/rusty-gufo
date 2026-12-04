@@ -66,9 +66,10 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | `gufo-cache` | `src/runtime/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
 | `gufo-mem` | `src/runtime/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), pages shared with checkpoints (the park, restores by mapping, page copies behind the barrier), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, the scratch arena of wide passes, and the traits that backend implements |
 | `gufo-core` | `src/core` | GGUF, tokenizers, sampling, grammars, the text runner interface |
-| `gufo-audio-decode`, `gufo-base64`, `gufo-gguf`, `gufo-jpeg-decode`, `gufo-json`, `gufo-png`, `gufo-resample`, `gufo-safetensors`, `gufo-tokenizer-json`, `gufo-wav-decode` (`src/formats/<component>`); `gufo-http`, `gufo-websocket` (`src/protocol/<component>`); `gufo-sha1` (`src/platform/sha1`); `gufo-cache-manifest` (`src/runtime/cache/cache_manifest`); `gufo-json-schema` (`src/runtime/constraint/json_schema`) | Gufo's layout | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
+| `gufo-audio-decode`, `gufo-base64`, `gufo-gguf`, `gufo-jpeg-decode`, `gufo-json`, `gufo-png`, `gufo-resample`, `gufo-safetensors`, `gufo-tokenizer-json`, `gufo-wav-decode` (`src/formats/<component>`); `gufo-chat-request`, `gufo-chat-response`, `gufo-embedding-request`, `gufo-http`, `gufo-http-client`, `gufo-http-server`, `gufo-image-request`, `gufo-speech-request`, `gufo-realtime-voice`, `gufo-speech-stream`, `gufo-websocket` (`src/protocol/<component>`); `gufo-generation-parse` (`src/serving/text/generation_parse`); `gufo-metrics` (`src/serving/metrics`); `gufo-sha1` (`src/platform/sha1`); `gufo-cache-manifest` (`src/runtime/cache/cache_manifest`); `gufo-json-schema` (`src/runtime/constraint/json_schema`) | Gufo's layout | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
 | `gufo-eval` | `src/tooling/eval` | `gufo eval` against an OpenAI-compatible server |
-| `gufo-model` | `src/cli/model` | `gufo model`: the catalog of pinned weights (each model crate's `models.json` and `models.lock.json`), the store, Hugging Face downloads, model sources; host-only |
+| `gufo-extension-manager` | `src/ext/extension_manager` | Gufo's `gufo model` in Rust at Gufo's path, without its C ABI and the extension commands: the catalog of pinned weights, the store, install, update, remove, verify, list and `--model <ID>`, over a host trait |
+| `gufo-model` | `src/cli/model` | `gufo model`'s host: the built-in catalog (each model crate's `models.json` and `models.lock.json`), console, store lock, SHA-256, Hugging Face downloads, model sources; host-only |
 | `gufo-formats` | `src/runtime/quant` | GGML storage formats and block geometry |
 | `gufo-hip` | `src/runtime/hip` | Streams, memory, graphs, weights, BLAS: the hand-written `unsafe` of the GPU |
 | `gufo-ffmpeg` | `src/ffmpeg` | Video decoding through FFmpeg, loaded on the first video: the `unsafe` of the FFmpeg calls |
@@ -176,6 +177,9 @@ remain a review item.
   capturing stream (handed over or lent) and immutable memory, since
   replays run in that stream's order; and as HIP keeps capturing the side
   until the capture ends, the side refuses work outside a fork until then.
+  Forks onto different sides may run at once, and `Fork::sync` orders a
+  side's later work after the parent's work so far without ending the fork
+  (Flash-Next's decode weight prefetch keeps one fork for a whole body).
 - Weights: `MappedFile` (read-only mmap) and `WeightLoader` with the
   placements `DirectCopy` (O_DIRECT reads through pinned staging),
   `CachedCopy` (device copies from the registered mapping into exactly sized
@@ -267,7 +271,11 @@ remain a review item.
   process. The copies and clears that follow the remap barrier
   (`StateBackend::fix_pages`) run on the backend's stream with every range
   they reach locked until it has finished, and only into mapped, accessible
-  pages. The GPU tests read and write regions and the park through the
+  pages. A scratch alias's unmap of one page (`StateBackend::unmap_page`)
+  counts a page the driver says has nothing mapped any more as unmapped:
+  `hipMemUnmap` and `hipMemGetAccess` both answer `hipErrorInvalidValue`
+  there on ROCm 10.1 (Gufo #1531; the unit test `vmm::tests` checks those
+  answers). The GPU tests read and write regions and the park through the
   probe kernels (`remap_probe::kernel_fill`, `kernel_sample`). Transfer
   leases bracket their stream and copy-engine work for the barrier
   (`RemapBarrier::enter` when work is submitted, `leave` once it is drained

@@ -84,6 +84,21 @@ the adapters of `kernels/rocm/launch.hip.hpp` replace):
   write (C++'s session hooks) and has no snapshot path left; the session
   payload (`Session::save_snapshot`) remains for the fixtures.
 
+## Gufo v0.39.0
+
+The kernels follow Gufo v0.39.0 for these changes:
+
+- #1342: the IQ2_XXS gate and MoE kernels fold the seven sign bits with
+  their parity (`v ^ (parity(v) << 7)`) instead of reading the
+  `hip_ksigns_iq2xs` table, which held exactly that for each of its 128
+  entries.
+- #1406: the vendored MMQ tier keeps only what the runtime calls (dense
+  Q8_0 and the paired IQ2_XXS MoE matmuls): `ds4_mmq_d2r`, `mmvq`, the
+  plain Q8_1 and FP4 quantizers, `ds4_pool_get_stream` and the
+  `ds4_hip_q8_fold_take_q81` stub are gone, as is the C ABI of the routes
+  that used them. The profiling and trace hooks the commit removed from the
+  C++ runtime were never ported.
+
 ## Update Policy
 
 When updating the imported engine:

@@ -167,18 +167,52 @@ impl Pass<'_> {
 
     /// Small-head draft logits of `mixed` row `row` into `logits` row
     /// `row` (rows of the small head's width): the prefix rows, then the
-    /// session's table rows (`DraftLogits`).
+    /// session's table rows (`DraftLogits`). With `sketch` (a greedy draft:
+    /// only its argmax and confidence are read), the prefix rows near the
+    /// argmax are exact and the rest come from the head's two-bit sketch
+    /// (Gufo #1459): the argmax is the dense head's, and the confidence gate
+    /// sums sketch terms for the tail.
     pub fn draft_logits(
         &mut self,
         draft: &DraftHead,
         table: &DraftTable,
         row: usize,
+        sketch: bool,
     ) -> Result<()> {
         let vocab = self.c().vocab_size;
         let cols = draft.prefix.cols;
         let prefix = draft.prefix.rows as usize;
         let at_row = row * (prefix + DRAFT_VOCAB_EXTRA_ROWS as usize);
         let x = at(&self.s.mixed, row * cols as usize);
+        if let Some(s) = draft.sketch.as_ref().filter(|_| sketch && draft.requantized()) {
+            let q = self.ctx.quantize(x, 1, cols)?;
+            let slot = q.slot.ok_or("the draft head's input has no Q8_1 rows")?;
+            let bytes = k::q8_1_bytes(1, cols as usize);
+            launched(
+                k::mmq_q4k_sketch_vec(
+                    self.ctx.stream,
+                    s.codes.view(),
+                    s.scales.view(),
+                    s.row_scales.view(),
+                    draft.prefix.view(),
+                    self.ctx.stage.x_q8[slot].slice(0..bytes),
+                    self.s.logits.slice_mut(at_row..at_row + prefix),
+                    self.s.draft_sketch_counters.as_mut_slice(),
+                    draft.prefix.rows,
+                    cols,
+                    DRAFT_SKETCH_MARGIN,
+                ),
+                "Q4_K draft head sketch failed",
+            )?;
+            let end = at_row + prefix + DRAFT_VOCAB_EXTRA_ROWS as usize;
+            return draft_table_logits(
+                &mut self.ctx,
+                table,
+                &q,
+                vocab,
+                self.s.logits.slice_mut(at_row + prefix..end),
+            );
+        }
         if draft.requantized() {
             self.ctx.dense(
                 &draft.prefix,

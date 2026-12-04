@@ -182,15 +182,23 @@ pub fn logprob_json(value: &DecodedLogprob) -> Value {
 pub fn chat_logprobs(tokens: &[DecodedLogprobs], count: u32) -> Value {
     let mut content = Value::array();
     for token in tokens {
-        let mut entry = logprob_json(&token.entries[0]);
-        let mut top = Value::array();
-        for alternative in token.entries.iter().take(count as usize) {
-            top.push(logprob_json(alternative));
-        }
-        entry.set("top_logprobs", top);
-        content.push(entry);
+        append_chat_logprob(&mut content, token, count);
     }
     Value::object().with("content", content)
+}
+
+/// Builds one per-token content entry and moves it into the `content` array
+/// (`AppendChatLogprob`): shared by [`chat_logprobs`] and
+/// [`ResponsesLogprobs::take`], which needs the entry alone and must not pay
+/// for a wrapper tree and its deep copy per token.
+fn append_chat_logprob(content: &mut Value, token: &DecodedLogprobs, count: u32) {
+    let mut entry = logprob_json(&token.entries[0]);
+    let mut top = Value::array();
+    for alternative in token.entries.iter().take(count as usize) {
+        top.push(logprob_json(alternative));
+    }
+    entry.set("top_logprobs", top);
+    content.push(entry);
 }
 
 /// Unicode scalars of UTF-8 `text` (`UnicodeLength`).
@@ -377,12 +385,7 @@ impl ResponsesLogprobs {
                 if token.emitted {
                     continue;
                 }
-                let entries = chat_logprobs(std::slice::from_ref(&token.values), self.count);
-                if let Some(entry) =
-                    entries.find("content").and_then(|content| content.items().first())
-                {
-                    result.push(entry.clone());
-                }
+                append_chat_logprob(&mut result, &token.values, self.count);
                 token.emitted = true;
             }
         }

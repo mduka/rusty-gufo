@@ -119,7 +119,7 @@ fn snapshots_round_trip_exactly() {
     model.sync(&mut origin, &prompt).unwrap();
     let prompt_logits = origin.logits().to_vec();
     let start = Instant::now();
-    let at_prompt = model.save_snapshot(&origin).unwrap();
+    let at_prompt = model.save_snapshot(&mut origin).unwrap();
     let save_ms = start.elapsed().as_secs_f64() * 1e3;
     assert_eq!(
         at_prompt.len() as u64,
@@ -173,7 +173,7 @@ fn snapshots_round_trip_exactly() {
     // stochastic continuation's replay.
     model.restore_snapshot(&mut origin, &at_prompt).unwrap();
     let first_half = decode(&mut model, &mut origin, 16, &config, 8);
-    let mid = model.save_snapshot(&origin).unwrap();
+    let mid = model.save_snapshot(&mut origin).unwrap();
     let second_half = decode(&mut model, &mut origin, TOKENS, &config, 8);
     model.restore_snapshot(&mut restored, &mid).unwrap();
     assert_eq!(
@@ -207,7 +207,7 @@ fn snapshots_round_trip_exactly() {
         }
     }
     assert!(rejected, "snapshot test did not exercise a deferred residual");
-    let residual = model.save_snapshot(&pending).unwrap();
+    let residual = model.save_snapshot(&mut pending).unwrap();
     let mut replay_sampler = sampler.clone();
     let residual_expected = decode_with(&mut model, &mut pending, 16, &mut sampler, 8);
     model.restore_snapshot(&mut restored, &residual).unwrap();

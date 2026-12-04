@@ -14,11 +14,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::adapter::{Adapter, RestoreSource, RestoredRows, SlotGuard};
 use crate::completion::{Completion, CompletionSignal, Stream, TransferResult};
+use crate::cost::CostEstimate;
 use crate::error::{Error, Result};
 use crate::identity::Identity;
 use crate::memory::{HostMemory, Region};
 use crate::types::{
-    Capabilities, ComponentDescriptor, ComponentId, ComponentPosition, Rows, Token,
+    Capabilities, ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Rows, Token,
     first_chunk_row, window_first_row,
 };
 
@@ -237,6 +238,40 @@ fn read_tokens(bytes: &[u8]) -> Vec<Token> {
     bytes.as_chunks::<TOKEN>().0.iter().map(|chunk| Token::from_le_bytes(*chunk)).collect()
 }
 
+/// A wide row holds its token, then filler that depends on the token and
+/// the byte offset, so a misplaced or truncated row fails to decode.
+fn filler(token: Token, offset: usize) -> u8 {
+    ((token >> (8 * (offset % TOKEN))) as usize ^ offset) as u8
+}
+
+/// Rows of `row_bytes` each: the token, then its filler.
+fn encode_rows(tokens: &[Token], row_bytes: usize) -> Vec<u8> {
+    if row_bytes == TOKEN {
+        return token_bytes(tokens);
+    }
+    let mut bytes = Vec::with_capacity(tokens.len() * row_bytes);
+    for &token in tokens {
+        bytes.extend_from_slice(&token.to_le_bytes());
+        bytes.extend((TOKEN..row_bytes).map(|k| filler(token, k)));
+    }
+    bytes
+}
+
+/// The tokens of rows of `row_bytes` each; `None` when a row's filler does
+/// not match its token.
+fn decode_rows(bytes: &[u8], row_bytes: usize) -> Option<Vec<Token>> {
+    if row_bytes == TOKEN {
+        return Some(read_tokens(bytes));
+    }
+    bytes
+        .chunks_exact(row_bytes)
+        .map(|row| {
+            let token = Token::from_le_bytes(row[..TOKEN].try_into().ok()?);
+            (TOKEN..row_bytes).all(|k| row[k] == filler(token, k)).then_some(token)
+        })
+        .collect()
+}
+
 fn recurrent_bytes(recurrent: &[u64; 4]) -> [u8; PRIVATE_BYTES] {
     let mut bytes = [0; PRIVATE_BYTES];
     for (i, value) in recurrent.iter().enumerate() {
@@ -402,7 +437,11 @@ impl Drop for FakeSlot {
 }
 
 fn check_range(first: Rows, end: Rows, bytes: usize) -> Result<()> {
-    if first > end || ((end - first) as usize).checked_mul(TOKEN) != Some(bytes) {
+    check_rows(first, end, bytes, TOKEN)
+}
+
+fn check_rows(first: Rows, end: Rows, bytes: usize, row_bytes: usize) -> Result<()> {
+    if first > end || ((end - first) as usize).checked_mul(row_bytes) != Some(bytes) {
         return Err(Error::InvalidArgument("invalid row range or buffer size"));
     }
     Ok(())
@@ -454,6 +493,16 @@ pub struct FakeAdapter {
     shared_restore: AtomicBool,
     taken_rows: AtomicU64,
     loaded_rows: AtomicU64,
+    /// Runs before the next [`Adapter::copy_rows_in`]
+    /// ([`FakeAdapter::before_copy_in`]).
+    before_copy_in: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Wide rows (`row_bytes` above a token, [`FakeAdapter::wide`]) and the
+    /// rows each component holds at most.
+    row_bytes: usize,
+    max_rows: Rows,
+    /// Prefill and restore costs the cache may plan with; none by default
+    /// ([`FakeAdapter::set_cost`]).
+    cost: Mutex<Option<CostEstimate>>,
 }
 
 /// Gives each new slot its shared-state account
@@ -479,7 +528,50 @@ impl FakeAdapter {
             shared_restore: AtomicBool::new(false),
             taken_rows: AtomicU64::new(0),
             loaded_rows: AtomicU64::new(0),
+            before_copy_in: Mutex::new(None),
+            row_bytes: TOKEN,
+            max_rows: 0,
+            cost: Mutex::new(None),
         }
+    }
+
+    /// Wide rows: target and draft rows take `row_bytes` each (the token,
+    /// then filler derived from it), so payload outweighs token metadata as
+    /// on a real model. They hold at most `max_rows` rows, and appending
+    /// guards only the rows it writes, as a device cache does, so a borrowed
+    /// or observed view survives decode until a restore or reset.
+    pub fn wide(rows_per_chunk: Rows, row_bytes: usize, max_rows: Rows) -> Result<Self> {
+        if row_bytes < TOKEN || max_rows == 0 {
+            return Err(Error::InvalidArgument("fake wide rows need a token and a capacity"));
+        }
+        let mut adapter = Self::new(rows_per_chunk);
+        for component in &mut adapter.components {
+            if component.kind == ComponentKind::AppendRows {
+                component.row_bytes = row_bytes;
+            }
+        }
+        adapter.row_bytes = row_bytes;
+        adapter.max_rows = max_rows;
+        Ok(adapter)
+    }
+
+    fn is_wide(&self) -> bool {
+        self.row_bytes > TOKEN
+    }
+
+    /// The rows each append component holds at most.
+    fn max_rows(&self) -> Rows {
+        if self.is_wide() { self.max_rows } else { Rows::MAX }
+    }
+
+    /// The bytes of one row of `id`: window rows hold one token.
+    fn row_bytes_of(&self, id: ComponentId) -> usize {
+        if self.ring_rows != 0 && id == WINDOW { TOKEN } else { self.row_bytes }
+    }
+
+    /// Sets the prefill and restore costs [`Adapter::cost`] reports.
+    pub fn set_cost(&self, cost: Option<CostEstimate>) {
+        *lock(&self.cost) = cost;
     }
 
     /// Reports [`Capabilities::shared_restore`] and takes the rows of every
@@ -487,6 +579,12 @@ impl FakeAdapter {
     /// (Gufo #1308's test `SharingAdapter`).
     pub fn set_shared_restore(&self, shared: bool) {
         self.shared_restore.store(shared, Ordering::Relaxed);
+    }
+
+    /// Runs `hook` once, before the next [`Adapter::copy_rows_in`], as the
+    /// C++ tests' adapters that act inside a restore's copies do.
+    pub fn before_copy_in(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.before_copy_in.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
     /// [`Adapter::copy_rows_in`] without counting the load.
@@ -502,7 +600,7 @@ impl FakeAdapter {
         let checked = (|| -> Result<()> {
             let data = slot.data();
             require_load(&data)?;
-            check_range(first, end, source.len())?;
+            check_rows(first, end, source.len(), self.row_bytes_of(id))?;
             if self.ring_rows != 0 && id == WINDOW {
                 // Only rows a continuation reads, from the first retained
                 // chunk.
@@ -523,8 +621,10 @@ impl FakeAdapter {
         }
         let source = source.clone();
         let ring_rows = self.ring_rows;
+        let row_bytes = self.row_bytes_of(id);
         self.submit(&slot.data, stream, true, move |data| {
-            let tokens = read_tokens(&source.to_vec()?);
+            let tokens = decode_rows(&source.to_vec()?, row_bytes)
+                .ok_or(Error::Runtime("fake wide row does not decode".into()))?;
             if ring_rows != 0 && id == WINDOW {
                 for (row, token) in (first..end).zip(tokens) {
                     let at = (row % ring_rows) as usize;
@@ -691,7 +791,8 @@ impl FakeAdapter {
         destination: &Region,
         stream: &mut dyn Stream,
     ) -> Result<Completion> {
-        check_range(first, end, destination.len())?;
+        let row_bytes = self.row_bytes_of(id);
+        check_rows(first, end, destination.len(), row_bytes)?;
         let destination = destination.clone();
         {
             let data = lock(slot);
@@ -711,7 +812,7 @@ impl FakeAdapter {
             } else {
                 data.rows(id)?[first as usize..end as usize].to_vec()
             };
-            destination.copy_from(&token_bytes(&tokens))
+            destination.copy_from(&encode_rows(&tokens, row_bytes))
         })
     }
 
@@ -737,7 +838,7 @@ impl FakeAdapter {
 
     /// Execution: target and draft advance independently.
     pub fn append(&self, slot: &mut FakeSlot, target: &[Token], draft: &[Token]) -> Result<()> {
-        let (new_target, new_draft, target_hash, draft_hash, first) = {
+        let (new_target, new_draft, target_hash, draft_hash, first, old_target, old_draft) = {
             let data = slot.data();
             if !data.valid || data.failed || data.restoring || data.busy() {
                 return Err(Error::Logic(
@@ -750,10 +851,27 @@ impl FakeAdapter {
             new_draft.extend_from_slice(draft);
             let target_hash = advance_hash(data.recurrent[2], &new_target, data.target.len());
             let draft_hash = advance_hash(data.recurrent[3], &new_draft, data.draft.len());
-            (new_target, new_draft, target_hash, draft_hash, data.window_rows)
+            (
+                new_target,
+                new_draft,
+                target_hash,
+                draft_hash,
+                data.window_rows,
+                data.target.len() as Rows,
+                data.draft.len() as Rows,
+            )
         };
-        slot.guard.before_overwrite(slot, TARGET, 0, new_target.len() as Rows)?;
-        slot.guard.before_overwrite(slot, DRAFT, 0, new_draft.len() as Rows)?;
+        if self.is_wide() {
+            // Fixed rows: only the appended ones are written.
+            if new_target.len().max(new_draft.len()) as Rows > self.max_rows() {
+                return Err(Error::Logic("append exceeds the fake row capacity"));
+            }
+            slot.guard.before_overwrite(slot, TARGET, old_target, new_target.len() as Rows)?;
+            slot.guard.before_overwrite(slot, DRAFT, old_draft, new_draft.len() as Rows)?;
+        } else {
+            slot.guard.before_overwrite(slot, TARGET, 0, new_target.len() as Rows)?;
+            slot.guard.before_overwrite(slot, DRAFT, 0, new_draft.len() as Rows)?;
+        }
         let end = new_target.len() as Rows;
         if self.ring_rows != 0 {
             // Each new row evicts the one a ring length earlier.
@@ -833,6 +951,10 @@ impl Adapter for FakeAdapter {
         slot.execution_complete()
     }
 
+    fn cost(&self) -> Option<CostEstimate> {
+        *lock(&self.cost)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             continuation: true,
@@ -846,6 +968,18 @@ impl Adapter for FakeAdapter {
     }
 
     fn compatibility_identity(&self) -> Identity {
+        if self.row_bytes != TOKEN {
+            return vec![
+                b'f',
+                b'a',
+                b'k',
+                b'e',
+                2,
+                b'r',
+                self.row_bytes as u8,
+                (self.row_bytes >> 8) as u8,
+            ];
+        }
         match self.window() {
             None => b"fake\x02".to_vec(),
             Some(window) => vec![
@@ -993,6 +1127,9 @@ impl Adapter for FakeAdapter {
         }
         check_range(0, target_end, target_end as usize * TOKEN)?;
         check_range(0, draft_end, draft_end as usize * TOKEN)?;
+        if target_end.max(draft_end) > self.max_rows() {
+            return Err(Error::InvalidArgument("restore exceeds the fake row capacity"));
+        }
         if self.fail_allocation.swap(false, Ordering::Relaxed) {
             return Err(Error::Alloc);
         }
@@ -1102,7 +1239,7 @@ impl Adapter for FakeAdapter {
             assert!(first < end && end as usize <= rows.len(), "invalid borrowed fake range");
             rows[first as usize..end as usize].to_vec()
         };
-        Some(Region::new(HostMemory::from_vec(token_bytes(&tokens))))
+        Some(Region::new(HostMemory::from_vec(encode_rows(&tokens, self.row_bytes_of(id)))))
     }
 
     /// With [`FakeAdapter::set_shared_restore`], "maps" every source: its
@@ -1156,6 +1293,10 @@ impl Adapter for FakeAdapter {
         source: &Region,
         stream: &mut dyn Stream,
     ) -> Result<Completion> {
+        let hook = self.before_copy_in.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.loaded_rows.fetch_add(end - first, Ordering::Relaxed);
         self.load_rows(slot, id, first, end, source, stream)
     }

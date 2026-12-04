@@ -13,8 +13,8 @@ pub(super) fn llama_completion(
             &body,
             backend,
             "n_predict",
-            &["stop"],
             backend.reasoning_defaults().enabled,
+            CompatibilityAllowances { stop_field: "stop", ..CompatibilityAllowances::default() },
         ));
         let prompt = match body.find("prompt") {
             Some(Value::String(prompt)) if !prompt.is_empty() => prompt,
@@ -279,11 +279,12 @@ pub(super) fn llama_metrics(
     _: &HttpRequest,
     backend: &Arc<dyn TextGenerationBackend>,
 ) -> Result<HttpResponse> {
-    let mut text = prometheus_text(kv_cache_usage_ratio(backend.as_ref()));
-    if let Some(shared) = backend.shared_state() {
-        text.push_str(&shared_state_metrics(&shared));
-    }
-    Ok(HttpResponse::new(200, "OK", text).with_header("Content-Type", "text/plain; version=0.0.4"))
+    let text = render_text_metrics(
+        kv_cache_usage_ratio(backend.as_ref()),
+        backend.shared_state(),
+        backend.prompt_admission_budget(),
+    );
+    Ok(prometheus_text(text))
 }
 
 pub(super) fn model_entry(id: &str, owned_by: &str) -> Value {

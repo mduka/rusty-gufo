@@ -177,7 +177,7 @@ impl<R: TextModelRunner> Worker<R> {
             // drops. Admit holds fewer than capacity requests here, so a
             // session is free.
             work.counted_processing = true;
-            metrics::add_requests_processing(1);
+            metrics::metrics().requests_processing.add(1);
             let count = queue.count - 1;
             queue.set_count(count);
             let mut sessions = lock(&self.shared.sessions);
@@ -387,10 +387,31 @@ impl<R: TextModelRunner> Worker<R> {
         result.cache_disk_enqueue_ms = commit.disk_enqueue_ms;
         result.component_cache = commit.component_cache;
         self.finalize_result(work, finish_reason)?;
+        let finished_at = Instant::now();
         self.log_decode_progress(work, true);
         // Recorded here rather than by the HTTP adapter, so a client that
         // leaves before reading the result still counts.
         metrics::record_request_metrics(&work.result);
+        let m = metrics::metrics();
+        let result = &work.result;
+        m.e2e_request_seconds.observe((finished_at - work.request_start).as_secs_f64());
+        m.request_prefill_seconds.observe(result.prefill_ms / 1e3);
+        m.request_decode_seconds.observe(result.decode_ms / 1e3);
+        m.request_prompt_tokens.observe(result.prompt_tokens as f64);
+        m.request_generation_tokens.observe(result.completion_tokens as f64);
+        // The text API supports exactly one completion per request.
+        m.request_params_n.observe(1.0);
+        if work.requested_max_tokens > 0 {
+            m.request_params_max_tokens.observe(work.requested_max_tokens as f64);
+        }
+        if finish_reason == FinishReason::Length {
+            m.requests_finished_length.add(1);
+        } else {
+            m.requests_finished_stop.add(1);
+        }
+        if work.inter_token_samples > 0 {
+            m.time_per_output_token_seconds.observe(result.mean_inter_token_ms / 1e3);
+        }
         work.publish_terminal(None, false);
         Ok(())
     }
@@ -511,7 +532,8 @@ impl<R: TextModelRunner> Worker<R> {
     }
 
     /// One decode work unit: a batch from the front of `decoding`, in turn
-    /// (`RunDecodeUnit`). Returns how many requests it stepped.
+    /// (`RunDecodeUnit`). Returns how many requests left the front of this
+    /// round, including requests that now have to wait for a capture.
     pub(super) fn run_decode_unit(
         &mut self,
         decode: DecodeWork,
@@ -528,22 +550,33 @@ impl<R: TextModelRunner> Worker<R> {
         for _ in 0..batch_size {
             if let Some(mut work) = pop_decoder(decoding, decode.due_only) {
                 work.decode_due = false;
+                work.decode_waits_for_capture = false;
                 batch.push(work);
             }
         }
         let started = Instant::now();
         self.step_decode_batch(&mut batch);
-        self.last_decode_unit = (started.elapsed(), batch_size);
+        let elapsed = started.elapsed();
         self.yield_gpu(started);
+        let mut attempted = batch_size;
         for work in batch {
+            if work.decode_waits_for_capture {
+                attempted -= 1;
+            }
             if work.is_terminal() {
                 continue;
             }
-            if work.snapshot_pending() {
+            // Even if the capture became ready after the skipped step, put
+            // the request through `resume_captured`, which restores its due
+            // flag.
+            if work.decode_waits_for_capture || work.snapshot_pending() {
                 capturing.push_back(work);
             } else {
                 decoding.push_back(work);
             }
+        }
+        if attempted != 0 {
+            self.last_decode_unit = (elapsed, attempted);
         }
         batch_size
     }
@@ -567,8 +600,8 @@ impl<R: TextModelRunner> Worker<R> {
         if !decoding.is_empty() {
             self.advance_progress();
             self.yield_rounds += 1;
-            // Stepped requests move to the back, so the front `remaining`
-            // have not stepped in this round yet.
+            // Stepped requests move to the back. Blocked captures leave this
+            // round and rejoin as due when the next round resumes captures.
             let mut remaining = decoding.len();
             while remaining != 0 && !decoding.is_empty() {
                 remaining = remaining.min(decoding.len());
@@ -599,13 +632,19 @@ impl<R: TextModelRunner> Worker<R> {
     /// Runs `copies` on its own thread, inside a [`BesideDecodeScope`],
     /// while this thread steps decoders, until it returns; returns what it
     /// returned (`RunBesideDecoders`). Only an admission's restore copies
-    /// come here: they touch no executor stream
-    /// ([`gufo_cache::streaming::RestoreCopyRunner`]).
+    /// and its wait for disk writes come here: they touch no executor stream
+    /// ([`gufo_cache::streaming::RestoreCopyRunner`],
+    /// [`ComponentTextCache::acquire_claiming`](crate::component_text_cache::ComponentTextCache::acquire_claiming)).
+    /// The scope is also held around a wait for disk writes, which copies
+    /// nothing: on that thread, which leases no stream, it only makes
+    /// `copying_beside_decode` true. `between_rounds` runs after each round
+    /// on this thread.
     pub(super) fn run_beside_decoders(
         &mut self,
         copies: &mut (dyn FnMut() -> gufo_cache::Result<()> + Send),
         decoding: &mut VecDeque<Box<Work<R>>>,
         capturing: &mut VecDeque<Box<Work<R>>>,
+        between_rounds: &mut dyn FnMut(),
     ) -> gufo_cache::Result<()> {
         let done = (Mutex::new(false), Condvar::new());
         // No layer group ran before these rounds: the GPU share's pause in
@@ -624,6 +663,7 @@ impl<R: TextModelRunner> Worker<R> {
             while !*lock(&done.0) {
                 let rounds = self.yield_rounds;
                 self.run_yield_round(decoding, capturing);
+                between_rounds();
                 if self.yield_rounds != rounds {
                     continue;
                 }

@@ -16,7 +16,7 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Components, adapter trait, slot guard | `gufo-cache`: `types.rs`, `adapter.rs` (`Adapter`, `MutationGuard`) |
 | Leased slots, borrowed rows, idle spill | `gufo-cache`: `slot.rs` (`LeasedSlot`, `SlotLease`, `BorrowedRows`) |
 | Checkpoints, chunks, execution lineage | `gufo-cache`: `checkpoint.rs` (`Checkpoint`, `ExecutionHistory`) |
-| Prefix index over live, RAM and disk boundaries | `gufo-cache`: `prefix_index.rs` |
+| Prefix index over live, RAM and disk boundaries | `gufo-cache`: `prefix_index.rs`, over the ledger-charged token trie of `token_trie.rs` |
 | Capture planning, RAM retention | `gufo-cache`: `retention.rs` (`plan_captures`, `grid_limit`, `RetentionPolicy`) |
 | Resource ledger, committed backing | `gufo-cache`: `ledger.rs`, `backing.rs`, `resources.rs` |
 | Disk format, store, catalog | `gufo-cache`: `disk/` (manifests v2/v3, `DiskStore`, `DiskCatalog`); the manifest codec and CRC-64 are `gufo-cache-manifest`'s |
@@ -298,11 +298,143 @@ newest covered turns of a reused conversation, and queues one RAM-only
 victim at a time for disk from its retained payload (demotion, never
 waiting). A restored retry keeps priority 3 for one RAM turnover.
 
+A disk-only capture's metadata and staging, and the disk fallback of a RAM
+capture refused after eviction, reclaim with the lease's `disk_retain`: a
+`RetentionRequest` with `supersedes_prefixes` (Gufo #1479). Under byte
+pressure, before the usual order, it takes the shallowest record the
+capture's tokens extend that `PrefixIndex::has_durable_copy` finds a disk
+copy of: same compatibility, tokens, input identity and purpose, with a live,
+unquarantined durable description; ties go to the oldest use. Sources, forks,
+branch points and branch records stay. `Shared::reclaim_for` first discards
+unused generated writes and then returns `Reclaim::PendingFull` without
+evicting while every pending-write slot (`2 * PERSISTENCE_DEPTH`, 16) is
+taken: the write would be skipped anyway, so the capture is refused with
+`site=pending_full`. This check is defensive. The persistence queue holds at
+most 9 of the 16 slots, so all are taken only while about 7 or more captures
+race between taking a slot and completing, and no test reaches it. A write
+the queue or an allocation refuses later still evicts first. Staging waits
+for queued writes (`await_staging`) only with the RAM cache off.
+
+The demotion hook receives the prefix index. A victim whose tokens already
+have a disk checkpoint of the same input identity and purpose is not demoted,
+for example the RAM copy a disk restore captures again: writing it again
+would pin its backing until the write ends, so the eviction would free
+nothing for the capture that caused it. A disk copy of another purpose does
+not count: disk eviction takes superseded generated copies first and keeps
+learned ones as forks.
+
+## In-place write waits
+
+A disk-only write reads its rows from the session, so it fails if the slot
+is taken for another prompt first (Gufo #1480): an agent's next turn that
+re-renders the reply and so diverges from the live frontier, or another
+conversation that needs the only free slot. Before such a cold acquire
+changes the slot, `Shared::awaited_writes` picks the pending writes that read
+it in place and are worth it (`Shared::worthy_writes`, one candidate per
+checkpoint). A write's saving is the prefill it saves minus restoring the
+whole write from disk: for a write that is a prefix of the new prompt, the
+prefill counts from the deepest restorable boundary; for any other write,
+past what is published or shared with the new prompt. Savings use the
+adapter's `CostEstimate`; without one, or when no saving is above zero, the
+acquire does not wait. A write whose `publication_wait` ran out (`cap` or
+`cost_bound`, `AcquireOptions::waited_checkpoint`) is not waited for again;
+that wait parks gains above 4096 tokens, this one covers smaller gains and
+slot conflicts.
+
+Each write's own limit is its saving, capped at `WRITE_WAIT_CAP` (5 s) for a
+prefix of the prompt and at `OTHER_WRITE_WAIT_CAP` (1.5 s, or a test's
+`WriteWaitTesting`) for another conversation's write (Gufo #1482). The wait's
+limit is the longest of these, so a prefix write keeps its 5 s cap beside
+another conversation's write. When the deepest saving is another
+conversation's, `Shared::keep_now_or_next` keeps only the other
+conversations' writes the writer runs now or takes next: the request does
+not use them, and a backlog behind them would cost it seconds. In Gufo, as of
+November 2026, Flash-Next replays of branch switches published a 2.1 GB
+side-branch write about 0.9 s into such a wait, which kept that branch's
+34 s of prefill; the write behind it took 2 s more and saved 0.375 s. The
+writer runs writes one at a time, the oldest of those ready first, so the
+cache asks the queue how many it runs before one
+(`PersistenceQueue::writes_ahead`, Gufo #1549): unknown while the write is
+not queued, or while it waits for slot preservation, directly or through an
+earlier write it depends on.
+
+Each time an awaited write settles, the wait checks the rest again against
+what is published now, with the same now-or-next rule. Each remaining write
+is awaited at most its saving longer, and never past its own cap measured
+from the wait's start, so once the prefix writes have settled, the wait goes
+on for other conversations' writes at most until 1.5 s after it started, and
+a backlog behind them is dropped. The wait stops once no remaining write
+saves more than its restore, and never runs past its limit. A reply frontier
+still being written when the wait ends fails like any write whose rows the
+slot retires; the client re-renders the reply, so no later prompt extends
+it. Once the acquire has taken the slot, `Shared::discard_retired_writes`
+discards the queued writes that read its retired rows in place
+(`persistence_incomplete reason=retired`, logged on the discarding thread):
+they would fail anyway, but only after their admission had evicted disk
+checkpoints. A write already writing fails as before. A state reclaim that
+takes a session's frontier discards that session's queued in-place writes the
+same way.
+
+`Shared::await_writes` marks only the slot busy (`write_waiting`), so another
+session can take a different slot meanwhile. It sleeps on `write_settled`, a
+condition variable that each finished persistence job notifies, until a
+write settles (when it rechecks and may move its deadline earlier), the
+deadline passes, or `wake_write_waits` bumps `write_wakes`, and checks the
+request's cancellation before each sleep, outside the state lock. Each sleep
+runs to the current deadline, so a deadline the recheck moves takes effect at
+once. Gufo polls every 10 ms; the scheduler instead wakes
+the wait after a decode round beside it once the request is cancelled
+([implemented differently](PARITY.md#implemented-differently)). The writer
+does not yield to the waiting slot (`State::writer_idle`), but it still
+yields to other busy sessions for up to `PERSISTENCE_YIELD_LIMIT` (500 ms) from
+when it takes the job, so a write that starts during the wait, and each
+write queued ahead of it, can still hold it that long; under concurrent
+decode a wait with a shorter limit may then time out, an inline one
+included, during which those sessions cannot step. Idle preservation of other
+slots pauses until the wait ends. While decoders or captures run, the wait
+runs beside them on the scheduler's worker thread (`run_beside_decoders`),
+with or without a copy engine, since it touches no stream; it runs inline,
+stopping them, only when its limit is shorter than 10 ms or one decode
+round, whichever is longer, and with nothing running. Other admissions wait
+for it either way, because the pool admits one request at a time.
+
+Once the wait ends, the acquire selects again and restores what the writes
+published. It waits only once per acquire: if it then picks another slot with
+in-place writes, those are discarded or fail. A cancelled wait leaves the
+frontier as it was. A wait that runs out with none of its writes published
+lets them fail (`disk_write_awaited outcome=timeout`). After a timeout the
+next 1, 3, 7, then 15 acquires of that slot that would wait skip it
+(`outcome=backoff`, `WRITE_WAIT_BACKOFF_STEPS`), until a wait finds one of its
+writes published, so a
+write that never finishes in time costs at most 5 s per 16 turns. The count
+is per slot, not per conversation, because it bounds how long admission
+stalls on that slot: a timeout for one conversation's write also skips the
+next wait for another's on the same slot, and a published wait for either
+resets it. A lineage would not key it reliably, since a turn whose write
+never published and that prefills cold starts a new lineage.
+
 ## Disk tier
 
-Publication writes payloads into `v2/tmp` and syncs them in batches of 128 on
-up to 32 helper threads while the next batch is written; each file is renamed
-into place only after its own sync (Gufo #1205). Recovery stats each distinct
+Publication writes payloads into `v2/tmp` and syncs them in batches of 128
+while the next batch is written; each file is renamed into place only after
+its batch's sync (Gufo #1205). On ext2/3/4, XFS, Btrfs, F2FS and tmpfs a
+batch syncs with one `syncfs` of the filesystem on a helper thread
+(`Io::sync_filesystem`, Gufo #1549); elsewhere, and in the rest of a
+publication after a failed `syncfs` (which may have consumed another file's
+writeback error), each payload is fsynced on up to 32 helper threads. A
+failed `syncfs` settles its batch with those fsyncs and fails the
+publication only if one of them fails; any error but `EIO` or `ENOSPC`
+disables `syncfs` for the store. A streamed payload larger than half the
+staging span, with halves of 64 KiB or more, moves through two lanes: a
+helper thread checksums and writes one while the source fills the other,
+and the staging access is held across both. The queue's writer stages two
+pieces for that. A streamed publication also takes the published checksum
+of an inherited chunk left at 0, with or without new sources. A
+publication that fails before its manifest rename is attempted removes the
+payloads and temporary manifest it created, so a later write of the same
+shared chunk, as the persistence queue hands to a dependent, does not find
+the file taken; once the manifest may be durable, every byte stays an
+orphan as before. Recovery stats each distinct
 dependency file once and rejects owners with a missing, foreign-type or
 wrong-size dependency before the geometry, alias and duplicate-ID checks,
 which only complete owners take part in; an allocation failure aborts
@@ -312,7 +444,86 @@ of recovered manifests once inside the budget (`owned_manifest_bytes`,
 generated history first, then conversations not reused within one disk
 budget of admitted bytes, by descendant recency and the admission of a
 prefix no other branch shares (Gufo #1284); use history persists in
-40-byte checksummed records under `v2/uses` (Gufo #1183).
+40-byte checksummed records under `v2/uses` (Gufo #1183). The catalog counts
+the RAM its checkpoints' metadata holds (`DiskCatalog::metadata_bytes`: the
+store's manifests, pins and descriptions, its records and dependency maps,
+and its token tries) against the disk metadata allowance (Gufo #1471).
+Tracking a publication over it first retires up to `METADATA_EVICTIONS` (16)
+other entries in eviction order until the publication fits with an eighth of
+the allowance to spare, ranking once per pass; a busy store or a failed
+retirement ends the pass, never the tracking. The cache calls `fit_metadata`
+after recovery, before indexing the recovered entries.
+
+Orphan reclamation collects the live manifest, chunk and private file ids in
+one pass over the manifests (`StoreShared::live_ids`), then sweeps each
+directory with a lookup per file: manifests first, durably, then chunks,
+private files, use history (keyed by the manifest's file id) and
+temporaries, which no manifest references. Retirement marks which of the
+retired manifest's payload ids a remaining manifest still references in one
+pass over the index, since a descendant inherits its ancestor's chunks, and
+unlinks the rest in id order. Asking every manifest per file was
+O(files x references): in Gufo a 700k-file cache over 1.8k manifests held
+the store lock for over 15 minutes (Gufo #1472). Both use an
+open-addressing `IdSet` hashed with `disk_file_hash`, one probe per
+reference and one slot per distinct id, where a vector of every reference
+held a copy per manifest that inherits it (Gufo #1551). Ordered maps of
+payloads key ids by `DiskFileIdKey`, their two big-endian words, which order
+as the bytes do, and the catalog's reverse index is a hash map. A failed reclamation is
+reported by every `wait_for_reclamation` until the next `reclaim_orphans`,
+which clears it, or reports it instead of scheduling another run when no
+wait has (Gufo #1549). `DiskCatalog::flush_uses` waits for the reclamation
+first and returns how many dirty records it could not write
+(`event=disk_use_history_flush_skipped` at teardown), and eviction and
+quarantine retirement wait once for it when the store is busy before giving
+up. The cache logs a failed reclamation once (`disk_reclamation_failed`).
+Admission for a write (`evict_one` with the incoming manifest) skips a
+record published within the last catalog tick, never read, not superseded,
+of the same compatibility and a prefix of the incoming tokens: a checkpoint
+is not evicted for the write that extends it.
+
+A capture may inherit chunk files from a shallower capture of its branch
+whose write the queue has taken but not finished (Gufo #1549). The writer's
+sources hand out `PersistenceDependency` states: pending until the queue
+publishes that write, written after, lost once the source is dropped
+unwritten. A job with dependencies runs only once each is written and fails
+unwritten once one is lost; `try_submit` refuses a lost dependency or one no
+queued job holds, and the job's rows retired since capture. When a job is
+coalesced, displaced, discarded or fails, each shared source a later job
+requires moves to the earliest such job (or to the incoming one), with its
+pins and metadata, so the inheriting write writes those rows itself; the
+choice of jobs to coalesce credits only what they free. The cache keeps the
+chunks such a capture inherits on disk with `ChunkCoverage`: pins on the
+published writers, or the queued ancestor's coverage, which the ancestor's
+publication replaces with a pin on itself; superseded writes whose sources
+moved stay in `State::handed_over` until the write that took them pins
+itself there. `discard_unused_frontier_writes` keeps a generated write a
+capture inherits from, or one holding moved-in sources (`keep_heirs`), and
+a capture whose dependency is lost is skipped (`reason=ancestor_failed`).
+The writer runs the oldest job whose sources are preserved and dependencies
+written. Gufo's writer polls preservation every 1 ms, backing off to 16 ms,
+while every ready job waits for it; here it sleeps until a slot announces a
+preservation transition or the queue changes
+([implemented differently](PARITY.md#implemented-differently)).
+
+Disk checkpoint tokens live only in tries (Gufo #1476). The serving store
+opens with `DiskTokenStorage::Separate`: its entries', descriptions' and
+snapshots' manifests hold no tokens (`token_count()` reports them), a
+publication's tokens are held beside its manifest under their own charge
+until `DiskStore::release_tokens`, and recovery hands each decoded manifest's
+tokens to a `DiskCatalogTokens` sink, which places them in the catalog's
+tries before the catalog exists (`DiskCatalog::with_recovered_tokens` takes
+them over by store epoch, refusing another checkpoint's, count's or digest's).
+The catalog keeps one `TokenTrie` per compatibility digest (`token_trie.rs`,
+shared with the prefix index); a record keeps the node its tokens end at, and
+ranking numbers the tries depth first, so prefix, branch and next-token tests
+compare intervals instead of token lists. `DiskCatalog::is_prefix_of` checks
+a durable ancestor against a capture, `visit_tokens` rebuilds one path into a
+charged buffer for indexing after recovery, and the index's `visit_generated`
+rebuilds durable-only frontiers from its own tree into one buffer charged for
+the deepest, skipping them when the ledger refuses it. The completion of a
+publication releases the store's copy on every exit, after tracking and
+indexing it; a resident checkpoint attaches its durable copy before that
+release, since `attach_durable` compares the store's tokens.
 
 ## Verifying changes
 
@@ -322,7 +533,7 @@ model:
 ```sh
 cargo test --profile gpu-test -p gufo-cache
 cargo test --profile gpu-test -p gufo-serve --test component_text_cache \
-  --test pool --test scheduler
+  --test component_text_cache_logs --test pool --test scheduler
 cargo test --profile gpu-test -p gufo-hip --features gpu,cache-testing --test cache_backing
 ```
 
@@ -334,7 +545,10 @@ cargo test --profile gpu-test -p gufo-hip --features gpu,cache-testing --test ca
   live, RAM, disk and mixed restores, captures, persistence, retention under
   byte and record pressure, window rows, in-pass checkpoints, prefill
   lookahead and prompt end, indivisible inputs, the RAM cache off and the
-  re-tokenized live frontier (#1158).
+  re-tokenized live frontier (#1158). Its cases that read the log lines of
+  the cache's worker threads (the persistence queue's refusals and the
+  in-place write waits of #1480) are in `component_text_cache_logs`, one at a
+  time, since they capture the process-wide log sink.
 - `pool` and `scheduler` drive the runner pool and the scheduler with fake
   runners on the fake adapter: prompt and stable boundaries, batching,
   cancellation, shared prefixes and their waits, layer-split passes.

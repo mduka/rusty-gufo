@@ -19,7 +19,11 @@ pub(crate) struct AttentionControl<'a> {
 
 impl Pass<'_> {
     /// Gated attention with the sparse indexer over `mixed` into
-    /// `block_out` (`Attention`).
+    /// `block_out` (`Attention`). With the output projection and dense
+    /// attention, the decode weight prefetch reads it and `ffn_down`, the
+    /// layer's FFN mixer down projection, once the input projections are
+    /// queued; sparse attention leaves DRAM to its KV and indexer reads
+    /// (Gufo #1453).
     #[allow(clippy::too_many_arguments)]
     pub fn attention(
         &mut self,
@@ -30,6 +34,7 @@ impl Pass<'_> {
         last_only: bool,
         projections_ready: bool,
         project_output: bool,
+        ffn_down: Option<&Matrix>,
     ) -> Result<()> {
         let c = self.c().clone();
         let (r, w) = (self.row, self.w);
@@ -160,6 +165,13 @@ impl Pass<'_> {
             k::unpack_q_gate(stream, qg, 2 * c.attention_q_dim(), q, gate, n, heads, d)
                 .map_err(launch_error("attention unpack"))?;
         }
+        if project_output && !control.sparse {
+            self.prefetch(
+                n,
+                ffn_down.map(|down| (down, PREFETCH_MIXER_BYTES)),
+                Some((&a.out, PREFETCH_OUTPUT_BYTES)),
+            )?;
+        }
         if !prepared {
             let norm = |e| launch_error("head norm")(e);
             k::rms_norm_rows_in_place(
@@ -241,29 +253,85 @@ impl Pass<'_> {
             )
             .map_err(store)?;
         }
+        // A sparse decode pass runs its whole indexer in one launch (Gufo
+        // #1459, `IndexerDecodeFusedKernel`), with the separate launches'
+        // bytes; other passes take those launches.
+        let small =
+            |m: &Matrix| matches!(m.format(), GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16);
+        let (ik_w, iq_w) = (&a.indexer_k, &a.indexer_q);
+        let indexed = control.sparse
+            && !projections_ready
+            && !self.ctx.matrix_rows(n)
+            && small(ik_w)
+            && small(iq_w)
+            && ik_w.format() == iq_w.format()
+            && ik_w.rows == c.indexer_head_dim
+            && iq_w.rows == c.indexer_heads * c.indexer_head_dim
+            && ik_w.cols == iq_w.cols
+            && {
+                let ([], [ik, iq]) =
+                    self.s.phase.views([], [self.s.ik.at(r * w.ik), self.s.iq.at(r * w.iq)]);
+                k::indexer_decode_fused(
+                    stream,
+                    ik_w.view(),
+                    iq_w.view(),
+                    at(&self.s.mixed, r * w.hidden),
+                    ik_w.cols,
+                    ik,
+                    iq,
+                    cache.index_k.as_mut_slice(),
+                    a.indexer_q_norm.view(),
+                    a.indexer_k_norm.view(),
+                    cache.block_k.as_mut_slice(),
+                    control.first_block,
+                    pos,
+                    n,
+                    c.indexer_heads,
+                    c.indexer_head_dim,
+                    ratio,
+                    rotary,
+                    theta,
+                    eps,
+                    control.index_capacity,
+                    control.pool_grid,
+                    control.rope,
+                    self.ctx.yarn.enabled,
+                    self.ctx.yarn.low,
+                    self.ctx.yarn.high,
+                    self.ctx.yarn.inv_factor,
+                    self.ctx.yarn.mscale,
+                    self.s.indexer_fused_state.as_mut_slice(),
+                    k::INDEXER_FUSED_STATE_WORDS,
+                    max_context,
+                )
+                .map_err(launch_error("fused indexer"))?
+                    == gufo_hip::Launch::Launched
+            };
         // Raw indexer keys live until pooling, in a ring holding the backlog
         // before the budget is reached and one batch. Batched projections
         // keep each row's decode arithmetic for these keys as well.
-        let (x, ik) =
-            (at(&self.s.mixed, r * w.hidden), self.s.phase.slice_mut(self.s.ik.at(r * w.ik)));
-        if projections_ready {
-            self.ctx.dense_batch(&a.indexer_k, x, ik, n)?;
-        } else {
-            self.ctx.dense(&a.indexer_k, x, ik, n)?;
+        if !indexed {
+            let (x, ik) =
+                (at(&self.s.mixed, r * w.hidden), self.s.phase.slice_mut(self.s.ik.at(r * w.ik)));
+            if projections_ready {
+                self.ctx.dense_batch(&a.indexer_k, x, ik, n)?;
+            } else {
+                self.ctx.dense(&a.indexer_k, x, ik, n)?;
+            }
+            k::store_rows(
+                stream,
+                self.s.phase.slice(self.s.ik.at(r * w.ik)),
+                cache.index_k.as_mut_slice(),
+                n,
+                c.indexer_head_dim,
+                pos,
+                control.index_capacity,
+                max_context,
+            )
+            .map_err(launch_error("indexer key store"))?;
         }
-        k::store_rows(
-            stream,
-            self.s.phase.slice(self.s.ik.at(r * w.ik)),
-            cache.index_k.as_mut_slice(),
-            n,
-            c.indexer_head_dim,
-            pos,
-            control.index_capacity,
-            max_context,
-        )
-        .map_err(launch_error("indexer key store"))?;
         let mask_words = self.mask_words;
-        if control.sparse {
+        if control.sparse && !indexed {
             self.ctx.dense(
                 &a.indexer_q,
                 at(&self.s.mixed, r * w.hidden),
@@ -323,6 +391,9 @@ impl Pass<'_> {
                 max_context,
             )
             .map_err(launch_error("indexer pooling"))?;
+        }
+        if control.sparse {
+            let (iheads, idim) = (c.indexer_heads, c.indexer_head_dim);
             // Score rows align to full cache lines; the selector only
             // considers complete causal blocks. Wide prefill is never
             // captured, so its rows cover the populated context; graphs keep

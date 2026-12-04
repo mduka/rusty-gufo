@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
@@ -106,8 +107,8 @@ void NarrowToHalf(const float* x, __half* out, std::size_t count,
     void* xn_q8, float* lo, void* lo_q8, std::uint32_t lo_q8_cols,
     const float* inject_w, float* mixed, void* mixed_q8, std::uint32_t hidden,
     std::uint32_t streams, std::uint32_t rank, float eps, float scale,
-    std::uint32_t* state, std::size_t state_words, std::uint32_t n_tokens,
-    hipStream_t stream);
+    const void* next, std::size_t next_bytes, std::uint32_t* state,
+    std::size_t state_words, std::uint32_t n_tokens, hipStream_t stream);
 
 /// HcCombineF16 without deferral.
 void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
@@ -195,6 +196,28 @@ void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
     float* state, const float* first, const float* const* rest,
     std::uint32_t rest_count, std::uint32_t keep, std::uint32_t k_heads,
     std::uint32_t v_heads, hipStream_t stream);
+
+/// RestoreGdnLayers over `layers` linear layers given as lists: layer i's
+/// state from its rollback rows state_r[i] (state_0 the full state) for
+/// r < keep, its convolution history copied from conv_src[i]. False, with
+/// nothing queued, when a row it reads is missing, there are too many
+/// layers, an address is not 16-byte aligned or conv_elems is not a
+/// multiple of four; the caller then restores the layers one by one.
+[[nodiscard]] bool RestoreGdnLayersRows(
+    float* const* state, float* const* conv_state, const float* const* conv_src,
+    const float* const* state_0, const float* const* state_1,
+    const float* const* state_2, const float* const* state_3,
+    const float* const* state_4, const float* const* state_5,
+    const float* const* state_6, std::uint32_t layers, std::uint32_t keep,
+    std::uint32_t k_heads, std::uint32_t v_heads, std::uint32_t conv_elems,
+    hipStream_t stream);
+
+/// PrefetchRangesKernelLaunch over the first `a_bytes` of `a` and, when
+/// given, the first `b_bytes` of `b`; a range of no bytes is skipped. False,
+/// with nothing queued, unless every range is 16-byte aligned.
+[[nodiscard]] bool PrefetchRangesRows(const void* a, std::size_t a_bytes,
+                                      const void* b, std::size_t b_bytes,
+                                      std::uint32_t blocks, hipStream_t stream);
 
 /// Argmax with its candidate scratch (n_tokens * kArgmaxParts candidates)
 /// as untyped memory.
@@ -364,6 +387,112 @@ void RerotateKeysYarn(const __half* source, __half* destination,
                       float from_high, float from_inv_factor, float from_mscale,
                       std::uint32_t to_enabled, float to_low, float to_high,
                       float to_inv_factor, float to_mscale, hipStream_t stream);
+
+// --- Gufo #1459: fused decode launches and the sketched draft head ---------
+
+/// Pointers of the rollback table gated_delta_net_fused_pending writes: the
+/// state rows' RollbackRows, then kGdnChainSlots history pointers (the
+/// history rows' RollbackRows and more), so that every chain word `conv` up
+/// to kGdnChainSlots names a history row.
+inline constexpr std::size_t kGdnPendingTableWords =
+    std::size(RollbackRows{}.rows) + kGdnChainSlots;
+
+/// GatedDeltaNet's fused decode route (GdnDecodeFusedKernel) over 128-wide
+/// heads and four convolution taps, with its zeroed counters in
+/// `fused_state` (`fused_state_words` words) and F32 rows in `out`
+/// (`out_rows` also their Q8_1 rows). Rollback row r is `state_r` with
+/// `conv_r`; the first `snapshot_rows` (0, or at least n_tokens - 1) receive
+/// this pass's rows, and all given rows, a prefix, back a pending rollback
+/// (`keep`, with `table`) or a chained state (`chain` and `ring`). With
+/// `ab_w`, the alpha/beta projection (SmallGemm over `ab_x`) is written to
+/// `alpha_beta` first, inside the launch where it can. With `keep`, before
+/// launching it writes `table` from the host: kGdnPendingTableWords
+/// pointers, the history pointers past the given rows repeating the last
+/// one (`conv_state` without rows); `chain` is read only with `ring`. False,
+/// launching nothing, when the fused route does not cover the pass (1-8
+/// rows, channels a multiple of 256, at most 64 value heads), the counters
+/// are smaller than GdnFusedStateBytes(), the rows are no prefix, too few
+/// for the snapshots or, with `keep`, fewer than `pending_rows`.
+[[nodiscard]] bool GatedDeltaNetFusedRows(
+    const float* qkv, std::uint32_t qkv_stride, const float* z,
+    std::uint32_t z_stride, float* alpha_beta, const float* conv_w,
+    const float* a, const float* dt, const float* norm_w, float* conv_state,
+    float* conv_scratch, float* qn, float* kn, float* raw, float* state,
+    float* out, void* out_rows, float* state_0, float* state_1, float* state_2,
+    float* state_3, float* state_4, float* state_5, float* state_6,
+    float* conv_0, float* conv_1, float* conv_2, float* conv_3, float* conv_4,
+    float* conv_5, float* conv_6, std::uint32_t snapshot_rows, const void* ab_w,
+    WeightType ab_type, const float* ab_x, std::uint32_t ab_k,
+    const std::uint32_t* keep, const std::uint32_t* chain, float* ring,
+    void* table, std::uint32_t pending_rows, std::uint32_t n_tokens,
+    std::uint32_t k_heads, std::uint32_t v_heads, float eps,
+    std::uint32_t* fused_state, std::size_t fused_state_words,
+    hipStream_t stream);
+
+/// ApplyGdnChains over `layers` linear layers given as lists. False,
+/// launching nothing, for more than GdnChainLayers::kMax layers.
+[[nodiscard]] bool ApplyGdnChainsRows(float* const* state,
+                                      const float* const* ring,
+                                      std::uint32_t layers, std::uint32_t start,
+                                      std::uint32_t rows, std::uint32_t k_heads,
+                                      std::uint32_t v_heads,
+                                      hipStream_t stream);
+
+/// RouterFused with its zeroed counters in `state` (`state_words` words).
+/// False, launching nothing, when they are smaller than
+/// RouterFusedStateBytes() or RouterFused declines the shape.
+[[nodiscard]] bool RouterFusedRows(const void* w, WeightType type,
+                                   const float* x, float* logits,
+                                   std::int32_t* ids, float* weights,
+                                   std::uint32_t n_tokens, std::uint32_t m,
+                                   std::uint32_t k, std::uint32_t n_experts,
+                                   std::uint32_t top_k, std::uint32_t* state,
+                                   std::size_t state_words, hipStream_t stream);
+
+/// IndexerDecodeFused over flat operands with its zeroed counters in
+/// `state` (`state_words` words). False, launching nothing, when they are
+/// smaller than IndexerFusedStateBytes() or IndexerDecodeFused declines.
+[[nodiscard]] bool IndexerDecodeFusedRows(
+    const void* wk, const void* wq, WeightType type, const float* x,
+    std::uint32_t k, float* ik, float* iq, float* ring, const float* q_gamma,
+    const float* k_gamma, __half* blocks, const std::uint32_t* first_block,
+    const std::uint32_t* start_pos, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t dim, std::uint32_t ratio, std::uint32_t rotary_dim,
+    float theta, float eps, std::uint32_t capacity, std::uint32_t pool_blocks,
+    const qwen::vision::DeviceRope* rope, std::uint32_t yarn_enabled,
+    float yarn_low, float yarn_high, float yarn_inv_factor, float yarn_mscale,
+    std::uint32_t* state, std::size_t state_words, hipStream_t stream);
+
+/// HcMixQ8FusedRows that first runs the MoE epilogue into `block_out`
+/// (HcFusedMix::moe_out, at most 16 slots), which the combine then reads.
+/// `next` (optional, `next_bytes`) is HcFusedMix::next, dropped unless
+/// 16-byte aligned and a multiple of 16 bytes; HcMixQ8FusedRows takes it
+/// too.
+[[nodiscard]] bool HcMixQ8FusedMoeRows(
+    const void* down, const void* up, float* res, float* block_out,
+    float* inject, std::uint32_t inject_parts, const float* gamma, float* xn,
+    void* xn_q8, float* lo, void* lo_q8, std::uint32_t lo_q8_cols,
+    const float* inject_w, float* mixed, void* mixed_q8, std::uint32_t hidden,
+    std::uint32_t streams, std::uint32_t rank, float eps, float scale,
+    const void* next, std::size_t next_bytes, const float* moe_out,
+    const float* moe_weights, const float* moe_shared, const float* moe_gate,
+    std::uint32_t moe_gate_stride, std::uint32_t moe_k, std::uint32_t* state,
+    std::size_t state_words, std::uint32_t n_tokens, hipStream_t stream);
+
+/// SketchQ4K of `rows` Q4_K rows of `cols` weights; false, launching
+/// nothing, unless cols is a multiple of 256 of at most 256 groups.
+[[nodiscard]] bool SketchQ4KRows(const void* q4k, void* codes, void* scales,
+                                 float* row_scales, std::uint32_t rows,
+                                 std::uint32_t cols, hipStream_t stream);
+
+/// qfn_mmq_q4_K_sketch_vec_preq: false, launching nothing, when the tier
+/// declines (k a multiple of 256 up to 3072).
+[[nodiscard]] bool MmqQ4KSketchVec(const void* codes, const void* scales,
+                                   const float* row_scales, const void* w,
+                                   const void* x_q8, float* out,
+                                   std::uint32_t* counters, std::uint32_t m,
+                                   std::uint32_t k, float margin,
+                                   hipStream_t stream);
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
 

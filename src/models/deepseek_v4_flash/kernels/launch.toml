@@ -30,19 +30,7 @@ flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-value", "-W
 defines = ["DS4_ROCM_WMMA_MMQ_Y=64", "GGML_HIP_NO_VMM", "GGML_USE_HIP", "USE_PROF_API=1", "__HIP_ROCclr__=1"]
 
 [[source]]
-path = "src/models/deepseek_v4_flash/kernels/rocm/mmq/ds4_mmq_d2r.hip.cpp"
-std = "c++17"
-flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-value", "-Wno-unused-command-line-argument"]
-defines = ["DS4_ROCM_WMMA_MMQ_Y=64", "GGML_HIP_NO_VMM", "GGML_USE_HIP", "USE_PROF_API=1", "__HIP_ROCclr__=1"]
-
-[[source]]
 path = "src/models/deepseek_v4_flash/kernels/rocm/mmq/mmid.hip.cpp"
-std = "c++17"
-flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-value", "-Wno-unused-command-line-argument"]
-defines = ["DS4_ROCM_WMMA_MMQ_Y=64", "GGML_HIP_NO_VMM", "GGML_USE_HIP", "USE_PROF_API=1", "__HIP_ROCclr__=1"]
-
-[[source]]
-path = "src/models/deepseek_v4_flash/kernels/rocm/mmq/mmvq.hip.cpp"
 std = "c++17"
 flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-value", "-Wno-unused-command-line-argument"]
 defines = ["DS4_ROCM_WMMA_MMQ_Y=64", "GGML_HIP_NO_VMM", "GGML_USE_HIP", "USE_PROF_API=1", "__HIP_ROCclr__=1"]

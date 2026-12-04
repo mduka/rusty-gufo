@@ -318,4 +318,22 @@ fn cgroup_limits_count_reclaimable_page_cache() {
     tree.level("", "max", 79 * GIB, Some(32 * GIB));
     tree.level("pod/ctr", "max", 79 * GIB, Some(32 * GIB));
     assert_eq!(tree.available(host), host, "unlimited cgroups leave host availability unchanged");
+    tree.level("", &(16 * GIB).to_string(), 4 * GIB, Some(0));
+    assert_eq!(
+        cgroup_available_bytes(&tree.0, "0::/\n", host),
+        12 * GIB,
+        "root membership reads the root's limit"
+    );
+    assert_eq!(
+        cgroup_available_bytes(&tree.0, "0:://\n", host),
+        host,
+        "a rooted remainder supplies no cgroup limit"
+    );
+    tree.level("elsewhere", &(8 * GIB).to_string(), GIB, Some(0));
+    let outside = format!("0::/{}\n", tree.0.join("elsewhere").display());
+    assert_eq!(
+        cgroup_available_bytes(&tree.0, &outside, host),
+        host,
+        "an absolute remainder is not followed out of the root"
+    );
 }

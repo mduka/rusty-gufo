@@ -135,6 +135,13 @@ pub(crate) struct Route {
     pub inject_parts: u32,
     /// The MoE epilogue is left to the combine that follows.
     pub moe_pending: bool,
+    /// Set around a decode pass's MoE whose combine joins the next fused
+    /// mixer: its F32 epilogue may then run in that launch (Gufo #1459,
+    /// `moe_defer_ok_`).
+    pub moe_defer_ok: bool,
+    /// The MoE left its F32 epilogue to the combine that follows
+    /// (`moe_vec_pending_`).
+    pub moe_vec_pending: bool,
     /// Set before an attention-side combine whose FFN combine fuses the MoE
     /// epilogue: that combine may then leave its residual update to the
     /// next one (`res_deferred`), which rereads `block_out` and
@@ -169,6 +176,9 @@ pub(crate) struct PendingCombine {
     pub n: u32,
     /// The `x_q8` slot claimed for the norm's Q8_1 rows.
     pub xn_slot: usize,
+    /// `block_out` is the MoE epilogue's, still to be computed from its slot
+    /// rows (Gufo #1459).
+    pub moe: bool,
 }
 
 impl Route {
@@ -218,6 +228,9 @@ pub(crate) struct Ctx<'e> {
     /// Decode passes overlap the shared expert with the routed experts
     /// (`decode_overlap_`).
     pub decode_overlap: bool,
+    /// Decode passes read weights ahead into the last-level cache
+    /// (`decode_prefetch_`).
+    pub decode_prefetch: bool,
 }
 
 fn cols(w: &Matrix) -> usize {
@@ -365,8 +378,8 @@ impl Ctx<'_> {
         let (m, kk) = (rows(w), cols(w));
         if w.format() == GgmlType::Q4K {
             // The draft head (`DeviceModel::set_draft_vocab`): the dense Q4_K
-            // decode kernel at decode widths (its one-row form rounds apart
-            // from the routed expert below, as in the C++ engine).
+            // decode kernel at decode widths, which rounds every row like the
+            // routed expert below at every width (Gufo #1397).
             if n <= VEC_BATCH && w.cols.is_multiple_of(256) && w.experts == 1 {
                 let q = self.quantize(x, n, w.cols)?;
                 let slot = q.slot.ok_or("Q4_K draft head projection failed")?;
@@ -857,5 +870,53 @@ pub(crate) fn routed_tile_rows(slots: usize, c: &Config) -> u32 {
         ROUTED_TILE_ROWS_WIDE
     } else {
         ROUTED_TILE_ROWS_NARROW
+    }
+}
+
+/// The error of a routed batch whose expert `counts` leave token slots
+/// without an expert (`RouteHints`). Top-k over softmax probabilities picks
+/// an expert for every slot unless a token's router logits are not finite:
+/// then it picks none, and the expert GEMMs would run without that token
+/// (or, for a whole pass, with no tiles at all). Names the cause rather than
+/// a GEMM failure. `counts_tokens` are the token rows the counts cover: a
+/// last-row catch-up reads the counts of the whole batch it follows.
+pub(crate) fn unrouted_slots(
+    counts: &[u32],
+    n_tokens: u32,
+    num_experts_used: u32,
+    counts_tokens: u32,
+) -> Option<String> {
+    let routed: u64 = counts.iter().map(|&count| u64::from(count)).sum();
+    let slots = u64::from(n_tokens) * u64::from(num_experts_used);
+    (counts_tokens == n_tokens && routed != slots).then(|| {
+        format!(
+            "router selected no expert for {} of {slots} token slots: non-finite router logits",
+            slots.wrapping_sub(routed)
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unrouted_slots;
+
+    /// A batch whose slots all found an expert passes; one whose router
+    /// logits were not finite for some tokens names them, also when no slot
+    /// was routed; a catch-up row checks nothing against the counts of the
+    /// batch it follows (Gufo #1399).
+    #[test]
+    fn unrouted_slots_name_non_finite_router_logits() {
+        // 40 tokens, 8 experts each, over 4 experts.
+        assert_eq!(unrouted_slots(&[100, 60, 0, 160], 40, 8, 40), None);
+        assert_eq!(
+            unrouted_slots(&[100, 60, 0, 152], 40, 8, 40).as_deref(),
+            Some("router selected no expert for 8 of 320 token slots: non-finite router logits")
+        );
+        assert_eq!(
+            unrouted_slots(&[0; 4], 40, 8, 40).as_deref(),
+            Some("router selected no expert for 320 of 320 token slots: non-finite router logits")
+        );
+        assert_eq!(unrouted_slots(&[100, 60, 0, 152], 1, 8, 40), None);
+        assert_eq!(unrouted_slots(&[3, 5], 1, 8, 1), None);
     }
 }

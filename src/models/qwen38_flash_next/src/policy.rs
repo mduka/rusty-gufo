@@ -16,6 +16,11 @@ const DEPTHS: usize = MAX_DRAFT_TOKENS as usize;
 /// probability q of a sampled one (`kMtpSampledGateProbability`).
 pub const GATE_PROBABILITY: f32 = 0.85;
 pub const SAMPLED_GATE_PROBABILITY: f32 = 0.95;
+/// The greedy gate of a request decoding alone (no planned batch, no other
+/// request in the pass): its drafts and verification rows are cheap enough
+/// that proposals down to this probability still pay for themselves
+/// (`kMtpAloneGateProbability`).
+pub const ALONE_GATE_PROBABILITY: f32 = 0.75;
 /// In a jointly planned greedy batch a final proposal below this
 /// probability is not verified: its row costs a C8 cycle more than the
 /// expected accepted token returns (`kMtpBatchDropProbability`).
@@ -101,6 +106,18 @@ pub fn cycle_costs(context: u32, concurrency: u32, sampled_subset: bool) -> [f32
         }
     }
     costs
+}
+
+/// The confidence gate of a greedy chain (`PrepareDecode`, Gufo #1459):
+/// [`ALONE_GATE_PROBABILITY`] for a request decoding alone, with no planned
+/// batch and no other request in the pass, else [`GATE_PROBABILITY`].
+/// Sampled chains gate on [`SAMPLED_GATE_PROBABILITY`] instead.
+pub const fn greedy_gate(sampled: bool, planned_batch: bool, occupancy: u32) -> f32 {
+    if !sampled && !planned_batch && occupancy <= 1 {
+        ALONE_GATE_PROBABILITY
+    } else {
+        GATE_PROBABILITY
+    }
 }
 
 /// The occupancy an unplanned draft cycle is priced at, or 0 for the
@@ -701,6 +718,17 @@ pub fn verify_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lone_greedy_request_gates_lower() {
+        assert_eq!(greedy_gate(false, false, 1), ALONE_GATE_PROBABILITY);
+        assert_eq!(greedy_gate(false, false, 0), ALONE_GATE_PROBABILITY);
+        // Concurrent requests and planned batches keep the joint gate.
+        assert_eq!(greedy_gate(false, false, 2), GATE_PROBABILITY);
+        assert_eq!(greedy_gate(false, true, 1), GATE_PROBABILITY);
+        assert_eq!(greedy_gate(true, false, 1), GATE_PROBABILITY);
+        const { assert!(ALONE_GATE_PROBABILITY < GATE_PROBABILITY) };
+    }
 
     #[test]
     fn costs_interpolate_and_extrapolate_like_the_table() {

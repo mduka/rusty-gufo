@@ -34,7 +34,7 @@ pub mod source;
 mod state;
 
 pub use gufo_loom_embed as embed;
-pub use model::{LoomModel, LoomOptions, probe};
+pub use model::{LoomModel, LoomOptions, SpeculativeBackend, probe};
 pub use runner::{LoomRunner, load};
 pub use source::model_source;
 pub use state::{LoomPromptContext, LoomState};

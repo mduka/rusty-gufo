@@ -292,6 +292,193 @@ fn rejected_schemas() {
     assert_eq!(unsupported, SchemaError::Invalid("JSON Schema: unsupported keyword: oneOf".into()));
 }
 
+/// A root `anyOf` of objects, one per tool as agent frameworks send it, up to
+/// 32 branches with each branch's arguments enforced; other roots stay
+/// refused (`TestRootAnyOfObjects`).
+#[test]
+fn root_any_of_objects() {
+    let _serial = serial();
+    // As response_format compiles them: open objects unless strict.
+    let compile_format = |schema: &str, strict: bool| {
+        let schema = parse(schema);
+        if strict {
+            JsonConstraint::compile(&schema, true)
+        } else {
+            JsonConstraint::compile_response(&schema, false)
+        }
+    };
+    for strict in [true, false] {
+        let branches: Vec<String> = (0..32)
+            .map(|i| {
+                format!(
+                    r#"{{"type":"object","properties":{{"tool":{{"const":"t{i}"}},"arg":{{"type":"string"}}}},"required":["tool","arg"]{}}}"#,
+                    if strict { r#","additionalProperties":false"# } else { "" }
+                )
+            })
+            .collect();
+        let grammar =
+            compile_format(&format!(r#"{{"anyOf":[{}]}}"#, branches.join(",")), strict).unwrap();
+        assert!(accepts(&grammar, r#"{"tool":"t3","arg":"hello"}"#));
+        assert!(accepts(&grammar, r#" {"tool": "t31", "arg": ""} "#));
+        assert!(!accepts(&grammar, r#"{"tool":"t3"}"#));
+        assert!(!accepts(&grammar, r#"{"tool":"t32","arg":"x"}"#));
+        assert!(!accepts(&grammar, r#"{"tool":"t3","arg":1}"#));
+        assert!(!accepts(&grammar, r#"["t3"]"#));
+    }
+    // A const or enum without a type takes the types of its values.
+    let mixed = compile(
+        r#"{"type":"object","properties":{"x":{"enum":["a",1,null]}},
+            "required":["x"],"additionalProperties":false}"#,
+        true,
+    );
+    for text in [r#"{"x":"a"}"#, r#"{"x":1}"#, r#"{"x":null}"#] {
+        assert!(accepts(&mixed, text), "{text}");
+    }
+    for text in [r#"{"x":"b"}"#, r#"{"x":2}"#, r#"{"x":true}"#] {
+        assert!(!accepts(&mixed, text), "{text}");
+    }
+    // Typeless branches inherit the root's object type; references resolve.
+    let inherited = compile(
+        r##"{
+    "type":"object","anyOf":[
+      {"properties":{"a":{"type":"integer"}},"required":["a"],
+       "additionalProperties":false},
+      {"$ref":"#/$defs/B"}],
+    "$defs":{"B":{"type":"object","properties":{"b":{"type":"string"}},
+                  "required":["b"],"additionalProperties":false}}}"##,
+        true,
+    );
+    assert!(accepts(&inherited, r#"{"a":1}"#));
+    assert!(accepts(&inherited, r#"{"b":"x"}"#));
+    assert!(!accepts(&inherited, r#"{"a":"x"}"#));
+    assert!(!accepts(&inherited, r#"{"c":1}"#));
+    for input in [
+        r#"{"anyOf":[{"type":"object","properties":{}},{"type":"string"}]}"#,
+        r#"{"anyOf":[{"type":"object","properties":{}},{"properties":{}}]}"#,
+        r#"{"anyOf":[]}"#,
+        r#"{"anyOf":{"type":"object"}}"#,
+        r#"{"type":"string","anyOf":[{"type":"object"}]}"#,
+        r##"{"anyOf":[{"$ref":"#/$defs/S"}],"$defs":{"S":{"type":"string"}}}"##,
+        // A oneOf whose branches share a tag value is not exclusive.
+        r#"{"oneOf":[
+         {"type":"object","properties":{"k":{"const":"a"}},"required":["k"],
+          "additionalProperties":false},
+         {"type":"object","properties":{"k":{"enum":["a","b"]}},
+          "required":["k"],"additionalProperties":false}]}"#,
+        // Nor is one whose tag is optional.
+        r#"{"oneOf":[
+         {"type":"object","properties":{"k":{"const":"a"}},
+          "additionalProperties":false},
+         {"type":"object","properties":{"k":{"const":"b"}},
+          "additionalProperties":false}]}"#,
+    ] {
+        assert!(JsonConstraint::compile(&parse(input), true).is_err(), "{input}");
+    }
+    // References make a schema a DAG: a short $defs chain of 15 levels, each
+    // an anyOf of four references to the next, must not walk its 4^15 paths.
+    // The last root branch is a string, so the root is refused.
+    let mut defs = Vec::new();
+    for level in 0..15 {
+        let branches: Vec<String> = (0..4)
+            .map(|branch| {
+                if level == 0 && branch == 3 {
+                    r#"{"type":"string"}"#.to_owned()
+                } else {
+                    format!(r##"{{"$ref":"#/$defs/L{}"}}"##, level + 1)
+                }
+            })
+            .collect();
+        defs.push(format!(r#""L{level}":{{"anyOf":[{}]}}"#, branches.join(",")));
+    }
+    defs.push(r#""L15":{"type":"object"}"#.to_owned());
+    let chain = format!(r##"{{"$defs":{{{}}},"$ref":"#/$defs/L0"}}"##, defs.join(","));
+    let Err(error) = compile_format(&chain, false) else {
+        panic!("a string branch is not an object");
+    };
+    assert!(error.to_string().contains("anyOf of objects"), "{error}");
+    // A root "type": ["object"] is an object.
+    let listed = compile_format(
+        r#"{"type":["object"],"properties":{"a":{"type":"integer"}},"required":["a"]}"#,
+        false,
+    )
+    .unwrap();
+    assert!(accepts(&listed, r#"{"a":1}"#));
+    assert!(!accepts(&listed, "1"));
+    // A discriminated oneOf, as Pydantic writes it, is its anyOf; strict too.
+    let pydantic = compile(
+        r##"{
+    "oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"}],
+    "discriminator":{"propertyName":"pet",
+                     "mapping":{"cat":"#/$defs/Cat","dog":"#/$defs/Dog"}},
+    "$defs":{
+      "Cat":{"type":"object","title":"Cat","properties":{
+        "pet":{"const":"cat","title":"Pet"},"lives":{"type":"integer"}},
+        "required":["pet","lives"],"additionalProperties":false},
+      "Dog":{"type":"object","title":"Dog","properties":{
+        "pet":{"const":"dog","title":"Pet"},"bark":{"type":"string"}},
+        "required":["pet","bark"],"additionalProperties":false}}}"##,
+        true,
+    );
+    assert!(accepts(&pydantic, r#"{"pet":"cat","lives":9}"#));
+    assert!(accepts(&pydantic, r#"{"pet":"dog","bark":"woof"}"#));
+    assert!(!accepts(&pydantic, r#"{"pet":"cat","bark":"woof"}"#));
+    assert!(!accepts(&pydantic, r#"{"pet":"cow","lives":1}"#));
+    // A typeless const ignores the keywords of other types, as JSON Schema
+    // does: minLength does not apply to the number 5.
+    let number = compile(
+        r#"{"type":"object","properties":{"x":{"const":5,"minLength":2}},
+            "required":["x"],"additionalProperties":false}"#,
+        true,
+    );
+    assert!(accepts(&number, r#"{"x":5}"#));
+    assert!(!accepts(&number, r#"{"x":6}"#));
+    // The root's shared properties come before each branch's, as declared.
+    let shared = compile_format(
+        r#"{"type":"object","properties":{"id":{"type":"integer"}},
+            "required":["id"],"anyOf":[
+              {"properties":{"a":{"type":"string"}},"required":["a"]},
+              {"properties":{"b":{"type":"string"}},"required":["b"]}]}"#,
+        false,
+    )
+    .unwrap();
+    assert!(accepts(&shared, r#"{"id":1,"a":"x"}"#));
+    assert!(accepts(&shared, r#"{"id":1,"b":"x"}"#));
+    assert!(!accepts(&shared, r#"{"id":1}"#));
+    // Native tags enforce a typeless string enum as they do a typed one.
+    let modes = parse(
+        r#"{"type":"object","properties":{
+    "mode":{"enum":["eco","boost"]}},"required":["mode"],
+    "additionalProperties":false}"#,
+    );
+    for format in [ToolFormat::Qwen, ToolFormat::DeepSeek] {
+        for strict in [true, false] {
+            let call = |mode: &str| match format {
+                ToolFormat::Qwen => format!(
+                    "<tool_call>\n<function=f>\n<parameter=mode>\n{mode}\n</parameter>\n</function>\n</tool_call>"
+                ),
+                _ => format!(
+                    "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n\
+                     <｜DSML｜parameter name=\"mode\" string=\"true\">{mode}</｜DSML｜parameter>\n\
+                     </｜DSML｜invoke>\n</｜DSML｜tool_calls>"
+                ),
+            };
+            let parameters =
+                JsonConstraint::tool_parameters(&modes, strict, format).unwrap().unwrap();
+            let tools = JsonConstraint::with_tools(
+                None,
+                vec![("f".into(), parameters)],
+                true,
+                false,
+                format,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(accepts(&tools, call("boost")), "{format:?} strict={strict}");
+            assert!(!accepts(&tools, call("turbo")), "{format:?} strict={strict}");
+        }
+    }
+}
+
 /// Annotations describe a schema without constraining values, so even strict
 /// schemas accept them and compile to the same language as without them
 /// (the Vercel AI SDK always sends `$schema`).
@@ -1456,6 +1643,78 @@ fn integer_enum_literals_are_decimal() {
     assert!(accepts(&grammar, r#"{"x":100000}"#));
 }
 
+/// A root `anyOf` of `required` lists makes one of them required beside the
+/// common fields, in small and wide native argument lists
+/// (`TestNativeToolRequiredAlternatives`).
+#[test]
+fn native_tool_required_alternatives() {
+    let _serial = serial();
+    let schema = parse(
+        r#"{"type":"object","properties":{
+        "path":{"type":"string"},"content":{"type":"string"},
+        "markdown":{"type":"string"},"base64":{"type":"string"},
+        "name":{"type":"string"},"mime":{"type":"string"}},
+        "anyOf":[{"required":["path"]},{"required":["content"]},
+                 {"required":["markdown"]},{"required":["base64"]}]}"#,
+    );
+    let mut named = schema.clone();
+    named.set("required", parse(r#"["name"]"#));
+    let mut paired = named.clone();
+    paired.set("anyOf", parse(r#"[{"required":["path","mime"]},{"required":["markdown"]}]"#));
+
+    for format in [ToolFormat::Qwen, ToolFormat::DeepSeek] {
+        let parameter = |name: &str, value: &str| match format {
+            ToolFormat::Qwen => format!("<parameter={name}>\n{value}\n</parameter>\n"),
+            _ => format!(
+                "<｜DSML｜parameter name=\"{name}\" string=\"true\">{value}</｜DSML｜parameter>\n"
+            ),
+        };
+        let path = parameter("path", "/workspace/notes.md");
+        let content = parameter("content", "Notes");
+        let markdown = parameter("markdown", "# Notes");
+        let base64 = parameter("base64", "YWJj");
+        let name = parameter("name", "notes.md");
+        let mime = parameter("mime", "text/markdown");
+        let compile = |schema: &Value| {
+            JsonConstraint::tool_parameters(schema, false, format).unwrap().unwrap()
+        };
+        let grammar = compile(&schema);
+        for source in [&path, &content, &markdown, &base64] {
+            assert!(accepts(&grammar, source), "{format:?}: {source}");
+        }
+        assert!(accepts(&grammar, path.clone() + &markdown));
+        assert!(accepts(&grammar, markdown.clone() + &path));
+        assert!(accepts(&grammar, name.clone() + &path + &mime));
+        assert!(!accepts(&grammar, ""));
+        assert!(!accepts(&grammar, name.clone() + &mime));
+        assert!(!accepts(&grammar, path.clone() + &path));
+
+        let common = compile(&named);
+        assert!(accepts(&common, path.clone() + &name));
+        assert!(accepts(&common, name.clone() + &content));
+        assert!(!accepts(&common, &path));
+        assert!(!accepts(&common, &name));
+
+        let multi = compile(&paired);
+        assert!(accepts(&multi, mime.clone() + &name + &path));
+        assert!(accepts(&multi, name.clone() + &markdown));
+        assert!(!accepts(&multi, path.clone() + &name));
+        assert!(!accepts(&multi, mime.clone() + &name));
+
+        let mut wide = paired.clone();
+        let mut properties = wide.find("properties").unwrap().clone();
+        for i in 0..5 {
+            properties.set(&format!("extra{i}"), parse(r#"{"type":"string"}"#));
+        }
+        wide.set("properties", properties);
+        let wide = compile(&wide);
+        assert!(accepts(&wide, path.clone() + &mime + &name));
+        assert!(accepts(&wide, name.clone() + &markdown));
+        assert!(!accepts(&wide, name.clone() + &path));
+        assert!(!accepts(&wide, &markdown));
+    }
+}
+
 /// Wide native argument lists keep any order, one use per name and the
 /// required members, across the old ten-property cutoff and the bitset word
 /// boundary (`TestWideNativeArgumentOrder`).
@@ -1634,4 +1893,168 @@ fn mask_cache_keeps_recent_masks_and_their_bits() {
     for (token, &allowed) in last.iter().enumerate() {
         assert_eq!(bits.words[token / 32] >> (token % 32) & 1 == 1, allowed, "token {token}");
     }
+}
+
+/// A definition whose union or intersection names itself several times once
+/// cost branches^8 visits to classify each parameter's value kinds; a chain of
+/// definitions that each name the next several times, reached through a
+/// `$ref` or `anyOf` with sibling constraints, once expanded into
+/// branches^length intersections. The chains now stop at the intersection
+/// budget, which strict compilation reports; non-strict native arguments
+/// fall back as other over-budget schemas do. The generous time limit only
+/// guards against a hang (`TestRecursiveCombinatorsCompileQuickly`, without
+/// its heap bound).
+#[test]
+fn recursive_combinators_compile_quickly() {
+    use std::time::{Duration, Instant};
+    let _serial = serial();
+    const HANG: Duration = Duration::from_secs(30);
+    let formats = [ToolFormat::Json, ToolFormat::Qwen, ToolFormat::DeepSeek];
+    let bounded = |schema: &Value| {
+        let start = Instant::now();
+        for format in formats {
+            for strict in [false, true] {
+                if JsonConstraint::tool_parameters(schema, strict, format).is_err() {
+                    assert!(strict, "{format:?}: only strict compilation fails");
+                }
+            }
+        }
+        for strict in [false, true] {
+            let _ = JsonConstraint::compile(schema, strict);
+        }
+        assert!(start.elapsed() < HANG);
+    };
+    let references = |target: &str, count: usize| {
+        (0..count)
+            .map(|_| format!(r##"{{"$ref":"#/$defs/{target}"}}"##))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    for kind in ["allOf", "anyOf", "oneOf"] {
+        for branches in [2, 12, 32] {
+            bounded(&parse(&format!(
+                r##"{{"type":"object","$defs":{{"a":{{"{kind}":[{}]}}}},"properties":{{"x":{{"$ref":"#/$defs/a"}}}}}}"##,
+                references("a", branches)
+            )));
+        }
+    }
+    const BRANCHES: usize = 16;
+    const LENGTH: usize = 6;
+    for through_any_of in [false, true] {
+        let mut defs = String::new();
+        for i in 0..LENGTH {
+            defs += &format!(
+                r#""d{i}":{{"anyOf":[{}]}},"#,
+                references(&format!("d{}", i + 1), BRANCHES)
+            );
+        }
+        defs += &format!(r#""d{LENGTH}":{{"type":"string"}}"#);
+        let value = if through_any_of {
+            format!(r#"{{"anyOf":[{}],"minLength":1}}"#, references("d0", BRANCHES))
+        } else {
+            r##"{"$ref":"#/$defs/d0","minLength":1}"##.to_owned()
+        };
+        let schema = parse(&format!(
+            r#"{{"type":"object","$defs":{{{defs}}},"properties":{{"x":{value}}},"required":["x"],"additionalProperties":false}}"#
+        ));
+        let start = Instant::now();
+        if !through_any_of {
+            let _ = JsonConstraint::tool_parameters(&schema, false, ToolFormat::Qwen);
+        }
+        let Err(error) = JsonConstraint::compile(&schema, true) else { panic!("over budget") };
+        assert_eq!(
+            error.to_string(),
+            "JSON Schema: schema intersection exceeds its resource budget"
+        );
+        assert!(start.elapsed() < HANG);
+    }
+}
+
+/// tool_choice "none" after earlier calls: text, never the call marker, also
+/// across tokens; reasoning may still mention it. A strict reasoning close,
+/// an end literal and a required opener shape the banned answer
+/// (`TestToolChoiceNoneForbidsCalls`).
+#[test]
+fn tool_choice_none_forbids_calls() {
+    let _serial = serial();
+    for format in [ToolFormat::Json, ToolFormat::Qwen, ToolFormat::DeepSeek] {
+        let grammar = JsonConstraint::without_tools(format, "").unwrap();
+        let marker =
+            if format == ToolFormat::DeepSeek { "<｜DSML｜tool_calls>" } else { "<tool_call>" };
+        assert!(Arc::ptr_eq(&grammar, &JsonConstraint::without_tools(format, "").unwrap()));
+        assert!(accepts(&grammar, ""));
+        assert!(accepts(&grammar, "It is sunny in Prague."));
+        assert!(accepts(&grammar, "<tool_resp> and <tool_cal are text."));
+        assert!(accepts(&grammar, &marker.as_bytes()[..marker.len() - 1]));
+        assert!(!accepts(&grammar, marker));
+        assert!(!accepts(&grammar, format!("Calling it:\n{marker}\n<function=f>")));
+        assert!(!accepts(&grammar, format!("<<{marker}")));
+        let thinking = JsonConstraint::with_reasoning(grammar);
+        assert!(accepts(&thinking, format!("I would use {marker} here.</think>No.")));
+        assert!(!accepts(&thinking, format!("Plan.</think>{marker}")));
+    }
+    let syntax = ToolFormat::Qwen.syntax().unwrap();
+    let without = || JsonConstraint::without_tools_syntax(syntax, "").unwrap();
+    assert!(Arc::ptr_eq(&without(), &without()));
+    assert!(!accepts(&without(), "x<tool_call>"));
+    // A strict close: once its first `strict` bytes are written, the rest
+    // must follow (Inkling's text block framing after <|end_message|>).
+    let strict = JsonConstraint::with_reasoning_strict(without(), "</t><b>", "", 4, false).unwrap();
+    assert!(accepts(&strict, "a </b> <</t><b>Answer."));
+    assert!(accepts(&strict, "plan</t><b>"));
+    assert!(!accepts(&strict, "plan</t>x"));
+    assert!(!accepts(&strict, "plan</t><c>"));
+    assert!(!accepts(&strict, "plan</t><b><tool_call>"));
+    let loose = JsonConstraint::with_reasoning_markup(without(), "</t><b>", "").unwrap();
+    assert!(accepts(&loose, "plan</t>x</t><b>Answer."));
+    // An end literal: the text stops there, and the marker stays banned
+    // across the shared "<" prefix of both.
+    let ended = JsonConstraint::without_tools_syntax(syntax, "<end>").unwrap();
+    assert!(Arc::ptr_eq(&ended, &JsonConstraint::without_tools_syntax(syntax, "<end>").unwrap()));
+    assert!(!Arc::ptr_eq(&ended, &without()));
+    assert!(accepts(&ended, "Answer <en <tool_cal text.<end>"));
+    assert!(accepts(&ended, "Answer without an end."));
+    assert!(!accepts(&ended, "Answer.<end>More"));
+    assert!(!accepts(&ended, "Answer.<end><tool_call>"));
+    assert!(!accepts(&ended, "<<tool_call>"));
+    assert!(!accepts(&ended, "<e<tool_call>"));
+    // A required opener: no direct answer.
+    let opened =
+        JsonConstraint::with_reasoning_strict(without(), "</t><b>", "<t>", 4, true).unwrap();
+    assert!(accepts(&opened, "<t>plan</t><b>Answer."));
+    assert!(!accepts(&opened, "Answer."));
+    assert!(!accepts(&opened, "<t>plan</t>name<tool_call>"));
+    for (end, start, strict, open_required) in
+        [("", "", 0, false), ("</t>", "", 4, false), ("</t>", "", 0, true)]
+    {
+        assert!(
+            JsonConstraint::with_reasoning_strict(without(), end, start, strict, open_required)
+                .is_err()
+        );
+    }
+
+    // 256 bytes, a stop token, the marker as one special token and an empty
+    // special token.
+    let grammar = JsonConstraint::without_tools(ToolFormat::Qwen, "").unwrap();
+    let vocabulary = Arc::new(
+        ConstraintVocabulary::new(259, |i| {
+            let text = match i {
+                0..=255 => vec![i as u8],
+                257 => b"<tool_call>".to_vec(),
+                _ => Vec::new(),
+            };
+            Ok(Piece { text, stop: i == 256 })
+        })
+        .unwrap(),
+    );
+    let binding = TokenConstraint::new(grammar.clone(), vocabulary.clone());
+    let mut state = grammar.start().unwrap();
+    let mask = binding.allowed(&state).unwrap();
+    assert!(mask[usize::from(b'a')] && mask[usize::from(b'<')] && mask[256] && mask[258]);
+    assert!(!mask[257]);
+    for byte in b"<tool_call" {
+        state = vocabulary.accept(&grammar, &state, u32::from(*byte)).unwrap();
+    }
+    let mask = binding.allowed(&state).unwrap();
+    assert!(!mask[usize::from(b'>')] && mask[usize::from(b's')] && mask[256]);
 }

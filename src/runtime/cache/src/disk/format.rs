@@ -46,8 +46,10 @@ pub fn disk_checksum_table(bytes: &[u8], previous: u64) -> u64 {
 
 /// Host metadata a decoded manifest retains, and its payload references.
 pub(crate) struct MetadataPlan {
+    /// Includes the token bytes, which `tokens` counts.
     pub(crate) retained: usize,
     pub(crate) references: usize,
+    pub(crate) tokens: usize,
 }
 
 /// Plans the decoded manifest's retained vector capacities from its bytes,
@@ -58,7 +60,11 @@ pub(crate) fn plan_metadata(bytes: &[u8]) -> Result<MetadataPlan> {
         add(plan.input_bytes as u64, (plan.tokens * std::mem::size_of::<Token>()) as u64)?;
     retained = add(retained, (plan.components * std::mem::size_of::<DiskComponent>()) as u64)?;
     retained = add(retained, (plan.chunks * std::mem::size_of::<DiskPayload>()) as u64)?;
-    Ok(MetadataPlan { retained: retained as usize, references: plan.references })
+    Ok(MetadataPlan {
+        retained: retained as usize,
+        references: plan.references,
+        tokens: plan.tokens,
+    })
 }
 
 fn codec_payload(p: &DiskPayload) -> codec::Payload {
@@ -72,6 +78,12 @@ fn disk_payload(p: &codec::Payload) -> DiskPayload {
 /// Encodes a manifest; rejects incoherent geometry and excessive metadata.
 /// The window format version is used only with window components.
 pub fn encode_manifest(m: &DiskManifest) -> Result<Vec<u8>> {
+    encode(m, &m.tokens)
+}
+
+/// Encodes `m` with `tokens` in place of `m.tokens`, so a store that holds
+/// an entry's tokens beside its manifest writes the same bytes.
+pub(crate) fn encode(m: &DiskManifest, tokens: &[Token]) -> Result<Vec<u8>> {
     // Oversized manifests are rejected before their codec view is built.
     if m.components.len() > codec::MAX_COMPONENTS {
         return invalid();
@@ -116,7 +128,7 @@ pub fn encode_manifest(m: &DiskManifest) -> Result<Vec<u8>> {
         rank: m.rank,
     };
     let mut bytes = Vec::new();
-    codec::encode(&header, &m.input, &m.tokens, &components, |len| {
+    codec::encode(&header, &m.input, tokens, &components, |len| {
         bytes.resize(len, 0);
         Ok(&mut bytes[..])
     })

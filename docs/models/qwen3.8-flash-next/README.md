@@ -13,7 +13,7 @@ which applies because the outputs are Gufo's ([verification](#verification)).
 
 ```sh
 hf download unsloth/Qwen3.8-Flash-Next-GGUF \
-  --revision 38bb39ee97821de2c9009abb7e93950eec396e66 \
+  --revision d96201194f103c906994f283f504209dc8d2a10c \
   --include "UD-Q4_K_XL/*" "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf" "mmproj-BF16.gguf" \
   --local-dir models/qwen3.8-flash-next
 MODEL=models/qwen3.8-flash-next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
@@ -24,11 +24,9 @@ MTP=models/qwen3.8-flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
 ```
 
 `gufo model install flash-next-q4` installs the shards, the MTP head and the
-projector of Gufo's pin instead, with their SHA-256 checked
-([model files](../../CLI.md#model-files)): Unsloth's later Dynamic 3.1
-quantization (`d9620119`), on which rusty-gufo has not been checked
-([verification](#verification)). Pass `--model flash-next-q4` and the MTP
-path it prints.
+projector of Gufo's pin instead, the same revision, with their SHA-256
+checked ([model files](../../CLI.md#model-files)). Pass
+`--model flash-next-q4` and the MTP path it prints.
 
 The loader discovers the remaining shards. Omit the speculative options for AR;
 AR sessions allocate no predictor state even if a shared model has MTP loaded.
@@ -80,12 +78,9 @@ hidden states and mRoPE. Image snapshots require matching prompt attachment.
 
 ## Verification
 
-The session and forward tests match dumps of Gufo v0.34.0's C++ build on the
-revision above (`38bb39ee`), and every workload of the
+The session and forward tests match dumps of Gufo v0.39.0's C++ build on the
+revision above (`d9620119`, Unsloth's Dynamic 3.1 re-upload of 2026-11-04,
+which Gufo's guide pins since Gufo #1031); the
 [A/B comparison](../../development/PARITY.md#performance-against-gufo)
-(autoregressive, MTP, serving, sampled) gave the same outputs on both
-builds. The checks are listed in
-[Qwen3.8 Flash-Next checks](../../development/models/qwen3.8-flash-next/CHECKS.md).
-Gufo 0.34.0's guide pins Unsloth's later Dynamic 3.1 quantization
-(`d96201194f103c906994f283f504209dc8d2a10c`, Gufo #1031), which gives other
-outputs; rusty-gufo has not been checked on it.
+compares the builds' outputs and speed per workload. The checks are listed
+in [Qwen3.8 Flash-Next checks](../../development/models/qwen3.8-flash-next/CHECKS.md).

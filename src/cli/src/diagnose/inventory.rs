@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use super::sysfs::LinuxSysfs;
+use super::sysfs::{GttInfo, LinuxSysfs};
 
 /// The compiler of this binary, e.g. "rustc 1.98.1".
 pub const COMPILER: &str = env!("GUFO_RUSTC_VERSION");
@@ -47,6 +47,8 @@ pub struct GpuInventory {
     pub pci_id: String,
     pub pci_slot: String,
     pub power_mode: String,
+    /// The amdgpu GTT pool; absent without DRM sysfs.
+    pub gtt: Option<GttInfo>,
     pub clock_state: String,
     pub temperatures: BTreeMap<String, String>,
     pub availability: String,
@@ -101,6 +103,7 @@ impl Default for SystemInventory {
                 pci_id: UNKNOWN.into(),
                 pci_slot: String::new(),
                 power_mode: UNKNOWN.into(),
+                gtt: None,
                 clock_state: "unavailable (sysfs unreadable or power-managed)".into(),
                 temperatures: BTreeMap::new(),
                 availability: UNKNOWN.into(),
@@ -163,6 +166,7 @@ pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
         gpu.pci_id = primary.pci_id.clone();
         gpu.pci_slot = primary.pci_slot;
         gpu.power_mode = primary.power_mode;
+        gpu.gtt = primary.gtt;
         if let Some(clock_state) = primary.clock_state {
             gpu.clock_state = clock_state;
         }

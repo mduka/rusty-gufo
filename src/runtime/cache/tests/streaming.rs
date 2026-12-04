@@ -7,10 +7,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use gufo_cache::disk::{DiskComponent, DiskManifest, DiskPayload, DiskStore, disk_file_name};
+use gufo_cache::disk::{
+    DiskComponent, DiskFileId, DiskManifest, DiskPayload, DiskStore, disk_file_name,
+};
 use gufo_cache::streaming::{
-    CopyRows, PersistenceJob, PersistenceQueue, PersistenceQueueConfig, PersistenceSource,
-    PrefetchCursor, StagingAllocator, StreamedStore, TransferTiming, minimum_staging_bytes,
+    CopyRows, PersistenceDependency, PersistenceJob, PersistenceQueue, PersistenceQueueConfig,
+    PersistenceSource, PrefetchCursor, StagingAllocator, StreamedStore, TransferTiming,
+    minimum_staging_bytes,
 };
 use gufo_cache::testing::{FakeAdapter, FakeSlot, FakeStream, TARGET};
 use gufo_cache::{
@@ -27,7 +30,7 @@ struct Captured {
     charge: ResourceCharge,
     owner: Region,
     private_file: bool,
-    file: gufo_cache::disk::DiskFileId,
+    file: DiskFileId,
     alignment: usize,
 }
 
@@ -130,12 +133,19 @@ impl Fixture {
     }
 
     fn sources(&self) -> Vec<PersistenceSource> {
-        self.sources_with(None, None)
+        self.sources_with(None, None, &[])
     }
 
-    fn sources_with(&self, on_copy: Hook, on_settle: Hook) -> Vec<PersistenceSource> {
+    /// Sources of every buffer but those of `skip`'s files.
+    fn sources_with(
+        &self,
+        on_copy: Hook,
+        on_settle: Hook,
+        skip: &[DiskFileId],
+    ) -> Vec<PersistenceSource> {
         self.buffers
             .iter()
+            .filter(|buffer| !skip.contains(&buffer.file))
             .map(|buffer| {
                 let owner = buffer.owner.clone();
                 let (on_copy, on_settle) = (on_copy.clone(), on_settle.clone());
@@ -169,6 +179,27 @@ impl Fixture {
                                 TransferResult::Failed
                             }
                         })
+                    }),
+                )
+                .expect("committed source")
+            })
+            .collect()
+    }
+
+    /// Sources whose every copy fails (Gufo's throwing `on_copy`).
+    fn failing_sources(&self) -> Vec<PersistenceSource> {
+        self.buffers
+            .iter()
+            .map(|buffer| {
+                PersistenceSource::committed(
+                    buffer.private_file,
+                    buffer.file,
+                    buffer.owner.len() as u64,
+                    buffer.alignment,
+                    buffer.charge.clone(),
+                    buffer.owner.clone(),
+                    Box::new(|_, _: &Region, _: &mut dyn Stream| {
+                        Err(Error::Runtime("copy failed".into()))
                     }),
                 )
                 .expect("committed source")
@@ -259,7 +290,7 @@ fn staging_peak(ledger: &ResourceLedger) -> usize {
     ledger.snapshot().peak_bytes[ResourceCategory::TransferStaging.index()]
 }
 
-fn chunk_path(directory: &Path, file: gufo_cache::disk::DiskFileId) -> std::path::PathBuf {
+fn chunk_path(directory: &Path, file: DiskFileId) -> std::path::PathBuf {
     directory.join("v2/chunks").join(disk_file_name(file))
 }
 
@@ -405,11 +436,7 @@ fn restore_groups_adjacent_files_within_staging() {
 }
 
 /// A restore that must fail: the reported dependency and an empty slot.
-fn restore_fails_at(
-    fixture: &Fixture,
-    streams: &StreamedStore,
-    file: gufo_cache::disk::DiskFileId,
-) {
+fn restore_fails_at(fixture: &Fixture, streams: &StreamedStore, file: DiskFileId) {
     let mut destination = fixture.create_slot();
     let mut failed = TransferTiming::default();
     let mut reported = None;
@@ -1102,7 +1129,7 @@ fn queue_bounds_and_yield() {
         &ledger,
         100,
         &first.manifest,
-        first.sources_with(on_copy, None)
+        first.sources_with(on_copy, None, &[])
     )));
     assert!(!queue.try_submit(job(&ledger, 101, &first.manifest, first.sources())));
     assert!(queue.try_submit(job(&ledger, 102, &second.manifest, second.sources())));
@@ -1382,11 +1409,11 @@ fn discard_pending_releases_pins_and_drain_waits_for_its_callback() {
     let queue = PersistenceQueue::new(&ledger, streams.clone(), config).expect("queue");
     assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
     wait_started(&started);
-    assert!(!queue.discard_pending(CheckpointId(1)));
+    assert!(!queue.discard_pending(CheckpointId(1), false));
     assert!(queue.try_submit(job(&ledger, 1001, &pending.manifest, pending.sources())));
     let drained = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let discarded = scope.spawn(|| queue.discard_pending(CheckpointId(2)));
+        let discarded = scope.spawn(|| queue.discard_pending(CheckpointId(2), false));
         entered.wait();
         idle.store(true, Ordering::Relaxed);
         let drain = scope.spawn(|| {
@@ -1406,7 +1433,7 @@ fn discard_pending_releases_pins_and_drain_waits_for_its_callback() {
     });
     assert_eq!(queue.stats().superseded, 1);
     assert_eq!(queue.stats().pinned_bytes, 0);
-    assert!(!queue.discard_pending(CheckpointId(2)));
+    assert!(!queue.discard_pending(CheckpointId(2), false));
     assert!(open(&disk, CheckpointId(1)).is_some());
     assert!(open(&disk, CheckpointId(2)).is_none());
 }
@@ -1456,6 +1483,322 @@ fn first_pending_anchor_survives_coalescing() {
     let mut timing = TransferTiming::default();
     assert!(latest.restore(&streams, 4, &mut destination, &mut timing));
     assert_eq!(latest.adapter.recurrent_hash(&destination), latest.hash);
+}
+
+/// A capture of a child that inherits a parent's chunk files while the
+/// parent's write is still queued, as the component text cache's captures
+/// do: its own sources cover the rest, and it depends on the parent's
+/// shared sources.
+struct Inheriting {
+    manifest: DiskManifest,
+    sources: Vec<PersistenceSource>,
+    dependencies: Vec<PersistenceDependency>,
+    /// The child's own chunk files the inherited ones replace.
+    replaced: Vec<DiskFileId>,
+}
+
+fn inherit(
+    child: &Fixture,
+    parent: &Fixture,
+    parent_sources: &mut [PersistenceSource],
+) -> Inheriting {
+    let mut manifest = child.manifest.clone();
+    let (mut replaced, mut inherited) = (Vec::new(), Vec::new());
+    for (component, from) in manifest.components.iter_mut().zip(&parent.manifest.components) {
+        for (chunk, from) in component.chunks.iter_mut().zip(&from.chunks) {
+            replaced.push(chunk.file);
+            inherited.push(from.file);
+            *chunk = DiskPayload { file: from.file, bytes: from.bytes, checksum: 0 };
+        }
+    }
+    assert!(!inherited.is_empty());
+    let dependencies: Vec<PersistenceDependency> = parent_sources
+        .iter_mut()
+        .map(PersistenceSource::dependency)
+        .filter(|dependency| !dependency.is_empty() && inherited.contains(&dependency.file()))
+        .collect();
+    assert_eq!(dependencies.len(), inherited.len());
+    let sources = child.sources_with(None, None, &replaced);
+    Inheriting { manifest, sources, dependencies, replaced }
+}
+
+fn dependent_job(
+    ledger: &ResourceLedger,
+    file: u32,
+    manifest: &DiskManifest,
+    sources: Vec<PersistenceSource>,
+    dependencies: &[PersistenceDependency],
+) -> PersistenceJob {
+    PersistenceJob::with_dependencies(ledger, id(file), manifest, sources, dependencies.to_vec())
+        .expect("job")
+}
+
+/// Buffer bytes of `fixture`, only of `only`'s files unless empty.
+fn fixture_bytes(fixture: &Fixture, only: &[DiskFileId]) -> usize {
+    fixture
+        .buffers
+        .iter()
+        .filter(|buffer| only.is_empty() || only.contains(&buffer.file))
+        .map(|buffer| buffer.owner.len())
+        .sum()
+}
+
+fn chunk_files(manifest: &DiskManifest) -> Vec<DiskFileId> {
+    manifest.components.iter().flat_map(|c| c.chunks.iter().map(|chunk| chunk.file)).collect()
+}
+
+fn assert_restores(streams: &StreamedStore, fixture: &Fixture, checkpoint: u64) {
+    let mut destination = fixture.create_slot();
+    let mut timing = TransferTiming::default();
+    assert!(fixture.restore(streams, checkpoint, &mut destination, &mut timing));
+    assert_eq!(fixture.adapter.recurrent_hash(&destination), fixture.hash);
+}
+
+/// A queue of `depth` jobs and 1 MiB whose writer yields until `idle` is
+/// set and which records every completion.
+fn completion_queue(
+    ledger: &ResourceLedger,
+    streams: &Arc<StreamedStore>,
+    depth: usize,
+    idle: &Arc<AtomicBool>,
+    started: &Arc<AtomicBool>,
+    completions: &Arc<Mutex<Vec<(u64, bool)>>>,
+) -> PersistenceQueue {
+    let mut config = {
+        let (idle, started) = (idle.clone(), started.clone());
+        PersistenceQueueConfig::new(
+            depth,
+            1 << 20,
+            Arc::new(move || {
+                started.store(true, Ordering::Relaxed);
+                idle.load(Ordering::Relaxed)
+            }),
+        )
+    };
+    config.yield_limit = Duration::from_secs(3600);
+    config.completed = {
+        let completions = completions.clone();
+        Some(Arc::new(move |checkpoint: CheckpointId, succeeded: bool| {
+            completions.lock().expect("completions").push((checkpoint.0, succeeded));
+        }))
+    };
+    PersistenceQueue::new(ledger, streams.clone(), config).expect("queue")
+}
+
+/// A job runs only after the writes it inherits chunks from, and restores
+/// whole. A dependency no queued job holds is refused: it could only fail
+/// (Gufo #1549).
+#[test]
+fn dependent_write_waits_for_its_ancestor() {
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+    let disk = disk(&ledger, dir.path());
+    let streams = streams(&ledger, &disk, 16);
+    let mut active = Fixture::with(&ledger, 1, 100, 40);
+    let parent = Fixture::with(&ledger, 2, 200, 40);
+    let child = Fixture::with(&ledger, 3, 300, 56);
+    active.manifest.compatibility[1] = 1;
+    let (idle, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let completions = Arc::new(Mutex::new(Vec::new()));
+    let queue = completion_queue(&ledger, &streams, 3, &idle, &started, &completions);
+    assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
+    wait_started(&started);
+    let mut parent_sources = parent.sources();
+    let early = inherit(&child, &parent, &mut parent_sources);
+    assert!(!queue.try_submit(dependent_job(
+        &ledger,
+        1002,
+        &early.manifest,
+        early.sources,
+        &early.dependencies
+    )));
+    let inheriting = inherit(&child, &parent, &mut parent_sources);
+    let dependency = inheriting.dependencies[0].clone();
+    assert!(queue.try_submit(job(&ledger, 1001, &parent.manifest, parent_sources)));
+    assert!(queue.try_submit(dependent_job(
+        &ledger,
+        1002,
+        &inheriting.manifest,
+        inheriting.sources,
+        &inheriting.dependencies
+    )));
+    assert_eq!(queue.writes_ahead(CheckpointId(1)), Some(0));
+    assert_eq!(queue.writes_ahead(CheckpointId(2)), Some(1));
+    assert_eq!(queue.writes_ahead(CheckpointId(3)), Some(2));
+    assert_eq!(queue.writes_ahead(CheckpointId(9)), None);
+    assert!(!dependency.written() && !dependency.lost());
+    idle.store(true, Ordering::Relaxed);
+    queue.drain();
+    assert_eq!(*completions.lock().expect("completions"), [(1, true), (2, true), (3, true)]);
+    assert!(dependency.written() && dependency.writer() == CheckpointId(2));
+    assert!(open(&disk, CheckpointId(2)).is_some() && open(&disk, CheckpointId(3)).is_some());
+    assert_restores(&streams, &child, 3);
+}
+
+/// An ancestor whose write fails takes its queued dependent with it
+/// (whether handed the bad source or failed on the loss); later jobs that
+/// depend on the lost file are refused (Gufo #1549).
+#[test]
+fn failed_ancestor_fails_its_dependents() {
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+    let disk = disk(&ledger, dir.path());
+    let streams = streams(&ledger, &disk, 16);
+    let mut active = Fixture::with(&ledger, 1, 100, 40);
+    let parent = Fixture::with(&ledger, 2, 200, 40);
+    let child = Fixture::with(&ledger, 3, 300, 56);
+    let late = Fixture::with(&ledger, 4, 400, 64);
+    active.manifest.compatibility[1] = 1;
+    let (idle, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let completions = Arc::new(Mutex::new(Vec::new()));
+    let queue = completion_queue(&ledger, &streams, 3, &idle, &started, &completions);
+    assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
+    wait_started(&started);
+    let mut parent_sources = parent.failing_sources();
+    let inheriting = inherit(&child, &parent, &mut parent_sources);
+    let late_inheriting = inherit(&late, &parent, &mut parent_sources);
+    assert!(queue.try_submit(job(&ledger, 1001, &parent.manifest, parent_sources)));
+    assert!(queue.try_submit(dependent_job(
+        &ledger,
+        1002,
+        &inheriting.manifest,
+        inheriting.sources,
+        &inheriting.dependencies
+    )));
+    idle.store(true, Ordering::Relaxed);
+    queue.drain();
+    assert!(inheriting.dependencies[0].lost());
+    assert!(!queue.try_submit(dependent_job(
+        &ledger,
+        1003,
+        &late_inheriting.manifest,
+        late_inheriting.sources,
+        &late_inheriting.dependencies
+    )));
+    let stats = queue.stats();
+    assert!(stats.pending == 0 && stats.pinned_bytes == 0);
+    assert!(stats.failed == 2 && stats.completed == 1);
+    assert_eq!(*completions.lock().expect("completions"), [(1, true), (2, false), (3, false)]);
+    assert!(open(&disk, CheckpointId(1)).is_some());
+    assert!(open(&disk, CheckpointId(2)).is_none() && open(&disk, CheckpointId(3)).is_none());
+}
+
+/// Discarding an ancestor hands the sources of the chunks a queued
+/// dependent inherited to that dependent, which writes them itself (Gufo
+/// #1549).
+#[test]
+fn discarded_ancestor_hands_sources_to_its_dependent() {
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+    let disk = disk(&ledger, dir.path());
+    let streams = streams(&ledger, &disk, 16);
+    let mut active = Fixture::with(&ledger, 1, 100, 40);
+    let parent = Fixture::with(&ledger, 2, 200, 40);
+    let child = Fixture::with(&ledger, 3, 300, 56);
+    active.manifest.compatibility[1] = 1;
+    let (idle, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let completions = Arc::new(Mutex::new(Vec::new()));
+    let queue = completion_queue(&ledger, &streams, 3, &idle, &started, &completions);
+    assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
+    wait_started(&started);
+    let mut parent_sources = parent.sources();
+    let inheriting = inherit(&child, &parent, &mut parent_sources);
+    let inherited = chunk_files(&parent.manifest);
+    assert!(queue.try_submit(job(&ledger, 1001, &parent.manifest, parent_sources)));
+    assert!(queue.try_submit(dependent_job(
+        &ledger,
+        1002,
+        &inheriting.manifest,
+        inheriting.sources,
+        &inheriting.dependencies
+    )));
+    let before = queue.stats().pinned_bytes;
+    assert!(queue.discard_pending(CheckpointId(2), false));
+    // Only the parent's own private payloads are released.
+    assert_eq!(
+        queue.stats().pinned_bytes,
+        before - fixture_bytes(&parent, &[]) + fixture_bytes(&parent, &inherited)
+    );
+    assert_eq!(queue.writes_ahead(CheckpointId(3)), Some(1));
+    idle.store(true, Ordering::Relaxed);
+    queue.drain();
+    assert!(queue.stats().failed == 0 && queue.stats().pinned_bytes == 0);
+    assert_eq!(inheriting.dependencies[0].writer(), CheckpointId(3));
+    assert!(open(&disk, CheckpointId(1)).is_some() && open(&disk, CheckpointId(3)).is_some());
+    assert!(open(&disk, CheckpointId(2)).is_none());
+    assert_restores(&streams, &child, 3);
+}
+
+/// Coalescing an ancestor moves the sources of the chunks its descendants
+/// inherited to the earliest one that requires them: the incoming job, or a
+/// queued one (Gufo #1549).
+#[test]
+fn coalesced_ancestor_hands_sources_to_its_descendant() {
+    for queued_heir in [false, true] {
+        let dir = directory();
+        let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+        let disk = disk(&ledger, dir.path());
+        let streams = streams(&ledger, &disk, 16);
+        let mut active = Fixture::with(&ledger, 1, 120, 40);
+        let anchor = Fixture::with(&ledger, 2, 30, 40);
+        let middle = Fixture::with(&ledger, 3, 60, 48);
+        let mut latest = Fixture::with(&ledger, 4, 90, 56);
+        let newest = Fixture::with(&ledger, 5, 150, 64);
+        active.manifest.compatibility[1] = 1;
+        let (idle, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let completions = Arc::new(Mutex::new(Vec::new()));
+        let queue = completion_queue(&ledger, &streams, 4, &idle, &started, &completions);
+        assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
+        wait_started(&started);
+        assert!(queue.try_submit(job(&ledger, 1001, &anchor.manifest, anchor.sources())));
+        // Queued behind the middle one without coalescing it, as a turn end.
+        if queued_heir {
+            latest.manifest.purpose = CheckpointPurpose::Generated;
+        }
+        let mut middle_sources = middle.sources();
+        let inheriting = inherit(&latest, &middle, &mut middle_sources);
+        let inherited = chunk_files(&middle.manifest);
+        let latest_own = fixture_bytes(&latest, &[]) - fixture_bytes(&latest, &inheriting.replaced);
+        assert!(queue.try_submit(job(&ledger, 1002, &middle.manifest, middle_sources)));
+        let before = queue.stats().pinned_bytes;
+        assert!(queue.try_submit(dependent_job(
+            &ledger,
+            1003,
+            &inheriting.manifest,
+            inheriting.sources,
+            &inheriting.dependencies
+        )));
+        let kept = before - fixture_bytes(&middle, &[]) + fixture_bytes(&middle, &inherited);
+        if queued_heir {
+            // The newest extends the middle one and coalesces it; the
+            // latest, still queued, requires the middle one's chunks and
+            // takes them.
+            assert!(queue.try_submit(job(&ledger, 1004, &newest.manifest, newest.sources())));
+            assert_eq!(queue.stats().pinned_bytes, kept + latest_own + fixture_bytes(&newest, &[]));
+        } else {
+            // The latest coalesces the middle one and takes its chunks.
+            assert_eq!(queue.stats().pinned_bytes, kept + latest_own);
+        }
+        let stats = queue.stats();
+        assert!(stats.superseded == 1 && stats.coalesced == 1);
+        // The heir holding them is kept from a discard that keeps heirs.
+        assert!(!queue.discard_pending(CheckpointId(4), true));
+        // Its own dependencies on them are gone: it is ready behind the
+        // anchor.
+        assert_eq!(queue.writes_ahead(CheckpointId(4)), Some(2));
+        idle.store(true, Ordering::Relaxed);
+        queue.drain();
+        let stats = queue.stats();
+        assert!(stats.pinned_bytes == 0 && stats.failed == 0);
+        assert_eq!(inheriting.dependencies[0].writer(), CheckpointId(4));
+        for (checkpoint, present) in [(1, true), (2, true), (3, false), (4, true)] {
+            assert_eq!(open(&disk, CheckpointId(checkpoint)).is_some(), present);
+        }
+        assert_restores(&streams, &latest, 4);
+        if queued_heir {
+            assert_restores(&streams, &newest, 5);
+        }
+    }
 }
 
 /// A queue whose writer yields until `idle` is set and which records every
@@ -1839,7 +2182,7 @@ fn cancelled_staging_wait() {
             release.wait();
         }))
     };
-    let mut second_sources = second.sources_with(on_copy, None);
+    let mut second_sources = second.sources_with(on_copy, None, &[]);
     let manifest = second.manifest.clone();
     let writer = {
         let streams = streams.clone();
@@ -1970,7 +2313,7 @@ fn concurrent_stop() {
         &ledger,
         100,
         &fixture.manifest,
-        fixture.sources_with(None, on_settle)
+        fixture.sources_with(None, on_settle, &[])
     )));
     entered.wait();
     let start = Arc::new(Barrier::new(3));

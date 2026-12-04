@@ -750,11 +750,12 @@ fn durable_mixed_and_catalog() {
         // retires it and both entries leave the index.
         index.insert_durable(&[1], description.clone(), 0).expect("durable insert");
         let mut catalog =
-            DiskCatalog::new(&ledger, store.clone(), &mut index, u64::MAX).expect("catalog");
+            DiskCatalog::new(&ledger, store.clone(), &mut index, u64::MAX, usize::MAX)
+                .expect("catalog");
         assert_eq!(catalog.size(), 1);
         assert!(catalog.find(checkpoint.id()).is_some());
         catalog.touch(checkpoint.id()).expect("touch");
-        assert!(catalog.evict_one(&mut index).expect("evict").is_some());
+        assert!(catalog.evict_one(&mut index, None).expect("evict").is_some());
         assert_eq!(catalog.size(), 0);
         assert_eq!(
             index.lookup(&plain(&tokens)).expect("lookup").reason,

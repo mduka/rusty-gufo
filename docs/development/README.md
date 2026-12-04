@@ -50,10 +50,10 @@ Model tests need the models' weights ([model files](TESTING.md#model-files)).
 
 | Path | Contents |
 | --- | --- |
-| `src/cli` | The `gufo` binary: commands, terminal interfaces and `gufo model` (`src/cli/model`, crate `gufo-model`) |
+| `src/cli` | The `gufo` binary: commands, terminal interfaces and the host of `gufo model` (`src/cli/model`, crate `gufo-model`) |
 | `src/serving` | `gufo-serve`: the server, its APIs, scheduler, runner pool and the continuation cache's serving side |
 | `src/core` | Shared host code: GGUF loading, tokenizers, sampling, grammars, the text runner interface, diagnostics |
-| `src/formats`, `src/protocol`, `src/platform` | Gufo's Rust components at Gufo's paths: file formats (JSON, GGUF, PNG, JPEG, audio, safetensors, tokenizer.json), HTTP and WebSocket, SHA-1 |
+| `src/formats`, `src/protocol`, `src/platform`, `src/ext` | Gufo's Rust components at Gufo's paths: file formats (JSON, GGUF, PNG, JPEG, audio, safetensors, tokenizer.json), HTTP and WebSocket, SHA-1, the commands of `gufo model` |
 | `src/runtime` | The HIP runtime layer (`hip`, crate `gufo-hip`: memory, streams, graphs, weights, BLAS), the component cache (`cache`), state memory (`mem`), GGML storage formats and host dequantisation (`quant`, crate `gufo-formats`), the JSON Schema compiler (`constraint/json_schema`) |
 | `src/ffmpeg` | `gufo-ffmpeg`: video decoding through FFmpeg, loaded on the first video |
 | `src/kernel_build` | `gufo-kernel-build`: compiles a kernel crate's HIP sources from its `launch.toml` and generates checked launchers |

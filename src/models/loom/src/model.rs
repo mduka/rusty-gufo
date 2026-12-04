@@ -45,6 +45,40 @@ pub fn probe(model_root: &Path) -> bool {
             .any(|(_, service)| service.is_object() && service.member_str("kind", "") == "text")
 }
 
+/// The speculative backend a command selected (`TextSpeculativeBackend`).
+/// Loom drafts with the package's drafter whatever it is; the backend names
+/// the option that gives a draft model and the refusal of a package without
+/// a drafter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpeculativeBackend {
+    #[default]
+    Disabled,
+    Mtp,
+    DFlash,
+    DSpark,
+}
+
+impl SpeculativeBackend {
+    /// The option that gave the draft model, for errors (`DraftOption`).
+    pub fn draft_option(self) -> &'static str {
+        match self {
+            Self::DFlash => "--dflash-model",
+            Self::DSpark => "--dspark-model",
+            Self::Disabled | Self::Mtp => "--mtp-model",
+        }
+    }
+
+    /// The `--speculative` value that selected the backend, for errors
+    /// (`BackendName`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DFlash => "dflash2",
+            Self::DSpark => "dspark",
+            Self::Disabled | Self::Mtp => "mtp",
+        }
+    }
+}
+
 /// How Gufo's options size and complete a package: `sessions` rows, each
 /// able to reach `max_context` (the package's context when zero), and the
 /// files given for its vision or draft group.
@@ -60,9 +94,11 @@ pub struct LoomOptions {
     pub ram_cache_bytes: usize,
     /// `--mmproj`: replaces the card's vision file.
     pub vision_model_path: Option<PathBuf>,
-    /// The draft model and the option that gave it: replaces the card's
-    /// draft file.
-    pub draft_model: Option<(PathBuf, String)>,
+    /// `--speculative`: a package without a drafter refuses it.
+    pub speculative: SpeculativeBackend,
+    /// The draft model, given by `speculative`'s draft option: replaces the
+    /// card's draft file.
+    pub draft_model: Option<PathBuf>,
 }
 
 /// What the model lock guards: the package handle, the checkpoints Gufo's
@@ -168,10 +204,10 @@ impl<E: TextEmbed> LoomModel<E> {
                 Override { file: vision.clone(), option: "--mmproj".into() },
             );
         }
-        if let Some((draft, option)) = &options.draft_model {
+        if let Some(draft) = &options.draft_model {
             overrides.insert(
                 "draft".to_owned(),
-                Override { file: draft.clone(), option: option.clone() },
+                Override { file: draft.clone(), option: options.speculative.draft_option().into() },
             );
         }
         // The preset follows the GPU Loom opens by default, as its driver
@@ -229,6 +265,16 @@ impl<E: TextEmbed> LoomModel<E> {
             Err(error) => return Err(Error::runtime(format!("loom: {}", error.message()))),
         };
         let info = embed.info().clone();
+        // Loom drafts with the package's drafter: speculation without one
+        // would decode autoregressively, so it is refused rather than ignored.
+        if options.speculative != SpeculativeBackend::Disabled && info.draft_depth == 0 {
+            return Err(Error::runtime(format!(
+                "loom: --speculative {} needs a drafter, and this package has none; give one \
+                 with {}",
+                options.speculative.name(),
+                options.speculative.draft_option()
+            )));
+        }
         let logits = embed.logits_info();
         Ok(Self {
             inner: Mutex::new(Inner {

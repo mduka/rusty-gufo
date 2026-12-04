@@ -84,6 +84,26 @@ flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-value", "-W
 defines = ["GGML_HIP_NO_VMM"]
 
 
+# --- Decode weight prefetch --------------------------------------------------
+
+[[launcher]]
+name = "prefetch_ranges"
+cpp = "PrefetchRangesRows"
+returns = "supported"
+doc = "Reads the first a_bytes of `a` and, when given, the first b_bytes of `b` with `blocks` blocks of 256 threads and discards the values, so that later reads of those bytes hit the last-level cache (MALL); nothing is written. Unsupported, launching nothing, for a range that is not 16-byte aligned."
+params = [
+  { name = "a", kind = "in", elem = "bytes", len = "a_bytes" },
+  { name = "a_bytes", kind = "scalar", type = "usize" },
+  { name = "b", kind = "in", elem = "bytes", optional = true, len = "b_bytes" },
+  { name = "b_bytes", kind = "scalar", type = "usize" },
+  { name = "blocks", kind = "scalar", type = "u32" },
+]
+probes = [
+  { a_bytes = 65536, b_bytes = 4096, blocks = 16, with = ["b"] },
+  { a_bytes = 4096, b_bytes = 0, blocks = 40 },
+]
+
+
 # --- Embedding, norms and hyper-connections ----------------------------------
 
 [[launcher]]
@@ -401,7 +421,7 @@ probes = [
 name = "hc_mix_q8_fused"
 cpp = "HcMixQ8FusedRows"
 returns = "supported"
-doc = "A decode batch's (1..8 rows) hc_combine_q8_1, Q8_0 down projection, silu_scale_q8_1, Q8_0 up projection and mixer epilogue (with `inject_w`, writing the mixer's inject partials over the combine's in `inject`) in one launch, byte for byte their outputs; the up projection's gate rows are not stored. Only 4 x 2560 streams and rank 320. `state` holds the counters and intermediates: zeroed once, every completed launch leaves its counters zero again, so graphs replay it; launches sharing it are stream-ordered."
+doc = "A decode batch's (1..8 rows) hc_combine_q8_1, Q8_0 down projection, silu_scale_q8_1, Q8_0 up projection and mixer epilogue (with `inject_w`, writing the mixer's inject partials over the combine's in `inject`) in one launch, byte for byte their outputs; the up projection's gate rows are not stored. With `next` (Gufo #1459), blocks left idle once the down tiles are done load its first next_bytes into the cache (a hint: dropped unless 16-byte aligned and a multiple of 16 bytes). Only 4 x 2560 streams and rank 320. `state` holds the counters and intermediates: zeroed once, every completed launch leaves its counters zero again, so graphs replay it; launches sharing it are stream-ordered."
 params = [
   { name = "down", kind = "quant", rows = "rank", cols = "streams * hidden", formats = ["Q8_0"] },
   { name = "up", kind = "quant", rows = "streams * hidden", cols = "rank", formats = ["Q8_0"] },
@@ -423,6 +443,8 @@ params = [
   { name = "rank", kind = "scalar", type = "u32" },
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "scale", kind = "scalar", type = "f32" },
+  { name = "next", kind = "in", elem = "bytes", len = "next_bytes", optional = true },
+  { name = "next_bytes", kind = "scalar", type = "usize" },
   { name = "state", kind = "inout", elem = "u32", len = "state_words" },
   { name = "state_words", kind = "scalar", type = "usize" },
   { name = "n_tokens", kind = "scalar", type = "u32" },
@@ -437,9 +459,62 @@ params = [
 # not reach outside the declared buffers).
 requires = ["n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
 probes = [
-  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5136, state = 0 },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5136, state = 0, with = ["inject_w", "mixed_q8"] },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 5136, state = 0, with = ["inject_w"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 0 },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 4096, with = ["inject_w", "mixed_q8", "next"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 0, with = ["inject_w"] },
+]
+
+[[launcher]]
+name = "hc_mix_q8_fused_moe"
+cpp = "HcMixQ8FusedMoeRows"
+returns = "supported"
+doc = "hc_mix_q8_fused that first computes block_out as moe_epilogue of the routed slot rows (Gufo #1459, HcFusedMix::moe_out, at most 16 slots), byte for byte that launch followed by hc_mix_q8_fused."
+params = [
+  { name = "down", kind = "quant", rows = "rank", cols = "streams * hidden", formats = ["Q8_0"] },
+  { name = "up", kind = "quant", rows = "streams * hidden", cols = "rank", formats = ["Q8_0"] },
+  { name = "res", kind = "inout", elem = "f32", len = "n_tokens * streams * hidden" },
+  { name = "block_out", kind = "out", elem = "f32", len = "n_tokens * hidden" },
+  { name = "inject", kind = "inout", elem = "f32", len = "inject_len" },
+  { name = "inject_parts", kind = "scalar", type = "u32" },
+  { name = "gamma", kind = "in", elem = "f32", len = "streams * hidden" },
+  { name = "xn", kind = "out", elem = "f32", len = "n_tokens * streams * hidden" },
+  { name = "xn_q8", kind = "out", elem = "bytes", len = "n_tokens * ((streams * hidden + 511) / 512 * 512) / 32 * 36" },
+  { name = "lo", kind = "out", elem = "f32", len = "n_tokens * rank" },
+  { name = "lo_q8", kind = "out", elem = "bytes", len = "n_tokens * lo_q8_cols / 32 * 36" },
+  { name = "lo_q8_cols", kind = "scalar", type = "u32" },
+  { name = "inject_w", kind = "in", elem = "f32", len = "streams * streams * hidden", optional = true },
+  { name = "mixed", kind = "out", elem = "f32", len = "n_tokens * hidden" },
+  { name = "mixed_q8", kind = "out", elem = "bytes", len = "n_tokens * ((hidden + 511) / 512 * 512) / 32 * 36", optional = true },
+  { name = "hidden", kind = "scalar", type = "u32" },
+  { name = "streams", kind = "scalar", type = "u32" },
+  { name = "rank", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "next", kind = "in", elem = "bytes", len = "next_bytes", optional = true },
+  { name = "next_bytes", kind = "scalar", type = "usize" },
+  { name = "moe_out", kind = "in", elem = "f32", len = "n_tokens * moe_k * hidden" },
+  { name = "moe_weights", kind = "in", elem = "f32", len = "n_tokens * moe_k" },
+  { name = "moe_shared", kind = "in", elem = "f32", len = "n_tokens * hidden" },
+  { name = "moe_gate", kind = "in", elem = "f32", len = "(n_tokens - 1) * moe_gate_stride + 1" },
+  { name = "moe_gate_stride", kind = "scalar", type = "u32" },
+  { name = "moe_k", kind = "scalar", type = "u32" },
+  { name = "state", kind = "inout", elem = "u32", len = "state_words" },
+  { name = "state_words", kind = "scalar", type = "usize" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "inject_len", kind = "scalar", type = "usize", contract_only = true },
+]
+# The combine reads n_tokens * streams * inject_parts partials; with
+# inject_w the epilogue writes (hidden + 255) / 256 per logit after every
+# combine row has finished reading. The adapter refuses a state smaller than
+# HcMixQ8FusedStateBytes(). That the counters are zero when a launch starts
+# is not part of the contract: the executor zeroes the buffer once and only
+# this launcher writes it (a nonzero counter skips work or spins, it does
+# not reach outside the declared buffers).
+requires = ["moe_k >= 1", "moe_k <= 16", "n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
+probes = [
+  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 0, moe_k = 10, moe_gate_stride = 513 },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 4096, moe_k = 16, moe_gate_stride = 1, with = ["inject_w", "mixed_q8", "next"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 0, moe_k = 10, moe_gate_stride = 513, with = ["inject_w"] },
 ]
 
 [[launcher]]
@@ -962,6 +1037,33 @@ requires = ["n_tokens >= 1", "n_experts >= 1", "n_experts <= 1024", "k <= 32", "
 probes = [
   { n_tokens = 3, stride = 513, n_experts = 512, k = 10 },
   { n_tokens = 2, stride = 1000, n_experts = 1000, k = 32 },
+]
+
+[[launcher]]
+name = "router_fused"
+cpp = "RouterFusedRows"
+returns = "supported"
+doc = "small_gemm of the router rows (logits [t][m]) and router_top_k over their first n_experts columns (stride m) as one launch for a decode pass (Gufo #1459, RouterFusedKernel), byte for byte both launches' logits, ids and weights. `state` holds the counters: zeroed once, every completed launch leaves them zero, so graphs replay it; launches sharing it are stream-ordered. Unsupported, launching nothing, for more than 8 rows, unaligned operands, k not a multiple of 512, more than 512 experts or a state smaller than RouterFusedStateBytes()."
+params = [
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["F32", "BF16", "F16"] },
+  { name = "weight_type", kind = "format", of = "w" },
+  { name = "x", kind = "in", elem = "f32", len = "n_tokens * k" },
+  { name = "logits", kind = "out", elem = "f32", len = "n_tokens * m" },
+  { name = "ids", kind = "indices_out", signed = true, padded = true, len = "n_tokens * top_k", below = "n_experts" },
+  { name = "weights", kind = "out", elem = "f32", len = "n_tokens * top_k" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "n_experts", kind = "scalar", type = "u32" },
+  { name = "top_k", kind = "scalar", type = "u32" },
+  { name = "state", kind = "inout", elem = "u32", len = "state_words" },
+  { name = "state_words", kind = "scalar", type = "usize" },
+]
+requires = ["n_tokens >= 1", "n_experts >= 1", "n_experts <= m", "top_k <= 32", "top_k <= n_experts"]
+probes = [
+  { w = "F16", n_tokens = 1, m = 513, k = 2560, n_experts = 512, top_k = 10, state_words = 2, state = 0 },
+  { w = "BF16", n_tokens = 8, m = 513, k = 2560, n_experts = 512, top_k = 10, state_words = 2, state = 0 },
+  { w = "F32", n_tokens = 3, m = 40, k = 512, n_experts = 33, top_k = 32, state_words = 2, state = 0 },
 ]
 
 [[launcher]]
@@ -1571,6 +1673,297 @@ probes = [
 ]
 
 [[launcher]]
+name = "restore_gdn_layers"
+cpp = "RestoreGdnLayersRows"
+returns = "supported"
+doc = "restore_gdn_state of every listed layer plus its convolution history copy (conv_src to conv_state) in one launch: layer i's state from its rollback rows state_r[i] for r < keep (state_0 the full state). Unsupported, launching nothing, when a row it reads is missing, for more than 40 layers, a conv_elems that is not a multiple of four or an address that is not 16-byte aligned."
+params = [
+  { name = "state", kind = "out", elem = "f32", list = "layers", len = "v_heads * 128 * 128" },
+  { name = "conv_state", kind = "out", elem = "f32", list = "layers", len = "conv_elems" },
+  { name = "conv_src", kind = "in", elem = "f32", list = "layers", len = "conv_elems" },
+  { name = "state_0", kind = "in", elem = "f32", list = "layers", len = "v_heads * 128 * 128" },
+  { name = "state_1", kind = "in", elem = "f32", list = "layers", optional = true, len = "k_heads * 128 + v_heads * 130" },
+  { name = "state_2", kind = "in", elem = "f32", list = "layers", optional = true, len = "k_heads * 128 + v_heads * 130" },
+  { name = "state_3", kind = "in", elem = "f32", list = "layers", optional = true, len = "k_heads * 128 + v_heads * 130" },
+  { name = "state_4", kind = "in", elem = "f32", list = "layers", optional = true, len = "k_heads * 128 + v_heads * 130" },
+  { name = "state_5", kind = "in", elem = "f32", list = "layers", optional = true, len = "k_heads * 128 + v_heads * 130" },
+  { name = "state_6", kind = "in", elem = "f32", list = "layers", optional = true, len = "k_heads * 128 + v_heads * 130" },
+  { name = "layers", kind = "scalar", type = "u32" },
+  { name = "keep", kind = "scalar", type = "u32" },
+  { name = "k_heads", kind = "scalar", type = "u32" },
+  { name = "v_heads", kind = "scalar", type = "u32" },
+  { name = "conv_elems", kind = "scalar", type = "u32" },
+]
+requires = ["k_heads >= 1", "keep >= 1", "keep <= 7"]
+probes = [
+  { layers = 3, keep = 4, k_heads = 16, v_heads = 48, conv_elems = 30720, with = ["state_1", "state_2", "state_3"] },
+  { layers = 2, keep = 1, k_heads = 16, v_heads = 48, conv_elems = 30720 },
+]
+
+[[launcher]]
+name = "gated_delta_net_fused"
+cpp = "GatedDeltaNetFusedRows"
+returns = "supported"
+doc = "gated_delta_net of a decode pass (1-8 rows, four taps, F32 rows and optionally their Q8_1 rows) as one launch (Gufo #1459, GdnDecodeFusedKernel), byte for byte the separate launches' outputs, states and rollback rows. Rollback row r is state_r with conv_r, a prefix of the rows; the first snapshot_rows (0, or at least n_tokens - 1) receive this pass's rows. `fused_state` holds the counters: zeroed once, every completed launch leaves them zero, so graphs replay it; launches sharing it are stream-ordered. Unsupported, launching nothing, when the counters are smaller than GdnFusedStateBytes(), channels are no multiple of 256, there are more than 64 value heads or the rows are no prefix or too few."
+params = [
+  { name = "qkv", kind = "in", elem = "f32", len = "(n_tokens - 1) * qkv_stride + (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "qkv_stride", kind = "scalar", type = "u32" },
+  { name = "z", kind = "in", elem = "f32", len = "(n_tokens - 1) * z_stride + v_heads * 128" },
+  { name = "z_stride", kind = "scalar", type = "u32" },
+  { name = "alpha_beta", kind = "inout", elem = "f32", len = "n_tokens * 2 * v_heads" },
+  { name = "conv_w", kind = "in", elem = "f32", len = "(2 * k_heads * 128 + v_heads * 128) * 4" },
+  { name = "a", kind = "in", elem = "f32", len = "v_heads" },
+  { name = "dt", kind = "in", elem = "f32", len = "v_heads" },
+  { name = "norm_w", kind = "in", elem = "f32", len = "128" },
+  { name = "conv_state", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "conv_scratch", kind = "inout", elem = "f32", len = "(n_tokens + 3) * (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "qn", kind = "out", elem = "f32", len = "n_tokens * k_heads * 128" },
+  { name = "kn", kind = "out", elem = "f32", len = "n_tokens * k_heads * 128" },
+  { name = "raw_rows", kind = "out", elem = "f32", len = "n_tokens * v_heads * 128" },
+  { name = "state", kind = "inout", elem = "f32", len = "v_heads * 128 * 128" },
+  { name = "out", kind = "out", elem = "f32", len = "n_tokens * v_heads * 128" },
+  { name = "out_rows", kind = "out", elem = "bytes", len = "n_tokens * ((v_heads * 128 + 511) / 512 * 512) / 32 * 36", optional = true },
+  { name = "state_0", kind = "inout", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "state_1", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_2", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_3", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_4", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_5", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_6", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "conv_0", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_1", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_2", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_3", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_4", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_5", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_6", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "snapshot_rows", kind = "scalar", type = "u32" },
+  { name = "ab_w", kind = "const", cpp_type = "const void*", value = "nullptr" },
+  { name = "ab_type", kind = "const", cpp_type = "gufo::models::qwen38_flash_next::rocm::WeightType", value = "gufo::models::qwen38_flash_next::rocm::WeightType::kF32" },
+  { name = "ab_x", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "ab_k", kind = "const", cpp_type = "std::uint32_t", value = "0" },
+  { name = "keep", kind = "const", cpp_type = "const std::uint32_t*", value = "nullptr" },
+  { name = "chain", kind = "const", cpp_type = "const std::uint32_t*", value = "nullptr" },
+  { name = "ring", kind = "const", cpp_type = "float*", value = "nullptr" },
+  { name = "table", kind = "const", cpp_type = "void*", value = "nullptr" },
+  { name = "pending_rows", kind = "const", cpp_type = "std::uint32_t", value = "0" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "k_heads", kind = "scalar", type = "u32" },
+  { name = "v_heads", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "fused_state", kind = "inout", elem = "u32", len = "fused_state_words" },
+  { name = "fused_state_words", kind = "scalar", type = "usize" },
+]
+requires = ["n_tokens >= 1", "n_tokens <= 8", "k_heads >= 1", "2 * v_heads <= k_heads * 128", "snapshot_rows <= 7"]
+probes = [
+  { n_tokens = 1, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 0 },
+  { n_tokens = 8, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 0, with = ["out_rows"] },
+  { n_tokens = 4, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 3, with = ["state_0", "conv_0", "state_1", "conv_1", "state_2", "conv_2"] },
+]
+
+[[launcher]]
+name = "gated_delta_net_fused_project"
+cpp = "GatedDeltaNetFusedRows"
+returns = "supported"
+doc = "gated_delta_net_fused that first writes alpha_beta = small_gemm(ab_w, ab_x) (2 * v_heads rows), inside the launch where SmallGemm's whole-pass rows allow (ab_k a multiple of 512, 16-byte aligned operands), else by a small_gemm launch before it; the same bytes either way."
+params = [
+  { name = "qkv", kind = "in", elem = "f32", len = "(n_tokens - 1) * qkv_stride + (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "qkv_stride", kind = "scalar", type = "u32" },
+  { name = "z", kind = "in", elem = "f32", len = "(n_tokens - 1) * z_stride + v_heads * 128" },
+  { name = "z_stride", kind = "scalar", type = "u32" },
+  { name = "alpha_beta", kind = "inout", elem = "f32", len = "n_tokens * 2 * v_heads" },
+  { name = "conv_w", kind = "in", elem = "f32", len = "(2 * k_heads * 128 + v_heads * 128) * 4" },
+  { name = "a", kind = "in", elem = "f32", len = "v_heads" },
+  { name = "dt", kind = "in", elem = "f32", len = "v_heads" },
+  { name = "norm_w", kind = "in", elem = "f32", len = "128" },
+  { name = "conv_state", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "conv_scratch", kind = "inout", elem = "f32", len = "(n_tokens + 3) * (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "qn", kind = "out", elem = "f32", len = "n_tokens * k_heads * 128" },
+  { name = "kn", kind = "out", elem = "f32", len = "n_tokens * k_heads * 128" },
+  { name = "raw_rows", kind = "out", elem = "f32", len = "n_tokens * v_heads * 128" },
+  { name = "state", kind = "inout", elem = "f32", len = "v_heads * 128 * 128" },
+  { name = "out", kind = "out", elem = "f32", len = "n_tokens * v_heads * 128" },
+  { name = "out_rows", kind = "out", elem = "bytes", len = "n_tokens * ((v_heads * 128 + 511) / 512 * 512) / 32 * 36", optional = true },
+  { name = "state_0", kind = "inout", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "state_1", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_2", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_3", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_4", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_5", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_6", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "conv_0", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_1", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_2", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_3", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_4", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_5", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_6", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "snapshot_rows", kind = "scalar", type = "u32" },
+  { name = "ab_w", kind = "quant", rows = "2 * v_heads", cols = "ab_k", formats = ["F32", "BF16", "F16"] },
+  { name = "ab_type", kind = "format", of = "ab_w" },
+  { name = "ab_x", kind = "in", elem = "f32", len = "n_tokens * ab_k" },
+  { name = "ab_k", kind = "scalar", type = "u32" },
+  { name = "keep", kind = "const", cpp_type = "const std::uint32_t*", value = "nullptr" },
+  { name = "chain", kind = "const", cpp_type = "const std::uint32_t*", value = "nullptr" },
+  { name = "ring", kind = "const", cpp_type = "float*", value = "nullptr" },
+  { name = "table", kind = "const", cpp_type = "void*", value = "nullptr" },
+  { name = "pending_rows", kind = "const", cpp_type = "std::uint32_t", value = "0" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "k_heads", kind = "scalar", type = "u32" },
+  { name = "v_heads", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "fused_state", kind = "inout", elem = "u32", len = "fused_state_words" },
+  { name = "fused_state_words", kind = "scalar", type = "usize" },
+]
+requires = ["n_tokens >= 1", "n_tokens <= 8", "k_heads >= 1", "2 * v_heads <= k_heads * 128", "snapshot_rows <= 7"]
+probes = [
+  { ab_w = "F32", ab_k = 2560, n_tokens = 1, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 0, with = ["out_rows"] },
+  { ab_w = "BF16", ab_k = 2560, n_tokens = 8, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 7, with = ["state_0", "conv_0", "state_1", "conv_1", "state_2", "conv_2", "state_3", "conv_3", "state_4", "conv_4", "state_5", "conv_5", "state_6", "conv_6"] },
+  { ab_w = "F16", ab_k = 100, n_tokens = 2, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 0 },
+]
+
+[[launcher]]
+name = "gated_delta_net_fused_project_pending"
+cpp = "GatedDeltaNetFusedRows"
+returns = "supported"
+doc = "gated_delta_net_fused_project that applies a pending rollback or chained state itself (Gufo #1459, GdnPending). With a nonzero `keep` at run time the state and history are the ones after the first `keep` rollback rows, rebuilt from those rows (restore_gdn_state's arithmetic and the history copy), and this pass then writes its own rows over them. With `ring` the state is chained: the pass rebuilds it from the stored state (or the pending rollback) and `chain[2]` update rows of the ring from slot `chain[1]`, appends its own rows after them, writes no state, no first rollback row and none of the later rows' keys, decays and betas unless `chain[3]` (flush) is nonzero, and takes its history from rollback row `chain[0]` - 1 when `chain[0]` is nonzero. The given rollback rows (`pending_rows` of them, possibly none) back these words; `table` holds their addresses, which the launcher writes from the host. Trusted: no queued work still reads `table` with other rows, as a session's table when its rollback rows never move."
+params = [
+  { name = "qkv", kind = "in", elem = "f32", len = "(n_tokens - 1) * qkv_stride + (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "qkv_stride", kind = "scalar", type = "u32" },
+  { name = "z", kind = "in", elem = "f32", len = "(n_tokens - 1) * z_stride + v_heads * 128" },
+  { name = "z_stride", kind = "scalar", type = "u32" },
+  { name = "alpha_beta", kind = "inout", elem = "f32", len = "n_tokens * 2 * v_heads" },
+  { name = "conv_w", kind = "in", elem = "f32", len = "(2 * k_heads * 128 + v_heads * 128) * 4" },
+  { name = "a", kind = "in", elem = "f32", len = "v_heads" },
+  { name = "dt", kind = "in", elem = "f32", len = "v_heads" },
+  { name = "norm_w", kind = "in", elem = "f32", len = "128" },
+  { name = "conv_state", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "conv_scratch", kind = "inout", elem = "f32", len = "(n_tokens + 3) * (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "qn", kind = "out", elem = "f32", len = "n_tokens * k_heads * 128" },
+  { name = "kn", kind = "out", elem = "f32", len = "n_tokens * k_heads * 128" },
+  { name = "raw_rows", kind = "out", elem = "f32", len = "n_tokens * v_heads * 128" },
+  { name = "state", kind = "inout", elem = "f32", len = "v_heads * 128 * 128" },
+  { name = "out", kind = "out", elem = "f32", len = "n_tokens * v_heads * 128" },
+  { name = "out_rows", kind = "out", elem = "bytes", len = "n_tokens * ((v_heads * 128 + 511) / 512 * 512) / 32 * 36", optional = true },
+  { name = "state_0", kind = "inout", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "state_1", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_2", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_3", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_4", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_5", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_6", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "conv_0", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_1", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_2", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_3", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_4", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_5", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_6", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "snapshot_rows", kind = "scalar", type = "u32" },
+  { name = "ab_w", kind = "quant", rows = "2 * v_heads", cols = "ab_k", formats = ["F32", "BF16", "F16"] },
+  { name = "ab_type", kind = "format", of = "ab_w" },
+  { name = "ab_x", kind = "in", elem = "f32", len = "n_tokens * ab_k" },
+  { name = "ab_k", kind = "scalar", type = "u32" },
+  { name = "keep", kind = "indices", len = "1", below = "pending_rows + 1" },
+  { name = "chain", kind = "indices", len = "4", below = "25" },
+  { name = "ring", kind = "inout", elem = "f32", len = "24 * (k_heads * 128 + v_heads * 130)", optional = true },
+  { name = "table", kind = "out", elem = "bytes", len = "8 * 31", host_visible = true },
+  { name = "pending_rows", kind = "scalar", type = "u32" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "k_heads", kind = "scalar", type = "u32" },
+  { name = "v_heads", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "fused_state", kind = "inout", elem = "u32", len = "fused_state_words" },
+  { name = "fused_state_words", kind = "scalar", type = "usize" },
+]
+requires = ["n_tokens >= 1", "n_tokens <= 8", "k_heads >= 1", "2 * v_heads <= k_heads * 128", "snapshot_rows <= 7", "pending_rows <= 7"]
+probes = [
+  { ab_w = "F32", ab_k = 2560, pending_rows = 7, n_tokens = 1, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 0, with = ["state_0", "conv_0", "state_1", "conv_1", "state_2", "conv_2", "state_3", "conv_3", "state_4", "conv_4", "state_5", "conv_5", "state_6", "conv_6", "out_rows"] },
+  { ab_w = "BF16", ab_k = 2560, pending_rows = 7, n_tokens = 8, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 7, with = ["state_0", "conv_0", "state_1", "conv_1", "state_2", "conv_2", "state_3", "conv_3", "state_4", "conv_4", "state_5", "conv_5", "state_6", "conv_6", "ring"] },
+]
+
+[[launcher]]
+name = "gated_delta_net_fused_pending"
+cpp = "GatedDeltaNetFusedRows"
+returns = "supported"
+doc = "gated_delta_net_fused (alpha/beta rows given) that applies a pending rollback or chained state itself (Gufo #1459, GdnPending). With a nonzero `keep` at run time the state and history are the ones after the first `keep` rollback rows, rebuilt from those rows (restore_gdn_state's arithmetic and the history copy), and this pass then writes its own rows over them. With `ring` the state is chained: the pass rebuilds it from the stored state (or the pending rollback) and `chain[2]` update rows of the ring from slot `chain[1]`, appends its own rows after them, writes no state, no first rollback row and none of the later rows' keys, decays and betas unless `chain[3]` (flush) is nonzero, and takes its history from rollback row `chain[0]` - 1 when `chain[0]` is nonzero. The given rollback rows (`pending_rows` of them, possibly none) back these words; `table` holds their addresses, which the launcher writes from the host. Trusted: no queued work still reads `table` with other rows, as a session's table when its rollback rows never move."
+params = [
+  { name = "qkv", kind = "in", elem = "f32", len = "(n_tokens - 1) * qkv_stride + (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "qkv_stride", kind = "scalar", type = "u32" },
+  { name = "z", kind = "in", elem = "f32", len = "(n_tokens - 1) * z_stride + v_heads * 128" },
+  { name = "z_stride", kind = "scalar", type = "u32" },
+  { name = "alpha_beta", kind = "inout", elem = "f32", len = "n_tokens * 2 * v_heads" },
+  { name = "conv_w", kind = "in", elem = "f32", len = "(2 * k_heads * 128 + v_heads * 128) * 4" },
+  { name = "a", kind = "in", elem = "f32", len = "v_heads" },
+  { name = "dt", kind = "in", elem = "f32", len = "v_heads" },
+  { name = "norm_w", kind = "in", elem = "f32", len = "128" },
+  { name = "conv_state", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "conv_scratch", kind = "inout", elem = "f32", len = "(n_tokens + 3) * (2 * k_heads * 128 + v_heads * 128)" },
+  { name = "qn", kind = "out", elem = "f32", len = "n_tokens * k_heads * 128" },
+  { name = "kn", kind = "out", elem = "f32", len = "n_tokens * k_heads * 128" },
+  { name = "raw_rows", kind = "out", elem = "f32", len = "n_tokens * v_heads * 128" },
+  { name = "state", kind = "inout", elem = "f32", len = "v_heads * 128 * 128" },
+  { name = "out", kind = "out", elem = "f32", len = "n_tokens * v_heads * 128" },
+  { name = "out_rows", kind = "out", elem = "bytes", len = "n_tokens * ((v_heads * 128 + 511) / 512 * 512) / 32 * 36", optional = true },
+  { name = "state_0", kind = "inout", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "state_1", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_2", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_3", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_4", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_5", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "state_6", kind = "inout", elem = "f32", len = "k_heads * 128 + v_heads * 130", optional = true },
+  { name = "conv_0", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_1", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_2", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_3", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_4", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_5", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "conv_6", kind = "inout", elem = "f32", len = "3 * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "snapshot_rows", kind = "scalar", type = "u32" },
+  { name = "ab_w", kind = "const", cpp_type = "const void*", value = "nullptr" },
+  { name = "ab_type", kind = "const", cpp_type = "gufo::models::qwen38_flash_next::rocm::WeightType", value = "gufo::models::qwen38_flash_next::rocm::WeightType::kF32" },
+  { name = "ab_x", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "ab_k", kind = "const", cpp_type = "std::uint32_t", value = "0" },
+  { name = "keep", kind = "indices", len = "1", below = "pending_rows + 1" },
+  { name = "chain", kind = "indices", len = "4", below = "25" },
+  { name = "ring", kind = "inout", elem = "f32", len = "24 * (k_heads * 128 + v_heads * 130)", optional = true },
+  { name = "table", kind = "out", elem = "bytes", len = "8 * 31", host_visible = true },
+  { name = "pending_rows", kind = "scalar", type = "u32" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "k_heads", kind = "scalar", type = "u32" },
+  { name = "v_heads", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "fused_state", kind = "inout", elem = "u32", len = "fused_state_words" },
+  { name = "fused_state_words", kind = "scalar", type = "usize" },
+]
+requires = ["n_tokens >= 1", "n_tokens <= 8", "k_heads >= 1", "2 * v_heads <= k_heads * 128", "snapshot_rows <= 7", "pending_rows <= 7"]
+probes = [
+  { pending_rows = 0, n_tokens = 1, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 0, with = ["ring"] },
+  { pending_rows = 7, n_tokens = 1, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 0, with = ["state_0", "conv_0", "state_1", "conv_1", "state_2", "conv_2", "state_3", "conv_3", "state_4", "conv_4", "state_5", "conv_5", "state_6", "conv_6", "out_rows"] },
+  { pending_rows = 7, n_tokens = 8, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, eps = 1e-6, fused_state_words = 1029, fused_state = 0, snapshot_rows = 7, with = ["state_0", "conv_0", "state_1", "conv_1", "state_2", "conv_2", "state_3", "conv_3", "state_4", "conv_4", "state_5", "conv_5", "state_6", "conv_6", "ring"] },
+]
+
+[[launcher]]
+name = "apply_gdn_chains"
+cpp = "ApplyGdnChainsRows"
+returns = "supported"
+doc = "Stores every listed layer's chained state (Gufo #1459): `rows` update rows of its ring from slot `start` (modulo 24) replayed over the state with restore_gdn_state's arithmetic. Unsupported, launching nothing, for more than 40 layers."
+params = [
+  { name = "state", kind = "inout", elem = "f32", list = "layers", len = "v_heads * 128 * 128" },
+  { name = "ring", kind = "in", elem = "f32", list = "layers", len = "24 * (k_heads * 128 + v_heads * 130)" },
+  { name = "layers", kind = "scalar", type = "u32" },
+  { name = "start", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "k_heads", kind = "scalar", type = "u32" },
+  { name = "v_heads", kind = "scalar", type = "u32" },
+]
+requires = ["k_heads >= 1", "rows <= 24"]
+probes = [
+  { layers = 2, start = 20, rows = 9, k_heads = 16, v_heads = 48 },
+  { layers = 1, start = 0, rows = 0, k_heads = 16, v_heads = 48 },
+]
+
+[[launcher]]
 name = "gated_delta_net_batch"
 cpp = "GatedDeltaNetBatchRows"
 returns = "supported"
@@ -1790,6 +2183,51 @@ params = [
 ]
 requires = ["ratio >= 1", "dim <= 256", "rotary_dim <= dim", "capacity >= 1", "n_tokens <= max_context"]
 probes = [{ n_tokens = 3, grid_blocks = 4, ratio = 4, dim = 128, rotary_dim = 64, theta = 1e7, eps = 1e-6, capacity = 16, max_context = 16, yarn_enabled = 0, yarn_low = 0.0, yarn_high = 0.0, yarn_inv_factor = 1.0, yarn_mscale = 1.0 }]
+
+[[launcher]]
+name = "indexer_decode_fused"
+cpp = "IndexerDecodeFusedRows"
+returns = "supported"
+doc = "A sparse decode pass's indexer (1-8 rows, four 128-wide heads) as one launch (Gufo #1459, IndexerDecodeFusedKernel): small_gemm of the key and query projections into ik and iq, store_rows of the keys into the ring, rms_norm_rows_in_place and rope of the queries, and pool_indexer_blocks, byte for byte those launches' outputs. `state` holds the counters: zeroed once, every completed launch leaves them zero, so graphs replay it; launches sharing it are stream-ordered. Unsupported, launching nothing, for another shape, unaligned operands, k not a multiple of 512 or a state smaller than IndexerFusedStateBytes()."
+params = [
+  { name = "wk", kind = "quant", rows = "dim", cols = "k", formats = ["F32", "BF16", "F16"] },
+  { name = "wq", kind = "quant", rows = "heads * dim", cols = "k", formats = ["F32", "BF16", "F16"], same_format = "wk" },
+  { name = "weight_type", kind = "format", of = "wk" },
+  { name = "x", kind = "in", elem = "f32", len = "n_tokens * k" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "ik", kind = "out", elem = "f32", len = "n_tokens * dim" },
+  { name = "iq", kind = "out", elem = "f32", len = "n_tokens * heads * dim" },
+  { name = "ring", kind = "inout", elem = "f32", len = "capacity * dim" },
+  { name = "q_gamma", kind = "in", elem = "f32", len = "dim" },
+  { name = "k_gamma", kind = "in", elem = "f32", len = "dim" },
+  { name = "blocks", kind = "inout", elem = "f16", len = "(max_context / ratio) * dim" },
+  { name = "first_block", kind = "indices", len = "1", below = "max_context / ratio + 1" },
+  { name = "start_pos", kind = "indices", len = "1", below = "max_context - n_tokens + 1" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "dim", kind = "scalar", type = "u32" },
+  { name = "ratio", kind = "scalar", type = "u32" },
+  { name = "rotary_dim", kind = "scalar", type = "u32" },
+  { name = "theta", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "capacity", kind = "scalar", type = "u32" },
+  { name = "pool_blocks", kind = "scalar", type = "u32" },
+  { name = "rope", kind = "table", elem = "i32", width = 3, cpp_type = "const gufo::models::qwen::vision::DeviceRope*", optional = true },
+  { name = "yarn_enabled", kind = "scalar", type = "u32" },
+  { name = "yarn_low", kind = "scalar", type = "f32" },
+  { name = "yarn_high", kind = "scalar", type = "f32" },
+  { name = "yarn_inv_factor", kind = "scalar", type = "f32" },
+  { name = "yarn_mscale", kind = "scalar", type = "f32" },
+  { name = "state", kind = "inout", elem = "u32", len = "state_words" },
+  { name = "state_words", kind = "scalar", type = "usize" },
+  { name = "max_context", kind = "scalar", type = "u32", contract_only = true },
+]
+# The pooling covers what pool_indexer_blocks does with grid_blocks = pool_blocks.
+requires = ["ratio >= 1", "dim <= 256", "rotary_dim <= dim", "capacity >= 1", "n_tokens <= max_context"]
+probes = [
+  { wk = "BF16", wq = "BF16", k = 2560, n_tokens = 1, heads = 4, dim = 128, ratio = 4, rotary_dim = 64, theta = 1e7, eps = 1e-6, capacity = 16, pool_blocks = 4, max_context = 16, yarn_enabled = 0, yarn_low = 0.0, yarn_high = 0.0, yarn_inv_factor = 1.0, yarn_mscale = 1.0, state_words = 4, state = 0 },
+  { wk = "F16", wq = "F16", k = 512, n_tokens = 8, heads = 4, dim = 128, ratio = 4, rotary_dim = 64, theta = 1e7, eps = 1e-6, capacity = 16, pool_blocks = 4, max_context = 16, yarn_enabled = 1, yarn_low = 2.0, yarn_high = 20.0, yarn_inv_factor = 0.25, yarn_mscale = 1.1, state_words = 4, state = 0 },
+]
 
 [[launcher]]
 name = "rerotate_keys_in_place"
@@ -2156,6 +2594,22 @@ requires = ["rows >= 1", "cols >= 256", "cols % 256 == 0"]
 probes = [{ rows = 3, cols = 2560 }, { rows = 1, cols = 256 }]
 
 [[launcher]]
+name = "sketch_q4k"
+cpp = "SketchQ4KRows"
+returns = "supported"
+doc = "The two-bit sketch of the Q4_K draft head (Gufo #1459, SketchQ4K): per 32 weights a DraftSketchGroup of codes (8 bytes) and a scale byte e, the group's scale being row_scales[row] * 2^(-e / 16). Unsupported, launching nothing, unless cols is a multiple of 256 of at most 256 groups."
+params = [
+  { name = "q4k", kind = "in", elem = "bytes", len = "rows * (cols / 256) * 144" },
+  { name = "codes", kind = "out", elem = "bytes", len = "rows * (cols / 32) * 8" },
+  { name = "scales", kind = "out", elem = "bytes", len = "rows * (cols / 32)" },
+  { name = "row_scales", kind = "out", elem = "f32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "cols >= 256"]
+probes = [{ rows = 3, cols = 2560 }, { rows = 1, cols = 256 }]
+
+[[launcher]]
 name = "gather_draft_logits"
 cpp = "GatherDraftLogits"
 returns = "void"
@@ -2326,7 +2780,7 @@ probes = [{ up = "Q8_0", gate = "Q8_0", m = 640, n = 3, k = 2560 }]
 name = "mmq_q4k_dense_vec"
 cpp = "MmqQ4KDenseVec"
 returns = "supported"
-doc = "out[t][m] = W . x[t] over Q4_K weights (the MTP draft head) and 1-8 Q8_1 rows, one wave per weight row: 2-8 rows equal mmq_moe_vec's routed expert bit for bit; the one-row form, compiled apart under fast math, rounds differently in the last bits (as in the C++ build)."
+doc = "out[t][m] = W . x[t] over Q4_K weights (the MTP draft head) and 1-8 Q8_1 rows, one wave per weight row: every row equals mmq_moe_vec's routed expert bit for bit at every width (Gufo #1397)."
 params = [
   { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q4_K"], tail = "4096" },
   { name = "rows_q8", kind = "in", elem = "bytes", len = "n * ((k + 511) / 512 * 512) / 32 * 36" },
@@ -2340,6 +2794,29 @@ probes = [
   { w = "Q4_K", m = 1100, n = 1, k = 2560 },
   { w = "Q4_K", m = 300, n = 8, k = 2560 },
   { w = "Q4_K", m = 3, n = 5, k = 256 },
+]
+
+[[launcher]]
+name = "mmq_q4k_sketch_vec"
+cpp = "MmqQ4KSketchVec"
+returns = "supported"
+doc = "One Q8_1 row through the Q4_K draft head's two-bit sketch (Gufo #1459, qfn_mmq_q4_K_sketch_vec_preq): every row's sketch logit, then mmq_q4k_dense_vec's logit, bit for bit, for each row whose sketch logit lies within `margin` of the largest. `counters` are two words: zeroed once, every completed launch leaves them zero; launches sharing them are stream-ordered. Unsupported unless k is a multiple of 256 up to 3,072."
+params = [
+  { name = "codes", kind = "in", elem = "bytes", len = "m * (k / 32) * 8" },
+  { name = "scales", kind = "in", elem = "bytes", len = "m * (k / 32)" },
+  { name = "row_scales", kind = "in", elem = "f32", len = "m" },
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q4_K"], tail = "4096" },
+  { name = "row_q8", kind = "in", elem = "bytes", len = "((k + 511) / 512 * 512) / 32 * 36" },
+  { name = "out", kind = "out", elem = "f32", len = "m" },
+  { name = "counters", kind = "inout", elem = "u32", len = "2" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "margin", kind = "scalar", type = "f32" },
+]
+requires = ["m >= 1"]
+probes = [
+  { w = "Q4_K", m = 4133, k = 2560, margin = 10.0, counters = 0 },
+  { w = "Q4_K", m = 33, k = 256, margin = 1e30, counters = 0 },
 ]
 
 [[launcher]]

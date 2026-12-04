@@ -48,6 +48,19 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         self.cache.restores_beside_decode()
     }
 
+    /// Waits until no frontier capture after a commit runs; see
+    /// [`ComponentTextCache::await_frontier_captures`].
+    pub fn await_frontier_captures(&self) {
+        self.cache.await_frontier_captures();
+    }
+
+    /// Wakes admissions waiting for disk writes that read their slot in
+    /// place to check their cancellation again; see
+    /// [`ComponentTextCache::wake_write_waits`].
+    pub fn wake_write_waits(&self) {
+        self.cache.wake_write_waits();
+    }
+
     /// Acquires a state for `prompt` with default options.
     pub fn acquire(&self, prompt: Vec<Token>) -> Result<PoolRequest<R>> {
         self.acquire_with(prompt, AcquireOptions::default())
@@ -66,8 +79,11 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     }
 
     /// [`acquire_with`](Self::acquire_with) whose restore runs its copies
-    /// through `run_copies` when given, told how long they would stop the
-    /// calling thread ([`RestoreRunner`]).
+    /// through `run_copies` when given and
+    /// [`restores_beside_decode`](Self::restores_beside_decode), told how
+    /// long they would stop the calling thread ([`RestoreRunner`]). A wait
+    /// for a disk write runs through it whenever given, and then calls
+    /// `is_cancelled` on the thread that runs it, not only on the caller's.
     pub fn acquire_restoring(
         &self,
         prompt: Vec<Token>,
@@ -83,6 +99,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             stop_at_eos,
             persist,
             mut state,
+            waited_checkpoint,
         } = options;
         sampling.validate()?;
         if prompt.is_empty() {
@@ -110,6 +127,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                 tokens: ticket.tokens,
                 reservation: &mut ticket.reservation,
             }),
+            waited_checkpoint,
         )?
         else {
             return Ok(PoolRequest::empty());

@@ -1,5 +1,5 @@
 //! PCM16 and strict base64 for audio APIs and the WebSocket handshake
-//! (`src/cli/serve/audio_stream.hpp`).
+//! (`src/serving/audio/audio_stream.hpp`).
 
 /// Little-endian PCM16; empty for nonempty input with a non-finite sample.
 pub fn encode_pcm16(samples: &[f32]) -> Vec<u8> {
@@ -12,6 +12,16 @@ pub fn encode_pcm16(samples: &[f32]) -> Vec<u8> {
         *pair = ((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes();
     }
     bytes
+}
+
+/// Mono floats of little-endian PCM16 bytes (`DecodePcm16`).
+pub fn decode_pcm16(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
+        .collect()
 }
 
 /// `EncodeAudioBase64`.

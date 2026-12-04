@@ -58,8 +58,14 @@ cargo test --profile gpu-test -p gufo-loom         # no GPU, no Loom runtime
   device until the call marker, a package without a dialect (no tool
   grammar; a reasoning close other than `</think>` turns grammars off),
   hosted and device rows in one batch, select/advance against the batch,
-  the reasoning close from the template, and the native grammars accepting
-  the templates' own renderings (`qwen_xml`, `gemma4`).
+  the reasoning close from the template, the native grammars accepting
+  the templates' own renderings (`qwen_xml`, `gemma4`), and `--speculative`
+  refused by a package without a drafter (Gufo 0.39.0's #1374).
+- `gufo`'s `prompt::tests` and `bench::tests` (upstream
+  `text_cli_dispatch_test.cpp`, #1373 and #1374): `prompt`, `chat` and
+  `bench` give a package the backend and the draft model of that backend's
+  option, as `serve` does, and leave a missing draft model to it; the
+  built-in models' drivers refuse one (`tests/text_cli_dispatch.rs`).
 - `tests/package.rs` (upstream `package_test.cpp`): presets per GPU,
   installed and fetched layouts, option overrides, missing files, stale
   private directories (the `flock` owner lock, as Gufo's), linked
@@ -101,3 +107,8 @@ image and the cache reuse.
 
 - Reasoning tokens are counted from token sequences, Gufo v0.36.0 counts
   them in the emitted text (`piece_ends`); equal on every comparison above.
+- Gufo 0.39.0's `inkling2` call format (#1347) comes with the Inkling 2
+  port: until then a package with that format has no tool grammar and
+  serves tool requests unconstrained, as under Gufo 0.36.0. The commit's
+  `auto_on_device` dialect flag, which keeps harmony's and Glimmer's
+  automatic tool use on the device, is ported.

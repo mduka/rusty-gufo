@@ -9,14 +9,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::Read as _;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use gufo_cache::checkpoint::{CheckpointRequest, PayloadRequest};
 use gufo_cache::disk::{
-    CompatibilityDigest, DiskCatalog, DiskComponent, DiskDescription, DiskEviction, DiskFileId,
-    DiskManifest, DiskPayload, DiskReadPin, DiskStore,
+    CompatibilityDigest, DiskCatalog, DiskCatalogTokens, DiskComponent, DiskDescription,
+    DiskEviction, DiskFileId, DiskManifest, DiskPayload, DiskReadPin, DiskStore, DiskTokenStorage,
 };
 use gufo_cache::prefix_index::{
     IndexEntryId, LiveFrontier, PrefixCandidate, PrefixIndex, PrefixLookup, PrefixQuery,
@@ -27,8 +28,8 @@ use gufo_cache::retention::{
     RetentionRequest, grid_limit, plan_captures,
 };
 use gufo_cache::streaming::{
-    PersistenceJob, PersistenceQueue, PersistenceQueueConfig, PersistenceQueueStats,
-    PersistenceSource, StreamedStore, TransferTiming, minimum_staging_bytes,
+    PersistenceDependency, PersistenceJob, PersistenceQueue, PersistenceQueueConfig,
+    PersistenceQueueStats, PersistenceSource, StreamedStore, TransferTiming, minimum_staging_bytes,
 };
 use gufo_cache::{
     Adapter, BorrowedLocation, BorrowedRows, Checkpoint, CheckpointId, CheckpointPurpose,
@@ -80,6 +81,109 @@ const UNCOVERED_TOKENS: usize = 4096;
 /// The refusal of a generated-frontier capture without room for one more
 /// capture after it (`FrontierHeadroomRefused`).
 const FRONTIER_HEADROOM: &str = "frontier capture headroom";
+
+/// Why a disk-only capture failed (`CaptureDurable`'s exceptions): refused
+/// for lack of room at `site`, with the bytes that step asked for, zero when
+/// it asked for none (`DurableCaptureRefused`), or any other failure.
+#[derive(Debug)]
+enum DurableError {
+    Refused { site: &'static str, requested: usize },
+    Failed(gufo_cache::Error),
+}
+
+impl From<gufo_cache::Error> for DurableError {
+    fn from(error: gufo_cache::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Why a capture failed (`Capture`'s exceptions): refused for lack of room,
+/// with the reason and site its `capture_refused` event logged
+/// (`CaptureRefused`, whose message is the reason), or any other failure.
+#[derive(Debug)]
+enum CaptureError {
+    Refused { reason: &'static str, site: &'static str },
+    Failed(gufo_cache::Error),
+}
+
+impl From<gufo_cache::Error> for CaptureError {
+    fn from(error: gufo_cache::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<CaptureError> for Error {
+    fn from(error: CaptureError) -> Self {
+        match error {
+            CaptureError::Refused { reason, .. } => Error::runtime(reason),
+            CaptureError::Failed(error) => error.into(),
+        }
+    }
+}
+
+impl CaptureError {
+    /// The reason and site of a refused frontier capture, appended to its
+    /// event (`FrontierRefusal`).
+    fn frontier_refusal(&self) -> String {
+        match self {
+            Self::Refused { reason, site } => format!("reason={reason} site={site}"),
+            Self::Failed(error) => format!("reason={error}"),
+        }
+    }
+}
+
+/// RAM a checkpoint holds at any depth: each private state, plus at most a
+/// window and the partial chunk before it for each window component
+/// (`FixedCheckpointBytes`).
+fn fixed_checkpoint_bytes(components: &[gufo_cache::ComponentDescriptor]) -> usize {
+    let mut bytes = 0;
+    for d in components {
+        match d.kind {
+            ComponentKind::PrivateState => bytes += d.state_bytes,
+            ComponentKind::WindowRows => {
+                bytes += (d.window_rows + d.rows_per_chunk - 1) as usize * d.row_bytes;
+            }
+            ComponentKind::AppendRows => {}
+        }
+    }
+    bytes
+}
+
+/// A checkpoint larger than the RAM budget is captured for disk only, so an
+/// explicit budget that cannot hold one of the whole context stops holding
+/// a long conversation's checkpoints in RAM past `covered_tokens`
+/// (`WarnBudgetBelowContext`). Rows grow with the conversation; private
+/// states and windows are a fixed charge. `covered_tokens` is an upper
+/// bound: it ignores the metadata the ledger already charges and assumes
+/// one conversation, whatever `--sessions` is.
+fn warn_budget_below_context(
+    components: &[gufo_cache::ComponentDescriptor],
+    context: usize,
+    budget: usize,
+) {
+    let fixed = fixed_checkpoint_bytes(components);
+    let per_token: usize = components
+        .iter()
+        .filter(|d| d.kind == ComponentKind::AppendRows)
+        .map(|d| d.row_bytes)
+        .sum();
+    if per_token == 0 || context == 0 {
+        return;
+    }
+    let covered = if budget > fixed { (budget - fixed) / per_token } else { 0 };
+    if covered >= context {
+        return;
+    }
+    logging::warn(
+        "cache",
+        &format!(
+            "{SCHEMA} event=ram_budget_below_context option=--cache-ram-bytes \
+             budget_bytes={budget} covered_tokens={covered} context_tokens={context} \
+             bytes_per_token={per_token} needed_bytes={}",
+            fixed + context * per_token
+        ),
+    );
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -252,14 +356,78 @@ impl ComponentSnapshot {
     }
 }
 
+/// Keeps published chunks on disk for the captures that inherit them
+/// (`ChunkCoverage`, Gufo #1549): pins on published checkpoints, and the
+/// coverage of a still-queued capture they inherit from.
+struct ChunkCoverage {
+    /// Changed under the state lock.
+    hold: Mutex<CoverageHold>,
+    /// Every shared chunk the capture owning this coverage hands to its
+    /// descendants (its sources' and dependencies'), sorted by file; fixed
+    /// before the capture is queued. When the queue moves those sources to
+    /// another write, that write's publication pins itself here.
+    provides: Vec<PersistenceDependency>,
+}
+
+#[derive(Default)]
+struct CoverageHold {
+    pins: Vec<DiskReadPin>,
+    pending: Option<Arc<ChunkCoverage>>,
+}
+
+impl ChunkCoverage {
+    fn new(hold: CoverageHold, provides: Vec<PersistenceDependency>) -> Arc<Self> {
+        Arc::new(Self { hold: Mutex::new(hold), provides })
+    }
+
+    fn provides_lost(&self) -> bool {
+        self.provides.iter().any(PersistenceDependency::lost)
+    }
+}
+
+/// What keeps a capture's chunks on disk (Gufo #1549): `inherits` keeps the
+/// chunks it inherits, a pin on its published ancestor or the queued
+/// capture's coverage it inherits from; `coverage` covers its own chunks for
+/// its descendants, through `inherits` until it publishes, then with a pin
+/// on itself alone. Its completion lets go of both, so a capture held on
+/// for RAM pins nothing it does not inherit. Changed under the state lock.
+#[derive(Default)]
+struct CaptureCover {
+    inherits: Option<Arc<ChunkCoverage>>,
+    coverage: Option<Arc<ChunkCoverage>>,
+}
+
 /// A capture written to disk without a RAM checkpoint: its manifest and the
 /// sources the persistence job takes.
 pub(crate) struct DurableCapture {
     _metadata: ResourceCharge,
     branch: Option<Arc<u8>>,
-    _ancestor_pin: DiskReadPin,
+    cover: Mutex<CaptureCover>,
+    /// Shared chunks inherited from a still-queued capture's write.
+    dependencies: Vec<PersistenceDependency>,
+    /// [`Shared::discard_unused_frontier_writes`] chose this write: no
+    /// capture inherits from it any more. Changed under the state lock.
+    discarding: AtomicBool,
     manifest: DiskManifest,
     sources: Mutex<Vec<PersistenceSource>>,
+    /// When the queue took the write, in submission order
+    /// ([`State::queued_sequence`]); 0 before. Changed and read under the
+    /// state lock.
+    queued: AtomicU64,
+}
+
+impl DurableCapture {
+    /// Lets go of what keeps chunks on disk for it; under the state lock.
+    fn let_go(&self) {
+        let released = std::mem::take(&mut *lock(&self.cover));
+        drop(released);
+    }
+
+    /// Its coverage while a descendant holds it too (Gufo's
+    /// `use_count() > 1`; the returned clone counts one more).
+    fn shared_coverage(&self) -> Option<Arc<ChunkCoverage>> {
+        lock(&self.cover).coverage.clone().filter(|coverage| Arc::strong_count(coverage) > 2)
+    }
 }
 
 /// The identity of the prompt's inputs (`Inputs`).
@@ -366,9 +534,10 @@ fn warm_checkpoint(
     done.store(true, Ordering::Release);
 }
 
-/// Disk eviction during admission decides which conversations survive a
-/// restart; names every retired entry so retention losses can be traced.
-fn log_disk_eviction(eviction: Option<DiskEviction>) -> bool {
+/// Disk eviction for admission or for the metadata allowance decides which
+/// conversations survive a restart; names every retired entry so retention
+/// losses can be traced.
+fn log_disk_eviction(eviction: Option<&DiskEviction>, reason: &str) -> bool {
     let Some(eviction) = eviction else {
         return false;
     };
@@ -376,9 +545,9 @@ fn log_disk_eviction(eviction: Option<DiskEviction>) -> bool {
     logging::info(
         "cache",
         &format!(
-            "{SCHEMA} event=disk_entry_evicted reason=admission tokens={} checkpoint_id={} \
+            "{SCHEMA} event=disk_entry_evicted reason={reason} tokens={} checkpoint_id={} \
              purpose={} superseded={} reused={} payload_bytes={}",
-            manifest.tokens.len(),
+            eviction.description.token_count(),
             manifest.checkpoint.0,
             manifest.purpose as u32,
             u8::from(eviction.superseded),
@@ -387,6 +556,93 @@ fn log_disk_eviction(eviction: Option<DiskEviction>) -> bool {
         ),
     );
     true
+}
+
+/// What a [`DiskMetadataTesting`] calls with a new cache's disk store.
+pub type RecoveredDiskHook = Box<dyn Fn(&Arc<DiskStore>)>;
+
+/// What a live [`DiskMetadataTesting`] installs on its thread.
+struct DiskMetadataOverride {
+    allowance_bytes: usize,
+    recovered: Option<RecoveredDiskHook>,
+}
+
+thread_local! {
+    static DISK_METADATA_TESTING: RefCell<Option<Rc<DiskMetadataOverride>>> =
+        const { RefCell::new(None) };
+}
+
+/// Tests only (Gufo #1471). While one is alive, caches constructed on its
+/// thread use `allowance_bytes` in place of
+/// [`gufo_cache::disk::disk_metadata_allowance`] and pass their disk store
+/// to `recovered` before fitting recovered checkpoints to it.
+pub struct DiskMetadataTesting {
+    previous: Option<Rc<DiskMetadataOverride>>,
+}
+
+impl DiskMetadataTesting {
+    pub fn new(allowance_bytes: usize, recovered: Option<RecoveredDiskHook>) -> Self {
+        let installed = Rc::new(DiskMetadataOverride { allowance_bytes, recovered });
+        let previous = DISK_METADATA_TESTING.with(|testing| testing.replace(Some(installed)));
+        Self { previous }
+    }
+}
+
+impl Drop for DiskMetadataTesting {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        let _ = DISK_METADATA_TESTING.try_with(|testing| testing.replace(previous));
+    }
+}
+
+thread_local! {
+    /// The cap a live [`WriteWaitTesting`] installs on its thread.
+    static WRITE_WAIT_TESTING: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// The checkpoint [`Shared::discard_retired_writes`] is discarding on
+    /// this thread: its completion runs inside `discard_pending`, here, only
+    /// when it was discarded.
+    static DISCARDING_CHECKPOINT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Tests only (Gufo #1482). While one is alive, caches constructed on its
+/// thread wait at most `other_cap` for another conversation's disk writes
+/// that read the slot an acquire takes, in place of
+/// [`OTHER_WRITE_WAIT_CAP`]: a test write may take longer than that on a
+/// loaded host.
+pub struct WriteWaitTesting {
+    previous: Option<Duration>,
+    /// Restored on the thread that installed it.
+    _thread: std::marker::PhantomData<Rc<()>>,
+}
+
+impl WriteWaitTesting {
+    pub fn new(other_cap: Duration) -> Self {
+        let previous = WRITE_WAIT_TESTING.with(|testing| testing.replace(Some(other_cap)));
+        Self { previous, _thread: std::marker::PhantomData }
+    }
+}
+
+impl Drop for WriteWaitTesting {
+    fn drop(&mut self) {
+        let _ = WRITE_WAIT_TESTING.try_with(|testing| testing.set(self.previous));
+    }
+}
+
+/// Marks the checkpoint [`Shared::discard_retired_writes`] discards on this
+/// thread until dropped.
+struct Discarding;
+
+impl Discarding {
+    fn new(id: CheckpointId) -> Self {
+        DISCARDING_CHECKPOINT.with(|discarding| discarding.set(id.0));
+        Self
+    }
+}
+
+impl Drop for Discarding {
+    fn drop(&mut self) {
+        let _ = DISCARDING_CHECKPOINT.try_with(|discarding| discarding.set(0));
+    }
 }
 
 /// A published checkpoint that is still resident restores from RAM, so its
@@ -564,9 +820,21 @@ struct Entry {
     frontier_active: bool,
     frontier_worker: Option<std::thread::JoinHandle<()>>,
     /// Disk writes that read this session's rows in place (`observe`): the
-    /// tokens each covers and when it was captured. Until a write finishes,
-    /// state reclaim keeps those rows mapped and drops the frontier last.
+    /// tokens each covers, when it was captured and its checkpoint. Until a
+    /// write finishes, state reclaim keeps those rows mapped and drops the
+    /// frontier last, and a cold acquire may wait for it
+    /// ([`Shared::awaited_writes`]).
     observed: Vec<ObservedWrite>,
+    /// Consecutive waits for this slot's disk writes that ran out, and how
+    /// many more acquires of this slot that would wait skip it because of
+    /// them ([`Shared::await_writes`]). Per slot, whichever conversation
+    /// wrote: see [`WRITE_WAIT_BACKOFF_STEPS`].
+    write_wait_timeouts: u32,
+    write_wait_skips: u32,
+    /// An acquire waits for this slot's disk writes
+    /// ([`Shared::await_writes`]): `busy` for it alone, so the writer does
+    /// not yield to it.
+    write_waiting: bool,
 }
 
 /// A disk write reading a session's rows in place.
@@ -574,6 +842,86 @@ struct ObservedWrite {
     rows: std::sync::Weak<BorrowedRows>,
     tokens: usize,
     captured: Instant,
+    checkpoint: CheckpointId,
+}
+
+/// A cold acquire waits at most this long for disk writes that read the
+/// slot it takes and save its own prompt's prefill
+/// ([`Shared::awaited_writes`]). Admission waits meanwhile.
+const WRITE_WAIT_CAP: Duration = Duration::from_secs(5);
+
+/// The cap for another conversation's writes, which the request switching
+/// branches pays for without using. As of November 2026, Flash-Next
+/// branch-switch replays (Gufo #1481) published a 2.1 GB side-branch write
+/// about 0.9 s into such a wait, which kept a 34 s branch; the next one,
+/// 585 tokens deeper, took 2 s more to save 0.375 s. A 2.8 GB write already
+/// writing at about 0.4 GB/s published 2 s in, and the 5 s cap timed out on
+/// the two queued behind it (Gufo #1482).
+const OTHER_WRITE_WAIT_CAP: Duration = Duration::from_millis(1500);
+
+/// After this many consecutive timeouts a slot's acquires wait at most once
+/// in `2^WRITE_WAIT_BACKOFF_STEPS` ([`Shared::await_writes`]): at most 5 s
+/// per 16 turns for a write that cannot finish in time. The count is per
+/// slot, not per conversation, since it bounds how long admission stalls on
+/// that slot's writes: one conversation's timeout also skips the next wait
+/// for another's write on that slot, and a published wait for either
+/// resets it. A lineage is no conversation key here: a turn whose write
+/// never published and that prefills cold starts a new one, so keying by it
+/// would lose the bound for exactly the writes that cannot finish. The
+/// timed-out write's prefix identity survives that, but admission stalls
+/// per slot whichever conversation's write it waits for.
+const WRITE_WAIT_BACKOFF_STEPS: u32 = 4;
+
+/// A disk write that a cold acquire of a slot would retire and that is
+/// worth waiting for (`WriteCandidate`): its checkpoint, the tokens it
+/// covers, whether it is a prefix of the prompt (`own`), its in-place
+/// component writes, and the prefill its publication saves beyond restoring
+/// it from disk.
+#[derive(Clone, Copy, Debug)]
+struct WriteCandidate {
+    id: CheckpointId,
+    tokens: usize,
+    own: bool,
+    writes: usize,
+    saved: f64,
+}
+
+/// The candidate that saves the most, the first of equals
+/// (`std::ranges::max_element`).
+fn deepest_saving(candidates: &[WriteCandidate]) -> Option<&WriteCandidate> {
+    candidates.iter().fold(None, |best, candidate| match best {
+        Some(best) if best.saved >= candidate.saved => Some(best),
+        _ => Some(candidate),
+    })
+}
+
+/// Whole milliseconds, rounded up, of `seconds`.
+fn ceil_millis(seconds: f64) -> Duration {
+    Duration::from_millis((1000.0 * seconds).ceil() as u64)
+}
+
+/// The writes an acquire waits for ([`Shared::awaited_writes`]): their
+/// checkpoints and in-place component writes, the deepest-saving one's
+/// tokens and `own`, how long to wait at most, and the acquire's query, to
+/// recheck what each saves as writes settle ([`Shared::await_writes`]).
+struct WriteWait<'q> {
+    ids: Vec<CheckpointId>,
+    writes: usize,
+    tokens: usize,
+    own: bool,
+    limit: Duration,
+    query: PrefixQuery<'q>,
+    waited: u64,
+}
+
+/// What a wait for disk writes has decided so far
+/// ([`Shared::await_writes`]): its deadline, the awaited writes still
+/// pending at the last recheck, and whether none of them was worth it any
+/// more.
+struct WaitProgress {
+    deadline: Instant,
+    left: usize,
+    needless: bool,
 }
 
 /// Disk writes still reading an entry's rows in place
@@ -619,6 +967,20 @@ struct State {
     /// callbacks release their serving handles.
     pending: Vec<Option<Arc<Checkpoint>>>,
     pending_durable: Vec<Option<Arc<DurableCapture>>>,
+    /// Candidates of in-flight RAM restores. Their restores pin the pages,
+    /// so evicting them frees nothing, and the restored session needs their
+    /// records (Gufo #1432). Sheds leave them alone.
+    restoring: Vec<CheckpointId>,
+    /// Counts [`ComponentTextCache::wake_write_waits`] calls, so a wait for
+    /// disk writes sees a wake that came before it slept.
+    write_wakes: u64,
+    /// Numbers [`DurableCapture::queued`] as `try_submit` accepts each
+    /// capture.
+    queued_sequence: u64,
+    /// Coverage of superseded captures whose shared sources the queue moved
+    /// to another write, while descendants hold it: that write pins itself
+    /// there when it publishes (Gufo #1549).
+    handed_over: Vec<Weak<ChunkCoverage>>,
 }
 
 /// At most one pressure demotion may hold its payload beyond logical
@@ -629,6 +991,18 @@ struct State {
 struct DemotionSlot {
     checkpoint: Option<Arc<Checkpoint>>,
     id: CheckpointId,
+}
+
+/// What [`Shared::reclaim_for`] did for a capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reclaim {
+    /// It removed a record.
+    Freed,
+    /// Nothing the request may evict is left.
+    Nothing,
+    /// Every pending-write slot is taken, so it evicted nothing for a disk
+    /// write.
+    PendingFull,
 }
 
 /// Signalled when a disk write completes, so captures waiting for staged
@@ -658,6 +1032,28 @@ impl Drop for Warmup {
     }
 }
 
+/// The candidates one lookup put on [`State::restoring`], removed when its
+/// restore loop ends. Other sessions' restores may hold the same ids, so
+/// each removes one entry per id.
+struct Restoring<'a> {
+    state: &'a Mutex<State>,
+    ids: Vec<CheckpointId>,
+}
+
+impl Drop for Restoring<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let mut state = lock(self.state);
+        for id in &self.ids {
+            if let Some(at) = state.restoring.iter().position(|r| r == id) {
+                state.restoring.swap_remove(at);
+            }
+        }
+    }
+}
+
 impl State {
     fn index(&self) -> &PrefixIndex {
         self.retention.index()
@@ -665,6 +1061,12 @@ impl State {
 
     fn idle(&self) -> bool {
         self.entries.iter().all(|entry| !entry.busy)
+    }
+
+    /// Whether the disk writer need not yield: no session is busy but for
+    /// an acquire waiting for its writes ([`Shared::await_writes`]).
+    fn writer_idle(&self) -> bool {
+        self.entries.iter().all(|entry| !entry.busy || entry.write_waiting)
     }
 }
 
@@ -691,10 +1093,25 @@ struct Shared<R: TextModelRunner> {
     // Drop order: the queue and streaming first, then retention (and the
     // index), then the slots, the disk store, the resources and the ledger.
     queue: Option<PersistenceQueue>,
+    /// Joins the store's startup orphan reclamation; `None` without a disk
+    /// cache.
+    disk_reclamation: Option<Arc<DiskReclamation>>,
     streaming: Option<Arc<StreamedStore>>,
     state: Arc<Mutex<State>>,
     /// Signalled under `state` when a slot's frontier capture ends.
     frontier_ready: std::sync::Condvar,
+    /// Notified, without `state`, once a disk write's completion has
+    /// published or dropped it, and by
+    /// [`ComponentTextCache::wake_write_waits`]. Waits on `state`.
+    write_settled: Arc<std::sync::Condvar>,
+    /// Held from `try_submit` through numbering its write, so the cache
+    /// numbers writes in the queue's order. Taken before `state`, never
+    /// under it: `try_submit` runs superseded writes' completions, which
+    /// take `state`.
+    submission: Mutex<()>,
+    /// [`OTHER_WRITE_WAIT_CAP`], or a test's [`WriteWaitTesting`] at
+    /// construction.
+    other_write_wait_cap: Duration,
     demotion: Arc<Mutex<DemotionSlot>>,
     slots: Vec<LeasedSlot<DynAdapter<R>>>,
     /// Durable descriptions in the index keep using the store's
@@ -754,6 +1171,16 @@ impl<R: TextModelRunner> Drop for Shared<R> {
         // unwind.
         if let Some(queue) = &self.queue {
             queue.drain();
+        }
+        if let Some(reclamation) = &self.disk_reclamation {
+            reclamation.wait();
+        }
+        let skipped = lock(&self.state).catalog.as_mut().map_or(0, DiskCatalog::flush_uses);
+        if skipped != 0 {
+            logging::warn(
+                "cache",
+                &format!("{SCHEMA} event=disk_use_history_flush_skipped entries={skipped}"),
+            );
         }
         for slot in &self.slots {
             slot.stop_idle_spill();
@@ -844,16 +1271,33 @@ impl<R: TextModelRunner> Shared<R> {
                     .filter(|&id| state.retention.is_unused_frontier(id))
             };
             if let Some(id) = id {
-                queue.discard_pending(id);
+                queue.discard_pending(id, false);
             }
         }
+        // A write a later capture inherits chunks from is not unused: that
+        // capture, whose prompt extends it, would fail with it. A chosen
+        // write is flagged until discarded, so no capture starts inheriting
+        // from it (Gufo #1549).
         for i in 0..2 * PERSISTENCE_DEPTH {
-            let id = lock(&self.state).pending_durable[i]
-                .as_ref()
-                .filter(|c| c.manifest.purpose == CheckpointPurpose::Generated)
-                .map(|c| c.manifest.checkpoint);
-            if let Some(id) = id {
-                queue.discard_pending(id);
+            let capture = {
+                let state = lock(&self.state);
+                let Some(capture) = state.pending_durable[i].clone() else {
+                    continue;
+                };
+                if capture.manifest.purpose != CheckpointPurpose::Generated
+                    || capture.shared_coverage().is_some()
+                {
+                    continue;
+                }
+                capture.discarding.store(true, Ordering::Relaxed);
+                capture
+            };
+            // The queue keeps a write it moved another write's chunks into:
+            // a capture may inherit them before that write's completion says
+            // so.
+            if !queue.discard_pending(capture.manifest.checkpoint, true) {
+                let _state = lock(&self.state);
+                capture.discarding.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -909,10 +1353,416 @@ impl<R: TextModelRunner> Shared<R> {
     /// Reclaims one record for a capture outside the index lock, after
     /// discarding unused frontier writes; queues a demotion it left.
     fn reclaim(&self, retain: &RetentionRequest<'_>) -> bool {
+        self.reclaim_for(retain, false) == Reclaim::Freed
+    }
+
+    /// Frees what a capture needs (`ReclaimFor`): discards unused frontier
+    /// writes, then removes one RAM record `retain` may evict and queues a
+    /// demotion it left. For a disk capture's write (`disk_write`), it
+    /// evicts nothing while every pending-write slot is still taken after
+    /// that discard, since persisting would then skip the write
+    /// (`persistence_skipped reason=pending_full`). This check is
+    /// defensive: the queue holds at most `PERSISTENCE_DEPTH + 1` of the
+    /// `2 * PERSISTENCE_DEPTH` slots, so all are taken only while about 7 or
+    /// more captures race between taking a slot and its completion. No test
+    /// reaches it. Refusals persisting decides later, `queue_refused` and
+    /// `allocation`, are not checked (Gufo #1479).
+    fn reclaim_for(&self, retain: &RetentionRequest<'_>, disk_write: bool) -> Reclaim {
         self.discard_unused_frontier_writes();
-        let reclaimed = lock(&self.state).retention.reclaim(retain);
+        let reclaimed = {
+            let mut state = lock(&self.state);
+            if disk_write && !state.pending_durable.iter().any(Option::is_none) {
+                return Reclaim::PendingFull;
+            }
+            state.retention.reclaim(retain)
+        };
         self.drain_demotion();
-        reclaimed
+        if reclaimed { Reclaim::Freed } else { Reclaim::Nothing }
+    }
+
+    /// The disk writes a cold acquire of slot `index` would retire that are
+    /// worth waiting for (`WorthyWrites`). A disk-only capture reads its
+    /// rows in place from the slot, so assigning the slot to another prompt
+    /// fails its queued write. A write is worth waiting for when the prefill
+    /// it saves exceeds the cost of restoring it from disk. A prefix of the
+    /// prompt saves the request's prefill from its best restorable boundary
+    /// in `found`; any other write saves its own conversation's prefill past
+    /// what is published or shared with the prompt. Skips `waited`, a write
+    /// the caller already waited for (the scheduler's publication wait),
+    /// which decided that waiting longer is not worth it. One candidate per
+    /// checkpoint, among `only` when it is not empty. Under the state lock.
+    #[allow(clippy::too_many_arguments)]
+    fn worthy_writes(
+        &self,
+        st: &mut State,
+        index: usize,
+        query: &PrefixQuery<'_>,
+        found: &PrefixLookup,
+        waited: u64,
+        estimate: &gufo_cache::CostEstimate,
+        only: &[CheckpointId],
+    ) -> CacheResult<Vec<WriteCandidate>> {
+        let _ = st.entries[index].observed_writes();
+        // Each checkpoint with its in-place component writes.
+        let mut checkpoints: Vec<(CheckpointId, usize)> = Vec::new();
+        for write in &st.entries[index].observed {
+            if (waited != 0 && write.checkpoint.0 == waited)
+                || (!only.is_empty() && !only.contains(&write.checkpoint))
+            {
+                continue;
+            }
+            match checkpoints.iter_mut().find(|(id, _)| *id == write.checkpoint) {
+                Some((_, writes)) => *writes += 1,
+                None => checkpoints.push((write.checkpoint, 1)),
+            }
+        }
+        let restorable = |lookup: &PrefixLookup, from: usize| {
+            lookup
+                .candidates
+                .iter()
+                .filter(|c| c.live.is_none() && (c.checkpoint.is_some() || c.durable.is_some()))
+                .fold(from, |from, c| from.max(c.boundary as usize))
+        };
+        let prompt = query.tokens;
+        let alignment = self.alignment();
+        let best = restorable(found, 0);
+        let mut worthy = Vec::new();
+        for (id, writes) in checkpoints {
+            let Some(capture) = st
+                .pending_durable
+                .iter()
+                .flatten()
+                .find(|pending| pending.manifest.checkpoint == id)
+            else {
+                continue;
+            };
+            let manifest = &capture.manifest;
+            let tokens = &manifest.tokens;
+            let common = tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+            // Acquire skips an unaligned checkpoint below the prompt end.
+            let own = query.reuse
+                && common == tokens.len()
+                && manifest.input == at(&query.input, tokens.len())
+                && (manifest.purpose == CheckpointPurpose::Generated
+                    || tokens.len().is_multiple_of(alignment)
+                    || tokens.len() == prompt.len());
+            let from = if own {
+                best
+            } else {
+                restorable(&st.index().lookup(&self.query(tokens, manifest.input.clone()))?, common)
+            };
+            if from >= tokens.len() {
+                continue;
+            }
+            let saved = estimate.prefill_seconds(from as Rows, tokens.len() as Rows)?
+                - estimate.restore_seconds(payload_bytes(manifest), true)?;
+            if saved > 0.0 {
+                worthy.push(WriteCandidate { id, tokens: tokens.len(), own, writes, saved });
+            }
+        }
+        Ok(worthy)
+    }
+
+    /// How long `candidate` alone is worth waiting for (`WaitSeconds`): its
+    /// saving, within [`WRITE_WAIT_CAP`] for a prefix of the prompt and the
+    /// other-conversation cap for another conversation's write.
+    fn wait_cap(&self, candidate: &WriteCandidate) -> Duration {
+        if candidate.own { WRITE_WAIT_CAP } else { self.other_write_wait_cap }
+    }
+
+    /// When the deepest saving is another conversation's, keeps its writes
+    /// only when the writer runs them now or next (`KeepNowOrNext`): a
+    /// backlog behind them would cost the request seconds and is evicted or
+    /// retired anyway. Under the state lock.
+    fn keep_now_or_next(&self, candidates: &mut Vec<WriteCandidate>) {
+        if deepest_saving(candidates).is_some_and(|deepest| !deepest.own) {
+            candidates.retain(|candidate| candidate.own || self.writes_ahead(candidate.id) <= 1);
+        }
+    }
+
+    /// Writes the persistence queue runs before `id`'s, which it may take
+    /// out of submission order (`WritesAhead`, Gufo #1549). Unknown
+    /// (`usize::MAX`) while the write is not queued, or waits on
+    /// preservation or another write. Under the state lock; the queue never
+    /// calls back under its own lock.
+    fn writes_ahead(&self, id: CheckpointId) -> usize {
+        self.queue.as_ref().and_then(|queue| queue.writes_ahead(id)).unwrap_or(usize::MAX)
+    }
+
+    /// The writes worth waiting for before a cold acquire of slot `index`
+    /// ([`Shared::worthy_writes`]), now or next when the deepest saving is
+    /// another conversation's ([`Shared::keep_now_or_next`])
+    /// (`AwaitedWrites`). Each write is awaited within its own cap
+    /// ([`Shared::wait_cap`]), so a prefix of the prompt keeps
+    /// [`WRITE_WAIT_CAP`] beside another conversation's write: the limit is
+    /// the longest. No cost model: no wait. Under the state lock.
+    fn awaited_writes<'q>(
+        &self,
+        st: &mut State,
+        index: usize,
+        query: PrefixQuery<'q>,
+        found: &PrefixLookup,
+        waited: u64,
+    ) -> CacheResult<Option<WriteWait<'q>>> {
+        if self.queue.is_none() {
+            return Ok(None);
+        }
+        let Some(estimate) = self.adapter().cost() else {
+            return Ok(None);
+        };
+        let mut candidates =
+            self.worthy_writes(st, index, &query, found, waited, &estimate, &[])?;
+        self.keep_now_or_next(&mut candidates);
+        let Some(target) = deepest_saving(&candidates).copied() else {
+            return Ok(None);
+        };
+        let mut wait = WriteWait {
+            ids: Vec::with_capacity(candidates.len()),
+            writes: 0,
+            tokens: target.tokens,
+            own: target.own,
+            limit: Duration::ZERO,
+            query,
+            waited,
+        };
+        let mut seconds = 0.0f64;
+        for candidate in &candidates {
+            wait.ids.push(candidate.id);
+            wait.writes += candidate.writes;
+            seconds = seconds.max(candidate.saved.min(self.wait_cap(candidate).as_secs_f64()));
+        }
+        wait.limit = ceil_millis(seconds);
+        Ok(Some(wait))
+    }
+
+    /// Waits for `wait`'s writes with slot `index` held busy and the state
+    /// lock released (`AwaitWrites`), through `run_copies` when given: the
+    /// wait touches no stream, so running decoders keep stepping beside it.
+    /// Without `run_copies`, or when the runner keeps a short wait inline,
+    /// the calling thread blocks. Each time one of the writes settles, the
+    /// wait rechecks what the rest still save from what is published now,
+    /// with [`Shared::awaited_writes`]' now-or-next rule: it stops once none
+    /// is left, and otherwise waits for each at most its saving longer and
+    /// within its own cap from the wait's start, never past the wait's
+    /// limit. After a wait runs out, the next 1, 3, 7, then 15 acquires of
+    /// the slot that would wait skip it, until one that waits finds a write
+    /// published. A failure to wait is logged; the acquire proceeds as if it
+    /// had timed out. False when cancelled. Takes the state lock and returns
+    /// it held again.
+    ///
+    /// Gufo polls `cancelled` every 10 ms while it waits. This wait sleeps
+    /// on [`Shared::write_settled`] until a write settles, its deadline
+    /// passes or [`ComponentTextCache::wake_write_waits`] wakes it, and
+    /// checks `cancelled` when it starts and on every such wake, on the
+    /// thread that runs it: a timed poll would wake a core on a sleeping CCD
+    /// and lower the GPU clock.
+    fn await_writes<'a>(
+        &'a self,
+        mut guard: MutexGuard<'a, State>,
+        index: usize,
+        wait: &WriteWait<'_>,
+        cancelled: Option<&CancellationCheck>,
+        run_copies: Option<&mut RestoreRunner<'_>>,
+    ) -> (MutexGuard<'a, State>, bool) {
+        let started = Instant::now();
+        // Logged outside the state lock; the caller selects again.
+        let log = |guard: MutexGuard<'a, State>, outcome: &str, error: Option<String>| {
+            let line = format!(
+                "{SCHEMA} event=disk_write_awaited tokens={} own={} writes={} checkpoints={} \
+                 limit_ms={} waited_ms={} outcome={outcome}",
+                wait.tokens,
+                u8::from(wait.own),
+                wait.writes,
+                wait.ids.len(),
+                wait.limit.as_millis(),
+                started.elapsed().as_millis()
+            );
+            drop(guard);
+            match error {
+                None => logging::info("cache", &line),
+                Some(error) => logging::warn("cache", &format!("{line} error={error}")),
+            }
+            lock(&self.state)
+        };
+        if guard.entries[index].write_wait_skips != 0 {
+            guard.entries[index].write_wait_skips -= 1;
+            return (log(guard, "backoff", None), true);
+        }
+        let unsettled = |st: &State| {
+            st.pending_durable
+                .iter()
+                .flatten()
+                .filter(|capture| wait.ids.contains(&capture.manifest.checkpoint))
+                .count()
+        };
+        let entry = &mut guard.entries[index];
+        entry.busy = true;
+        entry.write_waiting = true;
+        // Both change under the state lock only.
+        let mut progress = WaitProgress {
+            deadline: started + wait.limit,
+            left: unsettled(&guard),
+            needless: false,
+        };
+        drop(guard);
+        // Whether the wait is over: every write settled, or none left is
+        // worth it. Rechecks the rest when one settled.
+        let done = |progress: &mut WaitProgress, st: &mut State| -> bool {
+            let left = unsettled(st);
+            if left == 0 {
+                return true;
+            }
+            if left == progress.left {
+                return false;
+            }
+            progress.left = left;
+            let recheck = (|| -> CacheResult<Option<Instant>> {
+                let mut worthy = match self.adapter().cost() {
+                    Some(estimate) => {
+                        let found = st.index().lookup(&wait.query)?;
+                        self.worthy_writes(
+                            st,
+                            index,
+                            &wait.query,
+                            &found,
+                            wait.waited,
+                            &estimate,
+                            &wait.ids,
+                        )?
+                    }
+                    None => Vec::new(),
+                };
+                self.keep_now_or_next(&mut worthy);
+                if worthy.is_empty() {
+                    return Ok(None);
+                }
+                // Each write that is left keeps its own cap from the wait's
+                // start.
+                let now = Instant::now();
+                let mut until = now;
+                for candidate in &worthy {
+                    let cap = self.wait_cap(candidate);
+                    until = until.max(
+                        (started + cap)
+                            .min(now + ceil_millis(candidate.saved.min(cap.as_secs_f64()))),
+                    );
+                }
+                Ok(Some(until))
+            })();
+            match recheck {
+                Ok(None) => {
+                    progress.needless = true;
+                    true
+                }
+                Ok(Some(until)) => {
+                    progress.deadline = progress.deadline.min(until);
+                    false
+                }
+                // Keep waiting as decided.
+                Err(_) => false,
+            }
+        };
+        let mut stopped = false;
+        let mut await_settled = || -> CacheResult<()> {
+            let mut st = lock(&self.state);
+            loop {
+                if done(&mut progress, &mut st) || Instant::now() >= progress.deadline {
+                    return Ok(());
+                }
+                let wakes = st.write_wakes;
+                drop(st);
+                // Outside the lock: a cancellation check may take other
+                // locks.
+                if cancelled.is_some_and(|check| check()) {
+                    stopped = true;
+                    return Ok(());
+                }
+                st = lock(&self.state);
+                // What changed while the lock was free is seen before
+                // sleeping: a settled write here, a wake by `write_wakes`.
+                if done(&mut progress, &mut st) {
+                    return Ok(());
+                }
+                let now = Instant::now();
+                if now >= progress.deadline {
+                    return Ok(());
+                }
+                if st.write_wakes == wakes {
+                    st = self
+                        .write_settled
+                        .wait_timeout(st, progress.deadline - now)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            }
+        };
+        // Waiting is optional: a runner that fails leaves the acquire to
+        // proceed.
+        let waited = match run_copies {
+            Some(run) => run(wait.limit, &mut await_settled),
+            None => await_settled(),
+        };
+        let error = waited.err().map(|error| error.to_string());
+        let mut guard = lock(&self.state);
+        let entry = &mut guard.entries[index];
+        entry.busy = false;
+        entry.write_waiting = false;
+        let outcome = if error.is_some() {
+            "error"
+        } else if stopped {
+            "cancelled"
+        } else if guard.catalog.as_ref().is_some_and(|catalog| {
+            // A write that published and was evicted at once reads as
+            // failed.
+            wait.ids.iter().any(|&id| catalog.find(id).is_some())
+        }) {
+            "published"
+        } else if !progress.needless && unsettled(&guard) != 0 {
+            "timeout"
+        } else {
+            "failed"
+        };
+        let entry = &mut guard.entries[index];
+        if outcome == "timeout" {
+            entry.write_wait_timeouts =
+                (entry.write_wait_timeouts + 1).min(WRITE_WAIT_BACKOFF_STEPS);
+            entry.write_wait_skips = (1 << entry.write_wait_timeouts) - 1;
+        } else if outcome == "published" {
+            entry.write_wait_timeouts = 0;
+        }
+        (log(guard, outcome, error), !stopped)
+    }
+
+    /// A cold acquire or a state reclaim retired slot `index`'s rows: a
+    /// queued write that reads them in place would fail, but only after its
+    /// admission evicted disk checkpoints to make room
+    /// (`DiscardRetiredWrites`). Discards those before they start, outside
+    /// the state lock; one already writing fails as before. Only a write
+    /// `discard_pending` discards logs `persistence_incomplete
+    /// reason=retired`: it completes on this thread, inside that call
+    /// ([`Discarding`]). Optional. A concurrent `observed_writes` of the
+    /// slot, as `reclaim_state`'s runs over busy entries too, can forget the
+    /// retired rows between the retiring acquire and this call; those writes
+    /// are then missed and fail after admission, as without the discard. So
+    /// are rows whose sources the queue moved to a descendant's write when
+    /// it coalesced theirs: that write keeps another checkpoint ID (Gufo
+    /// #1549). Rare and benign: the discard only spares evictions.
+    fn discard_retired_writes(&self, index: usize) {
+        let Some(queue) = &self.queue else {
+            return;
+        };
+        let mut ids = Vec::new();
+        for write in &lock(&self.state).entries[index].observed {
+            if write.rows.upgrade().is_some_and(|rows| !rows.is_valid())
+                && !ids.contains(&write.checkpoint)
+            {
+                ids.push(write.checkpoint);
+            }
+        }
+        for id in ids {
+            let _discarding = Discarding::new(id);
+            queue.discard_pending(id, false);
+        }
     }
 
     /// The deepest published or pending boundary below `tokens` lies within
@@ -1112,22 +1962,43 @@ impl<R: TextModelRunner> Shared<R> {
         }
         let bytes = payload_bytes(&manifest);
         let job = PersistenceJob::new(&self.ledger, self.file(1, private_id), &manifest, sources)?;
+        // Logged outside the state lock.
+        let skipped = |reason: &str| {
+            logging::info(
+                "cache",
+                &format!(
+                    "{SCHEMA} event=persistence_skipped reason={reason} tokens={} source={}",
+                    checkpoint.boundary(),
+                    if demoting { "demotion" } else { "checkpoint" }
+                ),
+            );
+            Ok(0)
+        };
         let slot = {
             let mut state = lock(&self.state);
-            let Some(slot) = state.pending.iter().position(Option::is_none) else {
-                return Ok(0);
-            };
-            state.pending[slot] = Some(checkpoint.clone());
+            let slot = state.pending.iter().position(Option::is_none);
+            if let Some(slot) = slot {
+                state.pending[slot] = Some(checkpoint.clone());
+            }
             slot
         };
-        if !queue.try_submit(job) {
+        let Some(slot) = slot else {
+            return skipped("pending_full");
+        };
+        let accepted = {
+            let _submitting = lock(&self.submission);
+            let accepted = queue.try_submit(job);
             let mut state = lock(&self.state);
-            if state.pending[slot].as_ref().is_some_and(|queued| Arc::ptr_eq(queued, checkpoint)) {
+            if !accepted
+                && state.pending[slot]
+                    .as_ref()
+                    .is_some_and(|queued| Arc::ptr_eq(queued, checkpoint))
+            {
                 state.pending[slot] = None;
             }
-            return Ok(0);
-        }
-        Ok(bytes)
+            accepted
+        };
+        if accepted { Ok(bytes) } else { skipped("queue_refused") }
     }
 
     /// Queues a disk-only capture (`Persist`); the bytes queued.
@@ -1137,23 +2008,50 @@ impl<R: TextModelRunner> Shared<R> {
         };
         let sources = std::mem::take(&mut *lock(&capture.sources));
         if sources.is_empty() {
+            // Never queued: nothing it inherits needs keeping for it.
+            let _state = lock(&self.state);
+            if capture.queued.load(Ordering::Relaxed) == 0 {
+                capture.let_go();
+            }
             return Ok(0);
         }
+        // A refused capture pins nothing and keeps no ancestor write from
+        // discard. Takes the state lock (Gufo #1549).
+        let let_go = || {
+            let _state = lock(&self.state);
+            capture.let_go();
+        };
+        let skipped = |reason: &str| {
+            let_go();
+            logging::info(
+                "cache",
+                &format!(
+                    "{SCHEMA} event=persistence_skipped reason={reason} tokens={} source=capture",
+                    capture.manifest.tokens.len()
+                ),
+            );
+            Ok(0)
+        };
+        // A refused capture lets go of its sources at once: rows it observes
+        // in place would otherwise read as a pending write.
         if self.within_disk_step(&capture.manifest.tokens, &capture.manifest.input)
             && spacing_source(capture.manifest.purpose)
         {
-            return Ok(0);
+            drop(sources);
+            return skipped("disk_step");
         }
         // The job's metadata is optional too: a full ledger refuses the
         // write, not the request that captured it.
-        let job = match PersistenceJob::new(
+        let job = match PersistenceJob::with_dependencies(
             &self.ledger,
             self.file(1, capture.manifest.checkpoint.0),
             &capture.manifest,
             sources,
+            capture.dependencies.clone(),
         ) {
             Ok(job) => job,
             Err(error) if error.is_alloc() => {
+                let_go();
                 logging::info(
                     "cache",
                     &format!(
@@ -1166,37 +2064,131 @@ impl<R: TextModelRunner> Shared<R> {
             Err(error) => return Err(error),
         };
         let slot = {
-            let mut state = lock(&self.state);
-            let Some(slot) = state.pending_durable.iter().position(Option::is_none) else {
-                return Ok(0);
-            };
-            state.pending_durable[slot] = Some(capture.clone());
+            let mut guard = lock(&self.state);
+            let state = &mut *guard;
+            let slot = state.pending_durable.iter().position(Option::is_none);
+            if let Some(slot) = slot {
+                state.pending_durable[slot] = Some(capture.clone());
+                // Dependencies written since capture, possibly by a write
+                // that took them over from a superseded ancestor: pin those
+                // writers, unless a completion has not tracked one yet and
+                // pins it then. Optional, as at completion: an unpinned
+                // write may fail.
+                let inherits = lock(&capture.cover).inherits.clone();
+                if let (Some(catalog), Some(inherits)) = (&state.catalog, inherits) {
+                    let mut pinned: Vec<CheckpointId> = Vec::new();
+                    for dependency in &capture.dependencies {
+                        let writer = dependency.writer();
+                        if writer.0 == 0 || pinned.contains(&writer) {
+                            continue;
+                        }
+                        pinned.push(writer);
+                        if let Some(description) = catalog.find(writer)
+                            && let Ok(pin) = description.pin()
+                            && pin.is_active()
+                        {
+                            lock(&inherits.hold).pins.push(pin);
+                        }
+                    }
+                }
+            }
             slot
         };
-        if !queue.try_submit(job) {
+        // Logged outside the state lock; the job, and with it the sources,
+        // goes first.
+        let Some(slot) = slot else {
+            drop(job);
+            return skipped("pending_full");
+        };
+        // An ancestor's write failed or was dropped: this one would only
+        // fail.
+        if capture.dependencies.iter().any(PersistenceDependency::lost) {
+            {
+                let mut state = lock(&self.state);
+                if state.pending_durable[slot].as_ref().is_some_and(|q| Arc::ptr_eq(q, capture)) {
+                    state.pending_durable[slot] = None;
+                }
+            }
+            drop(job);
+            return skipped("ancestor_failed");
+        }
+        let accepted = {
+            let _submitting = lock(&self.submission);
+            let accepted = queue.try_submit(job);
             let mut state = lock(&self.state);
-            if state.pending_durable[slot]
+            if accepted {
+                state.queued_sequence += 1;
+                capture.queued.store(state.queued_sequence, Ordering::Relaxed);
+            } else if state.pending_durable[slot]
                 .as_ref()
                 .is_some_and(|queued| Arc::ptr_eq(queued, capture))
             {
                 state.pending_durable[slot] = None;
             }
-            return Ok(0);
+            accepted
+        };
+        if accepted { Ok(payload_bytes(&capture.manifest)) } else { skipped("queue_refused") }
+    }
+}
+
+/// Lets go of a completed capture's coverage when dropped
+/// ([`DurableCapture::let_go`]).
+struct LetGo(Option<Arc<DurableCapture>>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        if let Some(capture) = &self.0 {
+            capture.let_go();
         }
-        Ok(payload_bytes(&capture.manifest))
+    }
+}
+
+/// Waits for the store's startup orphan reclamation, warning once of its
+/// failure, which the store reports to every waiter
+/// (`WaitForDiskReclamation`, Gufo #1549).
+struct DiskReclamation {
+    store: Arc<DiskStore>,
+    failure_logged: AtomicBool,
+}
+
+impl DiskReclamation {
+    fn wait(&self) {
+        if let Err(error) = self.store.wait_for_reclamation()
+            && !self.failure_logged.swap(true, Ordering::Relaxed)
+        {
+            logging::warn(
+                "cache",
+                &format!("{SCHEMA} event=disk_reclamation_failed reason={error}"),
+            );
+        }
+    }
+}
+
+/// Releases the store's copy of a publication's tokens when dropped.
+struct ReleaseTokens<'a>(&'a DiskStore, CheckpointId);
+
+impl Drop for ReleaseTokens<'_> {
+    fn drop(&mut self) {
+        self.0.release_tokens(self.1);
     }
 }
 
 /// A queue's completed job: release its pending handle, track the
 /// publication and attach it to the resident checkpoint or index it.
+#[allow(clippy::too_many_arguments)]
 fn persistence_completed(
     state: &Mutex<State>,
+    store: &DiskStore,
+    reclamation: &DiskReclamation,
     demotion: &Mutex<DemotionSlot>,
     identity: &gufo_cache::Identity,
     disk_step: usize,
     id: CheckpointId,
     success: bool,
 ) {
+    if success {
+        reclamation.wait();
+    }
     let mut guard = lock(state);
     let state = &mut *guard;
     let was_demoted = {
@@ -1207,21 +2199,46 @@ fn persistence_completed(
         }
         was
     };
+    let mut tokens = 0;
     for checkpoint in &mut state.pending {
-        if checkpoint.as_ref().is_some_and(|c| c.id() == id) {
-            *checkpoint = None;
+        if let Some(c) = checkpoint.take_if(|c| c.id() == id) {
+            tokens = c.tokens().len();
         }
     }
     let mut completed = None;
     for capture in &mut state.pending_durable {
-        if capture.as_ref().is_some_and(|c| c.manifest.checkpoint == id) {
-            completed = capture.take();
+        if let Some(c) = capture.take_if(|c| c.manifest.checkpoint == id) {
+            tokens = c.manifest.tokens.len();
+            completed = Some(c);
         }
     }
+    // Its descendants hold what they need of its coverage; dropped last,
+    // still under the state lock (Gufo #1549).
+    let _let_go = LetGo(completed.clone());
+    // Once tracked and indexed, the publication's tokens live only in the
+    // catalog's and the index's tries; release the store's copy on every
+    // exit, including a failed track (Gufo #1476).
+    let _release = ReleaseTokens(store, id);
     if !success {
+        // A descendant still needs what the queue handed on: the write
+        // that took its sources pins itself there when it publishes.
+        // Optional: an unpinned descendant write may fail.
+        if let Some(coverage) = completed.as_ref().and_then(|c| c.shared_coverage())
+            && !coverage.provides.iter().all(PersistenceDependency::lost)
+        {
+            state.handed_over.retain(|c| c.strong_count() != 0);
+            state.handed_over.push(Arc::downgrade(&coverage));
+        }
+        // A write `discard_retired_writes` discarded completes on its
+        // thread, inside `discard_pending`.
+        let retired = DISCARDING_CHECKPOINT.with(Cell::get) == id.0;
         logging::info(
             "cache",
-            &format!("{SCHEMA} event=persistence_incomplete checkpoint_id={}", id.0),
+            &format!(
+                "{SCHEMA} event=persistence_incomplete checkpoint_id={} tokens={tokens}{}",
+                id.0,
+                if retired { " reason=retired" } else { "" }
+            ),
         );
         return;
     }
@@ -1229,23 +2246,74 @@ fn persistence_completed(
         return;
     };
     let index = state.retention.index_mut();
-    if catalog.track(id, index).is_err() {
+    // Over the metadata allowance, older checkpoints retire first.
+    let tracked = catalog.track(id, index, &mut |eviction| {
+        log_disk_eviction(Some(eviction), "metadata");
+        Ok(())
+    });
+    if tracked.is_err() {
         return;
+    }
+    if catalog.metadata_bytes() > catalog.metadata_allowance() {
+        logging::warn(
+            "cache",
+            &format!(
+                "{SCHEMA} event=disk_metadata_retirement_skipped metadata_bytes={} \
+                 allowance_bytes={}",
+                catalog.metadata_bytes(),
+                catalog.metadata_allowance()
+            ),
+        );
     }
     let Some(description) = catalog.find(id) else {
         return;
     };
-    let tokens = description.manifest().tokens.clone();
+    let count = description.token_count();
+    // Captures that inherit this write's chunks, written or not, now keep
+    // it alone from eviction until they finish. A capture whose chunks it
+    // wrote for a superseded ancestor pins it too. Optional: without the
+    // pin, such a write fails, never publishes a missing chunk (Gufo
+    // #1549).
+    if let Ok(pin) = description.pin()
+        && pin.is_active()
+    {
+        if let Some(coverage) = completed.as_ref().and_then(|c| c.shared_coverage()) {
+            let mut hold = lock(&coverage.hold);
+            let released = std::mem::replace(&mut hold.pins, vec![pin.clone()]);
+            let pending = hold.pending.take();
+            drop(hold);
+            drop((released, pending));
+        }
+        let wrote = |dependencies: &[PersistenceDependency]| {
+            dependencies.iter().any(|dependency| dependency.writer() == id)
+        };
+        for capture in state.pending_durable.iter().flatten() {
+            let inherits = lock(&capture.cover).inherits.clone();
+            if let Some(inherits) = inherits
+                && wrote(&capture.dependencies)
+            {
+                lock(&inherits.hold).pins.push(pin.clone());
+            }
+        }
+        for coverage in state.handed_over.iter().filter_map(Weak::upgrade) {
+            if wrote(&coverage.provides) {
+                lock(&coverage.hold).pins.push(pin.clone());
+            }
+        }
+        state.handed_over.retain(|c| c.strong_count() != 0);
+    }
     if let Some(completed) = &completed {
         for entry in &mut state.entries {
             if same_branch(&entry.branch, &completed.branch)
-                && entry.durable.as_ref().is_none_or(|d| d.manifest().tokens.len() < tokens.len())
+                && entry.durable.as_ref().is_none_or(|d| d.token_count() < count)
             {
                 entry.durable = Some(description.clone());
             }
         }
     }
+    let count = count as usize;
     let index = state.retention.index_mut();
+    let tokens = description.tokens();
     let query = PrefixQuery::new(identity.clone(), &tokens, description.manifest().input.clone());
     let found = index.lookup(&query).unwrap_or_default();
     let mut attached = false;
@@ -1261,19 +2329,19 @@ fn persistence_completed(
     let prior = found
         .candidates
         .iter()
-        .filter(|c| (c.boundary as usize) < tokens.len() && published(c) && spaced_checkpoint(c))
+        .filter(|c| (c.boundary as usize) < count && published(c) && spaced_checkpoint(c))
         .map(|c| c.boundary as usize)
         .max()
         .unwrap_or(0);
     let purpose = description.manifest().purpose;
     let spacing_exempt =
-        !spacing_source(purpose) || (was_demoted && prior != 0 && tokens.len() - prior < disk_step);
+        !spacing_source(purpose) || (was_demoted && prior != 0 && count - prior < disk_step);
     logging::info(
         "cache",
         &format!(
             "{SCHEMA} event=published tokens={} checkpoint_id={} purpose={} spacing_exempt={} \
              payload_bytes={}",
-            tokens.len(),
+            count,
             id.0,
             purpose as u32,
             u8::from(spacing_exempt),
@@ -1367,6 +2435,9 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             Some(digest),
         )?;
         let mut store = None;
+        // Recovered checkpoints hand their tokens straight to the catalog's
+        // tries as the store decodes them; the catalog takes them over below.
+        let mut recovered_tokens = None;
         if let Some(options) = disk {
             let row_bytes = minimum_staging_bytes(resources.adapter.components());
             // Writes move one staging piece at a time, whole rows per piece.
@@ -1390,11 +2461,18 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             }
             // Take directory ownership before slots and backing commit, so a
             // second server fails without claiming its RAM budget first.
-            store = Some(Arc::new(DiskStore::open(
+            // Disk checkpoint tokens live only in the catalog's and the
+            // index's tries; publications release the store's copy once
+            // indexed (Gufo #1329, #1476).
+            let mut tokens = DiskCatalogTokens::new(&ledger);
+            store = Some(Arc::new(DiskStore::open_with_token_storage(
                 &ledger,
                 &options.directory,
                 options.capacity_bytes as u64,
+                DiskTokenStorage::Separate,
+                Some(&mut tokens.sink()),
             )?));
+            recovered_tokens = Some(tokens);
         }
         let state = Arc::new(Mutex::new(State {
             retention,
@@ -1403,9 +2481,14 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             clock: 0,
             pending: (0..2 * PERSISTENCE_DEPTH).map(|_| None).collect(),
             pending_durable: (0..2 * PERSISTENCE_DEPTH).map(|_| None).collect(),
+            restoring: Vec::new(),
+            write_wakes: 0,
+            queued_sequence: 0,
+            handed_over: Vec::new(),
         }));
         let demotion = Arc::new(Mutex::new(DemotionSlot::default()));
         let staging = Arc::new(StagingSignal::default());
+        let write_settled = Arc::new(std::sync::Condvar::new());
         let mut slots = Vec::with_capacity(count);
         for i in 0..count {
             let preservation = (resources.stream)()
@@ -1453,8 +2536,12 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             // the automatic budget. Neither ledger reservations nor its
             // converted estimates establish materialized storage.
             pinned = resources.pinned_bytes.as_ref().map_or(0, |pinned| pinned());
+            // Recovered tokens sit in the catalog's tries instead of
+            // manifests.
             owned_manifest_bytes = match &store {
-                Some(store) => store.owned_manifest_bytes()?,
+                Some(store) => store.owned_manifest_bytes()?.saturating_add(
+                    recovered_tokens.as_ref().map_or(0, DiskCatalogTokens::token_bytes),
+                ),
                 None => 0,
             };
             let measured = claim.retained_snapshot_capacity_bytes.unwrap_or(0);
@@ -1570,28 +2657,87 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         let budget = if ram_enabled { ram } else { 0 };
         let mut streaming = None;
         let mut queue = None;
+        let mut disk_reclamation = None;
         let mut disk_capacity = 0;
         let mut disk_step = 0;
+        // RAM that disk checkpoint metadata may hold
+        // (`disk_metadata_allowance`); none without a disk cache.
+        let mut disk_metadata_allowance = usize::MAX;
         if let (Some(options), Some(store)) = (disk, &store) {
             {
                 let mut guard = lock(&state);
                 let st = &mut *guard;
+                let testing = DISK_METADATA_TESTING.with(|testing| testing.borrow().clone());
+                disk_metadata_allowance = testing.as_ref().map_or_else(
+                    || gufo_cache::disk::disk_metadata_allowance(budget),
+                    |testing| testing.allowance_bytes,
+                );
                 // A reuse stays recent for one disk budget of admitted
                 // bytes.
-                let catalog = DiskCatalog::new(
-                    &ledger,
-                    store.clone(),
-                    st.retention.index_mut(),
-                    options.capacity_bytes as u64,
-                )?;
+                let mut catalog = match recovered_tokens.as_mut() {
+                    Some(recovered) => DiskCatalog::with_recovered_tokens(
+                        &ledger,
+                        store.clone(),
+                        st.retention.index_mut(),
+                        options.capacity_bytes as u64,
+                        disk_metadata_allowance,
+                        recovered,
+                    )?,
+                    None => DiskCatalog::new(
+                        &ledger,
+                        store.clone(),
+                        st.retention.index_mut(),
+                        options.capacity_bytes as u64,
+                        disk_metadata_allowance,
+                    )?,
+                };
+                drop(recovered_tokens.take());
+                if let Some(recovered) = testing.as_ref().and_then(|t| t.recovered.as_ref()) {
+                    recovered(store);
+                }
+                // Recovered checkpoints over the allowance retire before
+                // indexing, so their index records are never charged;
+                // orphan reclamation has not started yet, so no wait is
+                // needed.
+                let evicted = catalog.fit_metadata(st.retention.index_mut(), &mut |eviction| {
+                    log_disk_eviction(Some(eviction), "metadata");
+                    Ok(())
+                })?;
+                if evicted != 0 {
+                    logging::info(
+                        "cache",
+                        &format!(
+                            "{SCHEMA} event=disk_evicted reason=metadata entries={evicted} \
+                             metadata_bytes={} allowance_bytes={disk_metadata_allowance}",
+                            catalog.metadata_bytes()
+                        ),
+                    );
+                }
+                if catalog.metadata_bytes() > disk_metadata_allowance {
+                    logging::warn(
+                        "cache",
+                        &format!(
+                            "{SCHEMA} event=disk_over_metadata_allowance metadata_bytes={} \
+                             allowance_bytes={disk_metadata_allowance}",
+                            catalog.metadata_bytes()
+                        ),
+                    );
+                }
                 for durable in store.entries() {
                     let manifest = durable.manifest();
                     ExecutionHistory::observe_durable_id(manifest.checkpoint)?;
-                    if manifest.compatibility == digest
-                        && let Some(description) = catalog.find(manifest.checkpoint)
-                    {
-                        let _ = st.retention.index_mut().insert_durable(&identity, description, 0);
+                    if manifest.compatibility != digest {
+                        continue;
                     }
+                    // The store holds no recovered tokens: rebuild each from
+                    // the catalog's trie, one checkpoint at a time.
+                    let id = manifest.checkpoint;
+                    let index = st.retention.index_mut();
+                    catalog.visit_tokens(id, &mut |tokens| {
+                        if let Some(description) = catalog.find(id) {
+                            let _ = index.insert_durable_tokens(&identity, description, tokens, 0);
+                        }
+                    })?;
                 }
                 st.catalog = Some(catalog);
             }
@@ -1622,7 +2768,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     let Some(catalog) = st.catalog.as_mut() else {
                         break;
                     };
-                    if catalog.evict_one(st.retention.index_mut())?.is_none() {
+                    if catalog.evict_one(st.retention.index_mut(), None)?.is_none() {
                         break;
                     }
                     evicted += 1;
@@ -1644,16 +2790,36 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             let idle_state = state.clone();
             let completed_state = state.clone();
             let completed_identity = identity.clone();
+            let completed_store = store.clone();
             let reclaim_state = state.clone();
-            let reclaim_store = store.clone();
+            let reclamation = Arc::new(DiskReclamation {
+                store: store.clone(),
+                failure_logged: AtomicBool::new(false),
+            });
+            let completed_reclamation = reclamation.clone();
+            let reclaim_reclamation = reclamation.clone();
+            disk_reclamation = Some(reclamation);
+            // The writer does not yield to a slot that is busy only because
+            // an acquire waits for its writes, but still yields to other busy
+            // sessions, as long as it would without the wait: decoders
+            // running beside the wait keep their pace. The yield window
+            // starts when the writer takes a job, so the awaited write, and
+            // each one queued ahead of it, may still yield its full window
+            // to other busy sessions: under concurrent decode, a wait with a
+            // shorter limit may time out, inline ones included, though those
+            // sessions cannot step then. Idle preservation of other slots
+            // still pauses while the waiting slot is busy: at most
+            // `WRITE_WAIT_CAP`, and resuming it would compete with the write
+            // (Gufo #1480).
             let mut config = PersistenceQueueConfig::new(
                 PERSISTENCE_DEPTH,
                 ram.max(1),
-                Arc::new(move || lock(&idle_state).idle()),
+                Arc::new(move || lock(&idle_state).writer_idle()),
             );
             let completed_step = options.min_checkpoint_step_tokens;
             let completed_demotion = demotion.clone();
             let completed_staging = staging.clone();
+            let completed_settled = write_settled.clone();
             config.completed = Some(Arc::new(move |id, success| {
                 // The job releases its staged backing as it completes;
                 // waiting captures also poll, so this only shortens their
@@ -1661,12 +2827,17 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 completed_staging.released.notify_all();
                 persistence_completed(
                     &completed_state,
+                    &completed_store,
+                    &completed_reclamation,
                     &completed_demotion,
                     &completed_identity,
                     completed_step,
                     id,
                     success,
                 );
+                // Wake acquires waiting for this write after it left
+                // `pending_durable` and, on success, was tracked and indexed.
+                completed_settled.notify_all();
             }));
             config.reclaim = Some(Arc::new(move |manifest: &DiskManifest| {
                 // A checkpoint larger than the entire disk budget cannot be
@@ -1677,18 +2848,15 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 // Startup reclamation holds the store lock asynchronously and
                 // eviction only tries that lock; join it once a write needs
                 // room.
-                if let Err(error) = reclaim_store.wait_for_reclamation() {
-                    logging::warn(
-                        "cache",
-                        &format!("{SCHEMA} event=disk_reclamation_failed reason={error}"),
-                    );
-                }
+                reclaim_reclamation.wait();
                 let mut guard = lock(&reclaim_state);
                 let st = &mut *guard;
+                // Admission keeps the just-published, never-read ancestors
+                // this write extends (Gufo #1549).
                 match st.catalog.as_mut() {
                     Some(catalog) => catalog
-                        .evict_one(st.retention.index_mut())
-                        .map(log_disk_eviction)
+                        .evict_one(st.retention.index_mut(), Some(manifest))
+                        .map(|eviction| log_disk_eviction(eviction.as_ref(), "admission"))
                         .unwrap_or(false),
                     None => false,
                 }
@@ -1697,13 +2865,24 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             streaming = Some(stream_store);
             if ram_enabled {
                 // Pressure may queue one RAM-only victim for disk from its
-                // retained payload; grid checkpoints stay in RAM.
+                // retained payload; grid checkpoints stay in RAM. A RAM copy
+                // of a disk checkpoint, such as the one a disk restore
+                // captures again, is already on disk (`OnDisk`): demoting it
+                // would write it again and pin its backing until that write
+                // ends, so the byte pressure that evicts it would free
+                // nothing meanwhile. The disk copy must have the same
+                // purpose: disk eviction takes a superseded generated copy
+                // first and keeps a learned one as a fork, so a twin of
+                // another purpose could lose the boundary that demotion
+                // would have kept. The query charges nothing, since pressure
+                // runs it on a full ledger (Gufo #1479).
                 let slot = demotion.clone();
                 lock(&state).retention.set_demotion(Some(Box::new(
-                    move |checkpoint: Arc<Checkpoint>| {
+                    move |checkpoint: Arc<Checkpoint>, index: &PrefixIndex| {
                         let mut slot = lock(&slot);
                         if slot.id == CheckpointId::default()
                             && checkpoint.purpose() != CheckpointPurpose::Grid
+                            && !index.has_durable_copy(&checkpoint)
                         {
                             slot.id = checkpoint.id();
                             slot.checkpoint = Some(checkpoint);
@@ -1712,25 +2891,42 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 )));
             }
         }
+        if ram_enabled && !automatic_ram {
+            warn_budget_below_context(
+                resources.adapter.components(),
+                runner.descriptor().max_context as usize,
+                budget,
+            );
+        }
         logging::info(
             "cache",
             &format!(
                 "{SCHEMA} event=configured sessions={count} snapshot_entries=128 \
                  capacity_bytes={budget} staging_capacity_bytes={} automatic_bytes={automatic_bytes} \
                  max_bytes={max_bytes} disk_capacity_bytes={disk_capacity} \
+                 disk_metadata_allowance_bytes={} \
                  slot_pinned_bytes={slot_pinned_bytes} owned_manifest_bytes={owned_manifest_bytes} \
                  ram_cache={} disk_backing_bytes={disk_backing} borrowable_bytes={borrowable} \
                  own_grant_bytes={}",
                 ledger.limits().staging_bytes,
+                // Zero: no allowance (no disk cache, or the RAM cache is
+                // off).
+                if disk_metadata_allowance == usize::MAX { 0 } else { disk_metadata_allowance },
                 if ram_enabled { "on" } else { "off" },
                 lender_grant.as_ref().map_or(0, |grant| grant.0),
             ),
         );
         let shared = Arc::new(Shared {
             queue,
+            disk_reclamation,
             streaming,
             state,
             frontier_ready: std::sync::Condvar::new(),
+            write_settled,
+            submission: Mutex::new(()),
+            other_write_wait_cap: WRITE_WAIT_TESTING
+                .with(Cell::get)
+                .unwrap_or(OTHER_WRITE_WAIT_CAP),
             demotion,
             slots,
             _disk: store,
@@ -1763,7 +2959,15 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 let Some(shared) = cache.upgrade() else {
                     return false;
                 };
-                let reclaimed = shared.reclaim(&RetentionRequest::new(&[], Vec::new(), Vec::new()));
+                shared.discard_unused_frontier_writes();
+                let reclaimed = {
+                    let mut guard = lock(&shared.state);
+                    let state = &mut *guard;
+                    let mut request = RetentionRequest::new(&[], Vec::new(), Vec::new());
+                    request.protected_checkpoints = &state.restoring;
+                    state.retention.reclaim(&request)
+                };
+                shared.drain_demotion();
                 if reclaimed {
                     shared.state_sheds.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1822,6 +3026,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             persist,
             run_copies,
             None,
+            0,
         )
     }
 
@@ -1830,6 +3035,14 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// ([`StateAccount::claim`]), drawing on its reservation first, before a
     /// restore or prefill writes them (Gufo #715). Refused when the budget
     /// cannot cover them; the scheduler reserves first, so it does not.
+    ///
+    /// A restore's copies run through `run_copies` only when
+    /// [`restores_beside_decode`](Self::restores_beside_decode); a wait for
+    /// disk writes that read the slot in place runs through it whenever
+    /// given, since it touches no stream, and calls `cancelled` on the
+    /// thread that runs it, not only on the caller's. That wait skips
+    /// `waited_checkpoint`, a write the caller already waited for as long as
+    /// it is worth; 0 skips none (Gufo #1480).
     #[allow(clippy::too_many_arguments)]
     pub fn acquire_claiming(
         &self,
@@ -1840,8 +3053,9 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         stable: usize,
         stop_at_eos: bool,
         persist: bool,
-        run_copies: Option<RestoreRunner<'_>>,
+        mut run_copies: Option<RestoreRunner<'_>>,
         state: Option<StateClaim<'_>>,
+        waited_checkpoint: u64,
     ) -> Result<Option<ComponentLease<R>>> {
         let is_cancelled = || cancelled.is_some_and(|check| check());
         if is_cancelled() {
@@ -1849,17 +3063,29 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         }
         let shared = &self.shared;
         let input = inputs(prompt.len(), context.as_deref())?;
-        let Some((found, index, mut live, reply_starts, reply_ends, common, history)) =
-            self.select_entry(prompt, &input, reuse, stable, &is_cancelled)?
+        let Some((found, index, mut live, reply_starts, reply_ends, common, history)) = self
+            .select_entry(
+                prompt,
+                &input,
+                reuse,
+                stable,
+                cancelled,
+                run_copies.as_mut(),
+                waited_checkpoint,
+            )?
         else {
             return Ok(None);
         };
+        // Restore copies go beside decoders only on streams decode cannot
+        // hold up; a wait for disk writes touches none (`await_writes`).
+        let run_copies = run_copies.filter(|_| shared.resources.restore_beside_decode);
         // The slot's last frontier capture has ended (admission waited for
         // it); reap its thread before taking the slot.
         let worker = lock(&shared.state).entries[index].frontier_worker.take();
         if let Some(worker) = worker {
             let _ = worker.join();
         }
+        let cold = live.is_none();
         let slot = match shared.slots[index].acquire(live, &StopToken::none()) {
             Ok(slot) => slot,
             Err(error) => {
@@ -1870,6 +3096,9 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 return Err(error.into());
             }
         };
+        if cold {
+            shared.discard_retired_writes(index);
+        }
         let edit_metadata = match shared.ledger.reserve(
             ResourceCategory::Metadata,
             RetentionPolicy::RECORD_LIMIT * std::mem::size_of::<CheckpointId>(),
@@ -1938,15 +3167,19 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     }
 
     /// Picks the slot of an exact live continuation, or a cold slot, and
-    /// marks it busy (the selection of `Acquire`).
-    #[allow(clippy::type_complexity)]
+    /// marks it busy (the selection of `Acquire`). Taking a slot cold fails
+    /// disk writes that read its rows in place: it waits once for those
+    /// worth it ([`Shared::await_writes`]), then selects again.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn select_entry(
         &self,
         prompt: &[Token],
         input: &CacheInput,
         reuse: bool,
         stable: usize,
-        cancelled: &dyn Fn() -> bool,
+        cancellation: Option<&CancellationCheck>,
+        mut run_copies: Option<&mut RestoreRunner<'_>>,
+        waited_checkpoint: u64,
     ) -> Result<
         Option<(
             PrefixLookup,
@@ -1959,135 +3192,168 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         )>,
     > {
         let shared = &self.shared;
-        // A frontier capture after a commit runs alone on the device;
-        // admission waits for it, then selects under the same lock.
-        let mut guard = shared
-            .frontier_ready
-            .wait_while(lock(&shared.state), |st| {
-                st.entries.iter().any(|entry| entry.frontier_active)
-            })
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cancelled() {
-            return Ok(None);
-        }
-        let st = &mut *guard;
-        if let Some(catalog) = st.catalog.as_mut() {
-            catalog.reconcile(st.retention.index_mut());
-        }
-        let found = st.index().lookup(&PrefixQuery {
-            compatibility: shared.identity.clone(),
-            tokens: prompt,
-            input: input.clone(),
-            stable_prefix_tokens: stable as Rows,
-            reuse,
-        })?;
-        // A miss reports how far a stored prompt agreed, so an empty cache
-        // can be told apart from one holding only incompatible boundaries.
-        let mut common = 0;
-        if reuse && found.selected.is_none() {
-            common = st.index().common_prefix_tokens(&PrefixQuery {
+        let cancelled = || cancellation.is_some_and(|check| check());
+        let mut guard = lock(&shared.state);
+        let mut awaited = false;
+        let (found, index, live, common) = loop {
+            // A frontier capture after a commit runs alone on the device;
+            // admission waits for it, then selects under the same lock.
+            guard = shared
+                .frontier_ready
+                .wait_while(guard, |st| st.entries.iter().any(|entry| entry.frontier_active))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cancelled() {
+                return Ok(None);
+            }
+            let st = &mut *guard;
+            if let Some(catalog) = st.catalog.as_mut() {
+                catalog.reconcile(st.retention.index_mut());
+            }
+            let found = st.index().lookup(&PrefixQuery {
                 compatibility: shared.identity.clone(),
                 tokens: prompt,
                 input: input.clone(),
-                stable_prefix_tokens: 0,
-                reuse: true,
-            })? as usize;
-        }
-        let mut selected = None;
-        let mut live = None;
-        if let Some(location) = found.selected.as_ref().and_then(|s| s.live) {
-            let index = location.slot.0 as usize - 1;
-            if !st.entries[index].busy {
-                selected = Some(index);
-                live = Some(location);
+                stable_prefix_tokens: stable as Rows,
+                reuse,
+            })?;
+            // A miss reports how far a stored prompt agreed, so an empty cache
+            // can be told apart from one holding only incompatible boundaries.
+            let mut common = 0;
+            if reuse && found.selected.is_none() {
+                common = st.index().common_prefix_tokens(&PrefixQuery {
+                    compatibility: shared.identity.clone(),
+                    tokens: prompt,
+                    input: input.clone(),
+                    stable_prefix_tokens: 0,
+                    reuse: true,
+                })? as usize;
             }
-        }
-        if selected.is_none() {
-            // A frontier far beyond every checkpoint of its prompt is the
-            // only copy of that work: take it last. Then completed
-            // preservation first: it needs no foreground copy. Among those,
-            // a live frontier holds generated tokens no checkpoint covers,
-            // such as the tool call the next turn replays. Take a slot
-            // without one, then a shallow frontier before a deep one, then
-            // the least recently used.
-            let has_checkpoint = |entry: &Entry, minimum: usize| {
-                st.index()
-                    .has_checkpoint(
-                        &shared.query(&entry.live_tokens, entry.live_input.clone()),
-                        minimum as Rows,
-                    )
-                    .unwrap_or(false)
-            };
-            type Rank = ColdRank;
-            let rank = |i: usize| -> Rank { shared.cold_rank(st, i) };
-            let mut selected_rank: Option<Rank> = None;
-            for i in 0..st.entries.len() {
-                if st.entries[i].busy {
-                    continue;
+            let mut selected = None;
+            let mut live = None;
+            if let Some(location) = found.selected.as_ref().and_then(|s| s.live) {
+                let index = location.slot.0 as usize - 1;
+                if !st.entries[index].busy {
+                    selected = Some(index);
+                    live = Some(location);
                 }
-                let Some(current) = selected else {
-                    selected = Some(i);
-                    continue;
+            }
+            if selected.is_none() {
+                // A frontier far beyond every checkpoint of its prompt is the
+                // only copy of that work: take it last. Then completed
+                // preservation first: it needs no foreground copy. Among those,
+                // a live frontier holds generated tokens no checkpoint covers,
+                // such as the tool call the next turn replays. Take a slot
+                // without one, then a shallow frontier before a deep one, then
+                // the least recently used.
+                let has_checkpoint = |entry: &Entry, minimum: usize| {
+                    st.index()
+                        .has_checkpoint(
+                            &shared.query(&entry.live_tokens, entry.live_input.clone()),
+                            minimum as Rows,
+                        )
+                        .unwrap_or(false)
                 };
-                let current_rank = *selected_rank.get_or_insert_with(|| rank(current));
-                let candidate_rank = rank(i);
-                if candidate_rank < current_rank {
-                    selected = Some(i);
-                    selected_rank = Some(candidate_rank);
-                }
-            }
-            // Keep ordinary cold selection unchanged. Only a cancelled
-            // executor with outstanding work needs an alternative.
-            if let Some(current) = selected
-                && !shared.slots[current].execution_complete()
-            {
-                let current_rank = *selected_rank.get_or_insert_with(|| rank(current));
-                let mut ready: Option<(usize, Rank)> = None;
+                type Rank = ColdRank;
+                let rank = |i: usize| -> Rank { shared.cold_rank(st, i) };
+                let mut selected_rank: Option<Rank> = None;
                 for i in 0..st.entries.len() {
-                    let candidate = &st.entries[i];
-                    if i == current || candidate.busy || !shared.slots[i].execution_complete() {
+                    if st.entries[i].busy {
                         continue;
                     }
-                    let candidate_rank = rank(i);
-                    // A ready slot must not sacrifice uncovered work or
-                    // introduce foreground preservation. Keep a deep
-                    // generated tail unless an exact checkpoint or another
-                    // idle live copy still covers it.
-                    let live_copy = || {
-                        candidate.history.as_ref().is_some_and(|history| {
-                            st.entries.iter().enumerate().any(|(j, other)| {
-                                j != i
-                                    && !other.busy
-                                    && other.live.is_some()
-                                    && other
-                                        .history
-                                        .as_ref()
-                                        .is_some_and(|h| h.lineage() == history.lineage())
-                                    && other.live_input == candidate.live_input
-                                    && other.live_tokens == candidate.live_tokens
-                            })
-                        })
+                    let Some(current) = selected else {
+                        selected = Some(i);
+                        continue;
                     };
-                    if (candidate_rank.0, candidate_rank.1) > (current_rank.0, current_rank.1)
-                        || (candidate.live.is_some()
-                            && candidate.live_tokens.len() >= UNCOVERED_TOKENS
-                            && !has_checkpoint(candidate, candidate.live_tokens.len())
-                            && !live_copy())
-                    {
-                        continue;
-                    }
-                    if ready.is_none_or(|(_, ready_rank)| candidate_rank < ready_rank) {
-                        ready = Some((i, candidate_rank));
+                    let current_rank = *selected_rank.get_or_insert_with(|| rank(current));
+                    let candidate_rank = rank(i);
+                    if candidate_rank < current_rank {
+                        selected = Some(i);
+                        selected_rank = Some(candidate_rank);
                     }
                 }
-                if let Some((i, _)) = ready {
-                    selected = Some(i);
+                // Keep ordinary cold selection unchanged. Only a cancelled
+                // executor with outstanding work needs an alternative.
+                if let Some(current) = selected
+                    && !shared.slots[current].execution_complete()
+                {
+                    let current_rank = *selected_rank.get_or_insert_with(|| rank(current));
+                    let mut ready: Option<(usize, Rank)> = None;
+                    for i in 0..st.entries.len() {
+                        let candidate = &st.entries[i];
+                        if i == current || candidate.busy || !shared.slots[i].execution_complete() {
+                            continue;
+                        }
+                        let candidate_rank = rank(i);
+                        // A ready slot must not sacrifice uncovered work or
+                        // introduce foreground preservation. Keep a deep
+                        // generated tail unless an exact checkpoint or another
+                        // idle live copy still covers it.
+                        let live_copy = || {
+                            candidate.history.as_ref().is_some_and(|history| {
+                                st.entries.iter().enumerate().any(|(j, other)| {
+                                    j != i
+                                        && !other.busy
+                                        && other.live.is_some()
+                                        && other
+                                            .history
+                                            .as_ref()
+                                            .is_some_and(|h| h.lineage() == history.lineage())
+                                        && other.live_input == candidate.live_input
+                                        && other.live_tokens == candidate.live_tokens
+                                })
+                            })
+                        };
+                        if (candidate_rank.0, candidate_rank.1) > (current_rank.0, current_rank.1)
+                            || (candidate.live.is_some()
+                                && candidate.live_tokens.len() >= UNCOVERED_TOKENS
+                                && !has_checkpoint(candidate, candidate.live_tokens.len())
+                                && !live_copy())
+                        {
+                            continue;
+                        }
+                        if ready.is_none_or(|(_, ready_rank)| candidate_rank < ready_rank) {
+                            ready = Some((i, candidate_rank));
+                        }
+                    }
+                    if let Some((i, _)) = ready {
+                        selected = Some(i);
+                    }
                 }
             }
-        }
-        let Some(index) = selected else {
-            return Err(Error::runtime("slot busy"));
+            let Some(index) = selected else {
+                return Err(Error::runtime("slot busy"));
+            };
+            // Taking this slot cold fails disk writes that read its rows in
+            // place. Wait once for those worth it, with only `busy` set, so
+            // a cancelled or timed-out wait leaves the frontier usable; then
+            // select again, finding what they published. Only once: should
+            // reselection pick another slot whose writes read it in place,
+            // they fail unawaited rather than stall admission again.
+            if live.is_some() || awaited {
+                break (found, index, live, common);
+            }
+            // Waiting is optional: without a lookup or estimate, proceed.
+            let query = PrefixQuery {
+                compatibility: shared.identity.clone(),
+                tokens: prompt,
+                input: input.clone(),
+                stable_prefix_tokens: stable as Rows,
+                reuse,
+            };
+            let wait =
+                shared.awaited_writes(st, index, query, &found, waited_checkpoint).ok().flatten();
+            let Some(wait) = wait else {
+                break (found, index, live, common);
+            };
+            awaited = true;
+            let (relocked, proceed) =
+                shared.await_writes(guard, index, &wait, cancellation, run_copies.as_deref_mut());
+            guard = relocked;
+            if !proceed {
+                return Ok(None);
+            }
         };
+        let st = &mut *guard;
         st.clock += 1;
         let clock = st.clock;
         let live_index = st.entries[index].live.take();
@@ -2210,6 +3476,29 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// ([`ComponentCacheResources::restore_beside_decode`]).
     pub fn restores_beside_decode(&self) -> bool {
         self.shared.resources.restore_beside_decode
+    }
+
+    /// Waits until no frontier capture after a commit runs, as admission
+    /// does; its disk write, if any, is queued then. For tests that model a
+    /// client's gap between turns.
+    pub fn await_frontier_captures(&self) {
+        let shared = &self.shared;
+        let _ready = shared
+            .frontier_ready
+            .wait_while(lock(&shared.state), |st| {
+                st.entries.iter().any(|entry| entry.frontier_active)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Wakes acquires waiting for disk writes that read their slot in place
+    /// ([`acquire_claiming`](Self::acquire_claiming)) to check their
+    /// cancellation again. The wait does not poll it, so whoever cancels a
+    /// waiting admission calls this, as the scheduler does between the
+    /// decode rounds it runs beside the wait.
+    pub fn wake_write_waits(&self) {
+        lock(&self.shared.state).write_wakes += 1;
+        self.shared.write_settled.notify_all();
     }
 
     /// A disk job writing a prefix of the prompt much deeper than any
@@ -2795,6 +4084,9 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             match shared.slots[i].acquire(None, &StopToken::none()) {
                 Ok(lease) => {
                     done.reassign_ms += elapsed_ms(reassigning);
+                    // Its queued in-place writes now fail: drop them before
+                    // their admission evicts anything.
+                    shared.discard_retired_writes(i);
                     let trimming = Instant::now();
                     account.trim_to(0);
                     done.unmap_ms += elapsed_ms(trimming);
@@ -3044,11 +4336,14 @@ impl<R: TextModelRunner> FrontierTask<R> {
         // admission must never wait for a task that is gone.
         let _barrier = FrontierBarrier { shared: &shared, index: self.index, armed: true };
         if let Err(error) = self.capture() {
-            logging::info("cache", &format!("event=frontier_capture_refused reason={error}"));
+            logging::info(
+                "cache",
+                &format!("event=frontier_capture_refused {}", error.frontier_refusal()),
+            );
         }
     }
 
-    fn capture(self) -> Result<()> {
+    fn capture(self) -> std::result::Result<(), CaptureError> {
         let shared = &self.shared;
         let slot = shared.slots[self.index].acquire(Some(self.location), &StopToken::none())?;
         // The lease owns the slot's history while it holds the slot; no
@@ -3087,7 +4382,7 @@ impl<R: TextModelRunner> FrontierTask<R> {
             account: None,
         };
         let captured = task
-            .capture()
+            .capture_reporting()
             .map(|frontier| task.publish_snapshot(self.live, Arc::new(frontier), false));
         let history = task.history.take();
         let slot = task.slot.take();
@@ -3191,6 +4486,45 @@ impl<R: TextModelRunner> ComponentLease<R> {
         request.turn = lock(&self.shared.state).entries[self.index].used;
         request.persistable = self.persist;
         request.optional_frontier = self.generated_frontier;
+    }
+
+    /// What a disk-only capture protects from its reclaims: a nearby retry
+    /// copy may replace its source even with `preserve_source`, but a disk
+    /// capture publishes no RAM replacement, so this turn's edit boundaries
+    /// and its restored source are protected explicitly.
+    fn disk_protected(&self) -> Vec<CheckpointId> {
+        let mut protected = self.edit_boundaries.clone();
+        if self.source.0 != 0 {
+            protected.push(self.source);
+        }
+        protected
+    }
+
+    /// What a disk-only capture of `tokens` may reclaim for `bytes` of RAM
+    /// (`DiskRetain`): the source and `protected` stay, and the RAM records
+    /// it supersedes go first (Gufo #1479).
+    fn disk_retain<'a>(
+        &self,
+        tokens: &'a [Token],
+        bytes: usize,
+        protected: &'a [CheckpointId],
+    ) -> RetentionRequest<'a> {
+        let mut retain = retention_request(
+            &self.shared.identity,
+            &self.input,
+            self.prompt.len(),
+            tokens,
+            self.purpose,
+            self.stable,
+            self.source,
+            true,
+            bytes,
+            protected,
+            self.cached,
+        );
+        self.serving_turn(&mut retain);
+        retain.supersedes_prefixes = true;
+        retain
     }
 
     fn slot_lease(&self) -> CacheResult<&SlotLease<DynAdapter<R>>> {
@@ -3312,6 +4646,16 @@ impl<R: TextModelRunner> ComponentLease<R> {
         // unchanged retry; a longer prompt takes an aligned boundary.
         let alignment = shared.alignment();
         let is_cancelled = || cancelled.is_some_and(|check| check());
+        // A restore makes session pages, which at the host's free floor sheds
+        // checkpoints. Keep this lookup's candidates out of those sheds until
+        // the loop ends: they share the restored rows and free little.
+        let mut restoring = Restoring { state: &shared.state, ids: Vec::new() };
+        if !restored {
+            restoring.ids.extend(
+                found.candidates.iter().filter_map(|c| c.checkpoint.as_ref().map(|c| c.id())),
+            );
+            lock(&shared.state).restoring.extend_from_slice(&restoring.ids);
+        }
         for candidate in &found.candidates {
             if restored || is_cancelled() {
                 break;
@@ -3354,6 +4698,13 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 }
                 Ok(false) => {}
                 Err(error) => {
+                    // A failed restore falls back to a shallower candidate or
+                    // a cold prefill; say why, or the miss is unexplained
+                    // (Gufo #1432).
+                    logging::info(
+                        "cache",
+                        &format!("{SCHEMA} event=restore_failed tokens={boundary} reason={error}"),
+                    );
                     self.settle_capture();
                     let adapter = shared.adapter().clone();
                     if !adapter.invalidate(self.state_mut()?) {
@@ -3365,6 +4716,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 }
             }
         }
+        drop(restoring);
         if !restored {
             self.settle_capture();
             let adapter = shared.adapter().clone();
@@ -3724,7 +5076,15 @@ impl<R: TextModelRunner> ComponentLease<R> {
             }
             self.history = Some(ExecutionHistory::restored(&shared.ledger, checkpoint)?);
             self.source = checkpoint.id();
-            let _ = lock(&shared.state).retention.touch(checkpoint.id());
+            // Another session's capture may have evicted the record while the
+            // copies ran. The pins kept its rows, and the restore validated:
+            // keep it rather than prefill the whole prompt again.
+            if lock(&shared.state).retention.touch(checkpoint.id()).is_err() {
+                logging::info(
+                    "cache",
+                    &format!("{SCHEMA} event=restore_source_evicted tokens={}", candidate.boundary),
+                );
+            }
             return Ok(true);
         }
         let (Some(durable), Some(streaming)) = (&candidate.durable, &shared.streaming) else {
@@ -3912,6 +5272,12 @@ impl<R: TextModelRunner> ComponentLease<R> {
     /// Fails when nothing was captured: refused for capacity, failed, or a
     /// disk-only capture within the disk step of an earlier one.
     pub fn capture(&mut self) -> Result<ComponentSnapshot> {
+        self.capture_reporting().map_err(Error::from)
+    }
+
+    /// [`capture`](Self::capture) that tells a refusal for lack of room,
+    /// with its reason and site, from any other failure.
+    fn capture_reporting(&mut self) -> std::result::Result<ComponentSnapshot, CaptureError> {
         let started = Instant::now();
         let captured = self.capture_scoped();
         // After this capture, a restored history shares its chunks like any
@@ -3928,20 +5294,30 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 ),
             );
         }
-        match captured {
-            Ok(snapshot) => Ok(snapshot),
-            Err(error) => Err(error.into()),
-        }
+        captured
     }
 
-    fn refused(&self) {
+    /// Logs why the capture of `bytes` was refused and returns the
+    /// refusal. `requested` is what `site` asked for: the payload for RAM,
+    /// the metadata or staged bytes for the disk-only path.
+    fn refused(
+        &self,
+        reason: &'static str,
+        site: &'static str,
+        bytes: usize,
+        requested: usize,
+    ) -> CaptureError {
         logging::info(
             "cache",
             &format!(
-                "{SCHEMA} event=capture_refused reason=byte_capacity tokens={}",
-                self.capture_tokens.len()
+                "{SCHEMA} event=capture_refused reason={reason} tokens={} bytes={bytes} \
+                 budget_bytes={} site={site} requested_bytes={requested} ledger_ram_bytes={}",
+                self.capture_tokens.len(),
+                self.shared.budget,
+                self.shared.ledger.snapshot().ram_bytes
             ),
         );
+        CaptureError::Refused { reason, site }
     }
 
     fn failed(error: &gufo_cache::Error) {
@@ -3953,13 +5329,18 @@ impl<R: TextModelRunner> ComponentLease<R> {
     /// nothing on it until the scope ends, after every copy of the capture
     /// completed. Rows it lends were settled when lent; the slot's guard
     /// keeps them until their readers drained.
-    fn capture_scoped(&mut self) -> CacheResult<ComponentSnapshot> {
+    fn capture_scoped(&mut self) -> std::result::Result<ComponentSnapshot, CaptureError> {
         let adapter = self.shared.adapter().clone();
-        let scope = match adapter.begin_capture(self.slot_ref()?) {
+        let slot = self
+            .slot
+            .as_mut()
+            .ok_or(gufo_cache::Error::Logic("inactive component lease"))?
+            .capture_slot()?;
+        let scope = match adapter.begin_capture(slot) {
             Ok(scope) => scope,
             Err(error) => {
                 Self::failed(&error);
-                return Err(error);
+                return Err(error.into());
             }
         };
         let captured = self.capture_checkpoint();
@@ -3967,24 +5348,27 @@ impl<R: TextModelRunner> ComponentLease<R> {
         captured
     }
 
-    fn capture_checkpoint(&mut self) -> CacheResult<ComponentSnapshot> {
+    fn capture_checkpoint(&mut self) -> std::result::Result<ComponentSnapshot, CaptureError> {
         let shared = self.shared.clone();
         let adapter = shared.adapter().clone();
         let positions = adapter.positions(self.slot_ref()?);
         let bytes = self.history()?.new_payload_bytes(&positions)?;
         if !shared.ram_enabled || bytes > shared.budget {
+            let reason = if shared.ram_enabled { "over_budget" } else { "ram_off" };
             return match self.capture_durable() {
                 Ok(Some(snapshot)) => Ok(snapshot),
                 Ok(None) => {
-                    Err(gufo_cache::Error::Runtime("checkpoint within the disk step".into()))
+                    Err(gufo_cache::Error::Runtime("checkpoint within the disk step".into()).into())
                 }
-                Err(error) if error.is_exhausted() => {
-                    self.refused();
-                    Err(error)
+                Err(DurableError::Refused { site, requested }) => {
+                    Err(self.refused(reason, site, bytes, requested))
                 }
-                Err(error) => {
+                Err(DurableError::Failed(error)) if error.is_exhausted() => {
+                    Err(self.refused(reason, "other", bytes, 0))
+                }
+                Err(DurableError::Failed(error)) => {
                     Self::failed(&error);
-                    Err(error)
+                    Err(error.into())
                 }
             };
         }
@@ -4003,7 +5387,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             self.cached,
         );
         self.serving_turn(&mut retain);
-        let reclaim = || shared.reclaim(&retain);
+        let reclaim = || shared.reclaim_for(&retain, false) == Reclaim::Freed;
         let generated = self.generated_frontier;
         let purpose = match self.purpose {
             _ if self.generated_frontier => CheckpointPurpose::Generated,
@@ -4272,29 +5656,39 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 }
                 Err(error) => {
                     Self::failed(&error);
-                    return Err(error);
+                    return Err(error.into());
                 }
             }
         }
         let Some((checkpoint, captured, borrowed, copied, shared_bytes)) = outcome else {
-            // RAM refused the copy; the disk fallback, when there is one,
-            // may still hold a checkpoint of this boundary.
+            // RAM refused the copy. No disk fallback for this capture: RAM
+            // was its only place.
+            let mut site = "ram";
+            let mut requested = bytes;
             if shared.queue.is_some()
                 && (self.purpose != SnapshotPurpose::History
                     || self.disk_grid(self.capture_tokens.len()))
             {
+                // The disk fallback returning nothing already holds a
+                // checkpoint within its step of this boundary.
+                site = "disk_step";
+                requested = 0;
                 match self.capture_durable() {
                     Ok(Some(snapshot)) => return Ok(snapshot),
                     Ok(None) => {}
-                    Err(error) if error.is_exhausted() => {}
-                    Err(error) => {
+                    // Disk staging or its metadata did not fit either.
+                    Err(DurableError::Refused { site: at, requested: asked }) => {
+                        site = at;
+                        requested = asked;
+                    }
+                    Err(DurableError::Failed(error)) if error.is_exhausted() => site = "other",
+                    Err(DurableError::Failed(error)) => {
                         Self::failed(&error);
-                        return Err(error);
+                        return Err(error.into());
                     }
                 }
             }
-            self.refused();
-            return Err(gufo_cache::Error::Exhausted);
+            return Err(self.refused("byte_capacity", site, bytes, requested));
         };
         self.metrics.captures += 1;
         self.metrics.captured_checkpoint_ids.push(checkpoint.id().0);
@@ -4309,7 +5703,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
     /// from it by the persistence job, private state and tails staged in
     /// RAM backing. `None` when an earlier disk checkpoint lies within the
     /// disk step.
-    fn capture_durable(&mut self) -> CacheResult<Option<ComponentSnapshot>> {
+    fn capture_durable(&mut self) -> std::result::Result<Option<ComponentSnapshot>, DurableError> {
         let shared = self.shared.clone();
         let grid = self.purpose == SnapshotPurpose::History;
         let copy_observed = match &shared.resources.copy_observed_rows {
@@ -4320,7 +5714,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             {
                 copy.clone()
             }
-            _ => return Err(gufo_cache::Error::Exhausted),
+            _ => return Err(DurableError::Refused { site: "not_persisted", requested: 0 }),
         };
         let adapter = shared.adapter().clone();
         let capture_tokens = self.capture_tokens.clone();
@@ -4349,45 +5743,138 @@ impl<R: TextModelRunner> ComponentLease<R> {
         // Admit metadata before vectors and owners. No append payload
         // allocation is admitted for native rows: observations may be
         // retired at any guard.
-        let mut admission = shared.ledger.reserve(
-            ResourceCategory::Metadata,
-            std::mem::size_of::<DurableCapture>()
-                + std::mem::size_of::<ComponentSnapshot>()
-                + capture_tokens.len() * std::mem::size_of::<Token>()
-                + capture_input.len()
-                + descriptors.len() * std::mem::size_of::<DiskComponent>()
-                + pieces
-                    * (std::mem::size_of::<DiskPayload>()
-                        + std::mem::size_of::<PersistenceSource>()
-                        + std::mem::size_of::<DurableCopy<DynAdapter<R>>>()
-                        + 256),
-        )?;
+        let metadata_bytes = std::mem::size_of::<DurableCapture>()
+            + std::mem::size_of::<ComponentSnapshot>()
+            + capture_tokens.len() * std::mem::size_of::<Token>()
+            + capture_input.len()
+            + descriptors.len() * std::mem::size_of::<DiskComponent>()
+            // `inherits` and `coverage`, a few pins each.
+            + 2 * (std::mem::size_of::<ChunkCoverage>() + 4 * std::mem::size_of::<DiskReadPin>())
+            + pieces
+                * (std::mem::size_of::<DiskPayload>()
+                    + std::mem::size_of::<PersistenceSource>()
+                    + std::mem::size_of::<DurableCopy<DynAdapter<R>>>()
+                    + 256
+                    + 2 * std::mem::size_of::<PersistenceDependency>());
+        // A full ledger reclaims RAM checkpoints and retries, as staging
+        // does below; with nothing left to reclaim, or no pending-write slot
+        // for the write (`reclaim_for`), the capture is refused (Gufo
+        // #1479).
+        let protected = self.disk_protected();
+        let metadata_retain = self.disk_retain(&capture_tokens, metadata_bytes, &protected);
+        let mut admission = loop {
+            match shared.ledger.reserve(ResourceCategory::Metadata, metadata_bytes) {
+                Ok(admission) => break admission,
+                Err(error) if error.is_exhausted() => {
+                    match shared.reclaim_for(&metadata_retain, true) {
+                        Reclaim::Freed => {}
+                        Reclaim::PendingFull => {
+                            return Err(DurableError::Refused {
+                                site: "pending_full",
+                                requested: metadata_bytes,
+                            });
+                        }
+                        Reclaim::Nothing => {
+                            return Err(DurableError::Refused {
+                                site: "metadata",
+                                requested: metadata_bytes,
+                            });
+                        }
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
         let metadata = admission.convert()?;
-        let (branch, mut ancestor) = {
+        let prompt_tokens = self.prompt.len();
+        let (branch, mut ancestor, pending_ancestor) = {
             let state = lock(&shared.state);
             let entry = &state.entries[self.index];
-            (entry.branch.clone(), entry.durable.clone())
-        };
-        let mut ancestor_pin = DiskReadPin::default();
-        if let Some(previous) = &ancestor {
-            let manifest = previous.manifest();
-            if manifest.tokens.len() > capture_tokens.len()
-                || !capture_tokens.starts_with(&manifest.tokens)
-                || manifest.input != at(&self.input, manifest.tokens.len())
-            {
-                ancestor = None;
-            } else {
-                ancestor_pin = previous.pin()?;
-                if !ancestor_pin.is_active() {
+            let mut ancestor = entry.durable.clone();
+            // The store no longer holds the ancestor's tokens; its catalog
+            // trie path does while it is tracked at this epoch. An untracked
+            // ancestor inherits nothing, which costs a full write, never a
+            // wrong chunk.
+            if let Some(previous) = &ancestor {
+                let prefix = match &state.catalog {
+                    Some(catalog) => catalog.is_prefix_of(
+                        previous.manifest().checkpoint,
+                        previous.epoch(),
+                        &capture_tokens,
+                    )?,
+                    None => false,
+                };
+                if !prefix {
                     ancestor = None;
                 }
             }
+            // Inputs are known up to the prompt: a longer checkpoint's input
+            // is its prompt's, as for this capture (`capture_input`).
+            if let Some(previous) = &ancestor
+                && previous.manifest().input
+                    != at(&self.input, (previous.token_count() as usize).min(prompt_tokens))
+            {
+                ancestor = None;
+            }
+            // A longer prefix whose write the queue has taken but not
+            // finished lends its chunks too: this write then waits for that
+            // one, and fails with it. Only taken writes, so the queue holds
+            // every pending one (Gufo #1549).
+            let mut best_tokens = ancestor.as_ref().map_or(0, |a| a.token_count() as usize);
+            let mut pending_ancestor: Option<(Arc<DurableCapture>, Arc<ChunkCoverage>)> = None;
+            for queued in state.pending_durable.iter().flatten() {
+                let Some(coverage) = lock(&queued.cover).coverage.clone() else {
+                    continue;
+                };
+                if queued.queued.load(Ordering::Relaxed) == 0
+                    || !same_branch(&queued.branch, &entry.branch)
+                    || queued.discarding.load(Ordering::Relaxed)
+                    || coverage.provides_lost()
+                {
+                    continue;
+                }
+                let queued_tokens = queued.manifest.tokens.len();
+                if queued_tokens <= best_tokens
+                    || queued_tokens > capture_tokens.len()
+                    || queued.manifest.tokens[..] != capture_tokens[..queued_tokens]
+                    || queued.manifest.input != at(&self.input, queued_tokens.min(prompt_tokens))
+                {
+                    continue;
+                }
+                pending_ancestor = Some((queued.clone(), coverage));
+                best_tokens = queued_tokens;
+            }
+            if pending_ancestor.is_some() {
+                ancestor = None;
+            }
+            (entry.branch.clone(), ancestor, pending_ancestor)
+        };
+        // What keeps the inherited chunks on disk: the queued ancestor's
+        // coverage, or a pin on the published one.
+        let mut inherits = None;
+        if let Some((_, coverage)) = &pending_ancestor {
+            inherits = Some(ChunkCoverage::new(
+                CoverageHold { pins: Vec::new(), pending: Some(coverage.clone()) },
+                Vec::new(),
+            ));
+        } else if let Some(previous) = &ancestor {
+            let pin = previous.pin()?;
+            if pin.is_active() {
+                inherits = Some(ChunkCoverage::new(
+                    CoverageHold { pins: vec![pin], pending: None },
+                    Vec::new(),
+                ));
+            } else {
+                ancestor = None;
+            }
         }
+        let mut dependencies = Vec::new();
         let mut manifest = DiskManifest {
             checkpoint: ExecutionHistory::allocate_checkpoint_id()?,
-            lineage: match &ancestor {
-                Some(ancestor) => ancestor.manifest().lineage,
-                None => self.history()?.lineage(),
+            lineage: match (&pending_ancestor, &ancestor) {
+                (Some((pending, _)), _) => pending.manifest.lineage,
+                (None, Some(ancestor)) => ancestor.manifest().lineage,
+                (None, None) => self.history()?.lineage(),
             },
             compatibility: shared.digest,
             input: capture_input.clone(),
@@ -4409,7 +5896,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let mut observed = Vec::new();
         for d in &descriptors {
             let Some(p) = positions.iter().find(|p| p.id == d.id).copied() else {
-                return Err(gufo_cache::Error::Logic("incomplete durable capture positions"));
+                return Err(gufo_cache::Error::Logic("incomplete durable capture positions").into());
             };
             let mut component =
                 DiskComponent { descriptor: *d, position: p, ..DiskComponent::default() };
@@ -4421,10 +5908,14 @@ impl<R: TextModelRunner> ComponentLease<R> {
             // Window components start at their first retained chunk.
             let start = first_chunk_row(d, p.valid_rows);
             let mut inherited = start;
+            let ancestor_components = match (&pending_ancestor, &ancestor) {
+                (Some((pending, _)), _) => Some(&pending.manifest.components),
+                (None, Some(ancestor)) => Some(&ancestor.manifest().components),
+                (None, None) => None,
+            };
             if completed > start
-                && let Some(ancestor) = &ancestor
-                && let Some(previous) =
-                    ancestor.manifest().components.iter().find(|c| c.descriptor.id == d.id)
+                && let Some(components) = ancestor_components
+                && let Some(previous) = components.iter().find(|c| c.descriptor.id == d.id)
             {
                 // The ancestor's chunk j covers row previous_first + j
                 // rows_per_chunk; its window never starts past this one's.
@@ -4437,6 +5928,15 @@ impl<R: TextModelRunner> ComponentLease<R> {
                     .min(((completed - start) / d.rows_per_chunk) as usize);
                 component.chunks = previous.chunks[skip..skip + chunks].to_vec();
                 inherited = start + chunks as Rows * d.rows_per_chunk;
+                if let Some((_, coverage)) = &pending_ancestor {
+                    for chunk in &component.chunks {
+                        let provides = &coverage.provides;
+                        let at = provides.partition_point(|p| p.file() < chunk.file);
+                        if let Some(found) = provides.get(at).filter(|p| p.file() == chunk.file) {
+                            dependencies.push(found.clone());
+                        }
+                    }
+                }
             }
             let mut rows = None;
             if completed > start && inherited != completed {
@@ -4506,31 +6006,13 @@ impl<R: TextModelRunner> ComponentLease<R> {
             manifest.components.push(component);
         }
         // Private states, tails, and rows the slot cannot lend are staged in
-        // RAM backing, largest first. Reclaim for the staged bytes only. The
-        // disk checkpoint replaces no retained one, so keep the source, and
-        // protect it explicitly with this turn's edit boundaries.
+        // RAM backing, largest first. Reclaim for the staged bytes only, as
+        // a disk-only capture does (`disk_retain`).
         let requests: Vec<PayloadRequest> = copies.iter().map(|copy| copy.request).collect();
         let staged: usize = requests.iter().map(|r| r.bytes).sum();
         let mut order: Vec<usize> = (0..copies.len()).collect();
         order.sort_by(|&a, &b| requests[b].bytes.cmp(&requests[a].bytes).then(a.cmp(&b)));
-        let mut protected = self.edit_boundaries.clone();
-        if self.source.0 != 0 {
-            protected.push(self.source);
-        }
-        let mut retain = retention_request(
-            &shared.identity,
-            &self.input,
-            self.prompt.len(),
-            &capture_tokens,
-            self.purpose,
-            self.stable,
-            self.source,
-            true,
-            staged,
-            &protected,
-            self.cached,
-        );
-        self.serving_turn(&mut retain);
+        let retain = self.disk_retain(&capture_tokens, staged, &protected);
         // Without the RAM cache the backing retains nothing: it is full only
         // while other captures wait to be written, and each is queued as it
         // is staged (below). Wait for those writes rather than drop this
@@ -4557,30 +6039,45 @@ impl<R: TextModelRunner> ComponentLease<R> {
                     for copy in &mut copies {
                         copy.buffer = None;
                     }
-                    if shared.reclaim(&retain) {
+                    let reclaim = shared.reclaim_for(&retain, true);
+                    if reclaim == Reclaim::Freed {
                         continue;
                     }
                     if await_staging && shared.await_staging(wait_start + STAGING_WAIT) {
                         waited = true;
                         continue;
                     }
-                    if !shared.ram_enabled {
-                        logging::info(
-                            "cache",
-                            &format!(
-                                "{SCHEMA} event=staging_exhausted tokens={} staged_bytes={staged} \
-                                 held_bytes={} backing_bytes={} waited_ms={} frontier={}",
-                                capture_tokens.len(),
-                                shared.staged_bytes(),
-                                shared.disk_backing,
-                                wait_start.elapsed().as_millis(),
-                                u8::from(self.generated_frontier)
-                            ),
-                        );
-                    }
-                    return Err(error);
+                    // Staging allocates from the RAM budget when the RAM
+                    // cache is on, else from the disk-only backing.
+                    logging::info(
+                        "cache",
+                        &format!(
+                            "{SCHEMA} event=staging_exhausted tokens={} staged_bytes={staged} \
+                             held_bytes={} backing_bytes={} waited_ms={} frontier={} ram={} \
+                             ancestor_tokens={}",
+                            capture_tokens.len(),
+                            shared.staged_bytes(),
+                            if shared.ram_enabled { shared.budget } else { shared.disk_backing },
+                            wait_start.elapsed().as_millis(),
+                            u8::from(self.generated_frontier),
+                            u8::from(shared.ram_enabled),
+                            match (&pending_ancestor, &ancestor) {
+                                (Some((pending, _)), _) => pending.manifest.tokens.len() as u64,
+                                (None, Some(ancestor)) => ancestor.token_count(),
+                                (None, None) => 0,
+                            }
+                        ),
+                    );
+                    return Err(DurableError::Refused {
+                        site: if reclaim == Reclaim::PendingFull {
+                            "pending_full"
+                        } else {
+                            "staging"
+                        },
+                        requested: staged,
+                    });
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
         if waited {
@@ -4618,7 +6115,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         }
         for copy in copies {
             let Some(buffer) = copy.buffer else {
-                return Err(gufo_cache::Error::Logic("missing capture buffer"));
+                return Err(gufo_cache::Error::Logic("missing capture buffer").into());
             };
             let payload = buffer.finish()?;
             let owner = payload
@@ -4644,6 +6141,21 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 PersistenceSource::host_copy(owner),
             )?);
         }
+        // Every shared chunk this capture hands to its descendants, sorted
+        // by file (Gufo #1549).
+        let mut provides = Vec::with_capacity(sources.len() + dependencies.len());
+        for source in &mut sources {
+            let dependency = source.dependency();
+            if !dependency.is_empty() {
+                provides.push(dependency);
+            }
+        }
+        provides.extend(dependencies.iter().cloned());
+        provides.sort_by_key(PersistenceDependency::file);
+        let coverage = ChunkCoverage::new(
+            CoverageHold { pins: Vec::new(), pending: inherits.clone() },
+            provides,
+        );
         self.metrics.captures += 1;
         self.metrics.captured_checkpoint_ids.push(manifest.checkpoint.0);
         if !observed.is_empty() {
@@ -4651,19 +6163,27 @@ impl<R: TextModelRunner> ComponentLease<R> {
             let entry = &mut state.entries[self.index];
             let _ = entry.observed_writes();
             let captured = Instant::now();
+            let checkpoint = manifest.checkpoint;
             entry.observed.extend(observed.into_iter().map(|rows| ObservedWrite {
                 rows,
                 tokens: capture_tokens.len(),
                 captured,
+                checkpoint,
             }));
         }
         let durable = Arc::new(DurableCapture {
             _metadata: metadata,
             branch,
-            _ancestor_pin: ancestor_pin,
+            cover: Mutex::new(CaptureCover { inherits, coverage: Some(coverage) }),
+            dependencies,
+            discarding: AtomicBool::new(false),
             manifest,
             sources: Mutex::new(sources),
+            queued: AtomicU64::new(0),
         });
+        // The queued ancestor's capture and coverage stay held by `inherits`
+        // only.
+        drop(pending_ancestor);
         // Without the RAM cache nothing reads this capture but its disk
         // write, and the request may hold it until it ends. Queue it now, so
         // its staged backing returns while other captures wait for it.
@@ -4785,13 +6305,13 @@ impl<R: TextModelRunner> ComponentLease<R> {
             self.capture_boundary = live_tokens.len();
             self.purpose = SnapshotPurpose::Continuation;
             self.preserve_source = false;
-            match self.capture() {
+            match self.capture_reporting() {
                 Ok(frontier) => {
                     let _ = self.publish_snapshot(live_tokens.clone(), Arc::new(frontier), false);
                 }
                 Err(error) => logging::info(
                     "cache",
-                    &format!("event=frontier_capture_refused reason={error}"),
+                    &format!("event=frontier_capture_refused {}", error.frontier_refusal()),
                 ),
             }
         }
@@ -4993,18 +6513,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
             return Vec::new();
         }
         let adapter = shared.adapter();
-        // Each grid checkpoint keeps its private state and at most a window
-        // plus a partial leading chunk.
-        let mut private_bytes = 0;
-        for d in adapter.components() {
-            match d.kind {
-                ComponentKind::PrivateState => private_bytes += d.state_bytes,
-                ComponentKind::WindowRows => {
-                    private_bytes += (d.window_rows + d.rows_per_chunk - 1) as usize * d.row_bytes;
-                }
-                ComponentKind::AppendRows => {}
-            }
-        }
+        // Checkpoints closer than a window share their window rows, so this
+        // bound can only plan fewer captures than RAM holds.
+        let private_bytes = fixed_checkpoint_bytes(adapter.components());
         let Ok(state) = self.slot_ref() else {
             return Vec::new();
         };

@@ -11,17 +11,9 @@
 // MTP block; max_logit_rows = max_speculative = 1, as the C++ engine sets
 // them without MTP.
 //
-// Build against a Gufo v0.28.1 checkout ($UPSTREAM), built as in
-// docs/development/PARITY.md ("The C++ reference"):
-//   R=/opt/rocm/core-10.1 O=$UPSTREAM B=$O/build/release
-//   F=$B/src/models/qwen38_flash_next
-//   $R/llvm/bin/clang++ -std=c++20 -O2 -DENGINE_ENABLE_HIP=1 \
-//     -D__HIP_PLATFORM_AMD__ -I$O -isystem $R/include \
-//     --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 cpp_forward_dump.cpp \
-//     -o cpp_forward_dump $F/libgufo_qwen38_flash_next.a \
-//     $F/libgufo_qwen38_flash_next_mmq.a $B/libgufo_core.a -L$R/lib \
-//     -Wl,-rpath,$R/lib -lhipblaslt -lhipblas -lrocblas -lamdhip64 -licuuc \
-//     -licui18n -lcrypto -lpng -lz -ljpeg -lcurl -lgomp -lpthread -ldl
+// Build against a Gufo v0.39.0 source tree ($UPSTREAM) built with its release
+// preset, as in docs/development/PARITY.md ("The C++ reference"):
+//   ./build.sh $UPSTREAM cpp_forward_dump
 //   ./cpp_forward_dump MODEL PROMPT OUTDIR prefill|decode N [MAX_CONTEXT]
 //   [MAX_BATCH]
 #include <algorithm>
@@ -36,7 +28,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"

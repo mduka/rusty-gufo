@@ -1,0 +1,15 @@
+[package]
+name = "gufo-image-request"
+version = "0.1.0"
+description = "Image request bodies decoded as Gufo's server reads them (Gufo 0.39.0's src/protocol/image_request: its decoder verbatim)"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+gufo-http.workspace = true
+gufo-json.workspace = true
+
+[lints]
+workspace = true

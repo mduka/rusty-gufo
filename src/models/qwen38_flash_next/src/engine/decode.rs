@@ -27,7 +27,7 @@ impl PendingDecode {
         if self.sampled {
             self.proposals.last().is_some_and(|p| p.probability < policy::SAMPLED_GATE_PROBABILITY)
         } else {
-            self.draft_confidence < policy::GATE_PROBABILITY
+            self.draft_confidence < self.gate
         }
     }
 }
@@ -152,6 +152,7 @@ impl Model {
         pending.chain = vec![anchor];
         pending.width = width;
         pending.gated = true;
+        pending.gate = policy::greedy_gate(sampled, batch_drafts.is_some(), occupancy);
         pending.base = base;
         pending.speculative = true;
         pending.sampled = sampled;

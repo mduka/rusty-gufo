@@ -240,8 +240,8 @@ pub trait Observer: Send + Sync + 'static {
     fn invalidated(&self, _executed: bool) {}
 
     /// A capture of the private state began (`CapturePrivatePiece` at offset
-    /// zero).
-    fn private_captured(&self) {}
+    /// zero), in a slot whose request has `label`.
+    fn private_captured(&self, _label: Token) {}
 
     fn restore_began(&self) {}
 
@@ -254,6 +254,12 @@ pub trait Observer: Send + Sync + 'static {
 pub trait SlotFields: Send + 'static {
     /// Forgets what the invalidated slot executed.
     fn reset(&mut self);
+
+    /// The label of the request the slot serves, for captures; zero when
+    /// the runner has none.
+    fn label(&self) -> Token {
+        0
+    }
 }
 
 /// A slot of the fake adapter that is also a fake runner's state.
@@ -469,7 +475,7 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         destination: &Region,
         stream: &mut dyn Stream,
     ) -> gufo_cache::Result<Completion> {
-        self.observer.private_captured();
+        self.observer.private_captured(slot.fields.label());
         self.inner.capture_private(&slot.slot, id, destination, stream)
     }
 
@@ -482,7 +488,7 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         stream: &mut dyn Stream,
     ) -> gufo_cache::Result<Completion> {
         if offset == 0 {
-            self.observer.private_captured();
+            self.observer.private_captured(slot.fields.label());
         }
         self.inner.capture_private_piece(&slot.slot, id, offset, destination, stream)
     }

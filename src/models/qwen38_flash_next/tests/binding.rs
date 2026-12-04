@@ -34,8 +34,14 @@ fn the_split_trunk_and_the_mtp_sidecar_bind() {
     assert_eq!(model.token_embd.ty, GgmlType::Q8_0);
     assert_eq!(model.ple_table.as_ref().unwrap().ty, GgmlType::Iq4Nl);
     assert!(model.layers[1].ple.is_some() && model.layers[0].ple.is_none());
-    // Tensors live in the three data shards.
-    assert!(model.layers.iter().any(|l| l.moe.gate_exps.shard == 3));
+    // The re-upload of 2026-11-04 (the pinned revision, Unsloth Dynamic
+    // 3.1): the first shard holds the metadata alone, the second the heads
+    // and the first layers, the third the remaining layers and the fourth
+    // the n-gram embedding table alone.
+    assert_eq!((model.token_embd.shard, model.output.shard), (1, 1));
+    assert!(model.layers.iter().all(|l| matches!(l.moe.gate_exps.shard, 1 | 2)));
+    assert_eq!((model.layers[0].moe.gate_exps.shard, model.layers[47].moe.gate_exps.shard), (1, 2));
+    assert_eq!(model.ple_table.as_ref().unwrap().shard, 3);
 
     let mtp_files = GgufFiles::open(&mtp_path()).unwrap();
     let mtp = MtpTensors::bind(&mtp_files.parse().unwrap(), c).unwrap();

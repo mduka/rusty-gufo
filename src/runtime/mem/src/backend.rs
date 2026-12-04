@@ -58,6 +58,16 @@ pub trait StateBackend: Send + Sync + 'static {
     /// writes these pages.
     fn unmap(&self, range: &Self::Range, first: usize, count: usize) -> Vec<Self::Page>;
 
+    /// Unmaps page `index` of `range`, mapped, as [`StateBackend::unmap`]
+    /// does a run of one, and returns its page. A page the driver says has
+    /// nothing mapped any more counts as unmapped: a run's failed unmap may
+    /// have unmapped some of its pages, and the driver refuses to unmap
+    /// those again (Gufo #1531, for the page pool's scratch aliases). The
+    /// default unmaps a run of one.
+    fn unmap_page(&self, range: &Self::Range, index: usize) -> Option<Self::Page> {
+        self.unmap(range, index, 1).pop()
+    }
+
     /// Zeroes `pages` of `range`, all mapped and accessible, and waits for
     /// it, on a stream of the backend's own.
     fn clear(&self, range: &Self::Range, pages: &[usize]) -> bool;

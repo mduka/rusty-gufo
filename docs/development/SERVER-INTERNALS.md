@@ -14,27 +14,42 @@ into the same prompt and sampling structures used by `/v1/responses`.
 
 ## Transport
 
-The Rust runtime uses bounded HTTP/1.1 requests, one connection worker per
-connection, and a separate inference scheduler. The CLI keeps HTTP/1.1
-connections open for sequential requests, bounded by 5 seconds of idle time
-and 100 requests; HTTP/1.0 requests and `Connection: close` close after the
-response, and embedded callers keep close-per-response by default
-(`HttpServerOptions::keep_alive`). A connection waiting for its next request
-does not count toward `--max-connections`: at the limit the server closes the
-one idle longest to admit a new client. A stream that ends without its final
-chunk, a HEAD of a streamed response, a declined upgrade and a malformed
-request close their connection; a pipelined request read with the previous
-body is served next. Sockets disable Nagle (`TCP_NODELAY`), requests are read
-in 64 KiB pieces, and each SSE frame (chunk header, payload, terminator, and
-the deferred headers with the first) is one send; a payload over 16 KiB is
-sent without copying it into a frame. Streamed Chat Completions serialize
-their chunk envelope once per response. Request heads are parsed by httparse as RFC 9112 defines them: a
-token method, single spaces in the request line, an origin-form target without
-control bytes in UTF-8, HTTP/1.0 or HTTP/1.1, and header fields without control
-bytes. A bare LF ends a line, and one empty line before the request line is
-ignored. Other heads, `Transfer-Encoding` (chunked bodies are not implemented),
-and `Content-Length` values that are not decimal digits or disagree get 400;
-more than 100 header fields, llama-server's limit too, get 431. Multipart
+The transport is Gufo's `gufo-http-server` (`src/protocol/http_server`):
+hyper's HTTP/1.1 server on a two-thread tokio runtime, with each request's
+handler on a blocking thread, and a separate inference scheduler. A
+connection that is reading a request, waiting for its handler or still
+writing a streamed body counts toward `--max-connections`, and so does an
+open WebSocket session; past the limit a new client gets 503 `overloaded`.
+The CLI keeps HTTP/1.1 connections open for sequential requests, bounded by
+5 seconds of idle time from the end of a response and 100 requests; HTTP/1.0
+requests and `Connection: close` close after the response, and embedded
+callers keep close-per-response by default (`HttpServerOptions::keep_alive`).
+A connection waiting for its next request does not count toward the limit: at
+the limit the server closes the one idle longest to admit a new client, and
+one holding part of a pipelined next request counts but is held to the idle
+limit. A stream that ends without its final chunk, a HEAD of a streamed
+response, an upgrade and a refused request close their connection. A request
+body or a response write that makes no progress for 120 seconds fails the
+connection, which cancels its handler. Sockets disable Nagle (`TCP_NODELAY`);
+streamed bodies pass through a channel of four chunks of at most 64 KiB,
+and SSE streams idle for the heartbeat interval get a `: ping` comment.
+Streamed Chat Completions serialize their chunk envelope once per response. A
+WebSocket session in which neither side sent anything for 120 seconds closes
+with 1001; its reader sleeps until that deadline instead of polling (Gufo
+wakes every 500 ms), as timed wakeups cost GPU clock. For the same reason the
+100 ms poll of the lost-device probe runs on its own thread with a timed wait
+rather than as a tokio interval, which would wake the runtime's workers on
+every tick; an idle server wakes about 12 times a second. hyper
+writes header names in title case (`X-Request-Id`), chunk sizes in upper-case
+hex and a `Date` header. Request heads are parsed by hyper with httparse as
+RFC 9112 defines them: a token method, single spaces in the request line, an
+origin-form target without control bytes in UTF-8, HTTP/1.0 or HTTP/1.1, and
+header fields without control bytes. A bare LF ends a line, and empty lines
+before the request line are ignored. Chunked bodies are decoded by hyper and
+held to the request size limit while they are read (413 past it). Other
+heads, transfer codings other than `chunked`, `Content-Length` beside
+`Transfer-Encoding`, and `Content-Length` values that are not decimal digits
+or disagree get 400; more than 100 header fields, llama-server's limit too, get 431. Multipart
 form bodies, which the ASR, image-edit and video APIs take, are parsed by
 gufo-http as RFC 7578 defines them: a `boundary` of 1 to 70 RFC 2046
 characters, the last one not a space; parameters as RFC 9110 writes them
@@ -167,16 +182,22 @@ request limits, cancellation, cache accounting and completion state.
 `gufo serve image` has two API layers over one service, as Gufo's
 `image_service`, `image_api` and `sdapi`. The
 [image service](../../src/serving/src/image_service.rs) holds the request
-type, the host bounds every API applies (`validate_image_request`), the
-capability checks (`ImageService::validate`), the adapter registry, the
-generation gate and the generation loop (`generate_images`: opaque
-compositing, PNG encoding, the seed advancing by one per image and the
-`event=generated` log line with its mode). The
-[OpenAI layer](../../src/serving/src/image_api.rs) parses
-`/v1/images/generations` and multipart `/v1/images/edits`; the
-[A1111 layer](../../src/serving/src/sdapi.rs) parses `/sdapi/v1/*` in
-stable-diffusion.cpp's dialect. The layers share no payload code and never
-translate fields between the two schemas. The HTTP server sends every
+type, the request decoding (`decode_image_request`), the host bounds every
+API applies (`validate_image_request`), the capability checks
+(`ImageService::validate`), the adapter registry, the generation gate and the
+generation loop (`generate_images`: opaque compositing, PNG encoding, the
+seed advancing by one per image and the `event=generated` log line with its
+mode). `decode_image_request` reads the bodies of both layers with
+[gufo-image-request](../../src/protocol/image_request/src/lib.rs), Gufo
+0.39.0's decoder: `/v1/images/generations`, multipart `/v1/images/edits`
+(uploads decoded as they arrive), and `/sdapi/v1/txt2img` and `img2img` in
+stable-diffusion.cpp's dialect, each with its own checks and messages; the
+service implements the decoder's host (model IDs, the codec, the adapters)
+and applies its defaults. The [OpenAI layer](../../src/serving/src/image_api.rs)
+and the [A1111 layer](../../src/serving/src/sdapi.rs) keep the methods,
+content types, error shapes and responses, and never translate fields
+between the two schemas. A transparent background frames the prompt after
+the checks, as Gufo's Qwen-Image provider does. The HTTP server sends every
 `/sdapi/v1/` path of an image server to the A1111 layer; a text server keeps
 its 501 stubs.
 

@@ -26,7 +26,7 @@ REQUIRED_SHIPPED_COMPONENTS = {
     "hipCUB",
     "rocPRIM",
     "rocWMMA",
-    "ureq / rustls / ring",
+    "rustls, rustls-webpki, ring (Rust crates)",
     "png / zune-jpeg / image-webp",
     "unicode-normalization / unicode-properties",
     "sha2",
@@ -38,7 +38,7 @@ REQUIRED_SHIPPED_COMPONENTS = {
 
 # Crates of the shipped rows above that Cargo.lock must pin.
 REQUIRED_LOCKED_CRATES = (
-    "ureq",
+    "hyper",
     "rustls",
     "ring",
     "png",

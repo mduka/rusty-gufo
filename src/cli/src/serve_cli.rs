@@ -26,7 +26,7 @@ use gufo_serve::scheduler::{
 use gufo_serve::tts_model::decode_wav;
 use gufo_serve::tts_service::TtsVoicePreset;
 
-use crate::arg_parser::{ArgParser, OptionValue};
+use crate::arg_parser::{ArgParser, OptionValue, PROVIDER_OPTIONS, provider_integer};
 use crate::sampling_options::{register_sampling_options, sampling_options_supplied};
 
 const MODALITIES: [&str; 5] = ["llm", "tts", "asr", "image", "embedding"];
@@ -385,11 +385,13 @@ fn add_speech_options<'a>(parser: &mut ArgParser<'a>, tts: bool, options: &'a mu
         .add_option(
             "-m",
             "--model",
-            "DIR",
+            "PATH",
             if tts {
-                "Qwen3-TTS 12Hz 1.7B model directory"
+                "Speech synthesis model (Qwen3-TTS 12Hz 1.7B directory, or an extension model's \
+                 artifact)"
             } else {
-                "Qwen3-ASR 1.7B model directory"
+                "Speech recognition model (Qwen3-ASR 1.7B directory, or an extension model's \
+                 artifact)"
             },
             "Model",
             model,
@@ -478,13 +480,15 @@ fn image_parser<'a>(
     loras: &'a mut ImageLoraOptions,
     server: &'a mut ServerOptions,
 ) -> ArgParser<'a> {
-    let mut parser =
-        ArgParser::new("gufo serve image", "Serve Qwen-Image-2.1 generation and editing.");
+    let mut parser = ArgParser::new(
+        "gufo serve image",
+        "Serve image generation and editing (Qwen-Image-2.1 or an image extension provider).",
+    );
     parser.add_option(
         "-m",
         "--model",
         "DIR",
-        "Qwen-Image-2.1 safetensors directory",
+        "Image model directory (Diffusers layout)",
         "Model",
         model,
     );
@@ -711,7 +715,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "",
             "--mmproj",
             "PATH",
-            "Qwen or Gemma 4 BF16 vision sidecar (auto-discovered beside model)",
+            "Qwen BF16 vision sidecar (auto-discovered beside model)",
             "Model",
             vision_model_path,
         )
@@ -833,8 +837,8 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "",
             "--mtp-model",
             "PATH",
-            "Path to the MTP draft GGUF (Qwen3.8-Flash-Next: the mtp-...-shared-*.gguf \
-             sidecar; Gemma 4: its gemma4-assistant drafter)",
+            "Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the mtp-...-shared-*.gguf \
+             sidecar)",
             "Speculative",
             mtp_model_path,
         )
@@ -853,39 +857,6 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "Deprecated and ignored: each model sets its draft length",
             "Speculative",
             min_draft_tokens,
-        )
-        .add_option(
-            "",
-            "--draft-calibration",
-            "SCOPE",
-            "Gemma 4 MTP: where the calibrated policy learns, shared or request (exact seeded \
-             replay; default: shared)",
-            "Gemma 4",
-            draft_calibration,
-        )
-        .add_option(
-            "",
-            "--draft-trace",
-            "PATH",
-            "Gemma 4 MTP: append one JSON line per verification cycle to this file",
-            "Gemma 4",
-            draft_trace,
-        )
-        .add_option(
-            "",
-            "--prefill-weights",
-            "LAYOUT",
-            "Gemma 4: prefill copies of the projections, off, compact, or decoded (default: off)",
-            "Gemma 4",
-            prefill_weights,
-        )
-        .add_option(
-            "",
-            "--image-tokens",
-            "N",
-            "Gemma 4: soft tokens per image, 70, 140, 280, 560, or 1120 (default: 280)",
-            "Gemma 4",
-            image_tokens,
         )
         .add_option(
             "",
@@ -960,7 +931,8 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "Retained RAM-cache byte budget (default: 0 = auto: half of free RAM, at most 32 GiB; \
              explicit values may use free RAM minus 4 GiB). off keeps no RAM checkpoints and \
              commits no cache memory; sessions still reuse their own live state, and \
-             --cache-disk still works",
+             --cache-disk still works (Qwen and Flash-Next then use up to 512 MiB of backing for \
+             disk captures)",
             "Cache",
             move |_, value| {
                 *cache_ram = parse_ram_cache_option(value)?;
@@ -987,7 +959,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "",
             "--cache-disk",
             "DIR",
-            "Opt-in restart-safe continuation cache directory",
+            "Opt-in restart-safe continuation cache directory (Flash-Next: owned by one process)",
             "Cache",
             cache_disk_directory,
         )
@@ -1028,6 +1000,46 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
         "Server",
         api_compat,
     );
+    // The Gemma 4 provider's options, as Gufo lists an installed extension's
+    // (`ProviderOptions::Register`, the gemma4 extension's manifest).
+    parser
+        .add_option(
+            "",
+            "--draft-calibration",
+            "VALUE",
+            "Where the calibrated policy learns: shared or request (exact seeded replay; \
+             default: shared) (gemma4)",
+            PROVIDER_OPTIONS,
+            draft_calibration,
+        )
+        .add_option(
+            "",
+            "--draft-trace",
+            "PATH",
+            "Append one JSON line per MTP verification cycle to this file (gemma4)",
+            PROVIDER_OPTIONS,
+            draft_trace,
+        )
+        .add_custom_option(
+            "",
+            "--image-tokens",
+            "N",
+            "Soft tokens per image: 70, 140, 280, 560 or 1120 (default: 280) (gemma4)",
+            PROVIDER_OPTIONS,
+            move |flag, value| {
+                *image_tokens = provider_integer(value)
+                    .ok_or_else(|| format!("invalid value for {flag}: {value}"))?;
+                Ok(())
+            },
+        )
+        .add_option(
+            "",
+            "--prefill-weights",
+            "VALUE",
+            "Prefill copies of the projections: off, compact or decoded (default: off) (gemma4)",
+            PROVIDER_OPTIONS,
+            prefill_weights,
+        );
     parser
 }
 
@@ -1206,14 +1218,10 @@ pub fn parse_serve_with(
 ) -> ServeParse {
     let mut server = ServerOptions::default();
     let non_empty = |name: &str| env(name).filter(|value| !value.is_empty());
-    if let Some(host) = non_empty("HOST").or_else(|| non_empty("GUFO_HOST")) {
+    if let Some(host) = non_empty("HOST") {
         server.host = host;
     }
-    if let Some(port) = non_empty("PORT") {
-        if let Some(port) = parse_port(&port) {
-            server.port = port;
-        }
-    } else if let Some(port) = non_empty("GUFO_PORT").and_then(|port| parse_port(&port)) {
+    if let Some(port) = non_empty("PORT").and_then(|port| parse_port(&port)) {
         server.port = port;
     }
 
@@ -1463,9 +1471,8 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
             ));
         }
     };
-    if speculative == SpeculativeBackend::DFlash && cli.dflash_model_path.is_empty() {
-        return Err("DFlash2 requires --dflash-model".into());
-    }
+    // A missing draft model is the runner's to reject: a checkpoint may carry
+    // its own draft.
     let draft_model_path = match speculative {
         SpeculativeBackend::DSpark => cli.dspark_model_path,
         SpeculativeBackend::Mtp => cli.mtp_model_path,
@@ -1612,64 +1619,12 @@ mod tests {
         )
     }
 
-    fn fixture(name: &str) -> String {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/serve_help").join(name);
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-    }
-
+    /// The usage line names the program as invoked. `tests/cli_parity.rs`
+    /// checks the help texts and usage errors against Gufo's goldens.
     #[test]
-    fn help_texts_match_cpp() {
-        for (topic, file) in [
-            ("", "serve.txt"),
-            ("llm", "llm.txt"),
-            ("image", "image.txt"),
-            ("tts", "tts.txt"),
-            ("asr", "asr.txt"),
-            ("embedding", "embedding.txt"),
-        ] {
-            assert_eq!(serve_help("gufo", topic), fixture(file), "{topic}");
-        }
+    fn help_names_the_program() {
         assert!(serve_help("x", "llm").starts_with("Usage: x serve llm [OPTIONS]\n"));
-    }
-
-    /// Every case of `tests/fixtures/serve_cli_cases.json`: arguments,
-    /// environment and the C++ binary's exit code, stderr and stdout (a help
-    /// fixture or nothing), recorded from `gufo serve` of the C++ build.
-    #[test]
-    fn usage_errors_and_help_match_cpp() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/serve_cli_cases.json");
-        let text =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let cases: serde_json::Value =
-            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}"));
-        let cases = cases.as_array().unwrap_or_else(|| panic!("case list"));
-        assert!(cases.len() > 40, "{}", cases.len());
-        for case in cases {
-            let text = |key: &str| case[key].as_str().unwrap_or_default().to_owned();
-            let args: Vec<String> = case["args"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-                .unwrap_or_default();
-            let env: Vec<(String, String)> = case["env"]
-                .as_object()
-                .map(|o| {
-                    o.iter()
-                        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let env: Vec<(&str, &str)> =
-                env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            let (result, out, err) = parse(&args, &env);
-            let exit = case["exit"].as_u64().unwrap_or(99) as u8;
-            let expected_out = case["stdout_help"].as_str().map(fixture).unwrap_or_default();
-            assert_eq!(result, ServeParse::Exit(exit), "{args:?} {env:?}");
-            assert_eq!(out, expected_out, "{args:?} {env:?}");
-            assert_eq!(err, text("stderr"), "{args:?} {env:?}");
-        }
+        assert!(serve_help("x", "").starts_with("Usage: x serve [SERVER_OPTIONS] [COMMAND]"));
     }
 
     /// `--max-pending-per-client` defaults to `--max-pending`, so lowering
@@ -1970,6 +1925,7 @@ mod tests {
             &["--dspark-model", "s.gguf", "-m", "m.gguf"],
             &[("PORT", "x"), ("GUFO_PORT", "7")],
         );
+        // An invalid PORT keeps the default; GUFO_PORT is no alias.
         assert_eq!(request.server.port, 8080);
         let Modality::Llm(options) = request.modality else {
             panic!("llm");
@@ -1993,7 +1949,7 @@ mod tests {
 
         let request = run_request(
             &["--dflash-model", "d.gguf", "-m", "m.gguf"],
-            &[("GUFO_PORT", "7"), ("GUFO_HOST", "1.2.3.4")],
+            &[("PORT", "7"), ("HOST", "1.2.3.4"), ("GUFO_HOST", "5.6.7.8")],
         );
         assert_eq!((request.server.host.as_str(), request.server.port), ("1.2.3.4", 7));
         let Modality::Llm(options) = request.modality else {
@@ -2002,6 +1958,14 @@ mod tests {
         // Without a backend the DFlash2 path is still the draft path.
         assert_eq!(options.speculative, SpeculativeBackend::Disabled);
         assert_eq!(options.draft_model_path, "d.gguf");
+
+        let request =
+            run_request(&["-m", "m.gguf"], &[("GUFO_PORT", "7"), ("GUFO_HOST", "1.2.3.4")]);
+        assert_eq!(
+            (request.server.host.as_str(), request.server.port),
+            (ServerOptions::default().host.as_str(), 8080),
+            "the GUFO_HOST and GUFO_PORT aliases are gone"
+        );
     }
 
     /// Gemma 4's provider options parse into [`Gemma4Options`]; the
@@ -2071,10 +2035,8 @@ mod tests {
         for (extra, message) in [
             (&["--speculative", "mtp", "--draft-policy", "adaptive"][..], ""),
             (&["--draft-policy", "calibrated"], ""),
-            (
-                &["--speculative", "dflash2", "--min-draft-tokens", "2"],
-                "DFlash2 requires --dflash-model",
-            ),
+            // The runner decides on a missing draft model.
+            (&["--speculative", "dflash2", "--min-draft-tokens", "2"], ""),
             (&["--speculative", "dflash2", "--dflash-model", "d", "--draft-policy", "fixed"], ""),
         ] {
             let args: Vec<&str> = ["llm", "-m", "m.gguf"].iter().chain(extra).copied().collect();
@@ -2148,7 +2110,7 @@ mod tests {
         }
         let (parsed, out, _) = parse(&["help", "embedding"], &[]);
         assert_eq!(parsed, ServeParse::Exit(0));
-        assert_eq!(out, fixture("embedding.txt"));
+        assert_eq!(out, serve_help("gufo", "embedding"));
     }
 
     /// `tests/cli/serve_test.py`'s adapter cases: `--lora`/`--lora-default`

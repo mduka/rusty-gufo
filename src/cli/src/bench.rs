@@ -24,9 +24,10 @@ use gufo_qwen35::speculative::SpeculativeState;
 use gufo_qwen35::{Engine, Snapshot, Speculative};
 use sha2::{Digest, Sha256};
 
-use crate::arg_parser::ArgParser;
+use crate::arg_parser::{ArgParser, PROVIDER_OPTIONS};
 use crate::sampling_options::register_sampling_options;
 use crate::serve_cli::DEPRECATED_DRAFT_OPTIONS;
+use crate::speculative::{SpeculativeConfig, refuse_driver_without_draft, speculative_config_for};
 
 /// `BenchOptions` of the C++ command.
 struct CliOptions {
@@ -55,6 +56,32 @@ struct CliOptions {
     explicit_p: bool,
     explicit_n: bool,
     speculative_explicit: bool,
+}
+
+impl CliOptions {
+    /// The backend and draft model a runner loads with
+    /// (`SpeculativeConfigFor`).
+    fn speculative(&self) -> Result<SpeculativeConfig, String> {
+        speculative_config_for(
+            &self.speculative_backend,
+            &self.mtp_model_path,
+            &self.dflash_model_path,
+            &self.dspark_model_path,
+        )
+    }
+
+    /// A model's own driver reads the draft model from the command line,
+    /// so it needs one (`RequireDraftModel` before `bench_driver`).
+    fn refuse_driver_without_draft(&self, start: Instant) -> Option<ExitCode> {
+        refuse_driver_without_draft(
+            &self.model_path.borrow(),
+            &self.speculative_backend,
+            &self.mtp_model_path,
+            &self.dflash_model_path,
+            &self.dspark_model_path,
+            start,
+        )
+    }
 }
 
 impl Default for CliOptions {
@@ -104,22 +131,6 @@ fn comma_separated_sizes(text: &str, keep_zero: bool) -> Option<Vec<usize>> {
         }
     }
     Some(sizes)
-}
-
-/// A whole positive decimal count (`std::from_chars` over the full text).
-/// A decimal count, zero included.
-fn count(text: &str) -> Option<u32> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-fn positive<T: std::str::FromStr + Default + PartialEq>(text: &str) -> Option<T> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok().filter(|value| *value != T::default())
 }
 
 /// `RegisterBenchOptions`.
@@ -183,7 +194,7 @@ fn parser(options: &mut CliOptions) -> ArgParser<'_> {
             "-n",
             "--n-gen",
             "n,n,...",
-            "Number of text generation tokens to benchmark (default: 128)",
+            "Generation token counts to benchmark (default: 128)",
             "Workload",
             move |flag, value| {
                 *n_gens = comma_separated_sizes(value, false)
@@ -196,11 +207,11 @@ fn parser(options: &mut CliOptions) -> ArgParser<'_> {
             "-d",
             "--n-depth",
             "n,n,...",
-            "Context depths prepared before timed region (default: 0)",
+            "Prefix context lengths to benchmark (default: 0)",
             "Workload",
             move |flag, value| {
                 *n_depths = comma_separated_sizes(value, true)
-                    .ok_or_else(|| format!("Invalid argument for {flag}"))?;
+                    .ok_or_else(|| format!("Invalid prefix lengths for {flag}"))?;
                 Ok(())
             },
         )
@@ -223,32 +234,28 @@ fn parser(options: &mut CliOptions) -> ArgParser<'_> {
             "-r",
             "--repetitions",
             "N",
-            "Repetitions per test point for variance reduction (default: 1)",
+            "Number of repetitions per measurement (default: 1)",
             "Workload",
             repetitions,
         )
-        .add_custom_option(
+        .add_option(
             "",
             "--validate-prefill",
             "N",
-            "Compare batched prefill logits against sequential reference",
-            "Validation",
-            move |_, value| {
-                *validate_prefill_tokens =
-                    positive(value).ok_or("Invalid argument for --validate-prefill")?;
-                Ok(())
-            },
+            "Validate prefill logits against reference for N tokens (default: 0 = disabled)",
+            "Workload",
+            validate_prefill_tokens,
         )
         .add_custom_option(
             "",
             "--speculative",
-            "MODE",
-            "Draft backend: dflash2, mtp, dspark, or off",
+            "none|mtp|dflash2|dspark",
+            "Speculative decoding backend (default: none)",
             "Speculative",
             move |_, value| {
                 *speculative_explicit = true;
                 match value {
-                    "off" => speculative_backend.clear(),
+                    "off" | "none" => speculative_backend.clear(),
                     "dspark" | "dflash2" | "mtp" => *speculative_backend = value.to_owned(),
                     _ => return Err(format!("Unknown speculative backend: {value}")),
                 }
@@ -257,9 +264,17 @@ fn parser(options: &mut CliOptions) -> ArgParser<'_> {
         )
         .add_option(
             "",
+            "--mtp-model",
+            "PATH",
+            "Path to GGUF model containing MTP draft weights",
+            "Speculative",
+            mtp_model_path,
+        )
+        .add_option(
+            "",
             "--dflash-model",
             "PATH",
-            "Path to Qwen DFlash2 GGUF file",
+            "Path to GGUF model containing DFlash draft weights",
             "Speculative",
             dflash_model_path,
         )
@@ -275,81 +290,62 @@ fn parser(options: &mut CliOptions) -> ArgParser<'_> {
             "",
             "--dspark-model",
             "PATH",
-            "DeepSeek V4 Flash DSpark support GGUF",
+            "Path to GGUF model containing DSpark support weights",
             "Speculative",
             dspark_model_path,
         )
         .add_option(
             "",
-            "--mtp-model",
-            "PATH",
-            "Path to quantized Qwen MTP draft head GGUF file, or Gemma 4's gemma4-assistant \
-             drafter",
-            "Speculative",
-            mtp_model_path,
-        )
-        .add_custom_option(
-            "",
             "--draft-tokens",
             "N",
             "Deprecated and ignored: each model sets its draft length",
             "Speculative",
-            move |_, value| {
-                *draft_tokens = count(value).ok_or("Invalid argument for --draft-tokens")?;
-                Ok(())
-            },
+            draft_tokens,
         )
-        .add_custom_option(
+        .add_option(
             "",
             "--min-draft-tokens",
             "N",
             "Deprecated and ignored: each model sets its draft length",
             "Speculative",
-            move |_, value| {
-                *min_draft_tokens =
-                    count(value).ok_or("Invalid argument for --min-draft-tokens")?;
-                Ok(())
-            },
+            min_draft_tokens,
         );
+    register_sampling_options(&mut parser, sampling, "Sampling", false, false);
+    parser.add_flag(
+        "-v",
+        "--verbose",
+        "Print detailed timing, latency breakdown, and tok/s metrics",
+        "General",
+        verbose,
+    );
+    // The Gemma 4 provider's options, as Gufo lists an installed extension's
+    // (`ProviderOptions::Register`, the gemma4 extension's manifest).
     parser
         .add_option(
             "",
             "--draft-calibration",
-            "SCOPE",
-            "Gemma 4 MTP: where the calibrated policy learns, shared or request (exact seeded \
-             replay; default: shared)",
-            "Gemma 4",
+            "VALUE",
+            "Where the calibrated policy learns: shared or request (exact seeded replay; \
+             default: shared) (gemma4)",
+            PROVIDER_OPTIONS,
             draft_calibration,
         )
         .add_option(
             "",
             "--draft-trace",
             "PATH",
-            "Gemma 4 MTP: append one JSON line per verification cycle to this file",
-            "Gemma 4",
+            "Append one JSON line per MTP verification cycle to this file (gemma4)",
+            PROVIDER_OPTIONS,
             draft_trace,
         )
         .add_option(
             "",
             "--prefill-weights",
-            "LAYOUT",
-            "Gemma 4: prefill copies of the projections, off, compact, or decoded (default: off)",
-            "Gemma 4",
+            "VALUE",
+            "Prefill copies of the projections: off, compact or decoded (default: off) (gemma4)",
+            PROVIDER_OPTIONS,
             prefill_weights,
         );
-    register_sampling_options(&mut parser, sampling, "Sampling", false, false);
-    parser
-        .add_flag(
-            "-v",
-            "--verbose",
-            "Print detailed timing, latency breakdown, and tok/s metrics",
-            "General",
-            verbose,
-        )
-        .set_positional_handler(move |value| {
-            *model_path.borrow_mut() = value.to_owned();
-            Ok(())
-        });
     parser
 }
 
@@ -407,14 +403,18 @@ fn parse(args: &[String]) -> Result<Option<CliOptions>, ExitCode> {
     {
         return Err(usage("Benchmark needs positive repetitions and at least one workload"));
     }
-    if !o.speculative_explicit && !o.dspark_model_path.is_empty() {
-        o.speculative_backend = "dspark".into();
-    }
     if let Err(error) = o.sampling.validate() {
         return Err(usage(error.message()));
     }
     if o.sampling.seed < 0 {
         return Err(usage("benchmark seed must be non-negative"));
+    }
+    if !o.speculative_explicit && !o.dspark_model_path.is_empty() {
+        o.speculative_backend = "dspark".into();
+    }
+    // The selected model decides whether the backend needs its draft model.
+    if let Err(error) = o.speculative() {
+        return Err(usage(&error));
     }
     Ok(Some(o))
 }
@@ -606,6 +606,7 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("Error: --model <PATH> is required");
         return ExitCode::from(2);
     }
+    let model_load_start = Instant::now();
     // A model directory the Loom provider claims runs on the server's
     // backend (`RunRunnerBench`).
     if loom::supports(&cli) {
@@ -615,6 +616,9 @@ pub fn run(args: &[String]) -> ExitCode {
         return code;
     }
     if gemma4::supports(&cli) {
+        if let Some(code) = cli.refuse_driver_without_draft(model_load_start) {
+            return code;
+        }
         return gemma4::run(&cli);
     }
     let gemma4_flag = if !cli.draft_calibration.is_empty() {
@@ -629,6 +633,9 @@ pub fn run(args: &[String]) -> ExitCode {
     if let Some(flag) = gemma4_flag {
         eprintln!("Error: {flag} applies only to Gemma 4");
         return ExitCode::from(2);
+    }
+    if let Some(code) = cli.refuse_driver_without_draft(model_load_start) {
+        return code;
     }
     if gufo_qwen38_flash_next::runner::supports(Path::new(&*cli.model_path.borrow())) {
         return flash_next::run(&cli);
@@ -1001,7 +1008,7 @@ mod tests {
         };
         let o = parse(&["-m", "x.gguf"]).unwrap();
         assert_eq!((o.n_prompts, o.n_gens, o.n_depths), (vec![2048], vec![128], vec![0]));
-        let o = parse(&["x.gguf", "-p", "512,0,1024"]).unwrap();
+        let o = parse(&["-m", "x.gguf", "-p", "512,0,1024"]).unwrap();
         assert!(o.n_gens.is_empty());
         assert_eq!(o.n_prompts, [512, 1024], "zero counts are dropped");
         assert_eq!(*o.model_path.borrow(), "x.gguf");
@@ -1017,6 +1024,8 @@ mod tests {
             &["-c", "9"],
             &["--draft-tokens", "x"],
             &["--seed", "-1"],
+            // The model is an option, as in Gufo since v0.34.0.
+            &["x.gguf"],
         ] {
             assert!(parse(invalid).is_none(), "{invalid:?}");
         }
@@ -1063,6 +1072,47 @@ mod tests {
         assert_eq!(o.n_depths, [0, 4096, 8192, 12288, 16384]);
         for invalid in ["0", "9", "2,0", "-1", ""] {
             assert!(parse(&["--concurrency", invalid]).is_none(), "{invalid:?}");
+        }
+    }
+
+    /// The selected model decides whether a backend needs its draft model,
+    /// as for prompt and chat; an unknown backend is rejected (upstream's
+    /// `TestMissingDraftModel`). A Loom package receives the backend and the
+    /// draft model of that backend's option (`CheckRunnerSpeculative`).
+    #[test]
+    fn a_backend_parses_without_its_draft_model() {
+        use crate::serve_cli::SpeculativeBackend as Backend;
+        let parse = |list: &[&str]| {
+            let args: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+            parse(&args).ok().flatten()
+        };
+        for backend in ["mtp", "dflash2", "dspark", "off"] {
+            assert!(parse(&["--speculative", backend]).is_some(), "{backend}");
+        }
+        assert!(parse(&["--speculative", "eagle"]).is_none());
+        for (flags, backend, draft) in [
+            (
+                &["--speculative", "mtp", "--mtp-model", "mtp.gguf", "--dflash-model", "f"][..],
+                Backend::Mtp,
+                "mtp.gguf",
+            ),
+            (
+                &["--speculative", "dflash2", "--dflash-model", "dflash.gguf"],
+                Backend::DFlash,
+                "dflash.gguf",
+            ),
+            (&["--dspark-model", "dspark.gguf"], Backend::DSpark, "dspark.gguf"),
+            (&["--dflash-model", "dflash.gguf"], Backend::Disabled, ""),
+            (&[], Backend::Disabled, ""),
+            (&["--speculative", "mtp"], Backend::Mtp, ""),
+            (&["--speculative", "dflash2"], Backend::DFlash, ""),
+            (&["--speculative", "dspark"], Backend::DSpark, ""),
+        ] {
+            assert_eq!(
+                parse(flags).unwrap().speculative(),
+                Ok(SpeculativeConfig { backend, draft_model_path: draft.into() }),
+                "{flags:?}"
+            );
         }
     }
 

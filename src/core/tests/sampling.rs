@@ -1606,3 +1606,113 @@ fn cached_constraint_bitmask_follows_the_binding() {
     assert!(!sampler.without_constraint().has_constraint());
     assert!(sampler.without_constraint().cached_constraint_bitmask().is_none());
 }
+
+/// Greedy sampling under a grammar equals the unconstrained greedy argmax of
+/// the masked row (same penalties, lowest token ID on ties), including rows
+/// long enough for skipped blocks and grammars that mask only a few tokens
+/// (`TestConstrainedGreedyMatchesMaskedRow`).
+#[test]
+fn constrained_greedy_matches_masked_row() {
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    const FRAGMENTS: [&str; 17] = [
+        "{",
+        "}",
+        "\"x\"",
+        ":",
+        "1",
+        "true",
+        ",",
+        " ",
+        "a",
+        "prose",
+        "<",
+        "tool",
+        "_call",
+        ">",
+        "<tool_call>",
+        "<tool_call",
+        "\n",
+    ];
+    let (mut compared, mut penalized) = (0, 0);
+    for trial in 0..120 {
+        let vocab =
+            if trial % 10 == 0 { 150_000 + next() % 2000 } else { 64 + next() % 6000 } as usize;
+        let mut pieces = vec![""; vocab];
+        for piece in pieces.iter_mut().take(vocab - 1) {
+            *piece = FRAGMENTS[(next() % FRAGMENTS.len() as u64) as usize];
+        }
+        let grammar = if trial % 2 == 0 {
+            JsonConstraint::without_tools(gufo_core::json_constraint::ToolFormat::Qwen, "").unwrap()
+        } else {
+            JsonConstraint::object().unwrap()
+        };
+        let vocabulary = Arc::new(
+            ConstraintVocabulary::new(vocab as u32, |i| {
+                Ok(Piece {
+                    text: pieces[i as usize].as_bytes().to_vec(),
+                    stop: i as usize + 1 == vocab,
+                })
+            })
+            .unwrap(),
+        );
+        let mut plain = SamplingConfig::default();
+        if next() % 3 != 0 {
+            plain.presence_penalty = (next() % 41) as f32 / 10.0 - 2.0;
+        }
+        if next() % 2 != 0 {
+            plain.frequency_penalty = (next() % 41) as f32 / 10.0 - 2.0;
+        }
+        if next() % 3 == 0 {
+            plain.repeat_penalty = 1.0 + (next() % 5) as f32 / 10.0;
+        }
+        let mut config = plain.clone();
+        config.constraint = Some(Arc::new(TokenConstraint::new(grammar, vocabulary)));
+        let prompt: Vec<TokenId> =
+            (0..next() % 200).map(|_| (next() % vocab as u64) as TokenId).collect();
+        let mut sampler = SamplerState::new(config, &prompt).unwrap();
+        let mut reference = SamplerState::new(plain, &prompt).unwrap();
+        for _ in 0..4 {
+            let ties = next() % 2 != 0;
+            let mut logits: Vec<f32> = (0..vocab)
+                .map(|_| {
+                    if ties {
+                        (next() % 16) as f32 / 4.0 - 2.0
+                    } else {
+                        ((next() % 100_000) as f64 / 10_000.0 - 5.0) as f32
+                    }
+                })
+                .collect();
+            let allowed: Vec<bool> =
+                (0..vocab).map(|t| sampler.allows_token(t as TokenId).unwrap()).collect();
+            // The best raw logit is often a masked token.
+            if next() % 2 != 0 {
+                for (logit, _) in logits.iter_mut().zip(&allowed).filter(|(_, allowed)| !**allowed)
+                {
+                    *logit = 50.0;
+                }
+            }
+            let masked: Vec<f32> = logits
+                .iter()
+                .zip(&allowed)
+                .map(|(&logit, &allowed)| if allowed { logit } else { f32::NEG_INFINITY })
+                .collect();
+            if !allowed.contains(&true) || sampler.forced_token().is_some() {
+                break;
+            }
+            let expected = reference.sample(&masked).unwrap();
+            let token = sampler.sample(&logits).unwrap();
+            assert_eq!(token, expected, "constrained greedy differs from the masked argmax");
+            compared += 1;
+            penalized += usize::from(!sampler.penalties().is_empty());
+            sampler.accept(token).unwrap();
+            reference.accept(token).unwrap();
+        }
+    }
+    assert!(compared > 200 && penalized > 100, "covered {compared} rows, {penalized} penalized");
+}

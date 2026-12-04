@@ -323,9 +323,8 @@ impl<E: TextEmbed> LoomRunner<E> {
         let opens_reasoning = opens_reasoning_locked(&mut inner, &tokens)?;
         remember_reasoning(&mut inner, key, opens_reasoning);
         // Automatic tool use stays on the device where a lazy grammar cannot
-        // follow the model (Glimmer's and harmony's headers).
-        let lazy_ambiguous = (self.native.atem || self.native.call_format == "harmony")
-            && request.tool_choice == ToolChoice::Auto;
+        // follow the model (`NativeDialect::auto_on_device`).
+        let lazy_ambiguous = self.native.auto_on_device && request.tool_choice == ToolChoice::Auto;
         let constraint_ok = self.model.logits().enabled
             && self.reasoning_ok
             && (request.tools.is_empty() || (self.native.tools.is_some() && !lazy_ambiguous));

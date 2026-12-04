@@ -14,7 +14,7 @@ use gufo_loom_embed::TextEmbed as _;
 
 use crate::dialect::native_dialect_of;
 use crate::fake::{self, EOS, FakeEmbed, FakeRuntime, Script, VOCABULARY, WIDTH};
-use crate::model::LoomOptions;
+use crate::model::{LoomOptions, SpeculativeBackend};
 use crate::runner::LoomRunner;
 use crate::state::{LoomState, RowPool};
 
@@ -190,6 +190,43 @@ fn the_device_path_is_unchanged_without_a_host_need() {
     assert_eq!(run.epochs_host, 0, "no host tokens");
     assert_eq!(run.exported, 0, "no logits downloaded");
     assert!(f.runner.model().logits().enabled);
+}
+
+/// `--speculative` is refused, not ignored, for a package without a
+/// drafter; one with a drafter loads, and no speculation needs none
+/// (upstream's `TestSpeculativeNeedsDrafter`).
+#[test]
+fn speculation_needs_a_drafter() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("model.json"),
+        r#"{"schema_version":1,"programs":{},"services":{"chat":{"kind":"text"}},"variants":{"v":{"services":{"chat":{"config":{"llm.card":true,"llm.logits":false}}}}}}"#,
+    )
+    .unwrap();
+    let create = |speculative: SpeculativeBackend, depth: u32| {
+        let runtime = runtime(Arc::new(peak));
+        runtime.state().draft_depth = depth;
+        LoomRunner::open(
+            &runtime,
+            &LoomOptions {
+                model_path: dir.path().to_string_lossy().into_owned(),
+                speculative,
+                ..LoomOptions::default()
+            },
+        )
+        .map(drop)
+        .map_err(|error| error.message().to_owned())
+    };
+    assert_eq!(
+        create(SpeculativeBackend::Mtp, 0),
+        Err("loom: --speculative mtp needs a drafter, and this package has none; give one with \
+             --mtp-model"
+            .to_owned())
+    );
+    let error = create(SpeculativeBackend::DFlash, 0).unwrap_err();
+    assert!(error.contains("--speculative dflash2") && error.contains("--dflash-model"), "{error}");
+    assert_eq!(create(SpeculativeBackend::Mtp, 4), Ok(()));
+    assert_eq!(create(SpeculativeBackend::Disabled, 0), Ok(()));
 }
 
 #[test]
@@ -581,6 +618,13 @@ fn dialects_follow_the_package() {
         ),
     ];
     for (format, chat, example, open) in cases {
+        // Automatic tool use stays on the device only where a lazy grammar
+        // cannot tell a call from other output by its start.
+        assert_eq!(
+            native_dialect_of(&json::parse_str(chat).unwrap()).auto_on_device,
+            format == "harmony" || format == "atem",
+            "{format}: auto tool use on the device"
+        );
         let runtime = runtime(Arc::new(peak));
         let f = Fixture::new(&runtime, true, 2, Some(chat));
         let syntax = f

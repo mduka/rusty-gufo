@@ -150,7 +150,7 @@ class Server:
     def start(self):
         self.log = open(self.log_path, "ab")
         env = {k: v for k, v in os.environ.items()
-               if k not in {"HOST", "PORT", "GUFO_HOST", "GUFO_PORT"}}
+               if k not in {"HOST", "PORT"}}
         env["NO_COLOR"] = "1"
         if ASR:
             command = [self.binary, "serve", "asr", "--port", str(self.port),

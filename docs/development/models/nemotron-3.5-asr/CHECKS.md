@@ -44,8 +44,9 @@ its C++ build:
   (`live_reference.json`: `english.wav` in pieces of 100 and 500 ms,
   `german.wav` in pieces of 37 ms, at 24 kHz).
 - `audio_websocket` (gufo-serve): the voice activity detector (the C++
-  test's cases without the guard of spoken conversations) and
-  `turn_detection` parsing; live sessions against a fake stream: deltas
+  test's cases without the guard of spoken conversations); live sessions
+  against a fake stream (the session is gufo-realtime-voice's, Gufo
+  0.39.0's): `turn_detection` settings and their errors, deltas
   while appending, the commit's last delta and transcript, clear,
   `server_vad` committing a turn and dropping a 140 ms burst as noise, and
   another language falling back to transcription after the commit.
@@ -80,6 +81,8 @@ separate processes gave the same bytes.
 | Upload decoding (`gufo-audio-decode`) against Gufo 0.34.0's `core::DecodeAudio` and `core::Resample`: every codec it reads, mixed down and resampled to 16 kHz ([`cpp_parity.rs`](../../../../src/formats/audio_decode/tests/cpp_parity.rs)) | Identical samples |
 | The live sessions' resampler against `resampler.cpp` (`tools/reference/resample_clips.cpp`, built with Gufo's flags): a tone from 24, 44.1 and 8 kHz, both clips to 24 kHz and back in pieces | Identical samples |
 | `/v1/realtime?intent=transcription` against Gufo 0.34.0's with the extension, nine sessions recorded push by push (`tools/reference/realtime_reference.py`): live without a language and with `English`, in pieces of 37, 100 and 500 ms; `language=de` and a `prompt`, transcribed after the commit; `server_vad` with default and tuned settings over both clips with pauses, live and with `language=de` | Identical events: each push's deltas, the VAD events and their times, commits and transcripts |
+| The same nine sessions after the transcription protocol moved to Gufo 0.39.0's gufo-realtime-voice (#1519) against the build before it, both clips made 24 kHz by FFmpeg | Identical events and `transcription_complete` log lines |
+| `gufo serve asr` uploads after serve decodes and resamples them for every model (#1419) against the build before it: `english.wav` (JSON), its 48 kHz stereo copy and an MP3 of it, `german.wav` with `language=de` and streamed | Identical transcripts; an undecodable upload now returns 400 `invalid_audio_input` instead of 500 `transcription_failed`, as in Gufo 0.39.0 |
 | `gufo transcribe --live` (text and JSON) on both clips at 16 kHz, `english.wav` at 24 kHz mono and 48 kHz stereo float, `german.wav` at 44.1 kHz; `gufo transcribe --format json` on both clips | Identical text; identical reports apart from timings (and rusty-gufo's `generated_ids`) |
 
 Speed: the extension's development driver (`nemotron_asr_transcribe`)
@@ -130,7 +133,7 @@ cargo run --release -p gufo-nemotron-asr --example transcribe -- \
 
 The live sessions' speed was not measured against C++ (`gufo transcribe
 --live` reports the slowest piece's delay: about 11 ms on both sides for
-100 ms pieces, on a busy machine). Ogg Opus uploads are refused rather than
+100 ms pieces, on a busy machine). Opus uploads are refused rather than
 decoded (no libopus). Concurrent requests were
 not compared beyond the FIFO gate between their encoder passes. Gufo's
 functional ASR suite did not run against rusty-gufo.

@@ -151,7 +151,7 @@ recorded locally; the tests that read them fail with the path they expect:
 
 | Set | Variable (default) | Read by | Recorded by |
 | --- | --- | --- | --- |
-| Flash-Next C++ dumps (2.4 GB) | `GUFO_FLASH_NEXT_FIXTURES` (`target/flash-next`) | The Flash-Next forward and session tests | `src/models/qwen38_flash_next/tests/reference/cpp_*.cpp`, built against Gufo v0.35.0 with the same ROCm as the Rust build (each file's header gives the command): the kernels are Gufo's, but another compiler orders their arithmetic differently |
+| Flash-Next C++ dumps (2.3 GB) | `GUFO_FLASH_NEXT_FIXTURES` (`target/flash-next`) | The Flash-Next forward and session tests | The prompts from `tests/prompt_fixtures.rs` (the first tokens of `docs/development/DESIGN.md`), then `src/models/qwen38_flash_next/tests/reference/cpp_*.cpp`, built against Gufo v0.39.0 with the same ROCm as the Rust build (`tests/reference/build.sh`; each file's header gives the arguments): the kernels are Gufo's, but another compiler orders their arithmetic differently |
 | Dense Qwen MTP test head | `GUFO_QWEN27B_MTP` (`target/qwen-mtp/qwen36-mtp-head.gguf`) | `gufo-qwen35`'s MTP test | `src/models/qwen35/tests/reference/mtp_test_head.py` from the Qwen3.6 27B MTP GGUF |
 | Qwen-Image C++ dumps and PNG corpus | `QWEN_IMAGE_CPP_DUMPS`, `QWEN_IMAGE_PNG_CORPUS` (`target/image-ref/cpp`, `/png`) | Only the ignored recording and comparison tests of `gufo-qwen-image-21` | `src/models/qwen_image_21/tests/reference/cpp_reference.cpp` and the ignored `write_png_corpus` test |
 
@@ -178,6 +178,26 @@ write the same dumps for a comparison of the two builds.
 
 Each model's checks against its reference, and the open gaps, are in its
 `CHECKS.md` under [development/models](models/README.md).
+
+Some server goldens are Gufo's own files, compared as Gufo compares them:
+the ASR and TTS WebSocket sessions
+(`tests/serving/audio/audio_websocket_golden.jsonl` in
+`src/serving/tests/audio_websocket_golden.rs`: every frame in and out, the
+close, the `asr` and `tts` log lines and what the scripted fakes were
+asked), the text server's metrics and the model download requests. Keep them
+equal to Gufo's; `GUFO_AUDIO_WEBSOCKET_GOLDEN_WRITE=1` rewrites the
+WebSocket golden, only for an intended difference, with each one listed.
+
+The CLI's help texts, usage errors and exit codes are Gufo v0.39.0's goldens
+too (Gufo #1518): `src/cli/tests/fixtures/cli_parity/` holds its help text of
+every parser and its `cases.jsonl` verbatim, and `serve_cli_cases.json` the
+`gufo serve` invocations that get past the parser, recorded from the C++
+build without its startup log lines. `src/cli/tests/reference/cli_parity.py
+--record` and `serve_cli_cases.py` record them from Gufo's binary.
+`cargo test -p gufo --test cli_parity` replays both against `gufo` in empty
+directories; `cli_parity/rusty-gufo.json` lists every intended difference
+with its reason: the commands not ported, the edits to the help texts and
+the cases whose reply differs ([relation to Gufo](PARITY.md)).
 
 ## Match validation to the change
 

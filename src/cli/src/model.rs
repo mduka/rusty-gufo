@@ -1,6 +1,6 @@
-//! `gufo model` and `--model <ID>` (`src/cli/model/model.cpp` and
-//! `ResolveModelArguments` in `src/cli/main.cpp`): the manifests the model
-//! crates embed and the model sources, handed to `gufo-model`.
+//! `gufo model` and `--model <ID>` (`src/cli/model/model.cpp`): the
+//! manifests the model crates embed and the model sources, handed to
+//! `gufo-model`, which runs Gufo's commands (gufo-extension-manager).
 
 use std::io::IsTerminal as _;
 use std::process::ExitCode;
@@ -56,15 +56,27 @@ mod tests {
     use super::*;
 
     /// Every embedded manifest parses against its lock, and each model ID
-    /// is offered once.
+    /// is offered once. The store comes from `GUFO_MODELS_DIR` of the
+    /// process, so the test runs again in a child process with an empty one.
     #[test]
     fn builtin_catalog() {
-        let store = tempfile::tempdir().unwrap();
-        let mut environment = gufo_model::Environment::default();
-        environment.set("GUFO_MODELS_DIR", store.path());
+        const CHILD: &str = "GUFO_BUILTIN_CATALOG_TEST_STORE";
+        let Some(store) = std::env::var_os(CHILD) else {
+            let store = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "model::tests::builtin_catalog"])
+                .env(CHILD, store.path())
+                .env("GUFO_MODELS_DIR", store.path())
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && report.contains("1 passed"), "{report}");
+            return;
+        };
+        assert_eq!(std::env::var_os("GUFO_MODELS_DIR"), Some(store));
         let context = Context {
             builtins: builtins(),
-            environment,
+            environment: gufo_model::Environment::default(),
             download: gufo_model::download::Options::default(),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());

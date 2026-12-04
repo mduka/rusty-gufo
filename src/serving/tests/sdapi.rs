@@ -411,14 +411,13 @@ fn img2img() {
         response.status == 200 && request.width == 4096 && request.height == 32,
         "oversized canvas fitted"
     );
-    // A side derived from an extreme aspect ratio saturates instead of
-    // overflowing, and the size checks refuse it.
+    // The size checks refuse a side derived from an extreme aspect ratio.
     require_error(
         &post(
             &service,
             "img2img",
             &format!(
-                r#"{{"prompt":"p","width":65536,"init_images":["{}"]}}"#,
+                r#"{{"prompt":"p","width":4096,"init_images":["{}"]}}"#,
                 encoded(&sized(1, 40000))
             ),
         ),

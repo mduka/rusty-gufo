@@ -2,6 +2,10 @@
 //! routes.
 
 use super::*;
+use crate::chat_request::{
+    ChatApi, DecodeFailed, Decoded, DecodedChatRequest, adapt_compatibility_body, chat_environment,
+    decode_chat_request,
+};
 
 pub(super) fn openai_completions(
     request: &HttpRequest,
@@ -13,8 +17,15 @@ pub(super) fn openai_completions(
             &body,
             backend,
             "max_tokens",
-            &["stop", "stream", "stream_options", "ignore_eos", "logprobs"],
             backend.reasoning_defaults().enabled,
+            CompatibilityAllowances {
+                stop_field: "stop",
+                stream: true,
+                stream_options: true,
+                ignore_eos: true,
+                logprobs: true,
+                ..CompatibilityAllowances::default()
+            },
         ));
         if let Err(error) = parse_logprobs(&body, false, &mut sampling) {
             return Ok(invalid_compatibility_request(&error.message));
@@ -269,121 +280,58 @@ pub(super) fn streaming_completion(
     response
 }
 
-/// The request fields Responses and its input-token count share
-/// (`ReadOpenAiResponseChat`): reasoning, sampling and response controls and
-/// the conversation. The error is the response.
+/// `DecodeCompatibilityChat`: a Responses or Messages body decoded by
+/// gufo-chat-request from the server's reasoning defaults, with
+/// `read_compatibility_options` at the point each API checks it, after
+/// rusty-gufo's `--api-compat` and `--responses-reasoning-target` adapted the
+/// body. The error is the response.
 #[allow(clippy::result_large_err)]
-fn read_openai_response_chat(
-    body: &Value,
+fn decode_compatibility_chat(
+    api: ChatApi,
+    request: &HttpRequest,
     backend: &Arc<dyn TextGenerationBackend>,
     semantics: Semantics,
-) -> std::result::Result<(ChatRequest, usize, SamplingConfig), HttpResponse> {
-    let reasoning = match read_reasoning(body, ChatApi::Responses, semantics.compat) {
-        Ok(reasoning) => with_reasoning_defaults(reasoning, backend),
-        Err(message) => return Err(invalid_compatibility_request(&message)),
-    };
-    let (max_tokens, mut sampling) = read_compatibility_options(
-        body,
-        backend,
-        "max_output_tokens",
-        &[
-            "reasoning",
-            "chat_template_kwargs",
-            "text",
-            "stream",
-            "tools",
-            "tool_choice",
-            "parallel_tool_calls",
-            "include",
-            "top_logprobs",
-        ],
-        reasoning.enabled,
-    )?;
-    if let Err(error) = parse_responses_logprobs(body, &mut sampling) {
-        return Err(err(400, "Bad Request", &error.message, "invalid_request_error", &error.code));
-    }
-    let mut messages = Vec::new();
-    if let Some(instructions) = body.find("instructions") {
-        let Value::String(instructions) = instructions else {
-            return Err(invalid_compatibility_request("'instructions' must be a string"));
+) -> Result<std::result::Result<DecodedChatRequest, HttpResponse>> {
+    let body =
+        match adapt_compatibility_body(api, &request.body, semantics.compat, semantics.target) {
+            Ok(body) => body,
+            Err(response) => return Ok(Err(response)),
         };
-        messages.push(ChatMessage::new(ChatRole::System, instructions.clone()));
-    }
-    match body.find("input") {
-        Some(Value::String(input)) if !input.is_empty() => {
-            messages.push(ChatMessage::new(ChatRole::User, input.clone()));
+    let mut environment = chat_environment(backend);
+    environment.compatibility = Some(Box::new(|api, body: &Value, thinking| {
+        if api == ChatApi::Responses {
+            return read_compatibility_options(
+                body,
+                backend,
+                "max_output_tokens",
+                thinking,
+                CompatibilityAllowances {
+                    stream: true,
+                    response_controls: true,
+                    ..CompatibilityAllowances::default()
+                },
+            );
         }
-        input => {
-            let mut parse_error = None;
-            if !read_text_messages(
-                input,
-                ChatApi::Responses,
-                semantics,
-                backend.supports_images(),
-                &mut messages,
-                &mut parse_error,
-            ) {
-                return Err(invalid_compatibility_request(parse_error.as_deref().unwrap_or(
-                    "'input' must be nonempty text, or messages with text and images, \
-                     function calls and their outputs",
-                )));
-            }
-        }
+        read_compatibility_options(
+            body,
+            backend,
+            "max_tokens",
+            thinking,
+            CompatibilityAllowances {
+                stop_field: "stop_sequences",
+                stream: true,
+                thinking: true,
+                output_config: true,
+                tools: true,
+                ..CompatibilityAllowances::default()
+            },
+        )
+    }));
+    match decode_chat_request(api, &body, &environment, true) {
+        Ok(Decoded::Accepted(decoded)) => Ok(Ok(decoded)),
+        Ok(Decoded::Rejected(response)) => Ok(Err(response)),
+        Err(DecodeFailed) => Err(Error::new(TextErrorKind::Logic, DecodeFailed.to_string())),
     }
-    let mut chat = ChatRequest::new(messages);
-    chat.reasoning = reasoning;
-    if let Err((message, code)) = parse_response_tool_controls(body, &mut chat) {
-        return Err(err(400, "Bad Request", &message, "invalid_request_error", code));
-    }
-    if let Err(message) = parse_openai_response_format(body, &mut chat) {
-        return Err(err(
-            400,
-            "Bad Request",
-            &message,
-            "invalid_request_error",
-            "invalid_response_format",
-        ));
-    }
-    match body.find("cache_prompt") {
-        None | Some(Value::Null) => {}
-        Some(Value::Bool(cache_prompt)) => chat.cache_prompt = *cache_prompt,
-        Some(_) => {
-            return Err(err(
-                400,
-                "Bad Request",
-                "'cache_prompt' must be a boolean",
-                "invalid_request_error",
-                "invalid_cache_prompt",
-            ));
-        }
-    }
-    match body.find("cache_persist") {
-        None | Some(Value::Null) => {}
-        Some(Value::Bool(cache_persist)) => chat.cache_persist = *cache_persist,
-        Some(_) => {
-            return Err(err(
-                400,
-                "Bad Request",
-                "'cache_persist' must be a boolean",
-                "invalid_request_error",
-                "invalid_cache_persist",
-            ));
-        }
-    }
-    match body.find("return_progress") {
-        None | Some(Value::Null) => {}
-        Some(Value::Bool(return_progress)) => chat.return_progress = *return_progress,
-        Some(_) => {
-            return Err(err(
-                400,
-                "Bad Request",
-                "'return_progress' must be a boolean",
-                "invalid_request_error",
-                "invalid_return_progress",
-            ));
-        }
-    }
-    Ok((chat, max_tokens, sampling))
 }
 
 pub(super) fn openai_responses(
@@ -391,22 +339,23 @@ pub(super) fn openai_responses(
     backend: &Arc<dyn TextGenerationBackend>,
     semantics: Semantics,
 ) -> Result<HttpResponse> {
-    let target = semantics.target;
     compatibility_errors((|| {
-        let body = try_response!(parse_body(request));
-        let (mut chat, max_tokens, sampling) =
-            try_response!(read_openai_response_chat(&body, backend, semantics));
-        chat.client_id = request.client_id.clone();
-        let stream = body.find("stream").is_some_and(|stream| stream.as_bool(false));
+        let mut decoded = try_response!(decode_compatibility_chat(
+            ChatApi::Responses,
+            request,
+            backend,
+            semantics
+        )?);
+        decoded.chat.client_id = request.client_id.clone();
         crate::openai_chat::create_openai_response(
             request,
             backend,
-            &chat,
-            max_tokens,
-            &sampling,
-            stream,
-            target,
-            &requested_model(&body, backend),
+            &decoded.chat,
+            decoded.max_tokens.unwrap_or(0),
+            &decoded.sampling,
+            decoded.stream,
+            semantics.target,
+            &decoded.model.unwrap_or_else(|| backend.model_id()),
         )
     })())
 }
@@ -419,111 +368,76 @@ pub(super) fn openai_responses_input_tokens(
     semantics: Semantics,
 ) -> Result<HttpResponse> {
     compatibility_errors((|| {
-        let body = try_response!(parse_body(request));
-        let (mut chat, _, _) = try_response!(read_openai_response_chat(&body, backend, semantics));
-        chat.client_id = request.client_id.clone();
-        count_openai_input_tokens(&chat, backend)
+        let mut decoded = try_response!(decode_compatibility_chat(
+            ChatApi::Responses,
+            request,
+            backend,
+            semantics
+        )?);
+        decoded.chat.client_id = request.client_id.clone();
+        count_openai_input_tokens(&decoded.chat, backend)
     })())
-}
-
-/// The request fields Messages and `count_tokens` share
-/// (`ReadAnthropicChat`): sampling and reasoning controls, tools, the system
-/// text and the turns. The error is the response.
-#[allow(clippy::result_large_err)]
-pub(super) fn read_anthropic_chat(
-    body: &Value,
-    backend: &Arc<dyn TextGenerationBackend>,
-    compat: ApiCompat,
-) -> std::result::Result<(ChatRequest, usize, SamplingConfig), HttpResponse> {
-    let reasoning = match read_reasoning(body, ChatApi::Anthropic, compat) {
-        Ok(reasoning) => with_reasoning_defaults(reasoning, backend),
-        Err(message) => return Err(invalid_compatibility_request(&message)),
-    };
-    let (max_tokens, sampling) = read_compatibility_options(
-        body,
-        backend,
-        "max_tokens",
-        &[
-            "stream",
-            "thinking",
-            "output_config",
-            "chat_template_kwargs",
-            "stop_sequences",
-            "tools",
-            "tool_choice",
-        ],
-        reasoning.enabled,
-    )?;
-    let mut chat = ChatRequest::new(Vec::new());
-    chat.reasoning = reasoning;
-    if let Err((message, code)) = parse_anthropic_tool_controls(body, &mut chat) {
-        return Err(err(400, "Bad Request", &message, "invalid_request_error", code));
-    }
-    let mut messages = Vec::new();
-    if let Some(system) = body.find("system") {
-        let mut text = String::new();
-        if !read_text_content(Some(system), &mut text) {
-            return Err(invalid_compatibility_request("'system' must contain only text"));
-        }
-        messages.push(ChatMessage::new(ChatRole::System, text));
-    }
-    let mut parse_error = None;
-    if !read_text_messages(
-        body.find("messages"),
-        ChatApi::Anthropic,
-        Semantics { compat, ..Semantics::default() },
-        backend.supports_images(),
-        &mut messages,
-        &mut parse_error,
-    ) {
-        return Err(invalid_compatibility_request(parse_error.as_deref().unwrap_or(
-            "'messages' must contain text, image, thinking, tool_use or tool_result blocks",
-        )));
-    }
-    chat.messages = messages;
-    chat.stop_sequences =
-        parse_stop_sequences(body.find("stop_sequences"), StopSequenceFormat::Anthropic)
-            .map_err(|message| invalid_compatibility_request(&message))?;
-    Ok((chat, max_tokens, sampling))
 }
 
 pub(super) fn anthropic_messages(
     request: &HttpRequest,
     backend: &Arc<dyn TextGenerationBackend>,
-    compat: ApiCompat,
+    semantics: Semantics,
 ) -> Result<HttpResponse> {
-    compatibility_errors((|| {
-        let body = try_response!(parse_body(request));
-        let (mut chat, max_tokens, sampling) =
-            try_response!(read_anthropic_chat(&body, backend, compat));
-        chat.client_id = request.client_id.clone();
-        let stream = body.find("stream").is_some_and(|stream| stream.as_bool(false));
+    compatibility_errors(anthropic_too_long((|| {
+        let mut decoded = try_response!(decode_compatibility_chat(
+            ChatApi::Messages,
+            request,
+            backend,
+            semantics
+        )?);
+        decoded.chat.client_id = request.client_id.clone();
         crate::openai_chat::create_anthropic_message(
             request,
             backend,
-            &chat,
-            max_tokens,
-            &sampling,
-            stream,
-            &requested_model(&body, backend),
+            &decoded.chat,
+            decoded.max_tokens.unwrap_or(0),
+            &decoded.sampling,
+            decoded.stream,
+            &decoded.model.unwrap_or_else(|| backend.model_id()),
         )
-    })())
+    })()))
 }
 
-/// `POST /v1/messages/count_tokens` (`AnthropicCountTokens`): the prompt size a Messages request would have, cached tokens
-/// included, without generating or touching the conversation cache.
+/// A prompt that does not fit the context in Anthropic's wording, which
+/// Claude Code answers by compacting the conversation instead of failing
+/// the turn.
+fn anthropic_too_long(result: Result<HttpResponse>) -> Result<HttpResponse> {
+    let Err(error) = &result else {
+        return result;
+    };
+    let Some(too_long) = error.too_long() else {
+        return result;
+    };
+    let message =
+        format!("prompt is too long: {} tokens > {} maximum", too_long.tokens, too_long.maximum);
+    Ok(err(400, "Bad Request", &message, "invalid_request_error", "context_length_exceeded"))
+}
+
+/// `POST /v1/messages/count_tokens` (`AnthropicCountTokens`): the prompt size
+/// a Messages request would have, cached tokens included, without generating
+/// or touching the conversation cache.
 pub(super) fn anthropic_count_tokens(
     request: &HttpRequest,
     backend: &Arc<dyn TextGenerationBackend>,
-    compat: ApiCompat,
+    semantics: Semantics,
 ) -> Result<HttpResponse> {
     compatibility_errors((|| {
-        let body = try_response!(parse_body(request));
-        let (chat, _, _) = try_response!(read_anthropic_chat(&body, backend, compat));
-        if body.find("stream").is_some_and(|stream| stream.as_bool(false)) {
+        let decoded = try_response!(decode_compatibility_chat(
+            ChatApi::Messages,
+            request,
+            backend,
+            semantics
+        )?);
+        if decoded.stream {
             return Ok(invalid_compatibility_request("'stream' must be false"));
         }
-        match backend.count_chat_tokens(&chat)? {
+        match backend.count_chat_tokens(&decoded.chat)? {
             Some(tokens) => Ok(ok(&Value::object().with("input_tokens", tokens))),
             None => not_implemented(request, backend),
         }

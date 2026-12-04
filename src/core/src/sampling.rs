@@ -1814,14 +1814,29 @@ impl SamplerState {
         let mut best_logit = f64::NEG_INFINITY;
         let mut best = None;
         let mut walk = PenaltyWalk::new(&self.penalty_counts);
-        for (index, (&logit, &allowed)) in logits.iter().zip(mask.iter()).enumerate() {
-            if !allowed || !logit.is_finite() {
+        for (block_index, (block, allowed)) in
+            logits.chunks(SKIP_BLOCK).zip(mask.chunks(SKIP_BLOCK)).enumerate()
+        {
+            let begin = block_index * SKIP_BLOCK;
+            // As in `sample_greedy`, an unpenalized block that cannot beat
+            // the best allowed value is skipped: the mask only removes
+            // candidates.
+            if best.is_some()
+                && walk.none_in(begin, begin + block.len())
+                && f64::from(block_maximum(block)) <= best_logit
+            {
                 continue;
             }
-            let value = self.walk_adjusted(&mut walk, index, logit)?;
-            if value > best_logit {
-                best_logit = value;
-                best = Some(index as TokenId);
+            for (offset, (&logit, &allowed)) in block.iter().zip(allowed).enumerate() {
+                if !allowed || !logit.is_finite() {
+                    continue;
+                }
+                let index = begin + offset;
+                let value = self.walk_adjusted(&mut walk, index, logit)?;
+                if best.is_none() || value > best_logit {
+                    best_logit = value;
+                    best = Some(index as TokenId);
+                }
             }
         }
         best.ok_or_else(|| Error::runtime("logit distribution contains no finite values"))

@@ -42,13 +42,13 @@ fn words(path: &Path) -> Vec<u32> {
 }
 
 /// A C++ fixture snapshot, which this engine writes byte for byte: the
-/// fixtures of Gufo v0.35.0 have this payload version.
+/// fixtures of Gufo v0.39.0 have this payload version.
 fn cpp_snapshot(path: &Path) -> Vec<u8> {
     let bytes = read(path);
     assert_eq!(
         u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
         SNAPSHOT_PAYLOAD_VERSION,
-        "{}: fixture payload version (record the fixtures with Gufo v0.35.0)",
+        "{}: fixture payload version (record the fixtures with Gufo v0.39.0)",
         path.display()
     );
     bytes
@@ -90,10 +90,10 @@ pub fn sampler(temperature: f32, seed: i64) -> SamplerState {
 pub struct Outcome<'a> {
     pub tokens: Vec<u32>,
     pub steps: Vec<u32>,
-    pub session: &'a Session,
+    pub session: &'a mut Session,
 }
 
-pub fn compare(model: &Model, dir: &Path, i: usize, out: &Outcome<'_>) {
+pub fn compare(model: &Model, dir: &Path, i: usize, out: Outcome<'_>) {
     let name = |what: &str| dir.join(format!("{what}_{i}.bin"));
     let label = format!("{} session {i}", dir.display());
     assert_eq!(out.tokens, words(&name("tokens")), "{label}: tokens");
@@ -132,7 +132,7 @@ fn run_single(
     let prompt: Vec<i32> = words(&fixtures().join(prompt)).into_iter().map(|t| t as i32).collect();
     let mut session = model.create_session(SessionMode::Speculative, 4096).unwrap();
     model.sync(&mut session, &prompt).unwrap();
-    let rust = model.save_snapshot(&session).unwrap();
+    let rust = model.save_snapshot(&mut session).unwrap();
     same_bytes(
         &format!("{name}: snapshot after the prompt"),
         &rust,
@@ -145,15 +145,15 @@ fn run_single(
         counts.push(result.tokens.len() as u32);
         tokens.extend(result.tokens.iter().map(|&t| t as u32));
     }
-    compare(model, &dir, 0, &Outcome { tokens, steps: counts, session: &session });
+    compare(model, &dir, 0, Outcome { tokens, steps: counts, session: &mut session });
     // The final snapshot restores into a fresh session and decodes on as
     // the original does.
-    let snapshot = model.save_snapshot(&session).unwrap();
+    let snapshot = model.save_snapshot(&mut session).unwrap();
     let mut restored = model.create_session(SessionMode::Speculative, 4096).unwrap();
     model.restore_snapshot(&mut restored, &snapshot).unwrap();
     same_bytes(
         &format!("{name}: restored snapshot"),
-        &model.save_snapshot(&restored).unwrap(),
+        &model.save_snapshot(&mut restored).unwrap(),
         &snapshot,
     );
     let mut a = sampler.clone();
@@ -175,7 +175,7 @@ fn run_batch(model: &mut Model, name: &str, k: usize, steps: usize, temperature:
     for i in 0..k {
         let mut session = model.create_session(SessionMode::Speculative, 4096).unwrap();
         model.sync(&mut session, &prompt[..prompt.len() - 7 * i]).unwrap();
-        let rust = model.save_snapshot(&session).unwrap();
+        let rust = model.save_snapshot(&mut session).unwrap();
         same_bytes(
             &format!("{name} session {i}: snapshot after the prompt"),
             &rust,
@@ -210,10 +210,10 @@ fn run_batch(model: &mut Model, name: &str, k: usize, steps: usize, temperature:
                 model,
                 &dir,
                 i,
-                &Outcome {
+                Outcome {
                     tokens: tokens[i].clone(),
                     steps: counts[i].clone(),
-                    session: &sessions[i],
+                    session: &mut sessions[i],
                 },
             );
         } else {

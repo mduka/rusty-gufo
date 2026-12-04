@@ -33,6 +33,7 @@ pub mod stop;
 pub mod streaming;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod token_trie;
 pub mod types;
 
 pub use adapter::{

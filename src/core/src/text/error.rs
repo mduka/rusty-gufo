@@ -113,6 +113,18 @@ pub enum ErrorKind {
     Generation(GenerationErrorCode),
 }
 
+/// The sizes of a prompt that does not fit the context
+/// (`core::PromptTooLong`). Surfaces that name them, such as Anthropic's
+/// "prompt is too long: N tokens > M maximum", read them here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptTooLong {
+    /// The prompt length, or a lower bound when tokenization stopped at the
+    /// limit.
+    pub tokens: usize,
+    /// The longest prompt the context accepts.
+    pub maximum: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     kind: ErrorKind,
@@ -121,11 +133,30 @@ pub struct Error {
     /// `remaining_bytes`), reported in the error and `usage.gufo`.
     required_bytes: Option<u64>,
     remaining_bytes: Option<u64>,
+    prompt_too_long: Option<PromptTooLong>,
 }
 
 impl Error {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into(), required_bytes: None, remaining_bytes: None }
+        Self {
+            kind,
+            message: message.into(),
+            required_bytes: None,
+            remaining_bytes: None,
+            prompt_too_long: None,
+        }
+    }
+
+    /// A length error for a prompt of `tokens` where the context accepts at
+    /// most `maximum`; every caller that does not read the sizes sees an
+    /// ordinary length error.
+    pub fn prompt_too_long(tokens: usize, maximum: usize, message: impl Into<String>) -> Self {
+        Self { prompt_too_long: Some(PromptTooLong { tokens, maximum }), ..Self::length(message) }
+    }
+
+    /// The sizes of a prompt that does not fit the context.
+    pub fn too_long(&self) -> Option<PromptTooLong> {
+        self.prompt_too_long
     }
 
     /// The error with a memory refusal's required and remaining bytes.
