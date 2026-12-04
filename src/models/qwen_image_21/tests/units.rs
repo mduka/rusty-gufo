@@ -226,7 +226,7 @@ fn codec_errors_keep_their_cpp_kind_and_message() {
     use gufo_qwen_image_21::image::encode_rgba_png;
     let cases: [(&[u8], &str); 3] = [
         (b"short", "invalid or oversized input image"),
-        (b"\x89PNG\r\n\x1a\nbroken", "cannot decode PNG image"),
+        (b"\x89PNG\r\n\x1a\nbroken", "invalid PNG image"),
         (b"neither png nor jpeg", "image must be PNG, JPEG or WebP"),
     ];
     for (bytes, message) in cases {

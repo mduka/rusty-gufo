@@ -21,8 +21,13 @@ gufo-core.workspace = true
 gufo-formats.workspace = true
 gufo-hip.workspace = true
 gufo-qwen-image-21-kernels = { path = "kernels" }
-png.workspace = true
+gufo-safetensors.workspace = true
+gufo-tokenizer-json.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+# The PNG corpus of tests/decode.rs, written chunk by chunk.
+png.workspace = true
 
 [build-dependencies]
 gufo-kernel-build.workspace = true

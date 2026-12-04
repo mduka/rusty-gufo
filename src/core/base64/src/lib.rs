@@ -1,4 +1,4 @@
-//! Standard base64 (RFC 4648, section 4): Gufo 0.35.0's `src/core/base64`,
+//! Standard base64 (RFC 4648, section 4): Gufo 0.38.1's `src/core/base64`,
 //! whose `codec.rs` is taken verbatim, with the Rust interface of
 //! `src/core/base64.{hpp,cpp}` (`EncodeBase64`, `DecodeBase64` into a
 //! vector) instead of its C ABI. The serving APIs map `Error` to their own
@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+// `encode_uninit` serves Gufo's C ABI (#1466: no zero-filled output); a
+// `String` cannot be filled uninitialized without unsafe code, so
+// `encode_to_string` zero-fills its buffer.
+#[allow(dead_code)]
 mod codec;
 
 pub use codec::{Error, decode, decoded_capacity, encode, encoded_len};

@@ -8,8 +8,6 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use sha1_smol::Sha1;
-
 use crate::audio_stream::encode_audio_base64;
 
 /// The largest message the arbiter sends.
@@ -34,10 +32,8 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 }
 
 fn accept_key(key: &str) -> String {
-    let mut digest = Sha1::new();
-    digest.update(key.as_bytes());
-    digest.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    encode_audio_base64(&digest.digest().bytes())
+    // The accept key is base64, so ASCII.
+    String::from_utf8_lossy(&gufo_websocket::accept_key(key.as_bytes())).into_owned()
 }
 
 impl WebSocketClient {

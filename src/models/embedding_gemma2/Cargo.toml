@@ -18,9 +18,11 @@ models = []
 [dependencies]
 gufo-audio-decode.workspace = true
 gufo-core.workspace = true
+gufo-safetensors.workspace = true
 gufo-ffmpeg.workspace = true
 gufo-hip.workspace = true
 gufo-embedding-gemma2-kernels = { path = "kernels" }
+gufo-tokenizer-json.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true

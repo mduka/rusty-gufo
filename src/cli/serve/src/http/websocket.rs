@@ -11,11 +11,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use gufo_websocket::{Event, Reader};
-use sha1_smol::Sha1;
+use gufo_websocket::{Event, Reader, accept_key};
 
 use super::{HttpRequest, HttpResponse, WebSocketHandler, has_token};
-use crate::audio_stream::{decode_audio_base64, encode_audio_base64};
+use crate::audio_stream::decode_audio_base64;
 
 const MAXIMUM_MESSAGE: usize = 4 << 20;
 const MAXIMUM_QUEUE: usize = 8 << 20;
@@ -46,16 +45,12 @@ pub fn upgrade_websocket(request: &HttpRequest, handler: WebSocketHandler) -> Ht
             r#"{"error":{"message":"invalid WebSocket handshake","code":"invalid_websocket"}}"#,
         );
     }
-    let mut digest = Sha1::new();
-    digest.update(key.as_bytes());
-    digest.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    // The accept key is base64, so ASCII.
+    let accept = String::from_utf8_lossy(&accept_key(key.as_bytes())).into_owned();
     let mut response = HttpResponse::new(101, "Switching Protocols", Vec::new())
         .with_header("Upgrade", "websocket")
         .with_header("Connection", "Upgrade")
-        .with_header(
-            "Sec-WebSocket-Accept",
-            encode_audio_base64(&digest.digest().bytes()),
-        );
+        .with_header("Sec-WebSocket-Accept", accept);
     // Browser Realtime clients offer "realtime" (and may carry their API key
     // as a second protocol); the handshake must select one they offered.
     if has_token(&request.header("Sec-WebSocket-Protocol"), "realtime") {

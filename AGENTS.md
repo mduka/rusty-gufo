@@ -46,11 +46,3 @@ python3 tools/ci/check-docs.py --root .                    # after documentation
 - Qwen control-token spellings are mirrored in three files (see the
   contributor guide); keep them identical.
 - One canonical long option and backend name per behavior; no aliases.
-
-## Git
-
-- Conventional Commits with a single-line message; mark breaking changes
-  with `!`. Pull request titles take the same form.
-- Stage only the paths the task owns and preserve unrelated work.
-- Prefer `jj` when available (`jj version`); otherwise use Git. Use `gh` for
-  GitHub operations after checking `gh auth status`.

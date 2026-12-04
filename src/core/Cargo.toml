@@ -30,7 +30,7 @@ unicode-normalization.workspace = true
 unicode-properties.workspace = true
 rustix.workspace = true
 sha2.workspace = true
-gufo-png-decode.workspace = true
+gufo-png.workspace = true
 gufo-jpeg-decode.workspace = true
 image-webp.workspace = true
 

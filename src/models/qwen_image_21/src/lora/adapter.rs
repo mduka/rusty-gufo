@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use gufo_core::json::{self, Value};
+use gufo_core::json;
 use gufo_core::text::{Error, Result};
 use gufo_formats::dequant::f16_to_f32;
 use gufo_hip::MappedFile;
@@ -224,16 +224,6 @@ const LAYOUTS: [&str; 7] = [
     "diffusers-legacy",
 ];
 
-/// An integral number in `[0, 2^40]` (`Integer`).
-fn integer(value: &Value) -> Option<usize> {
-    let number = value.as_double(-1.0);
-    (value.is_number()
-        && number.is_finite()
-        && (0.0..=(1u64 << 40) as f64).contains(&number)
-        && number.fract() == 0.0)
-        .then_some(number as usize)
-}
-
 /// `Fail`: `path: key: reason`, or `path: reason` without a key.
 fn fail(path: &Path, key: &str, reason: &str) -> Error {
     if key.is_empty() {
@@ -268,21 +258,11 @@ impl Adapter {
     pub fn load(path: &Path, schema: &Schema<'_>) -> Result<Self> {
         let file =
             MappedFile::open(path).map_err(|e| fail(path, "", &format!("cannot open: {e}")))?;
-        let size = file.len();
-        if size < 8 {
-            return Err(fail(path, "", "invalid safetensors file"));
-        }
-        let data = file.bytes();
-        let header_size = u64::from_le_bytes(data[..8].try_into().unwrap_or_default());
-        if header_size == 0 || header_size > 32 << 20 || header_size > (size - 8) as u64 {
-            return Err(fail(path, "", "invalid safetensors header"));
-        }
-        let header_end = 8 + header_size as usize;
-        let header = json::parse(&data[8..header_end])
-            .ok()
-            .filter(Value::is_object)
-            .ok_or_else(|| fail(path, "", "invalid safetensors header"))?;
-        let payload_size = size - header_end;
+        // gufo-safetensors checks the header and that the tensors tile the
+        // payload, as Gufo 0.38.1's adapter reader does.
+        let (header, payload_offset) =
+            gufo_safetensors::parse_file(file.bytes()).map_err(|e| fail(path, "", &e.message))?;
+        let payload_offset = payload_offset as usize;
 
         let kohya: BTreeMap<String, &str> = schema
             .modules
@@ -297,17 +277,7 @@ impl Adapter {
 
         let mut modules: BTreeMap<String, Module> = BTreeMap::new();
         let mut layouts: BTreeSet<&str> = BTreeSet::new();
-        let mut keys: BTreeSet<&str> = BTreeSet::new();
-        let mut ranges = Vec::new();
-        let mut metadata = None;
-        for (key, entry) in header.members() {
-            if key == "__metadata__" {
-                metadata = Some(entry);
-                continue;
-            }
-            if !keys.insert(key) {
-                return Err(fail(path, key, "duplicate tensor"));
-            }
+        for (key, entry) in header.tensors() {
             if ["lora_te", "text_encoder", "te1_", "te2_"]
                 .iter()
                 .any(|text| key.contains(text))
@@ -341,52 +311,27 @@ impl Adapter {
                 return Err(fail(path, key, "unsupported adapter tensor"));
             }
 
-            // Tensor extent, as in the base checkpoint loaders, but this one
-            // also accepts F16, reports the offending key and leaves the
-            // payload check to after the loop.
-            let dtype = match entry.member_str("dtype", "").as_str() {
-                "BF16" => Dtype::Bf16,
-                "F16" => Dtype::F16,
-                "F32" => Dtype::F32,
+            let dtype = match entry.dtype {
+                gufo_safetensors::Dtype::BF16 => Dtype::Bf16,
+                gufo_safetensors::Dtype::F16 => Dtype::F16,
+                gufo_safetensors::Dtype::F32 => Dtype::F32,
                 other => {
                     return Err(fail(
                         path,
                         key,
-                        &format!("unsupported adapter dtype {other}"),
+                        &format!("unsupported adapter dtype {}", other.name()),
                     ));
                 }
             };
-            let (Some(shape), Some(offsets)) = (entry.find("shape"), entry.find("data_offsets"))
-            else {
-                return Err(fail(path, key, "invalid tensor layout"));
-            };
-            if !shape.is_array() || shape.len() > 5 || !offsets.is_array() || offsets.len() != 2 {
-                return Err(fail(path, key, "invalid tensor layout"));
+            if entry.begin == entry.end {
+                return Err(fail(path, key, "tensor has no elements"));
             }
-            let mut bytes = dtype.bytes();
-            let mut dims = Vec::with_capacity(shape.len());
-            for dim in shape.items() {
-                let value = integer(dim).unwrap_or(0);
-                if value == 0 || value > i32::MAX as usize || bytes > payload_size / value {
-                    return Err(fail(path, key, "invalid tensor shape"));
-                }
-                dims.push(value);
-                bytes *= value;
-            }
-            let begin = integer(&offsets.items()[0]);
-            let end = integer(&offsets.items()[1]);
-            let (Some(begin), Some(end)) = (begin, end) else {
-                return Err(fail(path, key, "invalid tensor extent"));
-            };
-            if begin > end || end > payload_size || end - begin != bytes {
-                return Err(fail(path, key, "invalid tensor extent"));
-            }
-            ranges.push((begin, end));
+            // gufo-safetensors bounds each dimension by the int range.
             let tensor = Tensor {
                 file: Arc::clone(&file),
-                offset: header_end + begin,
+                offset: payload_offset + entry.begin as usize,
                 dtype,
-                shape: dims,
+                shape: entry.shape().iter().map(|&dim| dim as usize).collect(),
             };
 
             let Some(&(suffix, role, layout)) =
@@ -442,30 +387,18 @@ impl Adapter {
                     &format!("duplicate adapter tensor (also {})", slot.keys[role]),
                 ));
             }
-            slot.keys[role] = key.clone();
+            slot.keys[role] = key.to_string();
             slot.tensors[role] = Some(tensor);
         }
-        ranges.sort_unstable();
-        let mut cursor = 0;
-        for (begin, end) in ranges {
-            if begin != cursor {
-                return Err(fail(path, "", "noncontiguous safetensors payload"));
-            }
-            cursor = end;
-        }
-        if cursor != payload_size {
-            return Err(fail(path, "", "unexpected safetensors data"));
-        }
-
         // diffusers/PEFT `lora_adapter_metadata`; other metadata alphas are
         // ignored like ComfyUI and diffusers do.
         let mut metadata_alpha = None;
         let mut rslora = false;
-        if let Some(text) = metadata
-            .filter(|metadata| metadata.is_object())
-            .and_then(|metadata| metadata.find("lora_adapter_metadata"))
+        if let Some((_, text)) = header
+            .metadata()
+            .find(|(name, _)| *name == "lora_adapter_metadata")
         {
-            let config = json::parse(text.str().as_bytes())
+            let config = json::parse(text.as_bytes())
                 .map_err(|_| fail(path, "__metadata__", "invalid lora_adapter_metadata"))?;
             let find = |name: &str| {
                 config

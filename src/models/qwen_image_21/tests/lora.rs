@@ -555,7 +555,10 @@ fn rejections_name_the_offending_key() {
     // A file shorter than the header length prefix maps but is rejected.
     let short = dir.0.join("short.safetensors");
     std::fs::write(&short, b"abcd").unwrap();
-    rejects(&short, "invalid safetensors file");
+    rejects(
+        &short,
+        "invalid safetensors file: shorter than the 8-byte header length",
+    );
 
     let q = pair(Q, ".lora_A.weight", ".lora_B.weight", 2, 8, 8);
     let file = |tensors: &[Tensor]| dir.write("r.safetensors", tensors);
@@ -684,13 +687,21 @@ fn rejections_name_the_offending_key() {
         ]),
         "to_q.lora_A.weight: unsupported adapter dtype F64",
     );
+    // The reader accepts a tensor without elements; an adapter rejects it.
+    rejects(
+        &with_q(vec![tensor(
+            "transformer_blocks.0.attn.to_k.lora_A.weight",
+            &[0, 8],
+        )]),
+        "to_k.lora_A.weight: tensor has no elements",
+    );
     rejects(
         &dir.write_with("r.safetensors", &q, "", 2, 0),
-        "invalid tensor extent",
+        "data_offsets end past the payload",
     );
     rejects(
         &dir.write_with("r.safetensors", &q, "", 0, 1 << 40),
-        "invalid safetensors header",
+        "invalid safetensors header: length is above 32 MiB",
     );
     rejects(
         &file(&pair(

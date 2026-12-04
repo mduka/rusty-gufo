@@ -2,18 +2,10 @@
 //! RGBA Lanczos resize, request validation and the flow schedules (base and
 //! Turbo).
 //!
-//! PNG decoding reproduces libpng's simplified read API with
-//! `PNG_FORMAT_RGBA`, which the C++ engine uses: palettes, low bit depths
-//! and tRNS expand, gray repeats into three channels, a missing alpha is
-//! opaque, and the colour channels are gamma corrected from the file's
-//! encoding to sRGB when the two differ significantly. The file gamma is
-//! sRGB's for an sRGB chunk, else a gAMA chunk's value, else 1/2.2 for 8-bit
-//! and linear for 16-bit samples; libpng's 8-bit and 16-to-8-bit gamma tables
-//! are rebuilt with the same arithmetic. Like the simplified API, chunks after
-//! the image data are not read. JPEG goes through `gufo_core::image`
-//! (`core::DecodeImage` in C++), whose decoder is Gufo's own.
-
-use std::io::Cursor;
+//! Decoding and encoding are core's (`gufo_core::image`, Gufo 0.38.1's
+//! `core::DecodeImageRgba` and `core::EncodePngRgba`): PNG reads as libpng's
+//! simplified API does with `PNG_FORMAT_RGBA` (gufo-png), JPEG and WebP
+//! through core's decoders, made opaque.
 
 use gufo_core::image::{MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_PIXELS};
 
@@ -334,251 +326,24 @@ impl SamplingConfig {
 
 // ---- Decoding ----
 
-/// `DecodeImage`: PNG through the simplified libpng semantics, anything else
-/// through the core decoder (JPEG), made opaque.
+/// `DecodeImage`: core's RGBA decoding (`core::DecodeImageRgba`): PNG as
+/// libpng's simplified API reads it, anything else made opaque.
 pub fn decode_image(bytes: &[u8]) -> Result<Image> {
     if bytes.len() > MAX_ENCODED_IMAGE_BYTES || bytes.len() < 8 {
         return Err(Error::invalid("invalid or oversized input image"));
     }
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let rgb = gufo_core::image::decode_image(bytes)?;
-        let mut rgba = Vec::with_capacity(rgb.pixels.len() / 3 * 4);
-        for pixel in rgb.pixels.as_chunks::<3>().0 {
-            rgba.extend_from_slice(pixel);
-            rgba.push(255);
-        }
-        return Ok(Image {
-            width: rgb.width as i32,
-            height: rgb.height as i32,
-            rgba,
-        });
-    }
-    decode_png(bytes)
-}
-
-/// libpng's fixed-point gamma (`png_fixed_point`, 1.0 = 100000).
-const FP_1: i64 = 100_000;
-const GAMMA_SRGB: i64 = 220_000;
-const GAMMA_SRGB_INVERSE: i64 = 45_455;
-const GAMMA_THRESHOLD: i64 = 5_000;
-/// `PNG_MAX_GAMMA_8`: input bits kept when 16-bit samples become 8-bit.
-const MAX_GAMMA_8: u32 = 11;
-
-/// A rounded double as `png_fixed_point`, 0 on overflow.
-fn fixed(r: f64) -> i64 {
-    let r = (r + 0.5).floor();
-    if (-2_147_483_648.0..=2_147_483_647.0).contains(&r) {
-        r as i64
-    } else {
-        0
-    }
-}
-
-/// `png_reciprocal`.
-fn reciprocal(a: i64) -> i64 {
-    fixed(1e10 / a as f64)
-}
-
-/// `png_reciprocal2`: 1 / (a * b).
-fn reciprocal2(a: i64, b: i64) -> i64 {
-    if a == 0 || b == 0 {
-        return 0;
-    }
-    fixed(1e15 / a as f64 / b as f64)
-}
-
-/// `png_gamma_significant`.
-fn significant(gamma: i64) -> bool {
-    !(FP_1 - GAMMA_THRESHOLD..=FP_1 + GAMMA_THRESHOLD).contains(&gamma)
-}
-
-/// `png_gamma_threshold`: whether `file` to `screen` needs correction.
-fn needs_correction(file: i64, screen: i64) -> bool {
-    let product = (file as f64 * screen as f64 / FP_1 as f64 + 0.5).floor();
-    !(-2_147_483_648.0..=2_147_483_647.0).contains(&product) || significant(product as i64)
-}
-
-/// `png_gamma_8bit_correct`.
-fn correct_8bit(value: u32, gamma: i64) -> u8 {
-    if value > 0 && value < 255 {
-        (255.0 * (f64::from(value) / 255.0).powf(gamma as f64 * 0.00001) + 0.5).floor() as u8
-    } else {
-        value as u8
-    }
-}
-
-/// `png_gamma_16bit_correct`.
-fn correct_16bit(value: u32, gamma: i64) -> u32 {
-    if value > 0 && value < 65535 {
-        (65535.0 * (f64::from(value) / 65535.0).powf(gamma as f64 * 0.00001) + 0.5).floor() as u16
-            as u32
-    } else {
-        value
-    }
-}
-
-/// `png_build_8bit_table`.
-fn table_8bit(gamma: i64) -> [u8; 256] {
-    let mut table = [0u8; 256];
-    for (i, entry) in table.iter_mut().enumerate() {
-        *entry = if significant(gamma) {
-            correct_8bit(i as u32, gamma)
-        } else {
-            i as u8
-        };
-    }
-    table
-}
-
-/// `png_build_16to8_table` with `gamma`, the inverse of the correction: the
-/// 16-bit output (a multiple of 257) of input `v` is
-/// `table[(v & 0xff) >> shift][v >> 8]`.
-fn table_16to8(shift: u32, gamma: i64) -> Vec<[u16; 256]> {
-    let num = 1u32 << (8 - shift);
-    let max = (1u32 << (16 - shift)) - 1;
-    let mut table = vec![[0u16; 256]; num as usize];
-    let mut set = |last: u32, out: u16| {
-        table[(last & (0xff >> shift)) as usize][(last >> (8 - shift)) as usize] = out;
-    };
-    let mut last = 0u32;
-    for i in 0..255u32 {
-        let out = (i * 257) as u16;
-        let bound = correct_16bit(u32::from(out) + 128, gamma);
-        let bound = (bound * max + 32768) / 65535 + 1;
-        while last < bound {
-            set(last, out);
-            last += 1;
-        }
-    }
-    while last < num << 8 {
-        set(last, 65535);
-        last += 1;
-    }
-    table
-}
-
-/// `png_do_scale_16_to_8` of one big-endian sample.
-fn scale_16_to_8(high: u8, low: u8) -> u8 {
-    let tmp = i32::from(high);
-    (tmp + (((i32::from(low) - tmp + 128) * 65535) >> 24)) as u8
-}
-
-fn decode_png(bytes: &[u8]) -> Result<Image> {
-    use png::{BitDepth, ColorType, Transformations};
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.ignore_checksums(false);
-    decoder.set_limits(png::Limits {
-        bytes: MAX_IMAGE_PIXELS * 8 + (16 << 20),
-    });
-    let header = decoder
-        .read_header_info()
-        .map_err(|_| Error::invalid("cannot decode PNG image"))?;
-    let (width, height) = (header.width, header.height);
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS as u64 {
-        return Err(Error::invalid("PNG image dimensions exceed limits"));
-    }
-    decoder.set_transformations(Transformations::EXPAND);
-    let mut reader = decoder
-        .read_info()
-        .map_err(|_| Error::invalid("cannot decode PNG image"))?;
-    let info = reader.info();
-    let sixteen = info.bit_depth == BitDepth::Sixteen;
-    let color = info.color_type;
-    // The chunk gamma: sRGB overrides gAMA (libpng 1.6.58, PNGv3 rules).
-    let chunk_gamma = if info.srgb.is_some() {
-        GAMMA_SRGB_INVERSE
-    } else {
-        info.gama_chunk.map_or(0, |g| i64::from(g.into_scaled()))
-    };
-    let sig_bit = match &info.sbit {
-        Some(bits) if matches!(color, ColorType::Rgb | ColorType::Rgba | ColorType::Indexed) => {
-            bits.iter().take(3).copied().max().unwrap_or(0)
-        }
-        Some(bits) => bits.first().copied().unwrap_or(0),
-        None => 0,
-    };
-    let file_gamma = if chunk_gamma != 0 {
-        chunk_gamma
-    } else if sixteen {
-        FP_1
-    } else {
-        GAMMA_SRGB_INVERSE
-    };
-    let correction =
-        needs_correction(file_gamma, GAMMA_SRGB).then(|| reciprocal2(GAMMA_SRGB, file_gamma));
-    let size = reader
-        .output_buffer_size()
-        .ok_or_else(|| Error::invalid("invalid PNG image data"))?;
-    let mut buffer = vec![0u8; size];
-    let frame = reader
-        .next_frame(&mut buffer)
-        .map_err(|_| Error::invalid("invalid PNG image data"))?;
-    let samples = &buffer[..frame.buffer_size()];
-    let (channels, alpha) = match frame.color_type {
-        ColorType::Grayscale => (1, false),
-        ColorType::GrayscaleAlpha => (2, true),
-        ColorType::Rgb => (3, false),
-        ColorType::Rgba => (4, true),
-        ColorType::Indexed => return Err(Error::invalid("invalid PNG image data")),
-    };
-    let colors = if alpha { channels - 1 } else { channels };
-    // Every sample as 8 bits, colour channels gamma corrected.
-    let count = width as usize * height as usize * channels;
-    let mut values = Vec::with_capacity(count);
-    if frame.bit_depth == BitDepth::Sixteen {
-        let table = correction.map(|correction| {
-            let shift = if sig_bit > 0 && sig_bit < 16 {
-                16 - u32::from(sig_bit)
-            } else {
-                0
-            };
-            let shift = shift.clamp(16 - MAX_GAMMA_8, 8);
-            (shift, table_16to8(shift, reciprocal(correction)))
-        });
-        for (i, sample) in samples.as_chunks::<2>().0.iter().take(count).enumerate() {
-            let [mut high, mut low] = *sample;
-            if let Some((shift, table)) = &table
-                && i % channels < colors
-            {
-                let v = u16::from_be_bytes([high, low]);
-                [high, low] =
-                    table[usize::from((v & 0xff) >> shift)][usize::from(v >> 8)].to_be_bytes();
-            }
-            values.push(scale_16_to_8(high, low));
-        }
-    } else {
-        let table = correction.map(table_8bit);
-        for (i, &value) in samples.iter().take(count).enumerate() {
-            values.push(match &table {
-                Some(table) if i % channels < colors => table[usize::from(value)],
-                _ => value,
-            });
-        }
-    }
-    if values.len() != count {
-        return Err(Error::invalid("invalid PNG image data"));
-    }
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    for pixel in values.chunks_exact(channels) {
-        match channels {
-            1 => rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 255]),
-            2 => rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]),
-            3 => rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]),
-            _ => rgba.extend_from_slice(pixel),
-        }
-    }
+    let image = gufo_core::image::decode_image_rgba(bytes)?;
     Ok(Image {
-        width: width as i32,
-        height: height as i32,
-        rgba,
+        width: image.width as i32,
+        height: image.height as i32,
+        rgba: image.rgba,
     })
 }
 
 // ---- Encoding ----
 
-/// `EncodePng`: RGBA8 with an sRGB chunk, adaptive filtering and fast
-/// compression (zlib level 1 with libpng in C++); the pixels round-trip
-/// exactly, the compressed bytes differ.
+/// `EncodePng`: core's PNG encoding (`core::EncodePngRgba`): RGBA8 with an
+/// sRGB chunk, adaptive filtering and fast deflate.
 pub fn encode_png(image: &Image) -> Result<Vec<u8>> {
     encode_rgba_png(image.width, image.height, &image.rgba)
 }
@@ -586,18 +351,7 @@ pub fn encode_png(image: &Image) -> Result<Vec<u8>> {
 /// [`encode_png`] over borrowed RGBA8 rows.
 pub fn encode_rgba_png(width: i32, height: i32, rgba: &[u8]) -> Result<Vec<u8>> {
     check_rgba(width, height, rgba)?;
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, width as u32, height as u32);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-    encoder.set_compression(png::Compression::Fast);
-    encoder.set_filter(png::Filter::Adaptive);
-    let failed = |_| Error::runtime("cannot encode output PNG");
-    let mut writer = encoder.write_header().map_err(failed)?;
-    writer.write_image_data(rgba).map_err(failed)?;
-    writer.finish().map_err(failed)?;
-    Ok(bytes)
+    gufo_core::image::encode_png_rgba(width as u32, height as u32, rgba)
 }
 
 // ---- Resizing ----

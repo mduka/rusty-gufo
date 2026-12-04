@@ -7,8 +7,9 @@
 // (`image.rgba`). The Rust parity test
 // records its fixture from this directory.
 //
-// Build against a built Gufo v0.36.0 tree (its release preset, with the
-// qwen_image_21 extension):
+// Build against a built Gufo v0.38.1 tree (its release preset, with the
+// qwen_image_21 extension; v0.36.0 linked -lpng instead of
+// libgufo_safetensors.a):
 //   R=/opt/rocm/core-10.1 S=<sources> B=$S/build/release
 //   X=$B/extensions/build/qwen_image_21/build
 //   $R/llvm/bin/clang++ -std=c++20 -O2 -DENGINE_ENABLE_HIP=1 \
@@ -17,6 +18,7 @@
 //     -o cpp_reference -Wl,--start-group $X/libgufo_qwen_image_21.a \
 //     $X/libgufo_qwen_image_21_hip.a \
 //     $B/src/families/qwen/text/libgufo_qwen_text.a $B/libgufo_core.a \
+//     $B/libgufo_safetensors.a \
 //     $B/libgufo_cache_hip.a $B/src/cache/libgufo_cache.a \
 //     $B/src/ext/libgufo_ext_runtime.a $B/src/ext/libgufo_logging.a \
 //     $B/src/sched/libgufo_sched.a $B/libgufo_hip_host.a \
@@ -24,7 +26,7 @@
 //     $B/src/core/platform/libgufo_platform.a \
 //     $B/src/core/rust/cargo/relwithdebinfo/libgufo_rust.a -Wl,--end-group \
 //     -L$R/lib -Wl,-rpath,$R/lib -lhipblaslt -lhipblas -lrocblas \
-//     -lamdhip64 -licuuc -licui18n -lcrypto -lpng -lz -ljpeg -lwebp -lcurl \
+//     -lamdhip64 -licuuc -licui18n -lcrypto -lz -ljpeg -lwebp -lcurl \
 //     -lgomp -lpthread -ldl -lm
 //   ./cpp_reference MODEL CASES OUTDIR
 //   ./cpp_reference decode OUTDIR FILE...   (tests/decode.rs)

@@ -1,8 +1,9 @@
 //! PNG, JPEG and WebP decoding to packed RGB8 in display orientation
-//! (`src/core/image.cpp`).
+//! (`src/core/image.cpp`), and RGBA8 images in and out as PNG
+//! (`src/core/png.cpp`).
 //!
-//! PNG goes through gufo-png-decode, Gufo 0.35.0's decoder, which follows
-//! Pillow's `convert("RGB")`: palettes and low bit depths expand, 16-bit
+//! PNG goes through gufo-png, Gufo 0.38.1's codec, which follows Pillow's
+//! `convert("RGB")`: palettes and low bit depths expand, 16-bit
 //! samples keep their high byte (16-bit grayscale saturates instead), gray
 //! repeats into three channels, alpha is dropped without compositing, and
 //! gamma and ICC metadata are ignored. APNG animation chunks are skipped,
@@ -123,20 +124,72 @@ pub fn read_image_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// A PNG as RGB8 (`DecodePng`): gufo-png-decode reads the header and the
-/// chunks before the image data, the dimensions are checked, and the rows
-/// decode into the pixel buffer.
+/// Packed, unpremultiplied RGBA8 as read from the file (`RgbaImage`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// `DecodeImageRgba`: a PNG as libpng's simplified API reads it with
+/// `PNG_FORMAT_RGBA` (gufo-png's RGBA8 decoder: tRNS and palettes expand,
+/// colour channels are converted to sRGB, no orientation), anything else
+/// through [`decode_image`] and made opaque.
+pub fn decode_image_rgba(bytes: &[u8]) -> Result<RgbaImage> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let rgb = decode_image(bytes)?;
+        let mut rgba = Vec::with_capacity(rgb.pixels.len() / 3 * 4);
+        for pixel in rgb.pixels.as_chunks::<3>().0 {
+            rgba.extend_from_slice(pixel);
+            rgba.push(255);
+        }
+        return Ok(RgbaImage {
+            width: rgb.width,
+            height: rgb.height,
+            rgba,
+        });
+    }
+    if bytes.len() > MAX_ENCODED_IMAGE_BYTES {
+        return Err(Error::invalid("image exceeds encoded byte limit"));
+    }
+    let png = gufo_png::open(bytes, gufo_png::Format::Rgba8).map_err(png_error)?;
+    let (width, height) = png.size();
+    validate_dimensions(u64::from(width), u64::from(height))?;
+    let mut rgba = vec![0; width as usize * height as usize * 4];
+    png.decode(&mut rgba).map_err(png_error)?;
+    Ok(RgbaImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// `EncodePngRgba`: packed RGBA8 rows as an sRGB PNG (gufo-png's encoder:
+/// adaptive filtering, fast deflate).
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    gufo_png::encode_rgba8(rgba, width, height)
+        .map_err(|_| Error::runtime("cannot encode output PNG"))
+}
+
+/// A PNG as RGB8 (`DecodePngRgb`): gufo-png reads the header and the chunks
+/// before the image data, the dimensions are checked, and the rows decode
+/// into the pixel buffer.
 fn decode_png(bytes: &[u8]) -> Result<Image> {
-    let check = |error: gufo_png_decode::Error| match error {
-        gufo_png_decode::Error::Invalid => Error::invalid("invalid PNG image"),
-        gufo_png_decode::Error::Internal => Error::runtime("PNG decoder failed"),
-    };
-    let png = gufo_png_decode::open(bytes).map_err(check)?;
+    let png = gufo_png::open(bytes, gufo_png::Format::Rgb8).map_err(png_error)?;
     let (width, height) = png.size();
     validate_dimensions(u64::from(width), u64::from(height))?;
     let mut pixels = vec![0; width as usize * height as usize * 3];
-    png.decode_rgb8(&mut pixels).map_err(check)?;
+    png.decode(&mut pixels).map_err(png_error)?;
     Image::new(width, height, pixels)
+}
+
+/// `CheckPng`: gufo-png's errors as `png.cpp` reports them.
+fn png_error(error: gufo_png::Error) -> Error {
+    match error {
+        gufo_png::Error::Invalid => Error::invalid("invalid PNG image"),
+        gufo_png::Error::Internal => Error::runtime("PNG decoder failed"),
+    }
 }
 
 /// A JPEG as RGB8 before its EXIF orientation (`DecodeJpeg`):

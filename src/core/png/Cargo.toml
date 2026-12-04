@@ -1,0 +1,21 @@
+[package]
+name = "gufo-png"
+version = "0.1.0"
+description = "PNG to RGB8 as Pillow's convert(\"RGB\") does or RGBA8 as libpng's simplified API does, and RGBA8 to an sRGB PNG (Gufo 0.38.1's src/core/png: decode.rs, rgba.rs and encode.rs verbatim)"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+png.workspace = true
+
+# The workspace lints, and an allowance: the modules stay Gufo 0.38.1's,
+# whose clippy predates `manual_is_multiple_of`.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+manual_is_multiple_of = "allow"

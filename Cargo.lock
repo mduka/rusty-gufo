@@ -357,7 +357,7 @@ dependencies = [
  "gufo-json",
  "gufo-json-schema",
  "gufo-mem",
- "gufo-png-decode",
+ "gufo-png",
  "image-webp",
  "memchr",
  "png",
@@ -404,6 +404,8 @@ dependencies = [
  "gufo-ffmpeg",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-safetensors",
+ "gufo-tokenizer-json",
  "sha2",
  "tempfile",
 ]
@@ -550,9 +552,9 @@ name = "gufo-model"
 version = "0.1.0"
 dependencies = [
  "gufo-core",
+ "gufo-sha1",
  "rustix",
  "serde_json",
- "sha1_smol",
  "sha2",
  "tempfile",
  "ureq",
@@ -621,7 +623,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "gufo-png-decode"
+name = "gufo-png"
 version = "0.1.0"
 dependencies = [
  "png",
@@ -650,6 +652,8 @@ dependencies = [
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-qwen-image-21-kernels",
+ "gufo-safetensors",
+ "gufo-tokenizer-json",
  "png",
  "sha2",
 ]
@@ -679,6 +683,7 @@ dependencies = [
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-qwen3-asr-kernels",
+ "gufo-safetensors",
  "serde_json",
 ]
 
@@ -699,6 +704,7 @@ dependencies = [
  "gufo-kernel-build",
  "gufo-qwen-kernels",
  "gufo-qwen3-tts-kernels",
+ "gufo-safetensors",
  "rustix",
  "unicode-normalization",
 ]
@@ -783,6 +789,13 @@ name = "gufo-resample"
 version = "0.1.0"
 
 [[package]]
+name = "gufo-safetensors"
+version = "0.1.0"
+dependencies = [
+ "gufo-json",
+]
+
+[[package]]
 name = "gufo-serve"
 version = "0.1.0"
 dependencies = [
@@ -795,12 +808,22 @@ dependencies = [
  "gufo-mem",
  "gufo-websocket",
  "rustix",
- "sha1_smol",
  "sha2",
  "signal-hook",
  "tempfile",
  "toml",
  "ureq",
+]
+
+[[package]]
+name = "gufo-sha1"
+version = "0.1.0"
+
+[[package]]
+name = "gufo-tokenizer-json"
+version = "0.1.0"
+dependencies = [
+ "gufo-json",
 ]
 
 [[package]]
@@ -830,6 +853,10 @@ version = "0.1.0"
 [[package]]
 name = "gufo-websocket"
 version = "0.1.0"
+dependencies = [
+ "gufo-base64",
+ "gufo-sha1",
+]
 
 [[package]]
 name = "hashbrown"
@@ -1335,12 +1362,6 @@ checksum = "6662b5879511e06e8999a8a235d848113e942c9124f211511b16466ee2995f26"
 dependencies = [
  "serde_core",
 ]
-
-[[package]]
-name = "sha1_smol"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"

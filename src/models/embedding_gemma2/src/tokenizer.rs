@@ -6,18 +6,20 @@
 //! characters missing from the vocabulary fall back to `<0xXX>` tokens. When
 //! requested, `<bos>` and `<eos>` wrap the result.
 //!
-//! Only the configuration shipped with the checkpoint is accepted. Any other
+//! The file is read by gufo-tokenizer-json, as Gufo 0.38.1 reads it. Only the
+//! configuration shipped with the checkpoint is accepted. Any other
 //! normalizer, pre-tokenizer, model option, or post-processor is an error.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::io::Read;
 use std::path::Path;
 
-use gufo_core::json::{self, Value};
+use gufo_tokenizer_json::ParseError;
 
 const MAXIMUM_TOKENIZER_BYTES: u64 = 512 << 20;
-const MAXIMUM_TOKEN_ID: u64 = 1 << 24;
+const MAXIMUM_TOKEN_ID: u32 = 1 << 24;
 
 /// U+2581 LOWER ONE EIGHTH BLOCK, the replacement for every ASCII space.
 const SPACE_SYMBOL: &[u8] = "\u{2581}".as_bytes();
@@ -148,7 +150,7 @@ impl Tokenizer {
     /// Reads and validates `<model_dir>/tokenizer.json`; the error describes
     /// the problem.
     pub fn load(model_dir: &Path) -> Result<Self, String> {
-        Loader::run(model_dir)
+        load(model_dir)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -351,276 +353,199 @@ impl Tokenizer {
     }
 }
 
-static NULL: Value = Value::Null;
-
-/// The member `key` of `object`, or a null value when it is absent.
-fn member<'a>(object: &'a Value, key: &str) -> &'a Value {
-    object.find(key).unwrap_or(&NULL)
+/// `ReadFile`: the whole file, at most 512 MiB.
+fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .len();
+    if size > MAXIMUM_TOKENIZER_BYTES {
+        return Err(format!("unexpectedly large {}", path.display()));
+    }
+    let mut file =
+        std::fs::File::open(path).map_err(|_| format!("cannot open {}", path.display()))?;
+    let mut contents = Vec::with_capacity(size as usize);
+    file.by_ref()
+        .take(size)
+        .read_to_end(&mut contents)
+        .ok()
+        .filter(|&read| read as u64 == size)
+        .ok_or_else(|| format!("cannot read {}", path.display()))?;
+    Ok(contents)
 }
 
-/// A non-negative integer below `limit`.
-fn read_id(value: &Value, limit: u64) -> Option<u32> {
-    let number = value.as_size(limit as usize) as u64;
-    (number < limit).then_some(number as u32)
-}
-
-/// The tokenizer under construction (`TokenizerLoader`).
-struct Loader {
-    tokens: Vec<Vec<u8>>,
-    tokenizer: Tokenizer,
-}
-
-impl Loader {
-    fn run(model_dir: &Path) -> Result<Tokenizer, String> {
-        let path = model_dir.join("tokenizer.json");
-        let root = {
-            let size = std::fs::metadata(&path)
-                .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
-                .len();
-            if size > MAXIMUM_TOKENIZER_BYTES {
-                return Err(format!("unexpectedly large {}", path.display()));
-            }
-            let contents =
-                std::fs::read(&path).map_err(|_| format!("cannot read {}", path.display()))?;
-            json::parse(&contents)
-                .map_err(|e| format!("invalid {}: {}", path.display(), e.message()))?
-        };
-        if !root.is_object() {
-            return Err(format!("invalid {}: expected an object", path.display()));
-        }
-        if !member(&root, "truncation").is_null() || !member(&root, "padding").is_null() {
-            return Err("truncation and padding are not supported".into());
-        }
-        check_normalization(member(&root, "normalizer"), member(&root, "pre_tokenizer"))?;
-
-        let model = member(&root, "model");
-        if !model.is_object() {
-            return Err(if model.is_null() {
-                "model is missing".into()
-            } else {
-                "invalid model: expected an object".into()
-            });
-        }
-        let mut loader = Self {
-            tokens: Vec::new(),
-            tokenizer: Tokenizer {
-                vocab_size: 0,
-                ids: FastMap::default(),
-                merges: FastMap::default(),
-                added: Vec::new(),
-                added_first_byte: [false; 256],
-                byte_tokens: [0; 256],
-                max_token_bytes: 0,
-                prefix_ids: Vec::new(),
-                suffix_ids: Vec::new(),
-            },
-        };
-        loader.load_vocab(member(model, "vocab"))?;
-        loader.load_added_tokens(member(&root, "added_tokens"))?;
-        let tokens = std::mem::take(&mut loader.tokens);
-        let t = &mut loader.tokenizer;
-        t.vocab_size = tokens.len();
-        t.ids.reserve(tokens.len());
-        for (id, token) in tokens.into_iter().enumerate() {
-            if token.is_empty() {
-                continue;
-            }
-            t.max_token_bytes = t.max_token_bytes.max(token.len());
-            let text = String::from_utf8_lossy(&token).into_owned();
-            if t.ids.insert(token.into_boxed_slice(), id as u32).is_some() {
-                return Err(format!("duplicate token '{text}' in the vocabulary"));
-            }
-        }
-        check_model_options(model, t)?;
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        for byte in 0..256usize {
-            let name = [b'<', b'0', b'x', HEX[byte >> 4], HEX[byte & 0xF], b'>'];
-            t.byte_tokens[byte] = *t
-                .ids
-                .get(&name[..])
-                .ok_or("the vocabulary lacks the <0xXX> byte-fallback tokens")?;
-        }
-        load_merges(member(model, "merges"), t)?;
-        load_post_processor(member(&root, "post_processor"), t)?;
-        Ok(loader.tokenizer)
+/// `TokenizerLoader::Run`: the file as gufo-tokenizer-json reads it, checked
+/// in the C++ loader's order with its messages.
+fn load(model_dir: &Path) -> Result<Tokenizer, String> {
+    let path = model_dir.join("tokenizer.json");
+    let contents = read_file(&path)?;
+    let parsed = gufo_tokenizer_json::parse(&contents, MAXIMUM_TOKEN_ID).map_err(|error| {
+        let (ParseError::Invalid(message) | ParseError::Internal(message)) = error;
+        format!("invalid {}: {message}", path.display())
+    })?;
+    let meta = &parsed.meta;
+    if !meta.truncation_is_null || !meta.padding_is_null {
+        return Err("truncation and padding are not supported".into());
     }
-
-    fn load_vocab(&mut self, vocab: &Value) -> Result<(), String> {
-        if !vocab.is_object() {
-            return Err(if vocab.is_null() {
-                "model.vocab is missing".into()
-            } else {
-                "invalid model.vocab: expected an object".into()
-            });
-        }
-        let mut present: Vec<bool> = Vec::new();
-        for (token, value) in vocab.members() {
-            let id = read_id(value, MAXIMUM_TOKEN_ID).ok_or_else(|| {
-                format!(
-                    "invalid model.vocab: id of '{token}' is not an integer in [0, \
-                     {MAXIMUM_TOKEN_ID})"
-                )
-            })? as usize;
-            if id >= self.tokens.len() {
-                self.tokens.resize(id + 1, Vec::new());
-                present.resize(self.tokens.len(), false);
-            }
-            if present[id] {
-                return Err(format!("model.vocab repeats id {id}"));
-            }
-            present[id] = true;
-            self.tokens[id] = token.as_bytes().to_vec();
-        }
-        if self.tokens.is_empty() {
-            return Err("model.vocab is empty".into());
-        }
-        if present.contains(&false) {
-            return Err("model.vocab ids are not contiguous".into());
-        }
-        Ok(())
-    }
-
-    fn load_added_tokens(&mut self, added: &Value) -> Result<(), String> {
-        if added.is_null() {
-            return Ok(());
-        }
-        if !added.is_array() {
-            return Err("added_tokens must be an array".into());
-        }
-        let t = &mut self.tokenizer;
-        for item in added.items() {
-            let content = member(item, "content");
-            let id = read_id(member(item, "id"), MAXIMUM_TOKEN_ID);
-            let (Some(id), Value::String(content)) = (id, content) else {
-                return Err("invalid added_tokens entry".into());
-            };
-            if content.is_empty() {
-                return Err("invalid added_tokens entry".into());
-            }
-            for flag in ["single_word", "lstrip", "rstrip", "normalized"] {
-                if member(item, flag).as_bool(false) {
-                    return Err(format!("added token option '{flag}' is not supported"));
-                }
-            }
-            let index = id as usize;
-            if index >= self.tokens.len() {
-                self.tokens.resize(index + 1, Vec::new());
-            }
-            if self.tokens[index].is_empty() {
-                self.tokens[index] = content.as_bytes().to_vec();
-            } else if self.tokens[index] != content.as_bytes() {
-                return Err(format!(
-                    "added token '{content}' conflicts with vocabulary id {id}"
-                ));
-            }
-            t.added.push(AddedToken {
-                content: content.as_bytes().to_vec(),
-                id,
-            });
-        }
-        // Stable: tokens of equal length keep their file order.
-        t.added.sort_by_key(|token| Reverse(token.content.len()));
-        for token in &t.added {
-            t.added_first_byte[usize::from(token.content[0])] = true;
-        }
-        Ok(())
-    }
-}
-
-fn check_model_options(model: &Value, t: &Tokenizer) -> Result<(), String> {
-    if member(model, "type").str() != "BPE" || !member(model, "type").is_string() {
-        return Err("model.type must be BPE".into());
-    }
-    if !member(model, "dropout").is_null() {
-        return Err("model.dropout is not supported".into());
-    }
-    for key in ["continuing_subword_prefix", "end_of_word_suffix"] {
-        if let Value::String(value) = member(model, key)
-            && !value.is_empty()
-        {
-            return Err(format!("model.{key} is not supported"));
-        }
-    }
-    if member(model, "ignore_merges").as_bool(false) {
-        return Err("model.ignore_merges is not supported".into());
-    }
-    if !member(model, "byte_fallback").as_bool(false) {
-        return Err("model.byte_fallback must be true".into());
-    }
-    // Every non-vocabulary byte becomes a <0xXX> token, so the unknown token
-    // is never emitted. Its name must still be valid.
-    if let Value::String(unknown) = member(model, "unk_token")
-        && !t.ids.contains_key(unknown.as_bytes())
-    {
-        return Err("model.unk_token is not in the vocabulary".into());
-    }
-    Ok(())
-}
-
-fn check_normalization(normalizer: &Value, pre_tokenizer: &Value) -> Result<(), String> {
-    let string_pattern = |value: &Value| -> String {
-        match value
-            .find("pattern")
-            .filter(|p| p.is_object())
-            .and_then(|p| p.find("String"))
-        {
-            Some(Value::String(text)) => text.clone(),
-            _ => "\x01".into(),
-        }
-    };
-    if !normalizer.is_object()
-        || normalizer.member_str("type", "") != "Replace"
-        || string_pattern(normalizer) != " "
-        || normalizer.member_str("content", "").as_bytes() != SPACE_SYMBOL
+    if !meta.has_normalizer
+        || meta.normalizer_type != "Replace"
+        || meta.normalizer_pattern_string != " "
+        || meta.normalizer_content.as_bytes() != SPACE_SYMBOL
     {
         return Err("normalizer must replace ' ' with U+2581".into());
     }
     // With every space replaced, a split on ' ' never fires, so each text
     // segment stays one BPE word.
-    let inverted = pre_tokenizer
-        .find("invert")
-        .is_some_and(|invert| invert.as_bool(false));
-    if !pre_tokenizer.is_object()
-        || pre_tokenizer.member_str("type", "") != "Split"
-        || string_pattern(pre_tokenizer) != " "
-        || pre_tokenizer.member_str("behavior", "") != "MergedWithPrevious"
-        || inverted
+    if !meta.has_pre_tokenizer
+        || meta.pre_tokenizer_type != "Split"
+        || meta.pre_tokenizer_pattern_string != " "
+        || meta.pre_tokenizer_behavior != "MergedWithPrevious"
+        || (meta.has_pre_tokenizer_invert && meta.pre_tokenizer_invert)
     {
         return Err("pre_tokenizer must split on ' ' (MergedWithPrevious)".into());
     }
-    Ok(())
-}
+    if !meta.has_model {
+        return Err("model is missing".into());
+    }
+    if !meta.has_vocab {
+        return Err("model.vocab is missing".into());
+    }
+    if parsed.vocab.is_empty() {
+        return Err("model.vocab is empty".into());
+    }
 
-fn load_merges(merges: &Value, t: &mut Tokenizer) -> Result<(), String> {
-    if !merges.is_array() {
-        return Err(if merges.is_null() {
-            "model.merges is missing".into()
-        } else {
-            "invalid model.merges: expected an array".into()
+    let mut tokens: Vec<Vec<u8>> = Vec::with_capacity(parsed.vocab.len());
+    let mut present: Vec<bool> = Vec::with_capacity(parsed.vocab.len());
+    for entry in &parsed.vocab {
+        let id = entry.id as usize;
+        if id >= tokens.len() {
+            tokens.resize(id + 1, Vec::new());
+            present.resize(tokens.len(), false);
+        }
+        if present[id] {
+            return Err(format!("model.vocab repeats id {id}"));
+        }
+        present[id] = true;
+        tokens[id] = entry.token.as_bytes().to_vec();
+    }
+    if present.contains(&false) {
+        return Err("model.vocab ids are not contiguous".into());
+    }
+
+    let mut t = Tokenizer {
+        vocab_size: 0,
+        ids: FastMap::default(),
+        merges: FastMap::default(),
+        added: Vec::new(),
+        added_first_byte: [false; 256],
+        byte_tokens: [0; 256],
+        max_token_bytes: 0,
+        prefix_ids: Vec::new(),
+        suffix_ids: Vec::new(),
+    };
+    for item in &parsed.added_tokens {
+        for (set, flag) in [
+            (item.single_word, "single_word"),
+            (item.lstrip, "lstrip"),
+            (item.rstrip, "rstrip"),
+            (item.normalized, "normalized"),
+        ] {
+            if set {
+                return Err(format!("added token option '{flag}' is not supported"));
+            }
+        }
+        let content = item.content.as_bytes();
+        let index = item.id as usize;
+        if index >= tokens.len() {
+            tokens.resize(index + 1, Vec::new());
+        }
+        if tokens[index].is_empty() {
+            tokens[index] = content.to_vec();
+        } else if tokens[index] != content {
+            return Err(format!(
+                "added token '{}' conflicts with vocabulary id {}",
+                item.content, item.id
+            ));
+        }
+        t.added.push(AddedToken {
+            content: content.to_vec(),
+            id: item.id,
         });
     }
-    t.merges.reserve(merges.len());
+    // Stable: tokens of equal length keep their file order.
+    t.added.sort_by_key(|token| Reverse(token.content.len()));
+    for token in &t.added {
+        // gufo-tokenizer-json refuses an empty added token.
+        if let Some(&first) = token.content.first() {
+            t.added_first_byte[usize::from(first)] = true;
+        }
+    }
+
+    t.vocab_size = tokens.len();
+    t.ids.reserve(tokens.len());
+    for (id, token) in tokens.into_iter().enumerate() {
+        if token.is_empty() {
+            continue;
+        }
+        t.max_token_bytes = t.max_token_bytes.max(token.len());
+        let text = String::from_utf8_lossy(&token).into_owned();
+        if t.ids.insert(token.into_boxed_slice(), id as u32).is_some() {
+            return Err(format!("duplicate token '{text}' in the vocabulary"));
+        }
+    }
+
+    if meta.model_type != "BPE" {
+        return Err("model.type must be BPE".into());
+    }
+    if meta.has_dropout && !meta.dropout_is_null {
+        return Err("model.dropout is not supported".into());
+    }
+    if !meta.continuing_subword_prefix.is_empty() {
+        return Err("model.continuing_subword_prefix is not supported".into());
+    }
+    if !meta.end_of_word_suffix.is_empty() {
+        return Err("model.end_of_word_suffix is not supported".into());
+    }
+    if meta.has_ignore_merges && meta.ignore_merges {
+        return Err("model.ignore_merges is not supported".into());
+    }
+    if !meta.has_byte_fallback || !meta.byte_fallback {
+        return Err("model.byte_fallback must be true".into());
+    }
+    // Every non-vocabulary byte becomes a <0xXX> token, so the unknown token
+    // is never emitted. Its name must still be valid.
+    if meta.has_unk_token
+        && !meta.unk_token_is_null
+        && !t.ids.contains_key(meta.unk_token.as_bytes())
+    {
+        return Err("model.unk_token is not in the vocabulary".into());
+    }
+
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in 0..256usize {
+        let name = [b'<', b'0', b'x', HEX[byte >> 4], HEX[byte & 0xF], b'>'];
+        t.byte_tokens[byte] = *t
+            .ids
+            .get(&name[..])
+            .ok_or("the vocabulary lacks the <0xXX> byte-fallback tokens")?;
+    }
+
+    if !meta.has_merges {
+        return Err("model.merges is missing".into());
+    }
+    t.merges.reserve(parsed.merges.len());
     let mut joined = Vec::new();
-    for (rank, pair) in merges.items().iter().enumerate() {
-        let (Value::String(left), Value::String(right)) = (
-            pair.items().first().unwrap_or(&NULL),
-            pair.items().get(1).unwrap_or(&NULL),
-        ) else {
-            return Err(format!(
-                "invalid model.merges: entry {rank} is not a pair of strings"
-            ));
-        };
-        if !pair.is_array() || pair.len() != 2 {
+    for (rank, entry) in parsed.merges.iter().enumerate() {
+        if entry.was_string {
             return Err(format!(
                 "invalid model.merges: entry {rank} is not a pair of strings"
             ));
         }
         joined.clear();
-        joined.extend_from_slice(left.as_bytes());
-        joined.extend_from_slice(right.as_bytes());
+        joined.extend_from_slice(entry.left.as_bytes());
+        joined.extend_from_slice(entry.right.as_bytes());
         let (Some(&left), Some(&right), Some(&joined)) = (
-            t.ids.get(left.as_bytes()),
-            t.ids.get(right.as_bytes()),
+            t.ids.get(entry.left.as_bytes()),
+            t.ids.get(entry.right.as_bytes()),
             t.ids.get(&joined[..]),
         ) else {
             return Err(format!(
@@ -636,50 +561,22 @@ fn load_merges(merges: &Value, t: &mut Tokenizer) -> Result<(), String> {
             },
         );
     }
-    Ok(())
-}
 
-fn load_post_processor(processor: &Value, t: &mut Tokenizer) -> Result<(), String> {
-    if processor.is_null() {
-        return Ok(());
-    }
-    let single = processor.find("single").filter(|s| s.is_array());
-    let specials = processor.find("special_tokens").filter(|s| s.is_object());
-    let (Some(single), Some(specials)) = (single, specials) else {
-        return Err("post_processor must be TemplateProcessing".into());
-    };
-    if processor.member_str("type", "") != "TemplateProcessing" {
-        return Err("post_processor must be TemplateProcessing".into());
-    }
-    let mut seen_sequence = false;
-    for item in single.items() {
-        if let Some(sequence) = item.find("Sequence") {
-            if seen_sequence || sequence.member_str("id", "") != "A" {
-                return Err("post_processor single template must hold one sequence A".into());
+    if meta.has_post_processor {
+        if !meta.post_processor_valid {
+            return Err(meta.post_processor_error.clone());
+        }
+        for (ids, target) in [
+            (&parsed.prefix_ids, &mut t.prefix_ids),
+            (&parsed.suffix_ids, &mut t.suffix_ids),
+        ] {
+            for &id in ids {
+                if id as usize >= t.vocab_size {
+                    return Err("post_processor special token id out of range".into());
+                }
+                target.push(id);
             }
-            seen_sequence = true;
-        } else if let Some(special) = item.find("SpecialToken") {
-            let ids = specials
-                .find(&special.member_str("id", ""))
-                .and_then(|entry| entry.find("ids"))
-                .filter(|ids| ids.is_array())
-                .ok_or("post_processor references an unknown special token")?;
-            let target = if seen_sequence {
-                &mut t.suffix_ids
-            } else {
-                &mut t.prefix_ids
-            };
-            for id in ids.items() {
-                let value = read_id(id, t.vocab_size as u64)
-                    .ok_or("post_processor special token id out of range")?;
-                target.push(value);
-            }
-        } else {
-            return Err("unsupported post_processor template item".into());
         }
     }
-    if !seen_sequence {
-        return Err("post_processor single template lacks sequence A".into());
-    }
-    Ok(())
+    Ok(t)
 }

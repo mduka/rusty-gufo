@@ -15,7 +15,7 @@ impl ImageCodec for FakeCodec {
     fn decode(&self, bytes: &[u8]) -> Result<Image> {
         let header = MAGIC.len() + 8;
         if bytes.len() < header || !bytes.starts_with(MAGIC) {
-            return Err(Error::invalid("cannot decode PNG image"));
+            return Err(Error::invalid("invalid PNG image"));
         }
         let word = |offset: usize| {
             let mut b = [0; 4];
@@ -25,7 +25,7 @@ impl ImageCodec for FakeCodec {
         let (width, height) = (word(MAGIC.len()), word(MAGIC.len() + 4));
         let rgba = bytes[header..].to_vec();
         if rgba.len() != width as usize * height as usize * 4 {
-            return Err(Error::invalid("invalid PNG image data"));
+            return Err(Error::invalid("invalid PNG image"));
         }
         Ok(Image {
             width: width as i32,

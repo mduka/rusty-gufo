@@ -1,22 +1,24 @@
 //! The Qwen3-VL tokenizer of `processor/tokenizer.json` (`tokenizer.cpp`):
-//! the vocabulary, merges and added tokens it declares, with the settings
-//! the C++ loader accepts. Text between added tokens is normalised to NFC
-//! and split by the Qwen2 regex before byte-level BPE, which the core
-//! tokenizer's `qwen2` pre-tokenizer reproduces (the C++ code runs the regex
-//! through ICU).
+//! the vocabulary, merges and added tokens it declares, read by
+//! gufo-tokenizer-json as Gufo 0.38.1 reads them, with the settings the C++
+//! loader accepts. Text between added tokens is normalised to NFC and split
+//! by the Qwen2 regex before byte-level BPE, which the core tokenizer's
+//! `qwen2` pre-tokenizer reproduces (the C++ code runs the regex through
+//! ICU).
 
+use std::io::Read;
 use std::path::Path;
 
 use gufo_core::bpe::{BpeTokenizer, PreTokenizer, TokenId};
-use gufo_core::json::Value;
 use gufo_core::text::{Error, Result};
-
-use crate::weights::read_json;
+use gufo_tokenizer_json::ParseError;
 
 /// Vocabulary entries the C++ loader reserves before trimming.
 const VOCABULARY: usize = 151_669;
 /// Token IDs must stay below the text encoder's vocabulary.
-const VOCAB_SIZE: f64 = 151_936.0;
+const VOCAB_SIZE: u32 = 151_936;
+/// `kMaximumTokenizerBytes`.
+const MAX_TOKENIZER_BYTES: u64 = 512 << 20;
 /// The Qwen2 split regex the C++ tokenizer accepts.
 const PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -24,86 +26,86 @@ pub struct Tokenizer {
     bpe: BpeTokenizer,
 }
 
-fn require_false(object: &Value, key: &str) -> Result<()> {
-    match object.find(key) {
-        Some(value) if value.is_bool() && !value.as_bool(true) => Ok(()),
-        _ => Err(Error::runtime(format!(
-            "unsupported tokenizer setting: {key}"
-        ))),
-    }
+/// `ReadTokenizerFile`: the whole file, at most 512 MiB.
+fn read_tokenizer_file(path: &Path) -> Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|_| Error::runtime(format!("cannot open {}", path.display())))?;
+    let size = file
+        .metadata()
+        .map(|m| m.len())
+        .ok()
+        .filter(|&size| size <= MAX_TOKENIZER_BYTES)
+        .ok_or_else(|| Error::runtime(format!("cannot stat {}", path.display())))?;
+    let mut contents = Vec::with_capacity(size as usize);
+    file.by_ref()
+        .take(size)
+        .read_to_end(&mut contents)
+        .ok()
+        .filter(|&read| read as u64 == size)
+        .ok_or_else(|| Error::runtime(format!("cannot read {}", path.display())))?;
+    Ok(contents)
 }
 
-fn token_id(value: Option<&Value>) -> Result<usize> {
-    let number = value.map_or(f64::NAN, |v| v.as_double(f64::NAN));
-    if !value.is_some_and(Value::is_number)
-        || !number.is_finite()
-        || !(0.0..VOCAB_SIZE).contains(&number)
-        || number.fract() != 0.0
-    {
-        return Err(Error::runtime("invalid tokenizer ID"));
+/// `require_false`: the setting must be present and false.
+fn require_false(present: bool, value: bool, key: &str) -> Result<()> {
+    if !present || value {
+        return Err(Error::runtime(format!(
+            "unsupported tokenizer setting: {key}"
+        )));
     }
-    Ok(number as usize)
+    Ok(())
 }
 
 impl Tokenizer {
     /// `Tokenizer::Tokenizer`.
     pub fn load(root: &Path) -> Result<Self> {
-        let config = read_json(&root.join("processor/tokenizer.json"))?;
-        let model = config.find("model");
-        let vocab = model.and_then(|m| m.find("vocab"));
-        let merges = model.and_then(|m| m.find("merges"));
-        let added = config.find("added_tokens");
-        let sequence = config
-            .find("pre_tokenizer")
-            .and_then(|p| p.find("pretokenizers"));
-        let (Some(model), Some(vocab), Some(merges), Some(added), Some(sequence)) =
-            (model, vocab, merges, added, sequence)
-        else {
-            return Err(Error::runtime("invalid Qwen-Image tokenizer"));
-        };
-        if !vocab.is_object()
-            || !merges.is_array()
-            || !added.is_array()
-            || !sequence.is_array()
-            || sequence.len() != 2
+        let contents = read_tokenizer_file(&root.join("processor/tokenizer.json"))?;
+        let parsed = gufo_tokenizer_json::parse(&contents, VOCAB_SIZE).map_err(|error| {
+            let (ParseError::Invalid(message) | ParseError::Internal(message)) = error;
+            Error::runtime(if message.is_empty() {
+                "invalid Qwen-Image tokenizer".to_string()
+            } else {
+                message
+            })
+        })?;
+        let meta = &parsed.meta;
+        if !meta.has_vocab
+            || !meta.has_merges
+            || !meta.has_added_tokens
+            || meta.pre_tokenizer_sub_count != 2
         {
             return Err(Error::runtime("invalid Qwen-Image tokenizer"));
         }
-        let split = &sequence.items()[0];
-        let byte_level = &sequence.items()[1];
-        let regex = split.find("pattern");
-        if split.member_str("type", "") != "Split"
-            || regex.is_none()
-            || byte_level.member_str("type", "") != "ByteLevel"
-        {
+        if meta.split_type != "Split" || meta.byte_level_type != "ByteLevel" {
             return Err(Error::runtime("unsupported Qwen-Image pre-tokenizer"));
         }
-        if model.member_str("type", "") != "BPE"
-            || split.member_str("behavior", "") != "Isolated"
-            || !model.find("dropout").is_some_and(Value::is_null)
-            || !model.member_str("continuing_subword_prefix", "").is_empty()
-            || !model.member_str("end_of_word_suffix", "").is_empty()
+        if meta.model_type != "BPE"
+            || meta.split_behavior != "Isolated"
+            || !meta.has_dropout
+            || !meta.dropout_is_null
+            || !meta.continuing_subword_prefix.is_empty()
+            || !meta.end_of_word_suffix.is_empty()
         {
             return Err(Error::runtime("unsupported Qwen-Image BPE configuration"));
         }
-        require_false(split, "invert")?;
-        require_false(byte_level, "add_prefix_space")?;
-        require_false(byte_level, "use_regex")?;
-        require_false(model, "byte_fallback")?;
-        require_false(model, "ignore_merges")?;
-        let pattern = regex.map(|r| r.member_str("Regex", "")).unwrap_or_default();
-        if pattern.is_empty() {
+        require_false(meta.has_split_invert, meta.split_invert, "invert")?;
+        require_false(
+            meta.has_add_prefix_space,
+            meta.add_prefix_space,
+            "add_prefix_space",
+        )?;
+        require_false(meta.has_use_regex, meta.use_regex, "use_regex")?;
+        require_false(meta.has_byte_fallback, meta.byte_fallback, "byte_fallback")?;
+        require_false(meta.has_ignore_merges, meta.ignore_merges, "ignore_merges")?;
+        if meta.split_regex.is_empty() {
             return Err(Error::runtime("missing tokenizer regex"));
         }
         // The C++ tokenizer compiles whatever regex the file names; the
         // pre-tokenizer here is the Qwen2 one.
-        if pattern != PATTERN {
+        if meta.split_regex != PATTERN {
             return Err(Error::runtime("unsupported Qwen-Image pre-tokenizer"));
         }
-        if config
-            .find("normalizer")
-            .is_none_or(|n| n.member_str("type", "") != "NFC")
-        {
+        if !meta.has_normalizer || meta.normalizer_type != "NFC" {
             return Err(Error::runtime(
                 "unsupported Qwen-Image tokenizer normalizer",
             ));
@@ -122,40 +124,41 @@ impl Tokenizer {
             tokens[id] = word.as_bytes().to_vec();
             Ok(())
         };
-        for (word, id) in vocab.members() {
-            install(token_id(Some(id))?, word)?;
+        for entry in &parsed.vocab {
+            install(entry.id as usize, &entry.token)?;
         }
         let mut specials: Vec<(Vec<u8>, TokenId)> = Vec::new();
-        for entry in added.items() {
-            for key in ["single_word", "lstrip", "rstrip", "normalized"] {
-                require_false(entry, key)?;
-            }
-            let id = token_id(entry.find("id"))?;
-            let word = entry.member_str("content", "");
-            install(id, &word)?;
+        for entry in &parsed.added_tokens {
+            let flags = entry.flags_valid;
+            require_false(
+                entry.has_single_word && flags,
+                entry.single_word,
+                "single_word",
+            )?;
+            require_false(entry.has_lstrip && flags, entry.lstrip, "lstrip")?;
+            require_false(entry.has_rstrip && flags, entry.rstrip, "rstrip")?;
+            require_false(
+                entry.has_normalized && flags,
+                entry.normalized,
+                "normalized",
+            )?;
+            install(entry.id as usize, &entry.content)?;
             // `emplace` into a map in C++: the first entry of a name wins.
-            if !specials.iter().any(|(name, _)| name == word.as_bytes()) {
-                specials.push((word.into_bytes(), id as TokenId));
+            if !specials
+                .iter()
+                .any(|(name, _)| name == entry.content.as_bytes())
+            {
+                specials.push((entry.content.as_bytes().to_vec(), entry.id));
             }
         }
         while tokens.last().is_some_and(Vec::is_empty) {
             tokens.pop();
         }
-        let mut pairs = Vec::with_capacity(merges.len());
-        for merge in merges.items() {
-            if merge.is_string() {
-                pairs.push(merge.str().as_bytes().to_vec());
-            } else if merge.is_array()
-                && merge.len() == 2
-                && merge.items().iter().all(Value::is_string)
-            {
-                pairs.push(
-                    format!("{} {}", merge.items()[0].str(), merge.items()[1].str()).into_bytes(),
-                );
-            } else {
-                return Err(Error::runtime("invalid tokenizer merge"));
-            }
-        }
+        let pairs: Vec<Vec<u8>> = parsed
+            .merges
+            .iter()
+            .map(|merge| format!("{} {}", merge.left, merge.right).into_bytes())
+            .collect();
         let bpe = BpeTokenizer::new(&tokens, &pairs, &specials)
             .map_err(Error::runtime)?
             .with_pre_tokenizer(PreTokenizer::Qwen2);

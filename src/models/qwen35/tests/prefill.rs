@@ -2,9 +2,13 @@
 //! checkpoint: cargo test --profile gpu-test -p gufo-qwen35 --features gpu
 //! --test prefill
 //!
-//! Needs each GGUF of [`MODELS`] at its pinned revision in the Hugging Face
+//! Needs each checkpoint's GGUF at its pinned revision in the Hugging Face
 //! cache (the Qwen3.8 27B UD-Q4_K_XL also from `GUFO_QWEN27B_MODEL`) and
-//! fails without it. The fixtures come from `tests/reference/cpp_decode_dump.cpp
+//! fails without it. The Qwen3.5 2B, 4B and 9B are ignored: the 0.8B (8/2
+//! heads, tied LM head, Q8_0, BF16 and IQ4_XS) and the 27B (24/4 heads, the
+//! K-quants) cover their formats, and `gufo-qwen-kernels`' attention test
+//! checks the 16/4 heads' kernel against FP64; `-- --ignored` runs them, with
+//! the 16/4 heads end to end. The fixtures come from `tests/reference/cpp_decode_dump.cpp
 //! prefill|generate` (`tests/reference/record_prefill.py` writes one) on
 //! synthetic chat prompts of 19 to 5089 tokens: the Q8_1
 //! WMMA prefill (FP16 from 1024 rows on the 27B), two chunks (4096 + 993
@@ -246,10 +250,11 @@ fn prefill_and_generation_match(checkpoint: &Checkpoint) {
 }
 
 macro_rules! checkpoints {
-    ($($test:ident: $fixture:literal, $repository:literal, $revision:literal, $file:literal,
-       $agreement:ident;)*) => {
+    ($($(#[$attribute:meta])* $test:ident: $fixture:literal, $repository:literal,
+       $revision:literal, $file:literal, $agreement:ident;)*) => {
         $(
             #[test]
+            $(#[$attribute])*
             fn $test() {
                 prefill_and_generation_match(&Checkpoint {
                     fixture: include_str!(concat!("fixtures/", $fixture)),
@@ -277,10 +282,13 @@ checkpoints! {
         "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0", "Qwen3.5-0.8B-BF16.gguf", Tokens;
     qwen35_0_8b_iq4_xs: "qwen3.5-0.8b-iq4_xs-prefill.json", "unsloth/Qwen3.5-0.8B-GGUF",
         "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0", "Qwen3.5-0.8B-IQ4_XS.gguf", Tokens;
+    #[ignore = "optional Qwen3.5 checkpoint, run with --ignored"]
     qwen35_2b_q4_k_m: "qwen3.5-2b-q4_k_m-prefill.json", "unsloth/Qwen3.5-2B-GGUF",
         "f6d5376be1edb4d416d56da11e5397a961aca8ae", "Qwen3.5-2B-Q4_K_M.gguf", Tokens;
+    #[ignore = "optional Qwen3.5 checkpoint, run with --ignored"]
     qwen35_4b_q4_k_m: "qwen3.5-4b-q4_k_m-prefill.json", "unsloth/Qwen3.5-4B-GGUF",
         "e87f176479d0855a907a41277aca2f8ee7a09523", "Qwen3.5-4B-Q4_K_M.gguf", Tokens;
+    #[ignore = "optional Qwen3.5 checkpoint, run with --ignored"]
     qwen35_9b_q4_k_m: "qwen3.5-9b-q4_k_m-prefill.json", "unsloth/Qwen3.5-9B-GGUF",
         "3885219b6810b007914f3a7950a8d1b469d598a5", "Qwen3.5-9B-Q4_K_M.gguf", Tokens;
 }

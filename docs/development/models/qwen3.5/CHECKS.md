@@ -54,7 +54,11 @@ over the Qwen3.5 cases.
 | Qwen3.5 9B Q4_K_M | `unsloth/Qwen3.5-9B-GGUF` `3885219b6810b007914f3a7950a8d1b469d598a5` |
 
 The test reads each file from the Hugging Face cache at that revision and
-fails without it.
+fails without it. The gate runs the 0.8B files; the 2B, 4B and 9B tests are
+ignored and run with `-- --ignored`. The 0.8B carries the 8/2 heads, a tied
+LM head, Q8_0, BF16 and an IQ format, the 27B the K-quants, and the kernel
+test above checks the 16/4 heads' attention against FP64; the 4B and 9B add
+the 16/4 heads end to end.
 
 Past 16,128 positions Gufo's C++ build gives no output. `tests/recall.rs`
 puts a fact at the start of a chat prompt of about 23,000 tokens (five prefill
@@ -62,5 +66,5 @@ chunks) on the 4B Q4_K_M and asks for it at the end; the greedy answer must
 name it:
 
 ```sh
-cargo test --profile gpu-test -p gufo-qwen35 --features gpu --test recall
+cargo test --profile gpu-test -p gufo-qwen35 --features gpu --test recall -- --ignored
 ```

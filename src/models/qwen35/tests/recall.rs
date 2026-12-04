@@ -7,7 +7,8 @@
 //! attention (WMMA for the 16/4 heads, five prompt chunks of up to 4096 rows)
 //! still attends across the whole context. Needs
 //! `unsloth/Qwen3.5-4B-GGUF` `Qwen3.5-4B-Q4_K_M.gguf` at its pinned revision
-//! in the Hugging Face cache and fails without it.
+//! in the Hugging Face cache and fails without it; ignored with the optional
+//! Qwen3.5 checkpoints of `tests/prefill.rs`, `-- --ignored` runs it.
 
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
@@ -61,6 +62,7 @@ fn filler(sentences: usize) -> String {
 }
 
 #[test]
+#[ignore = "optional Qwen3.5 checkpoint, run with --ignored"]
 fn a_fact_at_the_start_of_23k_tokens_is_recalled() {
     let path = model();
     let file = gufo_hip::MappedFile::open(&path).unwrap();

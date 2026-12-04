@@ -1,11 +1,12 @@
 //! Safetensors shards: an 8-byte little-endian header length, a JSON header
-//! naming every tensor's dtype, shape and byte range, then the payload.
+//! naming every tensor's dtype, shape and byte range, then the payload. The
+//! header goes through gufo-safetensors, as Gufo 0.38.1's loader reads it: a
+//! file that breaks the format or Gufo's limits is refused as a whole.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use gufo_core::json::{self, Value};
 use gufo_hip::MappedFile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,14 +20,16 @@ pub enum DType {
 }
 
 impl DType {
-    fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "F32" => Self::F32,
-            "BF16" => Self::Bf16,
-            "F16" => Self::F16,
-            "I64" => Self::I64,
-            "I32" => Self::I32,
-            "U8" => Self::U8,
+    /// `ParseDType`: the types this model reads.
+    fn from_safetensors(dtype: gufo_safetensors::Dtype) -> Option<Self> {
+        use gufo_safetensors::Dtype;
+        Some(match dtype {
+            Dtype::F32 => Self::F32,
+            Dtype::BF16 => Self::Bf16,
+            Dtype::F16 => Self::F16,
+            Dtype::I64 => Self::I64,
+            Dtype::I32 => Self::I32,
+            Dtype::U8 => Self::U8,
             _ => return None,
         })
     }
@@ -57,60 +60,28 @@ impl TensorInfo {
     }
 }
 
-/// Parses a shard header. Entries with an unknown dtype or an inconsistent
-/// size are skipped, as the C++ loader does; a malformed header or a byte
-/// range outside the file is an error.
+/// The tensors of a shard (`LoadSafetensors`). Types this model has no use
+/// for are skipped, as are tensors without elements; a header that
+/// gufo-safetensors refuses is an error with its message.
 pub fn parse_header(bytes: &[u8], file: usize) -> Result<Vec<(String, TensorInfo)>, String> {
-    let length = bytes
-        .get(..8)
-        .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-        .ok_or("safetensors file is shorter than its header length")?;
-    let payload = usize::try_from(length)
-        .ok()
-        .and_then(|l| l.checked_add(8))
-        .filter(|&end| length > 0 && end <= bytes.len())
-        .ok_or("safetensors header length is invalid")?;
-    let header = json::parse(&bytes[8..payload])
-        .map_err(|e| format!("safetensors header is not JSON: {e}"))?;
-    if !header.is_object() {
-        return Err("safetensors header is not an object".into());
-    }
-    let available = bytes.len() - payload;
-    let mut tensors = Vec::with_capacity(header.len());
-    for (name, spec) in header.members() {
-        if name == "__metadata__" || !spec.is_object() {
-            continue;
-        }
-        let Some(dtype) = DType::parse(&spec.member_str("dtype", "")) else {
+    let (header, payload) = gufo_safetensors::parse_file(bytes).map_err(|e| e.message)?;
+    let mut tensors = Vec::new();
+    for (name, entry) in header.tensors() {
+        let Some(dtype) = DType::from_safetensors(entry.dtype) else {
             continue;
         };
-        // A dimension or offset that is no index reads as 0 (`as_size`), as
-        // in C++.
-        let shape: Vec<u64> = spec
-            .find("shape")
-            .map_or(&[][..], Value::items)
-            .iter()
-            .map(|dimension| dimension.as_size(0) as u64)
-            .collect();
-        let [begin, end] = spec.find("data_offsets").map_or(&[][..], Value::items) else {
-            continue;
-        };
-        let (begin, end) = (begin.as_size(0), end.as_size(0));
-        let elements = shape
-            .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?));
-        let expected = elements.and_then(|e| e.checked_mul(dtype.size()));
-        if begin >= end || end > available || expected != Some(end - begin) {
+        if entry.begin == entry.end {
             continue;
         }
+        // gufo-safetensors checked that the range lies in the file.
         tensors.push((
-            name.clone(),
+            name.to_string(),
             TensorInfo {
                 dtype,
-                shape,
+                shape: entry.shape().to_vec(),
                 file,
-                offset: payload + begin,
-                bytes: end - begin,
+                offset: (payload + entry.begin) as usize,
+                bytes: (entry.end - entry.begin) as usize,
             },
         ));
     }
@@ -129,16 +100,26 @@ impl Checkpoint {
         let mut tensors = HashMap::new();
         for (index, shard) in shards.iter().enumerate() {
             let path = model_dir.join(shard);
+            // "qwen3_asr: cannot load <path>", then the reason when there
+            // is one, as the C++ loader reports a shard.
+            let failed = |reason: Option<String>| {
+                let mut error = format!("qwen3_asr: cannot load {}", path.display());
+                if let Some(reason) = reason {
+                    error.push_str(": ");
+                    error.push_str(&reason);
+                }
+                error
+            };
             let file = MappedFile::open(&path)
-                .map_err(|e| format!("cannot map {}: {e}", path.display()))?;
-            let entries = parse_header(file.bytes(), index)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+                .map_err(|e| failed(Some(format!("cannot open {}: {e}", path.display()))))?;
+            let entries = parse_header(file.bytes(), index).map_err(|e| failed(Some(e)))?;
+            // A shard that adds no tensor, or repeats one, fails the load.
             if entries.is_empty() {
-                return Err(format!("{} holds no tensors", path.display()));
+                return Err(failed(None));
             }
             for (name, info) in entries {
-                if tensors.insert(name.clone(), info).is_some() {
-                    return Err(format!("tensor {name} appears twice"));
+                if tensors.insert(name, info).is_some() {
+                    return Err(failed(None));
                 }
             }
             files.push(file);
@@ -216,15 +197,24 @@ mod tests {
     }
 
     #[test]
-    fn inconsistent_entries_are_skipped_and_broken_headers_rejected() {
-        let header = r#"{"size":{"dtype":"BF16","shape":[4],"data_offsets":[0,6]},
-            "type":{"dtype":"F8_E4M3","shape":[4],"data_offsets":[0,4]},
-            "outside":{"dtype":"U8","shape":[64],"data_offsets":[0,64]},
-            "ok":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}"#;
-        let tensors = parse_header(&shard(header, 8), 0).unwrap();
+    fn unused_types_and_empty_tensors_are_skipped_and_broken_files_refused() {
+        let header = r#"{"type":{"dtype":"F8_E4M3","shape":[4],"data_offsets":[0,4]},
+            "empty":{"dtype":"BF16","shape":[0,3],"data_offsets":[4,4]},
+            "ok":{"dtype":"U8","shape":[8],"data_offsets":[4,12]}}"#;
+        let tensors = parse_header(&shard(header, 12), 0).unwrap();
         assert_eq!(tensors.len(), 1);
         assert_eq!(tensors[0].0, "ok");
-        assert!(parse_header(&[1, 0], 0).is_err());
+        let size = r#"{"size":{"dtype":"BF16","shape":[4],"data_offsets":[0,6]}}"#;
+        let error = parse_header(&shard(size, 6), 0).unwrap_err();
+        assert!(
+            error.starts_with("invalid safetensors header: size: "),
+            "{error}"
+        );
+        assert!(
+            parse_header(&[1, 0], 0)
+                .unwrap_err()
+                .starts_with("invalid safetensors file: ")
+        );
         assert!(parse_header(&shard("{", 0), 0).is_err());
         let mut long = shard("{}", 0);
         long[0] = 200;

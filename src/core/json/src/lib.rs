@@ -1,7 +1,9 @@
-//! JSON text to events in document order, as `gufo::json::parse` reads it:
-//! Gufo 0.36.0's `src/core/json`, whose `parse.rs` is taken verbatim (but
-//! for its allocation-failure test, which needs an unsafe global
-//! allocator), without its C ABI. RFC 8259 with strict UTF-8, paired
+//! JSON text to events in document order, as `gufo::json::parse` reads it,
+//! a value tree built from them and a writer that spells values as C++
+//! `json::Value::dump` does: Gufo 0.38.1's `src/core/json`, whose `parse.rs`
+//! (but for its allocation-failure test, which needs an unsafe global
+//! allocator), `value.rs` and `write.rs` are taken verbatim, without its C
+//! ABI (`write_abi.rs` and the event interface). RFC 8259 with strict UTF-8, paired
 //! surrogate escapes, unique object keys, at most [`MAX_DEPTH`] nested
 //! arrays and objects, and finite numbers in the range of a double;
 //! rejections carry the C++ parser's reasons.
@@ -13,8 +15,12 @@
 #![forbid(unsafe_code)]
 
 mod parse;
+mod value;
+mod write;
 
 pub use parse::{Event, Failure, MAX_DEPTH, Sink, Stopped, parse};
+pub use value::{Limits, Number, Object, Value, ValueError, parse_value};
+pub use write::{Numbers, Spacing, Style, dump, tojson, write};
 
 #[cfg(test)]
 mod tests {

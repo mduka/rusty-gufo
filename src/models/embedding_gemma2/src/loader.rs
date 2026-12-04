@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use gufo_core::json;
 use gufo_hip::MappedFile;
 
 use crate::config::{ModelConfig, TextConfig};
@@ -24,11 +23,12 @@ pub enum DType {
 }
 
 impl DType {
-    fn parse(name: &str) -> Self {
-        match name {
-            "F32" => Self::F32,
-            "BF16" => Self::Bf16,
-            "F16" => Self::F16,
+    /// `ParseDType`.
+    fn from_safetensors(dtype: gufo_safetensors::Dtype) -> Self {
+        match dtype {
+            gufo_safetensors::Dtype::F32 => Self::F32,
+            gufo_safetensors::Dtype::BF16 => Self::Bf16,
+            gufo_safetensors::Dtype::F16 => Self::F16,
             _ => Self::Unknown,
         }
     }
@@ -112,79 +112,42 @@ pub struct Towers {
 }
 
 /// Indexes the requested backbones of one safetensors file. Unused towers
-/// are skipped without validation.
+/// are skipped, though gufo-safetensors checks every entry, as Gufo 0.38.1's
+/// loader reads the file.
 fn load_safetensors(path: &Path, towers: Towers) -> Result<TensorStore, String> {
-    let cannot_map = || format!("cannot map {}", path.display());
-    let file = MappedFile::open(path).map_err(|_| cannot_map())?;
-    let bytes = file.bytes();
-    if bytes.len() < 8 {
-        return Err(cannot_map());
-    }
-    let mut length = [0u8; 8];
-    length.copy_from_slice(&bytes[..8]);
-    let header_size = u64::from_le_bytes(length);
-    let invalid = || format!("invalid safetensors header in {}", path.display());
-    if header_size == 0 || header_size > bytes.len() as u64 - 8 {
-        return Err(invalid());
-    }
-    let payload_offset = 8 + header_size as usize;
-    let header = json::parse(&bytes[8..payload_offset])
-        .map_err(|_| format!("unparsable safetensors header in {}", path.display()))?;
-    if !header.is_object() {
-        return Err(invalid());
-    }
-    let available = (bytes.len() - payload_offset) as u64;
+    let file = MappedFile::open(path).map_err(|_| format!("cannot map {}", path.display()))?;
+    let (header, payload_offset) = gufo_safetensors::parse_file(file.bytes())
+        .map_err(|e| format!("{}: {}", path.display(), e.message))?;
     let mut tensors = HashMap::new();
-    for (name, specification) in header.members() {
+    for (name, entry) in header.tensors() {
         let included = name.starts_with(TEXT_TENSOR_PREFIX)
             || (towers.vision
                 && (name.starts_with("vision_tower.") || name.starts_with("embed_vision.")))
             || (towers.audio
                 && (name.starts_with("audio_tower.") || name.starts_with("embed_audio.")));
-        if name == "__metadata__" || !included {
+        if !included {
             continue;
         }
-        if !specification.is_object() {
-            return Err(format!("invalid tensor entry {name}"));
+        let dtype = DType::from_safetensors(entry.dtype);
+        if dtype == DType::Unknown {
+            return Err(format!("{}: {name}: unsupported dtype", path.display()));
         }
-        let mut tensor = Tensor {
-            name: name.clone(),
-            dtype: DType::parse(&specification.member_str("dtype", "")),
-            shape: Vec::new(),
-            offset: 0,
-            byte_count: 0,
+        if entry.begin == entry.end {
+            return Err(format!(
+                "{}: {name}: tensor has no elements",
+                path.display()
+            ));
+        }
+        // gufo-safetensors checked that the range lies in the file.
+        let tensor = Tensor {
+            name: name.to_string(),
+            dtype,
+            shape: entry.shape().to_vec(),
+            offset: (payload_offset + entry.begin) as usize,
+            byte_count: (entry.end - entry.begin) as usize,
         };
-        if let Some(shape) = specification.find("shape").filter(|s| s.is_array()) {
-            tensor.shape = shape
-                .items()
-                .iter()
-                .map(|dimension| dimension.as_size(0) as u64)
-                .collect();
-        }
-        let offsets = specification
-            .find("data_offsets")
-            .filter(|o| o.is_array() && o.len() == 2)
-            .ok_or_else(|| format!("missing data_offsets for {name}"))?;
-        let begin = offsets.items()[0].as_size(0) as u64;
-        let end = offsets.items()[1].as_size(0) as u64;
-        let element_size = tensor.dtype.size() as u64;
-        if element_size == 0 {
-            return Err(format!("unsupported dtype for {name}"));
-        }
-        let elements = tensor.num_elements().map(|e| e as u64);
-        let consistent = elements.is_some_and(|elements| {
-            begin < end
-                && end <= available
-                && elements <= u64::MAX / element_size
-                && end - begin == elements * element_size
-        });
-        if !consistent {
-            return Err(format!("inconsistent tensor extent for {name}"));
-        }
-        tensor.offset = payload_offset + begin as usize;
-        tensor.byte_count = (end - begin) as usize;
-        if tensors.insert(name.clone(), tensor).is_some() {
-            return Err(format!("duplicate tensor {name}"));
+        if tensors.insert(name.to_string(), tensor).is_some() {
+            return Err(format!("{}: {name}: duplicate tensor", path.display()));
         }
     }
     Ok(TensorStore { file, tensors })

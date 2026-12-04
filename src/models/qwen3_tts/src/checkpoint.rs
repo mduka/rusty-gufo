@@ -1,13 +1,14 @@
 //! The checkpoint directory (`loader.cpp`, `tensor.cpp`): `config.json`,
 //! `model.safetensors` and `speech_tokenizer/model.safetensors`, mapped
-//! read-only. Tensors the C++ loader would skip (unknown type, empty or
-//! inconsistent extent) are skipped alike.
+//! read-only. Their headers go through gufo-safetensors, as Gufo 0.38.1's
+//! loader reads them: a file that breaks the format or Gufo's limits is
+//! refused as a whole; tensors of types this model has no use for and
+//! tensors without elements are skipped.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use gufo_core::json;
 use gufo_hip::MappedFile;
 
 use crate::config::ModelConfig;
@@ -24,14 +25,16 @@ pub enum DType {
 }
 
 impl DType {
-    fn parse(name: &str) -> Self {
-        match name {
-            "F32" | "f32" => Self::F32,
-            "BF16" | "bf16" => Self::Bf16,
-            "F16" | "f16" => Self::F16,
-            "I64" | "i64" => Self::I64,
-            "I32" | "i32" => Self::I32,
-            "U8" | "u8" => Self::U8,
+    /// `DTypeFromSafetensors`.
+    fn from_safetensors(dtype: gufo_safetensors::Dtype) -> Self {
+        use gufo_safetensors::Dtype;
+        match dtype {
+            Dtype::F32 => Self::F32,
+            Dtype::BF16 => Self::Bf16,
+            Dtype::F16 => Self::F16,
+            Dtype::I64 => Self::I64,
+            Dtype::I32 => Self::I32,
+            Dtype::U8 => Self::U8,
             _ => Self::Unknown,
         }
     }
@@ -121,92 +124,58 @@ impl Checkpoint {
             tensors: Vec::new(),
             by_name: HashMap::new(),
         };
-        let main = model_dir.join("model.safetensors");
-        if !checkpoint.add_file(&main) {
-            return Err(format!("qwen3_tts: cannot load {}", main.display()));
-        }
-        let speech = model_dir.join("speech_tokenizer").join("model.safetensors");
-        if !checkpoint.add_file(&speech) {
-            return Err(format!("qwen3_tts: cannot load {}", speech.display()));
+        for path in [
+            model_dir.join("model.safetensors"),
+            model_dir.join("speech_tokenizer").join("model.safetensors"),
+        ] {
+            checkpoint.add_file(&path).map_err(|reason| {
+                let mut error = format!("qwen3_tts: cannot load {}", path.display());
+                if !reason.is_empty() {
+                    error.push_str(": ");
+                    error.push_str(&reason);
+                }
+                error
+            })?;
         }
         Ok(checkpoint)
     }
 
-    /// `LoadSafetensorsFile`: false when the file is unreadable or holds no
-    /// usable tensor.
-    fn add_file(&mut self, path: &Path) -> bool {
-        let Ok(file) = MappedFile::open(path) else {
-            return false;
-        };
-        let bytes = file.bytes();
-        if bytes.len() < 8 {
-            return false;
-        }
-        let header_bytes = u64::from_le_bytes(bytes[..8].try_into().unwrap_or_default());
-        if header_bytes == 0 || header_bytes > (bytes.len() - 8) as u64 {
-            return false;
-        }
-        let header_end = 8 + header_bytes as usize;
-        let Ok(text) = std::str::from_utf8(&bytes[8..header_end]) else {
-            return false;
-        };
-        let Ok(header) = json::parse_str(text) else {
-            return false;
-        };
-        if !header.is_object() {
-            return false;
-        }
-        let payload_offset = header_end;
+    /// `LoadSafetensorsFile`: the reason when the file cannot be opened or
+    /// its header is refused, empty when it holds no usable tensor.
+    fn add_file(&mut self, path: &Path) -> Result<(), String> {
+        let file =
+            MappedFile::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let (header, payload_offset) =
+            gufo_safetensors::parse_file(file.bytes()).map_err(|e| e.message)?;
+        let payload_offset = payload_offset as usize;
         let index = self.files.len();
         let before = self.tensors.len();
-        for (name, value) in header.members() {
-            if name == "__metadata__" || !value.is_object() {
+        for (name, entry) in header.tensors() {
+            let dtype = DType::from_safetensors(entry.dtype);
+            if dtype.size() == 0 || entry.begin == entry.end {
                 continue;
             }
-            let dtype = DType::parse(&value.member_str("dtype", ""));
-            let shape: Vec<u64> = value
-                .find("shape")
-                .filter(|shape| shape.is_array())
-                .map(|shape| shape.items().iter().map(|d| d.as_size(0) as u64).collect())
-                .unwrap_or_default();
-            let Some(offsets) = value.find("data_offsets") else {
-                continue;
-            };
-            if !offsets.is_array() || offsets.len() != 2 {
-                continue;
-            }
-            let begin = offsets.items()[0].as_size(0);
-            let end = offsets.items()[1].as_size(0);
-            let Some(count) = elements(&shape) else {
-                continue;
-            };
-            let element_bytes = dtype.size();
-            if element_bytes == 0 || begin >= end || end > bytes.len() - payload_offset {
-                continue;
-            }
-            if count.checked_mul(element_bytes) != Some(end - begin) {
-                continue;
-            }
+            // gufo-safetensors checked that the range lies in the file.
             self.by_name
-                .entry(name.clone())
+                .entry(name.to_string())
                 .or_insert(self.tensors.len());
             self.tensors.push(Tensor {
-                name: name.clone(),
+                name: name.to_string(),
                 dtype,
-                shape,
+                shape: entry.shape().to_vec(),
                 file: index,
-                offset: payload_offset + begin,
-                bytes: end - begin,
+                offset: payload_offset + entry.begin as usize,
+                bytes: (entry.end - entry.begin) as usize,
             });
         }
         if self.tensors.len() == before {
-            return false;
+            return Err(String::new());
         }
         self.files.push(MappedSafetensors {
             file,
             payload_offset,
         });
-        true
+        Ok(())
     }
 
     /// `TensorStore::Find`: the first tensor of that name.

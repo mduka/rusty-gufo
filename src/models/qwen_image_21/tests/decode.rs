@@ -1,8 +1,10 @@
-//! PNG decoding against the C++ `DecodeImage` (libpng's simplified API) on a
-//! corpus of colour types, bit depths, transparency, gamma and sBIT chunks
-//! and damaged files, generated here byte for byte. The fixture
-//! `png-decode.json` holds the C++ result of each file: the RGBA SHA-256 and
-//! size, or the error message.
+//! PNG decoding against the C++ `DecodeImage` on a corpus of colour types,
+//! bit depths, transparency, gamma and sBIT chunks and damaged files,
+//! generated here byte for byte. The fixture `png-decode.json` holds the C++
+//! result of each file: the RGBA SHA-256 and size, or the error message, from
+//! Gufo v0.38.1, whose RGBA decoder (gufo-png's `rgba.rs`) gives libpng's
+//! simplified-API pixels: every RGBA hash of the libpng-based v0.36.0 holds,
+//! and only the three error messages changed.
 //!
 //! Recording: `write_png_corpus` (ignored) writes the files to
 //! `QWEN_IMAGE_PNG_CORPUS`, `tests/reference/cpp_reference decode OUT FILES...`

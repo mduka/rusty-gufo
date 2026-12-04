@@ -399,74 +399,38 @@ impl Weights {
         Ok(weights)
     }
 
-    /// `Weights::Load`: one shard, whose tensors must tile its payload.
+    /// `Weights::Load`: one shard, whose header gufo-safetensors checks as
+    /// Gufo 0.38.1 reads it (its tensors tile the payload).
     fn add_file(&mut self, path: &Path, prefix: &str) -> Result<()> {
-        let size = std::fs::File::open(path)
-            .and_then(|file| file.metadata())
-            .map_err(|_| Error::runtime(format!("cannot open {}", path.display())))?
-            .len();
-        if size < 8 {
-            return Err(Error::runtime(format!(
-                "invalid safetensors file {}",
-                path.display()
-            )));
-        }
         let file = MappedFile::open(path)
-            .map_err(|_| Error::runtime(format!("cannot map {}", path.display())))?;
-        let size = file.len();
-        let data = file.bytes();
-        let header_size = u64::from_le_bytes(data[..8].try_into().unwrap_or_default());
-        if header_size == 0 || header_size > 32 << 20 || header_size > (size - 8) as u64 {
-            return Err(Error::runtime("invalid safetensors header"));
-        }
-        let header_end = 8 + header_size as usize;
-        let header = json::parse(&data[8..header_end])?;
-        if !header.is_object() {
-            return Err(Error::runtime("invalid safetensors header"));
-        }
-        let payload_size = size - header_end;
+            .map_err(|e| Error::runtime(format!("cannot open {}: {e}", path.display())))?;
+        let (header, payload_offset) = gufo_safetensors::parse_file(file.bytes())
+            .map_err(|e| Error::runtime(format!("{}: {}", path.display(), e.message)))?;
+        let payload_offset = payload_offset as usize;
         let index = self.files.len();
-        let mut ranges = Vec::new();
-        for (name, entry) in header.members() {
-            if name == "__metadata__" {
-                continue;
-            }
-            let dtype = entry.member_str("dtype", "");
-            if dtype != "BF16" && dtype != "F32" {
+        for (name, entry) in header.tensors() {
+            if !matches!(
+                entry.dtype,
+                gufo_safetensors::Dtype::BF16 | gufo_safetensors::Dtype::F32
+            ) {
                 return Err(Error::runtime(format!(
-                    "unsupported Qwen-Image weight dtype {dtype}"
+                    "unsupported Qwen-Image weight dtype {}",
+                    entry.dtype.name()
                 )));
             }
-            let shape = entry.find("shape");
-            let offsets = entry.find("data_offsets");
-            let (Some(shape), Some(offsets)) = (shape, offsets) else {
-                return Err(Error::runtime(format!("invalid tensor layout {name}")));
-            };
-            if !shape.is_array() || shape.len() > 5 || !offsets.is_array() || offsets.len() != 2 {
-                return Err(Error::runtime(format!("invalid tensor layout {name}")));
+            if entry.begin == entry.end {
+                return Err(Error::runtime(format!(
+                    "{}: {name}: tensor has no elements",
+                    path.display()
+                )));
             }
-            let bf16 = dtype == "BF16";
-            let mut bytes = if bf16 { 2usize } else { 4 };
-            let mut dims = Vec::with_capacity(shape.len());
-            for dim in shape.items() {
-                let value = integer(dim)?;
-                if value == 0 || value > i32::MAX as usize || bytes > payload_size / value {
-                    return Err(Error::runtime(format!("invalid tensor shape {name}")));
-                }
-                dims.push(value);
-                bytes *= value;
-            }
-            let begin = integer(&offsets.items()[0])?;
-            let end = integer(&offsets.items()[1])?;
-            if begin > end || end > payload_size || end - begin != bytes {
-                return Err(Error::runtime(format!("invalid tensor extent {name}")));
-            }
-            ranges.push((begin, end));
+            // gufo-safetensors bounds each dimension by the int range and
+            // checked that the range lies in the file.
             let weight = Weight {
-                shape: dims,
+                shape: entry.shape().iter().map(|&dim| dim as usize).collect(),
                 file: index,
-                range: header_end + begin..header_end + end,
-                bf16,
+                range: payload_offset + entry.begin as usize..payload_offset + entry.end as usize,
+                bf16: entry.dtype == gufo_safetensors::Dtype::BF16,
             };
             if self
                 .weights
@@ -475,17 +439,6 @@ impl Weights {
             {
                 return Err(Error::runtime(format!("duplicate tensor {name}")));
             }
-        }
-        ranges.sort_unstable();
-        let mut cursor = 0;
-        for (begin, end) in ranges {
-            if begin != cursor {
-                return Err(Error::runtime("noncontiguous safetensors payload"));
-            }
-            cursor = end;
-        }
-        if cursor != payload_size {
-            return Err(Error::runtime("unexpected safetensors data"));
         }
         self.files.push(file);
         Ok(())

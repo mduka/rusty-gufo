@@ -15,8 +15,11 @@ members = [
   "src/core/jpeg_decode",
   "src/core/json",
   "src/core/json_schema",
-  "src/core/png_decode",
+  "src/core/png",
   "src/core/resample",
+  "src/core/safetensors",
+  "src/core/sha1",
+  "src/core/tokenizer_json",
   "src/core/wav_decode",
   "src/core/websocket",
   "src/eval",
@@ -77,14 +80,23 @@ gufo-audio-decode = { path = "src/core/audio_decode" }
 gufo-resample = { path = "src/core/resample" }
 # Gufo 0.34.0's strict WAV reader, verbatim, behind gufo-audio-decode.
 gufo-wav-decode = { path = "src/core/wav_decode" }
-# Gufo 0.35.0's base64 codec, verbatim: audio, image and embedding payloads
+# Gufo 0.38.1's base64 codec, verbatim: audio, image and embedding payloads
 # and the WebSocket handshake.
 gufo-base64 = { path = "src/core/base64" }
 # Gufo 0.35.0's request heads, query parameters and header tokens, verbatim.
 gufo-http = { path = "src/core/http" }
-# Gufo 0.35.0's PNG decoder, verbatim: chat and image-edit inputs.
-gufo-png-decode = { path = "src/core/png_decode" }
-# Gufo 0.35.0's WebSocket frame reader, verbatim.
+# Gufo 0.38.1's PNG codec, verbatim: chat and image-edit inputs, generated
+# images.
+gufo-png = { path = "src/core/png" }
+# Gufo 0.38.1's safetensors header reader, verbatim: the checkpoints of
+# Qwen3-ASR, Qwen3-TTS, EmbeddingGemma 2, Qwen-Image and its LoRA adapters.
+gufo-safetensors = { path = "src/core/safetensors" }
+# Gufo 0.38.1's SHA-1: the WebSocket accept key and Git blob IDs.
+gufo-sha1 = { path = "src/core/sha1" }
+# Gufo 0.38.1's tokenizer.json reader, verbatim: EmbeddingGemma 2 and
+# Qwen-Image tokenizers.
+gufo-tokenizer-json = { path = "src/core/tokenizer_json" }
+# Gufo 0.38.1's WebSocket frame reader and accept key, verbatim.
 gufo-websocket = { path = "src/core/websocket" }
 # Gufo 0.36.0's disk manifest codec and CRC-64 of the component cache.
 gufo-cache-manifest = { path = "src/core/cache_manifest" }
@@ -93,7 +105,8 @@ gufo-gguf = { path = "src/core/gguf" }
 # Gufo 0.36.0's JPEG decoder and EXIF orientation, verbatim: chat and
 # image-edit inputs.
 gufo-jpeg-decode = { path = "src/core/jpeg_decode" }
-# Gufo 0.36.0's JSON parser, verbatim: requests, tool calls and model files.
+# Gufo 0.38.1's JSON parser, value tree and writer, verbatim: requests, tool
+# calls and model files.
 gufo-json = { path = "src/core/json" }
 # Gufo 0.36.0's JSON Schema compiler (patterns, string keywords and formats,
 # the number lexeme), verbatim: constrained decoding.
@@ -122,7 +135,7 @@ libc = "0.2"
 # Substring search for the tokenizer's added tokens (`std::string_view::find`
 # in C++); already in the build through serde_json.
 memchr = "2.8.3"
-# PNG decoding of chat images (gufo-png-decode, as Gufo 0.35.0). Pinned as
+# The PNG codec of gufo-png (as Gufo 0.38.1). Pinned as
 # upstream pins it: its palette guard is written against png 0.18.1.
 png = "=0.18.1"
 # Safe POSIX calls: effective UID, file modes, MSG_PEEK, uname, page size.
@@ -135,8 +148,6 @@ safe_arch = "1.2"
 httparse = "=1.10.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# SHA-1 of the WebSocket handshake (OpenSSL in C++).
-sha1_smol = "1"
 # SHA-256 of generated token IDs in `gufo bench -v` (OpenSSL in C++).
 sha2 = "0.10"
 # SIGINT/SIGTERM for the server's graceful shutdown, without unsafe code.

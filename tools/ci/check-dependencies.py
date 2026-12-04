@@ -29,7 +29,7 @@ REQUIRED_SHIPPED_COMPONENTS = {
     "ureq / rustls / ring",
     "png / zune-jpeg / image-webp",
     "unicode-normalization / unicode-properties",
-    "sha2 / sha1_smol",
+    "sha2",
     "symphonia (Rust crates)",
     "Other Rust crates",
     "DS4",
@@ -47,7 +47,6 @@ REQUIRED_LOCKED_CRATES = (
     "unicode-normalization",
     "unicode-properties",
     "sha2",
-    "sha1_smol",
     "symphonia",
 )
 

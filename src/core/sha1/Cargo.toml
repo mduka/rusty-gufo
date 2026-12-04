@@ -1,0 +1,18 @@
+[package]
+name = "gufo-sha1"
+version = "0.1.0"
+description = "SHA-1 (FIPS 180-4) for protocol and content identifiers, never for security (Gufo 0.38.1's src/core/sha1, verbatim)"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The workspace lints, and an allowance: lib.rs stays Gufo 0.38.1's, whose
+# clippy predates `chunks_exact_to_as_chunks`.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+chunks_exact_to_as_chunks = "allow"

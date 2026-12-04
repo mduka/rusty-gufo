@@ -134,10 +134,14 @@ pub fn matches(pattern: &str, path: &str) -> bool {
 
 /// The Git object ID of a file's content, as the Hub reports a non-LFS file.
 pub fn git_blob_id(content: &[u8]) -> String {
-    let mut hasher = sha1_smol::Sha1::new();
+    let mut hasher = gufo_sha1::Sha1::new();
     hasher.update(format!("blob {}\0", content.len()).as_bytes());
     hasher.update(content);
-    hasher.digest().to_string()
+    hasher
+        .finish()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// [`Hub`] over the client `gufo model` downloads with.
