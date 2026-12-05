@@ -1,0 +1,16 @@
+[package]
+name = "gufo-ext-image"
+version = "0.1.0"
+description = "The extension API's image generation contract: a loaded model declares what it serves and generates one image per call, registers adapters and decodes and encodes the images of requests and results; no HIP, so HIP-free hosts take it"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The error whose kind decides a failure's status (`std::invalid_argument`
+# and the rest), as the host's other errors.
+gufo-core.workspace = true
+
+[lints]
+workspace = true

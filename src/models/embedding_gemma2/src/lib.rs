@@ -15,6 +15,7 @@
 //! | `batch_scheduler` | shared device batches of concurrent callers |
 //! | `vision`, `audio` | the vision and audio towers |
 //! | `encoder` | the GPU encoder |
+//! | `embedding` | the model of `gufo serve embedding` (`gufo-ext-embedding`) |
 
 #![forbid(unsafe_code)]
 
@@ -23,6 +24,7 @@ pub mod audio_decoder;
 pub mod audio_processor;
 pub mod batch_scheduler;
 pub mod config;
+pub mod embedding;
 pub mod encoder;
 pub mod gemm;
 pub mod image_processor;

@@ -16,15 +16,17 @@ use std::time::Duration;
 
 use gufo_core::json::{self, Value};
 use gufo_core::text::Error;
+use gufo_ext_image::{
+    Image, ImageCapabilities, ImageError, ImageLora, ImageMetrics, ImageRequest, ImageResult,
+};
 use gufo_serve::http::server::{HttpServer, HttpServices};
 use gufo_serve::http::{HttpResponse, HttpServerOptions};
 use gufo_serve::image_api::{
-    ImageCapabilities, ImageCodec, ImageError, ImageLora, ImageLoraOptions, ImageMetrics,
-    ImageRequest, ImageResult, ImageService, handle_image_api_request,
+    ImageLoraOptions, ImageService, ImageServiceOptions, handle_image_api_request,
 };
 use gufo_serve::sdapi::{handle_sdapi_request, is_sdapi_path};
 use http_fixture::{RunningServer, body_of, expect_status};
-use image_fixture::{FakeCodec, encoded, json_request, sized};
+use image_fixture::{FakeCodec, encoded, json_request, model, sized};
 
 #[derive(Default)]
 struct Recorder {
@@ -43,35 +45,29 @@ fn make_service(
     loras: ImageLoraOptions,
 ) -> ImageService {
     let recorder = Arc::clone(recorder);
-    ImageService::new(
-        "Qwen-Image-2.1",
-        Box::new(move |request, _| {
-            let mut recorder = recorder.lock().expect("recorder");
-            if recorder.exhausted {
-                return Err(ImageError::Resource("does not fit now".into()));
-            }
-            recorder.seen.push(request.clone());
-            Ok(ImageResult {
-                image: gufo_serve::image_api::Image {
-                    width: 2,
-                    height: 1,
-                    rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
-                },
-                metrics: ImageMetrics {
-                    steps: if request.steps != 0 { request.steps } else { 40 },
-                    guidance_scale: (!recorder.silent_guidance)
-                        .then(|| request.guidance_scale.unwrap_or(1.0)),
-                    ..ImageMetrics::default()
-                },
-            })
-        }),
-        Arc::new(FakeCodec),
-    )
-    .expect("service")
-    .with_model_aliases(vec!["qwen-image".into()])
+    model(move |request, _| {
+        let mut recorder = recorder.lock().expect("recorder");
+        if recorder.exhausted {
+            return Err(ImageError::Resource("does not fit now".into()));
+        }
+        recorder.seen.push(request.clone());
+        Ok(ImageResult {
+            image: Image { width: 2, height: 1, rgba: vec![1, 2, 3, 255, 4, 5, 6, 255] },
+            metrics: ImageMetrics {
+                steps: if request.steps != 0 { request.steps } else { 40 },
+                guidance_scale: (!recorder.silent_guidance)
+                    .then(|| request.guidance_scale.unwrap_or(1.0)),
+                ..ImageMetrics::default()
+            },
+        })
+    })
     .with_capabilities(capabilities)
-    .with_loras(loras, None)
-    .expect("loras")
+    .serve(ImageServiceOptions {
+        model_id: "Qwen-Image-2.1".into(),
+        model_aliases: vec!["qwen-image".into()],
+        loras,
+    })
+    .expect("service")
 }
 
 fn post(service: &ImageService, route: &str, body: &str) -> HttpResponse {
@@ -689,20 +685,16 @@ fn progress_counts_pending_generations() {
     let entered = Arc::new(AtomicBool::new(false));
     let (runner_gate, runner_entered) = (Arc::clone(&gate), Arc::clone(&entered));
     let service = Arc::new(
-        ImageService::new(
-            "Qwen-Image-2.1",
-            Box::new(move |_, _| {
-                runner_entered.store(true, Ordering::SeqCst);
-                let (open, signal) = &*runner_gate;
-                let mut open = open.lock().expect("gate");
-                while !*open {
-                    open = signal.wait(open).expect("gate");
-                }
-                Ok(ImageResult { image: image_fixture::image(), ..ImageResult::default() })
-            }),
-            Arc::new(FakeCodec),
-        )
-        .expect("service"),
+        model(move |_, _| {
+            runner_entered.store(true, Ordering::SeqCst);
+            let (open, signal) = &*runner_gate;
+            let mut open = open.lock().expect("gate");
+            while !*open {
+                open = signal.wait(open).expect("gate");
+            }
+            Ok(ImageResult { image: image_fixture::image(), ..ImageResult::default() })
+        })
+        .service("Qwen-Image-2.1"),
     );
     let worker = {
         let service = Arc::clone(&service);
@@ -784,16 +776,12 @@ impl Drop for ImageServer {
 fn image_servers_route_sdapi_and_report_a_lost_device() {
     let lost = Arc::new(AtomicBool::new(false));
     let (failing, probe) = (Arc::clone(&lost), Arc::clone(&lost));
-    let service = ImageService::new(
-        "Qwen-Image-2.1",
-        Box::new(move |_, _| {
-            failing.store(true, Ordering::SeqCst);
-            Err(Error::runtime("Qwen-Image HIP error: device lost").into())
-        }),
-        Arc::new(FakeCodec),
-    )
-    .expect("service")
-    .with_device_lost(Box::new(move || probe.load(Ordering::SeqCst)));
+    let service = model(move |_, _| {
+        failing.store(true, Ordering::SeqCst);
+        Err(Error::runtime("Qwen-Image HIP error: device lost").into())
+    })
+    .with_device_lost(move || probe.load(Ordering::SeqCst))
+    .service("Qwen-Image-2.1");
     let hook_calls = Arc::new(AtomicUsize::new(0));
     let server = ImageServer::new(service, Arc::clone(&hook_calls));
     let samplers = server.send("GET", "/sdapi/v1/samplers", "");

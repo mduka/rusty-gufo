@@ -201,19 +201,25 @@ the checks, as Gufo's Qwen-Image provider does. The HTTP server sends every
 `/sdapi/v1/` path of an image server to the A1111 layer; a text server keeps
 its 501 stubs.
 
-The model is injected as a generation callback (`ImageRunner`), an adapter
-registry and a PNG/JPEG codec. `ImageCapabilities` has Gufo's `guidance` and
-`image_to_image` flags only (every runner here takes edits and transparent
-backgrounds); a service built without them refuses a non-empty negative
-prompt, a scale above 1 and a strength below 1 with Gufo's 400 messages.
-Runner failures are an `ImageError`: `Failed` maps by its kind (invalid
-argument 400, else 500), `Resource` is Gufo's `ImageResourceError` (the
-request does not fit into the free device memory) and answers 503
-`insufficient_gpu_memory` on the OpenAI routes and `{"error": ...}` with 503
-on the A1111 routes. The runner's lost-device probe feeds the server's fatal
-failure check like the embedding service's, so health and readiness answer
-503 `device_lost` and the shutdown hook runs once. The service counts the
-generations that wait for or hold the model for `/sdapi/v1/progress`.
+The model is a loaded model of the image contract
+([gufo-ext-image](../../src/ext/image/src/lib.rs), Gufo's `ImageRunner`),
+which the CLI loads and hands over: its generation, adapter registry and
+PNG/JPEG codec, with its log lines (the memory events of large requests)
+going to the `image` log. The service serves the operator's model ID, else
+the model's, accepts the names the model declares, and admits one
+generation at a time unless the model admits requests itself.
+`ImageCapabilities` has Gufo's `guidance` and `image_to_image` flags only
+(every model here takes edits and transparent backgrounds); a model
+without them makes the service refuse a non-empty negative prompt, a scale
+above 1 and a strength below 1 with Gufo's 400 messages. Model failures are
+an `ImageError`: `Failed` maps by its kind (invalid argument 400, else 500),
+`Resource` is Gufo's `ImageResourceError` (the request does not fit into
+the free device memory) and answers 503 `insufficient_gpu_memory` on the
+OpenAI routes and `{"error": ...}` with 503 on the A1111 routes. The
+model's lost-device report feeds the server's fatal failure check like the
+embedding service's, so health and readiness answer 503 `device_lost` and
+the shutdown hook runs once. The service counts the generations that wait
+for or hold the model for `/sdapi/v1/progress`.
 
 Formatting follows the C++ streams: the `event=generated` timings,
 `strength=` and the A1111 `Steps:` text are `std::ostream` doubles (six

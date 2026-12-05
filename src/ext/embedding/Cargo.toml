@@ -1,0 +1,11 @@
+[package]
+name = "gufo-ext-embedding"
+version = "0.1.0"
+description = "The extension API's embedding contract: a loaded model declares what it serves and embeds one request's text, image, video and audio inputs per call; no HIP, so HIP-free hosts take it"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

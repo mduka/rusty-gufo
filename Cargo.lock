@@ -259,6 +259,8 @@ dependencies = [
  "gufo-embedding-gemma2",
  "gufo-eval",
  "gufo-ext-asr",
+ "gufo-ext-embedding",
+ "gufo-ext-image",
  "gufo-ext-tts",
  "gufo-gemma4",
  "gufo-hip",
@@ -397,6 +399,7 @@ dependencies = [
  "gufo-audio-decode",
  "gufo-core",
  "gufo-embedding-gemma2-kernels",
+ "gufo-ext-embedding",
  "gufo-ffmpeg",
  "gufo-hip",
  "gufo-kernel-build",
@@ -444,6 +447,17 @@ dependencies = [
 [[package]]
 name = "gufo-ext-asr"
 version = "0.1.0"
+
+[[package]]
+name = "gufo-ext-embedding"
+version = "0.1.0"
+
+[[package]]
+name = "gufo-ext-image"
+version = "0.1.0"
+dependencies = [
+ "gufo-core",
+]
 
 [[package]]
 name = "gufo-ext-llm"
@@ -775,6 +789,7 @@ name = "gufo-qwen-image-21"
 version = "0.1.0"
 dependencies = [
  "gufo-core",
+ "gufo-ext-image",
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
@@ -945,6 +960,8 @@ dependencies = [
  "gufo-core",
  "gufo-embedding-request",
  "gufo-ext-asr",
+ "gufo-ext-embedding",
+ "gufo-ext-image",
  "gufo-ext-tts",
  "gufo-generation-parse",
  "gufo-http",

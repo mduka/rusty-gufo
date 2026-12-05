@@ -1,16 +1,18 @@
 //! A frozen copy of the OpenAI image handler (src/serving/src/image_api.rs
 //! before the Rust image request decoder), which `image_request` compares
 //! against, as Gufo 0.39.0's tests/serving/api/image_api_reference.cpp does;
-//! only the imports differ. Remove it once expected-result tests replace the
+//! only the imports and the codec, which the service now takes from its
+//! model, differ. Remove it once expected-result tests replace the
 //! comparison.
 
 use gufo_core::json::Value;
 use gufo_core::text::{Error, ErrorKind, Result};
 
+use gufo_ext_image::{Image, ImageError, ImageLora, ImageRequest};
 use gufo_serve::http::{HttpRequest, HttpResponse};
 use gufo_serve::image_api::{
-    Image, ImageCodec, ImageError, ImageLora, ImageRequest, ImageService, MAX_ENCODED_IMAGE_BYTES,
-    MAX_IMAGE_PIXELS, MAX_IMAGE_SEED, generate_images, random_image_seed, validate_image_request,
+    ImageService, MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SEED, generate_images,
+    random_image_seed, validate_image_request,
 };
 use gufo_serve::image_url::{ImageReadBudget, read_image_url};
 use gufo_serve::multipart::{self, Failure, Limits};
@@ -44,7 +46,7 @@ struct Parsed {
 }
 
 /// `Multipart`: form fields, with reference images decoded as they arrive.
-fn parse_multipart(request: &HttpRequest, codec: &dyn ImageCodec) -> Result<Parsed> {
+fn parse_multipart(request: &HttpRequest, codec: &ImageService) -> Result<Parsed> {
     let mut parsed = Parsed { fields: Value::object(), images: Vec::new() };
     let (mut image_bytes, mut image_pixels) = (0usize, 0usize);
     // Keeps the kind of a field error (codec failures need not be 400s).
@@ -63,7 +65,7 @@ fn parse_multipart(request: &HttpRequest, codec: &dyn ImageCodec) -> Result<Pars
                         return Err(Error::invalid("image inputs exceed 10 images or 20 MiB"));
                     }
                     image_bytes += data.len();
-                    let decoded = codec.decode(data)?;
+                    let decoded = codec.decode_image(data)?;
                     image_pixels += decoded.width.max(0) as usize * decoded.height.max(0) as usize;
                     parsed.images.push(decoded);
                     if image_pixels > MAX_IMAGE_PIXELS {
@@ -145,15 +147,15 @@ fn real(fields: &Value, name: &str, low: f64, high: f64) -> Result<Option<f64>> 
 
 /// `InlineImage`: the `image` member of a JSON generation, base64 or a
 /// data URL. URLs are never fetched.
-fn inline_image(value: &Value, codec: &dyn ImageCodec) -> Result<Image> {
+fn inline_image(value: &Value, codec: &ImageService) -> Result<Image> {
     if let Value::String(text) = value {
         if text.starts_with("data:") {
-            return codec.decode(&read_image_url(text, &mut ImageReadBudget::default())?);
+            return codec.decode_image(&read_image_url(text, &mut ImageReadBudget::default())?);
         }
         if let Ok(bytes) =
             gufo_base64::decode_to_vec(text.as_bytes(), true, MAX_ENCODED_IMAGE_BYTES)
         {
-            return codec.decode(&bytes);
+            return codec.decode_image(&bytes);
         }
     }
     Err(Error::invalid("image must be base64 or a data URL"))
@@ -242,7 +244,7 @@ fn generate(
 ) -> std::result::Result<HttpResponse, ImageError> {
     let edit = request.path == "/v1/images/edits";
     let Parsed { fields, images } = if edit {
-        parse_multipart(request, service.codec().as_ref())?
+        parse_multipart(request, service)?
     } else {
         if !request.header("content-type").starts_with("application/json") {
             return Err(Error::invalid("image generations require application/json").into());
@@ -299,7 +301,7 @@ fn generate(
         real(&fields, "guidance_scale", 0.0, 100.0)?.map(|scale| scale as f32);
     generation.strength = real(&fields, "strength", 0.01, 1.0)?.unwrap_or(1.0);
     if !edit && let Some(image) = fields.find("image") {
-        generation.init_image = Some(inline_image(image, service.codec().as_ref())?);
+        generation.init_image = Some(inline_image(image, service)?);
     }
     if edit && generation.strength < 1.0 {
         // Below full strength, the first uploaded image is the start image;

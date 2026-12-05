@@ -7,17 +7,21 @@ mod image_fixture;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use gufo_core::text::{Error, Result};
+use gufo_ext_image::{
+    Image, ImageCapabilities, ImageError, ImageLora, ImageLoraInfo, ImageRequest, ImageResult,
+};
 use gufo_serve::http::HttpRequest;
 use gufo_serve::image_api::{
-    Image, ImageCapabilities, ImageCodec, ImageError, ImageLora, ImageLoraInfo, ImageLoraOptions,
-    ImageLoras, ImageRequest, ImageResult, ImageService, handle_image_api_request,
+    ImageLoraOptions, ImageService, ImageServiceOptions, handle_image_api_request,
 };
 use gufo_serve::logging;
 use gufo_serve::sdapi::handle_image_loras_request;
 use image_fixture::{
-    FakeCodec, edit_body, edit_request, encoded, form, image, json_request, openai_message,
+    Adapters, FakeCodec, edit_body, edit_request, encoded, form, image, json_request, model,
+    openai_message,
 };
 
 #[test]
@@ -25,18 +29,14 @@ fn image_service_contracts() {
     let calls = Arc::new(AtomicU64::new(0));
     let counter = calls.clone();
     let service = Arc::new(
-        ImageService::new(
-            "image-test",
-            Box::new(move |request, _| {
-                let call = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                assert_eq!(request.prompt, "a red cube");
-                assert!(request.width == 256 && request.height == 256);
-                assert_eq!(request.seed, call + 40);
-                Ok(ImageResult { image: image(), ..ImageResult::default() })
-            }),
-            Arc::new(FakeCodec),
-        )
-        .expect("service"),
+        model(move |request, _| {
+            let call = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            assert_eq!(request.prompt, "a red cube");
+            assert!(request.width == 256 && request.height == 256);
+            assert_eq!(request.seed, call + 40);
+            Ok(ImageResult { image: image(), ..ImageResult::default() })
+        })
+        .service("image-test"),
     );
     let mut http = HttpRequest {
         method: "POST".into(),
@@ -101,14 +101,8 @@ fn image_service_contracts() {
 
 #[test]
 fn methods_and_failures() {
-    let service = Arc::new(
-        ImageService::new(
-            "image-test",
-            Box::new(|_, _| Err(Error::runtime("device lost").into())),
-            Arc::new(FakeCodec),
-        )
-        .expect("service"),
-    );
+    let service =
+        Arc::new(model(|_, _| Err(Error::runtime("device lost").into())).service("image-test"));
     let mut http = HttpRequest {
         method: "GET".into(),
         path: "/v1/images/generations".into(),
@@ -132,12 +126,10 @@ fn methods_and_failures() {
         "{body}"
     );
     assert!(
-        ImageService::new(
-            "",
-            Box::new(|_, _| Err(Error::runtime("x").into())),
-            Arc::new(FakeCodec)
-        )
-        .is_err()
+        model(|_, _| Err(Error::runtime("x").into()))
+            .named("", &[])
+            .serve(ImageServiceOptions::default())
+            .is_err()
     );
 }
 
@@ -145,12 +137,8 @@ fn methods_and_failures() {
 #[test]
 fn background_error_uses_gufo_wording() {
     let service = Arc::new(
-        ImageService::new(
-            "image-test",
-            Box::new(|_, _| Ok(ImageResult { image: image(), ..ImageResult::default() })),
-            Arc::new(FakeCodec),
-        )
-        .expect("service"),
+        model(|_, _| Ok(ImageResult { image: image(), ..ImageResult::default() }))
+            .service("image-test"),
     );
     let http = HttpRequest {
         method: "POST".into(),
@@ -175,23 +163,19 @@ fn turbo_steps_are_resolved_by_the_runner() {
     let seen: Arc<Mutex<Vec<ImageRequest>>> = Arc::default();
     let captured = Arc::clone(&seen);
     let service = Arc::new(
-        ImageService::new(
-            "turbo-test",
-            Box::new(move |request, _| {
-                // Qwen-Image-2.1-Turbo's ResolveSteps.
-                let steps = if request.steps == 0 { 8 } else { request.steps };
-                if steps != 8 {
-                    return Err(Error::invalid(
-                        "Qwen-Image-2.1-Turbo requires its fixed eight-step schedule",
-                    )
-                    .into());
-                }
-                captured.lock().unwrap().push(ImageRequest { steps, ..request.clone() });
-                Ok(ImageResult { image: image(), ..ImageResult::default() })
-            }),
-            Arc::new(FakeCodec),
-        )
-        .expect("service"),
+        model(move |request, _| {
+            // Qwen-Image-2.1-Turbo's ResolveSteps.
+            let steps = if request.steps == 0 { 8 } else { request.steps };
+            if steps != 8 {
+                return Err(Error::invalid(
+                    "Qwen-Image-2.1-Turbo requires its fixed eight-step schedule",
+                )
+                .into());
+            }
+            captured.lock().unwrap().push(ImageRequest { steps, ..request.clone() });
+            Ok(ImageResult { image: image(), ..ImageResult::default() })
+        })
+        .service("turbo-test"),
     );
     let mut http = HttpRequest {
         method: "POST".into(),
@@ -277,7 +261,7 @@ struct FakeLoras {
     active: Vec<ImageLora>,
 }
 
-impl ImageLoras for FakeLoras {
+impl Adapters for FakeLoras {
     fn add_lora(&self, name: &str, path: &Path) -> Result<ImageLoraInfo> {
         if name == "broken" {
             return Err(Error::runtime(format!("{}: invalid safetensors file", path.display())));
@@ -309,26 +293,22 @@ fn lora_selection_and_listing() {
     let seen: Arc<Mutex<Vec<ImageLora>>> = Arc::default();
     let captured = Arc::clone(&seen);
     let service = Arc::new(
-        ImageService::new(
-            "image-test",
-            Box::new(move |request, _| {
-                *captured.lock().unwrap() = request.loras.clone();
-                Ok(ImageResult { image: image(), ..ImageResult::default() })
-            }),
-            Arc::new(FakeCodec),
-        )
-        .expect("service")
-        // Without a model every adapter is registered unread.
-        .with_loras(
-            ImageLoraOptions {
+        model(move |request, _| {
+            *captured.lock().unwrap() = request.loras.clone();
+            Ok(ImageResult { image: image(), ..ImageResult::default() })
+        })
+        // Without an adapter registry every adapter is registered unread.
+        .serve(ImageServiceOptions {
+            model_id: "image-test".into(),
+            loras: ImageLoraOptions {
                 files: files(&[
                     ("style", "/nonexistent/style.safetensors"),
                     ("ink", "/x/ink.safetensors"),
                 ]),
                 defaults: vec![lora("style", 0.8)],
             },
-            None,
-        )
+            ..ImageServiceOptions::default()
+        })
         .expect("loras"),
     );
     let mut http = HttpRequest {
@@ -379,23 +359,19 @@ fn lora_selection_and_listing() {
     // More than 16 distinct registered adapters.
     let names: Vec<String> = (0..17).map(|i| format!("a{i}")).collect();
     let capped = Arc::new(
-        ImageService::new(
-            "image-test",
-            Box::new(|_, _| Ok(ImageResult::default())),
-            Arc::new(FakeCodec),
-        )
-        .expect("service")
-        .with_loras(
-            ImageLoraOptions {
-                files: names
-                    .iter()
-                    .map(|name| (name.clone(), PathBuf::from(format!("/x/{name}.safetensors"))))
-                    .collect(),
-                defaults: Vec::new(),
-            },
-            None,
-        )
-        .expect("loras"),
+        model(|_, _| Ok(ImageResult::default()))
+            .serve(ImageServiceOptions {
+                model_id: "image-test".into(),
+                loras: ImageLoraOptions {
+                    files: names
+                        .iter()
+                        .map(|name| (name.clone(), PathBuf::from(format!("/x/{name}.safetensors"))))
+                        .collect(),
+                    defaults: Vec::new(),
+                },
+                ..ImageServiceOptions::default()
+            })
+            .expect("loras"),
     );
     let many: Vec<String> = names.iter().map(|name| format!(r#"{{"name":"{name}"}}"#)).collect();
     http.body = format!(r#"{{"prompt":"a red cube","loras":[{}]}}"#, many.join(",")).into_bytes();
@@ -452,24 +428,21 @@ fn lora_selection_and_listing() {
 #[test]
 fn lora_registration_and_shared_file_names() {
     let adapters = Arc::new(FakeLoras { added: Mutex::default(), active: vec![lora("b", 0.3)] });
-    let service = ImageService::new(
-        "image-test",
-        Box::new(|_, _| Ok(ImageResult::default())),
-        Arc::new(FakeCodec),
-    )
-    .expect("service")
-    .with_loras(
-        ImageLoraOptions {
-            files: files(&[
-                ("a", "/x/one/lora.safetensors"),
-                ("b", "/x/two/lora.safetensors"),
-                ("c", "/x/c.safetensors"),
-            ]),
-            defaults: Vec::new(),
-        },
-        Some(adapters.clone() as Arc<dyn ImageLoras>),
-    )
-    .expect("loras");
+    let service = model(|_, _| Ok(ImageResult::default()))
+        .with_adapters(adapters.clone())
+        .serve(ImageServiceOptions {
+            model_id: "image-test".into(),
+            loras: ImageLoraOptions {
+                files: files(&[
+                    ("a", "/x/one/lora.safetensors"),
+                    ("b", "/x/two/lora.safetensors"),
+                    ("c", "/x/c.safetensors"),
+                ]),
+                defaults: Vec::new(),
+            },
+            ..ImageServiceOptions::default()
+        })
+        .expect("loras");
     assert_eq!(
         *adapters.added.lock().unwrap(),
         files(&[
@@ -501,18 +474,15 @@ fn lora_registration_and_shared_file_names() {
     assert!(active(0).is_null());
     assert_eq!(active(1).as_double(0.0), 0.3);
 
-    let broken = ImageService::new(
-        "image-test",
-        Box::new(|_, _| Ok(ImageResult::default())),
-        Arc::new(FakeCodec),
-    )
-    .expect("service")
-    .with_loras(
-        ImageLoraOptions {
-            files: files(&[("broken", "/x/broken.safetensors")]),
-            defaults: Vec::new(),
+    let broken = model(|_, _| Ok(ImageResult::default())).with_adapters(adapters).serve(
+        ImageServiceOptions {
+            model_id: "image-test".into(),
+            loras: ImageLoraOptions {
+                files: files(&[("broken", "/x/broken.safetensors")]),
+                defaults: Vec::new(),
+            },
+            ..ImageServiceOptions::default()
         },
-        Some(adapters as Arc<dyn ImageLoras>),
     );
     assert_eq!(
         broken.err().expect("refused").message(),
@@ -528,16 +498,11 @@ fn lora_registration_and_shared_file_names() {
         (files(&[("a", "/x")]), vec![lora("a", 1.0), lora("a", 2.0)]),
         (files(&[("a", "/x")]), vec![lora("a", 12.0)]),
     ] {
-        let refused = ImageService::new(
-            "image-test",
-            Box::new(|_, _| Ok(ImageResult::default())),
-            Arc::new(FakeCodec),
-        )
-        .expect("service")
-        .with_loras(
-            ImageLoraOptions { files: options.0.clone(), defaults: options.1.clone() },
-            None,
-        );
+        let refused = model(|_, _| Ok(ImageResult::default())).serve(ImageServiceOptions {
+            model_id: "image-test".into(),
+            loras: ImageLoraOptions { files: options.0.clone(), defaults: options.1.clone() },
+            ..ImageServiceOptions::default()
+        });
         assert_eq!(
             refused.err().map(|e| e.kind()),
             Some(gufo_core::text::ErrorKind::InvalidArgument),
@@ -552,12 +517,8 @@ fn lora_registration_and_shared_file_names() {
 #[test]
 fn edit_forms_follow_rfc_7578() {
     let service = Arc::new(
-        ImageService::new(
-            "image-test",
-            Box::new(|_, _| Ok(ImageResult { image: image(), ..ImageResult::default() })),
-            Arc::new(FakeCodec),
-        )
-        .expect("service"),
+        model(|_, _| Ok(ImageResult { image: image(), ..ImageResult::default() }))
+            .service("image-test"),
     );
     let edit = |content_type: &str, body: Vec<u8>| {
         let http = HttpRequest {
@@ -599,16 +560,12 @@ fn recording(
 ) -> (Arc<ImageService>, Arc<Mutex<Option<ImageRequest>>>) {
     let captured: Arc<Mutex<Option<ImageRequest>>> = Arc::default();
     let seen = Arc::clone(&captured);
-    let service = ImageService::new(
-        "image-test",
-        Box::new(move |request, _| {
-            *seen.lock().expect("requests") = Some(request.clone());
-            Ok(ImageResult { image: image(), ..ImageResult::default() })
-        }),
-        Arc::new(FakeCodec),
-    )
-    .expect("service")
-    .with_capabilities(capabilities);
+    let service = model(move |request, _| {
+        *seen.lock().expect("requests") = Some(request.clone());
+        Ok(ImageResult { image: image(), ..ImageResult::default() })
+    })
+    .with_capabilities(capabilities)
+    .service("image-test");
     (Arc::new(service), captured)
 }
 
@@ -793,13 +750,9 @@ fn capability_refusals_and_resource_errors() {
     assert_eq!(handle_image_api_request(&canvas, &plain).expect("handler").status, 200);
     assert_eq!(plain.capabilities(), ImageCapabilities::default());
 
-    let exhausted = ImageService::new(
-        "image-test",
-        Box::new(|_, _| Err(ImageError::Resource("out of GPU memory".into()))),
-        Arc::new(FakeCodec),
-    )
-    .expect("service")
-    .with_capabilities(ALL);
+    let exhausted = model(|_, _| Err(ImageError::Resource("out of GPU memory".into())))
+        .with_capabilities(ALL)
+        .service("image-test");
     let refused = handle_image_api_request(&unguided, &exhausted).expect("handler");
     assert!(refused.status == 503 && refused.reason == "Service Unavailable");
     let body = gufo_core::json::parse(&refused.body).expect("JSON");
@@ -815,20 +768,16 @@ fn capability_refusals_and_resource_errors() {
 fn generated_log_names_start_image_and_guidance() {
     let reported = Arc::new(AtomicBool::new(true));
     let reports = Arc::clone(&reported);
-    let service = ImageService::new(
-        "image-test",
-        Box::new(move |request, _| {
-            let mut result = ImageResult { image: image(), ..ImageResult::default() };
-            result.metrics.steps = 40;
-            if reports.load(Ordering::SeqCst) {
-                result.metrics.guidance_scale = Some(request.guidance_scale.unwrap_or(1.0));
-            }
-            Ok(result)
-        }),
-        Arc::new(FakeCodec),
-    )
-    .expect("service")
-    .with_capabilities(ALL);
+    let service = model(move |request, _| {
+        let mut result = ImageResult { image: image(), ..ImageResult::default() };
+        result.metrics.steps = 40;
+        if reports.load(Ordering::SeqCst) {
+            result.metrics.guidance_scale = Some(request.guidance_scale.unwrap_or(1.0));
+        }
+        Ok(result)
+    })
+    .with_capabilities(ALL)
+    .service("image-test");
     let log = |body: &str| {
         let (response, lines) = logging::capture_at(logging::LogLevel::Info, || {
             handle_image_api_request(
@@ -863,15 +812,61 @@ fn generated_log_names_start_image_and_guidance() {
 fn device_lost_comes_from_the_runner() {
     let lost = Arc::new(AtomicBool::new(false));
     let probe = Arc::clone(&lost);
-    let service = ImageService::new(
-        "image-test",
-        Box::new(|_, _| Ok(ImageResult::default())),
-        Arc::new(FakeCodec),
-    )
-    .expect("service");
+    let service = model(|_, _| Ok(ImageResult::default())).service("image-test");
     assert!(!service.device_lost());
-    let service = service.with_device_lost(Box::new(move || probe.load(Ordering::SeqCst)));
+    let service = model(|_, _| Ok(ImageResult::default()))
+        .with_device_lost(move || probe.load(Ordering::SeqCst))
+        .service("image-test");
     assert!(!service.device_lost());
     lost.store(true, Ordering::SeqCst);
     assert!(service.device_lost());
+}
+
+/// The service serves the operator's ID, else the model's, and accepts the
+/// names the model declares without listing them.
+#[test]
+fn the_public_id_comes_from_the_operator_or_the_model() {
+    let service = |declared: &str, aliases: &[&str], operator: &str| {
+        let options =
+            ImageServiceOptions { model_id: operator.into(), ..ImageServiceOptions::default() };
+        model(|_, _| Ok(ImageResult::default()))
+            .named(declared, aliases)
+            .serve(options)
+            .expect("service")
+    };
+    assert_eq!(service("Qwen-Image-2.1", &[], "").model_id(), "Qwen-Image-2.1");
+    assert_eq!(service("Qwen-Image-2.1", &[], "image").model_id(), "image");
+    assert_eq!(service("other-image", &[], "").model_id(), "other-image");
+    let family = service("Qwen-Image-2.1", &["qwen-image"], "");
+    assert!(family.serves_model("Qwen-Image-2.1") && family.serves_model("qwen-image"));
+    assert!(!family.serves_model("other") && family.model_aliases().is_empty());
+}
+
+/// A model that admits requests itself takes two at once, where the service
+/// admits any other one at a time.
+#[test]
+fn a_concurrent_model_admits_requests_itself() {
+    let together = |concurrent: bool| {
+        let inside = Arc::new(AtomicU64::new(0));
+        let peak = Arc::new(AtomicU64::new(0));
+        let (i, p) = (Arc::clone(&inside), Arc::clone(&peak));
+        let fake = model(move |_, _| {
+            p.fetch_max(i.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while p.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            i.fetch_sub(1, Ordering::SeqCst);
+            Ok(ImageResult { image: image(), ..ImageResult::default() })
+        });
+        let service = if concurrent { fake.concurrent() } else { fake }.service("image-test");
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| assert!(service.generate(&ImageRequest::default(), None).is_ok()));
+            }
+        });
+        peak.load(Ordering::SeqCst)
+    };
+    assert_eq!(together(true), 2);
+    assert_eq!(together(false), 1);
 }

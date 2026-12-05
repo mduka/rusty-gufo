@@ -5,9 +5,8 @@
 
 use std::time::Instant;
 
-use crate::embedding_service::{
-    EmbeddingBatch, EmbeddingInput, EmbeddingPartType, EmbeddingStatus,
-};
+use gufo_ext_embedding::{EmbeddingBatch, EmbeddingInput, EmbeddingPartType, EmbeddingStatus};
+
 use crate::metrics::{Counter, Histogram, IntGauge, Metrics};
 
 /// `EmbeddingMetrics`.

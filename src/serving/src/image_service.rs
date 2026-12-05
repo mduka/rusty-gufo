@@ -5,18 +5,23 @@
 //! and the generation loop (`src/serving/vision/image_service.cpp`). The API
 //! layers own their responses and never share them.
 //!
-//! Generation ([`ImageRunner`]), adapter registration ([`ImageLoras`]) and
-//! the PNG/JPEG codec ([`ImageCodec`]: `qwen_image_21::DecodeImage` and
-//! `EncodePng`) are injected; `gufo-qwen-image-21` implements them.
+//! The model comes loaded from its own crate (Qwen-Image-2.1 from
+//! `gufo-qwen-image-21`) and is served over `gufo-ext-image`: its
+//! generation, adapter registry and PNG/JPEG codec (`DecodeImage`,
+//! `EncodePng`).
 
 use std::collections::BTreeMap;
-use std::fmt::{self, Write as _};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use gufo_core::text::{CancellationCheck, Error, Result};
+use gufo_ext_image::{
+    Image, ImageCapabilities, ImageError, ImageLora, ImageLoraInfo, ImageMetrics, ImageModel,
+    ImageRequest, ImageResult,
+};
 use gufo_image_request::{Api, Failure, GufoImageLora, GufoImageOptions, Loras, Outcome, Source};
 
 use crate::http::HttpRequest;
@@ -31,185 +36,6 @@ pub const MAX_IMAGE_PIXELS: usize = 32 * 1024 * 1024;
 /// Seeds are exact in a JSON double: [0, 2^53) (`kMaxImageSeed`).
 pub const MAX_IMAGE_SEED: u64 = (1 << 53) - 1;
 const GATE_POLL_INTERVAL: Duration = Duration::from_millis(20);
-
-/// Unpremultiplied RGBA8 (`ext::ImageBuffer`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Image {
-    pub width: i32,
-    pub height: i32,
-    pub rgba: Vec<u8>,
-}
-
-/// A LoRA adapter registered at startup, selected by name (`ImageLora`);
-/// the scale multiplies the adapter's own alpha/rank.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImageLora {
-    pub name: String,
-    pub scale: f32,
-}
-
-/// A registered adapter (`ImageLoraInfo`); empty for runners that read no
-/// files.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ImageLoraInfo {
-    pub format: String,
-    /// Base weights the adapter patches.
-    pub targets: usize,
-    pub min_rank: usize,
-    pub max_rank: usize,
-}
-
-/// `ext::ImageRequest`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImageRequest {
-    pub prompt: String,
-    pub images: Vec<Image>,
-    pub width: i32,
-    pub height: i32,
-    /// Zero selects the checkpoint's default; the runner refuses counts its
-    /// checkpoint does not support.
-    pub steps: i32,
-    pub seed: u64,
-    /// Applied in order; scale 0 entries are ignored.
-    pub loras: Vec<ImageLora>,
-    /// Classifier-free guidance: text the result should move away from,
-    /// and the scale in [0, 100]. `None` selects the runner's default for
-    /// the given `negative_prompt`; a scale of at most 1 keeps a single
-    /// unguided pass. Requires [`ImageCapabilities::guidance`] when
-    /// `negative_prompt` is non-empty or the scale is above 1.
-    pub negative_prompt: String,
-    pub guidance_scale: Option<f32>,
-    /// Image to image: the start image and the share of the `steps`
-    /// schedule that denoises it, in [0.01, 1], as Diffusers' img2img
-    /// `strength` (the last `steps * strength` steps run). 1 starts from
-    /// pure noise (the start image only sets the canvas of a size "auto"
-    /// request). Below 1 requires `init_image` and
-    /// [`ImageCapabilities::image_to_image`].
-    pub init_image: Option<Image>,
-    pub strength: f64,
-}
-
-impl Default for ImageRequest {
-    fn default() -> Self {
-        Self {
-            prompt: String::new(),
-            images: Vec::new(),
-            width: 1024,
-            height: 1024,
-            steps: 0,
-            seed: 0,
-            loras: Vec::new(),
-            negative_prompt: String::new(),
-            guidance_scale: None,
-            init_image: None,
-            strength: 1.0,
-        }
-    }
-}
-
-/// `ext::ImageMetrics`.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ImageMetrics {
-    pub prompt_ms: f64,
-    pub denoise_ms: f64,
-    pub vae_ms: f64,
-    /// Includes `lora_ms`.
-    pub total_ms: f64,
-    pub resident_weight_bytes: usize,
-    /// Denoising steps executed after resolving the default.
-    pub steps: i32,
-    /// Adapter switch, before prompt encoding.
-    pub lora_ms: f64,
-    /// Classifier-free guidance scale applied after resolving the default
-    /// (at most 1 is unguided); `None` when the runner does not report it.
-    pub guidance_scale: Option<f32>,
-}
-
-/// `ext::ImageResult`.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ImageResult {
-    pub image: Image,
-    pub metrics: ImageMetrics,
-}
-
-/// Request features a runner accepts beyond text-to-image generation and
-/// edits (`ext::ImageCapabilities` without Gufo's `edits` and
-/// `transparent_background`, which every runner here accepts). The service
-/// refuses unsupported requests with HTTP 400 before inference; without
-/// [`ImageService::with_capabilities`] neither is accepted, as for a
-/// legacy runner in Gufo.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ImageCapabilities {
-    /// Accepts `negative_prompt` and `guidance_scale` (classifier-free
-    /// guidance).
-    pub guidance: bool,
-    /// Accepts `init_image` with `strength` below 1.
-    pub image_to_image: bool,
-}
-
-/// Why a generation failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImageError {
-    /// Invalid-argument errors become 400 responses, every other kind a
-    /// 500.
-    Failed(Error),
-    /// The request does not fit into the device memory free now; it may
-    /// fit later or with fewer inputs (`ext::ImageResourceError`). The
-    /// APIs answer 503 and keep serving.
-    Resource(String),
-}
-
-impl ImageError {
-    pub fn message(&self) -> &str {
-        match self {
-            Self::Failed(error) => error.message(),
-            Self::Resource(message) => message,
-        }
-    }
-}
-
-impl From<Error> for ImageError {
-    fn from(error: Error) -> Self {
-        Self::Failed(error)
-    }
-}
-
-impl fmt::Display for ImageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message())
-    }
-}
-
-/// `ImageRunner::Generate` (`qwen_image_21::Model::Generate`).
-pub type ImageRunner = Box<
-    dyn Fn(
-            &ImageRequest,
-            Option<&CancellationCheck>,
-        ) -> std::result::Result<ImageResult, ImageError>
-        + Send
-        + Sync,
->;
-
-/// `ImageRunner::DeviceLost`: true after a failed request left the device
-/// context unusable.
-pub type DeviceLostProbe = Box<dyn Fn() -> bool + Send + Sync>;
-
-/// PNG/JPEG decoding to RGBA and PNG encoding (`qwen_image_21::DecodeImage`
-/// and `EncodePng`); invalid input is an invalid-argument error.
-pub trait ImageCodec: Send + Sync {
-    fn decode(&self, bytes: &[u8]) -> Result<Image>;
-    fn encode_png(&self, image: &Image) -> Result<Vec<u8>>;
-}
-
-/// Adapter support of a loaded image model (`ImageRunner::AddLora`,
-/// `ActiveLoras`).
-pub trait ImageLoras: Send + Sync {
-    /// Validates and registers an adapter file before serving.
-    fn add_lora(&self, name: &str, path: &Path) -> Result<ImageLoraInfo>;
-    /// The adapters applied to the weights now; empty while a switch is
-    /// unfinished.
-    fn active_loras(&self) -> Vec<ImageLora>;
-}
 
 /// Adapters registered at startup and the set applied when a request omits
 /// its adapter list (`ImageLoraOptions`).
@@ -341,16 +167,24 @@ fn validate_loras(loras: &[ImageLora]) -> Result<()> {
     Ok(())
 }
 
+/// What the operator sets.
+#[derive(Debug, Clone, Default)]
+pub struct ImageServiceOptions {
+    /// The public ID; empty takes the model's.
+    pub model_id: String,
+    /// Further IDs requests may name; `model_id` stays primary in listings
+    /// and responses.
+    pub model_aliases: Vec<String>,
+    /// Adapters the model registers at startup, and the defaults.
+    pub loras: ImageLoraOptions,
+}
+
 pub struct ImageService {
+    model: Box<dyn ImageModel>,
     model_id: String,
     model_aliases: Vec<String>,
-    runner: ImageRunner,
-    codec: Arc<dyn ImageCodec>,
-    capabilities: ImageCapabilities,
-    device_lost: Option<DeviceLostProbe>,
     loras: ImageLoraOptions,
     lora_info: BTreeMap<String, ImageLoraInfo>,
-    adapters: Option<Arc<dyn ImageLoras>>,
     busy: Mutex<bool>,
     released: Condvar,
     pending: AtomicUsize,
@@ -375,67 +209,31 @@ impl Drop for PendingGuard<'_> {
 }
 
 impl ImageService {
-    pub fn new(
-        model_id: impl Into<String>,
-        runner: ImageRunner,
-        codec: Arc<dyn ImageCodec>,
-    ) -> Result<Self> {
-        let model_id = model_id.into();
+    /// Serves the loaded `model` under the operator's ID, else the model's,
+    /// after registering the startup adapters with it, which validates each
+    /// file. Names and defaults are checked first
+    /// ([`validate_lora_options`]).
+    pub fn new(model: Box<dyn ImageModel>, options: ImageServiceOptions) -> Result<Self> {
+        let ImageServiceOptions { mut model_id, model_aliases, loras } = options;
+        if model_id.is_empty() {
+            model_id.clone_from(&model.info().model_id);
+        }
         if model_id.is_empty() {
             return Err(Error::invalid("image model ID must not be empty"));
         }
-        Ok(Self {
+        let mut service = Self {
+            model,
             model_id,
-            model_aliases: Vec::new(),
-            runner,
-            codec,
-            capabilities: ImageCapabilities::default(),
-            device_lost: None,
+            model_aliases,
             loras: ImageLoraOptions::default(),
             lora_info: BTreeMap::new(),
-            adapters: None,
             busy: Mutex::new(false),
             released: Condvar::new(),
             pending: AtomicUsize::new(0),
-        })
-    }
-
-    /// The request features the runner accepts (`ImageRunner::Capabilities`).
-    pub fn with_capabilities(mut self, capabilities: ImageCapabilities) -> Self {
-        self.capabilities = capabilities;
-        self
-    }
-
-    pub fn capabilities(&self) -> ImageCapabilities {
-        self.capabilities
-    }
-
-    /// The runner's lost-device report (`ImageRunner::DeviceLost`).
-    pub fn with_device_lost(mut self, probe: DeviceLostProbe) -> Self {
-        self.device_lost = Some(probe);
-        self
-    }
-
-    /// The model's GPU context failed; the server must restart.
-    pub fn device_lost(&self) -> bool {
-        self.device_lost.as_ref().is_some_and(|probe| probe())
-    }
-
-    /// Registers the startup adapters with the model (`adapters`), which
-    /// validates each file; without a model every adapter is accepted
-    /// unread, like a callback runner. Names and defaults are checked
-    /// first ([`validate_lora_options`]).
-    pub fn with_loras(
-        mut self,
-        loras: ImageLoraOptions,
-        adapters: Option<Arc<dyn ImageLoras>>,
-    ) -> Result<Self> {
+        };
         validate_lora_options(&loras)?;
         for (name, path) in &loras.files {
-            let info = match &adapters {
-                Some(adapters) => adapters.add_lora(name, path)?,
-                None => ImageLoraInfo::default(),
-            };
+            let info = service.model.add_lora(name, path)?;
             logging::info(
                 "image",
                 &format!(
@@ -447,11 +245,20 @@ impl ImageService {
                     info.max_rank
                 ),
             );
-            self.lora_info.insert(name.clone(), info);
+            service.lora_info.insert(name.clone(), info);
         }
-        self.loras = loras;
-        self.adapters = adapters;
-        Ok(self)
+        service.loras = loras;
+        Ok(service)
+    }
+
+    /// The request features the model accepts (`ImageRunner::Capabilities`).
+    pub fn capabilities(&self) -> ImageCapabilities {
+        self.model.info().capabilities
+    }
+
+    /// The model's GPU context failed; the server must restart.
+    pub fn device_lost(&self) -> bool {
+        self.model.device_lost()
     }
 
     /// The registered adapters and defaults.
@@ -486,31 +293,26 @@ impl ImageService {
         self.lora_info.contains_key(name)
     }
 
-    /// Empty for a service without a model (no files are read).
+    /// What the model reported when it registered `name`.
     pub fn lora_info(&self, name: &str) -> Option<&ImageLoraInfo> {
         self.lora_info.get(name)
     }
 
-    /// The adapters the model applies now; none without a model.
+    /// The adapters the model applies now.
     pub fn active_loras(&self) -> Vec<ImageLora> {
-        self.adapters.as_ref().map(|adapters| adapters.active_loras()).unwrap_or_default()
-    }
-
-    /// Further IDs requests may name; the model ID stays primary in
-    /// listings and responses.
-    pub fn with_model_aliases(mut self, aliases: Vec<String>) -> Self {
-        self.model_aliases = aliases;
-        self
+        self.model.active_loras()
     }
 
     pub fn model_id(&self) -> &str {
         &self.model_id
     }
 
-    /// Whether requests may name `name`: the primary ID or a configured
-    /// alias.
+    /// Whether requests may name `name`: the primary ID, a configured alias
+    /// or a name the model declares.
     pub fn serves_model(&self, name: &str) -> bool {
-        name == self.model_id || self.model_aliases.iter().any(|alias| alias == name)
+        name == self.model_id
+            || self.model_aliases.iter().any(|alias| alias == name)
+            || self.model.info().aliases.iter().any(|alias| alias == name)
     }
 
     /// The configured aliases after the primary ID.
@@ -518,23 +320,30 @@ impl ImageService {
         &self.model_aliases
     }
 
-    pub fn codec(&self) -> &Arc<dyn ImageCodec> {
-        &self.codec
+    /// The model's decoding of an uploaded or inline image (`DecodeImage`).
+    pub fn decode_image(&self, bytes: &[u8]) -> Result<Image> {
+        self.model.decode_image(bytes)
+    }
+
+    /// The model's PNG encoding of a result (`EncodePng`).
+    pub fn encode_png(&self, image: &Image) -> Result<Vec<u8>> {
+        self.model.encode_png(image)
     }
 
     /// `ImageService::Validate`: the capability checks; failures are
     /// invalid-argument errors. A non-empty negative prompt counts as
     /// guidance even without a scale.
     pub fn validate(&self, request: &ImageRequest) -> Result<()> {
+        let capabilities = self.capabilities();
         if (!request.negative_prompt.is_empty() || request.guidance_scale.unwrap_or(1.0) > 1.0)
-            && !self.capabilities.guidance
+            && !capabilities.guidance
         {
             return Err(Error::invalid(format!(
                 "model {} does not support negative_prompt or guidance_scale",
                 self.model_id
             )));
         }
-        if request.strength < 1.0 && !self.capabilities.image_to_image {
+        if request.strength < 1.0 && !capabilities.image_to_image {
             return Err(Error::invalid(format!(
                 "model {} does not support image to image (strength)",
                 self.model_id
@@ -548,7 +357,9 @@ impl ImageService {
         self.pending.load(Ordering::Relaxed)
     }
 
-    /// One generation at a time; waiting polls `cancelled` every 20 ms.
+    /// One generation at a time, unless the model admits requests itself;
+    /// waiting polls `cancelled` every 20 ms. The model's log lines go to
+    /// the `image` log.
     pub fn generate(
         &self,
         request: &ImageRequest,
@@ -558,7 +369,9 @@ impl ImageService {
         let _pending = PendingGuard(&self.pending);
         let is_cancelled = || cancelled.is_some_and(|c| c());
         let cancellation = || ImageError::Failed(Error::runtime("image request cancelled"));
-        let _guard = {
+        let _guard = if self.model.info().concurrent {
+            None
+        } else {
             let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
             while *busy {
                 let (guard, timeout) = self
@@ -571,12 +384,13 @@ impl ImageService {
                 }
             }
             *busy = true;
-            GateGuard(self)
+            Some(GateGuard(self))
         };
         if is_cancelled() {
             return Err(cancellation());
         }
-        (self.runner)(request, cancelled)
+        let cancelled = cancelled.map(|check| &**check as &dyn Fn() -> bool);
+        self.model.generate(request, cancelled, &mut |line| logging::info("image", line))
     }
 }
 
@@ -633,7 +447,7 @@ pub fn generate_images(
             }
         }
         images.push(GeneratedImage {
-            png: service.codec().encode_png(&result.image)?,
+            png: service.encode_png(&result.image)?,
             seed: request.seed,
             metrics: result.metrics,
         });
@@ -734,18 +548,18 @@ impl ImageDecoder<'_> {
     /// `LoadImage`: an upload's bytes, or base64 or a data URL inline; URLs
     /// are never fetched. `None` for inline text that is not base64.
     fn load(&self, source: Source, bytes: &[u8]) -> Result<Option<Image>> {
-        let codec = self.service.codec();
+        let service = self.service;
         if source == Source::Upload {
-            return codec.decode(bytes).map(Some);
+            return service.decode_image(bytes).map(Some);
         }
         if bytes.starts_with(b"data:") {
             // Inline images are JSON strings, so UTF-8.
             let url = String::from_utf8_lossy(bytes);
             let mut budget = ImageReadBudget::default();
-            return codec.decode(&read_image_url(&url, &mut budget)?).map(Some);
+            return service.decode_image(&read_image_url(&url, &mut budget)?).map(Some);
         }
         match gufo_base64::decode_to_vec(bytes, true, MAX_ENCODED_IMAGE_BYTES) {
-            Ok(decoded) => codec.decode(&decoded).map(Some),
+            Ok(decoded) => service.decode_image(&decoded).map(Some),
             Err(_) => Ok(None),
         }
     }

@@ -1,8 +1,8 @@
 //! A frozen copy of the sdapi generation handler (src/serving/src/sdapi.rs
 //! before the Rust image request decoder), which `image_request` compares
 //! against, as Gufo 0.39.0's tests/serving/api/sdapi_reference.cpp does; only
-//! the imports, the copied `decimal` and `shortest_f32` and the routing
-//! differ: `handle_sdapi_request` keeps the `txt2img` and `img2img` routes,
+//! the imports, the codec, which the service now takes from its model, the
+//! copied `decimal` and `shortest_f32` and the routing differ: `handle_sdapi_request` keeps the `txt2img` and `img2img` routes,
 //! the only ones the comparison posts to. Remove it once expected-result
 //! tests replace the comparison.
 
@@ -11,11 +11,11 @@ use std::fmt::Write as _;
 use gufo_core::json::{Value, format_number};
 use gufo_core::text::{Error, ErrorKind, Result};
 
+use gufo_ext_image::{Image, ImageError, ImageLora, ImageMetrics, ImageRequest};
 use gufo_serve::http::{HttpRequest, HttpResponse};
 use gufo_serve::image_api::{
-    GeneratedImage, Image, ImageError, ImageLora, ImageMetrics, ImageRequest, ImageService,
-    MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_SEED, generate_images, random_image_seed,
-    validate_image_request,
+    GeneratedImage, ImageService, MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_SEED, generate_images,
+    random_image_seed, validate_image_request,
 };
 use gufo_serve::image_url::{ImageReadBudget, read_image_url};
 use gufo_serve::metrics::format_general;
@@ -84,12 +84,12 @@ fn integer(body: &Value, name: &str, low: i64, high: i64) -> Result<Option<i64>>
 fn init_image(value: &Value, service: &ImageService) -> Result<Image> {
     if let Value::String(text) = value {
         if text.starts_with("data:") {
-            return service.codec().decode(&read_image_url(text, &mut ImageReadBudget::default())?);
+            return service.decode_image(&read_image_url(text, &mut ImageReadBudget::default())?);
         }
         if let Ok(bytes) =
             gufo_base64::decode_to_vec(text.as_bytes(), true, MAX_ENCODED_IMAGE_BYTES)
         {
-            return service.codec().decode(&bytes);
+            return service.decode_image(&bytes);
         }
     }
     Err(Error::invalid("init_images entries must be base64 images or data URLs"))

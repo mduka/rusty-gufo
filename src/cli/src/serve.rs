@@ -10,11 +10,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gufo_core::text::{ChatRequest, Error, GenerationErrorCode, Result, TextModelRunner};
+use gufo_embedding_gemma2::embedding::EmbeddingGemma2;
 use gufo_ext_asr::AsrModel;
+use gufo_ext_embedding::MAX_INPUT_TOKENS;
 use gufo_ext_tts::TtsModel;
 use gufo_nemotron_asr::asr::NemotronAsr;
 use gufo_omnivoice::tts::OmniVoiceTts;
-use gufo_qwen_image_21 as qwen_image;
+use gufo_qwen_image_21::image_model::QwenImage;
 use gufo_qwen3_asr::asr::Qwen3Asr;
 use gufo_qwen3_tts::tts::Qwen3Tts;
 use gufo_qwen35::dflash::policy::DraftPolicy;
@@ -24,14 +26,13 @@ use gufo_qwen35::runner::{
 use gufo_serve::arbiter::{ArbiterClient, Identity, PlaybackBuffer, Presence, StatusSource};
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions, UNSUPPORTED_MODEL};
 use gufo_serve::backend::TextGenerationBackend;
+use gufo_serve::embedding_service::{
+    EmbeddingService, EmbeddingServiceOptions, INVALID_MODEL, load_sentence_transformer_prompts,
+};
 use gufo_serve::gpu_share::GpuShare;
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices, LoadStage, LoadingResponder};
-use gufo_serve::image_api::{
-    DeviceLostProbe, Image as ServeImage, ImageCapabilities, ImageCodec, ImageError, ImageLora,
-    ImageLoraInfo, ImageLoraOptions, ImageLoras, ImageMetrics, ImageResult, ImageRunner,
-    ImageService,
-};
+use gufo_serve::image_api::{ImageLoraOptions, ImageService, ImageServiceOptions};
 use gufo_serve::logging;
 use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
 use gufo_serve::scheduled_backend::ScheduledBackend;
@@ -43,8 +44,6 @@ use crate::gpu_queues::{
 };
 use crate::sampling_options::text_preset_of;
 use crate::serve_cli::{self, LlmOptions, Modality, ServeParse, SpeechOptions};
-
-mod embedding;
 
 /// `ModelLoadLog`: start, completion or failure of a model load.
 struct ModelLoadLog {
@@ -230,7 +229,7 @@ pub fn run(args: &[String]) -> u8 {
             Err(code) => return code,
         },
         Modality::Embedding { model, served_model_names, default_prompt_name } => {
-            match embedding::load(&model, &served_model_names, &default_prompt_name) {
+            match load_embedding(&model, &served_model_names, &default_prompt_name) {
                 Ok(service) => services.embeddings = Some(Arc::new(service)),
                 Err(code) => return code,
             }
@@ -402,24 +401,64 @@ fn served_ids(names: &[String]) -> (String, Vec<String>) {
     }
 }
 
+/// The embedding service of `--model`, or the exit status after printing
+/// why it cannot serve.
+fn load_embedding(
+    model: &Path,
+    names: &[String],
+    default_prompt_name: &str,
+) -> std::result::Result<EmbeddingService, u8> {
+    let (model_id, model_aliases) = served_ids(names);
+    let mut load_log = ModelLoadLog::new("embedding_gemma2", model);
+    let prompts = match load_sentence_transformer_prompts(model) {
+        Ok(prompts) => prompts,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return Err(1);
+        }
+    };
+    let loaded = if gufo_embedding_gemma2::looks_like_embedding_gemma2(model) {
+        EmbeddingGemma2::load(model)
+    } else {
+        Err(INVALID_MODEL.to_string())
+    };
+    let loaded = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("Error enabling EmbeddingGemma 2 service: {error}");
+            return Err(1);
+        }
+    };
+    let options = EmbeddingServiceOptions {
+        model_id,
+        model_aliases,
+        prompts,
+        default_prompt_name: default_prompt_name.to_owned(),
+    };
+    let service = EmbeddingService::new(Box::new(loaded), options);
+    if !service.ready() {
+        eprintln!("Error enabling EmbeddingGemma 2 service: {}", service.initialization_error());
+        return Err(1);
+    }
+    load_log
+        .complete(&format!("model={} context_tokens={MAX_INPUT_TOKENS}", service.model_id()), true);
+    Ok(service)
+}
+
 fn load_image(
     model: &Path,
     names: &[String],
     loras: ImageLoraOptions,
 ) -> std::result::Result<ImageService, u8> {
-    let (name, aliases) = served_ids(names);
-    let name = if name.is_empty() { "Qwen-Image-2.1" } else { name.as_str() };
+    let (model_id, model_aliases) = served_ids(names);
     let mut load_log = ModelLoadLog::new("qwen_image_21", model);
-    let service = image_runner(model).and_then(|(runner, adapters, device_lost)| {
-        ImageService::new(name, runner, Arc::new(QwenImageCodec))?
-            .with_model_aliases(aliases)
-            .with_capabilities(ImageCapabilities { guidance: true, image_to_image: true })
-            .with_device_lost(device_lost)
-            .with_loras(loras, Some(adapters))
-    });
+    let options = ImageServiceOptions { model_id, model_aliases, loras };
+    let service =
+        QwenImage::load(model).and_then(|loaded| ImageService::new(Box::new(loaded), options));
     match service {
         Ok(service) => {
-            let mut loaded = format!("model={name} weights=mapped upload=on_demand");
+            let mut loaded =
+                format!("model={} weights=mapped upload=on_demand", service.model_id());
             if !service.loras().files.is_empty() {
                 loaded += &format!(" loras={}", service.loras().files.len());
             }
@@ -430,111 +469,6 @@ fn load_image(
             eprintln!("Error loading Qwen-Image-2.1: {}", error.message());
             Err(1)
         }
-    }
-}
-
-/// Qwen-Image-2.1 on the Rust engine, in the shapes `ImageService` takes:
-/// the generation, the adapter registry and the device-lost state of one
-/// model. The model's memory events of large requests (Gufo's engine logs
-/// them itself) are logged here once the request ends.
-fn image_runner(model: &Path) -> Result<(ImageRunner, Arc<dyn ImageLoras>, DeviceLostProbe)> {
-    let model = Arc::new(qwen_image::Model::load(model)?);
-    let adapters: Arc<dyn ImageLoras> = Arc::new(QwenImageLoras(Arc::clone(&model)));
-    let lost = Arc::clone(&model);
-    let device_lost: DeviceLostProbe = Box::new(move || lost.device_lost());
-    let runner: ImageRunner = Box::new(move |request, cancelled| {
-        let image = |image: &ServeImage| qwen_image::Image {
-            width: image.width,
-            height: image.height,
-            rgba: image.rgba.clone(),
-        };
-        let native = qwen_image::Request {
-            prompt: request.prompt.clone(),
-            images: request.images.iter().map(image).collect(),
-            width: request.width,
-            height: request.height,
-            steps: request.steps,
-            seed: request.seed,
-            loras: request
-                .loras
-                .iter()
-                .map(|lora| qwen_image::Lora { name: lora.name.clone(), scale: lora.scale })
-                .collect(),
-            negative_prompt: request.negative_prompt.clone(),
-            guidance_scale: request.guidance_scale,
-            init_image: request.init_image.as_ref().map(image),
-            strength: request.strength,
-        };
-        let cancelled = cancelled.map(|check| &**check as &dyn Fn() -> bool);
-        let generation = match model.generate(&native, cancelled, None) {
-            Ok(generation) => generation,
-            Err(qwen_image::GenerateError::Failed(error)) => return Err(error.into()),
-            Err(qwen_image::GenerateError::InsufficientMemory { message, events }) => {
-                for event in &events {
-                    logging::info("image", &event.line());
-                }
-                return Err(ImageError::Resource(message));
-            }
-        };
-        let metrics = generation.metrics;
-        if let Some(check) = &metrics.memory_check {
-            logging::info("image", &check.line());
-        }
-        Ok(ImageResult {
-            image: ServeImage {
-                width: generation.image.width,
-                height: generation.image.height,
-                rgba: generation.image.rgba,
-            },
-            metrics: ImageMetrics {
-                prompt_ms: metrics.prompt_ms,
-                denoise_ms: metrics.denoise_ms,
-                vae_ms: metrics.vae_ms,
-                total_ms: metrics.total_ms,
-                resident_weight_bytes: metrics.resident_weight_bytes,
-                steps: metrics.steps,
-                lora_ms: metrics.lora_ms,
-                guidance_scale: Some(metrics.guidance_scale),
-            },
-        })
-    });
-    Ok((runner, adapters, device_lost))
-}
-
-/// The adapter registry of a loaded Qwen-Image-2.1 model.
-struct QwenImageLoras(Arc<qwen_image::Model>);
-
-impl ImageLoras for QwenImageLoras {
-    fn add_lora(&self, name: &str, path: &Path) -> Result<ImageLoraInfo> {
-        let info = self.0.add_lora(name, path)?;
-        Ok(ImageLoraInfo {
-            format: info.format,
-            targets: info.targets,
-            min_rank: info.min_rank,
-            max_rank: info.max_rank,
-        })
-    }
-
-    fn active_loras(&self) -> Vec<ImageLora> {
-        self.0
-            .active_loras()
-            .into_iter()
-            .map(|lora| ImageLora { name: lora.name, scale: lora.scale })
-            .collect()
-    }
-}
-
-/// PNG/JPEG decoding and PNG encoding of the Qwen-Image engine.
-struct QwenImageCodec;
-
-impl ImageCodec for QwenImageCodec {
-    fn decode(&self, bytes: &[u8]) -> Result<ServeImage> {
-        let image = qwen_image::image::decode_image(bytes)?;
-        Ok(ServeImage { width: image.width, height: image.height, rgba: image.rgba })
-    }
-
-    fn encode_png(&self, image: &ServeImage) -> Result<Vec<u8>> {
-        qwen_image::image::encode_rgba_png(image.width, image.height, &image.rgba)
     }
 }
 

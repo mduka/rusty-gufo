@@ -3,6 +3,7 @@
 //! service by outcome, its input parts, tokens and latency, and no
 //! `llamacpp:` family.
 
+mod fake_embedding;
 mod metrics_scrape;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -10,10 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gufo_serve::embedding_service::{
+use gufo_ext_embedding::{
     EmbeddingBatch, EmbeddingInput, EmbeddingPart, EmbeddingPartType, EmbeddingRequestOptions,
-    EmbeddingService, EmbeddingServiceOptions, EmbeddingStatus,
+    EmbeddingStatus,
 };
+use gufo_serve::embedding_service::{EmbeddingService, EmbeddingServiceOptions};
 use gufo_serve::http::server::HttpServices;
 
 use metrics_scrape::{ServiceServer, expect, sample};
@@ -93,12 +95,13 @@ impl EmbeddingServer {
             c.late_cancel.store(c.cancel_after_run.load(Ordering::SeqCst), Ordering::SeqCst);
             EmbeddingStatus::Ok
         };
-        let service = Arc::new(EmbeddingService::new(EmbeddingServiceOptions {
-            validate_model: false,
-            model_id: "embedding-test".into(),
-            runner: Some(Box::new(runner)),
-            ..EmbeddingServiceOptions::default()
-        }));
+        let service = Arc::new(EmbeddingService::new(
+            fake_embedding::model(runner),
+            EmbeddingServiceOptions {
+                model_id: "embedding-test".into(),
+                ..EmbeddingServiceOptions::default()
+            },
+        ));
         let server = ServiceServer::new(HttpServices {
             embeddings: Some(service.clone()),
             ..HttpServices::default()

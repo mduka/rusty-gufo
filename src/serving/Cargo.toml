@@ -28,6 +28,10 @@ gufo-core.workspace = true
 gufo-ext-tts.workspace = true
 # The speech recognition contract the ASR service serves (no HIP).
 gufo-ext-asr.workspace = true
+# The embedding contract the embedding service serves (no HIP).
+gufo-ext-embedding.workspace = true
+# The image generation contract the image service serves (no HIP).
+gufo-ext-image.workspace = true
 gufo-http.workspace = true
 gufo-http-client.workspace = true
 gufo-http-server.workspace = true

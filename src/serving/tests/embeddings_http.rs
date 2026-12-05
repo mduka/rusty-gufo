@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+mod fake_embedding;
 mod http_fixture;
 
 use std::io::{Read, Write};
@@ -15,32 +16,34 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use gufo_ext_embedding::EmbeddingStatus;
 use gufo_serve::backend::TextGenerationBackend;
-use gufo_serve::embedding_service::{EmbeddingService, EmbeddingServiceOptions, EmbeddingStatus};
+use gufo_serve::embedding_service::{EmbeddingService, EmbeddingServiceOptions};
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices};
 use http_fixture::{RunningServer, expect_status};
 
 const REQUEST: &str = r#"{"model":"embedding-test","input":"hi"}"#;
 
-/// A service over a fake runner; `ready` false makes validation fail, since
-/// there is no checkpoint.
+/// A service over a fake model; `ready` false names a default prompt the
+/// model does not have, so the service fails to start.
 fn make_service(ready: bool) -> Arc<EmbeddingService> {
-    Arc::new(EmbeddingService::new(EmbeddingServiceOptions {
-        model_root: "/nonexistent/embeddinggemma".into(),
-        validate_model: !ready,
-        model_validator: Some(Box::new(|root| root.join("config.json").is_file())),
-        model_id: "embedding-test".into(),
-        runner: Some(Box::new(|inputs, _, batch, _| {
-            for input in inputs {
-                let text: String = input.content.iter().map(|part| part.value.as_str()).collect();
-                batch.embeddings.push(vec![1.0, 0.0]);
-                batch.token_counts.push(text.len() + 2);
-            }
-            EmbeddingStatus::Ok
-        })),
-        ..EmbeddingServiceOptions::default()
-    }))
+    let model = fake_embedding::model(|inputs, _, batch, _| {
+        for input in inputs {
+            let text: String = input.content.iter().map(|part| part.value.as_str()).collect();
+            batch.embeddings.push(vec![1.0, 0.0]);
+            batch.token_counts.push(text.len() + 2);
+        }
+        EmbeddingStatus::Ok
+    });
+    Arc::new(EmbeddingService::new(
+        model,
+        EmbeddingServiceOptions {
+            model_id: "embedding-test".into(),
+            default_prompt_name: if ready { String::new() } else { "missing".into() },
+            ..EmbeddingServiceOptions::default()
+        },
+    ))
 }
 
 /// A running server without a text backend.
@@ -180,13 +183,13 @@ fn without_an_embedding_service_the_route_is_absent_or_the_text_stub() {
 
 #[test]
 fn a_lost_device_answers_503_runs_the_hook_once_and_fails_health() {
-    let service = Arc::new(EmbeddingService::new(EmbeddingServiceOptions {
-        model_root: "/nonexistent/embeddinggemma".into(),
-        validate_model: false,
-        model_id: "embedding-test".into(),
-        runner: Some(Box::new(|_, _, _, _| EmbeddingStatus::DeviceLost)),
-        ..EmbeddingServiceOptions::default()
-    }));
+    let service = Arc::new(EmbeddingService::new(
+        fake_embedding::model(|_, _, _, _| EmbeddingStatus::DeviceLost),
+        EmbeddingServiceOptions {
+            model_id: "embedding-test".into(),
+            ..EmbeddingServiceOptions::default()
+        },
+    ));
     let hook_calls = Arc::new(AtomicUsize::new(0));
     let server = EmbeddingServer::with_hook(
         Some(service),

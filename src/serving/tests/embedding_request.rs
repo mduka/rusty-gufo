@@ -12,14 +12,15 @@
 
 mod body_mutations;
 mod embeddings_api_reference;
+mod fake_embedding;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use gufo_serve::embedding_service::{
-    EmbeddingBatch, EmbeddingInput, EmbeddingRequestOptions, EmbeddingService,
-    EmbeddingServiceOptions, EmbeddingStatus,
+use gufo_ext_embedding::{
+    EmbeddingBatch, EmbeddingInput, EmbeddingRequestOptions, EmbeddingStatus,
 };
+use gufo_serve::embedding_service::{EmbeddingService, EmbeddingServiceOptions};
 use gufo_serve::embeddings_api::handle_embeddings_api_request;
 use gufo_serve::http::{HttpRequest, HttpResponse};
 
@@ -61,20 +62,19 @@ impl Side {
     fn new(prompts: bool) -> Self {
         let received = Arc::new(Mutex::new(String::new()));
         let recorder = received.clone();
+        let model = fake_embedding::model(move |inputs, request, batch: &mut EmbeddingBatch, _| {
+            *recorder.lock().unwrap() = record(inputs, request);
+            for i in 0..inputs.len() {
+                batch
+                    .embeddings
+                    .push((0..WIDTH).map(|j| (1 + (i + j) % 7) as f32 / 64.0).collect());
+                batch.token_counts.push(i + 3);
+            }
+            EmbeddingStatus::Ok
+        });
         let mut options = EmbeddingServiceOptions {
-            validate_model: false,
             model_id: "m".into(),
             model_aliases: vec!["alias".into()],
-            runner: Some(Box::new(move |inputs, request, batch: &mut EmbeddingBatch, _| {
-                *recorder.lock().unwrap() = record(inputs, request);
-                for i in 0..inputs.len() {
-                    batch
-                        .embeddings
-                        .push((0..WIDTH).map(|j| (1 + (i + j) % 7) as f32 / 64.0).collect());
-                    batch.token_counts.push(i + 3);
-                }
-                EmbeddingStatus::Ok
-            })),
             ..EmbeddingServiceOptions::default()
         };
         if prompts {
@@ -84,7 +84,7 @@ impl Side {
             ]);
             options.default_prompt_name = "document".into();
         }
-        Self { received, service: Arc::new(EmbeddingService::new(options)) }
+        Self { received, service: Arc::new(EmbeddingService::new(model, options)) }
     }
 }
 

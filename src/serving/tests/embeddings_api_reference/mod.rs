@@ -12,11 +12,11 @@ use std::sync::Arc;
 use gufo_core::json::{self, Value};
 use gufo_core::text::Result;
 
-use gufo_serve::embedding_service::{
+use gufo_ext_embedding::{
     EmbeddingBatch, EmbeddingInput, EmbeddingPart, EmbeddingPartType, EmbeddingRequestOptions,
-    EmbeddingService, EmbeddingStatus, MAX_AUDIO, MAX_IMAGE_SOFT_TOKENS, MAX_IMAGES,
-    MAX_INPUT_TOKENS, MAX_VIDEOS, supported_image_soft_tokens,
+    EmbeddingStatus, MAX_AUDIO, MAX_IMAGE_SOFT_TOKENS, MAX_IMAGES, MAX_INPUT_TOKENS, MAX_VIDEOS,
 };
+use gufo_serve::embedding_service::{EmbeddingService, supported_image_soft_tokens};
 use gufo_serve::embeddings_api::EMBEDDINGS_API_SCHEMA;
 use gufo_serve::http::{HttpRequest, HttpResponse};
 

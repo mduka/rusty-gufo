@@ -23,16 +23,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gufo_core::text::Error;
+use gufo_ext_image::{
+    Image, ImageCapabilities, ImageError, ImageLora, ImageMetrics, ImageRequest, ImageResult,
+};
 use gufo_serve::http::{HttpRequest, HttpResponse};
 use gufo_serve::image_api::{
-    Image, ImageCapabilities, ImageCodec, ImageError, ImageLora, ImageLoraOptions, ImageMetrics,
-    ImageRequest, ImageResult, ImageService, MAX_IMAGE_SEED, handle_image_api_request,
+    ImageLoraOptions, ImageService, ImageServiceOptions, MAX_IMAGE_SEED, handle_image_api_request,
 };
 use gufo_serve::logging::{self, LogLevel};
 use gufo_serve::sdapi::handle_sdapi_request;
 
 use body_mutations::{Random, printable};
-use image_fixture::FakeCodec;
+use image_fixture::{FakeCodec, model};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Endpoint {
@@ -133,32 +135,30 @@ fn service(setting: &Setting, recorder: &Recorder) -> ImageService {
         }
     }
     let recorder = recorder.clone();
-    ImageService::new(
-        "Qwen-Image-2.1",
-        Box::new(move |request: &ImageRequest, _| {
-            if request.prompt == "oom" {
-                return Err(ImageError::Resource("does not fit now".into()));
-            }
-            if request.prompt == "fail" {
-                return Err(Error::runtime("runner failed").into());
-            }
-            recorder.lock().unwrap().push(request.clone());
-            Ok(ImageResult {
-                image: Image { width: 1, height: 1, rgba: vec![9, 8, 7, 200] },
-                metrics: ImageMetrics {
-                    total_ms: 12.0,
-                    steps: if request.steps != 0 { request.steps } else { 40 },
-                    guidance_scale: Some(request.guidance_scale.unwrap_or(2.5)),
-                    ..ImageMetrics::default()
-                },
-            })
-        }),
-        Arc::new(FakeCodec),
-    )
-    .unwrap()
-    .with_model_aliases(vec!["qwen-image".into()])
+    model(move |request: &ImageRequest, _| {
+        if request.prompt == "oom" {
+            return Err(ImageError::Resource("does not fit now".into()));
+        }
+        if request.prompt == "fail" {
+            return Err(Error::runtime("runner failed").into());
+        }
+        recorder.lock().unwrap().push(request.clone());
+        Ok(ImageResult {
+            image: Image { width: 1, height: 1, rgba: vec![9, 8, 7, 200] },
+            metrics: ImageMetrics {
+                total_ms: 12.0,
+                steps: if request.steps != 0 { request.steps } else { 40 },
+                guidance_scale: Some(request.guidance_scale.unwrap_or(2.5)),
+                ..ImageMetrics::default()
+            },
+        })
+    })
     .with_capabilities(setting.capabilities)
-    .with_loras(loras, None)
+    .serve(ImageServiceOptions {
+        model_id: "Qwen-Image-2.1".into(),
+        model_aliases: vec!["qwen-image".into()],
+        loras,
+    })
     .unwrap()
 }
 

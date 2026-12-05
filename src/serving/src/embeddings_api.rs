@@ -8,12 +8,13 @@ use std::sync::Arc;
 use gufo_core::json::Value;
 use gufo_core::text::{Error, Result};
 use gufo_embedding_request::{Failure, GufoEmbeddingOptions, GufoEmbeddingPart, Host, Outcome};
-
-use crate::embedding_service::{
+use gufo_ext_embedding::{
     EmbeddingBatch, EmbeddingInput, EmbeddingPart, EmbeddingPartType, EmbeddingRequestOptions,
-    EmbeddingService, EmbeddingStatus, EmbeddingVideoOptions, MAX_AUDIO, MAX_IMAGE_SOFT_TOKENS,
-    MAX_IMAGES, MAX_INPUT_TOKENS, MAX_VIDEOS,
+    EmbeddingStatus, EmbeddingVideoOptions, MAX_AUDIO, MAX_IMAGE_SOFT_TOKENS, MAX_IMAGES,
+    MAX_INPUT_TOKENS, MAX_VIDEOS,
 };
+
+use crate::embedding_service::EmbeddingService;
 use crate::http::{HttpRequest, HttpResponse};
 
 pub const EMBEDDINGS_API_SCHEMA: &str = "gufo.embeddings-api.v1";

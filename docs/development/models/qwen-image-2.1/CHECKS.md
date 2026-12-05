@@ -27,7 +27,7 @@ and fail without them.
 | Adapter switches rebuild from the checkpoint (`lora_dump --switch-check`) | `tests/lora_merge.rs` `adapter_switches_rebuild_from_the_checkpoint` | No |
 | Turbo generations, and base generations with a published DoRA adapter (scales 0.8, 1, −0.5, the default set, switching back to none), guided, image to image and two-reference edits, against Gufo 0.35.0's server | `tests/checkpoints.rs` | No |
 | A large request beyond the free device memory is refused (the 503) before its caches fill and leaves the model usable | `tests/memory.rs` | No |
-| Request, `loras` field, flat guidance and strength fields, start images, capability refusals, the 503, `/sdapi/v1/loras` and Turbo step contracts | `src/serving/tests/image_api.rs` | Yes |
+| Request, `loras` field, flat guidance and strength fields, start images, capability refusals, the 503, `/sdapi/v1/loras` and Turbo step contracts, the served model ID and the generation gate, on a fake model of `gufo-ext-image` | `src/serving/tests/image_api.rs` | Yes |
 | A1111 routes (Gufo's `sdapi_test.cpp`) | `src/serving/tests/sdapi.rs` | Yes |
 | The request decoder against frozen copies of the handlers it replaced, over seeded, mutated and edge bodies under three settings (Gufo's `image_request_test.cpp`) | `src/serving/tests/image_request.rs` | Yes |
 | The decoder's own edges (Gufo's crate tests without the C ABI) | `src/protocol/image_request/src/tests.rs` | Yes |

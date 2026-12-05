@@ -9,6 +9,8 @@ members = [
   "src/ext/engine_runner",
   "src/ext/tts",
   "src/ext/asr",
+  "src/ext/embedding",
+  "src/ext/image",
   "src/ext/extension_manager",
   "src/serving",
   "src/core",
@@ -97,6 +99,10 @@ gufo-engine-runner = { path = "src/ext/engine_runner" }
 gufo-ext-tts = { path = "src/ext/tts" }
 # The speech recognition contract, without HIP for the serving layer.
 gufo-ext-asr = { path = "src/ext/asr" }
+# The embedding contract, without HIP for the serving layer.
+gufo-ext-embedding = { path = "src/ext/embedding" }
+# The image generation contract, without HIP for the serving layer.
+gufo-ext-image = { path = "src/ext/image" }
 # Gufo 0.39.0's audio decoder (symphonia) without Opus: EmbeddingGemma 2
 # audio, Nemotron ASR uploads, and the strict WAV reader of serve, Qwen3-ASR
 # and Qwen3-TTS.

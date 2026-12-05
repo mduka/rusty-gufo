@@ -18,6 +18,7 @@ models = []
 [dependencies]
 gufo-audio-decode.workspace = true
 gufo-core.workspace = true
+gufo-ext-embedding.workspace = true
 gufo-safetensors.workspace = true
 gufo-ffmpeg.workspace = true
 gufo-hip.workspace = true

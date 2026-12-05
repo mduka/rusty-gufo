@@ -4,17 +4,19 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod fake_embedding;
+
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gufo_core::json::{self, Value};
-use gufo_core::text::CancellationCheck;
+use gufo_ext_embedding::{
+    EmbeddingBatch, EmbeddingInfo, EmbeddingInput, EmbeddingModel, EmbeddingPartType,
+    EmbeddingRequestOptions, EmbeddingStatus, EmbeddingVideoOptions, MAX_INPUT_TOKENS,
+};
 use gufo_serve::embedding_service::{
-    EmbeddingBatch, EmbeddingEngine, EmbeddingInput, EmbeddingPartType, EmbeddingRequestOptions,
-    EmbeddingRunner, EmbeddingService, EmbeddingServiceOptions, EmbeddingStatus,
-    EmbeddingVideoOptions, EngineMedia, EngineSequence, EngineVideo, EngineVideoError,
-    MAX_INPUT_TOKENS, load_sentence_transformer_prompts, truncate_keeping_images,
+    EmbeddingService, EmbeddingServiceOptions, load_sentence_transformer_prompts,
 };
 use gufo_serve::embeddings_api::{handle_embeddings_api_request, is_embeddings_api_path};
 use gufo_serve::http::{HttpRequest, HttpResponse};
@@ -98,18 +100,19 @@ impl FakeRunner {
     }
 }
 
-fn service_with(runner: EmbeddingRunner) -> Arc<EmbeddingService> {
-    Arc::new(EmbeddingService::new(EmbeddingServiceOptions {
-        validate_model: false,
-        model_id: "embeddinggemma-2".into(),
-        runner: Some(runner),
-        ..EmbeddingServiceOptions::default()
-    }))
+fn service_with(model: Box<dyn EmbeddingModel>) -> Arc<EmbeddingService> {
+    Arc::new(EmbeddingService::new(
+        model,
+        EmbeddingServiceOptions {
+            model_id: "embeddinggemma-2".into(),
+            ..EmbeddingServiceOptions::default()
+        },
+    ))
 }
 
 fn make_service(runner: &Arc<FakeRunner>) -> Arc<EmbeddingService> {
     let runner = runner.clone();
-    service_with(Box::new(move |inputs, request, batch, error| {
+    service_with(fake_embedding::model(move |inputs, request, batch, error| {
         runner.run(inputs, request, batch, error)
     }))
 }
@@ -157,7 +160,7 @@ fn capturing_service() -> (Arc<EmbeddingService>, Arc<Mutex<Vec<EmbeddingInput>>
     let captured = Arc::new(Mutex::new(Vec::new()));
     let calls = Arc::new(AtomicI32::new(0));
     let (c, n) = (captured.clone(), calls.clone());
-    let service = service_with(Box::new(move |inputs, _, batch, _| {
+    let service = service_with(fake_embedding::model(move |inputs, _, batch, _| {
         n.fetch_add(1, Ordering::SeqCst);
         *c.lock().unwrap() = inputs.to_vec();
         for input in inputs {
@@ -482,7 +485,7 @@ fn limits_and_failures() {
     assert!(service.device_lost(), "the service remembers the lost device");
 
     // A runner that returns fewer vectors than inputs is a server bug.
-    let short_service = service_with(Box::new(|_, _, batch, _| {
+    let short_service = service_with(fake_embedding::model(|_, _, batch, _| {
         batch.embeddings = vec![fake_embedding("only")];
         batch.token_counts = vec![3];
         EmbeddingStatus::Ok
@@ -515,7 +518,7 @@ fn cancellation() {
     // sent.
     let cancelled = Arc::new(AtomicBool::new(false));
     let flag = cancelled.clone();
-    let cancelling = service_with(Box::new(move |inputs, _, batch, _| {
+    let cancelling = service_with(fake_embedding::model(move |inputs, _, batch, _| {
         flag.store(true, Ordering::SeqCst);
         batch.embeddings = vec![fake_embedding(&joined(&inputs[0]))];
         batch.token_counts = vec![3];
@@ -536,68 +539,46 @@ fn cancellation() {
 
 #[test]
 fn service_lifecycle() {
-    // An injected runner needs no model files.
+    // A fake model needs no model files.
     let runner = Arc::new(FakeRunner::default());
     let service = make_service(&runner);
     assert!(service.ready() && service.initialization_error().is_empty(), "fake service is ready");
     assert_eq!(service.model_id(), "embeddinggemma-2", "model id kept");
-    let defaulted = EmbeddingService::new(EmbeddingServiceOptions {
-        validate_model: false,
-        runner: Some(Box::new(|_, _, _, _| EmbeddingStatus::Ok)),
-        ..EmbeddingServiceOptions::default()
-    });
-    assert_eq!(defaulted.model_id(), "embeddinggemma-2", "default model id");
 
-    // Validation rejects a directory that is not an EmbeddingGemma 2
-    // checkpoint.
-    let invalid = EmbeddingService::new(EmbeddingServiceOptions {
-        model_root: "/nonexistent/embeddinggemma".into(),
-        validate_model: true,
-        model_validator: Some(Box::new(|root| root.join("config.json").is_file())),
-        runner: Some(Box::new(|_, _, _, _| EmbeddingStatus::Ok)),
-        ..EmbeddingServiceOptions::default()
-    });
+    // A default prompt that the model does not have leaves the service
+    // unready.
+    let unready = EmbeddingService::new(
+        fake_embedding::model(|_, _, _, _| EmbeddingStatus::Ok),
+        EmbeddingServiceOptions {
+            default_prompt_name: "missing".into(),
+            ..EmbeddingServiceOptions::default()
+        },
+    );
     assert!(
-        !invalid.ready() && !invalid.initialization_error().is_empty(),
-        "an invalid model directory is refused"
+        !unready.ready() && !unready.initialization_error().is_empty(),
+        "an unknown default prompt is refused"
     );
     let mut batch = EmbeddingBatch::default();
     let mut error = String::new();
     assert!(
-        invalid.embed(&["x".into()], None, &mut batch, &mut error) == EmbeddingStatus::Failed
+        unready.embed(&["x".into()], None, &mut batch, &mut error) == EmbeddingStatus::Failed
             && !error.is_empty(),
         "a service that is not ready refuses work"
-    );
-
-    // Without a runner or a native engine nothing can run.
-    let engineless = EmbeddingService::new(EmbeddingServiceOptions {
-        model_root: "/nonexistent".into(),
-        validate_model: false,
-        ..EmbeddingServiceOptions::default()
-    });
-    assert!(
-        !engineless.ready()
-            && engineless.initialization_error() == "embedding service requires the HIP backend",
-        "builds without an engine refuse to start"
     );
 
     // GPU access is serialized.
     let active = Arc::new(AtomicI32::new(0));
     let overlapped = Arc::new(AtomicI32::new(0));
     let (a, o) = (active.clone(), overlapped.clone());
-    let serial = Arc::new(EmbeddingService::new(EmbeddingServiceOptions {
-        validate_model: false,
-        runner: Some(Box::new(move |inputs, _, out, _| {
-            if a.fetch_add(1, Ordering::SeqCst) != 0 {
-                o.fetch_add(1, Ordering::SeqCst);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            out.embeddings = vec![fake_embedding(&joined(&inputs[0]))];
-            out.token_counts = vec![3];
-            a.fetch_sub(1, Ordering::SeqCst);
-            EmbeddingStatus::Ok
-        })),
-        ..EmbeddingServiceOptions::default()
+    let serial = service_with(fake_embedding::model(move |inputs, _, out, _| {
+        if a.fetch_add(1, Ordering::SeqCst) != 0 {
+            o.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        out.embeddings = vec![fake_embedding(&joined(&inputs[0]))];
+        out.token_counts = vec![3];
+        a.fetch_sub(1, Ordering::SeqCst);
+        EmbeddingStatus::Ok
     }));
     let threads: Vec<_> = (0..6)
         .map(|_| {
@@ -619,242 +600,70 @@ fn service_lifecycle() {
     assert_eq!(overlapped.load(Ordering::SeqCst), 0, "the encoder never runs concurrently");
 }
 
-/// The native engine: tokenizing before the device, the byte and token
-/// limits, and the status a failed encode maps to.
-struct FakeEngine {
-    lost: AtomicBool,
-    fail: bool,
-    sequences: Mutex<Vec<Vec<u32>>>,
-    /// What `process_video` reports; `None` without video support.
-    video: Option<EngineVideoError>,
-}
-
-impl EmbeddingEngine for FakeEngine {
-    fn max_token_bytes(&self) -> usize {
-        4
-    }
-
-    fn encode(&self, text: &str) -> Vec<u32> {
-        // One token per word between the markers.
-        let mut ids = vec![2];
-        ids.extend(text.split(' ').map(|word| word.len() as u32));
-        ids.push(1);
-        ids
-    }
-
-    fn encode_truncated(&self, text: &str, max_tokens: usize) -> Vec<u32> {
-        let mut ids = self.encode(text);
-        if ids.len() > max_tokens && max_tokens >= 2 {
-            let end = ids.len() - 1;
-            ids.drain(max_tokens - 1..end);
-        }
-        ids
-    }
-
-    fn supports_vision(&self) -> bool {
-        false
-    }
-
-    fn supports_video(&self) -> bool {
-        self.video.is_some()
-    }
-
-    fn supports_audio(&self) -> bool {
-        false
-    }
-
-    fn image_processor_error(&self) -> String {
-        String::new()
-    }
-
-    fn audio_processor_error(&self) -> String {
-        String::new()
-    }
-
-    fn video_processor_error(&self) -> String {
-        String::new()
-    }
-
-    fn process_image(&self, _: &[u8], _: u32) -> Result<EngineMedia, String> {
-        Err("no images".into())
-    }
-
-    fn process_video(
-        &self,
-        _: &[u8],
-        _: &EmbeddingVideoOptions,
-        _: Option<&CancellationCheck>,
-        _: usize,
-        _: usize,
-    ) -> Result<EngineVideo, EngineVideoError> {
-        Err(self.video.clone().unwrap_or_else(|| EngineVideoError::Invalid("no video".into())))
-    }
-
-    fn process_audio(
-        &self,
-        _: &[u8],
-        _: Option<&CancellationCheck>,
-    ) -> Result<EngineMedia, String> {
-        Err("no audio".into())
-    }
-
-    fn embed(
-        &self,
-        sequences: Vec<EngineSequence>,
-        is_cancelled: Option<CancellationCheck>,
-    ) -> Result<Vec<Vec<f32>>, String> {
-        *self.sequences.lock().unwrap() = sequences.iter().map(|s| s.tokens.clone()).collect();
-        if is_cancelled.is_some_and(|cancelled| cancelled()) {
-            return Err("embedding_gemma2: request cancelled".into());
-        }
-        if self.fail {
-            self.lost.store(true, Ordering::SeqCst);
-            return Err("embedding_gemma2: GPU device lost: reset".into());
-        }
-        Ok(sequences.iter().map(|_| fake_embedding("native")).collect())
-    }
-
-    fn device_lost(&self) -> bool {
-        self.lost.load(Ordering::SeqCst)
-    }
-}
-
-fn native_service(fail: bool) -> (Arc<EmbeddingService>, Arc<FakeEngine>) {
-    native_service_with(fail, None)
-}
-
-fn native_service_with(
-    fail: bool,
-    video: Option<EngineVideoError>,
-) -> (Arc<EmbeddingService>, Arc<FakeEngine>) {
-    let engine = Arc::new(FakeEngine {
-        lost: AtomicBool::new(false),
-        fail,
-        sequences: Mutex::new(Vec::new()),
-        video,
-    });
-    struct Shared(Arc<FakeEngine>);
-    impl EmbeddingEngine for Shared {
-        fn max_token_bytes(&self) -> usize {
-            self.0.max_token_bytes()
-        }
-        fn encode(&self, text: &str) -> Vec<u32> {
-            self.0.encode(text)
-        }
-        fn encode_truncated(&self, text: &str, max_tokens: usize) -> Vec<u32> {
-            self.0.encode_truncated(text, max_tokens)
-        }
-        fn supports_vision(&self) -> bool {
-            self.0.supports_vision()
-        }
-        fn supports_video(&self) -> bool {
-            self.0.supports_video()
-        }
-        fn supports_audio(&self) -> bool {
-            self.0.supports_audio()
-        }
-        fn image_processor_error(&self) -> String {
-            self.0.image_processor_error()
-        }
-        fn audio_processor_error(&self) -> String {
-            self.0.audio_processor_error()
-        }
-        fn video_processor_error(&self) -> String {
-            self.0.video_processor_error()
-        }
-        fn process_image(&self, bytes: &[u8], max_soft_tokens: u32) -> Result<EngineMedia, String> {
-            self.0.process_image(bytes, max_soft_tokens)
-        }
-        fn process_video(
-            &self,
-            bytes: &[u8],
-            options: &EmbeddingVideoOptions,
-            is_cancelled: Option<&CancellationCheck>,
-            frame_budget: usize,
-            soft_token_budget: usize,
-        ) -> Result<EngineVideo, EngineVideoError> {
-            self.0.process_video(bytes, options, is_cancelled, frame_budget, soft_token_budget)
-        }
-        fn process_audio(
-            &self,
-            bytes: &[u8],
-            is_cancelled: Option<&CancellationCheck>,
-        ) -> Result<EngineMedia, String> {
-            self.0.process_audio(bytes, is_cancelled)
-        }
-        fn embed(
-            &self,
-            sequences: Vec<EngineSequence>,
-            is_cancelled: Option<CancellationCheck>,
-        ) -> Result<Vec<Vec<f32>>, String> {
-            self.0.embed(sequences, is_cancelled)
-        }
-        fn device_lost(&self) -> bool {
-            self.0.device_lost()
-        }
-    }
-    let shared = engine.clone();
-    let service = Arc::new(EmbeddingService::new(EmbeddingServiceOptions {
-        model_root: "/models/embeddinggemma-2".into(),
-        model_validator: Some(Box::new(|_| true)),
-        engine_factory: Some(Box::new(move |_| Ok(Box::new(Shared(shared))))),
-        ..EmbeddingServiceOptions::default()
-    }));
-    (service, engine)
-}
-
+/// The public ID is the operator's, else the model's, else Gufo's default;
+/// the names the model declares are accepted, but not listed.
 #[test]
-fn the_native_engine_tokenizes_limits_and_reports_device_loss() {
-    let unvalidated = EmbeddingService::new(EmbeddingServiceOptions {
-        model_root: "/nonexistent".into(),
-        validate_model: false,
-        engine_factory: Some(Box::new(|_| Err("never created".into()))),
-        ..EmbeddingServiceOptions::default()
-    });
-    assert_eq!(
-        unvalidated.initialization_error(),
-        "embedding service requires an EmbeddingGemma 2 model directory",
-        "the native engine is always validated"
+fn the_public_id_comes_from_the_operator_or_the_model() {
+    let service = |info: EmbeddingInfo, operator: &str| {
+        let model = fake_embedding::declared(info, |_, _, _, _, _, _| EmbeddingStatus::Ok);
+        let options = EmbeddingServiceOptions {
+            model_id: operator.into(),
+            ..EmbeddingServiceOptions::default()
+        };
+        EmbeddingService::new(model, options)
+    };
+    let id = |declared: &str, operator: &str| {
+        let info = EmbeddingInfo { model_id: declared.into(), ..fake_embedding::gemma() };
+        service(info, operator).model_id()
+    };
+    assert_eq!(id("", ""), "embeddinggemma-2");
+    assert_eq!(id("other-embedder", ""), "other-embedder");
+    assert_eq!(id("other-embedder", "embedder"), "embedder");
+    let family = service(
+        EmbeddingInfo { aliases: vec!["gemma-embedding".into()], ..fake_embedding::gemma() },
+        "",
     );
-    let failing = EmbeddingService::new(EmbeddingServiceOptions {
-        model_validator: Some(Box::new(|_| true)),
-        engine_factory: Some(Box::new(|_| {
-            Err("embedding encoder failed to load: no device".into())
-        })),
-        ..EmbeddingServiceOptions::default()
-    });
-    assert!(!failing.ready());
-    assert_eq!(failing.initialization_error(), "embedding encoder failed to load: no device");
+    assert!(family.serves_model("embeddinggemma-2") && family.serves_model("gemma-embedding"));
+    assert!(!family.serves_model("other") && family.model_aliases().is_empty());
+}
 
-    let (service, engine) = native_service(false);
-    assert!(service.ready());
-    let response = send(&service, r#"{"input":["a bb","ccc"]}"#);
-    assert_eq!(response.status, 200);
-    assert_eq!(
-        *engine.sequences.lock().unwrap(),
-        vec![vec![2, 1, 2, 1], vec![2, 3, 1]],
-        "texts are tokenized with their markers"
-    );
-    let body = parse(&response);
-    assert_eq!(body.find("usage").unwrap().member_size("prompt_tokens", 0), 7);
-
-    // Longer than 8,192 tokens of at most four bytes: refused untokenized.
-    let oversized = "x".repeat(8192 * 4 + 1);
-    let response = send(&service, &format!(r#"{{"input":["ok","{oversized}"]}}"#));
-    expect_error(&response, 400, "context_length_exceeded", "byte limit");
-    // 8,191 words and the markers: one token too many.
-    let words = vec!["y"; 8191].join(" ");
-    let response = send(&service, &format!(r#"{{"input":["{words}"]}}"#));
-    expect_error(&response, 400, "context_length_exceeded", "token limit");
-    let words = vec!["y"; 8190].join(" ");
-    assert_eq!(send(&service, &format!(r#"{{"input":["{words}"]}}"#)).status, 200);
-
-    let cancelled = send_with(&service, r#"{"input":"x"}"#, "POST", Some(Arc::new(|| true)));
-    expect_error(&cancelled, 499, "cancelled", "cancelled on the device");
-
-    let (lost, _) = native_service(true);
-    expect_error(&send(&lost, r#"{"input":"x"}"#), 503, "device_lost", "lost device");
-    assert!(lost.device_lost());
+/// A model that admits requests itself takes two at once, where the service
+/// admits any other one at a time.
+#[test]
+fn a_concurrent_model_admits_requests_itself() {
+    let together = |concurrent: bool| {
+        let inside = Arc::new(AtomicI32::new(0));
+        let peak = Arc::new(AtomicI32::new(0));
+        let (i, p) = (inside.clone(), peak.clone());
+        let info = EmbeddingInfo { concurrent, ..fake_embedding::gemma() };
+        let model = fake_embedding::declared(info, move |inputs, _, _, _, batch, _| {
+            p.fetch_max(i.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while p.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            i.fetch_sub(1, Ordering::SeqCst);
+            batch.embeddings = vec![fake_embedding(&joined(&inputs[0]))];
+            batch.token_counts = vec![3];
+            EmbeddingStatus::Ok
+        });
+        let service = EmbeddingService::new(model, EmbeddingServiceOptions::default());
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut batch = EmbeddingBatch::default();
+                    let mut error = String::new();
+                    assert_eq!(
+                        service.embed(&["x".into()], None, &mut batch, &mut error),
+                        EmbeddingStatus::Ok
+                    );
+                });
+            }
+        });
+        peak.load(Ordering::SeqCst)
+    };
+    assert_eq!(together(true), 2);
+    assert_eq!(together(false), 1);
 }
 
 #[test]
@@ -1277,38 +1086,23 @@ fn truncate() {
     assert_eq!(send(&service, r#"{"input":"a","truncate":null}"#).status, 200);
 }
 
-/// The native path's cut for inputs with images: 2 = <bos>, 1 = <eos>,
-/// 9 = image placeholder, 8 = end-of-image marker, 5 = text.
-#[test]
-fn truncation_keeps_images_whole() {
-    let mut text = vec![2, 5, 5, 5, 5, 5, 1];
-    assert!(truncate_keeping_images(&mut text, 4, 9) && text == [2, 5, 5, 1]);
-    let mut image = vec![2, 5, 9, 9, 8, 5, 5, 5, 1];
-    assert!(truncate_keeping_images(&mut image, 6, 9) && image == [2, 5, 9, 9, 8, 1]);
-    let mut marker = vec![2, 5, 9, 9, 8, 5, 5, 5, 1];
-    assert!(!truncate_keeping_images(&mut marker, 5, 9) && marker == [2, 5, 9, 9, 8, 5, 5, 5, 1]);
-    let mut inside = vec![2, 9, 9, 9, 8, 5, 1];
-    assert!(!truncate_keeping_images(&mut inside, 3, 9));
-    let mut fits = vec![2, 9, 8, 1];
-    assert!(truncate_keeping_images(&mut fits, 4, 9) && fits == [2, 9, 8, 1]);
-}
-
 fn prompt_service(runner: &Arc<FakeRunner>, default_name: &str) -> Arc<EmbeddingService> {
     let runner = runner.clone();
-    Arc::new(EmbeddingService::new(EmbeddingServiceOptions {
-        validate_model: false,
-        model_id: "embeddinggemma-2".into(),
-        prompts: [
-            ("query".to_owned(), "task: search result | query: ".to_owned()),
-            ("document".to_owned(), "title: none | text: ".to_owned()),
-        ]
-        .into(),
-        default_prompt_name: default_name.into(),
-        runner: Some(Box::new(move |inputs, request, batch, error| {
+    Arc::new(EmbeddingService::new(
+        fake_embedding::model(move |inputs, request, batch, error| {
             runner.run(inputs, request, batch, error)
-        })),
-        ..EmbeddingServiceOptions::default()
-    }))
+        }),
+        EmbeddingServiceOptions {
+            model_id: "embeddinggemma-2".into(),
+            prompts: [
+                ("query".to_owned(), "task: search result | query: ".to_owned()),
+                ("document".to_owned(), "title: none | text: ".to_owned()),
+            ]
+            .into(),
+            default_prompt_name: default_name.into(),
+            ..EmbeddingServiceOptions::default()
+        },
+    ))
 }
 
 #[test]
@@ -1423,7 +1217,7 @@ fn prompt_names() {
 fn typed_video_input() {
     let captured = Arc::new(Mutex::new((Vec::new(), EmbeddingRequestOptions::default())));
     let c = captured.clone();
-    let service = service_with(Box::new(move |inputs, options, batch, _| {
+    let service = service_with(fake_embedding::model(move |inputs, options, batch, _| {
         *c.lock().unwrap() = (inputs.to_vec(), *options);
         for input in inputs {
             let text = joined(input);
@@ -1588,43 +1382,46 @@ fn image_soft_tokens() {
     assert_eq!(last(), 280, "a video budget does not change the image default");
 }
 
-/// The native service refuses video without the model's support, reports a
-/// video it cannot decode as the client's error and missing video libraries
-/// as its own.
+/// The host reads a model's media parts within the request's budget, so
+/// its refusals reach the client as the model reports them, and a model's
+/// video failures are the client's or the server's error (Gufo's native
+/// video cases; `gufo_embedding_gemma2::embedding` tests the model's side).
 #[test]
-fn native_video_failures() {
+fn media_reads_and_video_failures() {
     let video = r#"{"input":[{"content":[{"type":"input_video","input_video":{"data":"AAAA"}}]}]}"#;
-    let (unsupported, _) = native_service(false);
-    let response = send(&unsupported, video);
-    expect_error(&response, 400, "invalid_video_input", "video unsupported");
-    assert_eq!(
-        parse(&response).find("error").unwrap().member_str("message", ""),
-        "unsupported embedding vision configuration"
-    );
-    let (invalid, _) = native_service_with(
-        false,
-        Some(EngineVideoError::Invalid("embedding video has no video stream".into())),
-    );
+    let reading = |status: EmbeddingStatus, failure: &'static str| {
+        service_with(fake_embedding::declared(
+            fake_embedding::gemma(),
+            move |inputs, _, media, _, _, error| {
+                for part in inputs.iter().flat_map(|input| &input.content) {
+                    if let Err(refused) = media.read_video(&part.value) {
+                        *error = refused;
+                        return EmbeddingStatus::InvalidVideoInput;
+                    }
+                }
+                *error = failure.into();
+                status
+            },
+        ))
+    };
+    let message =
+        |response: &HttpResponse| parse(response).find("error").unwrap().member_str("message", "");
+    let invalid =
+        reading(EmbeddingStatus::InvalidVideoInput, "embedding video has no video stream");
     let response = send(&invalid, video);
     expect_error(&response, 400, "invalid_video_input", "undecodable video");
-    assert_eq!(
-        parse(&response).find("error").unwrap().member_str("message", ""),
-        "embedding video has no video stream"
+    assert_eq!(message(&response), "embedding video has no video stream");
+    let response = send(
+        &invalid,
+        r#"{"input":[{"content":[{"type":"input_video","input_video":{"data":"data:video/avi;base64,AAAA"}}]}]}"#,
     );
-    expect_error(
-        &send(
-            &invalid,
-            r#"{"input":[{"content":[{"type":"input_video","input_video":{"data":"data:video/avi;base64,AAAA"}}]}]}"#,
-        ),
-        400,
-        "invalid_video_input",
-        "unsupported video media type",
+    expect_error(&response, 400, "invalid_video_input", "unsupported video media type");
+    assert_eq!(message(&response), "unsupported media data URL type");
+    let missing = reading(
+        EmbeddingStatus::Failed,
+        "cannot load runtime library libavformat.so.62: not found",
     );
-    let (missing, _) = native_service_with(
-        false,
-        Some(EngineVideoError::Library(
-            "cannot load runtime library libavformat.so.62: not found".into(),
-        )),
-    );
-    expect_error(&send(&missing, video), 500, "embedding_failed", "missing video libraries");
+    let response = send(&missing, video);
+    expect_error(&response, 500, "embedding_failed", "missing video libraries");
+    assert_eq!(message(&response), "cannot load runtime library libavformat.so.62: not found");
 }

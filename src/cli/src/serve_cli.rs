@@ -12,7 +12,8 @@ use std::time::Duration;
 use gufo_core::json::Value;
 use gufo_core::sampling::{SamplingConfig, SamplingOverrides};
 use gufo_core::text::{ReasoningEffort, ReasoningOptions};
-use gufo_serve::image_api::{ImageLora, ImageLoraOptions, validate_lora_options};
+use gufo_ext_image::ImageLora;
+use gufo_serve::image_api::{ImageLoraOptions, validate_lora_options};
 use gufo_serve::logging::LogLevel;
 use gufo_serve::openai_chat::{ApiCompat, ResponsesReasoningTarget};
 use gufo_serve::pool::{

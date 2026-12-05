@@ -14,12 +14,14 @@
 //! - [`random`]: the request's noise (`std::mt19937_64` and libstdc++'s
 //!   normal distribution);
 //! - [`runtime`], [`pipeline`]: the device operators and the generation
-//!   ([`Model`]).
+//!   ([`Model`]);
+//! - [`image_model`]: the model of `gufo serve image` (`gufo-ext-image`).
 
 #![forbid(unsafe_code)]
 
 mod host;
 pub mod image;
+pub mod image_model;
 pub mod lora;
 pub mod memory;
 pub mod pipeline;

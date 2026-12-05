@@ -8,13 +8,13 @@ use std::fmt::Write as _;
 
 use gufo_core::json::{Value, format_number};
 use gufo_core::text::ErrorKind;
+use gufo_ext_image::{ImageError, ImageLora, ImageMetrics, ImageRequest};
 use gufo_image_request::Api;
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::image_service::{
-    DecodedImageRequest, GeneratedImage, ImageError, ImageLora, ImageMetrics, ImageRequest,
-    ImageService, decimal, decode_image_request, generate_images, shortest_f32,
-    validate_image_request,
+    DecodedImageRequest, GeneratedImage, ImageService, decimal, decode_image_request,
+    generate_images, shortest_f32, validate_image_request,
 };
 use crate::metrics::format_general;
 

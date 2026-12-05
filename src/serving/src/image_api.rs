@@ -4,21 +4,20 @@
 //! request decoding ([`decode_image_request`]).
 //!
 //! The service types live in [`crate::image_service`] and are re-exported
-//! here.
+//! here; the model's request and result types are `gufo-ext-image`'s.
 
 use gufo_core::json::Value;
 use gufo_core::text::{Error, ErrorKind, Result};
+use gufo_ext_image::ImageError;
 use gufo_image_request::Api;
 
 use crate::http::{HttpRequest, HttpResponse};
 
 pub use crate::image_service::{
-    DecodedImageRequest, DeviceLostProbe, GeneratedImage, Image, ImageBackground,
-    ImageCapabilities, ImageCodec, ImageError, ImageLora, ImageLoraInfo, ImageLoraListing,
-    ImageLoraOptions, ImageLoras, ImageMetrics, ImageRequest, ImageRequestRejection, ImageResult,
-    ImageRunner, ImageService, MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SEED,
-    decode_image_request, generate_images, random_image_seed, validate_image_request,
-    validate_lora_options,
+    DecodedImageRequest, GeneratedImage, ImageBackground, ImageLoraListing, ImageLoraOptions,
+    ImageRequestRejection, ImageService, ImageServiceOptions, MAX_ENCODED_IMAGE_BYTES,
+    MAX_IMAGE_PIXELS, MAX_IMAGE_SEED, decode_image_request, generate_images, random_image_seed,
+    validate_image_request, validate_lora_options,
 };
 
 fn error(status: u16, message: &str, code: &str) -> HttpResponse {
