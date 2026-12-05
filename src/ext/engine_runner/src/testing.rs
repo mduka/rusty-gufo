@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gufo_cache::{
-    Adapter, Completion, ComponentId, ComponentPosition, MutationGuard, Region,
+    Adapter, Completion, ComponentId, ComponentKind, ComponentPosition, MutationGuard, Region,
     Result as CacheResult, Rows, TransferResult, first_chunk_row,
 };
 use gufo_core::sampling::{SamplerState, SamplingConfig};
@@ -223,7 +223,9 @@ pub fn greedy_sampler() -> SamplerState {
         .unwrap()
 }
 
-/// Greedy decoding from the slot's frontier.
+/// Greedy decoding from the slot's frontier, one token a step: selected
+/// and advanced by the host, or one round of an engine that decodes in
+/// rounds. A stop token ends it early.
 pub fn continue_greedy<E: Engine>(
     runner: &EngineRunner<E>,
     slot: &mut EngineSlot<E>,
@@ -231,13 +233,18 @@ pub fn continue_greedy<E: Engine>(
 ) -> Vec<Token> {
     runner.reconcile_state(slot, 0).unwrap();
     let mut sampler = greedy_sampler();
-    (0..count)
-        .map(|_| {
-            let token = runner.select_next(slot, &mut sampler).unwrap().token;
-            runner.advance(slot, token).unwrap();
-            token
-        })
-        .collect()
+    let mut tokens = Vec::with_capacity(count);
+    while tokens.len() < count {
+        let step = runner.decode_step(slot, 1, &mut sampler).unwrap();
+        for selection in &step.selections {
+            sampler.accept(selection.token).unwrap();
+        }
+        tokens.extend(step.selections.iter().map(|selection| selection.token));
+        if step.stop {
+            break;
+        }
+    }
+    tokens
 }
 
 /// Prefills `prompt` from position zero, as serving does.
@@ -312,7 +319,7 @@ pub fn check_round_trip<E: Engine>(
     let checkpoint = capture(adapter, &source, streams);
     load(adapter, &mut target, &checkpoint, streams, false);
     assert!(
-        runner.select_next(&mut target, &mut greedy_sampler()).is_err(),
+        runner.decode_step(&mut target, 1, &mut greedy_sampler()).is_err(),
         "a restoring slot executed"
     );
     assert!(
@@ -348,6 +355,87 @@ pub fn check_round_trip<E: Engine>(
     println!("round trip at {tokens} tokens: identical components, row and decode");
 }
 
+/// An engine that lends its append rows: a restore that takes every append
+/// component from rows another state lends (borrowed inside a capture, one
+/// of them outside it) equals the copied checkpoint and decodes alike.
+pub fn check_lending<E: Engine>(
+    runner: &EngineRunner<E>,
+    adapter: &InventoryAdapter<E>,
+    streams: &TransferPool,
+    tokens: usize,
+    decode_tokens: usize,
+) {
+    let guard = Arc::new(Guard::default());
+    let (mut source, mut target) = (slot(adapter, &guard), slot(adapter, &guard));
+    let prompt = prompt(runner, tokens, 0x7f4a_7c15);
+    sync(runner, &mut source, &prompt);
+    let checkpoint = capture(adapter, &source, streams);
+    let appends: Vec<usize> = adapter
+        .components()
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind == ComponentKind::AppendRows)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!appends.is_empty(), "an engine that lends rows has no append rows");
+    let rows = |i: usize| checkpoint.positions[i].valid_rows;
+    let mut lent = Vec::with_capacity(appends.len());
+    {
+        let _scope = adapter.begin_capture(&mut source).unwrap();
+        for &i in &appends[1..] {
+            let id = adapter.components()[i].id;
+            lent.push(adapter.borrow_rows_view(&source, id, 0, rows(i)).expect("rows not lent"));
+        }
+    }
+    // Outside a capture the borrow settles the engine's stream itself.
+    let id = adapter.components()[appends[0]].id;
+    lent.insert(
+        0,
+        adapter.borrow_rows_view(&source, id, 0, rows(appends[0])).expect("rows not lent"),
+    );
+
+    adapter.begin_restore(&mut target, &checkpoint.positions).unwrap();
+    for (i, component) in adapter.components().iter().enumerate() {
+        let mut stream = streams.try_acquire().unwrap();
+        let completion = if let Some(k) = appends.iter().position(|&a| a == i) {
+            adapter.copy_rows_in(&mut target, component.id, 0, rows(i), &lent[k], &mut stream)
+        } else {
+            let bytes = &checkpoint.bytes[i];
+            let source = pages(bytes.len());
+            source.copy_from(bytes).unwrap();
+            if component.row_bytes != 0 {
+                let begin = first_chunk_row(component, rows(i));
+                adapter.copy_rows_in(
+                    &mut target,
+                    component.id,
+                    begin,
+                    rows(i),
+                    &source,
+                    &mut stream,
+                )
+            } else {
+                adapter.load_private(&mut target, component.id, &source, &mut stream)
+            }
+        };
+        wait(completion.unwrap());
+    }
+    assert!(
+        adapter.validate(&mut target, &checkpoint.positions).unwrap(),
+        "a restore from lent rows failed validation"
+    );
+    drop(lent);
+    assert!(capture(adapter, &target, streams) == checkpoint, "a restore from lent rows differs");
+    assert_eq!(
+        continue_greedy(runner, &mut target, decode_tokens),
+        continue_greedy(runner, &mut source, decode_tokens),
+        "decode after a restore from lent rows diverged"
+    );
+    println!(
+        "lending at {tokens} tokens: {} append components restored from lent rows",
+        appends.len()
+    );
+}
+
 pub fn check_refusals<E: Engine>(
     runner: &EngineRunner<E>,
     adapter: &InventoryAdapter<E>,
@@ -369,7 +457,7 @@ pub fn check_refusals<E: Engine>(
     // A missing byte latches failure until the slot is invalidated.
     load(adapter, &mut slot, &checkpoint, streams, true);
     assert!(
-        runner.select_next(&mut slot, &mut greedy_sampler()).is_err(),
+        runner.decode_step(&mut slot, 1, &mut greedy_sampler()).is_err(),
         "a restoring slot executed"
     );
     assert!(
@@ -485,6 +573,9 @@ pub fn conformance<E: Engine>(
     check_refusals(runner, &adapter, &streams);
     for &tokens in conformance.round_trips {
         check_round_trip(runner, &adapter, &streams, tokens, conformance.decode_tokens);
+        if runner.engine().inventory().lends_append_rows() {
+            check_lending(runner, &adapter, &streams, tokens, conformance.decode_tokens);
+        }
     }
     for &(tokens, groups) in conformance.layer_groups {
         check_layer_groups(runner, &adapter, &streams, tokens, groups, conformance.decode_tokens);

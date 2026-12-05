@@ -27,6 +27,9 @@ models = []
 # The component descriptors of the checkpoint layout (state_layout).
 gufo-cache.workspace = true
 gufo-core.workspace = true
+# Inkling as an engine of the host's runner (runner/llm_engine).
+gufo-engine-runner.workspace = true
+gufo-ext-llm.workspace = true
 gufo-formats.workspace = true
 # Maps the GGUF (the tokenizer, the probe), uploads the weights, takes a
 # session's state buffers and backs the component cache (cache_backing).
@@ -42,6 +45,7 @@ memchr.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+gufo-engine-runner = { workspace = true, features = ["testing"] }
 # Reads the renderer's output back with the serving parser (tests/text.rs).
 gufo-serve.workspace = true
 

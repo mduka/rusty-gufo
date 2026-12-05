@@ -1,7 +1,10 @@
 //! The engine: a model's forward pass over an inventoried state.
 
-use gufo_core::text::{DeviceStatus, Result, Token};
+use std::sync::Arc;
+
+use gufo_core::text::{CancellationCheck, DeviceStatus, Result, Token};
 use gufo_hip::{DeviceSlice, DeviceSliceMut, Stream};
+use gufo_mem::StateAccount;
 
 use crate::head::{FrontierRow, RowWant};
 use crate::image::{ImageInput, ImageSpan};
@@ -37,9 +40,10 @@ pub struct EngineInfo {
     pub incremental_text_is_exact: bool,
     /// Tokens a pass evaluates at most past its end, beside its last
     /// forward, for the next pass to adopt ([`PassInput::lookahead`]); zero
-    /// for none. With lookahead a step can also stop at a boundary inside it
-    /// ([`PassInput::boundary`]).
+    /// for none.
     pub lookahead_rows: usize,
+    /// How a pass hands the host states inside it to capture.
+    pub in_pass_checkpoints: InPassCheckpoints,
     /// An image's rows attend each other: a step never ends inside an image
     /// or before the token that closes it (the prompt context's prefill
     /// stops).
@@ -48,6 +52,12 @@ pub struct EngineInfo {
     /// or pass evaluates it ([`EngineState::has_pending_token`]), so a
     /// request needs no final advance.
     pub pending_tokens: bool,
+    /// Every decode, of one token or more, runs as a round of the engine's
+    /// [`Speculation`]: the engine selects its tokens with the request's
+    /// sampler and evaluates each token it emits, keeping the next selection
+    /// until the next round, so a request needs no final advance. The host
+    /// never selects for it.
+    pub decode_in_rounds: bool,
     /// A prefill frontier between planned boundaries is a valid
     /// continuation: cancellation keeps it.
     pub retains_cancelled_prefill: bool,
@@ -62,6 +72,28 @@ pub struct EngineInfo {
     /// 512 MiB.
     pub ram_cache_reserve_bytes: Option<usize>,
     pub ram_cache_short_grow_ahead_bytes: Option<usize>,
+    /// The cache gets transfer streams and leases for the number of
+    /// sessions the server runs (`CreateComponentCacheResourcesForSessions`)
+    /// instead of the host's defaults.
+    pub transfers_per_session: bool,
+}
+
+/// How a pass hands the host the states at boundaries inside it
+/// (`InPassCheckpoint`), which the cache captures in place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InPassCheckpoints {
+    #[default]
+    None,
+    /// The pass stops at its one boundary and evaluates the rest of its
+    /// tokens beside it as lookahead, which [`Engine::resume_pass`] adopts:
+    /// boundaries lie within [`EngineInfo::lookahead_rows`] of the step's
+    /// end, and a step with one is not split into layer groups.
+    Stop,
+    /// The pass runs whole, in layer groups if asked, and then reads as the
+    /// state at each of up to `max` boundaries in turn
+    /// ([`Engine::accepts_boundary`]); [`Engine::resume_pass`] moves to the
+    /// next one or ends the step.
+    Views { max: usize },
 }
 
 /// Device memory an engine holds and a state takes.
@@ -73,6 +105,12 @@ pub struct EngineResources {
     pub state_bytes: usize,
     /// Scratch beyond both, such as an image encoder's.
     pub scratch_bytes: Option<usize>,
+    /// Bytes of `state_bytes` mapped only as rows are written, which the
+    /// states account for ([`EngineState::state_account`]).
+    pub demand_mapped_bytes: Option<usize>,
+    /// What capturing one in-pass checkpoint takes besides the cache's
+    /// copies (`PrefillCheckpointBytes`); `None` claims a whole state.
+    pub boundary_bytes: Option<usize>,
 }
 
 /// An image a pass reaches: where its rows stand and the engine's
@@ -86,16 +124,20 @@ pub struct PassImage<'a, M> {
 /// they reach, and what may follow.
 pub struct PassInput<'a, M> {
     pub tokens: &'a [Token],
+    /// The request's prompt, of which `tokens` are the part from the state's
+    /// position on: for an engine that reads tokens before the pass or
+    /// whether the pass ends the prompt.
+    pub prompt: &'a [Token],
     /// In prompt order.
     pub images: &'a [PassImage<'a, M>],
     /// Text tokens likely to follow the pass ([`EngineInfo::lookahead_rows`]
     /// at most): evaluated beside its last forward while the state ends at
     /// `tokens`; a later pass that takes exactly them adopts their rows.
     pub lookahead: &'a [Token],
-    /// A position inside the pass where it stops with the rest of `tokens`
-    /// as its lookahead ([`PassProgress::Boundary`]), so the host can
-    /// capture the state there; [`Engine::resume_pass`] adopts the rest.
-    pub boundary: Option<u32>,
+    /// Ascending positions inside the pass where the host captures the
+    /// state ([`EngineInfo::in_pass_checkpoints`]): the pass returns
+    /// [`PassProgress::Boundary`] with the index of each in turn.
+    pub boundaries: &'a [u32],
 }
 
 /// The embedding of an engine's image input.
@@ -108,9 +150,9 @@ pub enum PassProgress {
     /// Between two layer groups, with the device idle. The state holds the
     /// rest of the pass.
     Paused,
-    /// At [`PassInput::boundary`]: the state reads as a state that a pass
-    /// ending there leaves, and holds the rest of the pass as its lookahead.
-    Boundary,
+    /// At [`PassInput::boundaries`]`[index]`: the state reads as a state
+    /// that a pass ending there leaves, and holds the rest of the step.
+    Boundary(usize),
     /// The tokens are appended; the frontier's row is on the device.
     Done,
 }
@@ -190,6 +232,24 @@ pub trait EngineState: Send + 'static {
     fn allocated_bytes(&self) -> Option<usize> {
         None
     }
+    /// The account of the state's demand-mapped bytes
+    /// ([`EngineResources::demand_mapped_bytes`]).
+    fn state_account(&self) -> Option<Arc<StateAccount>> {
+        None
+    }
+    /// Text the emitted tokens' pieces held back so far (`HeldText`), as of
+    /// them plus `unadvanced`, a selected token not emitted yet: an engine
+    /// whose later tokens decide what earlier ones mean publishes it when
+    /// generation ends.
+    fn held_text(&self, unadvanced: Option<Token>) -> Vec<u8> {
+        let _ = unadvanced;
+        Vec::new()
+    }
+    /// The request's cancellation check (`None` clears it), for an engine
+    /// that polls it inside a pass.
+    fn set_cancellation_check(&mut self, check: Option<CancellationCheck>) {
+        let _ = check;
+    }
 }
 
 /// A model's forward pass over an inventoried state. Methods taking `&self`
@@ -212,6 +272,13 @@ pub trait Engine: Send + Sync + 'static {
     /// A new state at position zero, of the inventory's context.
     fn new_state(&self) -> Result<Self::State>;
 
+    /// The prompt context of the state's request (`None` clears it), for an
+    /// engine that reads more of it than its images, such as the prompt's
+    /// tokens or tools.
+    fn set_prompt(&self, state: &mut Self::State, prompt: Option<&Arc<ImagesPrompt<Self>>>) {
+        let _ = (state, prompt);
+    }
+
     /// Runs `input` from the state's position on, split into about
     /// `layer_groups` groups: with more than one, the pass may return
     /// [`PassProgress::Paused`] between them.
@@ -222,6 +289,14 @@ pub trait Engine: Send + Sync + 'static {
         layer_groups: usize,
     ) -> Result<PassProgress>;
     fn resume_pass(&self, state: &mut Self::State) -> Result<PassProgress>;
+
+    /// With [`InPassCheckpoints::Views`]: whether a pass over rows
+    /// `offset..end` can read as the state at `boundary`
+    /// (`CanCaptureInPass`).
+    fn accepts_boundary(&self, offset: u32, end: u32, boundary: u32) -> bool {
+        let _ = (offset, end, boundary);
+        false
+    }
 
     /// One token of each lane, in one pass when there are several. Each
     /// lane's frontier then holds its next row and the head its want asks

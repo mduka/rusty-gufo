@@ -46,6 +46,44 @@ pub struct Slot<K: DeviceCopy, H: DeviceCopy> {
     pub rows: u32,
 }
 
+/// The K and V caches of one slot whose history lies in the table's
+/// shared buffer ([`SlotTable::with_histories`]).
+pub struct SlotCaches<K: DeviceCopy> {
+    pub k: DeviceBuffer<K>,
+    pub v: DeviceBuffer<K>,
+    pub rows: u32,
+}
+
+/// Where a table's histories live: a buffer per slot, or one buffer that
+/// holds `each` elements of every slot in slot order.
+enum Histories<H: DeviceCopy> {
+    PerSlot(Vec<DeviceBuffer<H>>),
+    Shared { buffer: DeviceBuffer<H>, each: usize },
+}
+
+impl<H: DeviceCopy> Histories<H> {
+    fn on_stream(&self, stream: &Stream) -> bool {
+        match self {
+            Self::PerSlot(histories) => histories.iter().all(|h| on_stream(h, stream)),
+            Self::Shared { buffer, .. } => on_stream(buffer, stream),
+        }
+    }
+
+    fn get(&self, slot: usize) -> DeviceSlice<'_, H> {
+        match self {
+            Self::PerSlot(histories) => histories[slot].as_slice(),
+            Self::Shared { buffer, each } => buffer.slice(slot * each..(slot + 1) * each),
+        }
+    }
+
+    fn get_mut(&mut self, slot: usize) -> DeviceSliceMut<'_, H> {
+        match self {
+            Self::PerSlot(histories) => histories[slot].as_mut_slice(),
+            Self::Shared { buffer, each } => buffer.slice_mut(slot * *each..(slot + 1) * *each),
+        }
+    }
+}
+
 /// Byte extents every slot of a table (or of a step's sessions) covers:
 /// `row_bytes` of each K and V cache row, `history_bytes` of a history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +150,8 @@ fn on_stream<T: DeviceCopy>(buffer: &DeviceBuffer<T>, stream: &Stream) -> bool {
 /// buffers they name, which the table owns. The entries never change.
 pub struct SlotTable<K: DeviceCopy, H: DeviceCopy> {
     storage: DeviceBuffer<u64>,
-    slots: Vec<Slot<K, H>>,
+    caches: Vec<SlotCaches<K>>,
+    histories: Histories<H>,
     /// The entries as written, for the shadows of steps.
     words: Vec<[u64; ENTRY_WORDS]>,
     extents: SlotExtents,
@@ -128,27 +167,56 @@ impl<K: DeviceCopy, H: DeviceCopy> SlotTable<K, H> {
         storage: DeviceBuffer<u8>,
         slots: Vec<Slot<K, H>>,
     ) -> Result<Self, HipError> {
+        let (caches, histories) = slots
+            .into_iter()
+            .map(|Slot { k, v, history, rows }| (SlotCaches { k, v, rows }, history))
+            .unzip();
+        Self::build(stream, storage, caches, Histories::PerSlot(histories))
+    }
+
+    /// As [`new`](Self::new), with every slot's history in one buffer of
+    /// histories of equal length in slot order, which a copy may move whole
+    /// ([`shared_histories`](Self::shared_histories)).
+    pub fn with_histories(
+        stream: &Stream,
+        storage: DeviceBuffer<u8>,
+        caches: Vec<SlotCaches<K>>,
+        histories: DeviceBuffer<H>,
+    ) -> Result<Self, HipError> {
+        let n = caches.len();
+        if n == 0 || !histories.len().is_multiple_of(n) {
+            return Err(HipError::refused("histories do not divide among the slots"));
+        }
+        let each = histories.len() / n;
+        Self::build(stream, storage, caches, Histories::Shared { buffer: histories, each })
+    }
+
+    fn build(
+        stream: &Stream,
+        storage: DeviceBuffer<u8>,
+        caches: Vec<SlotCaches<K>>,
+        histories: Histories<H>,
+    ) -> Result<Self, HipError> {
         let mut storage = storage.reinterpret::<u64>()?;
         let foreign = !on_stream(&storage, stream)
-            || slots.iter().any(|slot| {
-                !on_stream(&slot.k, stream)
-                    || !on_stream(&slot.v, stream)
-                    || !on_stream(&slot.history, stream)
-            });
+            || !histories.on_stream(stream)
+            || caches.iter().any(|c| !on_stream(&c.k, stream) || !on_stream(&c.v, stream));
         if foreign {
             return Err(HipError::refused("slot table of buffers of another stream"));
         }
-        let extents = SlotExtents::covered(slots.iter().map(|slot| {
-            (byte_len(&slot.k), byte_len(&slot.v), byte_len(&slot.history), slot.rows)
+        let extents = SlotExtents::covered(caches.iter().enumerate().map(|(i, c)| {
+            let history = histories.get(i).len() * size_of::<H>();
+            (byte_len(&c.k), byte_len(&c.v), history, c.rows)
         }))?;
-        let words: Vec<[u64; ENTRY_WORDS]> = slots
+        let words: Vec<[u64; ENTRY_WORDS]> = caches
             .iter()
-            .map(|slot| {
+            .enumerate()
+            .map(|(i, c)| {
                 entry_words(
-                    slot.k.as_slice().address(),
-                    slot.v.as_slice().address(),
-                    slot.history.as_slice().address(),
-                    slot.rows,
+                    c.k.as_slice().address(),
+                    c.v.as_slice().address(),
+                    histories.get(i).address(),
+                    c.rows,
                 )
             })
             .collect();
@@ -157,16 +225,16 @@ impl<K: DeviceCopy, H: DeviceCopy> SlotTable<K, H> {
             return Err(HipError::refused("slot table storage holds too few entries"));
         }
         stream.upload(words.as_flattened(), storage.slice_mut(0..len))?;
-        Ok(Self { storage, slots, words, extents })
+        Ok(Self { storage, caches, histories, words, extents })
     }
 
     /// Slots of the table.
     pub fn len(&self) -> usize {
-        self.slots.len()
+        self.caches.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.caches.is_empty()
     }
 
     /// What every slot covers.
@@ -176,37 +244,67 @@ impl<K: DeviceCopy, H: DeviceCopy> SlotTable<K, H> {
 
     /// Rows of slot `slot`'s caches; panics out of range, like indexing.
     pub fn rows(&self, slot: usize) -> u32 {
-        self.slots[slot].rows
+        self.caches[slot].rows
     }
 
     /// Slot `slot`'s K cache, for its state region and read views.
     pub fn k(&self, slot: usize) -> &DeviceBuffer<K> {
-        &self.slots[slot].k
+        &self.caches[slot].k
     }
 
     pub fn v(&self, slot: usize) -> &DeviceBuffer<K> {
-        &self.slots[slot].v
+        &self.caches[slot].v
     }
 
-    pub fn history(&self, slot: usize) -> &DeviceBuffer<H> {
-        &self.slots[slot].history
+    pub fn history(&self, slot: usize) -> DeviceSlice<'_, H> {
+        self.histories.get(slot)
+    }
+
+    /// Every slot's history in slot order, when the table holds them in one
+    /// buffer ([`with_histories`](Self::with_histories)).
+    pub fn shared_histories(&self) -> Option<DeviceSlice<'_, H>> {
+        match &self.histories {
+            Histories::PerSlot(_) => None,
+            Histories::Shared { buffer, .. } => Some(buffer.as_slice()),
+        }
+    }
+
+    pub fn shared_histories_mut(&mut self) -> Option<DeviceSliceMut<'_, H>> {
+        match &mut self.histories {
+            Histories::PerSlot(_) => None,
+            Histories::Shared { buffer, .. } => Some(buffer.as_mut_slice()),
+        }
     }
 
     /// Written views of slot `slot`'s buffers (the buffers themselves stay
     /// where the entry points).
     pub fn slot_mut(&mut self, slot: usize) -> SlotViews<'_, K, H> {
-        let slot = &mut self.slots[slot];
+        let caches = &mut self.caches[slot];
         SlotViews {
-            k: slot.k.as_mut_slice(),
-            v: slot.v.as_mut_slice(),
-            history: slot.history.as_mut_slice(),
+            k: caches.k.as_mut_slice(),
+            v: caches.v.as_mut_slice(),
+            history: self.histories.get_mut(slot),
         }
     }
 
     /// Written views of every slot's history, in slot order, for copies
     /// that fill several slots at once.
     pub fn histories_mut(&mut self) -> Vec<DeviceSliceMut<'_, H>> {
-        self.slots.iter_mut().map(|slot| slot.history.as_mut_slice()).collect()
+        match &mut self.histories {
+            Histories::PerSlot(histories) => {
+                histories.iter_mut().map(DeviceBuffer::as_mut_slice).collect()
+            }
+            Histories::Shared { buffer, each } => {
+                let mut rest = buffer.as_mut_slice();
+                let mut out = Vec::with_capacity(self.caches.len());
+                for _ in 0..self.caches.len() {
+                    let (head, tail) = rest.split_at(*each);
+                    out.push(head);
+                    rest = tail;
+                }
+                out
+            }
+        }
     }
 
     /// The device entries, for a launch that reads or writes the slots
@@ -214,7 +312,7 @@ impl<K: DeviceCopy, H: DeviceCopy> SlotTable<K, H> {
     pub fn entries(&mut self) -> SlotEntries<'_> {
         SlotEntries {
             storage: self.storage.slice(0..self.words.len() * ENTRY_WORDS),
-            len: self.slots.len(),
+            len: self.caches.len(),
             extents: self.extents,
             _write: PhantomData,
         }
@@ -448,11 +546,11 @@ impl SlotBatch {
                 return Err(HipError::refused("a session of no rows, or of another table width"));
             }
             let foreign = !on_stream(&table.storage, stream)
-                || table.slots.iter().any(|slot| {
-                    !on_stream(&slot.k, stream)
-                        || !on_stream(&slot.v, stream)
-                        || !on_stream(&slot.history, stream)
-                });
+                || !table.histories.on_stream(stream)
+                || table
+                    .caches
+                    .iter()
+                    .any(|c| !on_stream(&c.k, stream) || !on_stream(&c.v, stream));
             if foreign {
                 return Err(HipError::refused("slot table of buffers of another stream"));
             }
@@ -707,7 +805,7 @@ mod gpu_tests {
             let expected = entry_words(
                 table.k(slot).as_slice().address(),
                 table.v(slot).as_slice().address(),
-                table.history(slot).as_slice().address(),
+                table.history(slot).address(),
                 5,
             );
             assert_eq!(words[slot * ENTRY_WORDS..(slot + 1) * ENTRY_WORDS], expected);
@@ -721,6 +819,42 @@ mod gpu_tests {
             entries.require(&other, "table", 3, needed),
             Err(LaunchError::ForeignStream { param: "table" })
         );
+    }
+
+    #[test]
+    fn shared_histories_lie_in_slot_order() {
+        let stream = Stream::new().unwrap();
+        let caches = (0..3)
+            .map(|_| SlotCaches {
+                k: stream.alloc::<F16>(1024).unwrap(),
+                v: stream.alloc::<F16>(1024).unwrap(),
+                rows: 1,
+            })
+            .collect();
+        let histories = stream.alloc::<f32>(3 * 19_968).unwrap();
+        let storage = stream.alloc::<u8>(3 * SLOT_ENTRY_BYTES).unwrap();
+        let mut table = SlotTable::with_histories(&stream, storage, caches, histories).unwrap();
+        assert_eq!(table.extents(), SlotExtents { row_bytes: 2048, history_bytes: 79_872 });
+        let base = table.shared_histories().unwrap().address();
+        let words = download(&stream, table.storage.slice(0..3 * ENTRY_WORDS));
+        for slot in 0..3 {
+            assert_eq!(table.history(slot).address(), base + slot * 79_872);
+            assert_eq!(words[slot * ENTRY_WORDS + 2], (base + slot * 79_872) as u64);
+            assert_eq!(table.slot_mut(slot).history.len(), 19_968);
+        }
+        let pieces = table.histories_mut();
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|piece| piece.len() == 19_968));
+        let uneven = stream.alloc::<f32>(5).unwrap();
+        let caches = (0..2)
+            .map(|_| SlotCaches {
+                k: stream.alloc::<F16>(1024).unwrap(),
+                v: stream.alloc::<F16>(1024).unwrap(),
+                rows: 1,
+            })
+            .collect();
+        let storage = stream.alloc::<u8>(2 * SLOT_ENTRY_BYTES).unwrap();
+        assert!(SlotTable::with_histories(&stream, storage, caches, uneven).is_err());
     }
 
     #[test]

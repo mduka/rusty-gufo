@@ -6,17 +6,20 @@
 //! [`Transfers`] say: settled on transfer streams, or gathered into launches
 //! of the engine's kernel ([`crate::gather`]).
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gufo_cache::{
-    Adapter, BackingClass, Capabilities, Completion, CompletionSignal, ComponentDescriptor,
-    ComponentId, ComponentKind, ComponentPosition, Error as CacheError, Identity, Region,
-    Result as CacheResult, Rows, SlotGuard, Stream as CacheStream, TransferResult, first_chunk_row,
+    Adapter, BackingClass, Capabilities, CaptureScope, Completion, CompletionSignal,
+    ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Error as CacheError,
+    Identity, Region, Result as CacheResult, Rows, SlotGuard, Stream as CacheStream,
+    TransferResult, first_chunk_row,
 };
-use gufo_ext_llm::{Component, Engine, EngineState, GatherLaunch, Inventory, Storage, Transfers};
-use gufo_hip::cache_backing::{Settled, TransferPool, TransferStream, cache_error};
+use gufo_ext_llm::{
+    Component, Engine, EngineState, GatherLaunch, InPassCheckpoints, Inventory, Storage, Transfers,
+};
+use gufo_hip::cache_backing::{DeviceRows, Settled, TransferPool, TransferStream, cache_error};
 use gufo_hip::{DeviceSlice, DeviceSliceMut};
 
 use crate::gather::{CopyStream, EngineHome, GatherQueue, Wrapped};
@@ -59,6 +62,15 @@ fn encode_metadata(version: u32, position: u32, bytes: usize) -> Vec<u8> {
 fn decode_metadata(bytes: &[u8]) -> Option<(u32, u32)> {
     let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     Some((word(0)?, word(4)?))
+}
+
+/// Ends a capture's proof when the cache drops its scope.
+struct CaptureEnd(Arc<Mutex<Option<Settled>>>);
+
+impl Drop for CaptureEnd {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 /// A transfer counted in its slot's tracking until it settles; a failed load
@@ -256,6 +268,9 @@ impl<E: Engine> InventoryAdapter<E> {
         };
         let gathered = match inventory.copies() {
             Transfers::Settled => None,
+            Transfers::Gathered(_) if inventory.lends_append_rows() => {
+                return Err("an engine with gathered copies cannot lend its rows".into());
+            }
             Transfers::Gathered(launch) => {
                 Some(Gathered { launch, copies: Arc::new(CopyStream::new()?) })
             }
@@ -389,6 +404,13 @@ impl<E: Engine> InventoryAdapter<E> {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         let transfer = transfer(stream, false)?;
+        // Inside a capture of a lending engine its proof covers the slot's
+        // work: one synchronization for the whole capture.
+        if slot.component.capture.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            return self.submit_with(&slot.component.tracking, false, || {
+                transfer.download_settled(&runs).map_err(hip)
+            });
+        }
         self.submit_with(&slot.component.tracking, false, || {
             self.engine
                 .with_stream(|home| {
@@ -757,7 +779,7 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         slot: &EngineSlot<E>,
         boundary: Rows,
     ) -> Vec<ComponentPosition> {
-        if self.engine.info().lookahead_rows == 0
+        if self.engine.info().in_pass_checkpoints == InPassCheckpoints::None
             || !self.is_valid(slot)
             || slot.component.pending()
             || boundary <= Rows::from(slot.engine.position())
@@ -819,6 +841,19 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
             settled: false,
         });
         Ok(())
+    }
+
+    /// An engine that lends its append rows settles the slot's work once
+    /// for the capture (`BorrowRowsView`'s proof); the capture's copies and
+    /// the rows it borrows rely on it until the cache drops the scope.
+    fn begin_capture(&self, slot: &mut EngineSlot<E>) -> CacheResult<CaptureScope> {
+        if !self.inventory().lends_append_rows() {
+            return Ok(CaptureScope::default());
+        }
+        let settled = self.engine.with_stream(Settled::new).map_err(hip)?;
+        let capture = Arc::clone(&slot.component.capture);
+        *capture.lock().unwrap_or_else(PoisonError::into_inner) = Some(settled);
+        Ok(CaptureScope::new(CaptureEnd(capture)))
     }
 
     fn capture_private(
@@ -941,6 +976,43 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         }
         let sources = pieces.into_iter().map(|range| buffer.range(range)).collect();
         self.download(slot, sources, destination, stream)
+    }
+
+    /// Append rows of an engine that lends them, at their device addresses
+    /// (`BorrowRowsView`): settled by the capture's proof, otherwise by a
+    /// synchronization of the engine's stream for this borrow.
+    fn borrow_rows_view(
+        &self,
+        slot: &EngineSlot<E>,
+        id: ComponentId,
+        first: Rows,
+        end: Rows,
+    ) -> Option<Region> {
+        if !self.inventory().lends_append_rows() {
+            return None;
+        }
+        let component = self.component(id).ok()?;
+        let d = component.descriptor;
+        let Storage::State { part, layer } = component.storage else {
+            return None;
+        };
+        if d.kind != ComponentKind::AppendRows
+            || self.stable(slot).is_err()
+            || first >= end
+            || end > Rows::from(slot.engine.position())
+        {
+            return None;
+        }
+        let range = first as usize * d.row_bytes..end as usize * d.row_bytes;
+        let rows = slot.engine.device(part, layer).filter(|rows| range.end <= rows.len())?;
+        let rows = rows.range(range);
+        let capture = slot.component.capture.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(settled) = capture.as_ref() {
+            return DeviceRows::lend(rows, settled).ok();
+        }
+        drop(capture);
+        let settled = self.engine.with_stream(Settled::new).ok()?;
+        DeviceRows::lend(rows, &settled).ok()
     }
 
     fn copy_rows_in(

@@ -7,8 +7,10 @@
 //! short-convolution history. The 8 full-attention slots keep every
 //! position: 16 demand-mapped context regions charged to the session's
 //! account, 32 KiB per token in all. The 40 sliding-window slots keep rings
-//! of window + one ubatch rows (80 fixed buffers). A device table of the 48
-//! slots and the last token's logits complete it; with a drafter its context
+//! of window + one ubatch rows (80 fixed buffers). The 48 histories lie in
+//! one buffer in slot order, the checkpoints' convolution component, which a
+//! capture or restore copies whole. A device table of the 48 slots and the
+//! last token's logits complete it; with a drafter its context
 //! rows (DSpark: two window layers and one global layer; DFlash2: five
 //! window layers of 2,048 rows) and its Markov vector join them.
 //!
@@ -28,8 +30,7 @@
 //! in and out of a session (`SessionStateAccess`) belong to the engine.
 
 use gufo_cache::{
-    BackingClass, ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Rows,
-    first_chunk_row,
+    ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Rows, first_chunk_row,
 };
 use gufo_hip::vmm::SessionState;
 use gufo_hip::{DeviceBuffer, F16};
@@ -184,11 +185,12 @@ pub fn can_capture_in_pass(
 #[derive(Debug, Clone)]
 pub struct SessionStateLayout {
     pub declaration: StateDeclaration,
-    /// Per slot: K, V (global slots grow with the context, window slots are
-    /// rings) and the convolution history.
+    /// Per slot: K and V (global slots grow with the context, window slots
+    /// are rings).
     pub k: Vec<StateBufferId>,
     pub v: Vec<StateBufferId>,
-    pub conv: Vec<StateBufferId>,
+    /// Every slot's convolution history, in slot order.
+    pub conv: StateBufferId,
     /// The device table of the 48 slots.
     pub table: StateBufferId,
     /// The logits of the last token, F32 `[n_vocab_text]`.
@@ -200,9 +202,10 @@ pub struct SessionStateLayout {
     pub draft_f: Option<StateBufferId>,
 }
 
-/// Declares a session's state (`Engine::DeclareState`): per slot K, V and
-/// convolution history, then the slot table, the logits and the drafter's
-/// buffers, in the C++ order. `ring_rows` is [`DraftShape::ring_rows`].
+/// Declares a session's state (`Engine::DeclareState`): per slot K and V,
+/// then the convolution histories in one buffer (the C++ declares one per
+/// slot after its K and V), the slot table, the logits and the drafter's
+/// buffers. `ring_rows` is [`DraftShape::ring_rows`].
 pub fn declare_session_state(
     config: &Inkling2Config,
     max_context: u32,
@@ -213,7 +216,7 @@ pub fn declare_session_state(
     let mut state = StateDeclaration::new(KV_MARGIN_ROWS);
     let ring = ring_rows as usize;
     let context = RegionShape::new(KV_ROW_BYTES, max_context as usize);
-    let (mut k, mut v, mut conv) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut k, mut v) = (Vec::new(), Vec::new());
     for slot in 0..VISITS {
         if config.global_layer[slot_phys(slot)] {
             // Global slots keep every position: rows backed as they are written.
@@ -224,8 +227,8 @@ pub fn declare_session_state(
             k.push(state.fixed(KV_ROW_BYTES * ring));
             v.push(state.fixed(KV_ROW_BYTES * ring));
         }
-        conv.push(state.fixed(CONV_BYTES_PER_VISIT));
     }
+    let conv = state.fixed(CONV_BYTES);
     let table = state.fixed(VISITS * SLOT_ENTRY_BYTES);
     let logits = state.fixed(config.n_vocab_text as usize * 4);
     let (mut draft_k, mut draft_v, mut draft_f) = (Vec::new(), Vec::new(), None);
@@ -276,8 +279,8 @@ pub struct SessionBuffers {
     /// F16 `[rows][1024]` per slot: the context, or the ring's rows.
     pub k: Vec<DeviceBuffer<F16>>,
     pub v: Vec<DeviceBuffer<F16>>,
-    /// F32 `[6656][3]` per slot.
-    pub conv: Vec<DeviceBuffer<f32>>,
+    /// F32 `[48][6656][3]`, slot after slot.
+    pub conv: DeviceBuffer<f32>,
     /// The device slot table, [`SLOT_ENTRY_BYTES`] per slot; the engine
     /// writes it.
     pub table: DeviceBuffer<u8>,
@@ -300,7 +303,7 @@ impl SessionBuffers {
         Ok(Self {
             k: each(state, &layout.k)?,
             v: each(state, &layout.v)?,
-            conv: each(state, &layout.conv)?,
+            conv: state.take(layout.conv).map_err(|e| e.to_string())?,
             table: state.take(layout.table).map_err(|e| e.to_string())?,
             logits: state.take(layout.logits).map_err(|e| e.to_string())?,
             draft_k: each(state, &layout.draft_k)?,
@@ -544,28 +547,6 @@ impl StateLayout {
         (first_chunk_row(d, position), position)
     }
 
-    /// The pinned backing classes of a RAM cache of `ram` bytes
-    /// (`BackingPlan`): rows, private frontiers and tails share one class of
-    /// 64 KiB pages, 90% of the budget past 4 MiB.
-    pub fn backing_plan(&self, ram: usize) -> Vec<BackingClass> {
-        const PAGE: usize = 65536;
-        const PER_BLOCK: usize = 1024;
-        const HEADER: usize = 4096;
-        let budget = if ram > 4 << 20 { (ram - (4 << 20)) / 10 * 9 } else { 0 };
-        if budget <= HEADER {
-            return Vec::new();
-        }
-        let blocks = (budget - HEADER) / (PAGE + PER_BLOCK);
-        if blocks == 0 {
-            return Vec::new();
-        }
-        vec![BackingClass {
-            block_bytes: PAGE,
-            blocks,
-            metadata_bytes: HEADER + blocks * PER_BLOCK,
-        }]
-    }
-
     /// The private bytes of a checkpoint (`PrivateBytes`).
     pub fn private_bytes(&self) -> usize {
         self.components.iter().map(|c| c.descriptor.state_bytes).sum()
@@ -645,7 +626,7 @@ mod tests {
                 declare_session_state(&c, context, ring as u32, &DraftShape::none()).unwrap();
             let d = &layout.declaration;
             assert_eq!(d.margin_tokens(), 64);
-            assert_eq!(d.buffers().len(), 48 * 3 + 2);
+            assert_eq!(d.buffers().len(), 48 * 2 + 3);
             // 16 context regions of the 8 global slots: 32 KiB per token.
             assert_eq!(layout.context_bytes(), 32 * 1024 * context as usize);
             assert_eq!(
@@ -661,16 +642,17 @@ mod tests {
             let pages = (context as usize * 2048).div_ceil(2 << 20) * (2 << 20);
             assert_eq!(d.context_bytes(StateBytes::Pages), 16 * pages);
         }
-        // The buffer order: K, V, convolution per slot, then table and logits.
+        // The buffer order: K and V per slot, then the histories, the table
+        // and the logits.
         let layout = declare_session_state(&c, 4096, ring as u32, &DraftShape::none()).unwrap();
         let d = &layout.declaration;
         assert_eq!(d.buffer_bytes(layout.k[0], StateBytes::Size), Some(2048 * 5120));
         assert_eq!(d.buffer_bytes(layout.v[5], StateBytes::Size), Some(2048 * 4096));
-        assert_eq!(d.buffer_bytes(layout.conv[47], StateBytes::Size), Some(79_872));
+        assert_eq!(d.buffer_bytes(layout.conv, StateBytes::Size), Some(48 * 79_872));
         assert_eq!(d.buffer_bytes(layout.table, StateBytes::Size), Some(1536));
         assert_eq!(d.buffer_bytes(layout.logits, StateBytes::Size), Some(800_232));
-        assert_eq!([layout.k[1], layout.v[1], layout.conv[1]].map(StateBufferId::index), [3, 4, 5]);
-        assert_eq!(layout.logits.index(), 145);
+        assert_eq!([layout.k[1], layout.v[1], layout.conv].map(StateBufferId::index), [2, 3, 96]);
+        assert_eq!(layout.logits.index(), 98);
         assert!(layout.draft_f.is_none() && layout.draft_k.is_empty());
         assert!(declare_session_state(&c, 0, ring as u32, &DraftShape::none()).is_err());
     }
@@ -698,7 +680,7 @@ mod tests {
         assert_eq!(layout.session_bytes() - plain.session_bytes(), 10 * 2048 * 6144 + 9216);
         assert_eq!(layout.context_bytes(), plain.context_bytes());
         assert_eq!(layout.draft_k.len(), 5);
-        assert_eq!(layout.draft_f.map(StateBufferId::index), Some(146 + 10));
+        assert_eq!(layout.draft_f.map(StateBufferId::index), Some(99 + 10));
     }
 
     #[test]
@@ -794,21 +776,6 @@ mod tests {
         assert_eq!(StateLayout::restore_range(&append, 5000), (0, 5000));
         let private = ComponentDescriptor::private(3, 1, 64);
         assert_eq!(StateLayout::restore_range(&private, 5000), (0, 64));
-    }
-
-    #[test]
-    fn backing_plan() {
-        let layout = StateLayout::new(&config(), 5120, DraftShape::none()).unwrap();
-        assert!(layout.backing_plan(4 << 20).is_empty());
-        assert!(layout.backing_plan((4 << 20) + 4560).is_empty());
-        let ram = 16usize << 30;
-        let budget = (ram - (4 << 20)) / 10 * 9;
-        let blocks = (budget - 4096) / 66_560;
-        assert_eq!(
-            layout.backing_plan(ram),
-            [BackingClass { block_bytes: 65536, blocks, metadata_bytes: 4096 + blocks * 1024 }]
-        );
-        assert_eq!(blocks, 232_243);
     }
 
     #[test]

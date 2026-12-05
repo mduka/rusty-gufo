@@ -116,8 +116,8 @@ pub use memory::{
 pub use probe::{DeviceProbe, DeviceProbeStatus, exit_immediately};
 pub use queues::cap_hardware_queues;
 pub use slots::{
-    SLOT_ENTRY_BYTES, Slot, SlotBatch, SlotEntries, SlotExtents, SlotNeeds, SlotSessions, SlotStep,
-    SlotTable, SlotViews,
+    SLOT_ENTRY_BYTES, Slot, SlotBatch, SlotCaches, SlotEntries, SlotExtents, SlotNeeds,
+    SlotSessions, SlotStep, SlotTable, SlotViews,
 };
 pub use stream::{
     DISPATCH_RESERVE, Event, Fork, PinnedDownload, Stream, StreamFence, cap_reported_device_free,

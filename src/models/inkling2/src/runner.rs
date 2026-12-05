@@ -3,16 +3,16 @@
 //! runner-level token masks of tool calls and reasoning budgets, decode
 //! steps that select each request's next token from the step's own logits
 //! (the device argmax of greedy requests, the device draw of linear
-//! sampling), batched across requests. The component cache's adapter
-//! (`continuation.rs`) creates the states and moves their components.
+//! sampling), batched across requests. The host's runner
+//! (`gufo-engine-runner`) drives it as an LLM engine ([`Inkling2Engine`]):
+//! it creates the states and moves their checkpoint components.
 //!
 //! With `--mmproj` the vision encoder turns a request's images into the
 //! rows that replace their placeholder tokens ([`crate::vision::prompt`]).
 //!
 //! Where this port differs from Gufo v0.39.0:
 //!
-//! - A prefill pass split into layer groups returns
-//!   [`TextPrefillProgress::Paused`] between them, where the C++ engine
+//! - A prefill pass split into layer groups pauses between them, where the C++ engine
 //!   calls the host's yield; the state holds the paused pass
 //!   ([`Engine::begin_forward`]). A step is at most one ubatch, as in the
 //!   C++, and its in-pass checkpoints are exposed after its last group
@@ -30,22 +30,16 @@ use std::time::Instant;
 
 use gufo_core::gguf::{Gguf, open_error};
 use gufo_core::gguf_identity;
-use gufo_core::json_constraint::{ConstraintVocabulary, Piece, ToolFormat};
 use gufo_core::prompt_lookup::{self as lookup, PromptLookup};
-use gufo_core::sampling::{SamplerState, SamplingConfig, collect_logprobs};
+use gufo_core::sampling::{SamplerState, collect_logprobs};
 use gufo_core::text::{
-    self, CancellationCheck, ChatRequest, ContinuationInputPrefix, Error, InitialOutputState,
-    PromptContext, ReasoningMarkup, ReasoningTags, Result, TextDecodeSelection, TextDecodeStep,
-    TextExecutionPlan, TextModelRunner, TextPrefillPass, TextPrefillProgress, TextPrefillStep,
-    TextPreparedPrompt, TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode,
-    TextRunnerDescriptor, TextRunnerMeasuredResources, TextRunnerResourceClaim,
-    TextSchedulingProfile, Token, ToolChoice,
+    self, CancellationCheck, ContinuationInputPrefix, Error, PromptContext, Result,
+    TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextPrefillPass, TextPrefillProgress,
+    TextPrefillStep, TextRunnerAdvance, TextRunnerDecode, Token,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, MappedFile};
 
-use crate::continuation::{
-    self, ComponentSlot, InPassStep, Inkling2Adapter, Reached, STATE_ABI, guard_writes,
-};
+use crate::continuation::{self, InPassStep, Reached};
 use crate::drafter::{self, Coupled};
 use crate::dspark_policy::{
     CopyBackoff, DsparkBackoff, DsparkCalibration, DsparkCosts, choose_dspark_batch_widths,
@@ -58,12 +52,13 @@ use crate::engine::{
 };
 use crate::state_layout::{Block, can_capture_in_pass};
 use crate::text::gguf_meta::TokenizerData;
-use crate::text::gufo_adapter as ga;
 use crate::text::tokenizer::Tokenizer;
 use crate::text::tool_dialect as dialect;
-use crate::vision::prompt::{
-    PromptImage, Vision, cache_identity, image_counts, place_images, refuse_images,
-};
+use crate::vision::prompt::{PromptImage, Vision};
+
+mod llm_engine;
+
+pub use llm_engine::{Inkling2Engine, Inkling2HostRunner, Inkling2Images, new};
 
 /// The model ID the runner serves (`kModelId`).
 pub const MODEL_ID: &str = "inkling-2-mini";
@@ -200,7 +195,7 @@ fn device_status(status: DeviceProbeStatus) -> text::DeviceStatus {
 /// Where the generated text stands inside the model's block structure and
 /// what the request's tools allow (`Inkling2State`'s fields besides the
 /// session). `block` lives with the slot: it is part of a checkpoint's
-/// metadata; the rest is per request ([`TextModelRunner::set_prompt_context`]).
+/// metadata; the rest is per request ([`Inkling2Runner::set_prompt_context`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Turn {
     pub block: Block,
@@ -238,6 +233,9 @@ pub(crate) struct Turn {
     /// The request's images (set by `set_prompt_context`; `None` for a
     /// text-only prompt).
     prompt: Option<Arc<Inkling2PromptContext>>,
+    /// The token of the last stop a step selected (a stop token, or any
+    /// token at the end of the context), for a round that reports it.
+    stopped: Option<Token>,
 }
 
 impl Default for Turn {
@@ -257,6 +255,7 @@ impl Default for Turn {
             history: Vec::new(),
             history_ok: false,
             prompt: None,
+            stopped: None,
         }
     }
 }
@@ -359,11 +358,9 @@ impl Policy {
     }
 }
 
-/// A request's session and its cache slot (`Inkling2State` with its
-/// `Inkling2Slot`).
+/// A request's session (`Inkling2State`): its rows, framing and drafting.
 pub struct Inkling2State {
     pub(crate) session: Session,
-    pub(crate) component: ComponentSlot,
     pub(crate) turn: Turn,
     pub(crate) spec: Spec,
     /// A prefill step stopped at its in-pass checkpoints; the state takes
@@ -372,8 +369,18 @@ pub struct Inkling2State {
     /// A prefill step whose pass waits between two layer groups (in the
     /// session); the state takes no other work until it ends.
     pub(crate) paused: Option<PausedStep>,
+    /// The reached checkpoint the state reads as (an index into the
+    /// running step's [`InPassStep::reached`]).
+    pub(crate) boundary: Option<usize>,
     /// Polled between a prefill pass's visits.
     cancelled: Option<CancellationCheck>,
+    /// The runner that made the state ([`Inkling2Engine::new_state`]).
+    core: Arc<Inkling2Runner>,
+    /// The continuation was discarded: the host resets the state.
+    invalid: bool,
+    /// During a restore: the loaded logits, or `None` when the restore
+    /// could not prepare the session.
+    restore: Option<Option<Vec<u8>>>,
 }
 
 /// A prefill step whose pass is paused between two layer groups: what the
@@ -395,15 +402,18 @@ pub(crate) struct PausedStep {
 }
 
 impl Inkling2State {
-    pub(crate) fn new(session: Session) -> Self {
+    pub(crate) fn new(session: Session, core: Arc<Inkling2Runner>) -> Self {
         Self {
             session,
-            component: ComponentSlot::default(),
             turn: Turn::default(),
             spec: Spec::default(),
             pass: None,
             paused: None,
+            boundary: None,
             cancelled: None,
+            core,
+            invalid: false,
+            restore: None,
         }
     }
 
@@ -412,40 +422,30 @@ impl Inkling2State {
         &self.session
     }
 
+    /// The engine session, for driving the engine directly (tests). Reach it
+    /// through the host's slot (`EngineSlot::engine_mut`), which guards
+    /// every row first.
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
     /// Where the text stands in the model's block structure.
     pub fn block(&self) -> Block {
         self.turn.block
     }
 }
 
-impl text::TextRunnerState for Inkling2State {
-    fn invalidate(&mut self) {
-        // Transfers reading an exposed checkpoint settle before the step
-        // and its storage go.
-        self.component.set_boundary(None);
-        let _ = continuation::invalidate_slot(self);
-        self.turn.pending = None;
-    }
-
-    fn set_cancellation_check(&mut self, check: Option<CancellationCheck>) {
-        self.cancelled = check;
-    }
-
-    fn set_stop_at_eos(&mut self, stop_at_eos: bool) -> Result<()> {
-        self.turn.stop_at_eos = stop_at_eos;
-        Ok(())
-    }
-
-    fn measured_resources(&self) -> TextRunnerMeasuredResources {
-        TextRunnerMeasuredResources {
-            per_request_state_bytes: Some(self.session.allocated_bytes()),
-            temporary_scratch_bytes: Some(0),
+/// A step's checkpoint storage, and a paused pass's storage and spill
+/// areas, go back to the engine.
+impl Drop for Inkling2State {
+    fn drop(&mut self) {
+        let mut engine = continuation::lock(&self.core.engine);
+        if let Some(storage) = self.pass.take().and_then(|pass| pass.storage) {
+            engine.return_checkpoint_storage(storage);
         }
-    }
-
-    /// The account every global K/V region of the session charges.
-    fn state_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
-        self.session.account().cloned()
+        if self.session.paused() {
+            engine.release_pass(&mut self.session);
+        }
     }
 }
 
@@ -531,7 +531,6 @@ pub struct Inkling2Runner {
     device_probe: DeviceProbe,
     max_context: u32,
     identity: Vec<u8>,
-    durable: bool,
     batch_capable: bool,
     weight_bytes: usize,
     session_bytes: usize,
@@ -665,7 +664,6 @@ impl Inkling2Runner {
             device_probe: DeviceProbe::new()
                 .map_err(|e| Error::runtime(format!("inkling2: device probe: {e}")))?,
             max_context,
-            durable: fingerprint.is_some(),
             identity,
             batch_capable: engine.batch_capable(),
             weight_bytes: engine.weight_bytes(),
@@ -680,7 +678,7 @@ impl Inkling2Runner {
         })
     }
 
-    /// The engine the runner shares with its cache adapter.
+    /// The engine the runner's sessions run on.
     pub fn engine(&self) -> &Arc<Mutex<Engine>> {
         &self.engine
     }
@@ -703,29 +701,6 @@ impl Inkling2Runner {
 
     fn is_stop(&self, token: Token) -> bool {
         self.tok.is_stop(token)
-    }
-
-    /// The HIP cache backing of the adapter; with `transfers`, its native
-    /// streams and leases (`MakeResources`).
-    fn cache_resources(
-        &self,
-        ledger: &gufo_cache::ResourceLedger,
-        transfers: Option<gufo_cache::resources::ComponentTransferPlan>,
-    ) -> Result<text::ComponentCacheResources<Inkling2State>> {
-        let adapter = Inkling2Adapter::new(
-            self.engine.clone(),
-            self.identity.clone(),
-            self.durable,
-            self.ubatch as usize,
-        )
-        .map_err(Error::invalid)?;
-        let adapter: Arc<dyn gufo_cache::Adapter<Slot = Inkling2State>> = Arc::new(adapter);
-        let mut hooks = text::component_cache_hooks();
-        if let Some(plan) = transfers {
-            hooks.transfer_streams = plan.native_streams;
-            hooks.transfer_leases = plan.leases;
-        }
-        Ok(gufo_hip::cache_backing::component_cache_resources(adapter, ledger, hooks)?)
     }
 
     // ---- block framing ----
@@ -1421,6 +1396,7 @@ impl Inkling2Runner {
             if sel.stop {
                 step.stop = true;
                 step.terminal_logprobs = sel.logprobs;
+                turn.stopped = Some(sel.token);
                 break;
             }
             if j < width && *budget > 0 && sel.token == drafts[j] as Token {
@@ -1475,7 +1451,6 @@ impl Inkling2Runner {
             .iter()
             .map(|&t| engine_token(t))
             .collect::<Result<Vec<_>>>()?;
-        guard_writes(state, offset, offset + consumed)?;
         let done = offset + consumed;
         let ends = done == prompt.len();
         state.paused = Some(PausedStep {
@@ -1594,7 +1569,7 @@ impl Inkling2Runner {
         }
         let first = reached[0].index;
         state.pass = Some(InPassStep { reached, storage, consumed, decode_ready });
-        state.component.set_boundary(Some(0));
+        state.boundary = Some(0);
         Ok(TextPrefillProgress::Boundary(first))
     }
 
@@ -1618,6 +1593,7 @@ impl Inkling2Runner {
         if anchor.stop {
             step.stop = true;
             step.terminal_logprobs = anchor.logprobs;
+            state.turn.stopped = Some(anchor.token);
             sampler.copy_draw_state_from(&working);
             return Ok(step);
         }
@@ -1781,8 +1757,6 @@ impl Inkling2Runner {
             gpu_draws[width + 1] = ahead.rng_state();
         }
         let host = !greedy && !use_gpu_linear;
-        // The rows the step writes are guarded without the engine.
-        guard_writes(state, pos, pos + width + 1)?;
         let Inkling2State { session, turn, spec, .. } = state;
         let mut engine = self.lock();
         let r = rows.len();
@@ -2277,183 +2251,16 @@ fn sessions_at<'a>(
     sessions
 }
 
-impl TextModelRunner for Inkling2Runner {
-    type State = Inkling2State;
-    type Sampler = SamplerState;
-    type PromptContext = Inkling2PromptContext;
-
-    fn descriptor(&self) -> TextRunnerDescriptor {
-        TextRunnerDescriptor {
-            model_id: MODEL_ID.into(),
-            state_abi: STATE_ABI.into(),
-            max_context: self.max_context,
-            capabilities: TextRunnerCapabilities {
-                incremental_prefill: true,
-                final_token_advance_required: false,
-                // The streamed pieces are the text (`piece`).
-                incremental_text_is_exact: true,
-                // A lone decoding request steps with the next token selected
-                // from the step's logits on the device; concurrent ones
-                // keep batched one-token steps.
-                multi_token_decode: self.batch_capable,
-                batched_multi_token_decode: self.batch_capable,
-                batched_multi_token_decode_max_width: MAX_DECODE_BATCH,
-                prefix_reuse: true,
-                in_pass_checkpoint: true,
-                max_in_pass_checkpoints: MAX_PASS_CHECKPOINTS,
-                ..TextRunnerCapabilities::default()
-            },
-        }
-    }
-
-    /// One session = its device K/V (8 global slots x context rows + 40
-    /// rings) and convolution histories; activations and expert staging are
-    /// the engine's. The host lets sessions that do not all fit at full
-    /// context share the demand-mapped part.
-    fn resource_claim(&self) -> TextRunnerResourceClaim {
-        // The encoder's weights (about 0.65 GB as binary16) and current
-        // workspace (`device_bytes`).
-        let vision = self
-            .vision
-            .as_ref()
-            .map_or(0, |v| v.encoder().weight_bytes() + v.encoder().workspace_bytes());
-        TextRunnerResourceClaim {
-            resident_weights_bytes: Some(self.weight_bytes + vision),
-            state_capacity_bytes: gufo_hip::device_memory().ok().map(|(free, _)| free),
-            per_request_state_bytes: Some(self.session_bytes),
-            // Activations and expert staging are the engine's; with
-            // `--mmproj` the encoder's workspace for a 4096-token image and
-            // the image cache's rows come on top.
-            temporary_scratch_bytes: Some(self.vision.as_ref().map_or(0, |v| v.scratch_bytes())),
-            retained_snapshot_capacity_bytes: Some(text::host_snapshot_budget_bytes()),
-            retained_snapshot_ceiling_bytes: Some(text::host_snapshot_ceiling_bytes()),
-            requires_device_runtime_lock: true,
-            demand_mapped_state_bytes: Some(self.demand_mapped_bytes),
-        }
-    }
-
-    /// Batched decode: one weight pass for up to eight sessions.
-    fn supported_plans(&self) -> Vec<TextExecutionPlan> {
-        let mut plans = vec![TextExecutionPlan::SERIAL];
-        if self.batch_capable {
-            plans.extend((2..=MAX_DECODE_BATCH).map(TextExecutionPlan::batched));
-        }
-        plans
-    }
-
-    fn tokenize(&self, text: &str) -> Result<Vec<Token>> {
-        Ok(self.tok.encode(text.as_bytes(), true))
-    }
-
-    fn reasoning_budget_tags(&self) -> ReasoningTags {
-        ga::budget_tags()
-    }
-
-    /// The streamed text carries the open framing and one <|end_message|>
-    /// closing the block (`ReasoningDelimiters`).
-    fn reasoning_markup(&self) -> ReasoningMarkup {
-        ReasoningMarkup {
-            start: ga::REASONING_DELIMITERS.0,
-            end: ga::REASONING_DELIMITERS.1,
-            model_opens: true,
-        }
-    }
-
-    /// A turn is a list of blocks: the model can think again after an
-    /// answer block, and the later thought joins the reasoning.
-    fn reasoning_repeats(&self) -> bool {
-        true
-    }
-
-    /// No effort level turns thinking off (level 0 is the minimum, per the
-    /// model card): the model may still open a thought.
-    fn reasoning_room_when_off(&self) -> bool {
-        true
-    }
-
-    fn render_and_tokenize(&self, request: &ChatRequest) -> Result<Option<Vec<Token>>> {
-        let rendered = ga::render_and_tokenize(&self.tok, request, None).map_err(Error::invalid)?;
-        Ok(Some(rendered.ids))
-    }
-
-    /// The chat template's text for /apply-template, control tokens spelled
-    /// out.
-    fn render_prompt(&self, request: &ChatRequest) -> Result<Option<String>> {
-        ga::render_prompt(request).map(Some).map_err(Error::invalid)
-    }
-
-    /// The prompt and what the request tells the runner: whether a call is
-    /// required or a single one allowed, the declared names' tokens, the
-    /// images at their placeholders. The cache snapshots the prompt before
-    /// the assistant framing.
-    fn prepare_prompt(
-        &self,
-        request: &ChatRequest,
-    ) -> Result<Option<TextPreparedPrompt<Inkling2PromptContext>>> {
-        // Images: decode them all first (the row count of each sets how
-        // many placeholders the template writes), in the order the template
-        // renders them.
-        let mut images = match &self.vision {
-            Some(vision) => vision.decode_images(request)?,
-            None => {
-                refuse_images(request)?;
-                Vec::new()
-            }
-        };
-        let rendered = ga::render_and_tokenize(&self.tok, request, Some(&image_counts(&images)))
-            .map_err(Error::invalid)?;
-        let tokens = rendered.ids;
-        let framing = ga::generation_framing_tokens(request);
-        let prefix =
-            if framing != 0 && tokens.len() > framing { tokens.len() - framing } else { 0 };
-        let tools = !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
-        let mut context = Inkling2PromptContext {
-            tokens: if self.max_draft > 0 {
-                tokens.iter().map(|&t| t as i32).collect()
-            } else {
-                Vec::new()
-            },
-            call_required: ga::call_required(request),
-            // The grammar's rule: parallel calls only without a response
-            // format.
-            single_call: tools
-                && (!request.parallel_tool_calls || request.response_format.is_some()),
-            ..Inkling2PromptContext::default()
-        };
-        if tools {
-            for tool in &request.tools {
-                let mut ids = Vec::new();
-                self.tok.encode_ordinary(tool.name.as_bytes(), &mut ids);
-                context.call_names.push(ids);
-            }
-            context.header_names = request.response_format.is_none();
-        }
-        if let Some(vision) = self.vision.as_ref().filter(|_| !images.is_empty()) {
-            place_images(&mut images, &rendered.image_positions)?;
-            // The tokens (placeholders) are a separate key, so a prefix
-            // reuses state only when its images are the same pixels at the
-            // same positions.
-            let identity = cache_identity(vision.identity(), &images);
-            context.cache_identity = identity.complete;
-            context.cache_prefixes = identity.prefixes;
-            context.images = images;
-        }
-        Ok(Some(TextPreparedPrompt {
-            tokens,
-            context: Some(Arc::new(context)),
-            cache_prefix_tokens: prefix,
-        }))
-    }
-
-    fn count_prompt_tokens(&self, request: &ChatRequest) -> Result<Option<usize>> {
-        Ok(self.prepare_prompt(request)?.map(|prompt| prompt.tokens.len()))
-    }
-
+/// The request work the engine's passes and rounds run
+/// ([`Inkling2Engine`]).
+impl Inkling2Runner {
+    /// The request's tools, call requirement, images and copy history
+    /// (`SetPromptContext`).
     fn set_prompt_context(
         &self,
         state: &mut Inkling2State,
         context: Option<&Arc<Inkling2PromptContext>>,
-    ) -> Result<()> {
+    ) {
         let turn = &mut state.turn;
         let c = context.map(|c| &**c);
         turn.budget_closed = false;
@@ -2479,35 +2286,6 @@ impl TextModelRunner for Inkling2Runner {
         spec.copy_streak = 0;
         spec.lookup.clear();
         spec.lookup.begin_request();
-        Ok(())
-    }
-
-    /// The prompt ends with the assistant header and the model chooses the
-    /// block: a thought, an answer or a call. No effort level turns thinking
-    /// off, so reasoning "off" only lowers the effort.
-    fn initial_output_state(&self, _request: &ChatRequest) -> InitialOutputState {
-        InitialOutputState::Auto
-    }
-
-    fn tool_format(&self) -> ToolFormat {
-        ToolFormat::Inkling2
-    }
-
-    /// Grammars see the tokens' own bytes: the prompt already wrote the
-    /// thought's header, so the model opens it with <|content_thinking|>
-    /// alone, and closes it with the answer block's framing, which the
-    /// streamed text drops (`ReasoningGrammarMarkers`).
-    fn reasoning_grammar_markers(&self, _request: &ChatRequest) -> Option<ReasoningMarkup> {
-        Some(ReasoningMarkup {
-            start: ga::REASONING_GRAMMAR_MARKERS.0,
-            end: ga::REASONING_GRAMMAR_MARKERS.1,
-            model_opens: true,
-        })
-    }
-
-    /// Chat requests may carry images with `--mmproj` (`supports_vision`).
-    fn supports_images(&self) -> bool {
-        self.vision.is_some()
     }
 
     /// The encoder's workspace grows to the largest image seen (up to about
@@ -2522,87 +2300,6 @@ impl TextModelRunner for Inkling2Runner {
         device_status(self.device_probe.poll())
     }
 
-    fn build_constraint_vocabulary(&self) -> Result<ConstraintVocabulary> {
-        let size = u32::try_from(self.tok.vocab_size())
-            .map_err(|_| Error::invalid("vocabulary exceeds the token ID range"))?;
-        ConstraintVocabulary::new(size, |id| {
-            Ok(Piece { text: self.tok.token_bytes(id).to_vec(), stop: self.tok.is_stop(id) })
-        })
-    }
-
-    fn decode(&self, tokens: &[Token]) -> Result<Vec<u8>> {
-        Ok(self.tok.decode(tokens))
-    }
-
-    fn create_sampler(&self, config: &SamplingConfig, prompt: &[Token]) -> Result<SamplerState> {
-        SamplerState::new(config.clone(), prompt)
-    }
-
-    fn preview_first_token(
-        &self,
-        state: &mut Inkling2State,
-        sampler: &mut SamplerState,
-    ) -> Result<Option<TextDecodeSelection>> {
-        self.select_next(state, sampler).map(Some)
-    }
-
-    fn prefill(
-        &self,
-        state: &mut Inkling2State,
-        prompt: &[Token],
-        offset: usize,
-        max_input_tokens: usize,
-    ) -> Result<TextPrefillStep> {
-        let pass = TextPrefillPass {
-            prompt,
-            offset,
-            max_input_tokens,
-            layer_groups: 1,
-            ..TextPrefillPass::default()
-        };
-        match self.start_prefill(state, pass)? {
-            TextPrefillProgress::Done(step) => Ok(step),
-            _ => Err(Error::logic("Inkling 2 Mini prefill stopped without boundaries")),
-        }
-    }
-
-    fn prefill_checkpoint_bytes(
-        &self,
-        state: &Inkling2State,
-        prompt: &[Token],
-        offset: usize,
-        max_input_tokens: usize,
-        boundary: usize,
-    ) -> Result<Option<usize>> {
-        if offset != state.session.position() || offset >= prompt.len() {
-            return Ok(None);
-        }
-        let consumed = (prompt.len() - offset).min(max_input_tokens.max(1)).min(MAX_STEP_TOKENS);
-        if !can_capture_in_pass(offset, consumed, boundary, self.ubatch, self.ring_window) {
-            return Ok(None);
-        }
-        Ok(Some(self.lock().prefill_checkpoint_scratch_bytes()))
-    }
-
-    /// Passes of 2,048 tokens beside other requests, split by visits into
-    /// up to 16 layer groups so other sessions keep decoding; every decoding
-    /// session may step between two groups (`TextSchedulingProfile`).
-    fn scheduling_profile(&self) -> TextSchedulingProfile {
-        TextSchedulingProfile {
-            pass_tokens: SHARED_PASS_TOKENS,
-            max_layer_groups: MAX_LAYER_GROUPS,
-            max_yield_decode_width: MAX_DECODE_BATCH,
-        }
-    }
-
-    fn begin_prefill(
-        &self,
-        state: &mut Inkling2State,
-        pass: TextPrefillPass<'_>,
-    ) -> Result<TextPrefillProgress> {
-        self.start_prefill(state, pass)
-    }
-
     /// The next layer groups of a paused pass; after the cache captured a
     /// reached checkpoint, the next one, or the end of the step.
     fn resume_prefill(&self, state: &mut Inkling2State) -> Result<TextPrefillProgress> {
@@ -2614,30 +2311,25 @@ impl TextModelRunner for Inkling2Runner {
             let progress = self.run_pass(state, None);
             return self.pass_progress(state, progress);
         }
-        let Some(at) = state.component.boundary() else {
+        // The host's transfers reading the checkpoint settled before it
+        // resumes the step.
+        let Some(at) = state.boundary.take() else {
             return Err(Error::logic("Inkling 2 Mini state has no prefill step at a checkpoint"));
         };
-        // Every transfer reading the checkpoint settles first; a capture
-        // that returned with one pending fails the step.
-        let pending = state.component.pending();
-        state.component.set_boundary(None);
         let next = state.pass.as_ref().and_then(|pass| pass.reached.get(at + 1)).map(|r| r.index);
-        if pending || next.is_none() {
+        if next.is_none() {
             let Some(pass) = state.pass.take() else {
                 return Err(Error::logic("Inkling 2 Mini state lost its prefill step"));
             };
             if let Some(storage) = pass.storage {
                 self.lock().return_checkpoint_storage(storage);
             }
-            if pending {
-                return Err(Error::logic("in-pass capture returned with pending transfers"));
-            }
             return Ok(TextPrefillProgress::Done(TextPrefillStep {
                 consumed_tokens: pass.consumed,
                 decode_ready: pass.decode_ready,
             }));
         }
-        state.component.set_boundary(Some(at + 1));
+        state.boundary = Some(at + 1);
         Ok(TextPrefillProgress::Boundary(next.unwrap_or_default()))
     }
 
@@ -2662,8 +2354,6 @@ impl TextModelRunner for Inkling2Runner {
     fn advance(&self, state: &mut Inkling2State, token: Token) -> Result<()> {
         check_running(state)?;
         let id = engine_token(token)?;
-        let pos = state.session.position();
-        guard_writes(state, pos, pos + 1)?;
         self.lock().decode(&mut state.session, id).map_err(engine_error)?;
         self.commit_token(&mut state.turn, token);
         Ok(())
@@ -2696,7 +2386,7 @@ impl TextModelRunner for Inkling2Runner {
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeStep> {
         if !self.batch_capable {
-            return text::default_decode_step(self, state, max_tokens, sampler);
+            return Err(Error::logic("Inkling 2 Mini decodes one token a step on these weights"));
         }
         check_running(state)?;
         if max_tokens == 0 {
@@ -2723,7 +2413,10 @@ impl TextModelRunner for Inkling2Runner {
     ) -> Result<Vec<Result<TextDecodeStep>>> {
         let n = decodes.len();
         if !(2..=MAX_DECODE_BATCH).contains(&n) || !self.batch_capable {
-            return Ok(text::default_decode_batch(self, decodes));
+            return Ok(decodes
+                .iter_mut()
+                .map(|d| self.decode_step(d.state, d.max_tokens, d.sampler))
+                .collect());
         }
         let t0 = Instant::now();
         let mut working: Vec<SamplerState> = decodes.iter().map(|d| d.sampler.clone()).collect();
@@ -2747,6 +2440,9 @@ impl TextModelRunner for Inkling2Runner {
                         if anchor.stop || d.max_tokens == 0 {
                             step.stop = anchor.stop;
                             step.terminal_logprobs = anchor.logprobs;
+                            if anchor.stop {
+                                d.state.turn.stopped = Some(anchor.token);
+                            }
                             continue;
                         }
                         step.selections.push(anchor);
@@ -2905,17 +2601,6 @@ impl TextModelRunner for Inkling2Runner {
                 l.width = w;
             }
         }
-        // The rows each lane's step writes are guarded without the engine.
-        lanes.retain(|l| {
-            let pos = decodes[l.i].state.session.position();
-            match guard_writes(decodes[l.i].state, pos, pos + 1 + l.width) {
-                Ok(()) => true,
-                Err(e) => {
-                    steps[l.i] = Err(e);
-                    false
-                }
-            }
-        });
         let extra: usize = lanes.iter().map(|l| l.width).sum();
         let t1 = Instant::now();
         if extra == 0 {
@@ -2936,13 +2621,11 @@ impl TextModelRunner for Inkling2Runner {
         advances: &mut [TextRunnerAdvance<'_, Inkling2State>],
     ) -> Result<Vec<Result<()>>> {
         if !(2..=MAX_DECODE_BATCH).contains(&advances.len()) {
-            return Ok(text::default_advance_batch(self, advances));
+            return Ok(advances.iter_mut().map(|a| self.advance(a.state, a.token)).collect());
         }
         let ids = advances.iter().map(|a| engine_token(a.token)).collect::<Result<Vec<_>>>()?;
         for a in advances.iter() {
             check_running(a.state)?;
-            let pos = a.state.session.position();
-            guard_writes(a.state, pos, pos + 1)?;
         }
         let decoded = {
             let mut sessions: Vec<&mut Session> =
@@ -2959,49 +2642,6 @@ impl TextModelRunner for Inkling2Runner {
             self.commit_token(&mut a.state.turn, a.token);
         }
         Ok(advances.iter().map(|_| Ok(())).collect())
-    }
-
-    fn checkpoint_position(&self, state: &Inkling2State) -> Result<usize> {
-        Ok(state.session.position())
-    }
-
-    /// `CreateComponentCacheResources`: the HIP backing of the adapter with
-    /// the default hooks.
-    fn create_cache_resources(
-        &self,
-        ledger: &gufo_cache::ResourceLedger,
-        ram_bytes: usize,
-    ) -> Result<text::ComponentCacheResources<Inkling2State>> {
-        let _ = ram_bytes;
-        self.cache_resources(ledger, None)
-    }
-
-    /// `CreateComponentCacheResourcesForSessions`: the transfer streams and
-    /// leases of `sessions` slots.
-    fn create_cache_resources_for_sessions(
-        &self,
-        ledger: &gufo_cache::ResourceLedger,
-        ram_bytes: usize,
-        sessions: usize,
-    ) -> Result<text::ComponentCacheResources<Inkling2State>> {
-        let _ = ram_bytes;
-        let plan = gufo_cache::resources::plan_component_transfers(sessions)?;
-        self.cache_resources(ledger, Some(plan))
-    }
-
-    /// The adapter's validation set the frontier; the runner only checks it
-    /// agrees with the cache (`ReconcileComponentState`).
-    fn reconcile_state(&self, state: &mut Inkling2State, position: usize) -> Result<()> {
-        if state.session.position() != position {
-            return Err(Error::logic(
-                "Inkling 2 Mini restored position does not match the cache frontier",
-            ));
-        }
-        Ok(())
-    }
-
-    fn has_decode_frontier(&self, state: &Inkling2State) -> bool {
-        state.session.has_logits()
     }
 }
 

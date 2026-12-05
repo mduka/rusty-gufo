@@ -12,6 +12,7 @@ gufo-cache.workspace = true
 gufo-core.workspace = true
 gufo-ext-llm.workspace = true
 gufo-hip = { workspace = true, features = ["cache"] }
+gufo-mem.workspace = true
 
 [features]
 # Conformance checks of an engine on the device, for the engines' GPU tests.

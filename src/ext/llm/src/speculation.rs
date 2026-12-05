@@ -16,6 +16,9 @@ pub struct Round {
     /// One entry per token when the sampler's configuration asks for log
     /// probabilities, otherwise none.
     pub logprobs: Vec<TokenLogprobs>,
+    /// The text each token streams, for an engine whose framing decides it
+    /// (a stop token's is not read); none: the tokens' own bytes.
+    pub pieces: Vec<Vec<u8>>,
     /// Verification passes the round ran (zero or one).
     pub verified: u32,
     pub drafted: u32,
@@ -80,6 +83,15 @@ pub trait Speculation<S>: Send + Sync {
     /// several; a result per lane, in order. A failed lane's state needs a
     /// reset.
     fn rounds(&self, lanes: &mut [RoundLane<'_, S>]) -> Vec<Result<Round>>;
+    /// The first token the lane's next round emits, as a round of it,
+    /// without emitting it: the lane's sampler is a copy the host drops, and
+    /// the round draws the same token. `None`: the engine previews nothing.
+    /// Asked of engines that decode in rounds
+    /// ([`EngineInfo::decode_in_rounds`](crate::EngineInfo::decode_in_rounds)).
+    fn preview(&self, lane: &mut RoundLane<'_, S>) -> Result<Option<Round>> {
+        let _ = lane;
+        Ok(None)
+    }
 }
 
 /// The host's sampler with the request's stop rule, as a round sees it that

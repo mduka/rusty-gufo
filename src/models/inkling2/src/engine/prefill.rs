@@ -17,7 +17,7 @@ use super::{
     DraftContext, EMBD, Engine, Error, FEATURE_FLOATS, FUSED_CTL_NORM_TOKENS, ForwardProgress,
     InputRows, KV, LOGIT_CHUNK, MAX_PASS_CHECKPOINTS, MID_VISIT_CANCEL_TOKENS, MSG_INV_TOKENS,
     PassCall, PrefillCheckpoint, Q, REL, Result, Session, Tap, WIDE_TILE_TOKENS, draft_target,
-    feature_index, from, from_mut, launched,
+    feature_index, from, from_mut, launched, tail,
 };
 use crate::drafter::InjectCapture;
 
@@ -775,8 +775,8 @@ fn attention(
         let hist = ss.table.history(slot);
         cap.capture_kv(
             s,
-            (p.kb.as_slice(), from(hist, CONV_OFF_K * 3)),
-            (p.vb.as_slice(), from(hist, CONV_OFF_V * 3)),
+            (p.kb.as_slice(), tail(hist, CONV_OFF_K * 3)),
+            (p.vb.as_slice(), tail(hist, CONV_OFF_V * 3)),
             slot,
         )?;
     }
@@ -806,7 +806,7 @@ fn attention(
     cap.capture(
         s,
         p.aop.as_slice(),
-        from(ss.table.history(slot), CONV_OFF_ATTN * 3),
+        tail(ss.table.history(slot), CONV_OFF_ATTN * 3),
         slot,
         CONV_OFF_ATTN,
         EMBD,
@@ -1202,7 +1202,7 @@ fn experts<'e>(
         cap.capture(
             s,
             p.ye.as_slice(),
-            from(ss.table.history(slot), CONV_OFF_FFN * 3),
+            tail(ss.table.history(slot), CONV_OFF_FFN * 3),
             slot,
             CONV_OFF_FFN,
             EMBD,
@@ -1291,7 +1291,7 @@ fn experts<'e>(
         cap.capture(
             s,
             p.moe.as_slice(),
-            from(ss.table.history(slot), CONV_OFF_FFN * 3),
+            tail(ss.table.history(slot), CONV_OFF_FFN * 3),
             slot,
             CONV_OFF_FFN,
             EMBD,

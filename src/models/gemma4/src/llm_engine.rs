@@ -23,8 +23,8 @@ use gufo_cache::{ComponentKind, Rows, first_chunk_row};
 use gufo_core::text::{self, Error, Result, Token};
 use gufo_ext_llm::{
     Concurrency, DecodeLane, Encode, Engine, EngineInfo, EngineResources, EngineState, FrontierRow,
-    ImageInput, Inventory, NO_HEAD, PassImage, PassInput, PassProgress, PromptFormat, Round,
-    RoundLane, Speculation, Tokenizer,
+    ImageInput, InPassCheckpoints, Inventory, NO_HEAD, PassImage, PassInput, PassProgress,
+    PromptFormat, Round, RoundLane, Speculation, Tokenizer,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, DeviceSlice, DeviceSliceMut, DeviceTensor, Stream};
 
@@ -477,8 +477,10 @@ impl Gemma4Engine {
             max_batch: MAX_BATCH,
             incremental_text_is_exact: true,
             lookahead_rows: LOOKAHEAD_ROWS,
+            in_pass_checkpoints: InPassCheckpoints::Stop,
             whole_images: true,
             pending_tokens: true,
+            decode_in_rounds: false,
             retains_cancelled_prefill: false,
             preview_first_token: true,
             // Snapshots are device allocations carved from host RAM on the
@@ -486,6 +488,7 @@ impl Gemma4Engine {
             snapshots_in_device_heap: true,
             ram_cache_reserve_bytes: None,
             ram_cache_short_grow_ahead_bytes: None,
+            transfers_per_session: false,
         };
         Ok(Self {
             device_probe: DeviceProbe::new().map_err(|e| runtime(format!("device probe: {e}")))?,
@@ -523,6 +526,8 @@ impl Engine for Gemma4Engine {
                 + self.vision_encoder().map_or(0, |v| v.resident_bytes()),
             state_bytes: self.model.session_bytes(self.max_context),
             scratch_bytes: Some(0),
+            demand_mapped_bytes: None,
+            boundary_bytes: None,
         }
     }
 
@@ -565,9 +570,13 @@ impl Engine for Gemma4Engine {
         if state.in_pass.is_some() {
             return Err(Error::logic("Gemma 4 prefill step is paused at a boundary"));
         }
-        let Some(boundary) = input.boundary else {
-            state.sync(input.tokens, input.images, &engine_tokens(input.lookahead))?;
-            return Ok(PassProgress::Done);
+        let boundary = match *input.boundaries {
+            [] => {
+                state.sync(input.tokens, input.images, &engine_tokens(input.lookahead))?;
+                return Ok(PassProgress::Done);
+            }
+            [boundary] => boundary,
+            _ => return Err(Error::logic("Gemma 4 stops at one in-pass boundary")),
         };
         let split = (boundary as usize)
             .checked_sub(state.session.position() as usize)
@@ -576,7 +585,7 @@ impl Engine for Gemma4Engine {
         let rest = engine_tokens(&input.tokens[split..]);
         state.sync(&input.tokens[..split], input.images, &rest)?;
         state.in_pass = Some(rest);
-        Ok(PassProgress::Boundary)
+        Ok(PassProgress::Boundary(0))
     }
 
     /// Ends a step paused at its in-pass boundary: the session adopts the
@@ -646,6 +655,7 @@ fn round(
     Ok(Round {
         tokens,
         logprobs: decoded.logprobs,
+        pieces: Vec::new(),
         verified: (after.verified - before.verified) as u32,
         drafted: (after.drafted - before.drafted) as u32,
         accepted: (after.accepted - before.accepted) as u32,

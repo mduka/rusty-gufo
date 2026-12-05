@@ -63,6 +63,7 @@ pub struct Inventory {
     layout_version: u32,
     ring: u32,
     transfers: Transfers,
+    lends: bool,
     components: Vec<Component>,
     identity: Vec<u8>,
 }
@@ -76,6 +77,7 @@ impl Inventory {
             layout_version,
             ring: 0,
             transfers: Transfers::Settled,
+            lends: false,
             components: Vec::new(),
             identity: Vec::new(),
         }
@@ -146,6 +148,15 @@ impl Inventory {
         self
     }
 
+    /// The state's append rows stay at their device addresses until it
+    /// writes past or over them, which the host guards: a checkpoint may
+    /// borrow them instead of copying (`BorrowRowsView`), and a restore
+    /// takes rows another state lends. With [`Transfers::Settled`] only.
+    pub fn lend_append_rows(&mut self) -> &mut Self {
+        self.lends = true;
+        self
+    }
+
     /// Appends `value` to the layout's part of the compatibility identity.
     pub fn identify(&mut self, value: u32) -> &mut Self {
         self.identity.extend_from_slice(&value.to_le_bytes());
@@ -162,6 +173,10 @@ impl Inventory {
 
     pub fn copies(&self) -> Transfers {
         self.transfers
+    }
+
+    pub fn lends_append_rows(&self) -> bool {
+        self.lends
     }
 
     pub fn components(&self) -> &[Component] {

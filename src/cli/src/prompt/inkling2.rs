@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gufo_core::text::Error;
-use gufo_inkling2::runner::Inkling2Runner;
+use gufo_inkling2::runner::Inkling2HostRunner;
 use gufo_serve::pool::{TextRunnerPool, TextRunnerRamCacheOptions};
 use gufo_serve::scheduled_backend::ScheduledBackend;
 use gufo_serve::scheduler::TextSchedulerPolicy;
@@ -33,7 +33,7 @@ pub(crate) fn load_backend(
     images: bool,
     speculative: Result<SpeculativeConfig, String>,
     start: Instant,
-) -> Option<ScheduledBackend<Inkling2Runner>> {
+) -> Option<ScheduledBackend<Inkling2HostRunner>> {
     let loaded = (|| {
         let speculative = speculative.map_err(Error::invalid)?;
         let options = crate::serve::inkling2_options(
@@ -50,7 +50,7 @@ pub(crate) fn load_backend(
                 "Inkling 2 Mini's prompt and chat take no --image: send images through gufo serve",
             ));
         }
-        let runner = Inkling2Runner::load(&options)?;
+        let runner = gufo_inkling2::runner::new(&options)?;
         let pool = TextRunnerPool::with_ram_cache(
             Arc::new(runner),
             1,
@@ -66,7 +66,7 @@ pub(crate) fn load_backend(
 /// of seven proposals), which `prompt`, `chat` and `bench` use.
 const DRAFT_TOKENS: u32 = 7;
 
-fn load(options: &PromptOptions, start: Instant) -> Option<ScheduledBackend<Inkling2Runner>> {
+fn load(options: &PromptOptions, start: Instant) -> Option<ScheduledBackend<Inkling2HostRunner>> {
     load_backend(
         &options.model_path,
         &options.vision_model_path,

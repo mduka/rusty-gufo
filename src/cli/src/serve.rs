@@ -1022,9 +1022,8 @@ fn start_inkling2(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<Arc<dyn TextGenerationBackend>> {
-    use gufo_inkling2::runner::Inkling2Runner;
     let persistence = !options.cache_disk_directory.as_os_str().is_empty();
-    let runner = Inkling2Runner::load(&inkling2_options(
+    let runner = gufo_inkling2::runner::new(&inkling2_options(
         &options.model,
         options.max_context,
         persistence,

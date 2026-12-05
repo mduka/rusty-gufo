@@ -430,6 +430,7 @@ dependencies = [
  "gufo-ext-llm",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-mem",
 ]
 
 [[package]]
@@ -451,6 +452,7 @@ dependencies = [
  "gufo-cache",
  "gufo-core",
  "gufo-hip",
+ "gufo-mem",
 ]
 
 [[package]]
@@ -587,6 +589,8 @@ version = "0.1.0"
 dependencies = [
  "gufo-cache",
  "gufo-core",
+ "gufo-engine-runner",
+ "gufo-ext-llm",
  "gufo-formats",
  "gufo-hip",
  "gufo-inkling2-kernels",

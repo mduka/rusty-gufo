@@ -308,6 +308,16 @@ fn probe_module(m: &Manifest) -> String {
          Ok(bytes.iter().all(|&b| b == PATTERN))\n    \
          }\n\n    \
          #[allow(dead_code)]\n    \
+         fn slice_guard_intact<T: ::gufo_hip::DeviceCopy>(\n        \
+         stream: &::gufo_hip::Stream,\n        \
+         slice: ::gufo_hip::DeviceSlice<'_, T>,\n        \
+         len: usize,\n    \
+         ) -> Result<bool, ::gufo_hip::LaunchError> {\n        \
+         let mut bytes = vec![0u8; GUARD * size_of::<T>()];\n        \
+         stream.download_bytes(slice.range(len..len + GUARD), &mut bytes)?;\n        \
+         Ok(bytes.iter().all(|&b| b == PATTERN))\n    \
+         }\n\n    \
+         #[allow(dead_code)]\n    \
          fn indices_guard_intact(\n        \
          stream: &::gufo_hip::Stream,\n        \
          buffer: &::gufo_hip::DeviceIndices,\n        \
@@ -351,7 +361,7 @@ fn probe_module(m: &Manifest) -> String {
          for slot in 0..table.len() {\n            \
          if !guard_intact(stream, table.k(slot), extents.row_bytes)?\n                \
          || !guard_intact(stream, table.v(slot), extents.row_bytes)?\n                \
-         || !guard_intact(stream, table.history(slot), extents.history_bytes)?\n            \
+         || !slice_guard_intact(stream, table.history(slot), extents.history_bytes)?\n            \
          {\n                \
          return Ok(false);\n            \
          }\n        \

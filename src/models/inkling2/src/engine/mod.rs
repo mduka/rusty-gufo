@@ -64,7 +64,7 @@ use gufo_core::gguf::Gguf;
 use gufo_hip::vmm::{SessionState, StateRegion};
 use gufo_hip::{
     CodeObjectLoad, DeviceBuffer, DeviceSlice, Event, F16, GgmlType, GraphCache, HipError,
-    LaunchError, MappedFile, Slot, SlotBatch, SlotTable, Stream,
+    LaunchError, MappedFile, SlotBatch, SlotCaches, SlotTable, Stream,
 };
 use gufo_inkling2_kernels as k;
 use gufo_mem::StateAccount;
@@ -770,7 +770,7 @@ impl Engine {
         let mut regions = Vec::new();
         let mut slots = Vec::with_capacity(VISITS);
         let SessionBuffers { k, v, conv, table, logits, draft_k, draft_v, draft_f } = buffers;
-        for (i, ((k, v), history)) in k.into_iter().zip(v).zip(conv).enumerate() {
+        for (i, (k, v)) in k.into_iter().zip(v).enumerate() {
             let global = self.model.config.global_layer[slot_phys(i)];
             if global {
                 for b in [&k, &v] {
@@ -780,9 +780,9 @@ impl Engine {
                 }
             }
             let rows = if global { self.max_context } else { ring };
-            slots.push(Slot { k, v, history, rows });
+            slots.push(SlotCaches { k, v, rows });
         }
-        let table = SlotTable::new(&self.stream, table, slots)?;
+        let table = SlotTable::with_histories(&self.stream, table, slots, conv)?;
         let draft = match (&self.drafter, draft_f) {
             (None, _) => None,
             (Some(d), Some(f)) if draft_k.len() == d.layers() && draft_v.len() == d.layers() => {
@@ -840,8 +840,8 @@ impl Engine {
             return fail("a session of another engine");
         }
         self.release_pass(s);
-        for slot in 0..VISITS {
-            self.stream.fill_bytes(s.table.slot_mut(slot).history, 0)?;
+        if let Some(histories) = s.table.shared_histories_mut() {
+            self.stream.fill_bytes(histories, 0)?;
         }
         self.stream.synchronize()?;
         s.pos = 0;
@@ -1523,6 +1523,14 @@ pub(crate) fn from<T: gufo_hip::DeviceCopy>(
     from: usize,
 ) -> DeviceSlice<'_, T> {
     buffer.slice(from..buffer.len())
+}
+
+/// `from` of a view.
+pub(crate) fn tail<T: gufo_hip::DeviceCopy>(
+    slice: DeviceSlice<'_, T>,
+    from: usize,
+) -> DeviceSlice<'_, T> {
+    slice.range(from..slice.len())
 }
 
 pub(crate) fn from_mut<T: gufo_hip::DeviceCopy>(

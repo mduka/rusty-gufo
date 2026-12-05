@@ -2,12 +2,14 @@
 //! host keeps beside it.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use gufo_cache::{ComponentId, ComponentPosition, Result as CacheResult, Rows, SlotGuard};
 use gufo_core::text::{self, Error, Result, Token};
 use gufo_ext_llm::{Embedding, Engine, EngineState, ImageInput, ImagesPrompt, RowWant};
+
+use gufo_hip::cache_backing::Settled;
 
 use crate::gather::{CaptureFence, GatherQueue};
 
@@ -22,8 +24,10 @@ pub(crate) struct PausedPrefill<E: Engine> {
     pub(crate) consumed: usize,
     pub(crate) decode_ready: bool,
     pub(crate) tokens: Vec<Token>,
+    /// The request's prompt, kept when the step yields before its pass.
+    pub(crate) prompt: Option<Vec<Token>>,
     pub(crate) lookahead: Vec<Token>,
-    pub(crate) boundary: Option<u32>,
+    pub(crate) boundaries: Vec<u32>,
     pub(crate) groups: usize,
     pub(crate) stage: Stage<E>,
 }
@@ -36,8 +40,8 @@ pub(crate) enum Stage<E: Engine> {
     Encoded,
     /// The pass, between two layer groups.
     Pass,
-    /// The pass, at its in-pass boundary: the state reads as the component
-    /// state there.
+    /// The pass, at one of its in-pass boundaries: the state reads as the
+    /// component state there.
     Boundary,
 }
 
@@ -108,6 +112,10 @@ pub(crate) struct ComponentSlot<E: Engine> {
     /// The slot's work on the engine's stream, fenced at the end of its last
     /// runner call.
     pub(crate) fence: CaptureFence,
+    /// While a capture of an engine that lends its append rows holds the
+    /// slot: the proof that the engine's stream finished the slot's work,
+    /// which the capture's copies and lent rows rely on.
+    pub(crate) capture: Arc<Mutex<Option<Settled>>>,
 }
 
 impl<E: Engine> Default for ComponentSlot<E> {
@@ -120,6 +128,7 @@ impl<E: Engine> Default for ComponentSlot<E> {
             gather: None,
             capture_gather: None,
             fence: CaptureFence::default(),
+            capture: Arc::default(),
         }
     }
 }
@@ -269,9 +278,17 @@ impl<E: Engine> text::TextRunnerState for EngineSlot<E> {
         self.clear_pause();
     }
 
+    fn set_cancellation_check(&mut self, check: Option<text::CancellationCheck>) {
+        self.engine.set_cancellation_check(check);
+    }
+
     fn set_stop_at_eos(&mut self, stop_at_eos: bool) -> Result<()> {
         self.stop_at_eos = stop_at_eos;
         Ok(())
+    }
+
+    fn state_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        self.engine.state_account()
     }
 
     /// The state's bytes as the engine measures them; nothing beside them.

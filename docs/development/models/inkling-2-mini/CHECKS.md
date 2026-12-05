@@ -41,7 +41,16 @@ With `GUFO_INKLING2_MODEL`, `GUFO_INKLING2_MMPROJ`,
   C++ build's; batched decodes, verification rows and cancellation keep the
   C++ engine's invariants.
 - `cache_model.rs` (`tests/cache/cache_test.cpp`): chunk invariance,
-  capture and restore through the adapter, in-pass checkpoints.
+  capture and restore through the host's inventory adapter (rows in
+  256-row pieces, also from inside the guard of a prefill step), layered
+  and nested paused prefills, in-pass checkpoints.
+- `conformance.rs`: the engine through the host's conformance checks
+  (`gufo-engine-runner`, feature `testing`), without a drafter, with DSpark
+  and with DFlash2 (`GUFO_INKLING2_DFLASH_MODEL`): checkpoints of 3, 1,031,
+  4,700 and 9,000 tokens (the last past the window rings' first lap)
+  restore to the same components, frontier and greedy tokens, also from the
+  global rows the adapter lends; a prefill in four layer groups equals an
+  unsplit one; four sessions decoding together emit what each emits alone.
 - `spec_model.rs` (`tests/spec/spec_test.cpp`): verification rows equal
   one-token decoding; speculative decoding equals plain decoding; batched
   proposals and verification equal lone ones.
@@ -58,8 +67,8 @@ With `GUFO_INKLING2_MODEL`, `GUFO_INKLING2_MMPROJ`,
 
 ```sh
 cargo test --profile gpu-test -p gufo-inkling2 --features gpu,models \
-  --test engine_model --test cache_model --test spec_model --test vision_model \
-  --test dspark_model --test dflash2_model
+  --test engine_model --test cache_model --test conformance --test spec_model \
+  --test vision_model --test dspark_model --test dflash2_model
 ```
 
 ## Results

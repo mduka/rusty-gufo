@@ -1,5 +1,6 @@
 //! The cache layer on the released GGUF without a server
-//! (`tests/cache/cache_test.cpp`):
+//! (`tests/cache/cache_test.cpp`), through the host's runner and its
+//! inventory adapter:
 //!
 //! - `chunk_invariance`: a prompt prefilled in any chunking, and a restored
 //!   prefix plus its tail, give the logits and decode steps of one prefill,
@@ -7,8 +8,8 @@
 //! - `capture_and_restore`: a checkpoint after 2 ubatches + 600 tokens (the
 //!   window rings wrapped) captured through the adapter (rows in 256-row
 //!   pieces, private state in 4 KiB pieces) and restored into a fresh slot
-//!   and into a used one continues as the slot it came from. The runner's
-//!   steps guard their rows, and captures run inside the guard.
+//!   and into a used one continues as the slot it came from. The host's
+//!   prefill steps guard their rows, and captures run inside the guard.
 //! - `layered_prefill`: a prefill split into 8 layer groups whose pauses
 //!   decode another session, and one split into 6 whose pauses prefill 70
 //!   tokens of another, give the unsplit logits on every session.
@@ -40,16 +41,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use gufo_cache::{
-    Adapter, ComponentId, ComponentKind, ComponentPosition, MutationGuard, Region, Rows,
+    Adapter, ComponentId, ComponentKind, ComponentPosition, MutationGuard, Region, ResourceLedger,
+    ResourceLimits, Rows,
 };
 use gufo_core::text::{TextModelRunner, TextPrefillPass, TextPrefillProgress, Token};
+use gufo_engine_runner::EngineSlot;
 use gufo_hip::cache_backing::{PinnedPages, TransferPool};
-use gufo_inkling2::continuation::Inkling2Adapter;
 use gufo_inkling2::engine::{
     CheckpointConsumer, Engine, ForwardProgress, PassCall, PrefillCheckpoint, Session,
 };
-use gufo_inkling2::runner::{Inkling2Runner, Inkling2State, RunnerOptions};
+use gufo_inkling2::runner::{Inkling2Engine, Inkling2HostRunner, RunnerOptions};
 use gufo_inkling2::state_layout::{KV_ROW_BYTES, StateLayout, UBATCH};
+
+/// A slot of the host's runner and the adapter that moves its components.
+type Slot = EngineSlot<Inkling2Engine>;
+type SlotAdapter = dyn Adapter<Slot = Slot>;
 
 const U: usize = UBATCH as usize;
 /// Two passes and a 600-token third: more than the ring rows (1,024 +
@@ -71,7 +77,7 @@ fn model_path() -> PathBuf {
 }
 
 /// The prompt ids: `GUFO_INKLING2_IDS`, or numbered text tokenized.
-fn ids(runner: &Inkling2Runner) -> Vec<i32> {
+fn ids(runner: &Inkling2HostRunner) -> Vec<i32> {
     let need = N + TAIL + 400 + 70 * 8;
     if let Some(path) = std::env::var_os("GUFO_INKLING2_IDS").filter(|p| !p.is_empty()) {
         let bytes = std::fs::read(&path).expect("GUFO_INKLING2_IDS");
@@ -111,7 +117,7 @@ struct Counts {
 #[derive(Default)]
 struct CountingGuard {
     counts: Mutex<Counts>,
-    adapter: Mutex<Option<Arc<Inkling2Adapter>>>,
+    adapter: Mutex<Option<Arc<SlotAdapter>>>,
     streams: Mutex<Option<TransferPool>>,
 }
 
@@ -121,12 +127,12 @@ impl CountingGuard {
     }
 }
 
-impl MutationGuard<Inkling2State> for CountingGuard {
+impl MutationGuard<Slot> for CountingGuard {
     /// The cache preserves what a checkpoint borrows from inside this
     /// callback: with `capture_inside`, the rows still there are read.
     fn before_overwrite(
         &self,
-        slot: &Inkling2State,
+        slot: &Slot,
         id: ComponentId,
         first: Rows,
         end: Rows,
@@ -155,7 +161,7 @@ impl MutationGuard<Inkling2State> for CountingGuard {
         Ok(())
     }
 
-    fn before_release(&self, _: &Inkling2State, _: ComponentId, _: Rows, _: Rows) {
+    fn before_release(&self, _: &Slot, _: ComponentId, _: Rows, _: Rows) {
         self.counts().releases += 1;
     }
 
@@ -177,8 +183,8 @@ fn pages(len: usize) -> Region {
 }
 
 struct Fixture {
-    runner: Inkling2Runner,
-    adapter: Arc<Inkling2Adapter>,
+    runner: Inkling2HostRunner,
+    adapter: Arc<SlotAdapter>,
     guard: Arc<CountingGuard>,
     streams: TransferPool,
     ids: Vec<i32>,
@@ -191,17 +197,15 @@ fn fixture() -> MutexGuard<'static, Fixture> {
     static FIXTURE: OnceLock<Mutex<Fixture>> = OnceLock::new();
     FIXTURE
         .get_or_init(|| {
-            let runner = Inkling2Runner::load(&RunnerOptions {
+            let runner = gufo_inkling2::runner::new(&RunnerOptions {
                 model_path: model_path(),
                 max_context: CONTEXT,
                 persistence: false,
                 ..RunnerOptions::default()
             })
             .expect("runner");
-            let adapter = Arc::new(
-                Inkling2Adapter::new(runner.engine().clone(), b"test".to_vec(), false, U)
-                    .expect("adapter"),
-            );
+            let ledger = ResourceLedger::new(ResourceLimits::UNLIMITED);
+            let adapter = runner.create_cache_resources(&ledger, 8 << 30).expect("adapter").adapter;
             let streams = TransferPool::new(2).unwrap();
             let guard = Arc::new(CountingGuard::default());
             *guard.adapter.lock().unwrap() = Some(adapter.clone());
@@ -213,6 +217,12 @@ fn fixture() -> MutexGuard<'static, Fixture> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The slot's engine session, for driving the engine directly; the host
+/// guards every row of the slot first.
+fn session(state: &mut Slot) -> &mut Session {
+    state.engine_mut().unwrap().session_mut()
+}
+
 fn max_diff(a: &[f32], b: &[f32]) -> f64 {
     if a.len() != b.len() {
         return 1e30;
@@ -221,41 +231,42 @@ fn max_diff(a: &[f32], b: &[f32]) -> f64 {
 }
 
 impl Fixture {
-    fn slot(&self) -> Inkling2State {
+    fn slot(&self) -> Slot {
         self.adapter.create_slot(self.guard.clone()).unwrap()
     }
 
+    /// The model's engine, which the host's runner shares with the test.
+    fn model(&self) -> &Mutex<Engine> {
+        self.runner.engine().runner().engine()
+    }
+
     fn engine(&self) -> MutexGuard<'_, Engine> {
-        self.runner.engine().lock().unwrap_or_else(PoisonError::into_inner)
+        self.model().lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn session<'a>(&self, state: &'a mut Inkling2State) -> &'a mut Session {
-        self.adapter.unguarded_session(state).unwrap()
-    }
-
-    fn logits(&self, state: &mut Inkling2State) -> Vec<f32> {
+    fn logits(&self, state: &mut Slot) -> Vec<f32> {
         let engine = self.engine();
-        engine.logits(self.session(state)).unwrap().to_vec()
+        engine.logits(session(state)).unwrap().to_vec()
     }
 
-    /// Prefills `tokens` on the engine (`Engine::Forward`, unguarded).
-    fn forward(&self, state: &mut Inkling2State, tokens: &[i32]) {
-        let session = self.adapter.unguarded_session(state).unwrap();
+    /// Prefills `tokens` on the engine (`Engine::Forward`).
+    fn forward(&self, state: &mut Slot, tokens: &[i32]) {
+        let session = session(state);
         self.engine().forward(session, tokens, None, None, &[], &[], None).unwrap();
     }
 
     /// Every row's logits of a prefill of `tokens` (`Run`).
-    fn run(&self, state: &mut Inkling2State, tokens: &[i32]) -> Vec<f32> {
+    fn run(&self, state: &mut Slot, tokens: &[i32]) -> Vec<f32> {
         let mut all = Vec::new();
         let mut sink = |_: usize, _: usize, rows: &[f32]| all.extend_from_slice(rows);
-        let session = self.adapter.unguarded_session(state).unwrap();
+        let session = session(state);
         self.engine().forward(session, tokens, Some(&mut sink), None, &[], &[], None).unwrap();
         all
     }
 
-    /// Prefills `prompt[from..]` through the runner's steps, which guard
+    /// Prefills `prompt[from..]` through the host's steps, which guard
     /// their rows.
-    fn prefill(&self, state: &mut Inkling2State, prompt: &[Token], from: usize) {
+    fn prefill(&self, state: &mut Slot, prompt: &[Token], from: usize) {
         let mut at = from;
         while at < prompt.len() {
             let step = self.runner.prefill(state, prompt, at, prompt.len() - at).unwrap();
@@ -264,25 +275,22 @@ impl Fixture {
     }
 
     /// The logits and four one-token steps' logits (`finish`).
-    fn finish(&self, state: &mut Inkling2State, cont: &[i32]) -> Vec<f32> {
+    fn finish(&self, state: &mut Slot, cont: &[i32]) -> Vec<f32> {
         let mut all = self.logits(state);
         for &t in cont {
-            {
-                let session = self.adapter.unguarded_session(state).unwrap();
-                self.engine().step(session, t).unwrap();
-            }
+            self.engine().step(session(state), t).unwrap();
             all.extend(self.logits(state));
         }
         all
     }
 
-    fn capture(&self, state: &mut Inkling2State) -> Checkpoint {
+    fn capture(&self, state: &mut Slot) -> Checkpoint {
         let _scope = self.adapter.begin_capture(state).unwrap();
         self.capture_in_place(state)
     }
 
     /// `Capture`: rows in 256-row pieces, private state in 4 KiB pieces.
-    fn capture_in_place(&self, state: &Inkling2State) -> Checkpoint {
+    fn capture_in_place(&self, state: &Slot) -> Checkpoint {
         let a = &self.adapter;
         let positions = a.positions(state);
         let mut data = Vec::new();
@@ -327,7 +335,7 @@ impl Fixture {
     }
 
     /// `Restore`, then the runner's reconciliation.
-    fn restore(&self, state: &mut Inkling2State, cp: &Checkpoint) {
+    fn restore(&self, state: &mut Slot, cp: &Checkpoint) {
         let a = &self.adapter;
         a.begin_restore(state, &cp.positions).unwrap();
         for (i, d) in a.components().iter().enumerate() {
@@ -504,7 +512,7 @@ fn capture_and_restore() {
 
     let mut b = f.slot();
     f.restore(&mut b, &cp);
-    assert_eq!(b.session().position(), N, "restored position");
+    assert_eq!(b.engine().session().position(), N, "restored position");
     assert_eq!(f.logits(&mut b), logits_at_n, "restored logits differ from the captured ones");
     let got = f.run(&mut b, &more);
     assert!(
@@ -521,7 +529,7 @@ fn capture_and_restore() {
     let again = f.run(&mut x, &more);
     assert!(same(&again, &reference, noise), "restore into a used slot differs");
     assert!(f.adapter.invalidate(&mut x), "Invalidate");
-    assert_eq!(x.session().position(), 0, "slot not empty after Invalidate");
+    assert_eq!(x.engine().session().position(), 0, "slot not empty after Invalidate");
     assert!(f.logits(&mut x).is_empty(), "slot keeps logits after Invalidate");
 }
 
@@ -571,15 +579,15 @@ fn layered_prefill() {
     let mut yielded: Vec<Vec<f32>> = Vec::new();
     let mut pauses = 0;
     {
-        let d_session = f.adapter.unguarded_session(&mut d).unwrap();
-        let c_session = f.adapter.unguarded_session(&mut c).unwrap();
+        let d_session = session(&mut d);
+        let c_session = session(&mut c);
         let mut between = |e: &mut Engine| {
             let token = ids[N + TAIL + 200 + yielded.len() + 1];
             e.decode(d_session, token).unwrap();
             yielded.push(e.logits(d_session).unwrap().to_vec());
         };
         for chunk in prompt.chunks(U) {
-            pauses += layered(f.runner.engine(), c_session, chunk, 8, &mut between);
+            pauses += layered(f.model(), c_session, chunk, 8, &mut between);
         }
     }
     assert!(yielded.len() >= 7, "expected at least 7 pauses, got {}", yielded.len());
@@ -591,10 +599,7 @@ fn layered_prefill() {
     let mut d2 = f.slot();
     let _ = f.run(&mut d2, &dprompt);
     for (k, want) in yielded.iter().enumerate() {
-        {
-            let session = f.adapter.unguarded_session(&mut d2).unwrap();
-            f.engine().decode(session, ids[N + TAIL + 200 + k + 1]).unwrap();
-        }
+        f.engine().decode(session(&mut d2), ids[N + TAIL + 200 + k + 1]).unwrap();
         assert!(same(&f.logits(&mut d2), want, noise), "decode during a pause differs at {k}");
     }
     eprintln!("PASS layered prefill: {} pauses", yielded.len());
@@ -607,8 +612,8 @@ fn layered_prefill() {
     let mut h = f.slot();
     let mut e_logits: Vec<Vec<f32>> = Vec::new();
     {
-        let e_session = f.adapter.unguarded_session(&mut e).unwrap();
-        let g_session = f.adapter.unguarded_session(&mut g).unwrap();
+        let e_session = session(&mut e);
+        let g_session = session(&mut g);
         let mut between = |eng: &mut Engine| {
             let off = yield_ids(e_logits.len());
             let mut all = Vec::new();
@@ -618,7 +623,7 @@ fn layered_prefill() {
             e_logits.push(all);
         };
         for chunk in prompt.chunks(U) {
-            layered(f.runner.engine(), g_session, chunk, 6, &mut between);
+            layered(f.model(), g_session, chunk, 6, &mut between);
         }
     }
     assert!(same(&f.logits(&mut g), &logits_at_n, noise), "prefill in pauses: logits differ");
@@ -678,9 +683,9 @@ fn nested_paused_passes() {
     let mut decoded: Vec<Vec<f32>> = Vec::new();
     let mut both_paused = 0;
     {
-        let a_session = f.adapter.unguarded_session(&mut a).unwrap();
-        let b_session = f.adapter.unguarded_session(&mut b).unwrap();
-        let d_session = f.adapter.unguarded_session(&mut d).unwrap();
+        let a_session = session(&mut a);
+        let b_session = session(&mut b);
+        let d_session = session(&mut d);
         let mut e = f.engine();
         let mut a_consume = checkpoint_logits(&mut a_cps);
         let consumer: CheckpointConsumer<'_> = &mut a_consume;
@@ -736,10 +741,7 @@ fn nested_paused_passes() {
     let mut d2 = f.slot();
     let _ = f.run(&mut d2, &dprompt);
     for (k, want) in decoded.iter().enumerate() {
-        {
-            let session = f.adapter.unguarded_session(&mut d2).unwrap();
-            f.engine().decode(session, ids[N + TAIL + 200 + k + 1]).unwrap();
-        }
+        f.engine().decode(session(&mut d2), ids[N + TAIL + 200 + k + 1]).unwrap();
         assert!(same(&f.logits(&mut d2), want, noise), "decode between the passes differs at {k}");
     }
     eprintln!("PASS nested paused passes");
@@ -801,10 +803,7 @@ fn in_pass_checkpoints() {
                     assert_eq!(seen, 0, "the pass paused after a boundary");
                     // Another session decodes between the groups.
                     pauses += 1;
-                    {
-                        let session = f.adapter.unguarded_session(&mut other).unwrap();
-                        f.engine().decode(session, f.ids[N + TAIL + 300 + pauses]).unwrap();
-                    }
+                    f.engine().decode(session(&mut other), f.ids[N + TAIL + 300 + pauses]).unwrap();
                     progress = f.runner.resume_prefill(&mut slot).unwrap();
                 }
                 TextPrefillProgress::Done(step) => {
@@ -826,8 +825,12 @@ fn in_pass_checkpoints() {
         let ref_cont = f.run(&mut reference, &cont);
         let mut restored = f.slot();
         f.restore(&mut restored, cp);
-        assert_eq!(restored.session().position(), b, "restored in-pass position");
-        assert_eq!(restored.block(), reference.block(), "restored in-pass block at {b}");
+        assert_eq!(restored.engine().session().position(), b, "restored in-pass position");
+        assert_eq!(
+            restored.engine().block(),
+            reference.engine().block(),
+            "restored in-pass block at {b}"
+        );
         assert!(same(&f.logits(&mut restored), &ref_logits, noise), "in-pass logits differ at {b}");
         let got = f.run(&mut restored, &cont);
         assert!(same(&got, &ref_cont, noise), "in-pass continuation differs at {b}");

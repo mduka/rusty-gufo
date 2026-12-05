@@ -21,7 +21,7 @@ pub mod speculation;
 
 pub use engine::{
     DecodeLane, Embedding, Engine, EngineInfo, EngineResources, EngineState, ImagesPrompt,
-    PassImage, PassInput, PassProgress,
+    InPassCheckpoints, PassImage, PassInput, PassProgress,
 };
 pub use head::{
     Frontier, FrontierRow, LogitHead, LogitHeadFilter, NO_HEAD, RowWant, head_filter_for,
