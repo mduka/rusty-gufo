@@ -17,6 +17,7 @@ pub mod continuation;
 mod decode;
 pub mod dflash;
 pub mod engine;
+pub mod llm_engine;
 mod moe;
 pub mod mtp;
 mod pack;

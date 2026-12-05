@@ -18,6 +18,7 @@ models = []
 
 [dependencies]
 gufo-core.workspace = true
+gufo-ext-llm.workspace = true
 gufo-formats.workspace = true
 gufo-hip.workspace = true
 gufo-qwen-kernels = { path = "kernels" }

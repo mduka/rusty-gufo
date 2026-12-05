@@ -2214,6 +2214,25 @@ impl Session {
             .ok_or_else(|| "Qwen KV cache is not byte addressable".into())
     }
 
+    /// Attention layer `layer`'s whole K (or V) plane, from row zero: a
+    /// component's append rows as the engine's inventory names them.
+    pub(crate) fn kv_plane(
+        &self,
+        value: bool,
+        layer: usize,
+    ) -> Result<DeviceSlice<'_, u8>, String> {
+        self.kv_rows(value, layer, 0, self.max_context as usize)
+    }
+
+    pub(crate) fn kv_plane_mut(
+        &mut self,
+        value: bool,
+        layer: usize,
+    ) -> Result<DeviceSliceMut<'_, u8>, String> {
+        let rows = self.max_context as usize;
+        self.kv_rows_mut(value, layer, 0, rows)
+    }
+
     /// One recurrent layer's live convolution (or DeltaNet) state.
     pub(crate) fn recurrent_layer(
         &self,

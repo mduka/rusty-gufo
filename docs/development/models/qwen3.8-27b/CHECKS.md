@@ -113,30 +113,46 @@ and the dense 0.8B:
   it, for 129 and 2,000 rows (the FP16 half prefill) from position 0 and
   behind 37 rows; a cancellation at the step's entry or inside its layer
   stack rolls back to the bytes before it.
-- `tests/component_adapter.rs`: through the runner and the adapter, with
-  AR and DFlash2, a 129-token step cancelled at its entry, inside its layer
-  stack or while it waits between layer groups returns every component to
-  its bytes from before the step, also with a pending token the step's
-  first token does not match; run again, it leaves the bytes and the
-  continuation of a slot that never saw the cancellation.
+- `tests/component_adapter.rs`: through the host's runner and inventory
+  adapter, with AR and DFlash2, a 129-token step cancelled at its entry,
+  inside its layer stack or while it waits between layer groups returns
+  every component to its bytes from before the step, also with a pending
+  token the step's first token does not match; run again, it leaves the
+  bytes and the continuation of a slot that never saw the cancellation.
 - `tests/layered_prefill.rs`: through the serving pool, a request cancelled
   between layer groups of its second 4,096-token pass keeps the first, and
   the prompt sent again continues there with the tokens and log
   probabilities of an uncancelled run, as does the kept prompt alone
   (`check_prefill_cancellation`).
 
+The engine under the host's runner, AR and with DFlash2
+(`tests/conformance.rs`, `GUFO_QWEN27B_MODEL` and `GUFO_QWEN27B_DFLASH`,
+both required): checkpoints of 3, 1,031 and 4,700 tokens round-trip through
+the inventory adapter, a 4,700-token prefill in four layer groups equals the
+unsplit one, and four states decoding together emit what each emits alone
+(`gufo_engine_runner::testing::conformance`). `tests/component_adapter.rs`
+restores checkpoints at an inner boundary and at the prompt's end, with rows
+copied or borrowed from the live slot, into fresh and used slots, also on the
+copy engine, and continues with the tokens and log probabilities of the
+uninterrupted run.
+
 In-pass prompt checkpoints, as Gufo 0.35.0's (`PrefillThrough`, Gufo #1224):
 
-- `tests/in_pass.rs`, with AR and DFlash2: a step of 2,558 tokens that ends a
-  pass at 5, 2,048 and 2,553 captures at each boundary, component by
-  component, the bytes of a step that ends there, and its frontier and the
-  greedy tokens after it equal those of the split steps; its five layer
-  groups yield four times across the passes. A restored capture continues in
-  place alike. A later pass cancelled at its start or between its layer
-  groups keeps the passes before it, a cancelled first pass rolls the step
-  back, and a cancelled step keeps the token its frontier published. Claims
-  follow Gufo's rule: a boundary at most one 512-row unit before the end of
-  a step of more than one unit.
+- `tests/in_pass.rs`, with AR and DFlash2, through the host's runner: a step
+  of 2,558 tokens that ends a pass at 2,048 and 2,553 captures at each
+  boundary, component by component, the bytes of a step that ends there,
+  and its frontier and the greedy tokens after it equal those of the split
+  steps; its five layer groups yield four times across the passes. A
+  restored capture continues alike. A cancelled first pass rolls the step
+  back, and a cancelled step keeps the token its frontier published, which
+  a step of its own replays. Claims follow Gufo's rule: a boundary at most
+  one 512-row unit before the end of a step of more than one unit, and none
+  for a step that replays a published token. The host checks the claim
+  again when a step begins, so Gufo's unclaimed five-row first pass is not
+  run. A cancellation after a boundary does not stop the step: Gufo's step
+  kept the passes before a cancelled later one, which a step of the host
+  cannot report, so the passes after a boundary run without the request's
+  cancellation check (at most one 512-row unit).
 - `src/prefill_groups.rs`: the layer groups' placement over passes of
   different cost equals Gufo's `prefill_groups_test.cpp`, and the runner's
   unit is the scheduler's.

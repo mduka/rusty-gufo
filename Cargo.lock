@@ -777,6 +777,7 @@ name = "gufo-qwen"
 version = "0.1.0"
 dependencies = [
  "gufo-core",
+ "gufo-ext-llm",
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
@@ -870,6 +871,8 @@ version = "0.1.0"
 dependencies = [
  "gufo-cache",
  "gufo-core",
+ "gufo-engine-runner",
+ "gufo-ext-llm",
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
@@ -888,6 +891,8 @@ version = "0.1.0"
 dependencies = [
  "gufo-cache",
  "gufo-core",
+ "gufo-engine-runner",
+ "gufo-ext-llm",
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",

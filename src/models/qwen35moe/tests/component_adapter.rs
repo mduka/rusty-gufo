@@ -84,7 +84,7 @@ fn runner<D: ServeDraft>(model: &Path, speculation: Speculation<'_>) -> Arc<Qwen
         ),
     };
     Arc::new(
-        QwenRunner::<D>::load(&RunnerOptions {
+        gufo_qwen35moe::runner::load::<D>(&RunnerOptions {
             model_path: model.into(),
             max_context: CONTEXT,
             persistence: false,
@@ -353,24 +353,13 @@ fn decode<D: ServeDraft>(
 ) -> Output {
     let mut sampler = SamplerState::new(greedy(), prompt).unwrap();
     let mut output = Output::default();
-    let speculative = runner.descriptor().capabilities.multi_token_decode;
+    // The engine decodes in rounds, autoregressive ones included.
     while output.tokens.len() < DECODED {
-        if speculative {
-            let step =
-                runner.decode_step(state, DECODED - output.tokens.len(), &mut sampler).unwrap();
-            output.widths.push(step.selections.len());
-            output.tokens.extend(step.selections.into_iter().map(|s| (s.token, s.logprobs)));
-            if step.stop {
-                break;
-            }
-        } else {
-            let selection = runner.select_next(state, &mut sampler).unwrap();
-            if selection.stop {
-                break;
-            }
-            output.tokens.push((selection.token, selection.logprobs));
-            output.widths.push(1);
-            runner.advance(state, selection.token).unwrap();
+        let step = runner.decode_step(state, DECODED - output.tokens.len(), &mut sampler).unwrap();
+        output.widths.push(step.selections.len());
+        output.tokens.extend(step.selections.into_iter().map(|s| (s.token, s.logprobs)));
+        if step.stop {
+            break;
         }
     }
     output
@@ -646,7 +635,7 @@ fn prefill_cancellation<D: ServeDraft>(name: &str, runner: &Arc<QwenRunner<D>>) 
         .unwrap();
         payload_bytes(&cache.capture(lease, &mut history, tokens, false))
     };
-    let speculative = runner.descriptor().capabilities.multi_token_decode;
+    let speculative = runner.engine().drafts();
     for prefix in [0usize, 37] {
         for polls in [1, 4, 12] {
             let case = format!("{name} prefix {prefix}, stop {polls}");
@@ -700,7 +689,8 @@ fn prefill_cancellation<D: ServeDraft>(name: &str, runner: &Arc<QwenRunner<D>>) 
             let step = runner.decode_step(state, 1, &mut sampler).unwrap();
             step.selections[0].token
         } else {
-            runner.select_next(state, &mut sampler).unwrap().token
+            // The first token's preview is `SelectNext`, which publishes it.
+            runner.preview_first_token(state, &mut sampler).unwrap().unwrap().token
         };
         pending.push(token);
         runner.prepare_prefix_reuse(state, &tokens[..prefix]).unwrap();

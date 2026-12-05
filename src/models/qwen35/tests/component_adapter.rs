@@ -75,7 +75,7 @@ fn dense() -> PathBuf {
 
 fn runner(model: &Path, draft: Option<&Path>) -> Arc<QwenRunner> {
     Arc::new(
-        QwenRunner::load(&RunnerOptions {
+        gufo_qwen35::runner::load(&RunnerOptions {
             model_path: model.into(),
             max_context: CONTEXT,
             persistence: false,
@@ -354,21 +354,12 @@ fn continue_from(
 fn decode(runner: &QwenRunner, state: &mut QwenState, prompt: &[Token]) -> Output {
     let mut sampler = SamplerState::new(greedy(), prompt).unwrap();
     let mut output = Vec::new();
-    let speculative = runner.descriptor().capabilities.multi_token_decode;
+    // The engine decodes in rounds, autoregressive ones included.
     while output.len() < DECODED {
-        if speculative {
-            let step = runner.decode_step(state, DECODED - output.len(), &mut sampler).unwrap();
-            output.extend(step.selections.into_iter().map(|s| (s.token, s.logprobs)));
-            if step.stop {
-                break;
-            }
-        } else {
-            let selection = runner.select_next(state, &mut sampler).unwrap();
-            if selection.stop {
-                break;
-            }
-            output.push((selection.token, selection.logprobs));
-            runner.advance(state, selection.token).unwrap();
+        let step = runner.decode_step(state, DECODED - output.len(), &mut sampler).unwrap();
+        output.extend(step.selections.into_iter().map(|s| (s.token, s.logprobs)));
+        if step.stop {
+            break;
         }
     }
     output
@@ -417,7 +408,7 @@ fn check_inventory(runner: &QwenRunner, cache: &Cache, state: &QwenState, positi
     assert!(positions.iter().all(|p| p.valid_rows == position as Rows));
     let rows = adapter.components().iter().filter(|d| d.kind == ComponentKind::AppendRows).count();
     let private = adapter.components().len() - rows;
-    let speculative = runner.descriptor().capabilities.multi_token_decode;
+    let speculative = runner.engine().drafts();
     // Metadata, logits and frontier, a convolution and DeltaNet state per
     // recurrent layer; with DFlash2 its metadata, two rings per draft layer
     // and the pending features.
@@ -652,7 +643,7 @@ fn prefill_cancellation(name: &str, runner: &Arc<QwenRunner>) {
         .unwrap();
         payload_bytes(&cache.capture(lease, &mut history, tokens, false, true))
     };
-    let speculative = runner.descriptor().capabilities.multi_token_decode;
+    let speculative = runner.engine().drafts();
     for prefix in [0usize, 37] {
         for cancel in [Cancel::Polls(1), Cancel::Polls(4), Cancel::Polls(12), Cancel::Paused] {
             let case = format!("{name} prefix {prefix}, {cancel:?}");
@@ -706,7 +697,8 @@ fn prefill_cancellation(name: &str, runner: &Arc<QwenRunner>) {
             let step = runner.decode_step(state, 1, &mut sampler).unwrap();
             step.selections[0].token
         } else {
-            runner.select_next(state, &mut sampler).unwrap().token
+            // The first token's preview is `SelectNext`, which publishes it.
+            runner.preview_first_token(state, &mut sampler).unwrap().unwrap().token
         };
         pending.push(token);
         runner.prepare_prefix_reuse(state, &tokens[..prefix]).unwrap();

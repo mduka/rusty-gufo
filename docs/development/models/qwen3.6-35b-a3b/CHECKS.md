@@ -59,6 +59,14 @@ On UD-Q4_K_M and Q8_0, logits and tokens:
 growing SSM replay ring against single-token decoding, including a decode
 step captured and replayed after the ring grew.
 
+The model runs as an engine of the host's runner (`src/llm_engine.rs`).
+`tests/conformance.rs` runs `gufo_engine_runner::testing::conformance` for
+the target alone, with DFlash2 and with the MTP head (`GUFO_QWEN35MOE_MODEL`
+and `GUFO_QWEN35MOE_DFLASH_MODEL`, both required): checkpoints of 3, 1,031
+and 4,700 tokens round-trip through the inventory adapter, also restored
+from a live state's lent rows (not with MTP, whose head rows go through the
+host), and four states decoding together emit what each emits alone.
+
 `tests/component_adapter.rs` restores checkpoints through the component
 cache (target, DFlash2, MTP), and ports the extension's prefill rollback
 (`PrefillScope`, Gufo's `CheckPrefillCancellation`): a 129-token step from

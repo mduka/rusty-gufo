@@ -17,6 +17,8 @@ models = []
 [dependencies]
 gufo-core.workspace = true
 gufo-cache.workspace = true
+gufo-engine-runner.workspace = true
+gufo-ext-llm.workspace = true
 gufo-formats.workspace = true
 gufo-hip = { workspace = true, features = ["cache"] }
 gufo-mem.workspace = true
@@ -25,6 +27,7 @@ gufo-qwen-kernels = { path = "../qwen/kernels" }
 sha2.workspace = true
 
 [dev-dependencies]
+gufo-engine-runner = { workspace = true, features = ["testing"] }
 gufo-serve.workspace = true
 png.workspace = true
 serde_json.workspace = true

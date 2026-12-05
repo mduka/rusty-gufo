@@ -30,7 +30,7 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Waiting for a disk write | `wait_for_publication`, `src/serving/src/scheduler/admission.rs`; `PublicationWaitEstimate`, `src/serving/src/publication_wait.rs` |
 | Runner contract | `TextModelRunner`, `src/core/src/text/runner.rs` |
 | Host budget | `host_snapshot_budget_bytes`, `host_snapshot_ceiling_bytes`, `src/core/src/text/runner.rs` |
-| Model adapters | `src/models/<model>/src/continuation.rs`; for engines (Nemotron 3.5 Bolt, Gemma 4, Inkling 2 Mini, DeepSeek V4 Flash) the inventory in their `llm_engine.rs` (DeepSeek V4 Flash: `continuation.rs`) and `InventoryAdapter`, `src/ext/engine_runner/src/adapter.rs` (gathered copies: `src/ext/engine_runner/src/gather.rs`) |
+| Model adapters | `src/models/<model>/src/continuation.rs`; for engines (Nemotron 3.5 Bolt, Gemma 4, Inkling 2 Mini, DeepSeek V4 Flash, Qwen3.8 27B, dense Qwen3.5, Qwen3.6 35B-A3B, Qwen3.8 Flash-Next) the inventory in their `llm_engine.rs` or `continuation.rs` and `InventoryAdapter`, `src/ext/engine_runner/src/adapter.rs` (gathered copies: `src/ext/engine_runner/src/gather.rs`) |
 | Flags | `src/cli/src/serve_cli.rs` |
 
 `gufo-cache` forbids `unsafe` and makes no device calls: physical memory,
@@ -80,7 +80,7 @@ the C++ build of the same model.
 | Model | Adapter | Components |
 | --- | --- | --- |
 | Qwen3.8 27B, dense Qwen3.5 | `qwen35`, Gufo `src/models/qwen/continuation_*` | metadata, logits, attention K/V append rows (256 per chunk, FP16), convolution and DeltaNet state, frontier; DFlash2 metadata, ring K/V and pending features. Rows are lent. |
-| Qwen3.6 35B-A3B | `qwen35moe`, the extension's `q35/model/continuation_*` | as the 27B; MTP metadata, last target row and the head's FP32 K/V as append rows one row behind the target, copied through device staging, never lent |
+| Qwen3.6 35B-A3B | `qwen35moe`, the extension's `q35/model/continuation_*` | as the 27B; MTP metadata, last target row and the head's FP32 K/V as append rows one row behind the target (a count of their own), which the state reads and writes token-major through the host, never lent; the target's rows are lent |
 | Qwen3.8 Flash-Next | `qwen38_flash_next`'s engine inventory (`llm_engine`), Gufo `src/models/qwen38_flash_next/continuation_*` | tokens, logits, 160-byte metadata, convolution and recurrent state, K, V and pooled indexer append rows (pooled and draft rows of counts of their own), the raw indexer tail, PLE history; with MTP the draft block's rows, residual and kept trunk rows. Rows are lent, except under dynamic YaRN, whose re-rotation rewrites every key row; restores copy every row, where Gufo maps the pages a checkpoint fills (`shared_restore`, Gufo #1308). |
 | DeepSeek V4 Flash | `deepseek_v4_flash`, Gufo #1003 | tokens, logits, 192-byte metadata, per layer the sliding window and compressor frontiers, compressed attention and ratio-4 indexer rows as append rows (one per `ratio` tokens), DSpark windows. Rows are copied at capture; a checkpoint inherits its parent's chunks. |
 | Gemma 4 | `gemma4`, the extension's `continuation_*` | tokens and global layers' K/V as append rows (256 per chunk), sliding layers' K/V as window rows (64 per chunk), logits, the frontier hidden state, image records. Rows are copied by a gather kernel (`copy_runs`). |
@@ -103,28 +103,25 @@ copies never queue behind other sessions' captures and persistence, and
 disk writes from 8 leases on one stream, so they never queue in front of a
 restore; a busy class falls back to the shared pool. Every capture
 runs in its adapter's capture scope (`Adapter::begin_capture`): the serving
-cache holds the slot and runs nothing on it until the scope ends. Qwen 27B
-and Qwen3.5 MoE wait once per capture for the state's capture fences (`gufo-hip`
-`StreamFence`, `Settled::after`): every runner call on a state clears them
-first and records them on the model's stream and the draft's (both shared
-by all sessions) after its work, and every adapter call that writes the
-state clears them, so a holding fence covers exactly the state's own work
-and the capture waits neither for the model lock nor for another session's
-queued work, as Gufo synchronizes only the session's own stream. Without
-holding fences (after a restore), the capture synchronizes both shared
-streams under the model lock once. The copies then run as settled memory on
-transfer streams (`download_settled`) without the lock; Qwen3.5 MoE's MTP
-rows, head-major on the device, copy one strided run per head
-(`download_interleaved_settled`, Gufo's per-head 2D copies) instead of a
-gather on the model's stream. Waiting for the lock let a capture sit behind every other session's
-prefill pass (the scheduler holds it through a pass and takes it again at
-once): up to 6 s at four concurrent Qwen 27B DFlash2 requests, while its
+cache holds the slot and runs nothing on it until the scope ends. The Qwen
+runners' adapters waited once per capture for the state's capture fences
+(`gufo-hip` `StreamFence`, `Settled::after`, recorded after each runner
+call on the shared model and draft streams), so a capture waited neither for
+the model lock nor for another session's queued work, as Gufo synchronizes
+only the session's own stream. As engines of the host's runner, whose
+contract has no capture fence, they synchronize the draft's stream
+(`prepare_capture`) and then the shared model stream once per capture under
+the model lock, as the runners did without holding fences (after a
+restore). The copies then run as settled memory on transfer streams
+(`download_settled`) without the lock. Waiting for the lock let a capture
+sit behind every other session's prefill pass (the scheduler holds it
+through a pass and takes it again at once): up to 6 s at four concurrent Qwen 27B DFlash2 requests, while its
 request could not decode. Taking the lock per copy had made a capture wait
 behind another session's whole prefill step for every copy. Nemotron
-captures synchronize the model's stream per copy. The
-slot's guard refuses execution while a copy is pending. Ordering each copy
-before the model's later work instead (an event join per copy) chained a
-capture's copies one after another through the model's stream.
+captures synchronize the model's stream per copy. The slot's guard refuses
+execution while a copy is pending. Ordering each copy before the model's
+later work instead (an event join per copy) chained a capture's copies one
+after another through the model's stream.
 
 Lent rows (Gufo's `BorrowRowsView`) are `gufo-hip` `DeviceRows`: a range of
 the slot's KV allocation, lent with a `Settled` proof (a host
@@ -138,16 +135,14 @@ restores run on the model's stream itself (`TransferStream::bind`, Gufo's
 recurrent state first: the loads cover every byte of it, and a refused
 restore invalidates the slot, which zeroes it. A restore beside decode (a
 lease on the copy engine, Gufo #1291) copies settled memory on the engine
-instead (`upload_settled`), with no model lock: Qwen 27B and Qwen3.5 MoE
-first wait once for the fence `begin_restore` records after the state's own
-work (the model's stream is drained there, the draft's may still run it),
-Nemotron synchronizes the model's stream once, Flash-Next drains in
-`begin_restore` and DeepSeek's calls end synchronized; Flash-Next's lent
-rows copy on the engine too, and Qwen3.5 MoE's MTP rows one strided run per
-head on the lease's stream. Gemma 4 captures gather as the extension does:
-on the adapter's copy stream, which waits GPU side for the slot's capture
-fence (`CopyRuns::download_fenced`), with no model lock; copies the gather
-cannot take wait for the fence on the host. Gemma 4 restores stay on the
+instead (`upload_settled`), with no model lock: Nemotron and the Qwen
+engines (Qwen 27B, dense Qwen3.5, Qwen3.6 35B-A3B) synchronize the model's
+stream once (Qwen's `begin_restore` synchronizes the draft's), Flash-Next
+drains in `begin_restore` and DeepSeek's calls end synchronized;
+Flash-Next's lent rows copy on the engine too. Gemma 4 captures gather as
+the extension does: on the adapter's copy stream, which waits GPU side for
+the slot's capture fence (`CopyRuns::download_fenced`), with no model lock;
+copies the gather cannot take wait for the fence on the host. Gemma 4 restores stay on the
 model's stream: its gathers there would queue behind decode graphs.
 
 Shared pages (Gufo #1308): where state is demand-mapped and the cache may

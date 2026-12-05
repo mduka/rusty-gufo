@@ -1,14 +1,15 @@
 //! In-pass prompt checkpoints (`PrefillThrough`, Gufo v0.35.0
 //! `tests/models/qwen27b/in_pass_test.cpp`) on real weights, autoregressive
-//! and with DFlash2:
+//! and with DFlash2, through the host's runner and inventory adapter:
 //! cargo test --profile gpu-test -p gufo-qwen35 --features gpu --test in_pass
 //!
 //! Each capture equals, byte for byte and component by component, the state
 //! after a prefill step that ends at its boundary; so do the completed
-//! frontier, a restored capture continued in place, and the passes a step
-//! cancelled at a pass's start or between its layers keeps. Greedy decoding
-//! afterwards matches, and a cancelled step keeps the token its frontier
-//! published. Needs the Qwen3.8 27B UD-Q4_K_XL (`GUFO_QWEN27B_MODEL`, else
+//! frontier and a restored capture continued in place. Greedy decoding
+//! afterwards matches. A step cancelled in its first pass rolls back to its
+//! start; one cancelled after a boundary completes (the C++ step kept the
+//! passes before the cancelled one), and a cancelled step keeps the token
+//! its frontier published. Needs the Qwen3.8 27B UD-Q4_K_XL (`GUFO_QWEN27B_MODEL`, else
 //! the pinned file in the Hugging Face cache) and runs DFlash2 too with its
 //! draft (`GUFO_QWEN27B_DFLASH`, else the pinned file).
 
@@ -38,12 +39,14 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 const CONTEXT: u32 = 8192;
 const BUDGET: usize = 4096;
-/// A pass of five rows, the 2,048-row grid checkpoint and a stable boundary
-/// 505 rows later, which leaves the five-row tail of the issue's prompt. The
-/// claim refuses the first, more than one unit before the step's end; the
-/// test captures it anyway for a short first pass, as a step resumed just
-/// before a boundary runs one.
-const BOUNDARIES: [usize; 3] = [5, 2048, 2553];
+/// The 2,048-row grid checkpoint and a stable boundary 505 rows later,
+/// which leaves the five-row tail of the issue's prompt: both within one
+/// 512-row prefill unit of the step's end, so the engine claims them. The
+/// host checks the claim again when the step begins, so the C++ test's
+/// unclaimed five-row first pass is not run.
+const BOUNDARIES: [usize; 2] = [2048, 2553];
+/// The frontier whose published token a later prompt continues with.
+const SHORT: usize = 5;
 const END: usize = 2558;
 const GROUPS: usize = 5;
 const DECODED: usize = 24;
@@ -68,7 +71,7 @@ fn draft() -> PathBuf {
 
 fn runner(model: &Path, draft: Option<&Path>) -> Arc<QwenRunner> {
     Arc::new(
-        QwenRunner::load(&RunnerOptions {
+        gufo_qwen35::runner::load(&RunnerOptions {
             model_path: model.into(),
             max_context: CONTEXT,
             persistence: false,
@@ -270,13 +273,6 @@ fn drive(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cancel {
-    LaterPassStart,
-    LaterPassLayers,
-    FirstPass,
-}
-
 fn check(name: &str, runner: &QwenRunner) {
     let capabilities = runner.descriptor().capabilities;
     assert!(
@@ -318,10 +314,10 @@ fn check(name: &str, runner: &QwenRunner) {
     let claim = |prompt: &[Token], budget: usize, boundary: usize| {
         runner.prefill_checkpoint_bytes(&a, prompt, 0, budget, boundary).unwrap()
     };
-    for boundary in [BOUNDARIES[1], BOUNDARIES[2], END - 512] {
+    for boundary in [BOUNDARIES[0], BOUNDARIES[1], END - 512] {
         assert_eq!(claim(&prompt, BUDGET, boundary), Some(0), "{boundary} refused");
     }
-    for boundary in [0, BOUNDARIES[0], END - 513, END, BUDGET] {
+    for boundary in [0, SHORT, END - 513, END, BUDGET] {
         assert_eq!(
             claim(&prompt, BUDGET, boundary),
             None,
@@ -333,8 +329,7 @@ fn check(name: &str, runner: &QwenRunner) {
     // place.
     assert_eq!(claim(&prompt[..512], BUDGET, 500), None, "claim in one unit");
 
-    // In place, with the step split into layer groups across its passes. The
-    // step also captures a boundary it would not claim, the five-row pass.
+    // In place, with the step split into layer groups across its passes.
     let predicted: Vec<_> = BOUNDARIES
         .iter()
         .map(|&boundary| adapter.prefill_checkpoint_positions(&a, boundary as Rows))
@@ -379,19 +374,21 @@ fn check(name: &str, runner: &QwenRunner) {
 
     // A restored capture continues in place like the steps it replaces.
     assert!(adapter.invalidate(&mut a), "reset before restore failed");
-    cache.load(&mut a, &frozen[1]);
-    runner.reconcile_state(&mut a, BOUNDARIES[1]).unwrap();
-    runner.prepare_prefix_reuse(&mut a, &prompt[..BOUNDARIES[1]]).unwrap();
-    let mut resumed = Vec::new();
-    let outcome =
-        drive(runner, &mut a, &prompt, BOUNDARIES[1], &BOUNDARIES[2..], &mut 0, &mut |state, _| {
-            resumed.push(cache.capture(state))
-        });
+    cache.load(&mut a, &frozen[0]);
+    runner.reconcile_state(&mut a, BOUNDARIES[0]).unwrap();
+    runner.prepare_prefix_reuse(&mut a, &prompt[..BOUNDARIES[0]]).unwrap();
+    // The rest is one unit: its step takes no boundary, which the host
+    // checks again when the step begins.
+    assert_eq!(
+        runner.prefill_checkpoint_bytes(&a, &prompt, BOUNDARIES[0], BUDGET, BOUNDARIES[1]).unwrap(),
+        None,
+        "a step of one unit claimed a boundary"
+    );
+    let outcome = drive(runner, &mut a, &prompt, BOUNDARIES[0], &[], &mut 0, &mut |_, _| {});
     assert!(
-        matches!(outcome, Outcome::Done(step) if step.decode_ready) && resumed.len() == 1,
+        matches!(outcome, Outcome::Done(step) if step.decode_ready),
         "restored in-pass step did not complete the prompt"
     );
-    same(&resumed[0], &split[2], "restored in-pass checkpoint");
     same(&cache.capture(&a), &complete, "restored frontier");
     assert_eq!(
         greedy(runner, &mut a, DECODED),
@@ -400,33 +397,31 @@ fn check(name: &str, runner: &QwenRunner) {
     );
     println!("{name},in_pass_restore,PASS");
 
-    // Cancelling a later pass keeps the passes before it, as their separate
-    // steps would: at its start, or between its layers while the step's
-    // layer groups yield. Cancelling the first pass rolls the whole step
-    // back.
-    for cancel in [Cancel::LaterPassStart, Cancel::LaterPassLayers, Cancel::FirstPass] {
+    // Cancelling the first pass rolls the whole step back. A cancellation
+    // after a boundary does not stop the step: the C++ step kept the passes
+    // before the cancelled one, which a step of the host cannot report, so
+    // the passes after a boundary run without the request's cancellation
+    // check, and the step's end polls it again.
+    for later in [false, true] {
         assert!(adapter.invalidate(&mut a), "reset before cancellation failed");
         runner.reconcile_state(&mut a, 0).unwrap();
-        // The checks the cancelled pass passes first: none, or twelve, its
-        // entry and first chunk and then at least one per layer, so that it
-        // stops with eight or more layers queued and four of them complete.
-        let pass_checks = if cancel == Cancel::LaterPassLayers { 12 } else { 0 };
-        let armed = Arc::new(AtomicBool::new(cancel == Cancel::FirstPass));
+        let armed = Arc::new(AtomicBool::new(!later));
         let checks = Arc::new(AtomicUsize::new(0));
         let (armed_check, counted) = (armed.clone(), checks.clone());
         a.set_cancellation_check(Some(Arc::new(move || {
-            armed_check.load(Ordering::Relaxed)
-                && counted.fetch_add(1, Ordering::Relaxed) >= pass_checks
+            let fire = armed_check.load(Ordering::Relaxed);
+            if fire {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            fire
         })));
         let mut consumed = 0;
-        let outcome = drive(runner, &mut a, &prompt, 0, &BOUNDARIES, &mut 0, &mut |_, index| {
+        let outcome = drive(runner, &mut a, &prompt, 0, &BOUNDARIES, &mut 0, &mut |_, _| {
             consumed += 1;
-            if index == 1 {
-                armed.store(true, Ordering::Relaxed);
-            }
+            armed.store(true, Ordering::Relaxed);
         });
-        a.set_cancellation_check(None);
-        if cancel == Cancel::FirstPass {
+        if !later {
+            a.set_cancellation_check(None);
             assert!(
                 matches!(outcome, Outcome::Interrupted)
                     && runner.checkpoint_position(&a).unwrap() == 0
@@ -436,42 +431,52 @@ fn check(name: &str, runner: &QwenRunner) {
             continue;
         }
         assert!(
-            checks.load(Ordering::Relaxed) > pass_checks,
-            "{cancel:?}: the later pass was not cancelled"
+            matches!(outcome, Outcome::Done(step) if step.decode_ready && step.consumed_tokens == END)
+                && runner.checkpoint_position(&a).unwrap() == END
+                && consumed == BOUNDARIES.len()
+                && checks.load(Ordering::Relaxed) == 0,
+            "a cancellation after a boundary stopped the step"
         );
+        same(&cache.capture(&a), &complete, "frontier of a step cancelled after a boundary");
+        // The next step polls the request's check again.
+        assert!(adapter.invalidate(&mut a), "reset after cancellation failed");
+        runner.reconcile_state(&mut a, 0).unwrap();
+        let outcome = drive(runner, &mut a, &prompt, 0, &BOUNDARIES, &mut 0, &mut |_, _| {});
+        a.set_cancellation_check(None);
         assert!(
-            matches!(outcome, Outcome::Done(step)
-                if !step.decode_ready && step.consumed_tokens == BOUNDARIES[1])
-                && runner.checkpoint_position(&a).unwrap() == BOUNDARIES[1]
-                && consumed == 2,
-            "{cancel:?}: a cancelled later pass did not keep the passes before it"
+            matches!(outcome, Outcome::Interrupted) && checks.load(Ordering::Relaxed) != 0,
+            "the step after an in-pass step did not poll the cancellation check"
         );
-        same(&cache.capture(&a), &split[1], "frontier kept by a cancelled step");
     }
     println!("{name},in_pass_cancel,PASS");
 
     // A cancelled step keeps the token its frontier published, as a
     // cancelled prefill does: a prompt that continues with it still replays
-    // it with decode arithmetic, a single-token step.
+    // it with decode arithmetic, a single-token step that takes no boundary.
     assert!(adapter.invalidate(&mut a), "reset before resume failed");
     runner.reconcile_state(&mut a, 0).unwrap();
-    let frontier = BOUNDARIES[0];
+    let frontier = SHORT;
     assert!(
         runner.prefill(&mut a, &prompt[..frontier], 0, BUDGET).unwrap().decode_ready,
         "short prompt incomplete"
     );
+    // The first token's preview is `SelectNext`, which publishes it.
     let mut sampler = SamplerState::new(SamplingConfig::default(), &[]).unwrap();
-    let published = runner.select_next(&mut a, &mut sampler).unwrap().token;
+    let published = runner.preview_first_token(&mut a, &mut sampler).unwrap().unwrap().token;
     runner.prepare_prefix_reuse(&mut a, &prompt[..frontier]).unwrap();
-    let mut continued = prompt[..100].to_vec();
+    let mut continued = prompt.clone();
     continued[frontier] = published;
     let mut diverging = continued.clone();
     diverging[frontier] =
         if prompt[frontier] != published { prompt[frontier] } else { prompt[frontier + 1] };
     assert_ne!(diverging[frontier], published, "no diverging token");
+    assert_eq!(
+        runner.prefill_checkpoint_bytes(&a, &continued, frontier, BUDGET, END - 8).unwrap(),
+        None,
+        "a step replaying a published token claimed a boundary"
+    );
     a.set_cancellation_check(Some(Arc::new(|| true)));
-    let dropped =
-        drive(runner, &mut a, &diverging, frontier, &[frontier + 8], &mut 0, &mut |_, _| {});
+    let dropped = drive(runner, &mut a, &diverging, frontier, &[END - 8], &mut 0, &mut |_, _| {});
     a.set_cancellation_check(None);
     assert!(
         matches!(dropped, Outcome::Interrupted)
@@ -493,7 +498,7 @@ fn check(name: &str, runner: &QwenRunner) {
         prompt: &prompt,
         offset: 0,
         max_input_tokens: BUDGET,
-        boundaries: &BOUNDARIES[2..],
+        boundaries: &BOUNDARIES[1..],
         layer_groups: 1,
         ..TextPrefillPass::default()
     };

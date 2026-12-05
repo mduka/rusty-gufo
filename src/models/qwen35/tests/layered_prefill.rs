@@ -68,7 +68,7 @@ fn ledger(entries: usize) -> String {
 
 fn runner(model: &Path, draft: Option<&Path>) -> Arc<QwenRunner> {
     Arc::new(
-        QwenRunner::load(&RunnerOptions {
+        gufo_qwen35::runner::load(&RunnerOptions {
             model_path: model.into(),
             max_context: CONTEXT,
             persistence: false,

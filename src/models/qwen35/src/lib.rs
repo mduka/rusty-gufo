@@ -17,6 +17,7 @@ mod decode;
 pub mod dflash;
 pub mod engine;
 mod kv_copy;
+pub mod llm_engine;
 pub mod mtp;
 mod pack;
 pub mod persistent;

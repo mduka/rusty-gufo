@@ -2340,6 +2340,33 @@ impl Session {
             .ok_or_else(|| "Qwen KV cache is not byte addressable".into())
     }
 
+    /// Rows of the K/V planes that may be read or written: those
+    /// [`SessionBuffers::ensure_kv_rows`] backed, or the whole context
+    /// without demand mapping.
+    fn kv_backed_rows(&self) -> usize {
+        let rows = self.buffers.kv.state_region().map_or(usize::MAX, |region| region.backed_rows());
+        rows.min(self.max_context as usize)
+    }
+
+    /// Attention layer `layer`'s K (or V) plane from row zero to its backed
+    /// rows: a component's append rows as the engine's inventory names them.
+    pub(crate) fn kv_plane(
+        &self,
+        value: bool,
+        layer: usize,
+    ) -> Result<DeviceSlice<'_, u8>, String> {
+        self.kv_rows(value, layer, 0, self.kv_backed_rows())
+    }
+
+    pub(crate) fn kv_plane_mut(
+        &mut self,
+        value: bool,
+        layer: usize,
+    ) -> Result<DeviceSliceMut<'_, u8>, String> {
+        let rows = self.kv_backed_rows();
+        self.kv_rows_mut(value, layer, 0, rows)
+    }
+
     /// One recurrent layer's live convolution (or DeltaNet) state.
     pub(crate) fn recurrent_layer(
         &self,

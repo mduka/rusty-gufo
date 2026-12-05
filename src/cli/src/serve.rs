@@ -20,9 +20,7 @@ use gufo_qwen_image_21::image_model::QwenImage;
 use gufo_qwen3_asr::asr::Qwen3Asr;
 use gufo_qwen3_tts::tts::Qwen3Tts;
 use gufo_qwen35::dflash::policy::DraftPolicy;
-use gufo_qwen35::runner::{
-    DFlashOptions as QwenDFlashOptions, QwenRunner, RunnerOptions as QwenRunnerOptions,
-};
+use gufo_qwen35::runner::{DFlashOptions as QwenDFlashOptions, RunnerOptions as QwenRunnerOptions};
 use gufo_serve::arbiter::{ArbiterClient, Identity, PlaybackBuffer, Presence, StatusSource};
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions, UNSUPPORTED_MODEL};
 use gufo_serve::backend::TextGenerationBackend;
@@ -644,7 +642,7 @@ fn start_text(
         }
     };
     let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
-    let runner = QwenRunner::load(&QwenRunnerOptions {
+    let runner = gufo_qwen35::runner::load(&QwenRunnerOptions {
         model_path: model.into(),
         max_context: options.max_context,
         persistence: disk_cache,
@@ -653,7 +651,7 @@ fn start_text(
         vision_model_path: (!options.vision_model.is_empty())
             .then(|| options.vision_model.clone().into()),
     })?;
-    prepare_vision(runner.vision_encoder())?;
+    prepare_vision(runner.engine().vision_encoder())?;
     let disk_cache = disk_cache.then(|| TextRunnerDiskCacheOptions {
         directory: options.cache_disk_directory.clone(),
         capacity_bytes: options.cache_disk_bytes,
@@ -673,9 +671,7 @@ fn start_qwen35moe(
     use gufo_qwen35moe::dflash::draft::Draft;
     use gufo_qwen35moe::dflash::policy::DraftPolicy;
     use gufo_qwen35moe::mtp::MtpBackend;
-    use gufo_qwen35moe::runner::{
-        DFlashOptions, MtpOptions, QwenRunner, RunnerOptions, ServeDraft,
-    };
+    use gufo_qwen35moe::runner::{DFlashOptions, MtpOptions, RunnerOptions, ServeDraft};
     let (dflash, mtp) = match options.speculative {
         serve_cli::SpeculativeBackend::Disabled => (None, None),
         serve_cli::SpeculativeBackend::DFlash => (
@@ -716,8 +712,8 @@ fn start_qwen35moe(
         options: &LlmOptions,
         session_count: usize,
     ) -> Result<Arc<dyn TextGenerationBackend>> {
-        let runner = QwenRunner::<D>::load(runner_options)?;
-        prepare_vision(runner.vision_encoder())?;
+        let runner = gufo_qwen35moe::runner::load::<D>(runner_options)?;
+        prepare_vision(runner.engine().vision_encoder())?;
         let disk_cache = runner_options.persistence.then(|| TextRunnerDiskCacheOptions {
             directory: options.cache_disk_directory.clone(),
             capacity_bytes: options.cache_disk_bytes,
