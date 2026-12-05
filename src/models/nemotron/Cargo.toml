@@ -18,6 +18,8 @@ models = []
 [dependencies]
 gufo-cache.workspace = true
 gufo-core.workspace = true
+gufo-engine-runner.workspace = true
+gufo-ext.workspace = true
 gufo-formats.workspace = true
 gufo-hip = { workspace = true, features = ["cache"] }
 gufo-nemotron-kernels = { path = "kernels" }
@@ -25,6 +27,7 @@ sha2.workspace = true
 unicode-properties.workspace = true
 
 [dev-dependencies]
+gufo-engine-runner = { workspace = true, features = ["testing"] }
 gufo-serve.workspace = true
 
 [build-dependencies]

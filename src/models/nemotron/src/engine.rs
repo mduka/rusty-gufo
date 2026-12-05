@@ -2860,38 +2860,20 @@ impl Session {
         states.get_mut(layer)?.as_mut()?.as_mut_slice().cast::<u8>()
     }
 
-    /// Rows `first..end` of attention block `layer`'s K or (`value`) V
-    /// cache, FP16 in token order (`ContinuationData` kKey, kValue).
-    pub(crate) fn kv_rows(
-        &self,
-        value: bool,
-        layer: usize,
-        first: usize,
-        end: usize,
-    ) -> Option<DeviceSlice<'_, u8>> {
-        let kv = self.model.config().attention_kv_dim() as usize;
+    /// Attention block `layer`'s K or (`value`) V cache, FP16 rows in token
+    /// order from row zero (`ContinuationData` kKey, kValue).
+    pub(crate) fn kv_bytes(&self, value: bool, layer: usize) -> Option<DeviceSlice<'_, u8>> {
         let cache = if value { &self.st.v_cache } else { &self.st.k_cache };
-        let cache = cache.get(layer)?.as_ref()?;
-        if first > end || end * kv > cache.len() {
-            return None;
-        }
-        cache.slice(first * kv..end * kv).cast::<u8>()
+        cache.get(layer)?.as_ref()?.as_slice().cast::<u8>()
     }
 
-    pub(crate) fn kv_rows_mut(
+    pub(crate) fn kv_bytes_mut(
         &mut self,
         value: bool,
         layer: usize,
-        first: usize,
-        end: usize,
     ) -> Option<DeviceSliceMut<'_, u8>> {
-        let kv = self.model.config().attention_kv_dim() as usize;
         let cache = if value { &mut self.st.v_cache } else { &mut self.st.k_cache };
-        let cache = cache.get_mut(layer)?.as_mut()?;
-        if first > end || end * kv > cache.len() {
-            return None;
-        }
-        cache.slice_mut(first * kv..end * kv).cast::<u8>()
+        cache.get_mut(layer)?.as_mut()?.as_mut_slice().cast::<u8>()
     }
 
     /// The drafter context's rings and anchor rows, when it has one.

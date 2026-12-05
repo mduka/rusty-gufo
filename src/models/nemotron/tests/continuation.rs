@@ -26,8 +26,8 @@ use gufo_cache::{
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::{TextModelRunner, Token};
 use gufo_hip::cache_backing::{PinnedPages, TransferPool};
-use gufo_nemotron::continuation::NemotronAdapter;
 use gufo_nemotron::engine::{Model, ModelOptions, SessionSnapshot};
+use gufo_nemotron::runner::NemotronAdapter;
 use gufo_nemotron::runner::{NemotronRunner, NemotronState};
 
 const CONTEXT: u32 = 8192;
@@ -185,7 +185,7 @@ fn prompt(tokens: usize, seed: u32) -> Vec<Token> {
 }
 
 fn logits(slot: &NemotronState) -> Vec<f32> {
-    let session = slot.session();
+    let session = slot.engine().session();
     let mut logits = vec![0.0; session.model().config().vocab_size as usize];
     session.read_logits(&mut logits).unwrap();
     logits
@@ -194,7 +194,7 @@ fn logits(slot: &NemotronState) -> Vec<f32> {
 /// The session's state as host bytes: attention rows, Mamba states and the
 /// drafter context.
 fn snapshot(slot: &NemotronState) -> SessionSnapshot {
-    slot.session().save().unwrap()
+    slot.engine().session().save().unwrap()
 }
 
 fn greedy_sampler() -> SamplerState {
@@ -319,8 +319,8 @@ fn check_refusals(runner: &NemotronRunner, adapter: &NemotronAdapter, streams: &
 }
 
 fn check(model: &Arc<Model>) {
-    let runner = NemotronRunner::new(Arc::clone(model), CONTEXT, 0, None).unwrap();
-    let adapter = NemotronAdapter::new(Arc::clone(model), CONTEXT, vec![1, 2, 3]).unwrap();
+    let runner = gufo_nemotron::runner::new(Arc::clone(model), CONTEXT, 0, None).unwrap();
+    let adapter = NemotronAdapter::new(Arc::clone(runner.engine()), vec![1, 2, 3]).unwrap();
     assert!(adapter.capabilities().persistent_encoding, "adapter is not persistent");
     let streams = TransferPool::new(2).unwrap();
     check_refusals(&runner, &adapter, &streams);

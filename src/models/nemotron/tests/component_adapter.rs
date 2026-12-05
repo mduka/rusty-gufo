@@ -394,12 +394,12 @@ fn restores_continue_exactly() {
     let mut model = Arc::new(Model::load(&trunk, ModelOptions { max_context: CONTEXT }).unwrap());
     conformance(
         "nemotron-3.5-bolt",
-        &NemotronRunner::new(Arc::clone(&model), CONTEXT, 0, None).unwrap(),
+        &gufo_nemotron::runner::new(Arc::clone(&model), CONTEXT, 0, None).unwrap(),
     );
     let path = drafter_path(&trunk).expect("NVIDIA's LiLiCorr drafter beside the trunk");
     Arc::get_mut(&mut model).expect("no slot holds the model").load_drafter(&path).unwrap();
     conformance(
         "nemotron-3.5-bolt-lilicorr",
-        &NemotronRunner::new(Arc::clone(&model), CONTEXT, 7, None).unwrap(),
+        &gufo_nemotron::runner::new(Arc::clone(&model), CONTEXT, 7, None).unwrap(),
     );
 }

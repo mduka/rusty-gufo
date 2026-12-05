@@ -1,0 +1,1188 @@
+//! The runner of a text engine (`TextModelRunner` over a
+//! [`TextEngine`]): one engine state per cache slot, chunked prefill split
+//! into layer groups beside decoding states or stopped at an in-pass
+//! boundary, image encoding before the pass that reaches an image, one
+//! decode per token or speculation rounds, and the choice between rounds
+//! in turn and shared passes.
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use gufo_core::json_constraint::{ConstraintVocabulary, Piece, ToolFormat, ToolSyntax};
+use gufo_core::sampling::{SamplerState, SamplingConfig, collect_logprobs};
+use gufo_core::text::{
+    self, ChatRequest, Error, InitialOutputState, PromptContext, ReasoningMarkup, ReasoningTags,
+    Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner,
+    TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
+    TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
+    TextSchedulingProfile, Token,
+};
+use gufo_ext::{
+    Concurrency, DecodeLane, Encode, EngineState, ImageInput, ImagePrompt, ImagesPrompt, NO_HEAD,
+    PassImage, PassInput, PassProgress, Round, RoundLane, RowWant, Speculation, TextEngine,
+    Transfers, TurnPolicy, sample_with_head,
+};
+
+use crate::adapter::InventoryAdapter;
+use crate::slot::{EngineSlot, Job, PausedPrefill, Stage, guard_writes};
+
+fn measure(mean: &mut f64, value: f64, first: bool, weight: f64) {
+    *mean = if first { value } else { *mean + weight * (value - *mean) };
+}
+
+/// `CoverThoughtHeader`: a request's budget widened by the tokens the model
+/// writes after the budget's start tag, so a budget spent inside them cannot
+/// leave unparsable markup.
+fn cover_reasoning_header(config: &SamplingConfig, header: usize) -> SamplingConfig {
+    let mut config = config.clone();
+    if header != 0
+        && let Some(budget) = &config.reasoning_budget
+    {
+        let mut widened = (**budget).clone();
+        widened.tokens = widened.tokens.saturating_add(header);
+        config.reasoning_budget = Some(Arc::new(widened));
+    }
+    config
+}
+
+/// The runner of the engine `E`.
+pub struct EngineRunner<E: TextEngine> {
+    engine: Arc<E>,
+    /// Decayed mean wall time of a shared decode pass, by width; zero
+    /// before the first.
+    pass_seconds: Mutex<Vec<f64>>,
+}
+
+impl<E: TextEngine> EngineRunner<E> {
+    pub fn new(engine: E) -> Self {
+        Self::from_arc(Arc::new(engine))
+    }
+
+    pub fn from_arc(engine: Arc<E>) -> Self {
+        let widths = engine.info().max_batch + 1;
+        Self { engine, pass_seconds: Mutex::new(vec![0.0; widths]) }
+    }
+
+    pub fn engine(&self) -> &Arc<E> {
+        &self.engine
+    }
+
+    /// The engine, while no cache or adapter shares it.
+    pub fn engine_mut(&mut self) -> Option<&mut E> {
+        Arc::get_mut(&mut self.engine)
+    }
+
+    fn context(&self) -> u32 {
+        self.engine.info().max_context
+    }
+
+    fn max_batch(&self) -> usize {
+        self.engine.info().max_batch
+    }
+
+    fn is_stop(&self, token: Token) -> bool {
+        self.engine.tokenizer().is_stop(token)
+    }
+
+    fn gathered(&self) -> bool {
+        matches!(self.engine.inventory().copies(), Transfers::Gathered(_))
+    }
+
+    /// Runs `run` on a state between clearing its capture fence and
+    /// recording it again (`CaptureFence`): with gathered transfers every
+    /// runner call that may queue work for a state goes through here or
+    /// [`record_fences`](Self::record_fences).
+    fn fenced<T>(&self, slot: &mut EngineSlot<E>, run: impl FnOnce(&mut EngineSlot<E>) -> T) -> T {
+        if !self.gathered() {
+            return run(slot);
+        }
+        slot.component.fence.clear();
+        let result = run(slot);
+        self.record_fences(std::iter::once(slot));
+        result
+    }
+
+    /// Fences everything queued so far for `slots`; a fence that cannot be
+    /// recorded stays clear, so its capture gathers behind the engine's
+    /// stream instead.
+    fn record_fences<'a>(&self, slots: impl Iterator<Item = &'a mut EngineSlot<E>>) {
+        if !self.gathered() {
+            return;
+        }
+        self.engine.with_stream(|stream| {
+            for slot in slots {
+                if slot.component.fence.record(stream).is_err() {
+                    slot.component.fence.clear();
+                }
+            }
+        });
+    }
+
+    /// Whether the requests emit tokens faster drafting in turn than in a
+    /// shared pass, by their recent rounds and the recent passes of this
+    /// width.
+    fn draft_in_turn(
+        &self,
+        policy: &TurnPolicy,
+        decodes: &[TextRunnerDecode<'_, EngineSlot<E>, SamplerState>],
+    ) -> bool {
+        if decodes.len() > policy.max_in_turn {
+            return false;
+        }
+        let (mut tokens, mut seconds, mut unmeasured) = (0.0, 0.0, false);
+        for decode in decodes {
+            let slot = &*decode.state;
+            if decode.max_tokens <= 1
+                || slot.engine.position()
+                    < slot.answer_start.saturating_add(policy.shared_answer_tokens)
+            {
+                return false;
+            }
+            let rate = slot.round_rate;
+            unmeasured |= !rate.measured;
+            tokens += rate.tokens;
+            seconds += rate.seconds;
+        }
+        // A request without rounds of its own drafts one to measure its text.
+        if unmeasured {
+            return true;
+        }
+        let width = decodes.len();
+        let measured = self.pass_seconds.lock().map_or(0.0, |passes| passes[width]);
+        let pass = if measured > 0.0 {
+            measured
+        } else {
+            policy.pass_seconds + policy.per_request_seconds * (width - 1) as f64
+        };
+        tokens * pass > width as f64 * seconds
+    }
+
+    fn measure_pass(&self, weight: f64, width: usize, seconds: f64) {
+        if let Ok(mut passes) = self.pass_seconds.lock() {
+            let mean = &mut passes[width];
+            let first = *mean == 0.0;
+            measure(mean, seconds, first, weight);
+        }
+    }
+
+    fn piece(&self, token: Token) -> Vec<u8> {
+        self.engine.tokenizer().token_bytes(token).to_vec()
+    }
+
+    fn select(
+        &self,
+        slot: &mut EngineSlot<E>,
+        sampler: &mut SamplerState,
+    ) -> Result<TextDecodeSelection> {
+        slot.require_unpaused()?;
+        if slot.engine.position() >= self.context() {
+            return Ok(TextDecodeSelection { stop: true, ..TextDecodeSelection::default() });
+        }
+        if slot.engine.position() == 0 {
+            return Err(Error::logic("engine selection before its frontier"));
+        }
+        slot.want = RowWant::for_sampler(sampler.config());
+        let fresh = slot.head_fresh;
+        let row = slot.engine.frontier()?;
+        let head = if fresh { row.head } else { &NO_HEAD };
+        let token = sample_with_head(sampler, row.logits, head)?;
+        let logprobs = collect_logprobs(row.logits, token, sampler.config().logprobs)?;
+        let stop = slot.stop_at_eos && self.is_stop(token);
+        Ok(TextDecodeSelection {
+            stop,
+            token,
+            piece: if stop { Vec::new() } else { self.piece(token) },
+            logprobs,
+        })
+    }
+
+    fn check_token(&self, token: Token) -> Result<Token> {
+        if token as usize >= self.engine.tokenizer().vocab_size() || i32::try_from(token).is_err() {
+            return Err(Error::invalid("token ID exceeds the vocabulary"));
+        }
+        Ok(token)
+    }
+
+    /// One token of each state, in one pass when there are several
+    /// (`AdvanceBatch`).
+    fn advance_lanes(&self, advances: &mut [TextRunnerAdvance<'_, EngineSlot<E>>]) -> Result<()> {
+        let n = advances.len();
+        if n == 0 || n > self.max_batch() {
+            return Err(Error::invalid("batched decode exceeds the engine's width"));
+        }
+        let mut tokens = Vec::with_capacity(n);
+        for advance in advances.iter() {
+            advance.state.require_unpaused()?;
+            tokens.push(self.check_token(advance.token)?);
+        }
+        for advance in advances.iter() {
+            let position = advance.state.engine.position() as usize;
+            guard_writes(advance.state, position, position + 1)?;
+        }
+        let result = {
+            let mut lanes: Vec<DecodeLane<'_, E::State>> = advances
+                .iter_mut()
+                .zip(&tokens)
+                .map(|(advance, &token)| {
+                    let slot = &mut *advance.state;
+                    DecodeLane { state: &mut slot.engine, token, want: slot.want }
+                })
+                .collect();
+            self.engine.decode(&mut lanes)
+        };
+        for advance in advances.iter_mut() {
+            let slot = &mut *advance.state;
+            slot.head_fresh = result.is_ok() && slot.want.head().is_some();
+        }
+        result
+    }
+
+    /// Where a step from `offset` of at most `max_input_tokens` ends
+    /// (`StepEnd`): with whole images never inside an image or before the
+    /// token that closes it; it stops before the image, or takes the whole
+    /// image when it starts there.
+    fn step_end(
+        &self,
+        slot: &EngineSlot<E>,
+        prompt_len: usize,
+        offset: usize,
+        max_input_tokens: usize,
+    ) -> Result<usize> {
+        if offset != slot.engine.position() as usize {
+            return Err(Error::logic("prefill offset does not match state"));
+        }
+        if offset >= prompt_len {
+            return Err(Error::logic("prefill has no remaining input"));
+        }
+        let budget = max_input_tokens.min(self.engine.info().pass_tokens);
+        if budget == 0 {
+            return Err(Error::invalid("prefill budget must be positive"));
+        }
+        let end = offset + budget.min(prompt_len - offset);
+        let Some(images) = slot.images.as_ref().filter(|_| self.engine.info().whole_images) else {
+            return Ok(end);
+        };
+        let stop = images.prefill_stop(end, false);
+        Ok(if stop > offset { stop } else { images.prefill_stop(end, true) })
+    }
+
+    /// An image starts at or after `position` (`ImageAtOrAfter`).
+    fn image_at_or_after(slot: &EngineSlot<E>, position: usize) -> bool {
+        slot.images.as_ref().is_some_and(|images| {
+            images.images().iter().any(|image| image.offset as usize >= position)
+        })
+    }
+
+    /// The rows past `boundary` ride in the boundary's forward only while
+    /// they are text and within the engine's lookahead (`InPassBoundary`):
+    /// the boundary is a prefill stop and no image starts after it.
+    fn in_pass_boundary(&self, slot: &EngineSlot<E>, offset: usize, end: usize, b: usize) -> bool {
+        let lookahead = self.engine.info().lookahead_rows;
+        if lookahead == 0 || b <= offset || b >= end || end - b > lookahead {
+            return false;
+        }
+        slot.images.as_ref().is_none_or(|images| {
+            images.prefill_stop(b, false) == b
+                && !images.images().iter().any(|image| {
+                    let first = image.offset as usize;
+                    first >= b && first < end
+                })
+        })
+    }
+
+    /// One prefill step of `prompt` from `offset` (`Prefill`): to its end
+    /// split into about `groups` layer groups, or (`boundary`) stopping at
+    /// its in-pass boundary. A step that ends the step's prompt, which may
+    /// stop short of the request's at a checkpoint, evaluates `lookahead`
+    /// alongside for an engine that takes it; image rows are never looked
+    /// ahead.
+    fn start_prefill(
+        &self,
+        slot: &mut EngineSlot<E>,
+        pass: &TextPrefillPass<'_>,
+        boundary: Option<usize>,
+        groups: usize,
+    ) -> Result<TextPrefillProgress> {
+        slot.require_unpaused()?;
+        let (prompt, offset) = (pass.prompt, pass.offset);
+        let end = self.step_end(slot, prompt.len(), offset, pass.max_input_tokens)?;
+        // An image starting here is evaluated whole; the pool's step covers
+        // it (`PromptContext::prefill_stop`).
+        if end - offset > pass.max_input_tokens {
+            return Err(Error::logic(format!(
+                "a prefill step of {} tokens ends inside an image of {} tokens",
+                pass.max_input_tokens,
+                end - offset
+            )));
+        }
+        if let Some(b) = boundary
+            && !self.in_pass_boundary(slot, offset, end, b)
+        {
+            return Err(Error::logic("in-pass boundary is outside the step"));
+        }
+        let lookahead = if boundary.is_none()
+            && self.engine.info().lookahead_rows != 0
+            && end == prompt.len()
+            && !Self::image_at_or_after(slot, end)
+        {
+            pass.lookahead.iter().map(|&t| self.check_token(t)).collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let tokens =
+            prompt[offset..end].iter().map(|&t| self.check_token(t)).collect::<Result<Vec<_>>>()?;
+        let step = PausedPrefill {
+            offset,
+            consumed: end - offset,
+            decode_ready: end == prompt.len(),
+            tokens,
+            lookahead,
+            boundary: boundary.map(|b| b as u32),
+            groups,
+            stage: Stage::Encoded,
+        };
+        self.drive_prefill(slot, step)
+    }
+
+    /// Runs a prefill step from where it stands to its next yield, its
+    /// boundary or its end. The embeddings of the images the step reaches
+    /// are encoded on first use, in order.
+    fn drive_prefill(
+        &self,
+        slot: &mut EngineSlot<E>,
+        mut step: PausedPrefill<E>,
+    ) -> Result<TextPrefillProgress> {
+        let yields = step.groups > 1;
+        loop {
+            match std::mem::replace(&mut step.stage, Stage::Encoded) {
+                Stage::Encoding { image, job } => {
+                    let input = self
+                        .engine
+                        .images()
+                        .ok_or_else(|| Error::logic("image prompt without its encoder"))?;
+                    let progress = input.resume_encode(job);
+                    return self.encoded(slot, step, image, progress);
+                }
+                Stage::Encoded => {
+                    let Some(image) = self.next_image(slot, &step) else {
+                        break;
+                    };
+                    let (Some(input), Some(prompt)) = (self.engine.images(), slot.images.clone())
+                    else {
+                        return Err(Error::logic("image prompt without its encoder"));
+                    };
+                    let progress = input.begin_encode(&prompt, image, yields);
+                    if yields {
+                        return self.encoded(slot, step, image, progress);
+                    }
+                    match progress {
+                        Ok(Encode::Done(embedding)) => {
+                            slot.embeddings.insert(image, embedding);
+                        }
+                        Ok(Encode::Paused(_)) => {
+                            return Err(Error::logic("image encoder paused without layer groups"));
+                        }
+                        Err(error) => return Err(Self::failed(slot, error)),
+                    }
+                }
+                Stage::Pass => {
+                    let progress = self.engine.resume_pass(&mut slot.engine);
+                    return self.passed(slot, step, progress);
+                }
+                Stage::Boundary => {
+                    let (boundary, end) =
+                        (slot.engine.position() as usize, step.offset + step.consumed);
+                    guard_writes(slot, boundary, end)?;
+                    let progress = self.engine.resume_pass(&mut slot.engine);
+                    return self.passed(slot, step, progress);
+                }
+            }
+        }
+        let first = step.offset;
+        let end = step.offset + step.consumed;
+        // A state awaiting its reset guards every row (`BeforeReset`).
+        guard_writes(slot, first, end + step.lookahead.len())?;
+        let mut reached = Vec::new();
+        if let Some(images) = &slot.images {
+            for (i, image) in images.images().iter().enumerate() {
+                let image_end = image.offset as usize + image.rows as usize;
+                if image_end <= first || image.offset as usize >= end {
+                    continue;
+                }
+                let embedding =
+                    slot.embeddings.get(&i).ok_or_else(|| Error::logic("image was not encoded"))?;
+                reached.push((*image, Arc::clone(embedding)));
+            }
+        }
+        if !reached.is_empty() && self.engine.images().is_none() {
+            return Err(Error::logic("image prompt without its encoder"));
+        }
+        let progress = {
+            let images: Vec<PassImage<'_, _>> = reached
+                .iter()
+                .map(|(span, embedding)| PassImage { span: *span, embedding: &**embedding })
+                .collect();
+            self.engine.begin_pass(
+                &mut slot.engine,
+                PassInput {
+                    tokens: &step.tokens,
+                    images: &images,
+                    lookahead: &step.lookahead,
+                    boundary: step.boundary,
+                },
+                step.groups,
+            )
+        };
+        self.passed(slot, step, progress)
+    }
+
+    /// A pass or an encoding failed: the state is invalidated, its rows
+    /// released through the guard (`Sync`'s failure).
+    fn failed(slot: &mut EngineSlot<E>, error: Error) -> Error {
+        text::TextRunnerState::invalidate(slot);
+        error
+    }
+
+    /// The first image the step reaches that has no embedding yet.
+    fn next_image(&self, slot: &EngineSlot<E>, step: &PausedPrefill<E>) -> Option<usize> {
+        let images = slot.images.as_ref()?;
+        let end = step.offset + step.consumed;
+        images.images().iter().enumerate().position(|(i, image)| {
+            let image_end = image.offset as usize + image.rows as usize;
+            image_end > step.offset
+                && (image.offset as usize) < end
+                && !slot.embeddings.contains_key(&i)
+        })
+    }
+
+    /// After an encoder call of image `image`: the step pauses at the
+    /// encoder's yield between blocks, or after its last block, since the
+    /// pass that takes the rows follows at once and its first layer group
+    /// would add up with the encoder's tail.
+    fn encoded(
+        &self,
+        slot: &mut EngineSlot<E>,
+        mut step: PausedPrefill<E>,
+        image: usize,
+        progress: Result<Encode<Job<E>, gufo_ext::Embedding<E>>>,
+    ) -> Result<TextPrefillProgress> {
+        match progress.map_err(|error| Self::failed(slot, error))? {
+            Encode::Paused(job) => step.stage = Stage::Encoding { image, job },
+            Encode::Done(embedding) => {
+                slot.embeddings.insert(image, embedding);
+                step.stage = Stage::Encoded;
+            }
+        }
+        slot.paused = Some(step);
+        Ok(TextPrefillProgress::Paused)
+    }
+
+    /// After the pass ran its next layer groups, or to its boundary.
+    fn passed(
+        &self,
+        slot: &mut EngineSlot<E>,
+        mut step: PausedPrefill<E>,
+        progress: Result<PassProgress>,
+    ) -> Result<TextPrefillProgress> {
+        slot.head_fresh = false;
+        match progress {
+            Ok(PassProgress::Paused) => {
+                step.stage = Stage::Pass;
+                slot.paused = Some(step);
+                return Ok(TextPrefillProgress::Paused);
+            }
+            Ok(PassProgress::Boundary) => {
+                step.stage = Stage::Boundary;
+                slot.paused = Some(step);
+                return Ok(TextPrefillProgress::Boundary(0));
+            }
+            Ok(PassProgress::Done) | Err(_) => {}
+        }
+        // Images this step finished are not read again unless a restore
+        // returns before them, which encodes them anew.
+        let end = step.offset + step.consumed;
+        if let Some(images) = &slot.images {
+            let spans = images.images();
+            slot.embeddings.retain(|&i, _| {
+                spans.get(i).is_some_and(|image| image.offset as usize + image.rows as usize > end)
+            });
+        }
+        progress.map_err(|error| Self::failed(slot, error))?;
+        // The frontier is read when a selection asks for it: reading it here
+        // would wait for the pass before the scheduler moves on.
+        if step.decode_ready {
+            slot.start_answer();
+        }
+        Ok(TextPrefillProgress::Done(TextPrefillStep {
+            consumed_tokens: step.consumed,
+            decode_ready: step.decode_ready,
+        }))
+    }
+
+    /// The emitted tokens of a round, up to a stop token whose logprobs
+    /// become the step's terminal entry (`AppendTokens`), with its counts.
+    fn round_step(&self, round: Round, stop_at_eos: bool) -> TextDecodeStep {
+        let mut step = TextDecodeStep::default();
+        let mut logprobs = round.logprobs.into_iter();
+        for token in round.tokens {
+            let token_logprobs = logprobs.next();
+            if stop_at_eos && self.is_stop(token) {
+                step.stop = true;
+                step.terminal_logprobs = token_logprobs;
+                break;
+            }
+            step.selections.push(TextDecodeSelection {
+                stop: false,
+                token,
+                piece: self.piece(token),
+                logprobs: token_logprobs,
+            });
+        }
+        step.draft_rounds = round.verified as usize;
+        step.draft_tokens = round.drafted as usize;
+        step.draft_accepted_tokens = round.accepted as usize;
+        step.lookup_tokens = round.lookup as usize;
+        step.lookup_accepted_tokens = round.lookup_accepted as usize;
+        step
+    }
+
+    /// Whether a decode of `max_tokens` runs as a round: more than one
+    /// token, or a token the last round left pending.
+    fn rounds(&self, slot: &EngineSlot<E>, max_tokens: usize) -> bool {
+        self.engine.speculation().is_some() && (max_tokens > 1 || slot.engine.has_pending_token())
+    }
+
+    /// A speculation round of one state: the engine drafts, verifies the
+    /// drafts in one pass and keeps the tokens the request's sampler agrees
+    /// with. Only the RNG and a pending draw from a rejected draft carry
+    /// over to the request's sampler.
+    fn round(
+        &self,
+        speculation: &dyn Speculation<E::State>,
+        slot: &mut EngineSlot<E>,
+        max_tokens: usize,
+        sampler: &mut SamplerState,
+    ) -> Result<TextDecodeStep> {
+        slot.require_unpaused()?;
+        if slot.engine.position() >= self.context() {
+            return Ok(TextDecodeStep { stop: true, ..TextDecodeStep::default() });
+        }
+        if slot.engine.position() == 0 {
+            return Err(Error::logic("engine selection before its frontier"));
+        }
+        let budget = max_tokens.min(speculation.max_tokens() as usize) as u32;
+        // The round appends its first token or verifies a block.
+        let position = slot.engine.position() as usize;
+        guard_writes(slot, position, position + speculation.round_rows())?;
+        let mut working = sampler.clone();
+        let start = Instant::now();
+        let stop_at_eos = slot.stop_at_eos;
+        let mut lanes =
+            [RoundLane { state: &mut slot.engine, budget, sampler: &mut working, stop_at_eos }];
+        let round = speculation
+            .rounds(&mut lanes)
+            .pop()
+            .unwrap_or_else(|| Err(Error::logic("speculation returned no round")));
+        slot.head_fresh = round.is_ok();
+        let round = round?;
+        if let Concurrency::InTurn(policy) = speculation.concurrency()
+            && round.drafted != 0
+        {
+            let rate = &mut slot.round_rate;
+            let first = !rate.measured;
+            measure(&mut rate.tokens, round.tokens.len() as f64, first, policy.rate_weight);
+            measure(&mut rate.seconds, start.elapsed().as_secs_f64(), first, policy.rate_weight);
+            rate.measured = true;
+        }
+        sampler.copy_draw_state_from(&working);
+        slot.want = RowWant::for_sampler(sampler.config());
+        Ok(self.round_step(round, stop_at_eos))
+    }
+
+    /// Requests decoding together take one token each from a shared pass,
+    /// or one speculation round each in turn when that is faster
+    /// (`draft_in_turn`).
+    fn shared_pass(
+        &self,
+        policy: Option<&TurnPolicy>,
+        decodes: &mut [TextRunnerDecode<'_, EngineSlot<E>, SamplerState>],
+    ) -> Vec<Result<TextDecodeStep>> {
+        let start = Instant::now();
+        let mut steps: Vec<Result<TextDecodeStep>> = Vec::with_capacity(decodes.len());
+        let mut advanced = Vec::new();
+        for (i, decode) in decodes.iter_mut().enumerate() {
+            match self.select(decode.state, decode.sampler) {
+                Ok(selection) if selection.stop => steps.push(Ok(TextDecodeStep {
+                    stop: true,
+                    terminal_logprobs: selection.logprobs,
+                    ..TextDecodeStep::default()
+                })),
+                Ok(selection) => {
+                    advanced.push((i, selection.token));
+                    steps.push(Ok(TextDecodeStep {
+                        selections: vec![selection],
+                        ..TextDecodeStep::default()
+                    }));
+                }
+                Err(error) => steps.push(Err(error)),
+            }
+        }
+        let result = {
+            let mut advances: Vec<TextRunnerAdvance<'_, EngineSlot<E>>> =
+                Vec::with_capacity(advanced.len());
+            let mut next = advanced.iter().peekable();
+            for (i, decode) in decodes.iter_mut().enumerate() {
+                if let Some(&&(index, token)) = next.peek()
+                    && index == i
+                {
+                    next.next();
+                    advances.push(TextRunnerAdvance { state: &mut *decode.state, token });
+                }
+            }
+            if advances.is_empty() { Ok(()) } else { self.advance_lanes(&mut advances) }
+        };
+        match result {
+            Ok(()) if advanced.len() == decodes.len() => {
+                if let Some(policy) = policy {
+                    self.measure_pass(
+                        policy.rate_weight,
+                        advanced.len(),
+                        start.elapsed().as_secs_f64(),
+                    );
+                }
+            }
+            Ok(()) => {}
+            Err(error) => {
+                for &(i, _) in &advanced {
+                    steps[i] = Err(error.clone());
+                }
+            }
+        }
+        if let Some(policy) = policy {
+            for decode in decodes.iter_mut() {
+                let rate = &mut decode.state.round_rate;
+                if rate.measured && rate.tokens < policy.optimistic_round_tokens {
+                    rate.tokens += policy.drift * (policy.optimistic_round_tokens - rate.tokens);
+                }
+            }
+        }
+        let plan = if advanced.len() > 1 {
+            TextExecutionPlan::batched(advanced.len())
+        } else {
+            TextExecutionPlan::SERIAL
+        };
+        for step in steps.iter_mut().flatten() {
+            step.execution_plan = plan;
+        }
+        steps
+    }
+
+    /// Requests decoding together verify their rounds in one pass; a
+    /// one-token step without a pending token selects and advances alone.
+    fn shared_rounds(
+        &self,
+        speculation: &dyn Speculation<E::State>,
+        decodes: &mut [TextRunnerDecode<'_, EngineSlot<E>, SamplerState>],
+    ) -> Vec<Result<TextDecodeStep>> {
+        let mut steps: Vec<Option<Result<TextDecodeStep>>> =
+            (0..decodes.len()).map(|_| None).collect();
+        let mut index = Vec::new();
+        for (i, decode) in decodes.iter_mut().enumerate() {
+            let slot = &mut *decode.state;
+            if !self.rounds(slot, decode.max_tokens) {
+                steps[i] =
+                    Some(text::default_decode_step(self, slot, decode.max_tokens, decode.sampler));
+                continue;
+            }
+            if let Err(error) = slot.require_unpaused() {
+                steps[i] = Some(Err(error));
+            } else if slot.engine.position() >= self.context() {
+                steps[i] = Some(Ok(TextDecodeStep { stop: true, ..TextDecodeStep::default() }));
+            } else {
+                let position = slot.engine.position() as usize;
+                match guard_writes(slot, position, position + speculation.round_rows()) {
+                    Ok(()) => index.push(i),
+                    Err(error) => steps[i] = Some(Err(error)),
+                }
+            }
+        }
+        let mut working: Vec<SamplerState> =
+            index.iter().map(|&i| decodes[i].sampler.clone()).collect();
+        let limit = speculation.max_tokens() as usize;
+        let rounds = {
+            let mut lanes: Vec<RoundLane<'_, E::State>> = Vec::with_capacity(index.len());
+            let mut next = index.iter().peekable();
+            let mut samplers = working.iter_mut();
+            for (i, decode) in decodes.iter_mut().enumerate() {
+                if next.peek() != Some(&&i) {
+                    continue;
+                }
+                next.next();
+                let Some(sampler) = samplers.next() else {
+                    break;
+                };
+                let slot = &mut *decode.state;
+                lanes.push(RoundLane {
+                    budget: decode.max_tokens.min(limit) as u32,
+                    stop_at_eos: slot.stop_at_eos,
+                    state: &mut slot.engine,
+                    sampler,
+                });
+            }
+            if lanes.is_empty() { Vec::new() } else { speculation.rounds(&mut lanes) }
+        };
+        let plan = if index.len() > 1 {
+            TextExecutionPlan::batched(index.len())
+        } else {
+            TextExecutionPlan::SERIAL
+        };
+        let mut rounds = rounds.into_iter();
+        for (k, &i) in index.iter().enumerate() {
+            let decode = &mut decodes[i];
+            let round =
+                rounds.next().unwrap_or_else(|| Err(Error::logic("speculation lost a round")));
+            decode.state.head_fresh = round.is_ok();
+            steps[i] = Some(round.map(|round| {
+                decode.sampler.copy_draw_state_from(&working[k]);
+                decode.state.want = RowWant::for_sampler(decode.sampler.config());
+                let mut step = self.round_step(round, decode.state.stop_at_eos);
+                step.execution_plan = plan;
+                step
+            }));
+        }
+        steps
+            .into_iter()
+            .map(|step| step.unwrap_or_else(|| Err(Error::logic("engine batch lost a step"))))
+            .collect()
+    }
+}
+
+impl<E: TextEngine> TextModelRunner for EngineRunner<E> {
+    type State = EngineSlot<E>;
+    type Sampler = SamplerState;
+    type PromptContext = ImagesPrompt<E>;
+
+    fn descriptor(&self) -> TextRunnerDescriptor {
+        let info = self.engine.info();
+        let drafting = self.engine.speculation().is_some();
+        TextRunnerDescriptor {
+            model_id: info.model_id.clone(),
+            state_abi: info.state_abi.clone(),
+            max_context: info.max_context,
+            capabilities: TextRunnerCapabilities {
+                incremental_prefill: true,
+                final_token_advance_required: !info.pending_tokens,
+                incremental_text_is_exact: info.incremental_text_is_exact,
+                multi_token_decode: drafting,
+                // Concurrent drafting requests decode together.
+                batched_multi_token_decode: drafting,
+                batched_multi_token_decode_max_width: if drafting { info.max_batch } else { 0 },
+                prefix_reuse: true,
+                in_pass_checkpoint: info.lookahead_rows != 0,
+                partial_prefill_retention: info.retains_cancelled_prefill,
+                ..TextRunnerCapabilities::default()
+            },
+        }
+    }
+
+    fn resource_claim(&self) -> TextRunnerResourceClaim {
+        let resources = self.engine.resources();
+        let free = gufo_hip::device_memory().ok().map(|(free, _)| free);
+        // Snapshots carved from the device heap are capped by it too.
+        let cap = |bytes: usize| match free {
+            Some(free) if self.engine.info().snapshots_in_device_heap => bytes.min(free),
+            _ => bytes,
+        };
+        TextRunnerResourceClaim {
+            resident_weights_bytes: Some(resources.resident_bytes),
+            state_capacity_bytes: free,
+            per_request_state_bytes: Some(resources.state_bytes),
+            temporary_scratch_bytes: resources.scratch_bytes,
+            retained_snapshot_capacity_bytes: Some(cap(text::host_snapshot_budget_bytes())),
+            retained_snapshot_ceiling_bytes: Some(cap(text::host_snapshot_ceiling_bytes())),
+            requires_device_runtime_lock: true,
+            demand_mapped_state_bytes: None,
+        }
+    }
+
+    fn ram_cache_reserve_bytes(&self) -> Option<usize> {
+        self.engine.info().ram_cache_reserve_bytes
+    }
+
+    fn ram_cache_short_grow_ahead_bytes(&self) -> Option<usize> {
+        self.engine.info().ram_cache_short_grow_ahead_bytes
+    }
+
+    fn supported_plans(&self) -> Vec<TextExecutionPlan> {
+        std::iter::once(TextExecutionPlan::SERIAL)
+            .chain((2..=self.max_batch()).map(TextExecutionPlan::batched))
+            .collect()
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<Token>> {
+        Ok(self.engine.tokenizer().encode(text))
+    }
+
+    fn tokenize_control(&self, text: &str) -> Result<Vec<Token>> {
+        Ok(self.engine.tokenizer().encode_control(text))
+    }
+
+    fn reasoning_budget_tags(&self) -> ReasoningTags {
+        self.engine.prompt_format().reasoning_budget_tags()
+    }
+
+    fn reasoning_markup(&self) -> ReasoningMarkup {
+        self.engine.prompt_format().reasoning_markup()
+    }
+
+    fn reasoning_repeats(&self) -> bool {
+        self.engine.prompt_format().reasoning_repeats()
+    }
+
+    fn reasoning_room_when_off(&self) -> bool {
+        self.engine.prompt_format().reasoning_room_when_off()
+    }
+
+    fn render_and_tokenize(&self, request: &ChatRequest) -> Result<Option<Vec<Token>>> {
+        self.engine.prompt_format().render_and_tokenize(request)
+    }
+
+    fn render_prompt(&self, request: &ChatRequest) -> Result<Option<String>> {
+        self.engine.prompt_format().render_prompt(request)
+    }
+
+    fn prepare_prompt(
+        &self,
+        request: &ChatRequest,
+    ) -> Result<Option<TextPreparedPrompt<ImagesPrompt<E>>>> {
+        self.engine.prompt_format().prepare_prompt(request)
+    }
+
+    fn count_prompt_tokens(&self, request: &ChatRequest) -> Result<Option<usize>> {
+        self.engine.prompt_format().count_prompt_tokens(request)
+    }
+
+    fn set_prompt_context(
+        &self,
+        slot: &mut EngineSlot<E>,
+        context: Option<&Arc<ImagesPrompt<E>>>,
+    ) -> Result<()> {
+        if context.is_some() && self.engine.images().is_none() {
+            return Err(Error::invalid("model does not support this prompt context"));
+        }
+        let prompt = context.map(Arc::clone);
+        let same = match (&prompt, &slot.images) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            slot.images = prompt;
+            slot.embeddings.clear();
+        }
+        Ok(())
+    }
+
+    fn initial_output_state(&self, request: &ChatRequest) -> InitialOutputState {
+        self.engine.prompt_format().initial_output_state(request)
+    }
+
+    fn tool_format(&self) -> ToolFormat {
+        self.engine.prompt_format().tool_format()
+    }
+
+    fn tool_grammar_syntax(&self, request: &ChatRequest) -> Option<ToolSyntax> {
+        self.engine.prompt_format().tool_grammar_syntax(request)
+    }
+
+    fn reasoning_grammar_markers(&self, request: &ChatRequest) -> Option<ReasoningMarkup> {
+        self.engine.prompt_format().reasoning_grammar_markers(request)
+    }
+
+    fn supports_images(&self) -> bool {
+        self.engine.images().is_some()
+    }
+
+    fn idle(&self) {
+        self.engine.idle();
+    }
+
+    fn poll_device(&self) -> text::DeviceStatus {
+        self.engine.poll_device()
+    }
+
+    fn build_constraint_vocabulary(&self) -> Result<ConstraintVocabulary> {
+        let tokenizer = self.engine.tokenizer();
+        ConstraintVocabulary::new(tokenizer.vocab_size() as u32, |id| {
+            Ok(Piece { text: tokenizer.token_bytes(id).to_vec(), stop: tokenizer.is_stop(id) })
+        })
+    }
+
+    fn decode(&self, tokens: &[Token]) -> Result<Vec<u8>> {
+        let tokenizer = self.engine.tokenizer();
+        let mut text = Vec::new();
+        for &token in tokens {
+            if token as usize >= tokenizer.vocab_size() {
+                return Err(Error::invalid("token ID exceeds the vocabulary"));
+            }
+            text.extend_from_slice(tokenizer.token_bytes(token));
+        }
+        Ok(text)
+    }
+
+    /// The request's sampler; its reasoning budget widened by the tokens the
+    /// model writes after the budget's start tag.
+    fn create_sampler(&self, config: &SamplingConfig, prompt: &[Token]) -> Result<SamplerState> {
+        let header = self.engine.prompt_format().reasoning_header_tokens();
+        SamplerState::new(cover_reasoning_header(config, header), prompt)
+    }
+
+    fn preview_first_token(
+        &self,
+        slot: &mut EngineSlot<E>,
+        sampler: &mut SamplerState,
+    ) -> Result<Option<TextDecodeSelection>> {
+        if !self.engine.info().preview_first_token {
+            return Ok(None);
+        }
+        self.fenced(slot, |slot| self.select(slot, sampler).map(Some))
+    }
+
+    fn prepare_prefix_reuse(&self, slot: &mut EngineSlot<E>, prefix: &[Token]) -> Result<()> {
+        self.fenced(slot, |slot| {
+            slot.require_unpaused()?;
+            if slot.engine.position() as usize != prefix.len() {
+                return Err(Error::logic("reused prefix does not match its state"));
+            }
+            // A prompt served whole from the cache ends here; prefill
+            // overrides it when more of the prompt follows.
+            slot.engine.begin_request();
+            slot.start_answer();
+            Ok(())
+        })
+    }
+
+    fn prefill(
+        &self,
+        slot: &mut EngineSlot<E>,
+        prompt: &[Token],
+        offset: usize,
+        max_input_tokens: usize,
+    ) -> Result<TextPrefillStep> {
+        let pass = TextPrefillPass { prompt, offset, max_input_tokens, ..Default::default() };
+        match self.fenced(slot, |slot| self.start_prefill(slot, &pass, None, 1))? {
+            TextPrefillProgress::Done(step) => Ok(step),
+            _ => Err(Error::logic("prefill paused without layer groups")),
+        }
+    }
+
+    /// `PrefillCheckpointBytes`: a boundary inside the step whose rest rides
+    /// in the boundary's forward. The component lease sizes the capture
+    /// itself.
+    fn prefill_checkpoint_bytes(
+        &self,
+        slot: &EngineSlot<E>,
+        prompt: &[Token],
+        offset: usize,
+        max_input_tokens: usize,
+        boundary: usize,
+    ) -> Result<Option<usize>> {
+        if self.engine.info().lookahead_rows == 0
+            || offset != slot.engine.position() as usize
+            || offset >= prompt.len()
+        {
+            return Ok(None);
+        }
+        let end = self.step_end(slot, prompt.len(), offset, max_input_tokens)?;
+        if !self.in_pass_boundary(slot, offset, end, boundary) {
+            return Ok(None);
+        }
+        Ok(Some(self.engine.resources().state_bytes))
+    }
+
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        let info = self.engine.info();
+        TextSchedulingProfile {
+            pass_tokens: info.step_tokens,
+            max_layer_groups: info.max_layer_groups,
+            max_yield_decode_width: info.max_batch,
+        }
+    }
+
+    /// Beside decoding states the host asks for layer groups: the encoder
+    /// and the pass let the others decode in between. With lookahead a step
+    /// may stop at one in-pass boundary, where the host captures the state;
+    /// [`resume_prefill`](Self::resume_prefill) adopts the rest.
+    fn begin_prefill(
+        &self,
+        slot: &mut EngineSlot<E>,
+        pass: TextPrefillPass<'_>,
+    ) -> Result<TextPrefillProgress> {
+        self.fenced(slot, |slot| match pass.boundaries {
+            [] => self.start_prefill(slot, &pass, None, pass.layer_groups.max(1)),
+            &[boundary] if self.engine.info().lookahead_rows != 0 => {
+                self.start_prefill(slot, &pass, Some(boundary), 1)
+            }
+            _ => Err(Error::logic("text runner does not support these in-pass checkpoints")),
+        })
+    }
+
+    fn resume_prefill(&self, slot: &mut EngineSlot<E>) -> Result<TextPrefillProgress> {
+        self.fenced(slot, |slot| {
+            let Some(paused) = slot.paused.take() else {
+                return Err(Error::logic("text runner has no paused prefill pass"));
+            };
+            self.drive_prefill(slot, paused)
+        })
+    }
+
+    fn select_next(
+        &self,
+        slot: &mut EngineSlot<E>,
+        sampler: &mut SamplerState,
+    ) -> Result<TextDecodeSelection> {
+        self.fenced(slot, |slot| self.select(slot, sampler))
+    }
+
+    fn advance(&self, slot: &mut EngineSlot<E>, token: Token) -> Result<()> {
+        self.fenced(slot, |slot| {
+            self.advance_lanes(&mut [TextRunnerAdvance { state: slot, token }])
+        })
+    }
+
+    fn decode_step(
+        &self,
+        slot: &mut EngineSlot<E>,
+        max_tokens: usize,
+        sampler: &mut SamplerState,
+    ) -> Result<TextDecodeStep> {
+        self.fenced(slot, |slot| match self.engine.speculation() {
+            Some(speculation) if self.rounds(slot, max_tokens) => {
+                self.round(speculation, slot, max_tokens, sampler)
+            }
+            _ => text::default_decode_step(self, slot, max_tokens, sampler),
+        })
+    }
+
+    /// Requests decoding together: with shared rounds one verification pass
+    /// for all of them; otherwise one token each from a shared pass, or one
+    /// round each in turn when that is faster (`draft_in_turn`).
+    fn decode_batch(
+        &self,
+        decodes: &mut [TextRunnerDecode<'_, EngineSlot<E>, SamplerState>],
+    ) -> Result<Vec<Result<TextDecodeStep>>> {
+        if decodes.len() < 2 || decodes.len() > self.max_batch() {
+            return Ok(text::default_decode_batch(self, decodes));
+        }
+        if self.gathered() {
+            for decode in decodes.iter_mut() {
+                decode.state.component.fence.clear();
+            }
+        }
+        let speculation = self.engine.speculation();
+        let steps = match speculation.map(|s| (s, s.concurrency())) {
+            Some((speculation, Concurrency::Shared)) => self.shared_rounds(speculation, decodes),
+            Some((_, Concurrency::InTurn(policy))) if self.draft_in_turn(&policy, decodes) => {
+                decodes
+                    .iter_mut()
+                    .map(|decode| {
+                        self.decode_step(decode.state, decode.max_tokens, decode.sampler).map(
+                            |mut step| {
+                                step.execution_plan = TextExecutionPlan::SERIAL;
+                                step
+                            },
+                        )
+                    })
+                    .collect()
+            }
+            Some((_, Concurrency::InTurn(policy))) => self.shared_pass(Some(&policy), decodes),
+            None => self.shared_pass(None, decodes),
+        };
+        self.record_fences(decodes.iter_mut().map(|decode| &mut *decode.state));
+        Ok(steps)
+    }
+
+    fn advance_batch(
+        &self,
+        advances: &mut [TextRunnerAdvance<'_, EngineSlot<E>>],
+    ) -> Result<Vec<Result<()>>> {
+        match advances.len() {
+            0 => Ok(Vec::new()),
+            n if n > self.max_batch() => Ok(text::default_advance_batch(self, advances)),
+            1 => Ok(text::default_advance_batch(self, advances)),
+            n => {
+                if self.gathered() {
+                    for advance in advances.iter_mut() {
+                        advance.state.component.fence.clear();
+                    }
+                }
+                let result = self.advance_lanes(advances);
+                self.record_fences(advances.iter_mut().map(|advance| &mut *advance.state));
+                Ok((0..n).map(|_| result.clone()).collect())
+            }
+        }
+    }
+
+    fn checkpoint_position(&self, slot: &EngineSlot<E>) -> Result<usize> {
+        Ok(slot.engine.position() as usize)
+    }
+
+    /// `CreateComponentCacheResources`: the HIP backing of the adapter the
+    /// engine's inventory gives. Gathered restores order their copies before
+    /// the engine's stream, which decode rounds use from the serving thread:
+    /// they stay inline there, not beside decoders.
+    fn create_cache_resources(
+        &self,
+        ledger: &gufo_cache::ResourceLedger,
+        ram_bytes: usize,
+    ) -> Result<text::ComponentCacheResources<EngineSlot<E>>> {
+        let _ = ram_bytes;
+        let adapter = InventoryAdapter::new(Arc::clone(&self.engine), self.engine.cache_identity())
+            .map_err(Error::invalid)?;
+        let adapter: Arc<dyn gufo_cache::Adapter<Slot = EngineSlot<E>>> = Arc::new(adapter);
+        let hooks = text::component_cache_hooks();
+        let mut resources =
+            gufo_hip::cache_backing::component_cache_resources(adapter, ledger, hooks)?;
+        if self.gathered() {
+            resources.restore_beside_decode = false;
+        }
+        Ok(resources)
+    }
+
+    /// `ReconcileComponentState`: the request starts as on a newly bound
+    /// state.
+    fn reconcile_state(&self, slot: &mut EngineSlot<E>, position: usize) -> Result<()> {
+        let _ = position;
+        self.fenced(slot, |slot| {
+            slot.bind();
+            Ok(())
+        })
+    }
+
+    fn has_decode_frontier(&self, slot: &EngineSlot<E>) -> bool {
+        slot.engine.position() > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gufo_core::sampling::ReasoningBudget;
+
+    #[test]
+    fn budgets_are_widened_by_the_reasoning_header() {
+        let config = SamplingConfig {
+            reasoning_budget: Some(Arc::new(ReasoningBudget {
+                tokens: 10,
+                ..ReasoningBudget::default()
+            })),
+            ..SamplingConfig::default()
+        };
+        let widened = cover_reasoning_header(&config, 2);
+        assert_eq!(widened.reasoning_budget.as_ref().map(|b| b.tokens), Some(12));
+        // The caller's budget is left alone.
+        assert_eq!(config.reasoning_budget.as_ref().map(|b| b.tokens), Some(10));
+        assert_eq!(cover_reasoning_header(&config, 0).reasoning_budget.map(|b| b.tokens), Some(10));
+        assert!(cover_reasoning_header(&SamplingConfig::default(), 2).reasoning_budget.is_none());
+    }
+}

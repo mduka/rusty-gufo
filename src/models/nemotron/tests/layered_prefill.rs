@@ -31,8 +31,8 @@ use gufo_core::text::{
     ChatMessage, ChatRequest, ChatRole, ImageDetail, ImagePart, TextModelRunner, TextPrefillPass,
     TextPrefillProgress, Token,
 };
-use gufo_nemotron::continuation::NemotronAdapter;
 use gufo_nemotron::engine::{Model, ModelOptions, yield_points};
+use gufo_nemotron::runner::NemotronAdapter;
 use gufo_nemotron::runner::{NemotronRunner, NemotronState};
 use gufo_nemotron::vision_encoder::{VisionEncoder, VisionEncoderOptions};
 use gufo_serve::layered_prefill::{
@@ -153,8 +153,7 @@ impl MutationGuard<NemotronState> for NoGuard {
 fn check_image(runner: &NemotronRunner) -> bool {
     // States as the component cache creates its slots.
     let adapter =
-        NemotronAdapter::new(Arc::clone(runner.model()), CONTEXT, b"layered-prefill".to_vec())
-            .unwrap();
+        NemotronAdapter::new(Arc::clone(runner.engine()), b"layered-prefill".to_vec()).unwrap();
     let create_state = || adapter.create_slot(Arc::new(NoGuard)).unwrap();
     let png = common::encode_png(&common::synthetic(1280, 960));
     let mut message = ChatMessage::new(ChatRole::User, "Describe the picture in one sentence.");
@@ -267,8 +266,9 @@ fn cancelled_prefill_keeps_completed_steps() {
                 .load_drafter(&drafter_path(&trunk))
                 .unwrap();
         }
-        let runner =
-            Arc::new(NemotronRunner::new(Arc::clone(&model), CONTEXT, draft_tokens, None).unwrap());
+        let runner = Arc::new(
+            gufo_nemotron::runner::new(Arc::clone(&model), CONTEXT, draft_tokens, None).unwrap(),
+        );
         let test = PrefillCancellationCase {
             // Three passes: two full 2,048-row ones and a tail.
             prompt: tokens(&runner, &ledger(330)),
@@ -299,18 +299,19 @@ fn layered_prefill() {
     let mut ok = check_yield_points(&model);
     ok &= conformance(
         "autoregressive",
-        &Arc::new(NemotronRunner::new(Arc::clone(&model), CONTEXT, 0, None).unwrap()),
+        &Arc::new(gufo_nemotron::runner::new(Arc::clone(&model), CONTEXT, 0, None).unwrap()),
     );
     Arc::get_mut(&mut model).expect("no runner holds the model").load_drafter(&drafter).unwrap();
     ok &= conformance(
         "lilicorr",
-        &Arc::new(NemotronRunner::new(Arc::clone(&model), CONTEXT, 7, None).unwrap()),
+        &Arc::new(gufo_nemotron::runner::new(Arc::clone(&model), CONTEXT, 7, None).unwrap()),
     );
     let encoder =
         VisionEncoder::load(&projector, model.config(), VisionEncoderOptions::default()).unwrap();
     encoder.prepare().unwrap();
     let runner =
-        NemotronRunner::new(Arc::clone(&model), CONTEXT, 7, Some(Arc::new(encoder))).unwrap();
+        gufo_nemotron::runner::new(Arc::clone(&model), CONTEXT, 7, Some(Arc::new(encoder)))
+            .unwrap();
     ok &= check_image(&runner);
     assert!(ok, "layered prefill differs from unsplit passes");
 }

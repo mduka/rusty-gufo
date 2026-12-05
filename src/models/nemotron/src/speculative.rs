@@ -3,17 +3,14 @@
 use std::cell::Cell;
 
 use gufo_core::sampling::SamplerState;
+use gufo_ext::{Judge, SamplerJudge};
 
 use crate::engine::Session;
-use crate::logit_head::{LogitHead, head_filter_for, sample_with_head};
+use crate::logit_head::LogitHead;
 
 /// The distribution the next token is drawn from: its logits row and, when
 /// the session summarized it on the device, its head (empty otherwise).
-#[derive(Debug, Clone, Default)]
-pub struct Frontier {
-    pub logits: Vec<f32>,
-    pub head: LogitHead,
-}
+pub use gufo_ext::Frontier;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpeculativeRound {
@@ -79,26 +76,8 @@ thread_local! {
     static ROUND_ROWS: Cell<(Vec<f32>, Vec<LogitHead>)> = const { Cell::new((Vec::new(), Vec::new())) };
 }
 
-fn token(id: u32) -> Result<i32, String> {
-    i32::try_from(id).map_err(|_| "token outside the vocabulary".to_string())
-}
-
-/// One draft-and-verify round. `frontier` holds the session's next-token
-/// distribution and is replaced by the one the next token will be drawn
-/// from; for random sampling the session summarizes the rows on the device,
-/// so draws read a few candidates instead of the vocabulary. The first token
-/// comes from `sampler`; the drafter proposes up to `max_tokens - 1` more,
-/// of which the round keeps the leading ones likely enough to be accepted
-/// (at least one) by the lattice's probabilities scaled with `history`, and
-/// the trunk verifies them in one pass; `history` then records the verified
-/// drafts. Each draft is kept while the
-/// sampler, given the trunk's row before it, draws that same draft, so the
-/// emitted tokens follow the trunk's own distribution. On the first mismatch
-/// the trunk's draw stays pending in the sampler (`defer_sample`) and opens
-/// the next round. Emitted tokens are run and accepted into `sampler`,
-/// except a stop token: it ends the round as the last token, is not run, and
-/// `frontier` keeps the row it was drawn from. Without a drafter, or with
-/// `max_tokens == 1`, the round is one ordinary decode step.
+/// One draft-and-verify round with the host's sampler and stop rule
+/// (`speculative_round` through a [`SamplerJudge`]), for the drivers.
 pub fn speculative_step(
     session: &mut Session,
     sampler: &mut SamplerState,
@@ -108,24 +87,56 @@ pub fn speculative_step(
     is_stop: &dyn Fn(i32) -> bool,
     keep_rows: bool,
 ) -> Result<SpeculativeRound, String> {
+    let stop = |token: u32| i32::try_from(token).is_ok_and(is_stop);
+    let mut judge = SamplerJudge { sampler, is_stop: &stop, keep_rows };
+    speculative_round(session, &mut judge, frontier, history, max_tokens)
+}
+
+fn token(id: u32) -> Result<i32, String> {
+    i32::try_from(id).map_err(|_| "token outside the vocabulary".to_string())
+}
+
+/// One draft-and-verify round. `frontier` holds the session's next-token
+/// distribution and is replaced by the one the next token will be drawn
+/// from; for random sampling the session summarizes the rows on the device,
+/// so draws read a few candidates instead of the vocabulary. The first token
+/// comes from `judge`; the drafter proposes up to `max_tokens - 1` more,
+/// of which the round keeps the leading ones likely enough to be accepted
+/// (at least one) by the lattice's probabilities scaled with `history`, and
+/// the trunk verifies them in one pass; `history` then records the verified
+/// drafts. Each draft is kept while the
+/// judge, given the trunk's row before it, draws that same draft, so the
+/// emitted tokens follow the trunk's own distribution. On the first mismatch
+/// the trunk's draw stays pending in the judge (`defer_sample`) and opens
+/// the next round. Emitted tokens are run and accepted into `judge`,
+/// except a stop token: it ends the round as the last token, is not run, and
+/// `frontier` keeps the row it was drawn from. Without a drafter, or with
+/// `max_tokens == 1`, the round is one ordinary decode step.
+pub fn speculative_round(
+    session: &mut Session,
+    judge: &mut dyn Judge,
+    frontier: &mut Frontier,
+    history: &mut DraftHistory,
+    max_tokens: u32,
+) -> Result<SpeculativeRound, String> {
+    let keep_rows = judge.keep_rows();
     let mut out = SpeculativeRound::default();
     if max_tokens == 0 {
         return Err("a decode round emits at least one token".into());
     }
     let vocab = frontier.logits.len();
-    let filter = head_filter_for(sampler.config());
-    let first = token(
-        sample_with_head(sampler, &frontier.logits, &frontier.head).map_err(|e| e.to_string())?,
-    )?;
+    let want = judge.want();
+    let filter = want.head();
+    let first = token(judge.draw(&frontier.logits, &frontier.head).map_err(|e| e.to_string())?)?;
     out.tokens.push(first);
     if keep_rows {
         out.rows.extend_from_slice(&frontier.logits);
     }
-    if is_stop(first) {
+    if judge.is_stop(first as u32) {
         out.stop = true;
         return Ok(out);
     }
-    sampler.accept(first as u32).map_err(|e| e.to_string())?;
+    judge.accept(first as u32).map_err(|e| e.to_string())?;
     if session.position() >= session.max_context() {
         return Err("the session context is full".into());
     }
@@ -147,7 +158,7 @@ pub fn speculative_step(
         let one = [first];
         return match filter {
             Some(filter) => session
-                .append_with_head(&one, &mut frontier.logits, &filter, &mut frontier.head)
+                .append_with_head(&one, &mut frontier.logits, filter, &mut frontier.head)
                 .map(|()| out),
             None => {
                 frontier.head.candidates.clear();
@@ -166,27 +177,27 @@ pub fn speculative_step(
         head.candidates.clear();
     }
     match filter {
-        Some(filter) => session.verify_with_heads(&block, &mut rows, &filter, &mut heads)?,
+        Some(filter) => session.verify_with_heads(&block, &mut rows, filter, &mut heads)?,
         None => session.verify(&block, &mut rows)?,
     }
     let mut kept = 1usize;
     for (i, &draft) in drafts.iter().enumerate() {
         let row = &rows[i * vocab..(i + 1) * vocab];
-        let drawn = token(sample_with_head(sampler, row, &heads[i]).map_err(|e| e.to_string())?)?;
+        let drawn = token(judge.draw(row, &heads[i]).map_err(|e| e.to_string())?)?;
         if drawn != draft {
-            sampler.defer_sample(drawn as u32).map_err(|e| e.to_string())?;
+            judge.defer(drawn as u32).map_err(|e| e.to_string())?;
             break;
         }
         out.tokens.push(drawn);
         if keep_rows {
             out.rows.extend_from_slice(row);
         }
-        if is_stop(drawn) {
+        if judge.is_stop(drawn as u32) {
             // Like a first token that stops, it is reported but never run.
             out.stop = true;
             break;
         }
-        sampler.accept(drawn as u32).map_err(|e| e.to_string())?;
+        judge.accept(drawn as u32).map_err(|e| e.to_string())?;
         kept += 1;
     }
     out.drafted = drafts.len() as u32;

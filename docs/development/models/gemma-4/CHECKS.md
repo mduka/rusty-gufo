@@ -19,10 +19,10 @@ tolerances, and the batch-invariant kernels bit for bit (`routing_nan_rows`
 checks the routing's NaN hardening below); `tests/copy_runs.rs`
 checks the cache's gather byte for byte in both directions, the runs
 gufo-hip refuses, and that a launch reuses a pinned descriptor region only
-after the gather that read it. The adapter's unit tests check the gather
-queue's batching on a plain stream: a copy launches at once while nothing
-is queued, joins the batch while the stream is busy, its lock is held or a
-gather copies, and a wait launches the batch. The model tests
+after the gather that read it. `tests/gather.rs` checks the host's gather
+queue with that kernel on a plain stream: a copy launches at once while
+nothing is queued, joins the batch while the stream is busy, its lock is
+held or a gather copies, and a wait launches the batch. The model tests
 check the engine against the CPU reference (a port of the extension's,
 bit-identical to it), multi-row forwards, prefix reuse and rewinds,
 snapshots after the sliding ring wraps, lookahead, prefill weight copies,
@@ -49,6 +49,13 @@ the first turn's checkpoint in one step that captures its own checkpoint in
 place, then from that RAM checkpoint after another conversation took the
 session, and from disk in a new backend, each with the first run's tokens
 and log probabilities, autoregressive and with the drafter.
+`tests/conformance.rs` runs the engine through the host's conformance
+checks (`gufo-engine-runner`, feature `testing`): checkpoints of 3, 1,031
+and 4,700 tokens (window rows past the ring's first lap) captured in odd
+pieces and restored in reverse order over a longer frontier give the same
+components, frontier row and greedy tokens, incomplete and inconsistent
+restores are refused, and four sessions decoding together emit what each
+emits alone.
 
 Against the C++ extension, `examples/gemma4_runtime_probe.rs` writes what a
 probe built from the extension writes: the logits of every prompt row and a

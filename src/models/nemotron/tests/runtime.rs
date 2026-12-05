@@ -27,9 +27,9 @@ use std::sync::Arc;
 use gufo_cache::{Adapter, ComponentId, MutationGuard, Result as CacheResult, Rows};
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::{TextModelRunner, TextRunnerDecode};
-use gufo_nemotron::continuation::NemotronAdapter;
 use gufo_nemotron::engine::{Model, ModelOptions, PassProgress, Session};
 use gufo_nemotron::logit_head::{LogitHead, LogitHeadFilter, head_filter_for, sample_with_head};
+use gufo_nemotron::runner::NemotronAdapter;
 use gufo_nemotron::runner::{NemotronRunner, NemotronState};
 use gufo_nemotron::speculative::{DraftHistory, Frontier, speculative_step};
 
@@ -389,17 +389,17 @@ fn greedy_sampler(prompt: &[u32]) -> SamplerState {
     SamplerState::new(SamplingConfig::default(), prompt).unwrap()
 }
 
-/// The adapter of `model`'s runner states, keyed to this process.
-fn adapter(model: &Arc<Model>) -> NemotronAdapter {
-    NemotronAdapter::new(Arc::clone(model), CONTEXT, b"runtime-test".to_vec()).unwrap()
+/// The adapter of `runner`'s states, keyed to this process.
+fn adapter(runner: &NemotronRunner) -> NemotronAdapter {
+    NemotronAdapter::new(Arc::clone(runner.engine()), b"runtime-test".to_vec()).unwrap()
 }
 
 /// The serving runner without drafts: greedy selection follows the
 /// engine's greedy tokens, and requests decoding together emit what each
 /// emits alone.
 fn check_runner(checks: &mut Checks, model: &Arc<Model>, prompt: &[u32], continuation: &[i32]) {
-    let runner = NemotronRunner::new(Arc::clone(model), CONTEXT, 0, None).unwrap();
-    let adapter = adapter(model);
+    let runner = gufo_nemotron::runner::new(Arc::clone(model), CONTEXT, 0, None).unwrap();
+    let adapter = adapter(&runner);
     let mut state = prefilled(&runner, &adapter, prompt);
     let mut sampler = greedy_sampler(prompt);
     let mut tokens = Vec::new();
@@ -442,12 +442,12 @@ fn check_drafting_runner(
     prompt: &[u32],
     reference: &[i32],
 ) {
-    let runner = NemotronRunner::new(Arc::clone(model), CONTEXT, 7, None).unwrap();
+    let runner = gufo_nemotron::runner::new(Arc::clone(model), CONTEXT, 7, None).unwrap();
     checks.check(
         runner.descriptor().capabilities.multi_token_decode,
         "a runner with a drafter decodes several tokens per step",
     );
-    let adapter = adapter(model);
+    let adapter = adapter(&runner);
     let mut state = prefilled(&runner, &adapter, prompt);
     let mut sampler = greedy_sampler(prompt);
     let mut tokens = Vec::new();

@@ -19,6 +19,8 @@ models = []
 [dependencies]
 gufo-core.workspace = true
 gufo-cache.workspace = true
+gufo-engine-runner.workspace = true
+gufo-ext.workspace = true
 gufo-formats.workspace = true
 gufo-hip = { workspace = true, features = ["cache"] }
 gufo-gemma4-kernels = { path = "kernels" }
@@ -27,6 +29,7 @@ sha2.workspace = true
 
 [dev-dependencies]
 gufo-base64.workspace = true
+gufo-engine-runner = { workspace = true, features = ["testing"] }
 gufo-serve.workspace = true
 tempfile.workspace = true
 

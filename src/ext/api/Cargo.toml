@@ -1,0 +1,16 @@
+[package]
+name = "gufo-ext"
+version = "0.1.0"
+description = "The extension API's contracts: a text engine over an inventoried state, its tokenizer, prompt format and image input, the head of a logit row the host's sampler asks for, and speculation rounds that draw with the host's sampler"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gufo-cache.workspace = true
+gufo-core.workspace = true
+gufo-hip = { workspace = true, features = ["cache"] }
+
+[lints]
+workspace = true

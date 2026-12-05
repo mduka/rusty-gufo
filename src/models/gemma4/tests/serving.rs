@@ -47,7 +47,7 @@ fn backend(
     mtp: Option<&Path>,
     disk: &Path,
 ) -> (ScheduledBackend<Gemma4Runner>, Arc<TextRunnerPool<Gemma4Runner>>) {
-    let runner = Gemma4Runner::load(&RunnerOptions {
+    let runner = gufo_gemma4::runner::load(&RunnerOptions {
         model_path: model.to_path_buf(),
         max_context: CONTEXT,
         mtp_model_path: mtp.map(Path::to_path_buf),

@@ -10,7 +10,6 @@
 
 pub mod chat_template;
 pub mod config;
-pub mod continuation;
 pub mod cpu_ops;
 pub mod device_model;
 pub mod drafter;
@@ -22,6 +21,7 @@ pub mod probe;
 pub mod reference;
 pub mod runner;
 pub mod speculative;
+pub mod text_engine;
 pub mod tokenizer;
 pub mod vision_encoder;
 pub mod vision_gemm;

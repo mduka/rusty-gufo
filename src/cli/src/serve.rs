@@ -1161,7 +1161,7 @@ fn start_nemotron(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<Arc<dyn TextGenerationBackend>> {
-    use gufo_nemotron::runner::{NemotronRunner, RunnerOptions};
+    use gufo_nemotron::runner::RunnerOptions;
     let drafting = match options.speculative {
         serve_cli::SpeculativeBackend::Disabled => false,
         serve_cli::SpeculativeBackend::DFlash => true,
@@ -1173,7 +1173,7 @@ fn start_nemotron(
         }
     };
     let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
-    let runner = NemotronRunner::load(&RunnerOptions {
+    let runner = gufo_nemotron::runner::load(&RunnerOptions {
         model_path: options.model.clone().into(),
         max_context: options.max_context,
         draft_model_path: drafting.then(|| options.draft_model_path.clone().into()),
@@ -1183,7 +1183,7 @@ fn start_nemotron(
         persistence: disk_cache,
     })?;
     // The runner prepared the projector's matrix products while loading.
-    if let Some(encoder) = runner.vision_encoder() {
+    if let Some(encoder) = runner.engine().vision_encoder() {
         let heap_free = gufo_hip::device_memory().map_or(0, |(free, _)| free);
         logging::info(
             "loader",
@@ -1288,7 +1288,7 @@ fn start_gemma4(
     use gufo_gemma4::draft_policy::{DraftCalibrationScope, DraftPolicy};
     use gufo_gemma4::engine::DEFAULT_DRAFT_TOKENS;
     use gufo_gemma4::provider_options::{PrefillWeights, image_tokens};
-    use gufo_gemma4::runner::{Gemma4Runner, RunnerOptions};
+    use gufo_gemma4::runner::RunnerOptions;
     let mtp = match options.speculative {
         serve_cli::SpeculativeBackend::Disabled => false,
         serve_cli::SpeculativeBackend::Mtp => true,
@@ -1309,7 +1309,7 @@ fn start_gemma4(
     if persistence && options.cache_disk_bytes == 0 {
         return Err(Error::invalid("Gemma 4 persistent disk cache configuration is invalid"));
     }
-    let runner = Gemma4Runner::load(&RunnerOptions {
+    let runner = gufo_gemma4::runner::load(&RunnerOptions {
         model_path: options.model.clone().into(),
         max_context: options.max_context,
         mtp_model_path: mtp.then(|| options.draft_model_path.clone().into()),
@@ -1327,7 +1327,7 @@ fn start_gemma4(
         persistence,
     })?;
     // The runner hashed and uploaded the sidecar while loading.
-    if let Some(encoder) = runner.vision_encoder() {
+    if let Some(encoder) = runner.engine().vision_encoder() {
         let heap_free = gufo_hip::device_memory().map_or(0, |(free, _)| free);
         logging::info(
             "loader",

@@ -86,10 +86,14 @@ fn disk_checkpoints_survive_a_restart() {
     let trunk = common::trunk_path();
     let mut model = Model::load(&trunk, ModelOptions { max_context: CONTEXT }).unwrap();
     model.load_drafter(&drafter_path(&trunk)).unwrap();
-    let mut runner = NemotronRunner::new(Arc::new(model), CONTEXT, 7, None).unwrap();
+    let mut runner = gufo_nemotron::runner::new(Arc::new(model), CONTEXT, 7, None).unwrap();
     // Fingerprints stand for the files' digests: the identity only has to
     // stay the same across the restart.
-    runner.set_persistent_identity(&"c".repeat(64), Some(&"d".repeat(64))).unwrap();
+    runner
+        .engine_mut()
+        .unwrap()
+        .set_persistent_identity(&"c".repeat(64), Some(&"d".repeat(64)))
+        .unwrap();
     let runner = Arc::new(runner);
     let mut text = String::from("Inventory ledger.\n");
     for i in 0..200 {

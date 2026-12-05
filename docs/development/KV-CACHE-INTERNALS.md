@@ -30,7 +30,7 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Waiting for a disk write | `wait_for_publication`, `src/serving/src/scheduler/admission.rs`; `PublicationWaitEstimate`, `src/serving/src/publication_wait.rs` |
 | Runner contract | `TextModelRunner`, `src/core/src/text/runner.rs` |
 | Host budget | `host_snapshot_budget_bytes`, `host_snapshot_ceiling_bytes`, `src/core/src/text/runner.rs` |
-| Model adapters | `src/models/<model>/src/continuation.rs` |
+| Model adapters | `src/models/<model>/src/continuation.rs`; for engines (Nemotron 3.5 Bolt, Gemma 4) the inventory there and `InventoryAdapter`, `src/ext/engine_runner/src/adapter.rs` (gathered copies: `src/ext/engine_runner/src/gather.rs`) |
 | Flags | `src/cli/src/serve_cli.rs` |
 
 `gufo-cache` forbids `unsafe` and makes no device calls: physical memory,

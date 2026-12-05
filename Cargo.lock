@@ -420,11 +420,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-engine-runner"
+version = "0.1.0"
+dependencies = [
+ "gufo-cache",
+ "gufo-core",
+ "gufo-ext",
+ "gufo-hip",
+ "gufo-kernel-build",
+]
+
+[[package]]
 name = "gufo-eval"
 version = "0.1.0"
 dependencies = [
  "gufo-core",
  "gufo-http-client",
+]
+
+[[package]]
+name = "gufo-ext"
+version = "0.1.0"
+dependencies = [
+ "gufo-cache",
+ "gufo-core",
+ "gufo-hip",
 ]
 
 [[package]]
@@ -453,6 +473,8 @@ dependencies = [
  "gufo-base64",
  "gufo-cache",
  "gufo-core",
+ "gufo-engine-runner",
+ "gufo-ext",
  "gufo-formats",
  "gufo-gemma4-kernels",
  "gufo-hip",
@@ -653,6 +675,8 @@ version = "0.1.0"
 dependencies = [
  "gufo-cache",
  "gufo-core",
+ "gufo-engine-runner",
+ "gufo-ext",
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",

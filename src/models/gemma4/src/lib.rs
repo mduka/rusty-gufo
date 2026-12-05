@@ -26,6 +26,7 @@ pub mod runner;
 pub mod sibling_verification;
 pub mod snapshot;
 pub mod text_contract;
+pub mod text_engine;
 pub mod tokenizer;
 pub mod vision_encoder;
 pub mod vision_prompt;

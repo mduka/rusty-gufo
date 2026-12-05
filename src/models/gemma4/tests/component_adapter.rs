@@ -108,7 +108,7 @@ fn bytes(payload: &Payload, len: usize) -> Vec<u8> {
 
 impl Fixture {
     fn new(model: Arc<Model>) -> Self {
-        let runner = Arc::new(Gemma4Runner::new(model, CONTEXT, None, 280, None).unwrap());
+        let runner = Arc::new(gufo_gemma4::runner::new(model, CONTEXT, None, 280, None).unwrap());
         let ledger = ResourceLedger::new(ResourceLimits::UNLIMITED);
         let budget = 8usize << 30;
         let resources = runner.create_cache_resources(&ledger, budget).unwrap();
@@ -251,7 +251,8 @@ impl Fixture {
     /// Captures `state` again and requires every chunk, tail and private
     /// state to equal `original`'s byte for byte.
     fn require_same(&self, state: &Gemma4State, original: &Checkpoint) {
-        let tokens: Vec<Token> = state.session().tokens().iter().map(|&t| t as Token).collect();
+        let tokens: Vec<Token> =
+            state.engine().session().tokens().iter().map(|&t| t as Token).collect();
         let again = self.capture(state, &tokens);
         let (a, b) = (original.components(), again.components());
         assert_eq!(a.len(), b.len(), "recaptured component count differs");
@@ -343,7 +344,8 @@ impl Fixture {
     /// The hidden state (the drafter's input) of `state`'s frontier, through
     /// a capture: the second-last component.
     fn hidden(&self, state: &Gemma4State) -> Vec<f32> {
-        let tokens: Vec<Token> = state.session().tokens().iter().map(|&t| t as Token).collect();
+        let tokens: Vec<Token> =
+            state.engine().session().tokens().iter().map(|&t| t as Token).collect();
         let checkpoint = self.capture(state, &tokens);
         let components = checkpoint.components();
         let hidden = &components[components.len() - 2];
@@ -397,7 +399,7 @@ fn greedy(runner: &Gemma4Runner, state: &mut Gemma4State, history: &[Token]) -> 
     let mut sampler = SamplerState::new(greedy_config(), history).unwrap();
     let mut output = Vec::new();
     for _ in 0..DECODED {
-        let logits = state.session_mut().unwrap().logits().unwrap().to_vec();
+        let logits = state.engine_mut().unwrap().session_mut().logits().unwrap().to_vec();
         let selection = runner.select_next(state, &mut sampler).unwrap();
         assert!(!selection.stop, "greedy decoding stopped");
         runner.advance(state, selection.token).unwrap();
@@ -520,7 +522,7 @@ fn restores_continue_exactly() {
     f.restore(&mut b, &checkpoint, false);
     f.require_same(&b, &checkpoint);
     f.require_same_joined(&b, &checkpoint);
-    assert_eq!(b.session().position() as usize, n, "restored position");
+    assert_eq!(b.engine().session().position() as usize, n, "restored position");
     runner.prepare_prefix_reuse(&mut b, &prompt).unwrap();
     compare("into another slot", &reference, &greedy(&runner, &mut b, &prompt));
     // Joined ranges load across the ring's wrap too.
@@ -569,17 +571,17 @@ fn restores_continue_exactly() {
         let (head, tail) = text.split_at(text.len() - 40);
         let none = |_: usize| Err("no images".to_string());
         let stops = [5usize, 23];
-        b.session_mut().unwrap().sync_with(head, &[], &none, tail, &stops).unwrap();
-        assert_eq!(b.session().lookahead_tokens(), tail.len());
+        b.engine_mut().unwrap().session_mut().sync_with(head, &[], &none, tail, &stops).unwrap();
+        assert_eq!(b.engine().session().lookahead_tokens(), tail.len());
         for stop in stops {
             let prefix = &text[..head.len() + stop];
-            b.session_mut().unwrap().sync(prefix).unwrap();
+            b.engine_mut().unwrap().session_mut().sync(prefix).unwrap();
             assert_eq!(
-                b.session().lookahead_tokens(),
+                b.engine().session().lookahead_tokens(),
                 tail.len() - stop,
                 "lookahead stop not adopted"
             );
-            a.session_mut().unwrap().sync(prefix).unwrap();
+            a.engine_mut().unwrap().session_mut().sync(prefix).unwrap();
             let (adopted, direct) = (f.hidden(&b), f.hidden(&a));
             let (mut dot, mut aa, mut dd) = (0f64, 0f64, 0f64);
             for (&x, &y) in adopted.iter().zip(&direct) {
@@ -614,7 +616,7 @@ fn restores_continue_exactly() {
     // does. A session with more images is not captured. One-row images with
     // zero embeddings sit at odd positions, each followed by a text token.
     {
-        let hidden = runner.model().config().hidden_size as usize;
+        let hidden = runner.engine().model().config().hidden_size as usize;
         let stream = gufo_hip::Stream::new().unwrap();
         let mut zeros = stream.alloc_persistent::<f32>(hidden).unwrap();
         stream.fill_bytes(zeros.as_mut_slice(), 0).unwrap();
@@ -630,13 +632,13 @@ fn restores_continue_exactly() {
             .collect();
         let few_tokens = &many_tokens[..2 * CONTINUATION_IMAGES + 2];
         let few = &many[..CONTINUATION_IMAGES];
-        a.session_mut().unwrap().sync_with(few_tokens, few, &embed, &[], &[]).unwrap();
+        a.engine_mut().unwrap().session_mut().sync_with(few_tokens, few, &embed, &[], &[]).unwrap();
         let few_cached: Vec<Token> = few_tokens.iter().map(|&t| t as Token).collect();
         let all = f.capture(&a, &few_cached);
         f.restore(&mut b, &all, false);
-        assert!(b.session().images() == few, "restore lost image records");
+        assert!(b.engine().session().images() == few, "restore lost image records");
         let many_logits = |state: &mut Gemma4State| {
-            let session = state.session_mut().unwrap();
+            let session = state.engine_mut().unwrap().session_mut();
             session.sync_with(&many_tokens, &many, &embed, &[], &[]).unwrap();
             session.logits().unwrap().to_vec()
         };
@@ -681,7 +683,7 @@ fn restores_continue_exactly() {
 
     assert!(adapter.invalidate(&mut b), "invalidate refused");
     assert!(
-        b.session().position() == 0 && adapter.is_valid(&b),
+        b.engine().session().position() == 0 && adapter.is_valid(&b),
         "invalidated slot is not empty and valid"
     );
     println!(
@@ -701,7 +703,7 @@ struct Cycles {
 fn speculate(state: &mut Gemma4State, cycles: usize) -> Cycles {
     let mut result = Cycles { tokens: Vec::new(), drafted: Vec::new(), accepted: Vec::new() };
     let mut sampler = SamplerState::new(SamplingConfig::default(), &[]).unwrap();
-    let session = state.session_mut().unwrap();
+    let session = state.engine_mut().unwrap().session_mut();
     for _ in 0..cycles {
         let before = *session.statistics();
         let decoded = session.decode_step(16, &mut sampler, true).unwrap();
@@ -756,7 +758,7 @@ fn mtp_restores_continue_exactly() {
     assert!(expected.drafted[0] > 0, "the first cycle drafted nothing from the restored state");
     f.restore(&mut d, &checkpoint, true);
     f.require_same(&d, &checkpoint);
-    d.session_mut().unwrap().begin_request();
+    d.engine_mut().unwrap().session_mut().begin_request();
     assert_eq!(speculate(&mut d, 4), expected, "restored MTP cycles diverge");
     print!("mtp cycles (accepted/drafted):");
     for (accepted, drafted) in expected.accepted.iter().zip(&expected.drafted) {
@@ -876,17 +878,18 @@ fn in_pass_checkpoints_and_lookahead() {
                 frozen = Some(f.capture(state, &prompt[..boundary]));
             });
         assert!(done.decode_ready && done.consumed_tokens == end - offset);
-        assert_eq!(a.session().position() as usize, end);
+        assert_eq!(a.engine().session().position() as usize, end);
         let frozen = frozen.expect("the boundary was captured");
         // The same state, synced directly: identical bytes, then the same
         // continuation once it adopts the rest.
         let tokens = engine_tokens(&prompt[..end]);
-        b.session_mut()
+        b.engine_mut()
             .unwrap()
+            .session_mut()
             .sync_with(&tokens[..boundary], &[], &none, &tokens[boundary..], &[])
             .unwrap();
         f.require_same(&b, &frozen);
-        b.session_mut().unwrap().sync(&tokens).unwrap();
+        b.engine_mut().unwrap().session_mut().sync(&tokens).unwrap();
         runner.prepare_prefix_reuse(&mut a, &prompt[..end]).unwrap();
         runner.prepare_prefix_reuse(&mut b, &prompt[..end]).unwrap();
         let live = greedy(&runner, &mut a, &prompt[..end]);
@@ -924,14 +927,14 @@ fn in_pass_checkpoints_and_lookahead() {
         step(&runner, &mut a, &prompt[..end], 0, &[], &prompt[end..end + ahead], &mut |_, _| {
             unreachable!("no boundary")
         });
-    assert!(first.decode_ready && a.session().position() as usize == end);
-    assert_eq!(a.session().lookahead_tokens(), ahead, "lookahead not evaluated");
+    assert!(first.decode_ready && a.engine().session().position() as usize == end);
+    assert_eq!(a.engine().session().lookahead_tokens(), ahead, "lookahead not evaluated");
     let second = step(&runner, &mut a, &prompt[..end + ahead], end, &[], &[], &mut |_, _| {
         unreachable!("no boundary")
     });
-    assert!(second.decode_ready && a.session().lookahead_tokens() == 0);
+    assert!(second.decode_ready && a.engine().session().lookahead_tokens() == 0);
     let tokens = engine_tokens(&prompt[..end + ahead]);
-    let session = b.session_mut().unwrap();
+    let session = b.engine_mut().unwrap().session_mut();
     session.sync_with(&tokens[..end], &[], &none, &tokens[end..], &[]).unwrap();
     session.sync(&tokens).unwrap();
     runner.prepare_prefix_reuse(&mut a, &prompt[..end + ahead]).unwrap();
@@ -961,6 +964,6 @@ fn in_pass_checkpoints_and_lookahead() {
     assert!(runner.prefill(&mut a, &prompt[..700], 680, 20).is_err());
     TextRunnerState::invalidate(&mut a);
     assert!(runner.resume_prefill(&mut a).is_err(), "an invalidated step resumed");
-    assert!(adapter.invalidate(&mut a) && a.session().position() == 0);
+    assert!(adapter.invalidate(&mut a) && a.engine().session().position() == 0);
     println!("in-pass checkpoints and lookahead: PASS");
 }

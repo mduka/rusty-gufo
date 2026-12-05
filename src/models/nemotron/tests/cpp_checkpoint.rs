@@ -29,8 +29,8 @@ use gufo_cache::{
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::{TextModelRunner, Token};
 use gufo_hip::cache_backing::{PinnedPages, TransferPool};
-use gufo_nemotron::continuation::NemotronAdapter;
 use gufo_nemotron::engine::{Model, ModelOptions};
+use gufo_nemotron::runner::NemotronAdapter;
 use gufo_nemotron::runner::{NemotronRunner, NemotronState, persistent_identity};
 
 const CONTEXT: u32 = 8192;
@@ -165,8 +165,8 @@ fn compare(name: &str, model: &Arc<Model>, dump: &Dump, tokens: usize) {
         "{name}: runner identity"
     );
     assert_eq!(dump.runner_identity, expected_identity, "{name}: runner identity");
-    let runner = NemotronRunner::new(Arc::clone(model), CONTEXT, 0, None).unwrap();
-    let adapter = NemotronAdapter::new(Arc::clone(model), CONTEXT, vec![1, 2, 3]).unwrap();
+    let runner = gufo_nemotron::runner::new(Arc::clone(model), CONTEXT, 0, None).unwrap();
+    let adapter = NemotronAdapter::new(Arc::clone(runner.engine()), vec![1, 2, 3]).unwrap();
     assert_eq!(adapter.compatibility_identity(), dump.adapter_identity, "{name}: adapter identity");
     assert_eq!(adapter.components().len(), dump.components.len(), "{name}: component count");
     let streams = TransferPool::new(2).unwrap();
