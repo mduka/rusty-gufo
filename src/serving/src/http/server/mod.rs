@@ -528,8 +528,8 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
         if let Some(code) = fatal_failure(shared) {
             return Ok(fatal_failure_response(code));
         }
-        let tts_ready = services.tts.as_ref().is_some_and(|t| t.ready());
-        let asr_ready = services.asr.as_ref().is_some_and(|a| a.ready());
+        let tts_ready = services.tts.is_some();
+        let asr_ready = services.asr.is_some();
         let video_ready = services.video_jobs.as_ref().is_some_and(|v| v.ready());
         let embeddings_ready = services.embeddings.as_ref().is_some_and(|e| e.ready());
         if !(backend_ready
@@ -573,13 +573,13 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
         return Ok(sdapi::handle_sdapi_request(request, images));
     }
     if path == "/v1/audio/speech/stream" {
-        return match services.tts.as_ref().filter(|t| t.ready()) {
+        return match services.tts.as_ref() {
             Some(tts) => handle_tts_websocket(request, tts),
             None => Ok(service_unavailable("TTS is not configured", "tts_service_unavailable")),
         };
     }
     if path == "/v1/realtime" {
-        return match services.asr.as_ref().filter(|a| a.ready()) {
+        return match services.asr.as_ref() {
             Some(asr) => handle_asr_websocket(request, asr),
             None => Ok(service_unavailable("ASR is not configured", "asr_service_unavailable")),
         };
@@ -594,7 +594,7 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
         };
     }
     if is_audio_tts_api_path(path) {
-        return match services.tts.as_ref().filter(|t| t.ready()) {
+        return match services.tts.as_ref() {
             Some(tts) => handle_audio_tts_api_request(request, tts),
             None => Ok(service_unavailable(
                 "Qwen3-TTS audio service is not configured",
@@ -603,7 +603,7 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
         };
     }
     if is_audio_asr_api_path(path) {
-        return match services.asr.as_ref().filter(|a| a.ready()) {
+        return match services.asr.as_ref() {
             Some(asr) => handle_audio_asr_api_request(request, asr),
             None => Ok(service_unavailable(
                 "Qwen3-ASR service is not configured",

@@ -1,4 +1,4 @@
-//! The extension API's contracts. An extension supplies the model: a text
+//! The extension API's LLM contract. An extension supplies the model: an
 //! engine with its forward pass over an inventoried state, its tokenizer,
 //! prompt format and image input. The host supplies the operation: the
 //! runner the serving layer drives, the component-cache adapter derived from
@@ -20,8 +20,8 @@ pub mod prompt;
 pub mod speculation;
 
 pub use engine::{
-    DecodeLane, Embedding, EngineInfo, EngineResources, EngineState, ImagesPrompt, PassImage,
-    PassInput, PassProgress, TextEngine,
+    DecodeLane, Embedding, Engine, EngineInfo, EngineResources, EngineState, ImagesPrompt,
+    PassImage, PassInput, PassProgress,
 };
 pub use head::{
     Frontier, FrontierRow, LogitHead, LogitHeadFilter, NO_HEAD, RowWant, head_filter_for,

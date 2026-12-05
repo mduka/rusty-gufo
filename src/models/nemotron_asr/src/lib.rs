@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod asr;
 pub mod config;
 pub mod features;
 pub mod language;

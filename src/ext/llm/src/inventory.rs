@@ -173,7 +173,7 @@ impl Inventory {
     }
 
     /// The layout's part of the compatibility identity, which the host
-    /// appends to the engine's [`cache_identity`](crate::TextEngine::cache_identity).
+    /// appends to the engine's [`cache_identity`](crate::Engine::cache_identity).
     pub fn identity(&self) -> &[u8] {
         &self.identity
     }

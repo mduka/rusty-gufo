@@ -1,4 +1,4 @@
-//! Nemotron 3.5 Bolt as a text engine: the trunk's passes over one session
+//! Nemotron 3.5 Bolt as an LLM engine: the trunk's passes over one session
 //! per state, the device logit heads of top-k sampling, LiLiCorr rounds and
 //! NVIDIA's vision projector. The host runs everything around them
 //! (`gufo-engine-runner`).
@@ -16,10 +16,10 @@ use std::sync::Arc;
 
 use gufo_core::sampling::collect_logprobs;
 use gufo_core::text::{self, Error, Result, Token};
-use gufo_ext::{
-    Concurrency, DecodeLane, Encode, EngineInfo, EngineResources, EngineState, Frontier,
+use gufo_ext_llm::{
+    Concurrency, DecodeLane, Encode, Engine, EngineInfo, EngineResources, EngineState, Frontier,
     FrontierRow, ImageInput, Inventory, PassInput, PassProgress, PromptFormat, Round, RoundLane,
-    SamplerJudge, Speculation, TextEngine, Tokenizer as ExtTokenizer, TurnPolicy,
+    SamplerJudge, Speculation, Tokenizer as ExtTokenizer, TurnPolicy,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, DeviceSlice, DeviceSliceMut, Stream};
 
@@ -411,7 +411,7 @@ fn tokens(input: &[Token]) -> Vec<i32> {
     input.iter().map(|&t| t as i32).collect()
 }
 
-impl TextEngine for NemotronEngine {
+impl Engine for NemotronEngine {
     type State = SessionState;
     type Images = NemotronImages;
 

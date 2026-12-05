@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use gufo_qwen3_tts::audio::AudioBuffer;
+use gufo_ext_tts::AudioBuffer;
 use gufo_qwen3_tts::config::ModelVariant;
 
 fn home() -> PathBuf {

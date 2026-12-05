@@ -16,12 +16,11 @@ gpu = []
 models = []
 
 [dependencies]
+gufo-audio-decode.workspace = true
 gufo-core.workspace = true
+gufo-ext-asr.workspace = true
 gufo-hip.workspace = true
 gufo-nemotron-asr-kernels = { path = "kernels" }
-
-[dev-dependencies]
-gufo-audio-decode.workspace = true
 
 [build-dependencies]
 gufo-kernel-build.workspace = true

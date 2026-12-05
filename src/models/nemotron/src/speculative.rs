@@ -3,14 +3,14 @@
 use std::cell::Cell;
 
 use gufo_core::sampling::SamplerState;
-use gufo_ext::{Judge, SamplerJudge};
+use gufo_ext_llm::{Judge, SamplerJudge};
 
 use crate::engine::Session;
 use crate::logit_head::LogitHead;
 
 /// The distribution the next token is drawn from: its logits row and, when
 /// the session summarized it on the device, its head (empty otherwise).
-pub use gufo_ext::Frontier;
+pub use gufo_ext_llm::Frontier;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpeculativeRound {

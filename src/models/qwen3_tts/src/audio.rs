@@ -1,16 +1,10 @@
-//! Reference audio (`audio.hpp`): interleaved samples and the windowed-sinc
-//! mono resampler of `ResampleMono`, computed in the same double-precision
-//! order as the C++ code.
+//! Reference audio (`audio.hpp`): the windowed-sinc mono resampler of
+//! `ResampleMono`, computed in the same double-precision order as the C++
+//! code.
 
 use std::collections::HashMap;
 
-/// Interleaved float samples (`AudioBuffer`).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct AudioBuffer {
-    pub sample_rate: u32,
-    pub channels: u32,
-    pub samples: Vec<f32>,
-}
+use gufo_ext_tts::AudioBuffer;
 
 const RESAMPLER_RADIUS: i64 = 24;
 const RESAMPLER_TAPS: usize = 2 * RESAMPLER_RADIUS as usize;

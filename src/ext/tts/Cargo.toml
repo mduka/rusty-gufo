@@ -1,0 +1,11 @@
+[package]
+name = "gufo-ext-tts"
+version = "0.1.0"
+description = "The extension API's speech synthesis contract: a loaded model declares what it serves and synthesizes one request per call; no HIP, so HIP-free hosts take it"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

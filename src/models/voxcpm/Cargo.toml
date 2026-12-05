@@ -18,6 +18,7 @@ models = []
 
 [dependencies]
 gufo-core.workspace = true
+gufo-ext-tts.workspace = true
 gufo-formats.workspace = true
 gufo-hip.workspace = true
 gufo-resample.workspace = true

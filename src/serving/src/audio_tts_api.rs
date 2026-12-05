@@ -8,14 +8,15 @@ use std::time::Instant;
 
 use gufo_core::json::Value;
 use gufo_core::text::Result;
+use gufo_ext_tts::{AudioBuffer, ConditioningMode, SamplingOptions, SynthesisRequest};
 use gufo_speech_request::{
     Conditioning, Failure, GufoSpeechOptions, GufoSpeechStrings, Host, Outcome, Voices,
 };
 
 use crate::audio_stream::{encode_audio_base64, encode_pcm16};
 use crate::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
-use crate::tts_model::{self, AudioBuffer, ConditioningMode, SamplingOptions, SynthesisRequest};
 use crate::tts_service::{INVALID_SYNTHESIS_RESULT_ERROR, TtsService, TtsVoicePreset};
+use crate::wav;
 
 pub const AUDIO_TTS_API_SCHEMA: &str = "gufo.audio-tts-api.v1";
 
@@ -153,7 +154,7 @@ impl<'h> Host<'h> for Decoder<'_, 'h> {
     }
 
     fn reference_audio(&mut self, base64: &str) -> Outcome<'h, std::result::Result<(), &'h [u8]>> {
-        match tts_model::decode_base64_wav(base64) {
+        match wav::decode_base64_wav(base64) {
             Ok(audio) => {
                 self.reference_audio = audio;
                 Ok(Ok(()))

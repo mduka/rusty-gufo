@@ -3,7 +3,8 @@
 
 #![allow(clippy::unwrap_used)]
 
-use gufo_qwen3_tts::audio::{AudioBuffer, resample_mono};
+use gufo_ext_tts::AudioBuffer;
+use gufo_qwen3_tts::audio::resample_mono;
 use gufo_qwen3_tts::config::{ModelConfig, ModelVariant};
 use gufo_qwen3_tts::prompt::{
     IclPromptInput, NonIclPromptInput, build_icl_prompt, build_non_icl_prompt,

@@ -1,5 +1,5 @@
-//! The runner of a text engine (`TextModelRunner` over a
-//! [`TextEngine`]): one engine state per cache slot, chunked prefill split
+//! The runner of an LLM engine (`TextModelRunner` over an
+//! [`Engine`]): one engine state per cache slot, chunked prefill split
 //! into layer groups beside decoding states or stopped at an in-pass
 //! boundary, image encoding before the pass that reaches an image, one
 //! decode per token or speculation rounds, and the choice between rounds
@@ -17,10 +17,10 @@ use gufo_core::text::{
     TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
     TextSchedulingProfile, Token,
 };
-use gufo_ext::{
-    Concurrency, DecodeLane, Encode, EngineState, ImageInput, ImagePrompt, ImagesPrompt, NO_HEAD,
-    PassImage, PassInput, PassProgress, Round, RoundLane, RowWant, Speculation, TextEngine,
-    Transfers, TurnPolicy, sample_with_head,
+use gufo_ext_llm::{
+    Concurrency, DecodeLane, Encode, Engine, EngineState, ImageInput, ImagePrompt, ImagesPrompt,
+    NO_HEAD, PassImage, PassInput, PassProgress, Round, RoundLane, RowWant, Speculation, Transfers,
+    TurnPolicy, sample_with_head,
 };
 
 use crate::adapter::InventoryAdapter;
@@ -46,14 +46,14 @@ fn cover_reasoning_header(config: &SamplingConfig, header: usize) -> SamplingCon
 }
 
 /// The runner of the engine `E`.
-pub struct EngineRunner<E: TextEngine> {
+pub struct EngineRunner<E: Engine> {
     engine: Arc<E>,
     /// Decayed mean wall time of a shared decode pass, by width; zero
     /// before the first.
     pass_seconds: Mutex<Vec<f64>>,
 }
 
-impl<E: TextEngine> EngineRunner<E> {
+impl<E: Engine> EngineRunner<E> {
     pub fn new(engine: E) -> Self {
         Self::from_arc(Arc::new(engine))
     }
@@ -464,7 +464,7 @@ impl<E: TextEngine> EngineRunner<E> {
         slot: &mut EngineSlot<E>,
         mut step: PausedPrefill<E>,
         image: usize,
-        progress: Result<Encode<Job<E>, gufo_ext::Embedding<E>>>,
+        progress: Result<Encode<Job<E>, gufo_ext_llm::Embedding<E>>>,
     ) -> Result<TextPrefillProgress> {
         match progress.map_err(|error| Self::failed(slot, error))? {
             Encode::Paused(job) => step.stage = Stage::Encoding { image, job },
@@ -757,7 +757,7 @@ impl<E: TextEngine> EngineRunner<E> {
     }
 }
 
-impl<E: TextEngine> TextModelRunner for EngineRunner<E> {
+impl<E: Engine> TextModelRunner for EngineRunner<E> {
     type State = EngineSlot<E>;
     type Sampler = SamplerState;
     type PromptContext = ImagesPrompt<E>;

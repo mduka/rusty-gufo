@@ -2,22 +2,24 @@
 //! cases; the codec sampler cases belong to the TTS model port).
 
 mod common;
+mod fake_tts;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gufo_ext_tts::{
+    AudioBuffer, AudioSink, ConditioningCapabilities, ConditioningMode, SynthesisRequest,
+    SynthesisResult, TtsInfo,
+};
 use gufo_serve::audio_stream::{decode_audio_base64, encode_audio_base64, encode_pcm16};
 use gufo_serve::audio_tts_api::handle_audio_tts_api_request;
 use gufo_serve::http::{HttpRequest, HttpResponse};
-use gufo_serve::tts_model::{
-    AudioBuffer, AudioSink, ConditioningCapabilities, ConditioningMode, ModelVariant,
-    SynthesisRequest, SynthesisResult,
-};
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions, TtsVoicePreset};
 
 use common::Semaphore;
+use fake_tts::Variant;
 
 #[derive(Default)]
 struct FakeRunner {
@@ -54,28 +56,28 @@ fn run(
     Ok(result)
 }
 
-fn service_with(fake: &Fake, options: TtsServiceOptions) -> Arc<TtsService> {
+/// The service over a fake model that declares `info`, or why it refused.
+fn try_service(
+    fake: &Fake,
+    info: TtsInfo,
+    options: TtsServiceOptions,
+) -> Result<Arc<TtsService>, String> {
     let fake = fake.clone();
-    Arc::new(TtsService::new(TtsServiceOptions {
-        validate_model: false,
-        runner: Some(Box::new(move |request, on_audio, _cancelled| run(&fake, request, on_audio))),
-        ..options
-    }))
+    let model =
+        fake_tts::model(info, move |request, on_audio, _cancelled| run(&fake, request, on_audio));
+    TtsService::new(model, options).map(Arc::new)
+}
+
+fn service_with(fake: &Fake, info: TtsInfo, options: TtsServiceOptions) -> Arc<TtsService> {
+    try_service(fake, info, options).expect("service")
 }
 
 fn make_service(fake: &Fake) -> Arc<TtsService> {
-    service_with(
-        fake,
-        TtsServiceOptions {
-            model_id: "qwen3-tts-12hz-1.7b-customvoice".into(),
-            voices: vec!["vivian".into(), "ryan".into()],
-            ..TtsServiceOptions::default()
-        },
-    )
+    service_with(fake, fake_tts::custom_voice(&["vivian", "ryan"]), TtsServiceOptions::default())
 }
 
-fn make_variant_service(fake: &Fake, variant: ModelVariant) -> Arc<TtsService> {
-    service_with(fake, TtsServiceOptions { variant, ..TtsServiceOptions::default() })
+fn make_variant_service(fake: &Fake, variant: Variant) -> Arc<TtsService> {
+    service_with(fake, fake_tts::qwen(variant), TtsServiceOptions::default())
 }
 
 fn send(service: &Arc<TtsService>, method: &str, path: &str, body: &str) -> HttpResponse {
@@ -121,7 +123,6 @@ fn consume(response: HttpResponse) -> (Vec<u8>, String) {
 fn speech_reaches_the_model_contract() {
     let fake = Fake::default();
     let service = make_service(&fake);
-    assert!(service.ready(), "injected service is ready");
     let response = speech(
         &service,
         r#"{"model":"qwen3-tts","input":"Down the Rabbit-Hole.","voice":"vivian","language":"english","instructions":"calm","seed":7,"max_new_tokens":12,"greedy":true,"response_format":"wav","speed":1.0}"#,
@@ -293,16 +294,13 @@ fn queued_cancellation() {
     let calls = Arc::new(AtomicUsize::new(0));
     let service = {
         let (entered, release, calls) = (entered.clone(), release.clone(), calls.clone());
-        TtsService::new(TtsServiceOptions {
-            validate_model: false,
-            runner: Some(Box::new(move |_, _, _| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                entered.release();
-                release.acquire();
-                Ok(SynthesisResult { sample_rate: 24000, ..SynthesisResult::default() })
-            })),
-            ..TtsServiceOptions::default()
-        })
+        let model = fake_tts::model(fake_tts::qwen(Variant::CustomVoice), move |_, _, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            entered.release();
+            release.acquire();
+            Ok(SynthesisResult { sample_rate: 24000, ..SynthesisResult::default() })
+        });
+        TtsService::new(model, TtsServiceOptions::default()).expect("service")
     };
     let cancel = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -379,9 +377,9 @@ fn validation_and_voices() {
 #[test]
 fn voice_design_contract() {
     let fake = Fake::default();
-    let service = make_variant_service(&fake, ModelVariant::VoiceDesign);
+    let service = make_variant_service(&fake, Variant::VoiceDesign);
     assert!(
-        service.ready() && service.model_id() == "qwen3-tts-12hz-1.7b-voice-design",
+        service.model_id() == "qwen3-tts-12hz-1.7b-voice-design",
         "VoiceDesign service derives its model identity"
     );
     let response = speech(
@@ -419,9 +417,9 @@ fn base_contract() {
     const REFERENCE_WAV: &str =
         "UklGRiwAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQgAAAAAAOgDGPwAAA==";
     let fake = Fake::default();
-    let service = make_variant_service(&fake, ModelVariant::Base);
+    let service = make_variant_service(&fake, Variant::Base);
     assert!(
-        service.ready() && service.model_id() == "qwen3-tts-12hz-1.7b-base",
+        service.model_id() == "qwen3-tts-12hz-1.7b-base",
         "Base service derives its model identity"
     );
     let response = speech(
@@ -474,24 +472,21 @@ fn base_contract() {
 #[test]
 fn invalid_waveform() {
     for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let service = Arc::new(TtsService::new(TtsServiceOptions {
-            validate_model: false,
-            voices: vec!["vivian".into()],
-            runner: Some(Box::new(move |_, on_audio, _| {
-                let result = SynthesisResult {
-                    sample_rate: 24000,
-                    samples: vec![0.0, sample],
-                    ..SynthesisResult::default()
-                };
-                if let Some(sink) = on_audio
-                    && !sink(&result.samples)
-                {
-                    return Err(String::new());
-                }
-                Ok(result)
-            })),
-            ..TtsServiceOptions::default()
-        }));
+        let model = fake_tts::model(fake_tts::custom_voice(&["vivian"]), move |_, on_audio, _| {
+            let result = SynthesisResult {
+                sample_rate: 24000,
+                samples: vec![0.0, sample],
+                ..SynthesisResult::default()
+            };
+            if let Some(sink) = on_audio
+                && !sink(&result.samples)
+            {
+                return Err(String::new());
+            }
+            Ok(result)
+        });
+        let service =
+            Arc::new(TtsService::new(model, TtsServiceOptions::default()).expect("service"));
         let wav = speech(&service, r#"{"model":"qwen3-tts","input":"x","voice":"vivian"}"#);
         assert!(
             wav.status == 500 && body_text(&wav).contains("invalid_audio"),
@@ -520,27 +515,6 @@ fn invalid_waveform() {
     }
 }
 
-/// The service creates the runtime only after its own validation and reports
-/// the creation error as its initialization error.
-#[test]
-fn the_runtime_is_created_after_validation() {
-    let missing = std::path::Path::new("/nonexistent/qwen3-tts");
-    let service = TtsService::new(TtsServiceOptions {
-        model_root: missing.to_path_buf(),
-        validate_model: false,
-        runtime_factory: Some(Box::new(|_, _, _| Err("creation failed".into()))),
-        ..TtsServiceOptions::default()
-    });
-    assert!(!service.ready());
-    assert_eq!(service.initialization_error(), "creation failed");
-    let service = TtsService::new(TtsServiceOptions {
-        model_root: missing.to_path_buf(),
-        runtime_factory: Some(Box::new(|_, _, _| panic!("created before validation"))),
-        ..TtsServiceOptions::default()
-    });
-    assert_eq!(service.initialization_error(), "Qwen3-TTS service requires a supported 1.7B model");
-}
-
 /// Gufo #984's `TestConditioningCapabilities`: a runtime declares what
 /// conditioning it supports independently of the Qwen3-TTS variants.
 #[test]
@@ -554,17 +528,16 @@ fn conditioning_capabilities() {
         language: language.into(),
     };
     let fake = Fake::default();
-    for variant in [ModelVariant::CustomVoice, ModelVariant::VoiceDesign] {
-        let rejected = service_with(
+    for variant in [Variant::CustomVoice, Variant::VoiceDesign] {
+        let rejected = try_service(
             &fake,
+            TtsInfo { voices: vec!["vivian".into()], ..fake_tts::qwen(variant) },
             TtsServiceOptions {
-                variant,
-                voices: vec!["vivian".into()],
                 voice_presets: [("preset".to_string(), preset(vec![0.1], "hi", ""))].into(),
                 ..TtsServiceOptions::default()
             },
         );
-        assert!(!rejected.ready(), "startup rejects voice presets when reference_presets is false");
+        assert!(rejected.is_err(), "startup rejects voice presets when reference_presets is false");
     }
     let capabilities =
         |unconditioned, default_voice: &str, reference_audio| ConditioningCapabilities {
@@ -579,31 +552,35 @@ fn conditioning_capabilities() {
         capabilities(false, "", ConditioningMode::Unsupported),
         capabilities(true, "default", ConditioningMode::Required),
     ] {
-        let invalid = service_with(
+        let invalid = try_service(
             &fake,
-            TtsServiceOptions {
-                conditioning: Some(bad),
+            TtsInfo {
+                conditioning: bad,
                 voices: vec!["default".into()],
-                ..TtsServiceOptions::default()
+                ..fake_tts::qwen(Variant::CustomVoice)
             },
+            TtsServiceOptions::default(),
         );
-        assert!(!invalid.ready(), "contradictory conditioning capabilities rejected at startup");
+        assert!(invalid.is_err(), "contradictory conditioning capabilities rejected at startup");
     }
 
     let hybrid = service_with(
         &fake,
-        TtsServiceOptions {
-            variant: ModelVariant::Base,
-            conditioning: Some(ConditioningCapabilities {
+        TtsInfo {
+            model_id: "fish-drama-3".into(),
+            sample_rate: 24_000,
+            conditioning: ConditioningCapabilities {
                 unconditioned: true,
                 require_voice: false,
                 default_voice: "default".into(),
                 reference_audio: ConditioningMode::Optional,
                 reference_presets: true,
                 instructions: ConditioningMode::Unsupported,
-            }),
-            model_id: "fish-drama-3".into(),
+            },
             voices: vec!["default".into(), "voice-clone".into()],
+            aliases: Vec::new(),
+        },
+        TtsServiceOptions {
             voice_presets: [(
                 "aaa_preset".to_string(),
                 preset(vec![0.25, -0.25], "Preset transcript.", "italian"),
@@ -612,12 +589,13 @@ fn conditioning_capabilities() {
             ..TtsServiceOptions::default()
         },
     );
-    assert!(hybrid.ready(), "hybrid conditioning service with presets is ready");
     let latest = || fake.lock().expect("fake").latest.clone();
     let calls = || fake.lock().expect("fake").calls;
 
     let unconditioned =
         speech(&hybrid, r#"{"model":"fish-drama-3","input":"Unconditioned hello."}"#);
+    // Only Qwen3-TTS declares the family's name.
+    assert!(!hybrid.serves_model("qwen3-tts") && hybrid.serves_model("fish-drama-3"));
     let request = latest();
     assert!(
         unconditioned.status == 200
@@ -689,45 +667,36 @@ fn conditioning_capabilities() {
 #[test]
 fn sample_rate_and_duration() {
     for bad_rate in [0, 192_001] {
-        let invalid = TtsService::new(TtsServiceOptions {
-            validate_model: false,
-            sample_rate: bad_rate,
-            voices: vec!["vivian".into()],
-            runner: Some(Box::new(|_, _, _| Ok(SynthesisResult::default()))),
-            ..TtsServiceOptions::default()
-        });
-        assert!(!invalid.ready(), "invalid output sample rate rejected at startup");
+        let info = TtsInfo { sample_rate: bad_rate, ..fake_tts::custom_voice(&["vivian"]) };
+        let model = fake_tts::model(info, |_, _, _| Ok(SynthesisResult::default()));
         assert!(
-            invalid
-                .synthesize(&SynthesisRequest::default(), None, &|| false)
-                .is_err_and(|error| !error.is_empty()),
-            "unready service rejects synthesis"
+            TtsService::new(model, TtsServiceOptions::default()).is_err_and(|e| !e.is_empty()),
+            "invalid output sample rate rejected at startup"
         );
     }
 
     let service_at = |service_rate: u32, result_rate: u32, samples: usize| {
-        Arc::new(TtsService::new(TtsServiceOptions {
-            validate_model: false,
-            sample_rate: service_rate,
+        let info = TtsInfo {
             model_id: "test-tts".into(),
-            voices: vec!["default".into()],
-            runner: Some(Box::new(move |_, on_audio, _| {
-                let result = SynthesisResult {
-                    sample_rate: result_rate,
-                    code_groups: 10,
-                    codes: vec![0; 100],
-                    samples: vec![0.25; samples],
-                    ..SynthesisResult::default()
-                };
-                if let Some(sink) = on_audio
-                    && !sink(&result.samples)
-                {
-                    return Err("cancelled".into());
-                }
-                Ok(result)
-            })),
-            ..TtsServiceOptions::default()
-        }))
+            sample_rate: service_rate,
+            ..fake_tts::custom_voice(&["default"])
+        };
+        let model = fake_tts::model(info, move |_, on_audio, _| {
+            let result = SynthesisResult {
+                sample_rate: result_rate,
+                code_groups: 10,
+                codes: vec![0; 100],
+                samples: vec![0.25; samples],
+                ..SynthesisResult::default()
+            };
+            if let Some(sink) = on_audio
+                && !sink(&result.samples)
+            {
+                return Err("cancelled".into());
+            }
+            Ok(result)
+        });
+        Arc::new(TtsService::new(model, TtsServiceOptions::default()).expect("service"))
     };
     let streamed = |service: &Arc<TtsService>, format: &str| {
         speech(
@@ -739,7 +708,7 @@ fn sample_rate_and_duration() {
     };
     for (rate, half_second) in [(24_000u32, 12_000usize), (44_100, 22_050)] {
         let service = service_at(rate, rate, half_second);
-        assert!(service.ready() && service.sample_rate() == rate);
+        assert_eq!(service.sample_rate(), rate);
         let wav =
             speech(&service, r#"{"model":"test-tts","input":"half second","voice":"default"}"#);
         assert!(

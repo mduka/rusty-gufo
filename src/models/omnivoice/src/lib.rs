@@ -20,6 +20,7 @@ pub mod safetensors;
 pub mod synthesis;
 pub mod text;
 pub mod tokenizer;
+pub mod tts;
 pub mod unicode;
 
 /// The weights `gufo model install` downloads for this model (`models.json`):

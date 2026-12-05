@@ -11,12 +11,12 @@ use std::time::Instant;
 use gufo_core::json::Value;
 use gufo_core::text::{Error, Result};
 
-use crate::asr_model::{
-    TranscriptionRequest, TranscriptionTimings, decode_transcription_audio, resample_mono_16k,
-};
+use gufo_ext_asr::{TranscriptionRequest, TranscriptionTimings};
+
 use crate::asr_service::AsrService;
 use crate::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
 use crate::multipart::{self, Failure, Limits};
+use crate::transcription_audio::{decode_transcription_audio, resample_mono_16k};
 
 pub const AUDIO_ASR_API_SCHEMA: &str = "gufo.audio-asr-api.v1";
 

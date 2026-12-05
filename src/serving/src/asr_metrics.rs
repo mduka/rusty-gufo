@@ -5,7 +5,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::asr_model::{LiveTranscription, TextDelta, TranscriptionResult};
+use gufo_ext_asr::{LiveTranscription, TextDelta, TranscriptionResult};
+
 use crate::metrics::{Counter, FloatCounter, Histogram, IntGauge, Metrics};
 
 /// The gauge and counter of one kind of realtime session.

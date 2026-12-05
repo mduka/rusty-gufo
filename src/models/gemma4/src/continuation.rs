@@ -18,7 +18,7 @@
 //! stay inline on the model's stream ([`Transfers::Gathered`]).
 
 use gufo_cache::Rows;
-use gufo_ext::{Inventory, Transfers};
+use gufo_ext_llm::{Inventory, Transfers};
 use gufo_gemma4_kernels as k;
 
 use crate::engine::{ImageSpan, Model, Session};

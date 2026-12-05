@@ -1,4 +1,4 @@
-//! The text engine: a model's forward pass over an inventoried state.
+//! The engine: a model's forward pass over an inventoried state.
 
 use gufo_core::text::{DeviceStatus, Result, Token};
 use gufo_hip::{DeviceSlice, DeviceSliceMut, Stream};
@@ -31,7 +31,7 @@ pub struct EngineInfo {
     pub tail_rows: usize,
     /// Layer groups one pass may be split into beside decoding states.
     pub max_layer_groups: usize,
-    /// States one [`TextEngine::decode`] takes.
+    /// States one [`Engine::decode`] takes.
     pub max_batch: usize,
     /// Token pieces concatenate to the decoded text.
     pub incremental_text_is_exact: bool,
@@ -94,14 +94,14 @@ pub struct PassInput<'a, M> {
     pub lookahead: &'a [Token],
     /// A position inside the pass where it stops with the rest of `tokens`
     /// as its lookahead ([`PassProgress::Boundary`]), so the host can
-    /// capture the state there; [`TextEngine::resume_pass`] adopts the rest.
+    /// capture the state there; [`Engine::resume_pass`] adopts the rest.
     pub boundary: Option<u32>,
 }
 
 /// The embedding of an engine's image input.
-pub type Embedding<E> = <<E as TextEngine>::Images as ImageInput>::Embedding;
+pub type Embedding<E> = <<E as Engine>::Images as ImageInput>::Embedding;
 
-/// Where [`TextEngine::begin_pass`] and [`TextEngine::resume_pass`]
+/// Where [`Engine::begin_pass`] and [`Engine::resume_pass`]
 /// stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassProgress {
@@ -137,7 +137,7 @@ pub trait EngineState: Send + 'static {
     fn has_pending_token(&self) -> bool {
         false
     }
-    /// A [`TextEngine::begin_pass`] waits between layer groups.
+    /// A [`Engine::begin_pass`] waits between layer groups.
     fn has_paused_pass(&self) -> bool;
     /// Discards the continuation; the state needs a reset before more work.
     fn invalidate(&mut self);
@@ -194,7 +194,7 @@ pub trait EngineState: Send + 'static {
 
 /// A model's forward pass over an inventoried state. Methods taking `&self`
 /// may run concurrently; work on a state is serialised by the host.
-pub trait TextEngine: Send + Sync + 'static {
+pub trait Engine: Send + Sync + 'static {
     type State: EngineState;
     /// The image input; [`NoImages`](crate::NoImages) for text-only models.
     type Images: ImageInput;
@@ -257,4 +257,4 @@ pub trait TextEngine: Send + Sync + 'static {
 
 /// The prompt an engine's image input travels with: the runner's prompt
 /// context.
-pub type ImagesPrompt<E> = <<E as TextEngine>::Images as ImageInput>::Prompt;
+pub type ImagesPrompt<E> = <<E as Engine>::Images as ImageInput>::Prompt;

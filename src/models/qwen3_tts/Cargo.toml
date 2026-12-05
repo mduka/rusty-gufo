@@ -17,6 +17,7 @@ models = []
 
 [dependencies]
 gufo-core.workspace = true
+gufo-ext-tts.workspace = true
 gufo-safetensors.workspace = true
 gufo-hip.workspace = true
 gufo-qwen-kernels = { path = "../qwen/kernels" }

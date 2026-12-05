@@ -5,61 +5,16 @@
 
 use std::path::Path;
 
-use crate::audio::AudioBuffer;
+use gufo_ext_tts::{AudioBuffer, AudioSink, SynthesisRequest, SynthesisResult};
+
 use crate::checkpoint::Checkpoint;
 use crate::config::ModelVariant;
 use crate::decoder::{SpeechDecoder, SpeechDecoderOutput};
 use crate::encoders::{SpeakerEncoder, SpeakerEncoderOutput, SpeechEncoder, SpeechEncoderOutput};
-use crate::sampling::SamplingOptions;
 use crate::talker::{Talker, TalkerGenerationOutput, TalkerPromptOutput, VoiceClonePromptInput};
 use crate::tokenizer::Tokenizer;
 
 const CANCELLED: &str = "Qwen3-TTS native generation cancelled";
-
-/// Receives newly decoded 24 kHz mono audio; returning false cancels.
-pub type AudioSink<'a> = &'a mut dyn FnMut(&[f32]) -> bool;
-
-/// `SynthesisRequest`; the C++ `on_audio` callback is an argument of
-/// [`Synthesizer::generate`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct SynthesisRequest {
-    pub text: String,
-    pub speaker: String,
-    pub language: String,
-    pub instruct: String,
-    pub reference_audio: AudioBuffer,
-    pub reference_text: String,
-    pub speaker_embedding_only: bool,
-    pub max_new_tokens: usize,
-    pub sampling: SamplingOptions,
-}
-
-impl Default for SynthesisRequest {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            speaker: "vivian".into(),
-            language: "english".into(),
-            instruct: String::new(),
-            reference_audio: AudioBuffer::default(),
-            reference_text: String::new(),
-            speaker_embedding_only: false,
-            max_new_tokens: 3000,
-            sampling: SamplingOptions::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SynthesisResult {
-    pub sample_rate: u32,
-    pub code_groups: u32,
-    /// Empty when streamed.
-    pub samples: Vec<f32>,
-    /// Frame-major `[frames, code_groups]`.
-    pub codes: Vec<i32>,
-    pub sample_count: usize,
-}
 
 struct PromptTokens {
     input: Vec<u32>,

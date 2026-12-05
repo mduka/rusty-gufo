@@ -21,13 +21,13 @@ use gufo_core::text::{
     ReasoningTags, Result, TextPreparedPrompt, Token, ToolChoice,
 };
 use gufo_engine_runner::{EngineRunner, EngineSlot, InventoryAdapter};
-use gufo_ext::{ImagePrompt, ImageSpan, PromptFormat};
+use gufo_ext_llm::{ImagePrompt, ImageSpan, PromptFormat};
 
 use crate::chat_template::{
     self, ChatMessage, ChatTool, ChatToolArgument, ChatToolCall, ContentSpan,
 };
 use crate::engine::{Model, ModelOptions};
-pub use crate::text_engine::NemotronEngine;
+pub use crate::llm_engine::NemotronEngine;
 use crate::vision_encoder::{VisionEncoder, VisionEncoderOptions};
 use crate::vision_gemm::VisionOperand;
 use crate::vision_prompt::{

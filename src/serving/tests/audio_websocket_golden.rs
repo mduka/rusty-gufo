@@ -9,6 +9,9 @@
 //! rewrites the file; regenerate it only for an intended behavior change and
 //! list each difference.
 
+mod fake_asr;
+mod fake_tts;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -16,17 +19,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gufo_core::json::{self, Value};
-use gufo_serve::asr_model::{
-    AsrRunner, LiveTranscription, TextDelta, TranscriptionError, TranscriptionResult,
+use gufo_ext_asr::{
+    LiveTranscription, TextDelta, TextSink, TranscriptionError, TranscriptionRequest,
+    TranscriptionResult,
+};
+use gufo_ext_tts::{
+    ConditioningCapabilities, ConditioningMode, SynthesisResult, TtsInfo, TtsModel,
 };
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::audio_stream::{encode_audio_base64, encode_pcm16};
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices};
 use gufo_serve::logging;
-use gufo_serve::tts_model::{
-    ConditioningCapabilities, ConditioningMode, SynthesisResult, TtsRunner,
-};
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
 
 const GOLDEN: &str =
@@ -131,35 +135,50 @@ impl LiveTranscription for ScriptedLive {
     }
 }
 
-fn scripted_transcriber() -> AsrRunner {
-    Box::new(|request, mut on_text, _| {
-        call(
-            call_record("asr.transcribe")
-                .with("pcm16k_samples", number(request.pcm16k.len()))
-                .with("language", request.language.as_deref().map_or(Value::Null, Value::from))
-                .with("context", short(&request.context))
-                .with("max_new_tokens", number(request.max_new_tokens))
-                .with("streams_text", on_text.is_some()),
-        );
-        match next("asr").as_str() {
-            "fail" => return Err(TranscriptionError::from("scripted failure")),
-            "throw" => panic!("scripted throw"),
-            _ => {}
+fn scripted_transcribe(
+    request: &TranscriptionRequest,
+    mut on_text: Option<TextSink<'_>>,
+    _: &dyn Fn() -> bool,
+) -> Result<TranscriptionResult, TranscriptionError> {
+    call(
+        call_record("asr.transcribe")
+            .with("pcm16k_samples", number(request.pcm16k.len()))
+            .with("language", request.language.as_deref().map_or(Value::Null, Value::from))
+            .with("context", short(&request.context))
+            .with("max_new_tokens", number(request.max_new_tokens))
+            .with("streams_text", on_text.is_some()),
+    );
+    match next("asr").as_str() {
+        "fail" => return Err(TranscriptionError::from("scripted failure")),
+        "throw" => panic!("scripted throw"),
+        _ => {}
+    }
+    // Cumulative text; the repeat is an unchanged step.
+    for text in ["Hello", "Hello", "Hello world."] {
+        if let Some(sink) = on_text.as_mut()
+            && !sink(text)
+        {
+            return Err(String::new().into());
         }
-        // Cumulative text; the repeat is an unchanged step.
-        for text in ["Hello", "Hello", "Hello world."] {
-            if let Some(sink) = on_text.as_mut()
-                && !sink(text)
-            {
-                return Err(String::new().into());
-            }
-        }
-        Ok(TranscriptionResult { text: "Hello world.".into(), chunks: 1, ..Default::default() })
-    })
+    }
+    Ok(TranscriptionResult { text: "Hello world.".into(), chunks: 1, ..Default::default() })
 }
 
-fn scripted_synthesizer() -> TtsRunner {
-    Box::new(|request, on_audio, _| {
+/// A CustomVoice stand-in that also clones and takes instructions.
+fn scripted_synthesizer() -> Box<dyn TtsModel> {
+    let info = TtsInfo {
+        conditioning: ConditioningCapabilities {
+            unconditioned: true,
+            require_voice: false,
+            default_voice: "vivian".into(),
+            reference_audio: ConditioningMode::Optional,
+            reference_presets: false,
+            instructions: ConditioningMode::Optional,
+        },
+        voices: vec!["vivian".into(), "clone".into()],
+        ..fake_tts::qwen(fake_tts::Variant::CustomVoice)
+    };
+    fake_tts::model(info, |request, on_audio, _| {
         call(
             call_record("tts.synthesize")
                 .with("text", short(&request.text))
@@ -508,38 +527,26 @@ const STREAMED: usize = 4;
 #[test]
 fn golden_sequences() {
     let started = Instant::now();
-    let asr = Arc::new(AsrService::new(AsrServiceOptions {
-        validate_model: false,
-        runner: Some(scripted_transcriber()),
-        ..AsrServiceOptions::default()
-    }));
-    let live_asr = Arc::new(AsrService::new(AsrServiceOptions {
-        validate_model: false,
-        runner: Some(scripted_transcriber()),
-        live: Some(Box::new(|rate: u32| -> Result<Box<dyn LiveTranscription>, String> {
-            call(call_record("live.open").with("rate", f64::from(rate)));
-            match next("live.open").as_str() {
-                "fail" => Err("scripted open failure".into()),
-                "throw" => panic!("scripted open throw"),
-                _ => Ok(Box::new(ScriptedLive::default())),
-            }
-        })),
-        ..AsrServiceOptions::default()
-    }));
-    let tts = Arc::new(TtsService::new(TtsServiceOptions {
-        validate_model: false,
-        conditioning: Some(ConditioningCapabilities {
-            unconditioned: true,
-            require_voice: false,
-            default_voice: "vivian".into(),
-            reference_audio: ConditioningMode::Optional,
-            reference_presets: false,
-            instructions: ConditioningMode::Optional,
-        }),
-        voices: vec!["vivian".into(), "clone".into()],
-        runner: Some(scripted_synthesizer()),
-        ..TtsServiceOptions::default()
-    }));
+    let asr = Arc::new(AsrService::new(
+        fake_asr::model(scripted_transcribe),
+        AsrServiceOptions::default(),
+    ));
+    let live_asr = Arc::new(AsrService::new(
+        fake_asr::with_live(
+            scripted_transcribe,
+            |rate: u32| -> Result<Box<dyn LiveTranscription>, String> {
+                call(call_record("live.open").with("rate", f64::from(rate)));
+                match next("live.open").as_str() {
+                    "fail" => Err("scripted open failure".into()),
+                    "throw" => panic!("scripted open throw"),
+                    _ => Ok(Box::new(ScriptedLive::default())),
+                }
+            },
+        ),
+        AsrServiceOptions::default(),
+    ));
+    let tts = TtsService::new(scripted_synthesizer(), TtsServiceOptions::default());
+    let tts = Arc::new(tts.expect("service"));
     let server = HttpServer::new(
         "127.0.0.1",
         0,

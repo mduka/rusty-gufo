@@ -14,20 +14,22 @@
 
 mod audio_tts_api_reference;
 mod body_mutations;
+mod fake_tts;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use gufo_ext_tts::{
+    AudioBuffer, ConditioningCapabilities, ConditioningMode, SynthesisRequest, SynthesisResult,
+    TtsInfo,
+};
 use gufo_serve::audio_stream::encode_audio_base64;
 use gufo_serve::audio_tts_api::{handle_audio_tts_api_request, validate_audio_tts_request};
 use gufo_serve::http::{HttpRequest, HttpResponse};
-use gufo_serve::tts_model::{
-    AudioBuffer, ConditioningCapabilities, ConditioningMode, ModelVariant, SynthesisRequest,
-    SynthesisResult,
-};
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions, TtsVoicePreset};
 
 use body_mutations::{Dimension, Random, join, printable, put};
+use fake_tts::Variant;
 
 fn bits(value: f32) -> String {
     value.to_bits().to_string()
@@ -76,10 +78,10 @@ struct Side {
 }
 
 impl Side {
-    fn new(mut options: TtsServiceOptions) -> Self {
+    fn new((info, options): (TtsInfo, TtsServiceOptions)) -> Self {
         let received = Arc::new(Mutex::new(String::new()));
         let recorder = received.clone();
-        options.runner = Some(Box::new(move |request, on_audio, _| {
+        let model = fake_tts::model(info, move |request, on_audio, _| {
             recorder.lock().unwrap().push_str(&record(request));
             let samples = vec![0.0f32, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4];
             if let Some(on_audio) = on_audio {
@@ -92,8 +94,9 @@ impl Side {
                 sample_count: samples.len(),
                 samples,
             })
-        }));
-        Self { received, service: Arc::new(TtsService::new(options)) }
+        });
+        let service = TtsService::new(model, options).expect("service");
+        Self { received, service: Arc::new(service) }
     }
 }
 
@@ -197,23 +200,24 @@ fn options(
     conditioning: ConditioningCapabilities,
     voices: &[&str],
     presets: BTreeMap<String, TtsVoicePreset>,
-) -> TtsServiceOptions {
-    TtsServiceOptions {
-        native_context_tokens: 4096,
-        validate_model: false,
-        sample_rate: 24000,
-        variant: ModelVariant::CustomVoice,
-        conditioning: Some(conditioning),
+) -> (TtsInfo, TtsServiceOptions) {
+    let info = TtsInfo {
         model_id: "qwen3-tts-test".into(),
-        model_aliases: vec!["alias".into()],
+        sample_rate: 24000,
+        conditioning,
         voices: voices.iter().map(|voice| (*voice).to_owned()).collect(),
+        aliases: vec!["qwen3-tts".into()],
+    };
+    let options = TtsServiceOptions {
+        model_aliases: vec!["alias".into()],
         voice_presets: presets,
         ..TtsServiceOptions::default()
-    }
+    };
+    (info, options)
 }
 
 /// Each setting's service options.
-fn setting_options() -> Vec<(&'static str, TtsServiceOptions)> {
+fn setting_options() -> Vec<(&'static str, (TtsInfo, TtsServiceOptions))> {
     let audio = AudioBuffer { sample_rate: 16000, channels: 1, samples: vec![0.25, -0.25, 0.5] };
     let presets = BTreeMap::from([
         (
@@ -243,18 +247,13 @@ fn setting_options() -> Vec<(&'static str, TtsServiceOptions)> {
         reference_presets: false,
         instructions: ConditioningMode::Unsupported,
     };
-    let defaults = ConditioningCapabilities::for_variant;
-    let italian = BTreeMap::from([("it".to_owned(), presets["it"].clone())]);
+    let defaults = fake_tts::conditioning;
     vec![
-        (
-            "custom",
-            options(defaults(ModelVariant::CustomVoice), &["vivian", "ryan"], BTreeMap::new()),
-        ),
-        ("design", options(defaults(ModelVariant::VoiceDesign), &[], BTreeMap::new())),
-        ("base", options(defaults(ModelVariant::Base), &[], presets)),
-        ("hybrid", options(hybrid.clone(), &["zeta", "alpha"], BTreeMap::new())),
-        ("no-voices", options(defaults(ModelVariant::CustomVoice), &[], BTreeMap::new())),
-        ("unsupported-preset", options(hybrid, &["alpha", "it"], italian)),
+        ("custom", options(defaults(Variant::CustomVoice), &["vivian", "ryan"], BTreeMap::new())),
+        ("design", options(defaults(Variant::VoiceDesign), &[], BTreeMap::new())),
+        ("base", options(defaults(Variant::Base), &[], presets)),
+        ("hybrid", options(hybrid, &["zeta", "alpha"], BTreeMap::new())),
+        ("no-voices", options(defaults(Variant::CustomVoice), &[], BTreeMap::new())),
     ]
 }
 

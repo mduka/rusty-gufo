@@ -10,14 +10,13 @@ use std::time::Instant;
 
 use gufo_core::json::{self, Value};
 use gufo_core::text::Result;
+use gufo_ext_tts::{AudioBuffer, ConditioningMode, SamplingOptions, SynthesisRequest};
 
 use gufo_serve::audio_stream::{encode_audio_base64, encode_pcm16};
 use gufo_serve::audio_tts_api::AUDIO_TTS_API_SCHEMA;
 use gufo_serve::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
-use gufo_serve::tts_model::{
-    self, AudioBuffer, ConditioningMode, SamplingOptions, SynthesisRequest,
-};
 use gufo_serve::tts_service::{INVALID_SYNTHESIS_RESULT_ERROR, TtsService};
+use gufo_serve::wav;
 
 const SPEECH_PATH: &str = "/v1/audio/speech";
 const VOICES_PATH: &str = "/v1/audio/voices";
@@ -338,7 +337,7 @@ fn prepare_speech(
                 "invalid_parameter_type",
             )));
         }
-        reference_audio = tts_model::decode_base64_wav(encoded_audio.str()).map_err(|message| {
+        reference_audio = wav::decode_base64_wav(encoded_audio.str()).map_err(|message| {
             Box::new(error(400, "Bad Request", &message, "invalid_reference_audio"))
         })?;
         reference_text = clone_text.map(|t| t.str().to_owned()).unwrap_or_default();
@@ -434,7 +433,7 @@ fn prepare_speech(
                 && read_float(&body, "repetition_penalty", &mut sampling.repetition_penalty)
                 && read_float(&body, "subtalker_temperature", &mut sampling.predictor_temperature)
                 && read_float(&body, "subtalker_top_p", &mut sampling.predictor_top_p)
-                && tts_model::valid_sampling_options(&sampling)
+                && sampling.is_valid()
         }
         _ => false,
     };

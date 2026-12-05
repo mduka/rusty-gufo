@@ -258,6 +258,8 @@ dependencies = [
  "gufo-deepseek-v4-flash",
  "gufo-embedding-gemma2",
  "gufo-eval",
+ "gufo-ext-asr",
+ "gufo-ext-tts",
  "gufo-gemma4",
  "gufo-hip",
  "gufo-inkling2",
@@ -425,7 +427,7 @@ version = "0.1.0"
 dependencies = [
  "gufo-cache",
  "gufo-core",
- "gufo-ext",
+ "gufo-ext-llm",
  "gufo-hip",
  "gufo-kernel-build",
 ]
@@ -439,13 +441,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "gufo-ext"
+name = "gufo-ext-asr"
+version = "0.1.0"
+
+[[package]]
+name = "gufo-ext-llm"
 version = "0.1.0"
 dependencies = [
  "gufo-cache",
  "gufo-core",
  "gufo-hip",
 ]
+
+[[package]]
+name = "gufo-ext-tts"
+version = "0.1.0"
 
 [[package]]
 name = "gufo-extension-manager"
@@ -474,7 +484,7 @@ dependencies = [
  "gufo-cache",
  "gufo-core",
  "gufo-engine-runner",
- "gufo-ext",
+ "gufo-ext-llm",
  "gufo-formats",
  "gufo-gemma4-kernels",
  "gufo-hip",
@@ -676,7 +686,7 @@ dependencies = [
  "gufo-cache",
  "gufo-core",
  "gufo-engine-runner",
- "gufo-ext",
+ "gufo-ext-llm",
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
@@ -692,6 +702,7 @@ version = "0.1.0"
 dependencies = [
  "gufo-audio-decode",
  "gufo-core",
+ "gufo-ext-asr",
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-nemotron-asr-kernels",
@@ -718,6 +729,7 @@ name = "gufo-omnivoice"
 version = "0.1.0"
 dependencies = [
  "gufo-core",
+ "gufo-ext-tts",
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-omnivoice-kernels",
@@ -791,6 +803,7 @@ version = "0.1.0"
 dependencies = [
  "gufo-audio-decode",
  "gufo-core",
+ "gufo-ext-asr",
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-qwen3-asr-kernels",
@@ -812,6 +825,7 @@ name = "gufo-qwen3-tts"
 version = "0.1.0"
 dependencies = [
  "gufo-core",
+ "gufo-ext-tts",
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-qwen-kernels",
@@ -926,6 +940,8 @@ dependencies = [
  "gufo-chat-response",
  "gufo-core",
  "gufo-embedding-request",
+ "gufo-ext-asr",
+ "gufo-ext-tts",
  "gufo-generation-parse",
  "gufo-http",
  "gufo-http-client",
@@ -978,6 +994,7 @@ name = "gufo-voxcpm"
 version = "0.1.0"
 dependencies = [
  "gufo-core",
+ "gufo-ext-tts",
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",

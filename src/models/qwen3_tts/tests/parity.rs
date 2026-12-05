@@ -15,9 +15,9 @@
 mod common;
 
 use gufo_core::json;
+use gufo_ext_tts::{SamplingOptions, SynthesisRequest};
 use gufo_qwen3_tts::config::ModelVariant;
-use gufo_qwen3_tts::sampling::SamplingOptions;
-use gufo_qwen3_tts::synthesis::{SynthesisRequest, Synthesizer};
+use gufo_qwen3_tts::synthesis::Synthesizer;
 
 const CONTEXT: usize = 4096;
 

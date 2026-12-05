@@ -19,7 +19,7 @@ models = []
 gufo-cache.workspace = true
 gufo-core.workspace = true
 gufo-engine-runner.workspace = true
-gufo-ext.workspace = true
+gufo-ext-llm.workspace = true
 gufo-formats.workspace = true
 gufo-hip = { workspace = true, features = ["cache"] }
 gufo-nemotron-kernels = { path = "kernels" }

@@ -7,7 +7,9 @@
 
 use std::sync::OnceLock;
 
-use crate::audio::{AudioBuffer, reflect_index, resample_mono};
+use gufo_ext_tts::AudioBuffer;
+
+use crate::audio::{reflect_index, resample_mono};
 
 const SAMPLE_RATE: usize = 24000;
 pub const MEL_BINS: usize = 128;

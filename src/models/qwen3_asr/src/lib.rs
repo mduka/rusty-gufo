@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod asr;
 pub mod audio;
 pub mod config;
 pub mod decoder;

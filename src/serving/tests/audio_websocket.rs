@@ -4,6 +4,8 @@
 //! segments compared with a frozen copy of the segmenter it replaced.
 
 mod common;
+mod fake_asr;
+mod fake_tts;
 mod http_fixture;
 
 use std::io::{Read, Write};
@@ -13,13 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_core::json::{self, Value};
-use gufo_serve::asr_model::{LiveTranscription, TextDelta, TranscriptionResult};
+use gufo_ext_asr::{LiveTranscription, TextDelta, TranscriptionResult};
+use gufo_ext_tts::SynthesisResult;
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::audio_stream::{encode_audio_base64, encode_pcm16};
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices};
 use gufo_serve::http::websocket::{WebSocket, upgrade_websocket};
-use gufo_serve::tts_model::SynthesisResult;
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
 use gufo_serve::voice_activity::{MIN_SPEECH_MS, VadSettings, VoiceActivity};
 use http_fixture::RunningServer;
@@ -139,10 +141,9 @@ fn speech_websockets() {
     let tts = {
         let (tts_calls, entered, cancelled) =
             (tts_calls.clone(), entered.clone(), cancelled.clone());
-        Arc::new(TtsService::new(TtsServiceOptions {
-            validate_model: false,
-            voices: vec!["vivian".into()],
-            runner: Some(Box::new(move |request, on_audio, check| {
+        let model = fake_tts::model(
+            fake_tts::custom_voice(&["vivian"]),
+            move |request, on_audio, check| {
                 tts_calls.fetch_add(1, Ordering::SeqCst);
                 if request.text == "wait" {
                     entered.store(true, Ordering::SeqCst);
@@ -165,15 +166,14 @@ fn speech_websockets() {
                     return Err(String::new());
                 }
                 Ok(result)
-            })),
-            ..TtsServiceOptions::default()
-        }))
+            },
+        );
+        Arc::new(TtsService::new(model, TtsServiceOptions::default()).expect("service"))
     };
     let asr = {
         let asr_calls = asr_calls.clone();
-        Arc::new(AsrService::new(AsrServiceOptions {
-            validate_model: false,
-            runner: Some(Box::new(move |request, on_text, _| {
+        Arc::new(AsrService::new(
+            fake_asr::model(move |request, on_text, _| {
                 {
                     let mut calls = asr_calls.lock().expect("calls");
                     calls.pcm_samples.push(request.pcm16k.len());
@@ -190,9 +190,9 @@ fn speech_websockets() {
                     return Err(String::new().into());
                 }
                 Ok(result)
-            })),
-            ..AsrServiceOptions::default()
-        }))
+            }),
+            AsrServiceOptions::default(),
+        ))
     };
     let server = HttpServer::new(
         "127.0.0.1",
@@ -491,16 +491,16 @@ impl LiveTranscription for FakeLive {
 /// (`RealtimeStreams`, without spoken conversations).
 #[test]
 fn realtime_live_transcription() {
-    let asr = Arc::new(AsrService::new(AsrServiceOptions {
-        validate_model: false,
-        model_id: "live".into(),
-        runner: Some(Box::new(|_, _, _| Err("no upload path".into()))),
-        live: Some(Box::new(|rate: u32| -> Result<Box<dyn LiveTranscription>, String> {
-            assert_eq!(rate, 24000);
-            Ok(Box::new(FakeLive::default()))
-        })),
-        ..AsrServiceOptions::default()
-    }));
+    let asr = Arc::new(AsrService::new(
+        fake_asr::with_live(
+            |_, _, _| Err("no upload path".into()),
+            |rate: u32| -> Result<Box<dyn LiveTranscription>, String> {
+                assert_eq!(rate, 24000);
+                Ok(Box::new(FakeLive::default()))
+            },
+        ),
+        AsrServiceOptions { model_id: "live".into(), ..AsrServiceOptions::default() },
+    ));
     assert!(asr.supports_live());
     let server = HttpServer::new(
         "127.0.0.1",

@@ -1,4 +1,4 @@
-//! The host side of a text engine ([`gufo_ext::TextEngine`]): the runner the
+//! The host side of an LLM engine ([`gufo_ext_llm::Engine`]): the runner the
 //! serving layer drives ([`EngineRunner`]) and the component-cache adapter
 //! derived from the engine's inventory ([`InventoryAdapter`]).
 //!

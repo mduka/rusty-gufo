@@ -24,6 +24,8 @@ gufo-hip.workspace = true
 gufo-mem.workspace = true
 gufo-core.workspace = true
 gufo-eval.workspace = true
+gufo-ext-asr.workspace = true
+gufo-ext-tts.workspace = true
 gufo-model.workspace = true
 gufo-serve.workspace = true
 gufo-deepseek-v4-flash = { path = "../models/deepseek_v4_flash" }

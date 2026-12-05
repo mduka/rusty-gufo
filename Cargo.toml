@@ -5,8 +5,10 @@ members = [
   "src/cli",
   "src/cli/kernels",
   "src/cli/model",
-  "src/ext/api",
+  "src/ext/llm",
   "src/ext/engine_runner",
+  "src/ext/tts",
+  "src/ext/asr",
   "src/ext/extension_manager",
   "src/serving",
   "src/core",
@@ -87,10 +89,14 @@ publish = false
 gufo-cache = { path = "src/runtime/cache" }
 gufo-cli-kernels = { path = "src/cli/kernels" }
 gufo-core = { path = "src/core" }
-# The extension API's contracts: text engines over inventoried states.
-gufo-ext = { path = "src/ext/api" }
-# The host side of a text engine: its runner and its cache adapter.
+# The extension API's LLM contract: engines over inventoried states.
+gufo-ext-llm = { path = "src/ext/llm" }
+# The host side of an LLM engine: its runner and its cache adapter.
 gufo-engine-runner = { path = "src/ext/engine_runner" }
+# The speech synthesis contract, without HIP for the serving layer.
+gufo-ext-tts = { path = "src/ext/tts" }
+# The speech recognition contract, without HIP for the serving layer.
+gufo-ext-asr = { path = "src/ext/asr" }
 # Gufo 0.39.0's audio decoder (symphonia) without Opus: EmbeddingGemma 2
 # audio, Nemotron ASR uploads, and the strict WAV reader of serve, Qwen3-ASR
 # and Qwen3-TTS.

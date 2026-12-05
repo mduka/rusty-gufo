@@ -6,6 +6,7 @@
 //! cannot arise.
 
 mod common;
+mod fake_asr;
 mod metrics_scrape;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use gufo_serve::asr_model::{
+use gufo_ext_asr::{
     LiveTranscription, TextDelta, TranscriptionError, TranscriptionRequest, TranscriptionResult,
 };
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
@@ -99,13 +100,10 @@ impl AsrServer {
             }
             Ok(Box::new(FakeLive(String::new())))
         };
-        let service = Arc::new(AsrService::new(AsrServiceOptions {
-            validate_model: false,
-            model_id: "asr-test".into(),
-            runner: Some(Box::new(runner)),
-            live: Some(Box::new(live)),
-            ..AsrServiceOptions::default()
-        }));
+        let service = Arc::new(AsrService::new(
+            fake_asr::with_live(runner, live),
+            AsrServiceOptions { model_id: "asr-test".into(), ..AsrServiceOptions::default() },
+        ));
         let server = ServiceServer::new(HttpServices {
             asr: Some(service.clone()),
             ..HttpServices::default()

@@ -1,13 +1,16 @@
 //! Port of `src/models/qwen3_asr/tests/audio_api_test.cpp` (the API cases;
 //! the chunking and token-budget cases test the engine, `gufo-qwen3-asr`).
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+mod fake_asr;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gufo_serve::asr_model::{
-    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult, TranscriptionTimings,
+use gufo_ext_asr::{
+    AsrInfo, TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult,
+    TranscriptionTimings,
 };
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::audio_asr_api::handle_audio_asr_api_request;
@@ -70,12 +73,10 @@ fn run(
 
 fn make_service(fake: &Fake) -> Arc<AsrService> {
     let fake = fake.clone();
-    Arc::new(AsrService::new(AsrServiceOptions {
-        validate_model: false,
-        model_id: "qwen3-asr-1.7b".into(),
-        runner: Some(Box::new(move |request, on_text, _cancelled| run(&fake, request, on_text))),
-        ..AsrServiceOptions::default()
-    }))
+    Arc::new(AsrService::new(
+        fake_asr::model(move |request, on_text, _cancelled| run(&fake, request, on_text)),
+        AsrServiceOptions { model_id: "qwen3-asr-1.7b".into(), ..AsrServiceOptions::default() },
+    ))
 }
 
 /// 0.1 s of PCM16 silence at 8 kHz: 1,600 samples once resampled to
@@ -364,17 +365,16 @@ fn streaming() {
 
 #[test]
 fn transcript_prefix_changes_fail_the_stream() {
-    let service = Arc::new(AsrService::new(AsrServiceOptions {
-        validate_model: false,
-        runner: Some(Box::new(|_, on_text, _| {
+    let service = Arc::new(AsrService::new(
+        fake_asr::model(|_, on_text, _| {
             if let Some(sink) = on_text {
                 sink("Hello");
                 sink("Help");
             }
             Ok(TranscriptionResult::default())
-        })),
-        ..AsrServiceOptions::default()
-    }));
+        }),
+        AsrServiceOptions::default(),
+    ));
     let response = send(&service, multipart("json", "", "true"));
     let outcome = (response.streaming_body.expect("streaming body"))(&mut |_: &[u8]| true);
     assert_eq!(
@@ -383,53 +383,51 @@ fn transcript_prefix_changes_fail_the_stream() {
     );
 }
 
+/// The public ID is the operator's, else the model's, else Gufo's default.
 #[test]
-fn the_native_runtime_is_created_after_validation_and_admits_per_chunk() {
-    let created = Arc::new(AtomicBool::new(false));
-    let factory = |error: Option<&'static str>| -> gufo_serve::asr_service::AsrRuntimeFactory {
-        let created = created.clone();
-        Box::new(move |root: &Path, context| {
-            created.store(true, Ordering::SeqCst);
-            assert_eq!((root, context), (Path::new("asr"), 512));
-            match error {
-                Some(error) => Err(error.into()),
-                None => Ok(Box::new(|_, _, _| Ok(TranscriptionResult::default()))),
-            }
-        })
+fn the_public_id_comes_from_the_operator_or_the_model() {
+    let id = |declared: &str, operator: &str| {
+        let info = AsrInfo { model_id: declared.into(), ..AsrInfo::default() };
+        let model = fake_asr::declared(info, |_, _, _| Ok(TranscriptionResult::default()));
+        let options =
+            AsrServiceOptions { model_id: operator.into(), ..AsrServiceOptions::default() };
+        AsrService::new(model, options).model_id()
     };
-    let options = |valid: bool, factory| AsrServiceOptions {
-        model_root: PathBuf::from("asr"),
-        native_context_tokens: 512,
-        model_validator: Some(Box::new(move |_: &Path| valid)),
-        runtime_factory: Some(factory),
-        ..AsrServiceOptions::default()
-    };
-    let unsupported = AsrService::new(options(false, factory(None)));
-    assert!(!unsupported.ready() && !created.load(Ordering::SeqCst));
-    assert_eq!(
-        unsupported.initialization_error(),
-        "Qwen3-ASR service requires the supported 1.7B model"
-    );
-    let failed = AsrService::new(options(true, factory(Some("load failed"))));
-    assert!(!failed.ready() && created.load(Ordering::SeqCst));
-    assert_eq!(failed.initialization_error(), "load failed");
-    assert_eq!(failed.model_id(), "qwen3-asr-1.7b");
-    assert_eq!(
-        failed
-            .transcribe(&TranscriptionRequest::default(), None, &|| false)
-            .expect_err("unready")
-            .message,
-        "load failed"
-    );
+    assert_eq!(id("", ""), "qwen3-asr-1.7b");
+    assert_eq!(id("nemotron-3.5-asr-streaming-0.6b", ""), "nemotron-3.5-asr-streaming-0.6b");
+    assert_eq!(id("nemotron-3.5-asr-streaming-0.6b", "asr"), "asr");
+}
 
-    // The native runtime admits per chunk itself: two requests run in it
-    // at once, where an injected runner is admitted one at a time.
-    let concurrent = |native: bool| {
+/// Requests may give the names a model declares: Qwen3-ASR's family name and
+/// its own ID even when the operator names another, which other models do
+/// not answer to.
+#[test]
+fn only_qwen3_asr_answers_to_its_family_names() {
+    let transcribe = |_: &TranscriptionRequest, _: Option<TextSink<'_>>, _: &dyn Fn() -> bool| {
+        Ok(TranscriptionResult::default())
+    };
+    let qwen = AsrService::new(
+        fake_asr::model(transcribe),
+        AsrServiceOptions { model_id: "asr".into(), ..AsrServiceOptions::default() },
+    );
+    assert!(["asr", "qwen3-asr", "qwen3-asr-1.7b"].iter().all(|name| qwen.serves_model(name)));
+    let info = AsrInfo { model_id: "nemotron-3.5-asr-streaming-0.6b".into(), ..AsrInfo::default() };
+    let nemotron =
+        AsrService::new(fake_asr::declared(info, transcribe), AsrServiceOptions::default());
+    assert!(nemotron.serves_model("nemotron-3.5-asr-streaming-0.6b"));
+    assert!(!nemotron.serves_model("qwen3-asr") && !nemotron.serves_model("qwen3-asr-1.7b"));
+}
+
+/// A model that admits per chunk itself takes two requests at once, where
+/// the service admits any other one at a time.
+#[test]
+fn a_concurrent_model_admits_requests_itself() {
+    let together = |concurrent: bool| {
         let inside = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let runner: gufo_serve::asr_model::AsrRunner = {
+        let transcribe = {
             let (inside, peak) = (inside.clone(), peak.clone());
-            Box::new(move |_, _, _| {
+            move |_: &TranscriptionRequest, _: Option<TextSink<'_>>, _: &dyn Fn() -> bool| {
                 peak.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                 let deadline = Instant::now() + Duration::from_millis(500);
                 while peak.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
@@ -441,24 +439,11 @@ fn the_native_runtime_is_created_after_validation_and_admits_per_chunk() {
                     text: together.to_string(),
                     ..TranscriptionResult::default()
                 })
-            })
+            }
         };
-        let service = if native {
-            let mut runner = Some(runner);
-            AsrService::new(AsrServiceOptions {
-                validate_model: false,
-                runtime_factory: Some(Box::new(move |_: &Path, _| {
-                    runner.take().ok_or_else(|| "created twice".to_string())
-                })),
-                ..AsrServiceOptions::default()
-            })
-        } else {
-            AsrService::new(AsrServiceOptions {
-                validate_model: false,
-                runner: Some(runner),
-                ..AsrServiceOptions::default()
-            })
-        };
+        let model =
+            if concurrent { fake_asr::concurrent(transcribe) } else { fake_asr::model(transcribe) };
+        let service = AsrService::new(model, AsrServiceOptions::default());
         std::thread::scope(|scope| {
             let requests: Vec<_> = (0..2)
                 .map(|_| {
@@ -476,8 +461,8 @@ fn the_native_runtime_is_created_after_validation_and_admits_per_chunk() {
                 .collect::<Vec<_>>()
         })
     };
-    assert_eq!(concurrent(true), ["true", "true"]);
-    assert_eq!(concurrent(false), ["false", "false"]);
+    assert_eq!(together(true), ["true", "true"]);
+    assert_eq!(together(false), ["false", "false"]);
 }
 
 /// Forms are read per RFC 7578 (Gufo #1176): the parser's messages for

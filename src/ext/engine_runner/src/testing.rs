@@ -1,4 +1,4 @@
-//! Conformance checks of a text engine under the host's runner, on the
+//! Conformance checks of an LLM engine under the host's runner, on the
 //! device (feature `testing`): what every engine must keep, checked through
 //! the runner and the inventory adapter alone.
 //!
@@ -26,7 +26,7 @@ use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::{
     TextModelRunner, TextPrefillPass, TextPrefillProgress, TextRunnerDecode, TextRunnerState, Token,
 };
-use gufo_ext::{EngineState, TextEngine};
+use gufo_ext_llm::{Engine, EngineState};
 use gufo_hip::cache_backing::{PinnedPages, TransferPool};
 
 use crate::{EngineRunner, EngineSlot, InventoryAdapter};
@@ -56,7 +56,7 @@ pub struct Guard {
     pub resets: AtomicUsize,
 }
 
-impl<E: TextEngine> MutationGuard<EngineSlot<E>> for Guard {
+impl<E: Engine> MutationGuard<EngineSlot<E>> for Guard {
     fn before_overwrite(
         &self,
         _: &EngineSlot<E>,
@@ -95,7 +95,7 @@ fn pages(len: usize) -> Region {
 }
 
 /// Captures `slot` in odd pieces.
-pub fn capture<E: TextEngine>(
+pub fn capture<E: Engine>(
     adapter: &InventoryAdapter<E>,
     slot: &EngineSlot<E>,
     streams: &TransferPool,
@@ -148,7 +148,7 @@ pub fn capture<E: TextEngine>(
 /// Loads `checkpoint` in reverse order: the last component first, the first
 /// piece of each last. `omit_last` drops the first private component's last
 /// byte.
-pub fn load<E: TextEngine>(
+pub fn load<E: Engine>(
     adapter: &InventoryAdapter<E>,
     slot: &mut EngineSlot<E>,
     checkpoint: &Checkpoint,
@@ -200,7 +200,7 @@ pub fn load<E: TextEngine>(
 }
 
 /// A deterministic prompt of ordinary tokens.
-pub fn prompt<E: TextEngine>(runner: &EngineRunner<E>, tokens: usize, seed: u32) -> Vec<Token> {
+pub fn prompt<E: Engine>(runner: &EngineRunner<E>, tokens: usize, seed: u32) -> Vec<Token> {
     let span = (runner.engine().tokenizer().vocab_size() as u32).saturating_sub(2000).max(1);
     let mut state = seed;
     (0..tokens)
@@ -212,7 +212,7 @@ pub fn prompt<E: TextEngine>(runner: &EngineRunner<E>, tokens: usize, seed: u32)
 }
 
 /// The frontier's row as the engine reads it.
-pub fn row<E: TextEngine>(runner: &EngineRunner<E>, slot: &mut EngineSlot<E>) -> Vec<f32> {
+pub fn row<E: Engine>(runner: &EngineRunner<E>, slot: &mut EngineSlot<E>) -> Vec<f32> {
     let logits = slot.engine.frontier().unwrap().logits.to_vec();
     assert_eq!(logits.len(), runner.engine().info().logit_width, "frontier row of the wrong width");
     logits
@@ -224,7 +224,7 @@ pub fn greedy_sampler() -> SamplerState {
 }
 
 /// Greedy decoding from the slot's frontier.
-pub fn continue_greedy<E: TextEngine>(
+pub fn continue_greedy<E: Engine>(
     runner: &EngineRunner<E>,
     slot: &mut EngineSlot<E>,
     count: usize,
@@ -241,7 +241,7 @@ pub fn continue_greedy<E: TextEngine>(
 }
 
 /// Prefills `prompt` from position zero, as serving does.
-pub fn sync<E: TextEngine>(runner: &EngineRunner<E>, slot: &mut EngineSlot<E>, prompt: &[Token]) {
+pub fn sync<E: Engine>(runner: &EngineRunner<E>, slot: &mut EngineSlot<E>, prompt: &[Token]) {
     let mut offset = 0;
     while offset < prompt.len() {
         offset += runner.prefill(slot, prompt, offset, prompt.len()).unwrap().consumed_tokens;
@@ -250,7 +250,7 @@ pub fn sync<E: TextEngine>(runner: &EngineRunner<E>, slot: &mut EngineSlot<E>, p
 
 /// Prefills `prompt` from position zero in steps split into `groups` layer
 /// groups, as serving does beside decoding states; returns the pauses.
-pub fn sync_in_groups<E: TextEngine>(
+pub fn sync_in_groups<E: Engine>(
     runner: &EngineRunner<E>,
     slot: &mut EngineSlot<E>,
     prompt: &[Token],
@@ -284,11 +284,11 @@ pub fn sync_in_groups<E: TextEngine>(
     pauses
 }
 
-fn slot<E: TextEngine>(adapter: &InventoryAdapter<E>, guard: &Arc<Guard>) -> EngineSlot<E> {
+fn slot<E: Engine>(adapter: &InventoryAdapter<E>, guard: &Arc<Guard>) -> EngineSlot<E> {
     adapter.create_slot(guard.clone()).unwrap()
 }
 
-pub fn check_round_trip<E: TextEngine>(
+pub fn check_round_trip<E: Engine>(
     runner: &EngineRunner<E>,
     adapter: &InventoryAdapter<E>,
     streams: &TransferPool,
@@ -348,7 +348,7 @@ pub fn check_round_trip<E: TextEngine>(
     println!("round trip at {tokens} tokens: identical components, row and decode");
 }
 
-pub fn check_refusals<E: TextEngine>(
+pub fn check_refusals<E: Engine>(
     runner: &EngineRunner<E>,
     adapter: &InventoryAdapter<E>,
     streams: &TransferPool,
@@ -393,7 +393,7 @@ pub fn check_refusals<E: TextEngine>(
 
 /// A prefill split into layer groups equals an unsplit one: components,
 /// frontier row and greedy decoding.
-pub fn check_layer_groups<E: TextEngine>(
+pub fn check_layer_groups<E: Engine>(
     runner: &EngineRunner<E>,
     adapter: &InventoryAdapter<E>,
     streams: &TransferPool,
@@ -425,7 +425,7 @@ pub fn check_layer_groups<E: TextEngine>(
 
 /// `width` states decoding together emit what each emits alone. The states
 /// ignore stop tokens (`ignore_eos`), so every step emits one.
-pub fn check_batch<E: TextEngine>(
+pub fn check_batch<E: Engine>(
     runner: &EngineRunner<E>,
     adapter: &InventoryAdapter<E>,
     width: usize,
@@ -474,7 +474,7 @@ pub fn check_batch<E: TextEngine>(
 }
 
 /// Runs every check `conformance` names.
-pub fn conformance<E: TextEngine>(
+pub fn conformance<E: Engine>(
     runner: &EngineRunner<E>,
     identity: &[u8],
     conformance: &Conformance<'_>,

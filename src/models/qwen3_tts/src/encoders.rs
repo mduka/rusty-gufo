@@ -4,11 +4,12 @@
 //! shared weight conversion and rocBLAS GEMM of `hip/encoder_support.cpp`.
 //! Every tensor is rounded to BF16 where the C++ code rounds it.
 
+use gufo_ext_tts::AudioBuffer;
 use gufo_hip::blas::{Op, RocBlas};
 use gufo_hip::{DeviceBuffer, DeviceSlice, DeviceSliceMut, LaunchError, Stream};
 use gufo_qwen3_tts_kernels as k;
 
-use crate::audio::{AudioBuffer, resample_mono};
+use crate::audio::resample_mono;
 use crate::bf16::{bf16_to_f32, round_bf16};
 use crate::checkpoint::{Checkpoint, DType, Tensor};
 use crate::config::ModelVariant;

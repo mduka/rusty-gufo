@@ -23,8 +23,8 @@ use gufo_serve::scheduler::{
     DEFAULT_MAX_BUFFERED_OUTPUT_BYTES, DEFAULT_MAX_BUFFERED_OUTPUT_BYTES_TOTAL,
     DEFAULT_MAX_OUTPUT_BYTES, TextSchedulerPolicy,
 };
-use gufo_serve::tts_model::decode_wav;
 use gufo_serve::tts_service::TtsVoicePreset;
+use gufo_serve::wav::decode_wav;
 
 use crate::arg_parser::{ArgParser, OptionValue, PROVIDER_OPTIONS, provider_integer};
 use crate::sampling_options::{register_sampling_options, sampling_options_supplied};

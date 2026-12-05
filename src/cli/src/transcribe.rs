@@ -13,12 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use gufo_core::json::Value;
-use gufo_serve::asr_model::{
-    AsrRunner, LiveTranscriber, TranscriptionRequest, TranscriptionTimings,
-};
+use gufo_ext_asr::{AsrModel, LiveTranscriber, TranscriptionRequest, TranscriptionTimings};
+use gufo_nemotron_asr::asr::NemotronAsr;
+use gufo_qwen3_asr::asr::Qwen3Asr;
 
 use crate::arg_parser::ArgParser;
-use crate::serve::{asr_runtime, nemotron_asr};
 
 const MAXIMUM_AUDIO_BYTES: u64 = 256 << 20;
 
@@ -236,22 +235,13 @@ fn since(begin: Instant) -> f64 {
     begin.elapsed().as_secs_f64() * 1e3
 }
 
-/// The loaded model: offline transcription, and live transcription when
-/// the model has it.
-struct Runtime {
-    runner: AsrRunner,
-    live: Option<Box<dyn LiveTranscriber>>,
-}
-
-fn load(options: &Options) -> Result<Runtime, String> {
-    if nemotron_asr::probe(&options.model) {
-        let model = nemotron_asr::load(&options.model)?;
-        return Ok(Runtime {
-            runner: nemotron_asr::runner(Arc::clone(&model)),
-            live: Some(nemotron_asr::live_transcriber(model)),
-        });
+/// The loaded model: Nemotron ASR when its directory says so, as Gufo
+/// probes its extension, else Qwen3-ASR.
+fn load(options: &Options) -> Result<Box<dyn AsrModel>, String> {
+    if gufo_nemotron_asr::probe::probe(&options.model) {
+        return Ok(Box::new(NemotronAsr::load(&options.model)?));
     }
-    Ok(Runtime { runner: asr_runtime(&options.model, options.capacity)?, live: None })
+    Ok(Box::new(Qwen3Asr::load(&options.model, options.capacity)?))
 }
 
 /// The mean of each frame's channels in float64 (`ResampleMono` at the
@@ -275,7 +265,7 @@ fn run_live(
     format: &str,
     interrupted: &AtomicBool,
 ) -> ExitCode {
-    let decoded = match gufo_serve::tts_model::decode_wav(wav) {
+    let decoded = match gufo_serve::wav::decode_wav(wav) {
         Ok(decoded) => decoded,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -383,7 +373,7 @@ pub fn run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if options.live {
-        let Some(live) = runtime.live.as_deref() else {
+        let Some(live) = runtime.live() else {
             eprintln!("Error: --live is not supported by this model");
             return ExitCode::from(2);
         };
@@ -402,7 +392,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut last = None;
     let mut runs = Vec::with_capacity(options.repeat);
     for run in 0..options.warmup + options.repeat {
-        let transcribed = match (runtime.runner)(&request, None, &cancelled) {
+        let transcribed = match runtime.transcribe(&request, None, &cancelled) {
             Ok(transcribed) => transcribed,
             Err(error) => {
                 eprintln!("Error transcribing audio: {error}");

@@ -10,18 +10,19 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gufo_core::text::{ChatRequest, Error, GenerationErrorCode, Result, TextModelRunner};
+use gufo_ext_asr::AsrModel;
+use gufo_ext_tts::TtsModel;
+use gufo_nemotron_asr::asr::NemotronAsr;
+use gufo_omnivoice::tts::OmniVoiceTts;
 use gufo_qwen_image_21 as qwen_image;
-use gufo_qwen3_asr::{Audio, Request as AsrRequest, Transcriber};
-use gufo_qwen3_tts as tts;
+use gufo_qwen3_asr::asr::Qwen3Asr;
+use gufo_qwen3_tts::tts::Qwen3Tts;
 use gufo_qwen35::dflash::policy::DraftPolicy;
 use gufo_qwen35::runner::{
     DFlashOptions as QwenDFlashOptions, QwenRunner, RunnerOptions as QwenRunnerOptions,
 };
 use gufo_serve::arbiter::{ArbiterClient, Identity, PlaybackBuffer, Presence, StatusSource};
-use gufo_serve::asr_model::{
-    AsrRunner, TranscriptionError, TranscriptionResult, TranscriptionTimings,
-};
-use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
+use gufo_serve::asr_service::{AsrService, AsrServiceOptions, UNSUPPORTED_MODEL};
 use gufo_serve::backend::TextGenerationBackend;
 use gufo_serve::gpu_share::GpuShare;
 use gufo_serve::http::HttpServerOptions;
@@ -34,10 +35,8 @@ use gufo_serve::image_api::{
 use gufo_serve::logging;
 use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
 use gufo_serve::scheduled_backend::ScheduledBackend;
-use gufo_serve::tts_model::{
-    ConditioningCapabilities, ModelVariant as TtsVariant, SynthesisResult as TtsResult, TtsRunner,
-};
-use gufo_serve::tts_service::{TtsRuntimeFactory, TtsService, TtsServiceOptions};
+use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
+use gufo_voxcpm::tts::VoxCpmTts;
 
 use crate::gpu_queues::{
     QueueProfile, describe_queue_plan, describe_queue_pressure, plan_queues, query_queue_census,
@@ -46,9 +45,6 @@ use crate::sampling_options::text_preset_of;
 use crate::serve_cli::{self, LlmOptions, Modality, ServeParse, SpeechOptions};
 
 mod embedding;
-pub(crate) mod nemotron_asr;
-mod omnivoice;
-mod voxcpm;
 
 /// `ModelLoadLog`: start, completion or failure of a model load.
 struct ModelLoadLog {
@@ -542,18 +538,6 @@ impl ImageCodec for QwenImageCodec {
     }
 }
 
-/// A speech model of the extensions (OmniVoice: a directory; VoxCPM2: a
-/// directory or an audio.cpp GGUF file): an automatic voice and voice
-/// design besides cloning, on its own runtime instead of Qwen3-TTS's.
-struct NativeTts {
-    name: &'static str,
-    model_id: &'static str,
-    sample_rate: std::result::Result<u32, String>,
-    conditioning: ConditioningCapabilities,
-    voices: [&'static str; 2],
-    factory: TtsRuntimeFactory,
-}
-
 fn load_tts(
     options: &SpeechOptions,
     playback: Option<Arc<PlaybackBuffer>>,
@@ -567,178 +551,55 @@ fn load_tts(
         }
     };
     let (model_id, model_aliases) = served_ids(&options.served_model_names);
-    let native = if omnivoice::probe(&options.model) {
-        Some(NativeTts {
-            name: "OmniVoice",
-            model_id: omnivoice::MODEL_ID,
-            sample_rate: omnivoice::sample_rate(&options.model),
-            conditioning: omnivoice::conditioning(),
-            voices: [omnivoice::AUTO_VOICE, omnivoice::DESIGN_VOICE],
-            factory: Box::new(|root: &Path, _, _| omnivoice::runtime(root)),
-        })
-    } else if voxcpm::probe(&options.model) {
-        Some(NativeTts {
-            name: "VoxCPM2",
-            model_id: voxcpm::MODEL_ID,
-            sample_rate: voxcpm::sample_rate(&options.model),
-            conditioning: voxcpm::conditioning(),
-            voices: [voxcpm::AUTO_VOICE, voxcpm::DESIGN_VOICE],
-            factory: Box::new(|root: &Path, _, _| voxcpm::runtime(root)),
-        })
-    } else {
-        None
-    };
-    let service = if let Some(native) = native {
-        let sample_rate = match native.sample_rate {
-            Ok(rate) => rate,
-            Err(error) => {
-                eprintln!("Error enabling {} TTS service: {error}", native.name);
-                return Err(1);
-            }
-        };
-        let model_id = if model_id.is_empty() { native.model_id.to_string() } else { model_id };
-        TtsService::new(TtsServiceOptions {
-            model_root: options.model.clone(),
-            native_context_tokens: options.context,
-            validate_model: false,
-            sample_rate,
-            variant: TtsVariant::Base,
-            conditioning: Some(native.conditioning),
-            model_id,
-            model_aliases,
-            voices: native.voices.map(str::to_string).to_vec(),
-            voice_presets,
-            runtime_factory: Some(native.factory),
-            playback,
-            ..TtsServiceOptions::default()
-        })
-    } else {
-        TtsService::new(TtsServiceOptions {
-            model_root: options.model.clone(),
-            native_context_tokens: options.context,
-            validate_model: true,
-            model_id,
-            model_aliases,
-            voice_presets,
-            runtime_factory: Some(Box::new(tts_runtime)),
-            playback,
-            ..TtsServiceOptions::default()
-        })
-    };
-    if !service.ready() {
-        eprintln!("Error enabling TTS service: {}", service.initialization_error());
-        return Err(1);
+    fn boxed(model: impl TtsModel + 'static) -> Box<dyn TtsModel> {
+        Box::new(model)
     }
+    let root = options.model.as_path();
+    // OmniVoice is a directory, VoxCPM2 a directory or an audio.cpp GGUF
+    // file; anything else is a Qwen3-TTS checkpoint or refused by it.
+    let model = if gufo_omnivoice::probe::probe_omnivoice(root) {
+        OmniVoiceTts::load(root).map(boxed)
+    } else if gufo_voxcpm::probe::probe_voxcpm2(root) {
+        VoxCpmTts::load(root).map(boxed)
+    } else {
+        Qwen3Tts::load(root, options.context).map(boxed)
+    };
+    let service_options = TtsServiceOptions { model_id, model_aliases, voice_presets, playback };
+    let service = match model.and_then(|model| TtsService::new(model, service_options)) {
+        Ok(service) => service,
+        Err(error) => {
+            eprintln!("Error enabling TTS service: {error}");
+            return Err(1);
+        }
+    };
     load_log.complete(
         &format!("model={} sessions=1 context_tokens={}", service.model_id(), options.context),
         true,
     );
     Ok(service)
-}
-
-/// The native Qwen3-TTS runtime on the Rust engine
-/// (`SynthesisHipRuntime`), created once the service has validated the
-/// checkpoint; requests run one at a time.
-fn tts_runtime(
-    model_root: &Path,
-    context: usize,
-    variant: TtsVariant,
-) -> std::result::Result<TtsRunner, String> {
-    let variant = match variant {
-        TtsVariant::Base => tts::config::ModelVariant::Base,
-        TtsVariant::VoiceDesign => tts::config::ModelVariant::VoiceDesign,
-        TtsVariant::CustomVoice => tts::config::ModelVariant::CustomVoice,
-        TtsVariant::Unsupported => tts::config::ModelVariant::Unsupported,
-    };
-    let synthesizer =
-        std::sync::Mutex::new(tts::synthesis::Synthesizer::new(model_root, context, variant)?);
-    Ok(Box::new(move |request, on_audio, is_cancelled| {
-        let s = &request.sampling;
-        let native = tts::synthesis::SynthesisRequest {
-            text: request.text.clone(),
-            speaker: request.speaker.clone(),
-            language: request.language.clone(),
-            instruct: request.instruct.clone(),
-            reference_audio: tts::audio::AudioBuffer {
-                sample_rate: request.reference_audio.sample_rate,
-                channels: request.reference_audio.channels,
-                samples: request.reference_audio.samples.clone(),
-            },
-            reference_text: request.reference_text.clone(),
-            speaker_embedding_only: request.speaker_embedding_only,
-            max_new_tokens: request.max_new_tokens,
-            sampling: tts::sampling::SamplingOptions {
-                sample: s.sample,
-                seed: s.seed,
-                top_k: s.top_k,
-                temperature: s.temperature,
-                top_p: s.top_p,
-                predictor_sample: s.predictor_sample,
-                predictor_top_k: s.predictor_top_k,
-                predictor_temperature: s.predictor_temperature,
-                predictor_top_p: s.predictor_top_p,
-                repetition_penalty: s.repetition_penalty,
-            },
-        };
-        let mut synthesizer = synthesizer.lock().unwrap_or_else(|e| e.into_inner());
-        let result = match on_audio {
-            Some(sink) => synthesizer.generate(&native, is_cancelled, Some(sink))?,
-            None => synthesizer.generate(&native, is_cancelled, None)?,
-        };
-        Ok(TtsResult {
-            sample_rate: result.sample_rate,
-            code_groups: result.code_groups,
-            samples: result.samples,
-            codes: result.codes,
-            sample_count: result.sample_count,
-        })
-    }))
 }
 
 fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
     let mut load_log = ModelLoadLog::new("asr", &options.model);
-    let nemotron = nemotron_asr::probe(&options.model);
-    let (model_id, model_aliases) = served_ids(&options.served_model_names);
-    let service = if nemotron {
-        let model_id =
-            if model_id.is_empty() { nemotron_asr::MODEL_ID.to_string() } else { model_id };
-        let model = nemotron_asr::load(&options.model);
-        let live =
-            model.as_ref().ok().map(|model| nemotron_asr::live_transcriber(Arc::clone(model)));
-        AsrService::new(AsrServiceOptions {
-            model_root: options.model.clone(),
-            native_context_tokens: options.context,
-            validate_model: false,
-            model_validator: None,
-            model_id,
-            model_aliases,
-            runner: None,
-            runtime_factory: Some(Box::new(move |_: &Path, _| model.map(nemotron_asr::runner))),
-            live,
-        })
+    let root = options.model.as_path();
+    let nemotron = gufo_nemotron_asr::probe::probe(root);
+    let model = if nemotron {
+        NemotronAsr::load(root).map(boxed_asr)
+    } else if gufo_qwen3_asr::asr::probe(root) {
+        Qwen3Asr::load(root, options.context).map(boxed_asr)
     } else {
-        AsrService::new(AsrServiceOptions {
-            model_root: options.model.clone(),
-            native_context_tokens: options.context,
-            validate_model: true,
-            model_validator: Some(Box::new(|root| {
-                gufo_qwen3_asr::config::ModelConfig::load(root).is_ok_and(|c| c.is_supported())
-            })),
-            model_id,
-            model_aliases,
-            runner: None,
-            runtime_factory: Some(Box::new(asr_runtime)),
-            live: None,
-        })
+        Err(UNSUPPORTED_MODEL.to_string())
     };
-    if !service.ready() {
-        eprintln!(
-            "Error enabling {} service: {}",
-            if nemotron { "Nemotron ASR" } else { "Qwen3-ASR" },
-            service.initialization_error()
-        );
-        return Err(1);
-    }
+    let model = match model {
+        Ok(model) => model,
+        Err(error) => {
+            let name = if nemotron { "Nemotron ASR" } else { "Qwen3-ASR" };
+            eprintln!("Error enabling {name} service: {error}");
+            return Err(1);
+        }
+    };
+    let (model_id, model_aliases) = served_ids(&options.served_model_names);
+    let service = AsrService::new(model, AsrServiceOptions { model_id, model_aliases });
     load_log.complete(
         &format!("model={} sessions=1 context_tokens={}", service.model_id(), options.context),
         true,
@@ -746,57 +607,8 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
     Ok(service)
 }
 
-/// The native Qwen3-ASR runtime on the Rust engine, which admits requests
-/// per audio chunk (`TranscriptionHipRuntime`).
-pub(crate) fn asr_runtime(
-    model_root: &Path,
-    context: usize,
-) -> std::result::Result<AsrRunner, String> {
-    let transcriber = Transcriber::load(model_root, context)?;
-    Ok(Box::new(move |request, on_text, cancelled| {
-        // The APIs never send both or neither; C++ checks this after
-        // admission, with this message.
-        let audio = match (request.wav.is_empty(), request.pcm16k.is_empty()) {
-            (false, true) => Audio::Wav(&request.wav),
-            (true, false) => Audio::Pcm16k(&request.pcm16k),
-            _ => return Err("Qwen3-ASR requires exactly one audio source".into()),
-        };
-        let transcription = transcriber
-            .transcribe(
-                &AsrRequest {
-                    audio,
-                    context: &request.context,
-                    language: request.language.as_deref(),
-                    max_new_tokens: request.max_new_tokens,
-                },
-                cancelled,
-                on_text,
-            )
-            .map_err(|error| TranscriptionError {
-                message: error.message,
-                invalid_audio: error.invalid_audio,
-            })?;
-        let timings = transcription.timings;
-        Ok(TranscriptionResult {
-            language: transcription.language,
-            text: transcription.text,
-            decoded: String::from_utf8_lossy(&transcription.decoded).into_owned(),
-            generated_ids: transcription.generated_ids,
-            sample_rate: transcription.sample_rate,
-            audio_samples: transcription.audio_samples,
-            mel_frames: transcription.mel_frames,
-            audio_tokens: transcription.audio_tokens,
-            prompt_tokens: transcription.prompt_tokens,
-            chunks: transcription.chunks,
-            timings: TranscriptionTimings {
-                decode_audio_ms: timings.decode_audio_ms,
-                feature_extraction_ms: timings.feature_extraction_ms,
-                audio_encoder_ms: timings.audio_encoder_ms,
-                text_decoder_ms: timings.text_decoder_ms,
-                total_ms: timings.total_ms,
-            },
-        })
-    }))
+fn boxed_asr(model: impl AsrModel + 'static) -> Box<dyn AsrModel> {
+    Box::new(model)
 }
 
 /// The backend over `runner` with the request policy of `options`.

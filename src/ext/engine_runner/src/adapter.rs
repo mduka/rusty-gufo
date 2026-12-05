@@ -15,7 +15,7 @@ use gufo_cache::{
     ComponentId, ComponentKind, ComponentPosition, Error as CacheError, Identity, Region,
     Result as CacheResult, Rows, SlotGuard, Stream as CacheStream, TransferResult, first_chunk_row,
 };
-use gufo_ext::{Component, EngineState, GatherLaunch, Inventory, Storage, TextEngine, Transfers};
+use gufo_ext_llm::{Component, Engine, EngineState, GatherLaunch, Inventory, Storage, Transfers};
 use gufo_hip::cache_backing::{Settled, TransferPool, TransferStream, cache_error};
 use gufo_hip::{DeviceSlice, DeviceSliceMut};
 
@@ -199,7 +199,7 @@ struct Gathered {
 }
 
 /// The adapter of an engine: its inventory and the compatibility identity.
-pub struct InventoryAdapter<E: TextEngine> {
+pub struct InventoryAdapter<E: Engine> {
     engine: Arc<E>,
     descriptors: Vec<ComponentDescriptor>,
     rows: Arc<[(ComponentId, bool)]>,
@@ -209,9 +209,9 @@ pub struct InventoryAdapter<E: TextEngine> {
     gathered: Option<Gathered>,
 }
 
-impl<E: TextEngine> InventoryAdapter<E> {
+impl<E: Engine> InventoryAdapter<E> {
     /// `identity` names what stored states depend on (the engine's
-    /// [`cache_identity`](TextEngine::cache_identity)); the adapter adds the
+    /// [`cache_identity`](Engine::cache_identity)); the adapter adds the
     /// inventory's part.
     pub fn new(engine: Arc<E>, identity: Identity) -> Result<Self, String> {
         if identity.is_empty() {
@@ -684,7 +684,7 @@ impl<E: TextEngine> InventoryAdapter<E> {
     }
 }
 
-impl<E: TextEngine> Adapter for InventoryAdapter<E> {
+impl<E: Engine> Adapter for InventoryAdapter<E> {
     type Slot = EngineSlot<E>;
 
     fn is_valid(&self, slot: &EngineSlot<E>) -> bool {

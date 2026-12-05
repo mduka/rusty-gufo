@@ -17,6 +17,7 @@ pub mod sampling;
 pub mod synthesis;
 pub mod talker;
 pub mod tokenizer;
+pub mod tts;
 pub mod weights;
 
 /// The weights `gufo model install` downloads for this model (`models.json`):

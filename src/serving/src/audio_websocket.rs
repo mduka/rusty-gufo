@@ -11,10 +11,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use gufo_core::text::Result;
+use gufo_ext_asr::{LiveTranscription, TranscriptionRequest};
+use gufo_ext_tts::ConditioningMode;
 use gufo_realtime_voice::{GufoRealtimeVadEvent, RunFailure, Transcription, TranscriptionHost};
 use gufo_speech_stream::{Call, FAILED, KEEP_READING, Service, Session};
 
-use crate::asr_model::{self, AudioBuffer, LiveTranscription, TranscriptionRequest};
 use crate::asr_service::AsrService;
 use crate::audio_stream::decode_pcm16;
 use crate::audio_tts_api::{
@@ -23,7 +24,7 @@ use crate::audio_tts_api::{
 use crate::http::websocket::{WebSocket, upgrade_websocket};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::logging;
-use crate::tts_model::ConditioningMode;
+use crate::transcription_audio::{self, AudioBuffer};
 use crate::tts_service::TtsService;
 use crate::voice_activity::{MIN_SPEECH_MS, VadSettings, VoiceActivity};
 
@@ -238,7 +239,7 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
         let audio =
             AudioBuffer { sample_rate: REALTIME_RATE, channels: 1, samples: decode_pcm16(pcm16) };
         // What Gufo's `ResampleMono16k` throws.
-        let pcm = match asr_model::resample_mono_16k(&audio) {
+        let pcm = match transcription_audio::resample_mono_16k(&audio) {
             Ok(pcm) => pcm,
             Err(message) => return (Err(RunFailure::Threw(message)), 0, 0),
         };

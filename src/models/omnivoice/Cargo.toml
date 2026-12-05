@@ -17,6 +17,7 @@ models = []
 
 [dependencies]
 gufo-core.workspace = true
+gufo-ext-tts.workspace = true
 gufo-hip.workspace = true
 gufo-omnivoice-kernels = { path = "kernels" }
 # NFC of the tokenizer and Unicode categories of the text helpers (ICU in

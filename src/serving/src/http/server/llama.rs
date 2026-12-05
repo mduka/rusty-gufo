@@ -344,10 +344,10 @@ pub(super) fn list_models(
             data.push(model_entry(id, owned_by).with("capability", capability));
         }
     };
-    if let Some(tts) = services.tts.as_ref().filter(|t| t.ready()) {
+    if let Some(tts) = services.tts.as_ref() {
         served(&tts.model_id(), tts.model_aliases(), "operator-supplied-qwen", "audio_tts");
     }
-    if let Some(asr) = services.asr.as_ref().filter(|a| a.ready()) {
+    if let Some(asr) = services.asr.as_ref() {
         served(&asr.model_id(), asr.model_aliases(), "operator-supplied-qwen", "audio_asr");
     }
     if let Some(images) = &services.images {

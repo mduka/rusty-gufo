@@ -133,6 +133,7 @@ Against Gufo v0.39.0, and for inference against each model's reference above, fo
 | Gemma 4's options in the help (Gufo #1518) | `--draft-calibration`, `--draft-trace`, `--prefill-weights` and `--image-tokens` are listed under `Provider options:`, each description ending in `(gemma4)`, as Gufo lists the options of the installed Gemma 4 extension; Gemma 4 is built in, so the block is always there. Gufo's CLI goldens leave that block out of the help texts, and so does `src/cli/tests/cli_parity.rs`. |
 | Log lines before `gufo serve`'s usage errors | Gufo prepares the server options before the checks that follow its parser, so an invocation refused there (no `--model`, invalid limits) first logs `[gpu] event=queue_budget` and any `event=deprecated_option` warnings. rusty-gufo checks the whole command line first and logs these lines when a valid invocation starts; the errors and exit codes are Gufo's. Gufo's own comment applies the queue plan only once the invocation is valid, and the lines carry the time and the machine's GPU census, so `serve_cli_cases.json` is recorded without them. |
 | Command-line arguments that are not UTF-8 | Each invalid sequence reaches the parser as U+FFFD, which its messages repeat; Gufo's repeat the raw bytes. |
+| Speech model names | A TTS or ASR server accepts `qwen3-tts`, or `qwen3-asr` and `qwen3-asr-1.7b`, only when the loaded model declares them (Qwen3-TTS, Qwen3-ASR); Gufo accepts them whatever speech model is loaded. |
 
 ### Only in rusty-gufo
 

@@ -23,7 +23,7 @@ use gufo_core::text::{
     ReasoningMarkup, ReasoningTags, Result, TextPreparedPrompt, Token, ToolChoice,
 };
 use gufo_engine_runner::{EngineRunner, EngineSlot, InventoryAdapter};
-use gufo_ext::{ImagePrompt, ImageSpan, PromptFormat};
+use gufo_ext_llm::{ImagePrompt, ImageSpan, PromptFormat};
 
 use crate::chat_template::{
     self, CHANNEL_OPEN, ChatOptions, TEMPLATE_ID, THOUGHT_END, THOUGHT_START,
@@ -31,8 +31,8 @@ use crate::chat_template::{
 };
 use crate::draft_policy::{DraftCalibrationScope, DraftPolicy};
 use crate::engine::{Model, ModelOptions, Session};
+pub use crate::llm_engine::Gemma4Engine;
 use crate::provider_options::PrefillWeights;
-pub use crate::text_engine::Gemma4Engine;
 use crate::tokenizer::TokenId;
 use crate::vision_encoder::VisionEncoder;
 use crate::vision_prompt::{self, Prompt as VisionPrompt};

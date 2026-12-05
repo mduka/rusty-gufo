@@ -4,6 +4,7 @@
 //! (grouped GEMV, then single GEMV, then hipBLAS) and rounding boundaries
 //! are the C++ ones.
 
+use gufo_ext_tts::SamplingOptions;
 use gufo_hip::blas::{Blas, Op};
 use gufo_hip::{
     Bf16, DeviceBuffer, DeviceCopy, DeviceIndices, DeviceSlice, DeviceSliceMut, GgmlType, Launch,
@@ -17,7 +18,7 @@ use crate::config::{CodePredictorConfig, ModelConfig, TalkerConfig};
 use crate::prompt::{
     IclPromptInput, NonIclPromptInput, PromptOutput, build_icl_prompt, build_non_icl_prompt,
 };
-use crate::sampling::{Mt19937, SamplingOptions, TokenScore, sample_codec};
+use crate::sampling::{Mt19937, TokenScore, sample_codec};
 use crate::weights::{DeviceRegion, View, persistent_indices, resolve_bf16, upload_norm};
 
 pub type TalkerPromptOutput = PromptOutput;

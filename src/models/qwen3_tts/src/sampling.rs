@@ -2,51 +2,6 @@
 //! distribution of the C++ build: `std::mt19937` and libstdc++'s
 //! `discrete_distribution` (GCC 15), so a seed replays the same codes.
 
-/// Sampling controls of a request (`SamplingOptions`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SamplingOptions {
-    pub sample: bool,
-    pub seed: u32,
-    pub top_k: usize,
-    pub temperature: f32,
-    pub top_p: f32,
-    pub predictor_sample: bool,
-    pub predictor_top_k: usize,
-    pub predictor_temperature: f32,
-    pub predictor_top_p: f32,
-    pub repetition_penalty: f32,
-}
-
-impl Default for SamplingOptions {
-    fn default() -> Self {
-        Self {
-            sample: true,
-            seed: 42,
-            top_k: 50,
-            temperature: 0.9,
-            top_p: 1.0,
-            predictor_sample: true,
-            predictor_top_k: 50,
-            predictor_temperature: 0.9,
-            predictor_top_p: 1.0,
-            repetition_penalty: 1.05,
-        }
-    }
-}
-
-impl SamplingOptions {
-    /// `ValidSamplingOptions`.
-    pub fn is_valid(&self) -> bool {
-        let temperature = |v: f32| v.is_finite() && v > 0.0;
-        let top_p = |v: f32| v.is_finite() && v > 0.0 && v <= 1.0;
-        temperature(self.temperature)
-            && temperature(self.predictor_temperature)
-            && temperature(self.repetition_penalty)
-            && top_p(self.top_p)
-            && top_p(self.predictor_top_p)
-    }
-}
-
 /// `std::mt19937`.
 pub struct Mt19937 {
     state: [u32; 624],

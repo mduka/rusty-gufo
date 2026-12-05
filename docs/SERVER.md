@@ -1401,8 +1401,9 @@ primary and the others are accepted aliases, so llama-swap `aliases:` entries
 reach the process unchanged; a duplicate fails at startup. Text responses
 report the ID the request named, other services their primary ID. Requests
 naming another model get 404, except the audio routes, which answer 400
-`invalid_model`. Besides its IDs, a TTS server also accepts `qwen3-tts` and
-an ASR server `qwen3-asr` and `qwen3-asr-1.7b`.
+`invalid_model`. Besides its IDs, a Qwen3-TTS server also accepts
+`qwen3-tts`, and a Qwen3-ASR server `qwen3-asr` and `qwen3-asr-1.7b`;
+OmniVoice, VoxCPM2 and Nemotron ASR answer only to their IDs.
 
 `GET /` answers like `/health`: 200 once the model is loaded, 503 while it
 loads or after the GPU context was lost. llama-swap's Load button and its

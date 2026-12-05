@@ -18,6 +18,7 @@ pub mod text;
 pub mod tokenizer;
 pub mod torch_checkpoint;
 pub mod transformer;
+pub mod tts;
 pub mod vae;
 pub mod weights;
 

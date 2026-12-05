@@ -7,17 +7,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gufo_cache::{ComponentId, ComponentPosition, Result as CacheResult, Rows, SlotGuard};
 use gufo_core::text::{self, Error, Result, Token};
-use gufo_ext::{Embedding, EngineState, ImageInput, ImagesPrompt, RowWant, TextEngine};
+use gufo_ext_llm::{Embedding, Engine, EngineState, ImageInput, ImagesPrompt, RowWant};
 
 use crate::gather::{CaptureFence, GatherQueue};
 
-pub(crate) type Job<E> = <<E as TextEngine>::Images as ImageInput>::Job;
+pub(crate) type Job<E> = <<E as Engine>::Images as ImageInput>::Job;
 
 /// A prefill step paused at a yield of the image encoder or of the pass
 /// (`PrefillYield`), or at its in-pass boundary. It holds what the step
 /// carries on: the engine state keeps its paused pass, the encoder job its
 /// residual stream.
-pub(crate) struct PausedPrefill<E: TextEngine> {
+pub(crate) struct PausedPrefill<E: Engine> {
     pub(crate) offset: usize,
     pub(crate) consumed: usize,
     pub(crate) decode_ready: bool,
@@ -28,7 +28,7 @@ pub(crate) struct PausedPrefill<E: TextEngine> {
     pub(crate) stage: Stage<E>,
 }
 
-pub(crate) enum Stage<E: TextEngine> {
+pub(crate) enum Stage<E: Engine> {
     /// Encoding image `image`, between two of its blocks.
     Encoding { image: usize, job: Job<E> },
     /// Before the next image or the pass: after an image's last block, the
@@ -71,7 +71,7 @@ pub(crate) struct Restore {
     pub(crate) settled: bool,
 }
 
-pub(crate) struct SlotGuardHandle<E: TextEngine> {
+pub(crate) struct SlotGuardHandle<E: Engine> {
     pub(crate) guard: SlotGuard<EngineSlot<E>>,
     /// The row components, each with whether it holds window rows.
     pub(crate) rows: Arc<[(ComponentId, bool)]>,
@@ -80,7 +80,7 @@ pub(crate) struct SlotGuardHandle<E: TextEngine> {
     pub(crate) ring: u32,
 }
 
-impl<E: TextEngine> Clone for SlotGuardHandle<E> {
+impl<E: Engine> Clone for SlotGuardHandle<E> {
     fn clone(&self) -> Self {
         Self {
             guard: self.guard.clone(),
@@ -92,7 +92,7 @@ impl<E: TextEngine> Clone for SlotGuardHandle<E> {
 }
 
 /// The component side of a slot.
-pub(crate) struct ComponentSlot<E: TextEngine> {
+pub(crate) struct ComponentSlot<E: Engine> {
     /// The slot's guard, with the row components it covers; `None` until
     /// the adapter makes the state a slot.
     pub(crate) guard: Option<SlotGuardHandle<E>>,
@@ -110,7 +110,7 @@ pub(crate) struct ComponentSlot<E: TextEngine> {
     pub(crate) fence: CaptureFence,
 }
 
-impl<E: TextEngine> Default for ComponentSlot<E> {
+impl<E: Engine> Default for ComponentSlot<E> {
     fn default() -> Self {
         Self {
             guard: None,
@@ -124,7 +124,7 @@ impl<E: TextEngine> Default for ComponentSlot<E> {
     }
 }
 
-impl<E: TextEngine> ComponentSlot<E> {
+impl<E: Engine> ComponentSlot<E> {
     pub(crate) fn pending(&self) -> bool {
         self.tracking.pending.load(Ordering::Acquire) != 0
     }
@@ -146,7 +146,7 @@ impl<E: TextEngine> ComponentSlot<E> {
 }
 
 /// One cache slot's engine state and the request's bookkeeping beside it.
-pub struct EngineSlot<E: TextEngine> {
+pub struct EngineSlot<E: Engine> {
     pub(crate) engine: E::State,
     /// What the sampler of the request decoding from this state needs of
     /// each next row.
@@ -169,7 +169,7 @@ pub struct EngineSlot<E: TextEngine> {
     pub(crate) component: ComponentSlot<E>,
 }
 
-impl<E: TextEngine> Drop for EngineSlot<E> {
+impl<E: Engine> Drop for EngineSlot<E> {
     fn drop(&mut self) {
         // Every borrower of this state's rows is preserved or retired before
         // its rows go (`~State`).
@@ -177,7 +177,7 @@ impl<E: TextEngine> Drop for EngineSlot<E> {
     }
 }
 
-impl<E: TextEngine> EngineSlot<E> {
+impl<E: Engine> EngineSlot<E> {
     /// A slot with a new engine state at position zero.
     pub(crate) fn create(engine: &E) -> Result<Self> {
         Ok(Self {
@@ -257,7 +257,7 @@ impl<E: TextEngine> EngineSlot<E> {
     }
 }
 
-impl<E: TextEngine> text::TextRunnerState for EngineSlot<E> {
+impl<E: Engine> text::TextRunnerState for EngineSlot<E> {
     fn invalidate(&mut self) {
         self.component.fence.clear();
         // A cache slot resets at once; a pending transfer defers that to the
@@ -287,7 +287,7 @@ impl<E: TextEngine> text::TextRunnerState for EngineSlot<E> {
 /// Calls the guard before rows `first..end` change: every row component's
 /// rows, and for window components the positions one ring earlier, whose
 /// ring slots the writes take.
-pub(crate) fn guard_rows<E: TextEngine>(
+pub(crate) fn guard_rows<E: Engine>(
     slot: &EngineSlot<E>,
     first: Rows,
     end: Rows,
@@ -313,7 +313,7 @@ pub(crate) fn guard_rows<E: TextEngine>(
 /// Called before a pass writes rows `first..end` of `slot` (`BeforeWrite`);
 /// a state awaiting its reset guards every row first (`BeforeReset`). A
 /// state the adapter did not create has nothing to guard.
-pub(crate) fn guard_writes<E: TextEngine>(
+pub(crate) fn guard_writes<E: Engine>(
     slot: &EngineSlot<E>,
     first: usize,
     end: usize,
@@ -331,7 +331,7 @@ pub(crate) fn guard_writes<E: TextEngine>(
 
 /// Preserves or retires every borrower before the rows are released
 /// (`Release`); cannot refuse.
-pub(crate) fn release_rows<E: TextEngine>(slot: &EngineSlot<E>) {
+pub(crate) fn release_rows<E: Engine>(slot: &EngineSlot<E>) {
     let Some(handle) = slot.component.guard.clone() else {
         return;
     };
@@ -343,7 +343,7 @@ pub(crate) fn release_rows<E: TextEngine>(slot: &EngineSlot<E>) {
 /// `Invalidate`: false without changing the slot while a transfer is
 /// pending; otherwise the rows are released, the state reset to an empty
 /// frontier and the guard told.
-pub(crate) fn invalidate_slot<E: TextEngine>(slot: &mut EngineSlot<E>) -> bool {
+pub(crate) fn invalidate_slot<E: Engine>(slot: &mut EngineSlot<E>) -> bool {
     slot.component.fence.clear();
     if slot.component.pending() {
         return false;

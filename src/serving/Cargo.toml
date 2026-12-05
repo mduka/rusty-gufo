@@ -24,6 +24,10 @@ gufo-generation-parse.workspace = true
 gufo-audio-decode.workspace = true
 gufo-base64.workspace = true
 gufo-core.workspace = true
+# The speech synthesis contract the TTS service serves (no HIP).
+gufo-ext-tts.workspace = true
+# The speech recognition contract the ASR service serves (no HIP).
+gufo-ext-asr.workspace = true
 gufo-http.workspace = true
 gufo-http-client.workspace = true
 gufo-http-server.workspace = true

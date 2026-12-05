@@ -1,7 +1,7 @@
 [package]
-name = "gufo-ext"
+name = "gufo-ext-llm"
 version = "0.1.0"
-description = "The extension API's contracts: a text engine over an inventoried state, its tokenizer, prompt format and image input, the head of a logit row the host's sampler asks for, and speculation rounds that draw with the host's sampler"
+description = "The extension API's LLM contract: an engine over an inventoried state, its tokenizer, prompt format and image input, the head of a logit row the host's sampler asks for, and speculation rounds that draw with the host's sampler"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

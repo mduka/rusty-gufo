@@ -9,7 +9,6 @@
 
 pub mod arbiter;
 pub mod asr_metrics;
-pub mod asr_model;
 pub mod asr_service;
 pub mod audio_asr_api;
 pub mod audio_stream;
@@ -45,10 +44,11 @@ pub mod scheduler;
 pub mod sdapi;
 pub mod stop_sequences;
 pub mod tool_dialects;
-pub mod tts_model;
+pub mod transcription_audio;
 pub mod tts_service;
 pub mod util;
 pub mod video_api;
 pub mod video_jobs;
 pub mod video_model;
 pub mod voice_activity;
+pub mod wav;

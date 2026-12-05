@@ -1,7 +1,9 @@
-//! Nemotron 3.5 ASR Streaming 0.6B behind `gufo serve asr` and `gufo
-//! transcribe` (`runner.cpp` of the Nemotron ASR extension): uploads and PCM
-//! requests transcribed in cache-aware streaming passes on the Rust engine,
-//! and live transcriptions.
+//! Nemotron 3.5 ASR Streaming 0.6B as a speech recognition model of `gufo
+//! serve asr` and `gufo transcribe` (`runner.cpp` of the Nemotron ASR
+//! extension): uploads and PCM requests transcribed in cache-aware streaming
+//! passes, and live transcriptions. Requests and live transcriptions share
+//! the model, and their encoder passes take turns on the GPU in arrival
+//! order, so the host lets requests in together.
 //!
 //! Serve decodes uploads itself and passes 16 kHz PCM, as Gufo 0.39.0 does
 //! (#1419). The files `gufo transcribe` passes go through Gufo 0.34.0's
@@ -14,19 +16,19 @@
 //! while audio arrives ([`Live`]); the others after the commit, as in Gufo.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 use gufo_audio_decode::{AudioLimits, Formats, decode_audio, resample};
-use gufo_nemotron_asr::config::Config;
-use gufo_nemotron_asr::language::{language_name, resolve_language};
-use gufo_nemotron_asr::live::{Live, SHORT_PASS_FRAMES};
-use gufo_nemotron_asr::model::{Error, MAX_PASS_FRAMES, Model, Utterance};
-use gufo_nemotron_asr::tokenizer::TextDecoder;
-use gufo_serve::asr_model::{
-    AsrRunner, LiveTranscriber, LiveTranscription, TextDelta, TextSink, TranscriptionRequest,
-    TranscriptionResult, TranscriptionTimings,
+use gufo_ext_asr::{
+    AsrInfo, AsrModel, LiveTranscriber, LiveTranscription, TextDelta, TextSink, TranscriptionError,
+    TranscriptionRequest, TranscriptionResult, TranscriptionTimings,
 };
+
+use crate::config::Config;
+use crate::language::{language_name, resolve_language};
+use crate::live::{Live, SHORT_PASS_FRAMES};
+use crate::model::{Error, MAX_PASS_FRAMES, Model, Utterance};
+use crate::tokenizer::TextDecoder;
 
 /// The model ID requests may name (`ModelId`).
 pub const MODEL_ID: &str = "nemotron-3.5-asr-streaming-0.6b";
@@ -38,12 +40,6 @@ const MAX_SECONDS: u64 = 4 * 3600;
 /// Samples of an upload fed to the utterance at a time (30 s), so that the
 /// features never hold the whole recording (`kUploadBlock`).
 const UPLOAD_BLOCK: usize = 30 * RATE as usize;
-
-/// Whether `model_root` holds the Nemotron 3.5 ASR checkpoint
-/// (`ProbeNemotronAsr`).
-pub fn probe(model_root: &Path) -> bool {
-    gufo_nemotron_asr::probe::probe(model_root)
-}
 
 fn since(begin: Instant) -> f64 {
     begin.elapsed().as_secs_f64() * 1000.0
@@ -148,33 +144,45 @@ fn transcribe(
     })
 }
 
-/// Loads the model (`CreateNemotronAsrRunner`); requests and live
-/// transcriptions share it, and their encoder passes take turns on the GPU
-/// in arrival order.
-pub fn load(model_root: &Path) -> Result<Arc<Model>, String> {
-    Model::load(model_root).map(Arc::new)
+pub struct NemotronAsr {
+    info: AsrInfo,
+    model: Model,
 }
 
-/// Transcription requests of the loaded model (`Runner::Transcribe`).
-pub fn runner(model: Arc<Model>) -> AsrRunner {
-    // The extension reports no failure as invalid audio: its decode errors
-    // stay server errors.
-    Box::new(move |request, on_text, is_cancelled| {
-        transcribe(&model, request, on_text, is_cancelled).map_err(Into::into)
-    })
+impl NemotronAsr {
+    /// Loads the model (`CreateNemotronAsrRunner`).
+    pub fn load(model_root: &Path) -> Result<Self, String> {
+        let model = Model::load(model_root)?;
+        let info = AsrInfo { model_id: MODEL_ID.into(), aliases: Vec::new(), concurrent: true };
+        Ok(Self { info, model })
+    }
 }
 
-/// Live transcriptions of the loaded model at any input rate
-/// (`CreateLiveTranscription`).
-pub fn live_transcriber(model: Arc<Model>) -> Box<dyn LiveTranscriber> {
-    Box::new(LiveSessions(model))
+impl AsrModel for NemotronAsr {
+    fn info(&self) -> &AsrInfo {
+        &self.info
+    }
+
+    /// One request (`Runner::Transcribe`). The extension reports no failure
+    /// as invalid audio: its decode errors stay server errors.
+    fn transcribe(
+        &self,
+        request: &TranscriptionRequest,
+        on_text: Option<TextSink<'_>>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<TranscriptionResult, TranscriptionError> {
+        transcribe(&self.model, request, on_text, is_cancelled).map_err(Into::into)
+    }
+
+    /// Live transcriptions at any input rate (`CreateLiveTranscription`).
+    fn live(&self) -> Option<&dyn LiveTranscriber> {
+        Some(self)
+    }
 }
 
-struct LiveSessions(Arc<Model>);
-
-impl LiveTranscriber for LiveSessions {
+impl LiveTranscriber for NemotronAsr {
     fn create(&self, rate: u32) -> Result<Box<dyn LiveTranscription + '_>, String> {
-        let live = Live::new(&self.0, rate).map_err(message)?;
+        let live = Live::new(&self.model, rate).map_err(message)?;
         Ok(Box::new(LiveSession(live)))
     }
 }

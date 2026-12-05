@@ -5,6 +5,10 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* Speech servers answer to `qwen3-tts`, `qwen3-asr` and `qwen3-asr-1.7b`
+  only when Qwen3-TTS or Qwen3-ASR is loaded; OmniVoice, VoxCPM2 and
+  Nemotron ASR refuse these names with 400 `invalid_model` instead of
+  serving the request.
 * `gufo model`, as in Gufo 0.39.0 (#1522): `list`, `install <ID>`, `update`,
   `remove` and `verify` the weights every model pins by Hugging Face revision,
   size and SHA-256, downloaded over parallel, resumable connections with the

@@ -1,4 +1,4 @@
-//! Gemma 4 as a text engine: one engine session per state, prefill syncs
+//! Gemma 4 as an LLM engine: one engine session per state, prefill syncs
 //! with lookahead and in-pass boundaries, MTP cycles (the drafter, prompt
 //! lookup and siblings) over every drafting session in one verification
 //! forward, and the vision sidecar. The host runs everything around them
@@ -21,10 +21,10 @@ use std::sync::{Arc, PoisonError};
 
 use gufo_cache::{ComponentKind, Rows, first_chunk_row};
 use gufo_core::text::{self, Error, Result, Token};
-use gufo_ext::{
-    Concurrency, DecodeLane, Encode, EngineInfo, EngineResources, EngineState, FrontierRow,
+use gufo_ext_llm::{
+    Concurrency, DecodeLane, Encode, Engine, EngineInfo, EngineResources, EngineState, FrontierRow,
     ImageInput, Inventory, NO_HEAD, PassImage, PassInput, PassProgress, PromptFormat, Round,
-    RoundLane, Speculation, TextEngine, Tokenizer,
+    RoundLane, Speculation, Tokenizer,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, DeviceSlice, DeviceSliceMut, DeviceTensor, Stream};
 
@@ -509,7 +509,7 @@ impl Gemma4Engine {
     }
 }
 
-impl TextEngine for Gemma4Engine {
+impl Engine for Gemma4Engine {
     type State = Gemma4Session;
     type Images = Gemma4Images;
 

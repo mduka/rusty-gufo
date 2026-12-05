@@ -1,4 +1,4 @@
-//! Gathered copies ([`Transfers::Gathered`](gufo_ext::Transfers::Gathered),
+//! Gathered copies ([`Transfers::Gathered`](gufo_ext_llm::Transfers::Gathered),
 //! the Gemma 4 extension's `CopyRuns` batches): a slot's device copies wait
 //! for one launch of the engine's gather kernel on a stream. A copy that
 //! finds no gather of the slot copying and nothing queued on the stream
@@ -15,7 +15,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_cache::{Completion, CompletionSignal, Region, TransferResult};
-use gufo_ext::{GatherLaunch, TextEngine};
+use gufo_ext_llm::{Engine, GatherLaunch};
 use gufo_hip::cache_backing::{CopyRuns, TransferStream};
 use gufo_hip::{DeviceSlice, Stream, StreamFence};
 
@@ -65,7 +65,7 @@ pub trait GatherHome: Send + Sync {
 /// The engine's stream under its lock.
 pub(crate) struct EngineHome<E>(pub(crate) Arc<E>);
 
-impl<E: TextEngine> GatherHome for EngineHome<E> {
+impl<E: Engine> GatherHome for EngineHome<E> {
     fn with_stream(&self, f: &mut dyn FnMut(&Stream)) {
         self.0.with_stream(|stream| f(stream));
     }

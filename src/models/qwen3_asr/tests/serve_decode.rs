@@ -6,8 +6,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use gufo_ext_asr::{
+    AsrInfo, AsrModel, TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult,
+};
 use gufo_qwen3_asr::audio::{decode_recording, resample_mono_16k};
-use gufo_serve::asr_model::TranscriptionResult;
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::audio_asr_api::handle_audio_asr_api_request;
 use gufo_serve::http::HttpRequest;
@@ -37,6 +39,28 @@ fn stereo_wav() -> Vec<u8> {
     wav
 }
 
+/// Records the samples serve hands the model.
+struct Recorder {
+    info: AsrInfo,
+    seen: Arc<Mutex<Vec<f32>>>,
+}
+
+impl AsrModel for Recorder {
+    fn info(&self) -> &AsrInfo {
+        &self.info
+    }
+
+    fn transcribe(
+        &self,
+        request: &TranscriptionRequest,
+        _: Option<TextSink<'_>>,
+        _: &dyn Fn() -> bool,
+    ) -> Result<TranscriptionResult, TranscriptionError> {
+        self.seen.lock().expect("seen").clone_from(&request.pcm16k);
+        Ok(TranscriptionResult::default())
+    }
+}
+
 fn fixture(path: &str) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
     std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
@@ -50,18 +74,8 @@ fn serve_decode_matches_qwen3() {
         ("Ogg Vorbis", fixture("../../formats/audio_decode/tests/fixtures/vorbis-first.ogg")),
     ];
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let service = {
-        let seen = seen.clone();
-        AsrService::new(AsrServiceOptions {
-            validate_model: false,
-            runner: Some(Box::new(move |request, _, _| {
-                seen.lock().expect("seen").clone_from(&request.pcm16k);
-                Ok(TranscriptionResult::default())
-            })),
-            ..AsrServiceOptions::default()
-        })
-    };
-    let service = Arc::new(service);
+    let recorder = Recorder { info: AsrInfo::default(), seen: seen.clone() };
+    let service = Arc::new(AsrService::new(Box::new(recorder), AsrServiceOptions::default()));
     for (name, file) in inputs {
         let qwen = decode_recording(&file).unwrap_or_else(|error| panic!("{name}: {error}"));
         let mut body =

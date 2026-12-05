@@ -16,6 +16,7 @@ gpu = []
 [dependencies]
 gufo-audio-decode.workspace = true
 gufo-core.workspace = true
+gufo-ext-asr.workspace = true
 gufo-safetensors.workspace = true
 gufo-hip.workspace = true
 gufo-qwen3-asr-kernels = { path = "kernels" }
