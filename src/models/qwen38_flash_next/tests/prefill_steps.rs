@@ -18,7 +18,8 @@ use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::TextModelRunner;
 use gufo_qwen38_flash_next::engine::{Model, ModelOptions};
 use gufo_qwen38_flash_next::executor::SessionMode;
-use gufo_qwen38_flash_next::runner::{FlashNextRunner, RunnerOptions};
+use gufo_qwen38_flash_next::llm_engine;
+use gufo_qwen38_flash_next::runner::RunnerOptions;
 
 /// One continuation: the head, the decoded frontier and the step ends.
 struct Case {
@@ -30,7 +31,7 @@ struct Case {
 
 #[test]
 fn unaligned_continuation_steps_end_on_the_selection_block() {
-    let runner = FlashNextRunner::load(&RunnerOptions {
+    let runner = llm_engine::new(&RunnerOptions {
         model_path: trunk_path(),
         max_context: CONTEXT,
         persistence: false,

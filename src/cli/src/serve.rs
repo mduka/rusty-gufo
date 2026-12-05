@@ -770,7 +770,7 @@ fn start_flash_next(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<Arc<dyn TextGenerationBackend>> {
-    use gufo_qwen38_flash_next::runner::{FlashNextRunner, MtpOptions, RunnerOptions};
+    use gufo_qwen38_flash_next::runner::{MtpOptions, RunnerOptions};
     let mtp = match options.speculative {
         serve_cli::SpeculativeBackend::Disabled => None,
         serve_cli::SpeculativeBackend::Mtp => {
@@ -797,7 +797,7 @@ fn start_flash_next(
         }
     };
     let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
-    let runner = FlashNextRunner::load(&RunnerOptions {
+    let runner = gufo_qwen38_flash_next::llm_engine::new(&RunnerOptions {
         model_path: options.model.clone().into(),
         max_context: options.max_context,
         persistence: disk_cache,
@@ -807,7 +807,7 @@ fn start_flash_next(
             .then(|| options.vision_model.clone().into()),
         enable_yarn: options.enable_yarn,
     })?;
-    let expanded = runner.expanded_q8_0_tensors();
+    let expanded = runner.engine().expanded_q8_0_tensors();
     if expanded != 0 {
         logging::warn(
             "loader",
@@ -833,7 +833,7 @@ fn start_flash_next(
             );
         }
     }
-    prepare_vision(runner.vision_encoder())?;
+    prepare_vision(runner.engine().vision_encoder())?;
     let disk_cache = disk_cache.then(|| TextRunnerDiskCacheOptions {
         directory: options.cache_disk_directory.clone(),
         capacity_bytes: options.cache_disk_bytes,

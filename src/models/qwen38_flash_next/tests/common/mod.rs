@@ -8,7 +8,8 @@ use std::sync::Arc;
 use gufo_cache::{ComponentId, MutationGuard, ResourceLedger, ResourceLimits, Rows};
 use gufo_core::sampling::SamplingConfig;
 use gufo_core::text::TextModelRunner;
-use gufo_qwen38_flash_next::runner::{FlashNextRunner, FlashNextState};
+use gufo_engine_runner::{EngineRunner, EngineSlot};
+use gufo_qwen38_flash_next::llm_engine::FlashNextEngine;
 
 /// The context of the C++ QUALITY checks.
 pub const CONTEXT: u32 = 6145;
@@ -138,10 +139,16 @@ const NAMES: [&str; 25] = [
 /// preservation.
 pub struct NoGuard;
 
-impl MutationGuard<FlashNextState> for NoGuard {
+/// The host's runner over the engine.
+pub type Runner = EngineRunner<FlashNextEngine>;
+
+/// A state of the host's runner: a cache slot.
+pub type State = EngineSlot<FlashNextEngine>;
+
+impl MutationGuard<State> for NoGuard {
     fn before_overwrite(
         &self,
-        _slot: &FlashNextState,
+        _slot: &State,
         _id: ComponentId,
         _first: Rows,
         _end: Rows,
@@ -149,12 +156,12 @@ impl MutationGuard<FlashNextState> for NoGuard {
         Ok(())
     }
 
-    fn before_release(&self, _slot: &FlashNextState, _id: ComponentId, _first: Rows, _end: Rows) {}
+    fn before_release(&self, _slot: &State, _id: ComponentId, _first: Rows, _end: Rows) {}
 }
 
 /// A state of `runner` outside a cache: a slot its adapter creates, as the
 /// cache creates every serving state.
-pub fn state(runner: &FlashNextRunner) -> FlashNextState {
+pub fn state(runner: &Runner) -> State {
     let ledger = ResourceLedger::new(ResourceLimits::UNLIMITED);
     let resources = runner.create_cache_resources(&ledger, 0).unwrap();
     resources.adapter.create_slot(Arc::new(NoGuard)).unwrap()

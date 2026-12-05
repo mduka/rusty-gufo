@@ -25,26 +25,38 @@ cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu \
   --test quality --test serving --test snapshot --test checkpoint -- --ignored --nocapture
 ```
 
-The component-cache adapter (`src/continuation.rs`) keeps C++'s component
-inventory, metadata layout and compatibility identity (its unit checks, and
-`continuation_identity.rs` against C++'s goldens). On the artifact,
-`component_adapter.rs` ports `continuation_adapter_test.cpp` through the
-runner:
+The host's runner serves the engine of the extension API's LLM contract
+(`src/llm_engine.rs`). Its inventory keeps C++'s component layout, metadata
+and compatibility identity (`src/continuation.rs`; its unit checks, a unit
+check of the inventory against the layout, and `continuation_identity.rs`
+against C++'s goldens): pooled indexer rows count blocks and the draft
+block's rows lag the trunk, the raw indexer rings and the draft residual are
+assembled from pieces. On the artifact, `component_adapter.rs` ports
+`continuation_adapter_test.cpp` through the host's runner and inventory
+adapter:
 - checkpoints captured byte for byte restore into another slot with the same
   bytes and the same continuation, including a wrapping raw indexer ring and
   mid-decode draft state;
-- guards see borrowed rows intact before writes, resets and releases;
+- guards see borrowed rows intact before writes, resets and releases; a
+  prefill whose earlier tokens differ from the state's is refused and the
+  slot emptied;
 - pending transfers and failed loads latch;
 - a reassigned slot continues as a fresh one;
 - in-pass checkpoints equal the native in-pass restore and split passes;
-- keys keep the native rotation under dynamic YaRN;
+- keys keep the native rotation under dynamic YaRN, also in a capture of a
+  session past the native context;
 - image checkpoints restore only with their attachment.
+
+`conformance.rs` runs the host's checks, autoregressive and with MTP: round
+trips, refusals, lent rows, split prefills, and states decoding together
+emit what each emits alone.
 
 ```sh
 cargo test -p gufo-qwen38-flash-next --lib continuation
+cargo test -p gufo-qwen38-flash-next --lib llm_engine
 cargo test -p gufo-qwen38-flash-next --test continuation_identity
 cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu,models \
-  --test component_adapter -- --test-threads 1
+  --test component_adapter --test conformance -- --test-threads 1
 ```
 
 The kernel crate's GPU tests port the C++ operator checks of the routes this

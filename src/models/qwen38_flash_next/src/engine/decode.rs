@@ -105,6 +105,7 @@ impl Model {
                 .map_err(|e| e.to_string())?;
         if stop_at_eos && self.is_stop_token(anchor) {
             result.terminal_logprobs = anchor_logprobs;
+            result.stop_token = Some(anchor);
             result.stop = true;
             return Ok(());
         }
@@ -486,6 +487,7 @@ impl Model {
         }
         let logits =
             if pending.gpu_verification && !cpu_rows { Some(&mut s.logits[..]) } else { None };
+        result.stop_token = stop_token;
         self.executor.rollback(&mut s.native, keep, logits)?;
         if !pending.gpu_verification || cpu_rows {
             let at = (keep - 1) as usize * vocab;

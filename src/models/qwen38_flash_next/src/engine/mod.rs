@@ -222,6 +222,11 @@ pub struct DecodeResult {
     pub logprobs: Vec<sampling::TokenLogprobs>,
     /// Those of the stop token that ended the step.
     pub terminal_logprobs: Option<sampling::TokenLogprobs>,
+    /// The stop token that ended the step, where the step drew it: always
+    /// for an anchor or a verified row selected on the device or from
+    /// candidates, for a row verified on the host only with log
+    /// probabilities.
+    pub stop_token: Option<i32>,
 }
 
 /// One conversation's context: its tokens, the last token's logits and the

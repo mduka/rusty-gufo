@@ -81,15 +81,16 @@ the C++ build of the same model.
 | --- | --- | --- |
 | Qwen3.8 27B, dense Qwen3.5 | `qwen35`, Gufo `src/models/qwen/continuation_*` | metadata, logits, attention K/V append rows (256 per chunk, FP16), convolution and DeltaNet state, frontier; DFlash2 metadata, ring K/V and pending features. Rows are lent. |
 | Qwen3.6 35B-A3B | `qwen35moe`, the extension's `q35/model/continuation_*` | as the 27B; MTP metadata, last target row and the head's FP32 K/V as append rows one row behind the target, copied through device staging, never lent |
-| Qwen3.8 Flash-Next | `qwen38_flash_next`, Gufo `src/models/qwen38_flash_next/continuation_*` | tokens, logits, 160-byte metadata, convolution and recurrent state, K, V and pooled indexer append rows, the raw indexer tail, PLE history; with MTP the draft block's rows, residual and kept trunk rows. Rows are lent; where pages can be shared, checkpoints keep the K, V and pooled-key pages and restores map them (`shared_restore`, Gufo #1308). |
+| Qwen3.8 Flash-Next | `qwen38_flash_next`'s engine inventory (`llm_engine`), Gufo `src/models/qwen38_flash_next/continuation_*` | tokens, logits, 160-byte metadata, convolution and recurrent state, K, V and pooled indexer append rows (pooled and draft rows of counts of their own), the raw indexer tail, PLE history; with MTP the draft block's rows, residual and kept trunk rows. Rows are lent, except under dynamic YaRN, whose re-rotation rewrites every key row; restores copy every row, where Gufo maps the pages a checkpoint fills (`shared_restore`, Gufo #1308). |
 | DeepSeek V4 Flash | `deepseek_v4_flash`, Gufo #1003 | tokens, logits, 192-byte metadata, per layer the sliding window and compressor frontiers, compressed attention and ratio-4 indexer rows as append rows (one per `ratio` tokens), DSpark windows. Rows are copied at capture; a checkpoint inherits its parent's chunks. |
 | Gemma 4 | `gemma4`, the extension's `continuation_*` | tokens and global layers' K/V as append rows (256 per chunk), sliding layers' K/V as window rows (64 per chunk), logits, the frontier hidden state, image records. Rows are copied by a gather kernel (`copy_runs`). |
 | Nemotron 3.5 Bolt | `nemotron`, the extension's `continuation_*` | logits, 16-byte metadata, Mamba convolution and SSM state, attention K/V append rows; with LiLiCorr the drafter's rings and anchor rows. Rows are copied. |
 
 Transfers of an idle slot are settled copies on the cache's transfer streams,
 without the model lock, as Gufo copies on independent streams. Flash-Next
-orders two kinds on the model's stream under its lock: keys converted back
-to the native rotation (#905) and rows another slot lends. Its transfer pool
+converts keys back to the native rotation (#905) on the model's stream under
+its lock and reads them on the host, as it reads an in-pass checkpoint's
+state in executor storage. Its transfer pool
 (Gufo #1195) shares `sessions + 1` FIFO streams between `18 * sessions + 1`
 leases (`plan_component_transfers`, `TransferPool::with_lanes`): a lease's
 completion waits for its own event, never for another lease's later copy on

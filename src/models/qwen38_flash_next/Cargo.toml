@@ -20,6 +20,9 @@ models = []
 [dependencies]
 gufo-cache.workspace = true
 gufo-core.workspace = true
+# The host's runner and the LLM contract the engine implements.
+gufo-engine-runner.workspace = true
+gufo-ext-llm.workspace = true
 gufo-formats.workspace = true
 gufo-hip = { workspace = true, features = ["cache"] }
 # Session state declarations of the demand-mapped K/V.
@@ -32,6 +35,8 @@ gufo-qwen-kernels = { path = "../qwen/kernels" }
 gufo-qwen = { path = "../qwen" }
 
 [dev-dependencies]
+# The conformance checks of the engine under the host's runner.
+gufo-engine-runner = { workspace = true, features = ["testing"] }
 # The scheduled backend of the serving QUALITY check.
 gufo-serve.workspace = true
 

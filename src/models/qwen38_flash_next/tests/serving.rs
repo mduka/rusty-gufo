@@ -1,7 +1,7 @@
 //! The serving QUALITY check of Qwen3.8 Flash-Next (`CheckServingSampling`
-//! in `tests/models/qwen38_flash_next/session_test.cpp`) on the Rust runner
-//! behind the scheduled backend: every sampling strategy completes through
-//! AR and MTP serving, replays, runs in concurrent pairs with the same
+//! in `tests/models/qwen38_flash_next/session_test.cpp`) on the host's
+//! runner behind the scheduled backend: every sampling strategy completes
+//! through AR and MTP serving, replays, runs in concurrent pairs with the same
 //! tokens (batched execution reported), keeps the AR and greedy prefix for
 //! every budget, and hands the sampler to the session exactly as a direct
 //! engine session sees it. The C++ check shares one model between both
@@ -17,11 +17,12 @@ mod common;
 
 use std::sync::{Arc, Barrier};
 
-use common::{CONTEXT, mtp_path, sampling_cases, trunk_path};
+use common::{CONTEXT, Runner, mtp_path, sampling_cases, trunk_path};
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_qwen38_flash_next::engine::{Model, ModelOptions};
 use gufo_qwen38_flash_next::executor::SessionMode;
-use gufo_qwen38_flash_next::runner::{FlashNextRunner, MtpOptions, RunnerOptions};
+use gufo_qwen38_flash_next::llm_engine;
+use gufo_qwen38_flash_next::runner::{MtpOptions, RunnerOptions};
 use gufo_serve::backend::{GenerationResult, TextGenerationBackend};
 use gufo_serve::pool::TextRunnerPool;
 use gufo_serve::scheduled_backend::ScheduledBackend;
@@ -29,8 +30,8 @@ use gufo_serve::scheduler::TextSchedulerPolicy;
 
 const SESSIONS: usize = 2;
 
-fn backend(mtp: bool) -> ScheduledBackend<FlashNextRunner> {
-    let runner = FlashNextRunner::load(&RunnerOptions {
+fn backend(mtp: bool) -> ScheduledBackend<Runner> {
+    let runner = llm_engine::new(&RunnerOptions {
         model_path: trunk_path(),
         max_context: CONTEXT,
         persistence: false,
@@ -45,7 +46,7 @@ fn backend(mtp: bool) -> ScheduledBackend<FlashNextRunner> {
 }
 
 fn complete(
-    backend: &ScheduledBackend<FlashNextRunner>,
+    backend: &ScheduledBackend<Runner>,
     prompt: &str,
     max_tokens: usize,
     config: &SamplingConfig,

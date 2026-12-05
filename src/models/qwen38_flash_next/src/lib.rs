@@ -15,6 +15,7 @@ pub mod device;
 pub mod engine;
 pub mod executor;
 mod forward;
+pub mod llm_engine;
 pub mod lookup;
 pub mod mtp;
 pub mod ngram;

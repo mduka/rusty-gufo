@@ -16,12 +16,13 @@ mod common;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use common::{mtp_path, trunk_path};
+use common::{Runner, mtp_path, trunk_path};
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::{TextModelRunner, Token};
 use gufo_qwen38_flash_next::engine::{DecodeRequest, Model, ModelOptions, SyncProgress};
 use gufo_qwen38_flash_next::executor::SessionMode;
-use gufo_qwen38_flash_next::runner::{FlashNextRunner, MtpOptions, RunnerOptions};
+use gufo_qwen38_flash_next::llm_engine;
+use gufo_qwen38_flash_next::runner::{MtpOptions, RunnerOptions};
 use gufo_serve::layered_prefill::{LayeredPrefillCase, check_layered_prefill};
 
 /// One model on the device at a time.
@@ -38,12 +39,12 @@ fn ledger(entries: usize) -> String {
     text + "Which part does entry 42 hold? Answer briefly."
 }
 
-fn runner(mtp: bool) -> Arc<FlashNextRunner> {
+fn runner(mtp: bool) -> Arc<Runner> {
     if !trunk_path().exists() || (mtp && !mtp_path().exists()) {
         panic!("the Flash-Next artifacts are missing");
     }
     Arc::new(
-        FlashNextRunner::load(&RunnerOptions {
+        llm_engine::new(&RunnerOptions {
             model_path: trunk_path(),
             max_context: CONTEXT,
             persistence: false,
@@ -56,11 +57,11 @@ fn runner(mtp: bool) -> Arc<FlashNextRunner> {
     )
 }
 
-fn tokens(runner: &FlashNextRunner, text: &str) -> Vec<Token> {
+fn tokens(runner: &Runner, text: &str) -> Vec<Token> {
     runner.tokenize(text).unwrap()
 }
 
-fn check(name: &str, runner: &Arc<FlashNextRunner>, test: &LayeredPrefillCase) -> bool {
+fn check(name: &str, runner: &Arc<Runner>, test: &LayeredPrefillCase) -> bool {
     let failures = check_layered_prefill(runner, test);
     for failure in &failures {
         eprintln!("{name}: {failure}");
@@ -72,7 +73,7 @@ fn check(name: &str, runner: &Arc<FlashNextRunner>, test: &LayeredPrefillCase) -
 /// The checks of the C++ test for one loaded mode: three decoders batched in
 /// every round, then one decoder with 8 and 3 groups, without and with the
 /// cache's planned prompt checkpoints.
-fn conformance(mode: &str, runner: &Arc<FlashNextRunner>) {
+fn conformance(mode: &str, runner: &Arc<Runner>) {
     let profile = runner.scheduling_profile();
     assert_eq!(
         (profile.pass_tokens, profile.max_layer_groups, profile.max_yield_decode_width),

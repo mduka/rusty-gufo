@@ -1,7 +1,8 @@
-//! What the component-cache adapter ([`crate::continuation`]) reads and
-//! replaces of a session: the host frontier a checkpoint's metadata carries,
-//! the start and end of an in-place restore and the reset of a reassigned
-//! slot (the `Session` side of Gufo's `ContinuationAdapter`).
+//! What the engine's state ([`crate::llm_engine`]) reads and replaces of a
+//! session for the component cache: the host frontier a checkpoint's
+//! metadata carries ([`crate::continuation`]), the start and end of an
+//! in-place restore and the reset of a reassigned slot (the `Session` side
+//! of Gufo's `ContinuationAdapter`).
 
 use super::*;
 use crate::ngram::NgramHistory;
@@ -103,21 +104,6 @@ impl Model {
     /// Sessions take the YaRN factor their positions need.
     pub(crate) fn dynamic_yarn(&self) -> bool {
         self.executor.dynamic_yarn()
-    }
-
-    /// Dynamic YaRN re-rotates the session's keys before a step that ends
-    /// at `end` (`SetYarnFactor`): every key row and pooled block of the
-    /// trunk and the draft block is rewritten.
-    pub(crate) fn rerotates(&self, s: &Session, end: usize) -> bool {
-        self.executor.dynamic_yarn()
-            && self.executor.yarn_level_for(end) != self.executor.yarn_factor(&s.native)
-    }
-
-    /// The position a decode step of at most `max_tokens` tokens takes its
-    /// YaRN level for (as `prepare_decode`).
-    pub(crate) fn decode_end(&self, s: &Session, max_tokens: usize) -> usize {
-        let room = s.context_size() as usize - s.tokens.len();
-        s.tokens.len() + max_tokens.min(room).min(self.max_speculative() as usize) + 1
     }
 
     /// Writes key rows `first..first + count` of `rows` (a cache of `native`

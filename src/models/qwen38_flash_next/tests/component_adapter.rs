@@ -1,7 +1,7 @@
-//! The component-cache adapter on the artifact
+//! The component cache's adapter of the engine's inventory on the artifact
 //! (`tests/models/qwen38_flash_next/continuation_adapter_test.cpp`, `Check`
-//! and `CheckSlotReuse`), driven through the runner, which guards the rows
-//! each step writes:
+//! and `CheckSlotReuse`), driven through the host's runner, which guards the
+//! rows each step writes:
 //! cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu,models --test component_adapter
 //!
 //! Checkpoints captured byte for byte (rows in 97-row pieces, private state
@@ -19,7 +19,7 @@ mod common;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use common::{mtp_path, trunk_path, vision_sidecar};
+use common::{Runner, State, mtp_path, trunk_path, vision_sidecar};
 use gufo_cache::{
     Adapter, CheckpointPurpose, CheckpointRequest, ComponentId, ComponentPosition,
     ExecutionHistory, IdleSpillConfig, InputIdentity, LeasedSlot, MutationGuard, Region,
@@ -30,16 +30,18 @@ use gufo_core::text::{
     Error, TextModelRunner, TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextRunnerState,
     Token,
 };
+use gufo_engine_runner::{EngineRunner, InventoryAdapter};
+use gufo_ext_llm::Engine;
 use gufo_hip::cache_backing::{
     PinnedPages, RESTORE_LEASES, RESTORE_PRIORITY, RESTORE_STREAMS, TransferPool,
 };
 use gufo_hip::copy_engine::device_copy_engine;
-use gufo_qwen38_flash_next::continuation::FlashNextAdapter;
-use gufo_qwen38_flash_next::engine::{Model, ModelOptions};
+use gufo_qwen38_flash_next::engine::{Model, ModelOptions, Session};
+use gufo_qwen38_flash_next::llm_engine::{self, FlashNextEngine};
 use gufo_qwen38_flash_next::rope_scaling::RopeScaling;
-use gufo_qwen38_flash_next::runner::{FlashNextRunner, FlashNextState, MtpOptions, RunnerOptions};
+use gufo_qwen38_flash_next::runner::{MtpOptions, RunnerOptions};
 
-type FlashAdapter = dyn Adapter<Slot = FlashNextState>;
+type FlashAdapter = dyn Adapter<Slot = State>;
 
 const CONTEXT: u32 = 16384;
 /// Bytes per private piece: not a multiple of any row.
@@ -47,8 +49,8 @@ const PIECE: usize = (1 << 20) + 13;
 /// Rows per row copy.
 const ROWS: Rows = 97;
 
-fn runner(mtp: bool) -> FlashNextRunner {
-    FlashNextRunner::load(&RunnerOptions {
+fn runner(mtp: bool) -> Runner {
+    llm_engine::new(&RunnerOptions {
         model_path: trunk_path(),
         max_context: CONTEXT,
         persistence: false,
@@ -62,7 +64,7 @@ fn runner(mtp: bool) -> FlashNextRunner {
 
 /// 10,000 tokens of repeated text with a code request ending at 8203: the
 /// repeated prefix accepts most drafts, the request also rejects some.
-fn prompt(runner: &FlashNextRunner) -> Vec<Token> {
+fn prompt(runner: &Runner) -> Vec<Token> {
     let pattern = runner
         .tokenize(
             "The quick brown fox jumps over the lazy dog. Strix Halo executes \
@@ -80,6 +82,31 @@ fn prompt(runner: &FlashNextRunner) -> Vec<Token> {
     prompt
 }
 
+/// The engine session of a slot.
+fn session(state: &State) -> &Session {
+    state.engine().session()
+}
+
+/// The engine session of a slot, for steps run on the model directly; the
+/// slot guards every row first.
+fn session_mut(state: &mut State) -> &mut Session {
+    state.engine_mut().unwrap().session_mut()
+}
+
+/// The host's runner over an engine of a model loaded with options of the
+/// check's own, and its inventory adapter.
+fn engine_runner(
+    model: Model,
+    mtp: bool,
+    context: u32,
+    identity: &[u8],
+) -> (Runner, InventoryAdapter<FlashNextEngine>) {
+    let engine = FlashNextEngine::with_model(model, mtp, context, identity.to_vec()).unwrap();
+    let runner = EngineRunner::new(engine);
+    let adapter = InventoryAdapter::new(Arc::clone(runner.engine()), identity.to_vec()).unwrap();
+    (runner, adapter)
+}
+
 /// Every component's bytes at a frontier.
 #[derive(Clone, PartialEq)]
 struct Checkpoint {
@@ -95,7 +122,7 @@ fn wait(mut done: gufo_cache::Completion) {
     assert!(done.succeeded_after_wait(), "transfer failed");
 }
 
-fn capture(adapter: &FlashAdapter, state: &FlashNextState, streams: &TransferPool) -> Checkpoint {
+fn capture(adapter: &FlashAdapter, state: &State, streams: &TransferPool) -> Checkpoint {
     let positions = adapter.positions(state);
     assert_eq!(positions.len(), adapter.components().len());
     let mut bytes = Vec::new();
@@ -137,7 +164,7 @@ fn capture(adapter: &FlashAdapter, state: &FlashNextState, streams: &TransferPoo
 /// copy there, as a restore beside decode.
 fn load(
     adapter: &FlashAdapter,
-    state: &mut FlashNextState,
+    state: &mut State,
     checkpoint: &Checkpoint,
     streams: &TransferPool,
     omit_last: bool,
@@ -212,7 +239,7 @@ impl Guard {
         self.lock().borrowed = None;
     }
 
-    fn check(&self, slot: &FlashNextState, id: ComponentId, first: Rows, end: Rows) {
+    fn check(&self, slot: &State, id: ComponentId, first: Rows, end: Rows) {
         let mut state = self.lock();
         let i = id.0 as usize - 1;
         let Some(borrowed) = &state.borrowed else {
@@ -240,10 +267,10 @@ impl Guard {
     }
 }
 
-impl MutationGuard<FlashNextState> for Guard {
+impl MutationGuard<State> for Guard {
     fn before_overwrite(
         &self,
-        slot: &FlashNextState,
+        slot: &State,
         id: ComponentId,
         first: Rows,
         end: Rows,
@@ -253,7 +280,7 @@ impl MutationGuard<FlashNextState> for Guard {
         Ok(())
     }
 
-    fn before_release(&self, slot: &FlashNextState, id: ComponentId, first: Rows, end: Rows) {
+    fn before_release(&self, slot: &State, id: ComponentId, first: Rows, end: Rows) {
         self.lock().releases += 1;
         self.check(slot, id, first, end);
     }
@@ -264,7 +291,7 @@ impl MutationGuard<FlashNextState> for Guard {
 }
 
 struct Fixture {
-    runner: FlashNextRunner,
+    runner: Runner,
     adapter: Arc<FlashAdapter>,
     streams: TransferPool,
     _ledger: ResourceLedger,
@@ -296,7 +323,7 @@ impl Fixture {
         Self { runner, adapter: resources.adapter.clone(), streams, _ledger: ledger }
     }
 
-    fn slot(&self) -> (FlashNextState, Arc<Guard>) {
+    fn slot(&self) -> (State, Arc<Guard>) {
         let guard = Arc::new(Guard::default());
         *guard.adapter.lock().unwrap() = Some(self.adapter.clone());
         *guard.streams.lock().unwrap() = Some(self.streams.clone());
@@ -306,13 +333,13 @@ impl Fixture {
 
     /// A capture of `state` in the adapter's capture scope, as the serving
     /// cache's (which applies the chained recurrent state first).
-    fn capture(&self, state: &mut FlashNextState) -> Checkpoint {
+    fn capture(&self, state: &mut State) -> Checkpoint {
         let _scope = self.adapter.begin_capture(state).unwrap();
         capture(self.adapter.as_ref(), state, &self.streams)
     }
 
     /// Restores `checkpoint` and reconciles the runner's position.
-    fn restore(&self, state: &mut FlashNextState, checkpoint: &Checkpoint) {
+    fn restore(&self, state: &mut State, checkpoint: &Checkpoint) {
         load(self.adapter.as_ref(), state, checkpoint, &self.streams, false);
         assert!(
             self.adapter.validate(state, &checkpoint.positions).unwrap(),
@@ -323,7 +350,7 @@ impl Fixture {
     }
 
     /// Prefills `prompt` from the state's position in the runner's steps.
-    fn sync(&self, state: &mut FlashNextState, prompt: &[Token], from: usize) {
+    fn sync(&self, state: &mut State, prompt: &[Token], from: usize) {
         let mut position = from;
         while position < prompt.len() {
             let step =
@@ -333,8 +360,8 @@ impl Fixture {
     }
 
     /// `count` decoded tokens, greedy or sampled (`Decode`).
-    fn decode(&self, state: &mut FlashNextState, count: usize, sampled: bool) -> Vec<Token> {
-        let history: Vec<Token> = state.session().tokens().iter().map(|&t| t as Token).collect();
+    fn decode(&self, state: &mut State, count: usize, sampled: bool) -> Vec<Token> {
+        let history: Vec<Token> = session(state).tokens().iter().map(|&t| t as Token).collect();
         let config = SamplingConfig {
             temperature: if sampled { 0.8 } else { 0.0 },
             top_k: 20,
@@ -355,8 +382,8 @@ impl Fixture {
     }
 }
 
-fn same_logits(a: &FlashNextState, b: &FlashNextState) {
-    let (x, y) = (a.session().logits(), b.session().logits());
+fn same_logits(a: &State, b: &State) {
+    let (x, y) = (session(a).logits(), session(b).logits());
     assert!(
         x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()),
         "restored next-step logits differ"
@@ -372,7 +399,7 @@ fn check(mtp: bool) {
     let (mut b, _guard_b) = f.slot();
     // Plans assume the widest passes, which stay below this 16,384 context.
     let (capacity, through) = {
-        let model = f.runner.model().lock().unwrap();
+        let model = f.runner.engine().model().lock().unwrap();
         (model.planned_chunk() as Rows, model.planned_through() as Rows)
     };
     assert!(through < 16384, "widest pass reaches the test context");
@@ -410,7 +437,7 @@ fn check(mtp: bool) {
             "{name}: restored continuation differs"
         );
         same_logits(&a, &b);
-        let (sa, sb) = (a.session().statistics(), b.session().statistics());
+        let (sa, sb) = (session(&a).statistics(), session(&b).statistics());
         assert!(
             sa.drafted == sb.drafted && sa.accepted == sb.accepted,
             "{name}: restored draft sequence or acceptance differs"
@@ -436,13 +463,17 @@ fn check(mtp: bool) {
             f.capture(&mut a) == checkpoint,
             "{name}: earlier recurrent boundary was truncated"
         );
-        // A step from the boundary whose prompt differs before it: the
-        // session restarts and the guard sees every row.
+        // A step from the boundary whose prompt differs before it: a pass
+        // continues the state's tokens only, so the step is refused and the
+        // slot emptied, whose release preserves every borrowed row first.
         let mut edited = prompt[..boundary + 5].to_vec();
         edited[boundary / 2] = if edited[boundary / 2] == 1 { 2 } else { 1 };
-        let before = guard_a.lock().overwrites;
-        f.sync(&mut a, &edited, boundary);
-        assert!(guard_a.lock().overwrites > before, "{name}: edited prefill skipped guards");
+        let before = guard_a.lock().releases;
+        assert!(
+            f.runner.prefill(&mut a, &edited, boundary, 5).is_err(),
+            "{name}: a pass continued tokens the state does not hold"
+        );
+        assert!(guard_a.lock().releases > before, "{name}: the refused step kept its rows");
         assert!(guard_a.lock().detached.iter().any(|&d| d));
         guard_a.forget();
         assert!(adapter.invalidate(&mut a) && adapter.is_valid(&a));
@@ -547,8 +578,8 @@ fn check(mtp: bool) {
 /// at `end` within the narrow through capacity; returns where that step
 /// starts. The steps take one narrow chunk each, as beside a decoder: an
 /// unbounded budget would take a wide pass (Gufo #1265) and reach `end`.
-fn prefill_before(f: &Fixture, state: &mut FlashNextState, prompt: &[Token], end: usize) -> usize {
-    let mut offset = state.session().position() as usize;
+fn prefill_before(f: &Fixture, state: &mut State, prompt: &[Token], end: usize) -> usize {
+    let mut offset = session(state).position() as usize;
     while end - offset > THROUGH {
         offset += f
             .runner
@@ -570,13 +601,13 @@ const THROUGH: usize = CHUNK + 128;
 /// goes on. A consumer that fails abandons the step as a failed request
 /// does: the state is invalidated once its transfers settle.
 fn prefill_through_components(
-    runner: &FlashNextRunner,
-    state: &mut FlashNextState,
+    runner: &Runner,
+    state: &mut State,
     prompt: &[Token],
     offset: usize,
     budget: usize,
     boundaries: &[usize],
-    consume: &mut dyn FnMut(&FlashNextState, usize) -> gufo_core::text::Result<()>,
+    consume: &mut dyn FnMut(&State, usize) -> gufo_core::text::Result<()>,
 ) -> gufo_core::text::Result<TextPrefillStep> {
     let pass = TextPrefillPass {
         prompt,
@@ -606,16 +637,16 @@ fn prefill_through_components(
 /// `CheckInPass`: a component checkpoint captured inside a prefill pass
 /// reports the positions its admission predicted, has the bytes of the
 /// native in-pass checkpoint restored into another slot, and continues as
-/// that does; a consumer that fails, or returns with a transfer pending,
-/// fails the step after its transfers settle.
+/// that does; a consumer that fails fails the step, and a read of the
+/// boundary's private state (executor storage) has ended when the consumer
+/// returns.
 fn check_in_pass(mtp: bool) {
     let name = if mtp { "MTP" } else { "AR" };
     let f = Fixture::new(mtp);
     let adapter = f.adapter.as_ref();
     let prompt = prompt(&f.runner);
-    // The runner's model drives the reference slot on the engine directly.
-    let model = f.runner.model().clone();
-    let engine = FlashNextAdapter::new(model.clone(), mtp, CONTEXT, b"in-pass".to_vec()).unwrap();
+    // The engine's model drives the reference slot directly.
+    let model = f.runner.engine().model().clone();
     let (mut a, _guard_a) = f.slot();
     let (mut b, _guard_b) = f.slot();
     for boundary in [2047usize, 8192, 8203] {
@@ -642,19 +673,16 @@ fn check_in_pass(mtp: bool) {
             },
         )
         .unwrap();
-        assert!(step.decode_ready && a.session().position() as usize == end);
+        assert!(step.decode_ready && session(&a).position() as usize == end);
         let frozen = frozen.expect("the consumer ran");
         // The native in-pass checkpoint (`SyncThrough`), restored as a
         // session snapshot (`RestoreSnapshot`).
         prefill_before(&f, &mut b, &prompt, end);
         let tokens: Vec<i32> = prompt[..end].iter().map(|&t| t as i32).collect();
-        let (native, _) = model
-            .lock()
-            .unwrap()
-            .sync_through(engine.unguarded_session(&mut b).unwrap(), &tokens, boundary)
-            .unwrap();
+        let (native, _) =
+            model.lock().unwrap().sync_through(session_mut(&mut b), &tokens, boundary).unwrap();
         same_logits(&a, &b);
-        model.lock().unwrap().restore(engine.unguarded_session(&mut b).unwrap(), &native).unwrap();
+        model.lock().unwrap().restore(session_mut(&mut b), &native).unwrap();
         f.runner.reconcile_state(&mut b, boundary).unwrap();
         assert!(
             frozen == f.capture(&mut b),
@@ -669,7 +697,7 @@ fn check_in_pass(mtp: bool) {
         );
         same_logits(&a, &b);
         if mtp {
-            assert!(a.session().statistics().drafted > 0);
+            assert!(session(&a).statistics().drafted > 0);
         }
         assert!(adapter.invalidate(&mut a) && adapter.invalidate(&mut b));
     }
@@ -693,13 +721,13 @@ fn check_in_pass(mtp: bool) {
                 if fail { Err(Error::runtime("rejected in-pass consumer")) } else { Ok(()) }
             },
         );
-        assert!(result.is_err(), "{name}: an in-pass step kept a pending capture");
+        assert_eq!(result.is_err(), fail, "{name}: the step's end ignored its consumer");
         let mut pending = pending.unwrap();
         assert!(
             pending.ready() && pending.succeeded_after_wait(),
-            "{name}: a failed consumer left a transfer reading retired storage"
+            "{name}: a read of the boundary's executor storage outlived the consumer"
         );
-        assert!(adapter.invalidate(&mut a), "{name}: failed in-pass step did not drain");
+        assert!(adapter.invalidate(&mut a), "{name}: the in-pass step did not drain");
     }
     println!("{name},in_pass,PASS");
 }
@@ -780,7 +808,7 @@ fn check_in_pass_many(mtp: bool) {
         assert_eq!(offset, pass_end, "{name}: the step left its planned pass");
     }
     assert_eq!(order, [0, 1, 2, 3], "{name}: in-pass captures out of order");
-    assert_eq!(a.session().position() as usize, END);
+    assert_eq!(session(&a).position() as usize, END);
     let mut split = splits.iter().copied().peekable();
     let mut at = 0;
     for (i, &point) in points.iter().enumerate() {
@@ -828,7 +856,7 @@ fn check_slot_reuse(mtp: bool) {
     let f = Fixture::new(mtp);
     let adapter = f.adapter.as_ref();
     let (mut reused, _guard) = f.slot();
-    let empty_bytes = reused.session().allocated_bytes();
+    let empty_bytes = session(&reused).allocated_bytes();
     let first = f.runner.tokenize("Continue: red, blue, red, blue,").unwrap();
     let next = f
         .runner
@@ -837,14 +865,14 @@ fn check_slot_reuse(mtp: bool) {
     f.sync(&mut reused, &first, 0);
     let _ = f.decode(&mut reused, 48, false);
     for sampled in [false, true] {
-        let warm_bytes = reused.session().allocated_bytes();
+        let warm_bytes = session(&reused).allocated_bytes();
         if mtp {
-            assert!(warm_bytes > empty_bytes && reused.session().statistics().drafted > 0);
+            assert!(warm_bytes > empty_bytes && session(&reused).statistics().drafted > 0);
         }
         assert!(adapter.invalidate(&mut reused), "slot reassignment failed");
-        assert!(reused.session().position() == 0 && reused.session().tokens().is_empty());
+        assert!(session(&reused).position() == 0 && session(&reused).tokens().is_empty());
         assert_eq!(
-            reused.session().allocated_bytes(),
+            session(&reused).allocated_bytes(),
             warm_bytes,
             "{name}: slot reassignment discarded reusable rollback"
         );
@@ -852,14 +880,14 @@ fn check_slot_reuse(mtp: bool) {
         f.sync(&mut reused, &next, 0);
         f.sync(&mut fresh, &next, 0);
         same_logits(&reused, &fresh);
-        let (r0, f0) = (reused.session().statistics(), fresh.session().statistics());
+        let (r0, f0) = (session(&reused).statistics(), session(&fresh).statistics());
         assert_eq!(
             f.decode(&mut reused, 48, sampled),
             f.decode(&mut fresh, 48, sampled),
             "{name}: retained slot scratch changed continuation tokens"
         );
         same_logits(&reused, &fresh);
-        let (r1, f1) = (reused.session().statistics(), fresh.session().statistics());
+        let (r1, f1) = (session(&reused).statistics(), session(&fresh).statistics());
         assert!(
             r1.drafted - r0.drafted == f1.drafted - f0.drafted
                 && r1.accepted - r0.accepted == f1.accepted - f0.accepted,
@@ -881,24 +909,24 @@ const YARN_LOGIT_BOUND: f64 = 0.5;
 /// need.
 fn check_dynamic_yarn(mtp: bool) {
     let name = if mtp { "MTP" } else { "AR" };
-    let model = Arc::new(Mutex::new(
-        Model::load(
-            &trunk_path(),
-            ModelOptions {
-                max_context: YARN_CONTEXT,
-                mtp_model_path: Some(mtp_path()),
-                rope_scaling: Some(RopeScaling {
-                    factor: 2.5,
-                    original_context: 2048,
-                    ..RopeScaling::default()
-                }),
-                ..ModelOptions::default()
-            },
-        )
-        .unwrap(),
-    ));
-    let adapter =
-        FlashNextAdapter::new(model.clone(), mtp, YARN_CONTEXT, b"yarn".to_vec()).unwrap();
+    let loaded = Model::load(
+        &trunk_path(),
+        ModelOptions {
+            max_context: YARN_CONTEXT,
+            mtp_model_path: Some(mtp_path()),
+            rope_scaling: Some(RopeScaling {
+                factor: 2.5,
+                original_context: 2048,
+                ..RopeScaling::default()
+            }),
+            ..ModelOptions::default()
+        },
+    )
+    .unwrap();
+    let (runner, adapter) = engine_runner(loaded, mtp, YARN_CONTEXT, b"yarn");
+    let model = runner.engine().model().clone();
+    // A step may re-rotate every key row: the state lends none.
+    assert!(!runner.engine().inventory().lends_append_rows());
     let streams = TransferPool::new(2).unwrap();
     let mut slot = adapter.create_slot(Arc::new(Guard::default())).unwrap();
     let pattern = model.lock().unwrap().tokenize(
@@ -906,9 +934,8 @@ fn check_dynamic_yarn(mtp: bool) {
          deterministic benchmark sequence. ",
     );
     let prompt: Vec<i32> = (0..4500).map(|i| pattern[i % pattern.len()]).collect();
-    let sync = |slot: &mut FlashNextState, tokens: &[i32]| {
-        let session = adapter.unguarded_session(slot).unwrap();
-        model.lock().unwrap().sync(session, tokens).unwrap();
+    let sync = |slot: &mut State, tokens: &[i32]| {
+        model.lock().unwrap().sync(session_mut(slot), tokens).unwrap();
     };
     sync(&mut slot, &prompt[..1024]);
     let native = capture(&adapter, &slot, &streams);
@@ -943,9 +970,9 @@ fn check_dynamic_yarn(mtp: bool) {
     let mut worst = 0f64;
     for &token in &prompt[..16] {
         let mut m = model.lock().unwrap();
-        m.evaluate(adapter.unguarded_session(&mut slot).unwrap(), token).unwrap();
-        m.evaluate(adapter.unguarded_session(&mut restored).unwrap(), token).unwrap();
-        let (a, b) = (slot.session().logits(), restored.session().logits());
+        m.evaluate(session_mut(&mut slot), token).unwrap();
+        m.evaluate(session_mut(&mut restored), token).unwrap();
+        let (a, b) = (session(&slot).logits(), session(&restored).logits());
         let total: f64 = a.iter().zip(b).map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs()).sum();
         worst = worst.max(total / a.len() as f64);
     }
@@ -980,35 +1007,31 @@ fn image_prompt(blue: bool) -> gufo_qwen::vision::Prompt {
 /// before and between a prompt's images keep its future images.
 fn check_images(mtp: bool) {
     let name = if mtp { "MTP" } else { "AR" };
-    let model = Arc::new(Mutex::new(
-        Model::load(
-            &trunk_path(),
-            ModelOptions {
-                max_context: 64,
-                mtp_model_path: Some(mtp_path()),
-                vision_model_path: Some(vision_sidecar()),
-                ..ModelOptions::default()
-            },
-        )
-        .unwrap(),
-    ));
+    let loaded = Model::load(
+        &trunk_path(),
+        ModelOptions {
+            max_context: 64,
+            mtp_model_path: Some(mtp_path()),
+            vision_model_path: Some(vision_sidecar()),
+            ..ModelOptions::default()
+        },
+    )
+    .unwrap();
+    let (runner, adapter) = engine_runner(loaded, mtp, 64, b"image");
+    let model = runner.engine().model().clone();
     let streams = TransferPool::new(2).unwrap();
     let red = Arc::new(image_prompt(false));
     let blue = Arc::new(image_prompt(true));
     let tokens: Vec<i32> = red.tokens.iter().map(|&t| t as i32).collect();
-    let adapter = FlashNextAdapter::new(model.clone(), mtp, 64, b"image".to_vec()).unwrap();
     let mut first = adapter.create_slot(Arc::new(Guard::default())).unwrap();
     let mut second = adapter.create_slot(Arc::new(Guard::default())).unwrap();
-    let run =
-        |slot: &mut FlashNextState,
-         step: &mut dyn FnMut(&mut Model, &mut gufo_qwen38_flash_next::engine::Session)| {
-            let session = adapter.unguarded_session(slot).unwrap();
-            step(&mut model.lock().unwrap(), session);
-        };
-    let attach = |slot: &mut FlashNextState, prompt: Option<Arc<gufo_qwen::vision::Prompt>>| {
+    let run = |slot: &mut State, step: &mut dyn FnMut(&mut Model, &mut Session)| {
+        step(&mut model.lock().unwrap(), session_mut(slot));
+    };
+    let attach = |slot: &mut State, prompt: Option<Arc<gufo_qwen::vision::Prompt>>| {
         run(slot, &mut |m, s| m.configure_vision(s, prompt.clone()).unwrap());
     };
-    let sync = |slot: &mut FlashNextState, tokens: &[i32]| {
+    let sync = |slot: &mut State, tokens: &[i32]| {
         run(slot, &mut |m, s| m.sync(s, tokens).unwrap());
     };
     attach(&mut first, Some(red.clone()));
@@ -1064,16 +1087,12 @@ fn check_images(mtp: bool) {
     let suffix = Arc::new(suffix);
     let suffix_tokens: Vec<i32> = suffix.tokens.iter().map(|&t| t as i32).collect();
     for boundary in [1usize, 6] {
-        let adapter = FlashNextAdapter::new(model.clone(), mtp, 64, b"suffix".to_vec()).unwrap();
+        let adapter =
+            InventoryAdapter::new(Arc::clone(runner.engine()), b"suffix".to_vec()).unwrap();
         let mut source = adapter.create_slot(Arc::new(Guard::default())).unwrap();
         let mut destination = adapter.create_slot(Arc::new(Guard::default())).unwrap();
-        let run = |slot: &mut FlashNextState,
-                   step: &mut dyn FnMut(
-            &mut Model,
-            &mut gufo_qwen38_flash_next::engine::Session,
-        )| {
-            let session = adapter.unguarded_session(slot).unwrap();
-            step(&mut model.lock().unwrap(), session);
+        let run = |slot: &mut State, step: &mut dyn FnMut(&mut Model, &mut Session)| {
+            step(&mut model.lock().unwrap(), session_mut(slot));
         };
         for slot in [&mut source, &mut destination] {
             run(slot, &mut |m, s| m.configure_vision(s, Some(suffix.clone())).unwrap());
@@ -1101,8 +1120,8 @@ fn check_images(mtp: bool) {
 /// leased slots with the cache's own guard, checkpoints that copy or borrow
 /// rows, restores from them.
 struct Cache {
-    runner: FlashNextRunner,
-    resources: gufo_core::text::ComponentCacheResources<FlashNextState>,
+    runner: Runner,
+    resources: gufo_core::text::ComponentCacheResources<State>,
     ledger: ResourceLedger,
 }
 
@@ -1277,7 +1296,7 @@ impl Cache {
 
     /// Prefills `prompt[offset..]` and decodes, beginning a request at
     /// `offset` as the pool does on a retained prefix.
-    fn continue_from(&self, state: &mut FlashNextState, prompt: &[Token], offset: usize) -> Output {
+    fn continue_from(&self, state: &mut State, prompt: &[Token], offset: usize) -> Output {
         if offset != 0 {
             self.runner.reconcile_state(state, offset).unwrap();
             self.runner.prepare_prefix_reuse(state, &prompt[..offset]).unwrap();
@@ -1291,7 +1310,7 @@ impl Cache {
         self.decode(state, prompt)
     }
 
-    fn decode(&self, state: &mut FlashNextState, prompt: &[Token]) -> Output {
+    fn decode(&self, state: &mut State, prompt: &[Token]) -> Output {
         let config =
             SamplingConfig { temperature: 0.0, logprobs: Some(5), ..SamplingConfig::default() };
         let mut sampler = SamplerState::new(config, prompt).unwrap();
