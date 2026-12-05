@@ -122,7 +122,10 @@ fn wait(mut done: gufo_cache::Completion) {
     assert!(done.succeeded_after_wait(), "transfer failed");
 }
 
-fn capture(adapter: &FlashAdapter, state: &State, streams: &TransferPool) -> Checkpoint {
+fn capture(adapter: &FlashAdapter, state: &mut State, streams: &TransferPool) -> Checkpoint {
+    // Inside the capture scope, as the cache (`Adapter::begin_capture`).
+    let scope = adapter.begin_capture(state).unwrap();
+    let state = &*state;
     let positions = adapter.positions(state);
     assert_eq!(positions.len(), adapter.components().len());
     let mut bytes = Vec::new();
@@ -155,6 +158,7 @@ fn capture(adapter: &FlashAdapter, state: &State, streams: &TransferPool) -> Che
         }
         bytes.push(region.to_vec().unwrap());
     }
+    drop(scope);
     Checkpoint { positions, bytes }
 }
 
@@ -607,7 +611,7 @@ fn prefill_through_components(
     offset: usize,
     budget: usize,
     boundaries: &[usize],
-    consume: &mut dyn FnMut(&State, usize) -> gufo_core::text::Result<()>,
+    consume: &mut dyn FnMut(&mut State, usize) -> gufo_core::text::Result<()>,
 ) -> gufo_core::text::Result<TextPrefillStep> {
     let pass = TextPrefillPass {
         prompt,
@@ -938,9 +942,9 @@ fn check_dynamic_yarn(mtp: bool) {
         model.lock().unwrap().sync(session_mut(slot), tokens).unwrap();
     };
     sync(&mut slot, &prompt[..1024]);
-    let native = capture(&adapter, &slot, &streams);
+    let native = capture(&adapter, &mut slot, &streams);
     sync(&mut slot, &prompt);
-    let scaled = capture(&adapter, &slot, &streams);
+    let scaled = capture(&adapter, &mut slot, &streams);
     for (i, d) in adapter.components().iter().enumerate() {
         let rows = native.positions[i].valid_rows as usize;
         let (before, after) = (&native.bytes[i], &scaled.bytes[i]);
@@ -1036,7 +1040,7 @@ fn check_images(mtp: bool) {
     };
     attach(&mut first, Some(red.clone()));
     sync(&mut first, &tokens[..2]);
-    let checkpoint = capture(&adapter, &first, &streams);
+    let checkpoint = capture(&adapter, &mut first, &streams);
     load(&adapter, &mut second, &checkpoint, &streams, false);
     assert!(
         !adapter.validate(&mut second, &checkpoint.positions).unwrap(),
@@ -1061,7 +1065,7 @@ fn check_images(mtp: bool) {
     same_logits(&first, &second);
     attach(&mut first, None);
     sync(&mut first, &[42, 43]);
-    let text = capture(&adapter, &first, &streams);
+    let text = capture(&adapter, &mut first, &streams);
     load(&adapter, &mut second, &text, &streams, false);
     assert!(
         adapter.validate(&mut second, &text.positions).unwrap(),
@@ -1098,7 +1102,7 @@ fn check_images(mtp: bool) {
             run(slot, &mut |m, s| m.configure_vision(s, Some(suffix.clone())).unwrap());
         }
         run(&mut source, &mut |m, s| m.sync(s, &suffix_tokens[..boundary]).unwrap());
-        let saved = capture(&adapter, &source, &streams);
+        let saved = capture(&adapter, &mut source, &streams);
         load(&adapter, &mut destination, &saved, &streams, false);
         assert!(
             adapter.validate(&mut destination, &saved.positions).unwrap(),
@@ -1108,8 +1112,8 @@ fn check_images(mtp: bool) {
         run(&mut destination, &mut |m, s| m.sync(s, &suffix_tokens).unwrap());
         same_logits(&source, &destination);
         assert!(
-            capture(&adapter, &source, &streams).bytes
-                == capture(&adapter, &destination, &streams).bytes,
+            capture(&adapter, &mut source, &streams).bytes
+                == capture(&adapter, &mut destination, &streams).bytes,
             "{name}: restoring changed future image component bytes"
         );
     }

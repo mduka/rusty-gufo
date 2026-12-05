@@ -8,7 +8,6 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
 use gufo_cache::{
     Adapter, BackingClass, Capabilities, CaptureScope, Completion, CompletionSignal,
@@ -20,20 +19,14 @@ use gufo_ext_llm::{
     Component, Engine, EngineState, GatherLaunch, InPassCheckpoints, Inventory, Piece, Storage,
     Transfers,
 };
-use gufo_hip::cache_backing::{DeviceRows, Settled, TransferPool, TransferStream, cache_error};
+use gufo_hip::cache_backing::{DeviceRows, Settled, TransferStream, cache_error};
 use gufo_hip::{DeviceSlice, DeviceSliceMut};
 
-use crate::gather::{CopyStream, EngineHome, GatherQueue, Wrapped};
+use crate::gather::{CopyStream, EngineHome, GatherQueue};
 use crate::slot::{
-    ComponentSlot, EngineSlot, Restore, RowComponent, SlotGuardHandle, Tracking, guard_rows,
-    invalidate_slot,
+    ComponentSlot, EngineSlot, Restore, RowComponent, SharedCompletion, SlotGuardHandle, Tracking,
+    guard_rows, invalidate_slot,
 };
-
-/// Streams for the second piece of window ranges that wrap the ring: more
-/// than one transfer batch of the cache (16) holds at once.
-const WRAP_STREAMS: usize = 32;
-/// How long a wrapped copy waits for one of those streams.
-const WRAP_STREAM_WAIT: Duration = Duration::from_secs(10);
 
 /// Rows and private state share the same committed pages (`BackingPlan`):
 /// contiguous page groups keep one payload owner and charge all slack.
@@ -131,6 +124,51 @@ fn transfer(stream: &mut dyn CacheStream, plain: bool) -> CacheResult<&mut Trans
     Ok(transfer)
 }
 
+/// The copies of `pieces` (ascending, disjoint component byte ranges) that
+/// fall into bytes `offset..` of a component, each into its place in
+/// `destination`; bytes no piece covers are written as zeros.
+fn piece_runs<'a>(
+    pieces: &[Piece<'a>],
+    offset: usize,
+    destination: &Region,
+) -> CacheResult<Vec<(DeviceSlice<'a, u8>, Region)>> {
+    let end = offset + destination.len();
+    let zero = |from: usize, to: usize| -> CacheResult<()> {
+        if from < to {
+            destination.sub(from - offset, to - from)?.write(&mut |bytes| bytes.fill(0))?;
+        }
+        Ok(())
+    };
+    let mut runs = Vec::new();
+    let (mut placed, mut previous) = (offset, 0);
+    for piece in pieces {
+        let piece_end = piece.offset + piece.bytes.len();
+        if piece.offset < previous {
+            return Err(CacheError::Logic("engine pieces overlap or are out of order"));
+        }
+        previous = piece_end;
+        let (first, last) = (piece.offset.max(offset), piece_end.min(end));
+        if first >= last {
+            continue;
+        }
+        zero(placed, first)?;
+        let bytes = piece.bytes.range(first - piece.offset..last - piece.offset);
+        runs.push((bytes, destination.sub(first - offset, last - first)?));
+        placed = last;
+    }
+    zero(placed, end)?;
+    Ok(runs)
+}
+
+/// Bytes of a row's stripe in each of `planes` planes
+/// ([`Storage::Planes`]).
+fn plane_width(row_bytes: usize, planes: usize) -> CacheResult<usize> {
+    if planes == 0 || !row_bytes.is_multiple_of(planes) {
+        return Err(CacheError::Logic("engine planes do not stripe their rows"));
+    }
+    Ok(row_bytes / planes)
+}
+
 /// Covered when the sorted ranges reach `end` from `begin` without a gap
 /// (`Covered`).
 fn covered(mut ranges: Vec<(usize, usize)>, begin: usize, end: usize) -> bool {
@@ -220,8 +258,6 @@ pub struct InventoryAdapter<E: Engine> {
     counters: Vec<u32>,
     rows: Arc<[RowComponent]>,
     identity: Identity,
-    /// Second pieces of wrapping window ranges.
-    wrap: Option<TransferPool>,
     gathered: Option<Gathered>,
 }
 
@@ -246,13 +282,11 @@ impl<E: Engine> InventoryAdapter<E> {
         // rows past the frontier may already be written.
         let ring = Rows::from(inventory.ring_rows());
         let written = engine.speculation().map_or(1, |s| s.round_rows()).max(1) as Rows;
-        let mut windows = false;
         for c in inventory.components() {
             let d = &c.descriptor;
             if d.kind != ComponentKind::WindowRows {
                 continue;
             }
-            windows = true;
             if d.rows_per_chunk == 0
                 || !ring.is_multiple_of(d.rows_per_chunk)
                 || ring < d.window_rows + d.rows_per_chunk - 1 + written
@@ -274,32 +308,26 @@ impl<E: Engine> InventoryAdapter<E> {
                 counter: c.counter,
             })
             .collect();
-        let wrap = if windows {
-            Some(TransferPool::new(WRAP_STREAMS).map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
         let gathered = match inventory.copies() {
             Transfers::Settled => None,
             Transfers::Gathered(_) if inventory.lends_append_rows() => {
                 return Err("an engine with gathered copies cannot lend its rows".into());
             }
             Transfers::Gathered(_)
-                if inventory
-                    .components()
-                    .iter()
-                    .any(|c| matches!(c.storage, Storage::Pieces { .. })) =>
+                if inventory.components().iter().any(|c| {
+                    matches!(c.storage, Storage::Pieces { .. } | Storage::Planes { .. })
+                }) =>
             {
-                return Err("an engine with gathered copies cannot assemble pieces".into());
+                return Err("an engine with gathered copies cannot copy pieces or planes".into());
             }
             Transfers::Gathered(launch) => {
                 Some(Gathered { launch, copies: Arc::new(CopyStream::new()?) })
             }
         };
-        Ok(Self { engine, descriptors, counters, rows, identity, wrap, gathered })
+        Ok(Self { engine, descriptors, counters, rows, identity, gathered })
     }
 
-    fn inventory(&self) -> &Inventory {
+    pub(crate) fn inventory(&self) -> &Inventory {
         self.engine.inventory()
     }
 
@@ -362,27 +390,6 @@ impl<E: Engine> InventoryAdapter<E> {
         }
     }
 
-    /// One of the adapter's own transfer streams, for a wrapped range's
-    /// second piece; waits while every one is busy.
-    fn wrap_stream(&self) -> CacheResult<TransferStream> {
-        let pool = self.wrap.as_ref().ok_or(CacheError::Logic("no wrapped-row streams"))?;
-        let started = Instant::now();
-        loop {
-            if let Some(mut stream) = pool.try_acquire() {
-                if self.gathered.is_some() {
-                    stream.plain_copies();
-                }
-                return Ok(stream);
-            }
-            if started.elapsed() > WRAP_STREAM_WAIT {
-                return Err(CacheError::Runtime(
-                    "wrapped-row transfer streams are exhausted".into(),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     /// The slot may be captured: valid, with no pass or encoding paused.
     fn stable(&self, slot: &EngineSlot<E>) -> CacheResult<()> {
         if !self.is_valid(slot) || slot.paused_prefill() {
@@ -429,35 +436,43 @@ impl<E: Engine> InventoryAdapter<E> {
         destination: &Region,
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
-        let end = offset + destination.len();
-        let zero = |from: usize, to: usize| -> CacheResult<()> {
-            if from < to {
-                destination.sub(from - offset, to - from)?.write(&mut |bytes| bytes.fill(0))?;
-            }
-            Ok(())
-        };
-        let mut runs = Vec::new();
-        let (mut placed, mut previous) = (offset, 0);
-        for piece in pieces {
-            let piece_end = piece.offset + piece.bytes.len();
-            if piece.offset < previous {
-                return Err(CacheError::Logic("engine pieces overlap or are out of order"));
-            }
-            previous = piece_end;
-            let (first, last) = (piece.offset.max(offset), piece_end.min(end));
-            if first >= last {
-                continue;
-            }
-            zero(placed, first)?;
-            let bytes = piece.bytes.range(first - piece.offset..last - piece.offset);
-            runs.push((bytes, destination.sub(first - offset, last - first)?));
-            placed = last;
-        }
-        zero(placed, end)?;
+        let runs = piece_runs(&pieces, offset, destination)?;
         if runs.is_empty() {
             return Ok(Completion::succeeded());
         }
         self.download_settled(slot, runs, stream)
+    }
+
+    /// Bytes `offset..` of a component the state reads through the engine
+    /// ([`Engine::with_engine_pieces`]): the slot settles first, since the
+    /// engine may hold the lock settling takes while it lends the pieces,
+    /// and the state's next call waits for the copy (`engine_reads`);
+    /// `None` when the engine has none.
+    #[allow(clippy::too_many_arguments)]
+    fn download_engine_pieces(
+        &self,
+        slot: &EngineSlot<E>,
+        part: u32,
+        layer: u32,
+        offset: usize,
+        destination: &Region,
+        stream: &mut dyn CacheStream,
+    ) -> Option<CacheResult<Completion>> {
+        let settled = self.settle_slot(slot);
+        self.engine.with_engine_pieces(&slot.engine, part, layer, |pieces| {
+            settled?;
+            let runs = piece_runs(pieces, offset, destination)?;
+            if runs.is_empty() {
+                return Ok(Completion::succeeded());
+            }
+            let transfer = transfer(stream, false)?;
+            let completion = self.submit_with(&slot.component.tracking, false, || {
+                transfer.download_settled(&runs).map_err(hip)
+            })?;
+            let (read, completion) = SharedCompletion::share(completion);
+            slot.component.engine_reads.lock().unwrap_or_else(PoisonError::into_inner).push(read);
+            Ok(completion)
+        })
     }
 
     /// Writes `source`, bytes `offset..` of a component the restoring state
@@ -513,20 +528,68 @@ impl<E: Engine> InventoryAdapter<E> {
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         let transfer = transfer(stream, false)?;
-        // Inside a capture of a lending engine its proof covers the slot's
-        // work: one synchronization for the whole capture.
-        if slot.component.capture.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
-            return self.submit_with(&slot.component.tracking, false, || {
-                transfer.download_settled(&runs).map_err(hip)
-            });
+        self.settled_download(slot, || transfer.download_settled(&runs))
+    }
+
+    /// Submits `copy` of the slot's device memory, which orders itself
+    /// after no stream, once the slot's work settled
+    /// ([`download_settled`](Self::download_settled)).
+    fn settled_download(
+        &self,
+        slot: &EngineSlot<E>,
+        copy: impl FnOnce() -> Result<Completion, gufo_hip::HipError>,
+    ) -> CacheResult<Completion> {
+        self.settle_slot(slot)?;
+        self.submit_with(&slot.component.tracking, false, || copy().map_err(hip))
+    }
+
+    /// Waits until the slot's work finished, for copies that order
+    /// themselves after no stream.
+    fn settle_slot(&self, slot: &EngineSlot<E>) -> CacheResult<()> {
+        // A state between calls of an engine whose calls end settled, or
+        // inside a capture, whose proof covers the slot's work: no
+        // synchronization per copy.
+        if self.engine.info().calls_end_settled
+            || slot.component.capture.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+        {
+            return Ok(());
         }
-        self.submit_with(&slot.component.tracking, false, || {
-            self.engine
-                .with_stream(|home| {
-                    home.synchronize()?;
-                    transfer.download_settled(&runs)
-                })
-                .map_err(hip)
+        // Outside one, the slot's fences where they hold.
+        if let Some(settled) = slot.component.fence.settle() {
+            return settled.map(drop).map_err(hip);
+        }
+        self.engine.with_stream(gufo_hip::Stream::synchronize).map_err(hip)
+    }
+
+    /// Rows `first..end` of a [`Storage::Planes`] component into the
+    /// token-major rows of `destination`: one strided copy per plane, once
+    /// the slot's work settled, without the engine's stream or lock.
+    #[allow(clippy::too_many_arguments)]
+    fn download_planes(
+        &self,
+        slot: &EngineSlot<E>,
+        part: u32,
+        layer: u32,
+        row_bytes: usize,
+        first: Rows,
+        end: Rows,
+        destination: &Region,
+        stream: &mut dyn CacheStream,
+    ) -> CacheResult<Completion> {
+        if first == end {
+            return Ok(Completion::succeeded());
+        }
+        let planes = slot.engine.planes(part, layer);
+        let width = plane_width(row_bytes, planes.len())?;
+        let range = first as usize * width..end as usize * width;
+        let sources = planes
+            .into_iter()
+            .map(|plane| (range.end <= plane.len()).then(|| plane.range(range.clone())))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(CacheError::Logic("engine rows exceed their planes"))?;
+        let transfer = transfer(stream, false)?;
+        self.settled_download(slot, || {
+            transfer.download_interleaved_settled(&sources, destination, width)
         })
     }
 
@@ -563,8 +626,9 @@ impl<E: Engine> InventoryAdapter<E> {
         self.engine.with_stream(|home| self.download_runs(slot, runs, stream, Some(home)))
     }
 
-    /// Copies runs on transfer streams, the second piece of a wrapped range
-    /// on one of the adapter's: after `home`'s queued work, or settled.
+    /// Copies runs, both pieces of a wrapped range among them, on the
+    /// transfer stream with one completion: after `home`'s queued work, or
+    /// settled.
     fn download_runs(
         &self,
         slot: &EngineSlot<E>,
@@ -572,34 +636,16 @@ impl<E: Engine> InventoryAdapter<E> {
         stream: &mut dyn CacheStream,
         home: Option<&gufo_hip::Stream>,
     ) -> CacheResult<Completion> {
+        if runs.is_empty() {
+            return Err(CacheError::Logic("no engine rows"));
+        }
         let transfer = transfer(stream, true)?;
-        let mut second = if runs.len() == 2 { Some(self.wrap_stream()?) } else { None };
-        let mut runs = runs.into_iter();
-        let head = runs.next().ok_or(CacheError::Logic("no engine rows"))?;
-        let copy = |stream: &mut TransferStream,
-                    (source, destination): (DeviceSlice<'_, u8>, Region)| {
+        self.submit_with(&slot.component.tracking, false, || {
             match home {
-                Some(home) => stream.download(source, home, &destination),
-                None => stream.download_settled(&[(source, destination)]),
+                Some(home) => transfer.download_pieces(&runs, home),
+                None => transfer.download_settled(&runs),
             }
             .map_err(hip)
-        };
-        self.submit_with(&slot.component.tracking, false, || {
-            let first = copy(transfer, head)?;
-            let (Some(tail), Some(mut extra)) = (runs.next(), second.take()) else {
-                return Ok(first);
-            };
-            match copy(&mut extra, tail) {
-                Ok(rest) => {
-                    Ok(Completion::new(Box::new(Wrapped { first, second: rest, _stream: extra })))
-                }
-                Err(error) => {
-                    // The first piece may still read the rows: settle it.
-                    let mut first = first;
-                    let _ = first.wait();
-                    Err(error)
-                }
-            }
         })
     }
 
@@ -635,9 +681,10 @@ impl<E: Engine> InventoryAdapter<E> {
             return self.upload_runs(&tracking, runs, stream);
         }
         let on_engine = transfer(stream, false)?.on_engine();
-        // Beside decode (a lease on the copy engine): settled copies without
-        // the engine's lock; otherwise in the engine stream's order.
-        if on_engine {
+        // Beside decode (a lease on the copy engine) or for an engine whose
+        // calls end settled: settled copies without the engine's lock;
+        // otherwise in the engine stream's order.
+        if on_engine || self.engine.info().calls_end_settled {
             self.settle_restore(&mut slot.component)?;
             let runs = Self::restore_runs(slot, part, layer, total, pieces, source)?;
             let transfer = transfer(stream, false)?;
@@ -666,51 +713,78 @@ impl<E: Engine> InventoryAdapter<E> {
         restore_runs(buffer, pieces, source)
     }
 
-    /// Uploads runs ordered after the engine's stream, the second piece of
-    /// a wrapped range on one of the adapter's streams.
+    /// Uploads runs ordered after the engine's stream with one completion:
+    /// a single run from host pages or rows another slot lends, both pieces
+    /// of a wrapped window range (never lent) from host pages.
     fn upload_runs(
         &self,
         tracking: &Arc<Tracking>,
-        runs: Vec<(Region, DeviceSliceMut<'_, u8>)>,
+        mut runs: Vec<(Region, DeviceSliceMut<'_, u8>)>,
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
         let transfer = transfer(stream, self.gathered.is_some())?;
-        let mut second = if runs.len() == 2 { Some(self.wrap_stream()?) } else { None };
-        let mut runs = runs.into_iter();
-        let head = runs.next().ok_or(CacheError::Logic("no engine rows"))?;
+        let single = match runs.len() {
+            0 => return Err(CacheError::Logic("no engine rows")),
+            1 => runs.pop(),
+            _ => None,
+        };
         self.submit_with(tracking, true, || {
             self.engine.with_stream(|home| {
-                let first = transfer.upload(&head.0, head.1, home).map_err(hip)?;
-                let (Some(tail), Some(mut extra)) = (runs.next(), second.take()) else {
-                    return Ok(first);
-                };
-                match extra.upload(&tail.0, tail.1, home).map_err(hip) {
-                    Ok(rest) => Ok(Completion::new(Box::new(Wrapped {
-                        first,
-                        second: rest,
-                        _stream: extra,
-                    }))),
-                    Err(error) => {
-                        let mut first = first;
-                        let _ = first.wait();
-                        Err(error)
-                    }
+                match single {
+                    Some((source, destination)) => transfer.upload(&source, destination, home),
+                    None => transfer.upload_pieces(runs, home),
                 }
+                .map_err(hip)
             })
+        })
+    }
+
+    /// Rows `first..end` of token-major `source` into the planes of a
+    /// restoring slot's [`Storage::Planes`] component: one strided copy per
+    /// plane once the engine's stream settled for the restore, without its
+    /// lock.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_planes(
+        &self,
+        slot: &mut EngineSlot<E>,
+        part: u32,
+        layer: u32,
+        row_bytes: usize,
+        first: Rows,
+        end: Rows,
+        source: &Region,
+        stream: &mut dyn CacheStream,
+    ) -> CacheResult<Completion> {
+        self.settle_restore(&mut slot.component)?;
+        let tracking = slot.component.tracking.clone();
+        let planes = slot.engine.planes_mut(part, layer);
+        let width = plane_width(row_bytes, planes.len())?;
+        let range = first as usize * width..end as usize * width;
+        let targets = planes
+            .into_iter()
+            .map(|plane| (range.end <= plane.len()).then(|| plane.range(range.clone())))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(CacheError::Logic("engine rows exceed their planes"))?;
+        let transfer = transfer(stream, false)?;
+        self.submit_with(&tracking, true, || {
+            transfer.upload_interleaved_settled(source, targets, width).map_err(hip)
         })
     }
 
     /// Before a restore's first copy on the copy engine, which no stream
     /// orders: waits on the host, once per restore, until the engine's
-    /// stream finished the work queued so far, this state's included. Other
-    /// states decode meanwhile; later copies take no lock.
+    /// stream finished the work queued so far, this state's included (an
+    /// engine whose calls end settled finished it already). Other states
+    /// decode meanwhile; later copies take no lock.
     fn settle_restore(&self, component: &mut ComponentSlot<E>) -> CacheResult<()> {
         let restore = component
             .restore
             .as_mut()
             .ok_or(CacheError::Logic("engine load requires an unfailed restore"))?;
         if !restore.settled {
-            self.engine.with_stream(gufo_hip::Stream::synchronize).map_err(hip)?;
+            if !self.engine.info().calls_end_settled {
+                self.engine.with_stream(gufo_hip::Stream::synchronize).map_err(hip)?;
+            }
             restore.settled = true;
         }
         Ok(())
@@ -742,13 +816,18 @@ impl<E: Engine> InventoryAdapter<E> {
         {
             return Err(CacheError::InvalidArgument("invalid engine row restore"));
         }
-        let Storage::State { part, layer } = component.storage else {
-            return Err(CacheError::InvalidArgument("invalid engine row restore"));
+        let (part, layer, planes) = match component.storage {
+            Storage::State { part, layer } => (part, layer, false),
+            Storage::Planes { part, layer } => (part, layer, true),
+            _ => return Err(CacheError::InvalidArgument("invalid engine row restore")),
         };
         restore.coverage[id.0 as usize - 1]
             .push((first as usize * d.row_bytes, end as usize * d.row_bytes));
         if first == end {
             return Ok(Completion::succeeded());
+        }
+        if planes {
+            return self.upload_planes(slot, part, layer, d.row_bytes, first, end, source, stream);
         }
         let window = d.kind == ComponentKind::WindowRows;
         let pieces = row_pieces(window, self.ring(), d.row_bytes, first, end);
@@ -797,6 +876,9 @@ impl<E: Engine> InventoryAdapter<E> {
             }
             Storage::Pieces { part, layer } => {
                 return self.upload_pieces(slot, part, layer, offset, source, stream);
+            }
+            Storage::Planes { .. } => {
+                return Err(CacheError::InvalidArgument("invalid engine private piece"));
             }
             Storage::State { part, layer } => (part, layer),
         };
@@ -877,7 +959,9 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         let info = self.engine.info();
         let chunk = info.chunk_rows.max(1) as Rows;
         let tail = info.tail_rows as Rows;
-        let end = end.min(Rows::from(self.inventory().context()));
+        if end > Rows::from(self.inventory().context()) {
+            return Vec::new();
+        }
         let mut first = first.min(end);
         let mut result = Vec::new();
         while first < end {
@@ -963,7 +1047,9 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
             .iter()
             .map(|c| match c.storage {
                 Storage::Position { .. } | Storage::Metadata => vec![0; c.descriptor.state_bytes],
-                Storage::State { .. } | Storage::Pieces { .. } => Vec::new(),
+                Storage::State { .. } | Storage::Pieces { .. } | Storage::Planes { .. } => {
+                    Vec::new()
+                }
             })
             .collect();
         slot.component.restore = Some(Restore {
@@ -975,20 +1061,36 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         Ok(())
     }
 
-    /// The state finishes what its components still owe; an engine that
-    /// lends its append rows then settles the slot's work once for the
+    /// The state finishes what its components still owe (fenced anew when
+    /// that queued work); then the slot's work is settled once for the
     /// capture (`BorrowRowsView`'s proof), which the capture's copies and the
-    /// rows it borrows rely on until the cache drops the scope.
+    /// rows it borrows rely on until the cache drops the scope: through the
+    /// slot's fences while they hold, without the engine's lock and other
+    /// states' work, else the engine's stream under its lock. An engine whose
+    /// calls end settled needs the proof only to lend, and gathered copies
+    /// order themselves behind the fence.
     fn begin_capture(&self, slot: &mut EngineSlot<E>) -> CacheResult<CaptureScope> {
+        let settled_calls = self.engine.info().calls_end_settled;
         if self.is_valid(slot) && !slot.component.pending() {
-            slot.engine
+            let queued = slot
+                .engine
                 .prepare_capture()
                 .map_err(|error| CacheError::Runtime(error.message().to_string()))?;
+            if queued && !settled_calls {
+                let fence = &mut slot.component.fence;
+                if self.engine.with_streams(|stream, sides| fence.record(stream, sides)).is_err() {
+                    fence.clear();
+                }
+            }
         }
-        if !self.inventory().lends_append_rows() {
+        if !self.inventory().lends_append_rows() && (settled_calls || self.gathered.is_some()) {
             return Ok(CaptureScope::default());
         }
-        let settled = self.engine.with_stream(Settled::new).map_err(hip)?;
+        let settled = match slot.component.fence.settle() {
+            Some(settled) => settled,
+            None => self.engine.with_stream(Settled::new),
+        }
+        .map_err(hip)?;
         let capture = Arc::clone(&slot.component.capture);
         *capture.lock().unwrap_or_else(PoisonError::into_inner) = Some(settled);
         Ok(CaptureScope::new(CaptureEnd(capture)))
@@ -1047,6 +1149,9 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
                 let pieces = slot.engine.pieces(part, layer);
                 return self.download_pieces(slot, pieces, offset, destination, stream);
             }
+            Storage::Planes { .. } => {
+                return Err(CacheError::InvalidArgument("invalid engine private piece"));
+            }
             Storage::State { part, layer } => (part, layer),
         };
         if len == 0 {
@@ -1058,6 +1163,11 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
             }
             Some(_) => Err(CacheError::Logic("engine state lacks a private component")),
             None => {
+                if let Some(copied) =
+                    self.download_engine_pieces(slot, part, layer, offset, destination, stream)
+                {
+                    return copied;
+                }
                 let mut read = false;
                 destination
                     .write(&mut |bytes| read = slot.engine.read_host(part, layer, offset, bytes))?;
@@ -1091,8 +1201,21 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         {
             return Err(CacheError::InvalidArgument("invalid engine row capture"));
         }
-        let Storage::State { part, layer } = component.storage else {
-            return Err(CacheError::InvalidArgument("invalid engine row capture"));
+        let (part, layer) = match component.storage {
+            Storage::State { part, layer } => (part, layer),
+            Storage::Planes { part, layer } => {
+                return self.download_planes(
+                    slot,
+                    part,
+                    layer,
+                    d.row_bytes,
+                    first,
+                    end,
+                    destination,
+                    stream,
+                );
+            }
+            _ => return Err(CacheError::InvalidArgument("invalid engine row capture")),
         };
         let window = d.kind == ComponentKind::WindowRows;
         // Rows past the frontier (lookahead, drafts) may already be written,
@@ -1153,7 +1276,11 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
             return DeviceRows::lend(rows, settled).ok();
         }
         drop(capture);
-        let settled = self.engine.with_stream(Settled::new).ok()?;
+        let settled = match slot.component.fence.settle() {
+            Some(settled) => settled,
+            None => self.engine.with_stream(Settled::new),
+        }
+        .ok()?;
         DeviceRows::lend(rows, &settled).ok()
     }
 
@@ -1258,7 +1385,7 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
                     _ => return refused(slot, restore),
                 },
                 Storage::Metadata => engine_metadata = bytes,
-                Storage::State { .. } | Storage::Pieces { .. } => {}
+                Storage::State { .. } | Storage::Pieces { .. } | Storage::Planes { .. } => {}
             }
         }
         if !slot.engine.finish_restore(target as u32, engine_metadata) {

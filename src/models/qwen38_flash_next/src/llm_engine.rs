@@ -528,19 +528,34 @@ impl FlashNextSession {
         }
     }
 
-    /// Bytes `offset..offset + out.len()` of a private component that the
-    /// executor's checkpoint storage holds at the boundary, or of the kept
-    /// trunk rows, which read as zeros past the rows the frontier keeps,
-    /// copied on the model's stream (missing: views of executor-owned
-    /// storage).
-    fn read_device(&self, part: u32, layer: u32, offset: usize, out: &mut [u8]) -> bool {
+    /// The device pieces of a private component the state reads through
+    /// the engine ([`Engine::with_engine_pieces`]): at an in-pass
+    /// checkpoint the convolution and recurrent states and the PLE history
+    /// in the executor's checkpoint storage, and the kept trunk rows (from
+    /// that storage, or the session's buffer outside one) up to the rows
+    /// the frontier keeps, past which they read as zeros. `f` runs under
+    /// the model's lock while it lends the executor's storage.
+    fn with_held_pieces<T>(
+        &self,
+        part: u32,
+        layer: u32,
+        f: impl FnOnce(&[Piece<'_>]) -> T,
+    ) -> Option<T> {
+        if !matches!(
+            part,
+            parts::CONVOLUTION | parts::RECURRENT | parts::PLE_HISTORY | parts::KEPT_HIDDEN
+        ) {
+            return None;
+        }
         let checkpoint = self.checkpoint();
-        let model = lock(&self.model);
+        // Only the executor's storage needs the lock: the session's buffer
+        // is the state's own.
+        let model;
         let storage = match checkpoint {
-            Some(c) => match model.checkpoint_storage(c.slot) {
-                Ok(storage) => Some(storage),
-                Err(_) => return false,
-            },
+            Some(c) => {
+                model = lock(&self.model);
+                Some(model.checkpoint_storage(c.slot).ok()?)
+            }
             None => None,
         };
         let (source, valid) = match (part, storage) {
@@ -556,22 +571,19 @@ impl FlashNextSession {
                 };
                 (source, Some(rows as usize * self.geometry.hidden_row))
             }
-            _ => return false,
+            _ => return None,
         };
-        let Some(bytes) = source.and_then(|s| s.cast::<u8>()) else {
-            return false;
-        };
-        let end = offset + out.len();
+        let bytes = source?.cast::<u8>()?;
         let valid = valid.unwrap_or(bytes.len());
-        if end > bytes.len() || valid > bytes.len() {
-            return false;
+        if valid > bytes.len() {
+            return None;
         }
-        out.fill(0);
-        let last = end.min(valid);
-        if offset >= last {
-            return true;
-        }
-        model.stream().download_bytes(bytes.range(offset..last), &mut out[..last - offset]).is_ok()
+        let pieces = if valid == 0 {
+            Vec::new()
+        } else {
+            vec![Piece { offset: 0, bytes: bytes.range(0..valid) }]
+        };
+        Some(f(&pieces))
     }
 
     /// Key rows `offset / row..` of a component the session holds in a
@@ -787,10 +799,8 @@ impl EngineState for FlashNextSession {
     }
 
     /// The token history and the logits, of the frontier or of the
-    /// boundary's checkpoint (logits of another size read as zeros); the
-    /// kept trunk rows; at a boundary inside a pass, the convolution,
-    /// recurrent and PLE state of its executor storage; keys in a dynamic
-    /// YaRN rotation, converted.
+    /// boundary's checkpoint (logits of another size read as zeros); keys in
+    /// a dynamic YaRN rotation, converted.
     fn read_host(&self, part: u32, layer: u32, offset: usize, out: &mut [u8]) -> bool {
         match part {
             parts::TOKENS => {
@@ -817,9 +827,6 @@ impl EngineState for FlashNextSession {
                     out.fill(0);
                 }
                 true
-            }
-            parts::CONVOLUTION | parts::RECURRENT | parts::PLE_HISTORY | parts::KEPT_HIDDEN => {
-                self.read_device(part, layer, offset, out)
             }
             part if rotated_keys(part) => self.read_native_keys(part, layer, offset, out),
             _ => false,
@@ -859,13 +866,15 @@ impl EngineState for FlashNextSession {
     /// Refuses a frontier with a verification in flight and counts the
     /// layout cannot hold; then the recurrent state a chained decode pass
     /// left gets its rows (Gufo's `CaptureState` calls `MaterializeGdn`).
-    fn prepare_capture(&mut self) -> Result<()> {
+    fn prepare_capture(&mut self) -> Result<bool> {
         if self.session.native().spec_tokens != 0 {
             return Err(Error::logic("cannot capture a speculative Flash-Next frontier"));
         }
         let c = self.counts();
         self.layout.positions(c.target, c.draft, c.blocks, c.draft_blocks).map_err(Error::logic)?;
-        lock(&self.model).materialize_gdn(&mut self.session).map_err(runtime)
+        let queued = self.session.native().gdn_deferred();
+        lock(&self.model).materialize_gdn(&mut self.session).map_err(runtime)?;
+        Ok(queued)
     }
 
     /// The 160-byte metadata (`Metadata`): the frontier of the live session
@@ -1294,15 +1303,16 @@ impl FlashNextEngine {
             ram_cache_reserve_bytes: None,
             ram_cache_short_grow_ahead_bytes: None,
             transfers_per_session: true,
+            calls_end_settled: false,
         };
         let resources = EngineResources {
             resident_bytes: model.resident_bytes(),
             state_bytes: model.session_bytes(mode, context),
-            // The first batched decode's deferred scratch comes off the
-            // state capacity in Gufo (missing: scratch apart from the
-            // states).
             scratch_bytes: Some(0),
             demand_mapped_bytes: Some(model.executor().demand_mapped_bytes(mode, context)),
+            // The first batched decode's scratch comes off the state
+            // capacity, as Gufo's.
+            deferred_scratch_bytes: model.deferred_scratch_bytes(),
         };
         let tokenizer = model.tokenizer().clone();
         let stops = tokenizer.stop_tokens();
@@ -1705,6 +1715,18 @@ impl Engine for FlashNextEngine {
         }
     }
 
+    /// An in-pass checkpoint's state in the executor's checkpoint storage,
+    /// and the kept trunk rows up to the frontier's.
+    fn with_engine_pieces<T>(
+        &self,
+        state: &FlashNextSession,
+        part: u32,
+        layer: u32,
+        f: impl FnOnce(&[Piece<'_>]) -> T,
+    ) -> Option<T> {
+        state.with_held_pieces(part, layer, f)
+    }
+
     /// A prefill that ended without a decode keeps the wide pass scratch;
     /// idle, it goes back to the host, without the model lock.
     fn idle(&self) {
@@ -1845,6 +1867,7 @@ mod tests {
                         assert_ne!(part, 0);
                     }
                     Storage::Position { .. } => panic!("the engine encodes its metadata"),
+                    Storage::Planes { .. } => panic!("no component is striped across planes"),
                 }
             }
             let words: Vec<u32> = inventory

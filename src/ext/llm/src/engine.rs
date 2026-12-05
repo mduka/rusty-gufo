@@ -88,6 +88,11 @@ pub struct EngineInfo {
     /// sessions the server runs (`CreateComponentCacheResourcesForSessions`)
     /// instead of the host's defaults.
     pub transfers_per_session: bool,
+    /// Every call returns once the device finished the state's work (its
+    /// last read waits for the engine's stream), restores' included: the
+    /// cache copies a state between calls without the engine's lock or a
+    /// synchronization, as C++ adapters that copy settled rows do.
+    pub calls_end_settled: bool,
 }
 
 /// How a pass hands the host the states at boundaries inside it
@@ -120,6 +125,10 @@ pub struct EngineResources {
     /// Bytes of `state_bytes` mapped only as rows are written, which the
     /// states account for ([`EngineState::state_account`]).
     pub demand_mapped_bytes: Option<usize>,
+    /// Device scratch the engine allocates after its load, once for all
+    /// states (such as a first batched decode's logit rows): the host leaves
+    /// it free of states.
+    pub deferred_scratch_bytes: usize,
 }
 
 /// An image a pass reaches: where its rows stand and the engine's
@@ -233,6 +242,18 @@ pub trait EngineState: Send + 'static {
         let _ = (part, layer);
         Vec::new()
     }
+    /// The device planes of a [`Storage::Planes`](crate::Storage::Planes)
+    /// component, in the order of their stripes in a row, each from row
+    /// zero; empty while the state has none.
+    fn planes(&self, part: u32, layer: u32) -> Vec<DeviceSlice<'_, u8>> {
+        let _ = (part, layer);
+        Vec::new()
+    }
+    /// The planes a restore writes.
+    fn planes_mut(&mut self, part: u32, layer: u32) -> Vec<DeviceSliceMut<'_, u8>> {
+        let _ = (part, layer);
+        Vec::new()
+    }
     /// Copies bytes `offset..offset + out.len()` of a component the state
     /// keeps on the host; false when it keeps none there.
     fn read_host(&self, part: u32, layer: u32, offset: usize, out: &mut [u8]) -> bool {
@@ -253,9 +274,10 @@ pub trait EngineState: Send + 'static {
     }
     /// Before the cache captures the state: work the frontier still owes its
     /// components, such as a recurrent state a chained decode has not
-    /// applied yet (`BeginCapture`).
-    fn prepare_capture(&mut self) -> Result<()> {
-        Ok(())
+    /// applied yet (`BeginCapture`). True when it queued work on the
+    /// engine's streams, which the capture then waits for.
+    fn prepare_capture(&mut self) -> Result<bool> {
+        Ok(false)
     }
     /// The engine's metadata component
     /// ([`Storage::Metadata`](crate::Storage::Metadata)).
@@ -413,6 +435,36 @@ pub trait Engine: Send + Sync + 'static {
     /// Runs `f` on the stream the engine's work is ordered on, under its
     /// lock: the host orders cache copies there.
     fn with_stream<T>(&self, f: impl FnOnce(&Stream) -> T) -> T;
+
+    /// Runs `f` on the engine's stream and the further streams a state's
+    /// work may be queued on (a drafter's), under its lock: unless its calls
+    /// end settled ([`EngineInfo::calls_end_settled`]), the host fences a
+    /// state's work on each after every call, and a capture waits for those
+    /// fences instead of the streams, which carry other states' work too.
+    fn with_streams<T>(&self, f: impl FnOnce(&Stream, &[&Stream]) -> T) -> T {
+        self.with_stream(|stream| f(stream, &[]))
+    }
+
+    /// Runs `f` on the device pieces of a [`Storage::State`](crate::Storage::State)
+    /// component the state reads through the engine instead of holding it
+    /// ([`EngineState::device`] gives `None`), such as an in-pass
+    /// checkpoint's state the executor keeps, or a valid prefix of the
+    /// state's buffer: ascending, disjoint byte ranges, bytes no piece
+    /// covers reading as zeros. `f` only queues copies of the settled
+    /// pieces, under whatever lock keeps them; the host waits for those
+    /// copies before the state's next call or invalidation, after which the
+    /// engine may reuse that memory. `None`, without calling `f`, when the
+    /// engine has none (the state keeps the component on the host).
+    fn with_engine_pieces<T>(
+        &self,
+        state: &Self::State,
+        part: u32,
+        layer: u32,
+        f: impl FnOnce(&[Piece<'_>]) -> T,
+    ) -> Option<T> {
+        let _ = (state, part, layer, f);
+        None
+    }
 
     /// [`with_stream`](Self::with_stream) without waiting: `None`, without
     /// calling `f`, while another thread holds the lock.

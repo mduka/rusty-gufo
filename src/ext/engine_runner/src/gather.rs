@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_cache::{Completion, CompletionSignal, Region, TransferResult};
 use gufo_ext_llm::{Engine, GatherLaunch};
-use gufo_hip::cache_backing::{CopyRuns, TransferStream};
+use gufo_hip::cache_backing::{CopyRuns, Settled};
 use gufo_hip::{DeviceSlice, Stream, StreamFence};
 
 /// Runs one gather launch takes (`kBatchRuns`); a fuller batch launches
@@ -25,31 +25,6 @@ const GATHER_RUNS: usize = 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The two pieces of a window range that wraps the ring: the first on the
-/// caller's stream, the second on a stream of the adapter's, kept until the
-/// copy settles.
-pub(crate) struct Wrapped {
-    pub(crate) first: Completion,
-    pub(crate) second: Completion,
-    pub(crate) _stream: TransferStream,
-}
-
-impl CompletionSignal for Wrapped {
-    fn ready(&self) -> bool {
-        self.first.ready() && self.second.ready()
-    }
-
-    fn wait(&mut self) -> TransferResult {
-        let first = self.first.wait();
-        let second = self.second.wait();
-        if first == TransferResult::Succeeded && second == TransferResult::Succeeded {
-            TransferResult::Succeeded
-        } else {
-            TransferResult::Failed
-        }
-    }
 }
 
 /// The stream a slot's gathers launch on, under the lock that guards it.
@@ -105,32 +80,64 @@ impl GatherHome for CopyStream {
     }
 }
 
-/// A fence recorded on the engine's stream at the end of every runner call
-/// on a slot, and cleared at its start and by every adapter call that
-/// writes the slot (the extension's per-session fence): while it holds, the
-/// stream finished all of the slot's work once it passes it.
+/// Fences recorded on the engine's streams at the end of every runner call
+/// on a slot (`Engine::with_streams`), and cleared at its start and by every
+/// adapter call that writes the slot (the extension's per-session fences):
+/// while they hold, the streams finished all of the slot's work once they
+/// pass them.
 #[derive(Debug, Default)]
-pub(crate) struct CaptureFence(Option<StreamFence>);
+pub(crate) struct CaptureFence {
+    engine: Option<StreamFence>,
+    sides: Vec<StreamFence>,
+}
 
 impl CaptureFence {
     pub(crate) fn clear(&mut self) {
-        if let Some(fence) = &mut self.0 {
+        if let Some(fence) = &mut self.engine {
+            fence.clear();
+        }
+        for fence in &mut self.sides {
             fence.clear();
         }
     }
 
-    /// Fences the work queued on `stream` (the engine's) so far.
-    pub(crate) fn record(&mut self, stream: &Stream) -> Result<(), gufo_hip::HipError> {
-        let fence = match &mut self.0 {
+    /// Fences the work queued so far on `stream` (the engine's) and on
+    /// `sides`, the further streams of the slot's work.
+    pub(crate) fn record(
+        &mut self,
+        stream: &Stream,
+        sides: &[&Stream],
+    ) -> Result<(), gufo_hip::HipError> {
+        self.clear();
+        while self.sides.len() < sides.len() {
+            self.sides.push(StreamFence::new()?);
+        }
+        for (fence, side) in self.sides.iter_mut().zip(sides) {
+            fence.record(side)?;
+        }
+        let fence = match &mut self.engine {
             Some(fence) => fence,
-            None => self.0.insert(StreamFence::new()?),
+            None => self.engine.insert(StreamFence::new()?),
         };
         fence.record(stream)
     }
 
-    /// The fence, while it holds.
+    /// The engine stream's fence, while the fences hold.
     pub(crate) fn holding(&self) -> Option<&StreamFence> {
-        self.0.as_ref().filter(|fence| fence.stream().is_some())
+        self.engine.as_ref().filter(|fence| fence.stream().is_some())
+    }
+
+    /// Waits on the host until the slot's work on every stream finished,
+    /// without the engine's lock: the proof the capture's reads rely on.
+    /// `None` while the fences do not hold.
+    pub(crate) fn settle(&self) -> Option<Result<Settled, gufo_hip::HipError>> {
+        let engine = self.holding()?;
+        Some((|| {
+            for fence in self.sides.iter().filter(|fence| fence.stream().is_some()) {
+                fence.synchronize()?;
+            }
+            Settled::after(engine)
+        })())
     }
 }
 

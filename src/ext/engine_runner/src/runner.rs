@@ -114,12 +114,20 @@ impl<E: Engine> EngineRunner<E> {
         matches!(self.engine.inventory().copies(), Transfers::Gathered(_))
     }
 
+    /// Whether runner calls fence their states' work (`CaptureFence`):
+    /// unless every call of the engine ends settled.
+    pub(crate) fn fences(&self) -> bool {
+        !self.engine.info().calls_end_settled
+    }
+
     /// Runs `run` on a state between clearing its capture fence and
-    /// recording it again (`CaptureFence`): with gathered transfers every
-    /// runner call that may queue work for a state goes through here or
+    /// recording it again (`CaptureFence`), once the copies of memory the
+    /// engine lent for it finished: every runner call that may queue work
+    /// for a state goes through here or
     /// [`record_fences`](Self::record_fences).
     fn fenced<T>(&self, slot: &mut EngineSlot<E>, run: impl FnOnce(&mut EngineSlot<E>) -> T) -> T {
-        if !self.gathered() {
+        slot.component.settle_engine_reads();
+        if !self.fences() {
             return run(slot);
         }
         slot.component.fence.clear();
@@ -128,16 +136,16 @@ impl<E: Engine> EngineRunner<E> {
         result
     }
 
-    /// Fences everything queued so far for `slots`; a fence that cannot be
-    /// recorded stays clear, so its capture gathers behind the engine's
-    /// stream instead.
+    /// Fences everything queued so far for `slots` on the engine's streams;
+    /// a fence that cannot be recorded stays clear, so its capture waits
+    /// for the engine's stream (or gathers behind it) instead.
     fn record_fences<'a>(&self, slots: impl Iterator<Item = &'a mut EngineSlot<E>>) {
-        if !self.gathered() {
+        if !self.fences() {
             return;
         }
-        self.engine.with_stream(|stream| {
+        self.engine.with_streams(|stream, sides| {
             for slot in slots {
-                if slot.component.fence.record(stream).is_err() {
+                if slot.component.fence.record(stream, sides).is_err() {
                     slot.component.fence.clear();
                 }
             }
@@ -902,7 +910,9 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
 
     fn resource_claim(&self) -> TextRunnerResourceClaim {
         let resources = self.engine.resources();
-        let free = gufo_hip::device_memory().ok().map(|(free, _)| free);
+        let free = gufo_hip::device_memory()
+            .ok()
+            .map(|(free, _)| free.saturating_sub(resources.deferred_scratch_bytes));
         // Snapshots carved from the device heap are capped by it too.
         let cap = |bytes: usize| match free {
             Some(free) if self.engine.info().snapshots_in_device_heap => bytes.min(free),
@@ -1238,8 +1248,9 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         if decodes.len() < 2 || decodes.len() > self.max_batch() {
             return Ok(text::default_decode_batch(self, decodes));
         }
-        if self.gathered() {
-            for decode in decodes.iter_mut() {
+        for decode in decodes.iter_mut() {
+            decode.state.component.settle_engine_reads();
+            if self.fences() {
                 decode.state.component.fence.clear();
             }
         }
@@ -1276,8 +1287,9 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
             n if n > self.max_batch() => Ok(text::default_advance_batch(self, advances)),
             1 => Ok(text::default_advance_batch(self, advances)),
             n => {
-                if self.gathered() {
-                    for advance in advances.iter_mut() {
+                for advance in advances.iter_mut() {
+                    advance.state.component.settle_engine_reads();
+                    if self.fences() {
                         advance.state.component.fence.clear();
                     }
                 }

@@ -3,9 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use gufo_cache::{ComponentId, ComponentPosition, Result as CacheResult, Rows, SlotGuard};
+use gufo_cache::{
+    Completion, CompletionSignal, ComponentId, ComponentPosition, Result as CacheResult, Rows,
+    SlotGuard, TransferResult,
+};
 use gufo_core::text::{self, Error, Result, Token};
 use gufo_ext_llm::{Embedding, Engine, EngineState, ImageInput, ImagesPrompt, RowWant};
 
@@ -125,6 +128,11 @@ pub(crate) struct ComponentSlot<E: Engine> {
     /// slot: the proof that the engine's stream finished the slot's work,
     /// which the capture's copies and lent rows rely on.
     pub(crate) capture: Arc<Mutex<Option<Settled>>>,
+    /// Copies of memory the engine lent for the state
+    /// ([`Engine::with_engine_pieces`]), such as a boundary's executor
+    /// storage: the state's next runner call or invalidation waits for
+    /// them first, after which the engine may reuse that memory.
+    pub(crate) engine_reads: Mutex<Vec<Arc<SharedCompletion>>>,
 }
 
 impl<E: Engine> Default for ComponentSlot<E> {
@@ -138,6 +146,7 @@ impl<E: Engine> Default for ComponentSlot<E> {
             capture_gather: None,
             fence: CaptureFence::default(),
             capture: Arc::default(),
+            engine_reads: Mutex::default(),
         }
     }
 }
@@ -160,6 +169,66 @@ impl<E: Engine> ComponentSlot<E> {
     /// invalidated.
     pub(crate) fn restoring_or_failed(&self) -> bool {
         self.restore.is_some() || self.failed()
+    }
+
+    /// Waits for the copies of memory the engine lent for the state
+    /// (`BoundaryScope`).
+    pub(crate) fn settle_engine_reads(&self) {
+        let reads =
+            std::mem::take(&mut *self.engine_reads.lock().unwrap_or_else(PoisonError::into_inner));
+        for read in reads {
+            read.wait();
+        }
+    }
+}
+
+/// A completion the cache holds and the slot shares, to wait for it before
+/// the engine reuses the memory it reads (`State::Job`).
+pub(crate) struct SharedCompletion(Mutex<SharedState>);
+
+struct SharedState {
+    completion: Option<Completion>,
+    result: Option<TransferResult>,
+}
+
+impl SharedCompletion {
+    /// `completion` shared: the slot keeps the result, the cache the signal.
+    pub(crate) fn share(completion: Completion) -> (Arc<Self>, Completion) {
+        let shared =
+            Arc::new(Self(Mutex::new(SharedState { completion: Some(completion), result: None })));
+        (Arc::clone(&shared), Completion::new(Box::new(Shared(shared))))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SharedState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ready(&self) -> bool {
+        let state = self.lock();
+        state.result.is_some() || state.completion.as_ref().is_some_and(Completion::ready)
+    }
+
+    fn wait(&self) -> TransferResult {
+        let mut state = self.lock();
+        if let Some(result) = state.result {
+            return result;
+        }
+        let result = state.completion.take().map_or(TransferResult::Failed, |mut c| c.wait());
+        state.result = Some(result);
+        result
+    }
+}
+
+/// The cache's side of a [`SharedCompletion`].
+struct Shared(Arc<SharedCompletion>);
+
+impl CompletionSignal for Shared {
+    fn ready(&self) -> bool {
+        self.0.ready()
+    }
+
+    fn wait(&mut self) -> TransferResult {
+        self.0.wait()
     }
 }
 
@@ -189,8 +258,10 @@ pub struct EngineSlot<E: Engine> {
 
 impl<E: Engine> Drop for EngineSlot<E> {
     fn drop(&mut self) {
-        // Every borrower of this state's rows is preserved or retired before
-        // its rows go (`~State`).
+        // What the engine lent the state stays until copied, and every
+        // borrower of this state's rows is preserved or retired before its
+        // rows go (`~State`).
+        self.component.settle_engine_reads();
         release_rows(self);
     }
 }
@@ -282,6 +353,9 @@ impl<E: Engine> EngineSlot<E> {
 
 impl<E: Engine> text::TextRunnerState for EngineSlot<E> {
     fn invalidate(&mut self) {
+        // The engine may reuse what it lent once the state leaves its
+        // boundary.
+        self.component.settle_engine_reads();
         self.component.fence.clear();
         // A cache slot resets at once; a pending transfer defers that to the
         // cache.
@@ -384,15 +458,19 @@ pub(crate) fn release_rows<E: Engine>(slot: &EngineSlot<E>) {
 }
 
 /// `Invalidate`: false without changing the slot while a transfer is
-/// pending; otherwise the rows are released, the state reset to an empty
-/// frontier and the guard told.
+/// pending or a step waits at its in-pass boundary (a consumer reads that
+/// frontier); otherwise the rows are released, the state reset to an empty
+/// frontier and the guard told. A failed reset marks the slot failed.
 pub(crate) fn invalidate_slot<E: Engine>(slot: &mut EngineSlot<E>) -> bool {
     slot.component.fence.clear();
-    if slot.component.pending() {
+    if slot.component.pending()
+        || slot.paused.as_ref().is_some_and(|p| matches!(p.stage, Stage::Boundary))
+    {
         return false;
     }
     release_rows(slot);
     if slot.engine.reset().is_err() {
+        slot.component.failed = true;
         return false;
     }
     slot.clear_pause();

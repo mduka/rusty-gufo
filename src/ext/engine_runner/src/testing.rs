@@ -26,7 +26,7 @@ use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::{
     TextModelRunner, TextPrefillPass, TextPrefillProgress, TextRunnerDecode, TextRunnerState, Token,
 };
-use gufo_ext_llm::{Engine, EngineState};
+use gufo_ext_llm::{Engine, EngineState, Storage};
 use gufo_hip::cache_backing::{PinnedPages, TransferPool};
 
 use crate::{EngineRunner, EngineSlot, InventoryAdapter};
@@ -94,12 +94,15 @@ fn pages(len: usize) -> Region {
     Region::new(PinnedPages::commit(len.max(1), true).unwrap()).prefix(len).unwrap()
 }
 
-/// Captures `slot` in odd pieces.
+/// Captures `slot` in odd pieces inside the adapter's capture scope, as
+/// the cache does (`Adapter::begin_capture`).
 pub fn capture<E: Engine>(
     adapter: &InventoryAdapter<E>,
-    slot: &EngineSlot<E>,
+    slot: &mut EngineSlot<E>,
     streams: &TransferPool,
 ) -> Checkpoint {
+    let scope = adapter.begin_capture(slot).unwrap();
+    let slot = &*slot;
     let positions = adapter.positions(slot);
     let mut bytes = Vec::new();
     for component in adapter.components() {
@@ -142,6 +145,7 @@ pub fn capture<E: Engine>(
         }
         bytes.push(region.to_vec().unwrap());
     }
+    drop(scope);
     Checkpoint { positions, bytes }
 }
 
@@ -316,7 +320,7 @@ pub fn check_round_trip<E: Engine>(
     // restore.
     sync(runner, &mut target, &self::prompt(runner, tokens + 200, 0x2545_f491));
 
-    let checkpoint = capture(adapter, &source, streams);
+    let checkpoint = capture(adapter, &mut source, streams);
     load(adapter, &mut target, &checkpoint, streams, false);
     assert!(
         runner.decode_step(&mut target, 1, &mut greedy_sampler()).is_err(),
@@ -331,7 +335,7 @@ pub fn check_round_trip<E: Engine>(
         "validation outside a restore was accepted"
     );
     assert!(
-        capture(adapter, &target, streams) == checkpoint,
+        capture(adapter, &mut target, streams) == checkpoint,
         "restored state differs from the source"
     );
     assert!(row(runner, &mut target) == row(runner, &mut source), "restored frontier row differs");
@@ -341,17 +345,17 @@ pub fn check_round_trip<E: Engine>(
         "restored decode diverged from an uninterrupted run"
     );
     assert!(
-        capture(adapter, &target, streams) == capture(adapter, &source, streams),
+        capture(adapter, &mut target, streams) == capture(adapter, &mut source, streams),
         "state diverged after decoding from a restore"
     );
 
-    let later = capture(adapter, &source, streams);
+    let later = capture(adapter, &mut source, streams);
     assert!(adapter.invalidate(&mut target), "invalidate failed");
     assert_eq!(target_guard.resets.load(Ordering::Relaxed), 1, "invalidate skipped after_reset");
     assert_eq!(adapter.positions(&target)[0].valid_rows, 0, "invalidate left a frontier");
     load(adapter, &mut target, &later, streams, false);
     assert!(adapter.validate(&mut target, &later.positions).unwrap(), "later restore failed");
-    assert!(capture(adapter, &target, streams) == later, "later restore differs");
+    assert!(capture(adapter, &mut target, streams) == later, "later restore differs");
     println!("round trip at {tokens} tokens: identical components, row and decode");
 }
 
@@ -369,16 +373,23 @@ pub fn check_lending<E: Engine>(
     let (mut source, mut target) = (slot(adapter, &guard), slot(adapter, &guard));
     let prompt = prompt(runner, tokens, 0x7f4a_7c15);
     sync(runner, &mut source, &prompt);
-    let checkpoint = capture(adapter, &source, streams);
+    let checkpoint = capture(adapter, &mut source, streams);
+    let rows = |i: usize| checkpoint.positions[i].valid_rows;
+    // Append rows the state holds on the device: an empty component has
+    // nothing to lend, and rows the state keeps on the host (tokens),
+    // reads through it or stripes across planes are copied.
+    let on_device = |i: usize| match adapter.inventory().components()[i].storage {
+        Storage::State { part, layer } => source.engine().device(part, layer).is_some(),
+        _ => false,
+    };
     let appends: Vec<usize> = adapter
         .components()
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.kind == ComponentKind::AppendRows)
+        .filter(|&(i, c)| c.kind == ComponentKind::AppendRows && rows(i) != 0 && on_device(i))
         .map(|(i, _)| i)
         .collect();
     assert!(!appends.is_empty(), "an engine that lends rows has no append rows");
-    let rows = |i: usize| checkpoint.positions[i].valid_rows;
     let mut lent = Vec::with_capacity(appends.len());
     {
         let _scope = adapter.begin_capture(&mut source).unwrap();
@@ -424,7 +435,10 @@ pub fn check_lending<E: Engine>(
         "a restore from lent rows failed validation"
     );
     drop(lent);
-    assert!(capture(adapter, &target, streams) == checkpoint, "a restore from lent rows differs");
+    assert!(
+        capture(adapter, &mut target, streams) == checkpoint,
+        "a restore from lent rows differs"
+    );
     assert_eq!(
         continue_greedy(runner, &mut target, decode_tokens),
         continue_greedy(runner, &mut source, decode_tokens),
@@ -445,7 +459,7 @@ pub fn check_refusals<E: Engine>(
     let mut slot = slot(adapter, &guard);
     let prompt = prompt(runner, 300, 0x9e37_79b9);
     sync(runner, &mut slot, &prompt);
-    let checkpoint = capture(adapter, &slot, streams);
+    let checkpoint = capture(adapter, &mut slot, streams);
 
     let mut inconsistent = checkpoint.positions.clone();
     if let Some(last) = inconsistent.last_mut() {
@@ -475,7 +489,10 @@ pub fn check_refusals<E: Engine>(
 
     // A cold prefill after failure reproduces the original state.
     sync(runner, &mut slot, &prompt);
-    assert!(capture(adapter, &slot, streams) == checkpoint, "cold prefill after failure differs");
+    assert!(
+        capture(adapter, &mut slot, streams) == checkpoint,
+        "cold prefill after failure differs"
+    );
     println!("refusals: inconsistent and incomplete restores");
 }
 
@@ -496,7 +513,7 @@ pub fn check_layer_groups<E: Engine>(
     let pauses = sync_in_groups(runner, &mut split, &prompt, groups);
     assert!(pauses > 0 || groups == 1, "a prefill in {groups} layer groups never paused");
     assert!(
-        capture(adapter, &split, streams) == capture(adapter, &whole, streams),
+        capture(adapter, &mut split, streams) == capture(adapter, &mut whole, streams),
         "split prefill differs"
     );
     assert!(

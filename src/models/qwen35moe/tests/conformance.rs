@@ -9,7 +9,7 @@
 //! features join the inventory) and with the target's embedded MTP head (its
 //! metadata, target row and cache rows, one row behind the target). The
 //! target's KV rows are lent, also restored from a live state's rows; the
-//! MTP head's rows go through the host, so with MTP that check is left out.
+//! MTP head's rows go through the host and are copied.
 //! A missing model fails.
 //!
 //! GUFO_QWEN35MOE_MODEL=... GUFO_QWEN35MOE_DFLASH_MODEL=... cargo test \
@@ -20,13 +20,8 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use gufo_engine_runner::InventoryAdapter;
-use gufo_engine_runner::testing::{
-    Conformance, check_batch, check_refusals, check_round_trip, conformance,
-};
-use gufo_hip::cache_backing::TransferPool;
+use gufo_engine_runner::testing::{Conformance, conformance};
 use gufo_qwen35moe::dflash::draft::Draft;
 use gufo_qwen35moe::dflash::policy::DraftPolicy;
 use gufo_qwen35moe::mtp::MtpBackend;
@@ -51,7 +46,6 @@ fn path(variable: &str) -> PathBuf {
 }
 
 fn check<D: ServeDraft>(dflash: Option<DFlashOptions>, mtp: Option<MtpOptions>) {
-    let lends_every_append = mtp.is_none();
     let runner = gufo_qwen35moe::runner::load::<D>(&RunnerOptions {
         model_path: path("GUFO_QWEN35MOE_MODEL"),
         max_context: CONTEXT,
@@ -62,23 +56,7 @@ fn check<D: ServeDraft>(dflash: Option<DFlashOptions>, mtp: Option<MtpOptions>) 
         vision_model_path: None,
     })
     .unwrap();
-    if lends_every_append {
-        conformance(&runner, b"conformance", &CHECKS);
-        return;
-    }
-    // The harness's lending check borrows every append component, and the
-    // MTP head's rows are head-major on the device, copied through the host:
-    // every other check of `conformance`.
-    let adapter =
-        InventoryAdapter::new(Arc::clone(runner.engine()), b"conformance".to_vec()).unwrap();
-    let streams = TransferPool::new(2).unwrap();
-    check_refusals(&runner, &adapter, &streams);
-    for &tokens in CHECKS.round_trips {
-        check_round_trip(&runner, &adapter, &streams, tokens, CHECKS.decode_tokens);
-    }
-    if let Some(width) = CHECKS.batch {
-        check_batch(&runner, &adapter, width, CHECKS.decode_tokens);
-    }
+    conformance(&runner, b"conformance", &CHECKS);
 }
 
 #[test]

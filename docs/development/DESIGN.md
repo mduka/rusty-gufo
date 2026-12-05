@@ -88,9 +88,14 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 The models are `qwen35` (the `qwen35` architecture: Qwen3.8 27B and the
 dense Qwen3.5 family), `qwen38_flash_next`, `deepseek_v4_flash`,
 `qwen35moe` (Qwen3.6 35B-A3B), `qwen3_asr`, `qwen3_tts`, `qwen_image_21`,
-`embedding_gemma2`, `gemma4`, `nemotron` (Nemotron 3.5 Bolt),
-`nemotron_asr` (Nemotron 3.5 ASR), `omnivoice`, `voxcpm` (VoxCPM2) and
-`loom` (loom-fun packages, on the Loom runtime instead of HIP kernels).
+`embedding_gemma2`, `gemma4`, `inkling2` (Inkling 2 Mini), `nemotron`
+(Nemotron 3.5 Bolt), `nemotron_asr` (Nemotron 3.5 ASR), `omnivoice`, `voxcpm`
+(VoxCPM2) and `loom` (loom-fun packages, on the Loom runtime instead of HIP
+kernels). Each implements its capability's contract (`gufo-ext-llm`,
+`gufo-ext-tts`, `gufo-ext-asr`, `gufo-ext-embedding`, `gufo-ext-image`) but
+`loom`: a Loom row's checkpoints are pins inside the Loom runtime, not bytes
+an engine's inventory could name, so it implements the text runner interface
+of `gufo-core` itself.
 `qwen`
 holds what the Qwen language models share: the chat template, the vision
 encoder and the kernel crate over Gufo's Qwen family HIP sources, which stay
@@ -100,6 +105,82 @@ Model code, kernels, tests and numerical contracts stay together, and no
 model calls another model's kernels (the Qwen language models share
 `gufo-qwen-kernels`), so a kernel change cannot alter another model's output
 or speed.
+
+## Extension contracts
+
+Gufo draws its extension boundary at the runner: a text extension
+implements `TextModelRunner` (47 virtual methods) and its own
+`cache::Adapter` (captures, restores, guards, lent rows, failed-load
+latches), and the core schedules steps over it. rusty-gufo draws it one level
+lower. A language model implements the **engine contract** of `gufo-ext-llm`:
+the forward pass over a state it declares as an `Inventory` (append, window
+and private components, where their bytes live and how they move), its
+tokenizer, prompt format and speculation rounds; eleven methods of `Engine`
+and ten of `EngineState` have no default. `gufo-engine-runner` derives the
+rest once for every engine: the text runner (prefill steps, layer groups,
+in-pass boundaries, selection with the host's sampler, batching) and the
+component-cache adapter (fences, settled or gathered copies, lent rows,
+restore checks). The other capabilities have contracts of their own without
+HIP (`gufo-ext-tts`, `-asr`, `-embedding`, `-image`).
+
+What the lower boundary gains:
+
+- **Less code per model.** Moving the language models onto the engine
+  contract removed between 13 % (Inkling 2 Mini) and 55 % (Gemma 4 54 %,
+  Nemotron 3.5 Bolt 55 %) of each model's runner and adapter code; the host
+  runner holds about 4,250 lines once.
+- **Cache rules in one place.** Gufo states most adapter rules in prose (the
+  source stays immutable until a transfer settles, the guard outlives the
+  slot, failed loads latch) and each extension implements them again. Here
+  the host implements them once, and a fix reaches every engine: removing the
+  host's wrapped-row streams cut Inkling's and Gemma 4's host memory by
+  256 MiB each.
+- **Types instead of conventions.** States, slots and prompt contexts are
+  associated types instead of `dynamic_cast` targets, batches borrow each
+  state mutably once, errors are `Result`s instead of out-pointers, and a
+  pass returns `Paused` or `Boundary` instead of calling back into the
+  scheduler; model crates forbid `unsafe`.
+- **One behaviour and one conformance suite** (the `testing` feature of
+  `gufo-engine-runner`) for sampling, cancellation, lending and captures.
+
+What it costs:
+
+- **The contract has to express every model.** Four contract rounds were
+  needed, and each model brought something the host could not yet say:
+  executor-owned checkpoint storage and YaRN key conversion (Flash-Next),
+  head-major MTP rows (Qwen3.6), calls that end with the device finished
+  (DeepSeek V4 Flash).
+- **A generic host loses tricks a hand-written adapter had.** The serving
+  A/B of every model against the old runners found five regressions, all
+  fixed before merging: cohorts split by captures under the model lock
+  (Qwen 27B, Qwen3.6 with MTP), synchronous boundary captures (Flash-Next
+  time to first token), 32 HIP streams held for wrapped window rows
+  (Inkling 2 Mini, Gemma 4: +256 MiB) and a second tokenizer copy (Qwen:
+  +26 MiB).
+- **Coupling.** A host change reaches every engine, where a change to one
+  of Gufo's adapters reaches one model.
+- **Registration is not built yet.** Gufo discovers extensions through
+  `extension.json`, pins official ones in a lock, rejects colliding keys,
+  lists extensions in `gufo diagnose` and installs loadable modules; the
+  `gufo` binary still binds its models explicitly.
+
+The rules that follow from this:
+
+1. The engine contract is the default. A model implements `gufo-core`'s text
+   runner interface itself only for a stated reason, as `loom` does.
+2. The contract grows by general concepts that any engine may use
+   (`Storage::Planes`, `Engine::with_engine_pieces`,
+   `EngineInfo::calls_end_settled`), never by one model's flag.
+3. When a model's speed or memory depends on something the host cannot
+   express, the contract gains that concept; the host does not special-case
+   the model.
+4. A change to `gufo-ext-llm` or `gufo-engine-runner` runs the GPU checks of
+   every engine whose path it changes and a serving A/B
+   (`tools/bench/ab.py`) of those engines against the previous binary, for
+   speed and memory.
+5. Next comes registration: built-in extensions found by their crate
+   metadata and registered by generated code, then loadable modules as a
+   proof of concept.
 
 ## Safety model
 

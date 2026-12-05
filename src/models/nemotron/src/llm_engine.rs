@@ -477,6 +477,7 @@ impl Engine for NemotronEngine {
             state_bytes: self.model.session_bytes(self.context),
             scratch_bytes: vision.map(|v| v.max_scratch_bytes()),
             demand_mapped_bytes: None,
+            deferred_scratch_bytes: 0,
         }
     }
 

@@ -867,6 +867,9 @@ impl DeepSeekEngine {
             // than 512 MiB between prefills.
             ram_cache_short_grow_ahead_bytes: Some(1 << 30),
             transfers_per_session: false,
+            // Passes and decodes end reading their logits after all queued
+            // work, and restores synchronize: C++'s adapter copies settled.
+            calls_end_settled: true,
         };
         let shared = Arc::new(Shared {
             counter_ratios: layout.geometry().counter_ratios(),
@@ -1003,6 +1006,7 @@ impl gufo_ext_llm::Engine for DeepSeekEngine {
             state_bytes: self.claim.map_or(0, |claim| claim.session_bytes),
             scratch_bytes: self.claim.map(|_| 0),
             demand_mapped_bytes: self.claim.map(|claim| claim.demand_mapped_bytes),
+            deferred_scratch_bytes: 0,
         }
     }
 

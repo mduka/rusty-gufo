@@ -64,8 +64,8 @@ The model runs as an engine of the host's runner (`src/llm_engine.rs`).
 the target alone, with DFlash2 and with the MTP head (`GUFO_QWEN35MOE_MODEL`
 and `GUFO_QWEN35MOE_DFLASH_MODEL`, both required): checkpoints of 3, 1,031
 and 4,700 tokens round-trip through the inventory adapter, also restored
-from a live state's lent rows (not with MTP, whose head rows go through the
-host), and four states decoding together emit what each emits alone.
+from a live state's lent rows (with MTP, the head's rows go through the
+host and are copied), and four states decoding together emit what each emits alone.
 
 `tests/component_adapter.rs` restores checkpoints through the component
 cache (target, DFlash2, MTP), and ports the extension's prefill rollback

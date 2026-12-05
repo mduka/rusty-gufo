@@ -91,7 +91,7 @@ fn snapshot_round_trip(
     let mut target = adapter.create_slot(guard).unwrap();
     sync(runner, &mut source, &prompt(runner, tokens, 0x9e37_79b9));
     sync(runner, &mut target, &prompt(runner, tokens + 200, 0x2545_f491));
-    let checkpoint = capture(adapter, &source, streams);
+    let checkpoint = capture(adapter, &mut source, streams);
     let expected = snapshot(runner, &source);
     load(adapter, &mut target, &checkpoint, streams, false);
     assert!(adapter.validate(&mut target, &checkpoint.positions).unwrap());
@@ -120,7 +120,7 @@ fn refuses_other_compressed_rows(
     let guard = Arc::new(Guard::default());
     let mut slot = adapter.create_slot(guard).unwrap();
     sync(runner, &mut slot, &prompt(runner, 1031, 0x9e37_79b9));
-    let checkpoint = capture(adapter, &slot, streams);
+    let checkpoint = capture(adapter, &mut slot, streams);
     let inventory = runner.engine().inventory();
     for counter in 1..inventory.counters() as u32 {
         let mut positions = checkpoint.positions.clone();

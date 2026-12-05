@@ -509,6 +509,7 @@ impl Gemma4Engine {
             ram_cache_reserve_bytes: None,
             ram_cache_short_grow_ahead_bytes: None,
             transfers_per_session: false,
+            calls_end_settled: false,
         };
         Ok(Self {
             device_probe: DeviceProbe::new().map_err(|e| runtime(format!("device probe: {e}")))?,
@@ -547,6 +548,7 @@ impl Engine for Gemma4Engine {
             state_bytes: self.model.session_bytes(self.max_context),
             scratch_bytes: Some(0),
             demand_mapped_bytes: None,
+            deferred_scratch_bytes: 0,
         }
     }
 

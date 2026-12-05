@@ -614,6 +614,7 @@ impl Inkling2Engine {
             ram_cache_reserve_bytes: None,
             ram_cache_short_grow_ahead_bytes: None,
             transfers_per_session: true,
+            calls_end_settled: false,
         };
         Ok(Self {
             images: runner.vision.is_some().then_some(Inkling2Images),
@@ -763,6 +764,7 @@ impl Engine for Inkling2Engine {
             state_bytes: runner.session_bytes,
             scratch_bytes: Some(vision.map_or(0, |v| v.scratch_bytes())),
             demand_mapped_bytes: Some(runner.demand_mapped_bytes),
+            deferred_scratch_bytes: 0,
         }
     }
 

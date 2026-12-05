@@ -85,7 +85,7 @@ impl ImageInput for QwenImages {
 /// [`QwenTokenizer::decode`] spells a token alone, so pieces need no
 /// allocation.
 pub struct QwenTokens {
-    tokenizer: QwenTokenizer,
+    tokenizer: Arc<QwenTokenizer>,
     stops: StopTokens,
     bytes: Vec<u8>,
     /// Where each token's piece ends in `bytes`.
@@ -93,7 +93,9 @@ pub struct QwenTokens {
 }
 
 impl QwenTokens {
-    pub fn new(tokenizer: QwenTokenizer) -> Self {
+    /// The token table of `tokenizer`, which the prompt format may share
+    /// ([`QwenPromptFormat::new`]).
+    pub fn new(tokenizer: Arc<QwenTokenizer>) -> Self {
         let vocab = tokenizer.vocab_size();
         let mut bytes = Vec::new();
         let mut ends = Vec::with_capacity(vocab);
@@ -142,7 +144,7 @@ impl Tokenizer for QwenTokens {
 /// prompts (`PrepareQwenPrompt`), the `<think>` budget tags of llama.cpp's
 /// Qwen3-Coder format and the `<tool_call>` dialect.
 pub struct QwenPromptFormat {
-    tokenizer: QwenTokenizer,
+    tokenizer: Arc<QwenTokenizer>,
     dialect: Dialect,
     vision: Option<Arc<Encoder>>,
     /// Decoded and resized images of earlier requests.
@@ -152,7 +154,7 @@ pub struct QwenPromptFormat {
 
 impl QwenPromptFormat {
     pub fn new(
-        tokenizer: QwenTokenizer,
+        tokenizer: Arc<QwenTokenizer>,
         dialect: Dialect,
         vision: Option<Arc<Encoder>>,
         max_context: u32,

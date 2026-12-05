@@ -361,104 +361,52 @@ impl<D: ServeDraft> QwenSequence<D> {
         Some((m.num_key_value_heads as usize, m.head_dim as usize, self.core.max_context as usize))
     }
 
-    /// Rows `first..` of the MTP head's K (or V) cache, token-major as the
-    /// component holds them (`[row][kv head][channel]`, FP32): each head's
-    /// rows below the head's cursor copied out of its head-major plane on
-    /// the target's stream, the rows past it zeros (the head rewrites them
-    /// before it reads them).
-    // Missing contract item: append rows in another device layout than
-    // token-major rows. The head's planes are head-major, so their rows go
-    // through the host here, where the extension's capture copies each head
-    // with one strided device copy (Gufo's per-head 2D copies).
-    fn read_mtp_rows(&self, value: bool, offset: usize, out: &mut [u8]) -> bool {
-        let Some((heads, head_dim, max_context)) = self.mtp_planes() else {
-            return false;
+    /// The MTP head's K (or V) cache as
+    /// [`Storage::Planes`](gufo_ext_llm::Storage::Planes): one
+    /// head-major plane per KV head, each `max_context` rows of the head's
+    /// channels (FP32), striping the component's token-major rows
+    /// (`[row][kv head][channel]`).
+    fn mtp_head_planes(&self, value: bool) -> Vec<DeviceSlice<'_, u8>> {
+        let (Some((heads, head_dim, max_context)), Some(mtp)) =
+            (self.mtp_planes(), self.verifier.as_ref().and_then(|verifier| D::mtp(verifier)))
+        else {
+            return Vec::new();
         };
-        let Some(mtp) = self.verifier.as_ref().and_then(|verifier| D::mtp(verifier)) else {
-            return false;
-        };
-        let row = heads * head_dim * 4;
-        if !offset.is_multiple_of(row) || !out.len().is_multiple_of(row) {
-            return false;
-        }
-        let first = offset / row;
-        let end = first + out.len() / row;
-        if end > max_context {
-            return false;
-        }
-        out.fill(0);
-        let valid = end.min(mtp.cursor() as usize);
-        if first >= valid {
-            return true;
-        }
-        let rows = valid - first;
         let plane = mtp.head().kv_plane(value);
-        let exec = self.core.exec();
-        let stream = exec.model.stream();
-        let mut host = vec![0f32; rows * head_dim];
-        for head in 0..heads {
-            let base = (head * max_context + first) * head_dim;
-            if base + rows * head_dim > plane.len()
-                || stream.download(plane.range(base..base + rows * head_dim), &mut host).is_err()
-            {
-                return false;
-            }
-            for (r, values) in host.chunks_exact(head_dim).enumerate() {
-                let at = r * row + head * head_dim * 4;
-                for (i, value) in values.iter().enumerate() {
-                    out[at + 4 * i..at + 4 * i + 4].copy_from_slice(&value.to_le_bytes());
-                }
-            }
+        let rows = max_context * head_dim;
+        if plane.len() < heads * rows {
+            return Vec::new();
         }
-        true
+        (0..heads)
+            .map(|head| plane.range(head * rows..(head + 1) * rows).cast::<u8>())
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
     }
 
-    /// Writes token-major rows `offset..` of the MTP head's K (or V) cache
-    /// into its head-major plane on the target's stream, as the extension
-    /// adapter's per-head copies scatter them.
-    fn write_mtp_rows(&mut self, value: bool, offset: usize, bytes: &[u8]) -> bool {
+    /// The planes of [`mtp_head_planes`](Self::mtp_head_planes) a restore
+    /// writes.
+    fn mtp_head_planes_mut(&mut self, value: bool) -> Vec<DeviceSliceMut<'_, u8>> {
         let Some((heads, head_dim, max_context)) = self.mtp_planes() else {
-            return false;
+            return Vec::new();
         };
-        let row = heads * head_dim * 4;
-        if !offset.is_multiple_of(row) || !bytes.len().is_multiple_of(row) {
-            return false;
-        }
-        let first = offset / row;
-        let rows = bytes.len() / row;
-        if first + rows > max_context {
-            return false;
-        }
-        if rows == 0 {
-            return true;
-        }
-        let core = Arc::clone(&self.core);
-        let exec = core.exec();
-        let stream = exec.model.stream();
         let Some(mtp) = self.verifier.as_mut().and_then(|verifier| D::mtp_mut(verifier)) else {
-            return false;
+            return Vec::new();
         };
         let mut plane = mtp.head_mut().kv_plane_mut(value);
-        let mut host = vec![0f32; rows * head_dim];
-        for head in 0..heads {
-            for (r, values) in host.chunks_exact_mut(head_dim).enumerate() {
-                let at = r * row + head * head_dim * 4;
-                for (i, value) in values.iter_mut().enumerate() {
-                    let mut word = [0; 4];
-                    word.copy_from_slice(&bytes[at + 4 * i..at + 4 * i + 4]);
-                    *value = f32::from_le_bytes(word);
-                }
-            }
-            let base = (head * max_context + first) * head_dim;
-            if base + rows * head_dim > plane.len()
-                || stream
-                    .upload(&host, plane.reborrow().range(base..base + rows * head_dim))
-                    .is_err()
-            {
-                return false;
-            }
+        let rows = max_context * head_dim;
+        if plane.len() < heads * rows {
+            return Vec::new();
         }
-        true
+        let mut planes = Vec::with_capacity(heads);
+        for _ in 0..heads {
+            let (head, rest) = plane.split_at(rows);
+            match head.cast::<u8>() {
+                Some(head) => planes.push(head),
+                None => return Vec::new(),
+            }
+            plane = rest;
+        }
+        planes
     }
 }
 
@@ -608,18 +556,19 @@ impl<D: ServeDraft> EngineState for QwenSequence<D> {
         ring.map(|bytes| vec![PieceMut { offset: 0, bytes }]).unwrap_or_default()
     }
 
-    /// The draft's writes finish on its own stream before the host settles
-    /// the model's (`BeginCapture` without the state's fences).
-    // Missing contract item: the state's capture fences (events recorded
-    // after each call on the shared streams), with which the extension's
-    // capture waited for this state's work alone.
-    fn prepare_capture(&mut self) -> Result<()> {
-        let core = Arc::clone(&self.core);
-        let exec = core.exec();
-        if let Some(stream) = exec.draft.as_ref().and_then(D::draft_stream) {
-            stream.synchronize().map_err(|e| engine(e.to_string()))?;
+    /// The MTP head's K and V caches, one plane per KV head.
+    fn planes(&self, part: u32, _layer: u32) -> Vec<DeviceSlice<'_, u8>> {
+        match part {
+            parts::MTP_KEY | parts::MTP_VALUE => self.mtp_head_planes(part == parts::MTP_VALUE),
+            _ => Vec::new(),
         }
-        Ok(())
+    }
+
+    fn planes_mut(&mut self, part: u32, _layer: u32) -> Vec<DeviceSliceMut<'_, u8>> {
+        match part {
+            parts::MTP_KEY | parts::MTP_VALUE => self.mtp_head_planes_mut(part == parts::MTP_VALUE),
+            _ => Vec::new(),
+        }
     }
 
     /// The host components, encoded as the extension writes them; logits
@@ -690,22 +639,15 @@ impl<D: ServeDraft> EngineState for QwenSequence<D> {
                 out.fill(0);
                 true
             }
-            parts::MTP_KEY | parts::MTP_VALUE => {
-                self.read_mtp_rows(part == parts::MTP_VALUE, offset, out)
-            }
             _ => false,
         }
     }
 
     /// The host components a restore loads, checked by
-    /// [`finish_restore`](Self::finish_restore); the MTP cache rows go to the
-    /// head's planes at once.
+    /// [`finish_restore`](Self::finish_restore).
     fn write_host(&mut self, part: u32, _layer: u32, offset: usize, bytes: &[u8]) -> bool {
         if self.restore.is_none() {
             return false;
-        }
-        if matches!(part, parts::MTP_KEY | parts::MTP_VALUE) {
-            return self.write_mtp_rows(part == parts::MTP_VALUE, offset, bytes);
         }
         let Some(restore) = self.restore.as_mut() else {
             return false;
@@ -1806,9 +1748,12 @@ impl<D: ServeDraft> QwenEngine<D> {
             ram_cache_reserve_bytes: None,
             ram_cache_short_grow_ahead_bytes: None,
             transfers_per_session: false,
+            calls_end_settled: false,
         };
+        // One tokenizer for the token table and the prompt format.
+        let tokenizer = Arc::new(tokenizer);
         let prompt = QwenPromptFormat::new(
-            tokenizer.clone(),
+            Arc::clone(&tokenizer),
             dialect,
             core.vision.clone(),
             core.max_context,
@@ -1859,6 +1804,7 @@ impl<D: ServeDraft> Engine for QwenEngine<D> {
             state_bytes: self.core.state_bytes,
             scratch_bytes: Some(self.scratch_bytes),
             demand_mapped_bytes: None,
+            deferred_scratch_bytes: 0,
         }
     }
 
@@ -1971,6 +1917,16 @@ impl<D: ServeDraft> Engine for QwenEngine<D> {
 
     fn with_stream<T>(&self, f: impl FnOnce(&Stream) -> T) -> T {
         f(self.core.exec().model.stream())
+    }
+
+    /// The model's stream and the DFlash2 draft's, whose writes the host
+    /// fences per state as the extension's capture fences.
+    fn with_streams<T>(&self, f: impl FnOnce(&Stream, &[&Stream]) -> T) -> T {
+        let exec = self.core.exec();
+        match exec.draft.as_ref().and_then(D::draft_stream) {
+            Some(draft) => f(exec.model.stream(), &[draft]),
+            None => f(exec.model.stream(), &[]),
+        }
     }
 
     fn try_with_stream<T>(&self, f: impl FnOnce(&Stream) -> T) -> Option<T> {

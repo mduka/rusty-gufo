@@ -534,20 +534,6 @@ impl EngineState for QwenSequence {
         ring.map(|bytes| vec![PieceMut { offset: 0, bytes }]).unwrap_or_default()
     }
 
-    /// The draft's ring writes finish on its own stream before the host
-    /// settles the model's (`BeginCapture` without the state's fences).
-    // Missing contract item: the state's capture fences (events recorded
-    // after each call on the shared streams), with which the C++ adapter's
-    // capture waited for this state's work alone.
-    fn prepare_capture(&mut self) -> Result<()> {
-        let core = Arc::clone(&self.core);
-        let exec = core.exec();
-        if let Some(draft) = &exec.draft {
-            draft.stream.synchronize().map_err(|e| engine(e.to_string()))?;
-        }
-        Ok(())
-    }
-
     /// The host components, encoded straight into `out` as C++ writes them;
     /// logits that are not valid read as zeros.
     fn read_host(&self, part: u32, _layer: u32, offset: usize, out: &mut [u8]) -> bool {
@@ -1921,9 +1907,12 @@ impl QwenEngine {
             // +1.1 % per token).
             ram_cache_short_grow_ahead_bytes: Some(1 << 30),
             transfers_per_session: false,
+            calls_end_settled: false,
         };
+        // One tokenizer for the token table and the prompt format.
+        let tokenizer = Arc::new(tokenizer);
         let prompt = QwenPromptFormat::new(
-            tokenizer.clone(),
+            Arc::clone(&tokenizer),
             gufo_qwen::chat_template::Dialect::Qwen38,
             core.vision.clone(),
             core.max_context,
@@ -1975,6 +1964,7 @@ impl Engine for QwenEngine {
             state_bytes: self.core.state_bytes,
             scratch_bytes: Some(self.scratch_bytes),
             demand_mapped_bytes: Some(self.core.demand_mapped_bytes),
+            deferred_scratch_bytes: 0,
         }
     }
 
@@ -2117,6 +2107,16 @@ impl Engine for QwenEngine {
 
     fn with_stream<T>(&self, f: impl FnOnce(&Stream) -> T) -> T {
         f(self.core.exec().model.stream())
+    }
+
+    /// The model's stream and the DFlash2 draft's, whose ring writes the
+    /// host fences per state as the C++ adapter's capture fences.
+    fn with_streams<T>(&self, f: impl FnOnce(&Stream, &[&Stream]) -> T) -> T {
+        let exec = self.core.exec();
+        match &exec.draft {
+            Some(draft) => f(exec.model.stream(), &[&draft.stream]),
+            None => f(exec.model.stream(), &[]),
+        }
     }
 
     fn try_with_stream<T>(&self, f: impl FnOnce(&Stream) -> T) -> Option<T> {

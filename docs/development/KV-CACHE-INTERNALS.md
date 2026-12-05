@@ -80,7 +80,7 @@ the C++ build of the same model.
 | Model | Adapter | Components |
 | --- | --- | --- |
 | Qwen3.8 27B, dense Qwen3.5 | `qwen35`, Gufo `src/models/qwen/continuation_*` | metadata, logits, attention K/V append rows (256 per chunk, FP16), convolution and DeltaNet state, frontier; DFlash2 metadata, ring K/V and pending features. Rows are lent. |
-| Qwen3.6 35B-A3B | `qwen35moe`, the extension's `q35/model/continuation_*` | as the 27B; MTP metadata, last target row and the head's FP32 K/V as append rows one row behind the target (a count of their own), which the state reads and writes token-major through the host, never lent; the target's rows are lent |
+| Qwen3.6 35B-A3B | `qwen35moe`, the extension's `q35/model/continuation_*` | as the 27B; MTP metadata, last target row and the head's FP32 K/V as append rows one row behind the target (a count of their own), striped across the head-major plane of each KV head (`Storage::Planes`, one strided copy per head as Gufo's), never lent; the target's rows are lent |
 | Qwen3.8 Flash-Next | `qwen38_flash_next`'s engine inventory (`llm_engine`), Gufo `src/models/qwen38_flash_next/continuation_*` | tokens, logits, 160-byte metadata, convolution and recurrent state, K, V and pooled indexer append rows (pooled and draft rows of counts of their own), the raw indexer tail, PLE history; with MTP the draft block's rows, residual and kept trunk rows. Rows are lent, except under dynamic YaRN, whose re-rotation rewrites every key row; restores copy every row, where Gufo maps the pages a checkpoint fills (`shared_restore`, Gufo #1308). |
 | DeepSeek V4 Flash | `deepseek_v4_flash`, Gufo #1003 | tokens, logits, 192-byte metadata, per layer the sliding window and compressor frontiers, compressed attention and ratio-4 indexer rows as append rows (one per `ratio` tokens), DSpark windows. Rows are copied at capture; a checkpoint inherits its parent's chunks. |
 | Gemma 4 | `gemma4`, the extension's `continuation_*` | tokens and global layers' K/V as append rows (256 per chunk), sliding layers' K/V as window rows (64 per chunk), logits, the frontier hidden state, image records. Rows are copied by a gather kernel (`copy_runs`). |
@@ -89,8 +89,12 @@ the C++ build of the same model.
 Transfers of an idle slot are settled copies on the cache's transfer streams,
 without the model lock, as Gufo copies on independent streams. Flash-Next
 converts keys back to the native rotation (#905) on the model's stream under
-its lock and reads them on the host, as it reads an in-pass checkpoint's
-state in executor storage. Its transfer pool
+its lock and reads them on the host. It lends an in-pass checkpoint's state
+in executor storage and the valid kept trunk rows to settled copies on the
+cache's streams, holding its lock only to queue them
+(`Engine::with_engine_pieces`); the state's next runner call or invalidation
+waits for those copies before the engine reuses the storage, as Gufo's
+boundary scope does. Its transfer pool
 (Gufo #1195) shares `sessions + 1` FIFO streams between `18 * sessions + 1`
 leases (`plan_component_transfers`, `TransferPool::with_lanes`): a lease's
 completion waits for its own event, never for another lease's later copy on
@@ -103,22 +107,23 @@ copies never queue behind other sessions' captures and persistence, and
 disk writes from 8 leases on one stream, so they never queue in front of a
 restore; a busy class falls back to the shared pool. Every capture
 runs in its adapter's capture scope (`Adapter::begin_capture`): the serving
-cache holds the slot and runs nothing on it until the scope ends. The Qwen
-runners' adapters waited once per capture for the state's capture fences
-(`gufo-hip` `StreamFence`, `Settled::after`, recorded after each runner
-call on the shared model and draft streams), so a capture waited neither for
-the model lock nor for another session's queued work, as Gufo synchronizes
-only the session's own stream. As engines of the host's runner, whose
-contract has no capture fence, they synchronize the draft's stream
-(`prepare_capture`) and then the shared model stream once per capture under
-the model lock, as the runners did without holding fences (after a
-restore). The copies then run as settled memory on transfer streams
-(`download_settled`) without the lock. Waiting for the lock let a capture
-sit behind every other session's prefill pass (the scheduler holds it
-through a pass and takes it again at once): up to 6 s at four concurrent Qwen 27B DFlash2 requests, while its
-request could not decode. Taking the lock per copy had made a capture wait
-behind another session's whole prefill step for every copy. Nemotron
-captures synchronize the model's stream per copy. The slot's guard refuses
+cache holds the slot and runs nothing on it until the scope ends. The host's
+runner waits once per capture for the state's capture fences (`gufo-hip`
+`StreamFence`, `Settled::after`), which it records after each runner call on
+the streams the engine names (`Engine::with_streams`: the model's and, for
+Qwen, the draft's), as the Qwen runners' adapters did: a capture waits
+neither for the model lock nor for another session's queued work, as Gufo
+synchronizes only the session's own stream. Work `prepare_capture` queues
+(Flash-Next's chained recurrent state) is fenced anew; without holding
+fences (after a restore) a capture synchronizes the model stream under the
+lock. DeepSeek V4 Flash's calls end settled (`calls_end_settled`), so its
+copies wait for nothing. The copies then run as settled memory on transfer
+streams (`download_settled`) without the lock. Waiting for the lock instead
+let a capture sit behind every other session's prefill pass or decode round
+(the scheduler holds it through a pass and takes it again at once): up to
+6 s at four concurrent Qwen 27B DFlash2 requests, while its request could
+not decode, and four concurrent Qwen 27B or DeepSeek requests decoded as
+two cohorts in turn. The slot's guard refuses
 execution while a copy is pending. Ordering each copy before the model's
 later work instead (an event join per copy) chained a capture's copies one
 after another through the model's stream.

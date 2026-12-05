@@ -20,6 +20,13 @@ pub enum Storage {
     /// ([`EngineState::pieces`](crate::EngineState::pieces)): bytes no
     /// piece covers read as zeros and are not loaded.
     Pieces { part: u32, layer: u32 },
+    /// Append rows the state keeps striped across device planes
+    /// ([`EngineState::planes`](crate::EngineState::planes)), such as a
+    /// head-major KV cache: plane `i` holds bytes `i * width..(i + 1) *
+    /// width` of every row, row after row from row zero, where `width` is
+    /// the row's bytes over the planes. The host copies them with one
+    /// strided copy per plane (Gufo's per-head 2D copies).
+    Planes { part: u32, layer: u32 },
     /// The continuation metadata (`ContinuationMetadata`): `version`, then
     /// the frontier's position, as little-endian words, zeros to the
     /// component's size. The host writes it on capture and checks it on
@@ -42,6 +49,7 @@ pub struct Component {
 }
 
 /// Bytes of a [`Storage::Pieces`] component at `offset` in it.
+#[derive(Clone, Copy)]
 pub struct Piece<'a> {
     pub offset: usize,
     pub bytes: DeviceSlice<'a, u8>,
@@ -140,8 +148,29 @@ impl Inventory {
         chunk_rows: Rows,
         counter: u32,
     ) -> &mut Self {
-        assert!(counter > 0, "counter zero is the state's position");
         self.append_rows(part, layer, row_bytes, chunk_rows);
+        self.count_last(counter)
+    }
+
+    /// [`counted_append_rows`](Self::counted_append_rows) the state keeps
+    /// striped across device planes ([`Storage::Planes`]).
+    pub fn counted_append_planes(
+        &mut self,
+        part: u32,
+        layer: u32,
+        row_bytes: usize,
+        chunk_rows: Rows,
+        counter: u32,
+    ) -> &mut Self {
+        self.add(
+            ComponentDescriptor::append(0, 0, row_bytes, chunk_rows),
+            Storage::Planes { part, layer },
+        );
+        self.count_last(counter)
+    }
+
+    fn count_last(&mut self, counter: u32) -> &mut Self {
+        assert!(counter > 0, "counter zero is the state's position");
         if let Some(component) = self.components.last_mut() {
             component.counter = counter;
         }
@@ -260,7 +289,7 @@ impl Inventory {
     }
 
     /// Whether the components can be held by a host adapter: counted rows
-    /// are append rows, and pieces are private.
+    /// and planes are append rows, and pieces are private.
     pub fn check(&self) -> Result<(), &'static str> {
         for c in &self.components {
             if c.counter != 0 && c.descriptor.kind != ComponentKind::AppendRows {
@@ -270,6 +299,11 @@ impl Inventory {
                 && c.descriptor.kind != ComponentKind::PrivateState
             {
                 return Err("only private components are assembled from pieces");
+            }
+            if matches!(c.storage, Storage::Planes { .. })
+                && c.descriptor.kind != ComponentKind::AppendRows
+            {
+                return Err("only append rows are striped across planes");
             }
         }
         Ok(())

@@ -171,8 +171,8 @@ pub(crate) fn inventory(
         let row = m.num_key_value_heads as usize * m.head_dim as usize * 4;
         inventory.private(parts::MTP_METADATA, 0, METADATA_BYTES);
         inventory.private(parts::MTP_HIDDEN, 0, m.hidden_size as usize * 4);
-        inventory.counted_append_rows(parts::MTP_KEY, 0, row, ROWS_PER_CHUNK, MTP_ROWS);
-        inventory.counted_append_rows(parts::MTP_VALUE, 0, row, ROWS_PER_CHUNK, MTP_ROWS);
+        inventory.counted_append_planes(parts::MTP_KEY, 0, row, ROWS_PER_CHUNK, MTP_ROWS);
+        inventory.counted_append_planes(parts::MTP_VALUE, 0, row, ROWS_PER_CHUNK, MTP_ROWS);
         identify(&mut inventory, MTP_IDENTITY_TAG);
         identify(&mut inventory, u64::from(mtp.config.max_draft_tokens));
         identify(&mut inventory, u64::from(mtp.config.prime_chunk));
