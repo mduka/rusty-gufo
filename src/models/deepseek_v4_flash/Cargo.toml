@@ -20,7 +20,11 @@ models = []
 [dependencies]
 gufo-cache.workspace = true
 gufo-core.workspace = true
-# Transfers and backing of the component cache.
+# The host's runner and the component-cache adapter of the inventory.
+gufo-engine-runner.workspace = true
+# The LLM contract the engine implements.
+gufo-ext-llm.workspace = true
+# The transfer streams the conformance checks copy checkpoints on.
 gufo-hip = { workspace = true, features = ["cache"] }
 gufo-deepseek-v4-flash-kernels.workspace = true
 # Session state declarations, accounts and session fits of the
@@ -32,6 +36,8 @@ rustix.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+# The conformance checks of the engine under the host's runner.
+gufo-engine-runner = { workspace = true, features = ["testing"] }
 # The scheduled backend of the serving QUALITY check.
 gufo-serve.workspace = true
 tempfile.workspace = true

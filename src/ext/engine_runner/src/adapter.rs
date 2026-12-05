@@ -17,14 +17,16 @@ use gufo_cache::{
     TransferResult, first_chunk_row,
 };
 use gufo_ext_llm::{
-    Component, Engine, EngineState, GatherLaunch, InPassCheckpoints, Inventory, Storage, Transfers,
+    Component, Engine, EngineState, GatherLaunch, InPassCheckpoints, Inventory, Piece, Storage,
+    Transfers,
 };
 use gufo_hip::cache_backing::{DeviceRows, Settled, TransferPool, TransferStream, cache_error};
 use gufo_hip::{DeviceSlice, DeviceSliceMut};
 
 use crate::gather::{CopyStream, EngineHome, GatherQueue, Wrapped};
 use crate::slot::{
-    ComponentSlot, EngineSlot, Restore, SlotGuardHandle, Tracking, guard_rows, invalidate_slot,
+    ComponentSlot, EngineSlot, Restore, RowComponent, SlotGuardHandle, Tracking, guard_rows,
+    invalidate_slot,
 };
 
 /// Streams for the second piece of window ranges that wrap the ring: more
@@ -214,7 +216,9 @@ struct Gathered {
 pub struct InventoryAdapter<E: Engine> {
     engine: Arc<E>,
     descriptors: Vec<ComponentDescriptor>,
-    rows: Arc<[(ComponentId, bool)]>,
+    /// Each component's counter ([`Component::counter`]).
+    counters: Vec<u32>,
+    rows: Arc<[RowComponent]>,
     identity: Identity,
     /// Second pieces of wrapping window ranges.
     wrap: Option<TransferPool>,
@@ -232,6 +236,10 @@ impl<E: Engine> InventoryAdapter<E> {
         let inventory = engine.inventory();
         if inventory.context() == 0 || inventory.components().is_empty() {
             return Err("empty engine inventory".into());
+        }
+        inventory.check()?;
+        if inventory.components()[0].counter != 0 {
+            return Err("an engine inventory's first component follows the position".into());
         }
         // Chunk-aligned window ranges never wrap the ring, and a capture
         // reads a whole window plus its partial leading chunk while a round's
@@ -255,11 +263,16 @@ impl<E: Engine> InventoryAdapter<E> {
         let mut identity = identity;
         identity.extend_from_slice(inventory.identity());
         let descriptors = inventory.components().iter().map(|c| c.descriptor).collect();
+        let counters = inventory.components().iter().map(|c| c.counter).collect();
         let rows = inventory
             .components()
             .iter()
             .filter(|c| c.descriptor.kind.has_rows())
-            .map(|c| (c.descriptor.id, c.descriptor.kind == ComponentKind::WindowRows))
+            .map(|c| RowComponent {
+                id: c.descriptor.id,
+                window: c.descriptor.kind == ComponentKind::WindowRows,
+                counter: c.counter,
+            })
             .collect();
         let wrap = if windows {
             Some(TransferPool::new(WRAP_STREAMS).map_err(|e| e.to_string())?)
@@ -271,11 +284,19 @@ impl<E: Engine> InventoryAdapter<E> {
             Transfers::Gathered(_) if inventory.lends_append_rows() => {
                 return Err("an engine with gathered copies cannot lend its rows".into());
             }
+            Transfers::Gathered(_)
+                if inventory
+                    .components()
+                    .iter()
+                    .any(|c| matches!(c.storage, Storage::Pieces { .. })) =>
+            {
+                return Err("an engine with gathered copies cannot assemble pieces".into());
+            }
             Transfers::Gathered(launch) => {
                 Some(Gathered { launch, copies: Arc::new(CopyStream::new()?) })
             }
         };
-        Ok(Self { engine, descriptors, rows, identity, wrap, gathered })
+        Ok(Self { engine, descriptors, counters, rows, identity, wrap, gathered })
     }
 
     fn inventory(&self) -> &Inventory {
@@ -293,11 +314,18 @@ impl<E: Engine> InventoryAdapter<E> {
         Rows::from(self.inventory().ring_rows())
     }
 
-    fn positions_at(&self, position: Rows) -> Vec<ComponentPosition> {
+    /// Each component's rows: the count of its counter as `count` gives it.
+    fn positions_with(&self, count: impl Fn(u32) -> u32) -> Vec<ComponentPosition> {
         self.descriptors
             .iter()
-            .map(|d| ComponentPosition { id: d.id, valid_rows: position })
+            .zip(&self.counters)
+            .map(|(d, &c)| ComponentPosition { id: d.id, valid_rows: Rows::from(count(c)) })
             .collect()
+    }
+
+    /// The rows of component `index` the slot holds.
+    fn valid_rows(&self, slot: &EngineSlot<E>, index: usize) -> Rows {
+        Rows::from(slot.engine.rows(self.counters[index]))
     }
 
     fn track(&self, tracking: &Arc<Tracking>, load: bool, completion: Completion) -> Completion {
@@ -389,6 +417,87 @@ impl<E: Engine> InventoryAdapter<E> {
             None => self.download_settled(slot, runs, stream),
             Some(_) => self.download_gathered(slot, runs, stream),
         }
+    }
+
+    /// Bytes `offset..offset + destination.len()` of a component the state
+    /// assembles from `pieces`: what they cover copied, the rest zeros.
+    fn download_pieces(
+        &self,
+        slot: &EngineSlot<E>,
+        pieces: Vec<Piece<'_>>,
+        offset: usize,
+        destination: &Region,
+        stream: &mut dyn CacheStream,
+    ) -> CacheResult<Completion> {
+        let end = offset + destination.len();
+        let zero = |from: usize, to: usize| -> CacheResult<()> {
+            if from < to {
+                destination.sub(from - offset, to - from)?.write(&mut |bytes| bytes.fill(0))?;
+            }
+            Ok(())
+        };
+        let mut runs = Vec::new();
+        let (mut placed, mut previous) = (offset, 0);
+        for piece in pieces {
+            let piece_end = piece.offset + piece.bytes.len();
+            if piece.offset < previous {
+                return Err(CacheError::Logic("engine pieces overlap or are out of order"));
+            }
+            previous = piece_end;
+            let (first, last) = (piece.offset.max(offset), piece_end.min(end));
+            if first >= last {
+                continue;
+            }
+            zero(placed, first)?;
+            let bytes = piece.bytes.range(first - piece.offset..last - piece.offset);
+            runs.push((bytes, destination.sub(first - offset, last - first)?));
+            placed = last;
+        }
+        zero(placed, end)?;
+        if runs.is_empty() {
+            return Ok(Completion::succeeded());
+        }
+        self.download_settled(slot, runs, stream)
+    }
+
+    /// Writes `source`, bytes `offset..` of a component the restoring state
+    /// assembles from pieces, into the pieces it overlaps, once the engine's
+    /// stream finished the state's work; bytes no piece covers are dropped.
+    fn upload_pieces(
+        &self,
+        slot: &mut EngineSlot<E>,
+        part: u32,
+        layer: u32,
+        offset: usize,
+        source: &Region,
+        stream: &mut dyn CacheStream,
+    ) -> CacheResult<Completion> {
+        let end = offset + source.len();
+        if offset == end {
+            return Ok(Completion::succeeded());
+        }
+        self.settle_restore(&mut slot.component)?;
+        let tracking = slot.component.tracking.clone();
+        let mut runs = Vec::new();
+        let mut previous = 0;
+        for piece in slot.engine.pieces_mut(part, layer) {
+            let piece_end = piece.offset + piece.bytes.len();
+            if piece.offset < previous {
+                return Err(CacheError::Logic("engine pieces overlap or are out of order"));
+            }
+            previous = piece_end;
+            let (first, last) = (piece.offset.max(offset), piece_end.min(end));
+            if first >= last {
+                continue;
+            }
+            let bytes = piece.bytes.range(first - piece.offset..last - piece.offset);
+            runs.push((source.sub(first - offset, last - first)?, bytes));
+        }
+        if runs.is_empty() {
+            return Ok(Completion::succeeded());
+        }
+        let transfer = transfer(stream, false)?;
+        self.submit_with(&tracking, true, || transfer.upload_settled(runs).map_err(hip))
     }
 
     /// A capture's copy in Gufo's order: the engine's stream is synchronized
@@ -686,6 +795,9 @@ impl<E: Engine> InventoryAdapter<E> {
                 }
                 return Ok(Completion::succeeded());
             }
+            Storage::Pieces { part, layer } => {
+                return self.upload_pieces(slot, part, layer, offset, source, stream);
+            }
             Storage::State { part, layer } => (part, layer),
         };
         if len == 0 {
@@ -715,6 +827,10 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
 
     fn backing_plan(&self, ram_bytes: usize) -> Vec<BackingClass> {
         backing_plan(ram_bytes)
+    }
+
+    fn cost(&self) -> Option<gufo_cache::CostEstimate> {
+        self.inventory().cost_estimate()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -752,7 +868,7 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
     }
 
     fn positions(&self, slot: &EngineSlot<E>) -> Vec<ComponentPosition> {
-        self.positions_at(Rows::from(slot.engine.position()))
+        self.positions_with(|c| slot.engine.rows(c))
     }
 
     /// The engine's forwards: every `chunk_rows` rows, a remainder of at
@@ -787,7 +903,7 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         {
             return Vec::new();
         }
-        self.positions_at(boundary)
+        self.positions_with(|c| slot.engine.rows_at(c, boundary as u32))
     }
 
     fn begin_restore(
@@ -818,20 +934,36 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         if target > Rows::from(self.inventory().context()) {
             return Err(CacheError::InvalidArgument("engine frontier exceeds context"));
         }
-        if ordered != self.positions_at(target) {
-            return Err(CacheError::InvalidArgument("inconsistent engine component frontiers"));
+        // Every component of a counter stands at one count, the position's
+        // components at the target.
+        let mut counters: Vec<Option<u32>> = vec![None; self.inventory().counters()];
+        counters[0] = Some(target as u32);
+        for (p, &c) in ordered.iter().zip(&self.counters) {
+            let rows = u32::try_from(p.valid_rows).ok();
+            match &mut counters[c as usize] {
+                Some(count) if Some(*count) == rows => {}
+                slot @ None if rows.is_some_and(|r| r <= target as u32) => *slot = rows,
+                _ => {
+                    return Err(CacheError::InvalidArgument(
+                        "inconsistent engine component frontiers",
+                    ));
+                }
+            }
         }
+        // A counter no component follows stands at none.
+        let counters: Vec<u32> = counters.into_iter().map(Option::unwrap_or_default).collect();
         // Guard all ranges while the original state is still readable; a
         // refusal leaves execution valid.
         guard_rows(slot, 0, Rows::from(self.inventory().context()))?;
-        slot.begin_component_restore(target as u32);
+        slot.begin_component_restore(target as u32, &counters)
+            .map_err(|error| CacheError::Runtime(error.message().to_string()))?;
         let metadata = self
             .inventory()
             .components()
             .iter()
             .map(|c| match c.storage {
                 Storage::Position { .. } | Storage::Metadata => vec![0; c.descriptor.state_bytes],
-                Storage::State { .. } => Vec::new(),
+                Storage::State { .. } | Storage::Pieces { .. } => Vec::new(),
             })
             .collect();
         slot.component.restore = Some(Restore {
@@ -843,10 +975,16 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         Ok(())
     }
 
-    /// An engine that lends its append rows settles the slot's work once
-    /// for the capture (`BorrowRowsView`'s proof); the capture's copies and
-    /// the rows it borrows rely on it until the cache drops the scope.
+    /// The state finishes what its components still owe; an engine that
+    /// lends its append rows then settles the slot's work once for the
+    /// capture (`BorrowRowsView`'s proof), which the capture's copies and the
+    /// rows it borrows rely on until the cache drops the scope.
     fn begin_capture(&self, slot: &mut EngineSlot<E>) -> CacheResult<CaptureScope> {
+        if self.is_valid(slot) && !slot.component.pending() {
+            slot.engine
+                .prepare_capture()
+                .map_err(|error| CacheError::Runtime(error.message().to_string()))?;
+        }
         if !self.inventory().lends_append_rows() {
             return Ok(CaptureScope::default());
         }
@@ -905,6 +1043,10 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
                 destination.copy_from(piece)?;
                 return Ok(Completion::succeeded());
             }
+            Storage::Pieces { part, layer } => {
+                let pieces = slot.engine.pieces(part, layer);
+                return self.download_pieces(slot, pieces, offset, destination, stream);
+            }
             Storage::State { part, layer } => (part, layer),
         };
         if len == 0 {
@@ -944,7 +1086,7 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         if !d.kind.has_rows()
             || d.row_bytes == 0
             || first > end
-            || end > Rows::from(slot.engine.position())
+            || end > self.valid_rows(slot, id.0 as usize - 1)
             || destination.len() != (end - first) as usize * d.row_bytes
         {
             return Err(CacheError::InvalidArgument("invalid engine row capture"));
@@ -999,7 +1141,7 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         if d.kind != ComponentKind::AppendRows
             || self.stable(slot).is_err()
             || first >= end
-            || end > Rows::from(slot.engine.position())
+            || end > self.valid_rows(slot, id.0 as usize - 1)
         {
             return None;
         }
@@ -1116,7 +1258,7 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
                     _ => return refused(slot, restore),
                 },
                 Storage::Metadata => engine_metadata = bytes,
-                Storage::State { .. } => {}
+                Storage::State { .. } | Storage::Pieces { .. } => {}
             }
         }
         if !slot.engine.finish_restore(target as u32, engine_metadata) {

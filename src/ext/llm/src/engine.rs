@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use gufo_core::text::{CancellationCheck, DeviceStatus, Result, Token};
+use gufo_core::text::{CancellationCheck, DeviceStatus, Result, TextRunnerNgramRows, Token};
 use gufo_hip::{DeviceSlice, DeviceSliceMut, Stream};
 use gufo_mem::StateAccount;
 
 use crate::head::{FrontierRow, RowWant};
 use crate::image::{ImageInput, ImageSpan};
-use crate::inventory::Inventory;
+use crate::inventory::{Inventory, Piece, PieceMut};
 use crate::prompt::{PromptFormat, Tokenizer};
 use crate::speculation::Speculation;
 
@@ -61,6 +61,18 @@ pub struct EngineInfo {
     /// A prefill frontier between planned boundaries is a valid
     /// continuation: cancellation keeps it.
     pub retains_cancelled_prefill: bool,
+    /// A pass polls the request's cancellation check and, when it fires,
+    /// rolls the state back to the step's start
+    /// ([`PassProgress::Interrupted`]).
+    pub prefill_rollback: bool,
+    /// Prefill continues a prompt exactly only from positions divisible by
+    /// this (Gufo #877): the host rounds the ends of its budget-limited
+    /// steps and published checkpoints down to it. Zero or one keeps every
+    /// position.
+    pub prefill_alignment: usize,
+    /// States that decode between two layer groups of a pass; zero for
+    /// [`max_batch`](Self::max_batch).
+    pub max_yield_decode_width: usize,
     /// The host may draw the first token before capturing the prompt's
     /// checkpoint.
     pub preview_first_token: bool,
@@ -108,9 +120,6 @@ pub struct EngineResources {
     /// Bytes of `state_bytes` mapped only as rows are written, which the
     /// states account for ([`EngineState::state_account`]).
     pub demand_mapped_bytes: Option<usize>,
-    /// What capturing one in-pass checkpoint takes besides the cache's
-    /// copies (`PrefillCheckpointBytes`); `None` claims a whole state.
-    pub boundary_bytes: Option<usize>,
 }
 
 /// An image a pass reaches: where its rows stand and the engine's
@@ -155,6 +164,9 @@ pub enum PassProgress {
     Boundary(usize),
     /// The tokens are appended; the frontier's row is on the device.
     Done,
+    /// The request's cancellation stopped the pass, and the state stands at
+    /// the step's start again ([`EngineInfo::prefill_rollback`]).
+    Interrupted,
 }
 
 /// One state of a decode: the token it appends and what the host's sampler
@@ -170,6 +182,22 @@ pub struct DecodeLane<'a, S> {
 pub trait EngineState: Send + 'static {
     /// Rows the state holds.
     fn position(&self) -> u32;
+    /// Rows of the components following `counter`
+    /// ([`Inventory::counted_append_rows`]); at an in-pass boundary, as the
+    /// state reads there. Counter zero is the position.
+    fn rows(&self, counter: u32) -> u32 {
+        let _ = counter;
+        self.position()
+    }
+    /// Rows of `counter` that a state holds once a pass took it to
+    /// `position`: where an in-pass checkpoint at `position` stands, and up
+    /// to which a write through `position` may reach (from
+    /// `rows(counter).min(rows_at(counter, first))` for a write from
+    /// `first`).
+    fn rows_at(&self, counter: u32, position: u32) -> u32 {
+        let _ = counter;
+        position
+    }
     /// The next-token distribution at the frontier on the host: its row and
     /// the head the last decode's want asked for, empty when none. An engine
     /// that keeps the row on the device copies it now.
@@ -192,6 +220,19 @@ pub trait EngineState: Send + 'static {
     /// state keeps the component on the host.
     fn device(&self, part: u32, layer: u32) -> Option<DeviceSlice<'_, u8>>;
     fn device_mut(&mut self, part: u32, layer: u32) -> Option<DeviceSliceMut<'_, u8>>;
+    /// The device pieces of a [`Storage::Pieces`](crate::Storage::Pieces)
+    /// component at the frontier (or the boundary the state reads as), in
+    /// ascending, disjoint byte ranges.
+    fn pieces(&self, part: u32, layer: u32) -> Vec<Piece<'_>> {
+        let _ = (part, layer);
+        Vec::new()
+    }
+    /// The pieces a restore of the position [`begin_restore`](Self::begin_restore)
+    /// named writes.
+    fn pieces_mut(&mut self, part: u32, layer: u32) -> Vec<PieceMut<'_>> {
+        let _ = (part, layer);
+        Vec::new()
+    }
     /// Copies bytes `offset..offset + out.len()` of a component the state
     /// keeps on the host; false when it keeps none there.
     fn read_host(&self, part: u32, layer: u32, offset: usize, out: &mut [u8]) -> bool {
@@ -210,14 +251,24 @@ pub trait EngineState: Send + 'static {
         let _ = (first, end);
         true
     }
+    /// Before the cache captures the state: work the frontier still owes its
+    /// components, such as a recurrent state a chained decode has not
+    /// applied yet (`BeginCapture`).
+    fn prepare_capture(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// The engine's metadata component
     /// ([`Storage::Metadata`](crate::Storage::Metadata)).
     fn metadata(&self) -> Result<Vec<u8>> {
         Ok(Vec::new())
     }
-    /// Before the host loads a checkpoint of `position` rows
-    /// (`BeginRestore`).
-    fn begin_restore(&mut self, position: u32);
+    /// Before the host loads a checkpoint of `position` rows whose counted
+    /// components hold `counters[c]` rows of counter `c` (`counters[0]` is
+    /// `position`), as [`rows`](Self::rows) would report them
+    /// (`BeginRestore`). An error refuses the checkpoint: counts the state
+    /// cannot hold are refused before anything changes; a state that failed
+    /// after changing reports [`needs_reset`](Self::needs_reset).
+    fn begin_restore(&mut self, position: u32, counters: &[u32]) -> Result<()>;
     /// The host loaded and checked every component up to `position`;
     /// `metadata` holds the loaded metadata component (empty without one).
     /// False refuses the checkpoint.
@@ -225,9 +276,27 @@ pub trait EngineState: Send + 'static {
     /// The cache bound the state to a new request: what the engine learned
     /// from the previous one's text starts anew.
     fn rebind(&mut self) {}
-    /// A request continues from the frontier as it stands, its whole prompt
-    /// reused.
-    fn begin_request(&mut self) {}
+    /// A request continues from the frontier, whose rows are `prefix`, the
+    /// part of its prompt the cache reused (`PreparePrefixReuse`); passes
+    /// follow for the rest of the prompt, if any.
+    fn begin_request(&mut self, prefix: &[Token]) {
+        let _ = prefix;
+    }
+    /// The state can select a next token without another pass
+    /// (`HasDecodeFrontier`).
+    fn has_frontier(&self) -> bool {
+        self.position() > 0
+    }
+    /// Cancellation interrupted the request after a round: keeps a frontier
+    /// a later request can continue from (`PrepareCancellation`).
+    fn prepare_cancellation(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// The hashed n-gram rows the state gathered since it was made
+    /// (`NgramRows`).
+    fn ngram_rows(&self) -> TextRunnerNgramRows {
+        TextRunnerNgramRows::default()
+    }
     /// Device bytes the state holds, when the engine can measure them.
     fn allocated_bytes(&self) -> Option<usize> {
         None
@@ -275,8 +344,13 @@ pub trait Engine: Send + Sync + 'static {
     /// The prompt context of the state's request (`None` clears it), for an
     /// engine that reads more of it than its images, such as the prompt's
     /// tokens or tools.
-    fn set_prompt(&self, state: &mut Self::State, prompt: Option<&Arc<ImagesPrompt<Self>>>) {
+    fn set_prompt(
+        &self,
+        state: &mut Self::State,
+        prompt: Option<&Arc<ImagesPrompt<Self>>>,
+    ) -> Result<()> {
         let _ = (state, prompt);
+        Ok(())
     }
 
     /// Runs `input` from the state's position on, split into about
@@ -290,18 +364,42 @@ pub trait Engine: Send + Sync + 'static {
     ) -> Result<PassProgress>;
     fn resume_pass(&self, state: &mut Self::State) -> Result<PassProgress>;
 
-    /// With [`InPassCheckpoints::Views`]: whether a pass over rows
-    /// `offset..end` can read as the state at `boundary`
-    /// (`CanCaptureInPass`).
-    fn accepts_boundary(&self, offset: u32, end: u32, boundary: u32) -> bool {
-        let _ = (offset, end, boundary);
-        false
+    /// Where a prefill step of `prompt` from the state's position `offset`
+    /// ends when it may take `budget` tokens (`StepTokens`): the budget or
+    /// the prompt's end, or sooner for an engine whose arithmetic needs it,
+    /// such as a token it replays alone or a block boundary.
+    fn step_end(
+        &self,
+        state: &Self::State,
+        prompt: &[Token],
+        offset: usize,
+        budget: usize,
+    ) -> usize {
+        let _ = state;
+        offset + budget.min(prompt.len().saturating_sub(offset))
     }
 
-    /// One token of each lane, in one pass when there are several. Each
-    /// lane's frontier then holds its next row and the head its want asks
-    /// for.
-    fn decode(&self, lanes: &mut [DecodeLane<'_, Self::State>]) -> Result<()>;
+    /// What handing the cache the state at `boundary` inside a pass over
+    /// rows `offset..end` takes besides the cache's copies
+    /// (`PrefillCheckpointBytes`), or `None` when the pass cannot
+    /// (`CanCaptureInPass`). With [`InPassCheckpoints::Stop`] the host checks
+    /// the boundary's place first, and the default claims a whole state.
+    fn boundary_bytes(
+        &self,
+        state: &Self::State,
+        offset: u32,
+        end: u32,
+        boundary: u32,
+    ) -> Option<usize> {
+        let _ = (state, offset, end, boundary);
+        (self.info().in_pass_checkpoints == InPassCheckpoints::Stop)
+            .then(|| self.resources().state_bytes)
+    }
+
+    /// One token of each lane, in one pass when there are several, with one
+    /// result per lane: a lane that failed alone fails alone. Each lane's
+    /// frontier then holds its next row and the head its want asks for.
+    fn decode(&self, lanes: &mut [DecodeLane<'_, Self::State>]) -> Vec<Result<()>>;
 
     fn speculation(&self) -> Option<&dyn Speculation<Self::State>> {
         None

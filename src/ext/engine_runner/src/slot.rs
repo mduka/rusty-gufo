@@ -75,10 +75,19 @@ pub(crate) struct Restore {
     pub(crate) settled: bool,
 }
 
+/// A row component the guard covers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RowComponent {
+    pub(crate) id: ComponentId,
+    /// It holds window rows in the ring.
+    pub(crate) window: bool,
+    /// The state's count its rows follow (zero: the position).
+    pub(crate) counter: u32,
+}
+
 pub(crate) struct SlotGuardHandle<E: Engine> {
     pub(crate) guard: SlotGuard<EngineSlot<E>>,
-    /// The row components, each with whether it holds window rows.
-    pub(crate) rows: Arc<[(ComponentId, bool)]>,
+    pub(crate) rows: Arc<[RowComponent]>,
     pub(crate) context: u32,
     /// Rows of the window components' ring.
     pub(crate) ring: u32,
@@ -229,9 +238,14 @@ impl<E: Engine> EngineSlot<E> {
     }
 
     /// Before a component restore's loads (`BeginRestore`).
-    pub(crate) fn begin_component_restore(&mut self, position: u32) {
-        self.engine.begin_restore(position);
+    pub(crate) fn begin_component_restore(
+        &mut self,
+        position: u32,
+        counters: &[u32],
+    ) -> Result<()> {
+        self.engine.begin_restore(position, counters)?;
         self.clear_pause();
+        Ok(())
     }
 
     /// The prompt ends at the state's position. Rates of earlier requests
@@ -317,11 +331,23 @@ pub(crate) fn guard_rows<E: Engine>(
         return Ok(());
     }
     let ring = Rows::from(handle.ring);
-    for &(id, window) in handle.rows.iter() {
-        handle.guard.before_overwrite(slot, id, first, end)?;
+    let all = first == 0 && end == Rows::from(handle.context);
+    for row in handle.rows.iter() {
+        if row.counter != 0 && !all {
+            // Rows of a count of their own: from where the count stands or
+            // a write from `first` leaves it, to where one through `end`
+            // takes it.
+            let at = |position: Rows| Rows::from(slot.engine.rows_at(row.counter, position as u32));
+            let from = Rows::from(slot.engine.rows(row.counter)).min(at(first));
+            if from < at(end) {
+                handle.guard.before_overwrite(slot, row.id, from, at(end))?;
+            }
+            continue;
+        }
+        handle.guard.before_overwrite(slot, row.id, first, end)?;
         // A ring slot held the position one ring earlier.
-        if window && ring != 0 && end > ring {
-            handle.guard.before_overwrite(slot, id, first.saturating_sub(ring), end - ring)?;
+        if row.window && ring != 0 && end > ring {
+            handle.guard.before_overwrite(slot, row.id, first.saturating_sub(ring), end - ring)?;
         }
     }
     Ok(())
@@ -352,8 +378,8 @@ pub(crate) fn release_rows<E: Engine>(slot: &EngineSlot<E>) {
     let Some(handle) = slot.component.guard.clone() else {
         return;
     };
-    for &(id, _) in handle.rows.iter() {
-        handle.guard.before_release(slot, id, 0, Rows::from(handle.context));
+    for row in handle.rows.iter() {
+        handle.guard.before_release(slot, row.id, 0, Rows::from(handle.context));
     }
 }
 

@@ -299,7 +299,7 @@ impl EngineState for Gemma4Session {
 
     /// The session is emptied and sized for `position` tokens once the
     /// model's stream finished its work.
-    fn begin_restore(&mut self, position: u32) {
+    fn begin_restore(&mut self, position: u32, _counters: &[u32]) -> Result<()> {
         let _ = self.session.model.exec().stream().synchronize();
         self.in_pass = None;
         let vocab = self.session.model.vocab_size() as usize;
@@ -307,6 +307,7 @@ impl EngineState for Gemma4Session {
         forget_session(session);
         session.tokens.resize(position as usize, 0);
         session.logits.resize(vocab, 0.0);
+        Ok(())
     }
 
     /// The image records name the restored images; the ring holds the
@@ -335,7 +336,7 @@ impl EngineState for Gemma4Session {
 
     /// A fully reused prompt decodes without a sync; it still starts a
     /// request.
-    fn begin_request(&mut self) {
+    fn begin_request(&mut self, _prefix: &[Token]) {
         self.session.begin_request();
     }
 
@@ -444,6 +445,22 @@ pub struct Gemma4Engine {
 }
 
 impl Gemma4Engine {
+    /// One token of each lane (`Evaluate`, `EvaluateBatch`).
+    fn decode_all(&self, lanes: &mut [DecodeLane<'_, Gemma4Session>]) -> Result<()> {
+        if let [lane] = lanes {
+            return lane
+                .state
+                .session
+                .evaluate(lane.token as TokenId)
+                .map_err(|e| runtime(format!("Gemma 4 decode failed: {e}")));
+        }
+        let tokens: Vec<TokenId> = lanes.iter().map(|lane| lane.token as TokenId).collect();
+        let mut sessions: Vec<&mut Session> =
+            lanes.iter_mut().map(|lane| &mut lane.state.session).collect();
+        Session::evaluate_batch(&mut sessions, &tokens)
+            .map_err(|e| runtime(format!("Gemma 4 batched decode failed: {e}")))
+    }
+
     /// An engine over a loaded model and its vision sidecar, with the
     /// component cache's identity before the layout.
     pub fn new(
@@ -482,6 +499,9 @@ impl Gemma4Engine {
             pending_tokens: true,
             decode_in_rounds: false,
             retains_cancelled_prefill: false,
+            prefill_rollback: false,
+            prefill_alignment: 1,
+            max_yield_decode_width: 0,
             preview_first_token: true,
             // Snapshots are device allocations carved from host RAM on the
             // APU.
@@ -527,7 +547,6 @@ impl Engine for Gemma4Engine {
             state_bytes: self.model.session_bytes(self.max_context),
             scratch_bytes: Some(0),
             demand_mapped_bytes: None,
-            boundary_bytes: None,
         }
     }
 
@@ -600,19 +619,13 @@ impl Engine for Gemma4Engine {
         Ok(PassProgress::Done)
     }
 
-    fn decode(&self, lanes: &mut [DecodeLane<'_, Gemma4Session>]) -> Result<()> {
-        if let [lane] = lanes {
-            return lane
-                .state
-                .session
-                .evaluate(lane.token as TokenId)
-                .map_err(|e| runtime(format!("Gemma 4 decode failed: {e}")));
+    /// A batch fails or succeeds as a whole.
+    fn decode(&self, lanes: &mut [DecodeLane<'_, Gemma4Session>]) -> Vec<Result<()>> {
+        let n = lanes.len();
+        match self.decode_all(lanes) {
+            Ok(()) => vec![Ok(()); n],
+            Err(error) => vec![Err(error); n],
         }
-        let tokens: Vec<TokenId> = lanes.iter().map(|lane| lane.token as TokenId).collect();
-        let mut sessions: Vec<&mut Session> =
-            lanes.iter_mut().map(|lane| &mut lane.state.session).collect();
-        Session::evaluate_batch(&mut sessions, &tokens)
-            .map_err(|e| runtime(format!("Gemma 4 batched decode failed: {e}")))
     }
 
     fn speculation(&self) -> Option<&dyn Speculation<Gemma4Session>> {

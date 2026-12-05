@@ -30,7 +30,7 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Waiting for a disk write | `wait_for_publication`, `src/serving/src/scheduler/admission.rs`; `PublicationWaitEstimate`, `src/serving/src/publication_wait.rs` |
 | Runner contract | `TextModelRunner`, `src/core/src/text/runner.rs` |
 | Host budget | `host_snapshot_budget_bytes`, `host_snapshot_ceiling_bytes`, `src/core/src/text/runner.rs` |
-| Model adapters | `src/models/<model>/src/continuation.rs`; for engines (Nemotron 3.5 Bolt, Gemma 4, Inkling 2 Mini) the inventory in their `llm_engine.rs` and `InventoryAdapter`, `src/ext/engine_runner/src/adapter.rs` (gathered copies: `src/ext/engine_runner/src/gather.rs`) |
+| Model adapters | `src/models/<model>/src/continuation.rs`; for engines (Nemotron 3.5 Bolt, Gemma 4, Inkling 2 Mini, DeepSeek V4 Flash) the inventory in their `llm_engine.rs` (DeepSeek V4 Flash: `continuation.rs`) and `InventoryAdapter`, `src/ext/engine_runner/src/adapter.rs` (gathered copies: `src/ext/engine_runner/src/gather.rs`) |
 | Flags | `src/cli/src/serve_cli.rs` |
 
 `gufo-cache` forbids `unsafe` and makes no device calls: physical memory,
@@ -571,7 +571,7 @@ cargo test --profile gpu-test -p gufo-hip --features gpu,cache-testing --test ca
   quarantine, byte-exact copies and copies split at registration boundaries.
 
 Each model's `component_adapter` test (Gemma 4, Nemotron, Qwen 27B, Qwen3.6,
-Flash-Next) or adapter unit tests (DeepSeek, `--lib continuation`) capture and
+Flash-Next) or `conformance` test (DeepSeek) capture and
 restore on real weights and compare tokens, log probabilities and component
 bytes with a directly prefilled session or with the C++ adapter's dump; each
 model's `CHECKS.md` lists them. The Qwen 27B and Qwen3.6 ones also port

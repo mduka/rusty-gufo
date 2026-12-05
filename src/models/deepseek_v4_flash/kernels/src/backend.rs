@@ -518,8 +518,9 @@ impl Backend {
         }
     }
 
-    /// The stream the generated launchers order work on.
-    pub(crate) fn stream(&self) -> &Stream {
+    /// The stream the generated launchers order work on, and the engine's
+    /// work with them: the host orders cache copies there.
+    pub fn stream(&self) -> &Stream {
         &self.stream
     }
 

@@ -13,6 +13,7 @@ pub mod dspark_sampler;
 pub mod engine;
 pub mod gguf;
 pub mod graph;
+pub mod llm_engine;
 pub mod runner;
 pub mod session;
 pub mod shape;

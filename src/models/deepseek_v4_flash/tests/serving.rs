@@ -66,7 +66,7 @@ impl Options {
 }
 
 fn backend(options: Options) -> Backend {
-    let runner = DeepSeekRunner::load(&RunnerOptions {
+    let runner = gufo_deepseek_v4_flash::runner::load(&RunnerOptions {
         model_path: common::model_path(),
         max_context: options.context,
         persistence: options.disk.is_some(),

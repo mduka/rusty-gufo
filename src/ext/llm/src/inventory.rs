@@ -4,9 +4,9 @@
 //! captures and restores, write guards before a pass and the checks of a
 //! restore.
 
-use gufo_cache::{ComponentDescriptor, ComponentId, Rows};
+use gufo_cache::{ComponentDescriptor, ComponentId, ComponentKind, CostEstimate, Rows};
 use gufo_hip::cache_backing::PreparedRuns;
-use gufo_hip::{Launch, LaunchError, Stream};
+use gufo_hip::{DeviceSlice, DeviceSliceMut, Launch, LaunchError, Stream};
 
 /// Where a component's bytes live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +16,10 @@ pub enum Storage {
     /// or, while the state keeps it there, on the host
     /// ([`EngineState::read_host`](crate::EngineState::read_host)).
     State { part: u32, layer: u32 },
+    /// A private block the state assembles from device pieces
+    /// ([`EngineState::pieces`](crate::EngineState::pieces)): bytes no
+    /// piece covers read as zeros and are not loaded.
+    Pieces { part: u32, layer: u32 },
     /// The continuation metadata (`ContinuationMetadata`): `version`, then
     /// the frontier's position, as little-endian words, zeros to the
     /// component's size. The host writes it on capture and checks it on
@@ -31,6 +35,22 @@ pub enum Storage {
 pub struct Component {
     pub descriptor: ComponentDescriptor,
     pub storage: Storage,
+    /// The state's count its rows follow
+    /// ([`EngineState::rows`](crate::EngineState::rows)): zero for the
+    /// position, which every component without rows of its own follows.
+    pub counter: u32,
+}
+
+/// Bytes of a [`Storage::Pieces`] component at `offset` in it.
+pub struct Piece<'a> {
+    pub offset: usize,
+    pub bytes: DeviceSlice<'a, u8>,
+}
+
+/// A [`Piece`] a restore writes.
+pub struct PieceMut<'a> {
+    pub offset: usize,
+    pub bytes: DeviceSliceMut<'a, u8>,
 }
 
 /// The gather kernel of [`Transfers::Gathered`]: every run of a checked
@@ -64,6 +84,8 @@ pub struct Inventory {
     ring: u32,
     transfers: Transfers,
     lends: bool,
+    cost: Option<CostEstimate>,
+    reassignment_batch: Option<usize>,
     components: Vec<Component>,
     identity: Vec<u8>,
 }
@@ -78,6 +100,8 @@ impl Inventory {
             ring: 0,
             transfers: Transfers::Settled,
             lends: false,
+            cost: None,
+            reassignment_batch: None,
             components: Vec::new(),
             identity: Vec::new(),
         }
@@ -86,7 +110,7 @@ impl Inventory {
     fn add(&mut self, mut descriptor: ComponentDescriptor, storage: Storage) -> &mut Self {
         descriptor.id = ComponentId(self.components.len() as u32 + 1);
         descriptor.layout_version = self.layout_version;
-        self.components.push(Component { descriptor, storage });
+        self.components.push(Component { descriptor, storage, counter: 0 });
         self
     }
 
@@ -103,6 +127,25 @@ impl Inventory {
             ComponentDescriptor::append(0, 0, row_bytes, chunk_rows),
             Storage::State { part, layer },
         )
+    }
+
+    /// Append rows whose count is the state's `counter` (at least one)
+    /// instead of its position: rows that stand for several tokens each, or
+    /// trail the position by a few.
+    pub fn counted_append_rows(
+        &mut self,
+        part: u32,
+        layer: u32,
+        row_bytes: usize,
+        chunk_rows: Rows,
+        counter: u32,
+    ) -> &mut Self {
+        assert!(counter > 0, "counter zero is the state's position");
+        self.append_rows(part, layer, row_bytes, chunk_rows);
+        if let Some(component) = self.components.last_mut() {
+            component.counter = counter;
+        }
+        self
     }
 
     /// Rows of which a continuation reads the last `window` (`WindowRows`),
@@ -124,6 +167,12 @@ impl Inventory {
     /// A block of `bytes` copied whole (`PrivateState`).
     pub fn private(&mut self, part: u32, layer: u32, bytes: usize) -> &mut Self {
         self.add(ComponentDescriptor::private(0, 0, bytes), Storage::State { part, layer })
+    }
+
+    /// A block of `bytes` the state assembles from device pieces
+    /// ([`Storage::Pieces`]).
+    pub fn private_pieces(&mut self, part: u32, layer: u32, bytes: usize) -> &mut Self {
+        self.add(ComponentDescriptor::private(0, 0, bytes), Storage::Pieces { part, layer })
     }
 
     /// The continuation metadata the host writes, `bytes` long (at least
@@ -157,6 +206,20 @@ impl Inventory {
         self
     }
 
+    /// The calibration of the cache's choice between restoring and
+    /// prefilling (`Cost`).
+    pub fn cost(&mut self, cost: CostEstimate) -> &mut Self {
+        self.cost = Some(cost);
+        self
+    }
+
+    /// Slots the cache reassigns to requests in one batch
+    /// (`ReassignmentBatchSize`) instead of its default.
+    pub fn reassignment_batch(&mut self, slots: usize) -> &mut Self {
+        self.reassignment_batch = Some(slots);
+        self
+    }
+
     /// Appends `value` to the layout's part of the compatibility identity.
     pub fn identify(&mut self, value: u32) -> &mut Self {
         self.identity.extend_from_slice(&value.to_le_bytes());
@@ -179,8 +242,37 @@ impl Inventory {
         self.lends
     }
 
+    pub fn cost_estimate(&self) -> Option<CostEstimate> {
+        self.cost
+    }
+
+    pub fn reassignment_batch_size(&self) -> Option<usize> {
+        self.reassignment_batch
+    }
+
     pub fn components(&self) -> &[Component] {
         &self.components
+    }
+
+    /// The counts the state reports: one more than the highest counter.
+    pub fn counters(&self) -> usize {
+        self.components.iter().map(|c| c.counter as usize + 1).max().unwrap_or(1)
+    }
+
+    /// Whether the components can be held by a host adapter: counted rows
+    /// are append rows, and pieces are private.
+    pub fn check(&self) -> Result<(), &'static str> {
+        for c in &self.components {
+            if c.counter != 0 && c.descriptor.kind != ComponentKind::AppendRows {
+                return Err("only append rows follow a counter of their own");
+            }
+            if matches!(c.storage, Storage::Pieces { .. })
+                && c.descriptor.kind != ComponentKind::PrivateState
+            {
+                return Err("only private components are assembled from pieces");
+            }
+        }
+        Ok(())
     }
 
     pub fn component(&self, id: ComponentId) -> Option<&Component> {
@@ -198,7 +290,8 @@ impl Inventory {
         self.components.iter().map(|c| c.descriptor.state_bytes).sum()
     }
 
-    /// Exact row bytes at a frontier; a checkpoint adds
+    /// Row bytes at a frontier, exact without counted rows, which count
+    /// `position` rows at most; a checkpoint adds
     /// [`private_bytes`](Self::private_bytes) to them.
     pub fn row_bytes(&self, position: Rows) -> usize {
         self.components.iter().map(|c| c.descriptor.row_bytes * position as usize).sum()

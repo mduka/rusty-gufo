@@ -28,7 +28,7 @@ pub use head::{
     sample_with_head,
 };
 pub use image::{Encode, ImageInput, ImagePrompt, ImageSpan, NoImages};
-pub use inventory::{Component, GatherLaunch, Inventory, Storage, Transfers};
+pub use inventory::{Component, GatherLaunch, Inventory, Piece, PieceMut, Storage, Transfers};
 pub use prompt::{PromptFormat, Tokenizer};
 pub use speculation::{
     Concurrency, Judge, Round, RoundLane, SamplerJudge, Speculation, TurnPolicy,

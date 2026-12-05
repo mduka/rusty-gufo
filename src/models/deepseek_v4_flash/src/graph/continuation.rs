@@ -80,6 +80,12 @@ impl Graph {
         Ok(view.range(offset as usize..(offset + bytes) as usize))
     }
 
+    /// The bytes `tensor` holds now: a compressed cache's rows from row zero
+    /// to its current capacity.
+    pub fn continuation_len(&self, tensor: ContinuationTensor, index: u32) -> Result<u64> {
+        Ok(self.continuation_tensor(tensor, index)?.input().len() as u64)
+    }
+
     /// Writable views of `ranges`, in their order: tensors of one layer, or
     /// one DSpark stage's ring; ranges of one tensor must not overlap.
     pub fn continuation_bytes_mut(

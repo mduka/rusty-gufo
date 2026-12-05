@@ -104,6 +104,9 @@ impl<E: Engine> EngineRunner<E> {
         if self.gathered() {
             resources.restore_beside_decode = false;
         }
+        if let Some(slots) = self.engine.inventory().reassignment_batch_size() {
+            resources.reassignment_batch_size = slots;
+        }
         Ok(resources)
     }
 
@@ -227,8 +230,12 @@ impl<E: Engine> EngineRunner<E> {
     }
 
     /// One token of each state, in one pass when there are several
-    /// (`AdvanceBatch`).
-    fn advance_lanes(&self, advances: &mut [TextRunnerAdvance<'_, EngineSlot<E>>]) -> Result<()> {
+    /// (`AdvanceBatch`): one result per state, or an error that refused them
+    /// all before the pass.
+    fn advance_lanes(
+        &self,
+        advances: &mut [TextRunnerAdvance<'_, EngineSlot<E>>],
+    ) -> Result<Vec<Result<()>>> {
         let n = advances.len();
         if n == 0 || n > self.max_batch() {
             return Err(Error::invalid("batched decode exceeds the engine's width"));
@@ -242,7 +249,7 @@ impl<E: Engine> EngineRunner<E> {
             let position = advance.state.engine.position() as usize;
             guard_writes(advance.state, position, position + 1)?;
         }
-        let result = {
+        let mut results = {
             let mut lanes: Vec<DecodeLane<'_, E::State>> = advances
                 .iter_mut()
                 .zip(&tokens)
@@ -253,11 +260,22 @@ impl<E: Engine> EngineRunner<E> {
                 .collect();
             self.engine.decode(&mut lanes)
         };
-        for advance in advances.iter_mut() {
+        if results.len() != n {
+            let error = Error::logic("engine decode returned another number of results");
+            results = vec![Err(error); n];
+        }
+        for (advance, result) in advances.iter_mut().zip(&results) {
             let slot = &mut *advance.state;
             slot.head_fresh = result.is_ok() && slot.want.head().is_some();
         }
-        result
+        Ok(results)
+    }
+
+    /// [`advance_lanes`](Self::advance_lanes) of one state.
+    fn advance_one(&self, slot: &mut EngineSlot<E>, token: Token) -> Result<()> {
+        self.advance_lanes(&mut [TextRunnerAdvance { state: slot, token }])?
+            .pop()
+            .unwrap_or_else(|| Err(Error::logic("engine decode returned no result")))
     }
 
     /// Where a step from `offset` of at most `max_input_tokens` ends
@@ -267,21 +285,24 @@ impl<E: Engine> EngineRunner<E> {
     fn step_end(
         &self,
         slot: &EngineSlot<E>,
-        prompt_len: usize,
+        prompt: &[Token],
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<usize> {
         if offset != slot.engine.position() as usize {
             return Err(Error::logic("prefill offset does not match state"));
         }
-        if offset >= prompt_len {
+        if offset >= prompt.len() {
             return Err(Error::logic("prefill has no remaining input"));
         }
         let budget = max_input_tokens.min(self.engine.info().pass_tokens);
         if budget == 0 {
             return Err(Error::invalid("prefill budget must be positive"));
         }
-        let end = offset + budget.min(prompt_len - offset);
+        let end = self.engine.step_end(&slot.engine, prompt, offset, budget);
+        if end <= offset || end > offset + budget.min(prompt.len() - offset) {
+            return Err(Error::logic("engine prefill step ends outside its budget"));
+        }
         let Some(images) = slot.images.as_ref().filter(|_| self.engine.info().whole_images) else {
             return Ok(end);
         };
@@ -309,7 +330,10 @@ impl<E: Engine> EngineRunner<E> {
         match info.in_pass_checkpoints {
             InPassCheckpoints::None => return false,
             InPassCheckpoints::Views { .. } => {
-                return self.engine.accepts_boundary(offset as u32, end as u32, b as u32);
+                return self
+                    .engine
+                    .boundary_bytes(&slot.engine, offset as u32, end as u32, b as u32)
+                    .is_some();
             }
             InPassCheckpoints::Stop => {}
         }
@@ -341,7 +365,7 @@ impl<E: Engine> EngineRunner<E> {
     ) -> Result<TextPrefillProgress> {
         slot.require_unpaused()?;
         let (prompt, offset) = (pass.prompt, pass.offset);
-        let end = self.step_end(slot, prompt.len(), offset, pass.max_input_tokens)?;
+        let end = self.step_end(slot, prompt, offset, pass.max_input_tokens)?;
         // An image starting here is evaluated whole; the pool's step covers
         // it (`PromptContext::prefill_stop`).
         if end - offset > pass.max_input_tokens {
@@ -549,6 +573,17 @@ impl<E: Engine> EngineRunner<E> {
                 slot.paused = Some(step);
                 return Ok(TextPrefillProgress::Boundary(index));
             }
+            Ok(PassProgress::Interrupted) => {
+                // The state stands at the step's start again; images the
+                // step encoded stay for its retry.
+                if !self.engine.info().prefill_rollback
+                    || slot.engine.position() as usize != step.offset
+                {
+                    let error = Error::logic("engine interrupted a pass it cannot roll back");
+                    return Err(Self::failed(slot, error));
+                }
+                return Ok(TextPrefillProgress::Interrupted);
+            }
             Ok(PassProgress::Done) | Err(_) => {}
         }
         // Images this step finished are not read again unless a restore
@@ -706,11 +741,20 @@ impl<E: Engine> EngineRunner<E> {
                     advances.push(TextRunnerAdvance { state: &mut *decode.state, token });
                 }
             }
-            if advances.is_empty() { Ok(()) } else { self.advance_lanes(&mut advances) }
+            if advances.is_empty() { Ok(Vec::new()) } else { self.advance_lanes(&mut advances) }
         };
         match result {
-            Ok(()) if advanced.len() == decodes.len() => {
-                if let Some(policy) = policy {
+            Ok(results) => {
+                let all = results.iter().all(Result::is_ok);
+                for (&(i, _), result) in advanced.iter().zip(results) {
+                    if let Err(error) = result {
+                        steps[i] = Err(error);
+                    }
+                }
+                if all
+                    && advanced.len() == decodes.len()
+                    && let Some(policy) = policy
+                {
                     self.measure_pass(
                         policy.rate_weight,
                         advanced.len(),
@@ -718,7 +762,6 @@ impl<E: Engine> EngineRunner<E> {
                     );
                 }
             }
-            Ok(()) => {}
             Err(error) => {
                 for &(i, _) in &advanced {
                     steps[i] = Err(error.clone());
@@ -851,7 +894,8 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
                     InPassCheckpoints::None | InPassCheckpoints::Stop => 1,
                 },
                 partial_prefill_retention: info.retains_cancelled_prefill,
-                ..TextRunnerCapabilities::default()
+                prefill_rollback: info.prefill_rollback,
+                prefill_alignment: info.prefill_alignment.max(1),
             },
         }
     }
@@ -944,7 +988,7 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         {
             return Err(Error::invalid("model does not support this prompt context"));
         }
-        self.engine.set_prompt(&mut slot.engine, context);
+        self.engine.set_prompt(&mut slot.engine, context)?;
         let prompt = context.map(Arc::clone);
         let same = match (&prompt, &slot.images) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -1066,7 +1110,7 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
             }
             // A prompt served whole from the cache ends here; prefill
             // overrides it when more of the prompt follows.
-            slot.engine.begin_request();
+            slot.engine.begin_request(prefix);
             slot.start_answer();
             Ok(())
         })
@@ -1103,12 +1147,11 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         {
             return Ok(None);
         }
-        let end = self.step_end(slot, prompt.len(), offset, max_input_tokens)?;
+        let end = self.step_end(slot, prompt, offset, max_input_tokens)?;
         if !self.in_pass_boundary(slot, offset, end, boundary) {
             return Ok(None);
         }
-        let resources = self.engine.resources();
-        Ok(Some(resources.boundary_bytes.unwrap_or(resources.state_bytes)))
+        Ok(self.engine.boundary_bytes(&slot.engine, offset as u32, end as u32, boundary as u32))
     }
 
     fn scheduling_profile(&self) -> TextSchedulingProfile {
@@ -1116,7 +1159,10 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         TextSchedulingProfile {
             pass_tokens: info.step_tokens,
             max_layer_groups: info.max_layer_groups,
-            max_yield_decode_width: info.max_batch,
+            max_yield_decode_width: match info.max_yield_decode_width {
+                0 => info.max_batch,
+                width => width,
+            },
         }
     }
 
@@ -1161,9 +1207,7 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
 
     fn advance(&self, slot: &mut EngineSlot<E>, token: Token) -> Result<()> {
         self.require_host_selection()?;
-        self.fenced(slot, |slot| {
-            self.advance_lanes(&mut [TextRunnerAdvance { state: slot, token }])
-        })
+        self.fenced(slot, |slot| self.advance_one(slot, token))
     }
 
     fn held_text(&self, slot: &EngineSlot<E>, unadvanced: Option<Token>) -> Result<Vec<u8>> {
@@ -1237,9 +1281,9 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
                         advance.state.component.fence.clear();
                     }
                 }
-                let result = self.advance_lanes(advances);
+                let results = self.advance_lanes(advances);
                 self.record_fences(advances.iter_mut().map(|advance| &mut *advance.state));
-                Ok((0..n).map(|_| result.clone()).collect())
+                Ok(results.unwrap_or_else(|error| vec![Err(error); n]))
             }
         }
     }
@@ -1289,7 +1333,15 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
     }
 
     fn has_decode_frontier(&self, slot: &EngineSlot<E>) -> bool {
-        slot.engine.position() > 0
+        slot.engine.has_frontier()
+    }
+
+    fn prepare_cancellation(&self, slot: &mut EngineSlot<E>) -> Result<()> {
+        self.fenced(slot, |slot| slot.engine.prepare_cancellation())
+    }
+
+    fn ngram_rows(&self, slot: &EngineSlot<E>) -> text::TextRunnerNgramRows {
+        slot.engine.ngram_rows()
     }
 }
 

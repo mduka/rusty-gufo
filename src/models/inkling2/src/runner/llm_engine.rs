@@ -311,8 +311,10 @@ impl EngineState for Inkling2State {
     }
 
     /// Releases what others share of the rows and backs `position` rows;
-    /// the drafter context is dropped until the restore validates.
-    fn begin_restore(&mut self, position: u32) {
+    /// the drafter context is dropped until the restore validates. A
+    /// session that cannot back them refuses the checkpoint, at its
+    /// validation as before.
+    fn begin_restore(&mut self, position: u32, _counters: &[u32]) -> Result<()> {
         self.end_pass();
         self.paused = None;
         self.turn.pending = None;
@@ -323,6 +325,7 @@ impl EngineState for Inkling2State {
         self.session.drop_draft_context();
         let prepared = self.session.prepare_restore(position as usize).is_ok();
         self.restore = Some(prepared.then(|| vec![0; self.logits_bytes()]));
+        Ok(())
     }
 
     /// Checks the metadata against the frontier (`Validate`) and installs
@@ -564,15 +567,23 @@ pub struct Inkling2Engine {
     images: Option<Inkling2Images>,
     info: EngineInfo,
     inventory: Inventory,
+    /// What an in-pass checkpoint takes of the step's storage
+    /// (`PrefillCheckpointBytes`).
+    boundary_bytes: usize,
 }
 
 impl Inkling2Engine {
     /// The engine over a loaded runner (`CreateInkling2TextRunner`).
     pub fn new(runner: Inkling2Runner) -> Result<Self> {
-        let layout = {
+        let (layout, boundary_bytes) = {
             let engine = lock(&runner.engine);
-            StateLayout::new(engine.config(), engine.ring_rows(), DraftShape::of(engine.drafter()))
-                .map_err(Error::invalid)?
+            let layout = StateLayout::new(
+                engine.config(),
+                engine.ring_rows(),
+                DraftShape::of(engine.drafter()),
+            )
+            .map_err(Error::invalid)?;
+            (layout, engine.prefill_checkpoint_scratch_bytes())
         };
         let inventory = inventory(&layout, runner.max_context);
         let info = EngineInfo {
@@ -595,6 +606,9 @@ impl Inkling2Engine {
             pending_tokens: false,
             decode_in_rounds: true,
             retains_cancelled_prefill: false,
+            prefill_rollback: false,
+            prefill_alignment: 1,
+            max_yield_decode_width: 0,
             preview_first_token: true,
             snapshots_in_device_heap: false,
             ram_cache_reserve_bytes: None,
@@ -606,6 +620,7 @@ impl Inkling2Engine {
             runner: Arc::new(runner),
             info,
             inventory,
+            boundary_bytes,
         })
     }
 
@@ -748,7 +763,6 @@ impl Engine for Inkling2Engine {
             state_bytes: runner.session_bytes,
             scratch_bytes: Some(vision.map_or(0, |v| v.scratch_bytes())),
             demand_mapped_bytes: Some(runner.demand_mapped_bytes),
-            boundary_bytes: Some(lock(&runner.engine).prefill_checkpoint_scratch_bytes()),
         }
     }
 
@@ -775,8 +789,13 @@ impl Engine for Inkling2Engine {
 
     /// The request's tools, call requirement, images and copy history
     /// (`SetPromptContext`).
-    fn set_prompt(&self, state: &mut Inkling2State, prompt: Option<&Arc<Inkling2PromptContext>>) {
+    fn set_prompt(
+        &self,
+        state: &mut Inkling2State,
+        prompt: Option<&Arc<Inkling2PromptContext>>,
+    ) -> Result<()> {
         self.runner.set_prompt_context(state, prompt);
+        Ok(())
     }
 
     /// One prefill step (`PrefillThrough`): its in-pass checkpoints read as
@@ -807,31 +826,42 @@ impl Engine for Inkling2Engine {
         pass_progress(self.runner.resume_prefill(state))
     }
 
-    /// `CanCaptureInPass`.
-    fn accepts_boundary(&self, offset: u32, end: u32, boundary: u32) -> bool {
+    /// `CanCaptureInPass`; a checkpoint takes the step's storage for its
+    /// histories, Markov vector and drafter context
+    /// (`PrefillCheckpointBytes`).
+    fn boundary_bytes(
+        &self,
+        _state: &Inkling2State,
+        offset: u32,
+        end: u32,
+        boundary: u32,
+    ) -> Option<usize> {
         let runner = &*self.runner;
-        end > offset
+        let accepted = end > offset
             && can_capture_in_pass(
                 offset as usize,
                 (end - offset) as usize,
                 boundary as usize,
                 runner.ubatch,
                 runner.ring_window,
-            )
+            );
+        accepted.then_some(self.boundary_bytes)
     }
 
     /// Tokens the host selected; the rounds select every token of a
     /// request, so only the conformance checks advance this way.
-    fn decode(&self, lanes: &mut [DecodeLane<'_, Inkling2State>]) -> Result<()> {
+    fn decode(&self, lanes: &mut [DecodeLane<'_, Inkling2State>]) -> Vec<Result<()>> {
         let runner = &*self.runner;
         if let [lane] = lanes {
-            return runner.advance(lane.state, lane.token);
+            return vec![runner.advance(lane.state, lane.token)];
         }
         let mut advances: Vec<TextRunnerAdvance<'_, Inkling2State>> = lanes
             .iter_mut()
             .map(|lane| TextRunnerAdvance { state: &mut *lane.state, token: lane.token })
             .collect();
-        runner.advance_batch(&mut advances)?.into_iter().collect()
+        runner
+            .advance_batch(&mut advances)
+            .unwrap_or_else(|error| advances.iter().map(|_| Err(error.clone())).collect())
     }
 
     fn speculation(&self) -> Option<&dyn Speculation<Inkling2State>> {

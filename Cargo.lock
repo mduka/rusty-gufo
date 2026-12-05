@@ -373,6 +373,8 @@ dependencies = [
  "gufo-cache",
  "gufo-core",
  "gufo-deepseek-v4-flash-kernels",
+ "gufo-engine-runner",
+ "gufo-ext-llm",
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-mem",

@@ -34,10 +34,19 @@ wrong indexer compressor row below about 2,048 tokens. `tests/layered_prefill.rs
 splits prompt passes into layer groups with other sessions decoding between
 them, batched and with DSpark: the split pass leaves the unsplit pass's logits
 and session state, and served tokens and log probabilities stay as they are
-alone. Serving continues through the component cache: the adapter test
-(`--lib continuation::gpu`) restores checkpoints captured and loaded in pieces
-that straddle every tensor and ring boundary byte for byte and decodes on
-exactly, autoregressive and with DSpark. `tests/state.rs` keeps the
+alone. Serving runs the engine (`src/llm_engine.rs`) under the host's runner
+and continues through the component cache of its inventory:
+`tests/conformance.rs` runs the host's conformance checks
+(`gufo-engine-runner`, feature `testing`), autoregressive and with DSpark:
+checkpoints of 3 to 4,500 tokens captured in odd pieces and restored in
+reverse order over a longer frontier give the same components, frontier row
+and greedy tokens, incomplete and inconsistent restores are refused, and
+prompts split into layer groups equal unsplit ones. Its port of the C++
+adapter test then requires a restore to reproduce the session's snapshot
+payload, also after decoding on. The inventory declares C++'s components
+with C++'s descriptors and identity, the compressed rows counted per
+compression ratio, so Rust and C++ share a disk cache directory
+(`continuation.rs`). `tests/state.rs` keeps the
 compressed rows and the indexer score scratch in demand-mapped state (Gufo
 0.36.0's #1264): the session's account covers the bytes a runner claims, and
 the session computes the logits and greedy tokens of a 10K-token prompt bit

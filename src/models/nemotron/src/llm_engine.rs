@@ -221,9 +221,10 @@ impl EngineState for SessionState {
         }
     }
 
-    fn begin_restore(&mut self, _position: u32) {
+    fn begin_restore(&mut self, _position: u32, _counters: &[u32]) -> Result<()> {
         self.ready = false;
         self.session.begin_component_restore();
+        Ok(())
     }
 
     fn finish_restore(&mut self, position: u32, _metadata: &[u8]) -> bool {
@@ -326,6 +327,54 @@ pub struct NemotronEngine {
 }
 
 impl NemotronEngine {
+    /// One token of each lane, batched across up to eight.
+    fn decode_all(&self, lanes: &mut [DecodeLane<'_, SessionState>]) -> Result<()> {
+        for lane in lanes.iter_mut() {
+            lane.state.ready = false;
+            lane.state.frontier.head.candidates.clear();
+        }
+        if let [lane] = lanes {
+            let one = [lane.token as i32];
+            let state = &mut *lane.state;
+            let frontier = &mut state.frontier;
+            let result = match lane.want.head() {
+                Some(filter) => state.session.append_with_head(
+                    &one,
+                    &mut frontier.logits,
+                    filter,
+                    &mut frontier.head,
+                ),
+                None => state.session.append(&one, &mut frontier.logits),
+            };
+            result.map_err(|e| runtime(format!("Nemotron decode failed: {e}")))?;
+            state.ready = true;
+            return Ok(());
+        }
+        let n = lanes.len();
+        if !(2..=MAX_BATCH).contains(&n) {
+            return Err(Error::invalid("Nemotron batched decode requires two to eight sessions"));
+        }
+        let tokens: Vec<i32> = lanes.iter().map(|lane| lane.token as i32).collect();
+        let filters: Vec<_> = lanes.iter().map(|lane| lane.want.head().copied()).collect();
+        let mut heads = vec![LogitHead::default(); n];
+        let result = {
+            let mut sessions: Vec<&mut Session> = Vec::with_capacity(n);
+            let mut logits: Vec<&mut [f32]> = Vec::with_capacity(n);
+            for lane in lanes.iter_mut() {
+                let SessionState { session, frontier, .. } = &mut *lane.state;
+                sessions.push(session);
+                logits.push(&mut frontier.logits[..]);
+            }
+            Session::decode_batch(&mut sessions, &tokens, &mut logits, &filters, &mut heads)
+        };
+        result.map_err(|e| runtime(format!("Nemotron batched decode failed: {e}")))?;
+        for (lane, head) in lanes.iter_mut().zip(heads) {
+            lane.state.frontier.head = head;
+            lane.state.ready = true;
+        }
+        Ok(())
+    }
+
     /// An engine over a loaded model (`CreateNemotronRunner`).
     /// `draft_tokens` bounds the drafts of one round; zero decodes one token
     /// per step.
@@ -428,7 +477,6 @@ impl Engine for NemotronEngine {
             state_bytes: self.model.session_bytes(self.context),
             scratch_bytes: vision.map(|v| v.max_scratch_bytes()),
             demand_mapped_bytes: None,
-            boundary_bytes: None,
         }
     }
 
@@ -490,51 +538,13 @@ impl Engine for NemotronEngine {
         }
     }
 
-    fn decode(&self, lanes: &mut [DecodeLane<'_, SessionState>]) -> Result<()> {
-        for lane in lanes.iter_mut() {
-            lane.state.ready = false;
-            lane.state.frontier.head.candidates.clear();
-        }
-        if let [lane] = lanes {
-            let one = [lane.token as i32];
-            let state = &mut *lane.state;
-            let frontier = &mut state.frontier;
-            let result = match lane.want.head() {
-                Some(filter) => state.session.append_with_head(
-                    &one,
-                    &mut frontier.logits,
-                    filter,
-                    &mut frontier.head,
-                ),
-                None => state.session.append(&one, &mut frontier.logits),
-            };
-            result.map_err(|e| runtime(format!("Nemotron decode failed: {e}")))?;
-            state.ready = true;
-            return Ok(());
-        }
+    /// A batch fails or succeeds as a whole.
+    fn decode(&self, lanes: &mut [DecodeLane<'_, SessionState>]) -> Vec<Result<()>> {
         let n = lanes.len();
-        if !(2..=MAX_BATCH).contains(&n) {
-            return Err(Error::invalid("Nemotron batched decode requires two to eight sessions"));
+        match self.decode_all(lanes) {
+            Ok(()) => vec![Ok(()); n],
+            Err(error) => vec![Err(error); n],
         }
-        let tokens: Vec<i32> = lanes.iter().map(|lane| lane.token as i32).collect();
-        let filters: Vec<_> = lanes.iter().map(|lane| lane.want.head().copied()).collect();
-        let mut heads = vec![LogitHead::default(); n];
-        let result = {
-            let mut sessions: Vec<&mut Session> = Vec::with_capacity(n);
-            let mut logits: Vec<&mut [f32]> = Vec::with_capacity(n);
-            for lane in lanes.iter_mut() {
-                let SessionState { session, frontier, .. } = &mut *lane.state;
-                sessions.push(session);
-                logits.push(&mut frontier.logits[..]);
-            }
-            Session::decode_batch(&mut sessions, &tokens, &mut logits, &filters, &mut heads)
-        };
-        result.map_err(|e| runtime(format!("Nemotron batched decode failed: {e}")))?;
-        for (lane, head) in lanes.iter_mut().zip(heads) {
-            lane.state.frontier.head = head;
-            lane.state.ready = true;
-        }
-        Ok(())
     }
 
     fn speculation(&self) -> Option<&dyn Speculation<SessionState>> {

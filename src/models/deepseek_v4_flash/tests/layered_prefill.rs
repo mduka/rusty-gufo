@@ -41,7 +41,7 @@ fn ledger(entries: usize) -> String {
 
 fn runner(dspark: bool) -> Arc<DeepSeekRunner> {
     Arc::new(
-        DeepSeekRunner::load(&RunnerOptions {
+        gufo_deepseek_v4_flash::runner::load(&RunnerOptions {
             model_path: common::model_path(),
             max_context: CONTEXT,
             persistence: false,

@@ -845,12 +845,12 @@ fn start_flash_next(
 
 /// DeepSeek V4 Flash text serving, autoregressive or with DSpark, with the
 /// checks of the C++ `InferenceBackend::load`; the draft limits are checked
-/// before the model loads.
+/// before the model loads. The host's runner drives the model's engine.
 fn start_deepseek(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<Arc<dyn TextGenerationBackend>> {
-    use gufo_deepseek_v4_flash::runner::{DeepSeekRunner, RunnerOptions};
+    use gufo_deepseek_v4_flash::runner::RunnerOptions;
     if !options.vision_model.is_empty() {
         return Err(Error::invalid("DeepSeek does not support --mmproj"));
     }
@@ -882,7 +882,7 @@ fn start_deepseek(
     if disk_cache && options.cache_disk_bytes == 0 {
         return Err(Error::invalid("DeepSeek persistent disk cache configuration is invalid"));
     }
-    let runner = DeepSeekRunner::load(&RunnerOptions {
+    let runner = gufo_deepseek_v4_flash::runner::load(&RunnerOptions {
         model_path: options.model.clone().into(),
         max_context: options.max_context,
         persistence: disk_cache,
