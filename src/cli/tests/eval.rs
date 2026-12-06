@@ -13,7 +13,7 @@ fn eval_passes_the_http_fixture_suite() {
         .arg("--gufo")
         .arg(env!("CARGO_BIN_EXE_gufo"))
         .arg("--data")
-        .arg(root.join("tests/models/deepseek_v4_flash/fixtures/antirez-ds4.json"))
+        .arg(root.join("tests/fixtures/eval/antirez-ds4.json"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()
         .expect("python3 runs the fixture suite");

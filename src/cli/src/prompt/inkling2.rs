@@ -4,7 +4,6 @@
 //! the model's native context.
 
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,6 +15,7 @@ use gufo_serve::scheduler::TextSchedulerPolicy;
 
 use super::PromptOptions;
 use super::loom::{chat_on, loaded_backend, prompt_on};
+use crate::exit::ExitCode;
 use crate::speculative::SpeculativeConfig;
 
 /// Whether the model is an Inkling 2 Mini GGUF.

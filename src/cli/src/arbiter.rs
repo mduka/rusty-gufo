@@ -1,16 +1,16 @@
 //! `gufo arbiter`: shares the GPU between `gufo serve` processes. Servers
 //! started with `--arbiter HOST:PORT` report to it; it throttles text
 //! generation while a streamed TTS falls behind real time
-//! (`gufo_serve::arbiter`).
-
-use std::process::ExitCode;
+//! (`gufo_serve::arbiter`). gufo-cli parses its command line, rusty-gufo's
+//! own beside Gufo's.
 
 use gufo_serve::arbiter::{ArbiterConfig, ArbiterService, DEFAULT_PORT};
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices};
 use gufo_serve::logging::{self, LogLevel};
 
-use crate::arg_parser::ArgParser;
+use crate::exit::ExitCode;
+use crate::host::text;
 
 struct Options {
     host: String,
@@ -20,73 +20,26 @@ struct Options {
     verbose: bool,
 }
 
-impl Default for Options {
-    fn default() -> Self {
+impl Options {
+    /// The options of the command line gufo-cli parsed.
+    fn of(request: &gufo_cli::rusty_gufo::Arbiter) -> Self {
         Self {
-            host: "127.0.0.1".into(),
-            port: i32::from(DEFAULT_PORT),
-            config: String::new(),
-            log_level: None,
-            verbose: false,
+            host: request.host.as_deref().map_or_else(|| "127.0.0.1".into(), text),
+            port: request.port.unwrap_or(i32::from(DEFAULT_PORT)),
+            config: request.config.as_deref().map(text).unwrap_or_default(),
+            // The parser checked the name.
+            log_level: request
+                .log_level
+                .as_deref()
+                .and_then(|name| LogLevel::from_name(&text(name))),
+            verbose: request.verbose,
         }
     }
 }
 
-fn parser(options: &mut Options) -> ArgParser<'_> {
-    let Options { host, port, config, log_level, verbose } = options;
-    let mut parser = ArgParser::new(
-        "gufo arbiter",
-        "Share the GPU between gufo serve processes started with --arbiter: text generation \
-         yields while streamed speech falls behind real time.",
-    );
-    parser
-        .add_option("-i", "--host", "IP", "Bind address", "Server", host)
-        .add_option("-p", "--port", "N", "Port to listen on", "Server", port)
-        .add_option(
-            "",
-            "--config",
-            "FILE",
-            "Rules (TOML); built-in defaults without one",
-            "Rules",
-            config,
-        )
-        .add_custom_option(
-            "",
-            "--log-level",
-            "LEVEL",
-            "Log verbosity: error, warn, info or debug (default: info)",
-            "Logging",
-            move |flag, value| {
-                *log_level = Some(
-                    LogLevel::from_name(value)
-                        .ok_or_else(|| format!("{flag} must be error, warn, info or debug"))?,
-                );
-                Ok(())
-            },
-        )
-        .add_flag("-v", "--verbose", "Shorthand for --log-level=debug", "Logging", verbose);
-    parser
-}
-
-pub fn print_help() {
-    parser(&mut Options::default()).print_help();
-}
-
-pub fn run(args: &[String]) -> ExitCode {
-    let mut options = Options::default();
-    let (parsed, help) = {
-        let mut parser = parser(&mut options);
-        (parser.parse(args), parser.is_help_requested())
-    };
-    if let Err(error) = parsed {
-        eprintln!("Error: {error}");
-        print_help();
-        return ExitCode::from(2);
-    }
-    if help {
-        print_help();
-        return ExitCode::SUCCESS;
-    }
+/// Runs `gufo arbiter` as gufo-cli parsed it.
+pub fn run(request: &gufo_cli::rusty_gufo::Arbiter) -> ExitCode {
+    let options = Options::of(request);
     let config = if options.config.is_empty() {
         ArbiterConfig::default()
     } else {

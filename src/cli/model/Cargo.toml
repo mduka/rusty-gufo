@@ -1,7 +1,7 @@
 [package]
 name = "gufo-model"
 version = "0.1.0"
-description = "`gufo model`'s host: the built-in catalog, console, store lock, SHA-256, model sources and resumable Hugging Face downloads (Gufo 0.39.0's src/cli/model and src/cli/extension/host.cpp) for gufo-extension-manager"
+description = "`gufo model`'s host: the built-in catalog, console, store lock, SHA-256, model sources and resumable Hugging Face downloads (Gufo 0.40.0's C host of src/ext/extension_manager with its transfer modules, and src/cli/extension_host) for gufo-extension-manager"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

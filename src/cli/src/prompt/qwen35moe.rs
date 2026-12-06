@@ -9,7 +9,6 @@
 
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -32,6 +31,7 @@ use super::{
     CONTEXT, PromptOptions, attach_images, cpp_double, load_qwen_vision, load_time, reasoning,
     system_message, token_trace,
 };
+use crate::exit::ExitCode;
 
 /// Whether `options` name a `qwen35moe` artifact, which this driver claims
 /// as the extension's provider does (`gguf:qwen35moe`).

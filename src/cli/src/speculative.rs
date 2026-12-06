@@ -7,10 +7,10 @@
 //! a checkpoint may carry its own draft.
 
 use std::path::Path;
-use std::process::ExitCode;
 use std::time::Instant;
 
 use crate::bench::cpp_double;
+use crate::exit::ExitCode;
 use crate::serve_cli::SpeculativeBackend;
 
 /// The backend a runner loads with and the draft model of the backend's own

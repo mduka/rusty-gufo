@@ -7,7 +7,6 @@
 
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,6 +20,7 @@ use gufo_serve::scheduled_backend::ScheduledBackend;
 use gufo_serve::scheduler::TextSchedulerPolicy;
 
 use super::{PromptOptions, cpp_double};
+use crate::exit::ExitCode;
 use crate::speculative::{SpeculativeConfig, loom_backend};
 
 type Backend = ScheduledBackend<LoomRunner<gufo_loom::embed::Model>>;

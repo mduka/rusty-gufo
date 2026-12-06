@@ -30,19 +30,19 @@ def main():
             help_text = check(["serve", modality, "--help"], 0,
                               "--model")
             assert "--sessions" not in help_text
-            check(["serve", modality, "--sessions", "2"], 2, "Unknown option")
-            check(["serve", "--sessions", "2", modality], 2, "Unknown option")
+            check(["serve", modality, "--sessions", "2"], 2, "unexpected argument")
+            check(["serve", "--sessions", "2", modality], 2, "unexpected argument")
         else:
             check(["serve", modality, "--sessions", "0"], 2,
                   "server limits must be positive")
-        check(["serve", modality, "unexpected"], 2, "Unexpected argument")
+        check(["serve", modality, "unexpected"], 2, "unexpected argument")
         check(["serve", modality, "--port", "65536"], 2, "--port must")
         check(["serve", modality, "--host", "bad.address"], 2, "--host must")
     check(["serve", "image"], 2, "--model <DIR> is required")
     check(["serve", "embedding"], 2, "--model <DIR> is required")
     text = check(["serve", "embedding", "--help"], 0, "--served-model-name")
     assert "--context" not in text and "--sessions" not in text
-    check(["serve", "embedding", "--context", "8"], 2, "Unknown option")
+    check(["serve", "embedding", "--context", "8"], 2, "unexpected argument")
     check(["serve", "help", "embedding"], 0, "EmbeddingGemma 2")
     check(["serve", "embedding", "--model", "/missing"], 1,
           "Error enabling EmbeddingGemma 2 service")
@@ -54,7 +54,7 @@ def main():
         text = check(["serve", modality, "--help"], 0, "--context")
         assert ("--voice " in text) == (modality == "tts")
         assert "--served-model-name" in text
-    check(["serve", "asr", "--voice", "x=y"], 2, "Unknown option")
+    check(["serve", "asr", "--voice", "x=y"], 2, "unexpected argument")
     text = check(["transcribe", "--help"], 0, "--prompt")
     assert "--context" in text
 
@@ -136,7 +136,7 @@ def main():
     # Structured output is prepared automatically, without a separate option.
     assert "--prepare-structured-output" not in help_text
     check(["serve", "llm", "--model", "missing.gguf",
-           "--prepare-structured-output"], 2, "Unknown option")
+           "--prepare-structured-output"], 2, "unexpected argument")
     for bad in ("trace", "Debug", "", "info,debug"):
         check(["serve", "llm", "--log-level", bad, "--model", "missing.gguf"],
               2, "--log-level must be error, warn, info or debug")
@@ -217,8 +217,8 @@ def main():
         check([command, "--help"], 0, "--draft-policy")
         check([command, "--draft-tokens", "0"], 2 if command == "bench" else 0,
               "--draft-tokens is deprecated")
-    check(["chat", "unexpected"], 2, "Unexpected argument")
-    check(["chat", "--prompt", "unused"], 2, "Unknown option")
+    check(["chat", "unexpected"], 2, "unexpected argument")
+    check(["chat", "--prompt", "unused"], 2, "unexpected argument")
     print("Serving and text CLI checks passed.")
 
 

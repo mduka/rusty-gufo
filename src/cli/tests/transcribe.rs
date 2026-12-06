@@ -18,17 +18,21 @@ fn usage_errors_exit_with_two() {
         &["transcribe", "--model", "m", "a.wav", "b.wav"],
         &["transcribe", "--model", "m", "a.wav", "--max-tokens", "0"],
         &["transcribe", "--model", "m", "a.wav", "--format", "yaml"],
-        &["transcribe", "--model", "m", "a.wav", "--bogus", "1"],
     ] {
         let output = gufo(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(String::from_utf8_lossy(&output.stderr).starts_with("Error:"), "{args:?}");
     }
+    // clap reports an unknown option with its usage.
+    let unknown = gufo(&["transcribe", "--model", "m", "a.wav", "--bogus", "1"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&unknown.stderr).into_owned();
+    assert!(stderr.starts_with("error: unexpected argument '--bogus' found"), "{stderr}");
     let help = gufo(&["transcribe", "--help"]);
     assert!(help.status.success());
-    // The C++ help text (ArgParser appends its own usage suffix).
+    // Gufo 0.40.0's help text, as clap renders it.
     let text = String::from_utf8_lossy(&help.stdout).into_owned();
-    assert!(text.starts_with("Usage: gufo transcribe [OPTIONS] [AUDIO] [OPTIONS] [ARGS...]"));
+    assert!(text.contains("\nUsage: gufo transcribe [OPTIONS] [AUDIO] [OPTIONS] [AUDIO]...\n"));
     assert!(text.contains("-n, --max-tokens <N>"), "{text}");
     let missing = gufo(&["transcribe", "--model", "m", "/nonexistent.wav"]);
     assert_eq!(missing.status.code(), Some(1));
@@ -39,7 +43,7 @@ fn usage_errors_exit_with_two() {
 fn top_level_help_and_serve_without_a_model() {
     let help = gufo(&[]);
     assert_eq!(help.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&help.stdout).starts_with("Usage: "));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("\nUsage: "));
     let serve = gufo(&["serve", "--model", "/nonexistent.gguf"]);
     assert_eq!(serve.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&serve.stderr);

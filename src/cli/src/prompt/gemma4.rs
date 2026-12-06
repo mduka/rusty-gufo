@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,6 +21,7 @@ use gufo_gemma4::vision_prompt::{self, Prompt as VisionPrompt};
 use gufo_hip::DeviceTensor;
 
 use super::{PromptOptions, attach_images, cpp_double, load_time, reasoning};
+use crate::exit::ExitCode;
 
 /// `kDefaultContext`: the context of the model and its one session.
 const CLI_CONTEXT: u32 = 4096;

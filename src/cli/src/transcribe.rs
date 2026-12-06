@@ -7,22 +7,25 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use gufo_cli::transcribe::Request;
 use gufo_core::json::Value;
 use gufo_ext_asr::{AsrModel, LiveTranscriber, TranscriptionRequest, TranscriptionTimings};
 use gufo_nemotron_asr::asr::NemotronAsr;
 use gufo_qwen3_asr::asr::Qwen3Asr;
 
-use crate::arg_parser::ArgParser;
+use crate::exit::ExitCode;
+use crate::host::{path, text};
 
 const MAXIMUM_AUDIO_BYTES: u64 = 256 << 20;
 
 struct Options {
     model: PathBuf,
+    /// `--mmproj`: no model here takes a projector sidecar.
+    mmproj: PathBuf,
     audio: PathBuf,
     language: String,
     context: String,
@@ -32,158 +35,41 @@ struct Options {
     warmup: usize,
     live: bool,
     format: String,
-    positionals: Vec<String>,
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            model: PathBuf::new(),
-            audio: PathBuf::new(),
-            language: String::new(),
-            context: String::new(),
-            max_tokens: 256,
-            capacity: 1024,
-            repeat: 1,
-            warmup: 0,
-            live: false,
-            format: "text".into(),
-            positionals: Vec::new(),
-        }
+/// A count the parser read, as a `usize`.
+fn size(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// The options of the command line gufo-cli parsed, after the checks of
+/// Gufo's `RunTranscribe` before it reads the audio; the error is the
+/// message after `Error: ` (exit status 2).
+fn options_of(request: &Request) -> Result<Options, String> {
+    // No built-in speech model declares provider options, so none reach
+    // here.
+    if request.model.is_empty() {
+        return Err("--model <DIR> is required".into());
     }
-}
-
-/// The option table of the C++ command, without `--mmproj` (no model here
-/// takes a projector sidecar).
-fn parser(options: &mut Options) -> ArgParser<'_> {
-    let Options {
-        model,
+    let mut audio = path(&request.audio);
+    if audio.as_os_str().is_empty() && request.positionals.len() == 1 {
+        audio = path(&request.positionals[0]);
+    } else if !request.positionals.is_empty() {
+        return Err("supply exactly one audio path".into());
+    }
+    let options = Options {
+        model: path(&request.model),
+        mmproj: path(&request.mmproj),
         audio,
-        language,
-        context,
-        max_tokens,
-        capacity,
-        repeat,
-        warmup,
-        live,
-        format,
-        positionals,
-    } = options;
-    let mut parser = ArgParser::new(
-        "gufo transcribe [OPTIONS] [AUDIO]",
-        "Transcribe a recording with native HIP speech recognition.",
-    );
-    parser
-        .add_option(
-            "-m",
-            "--model",
-            "PATH",
-            "Speech recognition model (Qwen3-ASR-1.7B or Nemotron 3.5 ASR directory)",
-            "Model",
-            model,
-        )
-        .add_option(
-            "-f",
-            "--audio",
-            "PATH",
-            "Input audio: WAV, FLAC, MP3 or Ogg Vorbis",
-            "Input",
-            audio,
-        )
-        .add_option(
-            "-l",
-            "--language",
-            "NAME",
-            "Optional language name or ISO code; auto-detect by default",
-            "Input",
-            language,
-        )
-        .add_option("", "--prompt", "TEXT", "Optional transcription context", "Input", context)
-        .add_option(
-            "-n",
-            "--max-tokens",
-            "N",
-            "Maximum generated tokens per audio chunk (default: 256)",
-            "Generation",
-            max_tokens,
-        )
-        .add_option(
-            "-c",
-            "--context",
-            "N",
-            "Prompt plus generation capacity (default: 1024)",
-            "Generation",
-            capacity,
-        )
-        .add_option(
-            "",
-            "--repeat",
-            "N",
-            "Measured transcriptions with one loaded runtime (default: 1)",
-            "Benchmark",
-            repeat,
-        )
-        .add_option(
-            "",
-            "--warmup",
-            "N",
-            "Discarded warmup transcriptions (default: 0)",
-            "Benchmark",
-            warmup,
-        )
-        .add_flag(
-            "",
-            "--live",
-            "Live transcription, for models that support it: feed the audio in 100 ms \
-             pieces and print text as it is decoded",
-            "Input",
-            live,
-        )
-        .add_option(
-            "",
-            "--format",
-            "NAME",
-            "Output format: text or json (default: text)",
-            "Output",
-            format,
-        )
-        .collect_positionals(positionals);
-    parser
-}
-
-/// `PrintTranscribeHelp`.
-pub fn print_help() {
-    parser(&mut Options::default()).print_help();
-}
-
-/// The options, `None` after the help, or the exit code of a usage error.
-fn options(args: &[String]) -> Result<Option<Options>, ExitCode> {
-    let mut options = Options::default();
-    let (parsed, help) = {
-        let mut parser = parser(&mut options);
-        (parser.parse(args), parser.is_help_requested())
+        language: text(&request.language),
+        context: text(&request.prompt),
+        max_tokens: size(request.max_tokens),
+        capacity: size(request.context),
+        repeat: size(request.repeat),
+        warmup: size(request.warmup),
+        live: request.live,
+        format: text(&request.format),
     };
-    if let Err(error) = parsed {
-        eprintln!("Error: {error}");
-        print_help();
-        return Err(ExitCode::from(2));
-    }
-    if help {
-        print_help();
-        return Ok(None);
-    }
-    let usage = |message: &str| {
-        eprintln!("Error: {message}");
-        Err(ExitCode::from(2))
-    };
-    if options.model.as_os_str().is_empty() {
-        return usage("--model <DIR> is required");
-    }
-    if options.audio.as_os_str().is_empty() && options.positionals.len() == 1 {
-        options.audio = PathBuf::from(&options.positionals[0]);
-    } else if !options.positionals.is_empty() {
-        return usage("supply exactly one audio path");
-    }
     if options.audio.as_os_str().is_empty()
         || options.max_tokens == 0
         || options.capacity < 32
@@ -193,9 +79,9 @@ fn options(args: &[String]) -> Result<Option<Options>, ExitCode> {
         || options.warmup > 100
         || (options.format != "text" && options.format != "json")
     {
-        return usage("invalid audio, token capacity, or output format");
+        return Err("invalid audio, token capacity, or output format".into());
     }
-    Ok(Some(options))
+    Ok(options)
 }
 
 fn read_audio(path: &PathBuf) -> Result<Vec<u8>, String> {
@@ -340,11 +226,14 @@ fn run_live(
     print_report(&report)
 }
 
-pub fn run(args: &[String]) -> ExitCode {
-    let options = match options(args) {
-        Ok(Some(options)) => options,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(code) => return code,
+/// Runs `gufo transcribe` as gufo-cli parsed it (`RunTranscribe`).
+pub fn run(request: &Request) -> ExitCode {
+    let options = match options_of(request) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            return ExitCode::from(2);
+        }
     };
     let wav = match read_audio(&options.audio) {
         Ok(wav) => wav,
@@ -353,6 +242,10 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if !options.mmproj.as_os_str().is_empty() {
+        eprintln!("Error: this model does not take --mmproj");
+        return ExitCode::from(2);
+    }
     let begin = Instant::now();
     let runtime = match load(&options) {
         Ok(runtime) => runtime,

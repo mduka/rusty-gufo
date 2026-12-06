@@ -1,16 +1,19 @@
-//! Help, parse-error and exit-code parity with Gufo v0.39.0 for every
-//! subcommand, as a process (Gufo #1518, `tests/cli/cli_parity.py`).
+//! Help, parse-error and exit-code parity with Gufo v0.40.0 for every
+//! subcommand, as a process (Gufo #1518, #1580, `tests/cli/cli_parity.py`).
 //!
-//! `tests/fixtures/cli_parity/` holds Gufo's goldens verbatim: one help text
-//! per parser (`<parser>.help.txt`, the extension providers' options taken
-//! out) and one recorded invocation per line of `cases.jsonl`, each ending in
-//! two unknown options so that parsing fails before anything loads.
+//! `tests/fixtures/cli_parity/` holds Gufo 0.40.0's goldens verbatim: one
+//! help text per parser (`<parser>.help.txt`, the extension providers'
+//! options taken out) and one recorded invocation per line of `cases.jsonl`,
+//! each ending in two unknown options so that parsing fails before anything
+//! loads. Gufo 0.40.0 parses every command line with gufo-cli, which this
+//! binary carries verbatim, so the commands rusty-gufo does not port parse as
+//! Gufo's do and are refused only after their parser.
 //! `tests/fixtures/serve_cli_cases.json` adds `gufo serve` cases that get past
-//! the parser, recorded from the same binary without its startup log lines.
-//! Both were recorded from the C++ build by `tests/reference/`.
-//! `rusty-gufo.json` lists where rusty-gufo differs on purpose, each with
-//! its reason: the commands it does not port, its edits to the help texts and
-//! the cases whose reply differs.
+//! the parser, recorded from Gufo's C++ build without its startup log lines
+//! (`tests/reference/`); the ones whose parser Gufo 0.40.0 replaced replay
+//! gufo-cli's reply. `rusty-gufo.json` lists where rusty-gufo differs on
+//! purpose, each with its reason: its edits to the help texts and the cases
+//! whose reply differs.
 //!
 //! Every probe runs as Gufo's do: an empty working directory, empty model,
 //! extension, home and XDG directories, `LC_ALL=C`, stdin from /dev/null, a
@@ -19,7 +22,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::process::CommandExt as _;
@@ -33,9 +36,28 @@ use serde_json::Value;
 
 const WORKERS: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// The parsers Gufo's goldens cover, by the arguments that reach them.
-const MODALITIES: [&str; 8] =
-    ["llm", "video", "tts", "asr", "image", "embedding", "decision", "rerank"];
+/// The parsers Gufo's goldens cover (`PARSERS` of `cli_parity.py`).
+const PARSERS: [&str; 19] = [
+    "prompt",
+    "chat",
+    "bench",
+    "eval",
+    "video",
+    "transcribe",
+    "speak",
+    "decide",
+    "probe",
+    "diagnose",
+    "serve",
+    "serve-llm",
+    "serve-video",
+    "serve-tts",
+    "serve-asr",
+    "serve-image",
+    "serve-embedding",
+    "serve-decision",
+    "serve-rerank",
+];
 
 /// A probe's arguments after `gufo`, as bytes.
 type Argv = Vec<Vec<u8>>;
@@ -181,10 +203,11 @@ impl Runner {
     }
 }
 
-/// Gufo's `PROVIDER_BLOCK`: the options installed extensions add.
+/// Gufo's `PROVIDER_BLOCK` and `PROVIDER_TAIL`: the options installed
+/// extensions add, a block clap may also print last.
 fn strip_provider_options(text: &str) -> String {
     let mut out = String::new();
-    let mut lines = text.split_inclusive('\n').peekable();
+    let mut lines = text.split_inclusive('\n');
     while let Some(line) = lines.next() {
         if line == "Provider options:\n" {
             let mut block = vec![line];
@@ -199,6 +222,11 @@ fn strip_provider_options(text: &str) -> String {
             if closed {
                 continue;
             }
+            // The last block: its blank line before goes with it.
+            if out.ends_with("\n\n") && block[1..].iter().all(|line| line.len() > 1) {
+                out.pop();
+                continue;
+            }
             out.extend(block);
             continue;
         }
@@ -207,27 +235,8 @@ fn strip_provider_options(text: &str) -> String {
     out
 }
 
-/// The parser a probe reaches, by Gufo's names (`serve-llm`, ...).
-fn parser(argv: &[Vec<u8>]) -> String {
-    let word = |index: usize| argv.get(index).map(|arg| String::from_utf8_lossy(arg).into_owned());
-    match (word(0).as_deref(), word(1)) {
-        (Some("help"), Some(topic)) if topic == "serve" => match word(2) {
-            Some(modality) => format!("serve-{modality}"),
-            None => "serve".into(),
-        },
-        (Some("help"), Some(topic)) => topic,
-        (Some("serve"), Some(modality)) if MODALITIES.contains(&modality.as_str()) => {
-            format!("serve-{modality}")
-        }
-        (Some(command), _) => command.to_owned(),
-        (None, _) => String::new(),
-    }
-}
-
 /// What rusty-gufo declares about Gufo's goldens.
 struct Differences {
-    /// Parsers rusty-gufo does not have: their probes must be refused.
-    unported: BTreeMap<String, String>,
     /// The help texts after rusty-gufo's documented edits.
     helps: BTreeMap<String, String>,
     /// Replies that differ on purpose, by the probe's arguments.
@@ -239,12 +248,6 @@ impl Differences {
         let directory = fixtures().join("cli_parity");
         let declared: Value =
             serde_json::from_str(&read(&directory.join("rusty-gufo.json"))).unwrap();
-        let unported: BTreeMap<String, String> = declared["unported"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(name, reason)| (name.clone(), reason.as_str().unwrap().to_owned()))
-            .collect();
         let mut helps = BTreeMap::new();
         for entry in std::fs::read_dir(&directory).unwrap() {
             let path = entry.unwrap().path();
@@ -252,11 +255,10 @@ impl Differences {
             else {
                 continue;
             };
-            if unported.contains_key(name) {
-                continue;
-            }
             helps.insert(name.to_owned(), edit(name, read(&path), &declared["help"][name]));
         }
+        let parsers: BTreeSet<&str> = PARSERS.into_iter().collect();
+        assert!(helps.keys().map(String::as_str).eq(parsers), "one help text per parser");
         for name in declared["help"].as_object().unwrap().keys() {
             assert!(helps.contains_key(name), "edits of an unknown help {name}");
         }
@@ -266,7 +268,7 @@ impl Differences {
             let argv: Vec<Vec<u8>> = case["argv"].as_array().unwrap().iter().map(bytes).collect();
             assert!(cases.insert(argv, case.clone()).is_none(), "{case}: listed twice");
         }
-        Self { unported, helps, cases }
+        Self { helps, cases }
     }
 
     /// A stored stdout: `@help:<parser>` is that parser's help text.
@@ -362,11 +364,6 @@ fn describe(argv: &[Vec<u8>], expected: &Reply, actual: &Reply) -> String {
     message
 }
 
-/// A refusal of an unported command: an error and exit code 2.
-fn refused(reply: &Reply) -> bool {
-    reply.exit == Some(2) && reply.stderr.starts_with(b"Error: ")
-}
-
 /// Replays `cases` (arguments, environment, stored reply) and returns the
 /// mismatches and the number of cases each kind of difference covers.
 fn replay(
@@ -380,30 +377,9 @@ fn replay(
     let mut counts = BTreeMap::new();
     for ((argv, _, stored), reply) in cases.iter().zip(&replies) {
         let actual = normalize(reply);
-        let parser = parser(argv);
-        if differences.unported.contains_key(&parser) {
-            *counts.entry("unported").or_default() += 1;
-            if !refused(&actual) {
-                failures.push(format!("{parser} is not ported, so it must be refused:\n{}", {
-                    describe(
-                        argv,
-                        &Reply { exit: Some(2), stdout: vec![], stderr: vec![] },
-                        &actual,
-                    )
-                }));
-            }
-            continue;
-        }
-        let (mut expected, reason) = differences.expected(argv, stored);
+        let (expected, reason) = differences.expected(argv, stored);
         let kind = match &reason {
             Some(_) => "documented",
-            // Arguments that are not UTF-8 reach the parsers with each bad
-            // byte replaced by U+FFFD, which their messages repeat.
-            None if argv.iter().any(|arg| std::str::from_utf8(arg).is_err()) => {
-                expected.stderr =
-                    String::from_utf8_lossy(&expected.stderr).into_owned().into_bytes();
-                "not UTF-8"
-            }
             None if stored["stdout"].as_str().is_some_and(|out| {
                 out.strip_prefix("@help:").is_some_and(|name| {
                     read(&fixtures().join(format!("cli_parity/{name}.help.txt")))

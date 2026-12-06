@@ -4,7 +4,6 @@
 //! and HTTP measurements go through `gufo serve`.
 
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -13,6 +12,7 @@ use gufo_nemotron::engine::{MAX_BATCH, Model, ModelOptions, PREFILL_CHUNK, Sessi
 use gufo_nemotron::speculative::{DraftHistory, Frontier, speculative_step};
 
 use super::{CliOptions, cpp_double};
+use crate::exit::ExitCode;
 
 /// Whether the model is a Nemotron-H MoE artifact this runtime supports.
 pub(super) fn supports(o: &CliOptions) -> bool {

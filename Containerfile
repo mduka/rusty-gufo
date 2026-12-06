@@ -66,7 +66,9 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
     rustup toolchain install \
  && ROCM_PATH=/opt/rocm/core-${ROCM_RELEASE%.*} \
       cargo build --release --locked -p gufo \
- && install -m 755 target/release/gufo /usr/local/bin/gufo
+ && install -m 755 target/release/gufo /usr/local/bin/gufo \
+ && install -D -m 644 tests/fixtures/eval/antirez-ds4.json \
+      /usr/local/share/gufo/eval/antirez-ds4.json
 
 FROM rocm AS runtime
 ARG ROCM_RELEASE
@@ -79,6 +81,8 @@ RUN series=${ROCM_RELEASE%.*} version=${ROCM_RELEASE}-${ROCM_PACKAGE_REVISION} \
       amdrocm-blas-host${series}=${version} amdrocm-blas${series}-gfx1151=${version} \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/gufo /usr/local/bin/gufo
+# The pinned questions of `gufo eval`, where the binary looks for them.
+COPY --from=build /usr/local/share/gufo /usr/local/share/gufo
 # The license texts the binary's notices require (MIT, Apache-2.0 and the
 # third-party licenses), where Debian-style images keep them.
 COPY --from=build /src/LICENSE-MIT /src/LICENSE-APACHE /src/NOTICE /src/THIRD_PARTY_NOTICES.md /usr/share/doc/gufo/

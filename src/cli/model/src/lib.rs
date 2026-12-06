@@ -1,13 +1,15 @@
-//! `gufo model`'s host: rusty-gufo's side of Gufo 0.39.0's `gufo model`,
+//! `gufo model`'s host: rusty-gufo's side of Gufo 0.40.0's `gufo model`,
 //! whose commands run in gufo-extension-manager (`src/ext/extension_manager`,
-//! Gufo #1522) as they do in Gufo. This crate is what C++ provides there
-//! (`src/cli/model/model.cpp`, `src/cli/extension/host.cpp`): the built-in
-//! catalog, the console, the store lock, SHA-256, reflinks, the model sources
-//! and the Hugging Face transfers.
+//! Gufo #1522, #1582) as they do in Gufo. This crate is what Gufo's host
+//! provides there (the C host `abi/host.rs` with its `transfer` modules, and
+//! `src/cli/extension_host/extension_host.cpp`): the built-in catalog, the
+//! console, the store lock, SHA-256, reflinks, the model sources and the
+//! Hugging Face transfers.
 //!
 //! - [`download`]: parallel, ranged and resumable downloads hashed with
-//!   SHA-256, and the reuse of the Hugging Face cache (`download.cpp`, as in
-//!   Gufo 0.39.0 over `gufo-http-client`).
+//!   SHA-256, and the reuse of the Hugging Face cache (Gufo 0.40.0's
+//!   `transfer/download.rs` and `transfer/hub.rs`, over
+//!   `gufo-http-client`).
 //! - [`source`]: the model sources that resolve a Hugging Face owner's
 //!   repositories at install time (`gufo model install <OWNER>/<NAME>`).
 //! - [`Builtins`]: what this build offers, from the manifests the model
@@ -262,11 +264,12 @@ impl Context {
     }
 
     /// What the commands know about this gufo (`extension_host::Config`):
-    /// the user data directory and the built-in catalog.
+    /// the user data and cache directories and the built-in catalog.
     fn config(&self) -> Result<Config> {
         Ok(Config {
             user_data_directory: self.environment.user_data_directory(),
             builtin_models: self.builtins.catalog()?,
+            user_cache_directory: self.environment.user_cache_directory(),
             ..Config::default()
         })
     }
@@ -281,8 +284,8 @@ fn failure(error: HostError) -> String {
     }
 }
 
-/// Runs `gufo model <args>` and returns its exit status (`RunModel`): 2 and
-/// the usage without a command, 1 after an error.
+/// Runs `gufo model <args>` and returns its exit status (`model_run`): 0
+/// after the help, 2 after a usage error, 1 after an error.
 pub fn run(context: &Context, args: &[String], console: &mut Console) -> i32 {
     let config = match context.config() {
         Ok(config) => config,

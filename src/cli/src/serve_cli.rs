@@ -1,14 +1,16 @@
-//! The `gufo serve` command line (`src/cli/serve/serve.cpp`) up to model
-//! loading: help texts, server and modality options, every usage check with
-//! its C++ message and exit code, and the configuration the serving wiring
-//! loads. Voice presets are built separately ([`build_voice_presets`])
-//! because C++ builds them inside the model load log.
+//! `gufo serve` up to model loading: the configuration of gufo-cli's parsed
+//! command line (Gufo's `src/cli/serve/serve_request.cpp`), every check
+//! Gufo's host makes after its parser with its message and exit code, and
+//! the configuration the serving wiring loads. Voice presets are built
+//! separately ([`build_voice_presets`]) because Gufo builds them inside the
+//! model load log.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use gufo_cli::serve as cli;
 use gufo_core::json::Value;
 use gufo_core::sampling::{SamplingConfig, SamplingOverrides};
 use gufo_core::text::{ReasoningEffort, ReasoningOptions};
@@ -27,10 +29,8 @@ use gufo_serve::scheduler::{
 use gufo_serve::tts_service::TtsVoicePreset;
 use gufo_serve::wav::decode_wav;
 
-use crate::arg_parser::{ArgParser, OptionValue, PROVIDER_OPTIONS, provider_integer};
-use crate::sampling_options::{register_sampling_options, sampling_options_supplied};
-
-const MODALITIES: [&str; 5] = ["llm", "tts", "asr", "image", "embedding"];
+use crate::host::{path, text};
+use crate::sampling_options::sampling_of;
 
 /// Options every modality shares; they are accepted on either side of the
 /// modality word.
@@ -58,9 +58,6 @@ impl ServerOptions {
         if self.verbose { LogLevel::Debug } else { self.log_level.unwrap_or(LogLevel::Info) }
     }
 }
-
-const LOG_LEVEL_HELP: &str = "Log verbosity: error, warn, info or debug (default: info)";
-const VERBOSE_HELP: &str = "Shorthand for --log-level=debug";
 
 impl Default for ServerOptions {
     fn default() -> Self {
@@ -202,19 +199,6 @@ pub struct SpeechOptions {
     pub voice_lang_specs: BTreeMap<String, String>,
 }
 
-impl SpeechOptions {
-    fn new(tts: bool) -> Self {
-        Self {
-            model: PathBuf::new(),
-            context: if tts { 4096 } else { 1024 },
-            served_model_names: Vec::new(),
-            voice_specs: Vec::new(),
-            voice_text_specs: BTreeMap::new(),
-            voice_lang_specs: BTreeMap::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Modality {
     Llm(Box<LlmOptions>),
@@ -241,327 +225,6 @@ pub enum Modality {
 pub struct ServeRequest {
     pub server: ServerOptions,
     pub modality: Modality,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ServeParse {
-    /// Help or a usage error was printed; exit with this code.
-    Exit(u8),
-    Run(Box<ServeRequest>),
-}
-
-fn add_server_options<'a>(
-    parser: &mut ArgParser<'a>,
-    server: &'a mut ServerOptions,
-    include_sessions: bool,
-) {
-    let ServerOptions {
-        host,
-        port,
-        session_count,
-        max_connections,
-        max_request_body_bytes,
-        api_key,
-        sse_ping_interval,
-        verbose,
-        log_level,
-        arbiter,
-    } = server;
-    parser.add_option("-i", "--host", "IP", "Bind address", "Server", host).add_option(
-        "-p",
-        "--port",
-        "N",
-        "Port to listen on",
-        "Server",
-        port,
-    );
-    if include_sessions {
-        parser.add_option(
-            "-j",
-            "--sessions",
-            "N",
-            "Preallocated GPU request sessions",
-            "Server",
-            session_count,
-        );
-    }
-    parser
-        .add_option(
-            "",
-            "--max-connections",
-            "N",
-            "Maximum simultaneous HTTP connections",
-            "Server",
-            max_connections,
-        )
-        .add_option(
-            "",
-            "--max-request-bytes",
-            "N",
-            "Maximum HTTP request body bytes",
-            "Server",
-            max_request_body_bytes,
-        )
-        .add_option("", "--api-key", "KEY", "API key", "Server", api_key)
-        .add_option(
-            "",
-            "--arbiter",
-            "HOST:PORT",
-            "Report to this gufo arbiter and follow its GPU grants",
-            "Server",
-            arbiter,
-        )
-        .add_option(
-            "",
-            "--sse-ping-interval",
-            "N",
-            "Seconds a stream may stay silent before a ping (-1 disables)",
-            "Server",
-            sse_ping_interval,
-        )
-        .add_custom_option(
-            "",
-            "--log-level",
-            "LEVEL",
-            LOG_LEVEL_HELP,
-            "Logging",
-            move |flag, value| {
-                *log_level = Some(
-                    LogLevel::from_name(value)
-                        .ok_or_else(|| format!("{flag} must be error, warn, info or debug"))?,
-                );
-                Ok(())
-            },
-        )
-        .add_flag("-v", "--verbose", VERBOSE_HELP, "Logging", verbose);
-}
-
-/// Draft options Gufo deprecated: each model sets its draft settings, so
-/// they are accepted and ignored with a warning.
-pub const DEPRECATED_DRAFT_OPTIONS: [&str; 3] =
-    ["--draft-tokens", "--min-draft-tokens", "--draft-policy"];
-
-/// `--served-model-name`, repeatable in every modality: the first ID is
-/// primary and the rest are accepted aliases, so llama-swap `aliases:`
-/// entries reach the process unchanged.
-fn add_served_model_names<'a>(parser: &mut ArgParser<'a>, names: &'a mut Vec<String>) {
-    parser.add_custom_option(
-        "",
-        "--served-model-name",
-        "NAME",
-        "Public API model ID (repeatable; the first is primary)",
-        "Model",
-        move |_, value| {
-            if names.iter().any(|name| name == value) {
-                return Err("duplicate --served-model-name".into());
-            }
-            if !value.is_empty() {
-                names.push(value.to_owned());
-            }
-            Ok(())
-        },
-    );
-}
-
-/// `SplitNameValue`: `NAME=VALUE` with both sides non-empty.
-fn split_name_value(spec: &str, flag: &str) -> Result<(String, String), String> {
-    match spec.find('=') {
-        Some(separator) if separator > 0 && separator + 1 < spec.len() => {
-            Ok((spec[..separator].to_owned(), spec[separator + 1..].to_owned()))
-        }
-        _ => Err(format!("{flag} expects NAME=VALUE")),
-    }
-}
-
-fn add_speech_options<'a>(parser: &mut ArgParser<'a>, tts: bool, options: &'a mut SpeechOptions) {
-    let SpeechOptions {
-        model,
-        context,
-        served_model_names,
-        voice_specs,
-        voice_text_specs,
-        voice_lang_specs,
-    } = options;
-    parser
-        .add_option(
-            "-m",
-            "--model",
-            "PATH",
-            if tts {
-                "Speech synthesis model (Qwen3-TTS 12Hz 1.7B or OmniVoice directory, or VoxCPM2 \
-                 directory or GGUF)"
-            } else {
-                "Speech recognition model (Qwen3-ASR 1.7B or Nemotron 3.5 ASR directory)"
-            },
-            "Model",
-            model,
-        )
-        .add_option(
-            "-c",
-            "--context",
-            "N",
-            if tts {
-                "Context capacity (default: 4096)"
-            } else {
-                "Context capacity per audio chunk (default: 1024)"
-            },
-            "Model",
-            context,
-        );
-    add_served_model_names(parser, served_model_names);
-    if !tts {
-        return;
-    }
-    parser
-        .add_custom_option(
-            "",
-            "--voice",
-            "NAME=PATH",
-            "Register a named Qwen3-TTS Base voice from a reference WAV (repeatable)",
-            "Model",
-            move |_, value| {
-                voice_specs.push(split_name_value(value, "--voice")?);
-                Ok(())
-            },
-        )
-        .add_custom_option(
-            "",
-            "--voice-lang",
-            "NAME=LANGUAGE",
-            "Language a --voice speaks; used when a request omits 'language' (repeatable)",
-            "Model",
-            move |_, value| {
-                let (name, language) = split_name_value(value, "--voice-lang")?;
-                if voice_lang_specs.contains_key(&name) {
-                    return Err("duplicate --voice-lang name".into());
-                }
-                voice_lang_specs.insert(name, language);
-                Ok(())
-            },
-        )
-        .add_custom_option(
-            "",
-            "--voice-text",
-            "NAME=TEXT|PATH",
-            "Reference transcript for a --voice, given inline or as a file path; defaults \
-             to a .txt sidecar beside the WAV (repeatable)",
-            "Model",
-            move |_, value| {
-                let (name, text) = split_name_value(value, "--voice-text")?;
-                if voice_text_specs.contains_key(&name) {
-                    return Err("duplicate --voice-text name".into());
-                }
-                voice_text_specs.insert(name, text);
-                Ok(())
-            },
-        );
-}
-
-/// A float as `std::from_chars` reads it: the whole text, no leading `+`,
-/// and values outside the float range refused (infinity and NaN spelled
-/// out are values).
-fn parse_float(text: &str) -> Option<f32> {
-    if text.is_empty() || text.starts_with('+') {
-        return None;
-    }
-    let value: f32 = text.parse().ok()?;
-    let body = text.strip_prefix('-').unwrap_or(text).to_ascii_lowercase();
-    if body.starts_with("inf") || body.starts_with("nan") {
-        return Some(value);
-    }
-    let mantissa = body.split('e').next().unwrap_or_default();
-    let underflow = value == 0.0 && mantissa.bytes().any(|c| matches!(c, b'1'..=b'9'));
-    (value.is_finite() && !underflow).then_some(value)
-}
-
-fn image_parser<'a>(
-    model: &'a mut PathBuf,
-    names: &'a mut Vec<String>,
-    loras: &'a mut ImageLoraOptions,
-    server: &'a mut ServerOptions,
-) -> ArgParser<'a> {
-    let mut parser = ArgParser::new(
-        "gufo serve image",
-        "Serve image generation and editing (Qwen-Image-2.1 or an image extension provider).",
-    );
-    parser.add_option(
-        "-m",
-        "--model",
-        "DIR",
-        "Image model directory (Diffusers layout)",
-        "Model",
-        model,
-    );
-    add_served_model_names(&mut parser, names);
-    let ImageLoraOptions { files, defaults } = loras;
-    parser
-        .add_custom_option(
-            "",
-            "--lora",
-            "NAME=PATH",
-            "Register a LoRA adapter for the Qwen-Image-2.1 transformer; requests select it by \
-             name (repeatable)",
-            "Model",
-            move |_, value| {
-                let (name, path) = split_name_value(value, "--lora")?;
-                files.push((name, PathBuf::from(path)));
-                Ok(())
-            },
-        )
-        .add_custom_option(
-            "",
-            "--lora-default",
-            "NAME:SCALE",
-            "Apply a registered --lora to requests that omit 'loras' (repeatable)",
-            "Model",
-            move |_, value| {
-                let usage = || "--lora-default expects NAME:SCALE".to_owned();
-                let separator = value.rfind(':').filter(|&s| s > 0).ok_or_else(usage)?;
-                let scale = parse_float(&value[separator + 1..]).ok_or_else(usage)?;
-                defaults.push(ImageLora { name: value[..separator].to_owned(), scale });
-                Ok(())
-            },
-        );
-    add_server_options(&mut parser, server, false);
-    parser
-}
-
-fn embedding_parser<'a>(
-    model: &'a mut PathBuf,
-    names: &'a mut Vec<String>,
-    default_prompt_name: &'a mut String,
-    server: &'a mut ServerOptions,
-) -> ArgParser<'a> {
-    let mut parser = ArgParser::new(
-        "gufo serve embedding",
-        "Serve EmbeddingGemma 2 text, image and audio embeddings.",
-    );
-    parser.add_option("-m", "--model", "DIR", "EmbeddingGemma 2 model directory", "Model", model);
-    add_served_model_names(&mut parser, names);
-    parser.add_option(
-        "",
-        "--default-prompt-name",
-        "NAME",
-        "Checkpoint prompt for text inputs without prompt_name (default: none)",
-        "Model",
-        default_prompt_name,
-    );
-    add_server_options(&mut parser, server, false);
-    parser
-}
-
-fn speech_parser<'a>(
-    tts: bool,
-    options: &'a mut SpeechOptions,
-    server: &'a mut ServerOptions,
-) -> ArgParser<'a> {
-    let mut parser = ArgParser::new(
-        if tts { "gufo serve tts" } else { "gufo serve asr" },
-        if tts { "Serve Qwen3-TTS speech synthesis." } else { "Serve Qwen3-ASR transcription." },
-    );
-    add_speech_options(&mut parser, tts, options);
-    add_server_options(&mut parser, server, false);
-    parser
 }
 
 /// The raw `serve llm` options before validation.
@@ -594,10 +257,6 @@ struct LlmCli {
     ignored_draft_options: Vec<&'static str>,
     min_draft_tokens: usize,
     gemma4: Gemma4Options,
-    /// `--image-tokens` before its presence check; see [`Gemma4Options`].
-    image_tokens: i64,
-    /// Parsed for the deprecated `--prefill-chunk` only; never used.
-    prefill_chunk_tokens: usize,
     /// Set after parsing.
     prefill_chunk_supplied: bool,
     max_pending_requests: usize,
@@ -641,8 +300,6 @@ impl LlmCli {
             ignored_draft_options: Vec::new(),
             min_draft_tokens: 1,
             gemma4: Gemma4Options::default(),
-            image_tokens: 0,
-            prefill_chunk_tokens: 0,
             prefill_chunk_supplied: false,
             max_pending_requests: 16,
             // `--max-pending` unless supplied, set after parsing.
@@ -660,457 +317,6 @@ impl LlmCli {
             cache_disk_staging_bytes: 0,
             log_progress: false,
         }
-    }
-}
-
-fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgParser<'a> {
-    let LlmCli {
-        model,
-        served_model_names,
-        max_context,
-        max_tokens,
-        sampling,
-        sampling_supplied: _,
-        reasoning_mode,
-        reasoning_effort,
-        preserve_thinking,
-        reasoning_budget,
-        responses_reasoning_target,
-        api_compat,
-        enable_yarn,
-        speculative_backend,
-        dflash_model_path,
-        draft_policy,
-        dspark_model_path,
-        mtp_model_path,
-        vision_model_path,
-        draft_tokens,
-        ignored_draft_options: _,
-        min_draft_tokens,
-        gemma4: Gemma4Options { draft_calibration, draft_trace, prefill_weights, image_tokens: _ },
-        image_tokens,
-        prefill_chunk_tokens,
-        prefill_chunk_supplied: _,
-        max_pending_requests,
-        max_pending_requests_per_client,
-        request_timeout_ms,
-        stall_timeout_ms,
-        max_output_bytes,
-        max_buffered_output_bytes,
-        max_buffered_output_bytes_total,
-        cache_ram,
-        cache_ram_reserve_bytes,
-        cache_disk_directory,
-        cache_disk_bytes,
-        cache_disk_staging_bytes,
-        log_progress,
-    } = cli;
-    let mut parser = ArgParser::new(
-        "gufo serve llm",
-        "Start the OpenAI/Anthropic-compatible text LLM HTTP server.",
-    );
-    parser
-        .add_option("-m", "--model", "PATH", "Path to GGUF model file (required)", "Model", model)
-        .add_option(
-            "",
-            "--mmproj",
-            "PATH",
-            "Qwen BF16 vision sidecar (auto-discovered beside model)",
-            "Model",
-            vision_model_path,
-        )
-        .add_custom_option(
-            "",
-            "--served-model-name",
-            "ID",
-            "Model identifier exposed by the OpenAI API (repeatable; the first is primary)",
-            "Model",
-            move |_, value| {
-                if served_model_names.iter().any(|name| name == value) {
-                    return Err("duplicate --served-model-name".into());
-                }
-                if !value.is_empty() {
-                    served_model_names.push(value.to_owned());
-                }
-                Ok(())
-            },
-        )
-        .add_option(
-            "-c",
-            "--context",
-            "N",
-            "Context tokens per session (default: 0 = model native context)",
-            "Model",
-            max_context,
-        )
-        .add_flag(
-            "",
-            "--enable-yarn",
-            "Flash-Next: YaRN for --context above the native 262144; each session stays \
-             native until it holds more than 262144 tokens",
-            "Model",
-            enable_yarn,
-        )
-        .add_option(
-            "-n",
-            "--max-tokens",
-            "N",
-            "Default new-token limit (default: -1 = until EOS or context full)",
-            "Sampling Defaults",
-            max_tokens,
-        );
-    register_sampling_options(&mut parser, sampling, "Sampling Defaults", true, true);
-    parser
-        .add_option(
-            "",
-            "--think",
-            "MODE",
-            "Default reasoning mode: on, off, or auto (default: model)",
-            "Reasoning Defaults",
-            reasoning_mode,
-        )
-        .add_option(
-            "",
-            "--reasoning-effort",
-            "LEVEL",
-            "Default effort: auto, minimal, low, medium, high, xhigh, or max",
-            "Reasoning Defaults",
-            reasoning_effort,
-        )
-        .add_option(
-            "",
-            "--preserve-thinking",
-            "MODE",
-            "Replay prior reasoning: on, off, or auto",
-            "Reasoning Defaults",
-            preserve_thinking,
-        )
-        .add_option(
-            "",
-            "--reasoning-budget",
-            "N",
-            "Reasoning tokens before </think> is forced: -1 unlimited, 0 none (default: -1)",
-            "Reasoning Defaults",
-            reasoning_budget,
-        )
-        .add_option(
-            "",
-            "--responses-reasoning-target",
-            "TARGET",
-            "Responses reasoning field: summary, reasoning-text, or reasoning (default: summary)",
-            "Reasoning Defaults",
-            responses_reasoning_target,
-        )
-        .add_option(
-            "",
-            "--speculative",
-            "MODE",
-            "HTTP draft backend: dspark, dflash2, mtp, or off",
-            "Speculative",
-            speculative_backend,
-        )
-        .add_option(
-            "",
-            "--dflash-model",
-            "PATH",
-            "Path to Qwen DFlash2 GGUF file",
-            "Speculative",
-            dflash_model_path,
-        )
-        .add_option(
-            "",
-            "--draft-policy",
-            "POLICY",
-            "Deprecated and ignored: each model sets its draft length",
-            "Speculative",
-            draft_policy,
-        )
-        .add_option(
-            "",
-            "--dspark-model",
-            "PATH",
-            "Path to DeepSeek V4 Flash DSpark support GGUF file",
-            "Speculative",
-            dspark_model_path,
-        )
-        .add_option(
-            "",
-            "--mtp-model",
-            "PATH",
-            "Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the mtp-...-shared-*.gguf \
-             sidecar)",
-            "Speculative",
-            mtp_model_path,
-        )
-        .add_option(
-            "-d",
-            "--draft-tokens",
-            "N",
-            "Deprecated and ignored: each model sets its draft length",
-            "Speculative",
-            draft_tokens,
-        )
-        .add_option(
-            "",
-            "--min-draft-tokens",
-            "N",
-            "Deprecated and ignored: each model sets its draft length",
-            "Speculative",
-            min_draft_tokens,
-        )
-        .add_option(
-            "",
-            "--prefill-chunk",
-            "N",
-            "Deprecated and ignored: prompts beside decoders are split by layers",
-            "Scheduling",
-            prefill_chunk_tokens,
-        )
-        .add_option(
-            "",
-            "--max-pending",
-            "N",
-            "Maximum queued generation requests; 0 rejects when every session is busy \
-             (default: 16)",
-            "Scheduling",
-            max_pending_requests,
-        )
-        .add_option(
-            "",
-            "--max-pending-per-client",
-            "N",
-            "Maximum queued requests per client IP (default: --max-pending)",
-            "Scheduling",
-            max_pending_requests_per_client,
-        )
-        .add_option(
-            "",
-            "--request-timeout-ms",
-            "MS",
-            "Queue plus generation timeout; 0 disables it (default: 0)",
-            "Scheduling",
-            request_timeout_ms,
-        )
-        .add_option(
-            "",
-            "--stall-timeout-ms",
-            "MS",
-            "Exit as device_lost when generation makes no progress for this long; at least \
-             60000, 0 disables it (default: 0)",
-            "Scheduling",
-            stall_timeout_ms,
-        )
-        .add_option(
-            "",
-            "--max-output-bytes",
-            "N",
-            "Maximum generated bytes per request (default: 1048576)",
-            "Scheduling",
-            max_output_bytes,
-        )
-        .add_option(
-            "",
-            "--max-buffered-output-bytes",
-            "N",
-            "Maximum queued stream bytes per request (default: 65536)",
-            "Scheduling",
-            max_buffered_output_bytes,
-        )
-        .add_option(
-            "",
-            "--max-buffered-output-total",
-            "N",
-            "Maximum queued stream bytes across requests (default: 262144)",
-            "Scheduling",
-            max_buffered_output_bytes_total,
-        )
-        .add_custom_option(
-            "",
-            "--cache-ram-bytes",
-            "N|off",
-            "Retained RAM-cache byte budget (default: 0 = auto: half of free RAM, at most 32 GiB; \
-             explicit values may use free RAM minus 4 GiB). off keeps no RAM checkpoints and \
-             commits no cache memory; sessions still reuse their own live state, and \
-             --cache-disk still works (Qwen and Flash-Next then use up to 512 MiB of backing for \
-             disk captures)",
-            "Cache",
-            move |_, value| {
-                *cache_ram = parse_ram_cache_option(value)?;
-                Ok(())
-            },
-        )
-        .add_custom_option(
-            "",
-            "--cache-ram-reserve-bytes",
-            "N",
-            "Free RAM-cache memory committed before the server is ready and kept when idle, \
-             within the RAM-cache budget, so the first requests and those after a pause find it \
-             ready (default: the model's, 536870912 unless it sets one; 0 commits it as prefills \
-             need it and returns it after 30 s idle)",
-            "Cache",
-            move |name, value| {
-                let mut bytes = 0usize;
-                bytes.parse_option(value, name)?;
-                *cache_ram_reserve_bytes = Some(bytes);
-                Ok(())
-            },
-        )
-        .add_option(
-            "",
-            "--cache-disk",
-            "DIR",
-            "Opt-in restart-safe continuation cache directory (Flash-Next: owned by one process)",
-            "Cache",
-            cache_disk_directory,
-        )
-        .add_option(
-            "",
-            "--cache-disk-bytes",
-            "N",
-            "Retained disk-cache byte budget (default: 8589934592)",
-            "Cache",
-            cache_disk_bytes,
-        )
-        .add_option(
-            "",
-            "--cache-disk-staging-bytes",
-            "N",
-            // Gufo v0.36.0's text; the component cache ignores the value
-            // for every model and says so (`event=option_ignored`).
-            "Flash-Next: pinned disk transfer buffer allocated at startup within the RAM \
-             ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit \
-             for queued snapshots and each disk read (default: 0 = auto, at most the disk budget \
-             and 1/8 available RAM)",
-            "Cache",
-            cache_disk_staging_bytes,
-        )
-        .add_flag(
-            "",
-            "--log-progress",
-            "Log live prefill and decode progress (needs --log-level=info or debug)",
-            "Logging",
-            log_progress,
-        );
-    add_server_options(&mut parser, server, true);
-    parser.add_option(
-        "",
-        "--api-compat",
-        "MODE",
-        "Request semantics where Gufo and llama.cpp differ: gufo or llama.cpp (default: gufo)",
-        "Server",
-        api_compat,
-    );
-    // The Gemma 4 provider's options, as Gufo lists an installed extension's
-    // (`ProviderOptions::Register`, the gemma4 extension's manifest).
-    parser
-        .add_option(
-            "",
-            "--draft-calibration",
-            "VALUE",
-            "Where the calibrated policy learns: shared or request (exact seeded replay; \
-             default: shared) (gemma4)",
-            PROVIDER_OPTIONS,
-            draft_calibration,
-        )
-        .add_option(
-            "",
-            "--draft-trace",
-            "PATH",
-            "Append one JSON line per MTP verification cycle to this file (gemma4)",
-            PROVIDER_OPTIONS,
-            draft_trace,
-        )
-        .add_custom_option(
-            "",
-            "--image-tokens",
-            "N",
-            "Soft tokens per image: 70, 140, 280, 560 or 1120 (default: 280) (gemma4)",
-            PROVIDER_OPTIONS,
-            move |flag, value| {
-                *image_tokens = provider_integer(value)
-                    .ok_or_else(|| format!("invalid value for {flag}: {value}"))?;
-                Ok(())
-            },
-        )
-        .add_option(
-            "",
-            "--prefill-weights",
-            "VALUE",
-            "Prefill copies of the projections: off, compact or decoded (default: off) (gemma4)",
-            PROVIDER_OPTIONS,
-            prefill_weights,
-        );
-    parser
-}
-
-/// `PrintServeHelp`: the overview or one modality's options.
-pub fn serve_help(program_name: &str, subcommand: &str) -> String {
-    let mut server = ServerOptions::default();
-    match subcommand {
-        "image" => {
-            let (mut model, mut names) = (PathBuf::new(), Vec::new());
-            let mut loras = ImageLoraOptions::default();
-            rename(
-                image_parser(&mut model, &mut names, &mut loras, &mut server),
-                program_name,
-                "image",
-            )
-        }
-        "embedding" => {
-            let (mut model, mut names) = (PathBuf::new(), Vec::new());
-            let mut default_prompt_name = String::new();
-            rename(
-                embedding_parser(&mut model, &mut names, &mut default_prompt_name, &mut server),
-                program_name,
-                "embedding",
-            )
-        }
-        "tts" | "asr" => {
-            let tts = subcommand == "tts";
-            let mut options = SpeechOptions::new(tts);
-            rename(speech_parser(tts, &mut options, &mut server), program_name, subcommand)
-        }
-        "llm" => {
-            let mut cli = LlmCli::new();
-            rename(llm_parser(&mut cli, &mut server), program_name, "llm")
-        }
-        _ => format!(
-            "Usage: {program_name} serve [SERVER_OPTIONS] [COMMAND] [OPTIONS]\n\n\
-             Start the OpenAI-compatible HTTP server for a specific model modality.\n\n\
-             Commands:\n  \
-             llm       Serve text LLM endpoints (/v1/chat/completions, /v1/completions) [default]\n  \
-             image     Serve Qwen-Image-2.1 (/v1/images/generations, /v1/images/edits)\n  \
-             tts       Serve Qwen3-TTS speech synthesis (/v1/audio/speech)\n  \
-             asr       Serve Qwen3-ASR transcription (/v1/audio/transcriptions)\n  \
-             embedding Serve EmbeddingGemma 2 text, image and audio embeddings (/v1/embeddings)\n\n\
-             Server:\n  \
-             -i, --host <IP>        Bind address (default: 127.0.0.1)\n  \
-             -p, --port <N>         Port to listen on (default: 8080)\n  \
-             -j, --sessions <N>     Preallocated GPU request sessions (default: 1)\n      \
-             --max-connections <N>\n                         \
-             Maximum simultaneous HTTP connections (default: 16)\n      \
-             --max-request-bytes <N>\n                         \
-             Maximum HTTP request body bytes (default: 8388608)\n      \
-             --api-key <KEY>    Require Bearer or X-Api-Key authorization outside health routes\n      \
-             --sse-ping-interval <N>\n                         \
-             Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n\n\
-             Logging:\n      \
-             --log-level <LEVEL>\n                         \
-             {LOG_LEVEL_HELP}\n  \
-             -v, --verbose          {VERBOSE_HELP}\n\n\
-             General:\n  \
-             -h, --help             Print help\n"
-        ),
-    }
-}
-
-/// The help of a modality parser under `<program> serve <modality>`.
-fn rename(parser: ArgParser<'_>, program_name: &str, subcommand: &str) -> String {
-    let help = parser.format_help();
-    let usage = format!("Usage: gufo serve {subcommand} ");
-    match help.strip_prefix(&usage) {
-        Some(rest) => format!("Usage: {program_name} serve {subcommand} {rest}"),
-        None => help,
     }
 }
 
@@ -1178,7 +384,9 @@ fn is_host_port(value: &str) -> bool {
     })
 }
 
-fn valid_server_options(server: &ServerOptions, err: &mut dyn Write) -> bool {
+/// The checks of the server options (`PrepareServerOptions`), with
+/// rusty-gufo's own after Gufo's limits.
+fn check_server_options(server: &ServerOptions) -> Result<(), String> {
     let message = if !gufo_serve::http::server::is_listen_address(&server.host) {
         "--host must be an IPv4 or IPv6 address"
     } else if !(0..=65535).contains(&server.port) {
@@ -1196,232 +404,215 @@ fn valid_server_options(server: &ServerOptions, err: &mut dyn Write) -> bool {
         // Two spellings of one setting conflict rather than take precedence.
         "--verbose is shorthand for --log-level=debug, so it cannot combine with --log-level"
     } else {
-        return true;
+        return Ok(());
     };
-    let _ = writeln!(err, "Error: {message}");
-    false
+    Err(message.into())
 }
 
-/// Parses `gufo serve` arguments (after `serve`) with the process
-/// environment, printing help and usage errors as C++ does.
-pub fn parse_serve(args: &[String]) -> ServeParse {
-    let env = |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-    parse_serve_with(args, &env, &mut std::io::stdout().lock(), &mut std::io::stderr().lock())
+/// A count the parser read as an unsigned integer, as a `usize`.
+fn size(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
-/// [`parse_serve`] over an injected environment and output streams.
-pub fn parse_serve_with(
-    args: &[String],
-    env: &dyn Fn(&str) -> Option<String>,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> ServeParse {
-    let mut server = ServerOptions::default();
+/// The server options (`ServerOf`): without `--host` or `--port`, the
+/// non-empty `HOST` and `PORT` of `env`, else the defaults.
+fn server_of(server: &cli::Server, env: &dyn Fn(&str) -> Option<String>) -> ServerOptions {
+    let defaults = ServerOptions::default();
     let non_empty = |name: &str| env(name).filter(|value| !value.is_empty());
-    if let Some(host) = non_empty("HOST") {
-        server.host = host;
+    let own = &server.rusty_gufo;
+    ServerOptions {
+        host: match &server.host {
+            Some(host) => text(host),
+            None => non_empty("HOST").unwrap_or(defaults.host),
+        },
+        port: match server.port {
+            Some(port) => port,
+            None => non_empty("PORT").and_then(|port| parse_port(&port)).unwrap_or(defaults.port),
+        },
+        session_count: server.session_count.map_or(defaults.session_count, size),
+        max_connections: server.max_connections.map_or(defaults.max_connections, size),
+        max_request_body_bytes: server
+            .max_request_bytes
+            .map_or(defaults.max_request_body_bytes, size),
+        api_key: own.api_key.as_deref().map(text).unwrap_or_default(),
+        sse_ping_interval: own.sse_ping_interval.unwrap_or(defaults.sse_ping_interval),
+        verbose: server.verbose,
+        // The parser checked the name.
+        log_level: server.log_level.as_deref().and_then(|name| LogLevel::from_name(&text(name))),
+        arbiter: own.arbiter.as_deref().map(text).unwrap_or_default(),
     }
-    if let Some(port) = non_empty("PORT").and_then(|port| parse_port(&port)) {
-        server.port = port;
-    }
+}
 
-    // Identify the modality only after leading server options. The selected
-    // parser consumes every option together, so `--served-model-name -v`
-    // and `--model audio` cannot be mistaken for server flags or modalities.
-    let mut subcommand = "llm".to_owned();
-    let mut sub_args: Vec<String> = args.to_vec();
-    {
-        let mut scan_targets = ServerOptions::default();
-        let mut scanner = ArgParser::new("gufo serve", "");
-        add_server_options(&mut scanner, &mut scan_targets, true);
-        let mut i = 0;
-        while i < args.len() {
-            let arg = args[i].as_str();
-            let equals = arg.find('=');
-            let name = equals.map_or(arg, |equals| &arg[..equals]);
-            if let Some(option) = scanner.find_option(name) {
-                if !option.is_flag && equals.is_none() {
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            if MODALITIES.contains(&arg) {
-                subcommand = arg.to_owned();
-                sub_args.remove(i);
-            } else if matches!(arg, "--help" | "-h" | "help") {
-                let topic =
-                    if arg == "help" && i + 1 < args.len() { args[i + 1].as_str() } else { "" };
-                if !topic.is_empty() && !MODALITIES.contains(&topic) {
-                    let _ = writeln!(err, "Error: unknown serve command '{topic}'");
-                    return ServeParse::Exit(2);
-                }
-                let _ = write!(out, "{}", serve_help("gufo", topic));
-                return ServeParse::Exit(0);
-            }
-            break;
-        }
-    }
+fn names(names: &[Vec<u8>]) -> Vec<String> {
+    names.iter().map(|name| text(name)).collect()
+}
 
-    let help = |out: &mut dyn Write, topic: &str| {
-        let _ = write!(out, "{}", serve_help("gufo", topic));
-    };
-    let run = |server: ServerOptions, modality: Modality| {
-        ServeParse::Run(Box::new(ServeRequest { server, modality }))
-    };
-    match subcommand.as_str() {
-        "image" => {
-            let (mut model, mut names) = (PathBuf::new(), Vec::new());
-            let mut loras = ImageLoraOptions::default();
-            // Edits accept up to 20 MiB of reference images; the 8 MiB
-            // default rejected an 8-reference edit with 413. An explicit
-            // --max-request-bytes keeps its value.
-            server.max_request_body_bytes = 32 << 20;
-            let (parsed, help_requested) = {
-                let mut parser = image_parser(&mut model, &mut names, &mut loras, &mut server);
-                (parser.parse(&sub_args), parser.is_help_requested())
-            };
-            if let Err(message) = parsed {
-                let _ = writeln!(err, "Error: {message}");
-                return ServeParse::Exit(2);
-            }
-            if help_requested {
-                help(out, "image");
-                return ServeParse::Exit(0);
-            }
-            if !valid_server_options(&server, err) {
-                return ServeParse::Exit(2);
-            }
-            if model.as_os_str().is_empty() {
-                let _ = writeln!(err, "Error: --model <DIR> is required for image server");
-                return ServeParse::Exit(2);
-            }
-            // Adapter names and defaults are usage errors: report them before
-            // any weights load.
-            if let Err(error) = validate_lora_options(&loras) {
-                let _ = writeln!(err, "Error: {}", error.message());
-                return ServeParse::Exit(2);
-            }
-            run(server, Modality::Image { model, served_model_names: names, loras })
-        }
-        "embedding" => {
-            let (mut model, mut names) = (PathBuf::new(), Vec::new());
-            let mut default_prompt_name = String::new();
-            let (parsed, help_requested) = {
-                let mut parser =
-                    embedding_parser(&mut model, &mut names, &mut default_prompt_name, &mut server);
-                (parser.parse(&sub_args), parser.is_help_requested())
-            };
-            if let Err(message) = parsed {
-                let _ = writeln!(err, "Error: {message}");
-                return ServeParse::Exit(2);
-            }
-            if help_requested {
-                help(out, "embedding");
-                return ServeParse::Exit(0);
-            }
-            if !valid_server_options(&server, err) {
-                return ServeParse::Exit(2);
-            }
-            if model.as_os_str().is_empty() {
-                let _ = writeln!(err, "Error: --model <DIR> is required for embedding server");
-                return ServeParse::Exit(2);
-            }
-            run(
-                server,
-                Modality::Embedding { model, served_model_names: names, default_prompt_name },
-            )
-        }
-        "tts" | "asr" => {
-            let tts = subcommand == "tts";
-            let mut options = SpeechOptions::new(tts);
-            let (parsed, help_requested) = {
-                let mut parser = speech_parser(tts, &mut options, &mut server);
-                (parser.parse(&sub_args), parser.is_help_requested())
-            };
-            if let Err(message) = parsed {
-                let _ = writeln!(err, "Error: {message}");
-                return ServeParse::Exit(2);
-            }
-            if help_requested {
-                help(out, &subcommand);
-                return ServeParse::Exit(0);
-            }
-            if !valid_server_options(&server, err) {
-                return ServeParse::Exit(2);
-            }
-            if options.model.as_os_str().is_empty() {
-                let _ = writeln!(err, "Error: --model <DIR> is required for {subcommand} server");
-                return ServeParse::Exit(2);
-            }
-            let minimum = if tts { 1 } else { 32 };
-            if options.context < minimum {
-                let _ = writeln!(err, "Error: --context must be at least {minimum}");
-                return ServeParse::Exit(2);
-            }
-            run(server, if tts { Modality::Tts(options) } else { Modality::Asr(options) })
-        }
-        _ => {
-            let mut cli = LlmCli::new();
-            let (parsed, help_requested, supplied, per_client_supplied, ignored, image, chunk) = {
-                let mut parser = llm_parser(&mut cli, &mut server);
-                let parsed = parser.parse(&sub_args);
-                (
-                    parsed,
-                    parser.is_help_requested(),
-                    sampling_options_supplied(&parser),
-                    parser.was_supplied("--max-pending-per-client"),
-                    DEPRECATED_DRAFT_OPTIONS
-                        .into_iter()
-                        .filter(|option| parser.was_supplied(option))
-                        .collect::<Vec<_>>(),
-                    parser.was_supplied("--image-tokens"),
-                    parser.was_supplied("--prefill-chunk"),
-                )
-            };
-            cli.sampling_supplied = supplied;
-            // Each model sets its draft settings: the deprecated options
-            // keep their defaults.
-            let defaults = LlmCli::new();
-            cli.draft_tokens = defaults.draft_tokens;
-            cli.min_draft_tokens = defaults.min_draft_tokens;
-            cli.draft_policy = defaults.draft_policy;
-            cli.ignored_draft_options = ignored;
-            cli.prefill_chunk_supplied = chunk;
-            cli.gemma4.image_tokens = image.then_some(cli.image_tokens);
-            // The per-client cap defaults to the whole queue; an explicit value stays bounded by it.
-            if !per_client_supplied {
-                cli.max_pending_requests_per_client = cli.max_pending_requests;
-            }
-            if let Err(message) = parsed {
-                let _ = writeln!(err, "Error: {message}");
-                help(out, "llm");
-                return ServeParse::Exit(2);
-            }
-            if help_requested {
-                help(out, "llm");
-                return ServeParse::Exit(0);
-            }
-            if !valid_server_options(&server, err) {
-                return ServeParse::Exit(2);
-            }
+fn pairs(pairs: &[(Vec<u8>, Vec<u8>)]) -> impl Iterator<Item = (String, String)> {
+    pairs.iter().map(|(name, value)| (text(name), text(value)))
+}
+
+/// The raw `serve llm` options of `config` (`TextOf`) and the provider
+/// tokens Gemma 4 reads.
+fn llm_cli_of(config: &cli::text::Config, tokens: &[Vec<u8>]) -> Result<LlmCli, String> {
+    if !config.trace_path.is_empty() {
+        return Err(
+            "--trace is not ported: it writes client content to disk (docs/development/PARITY.md)"
+                .into(),
+        );
+    }
+    let mut cli = LlmCli::new();
+    let own = &config.rusty_gufo;
+    let string = |value: &Option<Vec<u8>>, default: String| value.as_deref().map_or(default, text);
+    cli.model = text(&config.model);
+    cli.vision_model_path = text(&config.vision_model_path);
+    cli.served_model_names = names(&config.served_model_names);
+    // The parser bounded the context to 32 bits.
+    cli.max_context =
+        config.max_context.map_or(0, |context| u32::try_from(context).unwrap_or(u32::MAX));
+    cli.enable_yarn = config.enable_yarn;
+    cli.max_tokens = config.max_tokens.unwrap_or(cli.max_tokens);
+    (cli.sampling, cli.sampling_supplied) =
+        sampling_of(SamplingConfig::default(), &config.sampling);
+    cli.reasoning_mode = string(&config.reasoning_mode, cli.reasoning_mode);
+    cli.reasoning_effort = string(&config.reasoning_effort, cli.reasoning_effort);
+    cli.preserve_thinking = string(&config.preserve_thinking, cli.preserve_thinking);
+    cli.reasoning_budget = config.reasoning_budget.unwrap_or(cli.reasoning_budget);
+    cli.responses_reasoning_target =
+        string(&own.responses_reasoning_target, cli.responses_reasoning_target);
+    cli.api_compat = string(&own.api_compat, cli.api_compat);
+    cli.speculative_backend = text(&config.speculative_backend);
+    cli.dflash_model_path = text(&config.dflash_model_path);
+    cli.dspark_model_path = text(&config.dspark_model_path);
+    cli.mtp_model_path = text(&config.mtp_model_path);
+    // Each model sets its draft settings: the deprecated options keep their
+    // defaults and are reported.
+    cli.ignored_draft_options = [
+        ("--draft-tokens", config.draft_tokens_given),
+        ("--min-draft-tokens", config.min_draft_tokens_given),
+        ("--draft-policy", config.draft_policy_given),
+    ]
+    .into_iter()
+    .filter_map(|(option, given)| given.then_some(option))
+    .collect();
+    cli.gemma4 = crate::host::gemma4_options(tokens)?;
+    cli.prefill_chunk_supplied = config.prefill_chunk_given;
+    cli.max_pending_requests = config.max_pending_requests.map_or(cli.max_pending_requests, size);
+    // The per-client cap defaults to the whole queue; an explicit value
+    // stays bounded by it.
+    cli.max_pending_requests_per_client =
+        config.max_pending_requests_per_client.map_or(cli.max_pending_requests, size);
+    cli.request_timeout_ms = config.request_timeout_ms.unwrap_or(cli.request_timeout_ms);
+    cli.stall_timeout_ms = config.stall_timeout_ms.unwrap_or(cli.stall_timeout_ms);
+    cli.max_output_bytes = config.max_output_bytes.map_or(cli.max_output_bytes, size);
+    cli.max_buffered_output_bytes =
+        config.max_buffered_output_bytes.map_or(cli.max_buffered_output_bytes, size);
+    cli.max_buffered_output_bytes_total =
+        config.max_buffered_output_bytes_total.map_or(cli.max_buffered_output_bytes_total, size);
+    if let Some(value) = &config.cache_ram {
+        // The parser checked the value.
+        cli.cache_ram = parse_ram_cache_option(&text(value))?;
+    }
+    cli.cache_ram_reserve_bytes = own.cache_ram_reserve_bytes.map(size);
+    cli.cache_disk_directory = path(&config.cache_disk_directory);
+    cli.cache_disk_bytes = config.cache_disk_bytes.map_or(cli.cache_disk_bytes, size);
+    cli.cache_disk_staging_bytes =
+        config.cache_disk_staging_bytes.map_or(cli.cache_disk_staging_bytes, size);
+    cli.log_progress = config.log_progress;
+    Ok(cli)
+}
+
+/// What `gufo serve` loads for `request` (`ServeConfigOf`), after the checks
+/// that follow Gufo's parser, in the order rusty-gufo always made them; the
+/// error is the message after `Error: ` (exit status 2). `env` gives `HOST`
+/// and `PORT`.
+pub fn request_of(
+    request: &cli::Request,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ServeRequest, String> {
+    let server = server_of(&request.server, env);
+    let modality = match &request.modality {
+        cli::Modality::Text(config) => {
+            let cli = llm_cli_of(config, &request.provider_options)?;
+            check_server_options(&server)?;
             // A quieter threshold would discard every progress line.
             if cli.log_progress && server.resolved_log_level() > LogLevel::Info {
-                let _ = writeln!(
-                    err,
-                    "Error: --log-progress needs --log-level=info or --log-level=debug"
-                );
-                return ServeParse::Exit(2);
+                return Err("--log-progress needs --log-level=info or --log-level=debug".into());
             }
-            match resolve_llm(cli) {
-                Ok(options) => run(server, Modality::Llm(Box::new(options))),
-                Err(message) => {
-                    let _ = writeln!(err, "Error: {message}");
-                    ServeParse::Exit(2)
-                }
+            Modality::Llm(Box::new(resolve_llm(cli)?))
+        }
+        cli::Modality::Speech(config) => {
+            let name = if config.tts { "tts" } else { "asr" };
+            if !config.mmproj.is_empty() {
+                return Err("this model does not take --mmproj".into());
+            }
+            check_server_options(&server)?;
+            if config.model.is_empty() {
+                return Err(format!("--model <DIR> is required for {name} server"));
+            }
+            let options = SpeechOptions {
+                model: path(&config.model),
+                context: size(config.context),
+                served_model_names: names(&config.served_model_names),
+                voice_specs: pairs(&config.voices).collect(),
+                voice_text_specs: pairs(&config.voice_texts).collect(),
+                voice_lang_specs: pairs(&config.voice_languages).collect(),
+            };
+            let minimum = if config.tts { 1 } else { 32 };
+            if options.context < minimum {
+                return Err(format!("--context must be at least {minimum}"));
+            }
+            if config.tts { Modality::Tts(options) } else { Modality::Asr(options) }
+        }
+        cli::Modality::Image(config) => {
+            check_server_options(&server)?;
+            if config.model.is_empty() {
+                return Err("--model <DIR> is required for image server".into());
+            }
+            let loras = ImageLoraOptions {
+                files: config.loras.iter().map(|(name, file)| (text(name), path(file))).collect(),
+                defaults: config
+                    .lora_defaults
+                    .iter()
+                    .map(|(name, scale)| ImageLora { name: text(name), scale: *scale })
+                    .collect(),
+            };
+            // Adapter names and defaults are usage errors: report them
+            // before any weights load.
+            validate_lora_options(&loras).map_err(|error| error.message().to_owned())?;
+            Modality::Image {
+                model: path(&config.model),
+                served_model_names: names(&config.served_model_names),
+                loras,
             }
         }
-    }
+        cli::Modality::Embedding(config) => {
+            check_server_options(&server)?;
+            if config.model.is_empty() {
+                return Err("--model <DIR> is required for embedding server".into());
+            }
+            Modality::Embedding {
+                model: path(&config.model),
+                served_model_names: names(&config.served_model_names),
+                default_prompt_name: text(&config.default_prompt_name),
+            }
+        }
+        cli::Modality::Video(_) => {
+            return Err("gufo serve video is not ported: MiniMax H3 video generation is not \
+                        built in (docs/development/PARITY.md)"
+                .into());
+        }
+        cli::Modality::Decision(_) => {
+            return Err("gufo serve decision is not ported: no decision model is built in \
+                        (docs/development/PARITY.md)"
+                .into());
+        }
+        cli::Modality::Rerank(_) => {
+            return Err("gufo serve rerank is not ported: no reranking model is built in \
+                        (docs/development/PARITY.md)"
+                .into());
+        }
+    };
+    Ok(ServeRequest { server, modality })
 }
 
 /// The checks of `serve llm` after parsing, in C++ order.
@@ -1601,32 +792,34 @@ pub fn build_voice_presets(
 mod tests {
     use super::*;
 
-    fn strings(args: &[&str]) -> Vec<String> {
-        args.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    /// Runs the parser with `env` and returns (result, stdout, stderr).
-    fn parse(args: &[&str], env: &[(&str, &str)]) -> (ServeParse, String, String) {
+    /// `gufo serve <args>` through gufo-cli's parser, then [`request_of`]
+    /// with `env`: the request, or the exit status and the error message
+    /// after the parser (a parser error prints its own message and gives
+    /// none here).
+    fn parse(args: &[&str], env: &[(&str, &str)]) -> Result<ServeRequest, (i32, String)> {
+        let args: Vec<&str> = std::iter::once("serve").chain(args.iter().copied()).collect();
+        let (code, recorded) = crate::host::record::parse(&args);
+        let Some(request) = recorded.serve.into_inner() else {
+            return Err((code, String::new()));
+        };
         let env: Vec<(String, String)> =
             env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         let lookup = move |name: &str| {
             env.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
         };
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let result = parse_serve_with(&strings(args), &lookup, &mut out, &mut err);
-        (
-            result,
-            String::from_utf8_lossy(&out).into_owned(),
-            String::from_utf8_lossy(&err).into_owned(),
-        )
+        request_of(&request, &lookup).map_err(|message| (2, message))
     }
 
-    /// The usage line names the program as invoked. `tests/cli_parity.rs`
-    /// checks the help texts and usage errors against Gufo's goldens.
-    #[test]
-    fn help_names_the_program() {
-        assert!(serve_help("x", "llm").starts_with("Usage: x serve llm [OPTIONS]\n"));
-        assert!(serve_help("x", "").starts_with("Usage: x serve [SERVER_OPTIONS] [COMMAND]"));
+    fn run_request(args: &[&str], env: &[(&str, &str)]) -> ServeRequest {
+        parse(args, env).unwrap_or_else(|error| panic!("{args:?}: {error:?}"))
+    }
+
+    /// The error after the parser for `args`.
+    fn refused(args: &[&str]) -> String {
+        match parse(args, &[]) {
+            Err((2, message)) => message,
+            other => panic!("{args:?}: {:?}", other.map(|_| ())),
+        }
     }
 
     /// `--max-pending-per-client` defaults to `--max-pending`, so lowering
@@ -1662,19 +855,7 @@ mod tests {
         ] {
             let args: Vec<&str> =
                 ["llm", "--model", "missing.gguf"].iter().chain(extra).copied().collect();
-            let (result, _, err) = parse(&args, &[]);
-            assert!(
-                matches!(result, ServeParse::Exit(2))
-                    && err.contains("sampling and scheduling limits are invalid"),
-                "{extra:?}: {result:?} {err}"
-            );
-        }
-    }
-
-    fn run_request(args: &[&str], env: &[(&str, &str)]) -> ServeRequest {
-        match parse(args, env) {
-            (ServeParse::Run(request), _, _) => *request,
-            (other, out, err) => panic!("{args:?}: {other:?}\n{out}{err}"),
+            assert_eq!(refused(&args), "sampling and scheduling limits are invalid", "{extra:?}");
         }
     }
 
@@ -1701,11 +882,7 @@ mod tests {
         );
         let fails = |extra: &[&str], message: &str| {
             let args: Vec<&str> = load.iter().chain(extra).copied().collect();
-            let (result, _, err) = parse(&args, &[]);
-            assert!(
-                matches!(result, ServeParse::Exit(2)) && err.contains(message),
-                "{extra:?}: {result:?} {err}"
-            );
+            assert!(refused(&args).contains(message), "{extra:?}");
         };
         for both in [
             &["--log-level", "info", "-v"][..],
@@ -1714,8 +891,10 @@ mod tests {
         ] {
             fails(both, "cannot combine with --log-level");
         }
+        // The parser refuses another level.
         for bad in ["trace", "Debug", "", "info,debug"] {
-            fails(&["--log-level", bad], "--log-level must be error, warn, info or debug");
+            let args: Vec<&str> = load.iter().chain(&["--log-level", bad]).copied().collect();
+            assert_eq!(parse(&args, &[]).map(|_| ()), Err((2, String::new())), "{bad}");
         }
         for quiet in ["warn", "error"] {
             fails(
@@ -1727,16 +906,6 @@ mod tests {
             let args: Vec<&str> =
                 load.iter().chain(&["--log-progress"]).chain(chatty).copied().collect();
             let _ = run_request(&args, &[]);
-        }
-        for topic in ["", "llm", "tts", "asr", "image", "embedding"] {
-            let help = serve_help("gufo", topic);
-            assert!(
-                help.contains("Logging:")
-                    && !help.contains("Server Options:")
-                    && help.contains("--log-level")
-                    && help.contains("-v, --verbose"),
-                "{topic}"
-            );
         }
     }
 
@@ -1751,11 +920,31 @@ mod tests {
         assert_eq!(interval(&[]), 15);
         assert_eq!(interval(&["--sse-ping-interval", "30"]), 30);
         assert_eq!(interval(&["--sse-ping-interval=-1"]), -1);
-        let (result, _, err) = parse(&["llm", "--model", "m.gguf", "--sse-ping-interval=-2"], &[]);
-        assert!(
-            matches!(result, ServeParse::Exit(2))
-                && err.contains("--sse-ping-interval must be -1 or more"),
-            "{err}"
+        // Before the modality too, as every server option.
+        assert_eq!(
+            run_request(&["--sse-ping-interval", "5", "tts", "-m", "x"], &[])
+                .server
+                .sse_ping_interval,
+            5
+        );
+        assert_eq!(
+            refused(&["llm", "--model", "m.gguf", "--sse-ping-interval=-2"]),
+            "--sse-ping-interval must be -1 or more"
+        );
+    }
+
+    /// `--api-key` and `--arbiter` are server options of every modality,
+    /// on either side of the modality word.
+    #[test]
+    fn api_key_and_arbiter_options() {
+        let request =
+            run_request(&["-p", "80", "--api-key", "k", "tts", "-m", "x", "--arbiter=h:9"], &[]);
+        assert_eq!((request.server.api_key.as_str(), request.server.port), ("k", 80));
+        assert_eq!(request.server.arbiter, "h:9");
+        assert!(matches!(request.modality, Modality::Tts(_)));
+        assert_eq!(
+            refused(&["embedding", "-m", "x", "--arbiter", "h"]),
+            "--arbiter must be HOST:PORT"
         );
     }
 
@@ -1775,11 +964,10 @@ mod tests {
         assert_eq!(compat(&["--api-compat", "gufo"]), ApiCompat::Gufo);
         assert_eq!(compat(&["--api-compat", "llama.cpp"]), ApiCompat::LlamaCpp);
         for value in ["llama-cpp", "upstream", ""] {
-            let (result, _, err) = parse(&["llm", "--model", "m.gguf", "--api-compat", value], &[]);
-            assert!(
-                matches!(result, ServeParse::Exit(2))
-                    && err.contains("--api-compat must be gufo or llama.cpp"),
-                "{value}: {err}"
+            assert_eq!(
+                refused(&["llm", "--model", "m.gguf", "--api-compat", value]),
+                "--api-compat must be gufo or llama.cpp",
+                "{value}"
             );
         }
     }
@@ -1804,14 +992,10 @@ mod tests {
         }
         // One target only: no lists, no aliases.
         for value in ["summary,reasoning-text", "reasoning_text", "none"] {
-            let (result, _, err) =
-                parse(&["llm", "--model", "m.gguf", "--responses-reasoning-target", value], &[]);
-            assert!(
-                matches!(result, ServeParse::Exit(2))
-                    && err.contains(
-                        "--responses-reasoning-target must be summary, reasoning-text, or reasoning"
-                    ),
-                "{value}: {err}"
+            assert_eq!(
+                refused(&["llm", "--model", "m.gguf", "--responses-reasoning-target", value]),
+                "--responses-reasoning-target must be summary, reasoning-text, or reasoning",
+                "{value}"
             );
         }
     }
@@ -1968,6 +1152,8 @@ mod tests {
             (ServerOptions::default().host.as_str(), 8080),
             "the GUFO_HOST and GUFO_PORT aliases are gone"
         );
+        // `--trace` is not ported.
+        assert!(refused(&["-m", "m.gguf", "--trace", "t.jsonl"]).starts_with("--trace is not"));
     }
 
     /// Gemma 4's provider options parse into [`Gemma4Options`]; the
@@ -2034,23 +1220,19 @@ mod tests {
             panic!("llm");
         };
         assert_eq!(options.gemma4.image_tokens, Some(0));
-        for (extra, message) in [
-            (&["--speculative", "mtp", "--draft-policy", "adaptive"][..], ""),
-            (&["--draft-policy", "calibrated"], ""),
+        assert_eq!(
+            refused(&["llm", "-m", "m.gguf", "--image-tokens", "x"]),
+            "invalid value for --image-tokens: x"
+        );
+        for extra in [
+            &["--speculative", "mtp", "--draft-policy", "adaptive"][..],
+            &["--draft-policy", "calibrated"],
             // The runner decides on a missing draft model.
-            (&["--speculative", "dflash2", "--min-draft-tokens", "2"], ""),
-            (&["--speculative", "dflash2", "--dflash-model", "d", "--draft-policy", "fixed"], ""),
+            &["--speculative", "dflash2", "--min-draft-tokens", "2"],
+            &["--speculative", "dflash2", "--dflash-model", "d", "--draft-policy", "fixed"],
         ] {
             let args: Vec<&str> = ["llm", "-m", "m.gguf"].iter().chain(extra).copied().collect();
-            let (result, _, err) = parse(&args, &[]);
-            if message.is_empty() {
-                assert!(matches!(result, ServeParse::Run(_)), "{extra:?}: {err}");
-            } else {
-                assert!(
-                    matches!(result, ServeParse::Exit(2)) && err.contains(message),
-                    "{extra:?}: {result:?} {err}"
-                );
-            }
+            assert!(parse(&args, &[]).is_ok(), "{extra:?}");
         }
     }
 
@@ -2101,18 +1283,11 @@ mod tests {
             Modality::Embedding { served_model_names, .. }
                 if served_model_names == ["vectors", "text-embedding-3-small"]
         ));
-        for (args, message) in [
-            (&["embedding"][..], "Error: --model <DIR> is required for embedding server\n"),
-            (&["embedding", "-m", "x", "-j", "2"], "Error: Unknown option: -j\n"),
-            (&["embedding", "-m", "x", "--context", "8"], "Error: Unknown option: --context\n"),
-        ] {
-            let (parsed, _, err) = parse(args, &[]);
-            assert_eq!(parsed, ServeParse::Exit(2), "{args:?}");
-            assert_eq!(err, message, "{args:?}");
+        assert_eq!(refused(&["embedding"]), "--model <DIR> is required for embedding server");
+        // The parser refuses the options of other modalities.
+        for args in [&["embedding", "-m", "x", "-j", "2"][..], &["embedding", "--context", "8"]] {
+            assert_eq!(parse(args, &[]).map(|_| ()), Err((2, String::new())), "{args:?}");
         }
-        let (parsed, out, _) = parse(&["help", "embedding"], &[]);
-        assert_eq!(parsed, ServeParse::Exit(0));
-        assert_eq!(out, serve_help("gufo", "embedding"));
     }
 
     /// `tests/cli/serve_test.py`'s adapter cases: `--lora`/`--lora-default`
@@ -2147,21 +1322,18 @@ mod tests {
         );
         let lora = |name: &str, scale| ImageLora { name: name.into(), scale };
         assert_eq!(loras.defaults, [lora("style", 0.8), lora("ink", -0.1)]);
-        let help = serve_help("gufo", "image");
-        assert!(help.contains("--lora <NAME=PATH>"));
-        assert!(help.contains("--lora-default <NAME:SCALE>"));
-        let usage = |args: &[&str], message: &str| {
-            let (parsed, _, err) = parse(args, &[]);
-            assert_eq!(parsed, ServeParse::Exit(2), "{args:?}");
-            assert!(err.contains(message), "{args:?}: {err}");
+        // The parser refuses malformed specs.
+        let malformed = |args: &[&str]| {
+            assert_eq!(parse(args, &[]).map(|_| ()), Err((2, String::new())), "{args:?}");
         };
-        usage(&["image", "--model", "x", "--lora", "bad"], "--lora expects NAME=VALUE");
+        malformed(&["image", "--model", "x", "--lora", "bad"]);
         for spec in ["x", "x:", ":1", "x:1y", "x:+1", "x:1e40"] {
-            usage(
-                &["image", "--model", "x", "--lora-default", spec],
-                "--lora-default expects NAME:SCALE",
-            );
+            malformed(&["image", "--model", "x", "--lora-default", spec]);
         }
+        malformed(&["tts", "--lora", "a=b"]);
+        let usage = |args: &[&str], message: &str| {
+            assert!(refused(args).contains(message), "{args:?}");
+        };
         usage(
             &["image", "--model", "/missing", "--lora", "a b=/x"],
             "must be 1-64 of [A-Za-z0-9._-]",
@@ -2174,7 +1346,6 @@ mod tests {
             &["image", "--model", "/missing", "--lora", "a=/x", "--lora-default", "a:inf"],
             "LoRA scale must be finite and at most 10 in magnitude",
         );
-        usage(&["tts", "--lora", "a=b"], "Unknown option");
     }
 
     #[test]
@@ -2198,14 +1369,12 @@ mod tests {
             assert_eq!(run_request(args, &[]).server.max_request_body_bytes, 1000);
         }
         assert_eq!(run_request(&["tts", "-m", "x"], &[]).server.max_request_body_bytes, 8 << 20);
-        // Every modality takes aliases after the primary ID, each once.
+        // Every modality takes aliases after the primary ID, each once: the
+        // parser refuses a repeated one.
         for modality in ["image", "tts", "asr", "embedding"] {
-            let (parsed, _, err) = parse(
-                &[modality, "-m", "x", "--served-model-name", "a", "--served-model-name", "a"],
-                &[],
-            );
-            assert_eq!(parsed, ServeParse::Exit(2), "{modality}");
-            assert_eq!(err, "Error: duplicate --served-model-name\n", "{modality}");
+            let args =
+                [modality, "-m", "x", "--served-model-name", "a", "--served-model-name", "a"];
+            assert_eq!(parse(&args, &[]).map(|_| ()), Err((2, String::new())), "{modality}");
         }
         let request = run_request(
             &[
@@ -2251,6 +1420,24 @@ mod tests {
             panic!("asr");
         };
         assert_eq!(options.context, 1024);
+        assert_eq!(refused(&["asr", "-m", "x", "-c", "31"]), "--context must be at least 32");
+        assert_eq!(
+            refused(&["tts", "-m", "x", "--mmproj", "p"]),
+            "this model does not take --mmproj"
+        );
+    }
+
+    /// The modalities rusty-gufo does not port parse as Gufo's do and are
+    /// refused after the parser.
+    #[test]
+    fn unported_modalities_are_refused() {
+        for (args, start) in [
+            (&["video", "-m", "x"][..], "gufo serve video is not ported"),
+            (&["decision", "-m", "x"], "gufo serve decision is not ported"),
+            (&["rerank", "-m", "x"], "gufo serve rerank is not ported"),
+        ] {
+            assert!(refused(args).starts_with(start), "{args:?}");
+        }
     }
 
     fn wav(path: &Path) {
@@ -2282,7 +1469,14 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "sidecar text\r\n\n").unwrap_or_else(|e| panic!("{e}"));
         let transcript = dir.join("transcript.txt");
         std::fs::write(&transcript, "from file\n").unwrap_or_else(|e| panic!("{e}"));
-        let mut options = SpeechOptions::new(true);
+        let mut options = SpeechOptions {
+            model: PathBuf::new(),
+            context: 4096,
+            served_model_names: Vec::new(),
+            voice_specs: Vec::new(),
+            voice_text_specs: BTreeMap::new(),
+            voice_lang_specs: BTreeMap::new(),
+        };
         let spec = |name: &str, path: &Path| (name.to_owned(), path.display().to_string());
         options.voice_specs = vec![spec("a", &a), spec("b", &b), spec("c", &c)];
         options.voice_text_specs.insert("b".into(), transcript.display().to_string());

@@ -7,13 +7,12 @@
 //! verbose report and the terminal chat. The C++ `--cpu` fallback is not
 //! offered.
 
-use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gufo_cli::prompt::{Request, TextCommand};
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_core::sampling::{SamplingConfig, SamplingOverrides, resolve_text_sampling};
 use gufo_core::text::{ChatMessage, ChatRole, ImagePart, ReasoningEffort, ReasoningOptions};
@@ -36,12 +35,10 @@ pub(crate) mod loom;
 mod nemotron;
 mod qwen35moe;
 
-use crate::arg_parser::{ArgParser, PROVIDER_OPTIONS, provider_integer};
 use crate::bench::cpp_double;
-use crate::sampling_options::{
-    register_sampling_options, sampling_options_supplied, text_preset_of,
-};
-use crate::serve_cli::DEPRECATED_DRAFT_OPTIONS;
+use crate::exit::ExitCode;
+use crate::host::text;
+use crate::sampling_options::{sampling_of, text_preset_of};
 use crate::speculative::{SpeculativeConfig, refuse_driver_without_draft, speculative_config_for};
 
 /// `kDefaultContext`, the context `QwenGpuExecutor::CreateFromGguf` takes.
@@ -64,7 +61,6 @@ struct PromptOptions {
     reasoning_mode: String,
     reasoning_effort: String,
     preserve_thinking: String,
-    display_prompt: bool,
     use_chat_template: bool,
     verbose: bool,
     speculative_backend: String,
@@ -127,7 +123,6 @@ impl Default for PromptOptions {
             reasoning_mode: "auto".into(),
             reasoning_effort: "auto".into(),
             preserve_thinking: "auto".into(),
-            display_prompt: true,
             use_chat_template: true,
             verbose: false,
             speculative_backend: String::new(),
@@ -144,304 +139,6 @@ impl Default for PromptOptions {
             image_tokens: None,
         }
     }
-}
-
-/// `RegisterTextOptions`.
-/// `-p` and the positionals of `prompt` share `text`, as in C++.
-fn register<'a>(
-    parser: &mut ArgParser<'a>,
-    options: &'a mut PromptOptions,
-    text: &'a RefCell<String>,
-    speculative_explicit: &'a mut bool,
-    command: &str,
-) {
-    let PromptOptions {
-        model_path,
-        vision_model_path,
-        image_paths,
-        add_vision_id,
-        prompt_text: _,
-        prompt_file,
-        system_prompt,
-        max_tokens,
-        sampling,
-        sampling_supplied: _,
-        reasoning_mode,
-        reasoning_effort,
-        preserve_thinking,
-        display_prompt,
-        use_chat_template,
-        verbose,
-        speculative_backend,
-        mtp_model_path,
-        dflash_model_path,
-        draft_policy,
-        dspark_model_path,
-        draft_tokens,
-        draft_tokens_supplied: _,
-        min_draft_tokens,
-        draft_calibration,
-        draft_trace,
-        prefill_weights,
-        image_tokens,
-    } = options;
-    parser.add_option("-m", "--model", "PATH", "Path to GGUF model file", "Model", model_path);
-    // RegisterImageOptions
-    parser
-        .add_flag(
-            "",
-            "--add-vision-id",
-            "Prefix image inputs with Picture N: in the chat template",
-            "Prompt",
-            add_vision_id,
-        )
-        .add_option(
-            "",
-            "--mmproj",
-            "PATH",
-            "Qwen BF16 vision sidecar (auto-discovered beside model)",
-            "Model",
-            vision_model_path,
-        )
-        .add_custom_option(
-            "",
-            "--image",
-            "PATH",
-            "PNG/JPEG attached before text in the first user turn; repeat for multiple images",
-            "Prompt",
-            move |_, value| {
-                if value.is_empty() {
-                    return Err("--image requires a file path".into());
-                }
-                image_paths.push(value.to_owned());
-                Ok(())
-            },
-        );
-    let prompt = command == "prompt";
-    if prompt {
-        parser.add_custom_option(
-            "-p",
-            "--prompt",
-            "TEXT",
-            "Direct input prompt text",
-            "Prompt",
-            move |_, value| {
-                *text.borrow_mut() = value.to_owned();
-                Ok(())
-            },
-        );
-        parser.add_option(
-            "-f",
-            "--file",
-            "PATH",
-            "File path to read input prompt text from",
-            "Prompt",
-            prompt_file,
-        );
-    }
-    parser.add_option(
-        "",
-        "--system",
-        "PROMPT",
-        "Optional system role instructions prepended to the prompt",
-        "Prompt",
-        system_prompt,
-    );
-    if prompt {
-        parser
-            .add_inverse_flag(
-                "",
-                "--raw",
-                "Disable chat template framing and pass raw tokens",
-                "Prompt",
-                use_chat_template,
-            )
-            .add_inverse_flag(
-                "",
-                "--no-display-prompt",
-                "Suppress echoing the prompt before generated response",
-                "Prompt",
-                display_prompt,
-            );
-    }
-    parser.add_option(
-        "-n",
-        "--max-tokens",
-        "N",
-        "Maximum tokens to generate (default: 128)",
-        "Sampling",
-        max_tokens,
-    );
-    register_sampling_options(parser, sampling, "Sampling", true, true);
-    parser
-        .add_option(
-            "",
-            "--think",
-            "MODE",
-            "Reasoning mode: on, off, or auto (default: model)",
-            "Reasoning",
-            reasoning_mode,
-        )
-        .add_option(
-            "",
-            "--reasoning-effort",
-            "auto|minimal|low|medium|high",
-            "Reasoning effort budget selector (default: auto)",
-            "Reasoning",
-            reasoning_effort,
-        )
-        .add_option(
-            "",
-            "--preserve-thinking",
-            "auto|off|on",
-            "Preserve thinking trace tokens across turns (default: auto)",
-            "Reasoning",
-            preserve_thinking,
-        );
-    parser
-        .add_custom_option(
-            "",
-            "--speculative",
-            "none|mtp|dflash2|dspark",
-            "Speculative decoding backend (default: none)",
-            "Speculative",
-            move |flag, value| {
-                *speculative_explicit = true;
-                match value {
-                    "none" | "off" => speculative_backend.clear(),
-                    "dspark" | "dflash2" | "mtp" => *speculative_backend = value.to_owned(),
-                    _ => {
-                        return Err(format!(
-                            "Unknown speculative backend '{value}' for {flag} (must be 'none', \
-                             'off', 'mtp', 'dflash2', or 'dspark')"
-                        ));
-                    }
-                }
-                Ok(())
-            },
-        )
-        .add_option(
-            "",
-            "--mtp-model",
-            "PATH",
-            "Path to GGUF model containing MTP draft weights",
-            "Speculative",
-            mtp_model_path,
-        )
-        .add_option(
-            "",
-            "--dflash-model",
-            "PATH",
-            "Path to GGUF model containing DFlash draft weights",
-            "Speculative",
-            dflash_model_path,
-        )
-        .add_option(
-            "",
-            "--draft-policy",
-            "POLICY",
-            "Deprecated and ignored: each model sets its draft length",
-            "Speculative",
-            draft_policy,
-        )
-        .add_option(
-            "",
-            "--dspark-model",
-            "PATH",
-            "Path to GGUF model containing DSpark support weights",
-            "Speculative",
-            dspark_model_path,
-        )
-        .add_option(
-            "",
-            "--draft-tokens",
-            "N",
-            "Deprecated and ignored: each model sets its draft length",
-            "Speculative",
-            draft_tokens,
-        )
-        .add_option(
-            "",
-            "--min-draft-tokens",
-            "N",
-            "Deprecated and ignored: each model sets its draft length",
-            "Speculative",
-            min_draft_tokens,
-        )
-        .add_flag("-v", "--verbose", "Enable verbose diagnostic output", "General", verbose);
-    // The Gemma 4 provider's options, as Gufo lists an installed extension's
-    // (`ProviderOptions::Register`, the gemma4 extension's manifest).
-    parser
-        .add_option(
-            "",
-            "--draft-calibration",
-            "VALUE",
-            "Where the calibrated policy learns: shared or request (exact seeded replay; \
-             default: shared) (gemma4)",
-            PROVIDER_OPTIONS,
-            draft_calibration,
-        )
-        .add_option(
-            "",
-            "--draft-trace",
-            "PATH",
-            "Append one JSON line per MTP verification cycle to this file (gemma4)",
-            PROVIDER_OPTIONS,
-            draft_trace,
-        )
-        .add_custom_option(
-            "",
-            "--image-tokens",
-            "N",
-            "Soft tokens per image: 70, 140, 280, 560 or 1120 (default: 280) (gemma4)",
-            PROVIDER_OPTIONS,
-            move |flag, value| {
-                *image_tokens = Some(
-                    provider_integer(value)
-                        .ok_or_else(|| format!("invalid value for {flag}: {value}"))?,
-                );
-                Ok(())
-            },
-        )
-        .add_option(
-            "",
-            "--prefill-weights",
-            "VALUE",
-            "Prefill copies of the projections: off, compact or decoded (default: off) (gemma4)",
-            PROVIDER_OPTIONS,
-            prefill_weights,
-        );
-    if prompt {
-        // `JoinPositionals`.
-        parser.set_positional_handler(move |value| {
-            let mut text = text.borrow_mut();
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(value);
-            Ok(())
-        });
-    }
-}
-
-/// `PrintTextHelp`.
-fn help_text(command: &str) -> String {
-    let mut options = PromptOptions::default();
-    let text = RefCell::new(String::new());
-    let mut explicit = false;
-    let description = if command == "chat" {
-        "Interactive conversation."
-    } else {
-        "Execute one prompt request and exit."
-    };
-    let mut parser = ArgParser::new(format!("gufo {command}"), description);
-    register(&mut parser, &mut options, &text, &mut explicit, command);
-    parser.format_help()
-}
-
-pub fn print_help(command: &str) {
-    print!("{}", help_text(command));
-    let _ = std::io::stdout().flush();
 }
 
 fn parse_effort(value: &str) -> Option<ReasoningEffort> {
@@ -487,44 +184,73 @@ fn reasoning(options: &PromptOptions) -> ReasoningOptions {
     reasoning
 }
 
-/// `ParseTextOptions`: `Ok(None)` for help, `Err` with the C++ message
-/// (possibly empty).
-fn parse(args: &[String], command: &str) -> Result<Option<PromptOptions>, String> {
-    let mut o = PromptOptions::default();
-    let text = RefCell::new(String::new());
-    let mut explicit = false;
-    let supplied;
-    {
-        let mut parser = ArgParser::new("gufo prompt", "Execute one prompt request and exit.");
-        register(&mut parser, &mut o, &text, &mut explicit, command);
-        parser.parse(args)?;
-        if parser.is_help_requested() {
-            return Ok(None);
-        }
-        supplied = sampling_options_supplied(&parser);
-        // Each model sets its draft settings, as Gufo's providers do.
-        for option in DEPRECATED_DRAFT_OPTIONS {
-            if parser.was_supplied(option) {
-                eprintln!("Warning: {option} is deprecated and ignored");
-            }
-        }
-    }
+/// `TextCommandLineOf` and `CheckTextCommandLine`: the options of the
+/// command line gufo-cli parsed, after the checks Gufo's host makes, in its
+/// order; the error is the message after `Error: ` (a usage error).
+fn options_of(request: &Request) -> Result<PromptOptions, String> {
     let defaults = PromptOptions::default();
-    o.draft_tokens = defaults.draft_tokens;
-    o.min_draft_tokens = defaults.min_draft_tokens;
-    o.draft_policy = defaults.draft_policy;
-    o.sampling_supplied = supplied;
-    o.prompt_text = text.into_inner();
+    let string = |value: &Option<Vec<u8>>, default: String| value.as_deref().map_or(default, text);
+    let draft = &request.draft;
+    let (sampling, sampling_supplied) = sampling_of(defaults.sampling.clone(), &request.sampling);
+    let gemma4 = crate::host::gemma4_options(&request.provider_options)?;
+    let o = PromptOptions {
+        model_path: text(&request.model),
+        vision_model_path: text(&request.mmproj),
+        image_paths: request.images.iter().map(|image| text(image)).collect(),
+        add_vision_id: request.add_vision_id,
+        prompt_text: text(&request.prompt),
+        prompt_file: text(&request.file),
+        system_prompt: text(&request.system),
+        max_tokens: request
+            .max_tokens
+            .map_or(defaults.max_tokens, |tokens| usize::try_from(tokens).unwrap_or(usize::MAX)),
+        sampling,
+        sampling_supplied,
+        reasoning_mode: string(&request.think, defaults.reasoning_mode),
+        reasoning_effort: string(&request.reasoning_effort, defaults.reasoning_effort),
+        preserve_thinking: string(&request.preserve_thinking, defaults.preserve_thinking),
+        // As in Gufo, nothing reads `--no-display-prompt`: the prompt is
+        // never echoed.
+        use_chat_template: !request.raw,
+        verbose: request.verbose,
+        // Without `--speculative`, the draft model given implies it.
+        speculative_backend: match &draft.speculative {
+            Some(backend) => text(backend),
+            None => crate::speculative::implied_backend(
+                &text(&draft.dflash_model),
+                &text(&draft.dspark_model),
+            )
+            .into(),
+        },
+        mtp_model_path: text(&draft.mtp_model),
+        dflash_model_path: text(&draft.dflash_model),
+        dspark_model_path: text(&draft.dspark_model),
+        draft_calibration: gemma4.draft_calibration,
+        draft_trace: gemma4.draft_trace,
+        prefill_weights: gemma4.prefill_weights,
+        image_tokens: gemma4.image_tokens,
+        // Each model sets its draft settings: the deprecated options keep
+        // the drafter's defaults.
+        ..defaults
+    };
     o.sampling.validate().map_err(|e| e.message().to_owned())?;
     if (!o.image_paths.is_empty() || !o.vision_model_path.is_empty()) && !o.use_chat_template {
         return Err("image input requires ROCm and chat framing".into());
     }
-    if !explicit {
-        o.speculative_backend =
-            crate::speculative::implied_backend(&o.dflash_model_path, &o.dspark_model_path).into();
+    if request.cpu && !o.speculative_backend.is_empty() {
+        return Err("speculative decoding requires the ROCm backend; remove --cpu".into());
     }
     // The selected model decides whether the backend needs its draft model.
     o.speculative()?;
+    for (option, given) in [
+        ("--draft-tokens", draft.draft_tokens.is_some()),
+        ("--min-draft-tokens", draft.min_draft_tokens.is_some()),
+        ("--draft-policy", draft.draft_policy.is_some()),
+    ] {
+        if given {
+            eprintln!("Warning: {option} is deprecated and ignored");
+        }
+    }
     if !matches!(o.reasoning_mode.as_str(), "on" | "off" | "auto") {
         return Err("--think must be on, off, or auto".into());
     }
@@ -539,7 +265,45 @@ fn parse(args: &[String], command: &str) -> Result<Option<PromptOptions>, String
     if !matches!(o.preserve_thinking.as_str(), "on" | "off" | "auto") {
         return Err("--preserve-thinking must be on, off, or auto".into());
     }
-    Ok(Some(o))
+    Ok(o)
+}
+
+/// Runs `gufo prompt` or `gufo chat` as gufo-cli parsed it (`RunPrompt`,
+/// `RunChat`): the exit status, and whether the command's help follows.
+pub fn run(command: TextCommand, request: &Request) -> (ExitCode, bool) {
+    let mut o = match options_of(request) {
+        Ok(o) => o,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            return (ExitCode::from(2), true);
+        }
+    };
+    if request.cpu {
+        eprintln!(
+            "Error: --cpu is not ported: text models run on the GPU only \
+             (docs/development/PARITY.md)"
+        );
+        return (ExitCode::from(2), false);
+    }
+    if command == TextCommand::Chat {
+        return (run_chat(o), false);
+    }
+    if !o.prompt_file.is_empty() {
+        let Ok(content) = std::fs::read(&o.prompt_file) else {
+            eprintln!("Error: could not open prompt file '{}'", o.prompt_file);
+            return (ExitCode::from(1), false);
+        };
+        let content = String::from_utf8_lossy(&content).into_owned();
+        o.prompt_text = if o.prompt_text.is_empty() {
+            content
+        } else {
+            format!("{content}\n{}", o.prompt_text)
+        };
+    }
+    if o.prompt_text.is_empty() && o.model_path.is_empty() {
+        return (ExitCode::SUCCESS, true);
+    }
+    (run_prompt(o), false)
 }
 
 /// Whether dense Qwen runs `options`' draft: none, DFlash2 or an MTP head.
@@ -960,40 +724,8 @@ fn system_message(options: &PromptOptions) -> Option<ChatMessage> {
         .then(|| ChatMessage::new(ChatRole::System, options.system_prompt.clone()))
 }
 
-/// `RunPrompt`.
-pub fn run_prompt(args: &[String]) -> ExitCode {
-    let mut o = match parse(args, "prompt") {
-        Ok(Some(o)) => o,
-        Ok(None) => {
-            print_help("prompt");
-            return ExitCode::SUCCESS;
-        }
-        Err(error) if error.is_empty() => {
-            print_help("prompt");
-            return ExitCode::SUCCESS;
-        }
-        Err(error) => {
-            eprintln!("Error: {error}");
-            print_help("prompt");
-            return ExitCode::from(2);
-        }
-    };
-    if !o.prompt_file.is_empty() {
-        let Ok(content) = std::fs::read(&o.prompt_file) else {
-            eprintln!("Error: could not open prompt file '{}'", o.prompt_file);
-            return ExitCode::from(1);
-        };
-        let content = String::from_utf8_lossy(&content).into_owned();
-        o.prompt_text = if o.prompt_text.is_empty() {
-            content
-        } else {
-            format!("{content}\n{}", o.prompt_text)
-        };
-    }
-    if o.prompt_text.is_empty() && o.model_path.is_empty() {
-        print_help("prompt");
-        return ExitCode::SUCCESS;
-    }
+/// `RunPrompt` once the prompt is read.
+fn run_prompt(mut o: PromptOptions) -> ExitCode {
     if o.model_path.is_empty() {
         println!(
             "gufo prompt: prompt received: \"{}\"\n(Specify --model <PATH.gguf> to execute local model generation)",
@@ -1192,23 +924,7 @@ enum ChatEngine {
 }
 
 /// `RunChat`.
-pub fn run_chat(args: &[String]) -> ExitCode {
-    let mut o = match parse(args, "chat") {
-        Ok(Some(o)) => o,
-        Ok(None) => {
-            print_help("chat");
-            return ExitCode::SUCCESS;
-        }
-        Err(error) if error.is_empty() => {
-            print_help("chat");
-            return ExitCode::SUCCESS;
-        }
-        Err(error) => {
-            eprintln!("Error: {error}");
-            print_help("chat");
-            return ExitCode::from(2);
-        }
-    };
+fn run_chat(mut o: PromptOptions) -> ExitCode {
     if o.model_path.is_empty() {
         println!(
             "gufo chat: interactive conversation mode\n(Specify --model <PATH.gguf> to load model weights)"
@@ -1418,9 +1134,17 @@ pub fn run_chat(args: &[String]) -> ExitCode {
 mod tests {
     use super::*;
 
-    fn parse_prompt(list: &[&str]) -> PromptOptions {
-        let args: Vec<String> = list.iter().map(|s| s.to_string()).collect();
-        parse(&args, "prompt").unwrap().unwrap()
+    /// `gufo <command> <args>` through gufo-cli's parser, then
+    /// [`options_of`]; `None` when the parser refused the command line.
+    fn parse(args: &[&str], command: &str) -> Option<Result<PromptOptions, String>> {
+        let argv: Vec<&str> = std::iter::once(command).chain(args.iter().copied()).collect();
+        let (_, recorded) = crate::host::record::parse(&argv);
+        let (_, request) = recorded.prompt.into_inner()?;
+        Some(options_of(&request))
+    }
+
+    fn parse_prompt(args: &[&str]) -> PromptOptions {
+        parse(args, "prompt").unwrap().unwrap()
     }
 
     /// The selected model decides whether a backend needs its draft model
@@ -1429,12 +1153,11 @@ mod tests {
     fn a_backend_parses_without_its_draft_model() {
         for command in ["prompt", "chat"] {
             for backend in ["dflash2", "mtp", "dspark"] {
-                let args = ["--speculative".to_owned(), backend.to_owned()];
-                let o = parse(&args, command).unwrap().unwrap();
+                let o = parse(&["--speculative", backend], command).unwrap().unwrap();
                 assert_eq!(o.speculative_backend, backend, "{command}");
             }
-            let args = ["--speculative".to_owned(), "eagle".to_owned()];
-            assert!(parse(&args, command).is_err(), "{command}");
+            // The parser refuses another backend.
+            assert!(parse(&["--speculative", "eagle"], command).is_none(), "{command}");
         }
     }
 
@@ -1465,8 +1188,7 @@ mod tests {
                 (&["--speculative", "dflash2"], Backend::DFlash, ""),
                 (&["--speculative", "dspark"], Backend::DSpark, ""),
             ] {
-                let args: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
-                let o = parse(&args, command).unwrap().unwrap();
+                let o = parse(flags, command).unwrap().unwrap();
                 assert_eq!(
                     o.speculative(),
                     Ok(SpeculativeConfig { backend, draft_model_path: draft.into() }),
@@ -1485,8 +1207,7 @@ mod tests {
         }
         args.push("Compare");
         assert_eq!(parse_prompt(&args).image_paths.len(), 17);
-        let empty: Vec<String> = ["--image", ""].iter().map(|s| s.to_string()).collect();
-        assert!(parse(&empty, "prompt").is_err());
+        assert!(parse(&["--image", ""], "prompt").is_none());
     }
 
     /// The DSpark options of the C++ `ds4.cli` contract; `bench::tests`
@@ -1519,5 +1240,40 @@ mod tests {
         ]);
         assert_eq!((o.draft_tokens, o.min_draft_tokens), (7, 1));
         assert!(o.draft_policy.is_empty() && !o.draft_tokens_supplied);
+    }
+
+    /// Gufo's host checks after its parser, in its order, and rusty-gufo's
+    /// refusal of the CPU fallback after them.
+    #[test]
+    fn checks_after_the_parser() {
+        let refused = |args: &[&str]| parse(args, "prompt").unwrap().err().unwrap_or_default();
+        assert_eq!(
+            refused(&["--cpu", "--dflash-model", "d.gguf"]),
+            "speculative decoding requires the ROCm backend; remove --cpu"
+        );
+        assert_eq!(refused(&["--think", "maybe"]), "--think must be on, off, or auto");
+        assert_eq!(
+            refused(&["--think", "off", "--reasoning-effort", "high"]),
+            "--reasoning-effort cannot be set while --think is off"
+        );
+        assert_eq!(refused(&["--image-tokens", "x"]), "invalid value for --image-tokens: x");
+        assert_eq!(
+            refused(&["--raw", "--image", "a.png"]),
+            "image input requires ROCm and chat framing"
+        );
+        let o = parse_prompt(&["-p", "a", "b", "--raw", "--no-display-prompt", "-n", "9"]);
+        assert_eq!(o.prompt_text, "a b");
+        assert!(!o.use_chat_template);
+        assert_eq!(o.max_tokens, 9);
+        let o = parse_prompt(&["--image-tokens", "560", "--prefill-weights=compact"]);
+        assert_eq!((o.image_tokens, o.prefill_weights.as_str()), (Some(560), "compact"));
+        // The CPU fallback is not ported.
+        let (_, recorded) = crate::host::record::parse(&["prompt", "--cpu"]);
+        let (command, request) = recorded.prompt.into_inner().unwrap();
+        assert_eq!(run(command, &request), (ExitCode::from(2), false));
+        // Neither prompt nor model: the help follows.
+        let (_, recorded) = crate::host::record::parse(&["prompt"]);
+        let (command, request) = recorded.prompt.into_inner().unwrap();
+        assert_eq!(run(command, &request), (ExitCode::SUCCESS, true));
     }
 }

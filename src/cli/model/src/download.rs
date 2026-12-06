@@ -1,14 +1,20 @@
 //! Parallel, resumable downloads of pinned Hugging Face files into the model
-//! store's blobs (`src/cli/model/download.cpp`). Each file is resolved once
-//! to its CDN location, then fetched as byte ranges over several
-//! connections; a file is hashed as soon as its last range lands, while the
-//! others keep downloading. Files already in the store or in the Hugging Face
-//! cache are not downloaded again.
+//! store's blobs, and the Hub's settings and reads: Gufo 0.40.0's
+//! `src/ext/extension_manager/src/transfer/{download,hub,sha256}.rs` (Gufo
+//! #1582, which ported `src/cli/model/download.cpp` to Rust), ported over
+//! the [`Environment`] the host is handed instead of the process's. Each
+//! file is resolved once to its CDN location, then fetched as byte ranges
+//! over several connections; a file is hashed as soon as its last range
+//! lands, while the others keep downloading. Files already in the store or in
+//! the Hugging Face cache are not downloaded again.
 //!
 //! As in Gufo, each transfer runs on a worker thread of its own over
 //! `gufo-http-client`, one connection each, and so does each hash; the
 //! calling thread schedules them and handles their results: ranges in file
 //! order, retries with backoff, a fresh download after one SHA-256 mismatch.
+//! A range is written as it arrives (`pwrite`), where Gufo collects 8 MiB
+//! before it writes under the part file's lock; the requests, results and
+//! messages are Gufo's.
 
 use std::fmt;
 use std::fs;
@@ -35,14 +41,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const LOW_SPEED: (u64, Duration) = (1024 * 60, Duration::from_secs(60));
 const MAXIMUM_REDIRECTS: u32 = 30;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Item {
-    pub repo: String,
-    pub revision: String,
-    pub path: String,
-    pub size: u64,
-    pub sha256: String,
-}
+/// One file to bring into `<store>/blobs/<sha256>` (`host::Item`).
+pub use gufo_extension_manager::host::Item;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
@@ -602,7 +602,9 @@ impl<'a> Downloader<'a> {
             return Ok(false);
         };
         let job = &self.jobs[index];
-        let (owner, name) = job.item.repo.split_once('/').unwrap_or((&job.item.repo, ""));
+        // A repository without a '/' is its own owner and name, as in Gufo.
+        let repo = job.item.repo.as_str();
+        let (owner, name) = repo.split_once('/').unwrap_or((repo, repo));
         let cached =
             hub.join(format!("models--{owner}--{name}")).join("blobs").join(&job.item.sha256);
         if !fs::metadata(&cached)
@@ -612,9 +614,11 @@ impl<'a> Downloader<'a> {
         }
         let _ = fs::remove_file(&job.part);
         let _ = fs::remove_file(&job.progress);
+        // A copy does not replace what a failed reflink left, as
+        // `fs::copy_file` refused to in Gufo.
         if fs::hard_link(&cached, &job.part).is_err()
             && store::clone_file(&cached, &job.part).is_err()
-            && fs::copy(&cached, &job.part).is_err()
+            && (job.part.exists() || fs::copy(&cached, &job.part).is_err())
         {
             return Ok(false);
         }
@@ -662,7 +666,7 @@ impl<'a> Downloader<'a> {
             // Face cache, which must not be truncated.
             let _ = fs::remove_file(&job.part);
             fs::File::create(&job.part).and_then(|file| file.set_len(size)).map_err(|error| {
-                Error::io(format!("cannot create {}", job.part.display()), &error)
+                Error::io(format!("cannot resize {}", job.part.display()), &error)
             })?;
         } else if job.done > 0 {
             console.err(&format!("Resuming {}\n", job.item.path));
@@ -1052,5 +1056,35 @@ mod tests {
         );
         assert_eq!(describe(&item, Some("reset"), 0), "owner/repo@0123456789ab w.gguf: reset");
         assert_eq!(describe(&item, None, 503), "owner/repo@0123456789ab w.gguf: HTTP 503");
+    }
+
+    #[test]
+    fn a_repository_without_owner_reuses_its_own_cache_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let data = b"cached weights";
+        let sha256 = hex(&Sha256::digest(data));
+        // `models--<repo>--<repo>`, as Gufo names it.
+        let blobs = root.path().join("hub/models--repo--repo/blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::write(blobs.join(&sha256), data).unwrap();
+        let mut environment = Environment::default();
+        environment.set("HF_HUB_CACHE", root.path().join("hub"));
+        // Nothing listens there: the file must come from the cache.
+        environment.set("HF_ENDPOINT", "http://127.0.0.1:9");
+        let client = Client::new(&environment, Options::default());
+        let item = Item {
+            repo: "repo".into(),
+            revision: "0123456789abcdef0123456789abcdef01234567".into(),
+            path: "w.bin".into(),
+            size: data.len() as u64,
+            sha256: sha256.clone(),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut console = Console::new(&mut out, &mut err, false);
+        let store = root.path().join("store");
+        fetch(std::slice::from_ref(&item), &store, &client, &mut console).unwrap();
+        assert_eq!(fs::read(store.join("blobs").join(&sha256)).unwrap(), data);
+        let reused = String::from_utf8(err).unwrap();
+        assert!(reused.starts_with("Reusing 1 files (0.0 MB) from "), "{reused}");
     }
 }

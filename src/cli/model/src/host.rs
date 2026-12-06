@@ -1,8 +1,10 @@
-//! What `gufo model` asks of its host (`src/cli/extension/host.cpp`): the
-//! console, the store lock, SHA-256, the Hugging Face API and file reads, the
-//! downloads ([`crate::download`]), reflinks and the model sources. The
-//! callbacks only `gufo extension` uses answer `Error::Internal`: rusty-gufo
-//! has no extension commands.
+//! What `gufo model` asks of its host (Gufo 0.40.0's C host,
+//! `src/ext/extension_manager/src/abi/host.rs`, over
+//! `src/cli/extension_host/extension_host.cpp`): the console, the store lock,
+//! SHA-256, the Hugging Face API and file reads, the downloads
+//! ([`crate::download`]), reflinks and the model sources. The callbacks only
+//! `gufo extension` uses answer `Error::Internal`: rusty-gufo has no
+//! extension commands.
 
 use std::fs::File;
 use std::path::Path;
@@ -156,19 +158,9 @@ impl Host for ModelHost<'_, '_> {
 
     fn fetch_models(&mut self, items: &[Item], store: &Path, connections: u32) -> HostResult<()> {
         self.console.flush();
-        let items: Vec<download::Item> = items
-            .iter()
-            .map(|item| download::Item {
-                repo: item.repo.clone(),
-                revision: item.revision.clone(),
-                path: item.path.clone(),
-                size: item.size,
-                sha256: item.sha256.clone(),
-            })
-            .collect();
         let connections = usize::try_from(connections).map_err(|_| HostError::Internal)?;
         let client = self.client(connections);
-        download::fetch(&items, store, &client, self.console).map_err(message)
+        download::fetch(items, store, &client, self.console).map_err(message)
     }
 
     fn clone_file(&mut self, from: &Path, to: &Path) -> HostResult<bool> {

@@ -1,9 +1,9 @@
-//! Port of Gufo 0.39.0's `tests/cli/model/http_client_golden.py`: model
+//! Port of Gufo 0.40.0's `tests/ext/extension_manager/http_client_golden.py`: model
 //! downloads (`Client::get`, `download::fetch` and `escape_path`) against
 //! fixtures that answer like Hugging Face, where /resolve redirects through a
 //! relative hop to a CDN on another host with a signed-like query, and an
 //! HTTP proxy. Each case's result and every request head, ports replaced by
-//! names, must equal Gufo's (`tests/cli/model/http_client_expected.json`,
+//! names, must equal Gufo's (`tests/ext/extension_manager/http_client_expected.json`,
 //! recorded from its curl implementation), except for the differences Gufo
 //! documents. Its extension registry cases stay with Gufo's extensions. The
 //! client reads proxies and roots from the environment, so each case runs in
@@ -617,8 +617,10 @@ fn http_client_golden() {
     let cases = cases(&state.files, &endpoint, &plain, &format!("127.0.0.1:{}", prox.port));
 
     let expected: Value = serde_json::from_str(
-        &std::fs::read_to_string(repository().join("tests/cli/model/http_client_expected.json"))
-            .unwrap(),
+        &std::fs::read_to_string(
+            repository().join("tests/ext/extension_manager/http_client_expected.json"),
+        )
+        .unwrap(),
     )
     .unwrap();
     let base: Vec<(String, String)> = std::env::vars()

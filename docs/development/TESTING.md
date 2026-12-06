@@ -188,16 +188,19 @@ asked), the text server's metrics and the model download requests. Keep them
 equal to Gufo's; `GUFO_AUDIO_WEBSOCKET_GOLDEN_WRITE=1` rewrites the
 WebSocket golden, only for an intended difference, with each one listed.
 
-The CLI's help texts, usage errors and exit codes are Gufo v0.39.0's goldens
-too (Gufo #1518): `src/cli/tests/fixtures/cli_parity/` holds its help text of
-every parser and its `cases.jsonl` verbatim, and `serve_cli_cases.json` the
-`gufo serve` invocations that get past the parser, recorded from the C++
-build without its startup log lines. `src/cli/tests/reference/cli_parity.py
---record` and `serve_cli_cases.py` record them from Gufo's binary.
-`cargo test -p gufo --test cli_parity` replays both against `gufo` in empty
-directories; `cli_parity/rusty-gufo.json` lists every intended difference
-with its reason: the commands not ported, the edits to the help texts and
-the cases whose reply differs ([relation to Gufo](PARITY.md)).
+The CLI's help texts, usage errors and exit codes are Gufo v0.40.0's goldens
+too (Gufo #1518, #1580): `src/cli/tests/fixtures/cli_parity/` holds its help
+text of every parser and its `cases.jsonl` verbatim, and
+`serve_cli_cases.json` the `gufo serve` invocations that get past the parser,
+recorded from Gufo's v0.39.0 C++ host without its startup log lines, with the
+replies of Gufo 0.40.0's parser where it replaced the C++ one.
+`src/cli/tests/reference/cli_parity.py --record` and `serve_cli_cases.py`
+record them from Gufo's binary. `cargo test -p gufo --test cli_parity`
+replays both against `gufo` in empty directories;
+`cli_parity/rusty-gufo.json` lists every intended difference with its
+reason: the edits to the help texts and the cases whose reply differs
+([relation to Gufo](PARITY.md)). gufo-cli's own tests (`cargo test -p
+gufo-cli`) are Gufo's, verbatim.
 
 ## Match validation to the change
 

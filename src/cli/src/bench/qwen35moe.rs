@@ -6,7 +6,6 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -25,6 +24,7 @@ use super::{
     CliOptions, Table, compare, cpp_double, dense_backend, dense_refusal, quantization_label,
     test_name, tokens,
 };
+use crate::exit::ExitCode;
 
 /// Whether `o` names a `qwen35moe` artifact, which this benchmark claims as
 /// the extension's provider does (`gguf:qwen35moe`).

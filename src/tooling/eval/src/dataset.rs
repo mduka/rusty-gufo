@@ -1,22 +1,19 @@
-//! The pinned evaluation cases and their prompts (`dataset.cpp`).
+//! The pinned evaluation suite: loading `gufo.eval-cases.v2` JSON and the
+//! user prompt each case sends.
 
-use gufo_core::json::{self, Value};
+use gufo_json::{Limits, Value, ValueError, access, parse_value};
+use std::path::Path;
 
-/// The pinned Antirez DS4 capability questions, compiled into the binary
-/// (C++ reads the same file from the source tree or `share/gufo/eval`).
-pub const PINNED_SUITE: &[u8] =
-    include_bytes!("../../../../tests/models/deepseek_v4_flash/fixtures/antirez-ds4.json");
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// How a case's answer is written and graded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerKind {
-    #[default]
     MultipleChoice,
     Integer,
     LineSpec,
 }
 
 impl AnswerKind {
-    /// `AnswerKindName`.
+    /// The name the dataset and the report use.
     pub fn name(self) -> &'static str {
         match self {
             Self::MultipleChoice => "mcq",
@@ -26,7 +23,8 @@ impl AnswerKind {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// One question of the suite.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalCase {
     pub ds4_index: usize,
     pub source: String,
@@ -44,7 +42,29 @@ pub struct EvalCase {
     pub source_record_sha256: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+impl Default for EvalCase {
+    fn default() -> Self {
+        Self {
+            ds4_index: 0,
+            source: String::new(),
+            id: String::new(),
+            domain: String::new(),
+            title: String::new(),
+            kind: AnswerKind::MultipleChoice,
+            question: String::new(),
+            choices: Vec::new(),
+            answer: String::new(),
+            dataset: String::new(),
+            dataset_url: String::new(),
+            license: String::new(),
+            audit_note: String::new(),
+            source_record_sha256: String::new(),
+        }
+    }
+}
+
+/// The suite and where its questions come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalSuite {
     pub benchmark: String,
     pub source_repository: String,
@@ -55,20 +75,30 @@ pub struct EvalSuite {
     pub cases: Vec<EvalCase>,
 }
 
-/// The member `key` of the JSON type `kind` (`RequireMember`).
-fn require<'a>(
-    object: &'a Value,
-    key: &str,
-    kind: fn(&Value) -> bool,
-) -> Result<&'a Value, String> {
-    object
-        .find(key)
-        .filter(|value| kind(value))
-        .ok_or_else(|| format!("missing or invalid '{key}'"))
+/// The JSON type a member must have.
+#[derive(Clone, Copy)]
+enum Type {
+    Number,
+    String,
+    Array,
+}
+
+fn require<'a>(object: &'a Value, key: &str, kind: Type) -> Result<&'a Value, String> {
+    let value = object.get(key);
+    let matches = matches!(
+        (kind, value),
+        (Type::Number, Some(Value::Number(_)))
+            | (Type::String, Some(Value::String(_)))
+            | (Type::Array, Some(Value::Array(_)))
+    );
+    match value {
+        Some(value) if matches => Ok(value),
+        _ => Err(format!("missing or invalid '{key}'")),
+    }
 }
 
 fn require_string(object: &Value, key: &str) -> Result<String, String> {
-    require(object, key, Value::is_string).map(|value| value.str().to_owned())
+    Ok(require(object, key, Type::String)?.as_str().unwrap_or_default().to_owned())
 }
 
 fn parse_kind(value: &str) -> Result<AnswerKind, String> {
@@ -81,44 +111,57 @@ fn parse_kind(value: &str) -> Result<AnswerKind, String> {
 }
 
 fn parse_case(value: &Value) -> Result<EvalCase, String> {
-    if !value.is_object() {
-        return Err("case is not an object".into());
+    if !matches!(value, Value::Object(_)) {
+        return Err("case is not an object".to_owned());
     }
-    let mut eval_case = EvalCase {
-        ds4_index: require(value, "ds4_index", Value::is_number)?.as_size(0),
-        source: require_string(value, "source")?,
-        id: require_string(value, "id")?,
-        domain: require_string(value, "domain")?,
-        title: require_string(value, "title")?,
-        kind: parse_kind(&require_string(value, "kind")?)?,
-        question: require_string(value, "question")?,
-        answer: require_string(value, "answer")?,
-        dataset: require_string(value, "dataset")?,
-        dataset_url: require_string(value, "dataset_url")?,
-        license: require_string(value, "license")?,
-        audit_note: require_string(value, "audit_note")?,
-        source_record_sha256: require_string(value, "source_record_sha256")?,
+    // Members are checked in this order, so the first problem is reported.
+    let mut case = EvalCase {
+        ds4_index: access::as_size(require(value, "ds4_index", Type::Number)?),
         ..EvalCase::default()
     };
-    for choice in require(value, "choices", Value::is_array)?.items() {
-        if !choice.is_string() {
-            return Err("case choice is not a string".into());
-        }
-        eval_case.choices.push(choice.str().to_owned());
+    case.source = require_string(value, "source")?;
+    case.id = require_string(value, "id")?;
+    case.domain = require_string(value, "domain")?;
+    case.title = require_string(value, "title")?;
+    case.kind = parse_kind(&require_string(value, "kind")?)?;
+    case.question = require_string(value, "question")?;
+    case.answer = require_string(value, "answer")?;
+    case.dataset = require_string(value, "dataset")?;
+    case.dataset_url = require_string(value, "dataset_url")?;
+    case.license = require_string(value, "license")?;
+    case.audit_note = require_string(value, "audit_note")?;
+    case.source_record_sha256 = require_string(value, "source_record_sha256")?;
+
+    let choices = require(value, "choices", Type::Array)?.as_array().unwrap_or_default();
+    for choice in choices {
+        let Some(choice) = choice.as_str() else {
+            return Err("case choice is not a string".to_owned());
+        };
+        case.choices.push(choice.to_owned());
     }
-    if eval_case.kind == AnswerKind::MultipleChoice && eval_case.choices.is_empty() {
-        return Err("multiple-choice case has no choices".into());
+    if case.kind == AnswerKind::MultipleChoice && case.choices.is_empty() {
+        return Err("multiple-choice case has no choices".to_owned());
     }
-    if eval_case.kind != AnswerKind::MultipleChoice && !eval_case.choices.is_empty() {
-        return Err("non-MCQ case unexpectedly has choices".into());
+    if case.kind != AnswerKind::MultipleChoice && !case.choices.is_empty() {
+        return Err("non-MCQ case unexpectedly has choices".to_owned());
     }
-    Ok(eval_case)
+    Ok(case)
 }
 
-fn parse_suite(bytes: &[u8]) -> Result<EvalSuite, String> {
-    let root = json::parse(bytes).map_err(|error| error.message().to_owned())?;
-    if !root.is_object() || require_string(&root, "schema")? != "gufo.eval-cases.v2" {
-        return Err("unsupported evaluation schema".into());
+/// The message of a JSON parse failure, as the C++ parser threw it.
+pub(crate) fn parse_error(error: ValueError) -> String {
+    match error {
+        ValueError::Rejected(reason) => format!("JSON parse error: {reason}"),
+        ValueError::NoMemory => "std::bad_alloc".to_owned(),
+        ValueError::TooLarge | ValueError::Internal => "JSON parser failed".to_owned(),
+    }
+}
+
+fn parse_suite(text: &[u8]) -> Result<EvalSuite, String> {
+    let root = parse_value(text, Limits::NONE).map_err(parse_error)?;
+    if !matches!(root, Value::Object(_)) || require_string(&root, "schema")? != "gufo.eval-cases.v2"
+    {
+        return Err("unsupported evaluation schema".to_owned());
     }
     let mut suite = EvalSuite {
         benchmark: require_string(&root, "benchmark")?,
@@ -129,28 +172,31 @@ fn parse_suite(bytes: &[u8]) -> Result<EvalSuite, String> {
         system_prompt: require_string(&root, "system_prompt")?,
         cases: Vec::new(),
     };
-    for value in require(&root, "cases", Value::is_array)?.items() {
+    for value in require(&root, "cases", Type::Array)?.as_array().unwrap_or_default() {
         suite.cases.push(parse_case(value)?);
     }
     if suite.cases.is_empty() {
-        return Err("evaluation suite is empty".into());
+        return Err("evaluation suite is empty".to_owned());
     }
     Ok(suite)
 }
 
-/// `LoadEvalSuite` of the evaluation data `bytes`.
-pub fn load_eval_suite(bytes: &[u8]) -> Result<EvalSuite, String> {
-    parse_suite(bytes).map_err(|error| format!("invalid evaluation data: {error}"))
+/// Reads the suite at `path`.
+pub fn load_eval_suite(path: &Path) -> Result<EvalSuite, String> {
+    let text = std::fs::read(path).map_err(|_| "cannot open evaluation data".to_owned())?;
+    parse_suite(&text).map_err(|error| format!("invalid evaluation data: {error}"))
 }
 
-/// `BuildUserPrompt`: the question, the lettered choices of a
-/// multiple-choice case, and the format of the final answer line.
-pub fn build_user_prompt(eval_case: &EvalCase) -> String {
-    let mut prompt = format!("{}\n", eval_case.question);
-    match eval_case.kind {
+/// The user turn for `case`: the question, its lettered choices and the
+/// required final answer line.
+pub fn build_user_prompt(case: &EvalCase) -> String {
+    let mut prompt = format!("{}\n", case.question);
+    match case.kind {
         AnswerKind::MultipleChoice => {
             prompt.push_str("\nChoices:\n");
-            for (index, choice) in eval_case.choices.iter().enumerate() {
+            for (index, choice) in case.choices.iter().enumerate() {
+                // As C++ `static_cast<char>('A' + index)`; the dataset has at
+                // most 26 choices.
                 let letter = char::from(b'A'.wrapping_add(index as u8));
                 prompt.push_str(&format!("{letter}. {choice}\n"));
             }
@@ -170,3 +216,7 @@ pub fn build_user_prompt(eval_case: &EvalCase) -> String {
     }
     prompt
 }
+
+#[cfg(test)]
+#[path = "dataset_tests.rs"]
+pub(crate) mod tests;

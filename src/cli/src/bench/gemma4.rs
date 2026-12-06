@@ -5,7 +5,6 @@
 //! measurements go through the serving benchmark.
 
 use std::path::Path;
-use std::process::ExitCode;
 use std::time::Instant;
 
 use gufo_core::sampling::{SamplerState, TokenId as SamplerToken};
@@ -15,6 +14,7 @@ use gufo_gemma4::provider_options::PrefillWeights;
 use gufo_gemma4::tokenizer::TokenId;
 
 use super::{CliOptions, left, right, stats, test_name};
+use crate::exit::ExitCode;
 
 /// Whether the model is a Gemma 4 target GGUF.
 pub(super) fn supports(o: &CliOptions) -> bool {

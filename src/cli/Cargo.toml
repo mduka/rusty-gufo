@@ -18,12 +18,12 @@ path = "src/main.rs"
 gpu = []
 
 [dependencies]
+gufo-cli.workspace = true
 gufo-cli-kernels.workspace = true
 gufo-hip.workspace = true
 # The state ledger's totals in the load log.
 gufo-mem.workspace = true
 gufo-core.workspace = true
-gufo-eval.workspace = true
 gufo-ext-asr.workspace = true
 gufo-ext-embedding.workspace = true
 gufo-ext-image.workspace = true

@@ -3,9 +3,10 @@
 //! `gufo-model`, which runs Gufo's commands (gufo-extension-manager).
 
 use std::io::IsTerminal as _;
-use std::process::ExitCode;
 
 use gufo_model::{Builtins, Console, Context};
+
+use crate::exit::ExitCode;
 
 /// What `gufo model` offers: every model crate's pinned weights, and the
 /// sources that resolve a Hugging Face owner's repositories at install time.

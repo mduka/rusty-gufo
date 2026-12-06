@@ -41,7 +41,7 @@ use crate::gpu_queues::{
     QueueProfile, describe_queue_plan, describe_queue_pressure, plan_queues, query_queue_census,
 };
 use crate::sampling_options::text_preset_of;
-use crate::serve_cli::{self, LlmOptions, Modality, ServeParse, SpeechOptions};
+use crate::serve_cli::{self, LlmOptions, Modality, SpeechOptions};
 
 /// `ModelLoadLog`: start, completion or failure of a model load.
 struct ModelLoadLog {
@@ -166,11 +166,17 @@ fn budget_hardware_queues(modality: &Modality) {
     }
 }
 
-/// Runs `gufo serve` with the arguments after `serve`.
-pub fn run(args: &[String]) -> u8 {
-    let request = match serve_cli::parse_serve(args) {
-        ServeParse::Exit(code) => return code,
-        ServeParse::Run(request) => request,
+/// Runs the `gufo serve` command line gufo-cli parsed: the checks after
+/// the parser (`Error: <message>`, exit status 2), then the model load and
+/// the server; `HOST` and `PORT` come from the process environment.
+pub fn run(request: &gufo_cli::serve::Request) -> u8 {
+    let env = |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+    let request = match serve_cli::request_of(request, &env) {
+        Ok(request) => request,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            return 2;
+        }
     };
     let server_options = request.server;
     // Armed before the first startup line, so every modality, loader and

@@ -35,7 +35,7 @@ tool, model, work, fixture = sys.argv[1:5]
 sections = (sys.argv[5] if len(sys.argv) > 5 else "cases,batches,snapshots").split(",")
 dspark_model = sys.argv[6] if len(sys.argv) > 6 else None
 here = os.path.dirname(os.path.abspath(__file__))
-suite = json.load(open(os.path.join(here, "../../../../../tests/models/deepseek_v4_flash/fixtures/antirez-ds4.json")))
+suite = json.load(open(os.path.join(here, "../../../../../tests/fixtures/eval/antirez-ds4.json")))
 corpus = "\n\n".join(c["question"] + "\n" + "\n".join(map(str, c.get("choices") or [])) for c in suite["cases"])
 cases = [
     ("short", "What is the capital of France? Answer in one word.", 16, 4096, 0),

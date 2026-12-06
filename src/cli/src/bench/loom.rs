@@ -6,12 +6,12 @@
 //! way ([`bench_on`]).
 
 use std::path::Path;
-use std::process::ExitCode;
 use std::time::Instant;
 
 use gufo_serve::backend::TextGenerationBackend;
 
 use super::{CliOptions, cpp_double};
+use crate::exit::ExitCode;
 
 /// Whether the model path is a Loom package directory.
 pub(super) fn supports(o: &CliOptions) -> bool {

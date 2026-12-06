@@ -5,7 +5,6 @@
 
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,6 +19,7 @@ use gufo_nemotron::vision_encoder::{VisionEmbedding, VisionEncoder, VisionEncode
 use gufo_nemotron::vision_prompt::{ImageFraming, VisionInput, expand_images, find_image_framing};
 
 use super::{PromptOptions, cpp_double, parse_effort};
+use crate::exit::ExitCode;
 
 /// Terminal sessions hold the prompt plus the requested output.
 const CLI_CONTEXT: u32 = 32768;

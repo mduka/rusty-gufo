@@ -1,5 +1,4 @@
-//! `gufo model` against a scripted host over temporary stores. The C++
-//! differential grids are in tests/cli/model_manager_test.cpp.
+//! `gufo model` against a scripted host over temporary stores.
 //!
 //! rusty-gufo: a test whose store comes from the environment runs in a child
 //! process that starts with `GUFO_MODELS_DIR` set, since setting a variable in
@@ -410,10 +409,10 @@ fn connections_take_one_to_sixty_four() {
     };
     let mut host = Script::default();
     for bad in ["0", "65", "1000x", "", "-1", "99999999999999999999"] {
-        assert_eq!(run_with(&mut host, &config("[]"), &["update", "--connections", bad]), 1);
+        assert_eq!(run_with(&mut host, &config("[]"), &["update", "--connections", bad]), 2);
     }
     let err = host.err_text();
-    assert_eq!(err.matches("Error: --connections takes a number from 1 to 64\n").count(), 6);
+    assert_eq!(err.matches("for '--connections <N>': takes a number from 1 to 64\n").count(), 6);
     assert_eq!(run_with(&mut host, &config("[]"), &["update", "--connections", "064"]), 0);
     drop(fixture);
 }
@@ -554,7 +553,7 @@ fn list_widths_and_json() {
     assert!(
         host.out_text().contains(r#""defaultBytes":2500000000,"components":[{"role":"weights""#)
     );
-    assert_eq!(run_with(&mut host, &config(&builtins), &["list", "x"]), 1);
+    assert_eq!(run_with(&mut host, &config(&builtins), &["list", "x"]), 2);
     assert_eq!(bytes(999_999_999), "1000 MB");
     assert_eq!(bytes(1_050_000_000), "1.1 GB");
     assert_eq!(bytes(0), "0 MB");
@@ -570,13 +569,8 @@ fn list_takes_no_registry() {
         return;
     };
     let mut host = Script::default();
-    assert_eq!(run_with(&mut host, &config("[]"), &["list", "--registry"]), 1);
-    assert_eq!(run_with(&mut host, &config("[]"), &["list", "x"]), 1);
-    assert_eq!(
-        host.err_text(),
-        "Error: unexpected argument --registry; see gufo model --help\n\
-         Error: usage: gufo model list [--json]\n"
-    );
+    assert_eq!(run_with(&mut host, &config("[]"), &["list", "--registry"]), 2);
+    assert!(host.err_text().starts_with("error: unexpected argument '--registry' found\n"));
     assert_eq!(run_with(&mut host, &config("[]"), &["--help"]), 0);
     assert!(!host.out_text().contains("registry"));
     assert!(!fixture.store().exists(), "a refused command makes no store");

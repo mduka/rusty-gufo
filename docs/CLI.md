@@ -296,6 +296,12 @@ These apply to every modality, before or after the subcommand:
 
 Every command takes `--help`; `gufo --version` prints the version. Unknown
 options and invalid combinations return an error instead of being ignored.
+The command lines are Gufo's, parsed as Gufo 0.40.0 parses them: help goes to
+standard output, and a usage error names the option and exits with status 2.
+The help of a command can name Gufo features this build does not have (CPU
+execution, video, speech and decision commands, extension models); such
+command lines are refused with an error and status 2
+([relation to Gufo](development/PARITY.md#not-carried-over)).
 
 ### Server mode
 
@@ -338,7 +344,10 @@ gufo eval --base-url http://127.0.0.1:8080/v1 --questions 75 --greedy \
 ```
 
 The result file is sanitized: the API key, the server address and home
-directory paths are redacted.
+directory paths are redacted. The questions come from the build's source
+tree (`tests/fixtures/eval/antirez-ds4.json`) while it exists, otherwise from
+`/usr/local/share/gufo/eval/antirez-ds4.json`, where the container image
+installs them.
 
 When a request fails before an HTTP status arrives, the report sets that
 question's `execution.status` to `transport_error` and `execution.error_code`

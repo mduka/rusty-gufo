@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "src/runtime/cache",
   "src/cli",
+  "src/cli/dispatch",
   "src/cli/kernels",
   "src/cli/model",
   "src/ext/llm",
@@ -89,6 +90,9 @@ publish = false
 [workspace.dependencies]
 # Gufo 0.34.0's component cache (`src/cache`): lineage, retention, disk tier.
 gufo-cache = { path = "src/runtime/cache" }
+# Gufo 0.40.0's command lines of every gufo command, parsed with clap,
+# without its C ABI: the binary implements the host.
+gufo-cli = { path = "src/cli/dispatch" }
 gufo-cli-kernels = { path = "src/cli/kernels" }
 gufo-core = { path = "src/core" }
 # The extension API's LLM contract: engines over inventoried states.
@@ -175,6 +179,8 @@ gufo-json = { path = "src/formats/json" }
 # the number lexeme), verbatim: constrained decoding.
 gufo-json-schema = { path = "src/runtime/constraint/json_schema" }
 gufo-deepseek-v4-flash-kernels = { path = "src/models/deepseek_v4_flash/kernels" }
+# Gufo 0.40.0's `gufo eval`, verbatim: the pinned capability questions
+# against an OpenAI-compatible server.
 gufo-eval = { path = "src/tooling/eval" }
 gufo-ffmpeg = { path = "src/ffmpeg" }
 gufo-formats = { path = "src/runtime/quant" }
@@ -185,13 +191,16 @@ gufo-kernel-build = { path = "src/kernel_build" }
 gufo-mem = { path = "src/runtime/mem" }
 # The Loom runtime (libloom_text_embed), loaded on first use.
 gufo-loom-embed = { path = "src/models/loom/embed" }
-# Gufo 0.39.0's `gufo model` in Rust (src/ext/extension_manager), without
+# Gufo 0.40.0's `gufo model` in Rust (src/ext/extension_manager), without
 # its C ABI and the extension commands: the catalog, store and commands.
 gufo-extension-manager = { path = "src/ext/extension_manager" }
 # `gufo model`'s host: console, Hugging Face downloads and model sources.
 gufo-model = { path = "src/cli/model" }
 gufo-qwen35moe-kernels = { path = "src/models/qwen35moe/kernels" }
 gufo-serve = { path = "src/serving" }
+# The command lines Gufo 0.40.0 parses with clap, pinned and with the
+# features as upstream sets them.
+clap = { version = "=4.5.61", default-features = false, features = ["std", "error-context", "help", "usage", "string"] }
 # WebP decoding of chat images (libwebp in C++), pure Rust.
 image-webp = "0.2"
 # Local time for server log lines (`localtime_r` in C++) from the system's

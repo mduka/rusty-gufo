@@ -4,7 +4,6 @@
 
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::ExitCode;
 use std::time::Instant;
 
 use gufo_core::sampling::SamplerState;
@@ -18,6 +17,7 @@ use gufo_deepseek_v4_flash::session::Session;
 use gufo_deepseek_v4_flash::shape::MODEL_SHAPE_NAME;
 
 use super::{PromptOptions, cpp_double, load_time, reasoning, token_trace};
+use crate::exit::ExitCode;
 
 /// `kDefaultContext`.
 const CONTEXT: u32 = 4096;

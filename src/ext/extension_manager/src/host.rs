@@ -1,12 +1,16 @@
-//! What the commands ask of C++ (`GufoExtensionHost`): console output, the
-//! platform facilities std lacks or spells differently, SHA-256, the HTTPS
-//! transport, module loading, the extension registry, and for `gufo model`
-//! the Hugging Face transfer and the model sources. A host `std::exception`
-//! comes back as `Error::Message` with its `what()`.
+//! What the commands ask of their host: console output, the platform
+//! facilities std lacks or spells differently, SHA-256, the HTTPS transport,
+//! module loading, the extension registry, and for `gufo model` the Hugging
+//! Face transfer and the model sources. The C host (`abi::host`) runs the
+//! transfers and SHA-256 in Rust (`crate::transfer`) and the rest through
+//! `GufoExtensionHost`; a host `std::exception` comes back as
+//! `Error::Message` with its `what()`.
 //!
-//! rusty-gufo: gufo-model is the host. Without registry extensions there is
-//! no `registry_metadata`, and without `unsafe` no `env` module for tests
-//! that set the environment (they run in a child process instead).
+//! rusty-gufo: gufo-model is the host, and runs the transfers and SHA-256
+//! itself (its `download` module, the counterpart of `crate::transfer`'s
+//! `download.rs`, `hub.rs` and `sha256.rs`). Without registry extensions
+//! there is no `registry_metadata`, and without `unsafe` no `env` module for
+//! tests that set the environment (they run in a child process instead).
 
 use crate::error::Result;
 use std::path::Path;

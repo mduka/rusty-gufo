@@ -4,7 +4,6 @@
 //! the request sampler to every DSpark cycle, as the server does.
 
 use std::path::Path;
-use std::process::ExitCode;
 use std::time::Instant;
 
 use gufo_core::sampling::{SamplerState, SamplingConfig};
@@ -15,6 +14,7 @@ use gufo_deepseek_v4_flash::shape::MODEL_SHAPE_NAME;
 use sha2::{Digest, Sha256};
 
 use super::{CliOptions, compare, cpp_double, left, load_time, right, stats, test_name};
+use crate::exit::ExitCode;
 
 /// Whether the model is a DeepSeek V4 Flash (`deepseek4`) artifact.
 pub(super) fn supports(o: &CliOptions) -> bool {

@@ -62,6 +62,7 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | Crate | Path | Role |
 | --- | --- | --- |
 | `gufo` | `src/cli` | The binary: every command and the model bindings of `serve` |
+| `gufo-cli` | `src/cli/dispatch` | Gufo's command lines at Gufo's path, without its C ABI: every command line parsed with clap into a typed request and dispatched to the host the binary implements; rusty-gufo's own options and `gufo arbiter` in `src/rusty_gufo.rs` |
 | `gufo-serve` | `src/serving` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side, the TTS, ASR, embedding and image services over `gufo-ext-tts`, `gufo-ext-asr`, `gufo-ext-embedding` and `gufo-ext-image` models; no HIP |
 | `gufo-cache` | `src/runtime/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
 | `gufo-mem` | `src/runtime/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), pages shared with checkpoints (the park, restores by mapping, page copies behind the barrier), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, the scratch arena of wide passes, and the traits that backend implements |

@@ -1,6 +1,6 @@
 //! `gufo model` end to end against a private store and a local server that
 //! answers like Hugging Face: `/resolve` redirects to a CDN host that serves
-//! byte ranges, `/api/models/<repo>/tree` lists a repository (Gufo 0.39.0's
+//! byte ranges, `/api/models/<repo>/tree` lists a repository (Gufo 0.40.0's
 //! `tests/extensions/model_cli_test.py`, without its extension store and
 //! registry). Each test runs again in a child process whose environment
 //! names its store, as gufo-extension-manager reads `GUFO_MODELS_DIR` from
@@ -463,21 +463,32 @@ fn install_verify_and_remove() {
     assert_eq!(table.err, format!("Warning: {problem}\n"));
     assert!(!store.join("installed.json").exists());
 
-    // The usage and the refused command lines.
-    let usage = gufo(&context, &[]);
-    assert_eq!(usage.status, 2);
-    assert!(usage.out.starts_with("Usage: gufo model <COMMAND> [OPTIONS]\n"));
-    exactly(gufo(&context, &["--help"]), 0, &usage.out, "");
+    // The help, the usage errors clap reports and a refused command.
+    let help = ok(&context, &["--help"]);
+    assert!(help.out.starts_with("Download and manage the model weights"), "{}", help.out);
+    assert!(help.out.contains("\nUsage: gufo model <COMMAND>\n"), "{}", help.out);
+    exactly(gufo(&context, &["-h"]), 0, &help.out, "");
     for (args, error) in [
-        (&["list", "x"][..], "usage: gufo model list [--json]"),
-        (&["list", "--registry"], "unexpected argument --registry; see gufo model --help"),
-        (&["install", "--json"], "unexpected argument --json; see gufo model --help"),
-        (&["update", "--connections", "65"], "--connections takes a number from 1 to 64"),
-        (&["bogus"], "unknown model command bogus"),
-        (&["verify", "fixture-model"], "model fixture-model is not installed"),
+        (&[][..], "error: 'gufo model' requires a subcommand but one was not provided\n"),
+        (&["list", "x"], "error: unexpected argument 'x' found\n"),
+        (&["list", "--registry"], "error: unexpected argument '--registry' found\n"),
+        (&["install", "--json"], "error: unexpected argument '--json' found\n"),
+        (
+            &["update", "--connections", "65"],
+            "error: invalid value '65' for '--connections <N>': takes a number from 1 to 64\n",
+        ),
+        (&["bogus"], "error: unrecognized subcommand 'bogus'\n"),
     ] {
-        exactly(gufo(&context, args), 1, "", &format!("Error: {error}\n"));
+        let output = gufo(&context, args);
+        assert_eq!((output.status, output.out.as_str()), (2, ""), "{args:?}: {}", output.err);
+        assert!(output.err.starts_with(error), "{args:?}: {}", output.err);
     }
+    exactly(
+        gufo(&context, &["verify", "fixture-model"]),
+        1,
+        "",
+        "Error: model fixture-model is not installed\n",
+    );
     assert!(!store.join("installed.json").exists());
 
     let missing = resolve(&context, &["prompt", "--model", "fixture-model"]).unwrap_err();

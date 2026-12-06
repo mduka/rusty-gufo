@@ -3,11 +3,11 @@
 //! the model's native context, as `prompt` loads it.
 
 use std::path::Path;
-use std::process::ExitCode;
 use std::time::Instant;
 
 use super::CliOptions;
 use super::loom::bench_on;
+use crate::exit::ExitCode;
 
 /// Whether the model is an Inkling 2 Mini GGUF.
 pub(super) fn supports(o: &CliOptions) -> bool {

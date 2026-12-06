@@ -9,6 +9,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "anstyle"
+version = "1.0.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -68,6 +74,31 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "clap"
+version = "4.5.61"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52fa72306bb30daf11bc97773431628e5b4916e97aaa74b7d3f625d4d495da02"
+dependencies = [
+ "clap_builder",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.5.61"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2071365c5c56eae7d77414029dde2f4f4ba151cf68d5a3261c9a40de428ace93"
+dependencies = [
+ "anstyle",
+ "clap_lex",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "core-foundation"
@@ -253,11 +284,11 @@ version = "0.1.0"
 dependencies = [
  "gufo-audio-decode",
  "gufo-base64",
+ "gufo-cli",
  "gufo-cli-kernels",
  "gufo-core",
  "gufo-deepseek-v4-flash",
  "gufo-embedding-gemma2",
- "gufo-eval",
  "gufo-ext-asr",
  "gufo-ext-embedding",
  "gufo-ext-image",
@@ -334,6 +365,14 @@ name = "gufo-chat-response"
 version = "0.1.0"
 dependencies = [
  "gufo-json",
+]
+
+[[package]]
+name = "gufo-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "gufo-eval",
 ]
 
 [[package]]
@@ -442,8 +481,9 @@ dependencies = [
 name = "gufo-eval"
 version = "0.1.0"
 dependencies = [
- "gufo-core",
+ "clap",
  "gufo-http-client",
+ "gufo-json",
 ]
 
 [[package]]
@@ -479,6 +519,7 @@ version = "0.1.0"
 name = "gufo-extension-manager"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "gufo-json",
  "gufo-sha1",
 ]

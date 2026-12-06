@@ -10,10 +10,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gufo_cli::bench::Request;
 use gufo_core::gguf::{Gguf, open_error};
 use gufo_core::sampling::SamplingConfig;
 use gufo_hip::GgmlType;
@@ -24,9 +24,9 @@ use gufo_qwen35::speculative::SpeculativeState;
 use gufo_qwen35::{Engine, Snapshot, Speculative};
 use sha2::{Digest, Sha256};
 
-use crate::arg_parser::{ArgParser, PROVIDER_OPTIONS};
-use crate::sampling_options::register_sampling_options;
-use crate::serve_cli::DEPRECATED_DRAFT_OPTIONS;
+use crate::exit::ExitCode;
+use crate::host::text;
+use crate::sampling_options::sampling_of;
 use crate::speculative::{SpeculativeConfig, refuse_driver_without_draft, speculative_config_for};
 
 /// `BenchOptions` of the C++ command.
@@ -53,9 +53,6 @@ struct CliOptions {
     prefill_weights: String,
     sampling: SamplingConfig,
     verbose: bool,
-    explicit_p: bool,
-    explicit_n: bool,
-    speculative_explicit: bool,
 }
 
 impl CliOptions {
@@ -107,317 +104,79 @@ impl Default for CliOptions {
             prefill_weights: String::new(),
             sampling: SamplingConfig { seed: 0, ..SamplingConfig::default() },
             verbose: false,
-            explicit_p: false,
-            explicit_n: false,
-            speculative_explicit: false,
         }
     }
 }
 
-/// `ParseCommaSeparatedSizes`: whole decimal counts; zeros are dropped
-/// unless `keep_zero`, and an empty list or a trailing comma fails.
-fn comma_separated_sizes(text: &str, keep_zero: bool) -> Option<Vec<usize>> {
-    if text.is_empty() || text.ends_with(',') {
-        return None;
-    }
-    let mut sizes = Vec::new();
-    for part in text.split(',') {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let value: usize = part.parse().ok()?;
-        if value != 0 || keep_zero {
-            sizes.push(value);
-        }
-    }
-    Some(sizes)
+/// A count the parser read, as a `usize`.
+fn size(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
-/// `RegisterBenchOptions`.
-fn parser(options: &mut CliOptions) -> ArgParser<'_> {
-    let CliOptions {
-        model_path,
-        n_prompts,
-        n_gens,
-        n_depths,
-        concurrency,
-        repetitions,
-        validate_prefill_tokens,
-        speculative_backend,
-        mtp_model_path,
-        dflash_model_path,
-        draft_policy,
-        dspark_model_path,
-        draft_tokens,
-        draft_tokens_supplied: _,
-        min_draft_tokens,
-        draft_calibration,
-        draft_trace,
-        prefill_weights,
-        sampling,
-        verbose,
-        explicit_p,
-        explicit_n,
-        speculative_explicit,
-    } = options;
-    let model_path = &*model_path;
-    let mut parser = ArgParser::new(
-        "gufo bench",
-        "Benchmark prompt processing (pp) and token generation (tg) throughput.",
-    );
-    parser
-        .add_custom_option(
-            "-m",
-            "--model",
-            "PATH",
-            "Path to GGUF model file (required)",
-            "Model",
-            move |_, value| {
-                *model_path.borrow_mut() = value.to_owned();
-                Ok(())
-            },
-        )
-        .add_custom_option(
-            "-p",
-            "--n-prompt",
-            "n,n,...",
-            "Prompt token lengths to benchmark (default: 2048)",
-            "Workload",
-            move |flag, value| {
-                *n_prompts = comma_separated_sizes(value, false)
-                    .ok_or_else(|| format!("Invalid token counts for {flag}"))?;
-                *explicit_p = true;
-                Ok(())
-            },
-        )
-        .add_custom_option(
-            "-n",
-            "--n-gen",
-            "n,n,...",
-            "Generation token counts to benchmark (default: 128)",
-            "Workload",
-            move |flag, value| {
-                *n_gens = comma_separated_sizes(value, false)
-                    .ok_or_else(|| format!("Invalid token counts for {flag}"))?;
-                *explicit_n = true;
-                Ok(())
-            },
-        )
-        .add_custom_option(
-            "-d",
-            "--n-depth",
-            "n,n,...",
-            "Prefix context lengths to benchmark (default: 0)",
-            "Workload",
-            move |flag, value| {
-                *n_depths = comma_separated_sizes(value, true)
-                    .ok_or_else(|| format!("Invalid prefix lengths for {flag}"))?;
-                Ok(())
-            },
-        )
-        .add_custom_option(
-            "-c",
-            "--concurrency",
-            "n,n,...",
-            "DS4 simultaneous requests, 1..8 (default: 1); pp is aggregate, tg per user",
-            "Workload",
-            move |_, value| {
-                *concurrency = comma_separated_sizes(value, true)
-                    .filter(|sizes| {
-                        !sizes.is_empty() && sizes.iter().all(|&n| (1..=8).contains(&n))
-                    })
-                    .ok_or("--concurrency requires DS4 request counts between 1 and 8")?;
-                Ok(())
-            },
-        )
-        .add_option(
-            "-r",
-            "--repetitions",
-            "N",
-            "Number of repetitions per measurement (default: 1)",
-            "Workload",
-            repetitions,
-        )
-        .add_option(
-            "",
-            "--validate-prefill",
-            "N",
-            "Validate prefill logits against reference for N tokens (default: 0 = disabled)",
-            "Workload",
-            validate_prefill_tokens,
-        )
-        .add_custom_option(
-            "",
-            "--speculative",
-            "none|mtp|dflash2|dspark",
-            "Speculative decoding backend (default: none)",
-            "Speculative",
-            move |_, value| {
-                *speculative_explicit = true;
-                match value {
-                    "off" | "none" => speculative_backend.clear(),
-                    "dspark" | "dflash2" | "mtp" => *speculative_backend = value.to_owned(),
-                    _ => return Err(format!("Unknown speculative backend: {value}")),
-                }
-                Ok(())
-            },
-        )
-        .add_option(
-            "",
-            "--mtp-model",
-            "PATH",
-            "Path to GGUF model containing MTP draft weights",
-            "Speculative",
-            mtp_model_path,
-        )
-        .add_option(
-            "",
-            "--dflash-model",
-            "PATH",
-            "Path to GGUF model containing DFlash draft weights",
-            "Speculative",
-            dflash_model_path,
-        )
-        .add_option(
-            "",
-            "--draft-policy",
-            "POLICY",
-            "Deprecated and ignored: each model sets its draft length",
-            "Speculative",
-            draft_policy,
-        )
-        .add_option(
-            "",
-            "--dspark-model",
-            "PATH",
-            "Path to GGUF model containing DSpark support weights",
-            "Speculative",
-            dspark_model_path,
-        )
-        .add_option(
-            "",
-            "--draft-tokens",
-            "N",
-            "Deprecated and ignored: each model sets its draft length",
-            "Speculative",
-            draft_tokens,
-        )
-        .add_option(
-            "",
-            "--min-draft-tokens",
-            "N",
-            "Deprecated and ignored: each model sets its draft length",
-            "Speculative",
-            min_draft_tokens,
-        );
-    register_sampling_options(&mut parser, sampling, "Sampling", false, false);
-    parser.add_flag(
-        "-v",
-        "--verbose",
-        "Print detailed timing, latency breakdown, and tok/s metrics",
-        "General",
-        verbose,
-    );
-    // The Gemma 4 provider's options, as Gufo lists an installed extension's
-    // (`ProviderOptions::Register`, the gemma4 extension's manifest).
-    parser
-        .add_option(
-            "",
-            "--draft-calibration",
-            "VALUE",
-            "Where the calibrated policy learns: shared or request (exact seeded replay; \
-             default: shared) (gemma4)",
-            PROVIDER_OPTIONS,
-            draft_calibration,
-        )
-        .add_option(
-            "",
-            "--draft-trace",
-            "PATH",
-            "Append one JSON line per MTP verification cycle to this file (gemma4)",
-            PROVIDER_OPTIONS,
-            draft_trace,
-        )
-        .add_option(
-            "",
-            "--prefill-weights",
-            "VALUE",
-            "Prefill copies of the projections: off, compact or decoded (default: off) (gemma4)",
-            PROVIDER_OPTIONS,
-            prefill_weights,
-        );
-    parser
-}
-
-/// `PrintBenchHelp`.
-pub fn print_help() {
-    parser(&mut CliOptions::default()).print_help();
-}
-
-/// `ParseBenchOptions`: the options, `None` after the help, or the exit
-/// code of a usage error.
-fn parse(args: &[String]) -> Result<Option<CliOptions>, ExitCode> {
+/// `BenchCommandLineOf` and `CheckBenchCommandLine`: the options of the
+/// command line gufo-cli parsed, after the checks Gufo's host makes, in its
+/// order; the error is the message after `Error: ` (a usage error).
+fn options_of(request: &Request) -> Result<CliOptions, String> {
+    let sizes = |values: &[u64]| values.iter().map(|&value| size(value)).collect();
+    let draft = &request.draft;
     let mut o = CliOptions::default();
-    let (parsed, help, ignored) = {
-        let mut parser = parser(&mut o);
-        let parsed = parser.parse(args);
-        let ignored: Vec<&str> = DEPRECATED_DRAFT_OPTIONS
-            .into_iter()
-            .filter(|option| parser.was_supplied(option))
-            .collect();
-        (parsed, parser.is_help_requested(), ignored)
-    };
-    // Each model sets its draft settings, as Gufo's providers do.
-    let defaults = CliOptions::default();
-    o.draft_tokens = defaults.draft_tokens;
-    o.min_draft_tokens = defaults.min_draft_tokens;
-    o.draft_policy = defaults.draft_policy;
-    let usage = |message: &str| {
-        eprintln!("Error: {message}");
-        print_help();
-        ExitCode::from(2)
-    };
-    match parsed {
-        // A parser that failed without a message prints the help, as C++.
-        Err(error) if error.is_empty() => {
-            print_help();
-            return Ok(None);
-        }
-        Err(error) => return Err(usage(&error)),
-        Ok(()) if help => {
-            print_help();
-            return Ok(None);
-        }
-        Ok(()) => {}
+    *o.model_path.get_mut() = text(&request.model);
+    if let Some(counts) = &request.n_prompt {
+        o.n_prompts = sizes(counts);
     }
-    for option in ignored {
-        eprintln!("Warning: {option} is deprecated and ignored");
+    if let Some(counts) = &request.n_gen {
+        o.n_gens = sizes(counts);
     }
-    if o.explicit_p && !o.explicit_n {
-        o.n_gens.clear();
-    } else if !o.explicit_p && o.explicit_n {
-        o.n_prompts.clear();
+    if let Some(depths) = &request.n_depth {
+        o.n_depths = sizes(depths);
+    }
+    if let Some(counts) = &request.concurrency {
+        o.concurrency = sizes(counts);
+    }
+    o.repetitions = request.repetitions.map_or(o.repetitions, size);
+    o.validate_prefill_tokens = request.validate_prefill.map_or(o.validate_prefill_tokens, size);
+    o.speculative_backend = draft.speculative.as_deref().map(text).unwrap_or_default();
+    o.mtp_model_path = text(&draft.mtp_model);
+    o.dflash_model_path = text(&draft.dflash_model);
+    o.dspark_model_path = text(&draft.dspark_model);
+    (o.sampling, _) = sampling_of(o.sampling.clone(), &request.sampling);
+    o.verbose = request.verbose;
+
+    match (request.n_prompt.is_some(), request.n_gen.is_some()) {
+        (true, false) => o.n_gens.clear(),
+        (false, true) => o.n_prompts.clear(),
+        _ => {}
     }
     if o.repetitions == 0
         || (o.n_prompts.is_empty() && o.n_gens.is_empty() && o.validate_prefill_tokens == 0)
     {
-        return Err(usage("Benchmark needs positive repetitions and at least one workload"));
+        return Err("Benchmark needs positive repetitions and at least one workload".into());
     }
-    if let Err(error) = o.sampling.validate() {
-        return Err(usage(error.message()));
-    }
+    let gemma4 = crate::host::gemma4_options(&request.provider_options)?;
+    o.draft_calibration = gemma4.draft_calibration;
+    o.draft_trace = gemma4.draft_trace;
+    o.prefill_weights = gemma4.prefill_weights;
+    o.sampling.validate().map_err(|error| error.message().to_owned())?;
     if o.sampling.seed < 0 {
-        return Err(usage("benchmark seed must be non-negative"));
+        return Err("benchmark seed must be non-negative".into());
     }
-    if !o.speculative_explicit {
+    if draft.speculative.is_none() {
         o.speculative_backend =
             crate::speculative::implied_backend(&o.dflash_model_path, &o.dspark_model_path).into();
     }
     // The selected model decides whether the backend needs its draft model.
-    if let Err(error) = o.speculative() {
-        return Err(usage(&error));
+    o.speculative()?;
+    // Each model sets its draft settings, as Gufo's providers do.
+    for (option, given) in [
+        ("--draft-tokens", draft.draft_tokens.is_some()),
+        ("--min-draft-tokens", draft.min_draft_tokens.is_some()),
+        ("--draft-policy", draft.draft_policy.is_some()),
+    ] {
+        if given {
+            eprintln!("Warning: {option} is deprecated and ignored");
+        }
     }
-    Ok(Some(o))
+    Ok(o)
 }
 
 /// `--speculative dflash2` settings.
@@ -596,17 +355,32 @@ impl Table {
     }
 }
 
-/// `gufo bench`.
-pub fn run(args: &[String]) -> ExitCode {
-    let cli = match parse(args) {
-        Ok(Some(cli)) => cli,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(code) => return code,
+/// Runs `gufo bench` as gufo-cli parsed it (`RunBench`): the exit status,
+/// and whether the command's help follows.
+pub fn run(request: &Request) -> (ExitCode, bool) {
+    let cli = match options_of(request) {
+        Ok(cli) => cli,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            return (ExitCode::from(2), true);
+        }
     };
+    if request.enable_yarn {
+        eprintln!(
+            "Error: --enable-yarn is not ported to gufo bench: Flash-Next benchmarks run at \
+             the native context (docs/development/PARITY.md)"
+        );
+        return (ExitCode::from(2), false);
+    }
     if cli.model_path.borrow().is_empty() {
         eprintln!("Error: --model <PATH> is required");
-        return ExitCode::from(2);
+        return (ExitCode::from(2), false);
     }
+    (run_model(cli), false)
+}
+
+/// `RunBench` once the options are checked.
+fn run_model(cli: CliOptions) -> ExitCode {
     let model_load_start = Instant::now();
     // A model directory the Loom provider claims runs on the server's
     // backend (`RunRunnerBench`).
@@ -992,6 +766,14 @@ fn bench(o: &Options) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// `gufo bench <args>` through gufo-cli's parser, then [`options_of`];
+    /// `None` when either refused the command line.
+    fn parse(args: &[&str]) -> Option<CliOptions> {
+        let argv: Vec<&str> = std::iter::once("bench").chain(args.iter().copied()).collect();
+        let (_, recorded) = crate::host::record::parse(&argv);
+        options_of(&recorded.bench.into_inner()?).ok()
+    }
+
     #[test]
     fn doubles_print_like_iostream() {
         assert_eq!(cpp_double(3.1234567), "3.12346");
@@ -1007,10 +789,6 @@ mod tests {
 
     #[test]
     fn workloads_default_like_the_cpp_bench() {
-        let parse = |list: &[&str]| {
-            let args: Vec<String> = list.iter().map(|s| s.to_string()).collect();
-            parse(&args).ok().flatten()
-        };
         let o = parse(&["-m", "x.gguf"]).unwrap();
         assert_eq!((o.n_prompts, o.n_gens, o.n_depths), (vec![2048], vec![128], vec![0]));
         let o = parse(&["-m", "x.gguf", "-p", "512,0,1024"]).unwrap();
@@ -1034,6 +812,16 @@ mod tests {
         ] {
             assert!(parse(invalid).is_none(), "{invalid:?}");
         }
+        // Gufo's host checks after the parser, and rusty-gufo's refusal of
+        // YaRN after them.
+        let (_, recorded) = crate::host::record::parse(&["bench", "--seed", "-1"]);
+        let request = recorded.bench.into_inner().unwrap();
+        assert_eq!(options_of(&request).err().unwrap(), "benchmark seed must be non-negative");
+        assert_eq!(run(&request), (ExitCode::from(2), true));
+        let (_, recorded) = crate::host::record::parse(&["bench", "--enable-yarn"]);
+        assert_eq!(run(&recorded.bench.into_inner().unwrap()), (ExitCode::from(2), false));
+        let (_, recorded) = crate::host::record::parse(&["bench", "--image-tokens", "1"]);
+        assert!(recorded.bench.into_inner().is_none(), "Gemma 4 declares no bench image budget");
         assert_eq!(tokens(3, 999), [1099, 100, 101]);
         assert_eq!(test_name("tg", 128, 4096), "tg128 @ d4096");
         assert_eq!(right("1.00 ± 0.00", 13), " 1.00 ± 0.00");
@@ -1043,10 +831,6 @@ mod tests {
     /// `prompt::tests` checks the same DSpark arguments.
     #[test]
     fn ds4_options_match_the_cpp_contract() {
-        let parse = |list: &[&str]| {
-            let args: Vec<String> = list.iter().map(|s| s.to_string()).collect();
-            parse(&args).ok().flatten()
-        };
         for (args, backend) in [
             (&["--dspark-model", "support.gguf"][..], "dspark"),
             (&["--speculative", "dspark", "--dspark-model", "support.gguf"], "dspark"),
@@ -1089,10 +873,6 @@ mod tests {
     #[test]
     fn a_backend_parses_without_its_draft_model() {
         use crate::serve_cli::SpeculativeBackend as Backend;
-        let parse = |list: &[&str]| {
-            let args: Vec<String> = list.iter().map(|s| s.to_string()).collect();
-            parse(&args).ok().flatten()
-        };
         for backend in ["mtp", "dflash2", "dspark", "off"] {
             assert!(parse(&["--speculative", backend]).is_some(), "{backend}");
         }
@@ -1127,10 +907,7 @@ mod tests {
     /// Dense Qwen refuses what the C++ command refuses, concurrency first.
     #[test]
     fn dense_refusals_match_the_cpp_command() {
-        let refusal = |list: &[&str]| {
-            let args: Vec<String> = list.iter().map(|s| s.to_string()).collect();
-            dense_refusal(&parse(&args).ok().flatten().unwrap())
-        };
+        let refusal = |list: &[&str]| dense_refusal(&parse(list).unwrap());
         assert_eq!(refusal(&["--validate-prefill", "64"]), None);
         assert!(refusal(&["-c", "2", "--temperature", "0.7"]).unwrap().contains("concurrent"));
         assert!(refusal(&["--temperature", "0.7"]).unwrap().contains("sampled"));
@@ -1299,7 +1076,6 @@ mod qwen35moe;
 /// after checking batched prefill against token-by-token evaluation.
 mod flash_next {
     use std::path::Path;
-    use std::process::ExitCode;
     use std::time::Instant;
 
     use gufo_core::sampling::SamplerState;
@@ -1309,6 +1085,7 @@ mod flash_next {
     use sha2::{Digest, Sha256};
 
     use super::{CliOptions, compare, left, load_time, right, stats, test_name};
+    use crate::exit::ExitCode;
 
     pub(super) fn run(o: &CliOptions) -> ExitCode {
         match bench(o) {

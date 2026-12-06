@@ -9,8 +9,9 @@ help text of <fixtures-dir>/cli_parity is stored as `@help:<parser>`. The
 startup log lines (`<date> <time> [LEVEL] [component] event=...`) that Gufo
 writes before the checks after the parser are left out: they carry the time
 and the GPU queue census, and are not part of the command line's contract.
-Record with the reference binary (Gufo v0.39.0); `cargo test -p gufo --test
-cli_parity` replays the cases against rusty-gufo.
+Record with Gufo's C++ binary of the synced version (v0.40.0, whose parser
+is gufo-cli); `cargo test -p gufo --test cli_parity` replays the cases
+against rusty-gufo.
 """
 
 import json
