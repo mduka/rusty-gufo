@@ -2,7 +2,8 @@
 
 Hybrid recurrent/QSA mixture-of-experts text/image model on gfx1151.
 Supported target: `unsloth/Qwen3.8-Flash-Next-GGUF`, **UD-Q4_K_XL** (four shards).
-Optional shared-Q8 MTP predictor; optional BF16 vision projector.
+Optional DFlash2 drafter (incoai's, recommended) or shared-Q8 MTP predictor;
+optional BF16 vision projector.
 Original unquantized-model and GGUF-conversion parity remain unqualified.
 
 Speed: [performance](../../PERFORMANCE.md#qwen38-flash-next) · Quality:
@@ -14,31 +15,71 @@ which applies because the outputs are Gufo's ([verification](#verification)).
 ```sh
 hf download unsloth/Qwen3.8-Flash-Next-GGUF \
   --revision d96201194f103c906994f283f504209dc8d2a10c \
-  --include "UD-Q4_K_XL/*" "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf" "mmproj-BF16.gguf" \
+  --include "UD-Q4_K_XL/*" "mmproj-BF16.gguf" \
+  --local-dir models/qwen3.8-flash-next
+hf download incoai/Qwen3.8-Flash-Next-DFlash2-GGUF \
+  --revision 4f5a39be8f0a9e9a573ac9824251830a8f4096d9 \
+  --include "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf" \
   --local-dir models/qwen3.8-flash-next
 MODEL=models/qwen3.8-flash-next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+DFLASH=models/qwen3.8-flash-next/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf
+./target/release/gufo chat --model "$MODEL" --dflash-model "$DFLASH"
+./target/release/gufo serve llm --model "$MODEL" --speculative dflash2 \
+  --dflash-model "$DFLASH" --sessions 2 --context 32768
+```
+
+With the MTP head instead (`MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` of
+the first repository):
+
+```sh
 MTP=models/qwen3.8-flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
-./target/release/gufo chat --model "$MODEL"
 ./target/release/gufo serve llm --model "$MODEL" --speculative mtp \
   --mtp-model "$MTP" --sessions 2 --context 32768
 ```
 
-`gufo model install flash-next-q4` installs the shards, the MTP head and the
-projector of Gufo's pin instead, the same revision, with their SHA-256
-checked ([model files](../../CLI.md#model-files)). Pass
-`--model flash-next-q4` and the MTP path it prints.
+`gufo model install flash-next-q4` installs the shards, the DFlash2 drafter
+and the projector of Gufo's pins instead, the same revisions, with their
+SHA-256 checked ([model files](../../CLI.md#model-files)); add
+`--component mtp` for the 2.6 GB MTP head. Pass `--model flash-next-q4` and
+the drafter path it prints.
 
-The loader discovers the remaining shards. Omit the speculative options for AR;
-AR sessions allocate no predictor state even if a shared model has MTP loaded.
-Adaptive MTP proposes 1–7 tokens per step. Besides the neural head, MTP decoding proposes copies of earlier text
-of the session (prompt lookup), with one to eight sessions. The target
-verifies every draft over its full vocabulary: greedy output with MTP is
-byte-identical to autoregressive decoding, and sampled output keeps the
-target distribution, although a seeded sampled stream differs from one
-without drafts because the random draws fall at other points. Timings report
-`lookup_n` / `lookup_n_accepted`; how the drafter chooses its vocabulary,
-copies and widths is described in the
+The loader discovers the remaining shards. Omit the speculative options for
+AR; AR sessions allocate no drafter state even if a shared model has one
+loaded. The MTP and DFlash2 drafters are exclusive.
+
+| Mode | Options | What happens |
+| --- | --- | --- |
+| AR | none | One token per step. |
+| DFlash2 (recommended) | `--speculative dflash2 --dflash-model PATH` | A small drafter proposes seven tokens in one pass from the target's hidden states (layers 6, 16, 26, 36 and 46); the target verifies the prefix that is likely to pay off. |
+| MTP | `--speculative mtp --mtp-model PATH` | Adaptive MTP proposes 1–7 tokens; the target verifies them in one pass. |
+
+DFlash2 always proposes a whole block of seven tokens (about a fourteenth of
+a decode step) and then verifies only the prefix that is likely to be kept:
+it learns from each request's outcomes how often its proposals at each
+confidence are accepted. Greedy requests decoding together share one
+drafter pass, and the verified rows go to the requests most likely to keep
+them. In tool calls and JSON it drafts only tokens the grammar admits. A
+session's drafter state takes a fixed 62 MiB, whatever the context; its
+context window (the last 2048 positions) is part of the session's cached
+checkpoints, so a request continuing from the cache drafts at once.
+
+Both modes also propose copies of earlier text of the session (prompt
+lookup), with one to eight sessions. The target verifies every draft over
+its full vocabulary: greedy output with MTP or DFlash2 is byte-identical to
+autoregressive decoding, and sampled output keeps the target distribution
+(block verification over each cycle's drafts), although a seeded sampled
+stream differs from one without drafts because the random draws fall at
+other points. A seeded request repeats its text in either mode, whether or
+not its prompt comes from the cache and whatever else decodes beside it.
+Timings report `lookup_n` / `lookup_n_accepted`; how the drafter chooses its
+vocabulary, copies and widths is described in the
 [MTP notes](../../development/models/qwen3.8-flash-next/MTP.md).
+
+Gufo measured on December 1, 2026, on eight chat prompts with thinking on,
+DFlash2 decoding 5% faster than MTP for one greedy user, 11% faster with
+default sampling and 10–22% faster for four or eight users; on a 30K shared
+context it matches MTP, and MTP stays ahead on follow-up turns that rework
+earlier answers (Gufo #1550).
 
 The official template defaults to thinking on, `xhigh` effort and preserving
 prior reasoning. Use the [reasoning controls](../../SERVER.md#reasoning-controls)
@@ -71,7 +112,8 @@ creating sessions.
 
 Use this model's `mmproj-BF16.gguf`, discovered beside the target or selected
 with `--mmproj`. PNG/JPEG CLI and HTTP requests use the
-[same image interface](../qwen3.8-27b/README.md#images). Image state participates
+[same image interface](../qwen3.8-27b/README.md#images), with every decoding
+mode. Image state participates
 in prefill, decoding, verification, multi-turn reuse and disk cache identity.
 The predictor embeds shifted text IDs; visual information comes from target
 hidden states and mRoPE. Image snapshots require matching prompt attachment.

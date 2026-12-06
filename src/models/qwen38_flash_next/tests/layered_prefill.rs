@@ -50,6 +50,7 @@ fn runner(mtp: bool) -> Arc<Runner> {
             persistence: false,
             mtp: mtp.then(|| MtpOptions { model_path: mtp_path(), max_draft_tokens: 7 }),
             sessions: 4,
+            dflash_model_path: None,
             vision_model_path: None,
             enable_yarn: false,
         })

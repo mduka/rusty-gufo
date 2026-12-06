@@ -37,6 +37,7 @@ fn unaligned_continuation_steps_end_on_the_selection_block() {
         persistence: false,
         mtp: None,
         sessions: 1,
+        dflash_model_path: None,
         vision_model_path: None,
         enable_yarn: false,
     })

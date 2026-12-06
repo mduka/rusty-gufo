@@ -1,14 +1,14 @@
 //! One resident model and any number of sessions, a port of `Model` and
-//! `Session` (`engine.cpp`): prompt sync with prefix reuse, MTP proposals
-//! (greedy drafts verified on the device, sampled proposals with rejection
-//! and residual correction, the length policy), and host snapshots of
-//! payload version 20.
+//! `Session` (`engine.cpp`): prompt sync with prefix reuse, MTP or DFlash2
+//! proposals (greedy drafts verified on the device, sampled proposals with
+//! block verification and residual correction, the length policy), and
+//! host snapshots of payload version 20.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gufo_core::qwen_tokenizer::QwenTokenizer;
-use gufo_core::sampling::{self, SamplerState, TokenId};
+use gufo_core::sampling::{self, SamplerState, SamplingDistribution, TokenId};
 use gufo_hip::{CodeObjectLoad, MappedFile, Stream};
 use gufo_qwen::vision::{Encoder, Prompt};
 
@@ -17,6 +17,8 @@ use crate::borrowed::Handle;
 use crate::checkpoint::{CheckpointStorage, MAX_PASS_CHECKPOINTS, PrefillCheckpoint};
 use crate::config::Config;
 use crate::device::DeviceModel;
+use crate::dflash2::{self, Dflash2};
+use crate::dflash2_policy::Calibration;
 use crate::executor::{Executor, ForwardMode, LayeredPass, Options, SessionMode};
 use crate::lookup::{self, LookupState, PromptLookup};
 use crate::mtp::{self, ArgmaxCandidate, MTP_CANDIDATES, MtpCandidates, MtpOutput};
@@ -37,6 +39,7 @@ mod batch;
 mod components;
 pub(crate) use components::Frontier;
 mod decode;
+mod draft2;
 mod session;
 pub use session::{InPassCheckpoint, InPassConsumer, PausedSync, ReachedBoundary, SyncProgress};
 mod snapshots;
@@ -72,9 +75,12 @@ const SESSION_HEADER_BYTES: usize = 128;
 #[derive(Debug, Clone)]
 pub struct ModelOptions {
     pub max_context: u32,
-    /// The MTP sidecar (`mtp-...-shared-*.gguf`); without it decoding is
-    /// autoregressive.
+    /// The MTP sidecar (`mtp-...-shared-*.gguf`); without it (and without a
+    /// DFlash2 drafter) decoding is autoregressive.
     pub mtp_model_path: Option<PathBuf>,
+    /// The DFlash2 drafter (incoai's Q4_K_M GGUF, [`crate::dflash2`]); the
+    /// alternative to `mtp_model_path`.
+    pub dflash_model_path: Option<PathBuf>,
     /// Most proposals per cycle; acceptance history picks the length.
     pub max_draft_tokens: u32,
     /// Serving capacity the calibrated cost model assumes, fixed so seeded
@@ -96,6 +102,7 @@ impl Default for ModelOptions {
         Self {
             max_context: 4096,
             mtp_model_path: None,
+            dflash_model_path: None,
             max_draft_tokens: MAX_DRAFT_TOKENS,
             decode_concurrency: 1,
             vision_model_path: None,
@@ -195,6 +202,10 @@ pub struct Model {
     /// The special tokens above the draft prefix, ascending, when MTP drafts
     /// may use the small head ([`gufo_qwen::draft_vocab`]).
     draft_specials: Option<Vec<i32>>,
+    /// The DFlash2 drafter, and those special tokens when it drafts from the
+    /// draft vocabulary (its sessions' tables start with them).
+    dflash: Option<Dflash2>,
+    d2_specials: Option<Vec<i32>>,
     /// See [`Model::expanded_q8_0_tensors`].
     expanded_q8_0: usize,
 }
@@ -256,6 +267,15 @@ pub struct Session {
     draft_vocab_stale: bool,
     /// The committed tokens indexed for prompt lookup.
     lookup: PromptLookup,
+    /// DFlash2: the request's recent share of accepted copied tokens
+    /// (decayed per copy). Below one half, a new copy source must match as
+    /// long as a sampled one before it replaces the drafter's proposal.
+    copy_trust: f32,
+    /// DFlash2 sessions (speculative mode with a DFlash2 drafter): the
+    /// drafter's context rings and acceptance calibrations.
+    d2: Option<dflash2::State>,
+    d2_cal: Calibration,
+    d2_cal_sampled: Calibration,
 }
 
 /// Captures idle sessions without the model lock, on a transfer stream of
@@ -344,6 +364,14 @@ struct PendingDecode {
     lookup: u32,
     lookup_start: usize,
     lookup_cap: usize,
+    /// DFlash2 proposes this cycle's drafts ([`Model::d2_append`]); their
+    /// positions' top-candidate probabilities feed the acceptance
+    /// calibration.
+    d2: bool,
+    d2_drafts: usize,
+    d2_top: [f32; dflash2::MAX_DRAFT],
+    /// The session's first row in a batched pass (`DecodeBatchImpl`).
+    batch_offset: u32,
 }
 
 impl Default for PendingDecode {
@@ -371,6 +399,10 @@ impl Default for PendingDecode {
             lookup: 0,
             lookup_start: 0,
             lookup_cap: 0,
+            d2: false,
+            d2_drafts: 0,
+            d2_top: [0.0; dflash2::MAX_DRAFT],
+            batch_offset: 0,
         }
     }
 }
@@ -400,7 +432,12 @@ impl Model {
         if options.max_draft_tokens == 0 {
             return Err("draft token limit must be positive".into());
         }
-        if options.mtp_model_path.is_some() && options.max_draft_tokens > MAX_DRAFT_TOKENS {
+        if options.mtp_model_path.is_some() && options.dflash_model_path.is_some() {
+            return Err("MTP and DFlash2 drafters are exclusive".into());
+        }
+        if (options.mtp_model_path.is_some() || options.dflash_model_path.is_some())
+            && options.max_draft_tokens > MAX_DRAFT_TOKENS
+        {
             return Err("Flash-Next MTP supports at most seven draft tokens".into());
         }
         // The kernels' code objects load while the GGUF headers are read,
@@ -463,7 +500,9 @@ impl Model {
         };
         let mut device = device;
         let mut draft_specials = None;
-        if mtp.is_some() && device.output.rows > DRAFT_VOCAB_PREFIX {
+        let mut d2_specials = None;
+        let dflash_path = options.dflash_model_path.clone();
+        if (mtp.is_some() || dflash_path.is_some()) && device.output.rows > DRAFT_VOCAB_PREFIX {
             let mut specials: Vec<i32> = tokenizer
                 .special_ids()
                 .filter(|&id| id >= DRAFT_VOCAB_PREFIX && id < device.output.rows)
@@ -473,17 +512,25 @@ impl Model {
             specials.dedup();
             // A vocabulary with more special tokens than table rows drafts
             // over the full head.
-            if specials.len() < DRAFT_VOCAB_EXTRA_ROWS as usize {
+            if specials.len() < DRAFT_VOCAB_EXTRA_ROWS as usize && mtp.is_none() {
+                // DFlash2 (`Dflash2::open`'s prefix): the drafter keeps the
+                // tables.
+                d2_specials = Some(specials);
+            } else if specials.len() < DRAFT_VOCAB_EXTRA_ROWS as usize {
                 device.set_draft_vocab(&stream, DRAFT_VOCAB_PREFIX, specials.clone())?;
                 draft_specials = Some(specials);
             }
         }
         drop(stream);
         let max_batch = (WIDE_PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS).min(options.max_context);
-        let max_logit_rows =
-            if mtp.is_some() { max_batch.min(options.max_draft_tokens + 1) } else { 1 };
+        let max_logit_rows = if mtp.is_some() || dflash_path.is_some() {
+            max_batch.min(options.max_draft_tokens + 1)
+        } else {
+            1
+        };
+        let device = Arc::new(device);
         let executor = Executor::new(
-            Arc::new(device),
+            Arc::clone(&device),
             ngram,
             Options {
                 max_batch,
@@ -491,8 +538,18 @@ impl Model {
                 max_logit_rows,
                 max_speculative: max_logit_rows,
                 max_context: options.max_context,
+                dflash2_layers: if dflash_path.is_some() { dflash2::TARGET_LAYERS } else { [0; 5] },
             },
         )?;
+        // The drafter's scratch belongs to the executor's stream, where its
+        // passes run.
+        let dflash = match &dflash_path {
+            Some(path) => {
+                let prefix = if d2_specials.is_some() { DRAFT_VOCAB_PREFIX } else { 0 };
+                Some(Dflash2::open(executor.stream(), path, device, prefix)?)
+            }
+            None => None,
+        };
         let snapshots = Snapshotter {
             saver: executor.saver()?,
             vocab: executor.config().vocab_size,
@@ -508,6 +565,8 @@ impl Model {
             batch_policy: BatchController::default(),
             vision,
             draft_specials,
+            dflash,
+            d2_specials,
             expanded_q8_0,
         })
     }
@@ -638,6 +697,11 @@ impl Model {
         self.executor.has_mtp()
     }
 
+    /// A DFlash2 drafter is attached (`HasDflash2`).
+    pub fn has_dflash2(&self) -> bool {
+        self.dflash.is_some()
+    }
+
     pub fn decode_concurrency(&self) -> u32 {
         self.options.decode_concurrency
     }
@@ -666,7 +730,12 @@ impl Model {
         } else {
             0
         };
-        self.executor.session_bytes(mode, context, depth)
+        let drafter = if mode == SessionMode::Speculative && self.dflash.is_some() {
+            dflash2::State::bytes()
+        } else {
+            0
+        };
+        self.executor.session_bytes(mode, context, depth) + drafter
     }
 }
 

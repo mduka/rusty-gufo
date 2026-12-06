@@ -360,7 +360,9 @@ bool GatedDeltaNetBatchRows(
     float* const* state_3, float* const* state_4, float* const* state_5,
     float* const* state_6, float* const* conv_0, float* const* conv_1,
     float* const* conv_2, float* const* conv_3, float* const* conv_4,
-    float* const* conv_5, float* const* conv_6, const std::uint32_t* n_tokens,
+    float* const* conv_5, float* const* conv_6, float* const* ring,
+    const std::uint32_t* chain_start, const std::uint32_t* chain_rows,
+    const std::uint32_t* chain_flush, const std::uint32_t* n_tokens,
     std::uint32_t count, std::uint32_t k_heads, std::uint32_t v_heads,
     float eps, hipStream_t stream) {
   // The batch kernels keep up to eight tokens per thread in registers.
@@ -380,14 +382,24 @@ bool GatedDeltaNetBatchRows(
     if (n == 0 || n > kMaxTokens) {
       return false;
     }
-    const bool rows = state_rows[0][i] != nullptr;
+    const bool chained = ring[i] != nullptr;
+    // A chain stays within its ring (GdnChainWords); a plain request has
+    // none.
+    if (chained ? chain_start[i] >= kGdnChainSlots ||
+                      chain_rows[i] > kGdnChainRows || chain_flush[i] > 1
+                : chain_start[i] != 0 || chain_rows[i] != 0 ||
+                      chain_flush[i] != 0) {
+      return false;
+    }
+    const bool rows = (chained ? conv_rows[0][i] : state_rows[0][i]) != nullptr;
     for (std::uint32_t r = 0; r < kRollbackCapacity; ++r) {
       const bool state_row = state_rows[r][i] != nullptr;
       const bool conv_row = conv_rows[r][i] != nullptr;
-      // Rows only with the full state, both lists alike, and every proper
+      // Rows only with the full state, both lists alike (a chain keeps its
+      // update rows in the ring instead of state rows), and every proper
       // prefix covered.
-      if (state_row != conv_row || (state_row && !rows) ||
-          (rows && r + 1 < n && !state_row)) {
+      if (state_row != (conv_row && !chained) || (conv_row && !rows) ||
+          (rows && r + 1 < n && !conv_row)) {
         return false;
       }
     }
@@ -404,7 +416,10 @@ bool GatedDeltaNetBatchRows(
             out[i],
             {},
             {},
-            n};
+            n,
+            ring[i],
+            nullptr,
+            {0, chain_start[i], chain_rows[i], chain_flush[i]}};
     for (std::uint32_t r = 0; r < kRollbackCapacity; ++r) {
       item.state_snapshots.rows[r] = state_rows[r][i];
       item.conv_snapshots.rows[r] = conv_rows[r][i];
@@ -415,7 +430,7 @@ bool GatedDeltaNetBatchRows(
   // launcher) and no queued work still reads it (the contract), so the
   // kernels read what the host writes here, as from the C++ executor's
   // batch_gdn_host_.
-  static_assert(sizeof(GdnBatchItem) == 200);
+  static_assert(sizeof(GdnBatchItem) == 232);
   auto* slot = static_cast<GdnBatchItem*>(items_slot);
   std::copy_n(items, count, slot);
   return GatedDeltaNetBatch(slot, count, max_tokens, (1U << count) - 1,

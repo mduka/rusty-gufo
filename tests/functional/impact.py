@@ -62,7 +62,7 @@ def changed_paths(repo, base, head):
 
 def plan(manifest, paths, models=None):
     selected, deferred, excluded, obligations, resolutions = {}, {}, {}, [], []
-    # Entries name a model (all its modes) or one profile such as flash-next-q4/mtp.
+    # Entries name a model (all its modes) or one profile such as flash-next-q4/dflash2.
     model_filter = set(models) if models else None
     known_models = {row["model"] for row in manifest["profiles"].values()}
     if model_filter is not None and not model_filter <= known_models | set(manifest["profiles"]):

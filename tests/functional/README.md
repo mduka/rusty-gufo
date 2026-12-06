@@ -298,11 +298,12 @@ Qwen27 Q4/Q8 can omit the requested line or call a tool instead, so these parser
 checks must not depend on a model following a request to copy tool markup.
 
 No hosted workflow runs these suites: they need the gfx1151 and local weights.
-`cluster.py` executes a Flash-Next plan locally, with the Q4 shards, MTP sidecar
-and vision projector under `--weights` in the Hugging Face repository layout:
+`cluster.py` executes a Flash-Next plan locally, with the Q4 shards and vision
+projector under `--weights` in the Hugging Face repository layout, and the
+DFlash2 drafter (`dflash2` profiles) or the MTP sidecar (`mtp`) beside them:
 
 ```sh
-python3 tests/functional/impact.py --model flash-next-q4/mtp \
+python3 tests/functional/impact.py --model flash-next-q4/dflash2 \
   --repo . --base main --head HEAD --output /tmp/functional-plan.json
 python3 tests/functional/cluster.py --plan /tmp/functional-plan.json \
   --binary target/release/gufo --weights /path/to/Qwen3.8-Flash-Next-GGUF \
@@ -441,7 +442,7 @@ or timing margins; retain the original timeout failure when investigating it.
 | --- | --- | --- |
 | Qwen27B Q4_K_XL | `off`, `dflash2` | `--dflash-model` |
 | Qwen27B Q8_K_XL | `off`, `dflash2` | `--dflash-model` |
-| Flash-Next Q4_K_XL | `off`, `mtp` | `--mtp-model` |
+| Flash-Next Q4_K_XL | `off`, `dflash2`, `mtp` | `--dflash-model`, `--mtp-model` |
 | DeepSeek Flash 0731 | `off`, `dspark` | `--dspark-model` |
 
 Keep the sidecar path in the `off` command to test the explicit override.

@@ -791,12 +791,21 @@ fn start_flash_next(
                 max_draft_tokens: options.max_draft_tokens,
             })
         }
+        serve_cli::SpeculativeBackend::DFlash => None,
         _ => {
             return Err(Error::invalid(
-                "Qwen3.8-Flash-Next HTTP models support only MTP speculative decoding \
-                 (--speculative mtp --mtp-model)",
+                "Qwen3.8-Flash-Next HTTP models support MTP and DFlash2 speculative decoding",
             ));
         }
+    };
+    let dflash_model_path = match options.speculative {
+        serve_cli::SpeculativeBackend::DFlash if options.draft_model_path.is_empty() => {
+            return Err(Error::invalid(
+                "Qwen3.8-Flash-Next DFlash2 decoding requires --dflash-model",
+            ));
+        }
+        serve_cli::SpeculativeBackend::DFlash => Some(options.draft_model_path.clone().into()),
+        _ => None,
     };
     let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
     let runner = gufo_qwen38_flash_next::llm_engine::new(&RunnerOptions {
@@ -804,6 +813,7 @@ fn start_flash_next(
         max_context: options.max_context,
         persistence: disk_cache,
         mtp,
+        dflash_model_path,
         sessions: session_count,
         vision_model_path: (!options.vision_model.is_empty())
             .then(|| options.vision_model.clone().into()),

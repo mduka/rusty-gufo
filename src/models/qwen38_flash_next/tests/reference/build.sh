@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the C++ dump programs here against a Gufo v0.39.0 source tree built
+# Builds the C++ dump programs here against a Gufo v0.40.0 source tree built
 # with its release preset (docs/development/PARITY.md, "The C++ reference"):
 # each compiles with the flags of the model's runner.cpp and links with the
 # gufo binary's link line. The programs land in the current directory.

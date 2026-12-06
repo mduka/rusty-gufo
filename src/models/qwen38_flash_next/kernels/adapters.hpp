@@ -170,9 +170,13 @@ void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
 /// GatedDeltaNetBatch over `count` requests given as lists: request i has
 /// `n_tokens[i]` (1-8) rows, and with `state_rows[0][i]` its rollback rows
 /// `state_rows[r][i]` and `conv_rows[r][i]` for every r < n_tokens[i] - 1
-/// (row 0 the full state). The descriptors go to `items_slot` (eight of 200
-/// bytes): memory the host addresses at its device address and that no
-/// queued work still reads.
+/// (row 0 the full state). A request with `ring[i]` chains its recurrent
+/// state (GdnBatchItem::ring) with the words chain_start[i],
+/// chain_rows[i] and chain_flush[i] (its history already in `conv_state`):
+/// it brings no state rows, and its conv rows, if any, cover every proper
+/// prefix. The descriptors go to `items_slot` (eight of 232 bytes): memory
+/// the host addresses at its device address and that no queued work still
+/// reads.
 /// False, launching nothing, when a request brings rows without the full
 /// state, or too few rows.
 [[nodiscard]] bool GatedDeltaNetBatchRows(
@@ -186,7 +190,9 @@ void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
     float* const* state_3, float* const* state_4, float* const* state_5,
     float* const* state_6, float* const* conv_0, float* const* conv_1,
     float* const* conv_2, float* const* conv_3, float* const* conv_4,
-    float* const* conv_5, float* const* conv_6, const std::uint32_t* n_tokens,
+    float* const* conv_5, float* const* conv_6, float* const* ring,
+    const std::uint32_t* chain_start, const std::uint32_t* chain_rows,
+    const std::uint32_t* chain_flush, const std::uint32_t* n_tokens,
     std::uint32_t count, std::uint32_t k_heads, std::uint32_t v_heads,
     float eps, hipStream_t stream);
 

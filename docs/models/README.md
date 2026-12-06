@@ -10,7 +10,7 @@ describes, and mind their licenses.
 | Qwen3.8 27B | Unsloth's Q4/Q8 GGUF, DFlash2 drafter, vision sidecar | Text, images → text | [Qwen3.8 27B](qwen3.8-27b/README.md) |
 | Qwen3.5 0.8B to 9B (dense) | Unsloth's GGUFs | Text → text | [Qwen3.5](qwen3.5/README.md) |
 | Qwen3.6 35B-A3B | Unsloth's Q4/Q8 GGUF with MTP layer, DFlash2 draft, vision sidecar | Text, images → text | [Qwen3.6 35B-A3B](qwen3.6-35b-a3b/README.md) |
-| Qwen3.8 Flash-Next | Unsloth's sharded Q4 GGUF, MTP sidecar, vision sidecar | Text, images → text | [Qwen3.8 Flash-Next](qwen3.8-flash-next/README.md) |
+| Qwen3.8 Flash-Next | Unsloth's sharded Q4 GGUF, incoai's DFlash2 drafter or the MTP sidecar, vision sidecar | Text, images → text | [Qwen3.8 Flash-Next](qwen3.8-flash-next/README.md) |
 | DeepSeek V4 Flash | antirez's Flash 0731 mixed IQ2/Q2/Q8 GGUF, DSpark support GGUF | Text → text | [DeepSeek V4 Flash](deepseek-v4-flash/README.md) |
 | Gemma 4 (26B-A4B, 31B, 31B QAT) | Unsloth's GGUFs, MTP drafter, vision sidecar | Text, images → text | [Gemma 4](gemma-4/README.md) |
 | Nemotron 3.5 Bolt 74B-A9B | NVIDIA's 24 GB GGUF (IQ2_XXS, NVFP4, Q8_0), LiLiCorr drafter, vision projector | Text, images → text | [Nemotron 3.5 Bolt](nemotron-3.5-bolt/README.md) |

@@ -51,6 +51,15 @@ impl Session {
         // A fully reused prompt can start decoding without a sync. It still
         // starts a new request: no copy cursor, and no wider first step.
         self.lookup.begin_request();
+        self.begin_d2_request();
+    }
+
+    /// A request's own DFlash2 copy trust and sampled calibration: sampled
+    /// widths learn within the request only, so a seeded request replays
+    /// the same widths, and so the same text, whatever ran before it.
+    pub(super) fn begin_d2_request(&mut self) {
+        self.copy_trust = 1.0;
+        self.d2_cal_sampled = Calibration::new(true);
     }
 
     /// Cancellation is checked at forward, layer and snapshot-copy
@@ -80,6 +89,12 @@ impl Model {
             return Err("session context is outside the model limits".into());
         }
         let native = self.executor.create_session(mode, max_context)?;
+        let d2 = match &self.dflash {
+            Some(dflash) if mode == SessionMode::Speculative => {
+                Some(dflash.new_state(self.executor.stream())?)
+            }
+            _ => None,
+        };
         Ok(Session {
             native,
             tokens: Vec::new(),
@@ -97,11 +112,21 @@ impl Model {
             anchor_hint: None,
             valid: true,
             draft_vocab: DraftVocab::new(
-                DRAFT_VOCAB_EXTRA_ROWS - self.draft_specials.as_ref().map_or(0, |s| s.len() as u32),
+                DRAFT_VOCAB_EXTRA_ROWS - self.specials().map_or(0, |s| s.len() as u32),
             ),
             draft_vocab_stale: false,
             lookup: PromptLookup::default(),
+            copy_trust: 1.0,
+            d2,
+            d2_cal: Calibration::new(false),
+            d2_cal_sampled: Calibration::new(true),
         })
+    }
+
+    /// The special tokens above the draft prefix the small head or the
+    /// DFlash2 drafter's tables hold (`draft_specials_`).
+    fn specials(&self) -> Option<&Vec<i32>> {
+        self.draft_specials.as_ref().or(self.d2_specials.as_ref())
     }
 
     /// Prefix and special tokens: always in the small head
@@ -109,7 +134,7 @@ impl Model {
     pub(super) fn in_draft_subset(&self, token: i32) -> bool {
         token >= 0
             && ((token as u32) < DRAFT_VOCAB_PREFIX
-                || self.draft_specials.as_ref().is_some_and(|s| s.binary_search(&token).is_ok()))
+                || self.specials().is_some_and(|s| s.binary_search(&token).is_ok()))
     }
 
     /// Brings the session's draft table up to its committed tokens
@@ -157,6 +182,9 @@ impl Model {
         s.lookup.clear();
         s.hidden_base = 0;
         s.draft_length.reset();
+        if let Some(st) = s.d2.as_mut() {
+            st.restart(0);
+        }
         self.executor.mtp_rewind(&mut s.native, 0);
         s.valid = reset.is_ok();
     }
@@ -265,6 +293,7 @@ impl Model {
                     Some(&mut s.logits),
                     &mut checkpoints,
                 )?;
+                self.d2_after_pass(s, feed.prefill, n, &mut checkpoints)?;
                 self.after_pass(s, feed, n, checkpoints, first..last, live)?;
                 if !feed.reached.is_empty() {
                     return Ok(false);
@@ -358,6 +387,9 @@ impl Model {
                 if off + n < feed.tokens.len() { &feed.tokens[off + n..] } else { &feed.after };
             let next_len = if rest.len() <= pass_rows { pass_rows } else { self.pass_chunk() };
             let next = if feed.prefill { &rest[..next_len.min(rest.len())] } else { &[] };
+            if feed.prefill && s.d2.is_some() {
+                self.executor.clear_dflash_features();
+            }
             if feed.prefill && feed.groups > 1 {
                 let layered = self.executor.begin_layered(
                     &mut s.native,
@@ -379,6 +411,7 @@ impl Model {
                 &mut checkpoints,
                 next,
             )?;
+            self.d2_after_pass(s, feed.prefill, n, &mut checkpoints)?;
             self.after_pass(s, feed, n, checkpoints, first..last, live)?;
             if !feed.reached.is_empty() {
                 return Ok(false);
@@ -624,6 +657,7 @@ impl Model {
             return Err("prompt exceeds the session context".into());
         }
         s.lookup.begin_request();
+        s.begin_d2_request();
         if !s.valid {
             self.reset(s);
         }

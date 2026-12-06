@@ -113,6 +113,18 @@ impl GdnChain {
         Ok(Some(apply))
     }
 
+    /// Takes the history word alone (`gdn_conv_pending_`): the rollback
+    /// row (+1) whose history a reader copies into memory before a pass
+    /// that chains on (a batched decode pass), or 0. Refused, like
+    /// [`take`](Self::take), while a chained verification waits for its
+    /// rollback.
+    pub fn take_conv(&mut self) -> Result<u32, &'static str> {
+        if self.speculative && self.deferred() {
+            return Err("recurrent state with a pending speculative batch; roll back first");
+        }
+        Ok(std::mem::take(&mut self.conv))
+    }
+
     /// Forgets the chain of a state the caller overwrites or clears
     /// (`TrimRollback`, `Reset`).
     pub fn discard(&mut self) {
@@ -191,5 +203,14 @@ mod tests {
         assert!(chain.rollback(3, 1).is_err());
         chain.discard();
         assert!(!chain.deferred() && !chain.speculative());
+        // A batched pass takes the history and chains on: its words carry
+        // the rows alone.
+        let words = chain.begin(4);
+        chain.end(words, 4, true);
+        assert!(chain.take_conv().is_err());
+        assert_eq!(chain.rollback(4, 3), Ok(true));
+        assert_eq!(chain.take_conv(), Ok(3));
+        let start = chain.start;
+        assert_eq!(chain.begin(1), [0, start, 3, 0]);
     }
 }

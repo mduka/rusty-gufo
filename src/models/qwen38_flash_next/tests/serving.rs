@@ -37,6 +37,7 @@ fn backend(mtp: bool) -> ScheduledBackend<Runner> {
         persistence: false,
         mtp: mtp.then(|| MtpOptions { model_path: mtp_path(), max_draft_tokens: 7 }),
         sessions: SESSIONS,
+        dflash_model_path: None,
         vision_model_path: None,
         enable_yarn: false,
     })

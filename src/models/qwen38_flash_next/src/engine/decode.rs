@@ -73,6 +73,11 @@ impl Model {
         // budget; a jointly planned greedy batch keeps the planned width as
         // its cap. The controller still backs off to AR.
         let mut drafts = 0;
+        let d2 = s.d2.is_some() && cap > 1;
+        if d2 {
+            // propose the full block; the policy picks the width after
+            drafts = (cap - 1).min(self.options.max_draft_tokens as usize);
+        }
         if s.mtp_enabled() && cap > 1 {
             drafts = match batch_drafts {
                 Some(drafts) => (drafts as usize).min(cap - 1),
@@ -87,7 +92,7 @@ impl Model {
                 drafts = (cap - 1).min(self.options.max_draft_tokens as usize);
             }
         }
-        let width = if s.mtp_enabled() && cap > 1 { 1 + drafts } else { cap };
+        let width = if (s.mtp_enabled() || d2) && cap > 1 { 1 + drafts } else { cap };
         if width == 0 {
             result.stop = true;
             return Ok(());
@@ -110,7 +115,7 @@ impl Model {
             return Ok(());
         }
         result.logprobs.extend(anchor_logprobs);
-        if !s.mtp_enabled() || width < 2 {
+        if (!s.mtp_enabled() && !d2) || width < 2 {
             if s.mtp_enabled() && !defer_head {
                 self.draft_catch_up(s, anchor, false, None, false)?;
             }
@@ -176,12 +181,24 @@ impl Model {
         // sampled copy may only after an accepted copy established its source
         // and a full sampled match still holds: new or short matches keep the
         // neural proposal, since shared syntax alone predicts poorly at
-        // temperature.
-        if self.append_lookup(s, pending, stop_at_eos, 3, sampled) {
-            if !defer_head {
+        // temperature. DFlash2's drafts are cheap and good: once the
+        // request's copies mostly fail (`copy_trust`), a new 12..23-token
+        // match no longer displaces them (thinking-heavy copy prompts +5.5%;
+        // resumed copies keep their rule).
+        if self.append_lookup(s, pending, stop_at_eos, 3, sampled, d2 && s.copy_trust < 0.5) {
+            if !defer_head && !d2 {
                 self.draft_catch_up(s, anchor, false, None, false)?;
             }
             return Ok(());
+        }
+        if d2 {
+            pending.d2 = true;
+            pending.gated = false;
+            self.d2_prepare(s, base as usize)?;
+            if defer_head {
+                return Ok(());
+            }
+            return self.d2_propose(s, pending, sampler, anchor, stop_at_eos);
         }
         if allow_subset {
             self.sync_draft_vocab(s)?;
@@ -213,7 +230,7 @@ impl Model {
                     pending.width = pending.chain.len();
                     break;
                 }
-                if self.append_lookup(s, pending, stop_at_eos, 1, false) {
+                if self.append_lookup(s, pending, stop_at_eos, 1, false, false) {
                     break;
                 }
                 if pending.gate_stops() {
@@ -256,7 +273,8 @@ impl Model {
     /// an end of generation when enabled (`AppendLookup`); true when it
     /// appended any. A sampled copy is a point-mass proposal: accepted with
     /// the target's p(token), and a rejection resamples from the target
-    /// without it.
+    /// without it. `long_match`: a new source needs the sampled match
+    /// length.
     pub(super) fn append_lookup(
         &self,
         s: &Session,
@@ -264,6 +282,7 @@ impl Model {
         stop_at_eos: bool,
         minimum: usize,
         require_resume: bool,
+        long_match: bool,
     ) -> bool {
         let cap = pending.lookup_cap;
         let Some(&last) = pending.chain.last() else {
@@ -272,18 +291,38 @@ impl Model {
         if pending.chain.len() >= cap || (stop_at_eos && self.is_stop_token(last)) {
             return false;
         }
-        let min_match = if pending.sampled { lookup::SAMPLED_MIN_MATCH } else { lookup::MIN_MATCH };
+        let min_match = if pending.sampled || long_match {
+            lookup::SAMPLED_MIN_MATCH
+        } else {
+            lookup::MIN_MATCH
+        };
         let found = s.lookup.find(&s.tokens, &pending.chain, min_match, require_resume);
         if found.length == 0 {
             return false;
         }
-        let available = (cap - pending.chain.len()).min(s.lookup.indexed_tokens() - found.start);
+        // A source that ends where the context does repeats it with period
+        // context - found.start: past the committed history, the copy
+        // continues from the chain and its own proposals. Within a repeated
+        // token or short cycle (padding, separators) the newest, longest
+        // match is one period back; capped at the history, it copied one
+        // period a cycle and never reached the copy-first or wide-copy
+        // widths. A sampled request indexes only its prompt, and its copies
+        // stay within that source.
+        let history = s.tokens.len();
+        let indexed = s.lookup.indexed_tokens();
+        let room = cap - pending.chain.len();
+        let available = if pending.sampled || indexed < history {
+            room.min(indexed - found.start)
+        } else {
+            room
+        };
         if available < minimum {
             return false;
         }
         let mut count = 0;
         while count < available {
-            let token = s.tokens[found.start + count];
+            let at = found.start + count;
+            let token = if at < history { s.tokens[at] } else { pending.chain[at - history] };
             pending.chain.push(token);
             count += 1;
             if pending.sampled {
@@ -328,6 +367,7 @@ impl Model {
         };
         if !pending.speculative {
             s.draft_length.observe_ar_token();
+            self.d2_commit(s, false, pending.base as usize, 1, pending.batch_offset)?;
             s.hidden_base = pending.base;
             s.tokens.push(anchor);
             sampler.accept(anchor as TokenId).map_err(|e| e.to_string())?;
@@ -380,7 +420,59 @@ impl Model {
                 cpu_rows = true;
             }
         }
-        while keep < k {
+        if pending.sampled {
+            // Target rows are evaluated with the draft prefix accepted on a
+            // copy.
+            let mut walk = sampler.clone();
+            let executor = &self.executor;
+            let verify_logits = &mut s.verify_logits;
+            let target = |i: usize| -> Result<SamplingDistribution, String> {
+                if i > 0 {
+                    walk.accept(chain[i] as TokenId).map_err(|e| e.to_string())?;
+                }
+                if pending.gpu_verification && !cpu_rows {
+                    if let Some(compact) = walk
+                        .try_distribution_from_candidates(&candidates[i], MTP_CANDIDATES)
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Ok(compact);
+                    }
+                    // The candidates cannot decide this row under the
+                    // grammar: only its full row comes down.
+                    if verify_logits.len() < max_rows {
+                        *verify_logits = vec![0.0; max_rows];
+                    }
+                    let row = &mut verify_logits[i * vocab..(i + 1) * vocab];
+                    executor.read_verification_rows(i, row)?;
+                    return walk.distribution(row).map_err(|e| e.to_string());
+                }
+                walk.distribution(&verify_logits[i * vocab..(i + 1) * vocab])
+                    .map_err(|e| e.to_string())
+            };
+            let verified =
+                policy::verify_block(vocab, &pending.proposals[..k as usize - 1], sampler, target)?;
+            for &token in &chain[1..=verified.accepted] {
+                if is_stop(token) {
+                    stop_token = Some(token);
+                    result.stop = true;
+                    break;
+                }
+                sampler.accept(token as TokenId).map_err(|e| e.to_string())?;
+                keep += 1;
+            }
+            if !result.stop
+                && let Some(token) = verified.residual
+            {
+                let token = token as i32;
+                if is_stop(token) {
+                    stop_token = Some(token);
+                    result.stop = true;
+                } else {
+                    correction = Some(token);
+                }
+            }
+        }
+        while !pending.sampled && keep < k {
             let row = (keep - 1) as usize;
             if pending.gpu_greedy && !cpu_rows {
                 let prediction = greedy[row];
@@ -407,49 +499,6 @@ impl Model {
                     break;
                 }
                 sampler.accept(prediction.index as TokenId).map_err(|e| e.to_string())?;
-                keep += 1;
-                continue;
-            }
-            if pending.sampled {
-                let proposal = &pending.proposals[row];
-                let mut compact = None;
-                if pending.gpu_verification && !cpu_rows {
-                    compact = policy::try_verify_proposal_candidates(
-                        &candidates[row],
-                        MTP_CANDIDATES,
-                        vocab,
-                        proposal,
-                        sampler,
-                    )?;
-                    if compact.is_none() {
-                        // The candidates cannot decide this row under the
-                        // grammar: only its full row comes down.
-                        if s.verify_logits.len() < max_rows {
-                            s.verify_logits = vec![0.0; max_rows];
-                        }
-                        let logits = &mut s.verify_logits[row * vocab..(row + 1) * vocab];
-                        self.executor.read_verification_rows(row, logits)?;
-                        compact = Some(policy::verify_proposal(logits, proposal, sampler)?);
-                    }
-                }
-                let verified = match compact {
-                    Some(verified) => verified,
-                    None => {
-                        let logits = &s.verify_logits[row * vocab..(row + 1) * vocab];
-                        policy::verify_proposal(logits, proposal, sampler)?
-                    }
-                };
-                let token = verified.token as i32;
-                if is_stop(token) {
-                    stop_token = Some(token);
-                    result.stop = true;
-                    break;
-                }
-                if !verified.accepted {
-                    correction = Some(token);
-                    break;
-                }
-                sampler.accept(verified.token).map_err(|e| e.to_string())?;
                 keep += 1;
                 continue;
             }
@@ -485,10 +534,12 @@ impl Model {
                         .map_err(|e| e.to_string())?;
             }
         }
+        self.d2_commit(s, false, pending.base as usize, keep, pending.batch_offset)?;
         let logits =
             if pending.gpu_verification && !cpu_rows { Some(&mut s.logits[..]) } else { None };
         result.stop_token = stop_token;
         self.executor.rollback(&mut s.native, keep, logits)?;
+        Self::d2_observe(s, pending, keep, result.stop);
         if !pending.gpu_verification || cpu_rows {
             let at = (keep - 1) as usize * vocab;
             s.logits.copy_from_slice(&s.verify_logits[at..at + vocab]);
@@ -515,6 +566,11 @@ impl Model {
                 pending.lookup as usize,
                 (keep - 1 - mtp_accepted) as usize,
             );
+            if mtp_accepted == mtp_drafts {
+                // the copy was reached
+                s.copy_trust = 0.7 * s.copy_trust
+                    + 0.3 * (keep - 1 - mtp_accepted) as f32 / pending.lookup as f32;
+            }
         }
         let mtp_all = mtp_accepted == mtp_drafts;
         let observed = if mtp_all { keep - 1 } else { mtp_accepted };
@@ -530,7 +586,9 @@ impl Model {
             pending.planned_greedy,
         );
         // The next call knows the next anchor: catch-up waits until then.
-        self.executor.mtp_rewind(&mut s.native, pending.base);
+        if s.mtp_enabled() {
+            self.executor.mtp_rewind(&mut s.native, pending.base);
+        }
         let kept = greedy[keep as usize - 1];
         s.anchor_hint = (pending.gpu_greedy
             && !cpu_rows

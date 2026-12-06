@@ -564,6 +564,11 @@ impl Model {
         s.logits = logits;
         s.anchor_hint = None;
         s.hidden_base = info.position - info.hidden_rows;
+        // (session snapshots carry no drafter context: it restarts at the
+        // end)
+        if let Some(st) = s.d2.as_mut() {
+            st.restart(info.position as usize);
+        }
         s.draft_token = 0;
         s.draft_length = restored_policy;
         s.stats = SpeculativeStats::default();

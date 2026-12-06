@@ -685,6 +685,139 @@ fn verify_target(
     Ok(Verification { token, accepted: false })
 }
 
+/// The kept prefix of a block verification and its correction
+/// (`BlockVerification`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockVerification {
+    /// Leading proposals kept (tau).
+    pub accepted: usize,
+    /// The correction after a partial block; `None` when the whole block is
+    /// kept (the next cycle then draws its token from the last row).
+    pub residual: Option<TokenId>,
+}
+
+/// q(token) of a proposal (`ProposalMass`).
+fn proposal_mass(proposal: &Proposal, token: TokenId) -> f64 {
+    let mut mass = 0.0;
+    for i in 0..proposal.size {
+        if proposal.ids[i] == token {
+            mass += f64::from(proposal.probabilities[i]);
+        }
+    }
+    mass
+}
+
+/// sum_x max(weight * p(x) - q(x), 0); x outside p's support adds nothing
+/// (`ResidualMass`).
+fn residual_mass(target: &SamplingDistribution, proposal: &Proposal, weight: f64) -> f64 {
+    let mut sum = 0.0;
+    for entry in target.entries() {
+        sum += (weight * entry.value - proposal_mass(proposal, entry.token)).max(0.0);
+    }
+    sum
+}
+
+/// Block verification (Sun et al., "Block Verification Accelerates
+/// Speculative Decoding", ICLR 2025, Algorithm 2; `VerifyMtpBlock`). It
+/// decides the kept prefix jointly over the block instead of stopping at
+/// the first token-wise rejection: the output still follows the target
+/// distribution exactly, and the expected kept length is never shorter
+/// than token-wise verification.
+///
+/// `target(i)` returns the target distribution for proposal i (the row
+/// after the anchor and proposals `[0, i)`). It is called in increasing
+/// order and stops after the first proposal the target cannot draw: no
+/// longer prefix can be kept, so later rows are never evaluated.
+pub fn verify_block(
+    vocab: usize,
+    proposals: &[Proposal],
+    sampler: &mut SamplerState,
+    mut target: impl FnMut(usize) -> Result<SamplingDistribution, String>,
+) -> Result<BlockVerification, String> {
+    const MAX: usize = 64;
+    let gamma = proposals.len();
+    if gamma == 0 || gamma > MAX {
+        return Err("invalid MTP block length".into());
+    }
+    let mut rows: Vec<SamplingDistribution> = Vec::with_capacity(gamma);
+    // p_i, p_0 = 1
+    let mut weight = [0.0f64; MAX + 1];
+    weight[0] = 1.0;
+    let mut tau = 0;
+    for (i, proposal) in proposals.iter().enumerate() {
+        if proposal.size == 0
+            || proposal.size > MTP_CANDIDATES
+            || proposal.token as usize >= vocab
+            || !proposal.probability.is_finite()
+            || proposal.probability <= 0.0
+            || proposal.probability > 1.0
+        {
+            return Err("invalid MTP proposal".into());
+        }
+        let mut total = 0.0f64;
+        for c in 0..proposal.size {
+            if proposal.ids[c] as usize >= vocab
+                || !proposal.probabilities[c].is_finite()
+                || proposal.probabilities[c] < 0.0
+            {
+                return Err("invalid MTP proposal mass".into());
+            }
+            total += f64::from(proposal.probabilities[c]);
+        }
+        if total != 1.0
+            || proposal_mass(proposal, proposal.token) != f64::from(proposal.probability)
+        {
+            return Err("MTP proposal masses do not match the draw".into());
+        }
+        rows.push(target(i)?);
+        let row = &rows[i];
+        if i > 0 {
+            // h_i = S_i / (S_i + 1 - p_i) for the prefix of i proposals.
+            let s = residual_mass(row, proposal, weight[i]);
+            let den = s + (1.0 - weight[i]);
+            let h = if den > 0.0 { s / den } else { 1.0 };
+            if sampler.uniform() < h {
+                tau = i;
+            }
+        }
+        weight[i + 1] = (weight[i] * row.probability(proposal.token)
+            / f64::from(proposal.probability))
+        .min(1.0);
+        if weight[i + 1].is_nan() || weight[i + 1] <= 0.0 {
+            // every longer prefix has h = 0
+            break;
+        }
+    }
+    if rows.len() == gamma && weight[gamma] > 0.0 && sampler.uniform() < weight[gamma] {
+        tau = gamma;
+    }
+    if tau == gamma {
+        return Ok(BlockVerification { accepted: tau, residual: None });
+    }
+    // Residual max(p_tau * p - q, 0), normalized; p_tau > 0 for any kept tau.
+    let (row, proposal) = (&rows[tau], &proposals[tau]);
+    let sum = residual_mass(row, proposal, weight[tau]);
+    let rng = sampler.mutable_rng_state();
+    if sum.is_nan() || sum <= 0.0 || !sum.is_finite() {
+        let token = row.sample(rng).map_err(|e| e.to_string())?;
+        return Ok(BlockVerification { accepted: tau, residual: Some(token) });
+    }
+    let mut draw = sampling::uniform(rng) * sum;
+    let mut last = None;
+    for entry in row.entries() {
+        let value = (weight[tau] * entry.value - proposal_mass(proposal, entry.token)).max(0.0);
+        if value <= 0.0 {
+            continue;
+        }
+        last = Some(entry.token);
+        draw -= value;
+        if draw < 0.0 {
+            return Ok(BlockVerification { accepted: tau, residual: Some(entry.token) });
+        }
+    }
+    Ok(BlockVerification { accepted: tau, residual: last })
+}
+
 /// The decision on one deterministic draft (`DraftDecision`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DraftDecision {
@@ -762,6 +895,109 @@ mod tests {
     }
 
     // The checks of `tests/models/qwen38_flash_next/mtp_sampling_test.cpp`.
+
+    /// `CheckBlockFrequencies`: block verification over whole decodes with
+    /// a prefix-dependent target and proposal (point-mass copies included)
+    /// gives the target's joint frequencies and keeps at least as many
+    /// drafts as token-wise verification.
+    #[test]
+    fn block_verification_keeps_the_target_distribution() {
+        const VOCAB: usize = 5;
+        const LENGTH: usize = 3;
+        const GAMMA: usize = 3;
+        const TRIALS: u32 = 200_000;
+        let target_logits = |prev: TokenId| {
+            let mut row = [0.3f32, -0.2, 1.1, 0.7, -1.0];
+            row.rotate_left(prev as usize);
+            row
+        };
+        let propose = |prev: TokenId, sampler: &SamplerState, rng: &mut u64| {
+            if prev == 2 {
+                // a copied token
+                let mut copy = Proposal {
+                    ids: [0; MTP_CANDIDATES],
+                    probabilities: [0.0; MTP_CANDIDATES],
+                    size: 1,
+                    token: 4,
+                    probability: 1.0,
+                };
+                copy.ids[0] = 4;
+                copy.probabilities[0] = 1.0;
+                return copy;
+            }
+            let mut candidates = MtpCandidates { size: 3, ..MtpCandidates::default() };
+            candidates.ids[..3].copy_from_slice(&[(prev + 3) % 5, (prev + 1) % 5, prev]);
+            candidates.logits[..3].copy_from_slice(&[1.2, 0.1, -0.7]);
+            sample_proposal(&candidates, sampler, rng).unwrap()
+        };
+        let config = SamplingConfig { temperature: 0.8, seed: 41, ..SamplingConfig::default() };
+        let mut sampler = SamplerState::new(config, &[]).unwrap();
+        let mut counts = [0u32; VOCAB * VOCAB * VOCAB];
+        let (mut block_kept, mut token_kept) = (0usize, 0usize);
+        for _ in 0..TRIALS {
+            let mut out: Vec<TokenId> = Vec::new();
+            // the anchor
+            let mut last = 0;
+            while out.len() < LENGTH {
+                let mut draft_rng = sampling::next_random(sampler.mutable_rng_state());
+                let mut prev = [last; GAMMA + 1];
+                let mut proposals = Vec::with_capacity(GAMMA);
+                for i in 0..GAMMA {
+                    let proposal = propose(prev[i], &sampler, &mut draft_rng);
+                    prev[i + 1] = proposal.token;
+                    proposals.push(proposal);
+                }
+                let mut token_wise = sampler.clone();
+                let mut kept = 0;
+                while kept < GAMMA
+                    && verify_proposal(
+                        &target_logits(prev[kept]),
+                        &proposals[kept],
+                        &mut token_wise,
+                    )
+                    .unwrap()
+                    .accepted
+                {
+                    kept += 1;
+                }
+                token_kept += kept;
+                let rows = sampler.clone();
+                let verified = verify_block(VOCAB, &proposals, &mut sampler, |i| {
+                    rows.distribution(&target_logits(prev[i])).map_err(|e| e.to_string())
+                })
+                .unwrap();
+                block_kept += verified.accepted;
+                out.extend(proposals[..verified.accepted].iter().map(|p| p.token));
+                let next = match verified.residual {
+                    Some(token) => token,
+                    None => sampler
+                        .distribution(&target_logits(prev[GAMMA]))
+                        .unwrap()
+                        .sample(sampler.mutable_rng_state())
+                        .unwrap(),
+                };
+                out.push(next);
+                last = next;
+            }
+            counts[(out[0] as usize * VOCAB + out[1] as usize) * VOCAB + out[2] as usize] += 1;
+        }
+        let p = |prev: TokenId, token: TokenId| {
+            sampler.distribution(&target_logits(prev)).unwrap().probability(token)
+        };
+        for a in 0..VOCAB as TokenId {
+            for b in 0..VOCAB as TokenId {
+                for c in 0..VOCAB as TokenId {
+                    let expected = p(0, a) * p(a, b) * p(b, c);
+                    let got = f64::from(counts[((a * 5 + b) * 5 + c) as usize]) / f64::from(TRIALS);
+                    assert!(
+                        (got - expected).abs() < 0.004,
+                        "block verification distorts joint target frequencies"
+                    );
+                }
+            }
+        }
+        assert!(block_kept >= token_kept, "block verification kept fewer drafts than token-wise");
+    }
 
     use gufo_core::sampling::SamplingConfig;
 

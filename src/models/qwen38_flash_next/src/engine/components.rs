@@ -154,7 +154,8 @@ impl Model {
         s.tokens.resize(target as usize, 0);
         s.draft_vocab_stale = true;
         s.logits.resize(self.vocab_size() as usize, 0.0);
-        Ok(())
+        // A restore without the drafter's window restores none.
+        self.d2_begin_restore(s)
     }
 
     /// Applies a restored frontier whose loads completed (`Validate`). False
@@ -219,6 +220,9 @@ impl Model {
         s.lookup.restore(f.lookup);
         s.draft_token = 0;
         s.stats = SpeculativeStats::default();
+        // The drafter restarts at the frontier, from its cached window when
+        // the restore brought one (rebuilt before its next use).
+        self.d2_finish_restore(s, f.target)?;
         s.valid = true;
         Ok(true)
     }

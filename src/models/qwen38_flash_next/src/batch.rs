@@ -186,10 +186,13 @@ impl Ctx<'_> {
             }
             return Ok(());
         }
-        // Three matrix tiles help 33-48 rows; four cost more than two 32-row
-        // launches. Small outputs with long K sweeps stay at eight. The
+        // Every projection of at least 256 rows takes the integer matrix
+        // tiles in one launch per 32 rows: 8-row launches re-read the
+        // weights each time (2560 x 6144 at 24 rows: 118 against 174 us,
+        // cold). Three matrix tiles help 33-48 rows of the wide K=2560
+        // projections; four tiles cost more than two 32-row launches. The
         // matrix tiles keep each row's vector arithmetic.
-        let matrix = (w.cols == 2560 && w.rows >= 1024) || (w.cols == 320 && w.rows == 10240);
+        let matrix = w.rows >= 256;
         let chunk = if !matrix {
             DECODE_ROWS
         } else if w.cols == 2560 && w.rows >= 8192 && rows > 32 && rows <= 48 {
@@ -658,7 +661,7 @@ impl Pass<'_> {
 }
 
 /// Bytes of one layer's batched GatedDeltaNet descriptors (eight of them).
-const GDN_SLOT_BYTES: usize = 8 * 200;
+const GDN_SLOT_BYTES: usize = 8 * 232;
 
 impl Core {
     fn ensure_batch_gdn(&mut self, stream: &Stream) -> Result<()> {
@@ -697,10 +700,24 @@ impl Executor {
         if items.is_empty() || items.len() > BATCH_SESSIONS {
             return Err("decode batch must contain 1..8 sessions".into());
         }
-        // These passes read the recurrent state as it is: each session's
-        // chain is applied first (`MaterializeGdn`), and they store theirs.
+        // Batched GatedDeltaNet launches chain each request's recurrent state
+        // as the single-request decode route does (Gufo #1550's
+        // `GdnBatchItem::ring`): they take the history a chained rollback
+        // left first (Gufo passes its row to the launch) and keep the chain.
+        // Every other pass reads the recurrent state as it is: each
+        // session's chain is applied first (`MaterializeGdn`), and they
+        // store theirs.
+        let chain_gdn = items.len() > 1
+            && c.ssm_head_dim == 128
+            && c.ssm_conv_kernel == 4
+            && self.core.chains_gdn;
         for item in items.iter_mut() {
-            self.materialize_gdn(item.session)?;
+            if chain_gdn {
+                item.session.materialize_gdn_history(&self.stream, &c)?;
+                item.session.ensure_gdn_ring(&self.stream, &c)?;
+            } else {
+                self.materialize_gdn(item.session)?;
+            }
         }
         // Snapshots borrowing rows the batch writes copy them out first.
         for item in items.iter() {
@@ -792,6 +809,7 @@ impl Executor {
         let heads = c.ple_heads as usize;
         // Each session's rows, in batch order, count for it.
         let mut owners = Vec::with_capacity(items.len());
+        let mut chains = [None; BATCH_SESSIONS];
         {
             let host = self.core.host.tokens.host_mut().map_err(|e| e.to_string())?;
             for (i, item) in items.iter_mut().enumerate() {
@@ -803,8 +821,16 @@ impl Executor {
                 s.mutation_epoch += 1;
                 s.spec_base = s.position;
                 s.spec_tokens = if item.speculative { item.tokens.len() as u32 } else { 0 };
-                // Its verification, if any, rolls back from the rollback rows.
-                s.chain.stored();
+                if chain_gdn {
+                    // Each request's chain words; a flush stores the
+                    // rebuilt state first.
+                    let mut chain = s.chain;
+                    chains[i] = Some(chain.begin(item.tokens.len() as u32));
+                } else {
+                    // Its verification, if any, rolls back from the
+                    // rollback rows.
+                    s.chain.stored();
+                }
                 let at = offsets[i] as usize;
                 for (slot, &t) in host[at..].iter_mut().zip(item.tokens) {
                     *slot = t as u32;
@@ -832,7 +858,7 @@ impl Executor {
             }
             self.core.ple_pending = true;
         }
-        let body = BatchBody { offsets, sparse, complete, rows };
+        let body = BatchBody { offsets, sparse, complete, rows, chains };
         let result = self.core.forward_batch_body(&self.stream, items, &body);
         let drained = self.stream.synchronize();
         self.core.reset_route();
@@ -846,6 +872,11 @@ impl Executor {
             s.position += item.tokens.len() as u32;
             if sparse[i] {
                 s.blocks = complete[i];
+            }
+            if let Some(words) = chains[i] {
+                let n = item.tokens.len() as u32;
+                s.chain.begin(n);
+                s.chain.end(words, n, item.speculative);
             }
         }
         self.core.batch_rows = rows;
@@ -1304,6 +1335,9 @@ struct BatchBody {
     sparse: [bool; BATCH_SESSIONS],
     complete: [u32; BATCH_SESSIONS],
     rows: u32,
+    /// Each session's chain words when the batch chains its recurrent
+    /// state ([`crate::state::Session::chain`]'s `begin`).
+    chains: [Option<[u32; 4]>; BATCH_SESSIONS],
 }
 
 impl Core {
@@ -1387,6 +1421,7 @@ impl Core {
             self.use_scratch();
             let mut pass = self.pass(stream, 0);
             pass.hc_mix_batch(&layer.hc_attn, normed, true, rows)?;
+            pass.capture_dflash(il as u32, rows, false, &[])?;
             match &layer.block {
                 Block::Linear(l) => {
                     if let Some(ssm_in) = &l.ssm_in {
@@ -1661,17 +1696,41 @@ impl Core {
         let mut state = Vec::with_capacity(active.len());
         let mut state_rows: [Vec<Option<DeviceSliceMut<'_, f32>>>; 7] = Default::default();
         let mut conv_rows: [Vec<Option<DeviceSliceMut<'_, f32>>>; 7] = Default::default();
+        // A chained request's ring of this layer and its chain words.
+        let mut ring = Vec::with_capacity(active.len());
+        let (mut chain_start, mut chain_rows, mut chain_flush) =
+            (Vec::new(), Vec::new(), Vec::new());
+        let ring_len = crate::state::gdn_ring_floats(&c);
         let sessions = items
             .iter_mut()
             .enumerate()
             .filter(|(i, _)| active.contains(i))
-            .map(|(_, item)| &mut *item.session);
-        for (slot, s) in sessions.enumerate() {
-            let Session { linear, rollback, spec_tokens, .. } = s;
+            .map(|(i, item)| (b.chains[i], &mut *item.session));
+        for (slot, (words, s)) in sessions.enumerate() {
+            let Session { linear, rollback, spec_tokens, gdn_ring, .. } = s;
+            let ordinal_of = linear[..il].iter().flatten().count();
             let layer = linear[il].as_mut().ok_or("linear layer without state")?;
             conv_state.push(layer.conv_state.as_mut_slice());
             state.push(layer.state.as_mut_slice());
-            // A verification forward keeps rows for its proper prefixes.
+            match words {
+                Some([_, start, rows, flush]) => {
+                    let ordinal = ordinal_of;
+                    let buffer = gdn_ring.as_mut().ok_or("chained batch without its ring")?;
+                    ring.push(Some(buffer.slice_mut(ordinal * ring_len..(ordinal + 1) * ring_len)));
+                    chain_start.push(start);
+                    chain_rows.push(rows);
+                    chain_flush.push(flush);
+                }
+                None => {
+                    ring.push(None);
+                    chain_start.push(0);
+                    chain_rows.push(0);
+                    chain_flush.push(0);
+                }
+            }
+            // A verification forward keeps rows for its proper prefixes; a
+            // chained one keeps only their convolution history (its update
+            // rows stay in the ring).
             let saved = if *spec_tokens != 0 { n_tokens[slot] as usize - 1 } else { 0 };
             let mut rows = rollback.iter_mut();
             for r in 0..7 {
@@ -1682,7 +1741,7 @@ impl Core {
                         let len = crate::state::gdn_rollback_row_floats(r as u32, &c);
                         let (conv, st) = row.buffer.as_mut_slice().split_at(state_at);
                         conv_rows[r].push(Some(conv.range(conv_at..state_at)));
-                        state_rows[r].push(Some(st.range(0..len)));
+                        state_rows[r].push(words.is_none().then(|| st.range(0..len)));
                     }
                     None => {
                         conv_rows[r].push(None);
@@ -1734,6 +1793,10 @@ impl Core {
                 c4,
                 c5,
                 c6,
+                &mut ring,
+                &chain_start,
+                &chain_rows,
+                &chain_flush,
                 &n_tokens,
                 n_tokens.len() as u32,
                 c.ssm_num_k_heads,

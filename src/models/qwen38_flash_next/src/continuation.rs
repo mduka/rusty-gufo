@@ -7,8 +7,9 @@
 //! 160-byte metadata block, every linear layer's convolution history and
 //! recurrent state, every attention layer's K, V and pooled indexer rows
 //! (append rows, 256 per chunk) and the raw indexer rows past its last
-//! complete block, the PLE history, and with MTP the draft block's K, V,
-//! pooled and raw rows, its residual and the kept trunk rows. Component
+//! complete block, the PLE history, with MTP the draft block's K, V,
+//! pooled and raw rows, its residual and the kept trunk rows, and with
+//! DFlash2 the drafter's context window (Gufo #1550). Component
 //! order, sizes, byte layouts and the compatibility identity are C++'s, so
 //! Rust and C++ share a disk cache directory. The engine's inventory names
 //! these components ([`crate::llm_engine`]); the host's runner copies them.
@@ -49,6 +50,9 @@ pub enum Part {
     DraftRawKeys,
     DraftResidual,
     KeptHidden,
+    /// The DFlash2 drafter's context window ([`crate::dflash2::WindowHeader`]
+    /// and its rows).
+    DraftWindow,
 }
 
 impl Part {
@@ -88,8 +92,16 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// `kept_rows`: the trunk rows the draft block keeps (MTP only).
-    pub fn new(c: &Config, mtp: bool, context: u32, kept_rows: u32) -> Result<Self, String> {
+    /// `kept_rows`: the trunk rows the draft block keeps (MTP only);
+    /// `draft_window_bytes`: a DFlash2 session's cached drafter window
+    /// ([`crate::dflash2::WINDOW_BYTES`]), zero for none.
+    pub fn new(
+        c: &Config,
+        mtp: bool,
+        context: u32,
+        kept_rows: u32,
+        draft_window_bytes: usize,
+    ) -> Result<Self, String> {
         if context == 0
             || context > c.max_context_length()
             || c.compress_ratio == 0
@@ -156,6 +168,9 @@ impl Layout {
             add(Part::DraftRawKeys, 0, raw, 0);
             add(Part::DraftResidual, 0, c.hc_dim() as usize * 4, 0);
             add(Part::KeptHidden, 0, kept_rows as usize * c.hc_dim() as usize * 4, 0);
+        }
+        if draft_window_bytes != 0 {
+            add(Part::DraftWindow, 0, draft_window_bytes, 0);
         }
         Ok(Self { context, ratio, raw_capacity, mtp, components })
     }
@@ -431,7 +446,7 @@ mod tests {
     fn layout_orders_components_and_frontiers_as_cpp() {
         let mut c = flash_next();
         c.num_layers = 4;
-        let layout = Layout::new(&c, true, 4096, 7).unwrap();
+        let layout = Layout::new(&c, true, 4096, 7, 0).unwrap();
         let parts: Vec<Part> = layout.components().iter().map(|c| c.part).collect();
         assert_eq!(
             parts,
@@ -478,11 +493,11 @@ mod tests {
         assert!(layout.positions(3000, 2999, 0, 0).is_err());
         assert!(layout.positions(40, 41, 10, 9).is_err());
         assert!(layout.positions(40, 39, 11, 9).is_err());
-        let text = Layout::new(&c, false, 4096, 0).unwrap();
+        let text = Layout::new(&c, false, 4096, 0, 0).unwrap();
         assert_eq!(text.components().len(), 14);
         assert!(text.positions(4, 3, 1, 0).is_err());
-        assert!(Layout::new(&c, true, 4096, 0).is_err());
-        assert!(Layout::new(&c, false, 0, 0).is_err());
+        assert!(Layout::new(&c, true, 4096, 0, 0).is_err());
+        assert!(Layout::new(&c, false, 0, 0, 0).is_err());
         let kv = 2 * 256 * 2;
         assert_eq!(
             layout.row_bytes(40, 39, 10, 9).unwrap(),
@@ -499,7 +514,7 @@ mod tests {
     /// `continuation_layout_test.cpp`'s geometry checks.
     fn check_geometry(mtp: bool) {
         let c = flash_next();
-        let layout = Layout::new(&c, mtp, 100_000, 8).unwrap();
+        let layout = Layout::new(&c, mtp, 100_000, 8, 0).unwrap();
         assert_eq!(layout.components().len(), if mtp { 130 } else { 124 });
         assert_eq!(layout.private_bytes(), if mtp { 133_032_096 } else { 131_614_880 });
         assert_eq!(layout.raw_capacity(), 2048);
@@ -538,21 +553,21 @@ mod tests {
         if !mtp {
             assert!(layout.positions(10, 1, 2, 0).is_err());
         }
-        assert_eq!(Layout::new(&c, mtp, 1000, 8).unwrap().raw_capacity(), 1000);
+        assert_eq!(Layout::new(&c, mtp, 1000, 8, 0).unwrap().raw_capacity(), 1000);
         let mut no_ple = c.clone();
         no_ple.ple_layer = None;
-        let no_ple = Layout::new(&no_ple, mtp, 100_000, 8).unwrap();
+        let no_ple = Layout::new(&no_ple, mtp, 100_000, 8, 0).unwrap();
         assert_eq!(layout.private_bytes() - no_ple.private_bytes(), 368_640);
     }
 
     fn check_extended_context(mtp: bool) {
         let native = flash_next();
-        assert!(Layout::new(&native, mtp, native.context_length + 1, 8).is_err());
+        assert!(Layout::new(&native, mtp, native.context_length + 1, 8, 0).is_err());
         for context in [409_600u32, 655_360] {
             let mut scaled = native.clone();
             scaled.rope_scaling.factor = if context == 409_600 { 1.5625 } else { 2.5 };
             scaled.rope_scaling.original_context = 262_144;
-            let layout = Layout::new(&scaled, mtp, context, 8).unwrap();
+            let layout = Layout::new(&scaled, mtp, context, 8, 0).unwrap();
             assert_eq!(scaled.context_length, 262_144);
             assert_eq!(layout.components().len(), if mtp { 130 } else { 124 });
             assert_eq!(layout.raw_capacity(), 2048);
@@ -568,7 +583,7 @@ mod tests {
                     expected
                 );
             }
-            assert!(Layout::new(&scaled, mtp, context + 1, 8).is_err());
+            assert!(Layout::new(&scaled, mtp, context + 1, 8, 0).is_err());
             assert!(layout.positions(context + 1, 0, context / 4, 0).is_err());
         }
     }
@@ -581,7 +596,7 @@ mod tests {
         independent_rows: usize,
     ) {
         let c = flash_next();
-        let layout = Layout::new(&c, mtp, context, 8).unwrap();
+        let layout = Layout::new(&c, mtp, context, 8, 0).unwrap();
         let (mut available, mut required, mut bytes) = (0, 0, 0);
         for class in gufo_engine_runner::backing_plan(ram) {
             assert!(class.block_bytes % 4096 == 0 && class.blocks != 0);
@@ -627,11 +642,22 @@ mod tests {
             check_backing(mtp, 4096, 8 << 30, 8, 8 * 4096);
             check_backing(mtp, 133_760, 8 << 30, 8, 2 * 100_000);
         }
+        // A DFlash2 session: the autoregressive components and the
+        // drafter's window last (`ContinuationLayout`'s draft_window_bytes).
         let c = flash_next();
-        assert!(Layout::new(&c, false, 0, 8).is_err());
-        assert!(Layout::new(&c, true, 100_000, 0).is_err());
+        let text = Layout::new(&c, false, 100_000, 8, 0).unwrap();
+        let drafter = Layout::new(&c, false, 100_000, 8, crate::dflash2::WINDOW_BYTES).unwrap();
+        assert_eq!(drafter.components().len(), text.components().len() + 1);
+        let window = drafter.components().last().unwrap();
+        assert_eq!(window.part, Part::DraftWindow);
+        assert_eq!(window.descriptor.kind, ComponentKind::PrivateState);
+        assert_eq!(window.descriptor.state_bytes, 64 + 2048 * 5120);
+        assert_eq!(drafter.private_bytes() - text.private_bytes(), crate::dflash2::WINDOW_BYTES);
+        assert_eq!(drafter.positions(10, 0, 2, 0).unwrap().last().unwrap().valid_rows, 10);
+        assert!(Layout::new(&c, false, 0, 8, 0).is_err());
+        assert!(Layout::new(&c, true, 100_000, 0, 0).is_err());
         let mut bad = c;
         bad.compress_ratio = 0;
-        assert!(Layout::new(&bad, false, 100_000, 8).is_err());
+        assert!(Layout::new(&bad, false, 100_000, 8, 0).is_err());
     }
 }

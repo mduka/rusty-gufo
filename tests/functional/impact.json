@@ -23,7 +23,7 @@
     "qwen27-q8/off": {"model": "qwen27-q8", "mode": "off", "vision": true},
     "qwen27-q8/dflash2": {"model": "qwen27-q8", "mode": "dflash2", "vision": true},
     "flash-next-q4/off": {"model": "flash-next-q4", "mode": "off", "vision": true},
-    "flash-next-q4/mtp": {"model": "flash-next-q4", "mode": "mtp", "vision": true},
+    "flash-next-q4/dflash2": {"model": "flash-next-q4", "mode": "dflash2", "vision": true},
     "deepseek4/off": {"model": "deepseek4", "mode": "off", "vision": false},
     "deepseek4/dspark": {"model": "deepseek4", "mode": "dspark", "vision": false}
   },
@@ -37,10 +37,10 @@
     "responses": {"covers": ["framing", "streaming"], "uses": ["tokenization", "sampling", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
     "stops": {"covers": ["framing", "limits"], "uses": ["tokenization", "sampling", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
     "conversation": {"covers": ["continuation", "framing", "vision"], "uses": ["tokenization", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "image-inputs": {"covers": ["vision"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/mtp"], "configuration": "standard", "vision_required": true},
-    "image-count": {"covers": ["accounting", "limits", "structured", "vision"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "tool-schemas", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/mtp"], "configuration": "standard", "vision_required": true},
-    "tool-images": {"covers": ["continuation", "tools", "vision"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/mtp"], "configuration": "standard", "vision_required": true},
-    "image-detail": {"covers": ["continuation", "vision"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/mtp"], "configuration": "standard", "vision_required": true},
+    "image-inputs": {"covers": ["vision"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/dflash2"], "configuration": "standard", "vision_required": true},
+    "image-count": {"covers": ["accounting", "limits", "structured", "vision"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "tool-schemas", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/dflash2"], "configuration": "standard", "vision_required": true},
+    "tool-images": {"covers": ["continuation", "tools", "vision"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/dflash2"], "configuration": "standard", "vision_required": true},
+    "image-detail": {"covers": ["continuation", "vision"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/dflash2"], "configuration": "standard", "vision_required": true},
     "structured": {"covers": ["structured"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
     "structured-limits": {"covers": ["limits", "structured"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
     "tool-reasoning": {"covers": ["continuation", "framing", "tools"], "uses": ["tokenization", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
@@ -74,7 +74,7 @@
     "cache-edits": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
     "cache-growth": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
     "cache-depth": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "single-session", "vision_required": false},
-    "cache-stalls": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "scheduling", "generation"], "status": "active", "profiles": ["flash-next-q4/off", "flash-next-q4/mtp"], "configuration": "cache-stalls", "vision_required": false},
+    "cache-stalls": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "scheduling", "generation"], "status": "active", "profiles": ["flash-next-q4/off", "flash-next-q4/dflash2"], "configuration": "cache-stalls", "vision_required": false},
     "cache-rotation": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "single-session", "vision_required": false},
     "cache-concurrency": {"covers": ["continuation", "scheduling"], "uses": ["tokenization", "framing", "sampling", "limits", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
     "cache-shared-prefix": {"covers": ["continuation", "scheduling"], "uses": ["tokenization", "framing", "sampling", "limits", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
@@ -119,7 +119,7 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
+        "flash-next-q4/dflash2",
         "deepseek4/off",
         "deepseek4/dspark"
       ],
@@ -150,7 +150,7 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
+        "flash-next-q4/dflash2",
         "deepseek4/off",
         "deepseek4/dspark"
       ],
@@ -177,7 +177,7 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
+        "flash-next-q4/dflash2",
         "deepseek4/off",
         "deepseek4/dspark"
       ],
@@ -216,7 +216,7 @@
       "priority": 10,
       "profiles": [
         "flash-next-q4/off",
-        "flash-next-q4/mtp"
+        "flash-next-q4/dflash2"
       ],
       "affects": [
         "*"
@@ -253,7 +253,7 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp"
+        "flash-next-q4/dflash2"
       ],
       "affects": [
         "*"
@@ -276,7 +276,7 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp"
+        "flash-next-q4/dflash2"
       ],
       "affects": [
         "vision"
@@ -314,7 +314,7 @@
       "priority": 20,
       "profiles": [
         "flash-next-q4/off",
-        "flash-next-q4/mtp"
+        "flash-next-q4/dflash2"
       ],
       "affects": [
         "continuation"
@@ -338,7 +338,7 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
+        "flash-next-q4/dflash2",
         "deepseek4/off",
         "deepseek4/dspark"
       ],
@@ -363,7 +363,7 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
+        "flash-next-q4/dflash2",
         "deepseek4/off",
         "deepseek4/dspark"
       ],
@@ -388,7 +388,7 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
+        "flash-next-q4/dflash2",
         "deepseek4/off",
         "deepseek4/dspark"
       ],
@@ -412,7 +412,7 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
+        "flash-next-q4/dflash2",
         "deepseek4/off",
         "deepseek4/dspark"
       ],
@@ -452,7 +452,7 @@
       "qwen27-q8/off",
       "qwen27-q8/dflash2",
       "flash-next-q4/off",
-      "flash-next-q4/mtp",
+      "flash-next-q4/dflash2",
       "deepseek4/off",
       "deepseek4/dspark"
     ],

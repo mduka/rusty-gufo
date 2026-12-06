@@ -24,6 +24,10 @@ pub struct RunnerOptions {
     /// A disk cache: the component identity fingerprints the artifacts.
     pub persistence: bool,
     pub mtp: Option<MtpOptions>,
+    /// `--speculative dflash2 --dflash-model`: DFlash2 speculation with the
+    /// drafter at this path, exclusive with `mtp` (`TextSpeculativeConfig`
+    /// with the DFlash backend).
+    pub dflash_model_path: Option<PathBuf>,
     /// Serving sessions, the cost model's fixed concurrency (1..=8).
     pub sessions: usize,
     /// `--mmproj`: the vision sidecar; without it the canonical one next to
@@ -119,6 +123,7 @@ pub(crate) fn load_model(options: &RunnerOptions) -> Result<Loaded> {
             rope_scaling,
             max_context: options.max_context,
             mtp_model_path: options.mtp.as_ref().map(|m| m.model_path.clone()),
+            dflash_model_path: options.dflash_model_path.clone(),
             max_draft_tokens: options
                 .mtp
                 .as_ref()

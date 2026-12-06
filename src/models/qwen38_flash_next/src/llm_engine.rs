@@ -1,9 +1,9 @@
 //! Qwen3.8-Flash-Next as an LLM engine of the host's runner
 //! (`gufo-engine-runner`), which serves it: prompt sync in the model's own
-//! passes with layer groups and in-pass checkpoints read as views, MTP
-//! cycles (drafts, prompt lookup, batched verification) as the rounds of
-//! every decode, the vision encoder inside the passes, and the inventory of
-//! the continuation layout ([`Layout`]).
+//! passes with layer groups and in-pass checkpoints read as views, MTP or
+//! DFlash2 cycles (drafts, prompt lookup, batched verification) as the
+//! rounds of every decode, the vision encoder inside the passes, and the
+//! inventory of the continuation layout ([`Layout`]).
 //!
 //! The inventory names C++'s components in C++'s order with their
 //! descriptors, layout version and the adapter's part of the identity, so a
@@ -63,6 +63,7 @@ use gufo_qwen::vision::{Encoder, ImageCache, ImageContext, count_request_tokens,
 
 use crate::checkpoint::{MAX_PASS_CHECKPOINTS, PrefillCheckpoint};
 use crate::continuation::{self, Layout, Part, decode_metadata, encode_metadata};
+use crate::dflash2::{self, WindowHeader};
 use crate::engine::{
     AdvanceRequest, DecodeRequest, DecodeResult, Model, PausedSync, PrefillSteps, ReachedBoundary,
     SNAPSHOT_PAYLOAD_VERSION, Session, Snapshotter, SpeculativeStats, SyncProgress,
@@ -89,6 +90,7 @@ mod parts {
     pub const DRAFT_RAW_KEYS: u32 = 13;
     pub const DRAFT_RESIDUAL: u32 = 14;
     pub const KEPT_HIDDEN: u32 = 15;
+    pub const DRAFT_WINDOW: u32 = 16;
 }
 
 /// The counts a state's rows follow besides its position
@@ -124,6 +126,7 @@ fn part_id(part: Part) -> u32 {
         Part::DraftRawKeys => parts::DRAFT_RAW_KEYS,
         Part::DraftResidual => parts::DRAFT_RESIDUAL,
         Part::KeptHidden => parts::KEPT_HIDDEN,
+        Part::DraftWindow => parts::DRAFT_WINDOW,
     }
 }
 
@@ -134,13 +137,14 @@ fn rotated_keys(part: u32) -> bool {
 
 /// What Gufo's continuation adapter appends to the model's identity
 /// (`ContinuationAdapter`'s constructor): private components attest the target
-/// checkpoint boundary, then the payload version, the context, MTP, the
-/// verification rows, the narrow prefill chunk and the cost model's
-/// concurrency.
+/// checkpoint boundary, then the payload version, the context, the drafter
+/// (0: none, 1: MTP, 2: DFlash2, whose components are the autoregressive
+/// ones and its window), the verification rows, the narrow prefill chunk
+/// and the cost model's concurrency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LayoutIdentity {
     context: u32,
-    mtp: bool,
+    drafter: u32,
     max_speculative: u32,
     prefill_capacity: u32,
     decode_concurrency: u32,
@@ -181,7 +185,7 @@ fn inventory(layout: &Layout, identity: LayoutIdentity) -> Inventory {
         .identify(2)
         .identify(SNAPSHOT_PAYLOAD_VERSION)
         .identify(identity.context)
-        .identify(u32::from(identity.mtp))
+        .identify(identity.drafter)
         .identify(identity.max_speculative)
         .identify(identity.prefill_capacity)
         .identify(identity.decode_concurrency);
@@ -190,14 +194,11 @@ fn inventory(layout: &Layout, identity: LayoutIdentity) -> Inventory {
 
 /// The restore costs (`Cost`): a fixed least-squares fit of the retained
 /// gfx1151 depth sweep (Gufo's BENCHMARKS.md of this model); the restore
-/// rates are shared measured hardware controls. Diagnostic only
-/// (`event=cost_estimate`).
-fn cost(mode: SessionMode) -> CostEstimate {
-    let (d, e) = if mode == SessionMode::Speculative {
-        (0.000591766466, 0.000067029640)
-    } else {
-        (0.000573457239, 0.000058015348)
-    };
+/// rates are shared measured hardware controls; DFlash2 sessions take the
+/// autoregressive fit. Diagnostic only (`event=cost_estimate`).
+fn cost(mtp: bool) -> CostEstimate {
+    let (d, e) =
+        if mtp { (0.000591766466, 0.000067029640) } else { (0.000573457239, 0.000058015348) };
     CostEstimate { d, e, ram_bytes_per_second: 96e9, disk_bytes_per_second: 3.3e9 }
 }
 
@@ -448,6 +449,9 @@ pub struct FlashNextSession {
     /// healthy when invalidated.
     reuse_mtp: bool,
     restore: Option<Restore>,
+    /// The DFlash2 window header the current capture writes
+    /// ([`EngineState::prepare_capture`]).
+    window: Option<WindowHeader>,
 }
 
 impl FlashNextSession {
@@ -541,6 +545,9 @@ impl FlashNextSession {
         layer: u32,
         f: impl FnOnce(&[Piece<'_>]) -> T,
     ) -> Option<T> {
+        if part == parts::DRAFT_WINDOW {
+            return self.with_window_pieces(f);
+        }
         if !matches!(
             part,
             parts::CONVOLUTION | parts::RECURRENT | parts::PLE_HISTORY | parts::KEPT_HIDDEN
@@ -583,6 +590,47 @@ impl FlashNextSession {
         } else {
             vec![Piece { offset: 0, bytes: bytes.range(0..valid) }]
         };
+        Some(f(&pieces))
+    }
+
+    /// The DFlash2 window a capture reads (`PrivateRegion`'s
+    /// `kDraftWindow`): the header [`EngineState::prepare_capture`] wrote in
+    /// front of the restore buffer, then the window's rows, from the
+    /// executor's checkpoint storage at an in-pass checkpoint (under the
+    /// model's lock) or from the live context ring; zeros past them.
+    fn with_window_pieces<T>(&self, f: impl FnOnce(&[Piece<'_>]) -> T) -> Option<T> {
+        let st = self.session.d2_state()?;
+        let header = self.window?;
+        let mut pieces = vec![Piece {
+            offset: 0,
+            bytes: st.restore_bytes().range(0..dflash2::WINDOW_HEADER_BYTES),
+        }];
+        let rows = header.rows as usize * dflash2::WINDOW_ROW_BYTES;
+        let model;
+        match self.checkpoint() {
+            Some(c) if rows != 0 => {
+                model = lock(&self.model);
+                let window = model.checkpoint_storage(c.slot).ok()?.window()?.cast::<u8>()?;
+                if rows > window.len() {
+                    return None;
+                }
+                pieces.push(Piece {
+                    offset: dflash2::WINDOW_HEADER_BYTES,
+                    bytes: window.range(0..rows),
+                });
+            }
+            None if rows != 0 => {
+                let ring = st.context_bytes()?;
+                let (_, ranges) = st.live_window();
+                let mut offset = dflash2::WINDOW_HEADER_BYTES;
+                for range in ranges.into_iter().filter(|r| !r.is_empty()) {
+                    let len = range.len();
+                    pieces.push(Piece { offset, bytes: ring.range(range) });
+                    offset += len;
+                }
+            }
+            _ => {}
+        }
         Some(f(&pieces))
     }
 
@@ -716,6 +764,11 @@ impl EngineState for FlashNextSession {
             parts::KEPT_HIDDEN if restoring => {
                 native.mtp.as_ref()?.target_hidden.as_slice().cast::<u8>()
             }
+            // A capture assembles the window from pieces
+            // (`with_window_pieces`).
+            parts::DRAFT_WINDOW => {
+                restoring.then(|| self.session.d2_state().map(|st| st.restore_bytes()))?
+            }
             _ => {
                 // Cached keys hold the session's rotation; a checkpoint
                 // holds the native one, which a restore loads and a capture
@@ -733,6 +786,11 @@ impl EngineState for FlashNextSession {
     /// restore's counts first, as its loads write them without a pass
     /// (`EnsureKv`; each load backs its rows, Gufo #1308).
     fn device_mut(&mut self, part: u32, layer: u32) -> Option<DeviceSliceMut<'_, u8>> {
+        if part == parts::DRAFT_WINDOW {
+            // The cached window, validated with the frontier
+            // (`Model::d2_finish_restore`).
+            return self.session.d2_state_mut().map(|st| st.restore_bytes_mut());
+        }
         let counts = self.restore.as_ref().map(|r| r.counts);
         let native = self.session.native_mut();
         match part {
@@ -873,7 +931,14 @@ impl EngineState for FlashNextSession {
         let c = self.counts();
         self.layout.positions(c.target, c.draft, c.blocks, c.draft_blocks).map_err(Error::logic)?;
         let queued = self.session.native().gdn_deferred();
-        lock(&self.model).materialize_gdn(&mut self.session).map_err(runtime)?;
+        let (position, checkpoint) = (self.position(), self.checkpoint().map(|c| c.dflash_rows));
+        let model = lock(&self.model);
+        model.materialize_gdn(&mut self.session).map_err(runtime)?;
+        // The DFlash2 window's header; its live rows are complete when this
+        // returns (Gufo #1607: no capture waits on the execution stream
+        // while a peer records a decode graph).
+        self.window =
+            model.d2_prepare_capture(&mut self.session, position, checkpoint).map_err(runtime)?;
         Ok(queued)
     }
 
@@ -919,6 +984,7 @@ impl EngineState for FlashNextSession {
         self.boundary = None;
         self.paused = None;
         self.restore = None;
+        self.window = None;
         let mut model = lock(&self.model);
         // A reset an invalidation deferred comes first.
         if std::mem::take(&mut self.reset_pending) {
@@ -1214,9 +1280,10 @@ impl FlashNextEngine {
     }
 
     /// The engine of a loaded `model` with states of `context` rows, drafting
-    /// with its MTP block when `use_mtp`; `identity` is the component cache's
-    /// model identity. For checks that load the model with options of their
-    /// own (a YaRN scaling, a vision sidecar).
+    /// with its MTP block when `use_mtp` and with its DFlash2 drafter when it
+    /// has one; `identity` is the component cache's model identity. For
+    /// checks that load the model with options of their own (a YaRN scaling,
+    /// a vision sidecar).
     pub fn with_model(
         mut model: Model,
         use_mtp: bool,
@@ -1226,21 +1293,30 @@ impl FlashNextEngine {
         if context > model.max_context() || (use_mtp && !model.has_mtp()) {
             return Err(Error::invalid("invalid Flash-Next adapter configuration"));
         }
-        let mode = if use_mtp { SessionMode::Speculative } else { SessionMode::Autoregressive };
+        // MTP or DFlash2 sessions (speculative decoding).
+        let speculative = use_mtp || model.has_dflash2();
+        let mode = if speculative { SessionMode::Speculative } else { SessionMode::Autoregressive };
         let max_speculative = model.max_speculative();
-        let layout = Layout::new(model.config(), use_mtp, context, max_speculative)
+        let window = if speculative && model.has_dflash2() { dflash2::WINDOW_BYTES } else { 0 };
+        let layout = Layout::new(model.config(), use_mtp, context, max_speculative, window)
             .map_err(Error::invalid)?;
         let mut inventory = inventory(
             &layout,
             LayoutIdentity {
                 context,
-                mtp: use_mtp,
+                drafter: if !speculative {
+                    0
+                } else if use_mtp {
+                    1
+                } else {
+                    2
+                },
                 max_speculative,
                 prefill_capacity: model.prefill_capacity(),
                 decode_concurrency: model.decode_concurrency(),
             },
         );
-        inventory.cost(cost(mode));
+        inventory.cost(cost(use_mtp));
         // Checkpoints borrow the rows (`BorrowRowsView`), unless a step may
         // re-rotate them (see the module notes).
         if !model.dynamic_yarn() {
@@ -1289,7 +1365,7 @@ impl FlashNextEngine {
             // With MTP every decode, of one token or more, is a cycle of the
             // model's batch: a one-token budget beside drafting requests
             // joins their verification as the runner's batches did.
-            decode_in_rounds: use_mtp,
+            decode_in_rounds: speculative,
             // Every prefill pass end restores exactly.
             retains_cancelled_prefill: true,
             prefill_rollback: false,
@@ -1535,6 +1611,7 @@ impl Engine for FlashNextEngine {
             reset_pending: false,
             reuse_mtp: false,
             restore: None,
+            window: None,
         })
     }
 
@@ -1829,11 +1906,19 @@ mod tests {
     #[test]
     fn the_inventory_is_the_continuation_layout() {
         let config = flash_next();
-        for mtp in [false, true] {
-            let layout = Layout::new(&config, mtp, 100_000, 8).unwrap();
+        // Autoregressive, MTP and DFlash2 sessions: the drafter's window is
+        // a private block of its own, last.
+        for drafter in [0u32, 1, 2] {
+            let mtp = drafter == 1;
+            let window = if drafter == 2 { crate::dflash2::WINDOW_BYTES } else { 0 };
+            let layout = Layout::new(&config, mtp, 100_000, 8, window).unwrap();
+            assert_eq!(
+                layout.components().last().map(|c| c.part == Part::DraftWindow),
+                Some(drafter == 2)
+            );
             let identity = LayoutIdentity {
                 context: 100_000,
-                mtp,
+                drafter,
                 max_speculative: 8,
                 prefill_capacity: 4096,
                 decode_concurrency: 2,
@@ -1877,7 +1962,7 @@ mod tests {
                 .iter()
                 .map(|w| u32::from_le_bytes(*w))
                 .collect();
-            assert_eq!(words, [2, SNAPSHOT_PAYLOAD_VERSION, 100_000, u32::from(mtp), 8, 4096, 2]);
+            assert_eq!(words, [2, SNAPSHOT_PAYLOAD_VERSION, 100_000, drafter, 8, 4096, 2]);
         }
     }
 

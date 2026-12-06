@@ -8,8 +8,11 @@
 //! caches below the boundary stay in the live session, which the rest of
 //! the pass only appends to (the raw indexer ring holds top_k + max_batch
 //! rows). A snapshot of both equals one of a pass ending at the boundary.
+//! With a DFlash2 drafter each slot also holds the drafter's context window
+//! at the boundary (`PrefillCheckpoint::dflash_window`), which the engine
+//! writes after the pass.
 
-use gufo_hip::{DeviceBuffer, DeviceSlice, DeviceSliceMut, HipError, Stream};
+use gufo_hip::{DeviceBuffer, DeviceSlice, DeviceSliceMut, F16, HipError, Stream};
 pub use gufo_qwen38_flash_next_kernels::MAX_PASS_CHECKPOINTS;
 
 use crate::config::Config;
@@ -29,13 +32,17 @@ pub(crate) struct Layout {
     ple_len: usize,
     hidden: usize,
     hidden_len: usize,
+    /// The DFlash2 window: [`crate::executor::DFLASH_PREFILL_ROWS`] encoded
+    /// rows of `hidden_size` F16 (as F32 pairs).
+    window: usize,
+    window_len: usize,
     logits: usize,
     vocab: usize,
     len: usize,
 }
 
 impl Layout {
-    fn new(c: &Config, max_speculative: u32, has_mtp: bool) -> Self {
+    fn new(c: &Config, max_speculative: u32, has_mtp: bool, dflash2: bool) -> Self {
         let conv = ((c.ssm_conv_kernel - 1) * c.ssm_conv_channels()) as usize;
         let state = (c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim) as usize;
         let mut at = 0;
@@ -55,6 +62,13 @@ impl Layout {
         let hidden = at;
         let hidden_len = if has_mtp { (max_speculative * c.hc_dim()) as usize } else { 0 };
         at += hidden_len;
+        let window = at;
+        let window_len = if dflash2 {
+            crate::executor::DFLASH_PREFILL_ROWS as usize * c.hidden_size as usize / 2
+        } else {
+            0
+        };
+        at += window_len;
         let logits = at;
         let vocab = c.vocab_size as usize;
         Self {
@@ -65,6 +79,8 @@ impl Layout {
             ple_len,
             hidden,
             hidden_len,
+            window,
+            window_len,
             logits,
             vocab,
             len: logits + vocab,
@@ -81,15 +97,16 @@ pub(crate) struct CheckpointStorage {
 
 impl CheckpointStorage {
     /// Slot 0 lives as long as the executor (`persistent`); the others only
-    /// while a pass with several checkpoints runs.
+    /// while a pass with several checkpoints runs. `drafters`: an MTP block
+    /// and a DFlash2 drafter are attached.
     pub fn new(
         stream: &Stream,
         c: &Config,
         max_speculative: u32,
-        has_mtp: bool,
+        (has_mtp, dflash2): (bool, bool),
         persistent: bool,
     ) -> Result<Self, HipError> {
-        let layout = Layout::new(c, max_speculative, has_mtp);
+        let layout = Layout::new(c, max_speculative, has_mtp, dflash2);
         let buffer = if persistent {
             stream.alloc_persistent::<f32>(layout.len)?
         } else {
@@ -99,14 +116,14 @@ impl CheckpointStorage {
     }
 
     /// Device bytes the storage occupies once allocated.
-    pub fn bytes(c: &Config, max_speculative: u32, has_mtp: bool) -> usize {
-        Layout::new(c, max_speculative, has_mtp).len * 4
+    pub fn bytes(c: &Config, max_speculative: u32, has_mtp: bool, dflash2: bool) -> usize {
+        Layout::new(c, max_speculative, has_mtp, dflash2).len * 4
     }
 
     /// Bytes of a snapshot's mutable prefix: each linear layer's history and
     /// state, and the PLE history.
     pub fn mutable_bytes(c: &Config) -> usize {
-        Layout::new(c, 0, false).hidden * 4
+        Layout::new(c, 0, false, false).hidden * 4
     }
 
     fn range(&self, at: usize, len: usize) -> std::ops::Range<usize> {
@@ -150,6 +167,24 @@ impl CheckpointStorage {
 
     pub fn hidden(&self) -> DeviceSlice<'_, f32> {
         self.buffer.slice(self.range(self.layout.hidden, self.layout.hidden_len))
+    }
+
+    /// The DFlash2 window (`dflash_window`), `None` without a drafter.
+    pub fn window_mut(&mut self) -> Option<DeviceSliceMut<'_, F16>> {
+        let at = self.layout.window;
+        (self.layout.window_len != 0)
+            .then(|| self.buffer.slice_mut(at..at + self.layout.window_len).cast::<F16>())
+            .flatten()
+    }
+
+    pub fn window(&self) -> Option<DeviceSlice<'_, F16>> {
+        (self.layout.window_len != 0)
+            .then(|| {
+                self.buffer
+                    .slice(self.range(self.layout.window, self.layout.window_len))
+                    .cast::<F16>()
+            })
+            .flatten()
     }
 
     pub fn logits_mut(&mut self) -> DeviceSliceMut<'_, f32> {
@@ -218,6 +253,9 @@ pub struct PrefillCheckpoint {
     pub(crate) ngram: NgramHistory,
     /// The boundary token's logits, read after the pass.
     pub(crate) logits: Vec<f32>,
+    /// DFlash2: the valid rows of the slot's drafter window, written after
+    /// the pass (`dflash_rows`).
+    pub(crate) dflash_rows: u32,
 }
 
 impl PrefillCheckpoint {
@@ -267,6 +305,7 @@ impl PrefillCheckpoint {
             ),
             ngram,
             logits: vec![0.0; c.vocab_size as usize],
+            dflash_rows: 0,
         })
     }
 }

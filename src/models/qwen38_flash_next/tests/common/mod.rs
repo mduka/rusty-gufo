@@ -32,6 +32,21 @@ pub fn mtp_path() -> PathBuf {
     artifact("GUFO_FLASH_NEXT_MTP_MODEL")
 }
 
+/// incoai's DFlash2 drafter (`GUFO_FLASH_NEXT_DFLASH_MODEL`, else the pinned
+/// one in the Hugging Face cache).
+pub fn dflash_path() -> PathBuf {
+    std::env::var_os("GUFO_FLASH_NEXT_DFLASH_MODEL").map_or_else(
+        || {
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join(
+                ".cache/huggingface/hub/models--incoai--Qwen3.8-Flash-Next-DFlash2-GGUF/\
+                 snapshots/4f5a39be8f0a9e9a573ac9824251830a8f4096d9/\
+                 Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf",
+            )
+        },
+        PathBuf::from,
+    )
+}
+
 /// The vision sidecar (`GUFO_FLASH_NEXT_MMPROJ`, else the pinned one in the
 /// Hugging Face cache).
 pub fn vision_sidecar() -> PathBuf {

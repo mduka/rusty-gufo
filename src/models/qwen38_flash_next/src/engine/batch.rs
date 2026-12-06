@@ -270,6 +270,7 @@ impl Model {
                 .collect();
             self.draft_catch_up_batch(&mut catch_up, &propose)?;
         }
+        self.d2_propose_batch(requests, &mut pending)?;
         // Each round shares the predictor's projections across the ready
         // sessions.
         loop {
@@ -317,7 +318,7 @@ impl Model {
                     p.width = p.chain.len();
                     continue;
                 }
-                if self.append_lookup(r.session, p, r.stop_at_eos, 1, false) {
+                if self.append_lookup(r.session, p, r.stop_at_eos, 1, false, false) {
                     continue;
                 }
                 if p.gate_stops() {
@@ -396,8 +397,10 @@ impl Model {
         }
         let mut offset = 0u32;
         for (i, r) in requests.iter_mut().enumerate() {
-            let p = &pending[i];
+            let p = &mut pending[i];
             let row_offset = offset;
+            p.batch_offset = row_offset;
+            let p = &*p;
             if included[i] {
                 offset += p.chain.len() as u32;
             }
@@ -495,7 +498,11 @@ impl Model {
                 continue;
             }
             let s = &mut *r.session;
-            match self.executor.select_batch_logits(row as u32, 1, Some(&mut s.logits[..])) {
+            let selected = self
+                .executor
+                .select_batch_logits(row as u32, 1, Some(&mut s.logits[..]))
+                .and_then(|()| self.d2_commit(s, false, s.tokens.len(), 1, row as u32));
+            match selected {
                 Ok(()) => {
                     s.hidden_base = s.tokens.len() as u32;
                     s.tokens.push(r.token);

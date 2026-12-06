@@ -1119,8 +1119,14 @@ mod flash_next {
             .max(max_depth.max(16) + max_generation + 1)
             .max(o.validate_prefill_tokens + 1);
         let mtp = o.speculative_backend == "mtp";
-        if !o.speculative_backend.is_empty() && !mtp {
-            return Err("Error: Qwen3.8-Flash-Next supports only --speculative mtp or off".into());
+        let dflash = o.speculative_backend == "dflash2";
+        if !o.speculative_backend.is_empty() && !mtp && !dflash {
+            return Err(
+                "Error: Qwen3.8-Flash-Next supports --speculative mtp, dflash2 or off".into()
+            );
+        }
+        if dflash && o.dflash_model_path.is_empty() {
+            return Err("Error: --speculative dflash2 requires --dflash-model".into());
         }
         if mtp && o.mtp_model_path.is_empty() {
             return Err("Error: --speculative mtp requires --mtp-model".into());
@@ -1131,8 +1137,8 @@ mod flash_next {
                     .into(),
             );
         }
-        if mtp && o.min_draft_tokens != 1 {
-            return Err("Error: Flash-Next MTP requires --min-draft-tokens 1".into());
+        if (mtp || dflash) && o.min_draft_tokens != 1 {
+            return Err("Error: Flash-Next MTP and DFlash2 require --min-draft-tokens 1".into());
         }
         let Ok(context) = u32::try_from(required) else {
             return Err("Error: Flash-Next context is out of range".into());
@@ -1143,6 +1149,7 @@ mod flash_next {
             ModelOptions {
                 max_context: context,
                 mtp_model_path: mtp.then(|| o.mtp_model_path.clone().into()),
+                dflash_model_path: dflash.then(|| o.dflash_model_path.clone().into()),
                 max_draft_tokens: o.draft_tokens.max(1),
                 ..ModelOptions::default()
             },

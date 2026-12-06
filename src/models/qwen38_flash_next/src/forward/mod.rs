@@ -15,7 +15,7 @@ use crate::checkpoint::CheckpointStorage;
 use crate::config::Config;
 use crate::device::{Attention, DraftHead, Linear, Matrix, Mixer, Moe, Ple};
 use crate::executor::{
-    DRAFT_SKETCH_MARGIN, MIX_NEXT_BYTES, PREFETCH_BLOCKS, PREFETCH_MIXER_BYTES,
+    DRAFT_SKETCH_MARGIN, DflashCapture, MIX_NEXT_BYTES, PREFETCH_BLOCKS, PREFETCH_MIXER_BYTES,
     PREFETCH_OUTPUT_BYTES, PlePrefetch, Side,
 };
 use crate::ngram::NgramTable;
@@ -148,6 +148,8 @@ pub(crate) struct Pass<'e> {
     /// fused decode mixer's idle blocks load into the cache (Gufo #1459,
     /// `mix_next_`).
     pub mix_next: Option<&'e Matrix>,
+    /// The DFlash2 feature rows the pass captures, `None` without a drafter.
+    pub dflash: Option<&'e mut DflashCapture>,
 }
 
 /// Queues reads of weight bytes beside the main stream.
@@ -226,6 +228,23 @@ pub(crate) struct Checkpoint<'e> {
 impl Pass<'_> {
     fn c(&self) -> &Config {
         self.ctx.config()
+    }
+
+    /// Captures layer `il`'s input features of this `n`-row pass from the
+    /// residual when `il` is a DFlash2 layer (`CaptureDflash`; after its
+    /// attention mixer): a prompt pass's windows ending at its end and at
+    /// each checkpoint (`checkpoints`: their rows), others all rows.
+    pub fn capture_dflash(
+        &mut self,
+        il: u32,
+        n: u32,
+        prompt: bool,
+        checkpoints: &[u32],
+    ) -> Result<()> {
+        let Some(capture) = self.dflash.as_deref_mut() else {
+            return Ok(());
+        };
+        capture.capture(self.ctx.stream, self.s.res.as_slice(), il, n, prompt, checkpoints)
     }
 
     fn inject_offset(&self) -> usize {

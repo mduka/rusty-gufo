@@ -7,7 +7,12 @@ serving checks live in
 `prefill`, `cache` or `replay` selects a part of `quality.rs`), its unit checks
 (metadata, n-gram hashing, reads and each sequence's row counts, the MTP
 policy and proposal sampling, the routed batch's report of non-finite router
-logits) next to the code. In-pass prompt checkpoints (`checkpoint.rs`) equal passes
+logits) next to the code. On the device, the executor's `invalid_routing`
+check (Gufo #1596's `--invalid-router-only`, on the artifact) refuses a
+prefill whose first router holds a NaN before the expert GEMMs, returns from
+it with no n-gram read pending, and the next prefill equals the controls bit
+for bit; a routed batch whose last token alone has non-finite router logits
+is refused too. In-pass prompt checkpoints (`checkpoint.rs`) equal passes
 ending at their boundaries: one near a pass end, behind tails the selection
 block alignment lengthens, and without device headroom for their storage;
 with `--ignored` also several deep inside long passes at 32K context
@@ -21,6 +26,7 @@ synthetic ones):
 
 ```sh
 cargo test -p gufo-qwen38-flash-next --lib
+cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --lib invalid_routing
 cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu \
   --test quality --test serving --test snapshot --test checkpoint -- --ignored --nocapture
 ```
@@ -45,7 +51,12 @@ adapter:
 - in-pass checkpoints equal the native in-pass restore and split passes;
 - keys keep the native rotation under dynamic YaRN, also in a capture of a
   session past the native context;
-- image checkpoints restore only with their attachment.
+- image checkpoints restore only with their attachment;
+- a DFlash2 snapshot captured while another session decodes holds the live
+  drafter window and continues exactly, and the peer's steps succeed
+  (`CheckPeerGraphCapture`, Gufo #1607; the drafter is
+  `GUFO_FLASH_NEXT_DFLASH_MODEL`, else the pinned one in the Hugging Face
+  cache).
 
 `conformance.rs` runs the host's checks, autoregressive and with MTP: round
 trips, refusals, lent rows, split prefills, and states decoding together
@@ -84,8 +95,11 @@ words (`GdnChain`), flushed, and applied before readers between them and at
 the end, with and without rollback rows and alpha/beta projected or given
 (`CheckChainedPasses`), the router (`CheckRouterFused`), the sparse
 indexer, the sketched draft head's exact candidate rows, argmax and counters
-(`CheckQ4KSketch`) (`fused_decode.rs`), and the fused mixer with the MoE
-epilogue as its first phase (`hc_mix.rs`):
+(`CheckQ4KSketch`) (`fused_decode.rs`), the fused mixer with the MoE
+epilogue as its first phase (`hc_mix.rs`), and the DFlash2 drafter's context
+GEMV rows against their pass split, top-k against a host sort and the
+target features' stream mean (`dflash2_ops.rs`, part of Gufo #1550's
+`dflash2_ops_test`):
 
 ```sh
 cargo test --profile gpu-test -p gufo-qwen38-flash-next-kernels --features gpu

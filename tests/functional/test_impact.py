@@ -45,14 +45,14 @@ class ImpactTest(unittest.TestCase):
         result = impact.plan(self.manifest, ["src/models/qwen38_flash_next/src/snapshot.rs"])
         self.assertEqual(result["paths"][0]["rules"], ["flash-next-continuation"])
         self.assertEqual({row["profile"] for row in result["selected"]},
-                         {"flash-next-q4/off", "flash-next-q4/mtp"})
+                         {"flash-next-q4/off", "flash-next-q4/dflash2"})
         names = {row["suite"] for row in result["selected"]}
         self.assertLessEqual({"cache", "long-context", "cache-edits", "discovery", "state-edges"}, names)
 
     def test_shared_qwen_is_not_private_qwen27(self):
         result = impact.plan(self.manifest, ["src/core/src/qwen_tokenizer.rs"])
         profiles = {row["profile"] for row in result["selected"]}
-        self.assertIn("flash-next-q4/mtp", profiles)
+        self.assertIn("flash-next-q4/dflash2", profiles)
         self.assertIn("qwen27-q8/dflash2", profiles)
         self.assertNotIn("deepseek4/off", profiles)
         self.assertTrue(result["obligations"])
@@ -107,9 +107,9 @@ class ImpactTest(unittest.TestCase):
 
     def test_profile_filter_keeps_one_mode(self):
         paths = ["src/models/qwen38_flash_next/src/engine/mod.rs"]
-        plan = impact.plan(self.manifest, paths, ["flash-next-q4/mtp"])
+        plan = impact.plan(self.manifest, paths, ["flash-next-q4/dflash2"])
         self.assertTrue(plan["groups"])
-        self.assertEqual({group["profile"] for group in plan["groups"]}, {"flash-next-q4/mtp"})
+        self.assertEqual({group["profile"] for group in plan["groups"]}, {"flash-next-q4/dflash2"})
         self.assertIn("flash-next-q4/off", {row["profile"] for row in plan["out_of_scope"]})
         with self.assertRaises(ValueError):
             impact.plan(self.manifest, paths, ["flash-next-q4/typo"])
@@ -126,10 +126,11 @@ class ImpactTest(unittest.TestCase):
             report = json.loads((output / "summary.json").read_text())
             self.assertEqual(report["status"], "failed")
             self.assertEqual({row["profile"] for row in report["groups"]},
-                             {"flash-next-q4/off", "flash-next-q4/mtp"})
+                             {"flash-next-q4/off", "flash-next-q4/dflash2"})
             for row in report["groups"]:
                 args = row["command"]
-                self.assertIn("--mtp-model", args)
+                self.assertIn("--dflash-model" if row["profile"].endswith("/dflash2")
+                              else "--mtp-model", args)
                 self.assertIn("--mmproj", args)
                 self.assertIn("--record-baseline", args)
 

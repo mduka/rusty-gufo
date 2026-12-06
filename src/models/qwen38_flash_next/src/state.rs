@@ -1667,6 +1667,35 @@ impl Session {
         Ok(())
     }
 
+    /// Copies the history a chained verification's rollback left into
+    /// memory and keeps the chain's update rows (a batched decode pass
+    /// that chains on, Gufo #1550: the C++ launch reads that history from
+    /// its rollback row, `GdnBatchItem::conv_history`). The session must
+    /// be idle.
+    pub(crate) fn materialize_gdn_history(
+        &mut self,
+        stream: &Stream,
+        c: &Config,
+    ) -> Result<(), String> {
+        let conv = self.chain.take_conv()?;
+        if conv == 0 {
+            return Ok(());
+        }
+        let row = self
+            .rollback
+            .get(conv as usize - 1)
+            .ok_or("chained history without its rollback row")?;
+        let conv_len = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
+        for (il, l) in self.linear.iter_mut().enumerate() {
+            let Some(l) = l else { continue };
+            let (conv_at, _) = row.layers[il].ok_or("rollback row of a linear layer")?;
+            stream
+                .copy(row.buffer.slice(conv_at..conv_at + conv_len), l.conv_state.as_mut_slice())
+                .map_err(|e| format!("conv rollback: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Applies the chained work to the recurrent state and history in
     /// memory and synchronizes `stream` (`MaterializeGdn`): the chain's
     /// update rows (`apply_gdn_chains`), then the history a chained

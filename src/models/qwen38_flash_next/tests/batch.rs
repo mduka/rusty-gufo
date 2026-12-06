@@ -64,6 +64,7 @@ fn batched_forwards_match_isolated_ones() {
             max_logit_rows: 8,
             max_speculative: 8,
             max_context: 0,
+            dflash2_layers: [0; 5],
         },
     )
     .unwrap();

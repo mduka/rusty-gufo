@@ -42,13 +42,13 @@ fn words(path: &Path) -> Vec<u32> {
 }
 
 /// A C++ fixture snapshot, which this engine writes byte for byte: the
-/// fixtures of Gufo v0.39.0 have this payload version.
+/// fixtures of Gufo v0.40.0 have this payload version.
 fn cpp_snapshot(path: &Path) -> Vec<u8> {
     let bytes = read(path);
     assert_eq!(
         u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
         SNAPSHOT_PAYLOAD_VERSION,
-        "{}: fixture payload version (record the fixtures with Gufo v0.39.0)",
+        "{}: fixture payload version (record the fixtures with Gufo v0.40.0)",
         path.display()
     );
     bytes

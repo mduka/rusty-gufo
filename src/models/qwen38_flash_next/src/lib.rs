@@ -12,6 +12,8 @@ pub mod checkpoint;
 pub mod config;
 pub mod continuation;
 pub mod device;
+pub mod dflash2;
+pub mod dflash2_policy;
 pub mod engine;
 pub mod executor;
 mod forward;

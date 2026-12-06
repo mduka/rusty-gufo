@@ -150,6 +150,122 @@ pub const fn moe_tiled_scratch(
         + round_256(rows * (k.div_ceil(512) * 512) * 144 / 128 + 128 * 144)
 }
 
+/// The DFlash2 drafter's geometry (`rocm/dflash2.hpp`, `dflash2.hpp`).
+pub mod dflash2 {
+    /// Hidden width, attention widths, heads and the FFN width (`kEmbd`,
+    /// `kQ`, `kKV`, `kHead`, `kHeads`, `kKvHeads`, `kFf`).
+    pub const EMBD: usize = 2560;
+    pub const Q: usize = 4096;
+    pub const KV: usize = 1024;
+    pub const HEAD: usize = 128;
+    pub const HEADS: usize = 32;
+    pub const KV_HEADS: usize = 8;
+    pub const FF: usize = 7680;
+    /// Block rows and layers (`kBlock`, `Dflash2::kLayers`).
+    pub const BLOCK: usize = 8;
+    pub const LAYERS: usize = 5;
+    /// Convolution groups of 16 channels and the coefficients of a row
+    /// (`kGroups`, `kConvCoef`: [side][tap][group]).
+    pub const GROUPS: usize = EMBD / 16;
+    pub const CONV_COEF: usize = 2 * 2 * GROUPS;
+    /// Candidates per proposal, selector rank, target features, the fc
+    /// input width and the shortlist rescored per draft row (`kTopK`,
+    /// `kRank`, `kFeatures`, `kFeat`, `kShortlist`).
+    pub const TOP_K: usize = 16;
+    pub const RANK: usize = 256;
+    pub const FEATURES: usize = 5;
+    pub const FEAT: usize = FEATURES * EMBD;
+    pub const SHORTLIST: usize = 64;
+    /// Most splits of the block attention, sequences of a batch and
+    /// matrices of a K-quant GEMV (`kAttnSplits`, `kMaxSelect`,
+    /// `kMaxGemvMats`).
+    pub const ATTN_SPLITS: usize = 32;
+    pub const MAX_SELECT: usize = 8;
+    pub const MAX_GEMV_MATS: usize = 12;
+    /// Head rows of a session's draft vocabulary table (`kTableRows`).
+    pub const TABLE_ROWS: usize = 1024;
+    /// Most proposals of a selected sequence (`SelectSeq::u`).
+    pub const MAX_PROPOSALS: usize = 7;
+    /// Rows of the GEMVs' int8 scratch and their widest input (`qa`).
+    pub const GEMV_ROWS: usize = 64;
+    pub const GEMV_K: usize = FEAT;
+
+    /// Floats of the top-k workspace of `rows` rows of `n` logits
+    /// (`TopKWorkspace`).
+    pub const fn top_k_workspace(rows: usize, n: usize) -> usize {
+        rows * n.div_ceil(32)
+    }
+
+    /// Splits of the block attention over `nkeys` keys (`AttnSplits`).
+    pub const fn attn_splits(nkeys: usize) -> usize {
+        let n = nkeys.div_ceil(128);
+        if n < 2 {
+            2
+        } else if n > ATTN_SPLITS {
+            ATTN_SPLITS
+        } else {
+            n
+        }
+    }
+
+    /// Floats of one session's split workspace for `nsplits` splits
+    /// (`kAttnWs` for all of them).
+    pub const fn attn_ws_floats(nsplits: usize) -> usize {
+        HEADS * nsplits * BLOCK * (HEAD + 2)
+    }
+
+    /// Bytes of the int8 activation tiles (`qa`) of `rows` rows of `k`
+    /// values: 16-row tiles of k / 32 blocks.
+    pub const fn quant_bytes(rows: usize, k: usize) -> usize {
+        rows.div_ceil(16) * (k / 32) * 512
+    }
+
+    /// Floats of their scales and block sums (`qs`, `xs`).
+    pub const fn quant_scales(rows: usize, k: usize) -> usize {
+        rows.div_ceil(16) * (k / 32) * 16
+    }
+
+    /// Floats of their 16-value sums (`xs16`, Q2_K's).
+    pub const fn quant_sums16(rows: usize, k: usize) -> usize {
+        rows.div_ceil(16) * (k / 32) * 32
+    }
+
+    /// Bytes of the Q2_K copy of `rows` head rows of `k` values
+    /// (`Q8ToQ2K`).
+    pub const fn q2k_bytes(rows: usize, k: usize) -> usize {
+        rows * (k / 256) * 84
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn geometry_matches_the_cpp_header() {
+            assert_eq!(
+                (EMBD, Q, KV, HEAD, HEADS, KV_HEADS, FF),
+                (2560, 4096, 1024, 128, 32, 8, 7680)
+            );
+            assert_eq!(
+                (BLOCK, GROUPS, CONV_COEF, TOP_K, RANK, FEAT),
+                (8, 160, 640, 16, 256, 12800)
+            );
+            assert_eq!((SHORTLIST, ATTN_SPLITS, MAX_SELECT, MAX_GEMV_MATS), (64, 32, 8, 12));
+            assert_eq!(top_k_workspace(56, 248_320), 56 * 7760);
+            // AttnSplits: clamp((nkeys + 127) / 128, 2, kAttnSplits).
+            assert_eq!([attn_splits(8), attn_splits(708), attn_splits(2055)], [2, 6, 17]);
+            assert_eq!(attn_splits(100_000), ATTN_SPLITS);
+            // dflash2.cpp's kAttnWs.
+            assert_eq!(attn_ws_floats(ATTN_SPLITS), 32 * 32 * 8 * 130);
+            // D.qa, qs, xs and xs16: 64 rows of up to kFeat.
+            assert_eq!(quant_bytes(GEMV_ROWS, GEMV_K), 64 * 12800);
+            assert_eq!(quant_scales(GEMV_ROWS, GEMV_K), 64 * 12800 / 32);
+            assert_eq!(quant_sums16(GEMV_ROWS, GEMV_K), 64 * 12800 / 16);
+            assert_eq!(q2k_bytes(248_320, EMBD), 248_320 * 10 * 84);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

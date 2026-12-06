@@ -1,4 +1,4 @@
-# Qwen3.8 Flash-Next: MTP drafting
+# Qwen3.8 Flash-Next: MTP and DFlash2 drafting
 
 How MTP decoding on Flash-Next chooses its drafts. The user-facing summary is
 in the [model page](../../../models/qwen3.8-flash-next/README.md#load-and-run).
@@ -46,7 +46,14 @@ best unpenalized tokens plus every penalized one. Under a grammar (Gufo
 allowed tokens into its 64; the drafts before it must obey the grammar. A
 row whose candidates cannot prove the masked top-k downloads alone. Either
 way the target distribution, acceptance and random draws equal the masked
-full row's. Sampled text can differ across builds when proposals change. All-greedy C>1 batches retain their shared
+full row's. Sampled requests verify each block jointly (block verification,
+Sun et al., ICLR 2025; Gufo #1550's `VerifyMtpBlock`, `policy::verify_block`):
+the kept prefix is the longest one whose acceptance draw succeeds, not the
+prefix before the first token-wise rejection, and the correction is drawn
+from the matching weighted residual. The output keeps the target
+distribution, and the expected kept length is never shorter. Target rows are
+evaluated lazily, with the drafts before them accepted on a copy of the
+sampler. Sampled text can differ across builds when proposals change. All-greedy C>1 batches retain their shared
 planner and may use measured cycle costs. Each request keeps private caches,
 rollback and RNG; snapshots preserve the learned acceptance history.
 Gufo's [MTP qualification](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-flash-next/QUALITY.md) measures it.
@@ -62,7 +69,13 @@ requests first make a neural proposal, then look for a copy extending it;
 a repeated prefix alone can poorly predict new code or field values.
 Their copy sources end at the request's starting context. Earlier parts of
 the same new answer are not indexed for sampled copying; they become eligible
-context on the next request. Greedy requests can also copy their current answer.
+context on the next request. Greedy requests can also copy their current answer,
+and a greedy copy whose source ends where the context does continues past
+the committed history along the repetition it matched (the chain and its own
+copies, one period of the cycle back; Gufo #1601): within a repeated token or
+a short cycle the newest, longest match is one period back, and a copy capped
+at the history proposed one period a cycle, too short for the copy-first gate
+or a wide copy. Sampled copies stay within their source.
 The request's first speculative step skips lookup to avoid delaying its first
 token and records the start of generated text. Later matches cannot extend
 back into the prompt's chat wrapper; a common tool header alone must not
@@ -87,3 +100,53 @@ planner's chosen width, whichever is larger, to limit pauses for other requests.
 All-copy batches retain full width; sampled proposal streams are unchanged.
 Timings report
 `lookup_n` / `lookup_n_accepted`.
+
+## DFlash2
+
+`--speculative dflash2 --dflash-model PATH` loads incoai's
+`Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf` (`incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`
+revision `4f5a39be8f0a`; Q4_K and Q6_K matrices only), Gufo #1550's port of
+the Inkling 2 Mini drafter at Flash-Next's widths: `src/dflash2.rs` (host,
+`dflash2.{hpp,cpp}`), `src/dflash2_policy.rs` (`dflash2_policy.hpp`) and
+`kernels/rocm/dflash2.{hpp,hip}` (verbatim device code, launched through
+`kernels/adapters_dflash2.hip`). MTP and DFlash2 are exclusive.
+
+- **Features.** The drafter reads the completed outputs of target layers 5,
+  15, 25, 35 and 45, averaged over the four hyper-connection streams.
+  `executor::Options::dflash2_layers` captures them right after each of
+  layers 6..46's attention mixer (`DflashCapture`, F16): all rows of a
+  decode, verification or batched pass (they replay as graphs, so their rows
+  always start the small buffer), and of a prompt pass the 2,048 rows ending
+  at its end and at each in-pass checkpoint.
+- **Context.** Each committed row (prompt rows, a verification's kept rows,
+  ordinary decode rows) is encoded once into a ring of encoded rows and the
+  five layers' K/V rings (2,112 rows), in passes of at most eight rows so a
+  row rounds alike however it arrived. Rejected rows are never injected, so
+  the drafter has no rollback. 62 MiB of device state per session; DFlash2
+  sessions keep no MTP state.
+- **Proposal.** One block (anchor plus seven mask rows) per session; the
+  target head's top 16 per row come from a draft-only Q2_K copy of the Q8_0
+  head with exact Q8_0 rescoring. With the draft vocabulary the shortlist
+  reads the head's first 98,304 rows and adds the session's table (the
+  special tokens and the request's other tokens). Greedy takes the
+  selector's argmax path; sampled requests draw each draft from the
+  selector's 16 candidates as exact 2^24-unit masses, which block
+  verification checks. Under a grammar each position's candidates are cut
+  to the admitted ones first (`fit_block`).
+- **Width.** The drafter's top-candidate probability at each position,
+  through a per-session acceptance calibration, gives each prefix's
+  survival; the width maximises expected tokens per cost from a fixed
+  table of verification costs (never timings, so seeded sampled requests
+  replay). Sampled widths are a stopping rule: a draft's verification
+  depends only on what was known before it was drawn. Greedy sessions of a
+  batched step share one drafter pass and joint widths; each sampled session
+  drafts alone.
+- **Cache.** DFlash2 sessions use the autoregressive continuation components
+  plus the drafter's window (its 64-byte header and the last 2,048 encoded
+  rows); the identity's drafter word is 2. An in-pass checkpoint's window is
+  written into its checkpoint slot after the pass; a restore rebuilds the
+  rings from it before the next proposal. Native session snapshots carry no
+  window: the drafter restarts there.
+- **Tests.** `dflash2_policy`'s unit tests port `dflash2_policy_test.cpp`,
+  `policy`'s block verification test the new part of
+  `mtp_sampling_test.cpp`; the launchers' probes run in `tests/extents.rs`.

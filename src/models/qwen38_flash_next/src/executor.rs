@@ -161,6 +161,159 @@ pub struct Options {
     /// The longest session; 0 selects the native context, longer ones need
     /// YaRN (`Config::max_context_length`).
     pub max_context: u32,
+    /// A DFlash2 drafter is attached ([`crate::dflash2`]): speculative
+    /// sessions verify its proposals, and every pass captures its target
+    /// features ([`DflashFeatures`]) at the inputs of these layers (the
+    /// completed outputs of layers 5, 15, 25, 35 and 45); all zero: none.
+    pub dflash2_layers: [u32; 5],
+}
+
+/// Rows of a prompt pass's drafter window: a prompt pass keeps the feature
+/// rows ending at its end and at each in-pass checkpoint
+/// (`kDflashPrefillRows`).
+pub const DFLASH_PREFILL_ROWS: u32 = 2048;
+/// Feature rows of every other pass (`kWideRows`): decode, verification and
+/// batched passes.
+pub const DFLASH_SMALL_ROWS: u32 = 64;
+
+/// Pass rows `[first, first + rows)` at feature buffer rows from `row`
+/// (`DflashRange`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DflashRange {
+    pub first: u32,
+    pub rows: u32,
+    pub row: u32,
+}
+
+/// Target feature rows of the last pass (DFlash2, `DflashFeatures`): F16
+/// `[rows][5 x hidden]`, the four-stream mean of the residual at each
+/// capture layer, in the prompt passes' buffer or the other passes' one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DflashFeatures {
+    /// In the prompt passes' buffer.
+    pub prompt: bool,
+    ranges: [DflashRange; MAX_PASS_CHECKPOINTS + 1],
+    count: usize,
+}
+
+impl DflashFeatures {
+    pub fn ranges(&self) -> &[DflashRange] {
+        &self.ranges[..self.count]
+    }
+
+    /// The captured range holding pass row `r`.
+    pub fn range_of(&self, r: u32) -> Option<DflashRange> {
+        self.ranges().iter().rev().find(|x| r >= x.first && r < x.first + x.rows).copied()
+    }
+}
+
+/// The DFlash2 feature buffers (`dflash_small_`, `dflash_wide_`,
+/// `dflash_last_`): decode, verification and batched passes (at most
+/// [`DFLASH_SMALL_ROWS`] rows), and prompt passes (their last
+/// [`DFLASH_PREFILL_ROWS`] rows and those before each checkpoint), separate
+/// so a decode step between a prompt pass's layer groups keeps the prompt's
+/// rows.
+pub(crate) struct DflashCapture {
+    layers: [u32; 5],
+    small: gufo_hip::DeviceBuffer<gufo_hip::F16>,
+    wide: gufo_hip::DeviceBuffer<gufo_hip::F16>,
+    /// The last prompt pass's features (empty after
+    /// [`Executor::clear_dflash_features`] until one captures them).
+    prompt: DflashFeatures,
+}
+
+impl DflashCapture {
+    fn new(stream: &Stream, layers: [u32; 5]) -> Result<Self, String> {
+        let row = crate::dflash2::FEATURE_VALUES;
+        let alloc = |rows: usize| {
+            stream
+                .alloc_persistent::<gufo_hip::F16>(rows * row)
+                .map_err(|e| format!("DFlash2 features: {e}"))
+        };
+        Ok(Self {
+            layers,
+            small: alloc(DFLASH_SMALL_ROWS as usize)?,
+            wide: alloc((MAX_PASS_CHECKPOINTS + 1) * DFLASH_PREFILL_ROWS as usize)?,
+            prompt: DflashFeatures::default(),
+        })
+    }
+
+    /// Captures layer `il`'s input features of an `n`-row pass from its
+    /// residual `res` when `il` is a DFlash2 layer (`CaptureDflash`, after
+    /// its attention mixer): a prompt pass its windows ending at its end and
+    /// at each checkpoint (`checkpoints`: the rows before each), others all
+    /// rows. Other passes replay captured graphs without the host: their
+    /// rows always start the small buffer.
+    pub fn capture(
+        &mut self,
+        stream: &Stream,
+        res: gufo_hip::DeviceSlice<'_, f32>,
+        il: u32,
+        n: u32,
+        prompt: bool,
+        checkpoints: &[u32],
+    ) -> crate::routes::Result<()> {
+        let Some(slot) = self.layers.iter().position(|&l| l == il) else {
+            return Ok(());
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        let mut f = DflashFeatures { prompt, ..DflashFeatures::default() };
+        if !prompt {
+            f.ranges[0] = DflashRange { first: 0, rows: n.min(DFLASH_SMALL_ROWS), row: 0 };
+            f.count = 1;
+        } else {
+            // windows ending at each checkpoint and at the pass end, merged
+            let mut w = [(0u32, 0u32); MAX_PASS_CHECKPOINTS + 1];
+            let mut nw = 0;
+            for &tokens in checkpoints {
+                if nw < MAX_PASS_CHECKPOINTS && tokens <= n {
+                    w[nw] = (tokens.saturating_sub(DFLASH_PREFILL_ROWS), tokens);
+                    nw += 1;
+                }
+            }
+            w[nw] = (n.saturating_sub(DFLASH_PREFILL_ROWS), n);
+            nw += 1;
+            w[..nw].sort_unstable();
+            let mut row = 0;
+            for &(lo, hi) in &w[..nw] {
+                if f.count != 0 {
+                    let last = &mut f.ranges[f.count - 1];
+                    if lo < last.first + last.rows {
+                        let end = (last.first + last.rows).max(hi);
+                        row += end - (last.first + last.rows);
+                        last.rows = end - last.first;
+                        continue;
+                    }
+                }
+                f.ranges[f.count] = DflashRange { first: lo, rows: hi - lo, row };
+                f.count += 1;
+                row += hi - lo;
+            }
+        }
+        let feat = crate::dflash2::FEATURE_VALUES;
+        let out = if prompt { &mut self.wide } else { &mut self.small };
+        for r in f.ranges() {
+            let at = r.row as usize * feat;
+            crate::routes::launched(
+                k::d2_hc_mean(
+                    stream,
+                    res,
+                    r.first,
+                    r.rows,
+                    out.slice_mut(at..at + r.rows as usize * feat),
+                    feat as u32,
+                    slot as u32,
+                ),
+                "d2_hc_mean",
+            )?;
+        }
+        if prompt {
+            self.prompt = f;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +447,9 @@ pub(crate) struct Core {
     /// The other row set where wide passes run, `None` without demand
     /// mapping (`max_batch` is then the narrow width).
     pub wide: Option<WideRows>,
+    /// The DFlash2 feature rows (`Options::dflash2_layers`), `None` without
+    /// a drafter.
+    pub dflash: Option<DflashCapture>,
 }
 
 /// The n-gram rows of the next prefill chunk, read while this chunk's layers
@@ -657,7 +813,9 @@ impl Executor {
             max_logit_rows,
             max_speculative: options.max_speculative.clamp(1, max_logit_rows),
             max_context: options.max_context,
+            dflash2_layers: options.dflash2_layers,
         };
+        let dflash2 = options.dflash2_layers[0] != 0;
         let c = &model.config;
         if options.max_context > c.max_context_length() {
             return Err("executor context exceeds the model context".into());
@@ -680,7 +838,7 @@ impl Executor {
         if prepared != gufo_hip::Launch::Launched {
             return Err("quantized GEMM tier initialization failed".into());
         }
-        if model.mtp.is_some()
+        if (model.mtp.is_some() || dflash2)
             && gufo_qwen_kernels::prepare_batched_argmax(&stream)
                 .map_err(|e| format!("MTP argmax preparation: {e}"))?
                 != gufo_hip::Launch::Launched
@@ -720,6 +878,8 @@ impl Executor {
         let id = NEXT_EXECUTOR.fetch_add(1, Ordering::Relaxed);
         // Admission reserved the lazy scratch: snapshots must not take it.
         let pool = Pool::new(lazy_scratch_bytes(&model.config, options, model.mtp.is_some()))?;
+        let dflash =
+            if dflash2 { Some(DflashCapture::new(&stream, options.dflash2_layers)?) } else { None };
         let saver = crate::snapshot::Saver::new(
             id,
             model.config.clone(),
@@ -773,6 +933,7 @@ impl Executor {
                 verification: None,
                 checkpoints: Default::default(),
                 wide,
+                dflash,
             },
         };
         executor.calibrate_decode_overlap()?;
@@ -925,6 +1086,80 @@ impl Executor {
         self.core.model.mtp.is_some()
     }
 
+    /// A DFlash2 drafter is attached (`dflash2()`).
+    pub fn dflash2(&self) -> bool {
+        self.core.dflash.is_some()
+    }
+
+    /// Whether speculative sessions are possible (MTP or DFlash2).
+    pub fn speculative(&self) -> bool {
+        self.has_mtp() || self.dflash2()
+    }
+
+    /// The last prompt pass's (`prompt`; empty after
+    /// [`clear_dflash_features`](Self::clear_dflash_features) until one
+    /// captures them) or other pass's features (`LastDflashFeatures`):
+    /// the other passes' rows `[0, n)` (n <= [`DFLASH_SMALL_ROWS`]) are
+    /// always at the start of their buffer.
+    pub fn last_dflash_features(&self, prompt: bool) -> Option<DflashFeatures> {
+        let capture = self.core.dflash.as_ref()?;
+        if prompt {
+            return (capture.prompt.count != 0).then_some(capture.prompt);
+        }
+        let mut f = DflashFeatures::default();
+        f.ranges[0] = DflashRange { first: 0, rows: DFLASH_SMALL_ROWS, row: 0 };
+        f.count = 1;
+        Some(f)
+    }
+
+    /// Forgets the last prompt pass's features (`ClearDflashFeatures(true)`);
+    /// the other passes' features are always the small buffer's rows, which
+    /// nothing clears.
+    pub fn clear_dflash_features(&mut self) {
+        if let Some(capture) = self.core.dflash.as_mut() {
+            capture.prompt = DflashFeatures::default();
+        }
+    }
+
+    /// The stream, checkpoint slot `slot`'s DFlash2 window and the last
+    /// prompt pass's features with their buffer (`D2CheckpointWindow`'s
+    /// operands).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn dflash_window_parts(
+        &mut self,
+        slot: usize,
+    ) -> Result<
+        (
+            &Stream,
+            Option<gufo_hip::DeviceSliceMut<'_, gufo_hip::F16>>,
+            Option<(DflashFeatures, gufo_hip::DeviceSlice<'_, gufo_hip::F16>)>,
+        ),
+        String,
+    > {
+        let storage = self
+            .core
+            .checkpoints
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .ok_or("checkpoint storage is missing")?;
+        let features = self
+            .core
+            .dflash
+            .as_ref()
+            .filter(|c| c.prompt.count != 0)
+            .map(|c| (c.prompt, c.wide.as_slice()));
+        Ok((&self.stream, storage.window_mut(), features))
+    }
+
+    /// The feature buffer of `features` (F16 `[rows][5 x hidden]`).
+    pub fn dflash_feature_rows(
+        &self,
+        features: &DflashFeatures,
+    ) -> Option<gufo_hip::DeviceSlice<'_, gufo_hip::F16>> {
+        let capture = self.core.dflash.as_ref()?;
+        Some(if features.prompt { capture.wide.as_slice() } else { capture.small.as_slice() })
+    }
+
     /// Whether decode passes run the shared expert on the side stream, as
     /// the load-time calibration chose.
     pub fn decode_overlap(&self) -> bool {
@@ -968,16 +1203,23 @@ impl Executor {
         let checkpoint = if self.core.checkpoints[0].is_some() {
             0
         } else {
-            CheckpointStorage::bytes(c, self.core.options.max_speculative, self.has_mtp())
+            CheckpointStorage::bytes(
+                c,
+                self.core.options.max_speculative,
+                self.has_mtp(),
+                self.dflash2(),
+            )
         };
         // Committed spare blocks for captures, whether or not they exist yet.
         logits + checkpoint + SPARE_BLOCKS * CheckpointStorage::mutable_bytes(c)
     }
 
     pub fn create_session(&self, mode: SessionMode, max_context: u32) -> Result<Session, String> {
-        let speculative = mode == SessionMode::Speculative;
-        if speculative && !self.has_mtp() {
-            return Err("MTP session requires a loaded predictor".into());
+        // A speculative session keeps the draft block's state only with MTP
+        // (DFlash2 keeps its own, `dflash2::State`).
+        let speculative = mode == SessionMode::Speculative && self.has_mtp();
+        if mode == SessionMode::Speculative && !self.speculative() {
+            return Err("speculative session requires a loaded MTP or DFlash2 drafter".into());
         }
         if max_context == 0 || max_context > self.core.context_capacity {
             return Err("session context exceeds the model context".into());
@@ -1062,7 +1304,9 @@ impl Executor {
         mode: SessionMode,
         max_context: u32,
     ) -> Result<crate::state::SessionStateLayout, String> {
-        let speculative = mode == SessionMode::Speculative;
+        // The draft block's state belongs to MTP sessions only (Gufo's
+        // DFlash2 sessions declare it unused).
+        let speculative = mode == SessionMode::Speculative && self.has_mtp();
         crate::state::declare_session_state(
             self.config(),
             max_context,
@@ -1152,7 +1396,12 @@ impl Executor {
             return Ok(true);
         }
         let c = self.config();
-        let bytes = CheckpointStorage::bytes(c, self.core.options.max_speculative, self.has_mtp());
+        let bytes = CheckpointStorage::bytes(
+            c,
+            self.core.options.max_speculative,
+            self.has_mtp(),
+            self.dflash2(),
+        );
         if !self.pool.fits_reserved(bytes, bytes) {
             return Ok(false);
         }
@@ -1160,7 +1409,7 @@ impl Executor {
             &self.stream,
             c,
             self.core.options.max_speculative,
-            self.has_mtp(),
+            (self.has_mtp(), self.dflash2()),
             true,
         )
         .map_err(|e| format!("checkpoint storage: {e}"))?;
@@ -1183,7 +1432,12 @@ impl Executor {
             return Err("prefill checkpoint arena is not reserved".into());
         }
         let c = self.config();
-        let bytes = CheckpointStorage::bytes(c, self.core.options.max_speculative, self.has_mtp());
+        let bytes = CheckpointStorage::bytes(
+            c,
+            self.core.options.max_speculative,
+            self.has_mtp(),
+            self.dflash2(),
+        );
         if !self.pool.fits(bytes) {
             return Ok(false);
         }
@@ -1192,7 +1446,7 @@ impl Executor {
             &self.stream,
             c,
             self.core.options.max_speculative,
-            self.has_mtp(),
+            (self.has_mtp(), self.dflash2()),
             false,
         ) else {
             return Ok(false);
@@ -1468,10 +1722,27 @@ impl Executor {
         let wide = self.begin_wide(tokens.len())?;
         let result =
             self.forward_on_set(session, tokens, n_logits, logits, mode, checkpoints, next);
+        if result.is_err() {
+            self.settle_failed_pass();
+        }
         if wide.is_some() {
             self.core.use_narrow();
         }
         result
+    }
+
+    /// Leaves the executor as a pass leaves it after the pass failed (Gufo
+    /// #1596's `PinnedInputGuard`): the pass's n-gram read is waited for and
+    /// its queued work drained, so neither runs on into the next request,
+    /// and its deferred residual, MoE and Q8 state go, so the next pass does
+    /// not consume them. The pass reported its error; what draining finds
+    /// adds nothing to it.
+    fn settle_failed_pass(&mut self) {
+        if self.core.ple_pending {
+            let _ = self.core.pass(&self.stream, 0).wait_ple();
+        }
+        let _ = self.stream.synchronize();
+        self.core.reset_route();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1798,6 +2069,7 @@ impl Executor {
         ) {
             Ok(plan) => plan,
             Err(e) => {
+                self.settle_failed_pass();
                 if wide.is_some() {
                     self.core.use_narrow();
                 }
@@ -1828,6 +2100,7 @@ impl Executor {
         self.core.route.prefill = false;
         if let Err(e) = started {
             self.core.prefetch.next = None;
+            self.settle_failed_pass();
             if pass.wide.is_some() {
                 self.core.use_narrow();
             }
@@ -1856,6 +2129,9 @@ impl Executor {
             self.core.prefetch.next = None;
             self.core.prefetch.defer_start = false;
             self.core.prefetch.start_deferred = false;
+        }
+        if result.is_err() {
+            self.settle_failed_pass();
         }
         // Stopped or failed, the pass leaves the scratch on the narrow set;
         // at its end the set stays for finish_layered.
@@ -1932,6 +2208,9 @@ impl Executor {
         } else {
             self.finish_forward(session, &pass.plan, &pass.tokens, logits, checkpoints)
         };
+        if result.is_err() {
+            self.settle_failed_pass();
+        }
         if pass.wide.is_some() {
             self.core.use_narrow();
         }
@@ -2491,6 +2770,7 @@ impl Core {
             checkpoints: Vec::new(),
             weights_ahead: None,
             mix_next: None,
+            dflash: self.dflash.as_mut(),
         }
     }
 
@@ -2692,6 +2972,10 @@ impl Core {
             let mixed = pass.hc_mix(&layer.hc_attn, 0, *normed, true, n, half_only, false);
             pass.mix_next = None;
             mixed?;
+            // The mixer settled the residual (a decode pass's last combine
+            // runs in it): the drafter's features of this layer's input.
+            let prompt = pass.ctx.route.prefill;
+            pass.capture_dflash(il, n, prompt, b.checkpoints.tokens())?;
             match &layer.block {
                 Block::Linear(l) => {
                     // A chained pass's launch reads the chain words, this
@@ -3002,6 +3286,134 @@ fn batch_logit_bytes(c: &Config, options: Options) -> usize {
 /// [`Executor::deferred_scratch_bytes`] reports before any of it exists.
 fn lazy_scratch_bytes(c: &Config, options: Options, has_mtp: bool) -> usize {
     batch_logit_bytes(c, options)
-        + CheckpointStorage::bytes(c, options.max_speculative, has_mtp)
+        + CheckpointStorage::bytes(
+            c,
+            options.max_speculative,
+            has_mtp,
+            options.dflash2_layers[0] != 0,
+        )
         + SPARE_BLOCKS * CheckpointStorage::mutable_bytes(c)
+}
+
+/// Gufo #1596's `--invalid-router-only` (`wide_verification_test.cpp`'s
+/// `InvalidRouterChecks` and `CheckPartialRoutes`), on the artifact instead
+/// of Gufo's synthetic model: a prefill whose first router holds a NaN is
+/// refused with the diagnosis before the expert GEMMs and returns with no
+/// n-gram read pending, and the next prefill's logits equal the controls'
+/// bit for bit; a routed batch whose last token alone has non-finite router
+/// logits is refused as well:
+/// cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --lib invalid_routing
+#[cfg(all(test, feature = "gpu"))]
+#[allow(clippy::unwrap_used)]
+mod invalid_routing {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use gufo_hip::MappedFile;
+
+    use super::{Executor, ForwardMode, Options, SessionMode};
+    use crate::device::DeviceModel;
+    use crate::ngram::NgramTable;
+    use crate::weights::{GgufFiles, ModelTensors};
+
+    /// The first shard of the UD-Q4_K_XL trunk (`GUFO_FLASH_NEXT_MODEL`);
+    /// unset, the variable itself, so the failure says what to set.
+    fn trunk_path() -> PathBuf {
+        std::env::var_os("GUFO_FLASH_NEXT_MODEL")
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| PathBuf::from("$GUFO_FLASH_NEXT_MODEL"), PathBuf::from)
+    }
+
+    /// The focused C++ check's executor: passes of 128 rows, eight logit
+    /// and speculative rows.
+    fn executor() -> Executor {
+        let files = GgufFiles::open(&trunk_path()).unwrap();
+        let tensors = ModelTensors::bind(&files.parse().unwrap()).unwrap();
+        let mapped: Vec<Arc<MappedFile>> =
+            files.paths.iter().map(|p| MappedFile::open(p).unwrap()).collect();
+        let stream = gufo_hip::Stream::new().unwrap();
+        let device = DeviceModel::upload(&stream, &tensors, &mapped, None).unwrap();
+        let table = tensors.ple_table.as_ref().unwrap();
+        let shard = std::fs::File::open(&files.paths[table.shard]).unwrap();
+        let ngram = NgramTable::open(
+            &shard,
+            table.offset as u64,
+            table.rows,
+            tensors.config.ple_head_dim,
+            table.ty,
+        )
+        .unwrap();
+        let options = Options {
+            max_batch: 128,
+            narrow_batch: 0,
+            max_logit_rows: 8,
+            max_speculative: 8,
+            max_context: 0,
+            dflash2_layers: [0; 5],
+        };
+        Executor::new(Arc::new(device), Some(Arc::new(ngram)), options).unwrap()
+    }
+
+    /// A fresh session's prefill of 128 tokens into `logits`; it returns
+    /// with no n-gram read pending, whether it succeeded or not.
+    fn prefill(executor: &mut Executor, logits: &mut [f32]) -> Result<(), String> {
+        let prompt = [7; 128];
+        let mut session = executor.create_session(SessionMode::Autoregressive, 256)?;
+        let result = executor.forward(&mut session, &prompt, 1, Some(logits), ForwardMode::Prefill);
+        assert!(!executor.core.ple_pending, "prefill returned with an n-gram read pending");
+        result
+    }
+
+    fn require_exact(expected: &[f32], actual: &[f32], what: &str) {
+        let differ =
+            expected.iter().zip(actual).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(differ, 0, "{what}");
+    }
+
+    #[test]
+    fn invalid_expert_routing_is_rejected_before_the_expert_gemms() {
+        let mut executor = executor();
+        let vocab = executor.config().vocab_size as usize;
+        let mut expected = vec![0f32; vocab];
+        let mut actual = vec![0f32; vocab];
+        prefill(&mut executor, &mut expected).unwrap();
+        prefill(&mut executor, &mut actual).unwrap();
+        require_exact(&expected, &actual, "finite router controls differ");
+
+        // A single non-finite expert logit poisons the token's softmax.
+        let poisoned =
+            executor.core.model.layers[0].moe.router.with_nan_first(&executor.stream).unwrap();
+        let model = Arc::get_mut(&mut executor.core.model).expect("the executor shares the model");
+        let original = std::mem::replace(&mut model.layers[0].moe.router, poisoned);
+        let failed = prefill(&mut executor, &mut actual);
+        Arc::get_mut(&mut executor.core.model).unwrap().layers[0].moe.router = original;
+        match failed {
+            Err(error) if error.contains("non-finite router logits") => {}
+            other => panic!("non-finite router was not diagnosed before expert GEMM: {other:?}"),
+        }
+
+        prefill(&mut executor, &mut actual).unwrap();
+        require_exact(&expected, &actual, "routing failure changed subsequent logits");
+        check_partial_routes(&mut executor);
+    }
+
+    /// `CheckPartialRoutes`: the first layer's MoE over 128 rows of 1/16
+    /// whose last value is a NaN, so the last token alone has non-finite
+    /// router logits, is refused.
+    fn check_partial_routes(executor: &mut Executor) {
+        const ROWS: u32 = 128;
+        let core = &mut executor.core;
+        let count = ROWS as usize * core.model.config.hidden_size as usize;
+        let mut input = vec![0.0625f32; count];
+        input[count - 1] = f32::NAN;
+        executor.stream.upload_blocking(&input, core.s.mixed.slice_mut(0..count)).unwrap();
+        core.reset_route();
+        let model = Arc::clone(&core.model);
+        let routed = core.pass(&executor.stream, 0).moe(&model.layers[0].moe, ROWS, false);
+        executor.stream.synchronize().unwrap();
+        match routed.map_err(|e| e.to_string()) {
+            Err(error) if error.contains("non-finite router logits") => {}
+            other => panic!("partial expert routing was not rejected: {other:?}"),
+        }
+    }
 }

@@ -98,6 +98,29 @@ impl Matrix {
     fn quant(weights: QuantTensor, rows: u64, cols: u64, experts: u64) -> Self {
         Self { weights, rows: rows as u32, cols: cols as u32, experts: experts as u32 }
     }
+
+    /// A copy of the matrix in its own memory whose first weight is a NaN
+    /// (a Q8_0 matrix's first block scale): the router fixture of Gufo
+    /// #1596's `InvalidRouterChecks`, which writes it into the weights in
+    /// place.
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn with_nan_first(&self, stream: &Stream) -> Result<Matrix, String> {
+        let nan: &[u8] = match self.format() {
+            GgmlType::F32 => &[0x00, 0x00, 0xc0, 0x7f],
+            GgmlType::Bf16 => &[0xc0, 0x7f],
+            GgmlType::F16 | GgmlType::Q8_0 => &[0x00, 0x7e],
+            other => return Err(format!("no NaN fixture for {other:?} weights")),
+        };
+        let error = |e: gufo_hip::HipError| format!("NaN fixture: {e}");
+        let bytes = self.weights.bytes();
+        let mut host = vec![0u8; bytes.len()];
+        stream.download_blocking(bytes.view(), &mut host).map_err(error)?;
+        host[..nan.len()].copy_from_slice(nan);
+        let mut copy = stream.alloc_persistent::<u8>(host.len()).map_err(error)?;
+        stream.upload_blocking(&host, copy.as_mut_slice()).map_err(error)?;
+        let weights = QuantTensor::new(copy.freeze(stream).map_err(error)?, self.format());
+        Ok(Self { weights, ..*self })
+    }
 }
 
 /// One hyper-connection mixer.

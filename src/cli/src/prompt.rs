@@ -394,11 +394,13 @@ fn load_flash_next(
     use gufo_qwen38_flash_next::engine::{Model, ModelOptions};
     use gufo_qwen38_flash_next::executor::SessionMode;
     let spec = options.speculative_backend.as_str();
-    if (!spec.is_empty() && spec != "mtp")
-        || (spec == "mtp" && options.min_draft_tokens != 1)
+    if (!spec.is_empty() && spec != "mtp" && spec != "dflash2")
+        || (!spec.is_empty() && options.min_draft_tokens != 1)
         || gufo_hip::device_memory().is_err()
     {
-        eprintln!("Flash-Next requires ROCm and supports MTP with --min-draft-tokens 1");
+        eprintln!(
+            "Flash-Next requires ROCm and supports MTP and DFlash2 with --min-draft-tokens 1"
+        );
         return None;
     }
     if options.use_chat_template
@@ -412,6 +414,8 @@ fn load_flash_next(
         ModelOptions {
             max_context: FLASH_NEXT_CONTEXT,
             mtp_model_path: (spec == "mtp").then(|| options.mtp_model_path.clone().into()),
+            dflash_model_path: (spec == "dflash2")
+                .then(|| options.dflash_model_path.clone().into()),
             max_draft_tokens: options.draft_tokens,
             vision_model_path: (!options.vision_model_path.is_empty())
                 .then(|| options.vision_model_path.clone().into()),

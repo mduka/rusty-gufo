@@ -11,7 +11,7 @@
 // MTP block; max_logit_rows = max_speculative = 1, as the C++ engine sets
 // them without MTP.
 //
-// Build against a Gufo v0.39.0 source tree ($UPSTREAM) built with its release
+// Build against a Gufo v0.40.0 source tree ($UPSTREAM) built with its release
 // preset, as in docs/development/PARITY.md ("The C++ reference"):
 //   ./build.sh $UPSTREAM cpp_forward_dump
 //   ./cpp_forward_dump MODEL PROMPT OUTDIR prefill|decode N [MAX_CONTEXT]

@@ -253,7 +253,7 @@ impl Executor {
             || rows > self.core.options.max_logit_rows as usize
             || (config.penalties_enabled() && rows > PENALTY_ROWS)
             || drafts.len() + 1 < rows
-            || self.core.model.mtp.is_none()
+            || !self.speculative()
         {
             return Err("invalid greedy MTP verification request".into());
         }
@@ -390,7 +390,7 @@ impl Executor {
             || rows > COMPACT_VERIFICATION_ROWS
             || rows >= self.core.options.max_speculative as usize
             || rows != drafts.len()
-            || self.core.model.mtp.is_none()
+            || !self.speculative()
             || !can_compact_mtp_verification(sampler)
         {
             return Err("invalid compact MTP verification request".into());

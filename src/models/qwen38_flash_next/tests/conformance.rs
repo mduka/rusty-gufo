@@ -17,12 +17,15 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gufo_engine_runner::testing::{Conformance, check_batch, conformance};
 use gufo_engine_runner::{EngineRunner, InventoryAdapter};
 use gufo_qwen38_flash_next::llm_engine::{self, FlashNextEngine};
 use gufo_qwen38_flash_next::runner::{MtpOptions, RunnerOptions};
+
+/// One model on the device at a time: each check loads its own engine.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 const CONTEXT: u32 = 16_384;
 
@@ -53,6 +56,7 @@ fn runner(mtp: bool) -> EngineRunner<FlashNextEngine> {
             max_draft_tokens: 7,
         }),
         sessions: 4,
+        dflash_model_path: None,
         vision_model_path: None,
         enable_yarn: false,
     })
@@ -68,24 +72,28 @@ fn batch(mtp: bool) {
 
 #[test]
 fn batch_decodes_like_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     batch(false);
     println!("batch checks passed");
 }
 
 #[test]
 fn batch_decodes_like_alone_with_mtp() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     batch(true);
     println!("batch checks with MTP passed");
 }
 
 #[test]
 fn conformance_checks() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     conformance(&runner(false), b"conformance", &CHECKS);
     println!("conformance checks passed");
 }
 
 #[test]
 fn conformance_checks_with_mtp() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     conformance(&runner(true), b"conformance", &CHECKS);
     println!("conformance checks with MTP passed");
 }

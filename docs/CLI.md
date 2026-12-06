@@ -124,9 +124,10 @@ must reproduce the target's tokens; sampled decoding must preserve the target's
 distribution, but need not match an autoregressive run's sequence for the same
 seed. Speed depends on acceptance and verification cost.
 
-- `--speculative` — `dflash2` for Qwen3.8 27B, Inkling 2 Mini and for
-  Nemotron 3.5 Bolt with its LiLiCorr drafter, `dspark` for DeepSeek V4 Flash,
-  `mtp` for Flash-Next and Gemma 4, or `off`. Every mode works in `prompt`, `chat`, `bench` and
+- `--speculative` — `dflash2` for Qwen3.8 27B, Qwen3.8 Flash-Next, Inkling 2
+  Mini and for Nemotron 3.5 Bolt with its LiLiCorr drafter, `dspark` for
+  DeepSeek V4 Flash, `mtp` for Flash-Next (DFlash2 is faster) and Gemma 4, or
+  `off`. Every mode works in `prompt`, `chat`, `bench` and
   HTTP serving. A Loom package drafts with its own drafter, so it needs no
   draft model option, and refuses `--speculative` without one.
 - `--dflash-model` — path to the DFlash2 companion draft.
@@ -137,7 +138,7 @@ seed. Speed depends on acceptance and verification cost.
 - `--mtp-model` — path to the MTP draft model.
 - `--draft-tokens`, `--min-draft-tokens`, `--draft-policy` — deprecated and
   ignored with a warning, as in Gufo: each model sets its own draft settings.
-  Qwen3.8 27B drafts adaptive DFlash2 blocks of up to 7 tokens, Flash-Next MTP
+  Qwen3.8 27B and Flash-Next draft adaptive DFlash2 blocks of up to 7 tokens, Flash-Next MTP
   and DeepSeek DSpark up to 7, Gemma 4 MTP up to 15 under its calibrated
   policy, and Nemotron 3.5 Bolt fixed DFlash2 blocks of up to 7.
 
