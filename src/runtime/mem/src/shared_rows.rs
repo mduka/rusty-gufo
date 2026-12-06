@@ -49,9 +49,12 @@ impl SharedRowsView {
 /// it where pages can be shared.
 pub trait SharedRows: Send + Sync {
     /// Keeps the rows at `[address, address + bytes)`, which a session wrote
-    /// in a demand-mapped region, in their page. `None` when these rows
-    /// cannot be shared (they cross a page, or the region does not share
-    /// pages): the caller copies them.
+    /// in a demand-mapped region, in their page, readable by the device at
+    /// once: a remap barrier still pending runs first, with the page copies
+    /// waiting for it ([`crate::PagePool::settle_barrier`]), so call it on the
+    /// thread that runs the model, between its launches. `None` when these
+    /// rows cannot be shared (they cross a page, the region does not share
+    /// pages, or that barrier failed): the caller copies them.
     fn share(&self, address: usize, bytes: usize) -> Option<SharedRowsView>;
 
     /// Whether `address` is one [`SharedRows::share`] returned.

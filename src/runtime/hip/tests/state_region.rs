@@ -16,7 +16,9 @@
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use gufo_hip::vmm::{self, SessionState, StateRegion};
 use gufo_hip::{DeviceBuffer, Event, Graph, Stream, remap_probe};
@@ -299,9 +301,11 @@ fn a_failed_barrier_publishes_no_remapped_rows() {
         vmm::create_state_region(&home, RegionShape::new(row_bytes, rows), None, 1).unwrap();
     region.ensure(rows).unwrap();
     fill_rows(&region, rows, 21);
-    // A region gives its addresses back, and the upper half of this one its
-    // pages: both are dirty, with no barrier since.
-    drop(small().unwrap());
+    // A region gives back addresses that had a page, and the upper half of
+    // this one its pages: both are dirty, with no barrier since.
+    let gone = small().unwrap();
+    gone.ensure(16).unwrap();
+    drop(gone);
     region.trim_to(rows / 2);
     assert_eq!(region.mapped_bytes(), 2 * PAGE_BYTES);
     RemapBarrier::set_translation_flush(Some(|| false));
@@ -855,7 +859,7 @@ fn dropped_copies_free_their_aliases() {
     pair.b.settle_remaps().unwrap();
     assert!(kept_rows_match(&pair, 0xe8));
     let alias = pool.alias_for_copy(pair.parked[0].page().handle().unwrap()).unwrap();
-    pool.return_alias(alias, Some(pair.parked[0].page().clone()));
+    alias.give_back(Some(pair.parked[0].page().clone()));
     let settles = RemapBarrier::stats().settles;
     RemapBarrier::hold();
     pool.unmap_done_aliases();
@@ -873,9 +877,10 @@ fn dropped_copies_free_their_aliases() {
 }
 
 /// An alias handed out before its copy was queued stays mapped through
-/// every settle and still reaches its page; a rewind that finds every
-/// scratch alias held fails and takes none for good
-/// (`UnqueuedAliasStaysMapped`, `FullScratch`).
+/// every settle; a rewind that finds every scratch alias held waits for one
+/// that another thread gives back, and with all of them held for longer
+/// fails after the pool's alias wait and takes none for good
+/// (`UnqueuedAliasStaysMapped`, `FullScratch` as of gufo-org/gufo#1562).
 #[test]
 fn held_aliases_stay_mapped_and_a_full_scratch_fails() {
     let _serial = serial();
@@ -891,23 +896,46 @@ fn held_aliases_stay_mapped_and_a_full_scratch_fails() {
     assert!(RemapBarrier::settle());
     pair.a.settle_remaps().unwrap();
     assert_eq!(pool.stats().aliases, 1);
-    pool.return_alias(alias, Some(pair.parked[0].page().clone()));
+    alias.give_back(Some(pair.parked[0].page().clone()));
     pair.a.settle_remaps().unwrap();
     assert_eq!(pool.stats().aliases, 0);
     drop(pair);
     let pair = restored(&home, &park, 0xf3);
     let page = pair.parked[0].page().clone();
-    let mut held: Vec<usize> = (0..vmm::StatePool::SCRATCH_PAGES)
-        .map(|_| pool.alias_for_copy(page.handle().unwrap()).unwrap())
-        .collect();
-    assert_eq!(rewind(&pair), Err(RegionError::SettleFailed));
-    pool.return_alias(held.pop().unwrap(), None);
-    rewind(&pair).unwrap();
-    for alias in held {
-        pool.return_alias(alias, None);
-    }
+    let holding = AtomicBool::new(false);
+    let given_back = AtomicBool::new(false);
+    let mut held = std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            let mut held: Vec<_> = (0..vmm::StatePool::SCRATCH_PAGES)
+                .map(|_| pool.alias_for_copy(page.handle().unwrap()).unwrap())
+                .collect();
+            holding.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            given_back.store(true, Ordering::SeqCst);
+            drop(held.pop());
+            held
+        });
+        while !holding.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        rewind(&pair).unwrap();
+        assert!(given_back.load(Ordering::SeqCst));
+        holder.join().unwrap()
+    });
     pair.b.settle_remaps().unwrap();
     assert!(kept_rows_match(&pair, 0xf3));
+    // This thread holds them all now: nobody gives one back.
+    let again = restored(&home, &park, 0xf4);
+    held.push(pool.alias_for_copy(page.handle().unwrap()).unwrap());
+    assert_eq!(pool.stats().aliases, vmm::StatePool::SCRATCH_PAGES);
+    let start = Instant::now();
+    assert_eq!(rewind(&again), Err(RegionError::SettleFailed));
+    assert!(start.elapsed() >= vmm::StatePool::ALIAS_WAIT);
+    assert_eq!(pool.stats().aliases, vmm::StatePool::SCRATCH_PAGES);
+    held.clear();
+    rewind(&again).unwrap();
+    again.b.settle_remaps().unwrap();
+    assert!(kept_rows_match(&again, 0xf4));
     assert_eq!(pool.stats().aliases, 0);
 }
 

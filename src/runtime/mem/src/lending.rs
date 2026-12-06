@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use crate::address_space;
 use crate::backend::{LendBackend, ViewDecommit, ViewMapError};
 use crate::ledger::{PAGE_BYTES, StateLedger, round_up_to_page};
 use crate::lendable::{Decommitted, LendableRange, RestorePage, SelectPages};
@@ -34,7 +35,9 @@ enum PageState {
 
 struct Pages {
     state: Vec<PageState>,
-    /// [`RemapBarrier::stamp`] of each page's last decommit; 0 without one.
+    /// [`RemapBarrier::stamp`] of each page's last decommit; before the
+    /// first, the stamp the range was reserved with
+    /// ([`address_space::freed_at`]).
     unmapped_at: Vec<u64>,
     /// Page index by page key, for pages that come back.
     index: HashMap<usize, usize>,
@@ -86,6 +89,9 @@ impl<B: LendBackend> LendingRange<B> {
         let pages = round_up_to_page(bytes) / PAGE_BYTES;
         let backend = pool.backend();
         let view = backend.reserve_view(pages)?;
+        // The addresses may have had another owner's pages: every page
+        // starts with the stamp of the ranges given back before it.
+        let freed_at = address_space::freed_at();
         let address = backend.view_address(&view);
         let range = Arc::new_cyclic(|me| Self {
             pool: pool.clone(),
@@ -94,7 +100,7 @@ impl<B: LendBackend> LendingRange<B> {
             address,
             state: Mutex::new(Pages {
                 state: vec![PageState::Absent; pages],
-                unmapped_at: vec![0; pages],
+                unmapped_at: vec![freed_at; pages],
                 index: HashMap::new(),
             }),
             owner: Mutex::new(None),
@@ -221,8 +227,9 @@ impl<B: LendBackend> LendableRange for LendingRange<B> {
                 Ok(()) => {
                     pages.state[p] = PageState::Committed;
                     ledger.add_lendable(PAGE_BYTES);
-                    // A page committed where another was decommitted: the
-                    // cache settles before the device writes a capture there.
+                    // A page committed where another was decommitted, or
+                    // where another owner left pages: the cache settles
+                    // before the device writes a capture there.
                     if !RemapBarrier::clean(pages.unmapped_at[p]) {
                         RemapBarrier::note_remap();
                     }

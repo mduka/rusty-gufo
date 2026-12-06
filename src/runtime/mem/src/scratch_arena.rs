@@ -26,6 +26,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::address_space;
 use crate::ledger::PAGE_BYTES;
 use crate::remap_barrier::RemapBarrier;
 
@@ -76,9 +77,10 @@ pub enum ScratchError {
     OutsideArena,
     /// The driver had no page, or a page could not be mapped.
     MapFailed,
-    /// The pages are mapped but the remap barrier refused to settle (this
-    /// thread captures a graph): they are not published until a later
-    /// [`ScratchArena::map_transient`] settles.
+    /// The remap barrier refused to settle (this thread captures a graph):
+    /// transient pages are mapped but not published until a later
+    /// [`ScratchArena::map_transient`] settles; resident pages are not
+    /// mapped.
     SettleRefused,
 }
 
@@ -107,7 +109,9 @@ struct State<R> {
     /// addresses was refused: nothing is published until a settle succeeds.
     awaiting_settle: bool,
     /// [`RemapBarrier::stamp`] of the last release that unmapped transient
-    /// pages; 0 before the first.
+    /// pages; before the first, the stamp the addresses were reserved with
+    /// ([`address_space::freed_at`]). Pages mapped while it is not clean
+    /// settle first.
     released_at: u64,
     /// Passes that use the transient pages now ([`ScratchArena::hold`]).
     holds: usize,
@@ -156,6 +160,9 @@ impl<B: ScratchBackend> ScratchArena<B> {
         let pages = pages_of(capacity);
         pages.checked_mul(PAGE_BYTES)?;
         let range = backend.reserve(pages)?;
+        // The addresses may have had another owner's pages, which the device
+        // reaches until a barrier: the first pages mapped here settle first.
+        let released_at = address_space::freed_at();
         let base = backend.address(&range);
         Some(Self {
             backend: Arc::clone(backend),
@@ -170,7 +177,7 @@ impl<B: ScratchBackend> ScratchArena<B> {
                 transient_runs: Vec::new(),
                 transient_mapped: false,
                 awaiting_settle: false,
-                released_at: 0,
+                released_at,
                 holds: 0,
             }),
         })
@@ -217,7 +224,8 @@ impl<B: ScratchBackend> ScratchArena<B> {
     /// Backs `[address, address + bytes)` for the arena's life, for buffers
     /// carved together (sub-buffers of one [`ScratchArena::take`]); refused
     /// outside the carved buffers and while transient pages are mapped
-    /// (`MapResident`).
+    /// (`MapResident`). Runs the remap barrier first where other pages left
+    /// these addresses ([`ScratchError::SettleRefused`] when it cannot).
     pub fn map_resident(&self, address: usize, bytes: usize) -> Result<(), ScratchError> {
         let mut state = self.state();
         self.map_resident_locked(&mut state, address, bytes)
@@ -241,6 +249,14 @@ impl<B: ScratchBackend> ScratchArena<B> {
         let offset = address - self.base;
         let first = offset / PAGE_BYTES;
         let end = pages_of(offset + bytes);
+        // Pages mapped where another owner or a wide pass left pages reach
+        // the device only after a barrier. At load.
+        if state.resident[first..end].contains(&false)
+            && !RemapBarrier::clean(state.released_at)
+            && !RemapBarrier::settle()
+        {
+            return Err(ScratchError::SettleRefused);
+        }
         let mut p = first;
         while p < end {
             if state.resident[p] {
@@ -277,11 +293,12 @@ impl<B: ScratchBackend> ScratchArena<B> {
 
     /// Backs every carved page (`MapTransient`); at once when they are
     /// mapped already. On failure nothing stays mapped beyond the resident
-    /// pages. Addresses a release left dirty settle the [`RemapBarrier`]
-    /// before this returns: call it on the thread that runs the passes,
-    /// between their launches. A settle the barrier refuses (this thread
-    /// captures a graph) publishes nothing ([`ScratchError::SettleRefused`]):
-    /// the pages stay mapped for the next call, which settles first.
+    /// pages. Addresses a release or an earlier owner left dirty settle the
+    /// [`RemapBarrier`] before this returns: call it on the thread that runs
+    /// the passes, between their launches. A settle the barrier refuses
+    /// (this thread captures a graph) publishes nothing
+    /// ([`ScratchError::SettleRefused`]): the pages stay mapped for the next
+    /// call, which settles first.
     pub fn map_transient(&self) -> Result<(), ScratchError> {
         let mut state = self.state();
         if state.transient_mapped {
@@ -311,9 +328,10 @@ impl<B: ScratchBackend> ScratchArena<B> {
                 p = q;
             }
         }
-        // The addresses had other pages until the last release, and the
-        // device goes on reaching those, which the driver has freed, until
-        // the barrier settled: wait for that before a pass uses the rows.
+        // The addresses had other pages until the last release (or another
+        // owner, before the arena), and the device goes on reaching those,
+        // which the driver has freed, until the barrier settled: wait for
+        // that before a pass uses the rows.
         if !state.transient_runs.is_empty()
             && !RemapBarrier::clean(state.released_at)
             && !RemapBarrier::settle()

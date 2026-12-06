@@ -193,8 +193,11 @@ enum Slot {
         page: PhysicalPage,
         accessible: bool,
     },
-    /// The address lost its page: dirty until the remap barrier ran.
-    Unmapped,
+    /// The address lost its page: dirty until the remap barrier ran after
+    /// `at`, [`RemapBarrier::stamp`] taken once the unmap returned.
+    Unmapped {
+        at: u64,
+    },
 }
 
 /// Reserved device addresses of whole pages, and the pages mapped into
@@ -256,7 +259,7 @@ impl VirtualRange {
     fn map(&self, index: usize, page: PhysicalPage) -> Result<(), PhysicalPage> {
         let mut slots = self.slots();
         match slots.get(index) {
-            Some(Slot::Never | Slot::Unmapped) => {}
+            Some(Slot::Never | Slot::Unmapped { .. }) => {}
             _ => return Err(page),
         }
         // SAFETY: page `index` lies inside this reservation and has no
@@ -326,8 +329,9 @@ impl VirtualRange {
         if check(status, "hipMemUnmap").is_err() {
             return Vec::new();
         }
+        let at = RemapBarrier::stamp();
         run.iter_mut()
-            .filter_map(|slot| match std::mem::replace(slot, Slot::Unmapped) {
+            .filter_map(|slot| match std::mem::replace(slot, Slot::Unmapped { at }) {
                 Slot::Mapped { page, .. } => Some(page),
                 _ => None,
             })
@@ -369,7 +373,7 @@ impl VirtualRange {
                 _ => return None,
             }
         }
-        match std::mem::replace(slot, Slot::Unmapped) {
+        match std::mem::replace(slot, Slot::Unmapped { at: RemapBarrier::stamp() }) {
             Slot::Mapped { page, .. } => Some(page),
             _ => None,
         }
@@ -437,10 +441,20 @@ impl Drop for VirtualRange {
             p = end;
         }
         // The addresses go back once no page is mapped; a run the driver
-        // refused to unmap keeps them reserved for the process. A region
-        // created at these addresses later runs the remap barrier first
-        // (gufo-mem's Region).
+        // refused to unmap keeps them reserved for the process. The next
+        // reservation may get them: the stamp of ranges given back rises
+        // first to this range's last unmap (`FreeAddresses`), and whoever
+        // maps pages there runs the remap barrier first unless one ran since.
         if slots.iter().all(|slot| !matches!(slot, Slot::Mapped { .. })) {
+            let unmapped_at = slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    Slot::Unmapped { at } => Some(*at),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            gufo_mem::address_space::given_back(unmapped_at);
             // SAFETY: the whole reservation, with no page mapped any more.
             unsafe {
                 let _ = sys::hipMemAddressFree(base.as_ptr(), slots.len() * PAGE_BYTES);

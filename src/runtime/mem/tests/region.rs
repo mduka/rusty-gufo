@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gufo_mem::{
     PAGE_BYTES, PagePool, Region, RegionError, RegionShape, RemapBarrier, StateAccount,
-    StateBackend, StateLedger, round_up_to_page,
+    StateBackend, StateLedger, address_space, round_up_to_page,
 };
 
 /// Pages, ranges and mappings in host memory; a page only remembers whether
@@ -72,6 +72,16 @@ enum Slot {
 struct FakeRange {
     base: usize,
     slots: Mutex<Vec<Slot>>,
+}
+
+/// As gufo-hip's ranges: one that had pages raises the stamp of ranges
+/// given back (here with the stamp of now, never below its last unmap's).
+impl Drop for FakeRange {
+    fn drop(&mut self) {
+        if self.slots().iter().any(|slot| !matches!(slot, Slot::Never)) {
+            address_space::given_back(RemapBarrier::stamp());
+        }
+    }
 }
 
 impl FakeRange {

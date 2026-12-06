@@ -5,11 +5,13 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use crate::account::{RegionShape, StateAccount};
+use crate::address_space;
 use crate::backend::StateBackend;
 use crate::ledger::{PAGE_BYTES, StateLedger, round_up_to_page};
-use crate::page_pool::{PageKeep, PagePool};
+use crate::page_pool::{CopySource, PageKeep, PagePool};
 use crate::remap_barrier::{DeviceWorkScope, RemapBarrier};
 use crate::shared_page::SharedPage;
 
@@ -65,12 +67,6 @@ fn checked_shape(shape: &RegionShape) -> Option<(usize, usize)> {
     let bytes = (shape.segments - 1).checked_mul(stride)?.checked_add(run)?;
     (bytes <= usize::MAX - PAGE_BYTES).then_some((stride, bytes))
 }
-
-/// [`RemapBarrier::stamp`] of the last region that gave its address range
-/// back. The driver may hand the same range to the next region, whose pages
-/// would then be mapped where others were unmapped: a region created before
-/// the device has been idle since runs the barrier first.
-static FREED_AT: AtomicU64 = AtomicU64::new(0);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -232,8 +228,10 @@ impl<B: StateBackend> Region<B> {
         let Some(range) = backend.reserve(pages) else {
             return Ok(None);
         };
-        // Sessions are created at load and between requests, never mid-pass.
-        if !RemapBarrier::clean(FREED_AT.load(Ordering::Acquire)) && !RemapBarrier::settle() {
+        // The addresses may have had another owner's pages, which the device
+        // reaches until a barrier (`ReserveAddresses`). Sessions are created
+        // at load and between requests, never mid-pass.
+        if !RemapBarrier::clean(address_space::freed_at()) && !RemapBarrier::settle() {
             return Err(RegionError::SettleFailed);
         }
         let base = backend.address(&range);
@@ -468,7 +466,7 @@ impl<B: StateBackend> Region<B> {
             return;
         }
         RemapBarrier::hold();
-        self.unmap_marked(mapped, &mut pages, &release, true);
+        self.unmap_marked(mapped, &mut pages, &release);
         RemapBarrier::release();
         // Pages that went need no clear or access any more.
         let Pages { mapped: still_mapped, uncleared, unaccessed, .. } = &mut *pages;
@@ -545,6 +543,9 @@ impl<B: StateBackend> Region<B> {
         let kept_bytes = kept_rows.min(self.shape.rows) * row_bytes;
         let end_byte = end_row * row_bytes;
         let mut replaced = false;
+        // One wait for scratch addresses for the whole write, not one per
+        // run.
+        let mut patience = PagePool::<B>::ALIAS_WAIT;
         // Only regions whose pages belong to one segment each share any.
         if self.shareable {
             for segment in 0..self.shape.segments {
@@ -559,17 +560,27 @@ impl<B: StateBackend> Region<B> {
                     // One run of neighbours that are all copied or all
                     // cleared.
                     let copy = p * PAGE_BYTES < start + kept_bytes;
+                    // Copy runs as long as the scratch addresses allow:
+                    // fewer while some are stuck, which a settle within this
+                    // write may make them.
+                    let copy_run = if copy { mapped.pool.copy_run_limit().max(1) } else { 0 };
                     let mut end = p + 1;
                     while end < last
                         && Self::must_replace(&mut pages, end, start + first_byte)
                         && (end * PAGE_BYTES < start + kept_bytes) == copy
-                        && (!copy || end - p < PagePool::<B>::SCRATCH_PAGES)
+                        && (!copy || end - p < copy_run)
                     {
                         end += 1;
                     }
-                    self.replace_run(mapped, &mut pages, p, end - p, copy)?;
+                    let done = self
+                        .replace_run(mapped, &mut pages, p, end - p, copy, &mut patience)
+                        .inspect_err(|_| {
+                            // No settle_remaps follows a write that failed:
+                            // the holds before its unmaps end here.
+                            RemapBarrier::release_all();
+                        })?;
                     replaced = true;
-                    p = end;
+                    p += done;
                 }
             }
         }
@@ -638,7 +649,7 @@ impl<B: StateBackend> Region<B> {
         if dropped {
             // As in replace_run: held until the caller's settle_remaps.
             RemapBarrier::hold();
-            self.unmap_marked(mapped, &mut pages, &drop, true);
+            self.unmap_marked(mapped, &mut pages, &drop);
         }
         // Dropped addresses get pages again as the restore's loads arrive:
         // the caller's barrier makes them clean now, so the pool's thread
@@ -700,7 +711,7 @@ impl<B: StateBackend> Region<B> {
             // As above: held until the caller's settle_remaps, whose barrier
             // then also cleans these addresses for the loads.
             RemapBarrier::hold();
-            self.unmap_marked(mapped, &mut pages, &refused, true);
+            self.unmap_marked(mapped, &mut pages, &refused);
             remapped = true;
             for (adopted, &refused) in adopted.iter_mut().zip(&refused) {
                 *adopted &= !refused;
@@ -735,17 +746,16 @@ impl<B: StateBackend> Region<B> {
     }
 
     /// Drops the copies and clears still queued into this region's pages,
-    /// waiting for a settle that runs some of them (Rust only). For the
-    /// owner that lets the region go: gufo-hip calls it before it hands the
-    /// last handle to its queue of deferred frees, whose gate a settle's
-    /// device drain waits for, so the region's drop there never waits for
-    /// that settle in turn.
+    /// also those a running settle took, waiting only for those it launched
+    /// already (Rust only). For the owner that lets the region go: gufo-hip
+    /// calls it before it hands the last handle to its queue of deferred
+    /// frees, so the region's drop there finds no work into its pages.
     pub fn drop_queued_work(&self) {
         let Memory::Mapped(mapped) = &self.memory else {
             return;
         };
         if let Some(range) = &mapped.range {
-            let _ = mapped.pool.drop_fixups(range, 0, mapped.pages);
+            mapped.pool.drop_fixups(range, 0, mapped.pages);
         }
     }
 
@@ -824,21 +834,29 @@ impl<B: StateBackend> Region<B> {
 
     /// Replaces pages `[first, first + count)`, all shared with others, by
     /// pages of the region's own: copies of them (`copy`) or cleared pages
-    /// (`ReplaceRun`).
+    /// (`ReplaceRun`). Returns the pages it replaced from `first`: fewer
+    /// copies than `count` when too few scratch addresses could be had.
+    /// `patience` is what is left of the write's wait for scratch addresses
+    /// ([`PagePool::aliases_for_copy`]).
     fn replace_run(
         &self,
         mapped: &Mapped<B>,
         pages: &mut Pages<B>,
         first: usize,
-        count: usize,
+        mut count: usize,
         copy: bool,
-    ) -> Result<(), RegionError> {
+        patience: &mut Duration,
+    ) -> Result<usize, RegionError> {
         let pool = &mapped.pool;
         let backend = pool.backend();
         let Some(range) = mapped.range.as_ref() else {
             return Err(RegionError::MapFailed);
         };
         let ledger = StateLedger::process();
+        // Kept until the copy ran: the other users may let go of the page.
+        // Declared before the sources, which drop first: an alias given back
+        // on the way out holds its page until it is unmapped.
+        let mut old: Vec<Option<Arc<SharedPage<B>>>> = vec![None; count];
         let mut fresh = Vec::with_capacity(count);
         for _ in 0..count {
             match pool.acquire() {
@@ -855,47 +873,43 @@ impl<B: StateBackend> Region<B> {
         // their addresses here take the new pages now. The copy itself, like
         // a clear, waits for the barrier: until then these addresses still
         // reach the shared pages.
-        let mut aliases = Vec::with_capacity(count);
+        let mut sources: Vec<Option<CopySource<'_, B>>> = Vec::new();
         if copy {
-            for attempt in 0.. {
-                while aliases.len() < count {
-                    let source =
-                        pages.shared[first + aliases.len()].as_ref().and_then(|page| page.handle());
-                    match source.and_then(|source| pool.alias_for_copy(source)) {
-                        Some(slot) => aliases.push(slot),
-                        None => break,
-                    }
-                }
-                // No scratch address free: run what is queued, which unmaps
-                // the aliases of the copies it runs. These stay handed out.
-                if aliases.len() == count || attempt == 1 || !pool.settle_barrier() {
-                    break;
-                }
+            let handles = (first..first + count)
+                .map_while(|p| pages.shared[p].as_ref().and_then(|page| page.handle()))
+                .collect::<Vec<_>>();
+            if handles.len() == count {
+                sources =
+                    pool.aliases_for_copy(handles, Some(patience)).into_iter().map(Some).collect();
             }
-            if aliases.len() != count {
-                // Given back, they go at once, with any whose access failed:
-                // no copy read them, and this region holds their pages until
-                // then. As below, held until the caller's settle_remaps.
-                for &slot in &aliases {
-                    pool.return_alias(slot, None);
-                }
+            if sources.is_empty() {
+                // Any it mapped came back: no copy read them, and this
+                // region holds their pages until they are unmapped, now.
                 RemapBarrier::hold();
                 pool.unmap_done_aliases();
+                RemapBarrier::release();
                 for (page, _) in fresh {
                     pool.release(page);
                 }
                 return Err(RegionError::SettleFailed);
             }
+            // Fewer when too few scratch addresses could be had: stuck ones,
+            // also those the settle it ran made stuck, or others' still held
+            // once the wait ran out. The run goes on shorter.
+            for (page, _) in fresh.drain(sources.len()..) {
+                pool.release(page);
+            }
+            count = sources.len();
+            old.truncate(count);
         }
         // Until the caller's settle_remaps: an unmap waits for device work
         // in flight, other threads' included.
         RemapBarrier::hold();
         let unmapped = backend.unmap(range, first, count);
         if unmapped.len() != count {
-            // The driver kept the shared pages mapped: nothing changed.
-            for &slot in &aliases {
-                pool.return_alias(slot, None);
-            }
+            // The driver kept the shared pages mapped: nothing changed. The
+            // aliases go back with the sources.
+            drop(sources);
             pool.unmap_done_aliases();
             for (page, _) in fresh {
                 pool.release(page);
@@ -907,12 +921,12 @@ impl<B: StateBackend> Region<B> {
         drop(unmapped);
         let stamp = RemapBarrier::stamp();
         let mut ok = true;
-        for (k, (page, recycled)) in fresh.into_iter().enumerate() {
+        let mut recycled = vec![false; count];
+        for (k, (page, reused)) in fresh.into_iter().enumerate() {
             let p = first + k;
-            // Kept until the copy ran: the other users may let go of the
-            // page.
-            let old = pages.shared[p].take();
-            if let Some(old) = &old {
+            recycled[k] = reused;
+            old[k] = pages.shared[p].take();
+            if let Some(old) = &old[k] {
                 old.remove_region();
             }
             pages.unmapped_at[p] = stamp;
@@ -921,22 +935,14 @@ impl<B: StateBackend> Region<B> {
                     pages.written_here[p] = true;
                     pages.shared_until[p] = p * PAGE_BYTES;
                     ledger.add_mapped(PAGE_BYTES);
-                    let keep = old.map(|old| old as PageKeep);
-                    if copy {
-                        pool.queue_copy(range, p, aliases[k], keep);
-                    } else if recycled {
-                        // Cleared like any recycled page: tile reads masked
-                        // past a frontier must never meet NaN patterns.
-                        pool.queue_clear(range, p);
-                    }
                 }
                 Err(page) => {
                     // The page stays unmapped; the rows from here on are no
                     // longer backed.
                     ok = false;
-                    if copy {
+                    if let Some(source) = sources.get_mut(k).and_then(Option::take) {
                         // Its alias still maps the old page.
-                        pool.return_alias(aliases[k], old.map(|old| old as PageKeep));
+                        source.give_back(old[k].take().map(|old| old as PageKeep));
                     }
                     pool.release(page);
                     pages.mapped[p] = false;
@@ -952,8 +958,7 @@ impl<B: StateBackend> Region<B> {
         RemapBarrier::note_remap();
         // Make the pages that did map accessible, one call per run. The
         // device may not reach a run whose access change failed: it goes
-        // back, with the copies and clears queued into it (Gufo #1531 gives
-        // the whole run back after any failure).
+        // back (Gufo #1531 gives the whole run back after any failure).
         let mut refused = vec![false; mapped.pages];
         let mut p = first;
         while p < first + count {
@@ -972,23 +977,46 @@ impl<B: StateBackend> Region<B> {
             p = end;
         }
         if !ok {
+            // Their aliases still map the old pages.
+            for p in first..first + count {
+                if refused[p]
+                    && let Some(source) = sources.get_mut(p - first).and_then(Option::take)
+                {
+                    source.give_back(old[p - first].take().map(|old| old as PageKeep));
+                }
+            }
             // Still within this thread's hold.
-            self.unmap_marked(mapped, pages, &refused, true);
+            self.unmap_marked(mapped, pages, &refused);
             // The rows from the first page that went are no longer backed.
             let backed = self.backed_rows().min(self.mapped_prefix_rows(pages));
             pages.requested_rows = pages.requested_rows.min(backed);
             self.backed_rows.store(backed, Ordering::Release);
         }
-        if ok { Ok(()) } else { Err(RegionError::MapFailed) }
+        // Queued only now that the device may reach the new pages: another
+        // thread's settle_remaps may run the work at once. Pages that stay
+        // mapped after a failure get theirs too.
+        for k in 0..count {
+            let p = first + k;
+            if !pages.mapped[p] {
+                continue;
+            }
+            if let Some(source) = sources.get_mut(k).and_then(Option::take) {
+                pool.queue_copy(range, p, source, old[k].take().map(|old| old as PageKeep));
+            } else if !copy && recycled[k] {
+                // Cleared like any recycled page: tile reads masked past a
+                // frontier must never meet NaN patterns.
+                pool.queue_clear(range, p);
+            }
+        }
+        if ok { Ok(count) } else { Err(RegionError::MapFailed) }
     }
 
     /// Unmaps every mapped page marked in `release`, one call per run, and
     /// gives each page up (`UnmapMarked`): a private page back to the pool,
     /// a shared one to its other users. Queued copies and clears into these
-    /// pages are dropped first. `held`: within this thread's
-    /// [`RemapBarrier::hold`]. A run the backend refuses to unmap stays
+    /// pages are dropped first. A run the backend refuses to unmap stays
     /// mapped.
-    fn unmap_marked(&self, mapped: &Mapped<B>, pages: &mut Pages<B>, release: &[bool], held: bool) {
+    fn unmap_marked(&self, mapped: &Mapped<B>, pages: &mut Pages<B>, release: &[bool]) {
         let Some(range) = mapped.range.as_ref() else {
             return;
         };
@@ -1005,11 +1033,7 @@ impl<B: StateBackend> Region<B> {
             }
             // Copies or clears still queued for these pages would land in
             // whatever the addresses map next.
-            if mapped.pool.drop_fixups(range, p, end) && held {
-                // It waited for another thread's barrier, which ended the
-                // hold.
-                RemapBarrier::hold();
-            }
+            mapped.pool.drop_fixups(range, p, end);
             // One call for the run: each call waits for in-flight GPU work.
             let unmapped = backend.unmap(range, p, end - p);
             if unmapped.len() == end - p {
@@ -1215,7 +1239,7 @@ impl<B: StateBackend> Drop for Region<B> {
         // end with their sessions, at shutdown or between requests, never
         // mid-pass.
         let all = vec![true; mapped.pages];
-        self.unmap_marked(mapped, &mut pages, &all, false);
+        self.unmap_marked(mapped, &mut pages, &all);
         // Runs the backend refused to unmap go with the range.
         let ledger = StateLedger::process();
         for p in 0..pages.mapped.len() {
@@ -1230,9 +1254,9 @@ impl<B: StateBackend> Drop for Region<B> {
                 account.on_unmap(PAGE_BYTES);
             }
         }
-        FREED_AT.store(RemapBarrier::stamp(), Ordering::Release);
         ledger.remove_reserved(mapped.reserved_bytes);
-        // The backend frees the addresses.
+        // The backend frees the addresses, raising the stamp of ranges given
+        // back with the last unmap's (`address_space::given_back`).
         if let Memory::Mapped(mapped) = &mut self.memory {
             drop(mapped.range.take());
         }

@@ -34,6 +34,7 @@
 #![forbid(unsafe_code)]
 
 pub mod account;
+pub mod address_space;
 pub mod backend;
 pub mod ledger;
 pub mod lendable;
@@ -64,7 +65,9 @@ pub use lendable::{
     create_lendable_range, set_lendable_range_factory,
 };
 pub use lending::{LendingRange, maps_cover};
-pub use page_pool::{HostAvailable, MayCreate, PageKeep, PageLender, PagePool, PagePoolStats};
+pub use page_pool::{
+    CopySource, HostAvailable, MayCreate, PageKeep, PageLender, PagePool, PagePoolStats,
+};
 pub use page_split::{PagePiece, page_pieces};
 pub use region::{Region, RegionError};
 pub use remap_barrier::{DeviceWorkScope, RemapBarrier, RemapCounts};

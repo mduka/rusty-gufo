@@ -313,8 +313,13 @@ remain a review item.
   an address that lost its page again (a trimmed region growing back) and
   frees its addresses when it ends; the device may reach the old page
   through such an address until the remap barrier ran, which gufo-mem's
-  region runs before the rows are used, and a region created after another
-  freed its addresses settles first.
+  region runs before the rows are used. The driver may also hand a range
+  given back to the next reservation in the process: a range raises
+  gufo-mem's stamp of ranges given back (`address_space`, which only rises)
+  to its last unmap before it frees its addresses, and a region, a scratch
+  arena, the park and the RAM cache's lendable range reserved before a
+  barrier ran since settle, or note a remap, before the device uses pages
+  mapped there.
   The barrier's kernel-read probes (`remap_probe.rs` over the two kernels of
   `src/runtime/hip/shim/remap_probe.hip`, built with `gpu`) run as the GPU tests
   `tests/remap_probes.rs` and show whether the barrier holds on a host.
@@ -346,7 +351,8 @@ remain a review item.
   `StateBackend::release_region`) through the queue of deferred frees, after
   a device synchronisation outside any capture, because unmapping waits for
   the device; the copies still queued into its pages are dropped first,
-  outside that queue's gate, which a settle running them may wait for.
+  outside that queue's gate: a settle that took some launches them no more,
+  and only those it launched already are waited for (Gufo #1562).
 - Shared state pages (Gufo #1308, #1429): a page another address maps
   (gufo-mem's `SharedPage`: the RAM cache's park, a session that restored
   the checkpoint, a copy's scratch alias) gets a handle of its own
@@ -358,7 +364,19 @@ remain a review item.
   process. The copies and clears that follow the remap barrier
   (`StateBackend::fix_pages`) run on the backend's stream with every range
   they reach locked until it has finished, and only into mapped, accessible
-  pages. A scratch alias's unmap of one page (`StateBackend::unmap_page`)
+  pages. As of Gufo #1562 the threads of a process share the pool without
+  racing or stalling: a write takes the scratch aliases of a copy run at
+  once and, past its first settle, waits up to `PagePool::ALIAS_WAIT`
+  (250 ms for the whole write) for other threads to give theirs back or
+  queue them, then runs shorter, as it does where the driver refused an
+  alias's unmap; it queues its copies and clears only once the device may
+  reach their pages. A settle waits for another thread's only where that one
+  may run its own work, a remap is pending or an alias waits to be unmapped,
+  and launches what it took as one `fix_pages` batch under the pool's
+  `launch` lock, so a region that cancels taken work waits only for work
+  already launched; `settle_barrier` (maps, the park, cache captures) runs
+  the barrier alone. Remap-barrier holds belong to their thread and count,
+  in 64 fixed places. A scratch alias's unmap of one page (`StateBackend::unmap_page`)
   counts a page the driver says has nothing mapped any more as unmapped:
   `hipMemUnmap` and `hipMemGetAccess` both answer `hipErrorInvalidValue`
   there on ROCm 10.1 (Gufo #1531; the unit test `vmm::tests` checks those

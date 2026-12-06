@@ -29,6 +29,10 @@ cache = ["dep:gufo-cache"]
 cache-testing = ["cache", "gufo-cache/testing"]
 
 [[test]]
+name = "address_reuse"
+required-features = ["gpu", "cache"]
+
+[[test]]
 name = "cache_backing"
 required-features = ["gpu", "cache-testing"]
 

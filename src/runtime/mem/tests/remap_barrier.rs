@@ -1,11 +1,15 @@
 //! Port of `tests/mem/remap_barrier_test.cpp`: the remap barrier's
 //! bookkeeping on the CPU (which addresses are clean, which remaps wait for a
 //! barrier, when it drains the device and flushes its translations, and how
-//! other threads' device work is held back while one runs). Whether the
-//! device then reaches the new memory is the part of the region test and the
-//! remap probes.
+//! other threads' device work is held back while one runs, with holds per
+//! thread and counted as of gufo-org/gufo#1562: HoldsOthersBack with a
+//! holding worker, HoldsPerThread, HoldsWaitForAPlace). Gufo's
+//! AllocatesNothing would need a counting global allocator, `unsafe` this
+//! crate may not hold; the holds live in fixed places here too. Whether the
+//! device then reaches the new memory is the part of the region test and
+//! the remap probes.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -169,22 +173,28 @@ impl Drop for StopOnDrop<'_> {
 }
 
 /// Device work another thread brackets never starts inside a barrier, and a
-/// barrier waits for the work that is open when it begins.
-#[test]
-fn holds_others_back() {
-    let _serial = serial();
+/// barrier waits for the work that is open when it begins; also when that
+/// thread holds itself (`hold`), as a model's thread does between its
+/// unmaps and its settle.
+fn holds_others_back(hold: bool) {
     RemapBarrier::set_device_drain(Some(drain));
     let stop = AtomicBool::new(false);
     let scopes = AtomicI64::new(0);
     thread::scope(|scope| {
         scope.spawn(|| {
             while !stop.load(Ordering::SeqCst) {
+                if hold {
+                    RemapBarrier::hold();
+                }
                 {
                     let _work = DeviceWorkScope::new();
                     if IN_DRAIN.load(Ordering::SeqCst) {
                         ENTERED_DURING_DRAIN.fetch_add(1, Ordering::SeqCst);
                     }
                     scopes.fetch_add(1, Ordering::SeqCst);
+                }
+                if hold {
+                    RemapBarrier::release();
                 }
                 thread::yield_now();
             }
@@ -216,6 +226,13 @@ fn holds_others_back() {
     });
     // The worker ran between barriers and was never inside one.
     assert_eq!(ENTERED_DURING_DRAIN.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn holds_others_back_without_and_with_their_hold() {
+    let _serial = serial();
+    holds_others_back(false);
+    holds_others_back(true);
 }
 
 /// A hold keeps other threads' device work back until it is released, and
@@ -290,4 +307,175 @@ fn release_belongs_to_the_holder() {
         worker.join().unwrap();
     });
     assert!(entered.load(Ordering::SeqCst));
+}
+
+/// Work another thread starts while this one holds, and when it started.
+struct Worker<'scope> {
+    entered: &'scope AtomicBool,
+    at: &'scope Mutex<Option<Instant>>,
+}
+
+impl Worker<'_> {
+    fn run(&self) {
+        let _work = DeviceWorkScope::new();
+        *self.at.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.entered.store(true, Ordering::SeqCst);
+    }
+
+    fn started(&self) -> Instant {
+        assert!(self.entered.load(Ordering::SeqCst));
+        self.at.lock().unwrap_or_else(PoisonError::into_inner).expect("the worker started")
+    }
+}
+
+/// Holds belong to their thread and count: another thread's settle or
+/// release ends none of this thread's, a nested release not the outer hold,
+/// release_all all of them. A thread that holds itself is not held back by
+/// another thread's hold (`HoldsPerThread`).
+#[test]
+fn holds_per_thread() {
+    let _serial = serial();
+    // Releases this thread's last hold, begun at `held`, after a while: the
+    // worker starts only then, unless the hold ran out first.
+    let starts_after_release = |worker: &Worker<'_>, held: Instant, join: &dyn Fn()| {
+        thread::sleep(Duration::from_millis(5));
+        let released = Instant::now();
+        RemapBarrier::release();
+        join();
+        let at = worker.started();
+        assert!(released - held >= RemapBarrier::HOLD_LIMIT || at >= released);
+    };
+    for nested in [false, true] {
+        let entered = AtomicBool::new(false);
+        let at = Mutex::new(None);
+        let worker = Worker { entered: &entered, at: &at };
+        let held = Instant::now();
+        RemapBarrier::hold();
+        if nested {
+            RemapBarrier::hold();
+            RemapBarrier::release();
+        } else {
+            thread::spawn(|| {
+                RemapBarrier::hold();
+                assert!(RemapBarrier::settle());
+                RemapBarrier::hold();
+                RemapBarrier::release();
+                RemapBarrier::release();
+            })
+            .join()
+            .unwrap();
+        }
+        thread::scope(|scope| {
+            let started = scope.spawn(|| worker.run());
+            let started = Mutex::new(Some(started));
+            starts_after_release(&worker, held, &|| {
+                started.lock().unwrap().take().unwrap().join().unwrap();
+            });
+        });
+    }
+    // release_all ends a nested hold: work another thread started enters
+    // after it, before the hold would have run out. Tried a few times, so
+    // that a preempted try does not count; a hold that only runs out never
+    // lets it in that early.
+    let mut early = false;
+    for _ in 0..20 {
+        if early {
+            break;
+        }
+        let entered = AtomicBool::new(false);
+        let at = Mutex::new(None);
+        let worker = Worker { entered: &entered, at: &at };
+        let held = Instant::now();
+        RemapBarrier::hold();
+        RemapBarrier::hold();
+        thread::scope(|scope| {
+            let started = scope.spawn(|| worker.run());
+            let released = Instant::now();
+            RemapBarrier::release_all();
+            started.join().unwrap();
+            let at = worker.started();
+            assert!(released - held >= RemapBarrier::HOLD_LIMIT || at >= released);
+            early = at - held < RemapBarrier::HOLD_LIMIT;
+        });
+    }
+    assert!(early);
+    // Nothing left to end.
+    RemapBarrier::release();
+    // Two holding threads: the other one's work starts while this thread
+    // renews its hold, which would keep it back all along.
+    let entered = AtomicBool::new(false);
+    RemapBarrier::hold();
+    let early = thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            RemapBarrier::hold();
+            {
+                let _work = DeviceWorkScope::new();
+                entered.store(true, Ordering::SeqCst);
+            }
+            RemapBarrier::release();
+        });
+        let end = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::SeqCst) && Instant::now() < end {
+            RemapBarrier::hold();
+            thread::yield_now();
+            RemapBarrier::release();
+        }
+        let early = entered.load(Ordering::SeqCst);
+        RemapBarrier::release();
+        other.join().unwrap();
+        early
+    });
+    assert!(early);
+}
+
+/// With [`RemapBarrier::HOLDERS`] threads holding, another thread's hold
+/// waits until one of their holds ends, unless they ran out first
+/// (`HoldsWaitForAPlace`).
+#[test]
+fn holds_wait_for_a_place() {
+    let _serial = serial();
+    let holders = RemapBarrier::HOLDERS;
+    let ready = AtomicUsize::new(0);
+    let holding = AtomicUsize::new(0);
+    let go = AtomicBool::new(false);
+    let release = AtomicBool::new(false);
+    let held_at = Mutex::new(None);
+    let (start, released) = thread::scope(|scope| {
+        for _ in 0..holders {
+            scope.spawn(|| {
+                ready.fetch_add(1, Ordering::SeqCst);
+                while !go.load(Ordering::SeqCst) {
+                    thread::yield_now();
+                }
+                RemapBarrier::hold();
+                holding.fetch_add(1, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    thread::yield_now();
+                }
+                RemapBarrier::release();
+            });
+        }
+        // All started before the holds begin, so that they run out only
+        // after `start` plus the hold limit however slowly threads start.
+        while ready.load(Ordering::SeqCst) < holders {
+            thread::yield_now();
+        }
+        let start = Instant::now();
+        go.store(true, Ordering::SeqCst);
+        while holding.load(Ordering::SeqCst) < holders {
+            thread::yield_now();
+        }
+        let another = scope.spawn(|| {
+            RemapBarrier::hold();
+            *held_at.lock().unwrap() = Some(Instant::now());
+            RemapBarrier::release();
+        });
+        thread::sleep(Duration::from_millis(5));
+        let released = Instant::now();
+        release.store(true, Ordering::SeqCst);
+        another.join().unwrap();
+        (start, released)
+    });
+    let held = held_at.lock().unwrap().unwrap();
+    assert!(released - start >= RemapBarrier::HOLD_LIMIT || held >= released);
 }

@@ -15,6 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use crate::address_space;
 use crate::backend::StateBackend;
 use crate::ledger::{PAGE_BYTES, StateLedger};
 use crate::page_pool::PagePool;
@@ -173,11 +174,15 @@ pub struct PageParkStats {
 struct ParkState<B: StateBackend> {
     chunks: Vec<Arc<B::Range>>,
     bases: Vec<usize>,
+    /// Per chunk, the stamp of the ranges given back before it was reserved
+    /// ([`address_space::freed_at`]): its addresses are new to the park, but
+    /// not to the device until a barrier after it.
+    chunk_freed_at: Vec<u64>,
     slots: Vec<ParkSlot>,
     parked: Vec<Weak<ParkedPage<B>>>,
     /// Unmapped addresses, oldest first, with the [`RemapBarrier::stamp`]
-    /// of their unmap: one is used again only once it is clean, so a parked
-    /// page is readable by the device as soon as it is parked.
+    /// of their unmap: one is used again once it is clean, or before when
+    /// the park has no other, with [`PagePark::park`]'s barrier.
     clean: VecDeque<(usize, u64)>,
     stale: Vec<usize>,
     /// The slot of each parked page, by the page's address.
@@ -199,9 +204,11 @@ fn page_key<B: StateBackend>(page: &Arc<SharedPage<B>>) -> usize {
 /// given to another conversation, so a checkpoint's rows cost no copy and no
 /// second page.
 ///
-/// An address is used for another page only once it is clean
-/// ([`RemapBarrier`]): until then the device would still reach the page
-/// that left. Mapping never waits for the device; unmapping does. A parked
+/// The device reaches a page parked at an address only after a barrier has
+/// run since that address lost its last page ([`RemapBarrier`]): until then
+/// it would still reach the page that left. [`PagePark::park`] takes
+/// addresses whose barrier ran where it has them, and runs one itself
+/// otherwise. Mapping never waits for the device; unmapping does. A parked
 /// page that is released keeps its mapping until [`PagePark::sweep`], which
 /// the owner calls only where no GPU work is in flight (measured on
 /// gfx1151: one unmap call beside running kernels waits for them to end,
@@ -270,6 +277,7 @@ impl<B: StateBackend> PagePark<B> {
             state: Mutex::new(ParkState {
                 chunks: Vec::new(),
                 bases: Vec::new(),
+                chunk_freed_at: Vec::new(),
                 slots: Vec::new(),
                 parked: Vec::new(),
                 clean: VecDeque::new(),
@@ -291,11 +299,25 @@ impl<B: StateBackend> PagePark<B> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `page` at its park address, mapped there now if it was not
-    /// (`Park`). One page has one address however often it is parked.
-    /// `None` when the driver refuses the mapping or the address space is
-    /// used up.
+    /// `page` at its park address, mapped there now if it was not, and
+    /// readable by the device: a remap barrier still pending, for this
+    /// address or another, runs first ([`PagePool::settle_barrier`]). One
+    /// page has one address however often it is parked. `None` when the
+    /// driver refuses the mapping, the address space is used up or that
+    /// barrier fails (`Park`). Call it as [`PagePool::settle_remaps`]: on the
+    /// thread that runs the model, between its launches.
     pub fn park(&self, page: &Arc<SharedPage<B>>) -> Option<Arc<ParkedPage<B>>> {
+        let parked = self.park_locked(page)?;
+        // The cache reads a payload on other threads too (a disk write's
+        // staging copy, a restore by copy), with no barrier of their own:
+        // the device must reach this page before it is returned. Two atomic
+        // reads when nothing waits. A refused page goes stale with its
+        // address, for the sweep.
+        self.pool.settle_barrier().then_some(parked)
+    }
+
+    /// [`PagePark::park`] under the park's lock, without the barrier.
+    fn park_locked(&self, page: &Arc<SharedPage<B>>) -> Option<Arc<ParkedPage<B>>> {
         let me = self.me.upgrade()?;
         let backend = self.pool.backend();
         let key = page_key(page);
@@ -314,8 +336,8 @@ impl<B: StateBackend> PagePark<B> {
             state.clean.front().is_some_and(|&(_, stamp)| RemapBarrier::clean(stamp) || !room);
         let slot = if reuse {
             let (slot, stamp) = state.clean.pop_front()?;
-            // Out of addresses: the caller's next barrier makes this one
-            // reach the page.
+            // Out of addresses: park()'s barrier makes this one reach the
+            // page.
             if !RemapBarrier::clean(stamp) {
                 RemapBarrier::note_remap();
             }
@@ -326,15 +348,22 @@ impl<B: StateBackend> PagePark<B> {
                     return None;
                 }
                 let range = backend.reserve(Self::CHUNK_PAGES)?;
+                let freed_at = address_space::freed_at();
                 let base = backend.address(&range);
                 state.chunks.push(Arc::new(range));
                 state.bases.push(base);
+                state.chunk_freed_at.push(freed_at);
                 let slots = state.chunks.len() * Self::CHUNK_PAGES;
                 state.slots.resize(slots, ParkSlot::Clean);
                 state.parked.resize_with(slots, Weak::new);
             }
             let slot = state.next;
             state.next += 1;
+            // Another owner's pages may have left it: park()'s barrier makes
+            // it reach this one.
+            if !RemapBarrier::clean(state.chunk_freed_at[slot / Self::CHUNK_PAGES]) {
+                RemapBarrier::note_remap();
+            }
             slot
         };
         let (chunk, index) = (slot / Self::CHUNK_PAGES, slot % Self::CHUNK_PAGES);

@@ -35,9 +35,82 @@
 //! (upstream on gfx1151, quiet or beside that process: 60 of 60 batches of
 //! fresh addresses correct at once, with existing or new handles).
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, fence};
-use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+/// A thread that holds other threads' device work back: its
+/// [`RemapBarrier::hold`] calls not yet ended, and when its hold ends
+/// whatever happens, in nanoseconds since [`base`] (a hold nobody follows
+/// with a settle must not stop other threads).
+#[derive(Clone, Copy)]
+struct ThreadHold {
+    thread: u64,
+    depth: u32,
+    until: u64,
+}
+
+/// The threads that hold now, a running settle's included, in the first
+/// `holding` places, and the thread of that settle ([`thread_token`]; 0 for
+/// none). Fixed places: neither a hold nor a settle allocates.
+struct Gate {
+    holds: [ThreadHold; RemapBarrier::HOLDERS],
+    holding: usize,
+    settler: u64,
+}
+
+impl Gate {
+    fn held(&self) -> &[ThreadHold] {
+        &self.holds[..self.holding]
+    }
+
+    fn held_mut(&mut self) -> &mut [ThreadHold] {
+        &mut self.holds[..self.holding]
+    }
+
+    /// Keeps the holds `drop` does not match, in order.
+    fn drop_holds(&mut self, drop: impl Fn(&ThreadHold) -> bool) {
+        let mut kept = 0;
+        for i in 0..self.holding {
+            if !drop(&self.holds[i]) {
+                self.holds[kept] = self.holds[i];
+                kept += 1;
+            }
+        }
+        self.holding = kept;
+    }
+
+    /// Until when other threads hold `me` back, as of `now`: the latest end
+    /// of the holds that do, or 0 when none does. A thread that holds itself
+    /// waits only for a settle another thread runs: two holds must not keep
+    /// each other's threads back until they run out.
+    fn end_for(&self, me: u64, now: u64) -> u64 {
+        let (mut mine, mut others, mut settle) = (false, 0, 0);
+        for hold in self.held() {
+            if hold.until <= now {
+                continue;
+            }
+            if hold.thread == me {
+                mine = true;
+            } else {
+                others = others.max(hold.until);
+                if hold.thread == self.settler {
+                    settle = hold.until;
+                }
+            }
+        }
+        if mine { settle } else { others }
+    }
+}
+
+const NO_HOLD: ThreadHold = ThreadHold { thread: 0, depth: 0, until: 0 };
+
+thread_local! {
+    /// Whether this thread may hold: set when it begins a hold, cleared
+    /// when its hold ends.
+    static MAY_HOLD: Cell<bool> = const { Cell::new(false) };
+}
 
 /// The process's barrier state. Statics are never destroyed: regions and
 /// leases may still call during exit.
@@ -52,13 +125,10 @@ struct State {
     /// opened (to tell whether one opened during an idle wait).
     open: AtomicI64,
     entered: AtomicU64,
-    settling: AtomicBool,
-    /// When the gate opens whatever happens, in nanoseconds since
-    /// [`base`]: a hold nobody follows with a settle must not stop other
-    /// threads.
+    /// How many threads hold now ([`Gate`]'s count), and the latest end of
+    /// any hold, for [`RemapBarrier::enter`] to read first.
+    holders: AtomicUsize,
     gate_until: AtomicU64,
-    /// The thread holding the gate ([`thread_token`]); 0 for none.
-    settler: AtomicU64,
     /// Waits for all device work; false when it may not here (this thread
     /// captures a graph) and nothing was waited for.
     drain: Mutex<Option<fn() -> bool>>,
@@ -70,10 +140,11 @@ struct State {
     unflushed: AtomicU64,
     undrained: AtomicU64,
     micros: AtomicU64,
-    /// One settle at a time; `gate` wakes the threads `enter` held back.
+    /// One settle at a time; `gate_changed` wakes the threads `enter` or a
+    /// first hold held back.
     settle_mutex: Mutex<()>,
-    gate_mutex: Mutex<()>,
-    gate: Condvar,
+    gate: Mutex<Gate>,
+    gate_changed: Condvar,
 }
 
 static STATE: State = State {
@@ -83,9 +154,8 @@ static STATE: State = State {
     answered: AtomicU64::new(0),
     open: AtomicI64::new(0),
     entered: AtomicU64::new(0),
-    settling: AtomicBool::new(false),
+    holders: AtomicUsize::new(0),
     gate_until: AtomicU64::new(0),
-    settler: AtomicU64::new(0),
     drain: Mutex::new(None),
     flush: Mutex::new(None),
     settles: AtomicU64::new(0),
@@ -94,8 +164,8 @@ static STATE: State = State {
     undrained: AtomicU64::new(0),
     micros: AtomicU64::new(0),
     settle_mutex: Mutex::new(()),
-    gate_mutex: Mutex::new(()),
-    gate: Condvar::new(),
+    gate: Mutex::new(Gate { holds: [NO_HOLD; RemapBarrier::HOLDERS], holding: 0, settler: 0 }),
+    gate_changed: Condvar::new(),
 };
 
 /// The steady clock's origin for `gate_until`.
@@ -122,11 +192,82 @@ fn thread_token() -> u64 {
     TOKEN.with(|token| *token)
 }
 
-/// Whether another thread holds the gate against this one now.
+fn gate(s: &State) -> MutexGuard<'_, Gate> {
+    s.gate.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether another thread holds this one back now. Two atomic reads while
+/// nobody holds.
 fn gated(s: &State) -> bool {
-    s.settling.load(Ordering::Acquire)
-        && s.settler.load(Ordering::Relaxed) != thread_token()
-        && now_ns() < s.gate_until.load(Ordering::Acquire)
+    if s.holders.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let now = now_ns();
+    if now >= s.gate_until.load(Ordering::Acquire) {
+        return false;
+    }
+    gate(s).end_for(thread_token(), now) > now
+}
+
+/// Starts or renews this thread's hold, for [`RemapBarrier::HOLD_LIMIT`]
+/// from now, `depth` more [`RemapBarrier::hold`] calls deep, and drops the
+/// holds that ran out; `settle` marks it as the running settle's. True when
+/// this thread held nothing before. With every place taken, a new hold waits
+/// until one ends or runs out.
+fn begin_hold(s: &State, depth: u32, settle: bool) -> bool {
+    let me = thread_token();
+    let mut gate = gate(s);
+    let (now, found) = loop {
+        let now = now_ns();
+        gate.drop_holds(|hold| hold.until <= now);
+        let found = gate.held().iter().position(|hold| hold.thread == me);
+        if found.is_some() || gate.holding < RemapBarrier::HOLDERS {
+            break (now, found);
+        }
+        let earliest = gate.held().iter().map(|hold| hold.until).min().unwrap_or(now);
+        gate = s
+            .gate_changed
+            .wait_timeout(gate, Duration::from_nanos(earliest.saturating_sub(now)))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    };
+    let until = now.saturating_add(hold_limit_ns());
+    let first = found.is_none();
+    let index = found.unwrap_or_else(|| {
+        let index = gate.holding;
+        gate.holds[index] = ThreadHold { thread: me, depth: 0, until };
+        gate.holding += 1;
+        index
+    });
+    let mine = &mut gate.held_mut()[index];
+    mine.depth += depth;
+    mine.until = until;
+    if settle {
+        gate.settler = me;
+    }
+    MAY_HOLD.with(|may| may.set(true));
+    // Before the count: a thread that reads the count reads this end too.
+    if until > s.gate_until.load(Ordering::Relaxed) {
+        s.gate_until.store(until, Ordering::Release);
+    }
+    s.holders.store(gate.holding, Ordering::Release);
+    first
+}
+
+/// Ends this thread's hold, all of its [`RemapBarrier::hold`] calls, and
+/// wakes the threads held back.
+fn end_hold(s: &State) {
+    let me = thread_token();
+    {
+        let mut gate = gate(s);
+        gate.drop_holds(|hold| hold.thread == me);
+        if gate.settler == me {
+            gate.settler = 0;
+        }
+        s.holders.store(gate.holding, Ordering::Release);
+    }
+    MAY_HOLD.with(|may| may.set(false));
+    s.gate_changed.notify_all();
 }
 
 fn wait_for_others(s: &State, patience: Duration) {
@@ -143,25 +284,6 @@ fn spin_for(time: Duration) {
     while Instant::now() < end {
         std::thread::yield_now();
     }
-}
-
-fn open_gate(s: &State) {
-    {
-        let _gate = s.gate_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        s.settling.store(false, Ordering::Release);
-    }
-    s.gate.notify_all();
-}
-
-/// Closes the gate for `kHoldLimit` from now, held by this thread.
-fn close_gate(s: &State) {
-    s.gate_until.store(now_ns().saturating_add(hold_limit_ns()), Ordering::Release);
-    s.settler.store(thread_token(), Ordering::Relaxed);
-    s.settling.store(true, Ordering::Release);
-    // Pairs with the fence in enter(): either this thread sees the scope's
-    // count or that thread sees the gate. Release/acquire alone lets both
-    // loads run before the other thread's store is visible.
-    fence(Ordering::SeqCst);
 }
 
 /// Settle calls, those that gave up waiting for a quiet device, those that
@@ -191,6 +313,8 @@ impl RemapBarrier {
     /// The longest a hold or a settle keeps other threads waiting
     /// (`kHoldLimit`).
     pub const HOLD_LIMIT: Duration = Duration::from_millis(25);
+    /// Threads that hold at once, a settle's included (`kHolders`).
+    pub const HOLDERS: usize = 64;
     /// Flush attempts per settle, 1 ms apart (`kFlushAttempts`): an
     /// allocation that failed may succeed once memory another thread frees
     /// has returned.
@@ -249,7 +373,9 @@ impl RemapBarrier {
     pub fn settle() -> bool {
         let s = &STATE;
         let _settle = s.settle_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        close_gate(s);
+        begin_hold(s, 0, true);
+        // Pairs with the fence in enter(), as in hold().
+        fence(Ordering::SeqCst);
         // What this call covers: addresses stamped and remaps noted before
         // it. A thread that unmaps or maps during the settle gets the next
         // stamp and waits for the next call.
@@ -270,7 +396,7 @@ impl RemapBarrier {
             {
                 // Nothing was waited for: settle nothing.
                 s.undrained.fetch_add(1, Ordering::Relaxed);
-                open_gate(s);
+                end_hold(s);
                 return false;
             }
             // The idle time drops the translations only where nothing else
@@ -321,7 +447,8 @@ impl RemapBarrier {
             s.clean.store(covered, Ordering::Release);
             s.answered.store(noted, Ordering::Release);
         }
-        open_gate(s);
+        // This thread's holds end with it; other threads' go on.
+        end_hold(s);
         flushed
     }
 
@@ -329,48 +456,81 @@ impl RemapBarrier {
     /// threads' device work back from now on, after a short wait for what
     /// they have in flight. An unmap waits for device work in flight, and a
     /// disk write's copies running beside a request that replaced one page
-    /// per buffer stalled it for 290 ms. A settle or
-    /// [`RemapBarrier::release`] on this thread ends the hold; without
-    /// either it ends after [`RemapBarrier::HOLD_LIMIT`].
+    /// per buffer stalled it for 290 ms. Holds belong to their thread and
+    /// count: [`RemapBarrier::release`] ends one hold of this thread, a
+    /// settle on this thread all of them, and other threads' calls none.
+    /// Without either a hold ends [`RemapBarrier::HOLD_LIMIT`] after this
+    /// thread's last hold. A thread that holds itself is held back only by
+    /// another thread's settle. Neither call allocates: with
+    /// [`RemapBarrier::HOLDERS`] threads holding, another thread's first
+    /// hold or settle waits until one of their holds ends or runs out.
     pub fn hold() {
         let s = &STATE;
-        if s.settling.load(Ordering::Acquire) && s.settler.load(Ordering::Relaxed) == thread_token()
-        {
-            s.gate_until.store(now_ns().saturating_add(hold_limit_ns()), Ordering::Release);
+        if !begin_hold(s, 1, false) {
             return;
         }
-        close_gate(s);
+        // Pairs with the fence in enter(): either this thread sees the
+        // scope's count or that thread sees the hold. Release/acquire alone
+        // lets both loads run before the other thread's store is visible.
+        fence(Ordering::SeqCst);
         // Their work in flight ends within a piece; an unmap behind it would
         // wait for all of it.
         wait_for_others(s, Duration::from_millis(2));
     }
 
-    /// Ends this thread's [`RemapBarrier::hold`]; no effect on another
+    /// Ends one [`RemapBarrier::hold`] of this thread; no effect on another
     /// thread's.
     pub fn release() {
         let s = &STATE;
-        if s.settler.load(Ordering::Relaxed) != thread_token() {
-            return;
+        let me = thread_token();
+        {
+            let mut gate = gate(s);
+            let Some(mine) = gate.held_mut().iter_mut().find(|hold| hold.thread == me) else {
+                return;
+            };
+            if mine.depth > 1 {
+                mine.depth -= 1;
+                return;
+            }
         }
-        open_gate(s);
+        end_hold(s);
+    }
+
+    /// Ends every hold of this thread, as a settle does, for a thread whose
+    /// remaps another thread's settle answered (`ReleaseAll`). A
+    /// thread-local read when this thread holds nothing.
+    pub fn release_all() {
+        if MAY_HOLD.with(Cell::get) {
+            end_hold(&STATE);
+        }
     }
 
     /// Before device work a thread submits and waits for on its own (a disk
     /// write's staging copy, a restore's copies beside decoders, a page
     /// clear on the page pool's thread). Waits while a settle or another
-    /// thread's hold runs, at most until its limit.
+    /// thread's hold runs, at most until its limit; a thread that holds
+    /// itself waits only for another thread's settle.
     pub fn enter() {
         let s = &STATE;
+        let me = thread_token();
         loop {
             if gated(s) {
-                let gate = s.gate_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-                let left = s.gate_until.load(Ordering::Acquire).saturating_sub(now_ns());
-                let _ = s
-                    .gate
-                    .wait_timeout_while(gate, Duration::from_nanos(left), |_| {
-                        s.settling.load(Ordering::Acquire)
-                    })
-                    .unwrap_or_else(PoisonError::into_inner);
+                // Until the holds that keep this thread back end, or run
+                // out: a renewed one has a later end by the time the wait
+                // returns.
+                let mut gate = gate(s);
+                loop {
+                    let now = now_ns();
+                    let end = gate.end_for(me, now);
+                    if end <= now {
+                        break;
+                    }
+                    gate = s
+                        .gate_changed
+                        .wait_timeout(gate, Duration::from_nanos(end - now))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
             }
             s.open.fetch_add(1, Ordering::AcqRel);
             fence(Ordering::SeqCst);
