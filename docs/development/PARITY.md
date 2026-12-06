@@ -11,7 +11,7 @@ for inference; everything around inference is free to change.
 
 | Models | Reference |
 | --- | --- |
-| Qwen3.8 Flash-Next | Gufo [v0.39.0](https://github.com/gufo-org/gufo/releases/tag/v0.39.0) (`ca42c176`) on Unsloth's upload of 2026-11-04 (`d9620119`), with the forward and session fixtures recorded from the C++ build of v0.39.0 |
+| Qwen3.8 Flash-Next | Gufo [v0.40.0](https://github.com/gufo-org/gufo/releases/tag/v0.40.0) (`37f2000f`) on Unsloth's upload of 2026-11-04 (`d9620119`) and incoai's DFlash2 upload (`4f5a39be`), with the session fixtures recorded from the C++ build of v0.40.0 and the forward fixtures of v0.39.0, which v0.40.0 still gives; greedy and seeded sampled DFlash2 prompts give the C++ build's tokens |
 | Qwen4 35B-A3B | Gufo [v0.40.0](https://github.com/gufo-org/gufo/releases/tag/v0.40.0) (`37f2000f`) on Unsloth's upload `85a51187`; its forward and session fixtures are recorded from the C++ build of v0.40.0 ([checks](models/qwen4-35b-a3b/CHECKS.md)) |
 | Qwen3.8 27B, DeepSeek V4 Flash | Gufo [v0.39.0](https://github.com/gufo-org/gufo/releases/tag/v0.39.0) (`ca42c176`), with the token fixtures recorded from earlier releases, which its kernels still give; A/B runs against the C++ build of v0.36.0 gave the same outputs |
 | Qwen3-ASR, Qwen3-TTS, EmbeddingGemma 2 | Gufo [v0.34.0](https://github.com/gufo-org/gufo/releases/tag/v0.34.0) (`2845939b`) |
@@ -24,7 +24,7 @@ for inference; everything around inference is free to change.
 | Nemotron 3.5 ASR Streaming 0.6B | [gufo-extensions/nemotron_asr](https://github.com/gufo-extensions/nemotron_asr) `c256b69` (0.1.2), built on Gufo 0.34.0 (`2845939b`) |
 | Qwen3.6 35B-A3B | [strycast-qwen35moe-gufo-extension](https://github.com/slimsami/strycast-qwen35moe-gufo-extension) `4882b7a`, built on Gufo `0fb50ce4`; for images with its vision gate opened to width 2048 and Gufo v0.35.0's fused vision attention (Gufo #1236) in its encoder |
 | Inkling 2 Mini | Gufo [v0.40.0](https://github.com/gufo-org/gufo/releases/tag/v0.40.0) (`37f2000f`) on Unsloth's upload `8078d149` and gufo-org's DFlash2 upload `96e03104`, with the engine, vision encoder and drafter fixtures recorded from the C++ build of v0.40.0 ([checks](models/inkling-2-mini/CHECKS.md)) |
-| Loom packages (loom-fun) | Gufo [v0.36.0](https://github.com/gufo-org/gufo/releases/tag/v0.36.0) (`4a7d8c6d`) built with Loom (`src/models/loom`), on the Loom runtime of hrx-system v0.2.0 (`0cd370f2`); no kernels of its own: the package's kernels run in that runtime ([checks](models/loom/CHECKS.md)); Gufo v0.39.0 changed only Inkling 2's tool calls and the draft options here (#1347, #1373, #1374) |
+| Loom packages (loom-fun) | Gufo [v0.36.0](https://github.com/gufo-org/gufo/releases/tag/v0.36.0) (`4a7d8c6d`) built with Loom (`src/models/loom`), on the Loom runtime of hrx-system v0.2.0 (`0cd370f2`); no kernels of its own: the package's kernels run in that runtime ([checks](models/loom/CHECKS.md)); Gufo v0.39.0 changed only Inkling 2's tool calls and the draft options here (#1347, #1373, #1374), and v0.40.0 moved to the runtime of hrx-system v0.3.0 (#1588), which rusty-gufo follows but has not run on the GPU yet |
 
 1. **Inference stays equivalent.** From the same inputs, every model produces
    the same output tokens as the C++ build of its reference with the same
@@ -59,7 +59,7 @@ for inference; everything around inference is free to change.
 
 ## Differences from Gufo
 
-Against Gufo v0.39.0, and for inference against each model's reference above, for users and contributors alike. Everything not listed behaves as Gufo does.
+Against Gufo v0.40.0, and for inference against each model's reference above, for users and contributors alike. Everything not listed behaves as Gufo does.
 
 ### Not carried over
 

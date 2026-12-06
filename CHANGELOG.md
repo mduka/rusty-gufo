@@ -5,6 +5,30 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* Qwen4 35B-A3B (Qwen), as in Gufo 0.40.0 (#1614, #1624): Unsloth's
+  UD-Q4_K_XL GGUF through `prompt`, `chat`, `bench` and `serve llm`
+  (`gufo model install qwen4-35b-a3b-q4`), images with `--mmproj`, MTP
+  drafting from the model's own head or the separate MTP file, Qwen4's chat
+  encoding with its reasoning efforts and tools, and its tokenizer, which
+  normalises nothing and takes a piece that is a vocabulary entry whole.
+* Qwen3.8 Flash-Next drafts with incoai's DFlash2 drafter
+  (`--speculative dflash2 --dflash-model FILE`), as in Gufo 0.40.0 (#1550),
+  and a greedy copy continues past the committed history (#1601). A
+  Flash-Next or Qwen4 load is reported on standard error as Gufo does
+  (`Model loaded in N ms (success).`), not among the generated text.
+* Every command line is parsed as in Gufo 0.40.0 (#1580, #1585, #1590): help
+  comes from clap (an about line, usage, then the options under their
+  headings) on standard output, and an unknown or invalid option is a usage
+  error that names it and exits with status 2. Gufo's commands and options
+  rusty-gufo does not implement (`video`, `speak`, `decide`, `extension`,
+  `serve video|decision|rerank`, `--cpu`, `bench --enable-yarn`,
+  `serve llm --trace`) parse as Gufo's and are then refused with status 2.
+* The Loom runtime is hrx-system v0.3.0, as in Gufo 0.40.0 (#1588): packages
+  built for Loom SDK 0.3 serve, those of the 0.2 series are refused (install
+  the package again for the new runtime), and loading no longer needs a
+  raised locked-memory limit.
+* A resumed conversation keeps its newest disk checkpoint over the one it was
+  restored from (Gufo #1605).
 * Speech servers answer to `qwen3-tts`, `qwen3-asr` and `qwen3-asr-1.7b`
   only when Qwen3-TTS or Qwen3-ASR is loaded; OmniVoice, VoxCPM2 and
   Nemotron ASR refuse these names with 400 `invalid_model` instead of
@@ -35,7 +59,7 @@ Notable user-facing changes are recorded here. Versions follow
   installs a package at the revision built for the runtime's SDK, and
   `prompt`, `chat`, `bench` and `serve llm` take that name or a package
   directory as `--model`; the runtime library (`libloom_text_embed`, built
-  from hrx-system v0.2.0) is found through `GUFO_LOOM_LIBRARY`, Gufo's
+  from hrx-system v0.3.0) is found through `GUFO_LOOM_LIBRARY`, Gufo's
   install layout or the loader's path. Tool calls follow each package's own
   syntax (Qwen XML, hermes, GLM, Gemma 4, harmony, Llama JSON, pythonic or
   Glimmer or Inkling 2), with grammars built from Gufo 0.36.0's tool-syntax
