@@ -23,6 +23,7 @@ fn builtins() -> Builtins {
         (gufo_qwen38_flash_next::MODEL_MANIFEST, gufo_qwen38_flash_next::MODEL_LOCK),
         (gufo_qwen3_asr::MODEL_MANIFEST, gufo_qwen3_asr::MODEL_LOCK),
         (gufo_qwen3_tts::MODEL_MANIFEST, gufo_qwen3_tts::MODEL_LOCK),
+        (gufo_qwen4_35b_a3b::MODEL_MANIFEST, gufo_qwen4_35b_a3b::MODEL_LOCK),
         (gufo_qwen_image_21::MODEL_MANIFEST, gufo_qwen_image_21::MODEL_LOCK),
         (gufo_voxcpm::MODEL_MANIFEST, gufo_voxcpm::MODEL_LOCK),
     ] {
@@ -105,6 +106,7 @@ mod tests {
                 "qwen27-q8",
                 "qwen3-asr",
                 "qwen3-tts",
+                "qwen4-35b-a3b-q4",
                 "voxcpm2",
                 "voxcpm2-q8",
             ]

@@ -74,6 +74,42 @@ pub enum PreTokenizer {
     /// whose letter runs exclude combining marks (Qwen-Image-2.1, where the
     /// C++ tokenizer runs the regex through ICU).
     Qwen2,
+    /// The pieces of Qwen's split regex without NFC, and a piece that is a
+    /// vocabulary entry is that entry, even where no merge chain reaches it
+    /// (GGUF `tokenizer.ggml.pre` `qwen4`: Qwen4's tiktoken encoder,
+    /// tokenizer.json `ignore_merges`).
+    Qwen4,
+}
+
+/// The UTF-8 of [`byte_to_gpt2`] for every byte: one or two bytes, unused
+/// ones zero.
+fn gpt2_escapes() -> &'static [([u8; 2], u8); 256] {
+    static TABLE: std::sync::OnceLock<[([u8; 2], u8); 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [([0; 2], 0); 256];
+        for (byte, slot) in table.iter_mut().enumerate() {
+            let text = byte_to_gpt2(byte as u8);
+            slot.0[..text.len()].copy_from_slice(text.as_bytes());
+            slot.1 = text.len() as u8;
+        }
+        table
+    })
+}
+
+fn fx_hash(bytes: &[u8]) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// The vocabulary entries a [`PreTokenizer::Qwen4`] piece may be whole: the
+/// entry each text names by the hash of that text, and those whose hash
+/// another text took by their text. The hash keys keep the index to about
+/// 4 MiB for Qwen's 248,320 entries.
+#[derive(Clone, Default)]
+struct WholePieces {
+    by_hash: HashMap<u64, TokenId, FxBuild>,
+    spill: HashMap<Vec<u8>, TokenId, FxBuild>,
 }
 
 /// GPT-2's printable stand-in for every byte, as UTF-8.
@@ -155,6 +191,8 @@ pub struct BpeTokenizer {
     special_ids: HashSet<TokenId, FxBuild>,
     byte_tokens: [Option<TokenId>; 256],
     pre_tokenizer: PreTokenizer,
+    /// Built for [`PreTokenizer::Qwen4`] only.
+    whole: Option<WholePieces>,
 }
 
 impl BpeTokenizer {
@@ -240,12 +278,55 @@ impl BpeTokenizer {
             special_ids,
             byte_tokens,
             pre_tokenizer: PreTokenizer::None,
+            whole: None,
         })
     }
 
     pub fn with_pre_tokenizer(mut self, pre_tokenizer: PreTokenizer) -> Self {
         self.pre_tokenizer = pre_tokenizer;
+        self.whole = (pre_tokenizer == PreTokenizer::Qwen4).then(|| {
+            let mut whole = WholePieces::default();
+            whole.by_hash.reserve(self.id_to_token.len());
+            // The vocabulary map of `new`: a later entry of the same text
+            // wins, and an added token takes its text from every entry, so
+            // a piece spelling it is no whole piece (Gufo's `token_to_id_`).
+            let entries = 0..self.id_to_token.len() as TokenId;
+            let added = self.added_tokens.iter().map(|&(_, id)| id);
+            for id in entries.chain(added.filter(|&id| (id as usize) < self.id_to_token.len())) {
+                let text = &self.id_to_token[id as usize];
+                match whole.by_hash.entry(fx_hash(text)) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(id);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        if self.id_to_token[*slot.get() as usize] == *text {
+                            slot.insert(id);
+                        } else {
+                            whole.spill.insert(text.clone(), id);
+                        }
+                    }
+                }
+            }
+            whole
+        });
         self
+    }
+
+    /// The vocabulary entry whose text is the GPT-2 escape of `piece`, when
+    /// it is no added token ([`PreTokenizer::Qwen4`]); `escaped` is scratch.
+    fn whole_piece(&self, piece: &[u8], escaped: &mut Vec<u8>) -> Option<TokenId> {
+        let whole = self.whole.as_ref()?;
+        escaped.clear();
+        let escapes = gpt2_escapes();
+        for &byte in piece {
+            let (text, len) = &escapes[usize::from(byte)];
+            escaped.extend_from_slice(&text[..usize::from(*len)]);
+        }
+        let id = match whole.by_hash.get(&fx_hash(escaped)) {
+            Some(&id) if self.id_to_token[id as usize] == *escaped => Some(id),
+            _ => whole.spill.get(escaped.as_slice()).copied(),
+        };
+        id.filter(|id| !self.special_ids.contains(id))
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -327,14 +408,19 @@ impl BpeTokenizer {
         }
         // Text the quick check finds in NFC is its own normalisation; `No`
         // and `Maybe` take the full normalisation (as ICU's normalizer does).
+        // Qwen4's encoder normalises nothing.
         let normalized: String;
-        let text = if text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes {
+        let text = if self.pre_tokenizer == PreTokenizer::Qwen4
+            || text.is_ascii()
+            || is_nfc_quick(text.chars()) == IsNormalized::Yes
+        {
             text
         } else {
             normalized = text.nfc().collect();
             &normalized
         };
-        let marks = self.pre_tokenizer == PreTokenizer::Qwen35;
+        let marks = matches!(self.pre_tokenizer, PreTokenizer::Qwen35 | PreTokenizer::Qwen4);
+        let mut escaped = Vec::new();
         let bytes = text.as_bytes();
         let mut memo = (text.len() >= MEMO_MIN_SPAN).then(|| {
             HashMap::<&[u8], Range<usize>, FxBuild>::with_capacity_and_hasher(
@@ -347,6 +433,12 @@ impl BpeTokenizer {
             let end = qwen_piece_end(text, offset, marks);
             let piece = &bytes[offset..end];
             offset = end;
+            if piece.len() > 1
+                && let Some(id) = self.whole_piece(piece, &mut escaped)
+            {
+                out.push(id);
+                continue;
+            }
             let Some(memo) = memo.as_mut().filter(|_| MEMO_PIECE_LEN.contains(&piece.len())) else {
                 self.merge_chunk(piece, out);
                 continue;
@@ -733,6 +825,34 @@ pub(crate) mod tests {
         assert_eq!(qwen.encode("e\u{301}"), [0xC3, 0xA9], "U+00E9 after NFC");
     }
 
+    /// Qwen4's encoder normalises nothing: the decomposed letter keeps its
+    /// bytes, and a piece that is a vocabulary entry is that entry.
+    #[test]
+    fn qwen4_keeps_its_text_and_whole_pieces() {
+        let mut tokens: Vec<Vec<u8>> = (0..=255u8).map(|b| byte_level(&[b])).collect();
+        tokens.push(byte_level("e\u{301}".as_bytes()));
+        let bpe = BpeTokenizer::new::<_, &[u8]>(&tokens, &[], &[]).unwrap();
+        let qwen35 = bpe.clone().with_pre_tokenizer(PreTokenizer::Qwen35);
+        assert_eq!(qwen35.encode("e\u{301}"), [0xC3, 0xA9], "U+00E9 after NFC");
+        let qwen4 = bpe.with_pre_tokenizer(PreTokenizer::Qwen4);
+        assert_eq!(qwen4.encode("e\u{301}"), [256], "the whole piece, not normalised");
+        assert_eq!(qwen4.encode("e\u{301}e"), [0x65, 0xCC, 0x81, 0x65], "merged bytes");
+    }
+
+    /// As Gufo's vocabulary map, a later entry of the same text wins and an
+    /// added token takes its text: a piece spelling an added token is
+    /// merged, not taken whole.
+    #[test]
+    fn qwen4_whole_pieces_skip_added_tokens() {
+        let mut tokens: Vec<Vec<u8>> = (0..=255u8).map(|b| byte_level(&[b])).collect();
+        tokens.extend([byte_level(b" x"), byte_level(b" x"), byte_level(b" y"), byte_level(b" y")]);
+        let added = [(byte_level(b" x"), 256)];
+        let bpe = BpeTokenizer::new::<_, &[u8]>(&tokens, &[], &added).unwrap();
+        let qwen4 = bpe.with_pre_tokenizer(PreTokenizer::Qwen4);
+        assert_eq!(qwen4.encode(" x"), [0x20, 0x78], "the added token owns the text");
+        assert_eq!(qwen4.encode(" y"), [259], "the later entry");
+    }
+
     fn byte_level(bytes: &[u8]) -> Vec<u8> {
         bytes.iter().flat_map(|&b| byte_to_gpt2(b).into_bytes()).collect()
     }
@@ -753,17 +873,22 @@ pub(crate) mod tests {
             return;
         }
         let normalized: String;
-        let text = if text.is_ascii() {
+        let text = if text.is_ascii() || bpe.pre_tokenizer == PreTokenizer::Qwen4 {
             text
         } else {
             normalized = text.nfc().collect();
             &normalized
         };
-        let marks = bpe.pre_tokenizer == PreTokenizer::Qwen35;
+        let marks = matches!(bpe.pre_tokenizer, PreTokenizer::Qwen35 | PreTokenizer::Qwen4);
         let mut offset = 0;
+        let mut escaped = Vec::new();
         while offset < text.len() {
             let end = qwen_piece_end(text, offset, marks);
-            bpe.merge_chunk(&text.as_bytes()[offset..end], out);
+            let piece = &text.as_bytes()[offset..end];
+            match bpe.whole_piece(piece, &mut escaped).filter(|_| piece.len() > 1) {
+                Some(id) => out.push(id),
+                None => bpe.merge_chunk(piece, out),
+            }
             offset = end;
         }
     }
@@ -1020,7 +1145,9 @@ pub(crate) mod tests {
     #[test]
     fn encoding_equals_the_paths_before_the_speed_fixes() {
         let texts: Vec<String> = sample_texts(120).into_iter().chain(edge_texts()).collect();
-        for pre_tokenizer in [PreTokenizer::Qwen35, PreTokenizer::Qwen2, PreTokenizer::None] {
+        for pre_tokenizer in
+            [PreTokenizer::Qwen35, PreTokenizer::Qwen2, PreTokenizer::Qwen4, PreTokenizer::None]
+        {
             let bpe = sample_tokenizer(pre_tokenizer);
             for (index, text) in texts.iter().enumerate() {
                 assert_eq!(

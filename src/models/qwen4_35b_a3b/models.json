@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "name": "qwen4_35b_a3b",
+  "version": "0.1.0",
+  "models": [
+    {
+      "id": "qwen4-35b-a3b-q4",
+      "provider": "qwen4-35b-a3b-q4",
+      "license": "apache-2.0",
+      "description": "Qwen4 35B-A3B, UD-Q4_K_XL GGUF",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "source": {
+            "hf": "unsloth/Qwen4-35B-A3B-GGUF",
+            "revision": "85a51187d937d87d799be9a10fa30732ee31432c"
+          },
+          "include": [
+            "UD-Q4_K_XL/*"
+          ],
+          "entry": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        },
+        {
+          "role": "mtp",
+          "option": "--mtp-model",
+          "install": "optional",
+          "source": {
+            "hf": "unsloth/Qwen4-35B-A3B-GGUF",
+            "revision": "85a51187d937d87d799be9a10fa30732ee31432c"
+          },
+          "include": [
+            "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+          ]
+        },
+        {
+          "role": "mmproj",
+          "option": "--mmproj",
+          "install": "default",
+          "source": {
+            "hf": "unsloth/Qwen4-35B-A3B-GGUF",
+            "revision": "85a51187d937d87d799be9a10fa30732ee31432c"
+          },
+          "include": [
+            "mmproj-BF16.gguf"
+          ]
+        }
+      ]
+    }
+  ]
+}

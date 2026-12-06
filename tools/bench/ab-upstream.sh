@@ -43,7 +43,8 @@
 # skipped:
 #   GUFO_QWEN27B_MODEL (UD-Q4_K_XL), GUFO_QWEN27B_Q8_MODEL (UD-Q8_K_XL),
 #   GUFO_QWEN27B_DFLASH (the DFlash2 draft)
-#   GUFO_FLASH_NEXT_MODEL, GUFO_FLASH_NEXT_MTP_MODEL
+#   GUFO_FLASH_NEXT_MODEL, GUFO_FLASH_NEXT_MTP_MODEL, GUFO_FLASH_NEXT_DFLASH_MODEL
+#   GUFO_QWEN4_MODEL (the first shard; its own MTP head)
 #   GUFO_DEEPSEEK_V4_FLASH_MODEL, GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL
 #   GUFO_INKLING2_MODEL, GUFO_INKLING2_DFLASH_MODEL
 #   GUFO_QWEN3_ASR_MODEL, GUFO_QWEN3_ASR_AUDIO (an English recording, WAV)
@@ -207,6 +208,7 @@ ab() { # name rounds repeat VARIABLE... -- workload args...
 
 Q4=${GUFO_QWEN27B_MODEL:-} Q8=${GUFO_QWEN27B_Q8_MODEL:-} DF=${GUFO_QWEN27B_DFLASH:-}
 FN=${GUFO_FLASH_NEXT_MODEL:-} MTP=${GUFO_FLASH_NEXT_MTP_MODEL:-}
+FND=${GUFO_FLASH_NEXT_DFLASH_MODEL:-} QW4=${GUFO_QWEN4_MODEL:-}
 DS=${GUFO_DEEPSEEK_V4_FLASH_MODEL:-} DSP=${GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL:-}
 IK=${GUFO_INKLING2_MODEL:-} IKD=${GUFO_INKLING2_DFLASH_MODEL:-}
 
@@ -227,6 +229,13 @@ ab fn-mtp 8 3 GUFO_FLASH_NEXT_MODEL GUFO_FLASH_NEXT_MTP_MODEL -- \
   text --model "$FN" --mtp-model "$MTP" --prompt-tokens 512 --gen-tokens 128
 ab fn-ar-d32k 6 2 GUFO_FLASH_NEXT_MODEL -- \
   text --model "$FN" --prompt-tokens 512 --gen-tokens 64 --depth 32768
+ab fn-dflash2 8 3 GUFO_FLASH_NEXT_MODEL GUFO_FLASH_NEXT_DFLASH_MODEL -- \
+  text --model "$FN" --dflash-model "$FND" --prompt-tokens 512 --gen-tokens 128
+# Qwen4's MTP head is in its weights: the first shard is the MTP model.
+ab q4-ar 8 3 GUFO_QWEN4_MODEL -- \
+  text --model "$QW4" --prompt-tokens 512 --gen-tokens 128
+ab q4-mtp 8 3 GUFO_QWEN4_MODEL -- \
+  text --model "$QW4" --mtp-model "$QW4" --prompt-tokens 512 --gen-tokens 128
 ab ds-ar 6 3 GUFO_DEEPSEEK_V4_FLASH_MODEL -- \
   text --model "$DS" --prompt-tokens 512 --gen-tokens 128
 ab ds-dspark 6 3 GUFO_DEEPSEEK_V4_FLASH_MODEL GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL -- \
@@ -256,6 +265,9 @@ ab serve-q27-dflash2-t08 6 1 GUFO_QWEN27B_MODEL GUFO_QWEN27B_DFLASH -- \
 ab serve-fn-mtp-t08 6 1 GUFO_FLASH_NEXT_MODEL GUFO_FLASH_NEXT_MTP_MODEL -- \
   serve --model "$FN" --name mtp-t08 --temperature 0.8 \
   --server-args "--speculative mtp --mtp-model $MTP --seed 42" --concurrency 1,4
+ab serve-q4-mtp-t08 6 1 GUFO_QWEN4_MODEL -- \
+  serve --model "$QW4" --name mtp-t08 --temperature 0.8 \
+  --server-args "--speculative mtp --seed 42" --concurrency 1,4
 ab serve-ds-dspark-t08 4 1 GUFO_DEEPSEEK_V4_FLASH_MODEL GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL -- \
   serve --model "$DS" --name dspark-t08 --temperature 0.8 \
   --server-args "--speculative dspark --dspark-model $DSP --seed 42" --concurrency 1,4

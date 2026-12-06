@@ -1,0 +1,794 @@
+//! One resident model and any number of sessions, a port of `Model` and
+//! `Session` (`engine.cpp`): prompt sync with prefix reuse, MTP or DFlash2
+//! proposals (greedy drafts verified on the device, sampled proposals with
+//! block verification and residual correction, the length policy), and
+//! host snapshots of payload version 20.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gufo_core::qwen_tokenizer::QwenTokenizer;
+use gufo_core::sampling::{self, SamplerState, SamplingDistribution, TokenId};
+use gufo_formats::GgmlType;
+use gufo_hip::{CodeObjectLoad, MappedFile, Stream};
+use gufo_qwen::vision::{Encoder, Prompt};
+
+use crate::batch::{BATCH_SESSIONS, BatchItem, MtpBatchItem, MtpHeadItem};
+use crate::borrowed::Handle;
+use crate::checkpoint::{CheckpointStorage, MAX_PASS_CHECKPOINTS, PrefillCheckpoint};
+use crate::config::Config;
+use crate::device::DeviceModel;
+use crate::dflash2::{self, Dflash2};
+use crate::dflash2_policy::Calibration;
+use crate::executor::{Executor, ForwardMode, LayeredPass, Options, SessionMode};
+use crate::lookup::{self, LookupState, PromptLookup};
+use crate::mtp::{self, ArgmaxCandidate, MTP_CANDIDATES, MtpCandidates, MtpOutput};
+use crate::ngram::NgramTable;
+use crate::policy::{
+    self, BatchController, BatchRow, DraftDecision, LengthController, LengthState,
+    MAX_DRAFT_TOKENS, Proposal,
+};
+use crate::rope_scaling::{RopeScaling, validate_rope_scaling};
+use crate::snapshot::SnapshotInfo;
+use crate::state;
+use crate::weights::{GgufFiles, ModelTensors, MtpTensors};
+use gufo_qwen::draft_vocab::{
+    DRAFT_VOCAB_EXTRA_ROWS, DRAFT_VOCAB_PREFIX, DraftVocab, draft_subset_allowed,
+};
+
+mod batch;
+mod components;
+pub(crate) use components::Frontier;
+mod decode;
+mod draft2;
+mod session;
+pub use session::{InPassCheckpoint, InPassConsumer, PausedSync, ReachedBoundary, SyncProgress};
+mod snapshots;
+
+/// gfx1151, served repository prompts: 4096-token chunks prefill 24K to 102K
+/// tokens 6 to 11% faster than 2048. Prefill logits do
+/// not depend on the chunk size: queries before the indexer budget always
+/// take the dense attention tiles.
+const PREFILL_CHUNK_TOKENS: u32 = 4096;
+/// A prompt pass the scheduler leaves unbounded (no session decoding beside
+/// it, none free to admit an arrival) takes up to this many rows when the
+/// host has the memory: Gufo measured served prompts of 28K to 85K tokens
+/// prefilling 2 to 7% faster than in 4096-row passes (#952). Those passes
+/// run on a second set of the row buffers (about 5 GiB), mapped only while
+/// they run and freed at the next decode step or at idle, so loading costs
+/// no more memory than before. Passes beside decoders stay narrow: a
+/// decoder would wait for every layer group of a wider pass. With the tail
+/// rows, the widest pass plus the indexer's top-k rows fills a 16,384-row
+/// ring.
+const WIDE_PREFILL_CHUNK_TOKENS: u32 = 14208;
+/// A prompt ending this close past a chunk finishes in that chunk: a
+/// separate tail pass costs about as much as this many more chunk rows
+///.
+const PREFILL_TAIL_TOKENS: u32 = 128;
+
+/// Compatibility version of session snapshots; bump on payload or inference
+/// arithmetic changes (`kSnapshotPayloadVersion`).
+pub const SNAPSHOT_PAYLOAD_VERSION: u32 = 20;
+const SESSION_MAGIC: [u8; 8] = *b"QFNSESS1";
+/// `sizeof(SessionSnapshotHeader)`.
+const SESSION_HEADER_BYTES: usize = 128;
+
+#[derive(Debug, Clone)]
+pub struct ModelOptions {
+    pub max_context: u32,
+    /// The MTP sidecar (`mtp-...-shared-*.gguf`); without it (and without a
+    /// DFlash2 drafter) decoding is autoregressive.
+    pub mtp_model_path: Option<PathBuf>,
+    /// The DFlash2 drafter (incoai's Q4_K_M GGUF, [`crate::dflash2`]); the
+    /// alternative to `mtp_model_path`.
+    pub dflash_model_path: Option<PathBuf>,
+    /// Most proposals per cycle; acceptance history picks the length.
+    pub max_draft_tokens: u32,
+    /// Serving capacity the calibrated cost model assumes, fixed so seeded
+    /// requests replay independently of scheduling.
+    pub decode_concurrency: u32,
+    /// The vision sidecar, which must exist; without one the canonical
+    /// `mmproj-BF16.gguf` next to the model (or one directory up) serves
+    /// images when present.
+    pub vision_model_path: Option<PathBuf>,
+    /// YaRN, which the caller derives from the requested context
+    /// (`rope_scaling_for_context`): each session scales with the context it
+    /// holds, up to this factor. `None` keeps the artifact's own, which is
+    /// always off: no GGUF key sets it.
+    pub rope_scaling: Option<RopeScaling>,
+}
+
+impl Default for ModelOptions {
+    fn default() -> Self {
+        Self {
+            max_context: 4096,
+            mtp_model_path: None,
+            dflash_model_path: None,
+            max_draft_tokens: MAX_DRAFT_TOKENS,
+            decode_concurrency: 1,
+            vision_model_path: None,
+            rope_scaling: None,
+        }
+    }
+}
+
+/// The widest narrow pass of a model with `max_context` positions
+/// (`PrefillThroughCapacity`).
+fn prefill_through_capacity(max_context: u32) -> u32 {
+    (PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS).min(max_context)
+}
+
+/// How a model cuts prompt steps into passes (Gufo's `Model::StepCapacity`,
+/// `StepThrough`, `PlannedThrough`, `PlannedChunk`, `PassThrough`,
+/// `PassChunk`): narrow passes, or wide ones while the executor holds the
+/// wide scratch. A clone plans without the model.
+#[derive(Clone, Debug)]
+pub struct PrefillSteps {
+    /// The narrow chunk and through capacities.
+    chunk: usize,
+    through: usize,
+    /// The widest pass.
+    max_batch: usize,
+    wide: Option<Arc<crate::executor::WidePasses>>,
+}
+
+impl PrefillSteps {
+    /// The chunk that goes with a through capacity: the widest pass less
+    /// its tail rows, or the narrow chunk.
+    fn chunk_of(&self, through: usize) -> usize {
+        if through > self.through { through - PREFILL_TAIL_TOKENS as usize } else { self.chunk }
+    }
+
+    /// The widest single pass the next prompt step over `remaining` tokens
+    /// may take under a scheduler budget of `budget` (`StepThrough`): a wide
+    /// pass when the budget allows more than a narrow one (no session
+    /// decodes beside it) and the executor can map the wide scratch now,
+    /// which this asks it to; otherwise the narrow through capacity.
+    pub fn step_through(&self, remaining: usize, budget: usize) -> usize {
+        let narrow = self.through;
+        match &self.wide {
+            Some(wide) if budget > narrow && remaining > narrow && wide.acquire() => {
+                wide.pass_rows() as usize
+            }
+            _ => narrow,
+        }
+    }
+
+    /// Rows that step may take (`StepCapacity`): everything when the rest
+    /// fits its through capacity, else its chunk.
+    pub fn step_capacity(&self, remaining: usize, budget: usize) -> usize {
+        let through = self.step_through(remaining, budget);
+        if remaining <= through { through } else { self.chunk_of(through) }
+    }
+
+    /// The pass widths the cache plans prompt captures around: the widest
+    /// passes, which a prompt alone takes when the host has the memory
+    /// (`PlannedThrough`, `PlannedChunk`).
+    pub fn planned_through(&self) -> usize {
+        self.max_batch
+    }
+
+    pub fn planned_chunk(&self) -> usize {
+        self.chunk_of(self.planned_through())
+    }
+
+    /// The widest single pass at the current pass width (`PassThrough`).
+    pub fn pass_through(&self) -> usize {
+        self.wide.as_ref().map_or(self.through, |wide| wide.pass_rows() as usize)
+    }
+
+    /// The chunk a pass that does not finish its prompt takes at the current
+    /// pass width (`PassChunk`).
+    pub fn pass_chunk(&self) -> usize {
+        self.chunk_of(self.pass_through())
+    }
+
+    /// Frees the wide pass scratch unless a pass holds it
+    /// ([`crate::executor::WidePasses::release`]), without the model.
+    pub fn release_wide_passes(&self) {
+        if let Some(wide) = &self.wide {
+            wide.release();
+        }
+    }
+}
+
+pub struct Model {
+    options: ModelOptions,
+    snapshots: Snapshotter,
+    name: String,
+    tokenizer: QwenTokenizer,
+    executor: Executor,
+    batch_policy: BatchController,
+    vision: Option<Arc<Encoder>>,
+    /// The special tokens above the draft prefix, ascending, when MTP drafts
+    /// may use the small head ([`gufo_qwen::draft_vocab`]).
+    draft_specials: Option<Vec<i32>>,
+    /// The DFlash2 drafter, and those special tokens when it drafts from the
+    /// draft vocabulary (its sessions' tables start with them).
+    dflash: Option<Dflash2>,
+    d2_specials: Option<Vec<i32>>,
+    /// See [`Model::expanded_q8_0_tensors`].
+    expanded_q8_0: usize,
+}
+
+/// Draft cycles and their acceptance (`SpeculativeStats`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpeculativeStats {
+    pub cycles: u64,
+    pub drafted: u64,
+    pub accepted: u64,
+    /// Cycles whose draft scored the small head.
+    pub small_head_cycles: u64,
+    /// Of drafted and accepted: proposals copied by prompt lookup.
+    pub lookup: u64,
+    pub lookup_accepted: u64,
+}
+
+/// Tokens of one decode step and whether it stopped.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecodeResult {
+    pub tokens: Vec<i32>,
+    pub stop: bool,
+    /// The raw target log probabilities of each committed token, for a
+    /// request that asks for them.
+    pub logprobs: Vec<sampling::TokenLogprobs>,
+    /// Those of the stop token that ended the step.
+    pub terminal_logprobs: Option<sampling::TokenLogprobs>,
+    /// The stop token that ended the step, where the step drew it: always
+    /// for an anchor or a verified row selected on the device or from
+    /// candidates, for a row verified on the host only with log
+    /// probabilities.
+    pub stop_token: Option<i32>,
+}
+
+/// One conversation's context: its tokens, the last token's logits and the
+/// executor session with the device state (`Session`).
+pub struct Session {
+    native: state::Session,
+    tokens: Vec<i32>,
+    logits: Vec<f32>,
+    draft_token: i32,
+    /// The head's probability of `draft_token`.
+    draft_confidence: f32,
+    verify_logits: Vec<f32>,
+    /// First position whose trunk hidden row is kept.
+    hidden_base: u32,
+    draft_length: LengthController,
+    stats: SpeculativeStats,
+    /// The attached request's image prompt; it may append images after the
+    /// computed context.
+    image_prompt: Option<Arc<Prompt>>,
+    /// The device argmax of `logits` from greedy verification, with the
+    /// mutation epoch and token count it holds for.
+    anchor_hint: Option<(u32, u64, usize)>,
+    valid: bool,
+    /// This request's draft vocabulary; the device table follows it.
+    draft_vocab: DraftVocab,
+    /// The token history was replaced: the table restarts from it.
+    draft_vocab_stale: bool,
+    /// The committed tokens indexed for prompt lookup.
+    lookup: PromptLookup,
+    /// DFlash2: the request's recent share of accepted copied tokens
+    /// (decayed per copy). Below one half, a new copy source must match as
+    /// long as a sampled one before it replaces the drafter's proposal.
+    copy_trust: f32,
+    /// DFlash2 sessions (speculative mode with a DFlash2 drafter): the
+    /// drafter's context rings and acceptance calibrations.
+    d2: Option<dflash2::State>,
+    d2_cal: Calibration,
+    d2_cal_sampled: Calibration,
+}
+
+/// Captures idle sessions without the model lock, on a transfer stream of
+/// its own; other sessions may run meanwhile.
+pub struct Snapshotter {
+    saver: crate::snapshot::Saver,
+    vocab: u32,
+    concurrency: u32,
+}
+
+/// A session's context (`SessionSnapshot`): the session header, tokens,
+/// logits and length policy on the host, and the executor's state either
+/// borrowed (frozen on the device, append-only rows left in the session) or
+/// as host bytes. Its payload is what [`Model::restore_snapshot`] and the
+/// disk take.
+pub struct SessionSnapshot {
+    head: Vec<u8>,
+    executor: Part,
+}
+
+enum Part {
+    Host(Vec<u8>),
+    Borrowed(Handle),
+}
+
+/// One session's decode step in a batch (`DecodeRequest`).
+pub struct DecodeRequest<'a> {
+    pub session: &'a mut Session,
+    pub max_tokens: usize,
+    pub sampler: &'a mut SamplerState,
+    pub stop_at_eos: bool,
+}
+
+/// One session's appended token in a batch (`AdvanceRequest`).
+pub struct AdvanceRequest<'a> {
+    pub session: &'a mut Session,
+    pub token: i32,
+}
+
+/// A batch request's progress (`BatchOutcome`).
+#[derive(Default)]
+struct Outcome {
+    completed: bool,
+    error: String,
+    result: DecodeResult,
+}
+
+/// The work of one draft-verify cycle between preparation and verification
+/// (`PendingDecode`).
+struct PendingDecode {
+    chain: Vec<i32>,
+    proposals: Vec<Proposal>,
+    base: u32,
+    speculative: bool,
+    sampled: bool,
+    gpu_greedy: bool,
+    gpu_verification: bool,
+    width: usize,
+    /// The chain stops after a proposal below its gate
+    /// ([`PendingDecode::gate_stops`]).
+    gated: bool,
+    /// The greedy gate: [`policy::ALONE_GATE_PROBABILITY`] for a request
+    /// decoding alone.
+    gate: f32,
+    /// The head's probability of `draft`.
+    draft_confidence: f32,
+    draft_sampler: Option<SamplerState>,
+    draft_rng: u64,
+    candidates: MtpCandidates,
+    draft: i32,
+    /// This cycle drafts through the small head.
+    draft_subset: bool,
+    /// The length policy prices this sampled small-head cycle with its own
+    /// cost curve.
+    sampled_subset_cost: bool,
+    /// The occupancy the length policy prices this cycle at; 0 keeps the
+    /// configured concurrency.
+    policy_concurrency: u32,
+    /// A greedy cycle of a jointly planned batch: its observation may end
+    /// the session's AR backoff.
+    planned_greedy: bool,
+    /// Trailing chain tokens copied by prompt lookup (after the MTP drafts),
+    /// the committed index they were copied from, and the copy budget,
+    /// identical in isolated and batched execution and zero on a request's
+    /// first speculative step.
+    lookup: u32,
+    lookup_start: usize,
+    lookup_cap: usize,
+    /// DFlash2 proposes this cycle's drafts ([`Model::d2_append`]); their
+    /// positions' top-candidate probabilities feed the acceptance
+    /// calibration.
+    d2: bool,
+    d2_drafts: usize,
+    d2_top: [f32; dflash2::MAX_DRAFT],
+    /// The session's first row in a batched pass (`DecodeBatchImpl`).
+    batch_offset: u32,
+}
+
+impl Default for PendingDecode {
+    fn default() -> Self {
+        Self {
+            chain: Vec::new(),
+            proposals: Vec::new(),
+            base: 0,
+            speculative: false,
+            sampled: false,
+            gpu_greedy: false,
+            gpu_verification: false,
+            width: 0,
+            gated: false,
+            gate: policy::GATE_PROBABILITY,
+            draft_confidence: 1.0,
+            draft_sampler: None,
+            draft_rng: 0,
+            candidates: MtpCandidates::default(),
+            draft: 0,
+            draft_subset: false,
+            sampled_subset_cost: false,
+            policy_concurrency: 0,
+            planned_greedy: false,
+            lookup: 0,
+            lookup_start: 0,
+            lookup_cap: 0,
+            d2: false,
+            d2_drafts: 0,
+            d2_top: [0.0; dflash2::MAX_DRAFT],
+            batch_offset: 0,
+        }
+    }
+}
+
+/// The longest visible context of the fused WMMA attention kernel for this
+/// geometry, 0 for another one (`WmmaCausalAttentionContextLimit`): a compact
+/// list entry keeps the block index below its membership bits.
+fn wmma_context_limit(c: &Config) -> u32 {
+    const MEMBER_SHIFT: u32 = 28;
+    const RATIO: u32 = 4;
+    // Flash-Next packs 24 query heads, Qwen4-35B-A3B 16, over two KV heads.
+    if matches!(c.num_heads, 24 | 16)
+        && (c.num_kv_heads, c.head_dim, c.compress_ratio) == (2, 256, RATIO)
+    {
+        (1 << MEMBER_SHIFT) * RATIO
+    } else {
+        0
+    }
+}
+
+/// Whether DFlash2's drafter can read `device`'s token embedding and output
+/// head (`Model::Load`): Q8_0 and Flash-Next's 2560 columns, which
+/// Qwen4-35B-A3B's 2048-wide model never has, so it refuses DFlash2 once its
+/// weights are uploaded.
+pub fn dflash2_target(device: &DeviceModel) -> Result<(), String> {
+    let (embd, head) = (&device.token_embd, &device.output);
+    if embd.format() != GgmlType::Q8_0
+        || head.format() != GgmlType::Q8_0
+        || embd.cols != 2560
+        || head.cols != 2560
+    {
+        return Err("DFlash2 needs the Q8_0 token embedding and output head".into());
+    }
+    Ok(())
+}
+
+fn open_all(paths: &[PathBuf]) -> Result<Vec<Arc<MappedFile>>, String> {
+    paths.iter().map(|p| MappedFile::open(p).map_err(|e| format!("{}: {e}", p.display()))).collect()
+}
+
+impl Model {
+    pub fn load(path: &Path, options: ModelOptions) -> Result<Self, String> {
+        if options.decode_concurrency == 0 || options.decode_concurrency > 8 {
+            return Err("decode concurrency must be between one and eight".into());
+        }
+        if options.max_draft_tokens == 0 {
+            return Err("draft token limit must be positive".into());
+        }
+        if options.mtp_model_path.is_some() && options.dflash_model_path.is_some() {
+            return Err("MTP and DFlash2 drafters are exclusive".into());
+        }
+        if (options.mtp_model_path.is_some() || options.dflash_model_path.is_some())
+            && options.max_draft_tokens > MAX_DRAFT_TOKENS
+        {
+            return Err("Flash-Next MTP supports at most seven draft tokens".into());
+        }
+        // The kernels' code objects load while the GGUF headers are read,
+        // before the upload, not at their first launches in the first
+        // request.
+        let code_objects = CodeObjectLoad::start(gufo_qwen4_35b_a3b_kernels::load_code_objects);
+        let files = GgufFiles::open(path)?;
+        let headers = files.parse()?;
+        let mut tensors = ModelTensors::bind(&headers)?;
+        if let Some(scaling) = options.rope_scaling {
+            validate_rope_scaling(&scaling, tensors.config.context_length)?;
+            tensors.config.rope_scaling = scaling;
+        }
+        let c = &tensors.config;
+        if options.max_context == 0 || options.max_context > c.max_context_length() {
+            return Err(format!("context exceeds the model's {} tokens", c.max_context_length()));
+        }
+        // Sessions' K/V take pages as their rows are written, where the
+        // device supports it (Gufo's demand-mapped state).
+        gufo_hip::vmm::enable_demand_mapping();
+        let sidecar = options.vision_model_path.clone().unwrap_or_default();
+        let vision =
+            Encoder::open(path, &sidecar, c.hidden_size).map_err(|e| e.message().to_string())?;
+        let tokenizer = QwenTokenizer::from_gguf(&headers[0])?;
+        let name = headers[0]
+            .string("general.name")
+            .map_or_else(|| "Qwen4-35B-A3B".into(), |s| String::from_utf8_lossy(s).into_owned());
+        let ngram = match (&tensors.ple_table, c.ple_layer) {
+            (Some(t), Some(_)) => {
+                let shard = std::fs::File::open(&files.paths[t.shard])
+                    .map_err(|e| format!("{}: {e}", files.paths[t.shard].display()))?;
+                Some(Arc::new(NgramTable::open(
+                    &shard,
+                    t.offset as u64,
+                    t.rows,
+                    c.ple_head_dim,
+                    t.ty,
+                )?))
+            }
+            _ => None,
+        };
+        let mtp = match &options.mtp_model_path {
+            Some(p) => {
+                let mtp_files = GgufFiles::open(p)?;
+                let mtp = MtpTensors::bind(&mtp_files.parse()?, c)?;
+                Some((mtp_files, mtp))
+            }
+            None => None,
+        };
+        let expanded_q8_0 = tensors.layers.iter().map(|l| l.expanded_q8_0_tensors()).sum();
+        let mapped = open_all(&files.paths)?;
+        let stream = Stream::new().map_err(|e| format!("hipStreamCreate: {e}"))?;
+        let device = match &mtp {
+            Some((mtp_files, mtp)) => {
+                let mtp_mapped = open_all(&mtp_files.paths)?;
+                DeviceModel::upload(&stream, &tensors, &mapped, Some((mtp, &mtp_mapped)))?
+            }
+            None => DeviceModel::upload(&stream, &tensors, &mapped, None)?,
+        };
+        let mut device = device;
+        let mut draft_specials = None;
+        let mut d2_specials = None;
+        let dflash_path = options.dflash_model_path.clone();
+        if (mtp.is_some() || dflash_path.is_some()) && device.output.rows > DRAFT_VOCAB_PREFIX {
+            let mut specials: Vec<i32> = tokenizer
+                .special_ids()
+                .filter(|&id| id >= DRAFT_VOCAB_PREFIX && id < device.output.rows)
+                .map(|id| id as i32)
+                .collect();
+            specials.sort_unstable();
+            specials.dedup();
+            // A vocabulary with more special tokens than table rows drafts
+            // over the full head.
+            if specials.len() < DRAFT_VOCAB_EXTRA_ROWS as usize && mtp.is_none() {
+                // DFlash2 (`Dflash2::open`'s prefix): the drafter keeps the
+                // tables.
+                d2_specials = Some(specials);
+            } else if specials.len() < DRAFT_VOCAB_EXTRA_ROWS as usize {
+                device.set_draft_vocab(&stream, DRAFT_VOCAB_PREFIX, specials.clone())?;
+                draft_specials = Some(specials);
+            }
+        }
+        drop(stream);
+        if dflash_path.is_some() {
+            dflash2_target(&device)?;
+        }
+        let max_batch = (WIDE_PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS).min(options.max_context);
+        let max_logit_rows = if mtp.is_some() || dflash_path.is_some() {
+            max_batch.min(options.max_draft_tokens + 1)
+        } else {
+            1
+        };
+        let device = Arc::new(device);
+        let executor = Executor::new(
+            Arc::clone(&device),
+            ngram,
+            Options {
+                max_batch,
+                narrow_batch: prefill_through_capacity(options.max_context),
+                max_logit_rows,
+                max_speculative: max_logit_rows,
+                max_context: options.max_context,
+                dflash2_layers: if dflash_path.is_some() { dflash2::TARGET_LAYERS } else { [0; 5] },
+            },
+        )?;
+        // The drafter's scratch belongs to the executor's stream, where its
+        // passes run.
+        let dflash = match &dflash_path {
+            Some(path) => {
+                let prefix = if d2_specials.is_some() { DRAFT_VOCAB_PREFIX } else { 0 };
+                Some(Dflash2::open(executor.stream(), path, device, prefix)?)
+            }
+            None => None,
+        };
+        let snapshots = Snapshotter {
+            saver: executor.saver()?,
+            vocab: executor.config().vocab_size,
+            concurrency: options.decode_concurrency,
+        };
+        code_objects.wait().map_err(|e| format!("Flash-Next kernel code objects: {e}"))?;
+        Ok(Self {
+            options,
+            snapshots,
+            name,
+            tokenizer,
+            executor,
+            batch_policy: BatchController::default(),
+            vision,
+            draft_specials,
+            dflash,
+            d2_specials,
+            expanded_q8_0,
+        })
+    }
+
+    /// Trunk tensors the official GGUF keeps in F32 but this artifact stores
+    /// as Q8_0 ([`crate::weights::LayerRefs::expanded_q8_0_tensors`]). The
+    /// official MTP sidecar ships its inject as Q8_0, so the draft block is
+    /// not counted.
+    pub fn expanded_q8_0_tensors(&self) -> usize {
+        self.expanded_q8_0
+    }
+
+    /// The vision encoder, when a sidecar was found.
+    pub fn vision_encoder(&self) -> Option<&Arc<Encoder>> {
+        self.vision.as_ref()
+    }
+
+    /// Installs a request's image prompt (`None` for text) on the session
+    /// (`Session::ConfigureVision`): other images than the session consumed
+    /// reset its context; images after the computed context may be new.
+    pub fn configure_vision(
+        &mut self,
+        s: &mut Session,
+        prompt: Option<Arc<Prompt>>,
+    ) -> Result<(), String> {
+        let count = s.tokens.len();
+        let identity = prompt.as_ref().map_or(&[][..], |p| p.identity_for_prefix(count));
+        if count != 0 && identity != s.image_identity(count) {
+            self.reset(s);
+        }
+        let was_valid = s.valid;
+        s.valid = false;
+        self.executor.configure_vision(&mut s.native, prompt.clone(), self.vision.clone())?;
+        s.image_prompt = prompt;
+        s.valid = was_valid;
+        Ok(())
+    }
+
+    pub fn tokenize(&self, text: &str) -> Vec<i32> {
+        self.tokenizer.encode(text).into_iter().map(|t| t as i32).collect()
+    }
+
+    pub fn decode(&self, tokens: &[i32]) -> Vec<u8> {
+        let ids: Vec<TokenId> = tokens.iter().map(|&t| t as TokenId).collect();
+        self.tokenizer.decode(&ids)
+    }
+
+    pub fn tokenizer(&self) -> &QwenTokenizer {
+        &self.tokenizer
+    }
+
+    /// `Model::IsStopToken`: the tokenizer's EOS or `<|endoftext|>`.
+    pub fn is_stop_token(&self, token: i32) -> bool {
+        let stops = self.tokenizer.stop_tokens();
+        u32::try_from(token).is_ok_and(|token| stops.contains(token))
+    }
+
+    pub fn vocab_size(&self) -> u32 {
+        self.executor.config().vocab_size
+    }
+
+    /// The chunk of a narrow prefill pass that does not finish its prompt
+    /// (`PrefillCapacity`).
+    pub fn prefill_capacity(&self) -> u32 {
+        PREFILL_CHUNK_TOKENS.min(self.options.max_context)
+    }
+
+    /// The widest narrow prefill pass: a remainder up to this long finishes
+    /// in one narrow pass (`PrefillThroughCapacity`).
+    pub fn prefill_through_capacity(&self) -> u32 {
+        prefill_through_capacity(self.options.max_context)
+    }
+
+    /// How prompt steps are cut into passes: shareable, so the runner plans
+    /// its steps without the model lock.
+    pub fn prefill_steps(&self) -> PrefillSteps {
+        PrefillSteps {
+            chunk: self.prefill_capacity() as usize,
+            through: self.prefill_through_capacity() as usize,
+            max_batch: self.executor.max_batch() as usize,
+            wide: self.executor.wide_passes(),
+        }
+    }
+
+    /// Rows the next prompt step over `remaining` tokens may take under a
+    /// scheduler budget of `budget` ([`PrefillSteps::step_capacity`]).
+    pub fn step_capacity(&self, remaining: usize, budget: usize) -> usize {
+        self.prefill_steps().step_capacity(remaining, budget)
+    }
+
+    /// The through capacity of that step ([`PrefillSteps::step_through`]).
+    pub fn step_through(&self, remaining: usize, budget: usize) -> usize {
+        self.prefill_steps().step_through(remaining, budget)
+    }
+
+    /// The pass widths the cache plans prompt captures around
+    /// ([`PrefillSteps::planned_through`]).
+    pub fn planned_through(&self) -> usize {
+        self.prefill_steps().planned_through()
+    }
+
+    pub fn planned_chunk(&self) -> usize {
+        self.prefill_steps().planned_chunk()
+    }
+
+    /// The widest single pass at the current pass width (`PassThrough`).
+    pub fn pass_through(&self) -> usize {
+        self.prefill_steps().pass_through()
+    }
+
+    /// The chunk a pass that does not finish its prompt takes at the current
+    /// pass width (`PassChunk`).
+    pub fn pass_chunk(&self) -> usize {
+        self.prefill_steps().pass_chunk()
+    }
+
+    /// Frees the wide pass scratch (`ReleaseWidePasses`); decode steps and
+    /// the idle scheduler call it.
+    pub fn release_wide_passes(&mut self) {
+        self.executor.release_wide_passes();
+    }
+
+    pub fn max_context(&self) -> u32 {
+        self.options.max_context
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.executor.has_mtp()
+    }
+
+    /// A DFlash2 drafter is attached (`HasDflash2`).
+    pub fn has_dflash2(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    pub fn decode_concurrency(&self) -> u32 {
+        self.options.decode_concurrency
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn config(&self) -> &Config {
+        self.executor.config()
+    }
+
+    pub fn executor(&mut self) -> &mut Executor {
+        &mut self.executor
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.executor.resident_bytes()
+    }
+
+    /// Worst-case private device state, the configured rollback cap
+    /// included.
+    pub fn session_bytes(&self, mode: SessionMode, context: u32) -> usize {
+        let depth = if mode == SessionMode::Speculative {
+            self.executor.options().max_speculative - 1
+        } else {
+            0
+        };
+        let drafter = if mode == SessionMode::Speculative && self.dflash.is_some() {
+            dflash2::State::bytes()
+        } else {
+            0
+        };
+        self.executor.session_bytes(mode, context, depth) + drafter
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Steps without wide passes (no demand mapping, or a context at most
+    /// one narrow pass wide), and the plans a wide executor makes for them.
+    #[test]
+    fn steps_cut_prompts_as_gufo_does() {
+        let narrow = PrefillSteps { chunk: 4096, through: 4224, max_batch: 4224, wide: None };
+        // A remainder within the through capacity finishes in one pass.
+        assert_eq!(narrow.step_capacity(4224, 100_000), 4224);
+        assert_eq!(narrow.step_capacity(4225, 100_000), 4096);
+        assert_eq!(narrow.step_through(100_000, 100_000), 4224);
+        assert_eq!(narrow.pass_through(), 4224);
+        assert_eq!(narrow.pass_chunk(), 4096);
+        assert_eq!(narrow.planned_through(), 4224);
+        assert_eq!(narrow.planned_chunk(), 4096);
+        // An executor with wide passes plans around the widest ones; until it
+        // holds their scratch, passes stay narrow.
+        let wide = PrefillSteps {
+            max_batch: (WIDE_PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS) as usize,
+            ..narrow.clone()
+        };
+        assert_eq!(wide.planned_through(), 14_336);
+        assert_eq!(wide.planned_chunk(), 14_208);
+        assert_eq!(wide.pass_through(), 4224);
+        assert_eq!(wide.pass_chunk(), 4096);
+        assert_eq!(prefill_through_capacity(6145), 4224);
+        assert_eq!(prefill_through_capacity(2048), 2048);
+    }
+}

@@ -75,8 +75,13 @@ impl QwenTokenizer {
         let find =
             |name: &str| special.iter().find(|(t, _)| t == name.as_bytes()).map(|&(_, id)| id);
         let mut bpe = BpeTokenizer::new(tokens, merges, &special)?;
-        if gguf.string("tokenizer.ggml.pre") == Some(b"qwen35") {
-            bpe = bpe.with_pre_tokenizer(PreTokenizer::Qwen35);
+        // Qwen4 keeps the Qwen3.5 vocabulary and split, but its reference
+        // encoder (tiktoken) normalises nothing and takes a piece that is a
+        // vocabulary entry whole.
+        match gguf.string("tokenizer.ggml.pre") {
+            Some(b"qwen35") => bpe = bpe.with_pre_tokenizer(PreTokenizer::Qwen35),
+            Some(b"qwen4") => bpe = bpe.with_pre_tokenizer(PreTokenizer::Qwen4),
+            _ => {}
         }
         // The vocabulary names the stop tokens; fixed IDs of one Qwen
         // generation are ordinary tokens in another.
@@ -146,6 +151,37 @@ impl QwenTokenizer {
 mod tests {
     use super::*;
     use crate::gguf::tests::{image, string_array};
+
+    /// The tokenizer of `tokens` with merge `a b` and `pre`.
+    fn with_pre(tokens: &[&str], pre: &str) -> QwenTokenizer {
+        let bytes = image(
+            &[
+                ("tokenizer.ggml.tokens", 9, string_array(tokens)),
+                ("tokenizer.ggml.merges", 9, string_array(&["a b"])),
+                (
+                    "tokenizer.ggml.pre",
+                    8,
+                    [&(pre.len() as u64).to_le_bytes()[..], pre.as_bytes()].concat(),
+                ),
+            ],
+            &[],
+            0,
+        );
+        QwenTokenizer::from_gguf(&Gguf::parse(&bytes).unwrap()).unwrap()
+    }
+
+    /// Qwen4 encodes a piece that is a vocabulary entry as that entry, even
+    /// where no merge chain reaches it (tiktoken; tokenizer.json
+    /// `ignore_merges`), and normalises nothing (Gufo #1624
+    /// `TestQwen4IgnoreMerges`, its GGUF part).
+    #[test]
+    fn qwen4_takes_whole_vocabulary_pieces() {
+        let tokens = ["a", "b", "c", "ab", "abc"];
+        let qwen4 = with_pre(&tokens, "qwen4");
+        assert_eq!(qwen4.encode("abc"), [4], "Qwen4 takes a whole vocabulary piece");
+        assert_eq!(qwen4.encode("abca"), [3, 2, 0], "Qwen4 merges a piece that is not an entry");
+        assert_eq!(with_pre(&tokens, "qwen35").encode("abc"), [3, 2], "Qwen3.5 merges every piece");
+    }
 
     #[test]
     fn special_tokens_and_ids_come_from_the_metadata() {

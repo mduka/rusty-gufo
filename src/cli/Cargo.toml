@@ -44,6 +44,7 @@ gufo-qwen35moe = { path = "../models/qwen35moe" }
 gufo-qwen38-flash-next = { path = "../models/qwen38_flash_next" }
 gufo-qwen3-asr = { path = "../models/qwen3_asr" }
 gufo-qwen3-tts = { path = "../models/qwen3_tts" }
+gufo-qwen4-35b-a3b = { path = "../models/qwen4_35b_a3b" }
 gufo-qwen-image-21 = { path = "../models/qwen_image_21" }
 gufo-voxcpm = { path = "../models/voxcpm" }
 gufo-audio-decode.workspace = true

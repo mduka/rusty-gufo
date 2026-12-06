@@ -23,8 +23,8 @@ speed, load time and memory are measured against that build
 `gufo`.
 
 - **Models:** Qwen3.8 27B and the dense Qwen3.5 0.8B to 9B, Qwen3.6 35B-A3B,
-  Qwen3.8 Flash-Next, DeepSeek V4 Flash, Gemma 4, Nemotron 3.5 Bolt,
-  Qwen3-ASR, Nemotron 3.5 ASR, Qwen3-TTS, OmniVoice, VoxCPM2,
+  Qwen3.8 Flash-Next, Qwen4 35B-A3B, DeepSeek V4 Flash, Gemma 4, Nemotron 3.5
+  Bolt, Qwen3-ASR, Nemotron 3.5 ASR, Qwen3-TTS, OmniVoice, VoxCPM2,
   EmbeddingGemma 2 and Qwen-Image-2.1.
 - **Speculative decoding:** DFlash2, MTP, DSpark and LiLiCorr drafters, with
   greedy output identical to decoding without them.
@@ -62,6 +62,7 @@ about 88% of its speed. Rules, interfaces and the measurements:
 | Qwen3.5 0.8B to 9B (dense) | Text → text | Autoregressive | [Qwen3.5](docs/models/qwen3.5/README.md) |
 | Qwen3.6 35B-A3B | Text, images → text | Autoregressive, MTP, DFlash2 | [Qwen3.6 35B-A3B](docs/models/qwen3.6-35b-a3b/README.md) |
 | Qwen3.8 Flash-Next | Text, images → text | Autoregressive, DFlash2, MTP | [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next/README.md) |
+| Qwen4 35B-A3B | Text, images → text | Autoregressive, MTP | [Qwen4 35B-A3B](docs/models/qwen4-35b-a3b/README.md) |
 | DeepSeek V4 Flash | Text → text | Autoregressive, DSpark | [DeepSeek V4 Flash](docs/models/deepseek-v4-flash/README.md) |
 | Gemma 4 (26B-A4B; 31B and 31B QAT unchecked) | Text, images → text | Autoregressive, MTP | [Gemma 4](docs/models/gemma-4/README.md) |
 | Nemotron 3.5 Bolt 74B-A9B | Text, images → text | Autoregressive, LiLiCorr | [Nemotron 3.5 Bolt](docs/models/nemotron-3.5-bolt/README.md) |

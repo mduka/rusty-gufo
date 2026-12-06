@@ -310,6 +310,7 @@ dependencies = [
  "gufo-qwen35",
  "gufo-qwen35moe",
  "gufo-qwen38-flash-next",
+ "gufo-qwen4-35b-a3b",
  "gufo-serve",
  "gufo-voxcpm",
  "jiff",
@@ -973,6 +974,34 @@ dependencies = [
 
 [[package]]
 name = "gufo-qwen38-flash-next-kernels"
+version = "0.1.0"
+dependencies = [
+ "gufo-hip",
+ "gufo-kernel-build",
+]
+
+[[package]]
+name = "gufo-qwen4-35b-a3b"
+version = "0.1.0"
+dependencies = [
+ "gufo-cache",
+ "gufo-core",
+ "gufo-engine-runner",
+ "gufo-ext-llm",
+ "gufo-formats",
+ "gufo-hip",
+ "gufo-kernel-build",
+ "gufo-mem",
+ "gufo-qwen",
+ "gufo-qwen-kernels",
+ "gufo-qwen4-35b-a3b-kernels",
+ "gufo-serve",
+ "libc",
+ "sha2",
+]
+
+[[package]]
+name = "gufo-qwen4-35b-a3b-kernels"
 version = "0.1.0"
 dependencies = [
  "gufo-hip",

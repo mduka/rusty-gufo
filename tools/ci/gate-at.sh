@@ -7,8 +7,8 @@
 #
 # The worktree is target/gate-worktree, with its own target directory that
 # later runs build on incrementally. The untracked inputs the tests read from
-# target/ (flash-next, qwen-mtp, image-ref, qwen35moe; docs/development/TESTING.md) are
-# linked into it.
+# target/ (flash-next, qwen4-35b-a3b, qwen-mtp, image-ref, qwen35moe;
+# docs/development/TESTING.md) are linked into it.
 #
 # Each test binary that passes is recorded for the revision (in the worktree's
 # target/gate-passed/<commit>.tsv, through tools/ci/gate_runner.sh), and a
@@ -29,7 +29,7 @@ else
   git worktree add --quiet --detach "$tree" "$commit"
 fi
 mkdir -p "$tree/target"
-for input in flash-next qwen-mtp image-ref qwen35moe; do
+for input in flash-next qwen4-35b-a3b qwen-mtp image-ref qwen35moe; do
   if [ -e "target/$input" ]; then
     ln -sfn "$(readlink -f "target/$input")" "$tree/target/$input"
   fi

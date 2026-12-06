@@ -2,9 +2,9 @@
 //! prompt processing (pp) and token generation (tg) benchmark of dense
 //! Qwen3.8 (autoregressive, with DFlash2 or with an MTP head) with its
 //! workload, context depths, repetitions, table and `-v` traces and prefill
-//! validation, of Flash-Next (`flash_next`), DeepSeek V4 Flash
-//! (`deepseek`), Gemma 4 (`gemma4`), Nemotron 3.5 Bolt (`nemotron`) and
-//! Qwen3.6 35B-A3B (`qwen35moe`).
+//! validation, of Flash-Next (`flash_next`), Qwen4-35B-A3B (`qwen4`),
+//! DeepSeek V4 Flash (`deepseek`), Gemma 4 (`gemma4`), Nemotron 3.5 Bolt
+//! (`nemotron`) and Qwen3.6 35B-A3B (`qwen35moe`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -418,6 +418,9 @@ fn run_model(cli: CliOptions) -> ExitCode {
     }
     if gufo_qwen38_flash_next::runner::supports(Path::new(&*cli.model_path.borrow())) {
         return flash_next::run(&cli);
+    }
+    if qwen4::supports(&cli) {
+        return qwen4::run(&cli);
     }
     if deepseek::supports(&cli) {
         return deepseek::run(&cli);
@@ -1070,6 +1073,7 @@ mod inkling2;
 mod loom;
 mod nemotron;
 mod qwen35moe;
+mod qwen4;
 
 /// Qwen3.8-Flash-Next (`RunQwen38FlashNextBenchmark`): pp and tg at each
 /// depth on a repeated sentence, C1, autoregressive or with MTP, optionally

@@ -94,7 +94,8 @@ Distribute these with `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and this invento
 binary. Preserve embedded copyright notices when modifying adapted code. Model-private changes and import boundaries are recorded in the
 [DS4 provenance](src/models/deepseek_v4_flash/UPSTREAM.md),
 [DS4 HIP import](src/models/deepseek_v4_flash/kernels/rocm/mmq/VENDOR.md),
-and [Flash-Next HIP import](src/models/qwen38_flash_next/kernels/rocm/mmq/VENDOR.md).
+[Flash-Next HIP import](src/models/qwen38_flash_next/kernels/rocm/mmq/VENDOR.md)
+and [Qwen4 35B-A3B HIP import](src/models/qwen4_35b_a3b/kernels/rocm/mmq/VENDOR.md).
 
 The mikealanni/gufo fork retains the same Copyright (c) 2026 gufo contributors
 notice and MIT text as Gufo's root `LICENSE`.
@@ -184,6 +185,14 @@ responsible for the terms governing their location and use.
   shared Q8_0 MTP sidecar and the BF16 vision sidecar.
 - **License**: Qwen's Qwen Community License 1.0, as the
   [model card](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) declares.
+  rusty-gufo neither ships nor automatically downloads these weights.
+
+### Qwen4 35B-A3B
+
+- **Artifact**: [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+  at `85a51187d937d87d799be9a10fa30732ee31432c`: the UD-Q4_K_XL shards, the
+  Q8_0 MTP file and the BF16 vision sidecar.
+- **License**: Apache-2.0, as Gufo's model catalog declares for it.
   rusty-gufo neither ships nor automatically downloads these weights.
 
 ### DeepSeek V4 Flash

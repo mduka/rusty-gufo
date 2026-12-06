@@ -217,12 +217,12 @@ def asr_workload(args: argparse.Namespace) -> Workload:
     )
 
 
-# The Qwen3.8 27B table has a params column, the Flash-Next and DeepSeek
-# tables have not.
+# The Qwen3.8 27B table has a params column, the Flash-Next, Qwen4 35B-A3B
+# and DeepSeek tables have not.
 BENCH_ROW = re.compile(r"^\|(?:[^|]*\|){3,4}\s*(?P<test>[^|]+?)\s*\|\s*(?P<mean>[0-9.]+) ± (?P<deviation>[0-9.]+)\s*\|$")
 BENCH_TRACE = re.compile(
     r"^(?:\[QwenBenchTrace\]: (?P<trace>.+)"
-    r"|Qwen3\.8-Flash-Next tg (?P<flash>depth=\S+ cycles=\S+ drafted=\S+ accepted=\S+"
+    r"|(?:Qwen3\.8-Flash-Next|Qwen4-35B-A3B) tg (?P<flash>depth=\S+ cycles=\S+ drafted=\S+ accepted=\S+"
     r" lookup_proposed=\S+ lookup_accepted=\S+ output_sha256=\S+)"
     r"|DeepSeek tg (?P<deepseek>C=\S+ depth=\S+ request=\S+ accepted=\S+ drafted=\S+ steps=\S+"
     r" skipped=\S+ output_sha256=\S+))"
@@ -1987,7 +1987,7 @@ def add_workloads(parser: argparse.ArgumentParser) -> None:
     asr.add_argument("--audio", type=Path, required=True)
     asr.add_argument("--max-tokens", type=int, default=256)
     text = workloads.add_parser(
-        "text", help="gufo bench (Qwen3.8 27B, Flash-Next or DeepSeek V4 Flash, optionally DFlash2, MTP or DSpark)")
+        "text", help="gufo bench (Qwen3.8 27B, Flash-Next, Qwen4 35B-A3B or DeepSeek V4 Flash, optionally DFlash2, MTP or DSpark)")
     text.add_argument("--model", type=Path, required=True)
     drafts = text.add_mutually_exclusive_group()
     drafts.add_argument("--dflash-model", type=Path, help="run --speculative dflash2 with this draft")

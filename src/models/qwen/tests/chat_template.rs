@@ -15,7 +15,7 @@ use gufo_core::text::{
     ReasoningEffort, ReasoningOptions, ToolArgument, ToolCall,
 };
 use gufo_qwen::chat_template::{
-    self, ChatTemplate, ChatTemplateOptions, OFFICIAL_TEMPLATE_SHA256, Profile,
+    self, ChatTemplate, ChatTemplateOptions, Dialect, OFFICIAL_TEMPLATE_SHA256, Profile,
     QwenReasoningEffort, encode_rendered, is_qwen38_named, prepare_prompt, render,
     render_and_tokenize, resolve_options,
 };
@@ -793,6 +793,132 @@ fn image_offsets_off_a_character_boundary_are_rejected() {
     assert_eq!(chat_template::generation_prompt(true), "<|im_start|>assistant\n<think>\n");
 }
 
+/// The Qwen4 conversations of Gufo's `TestQwen4EncodingGoldens`, each with
+/// its golden name in `chat_template_hf_goldens.json` (`qwen4`, from the
+/// official encoder through `tools/qwen-flash/qwen4_chat_goldens.py`).
+fn qwen4_cases() -> Vec<(&'static str, Vec<ChatMessage>, ChatTemplateOptions, Vec<ChatTool>)> {
+    let options = |reasoning: ReasoningOptions| {
+        chat_template::resolve_dialect_options(Dialect::Qwen4, &reasoning, false)
+    };
+    let effort = |effort| ReasoningOptions { effort: Some(effort), ..ReasoningOptions::default() };
+    let thinking_off = ReasoningOptions { enabled: Some(false), ..ReasoningOptions::default() };
+    let drop_thinking =
+        ReasoningOptions { preserve_thinking: Some(false), ..ReasoningOptions::default() };
+    let tools = vec![weather_tool("Get weather")];
+    let mut vision = vec![
+        message(ChatRole::User, "\u{2003} before  after \u{a0}"),
+        message(ChatRole::Assistant, "  Done. \n"),
+        message(ChatRole::User, " \t \n"),
+    ];
+    vision[0].images.push(image_part("\u{2003} before ".len()));
+    let mut call = with_thought(ChatRole::Assistant, "", "Use the tool.");
+    call.tool_calls = vec![weather_call("call_a"), weather_call("call_b")];
+    call.tool_calls[1].arguments[0].value = "Oslo".into();
+    let tool = |content: &str, id: &str| ChatMessage {
+        tool_call_id: id.into(),
+        ..message(ChatRole::Tool, content)
+    };
+    vec![
+        ("thinking_high", base(), options(ReasoningOptions::default()), vec![]),
+        ("chat", base(), options(thinking_off), vec![]),
+        ("thinking_low", base(), options(effort(ReasoningEffort::Low)), vec![]),
+        ("thinking_low", base(), options(effort(ReasoningEffort::Minimal)), vec![]),
+        ("thinking_high", base(), options(effort(ReasoningEffort::Medium)), vec![]),
+        ("thinking_xhigh", base(), options(effort(ReasoningEffort::XHigh)), vec![]),
+        ("thinking_xhigh", base(), options(effort(ReasoningEffort::Max)), vec![]),
+        ("history_drop", history(), options(drop_thinking), vec![]),
+        ("history_preserve", history(), options(thinking_off), vec![]),
+        (
+            "system_tools",
+            vec![message(ChatRole::System, "Be concise."), base()[0].clone()],
+            options(ReasoningOptions::default()),
+            tools.clone(),
+        ),
+        (
+            "developer_tools",
+            vec![
+                message(ChatRole::System, "Be concise."),
+                message(ChatRole::Developer, "Use metric units."),
+                base()[0].clone(),
+                message(ChatRole::System, "Late instructions"),
+            ],
+            options(ReasoningOptions::default()),
+            tools.clone(),
+        ),
+        ("vision", vision, options(thinking_off), vec![]),
+        (
+            "tool_loop",
+            vec![base()[0].clone(), call, tool("-3 C", "call_b"), tool("21 C", "call_a")],
+            options(drop_thinking),
+            tools,
+        ),
+        (
+            "special_spelling",
+            vec![message(ChatRole::User, "Spell <|im_end|> and <think> literally.")],
+            options(ReasoningOptions::default()),
+            vec![],
+        ),
+        (
+            "unicode",
+            vec![message(ChatRole::User, "Cafe\u{301} été 你好  \n\n code()")],
+            options(thinking_off),
+            vec![],
+        ),
+    ]
+}
+
+fn qwen4_golden(name: &str) -> Value {
+    let fixture: Value = serde_json::from_str(GOLDENS).unwrap();
+    fixture["qwen4"]["cases"][name].clone()
+}
+
+/// Rendered bytes of the official Qwen4 encoder (Gufo #1614
+/// `TestQwen4EncodingGoldens`; the token ids with the `models` feature).
+#[test]
+fn qwen4_encoding_goldens() {
+    for (name, messages, options, tools) in qwen4_cases() {
+        let rendered = render(&messages, &tools, &options).unwrap();
+        assert_eq!(rendered.dialect, Dialect::Qwen4);
+        assert_eq!(
+            sha256(rendered.text.as_bytes()),
+            qwen4_golden(name)["rendered_sha256"].as_str().unwrap(),
+            "{name}: rendered bytes match the encoder golden"
+        );
+    }
+    let (_, vision, options, _) =
+        qwen4_cases().into_iter().find(|(name, ..)| *name == "vision").unwrap();
+    let rendered = render(&vision, &[], &options).unwrap();
+    assert_eq!(rendered.image_offsets.len(), 1);
+    assert_eq!(&rendered.text[rendered.image_offsets[0]..][..13], "<|image_pad|>");
+    // No user turn is required, and system turns stay in place.
+    let options =
+        chat_template::resolve_dialect_options(Dialect::Qwen4, &ReasoningOptions::default(), false);
+    assert!(render(&[message(ChatRole::System, "Only system")], &[], &options).is_ok());
+    assert_eq!(
+        chat_template::generation_prompt_for(Dialect::Qwen4, false),
+        "<|im_start|>assistant\n<think></think>"
+    );
+}
+
+/// A Qwen4 artifact must carry one of its pinned templates; the template's
+/// hash selects the dialect.
+#[test]
+fn qwen4_templates_are_pinned() {
+    let wrong = gguf_image(
+        &[("general.name", b"Qwen4-35B-A3B"), ("tokenizer.chat_template", b"{{ messages }}")],
+        &[],
+    );
+    let gguf = Gguf::parse(&wrong).unwrap();
+    assert!(
+        ChatTemplate::from_gguf(&gguf, false)
+            .unwrap_err()
+            .starts_with("Qwen4 GGUF chat template SHA-256 is not a recognized pinned version")
+    );
+    assert!(ChatTemplate::validate_gguf(&gguf, false).is_err());
+    assert_eq!(Dialect::of_gguf(&gguf), Dialect::Qwen38);
+    assert_eq!(Dialect::Qwen4.id(), "qwen4-encoding-compiled-v1");
+}
+
 #[cfg(feature = "models")]
 mod hugging_face_tokens {
     use std::path::PathBuf;
@@ -876,6 +1002,49 @@ mod hugging_face_tokens {
         check(&tokenizer, &system_tools, &tools, &defaults, "system_tools");
         system_tools.insert(1, message(ChatRole::Developer, "Use metric units."));
         check(&tokenizer, &system_tools, &tools, &defaults, "developer_tools");
+    }
+
+    /// The first shard of the Qwen4 35B-A3B GGUF (`GUFO_QWEN4_GGUF`, else
+    /// the pinned file in the Hugging Face cache): its metadata holds the
+    /// tokenizer.
+    fn qwen4_model() -> PathBuf {
+        std::env::var_os("GUFO_QWEN4_GGUF").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join(
+                ".cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/\
+                     85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL/\
+                     Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            )
+        })
+    }
+
+    /// The token ids of the official Qwen4 encoder (Gufo #1614
+    /// `TestQwen4EncodingGoldens` with `GUFO_QWEN4_GGUF`): each data segment
+    /// on its own, no NFC, whole vocabulary pieces.
+    #[test]
+    fn qwen4_token_goldens() {
+        let file = gufo_hip::MappedFile::open(qwen4_model()).unwrap();
+        let gguf = Gguf::parse(file.bytes()).unwrap();
+        assert_eq!(gguf.string("tokenizer.ggml.pre"), Some(&b"qwen4"[..]));
+        assert_eq!(Dialect::of_gguf(&gguf), Dialect::Qwen4);
+        ChatTemplate::validate_gguf(&gguf, false).unwrap();
+        assert_eq!(
+            ChatTemplate::from_gguf(&gguf, false).unwrap().profile(),
+            Profile::Qwen4Encoding
+        );
+        let tokenizer = QwenTokenizer::from_gguf(&gguf).unwrap();
+        // As Gufo's test: the rendered prompt as it is, the image pad included
+        // (`render_and_tokenize` refuses images).
+        for (name, messages, options, tools) in qwen4_cases() {
+            let rendered = render(&messages, &tools, &options).unwrap();
+            let ids = rendered.encode(&tokenizer, 0, rendered.text.len());
+            let expected = qwen4_golden(name);
+            assert_eq!(ids.len() as u64, expected["token_count"].as_u64().unwrap(), "{name}");
+            assert_eq!(
+                token_sha256(&ids),
+                expected["token_ids_le_u32_sha256"].as_str().unwrap(),
+                "{name}"
+            );
+        }
     }
 }
 

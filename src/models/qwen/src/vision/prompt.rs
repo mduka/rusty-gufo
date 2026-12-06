@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 
 use super::{Encoder, IMAGE_TOKEN, ImageCache, RESIZE_FACTOR, resize_image};
 use crate::chat_template::{
-    ChatTemplateOptions, PreparedPrompt, encode_rendered, render, render_and_tokenize,
-    request_options, request_tools, stable_prefix_tokens,
+    ChatTemplateOptions, PreparedPrompt, render, render_and_tokenize, request_options,
+    request_tools, stable_prefix_tokens,
 };
 
 /// An image's language-token grid.
@@ -181,7 +181,7 @@ pub fn prepare(
     let text = rendered.text.as_str();
     let mut prompt = Prompt::default();
     let append = |prompt: &mut Prompt, begin: usize, end: usize| -> Result<()> {
-        let tokens = encode_rendered(tokenizer, text, begin, end, &rendered.content_spans);
+        let tokens = rendered.encode(tokenizer, begin, end);
         if tokens.len() > max_context as usize - prompt.tokens.len() {
             // Tokenization stops at the first part that overflows, so the
             // count is a lower bound.

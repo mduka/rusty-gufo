@@ -34,6 +34,7 @@ pub(crate) mod inkling2;
 pub(crate) mod loom;
 mod nemotron;
 mod qwen35moe;
+mod qwen4;
 
 use crate::bench::cpp_double;
 use crate::exit::ExitCode;
@@ -319,8 +320,8 @@ fn unknown_backend(options: &PromptOptions) -> ExitCode {
     ExitCode::from(1)
 }
 
-/// Whether the Rust Flash-Next engine runs `options`: a `qwen4exp`
-/// artifact.
+/// Whether the Rust Flash-Next engine runs `options`: a 2560-wide
+/// `qwen4exp` artifact.
 fn flash_next_engine(options: &PromptOptions) -> bool {
     gufo_qwen38_flash_next::runner::supports(Path::new(&options.model_path))
 }
@@ -422,7 +423,7 @@ fn load_flash_next(
             ..ModelOptions::default()
         },
     );
-    load_time(load_start, loaded.is_ok());
+    engine_load_time(load_start, loaded.is_ok());
     let model = match loaded {
         Ok(model) => model,
         Err(error) => {
@@ -519,6 +520,13 @@ fn load_time(start: Instant, success: bool) {
     } else {
         eprintln!("{text} (failed)");
     }
+}
+
+/// `PrintModelLoadTime` of Gufo's Flash-Next and Qwen4 drivers: the load's
+/// whole milliseconds on standard error.
+fn engine_load_time(start: Instant, success: bool) {
+    let outcome = if success { "success" } else { "failed" };
+    eprintln!("Model loaded in {} ms ({outcome}).", start.elapsed().as_millis());
 }
 
 /// `PrintTokenTrace`.
@@ -774,6 +782,10 @@ fn run_prompt(mut o: PromptOptions) -> ExitCode {
         resolve_sampling(&mut o);
         return nemotron::run_prompt(&o, Instant::now());
     }
+    if qwen4::supports(&o) {
+        resolve_sampling(&mut o);
+        return qwen4::run_prompt(&o, Instant::now());
+    }
     if qwen35moe::supports(&o) {
         if !dense_backend(&o) {
             return unknown_backend(&o);
@@ -970,6 +982,10 @@ fn run_chat(mut o: PromptOptions) -> ExitCode {
         resolve_sampling(&mut o);
         return nemotron::run_chat(&o, Instant::now());
     }
+    if qwen4::supports(&o) {
+        resolve_sampling(&mut o);
+        return qwen4::run_chat(&o, Instant::now());
+    }
     if qwen35moe::supports(&o) {
         if !dense_backend(&o) {
             return unknown_backend(&o);
@@ -1015,8 +1031,12 @@ fn run_chat(mut o: PromptOptions) -> ExitCode {
         }
         ChatEngine::Dense(Box::new(engine))
     };
-    // The C++ chat prints the load time once more after a Flash-Next load.
-    load_time(load_start, true);
+    // The C++ chat prints the load time once more after a Flash-Next load,
+    // in that driver's form.
+    match &engine {
+        ChatEngine::Dense(_) => load_time(load_start, true),
+        ChatEngine::FlashNext(..) => engine_load_time(load_start, true),
+    }
     let (architecture, tokenizer) = match &engine {
         ChatEngine::Dense(engine) => {
             (engine.target.config().architecture.clone(), engine.target.weights().tokenizer.clone())

@@ -10,6 +10,7 @@ to make it faster. How to use a model is on its page under
 | Qwen3.5 (dense) | `src/models/qwen35` | Gufo v0.28.1 (token fixtures; kernels of v0.34.0) | [checks](qwen3.5/CHECKS.md) | [experiments](qwen3.5/EXPERIMENTS.md) |
 | Qwen3.6 35B-A3B | `src/models/qwen35moe` | strycast-qwen35moe-gufo-extension `4882b7a` | [checks](qwen3.6-35b-a3b/CHECKS.md) | [experiments](qwen3.6-35b-a3b/EXPERIMENTS.md) |
 | Qwen3.8 Flash-Next | `src/models/qwen38_flash_next` | Gufo v0.34.0 | [checks](qwen3.8-flash-next/CHECKS.md), [MTP notes](qwen3.8-flash-next/MTP.md) | [experiments](qwen3.8-flash-next/EXPERIMENTS.md) |
+| Qwen4 35B-A3B | `src/models/qwen4_35b_a3b` | Gufo v0.40.0 | [checks](qwen4-35b-a3b/CHECKS.md) | [experiments](qwen4-35b-a3b/EXPERIMENTS.md) |
 | DeepSeek V4 Flash | `src/models/deepseek_v4_flash` | Gufo v0.34.0 | [checks](deepseek-v4-flash/CHECKS.md) | [experiments](deepseek-v4-flash/EXPERIMENTS.md) |
 | Gemma 4 | `src/models/gemma4` | gemma4-gufo-extension `4de6bc4` (engine of `a31ce42`) | [checks](gemma-4/CHECKS.md) | [experiments](gemma-4/EXPERIMENTS.md) |
 | Nemotron 3.5 Bolt | `src/models/nemotron` | gufo-extensions/nemotron `62f85dc` | [checks](nemotron-3.5-bolt/CHECKS.md) | [experiments](nemotron-3.5-bolt/EXPERIMENTS.md) |

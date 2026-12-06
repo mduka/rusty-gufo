@@ -1,7 +1,8 @@
 //! The Qwen chat formatter, a port of `QwenChatTemplate`
-//! (`src/models/qwen/chat_template.cpp`): the official Qwen3.8 template
-//! compiled by hand, with its reasoning, tool and image framing, and the
-//! pinned template hashes a Qwen3.8 artifact must carry.
+//! (`src/families/qwen/text/chat_template.cpp`): the official Qwen3.8
+//! template compiled by hand, with its reasoning, tool and image framing,
+//! Qwen4's encoding (`encoding_qwen4.py`, Gufo #1614), and the pinned
+//! template hashes a Qwen3.8 or Qwen4 artifact must carry.
 
 use gufo_core::bpe::TokenId;
 use gufo_core::gguf::Gguf;
@@ -22,6 +23,12 @@ pub const UNSLOTH_ARTIFACT_TEMPLATE_SHA256: &str =
 /// which [`Dialect::Qwen36`] renders.
 pub const QWEN36_TEMPLATE_SHA256: &str =
     "55d4931433fe502b794226ee7f4d206a6bdd436ac9f80eb7d8ebb4c639f9ea0c";
+/// SHA-256 of `Qwen/Qwen4-35B-A3B`'s `tokenizer-compat/chat_template.jinja`.
+pub const OFFICIAL_QWEN4_TEMPLATE_SHA256: &str =
+    "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0";
+/// SHA-256 of `unsloth/Qwen4-35B-A3B-GGUF`'s `tokenizer.chat_template`.
+pub const UNSLOTH_QWEN4_TEMPLATE_SHA256: &str =
+    "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78";
 
 /// The template the compiled formatter follows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -40,11 +47,20 @@ pub enum Dialect {
     /// carries none, Python spellings of boolean and null tool arguments, and
     /// no error for a conversation without a user query.
     Qwen36,
+    /// Qwen4's encoding (`encoding_qwen4.py`; its templates
+    /// [`OFFICIAL_QWEN4_TEMPLATE_SHA256`], [`UNSLOTH_QWEN4_TEMPLATE_SHA256`]):
+    /// a reasoning-effort system turn, system and tool turns in place, tool
+    /// results reordered by their call, tight `<think>...</think>` blocks,
+    /// and each data segment tokenized on its own ([`encode_rendered_with`]).
+    Qwen4,
 }
 
 impl Dialect {
     /// The dialect of an embedded template string.
     pub fn of_template(template: &[u8]) -> Self {
+        if is_qwen4_encoding_template(template) {
+            return Self::Qwen4;
+        }
         if sha256_hex(template) == QWEN36_TEMPLATE_SHA256 { Self::Qwen36 } else { Self::Qwen38 }
     }
 
@@ -58,6 +74,7 @@ impl Dialect {
         match self {
             Self::Qwen38 => "qwen38-reasoning-compiled-v3",
             Self::Qwen36 => "qwen36-compiled-v1",
+            Self::Qwen4 => "qwen4-encoding-compiled-v1",
         }
     }
 
@@ -66,6 +83,7 @@ impl Dialect {
         match self {
             Self::Qwen38 => OFFICIAL_TEMPLATE_SHA256,
             Self::Qwen36 => QWEN36_TEMPLATE_SHA256,
+            Self::Qwen4 => OFFICIAL_QWEN4_TEMPLATE_SHA256,
         }
     }
 }
@@ -96,7 +114,10 @@ const TOOLS_INSTRUCTION: &str = "\n</tools>\n\nIf you choose to call a function 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QwenReasoningEffort {
     Low,
+    /// Qwen3.8 only.
     Medium,
+    /// Qwen4 only.
+    High,
     XHigh,
 }
 
@@ -136,25 +157,35 @@ pub fn resolve_options(reasoning: &ReasoningOptions, add_vision_id: bool) -> Cha
 
 /// [`resolve_options`] against `dialect`'s defaults: Qwen3.6 preserves
 /// earlier reasoning only when asked to, and its effort selects nothing in
-/// the prompt.
+/// the prompt. Qwen4: minimal and low map to low, medium and high to high
+/// (its default), xhigh and max to xhigh; thinking off is effort `off`.
 pub fn resolve_dialect_options(
     dialect: Dialect,
     reasoning: &ReasoningOptions,
     add_vision_id: bool,
 ) -> ChatTemplateOptions {
     let defaults = ChatTemplateOptions::default();
-    ChatTemplateOptions {
-        dialect,
-        add_vision_id,
-        enable_thinking: reasoning.enabled.unwrap_or(defaults.enable_thinking),
-        preserve_thinking: reasoning.preserve_thinking.unwrap_or(dialect == Dialect::Qwen38),
-        reasoning_effort: match reasoning.effort.unwrap_or(ReasoningEffort::XHigh) {
+    let reasoning_effort = if dialect == Dialect::Qwen4 {
+        match reasoning.effort.unwrap_or(ReasoningEffort::High) {
+            ReasoningEffort::Minimal | ReasoningEffort::Low => QwenReasoningEffort::Low,
+            ReasoningEffort::Medium | ReasoningEffort::High => QwenReasoningEffort::High,
+            ReasoningEffort::XHigh | ReasoningEffort::Max => QwenReasoningEffort::XHigh,
+        }
+    } else {
+        match reasoning.effort.unwrap_or(ReasoningEffort::XHigh) {
             ReasoningEffort::Minimal | ReasoningEffort::Low => QwenReasoningEffort::Low,
             ReasoningEffort::Medium => QwenReasoningEffort::Medium,
             ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max => {
                 QwenReasoningEffort::XHigh
             }
-        },
+        }
+    };
+    ChatTemplateOptions {
+        dialect,
+        add_vision_id,
+        enable_thinking: reasoning.enabled.unwrap_or(defaults.enable_thinking),
+        preserve_thinking: reasoning.preserve_thinking.unwrap_or(dialect != Dialect::Qwen36),
+        reasoning_effort,
         ..defaults
     }
 }
@@ -218,10 +249,17 @@ pub fn render_request_for(
 /// The suffix that opens a new assistant turn, outside the stable
 /// conversation.
 pub fn generation_prompt(enable_thinking: bool) -> &'static str {
-    if enable_thinking {
-        "<|im_start|>assistant\n<think>\n"
-    } else {
-        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    generation_prompt_for(Dialect::Qwen38, enable_thinking)
+}
+
+/// [`generation_prompt`] of `dialect`: Qwen4's has no padding newline, and
+/// thinking off pre-fills its empty think block.
+pub fn generation_prompt_for(dialect: Dialect, enable_thinking: bool) -> &'static str {
+    match (dialect, enable_thinking) {
+        (Dialect::Qwen4, true) => "<|im_start|>assistant\n<think>",
+        (Dialect::Qwen4, false) => "<|im_start|>assistant\n<think></think>",
+        (_, true) => "<|im_start|>assistant\n<think>\n",
+        (_, false) => "<|im_start|>assistant\n<think>\n\n</think>\n\n",
     }
 }
 
@@ -229,6 +267,7 @@ pub fn generation_prompt(enable_thinking: bool) -> &'static str {
 pub enum Profile {
     LegacyChatMl,
     Qwen38Reasoning,
+    Qwen4Encoding,
 }
 
 /// A model's embedded template string and its classification. Rendering
@@ -262,6 +301,17 @@ pub struct Rendered {
     /// turn after a tool result or another user message, which agent clients
     /// replace with each request.
     pub stable_prefix_bytes: usize,
+    /// The dialect it was rendered in, which decides how its content spans
+    /// are tokenized ([`encode_rendered_with`]).
+    pub dialect: Dialect,
+}
+
+impl Rendered {
+    /// The tokens of `text[begin..end]` ([`encode_rendered_with`] in this
+    /// prompt's dialect).
+    pub fn encode(&self, tokenizer: &QwenTokenizer, begin: usize, end: usize) -> Vec<TokenId> {
+        encode_rendered_with(self.dialect, tokenizer, &self.text, begin, end, &self.content_spans)
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -273,6 +323,27 @@ fn is_qwen38_reasoning_template(template: &[u8]) -> bool {
     hash == OFFICIAL_TEMPLATE_SHA256 || hash == UNSLOTH_ARTIFACT_TEMPLATE_SHA256
 }
 
+fn is_qwen4_encoding_template(template: &[u8]) -> bool {
+    let hash = sha256_hex(template);
+    hash == OFFICIAL_QWEN4_TEMPLATE_SHA256 || hash == UNSLOTH_QWEN4_TEMPLATE_SHA256
+}
+
+/// Whether the GGUF names a Qwen4 model (`IsQwen4Artifact`): its pinned
+/// template is then required.
+pub fn is_qwen4_named(gguf: &Gguf<'_>) -> bool {
+    gguf.string("general.name").is_some_and(|name| name.starts_with(b"Qwen4"))
+}
+
+fn profile_of(template: &[u8]) -> Profile {
+    if is_qwen38_reasoning_template(template) {
+        Profile::Qwen38Reasoning
+    } else if is_qwen4_encoding_template(template) {
+        Profile::Qwen4Encoding
+    } else {
+        Profile::LegacyChatMl
+    }
+}
+
 /// Whether the GGUF names a Qwen3.8 model. Architecture crates add their own
 /// shape check (`gufo_qwen35::config::is_qwen38_artifact`).
 pub fn is_qwen38_named(gguf: &Gguf<'_>) -> bool {
@@ -281,9 +352,9 @@ pub fn is_qwen38_named(gguf: &Gguf<'_>) -> bool {
 
 impl ChatTemplate {
     /// The template from `tokenizer.chat_template`. A Qwen3.8 artifact
-    /// (`qwen38_artifact`, as the architecture recognizes one) must carry one
-    /// of the pinned templates; other models without one fall back to the
-    /// default ChatML template.
+    /// (`qwen38_artifact`, as the architecture recognizes one) or a Qwen4 one
+    /// ([`is_qwen4_named`]) must carry one of its pinned templates; other
+    /// models without one fall back to the default ChatML template.
     pub fn from_gguf(gguf: &Gguf<'_>, qwen38_artifact: bool) -> Result<Self, String> {
         let template = gguf.string("tokenizer.chat_template").filter(|t| !t.is_empty());
         let Some(template) = template else {
@@ -292,11 +363,13 @@ impl ChatTemplate {
             }
             return Ok(Self::default_template());
         };
-        let profile = if is_qwen38_reasoning_template(template) {
-            Profile::Qwen38Reasoning
-        } else {
-            Profile::LegacyChatMl
-        };
+        let profile = profile_of(template);
+        if profile != Profile::Qwen4Encoding && is_qwen4_named(gguf) {
+            return Err(format!(
+                "Qwen4 GGUF chat template SHA-256 is not a recognized pinned version: {}",
+                sha256_hex(template)
+            ));
+        }
         if profile != Profile::Qwen38Reasoning && qwen38_artifact {
             return Err(format!(
                 "Qwen3.8 GGUF chat template SHA-256 is not a recognized pinned version: {}",
@@ -306,13 +379,13 @@ impl ChatTemplate {
         Ok(Self { template: template.to_vec(), sha256: sha256_hex(template), profile })
     }
 
-    /// Checks that a Qwen3.8 artifact carries a pinned template; other Qwen
-    /// revisions keep the legacy formatter.
+    /// Checks that a Qwen3.8 or Qwen4 artifact carries a pinned template;
+    /// other Qwen revisions keep the legacy formatter.
     pub fn validate_gguf(gguf: &Gguf<'_>, qwen38_artifact: bool) -> Result<(), String> {
-        if !qwen38_artifact {
+        if !qwen38_artifact && !is_qwen4_named(gguf) {
             return Ok(());
         }
-        Self::from_gguf(gguf, true).map(|_| ())
+        Self::from_gguf(gguf, qwen38_artifact).map(|_| ())
     }
 
     /// The default ChatML template.
@@ -328,11 +401,7 @@ impl ChatTemplate {
         Self {
             template: template.to_vec(),
             sha256: sha256_hex(template),
-            profile: if is_qwen38_reasoning_template(template) {
-                Profile::Qwen38Reasoning
-            } else {
-                Profile::LegacyChatMl
-            },
+            profile: profile_of(template),
         }
     }
 
@@ -353,6 +422,7 @@ impl ChatTemplate {
         match self.profile {
             Profile::LegacyChatMl => "qwen-chatml-compiled-v1",
             Profile::Qwen38Reasoning => "qwen38-reasoning-compiled-v3",
+            Profile::Qwen4Encoding => "qwen4-encoding-compiled-v1",
         }
     }
 }
@@ -401,7 +471,7 @@ fn append_reasoning_instruction(output: &mut String, options: &ChatTemplateOptio
     }
     match options.reasoning_effort {
         QwenReasoningEffort::Low => output.push_str(LOW_REASONING_INSTRUCTION),
-        QwenReasoningEffort::Medium => {}
+        QwenReasoningEffort::Medium | QwenReasoningEffort::High => {}
         QwenReasoningEffort::XHigh => output.push_str(XHIGH_REASONING_INSTRUCTION),
     }
 }
@@ -434,24 +504,29 @@ fn append_tools_prompt(output: &mut String, tools: &[ChatTool]) {
     }
     output.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>");
     for tool in tools {
-        if !tool.definition_json.is_empty() {
-            output.push('\n');
-            output.push_str(&python_json_spacing(&tool.definition_json));
-            continue;
-        }
-        output.push_str("\n{\"type\": \"function\", \"function\": {\"name\": ");
-        append_json_string(output, &tool.name);
-        output.push_str(", \"description\": ");
-        append_json_string(output, &tool.description);
-        output.push_str(", \"parameters\": ");
-        if tool.parameters_json.is_empty() {
-            output.push_str("{}");
-        } else {
-            output.push_str(&python_json_spacing(&tool.parameters_json));
-        }
-        output.push_str("}}");
+        output.push('\n');
+        append_tool_json(output, tool);
     }
     output.push_str(TOOLS_INSTRUCTION);
+}
+
+/// One tool schema as Python's `json.dumps` writes it (`AppendToolJson`).
+fn append_tool_json(output: &mut String, tool: &ChatTool) {
+    if !tool.definition_json.is_empty() {
+        output.push_str(&python_json_spacing(&tool.definition_json));
+        return;
+    }
+    output.push_str("{\"type\": \"function\", \"function\": {\"name\": ");
+    append_json_string(output, &tool.name);
+    output.push_str(", \"description\": ");
+    append_json_string(output, &tool.description);
+    output.push_str(", \"parameters\": ");
+    if tool.parameters_json.is_empty() {
+        output.push_str("{}");
+    } else {
+        output.push_str(&python_json_spacing(&tool.parameters_json));
+    }
+    output.push_str("}}");
 }
 
 /// Appends message text to `output`, recording its span.
@@ -576,6 +651,219 @@ fn append_tool_calls(
     }
 }
 
+// ---- Qwen4 (encoding_qwen4.py) -------------------------------------------
+
+/// The effort Qwen4's system turn names (`Qwen4Effort`).
+fn qwen4_effort(options: &ChatTemplateOptions) -> &'static str {
+    if !options.enable_thinking {
+        return "off";
+    }
+    match options.reasoning_effort {
+        QwenReasoningEffort::Low => "low",
+        QwenReasoningEffort::XHigh => "xhigh",
+        QwenReasoningEffort::Medium | QwenReasoningEffort::High => "high",
+    }
+}
+
+/// Message text and inline images (`AppendQwen4Content`): text is data, the
+/// vision markers framing; nothing is trimmed (system, user and tool turns
+/// keep their bytes).
+fn append_qwen4_content(
+    output: &mut String,
+    message: &ChatMessage,
+    image_offsets: &mut Vec<usize>,
+    spans: &mut Vec<ContentSpan>,
+) {
+    let mut cursor = 0;
+    for image in &message.images {
+        append_content(output, spans, &message.content[cursor..image.offset]);
+        output.push_str("<|vision_start|>");
+        image_offsets.push(output.len());
+        output.push_str("<|image_pad|><|vision_end|>");
+        cursor = image.offset;
+    }
+    append_content(output, spans, &message.content[cursor..]);
+}
+
+/// The tools block of Qwen4's system turn (`AppendQwen4Tools`): each schema
+/// and the call example are data.
+fn append_qwen4_tools(output: &mut String, tools: &[ChatTool], spans: &mut Vec<ContentSpan>) {
+    output.push_str(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou \
+         are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for tool in tools {
+        let mut schema = String::new();
+        append_tool_json(&mut schema, tool);
+        append_content(output, spans, &schema);
+        output.push('\n');
+    }
+    output.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+    output.push_str("<tool_call>\n");
+    append_content(
+        output,
+        spans,
+        "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n\
+         </parameter>\n</function>\n",
+    );
+    output.push_str("</tool_call>");
+}
+
+/// Calls right after the content (`AppendQwen4ToolCalls`): only
+/// `<tool_call>` and `</tool_call>` are control tokens; the body between
+/// them is one data segment.
+fn append_qwen4_tool_calls(output: &mut String, calls: &[ToolCall], spans: &mut Vec<ContentSpan>) {
+    for call in calls {
+        output.push_str("<tool_call>\n");
+        let mut body = String::new();
+        body.push_str("<function=");
+        body.push_str(&call.name);
+        body.push_str(">\n");
+        for argument in &call.arguments {
+            body.push_str("<parameter=");
+            body.push_str(&argument.name);
+            body.push_str(">\n");
+            body.push_str(&argument.value);
+            body.push_str("\n</parameter>\n");
+        }
+        body.push_str("</function>\n");
+        append_content(output, spans, &body);
+        output.push_str("</tool_call>");
+    }
+}
+
+/// The messages in Qwen4's order (`Qwen4MessageOrder`,
+/// `_reorder_tool_results`): each run of tool results ordered as the
+/// preceding assistant's calls when every result names one of them.
+fn qwen4_message_order(messages: &[ChatMessage]) -> Vec<&ChatMessage> {
+    let mut order = Vec::with_capacity(messages.len());
+    let mut call_ids: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < messages.len() {
+        let message = &messages[i];
+        if message.role != ChatRole::Tool {
+            if message.role == ChatRole::Assistant {
+                call_ids = message.tool_calls.iter().map(|call| call.id.as_str()).collect();
+            }
+            order.push(message);
+            i += 1;
+            continue;
+        }
+        let mut run = Vec::new();
+        let mut resolved = true;
+        while i < messages.len() && messages[i].role == ChatRole::Tool {
+            let id = messages[i].tool_call_id.as_str();
+            let found = call_ids.iter().position(|call| *call == id);
+            resolved = resolved && !id.is_empty() && found.is_some();
+            run.push((found.unwrap_or(call_ids.len()), &messages[i]));
+            i += 1;
+        }
+        if resolved {
+            run.sort_by_key(|&(position, _)| position);
+        }
+        order.extend(run.into_iter().map(|(_, tool)| tool));
+    }
+    order
+}
+
+/// Renders messages in Qwen4's encoding (`RenderQwen4`).
+fn render_qwen4(
+    messages: &[ChatMessage],
+    tools: &[ChatTool],
+    options: &ChatTemplateOptions,
+) -> Result<Rendered, String> {
+    let order = qwen4_message_order(messages);
+    let mut output = String::new();
+    let mut image_offsets = Vec::new();
+    let mut spans = Vec::new();
+    output.push_str("<|im_start|>system\nReasoning effort is set to ");
+    output.push_str(qwen4_effort(options));
+    output.push('.');
+    if !tools.is_empty() {
+        output.push_str("\n\n");
+        append_qwen4_tools(&mut output, tools, &mut spans);
+    }
+    output.push_str("<|im_end|>\n");
+
+    let last_user = order.iter().rposition(|message| message.role == ChatRole::User);
+    let has_user = last_user.is_some();
+    let last_user = last_user.unwrap_or(order.len());
+    // As in the Qwen3.8 path: the next user turn clears the reasoning of the
+    // assistants after this one, and agent clients may replace a final user
+    // turn.
+    let mut mutable_reasoning = None;
+    let final_user_turn = has_user
+        && last_user + 1 == order.len()
+        && order[order.len() - 1].images.is_empty()
+        && order.len() >= 2
+        && matches!(order[order.len() - 2].role, ChatRole::Tool | ChatRole::User);
+    let mut seen_assistant = false;
+    let mut final_user_start = None;
+    for (index, message) in order.iter().enumerate() {
+        match message.role {
+            ChatRole::System | ChatRole::Developer => {
+                output.push_str("<|im_start|>system\n");
+                append_content(&mut output, &mut spans, &message.content);
+                output.push_str(&message.framing_suffix);
+                output.push_str("<|im_end|>\n");
+            }
+            ChatRole::User => {
+                if final_user_turn && seen_assistant && index == last_user {
+                    final_user_start = Some(output.len());
+                }
+                output.push_str("<|im_start|>user\n");
+                append_qwen4_content(&mut output, message, &mut image_offsets, &mut spans);
+                output.push_str(&message.framing_suffix);
+                output.push_str("<|im_end|>\n");
+            }
+            ChatRole::Tool => {
+                output.push_str("<|im_start|>tool\n");
+                append_qwen4_content(&mut output, message, &mut image_offsets, &mut spans);
+                output.push('\n');
+                output.push_str("<|im_end|>\n");
+            }
+            ChatRole::Assistant => {
+                seen_assistant = true;
+                if !options.preserve_thinking
+                    && has_user
+                    && index > last_user
+                    && mutable_reasoning.is_none()
+                {
+                    mutable_reasoning = Some(output.len());
+                }
+                output.push_str("<|im_start|>assistant\n<think>");
+                if options.preserve_thinking || !has_user || index >= last_user {
+                    append_content(&mut output, &mut spans, trim(&message.thought));
+                }
+                output.push_str("</think>");
+                append_content(&mut output, &mut spans, trim(&message.content));
+                append_qwen4_tool_calls(&mut output, &message.tool_calls, &mut spans);
+                output.push_str("<|im_end|>\n");
+            }
+            #[allow(unreachable_patterns)]
+            _ => return Err("unsupported Qwen4 message role".into()),
+        }
+        if output.len() > options.max_output_bytes {
+            return Err("Prompt exceeded max output bytes during message rendering".into());
+        }
+    }
+    let stable_prefix_bytes =
+        mutable_reasoning.unwrap_or(output.len()).min(final_user_start.unwrap_or(output.len()));
+    if options.add_generation_prompt {
+        output.push_str(generation_prompt_for(Dialect::Qwen4, options.enable_thinking));
+    }
+    if output.len() > options.max_output_bytes {
+        return Err("Prompt exceeded max output bytes after generation prompt".into());
+    }
+    Ok(Rendered {
+        text: output,
+        image_offsets,
+        content_spans: spans,
+        stable_prefix_bytes,
+        dialect: Dialect::Qwen4,
+    })
+}
+
 fn is_system(role: ChatRole) -> bool {
     matches!(role, ChatRole::System | ChatRole::Developer)
 }
@@ -589,6 +877,21 @@ pub fn render(
 ) -> Result<Rendered, String> {
     if messages.is_empty() {
         return Err("No messages provided".into());
+    }
+    if options.dialect == Dialect::Qwen4 {
+        for message in messages {
+            let mut previous = 0;
+            for image in &message.images {
+                if !matches!(message.role, ChatRole::User | ChatRole::Tool)
+                    || image.offset < previous
+                    || !message.content.is_char_boundary(image.offset)
+                {
+                    return Err("invalid user or tool image content".into());
+                }
+                previous = image.offset;
+            }
+        }
+        return render_qwen4(messages, tools, options);
     }
     // The reference template accepts one leading system turn, but OpenAI
     // clients such as Codex send system/developer messages mid-conversation.
@@ -824,7 +1127,13 @@ pub fn render(
     if output.len() > options.max_output_bytes {
         return Err("Prompt exceeded max output bytes after generation prompt".into());
     }
-    Ok(Rendered { text: output, image_offsets, content_spans, stable_prefix_bytes })
+    Ok(Rendered {
+        text: output,
+        image_offsets,
+        content_spans,
+        stable_prefix_bytes,
+        dialect: options.dialect,
+    })
 }
 
 /// The tokens of `rendered[begin..end]`: message content that spells an
@@ -842,6 +1151,21 @@ pub fn encode_rendered(
     end: usize,
     spans: &[ContentSpan],
 ) -> Vec<TokenId> {
+    encode_rendered_with(Dialect::Qwen38, tokenizer, rendered, begin, end, spans)
+}
+
+/// [`encode_rendered`] of a prompt rendered in `dialect`: Qwen4 reads every
+/// content span on its own, as its reference encoder tokenizes each data
+/// segment separately.
+pub fn encode_rendered_with(
+    dialect: Dialect,
+    tokenizer: &QwenTokenizer,
+    rendered: &str,
+    begin: usize,
+    end: usize,
+    spans: &[ContentSpan],
+) -> Vec<TokenId> {
+    let every_span = dialect == Dialect::Qwen4;
     debug_assert!(spans.windows(2).all(|pair| pair[0].offset + pair[0].size <= pair[1].offset));
     let mut tokens = Vec::new();
     let mut cursor = begin;
@@ -849,7 +1173,9 @@ pub fn encode_rendered(
         let span_end = span.offset + span.size;
         let (from, to) = (span.offset.max(begin), span_end.min(end));
         // The whole span decides, so every slice reads it alike.
-        if from >= to || !tokenizer.spells_special_token(&rendered[span.offset..span_end]) {
+        if from >= to
+            || (!every_span && !tokenizer.spells_special_token(&rendered[span.offset..span_end]))
+        {
             continue;
         }
         if from > cursor {
@@ -876,7 +1202,7 @@ pub fn render_and_tokenize(
         return Err("image messages require the model's vision prompt preparation".into());
     }
     let rendered = render(messages, tools, options)?;
-    Ok(encode_rendered(tokenizer, &rendered.text, 0, rendered.text.len(), &rendered.content_spans))
+    Ok(rendered.encode(tokenizer, 0, rendered.text.len()))
 }
 
 /// A serving prompt and its snapshot boundary.
@@ -902,8 +1228,7 @@ pub fn prepare_prompt(
     if request.messages.iter().any(|message| !message.images.is_empty()) {
         return Err(Error::invalid("image input requires the model's matching mmproj"));
     }
-    let tokens =
-        encode_rendered(tokenizer, &rendered.text, 0, rendered.text.len(), &rendered.content_spans);
+    let tokens = rendered.encode(tokenizer, 0, rendered.text.len());
     if tokens.len() > max_context as usize {
         return Err(crate::vision::context_exceeded(tokens.len(), max_context));
     }
@@ -924,13 +1249,7 @@ pub(crate) fn stable_prefix_tokens(
     rendered: &Rendered,
     tokens: &[TokenId],
 ) -> gufo_core::text::Result<usize> {
-    let suffix = encode_rendered(
-        tokenizer,
-        &rendered.text,
-        rendered.stable_prefix_bytes,
-        rendered.text.len(),
-        &rendered.content_spans,
-    );
+    let suffix = rendered.encode(tokenizer, rendered.stable_prefix_bytes, rendered.text.len());
     if !tokens.ends_with(&suffix) {
         return Err(Error::logic("Qwen stable prefix is not a token boundary"));
     }

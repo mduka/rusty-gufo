@@ -419,7 +419,7 @@ fn validate(gguf: &Gguf<'_>, width: u32) -> Result<()> {
         || gguf.bool("clip.use_gelu") != Some(true)
         || gguf.f32("clip.vision.attention.layer_norm_epsilon") != Some(1e-6)
     {
-        return Err(invalid("vision sidecar does not match the Qwen3.8 model"));
+        return Err(invalid("vision sidecar does not match the Qwen model"));
     }
     for key in ["clip.vision.image_mean", "clip.vision.image_std"] {
         if gguf.metadata(key) != Some(&Value::FloatArray(vec![0.5, 0.5, 0.5])) {

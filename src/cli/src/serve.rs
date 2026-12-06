@@ -612,8 +612,13 @@ fn start_text(
     if gufo_qwen38_flash_next::runner::supports(model) {
         return start_flash_next(options, session_count);
     }
+    if gufo_qwen4_35b_a3b::runner::supports(model) {
+        return start_qwen4(options, session_count);
+    }
     if options.enable_yarn {
-        return Err(Error::invalid("--enable-yarn applies only to Qwen3.8-Flash-Next"));
+        return Err(Error::invalid(
+            "--enable-yarn applies only to Qwen3.8-Flash-Next and Qwen4-35B-A3B",
+        ));
     }
     if gufo_deepseek_v4_flash::runner::supports(model) {
         return start_deepseek(options, session_count);
@@ -836,6 +841,91 @@ fn start_flash_next(
             options.max_context,
             native,
         ) {
+            logging::info(
+                "loader",
+                &format!(
+                    "event=yarn factor={} original_context={native} context={}",
+                    scaling.factor, options.max_context
+                ),
+            );
+        }
+    }
+    prepare_vision(runner.engine().vision_encoder())?;
+    let disk_cache = disk_cache.then(|| TextRunnerDiskCacheOptions {
+        directory: options.cache_disk_directory.clone(),
+        capacity_bytes: options.cache_disk_bytes,
+        staging_capacity_bytes: options.cache_disk_staging_bytes,
+        ..TextRunnerDiskCacheOptions::default()
+    });
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
+}
+
+/// Qwen4-35B-A3B text serving (`CreateQwen4TextRunner`): Flash-Next's
+/// serving at this model's geometry. MTP drafts with `--mtp-model` or the
+/// model file's own MTP block; DFlash2 is refused when the model loads, as
+/// its drafter needs Flash-Next's width.
+fn start_qwen4(
+    options: &LlmOptions,
+    session_count: usize,
+) -> Result<Arc<dyn TextGenerationBackend>> {
+    use gufo_qwen4_35b_a3b::runner::{MtpOptions, RunnerOptions};
+    let mtp = match options.speculative {
+        serve_cli::SpeculativeBackend::Disabled => None,
+        serve_cli::SpeculativeBackend::Mtp => {
+            if options.max_draft_tokens == 0 || options.min_draft_tokens != 1 {
+                return Err(Error::invalid(
+                    "Flash-Next MTP requires a positive draft limit and --min-draft-tokens 1",
+                ));
+            }
+            Some(MtpOptions {
+                // The runner falls back to the model file's own MTP block.
+                model_path: (!options.draft_model_path.is_empty())
+                    .then(|| options.draft_model_path.clone().into()),
+                max_draft_tokens: options.max_draft_tokens,
+            })
+        }
+        serve_cli::SpeculativeBackend::DFlash => None,
+        _ => {
+            return Err(Error::invalid(
+                "Qwen4-35B-A3B HTTP models support MTP and DFlash2 speculative decoding",
+            ));
+        }
+    };
+    let dflash_model_path = match options.speculative {
+        serve_cli::SpeculativeBackend::DFlash if options.draft_model_path.is_empty() => {
+            return Err(Error::invalid("Qwen4-35B-A3B DFlash2 decoding requires --dflash-model"));
+        }
+        serve_cli::SpeculativeBackend::DFlash => Some(options.draft_model_path.clone().into()),
+        _ => None,
+    };
+    let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
+    let runner = gufo_qwen4_35b_a3b::llm_engine::new(&RunnerOptions {
+        model_path: options.model.clone().into(),
+        max_context: options.max_context,
+        persistence: disk_cache,
+        mtp,
+        dflash_model_path,
+        sessions: session_count,
+        vision_model_path: (!options.vision_model.is_empty())
+            .then(|| options.vision_model.clone().into()),
+        enable_yarn: options.enable_yarn,
+    })?;
+    let expanded = runner.engine().expanded_q8_0_tensors();
+    if expanded != 0 {
+        logging::warn(
+            "loader",
+            &format!(
+                "event=q8_0_expanded tensors={expanded} \
+                 reason=hc_inject_and_ssm_alpha_beta_are_q8_0 (the official GGUF keeps them \
+                 F32; expanded to F32 at load, re-quantize them as F32)"
+            ),
+        );
+    }
+    if options.enable_yarn {
+        let native = gufo_qwen4_35b_a3b::runner::native_context(Path::new(&options.model));
+        if let Some(scaling) =
+            gufo_qwen4_35b_a3b::rope_scaling::rope_scaling_for_context(options.max_context, native)
+        {
             logging::info(
                 "loader",
                 &format!(
