@@ -460,11 +460,23 @@ of recovered manifests once inside the budget (`owned_manifest_bytes`,
 generated history first, then conversations not reused within one disk
 budget of admitted bytes, by descendant recency and the admission of a
 prefix no other branch shares (Gufo #1284); use history persists in
-40-byte checksummed records under `v2/uses` (Gufo #1183). The catalog counts
+40-byte checksummed records under `v2/uses` (Gufo #1183). Tracking a
+publication lends it the reuse of its nearest tracked prefix
+(`DiskCatalog::lend_reuse`, Gufo #1605) when the prefix shares its input or
+lineage and no other conversation's checkpoint (generated frontiers aside)
+leaves the publication's path at or below that prefix; the record keeps
+the loan marked until a `touch` reads it, and admission's protection of an
+unread ancestor still applies to it. Each catalog
+record caches the payload bytes it alone references, which move with a
+file's sole ownership as references join and leave its reverse-index
+bucket, so ranking reads the tie-break score instead of recomputing it for
+every record (Gufo #1576); `records_for_testing` asserts it against the full
+recomputation. The catalog counts
 the RAM its checkpoints' metadata holds (`DiskCatalog::metadata_bytes`: the
 store's manifests, pins and descriptions, its records and dependency maps,
-and its token tries) against the disk metadata allowance (Gufo #1471).
-Tracking a publication over it first retires up to `METADATA_EVICTIONS` (16)
+and its token tries) against the disk metadata allowance (Gufo #1471). The
+store's claim rows below are charged to the ledger but not counted against
+the allowance. Tracking a publication over it first retires up to `METADATA_EVICTIONS` (16)
 other entries in eviction order until the publication fits with an eighth of
 the allowance to spare, ranking once per pass; a busy store or a failed
 retirement ends the pass, never the tracking. The cache calls `fit_metadata`
@@ -474,17 +486,18 @@ Orphan reclamation collects the live manifest, chunk and private file ids in
 one pass over the manifests (`StoreShared::live_ids`), then sweeps each
 directory with a lookup per file: manifests first, durably, then chunks,
 private files, use history (keyed by the manifest's file id) and
-temporaries, which no manifest references. Retirement marks which of the
-retired manifest's payload ids a remaining manifest still references in one
-pass over the index, since a descendant inherits its ancestor's chunks, and
-unlinks the rest in id order. Asking every manifest per file was
+temporaries, which no manifest references. A sweep removes each orphan with
+the status its directory listing observed instead of a second stat, since
+no path rewrites a file in place; the full scan after the sweeps sets the
+managed byte count again (Gufo #1576). Asking every manifest per file was
 O(files x references): in Gufo a 700k-file cache over 1.8k manifests held
-the store lock for over 15 minutes (Gufo #1472). Both use an
+the store lock for over 15 minutes (Gufo #1472). The sets are an
 open-addressing `IdSet` hashed with `disk_file_hash`, one probe per
 reference and one slot per distinct id, where a vector of every reference
 held a copy per manifest that inherits it (Gufo #1551). Ordered maps of
 payloads key ids by `DiskFileIdKey`, their two big-endian words, which order
-as the bytes do, and the catalog's reverse index is a hash map. A failed reclamation is
+as the bytes do, and the catalog's reverse index and the store's claim index
+are hash maps. A failed reclamation is
 reported by every `wait_for_reclamation` until the next `reclaim_orphans`,
 which clears it, or reports it instead of scheduling another run when no
 wait has (Gufo #1549). `DiskCatalog::flush_uses` waits for the reclamation
@@ -496,6 +509,23 @@ Admission for a write (`evict_one` with the incoming manifest) skips a
 record published within the last catalog tick, never read, not superseded,
 of the same compatibility and a prefix of the incoming tokens: a checkpoint
 is not evicted for the write that extends it.
+
+The store keeps a claim index under its index lock (Gufo #1593): one row
+per payload file the indexed entries reference, with the geometry (bytes
+and checksum included) and compatibility digest every owner shares and the
+number of owners, charged to the ledger at `CLAIM_BYTES` per row. A
+publication looks its references up there to learn which payloads it reuses
+and what the store attests for them, validates its candidate against the
+rows instead of every indexed manifest, and joins the index once its
+payloads are durable, before its manifest names them; a failure after that
+gives back exactly the rows it took. A retirement takes its references out
+of the index with its entry and unlinks, in id order, the files whose last
+owner it was, since a descendant's claims hold the chunks it inherits;
+before, it marked them in a pass over every indexed manifest. A reference
+without a row requires orphan recovery before the next publication or
+retirement. Recovery rebuilds the rows from the entries that survive
+validation. `check_claims_for_testing` compares the rows with a walk of the
+entries.
 
 A capture may inherit chunk files from a shallower capture of its branch
 whose write the queue has taken but not finished (Gufo #1549). The writer's

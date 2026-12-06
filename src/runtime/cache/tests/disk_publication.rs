@@ -575,6 +575,7 @@ fn recovery_and_unknowns() {
     assert!(pin.is_active());
     store.reclaim_orphans().expect("reclaim");
     store.wait_for_reclamation().expect("reclaimed");
+    store.check_claims_for_testing().expect("claims");
     check_published(&store, &path);
     assert!(chunks.join("notes").exists());
     assert!(chunks.join(disk_file_name(id(200))).is_dir());
@@ -605,6 +606,10 @@ fn ledger_failures() {
                     }
                 }
                 local.clear_faults();
+                // A publication that failed partway through claim
+                // registration must leave no row behind: the cross-check
+                // reads the table against the entries the store kept.
+                store.check_claims_for_testing().expect("claims");
             }
             assert_eq!(local.snapshot().ram_bytes, 0);
             if completed {

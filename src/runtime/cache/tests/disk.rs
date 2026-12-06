@@ -1249,7 +1249,121 @@ fn retire_keeps_inherited_payload() {
     assert!(!private_path(7).exists());
     assert_eq!(store.try_retire(CheckpointId(8), 0).expect("retire"), DiskRetireResult::Retired);
     assert!(!chunk_path.exists() && !private_path(8).exists());
+    store.check_claims_for_testing().expect("claims");
     assert_eq!(store.stats().managed_bytes, 0);
+}
+
+/// Checkpoint `checkpoint` over chunk 20 (`chunk`) and private state
+/// `checkpoint + 100`: `state` with its first byte set to the checkpoint.
+fn claimed(checkpoint: u32, chunk: &[u8], state: &mut [u8; 16]) -> DiskManifest {
+    let mut m = manifest();
+    m.checkpoint = CheckpointId(u64::from(checkpoint));
+    m.tokens.resize(2, 0);
+    m.components[0].chunks[0] = payload(id(20), chunk.len() as u64, disk_checksum(chunk, 0));
+    m.components[0].tail = None;
+    m.components[0].position.valid_rows = 2;
+    m.components[1].position.valid_rows = 2;
+    state[0] = checkpoint as u8;
+    m.components[1].private_state =
+        Some(payload(id(checkpoint + 100), state.len() as u64, disk_checksum(state, 0)));
+    m
+}
+
+/// The claim index must agree with the tier across publication, retirement
+/// and recovery: a shared chunk counts both owners, retiring one gives back
+/// the private file and keeps the chunk, and a reopened store rebuilds the
+/// same counts. The claims give their ledger bytes back (Gufo #1593).
+#[test]
+fn claim_index_tracks_owners() {
+    let ledger = ledger();
+    let (_dir, path) = temp();
+    let chunk = vec![42u8; 8];
+    let mut state = [0u8; 16];
+    let mut publish = |store: &DiskStore, checkpoint: u32| {
+        let m = claimed(checkpoint, &chunk, &mut state);
+        let buffers = [
+            DiskWriteBuffer { private_file: false, file: id(20), bytes: &chunk },
+            DiskWriteBuffer { private_file: true, file: id(checkpoint + 100), bytes: &state },
+        ];
+        let skip = usize::from(checkpoint == 8);
+        store.publish(id(checkpoint), &m, &buffers[skip..]).expect("publish");
+    };
+    {
+        let store = open(&ledger, &path, 1 << 30);
+        publish(&store, 7);
+        store.check_claims_for_testing().expect("claims");
+        publish(&store, 8);
+        store.check_claims_for_testing().expect("claims");
+        assert_eq!(
+            store.try_retire(CheckpointId(7), 0).expect("retire"),
+            DiskRetireResult::Retired
+        );
+        store.check_claims_for_testing().expect("claims");
+    }
+    let reopened = open(&ledger, &path, 1 << 30);
+    reopened.check_claims_for_testing().expect("claims");
+    assert_eq!(reopened.try_retire(CheckpointId(8), 0).expect("retire"), DiskRetireResult::Retired);
+    reopened.check_claims_for_testing().expect("claims");
+    assert_eq!(reopened.stats().managed_bytes, 0);
+    drop(reopened);
+    assert_eq!(ledger.snapshot().total_bytes, 0);
+}
+
+/// The rules keep their exact edges: a manifest that references one file
+/// twice is refused (each reference claims its own row range, so the two
+/// cannot agree on a geometry), and a private payload hit is an alias even
+/// when its bytes match a chunk the manifest shares (Gufo #1593).
+#[test]
+fn claim_rules_reject_repeated_and_aliased_refs() {
+    let ledger = ledger();
+    let (_dir, path) = temp();
+    let chunk = vec![42u8; 8];
+    let mut state = [0u8; 16];
+    let empty_state = [0u8; 16];
+    let store = open(&ledger, &path, 1 << 30);
+    {
+        let m = claimed(7, &chunk, &mut state);
+        let buffers = [
+            DiskWriteBuffer { private_file: false, file: id(20), bytes: &chunk },
+            DiskWriteBuffer { private_file: true, file: id(107), bytes: &state },
+        ];
+        store.publish(id(700), &m, &buffers).expect("publish");
+    }
+    store.check_claims_for_testing().expect("claims");
+    {
+        let mut aliased = claimed(8, &chunk, &mut state);
+        aliased.components[1].private_state = Some(aliased.components[0].chunks[0]);
+        let buffers = [
+            DiskWriteBuffer { private_file: false, file: id(20), bytes: &chunk },
+            DiskWriteBuffer { private_file: true, file: id(108), bytes: &empty_state },
+        ];
+        assert!(matches!(
+            store.publish(id(800), &aliased, &buffers),
+            Err(Error::InvalidArgument(_))
+        ));
+        store.check_claims_for_testing().expect("claims");
+    }
+    {
+        let mut doubled = claimed(8, &chunk, &mut state);
+        let first = doubled.components[0].chunks[0];
+        doubled.components[0].chunks.push(first);
+        let buffers = [
+            DiskWriteBuffer { private_file: false, file: id(20), bytes: &chunk },
+            DiskWriteBuffer { private_file: true, file: id(108), bytes: &state },
+        ];
+        assert!(matches!(
+            store.publish(id(800), &doubled, &buffers),
+            Err(Error::InvalidArgument(_))
+        ));
+        store.check_claims_for_testing().expect("claims");
+    }
+    store.check_claims_for_testing().expect("claims");
+    let chunk_path = path.join("v2/chunks").join(disk_file_name(id(20)));
+    assert_eq!(store.try_retire(CheckpointId(7), 0).expect("retire"), DiskRetireResult::Retired);
+    store.check_claims_for_testing().expect("claims");
+    assert!(!chunk_path.exists());
+    drop(store);
+    assert_eq!(ledger.snapshot().total_bytes, 0);
 }
 
 /// A window manifest lists the chunks from its window's first row, uses the

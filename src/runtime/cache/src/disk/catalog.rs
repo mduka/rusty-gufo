@@ -6,12 +6,15 @@
 //! new publication before exposing it through lookup. Operations are caller
 //! serialized and take the [`PrefixIndex`] they update. `touch` records a
 //! successful use; startup ties and untouched publications order by
-//! checkpoint ID. Eviction takes superseded generated history first, then
-//! conversations not reused within one turnover of the disk budget, least
-//! recently used first (recency includes descendants and the admission of a
-//! prefix no other branch shares), keeping leaves, then shared forks; ties
-//! free the most unique payload. Use history persists through the store's
-//! advisory records.
+//! checkpoint ID. `track` lends a new publication the reuse its nearest
+//! tracked prefix had when it was published: the publication continues the
+//! restore that prefix took. A prefix another conversation extends lends
+//! nothing (Gufo #1605). Eviction takes superseded generated history first,
+//! then conversations not reused within one turnover of the disk budget,
+//! least recently used first (recency includes descendants and the admission
+//! of a prefix no other branch shares), keeping leaves, then shared forks;
+//! ties free the most unique payload. Use history persists through the
+//! store's advisory records.
 //!
 //! The metadata allowance bounds [`DiskCatalog::metadata_bytes`] by retiring
 //! entries in [`DiskCatalog::evict_one`]'s order (Gufo #1471). Recovery
@@ -40,7 +43,8 @@ use crate::types::Token;
 
 use super::{
     CompatibilityDigest, DiskComponent, DiskDescription, DiskFileId, DiskManifest, DiskPayload,
-    DiskRetireResult, DiskStore, DiskTokens, DiskUseHistory, DurableEntry, disk_file_hash,
+    DiskRetireResult, DiskStore, DiskTokens, DiskUseHistory, DurableEntry, WordHasher,
+    disk_file_hash,
 };
 
 /// Per-node state of a catalog trie: the tracked records whose tokens end
@@ -349,28 +353,7 @@ impl Hash for ReverseKey {
     }
 }
 
-/// Passes the one `u64` a [`ReverseKey`] writes through as its hash.
-#[derive(Default)]
-struct ReverseHasher(u64);
-
-impl Hasher for ReverseHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        // Only `write_u64` is used; fold anything else in.
-        for &byte in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
-        }
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.0 = value;
-    }
-}
-
-type ReverseIndex = HashMap<ReverseKey, Bucket, BuildHasherDefault<ReverseHasher>>;
+type ReverseIndex = HashMap<ReverseKey, Bucket, BuildHasherDefault<WordHasher>>;
 
 /// Sees each entry a metadata pass retires; an error ends the pass
 /// (`DiskEvictionVisitor`).
@@ -419,16 +402,18 @@ pub fn disk_metadata_allowance(ram_budget: usize) -> usize {
     (ram_budget / 32).max(16 << 20)
 }
 
+/// Visits each payload reference: whether it is private, its file and its
+/// bytes.
 fn dependencies(
     manifest: &DiskManifest,
-    mut visit: impl FnMut(bool, DiskFileId) -> Result<()>,
+    mut visit: impl FnMut(bool, DiskFileId, u64) -> Result<()>,
 ) -> Result<()> {
     for component in &manifest.components {
         for payload in &component.chunks {
-            visit(false, payload.file)?;
+            visit(false, payload.file, payload.bytes)?;
         }
         for payload in [&component.tail, &component.private_state].into_iter().flatten() {
-            visit(true, payload.file)?;
+            visit(true, payload.file, payload.bytes)?;
         }
     }
     Ok(())
@@ -453,9 +438,17 @@ struct Record {
     /// Share of `metadata_bytes`: the store's terms and this record's
     /// admission.
     footprint: usize,
+    /// Payload bytes of the files this record references alone. Maintained
+    /// by the bucket reference transitions in `add_dependency` and
+    /// `remove_dependency`; equal to the full recomputation
+    /// (`unique_bytes`) for every record (Gufo #1576).
+    unique_bytes: u64,
     /// Where the checkpoint's tokens end in its digest's trie, and how many.
     node: Option<NodeId>,
     tokens: u64,
+    /// `reused_at` came from the restore this publication continued
+    /// ([`DiskCatalog::lend_reuse`]), not from reading this checkpoint.
+    lent: bool,
     _metadata: ResourceCharge,
 }
 
@@ -486,6 +479,11 @@ pub struct DiskCatalogRankForTesting {
 
 struct Bucket {
     checkpoints: BTreeMap<u64, ResourceCharge>,
+    /// Payload bytes of the file, recorded with the first reference. The
+    /// store's shared-geometry rule pins every reference's declared bytes
+    /// across manifests, and recovery compares a declared size against the
+    /// file, so the first value is true for every later sole owner.
+    bytes: u64,
     _metadata: ResourceCharge,
 }
 
@@ -657,7 +655,10 @@ impl DiskCatalog {
         skipped
     }
 
-    /// Payload bytes only `manifest` references among the tracked records.
+    /// Payload bytes only `manifest` references among the tracked records,
+    /// recomputed in full. Ranking reads the cached `Record::unique_bytes`;
+    /// [`Self::records_for_testing`] asserts the two agree.
+    #[cfg(feature = "testing")]
     fn unique_bytes(&self, manifest: &DiskManifest) -> u64 {
         let mut bytes = 0;
         for component in &manifest.components {
@@ -678,6 +679,101 @@ impl DiskCatalog {
             }
         }
         bytes
+    }
+
+    /// A publication extending a restored checkpoint continues the
+    /// conversation that restore resumed (Gufo #1599, #1605): a disk restore
+    /// starts a new execution, so its frontier is never read before the
+    /// conversation's next turn, while the restore point is. Without this,
+    /// the conversation's newest checkpoint ranks as an unreused
+    /// conversation and leaves before the covered restore point, and the
+    /// next turn falls back to it. Record `id` takes the reuse of its
+    /// nearest tracked prefix, which expires when that restore's does. A
+    /// record published before the restore takes nothing: `touch` does not
+    /// reach descendants, so a client that resumed at a prefix keeps no leaf
+    /// it did not match. A prefix another conversation continues lends
+    /// nothing: its restore may have resumed any branch, and a shared system
+    /// prompt would otherwise lend every one-shot request the reuse of
+    /// resumed conversations. Generated frontiers leaving the record's path
+    /// are turns the client dropped, not other conversations.
+    fn lend_reuse(&mut self, id: u64) {
+        let trie = &self.tries.trie;
+        let Some(record) = self.records.get(&id) else {
+            return;
+        };
+        let Some(own) = record.node else {
+            return;
+        };
+        let manifest = record.description.manifest();
+        let mut nearest = trie.node(own).parent;
+        while let Some(prefix) = nearest {
+            if trie.node(prefix).records.is_empty() {
+                nearest = trie.node(prefix).parent;
+                continue;
+            }
+            // The nodes strictly between the record's node and the prefix.
+            let on_path = |at: NodeId| {
+                let mut path = trie.node(own).parent;
+                while let Some(node) = path.filter(|&node| node != prefix) {
+                    if node == at {
+                        return true;
+                    }
+                    path = trie.node(node).parent;
+                }
+                false
+            };
+            for (&other_id, other) in &self.records {
+                if other_id == id
+                    || other.invalid
+                    || other.description.manifest().purpose == CheckpointPurpose::Generated
+                {
+                    continue;
+                }
+                let Some(start) = other.node.filter(|&node| node != prefix) else {
+                    continue;
+                };
+                // Walk up from the other record. Reaching the record's node
+                // first means it extends the record; reaching the prefix, or
+                // a node between the two, below its own node means it left
+                // the record's path there. Never reaching the prefix means
+                // it is not below it.
+                let mut up = Some(start);
+                while let Some(at) = up {
+                    if at == own {
+                        break;
+                    }
+                    if at == prefix || on_path(at) {
+                        if at != start {
+                            return;
+                        }
+                        break;
+                    }
+                    up = trie.node(at).parent;
+                }
+            }
+            let mut reused_at = record.reused_at;
+            let mut lent = false;
+            for peer in self.records.values() {
+                if peer.node != Some(prefix) || peer.invalid {
+                    continue;
+                }
+                let Some(at) = peer.reused_at else {
+                    continue;
+                };
+                let restored = peer.description.manifest();
+                if (restored.input == manifest.input || restored.lineage == manifest.lineage)
+                    && reused_at.is_none_or(|reused| reused < at)
+                {
+                    reused_at = Some(at);
+                    lent = true;
+                }
+            }
+            if lent && let Some(record) = self.records.get_mut(&id) {
+                record.reused_at = reused_at;
+                record.lent = true;
+            }
+            return;
+        }
     }
 
     fn order(&self, record: &Record) -> Result<[u64; 5]> {
@@ -752,7 +848,7 @@ impl DiskCatalog {
             } else {
                 1
             },
-            u64::MAX - self.unique_bytes(manifest),
+            u64::MAX - record.unique_bytes,
             manifest.checkpoint.0,
         ])
     }
@@ -765,11 +861,19 @@ impl DiskCatalog {
         Ok(self.clock)
     }
 
-    fn add_dependency(&mut self, key: Key, id: u64) -> Result<()> {
+    /// A new reference moves the file's unique bytes with the bucket's
+    /// ownership: alone, the referencing record gains them; joining a sole
+    /// owner takes them from it. The score feeds the eviction order, which
+    /// otherwise re-derives the unique bytes of every record on every
+    /// ranking (Gufo #1576).
+    fn add_dependency(&mut self, key: Key, id: u64, payload_bytes: u64) -> Result<()> {
         let key = ReverseKey(key);
         if !self.reverse.contains_key(&key) {
             let metadata = charge(&self.ledger, BUCKET_BYTES)?;
-            self.reverse.insert(key, Bucket { checkpoints: BTreeMap::new(), _metadata: metadata });
+            self.reverse.insert(
+                key,
+                Bucket { checkpoints: BTreeMap::new(), bytes: 0, _metadata: metadata },
+            );
             self.metadata_bytes += BUCKET_BYTES;
         }
         if self.reverse.get(&key).is_some_and(|bucket| bucket.checkpoints.contains_key(&id)) {
@@ -781,6 +885,21 @@ impl DiskCatalog {
             Ok(reference) => {
                 bucket.checkpoints.insert(id, reference);
                 self.metadata_bytes += REFERENCE_BYTES;
+                match bucket.checkpoints.len() {
+                    1 => {
+                        bucket.bytes = payload_bytes;
+                        if let Some(record) = self.records.get_mut(&id) {
+                            record.unique_bytes += payload_bytes;
+                        }
+                    }
+                    2 => {
+                        let other = bucket.checkpoints.keys().copied().find(|&owner| owner != id);
+                        if let Some(record) = other.and_then(|other| self.records.get_mut(&other)) {
+                            record.unique_bytes -= bucket.bytes;
+                        }
+                    }
+                    _ => {}
+                }
                 Ok(())
             }
             Err(error) => {
@@ -793,13 +912,30 @@ impl DiskCatalog {
         }
     }
 
+    /// The reverse of [`Self::add_dependency`]: the departing sole owner
+    /// loses the file's bytes, and the one owner left gains them. `erase`
+    /// removes the record before its references, so a departing record is
+    /// no longer there to update.
     fn remove_dependency(&mut self, key: Key, id: u64) {
         let key = ReverseKey(key);
         let Some(bucket) = self.reverse.get_mut(&key) else {
             return;
         };
+        let was = bucket.checkpoints.len();
         if bucket.checkpoints.remove(&id).is_some() {
             self.metadata_bytes -= REFERENCE_BYTES;
+            let owner = match was {
+                1 => Some(id),
+                2 => bucket.checkpoints.keys().next().copied(),
+                _ => None,
+            };
+            if let Some(record) = owner.and_then(|owner| self.records.get_mut(&owner)) {
+                if was == 1 {
+                    record.unique_bytes -= bucket.bytes;
+                } else {
+                    record.unique_bytes += bucket.bytes;
+                }
+            }
         }
         if bucket.checkpoints.is_empty() {
             self.reverse.remove(&key);
@@ -811,7 +947,7 @@ impl DiskCatalog {
         let Some(record) = self.records.remove(&id) else {
             return;
         };
-        let _ = dependencies(record.description.manifest(), |private, file| {
+        let _ = dependencies(record.description.manifest(), |private, file, _| {
             self.remove_dependency((private, file), id);
             Ok(())
         });
@@ -829,7 +965,7 @@ impl DiskCatalog {
     fn incoming(&self, description: &DiskDescription, tokens: &[Token]) -> Result<usize> {
         let manifest = description.manifest();
         let mut bytes = store_bytes(manifest) + RECORD_BYTES;
-        let _ = dependencies(manifest, |private, file| {
+        let _ = dependencies(manifest, |private, file, _| {
             bytes += REFERENCE_BYTES;
             if !self.reverse.contains_key(&ReverseKey((private, file))) {
                 bytes += BUCKET_BYTES;
@@ -923,8 +1059,10 @@ impl DiskCatalog {
                 branch: 0,
                 published: used,
                 footprint,
+                unique_bytes: 0,
                 node: None,
                 tokens: held.token_count(),
+                lent: false,
                 _metadata: metadata,
             },
         );
@@ -946,17 +1084,20 @@ impl DiskCatalog {
                 }
             })
             .and_then(|()| {
-                dependencies(manifest, |private, file| self.add_dependency((private, file), id.0))
+                dependencies(manifest, |private, file, bytes| {
+                    self.add_dependency((private, file), id.0, bytes)
+                })
             })
             .and_then(|()| {
                 if loading {
                     return Ok(());
                 }
-                let bytes = self.unique_bytes(manifest);
+                let bytes = self.records.get(&id.0).map_or(0, |record| record.unique_bytes);
                 self.admitted_bytes = self
                     .admitted_bytes
                     .checked_add(bytes)
                     .ok_or(Error::Overflow("disk admission clock exhausted"))?;
+                self.lend_reuse(id.0);
                 // Every surviving record carries the newest byte clock at flush;
                 // otherwise retiring the newest admission could revive old reuse
                 // on a clean restart.
@@ -1034,6 +1175,7 @@ impl DiskCatalog {
         if let Some(record) = self.records.get_mut(&id.0) {
             record.used = used;
             record.reused_at = Some(admitted_bytes);
+            record.lent = false;
             record.use_dirty = true;
         }
         Ok(())
@@ -1049,7 +1191,8 @@ impl DiskCatalog {
     /// retirement succeeds. With `incoming`, never-read non-superseded
     /// ancestors of it published within the last tick are skipped, so
     /// admission does not evict a checkpoint for a write that extends it
-    /// (Gufo #1549). Returns the retired entry, or `None` when nothing was
+    /// (Gufo #1549); a reuse lent by a restored prefix is not a read (Gufo
+    /// #1605). Returns the retired entry, or `None` when nothing was
     /// retired.
     pub fn evict_one(
         &mut self,
@@ -1138,7 +1281,7 @@ impl DiskCatalog {
             record.eviction_order = [u64::MAX; 5];
             let description = record.description.clone();
             let protected = (!record.invalid
-                && record.reused_at.is_none()
+                && (record.reused_at.is_none() || record.lent)
                 && tier != 0
                 && self.clock.wrapping_sub(record.published) <= 1)
                 .then_some((record.tokens, record.node));
@@ -1320,15 +1463,23 @@ impl DiskCatalog {
     pub fn records_for_testing(&self) -> Vec<DiskCatalogRankForTesting> {
         self.records
             .iter()
-            .map(|(&id, record)| DiskCatalogRankForTesting {
-                id,
-                used: record.used,
-                published: record.published,
-                reused_at: record.reused_at,
-                invalid: record.invalid,
-                branch: record.branch,
-                order: record.eviction_order,
-                unique_bytes: self.unique_bytes(record.description.manifest()),
+            .map(|(&id, record)| {
+                // The cached score equals the full recomputation.
+                let recomputed = self.unique_bytes(record.description.manifest());
+                assert_eq!(
+                    record.unique_bytes, recomputed,
+                    "cached unique bytes diverged from recomputation"
+                );
+                DiskCatalogRankForTesting {
+                    id,
+                    used: record.used,
+                    published: record.published,
+                    reused_at: record.reused_at,
+                    invalid: record.invalid,
+                    branch: record.branch,
+                    order: record.eviction_order,
+                    unique_bytes: recomputed,
+                }
             })
             .collect()
     }

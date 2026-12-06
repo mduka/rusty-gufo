@@ -458,8 +458,9 @@ other GPU servers share the machine, such as an image or speech server, set an
 explicit `--cache-ram-bytes` that leaves room for their peak use; starting
 them first only accounts for what they hold at that moment.
 The RAM budget includes the cache's own metadata, including the disk tier's:
-the in-RAM manifests, catalog records, dependency maps and token tries of
-every disk checkpoint, recovered ones included. The **disk metadata
+the in-RAM manifests, catalog records, dependency maps, token tries and the
+store's per-file claim rows of every disk checkpoint, recovered ones
+included. The **disk metadata
 allowance** bounds that disk share at `max(budget / 32, 16 MiB)`, so a 1 GiB
 budget allows 32 MiB and a 16 GiB budget 512 MiB; the startup line reports it
 as `disk_metadata_allowance_bytes` (Gufo #1471).
@@ -755,9 +756,18 @@ Disk eviction is lineage-aware (Gufo #1183): superseded history leaves first
 then conversations not reused within one disk budget of newly admitted bytes,
 by the access recency of their newest descendant and the admission of any
 prefix no other branch shares, so a prefix published after its leaf ranks
-with the leaf instead of outliving it (a restored prefix lends nothing);
+with the leaf instead of outliving it (a restored prefix lends no recency);
 within one recency covered entries go before leaves and forks, and ties free
-the most unique bytes. Each eviction for a new write logs
+the most unique bytes. A checkpoint published after its nearest stored prefix
+was restored continues that conversation, so it takes the prefix's restore as
+its own reuse, which expires with it (Gufo #1605): otherwise a disk-only
+conversation's newest checkpoint, unread until the next turn, would leave
+before the covered restore point, and that turn would fall back to it. A
+prefix that another conversation's checkpoints extend lends nothing
+(generated frontiers off the path are dropped turns, not other
+conversations), or every request restoring a shared system prompt would rank
+with resumed conversations. The lent reuse is not a read: admission still
+keeps an unread ancestor of the incoming write. Each eviction for a new write logs
 `event=disk_entry_evicted reason=admission`, each one for the disk metadata
 allowance `reason=metadata`. Use history lives in
 checksummed 40-byte files under `v2/uses`, counts against the budget and

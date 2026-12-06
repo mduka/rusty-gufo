@@ -591,6 +591,12 @@ fn evicted(f: &Tiered) -> CheckpointId {
     eviction(f).expect("an eviction").description.manifest().checkpoint
 }
 
+/// The catalog's records, ranked as eviction ranks them.
+fn ranked(f: &Tiered) -> Vec<DiskCatalogRankForTesting> {
+    let mut index = lock(&f.index);
+    f.catalog().rank_for_testing(&mut index).expect("rank")
+}
+
 #[test]
 fn global_lru_and_shared_files() {
     let mut f = Tiered::new();
@@ -622,6 +628,68 @@ fn global_lru_and_shared_files() {
     assert!(path.exists());
     assert!(evict_one(&f));
     assert!(!path.exists() && f.disk.stats().managed_bytes == 0);
+}
+
+/// A record's eviction score is cached and moves with the shared chunks'
+/// ownership (Gufo #1576).
+#[test]
+fn unique_bytes_follow_shared_ownership() {
+    let mut f = Tiered::new();
+    f.append(8, 4);
+    let first = f.capture();
+    let a = f.publish(&first, true, None);
+    f.append(8, 8);
+    let second = f.capture();
+    let b = f.publish(&second, true, None);
+    let shared = a.manifest().components[0].chunks[0];
+    assert_eq!(shared, b.manifest().components[0].chunks[0]);
+    // The manifest's payload bytes outside a given file set: a record's
+    // score is exactly this, its payloads that no other record also
+    // references.
+    let owned_outside = |m: &DiskManifest, others: &BTreeSet<DiskFileId>| -> u64 {
+        let mut bytes = 0;
+        for c in &m.components {
+            for p in c.chunks.iter().chain(&c.tail).chain(&c.private_state) {
+                if !others.contains(&p.file) {
+                    bytes += p.bytes;
+                }
+            }
+        }
+        bytes
+    };
+    let files_of = |m: &DiskManifest| -> BTreeSet<DiskFileId> {
+        m.components
+            .iter()
+            .flat_map(|c| c.chunks.iter().chain(&c.tail).chain(&c.private_state))
+            .map(|p| p.file)
+            .collect()
+    };
+    let (id_a, id_b) = (a.manifest().checkpoint.0, b.manifest().checkpoint.0);
+    let (files_a, files_b) = (files_of(a.manifest()), files_of(b.manifest()));
+    assert!(files_b.contains(&shared.file));
+    // The second reference joins the chunk: both records hold it, so
+    // neither counts it; ranking for testing asserts the cached score
+    // against the full recomputation on every call.
+    let ranks = ranked(&f);
+    assert_eq!(ranks.len(), 2);
+    for rank in &ranks {
+        assert!(rank.id == id_a || rank.id == id_b);
+        let expected = if rank.id == id_a {
+            owned_outside(a.manifest(), &files_b)
+        } else {
+            owned_outside(b.manifest(), &files_a)
+        };
+        assert_eq!(rank.unique_bytes, expected);
+    }
+    // The leaf retires first; the prefix becomes the chunk's sole owner and
+    // gains its bytes back.
+    assert!(evict_one(&f));
+    let ranks = ranked(&f);
+    assert!(ranks.len() == 1 && ranks[0].id == id_a);
+    assert_eq!(ranks[0].unique_bytes, owned_outside(a.manifest(), &BTreeSet::new()));
+    // The last departure leaves no record to score.
+    assert!(evict_one(&f));
+    assert_eq!(f.catalog().size(), 0);
 }
 
 /// Moves the fixture's index (with its registration) into a retention
@@ -765,6 +833,134 @@ fn shared_prefix_lends_nothing_to_its_branches() {
     assert_eq!(evicted(&f), shared.id());
     assert_eq!(evicted(&f), sibling.id());
     assert_eq!(evicted(&f), root.id());
+}
+
+/// Gufo #1599: two disk-only conversations take turns. Each turn restores
+/// the conversation's previous checkpoint and publishes a longer one from a
+/// new execution, as a disk restore does. The new checkpoint continues the
+/// restored conversation, so it is as reused as its restore point: the
+/// covered restore point leaves first, then the leaf, then the
+/// conversation's root anchor, and the older conversation before the newer
+/// one. A checkpoint published before the restore gets nothing from it
+/// (`leaf_outlives_its_later_prefix`).
+#[test]
+fn resumed_leaf_outlives_its_restored_prefix() {
+    let mut f = Tiered::new();
+    let conversation = |first: Token| -> Vec<Token> { (first..first + 12).collect() };
+    let (a, b) = (conversation(7), conversation(500));
+    let mut capture = |tokens: &[Token]| capture_cold_turn(&mut f, tokens).1;
+    let (a_root, b_root) = (capture(&a[..4]), capture(&b[..4]));
+    let (a_prefix, b_prefix) = (capture(&a[..8]), capture(&b[..8]));
+    let (a_leaf, b_leaf) = (capture(&a[..12]), capture(&b[..12]));
+    for checkpoint in [&a_root, &b_root, &a_prefix, &b_prefix] {
+        f.publish(checkpoint, true, None);
+    }
+    f.catalog().touch(a_prefix.id()).expect("touch");
+    f.publish(&a_leaf, true, None);
+    f.catalog().touch(b_prefix.id()).expect("touch");
+    f.publish(&b_leaf, true, None);
+    // The lent reuse is not a read: admission still keeps the newest unread
+    // checkpoint for the write that extends it (Gufo #1549).
+    let mut incoming = f.catalog().find(b_leaf.id()).expect("tracked").manifest().clone();
+    incoming.checkpoint = CheckpointId(b_leaf.id().0 + 100);
+    incoming.tokens.push(999);
+    let first = {
+        let mut index = lock(&f.index);
+        f.catalog().evict_one(&mut index, Some(&incoming)).expect("evict").expect("an eviction")
+    };
+    assert!(first.reused && !first.superseded);
+    assert_eq!(first.description.manifest().checkpoint, a_prefix.id());
+    assert!(f.catalog().find(a_leaf.id()).is_some() && f.catalog().find(b_leaf.id()).is_some());
+    for checkpoint in [&a_leaf, &a_root, &b_prefix, &b_leaf, &b_root] {
+        assert_eq!(evicted(&f), checkpoint.id());
+    }
+}
+
+/// Gufo #1599: each turn also publishes its generated frontier, a dead
+/// branch when the client does not send reasoning back. The next turn
+/// restores the prompt checkpoint into a new execution. The unread frontier
+/// leaves first; the restore point then no longer forks, and it leaves
+/// before the prompt checkpoint that continues it.
+#[test]
+fn resumed_prompt_outlives_its_restore_point() {
+    let mut f = Tiered::new();
+    let prompt: Vec<Token> = (7..19).collect();
+    let turn = |f: &mut Tiered, count: usize, dead: Token| {
+        let mut history = ExecutionHistory::cold(
+            &f.ledger,
+            f.adapter.components(),
+            f.adapter.compatibility_identity(),
+        )
+        .expect("history");
+        let mut tokens = prompt[..count].to_vec();
+        f.adapter.append(&mut f.slot, &tokens, &tokens).expect("append");
+        let checkpoint = capture_checkpoint(
+            &f.ledger,
+            &f.adapter,
+            &f.slot,
+            &mut f.stream,
+            &mut history,
+            &tokens,
+            CheckpointPurpose::Prompt,
+        );
+        let reasoning = [dead; 4];
+        f.adapter.append(&mut f.slot, &reasoning, &reasoning).expect("append");
+        tokens.extend_from_slice(&reasoning);
+        let frontier = capture_checkpoint(
+            &f.ledger,
+            &f.adapter,
+            &f.slot,
+            &mut f.stream,
+            &mut history,
+            &tokens,
+            CheckpointPurpose::Generated,
+        );
+        assert!(f.adapter.invalidate(&mut f.slot));
+        (checkpoint, frontier)
+    };
+    let (_anchor_history, anchor) = capture_cold_turn(&mut f, &prompt[..4]);
+    f.publish(&anchor, true, None);
+    let (first, first_frontier) = turn(&mut f, 8, 900);
+    f.publish(&first, true, None);
+    f.publish(&first_frontier, true, None);
+    f.catalog().touch(first.id()).expect("touch");
+    let (second, second_frontier) = turn(&mut f, 12, 901);
+    f.publish(&second, true, None);
+    f.publish(&second_frontier, true, None);
+    assert_eq!(evicted(&f), first_frontier.id());
+    assert_eq!(evicted(&f), first.id());
+    assert!(f.open(second.id()));
+}
+
+/// Gufo #1599: a restored prefix that another conversation continues lends
+/// nothing. Conversation X resumes at its own checkpoint, then one-shot
+/// requests each restore the shared system prompt and publish a leaf. The
+/// one-shot leaves stay unreused and leave before X; X's covered restore
+/// point then leaves before its leaf.
+#[test]
+fn shared_restore_lends_nothing() {
+    let mut f = Tiered::new();
+    let conversation = |first: Token| -> Vec<Token> { (7..11).chain(first..first + 8).collect() };
+    let x = conversation(100);
+    let system = capture_cold_turn(&mut f, &x[..4]).1;
+    let restore = capture_cold_turn(&mut f, &x[..8]).1;
+    let leaf = capture_cold_turn(&mut f, &x[..12]).1;
+    f.publish(&system, true, None);
+    f.publish(&restore, true, None);
+    f.catalog().touch(restore.id()).expect("touch");
+    f.publish(&leaf, true, None);
+    let mut one_shots = Vec::new();
+    for first in [200, 220, 240] {
+        let one_shot = capture_cold_turn(&mut f, &conversation(first)).1;
+        f.catalog().touch(system.id()).expect("touch");
+        f.publish(&one_shot, true, None);
+        one_shots.push(one_shot);
+    }
+    for checkpoint in &one_shots {
+        assert_eq!(evicted(&f), checkpoint.id());
+    }
+    assert_eq!(evicted(&f), restore.id());
+    assert_eq!(evicted(&f), leaf.id());
 }
 
 #[test]
@@ -1469,13 +1665,20 @@ fn catalog_metadata_tracks_admission_and_retirement() {
     // Retirement releases what the catalog counted for the entry, apart from
     // the store's entry slot, which stays as vector capacity, within the
     // bound the catalog assumes for the store's private availability record.
+    // The ledger releases one more thing the catalog does not count: the
+    // claim row of the entry's payload file, which this retirement was the
+    // last owner of. CLAIM_ROW_BOUND bounds that row (`CLAIM_BYTES` in the
+    // store) the way this test bounds every other store-side residue.
+    const CLAIM_ROW_BOUND: usize = 1024;
     while catalog.size() != 0 {
         let counted = catalog.metadata_bytes();
         let charged = s.metadata();
         assert!(catalog.evict_one(&mut s.index, None).expect("evict").is_some());
         let released = charged - s.metadata();
         let uncounted = counted - catalog.metadata_bytes();
-        assert!(released <= uncounted && uncounted - released <= 128, "{released} {uncounted}");
+        let over = released.saturating_sub(uncounted);
+        let under = uncounted.saturating_sub(released);
+        assert!(over <= CLAIM_ROW_BOUND && under <= 128, "{released} {uncounted}");
     }
     assert_eq!(catalog.metadata_bytes(), 0);
 }

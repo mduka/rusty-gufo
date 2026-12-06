@@ -42,15 +42,52 @@ pub fn disk_file_hash(id: &DiskFileId) -> u64 {
     let mut words = [[0u8; 8]; 2];
     words[0].copy_from_slice(&id[..8]);
     words[1].copy_from_slice(&id[8..]);
-    let finalise = |mut x: u64| {
-        x ^= x >> 30;
-        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x ^= x >> 27;
-        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-        x ^ (x >> 31)
-    };
     finalise(u64::from_ne_bytes(words[0]))
-        ^ finalise(u64::from_ne_bytes(words[1]).wrapping_add(0x9e37_79b9_7f4a_7c15))
+        ^ finalise(u64::from_ne_bytes(words[1]).wrapping_add(HASH_GOLDEN))
+}
+
+const HASH_GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// The finaliser [`disk_file_hash`] applies to each word.
+fn finalise(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// The hash of an in-memory payload key, its kind and its id's
+/// [`DiskFileIdKey`] (`KeyHash`, Gufo #1593): the key's two words go
+/// straight through [`disk_file_hash`]'s finaliser, and the private flag
+/// keeps a private payload and a chunk of the same id apart.
+pub(crate) fn payload_key_hash(private_file: bool, key: &DiskFileIdKey) -> u64 {
+    finalise(key.high)
+        ^ finalise(key.low.wrapping_add(HASH_GOLDEN))
+        ^ if private_file { HASH_GOLDEN } else { 0 }
+}
+
+/// Passes the one `u64` a key's `Hash` writes, already finalised, through
+/// as its hash: hash maps keyed by payloads look up by exact key only, and
+/// need no second mixing.
+#[derive(Default)]
+pub(crate) struct WordHasher(u64);
+
+impl std::hash::Hasher for WordHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // Only `write_u64` is used; fold anything else in.
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
 }
 
 /// The two 64-bit words of a file id, each read big-endian

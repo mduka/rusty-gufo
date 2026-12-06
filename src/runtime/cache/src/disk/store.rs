@@ -10,12 +10,13 @@
 //! dependencies but reads no payload and reclaims nothing.
 //!
 //! Locks: the I/O lock (`state`) serializes publication, retirement and
-//! reclamation; the index lock guards the entries and is never held across
-//! I/O except to stat and read under publication; stats and verification
-//! records have short locks of their own.
+//! reclamation; the index lock guards the entries and their claim index and
+//! is never held across I/O except to stat and read under publication; stats
+//! and verification records have short locks of their own.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
@@ -38,10 +39,11 @@ use super::format::{
 };
 use super::io::{self as fsio, FileInfo, FileMode, Io, ReadKind};
 use super::{
-    DiskAvailability, DiskFileId, DiskFileIdKey, DiskManifest, DiskPayload, DiskPublicationStats,
-    DiskReadPin, DiskReadStats, DiskRecoveredTokens, DiskRetireResult, DiskStagingAccess,
-    DiskStartupStats, DiskTokenStorage, DiskTokens, DiskUseHistory, DiskWriteBuffer,
-    DiskWriteSource, HeldTokens, MAX_MANIFEST_BYTES, disk_file_hash, disk_file_key,
+    CompatibilityDigest, DiskAvailability, DiskFileId, DiskFileIdKey, DiskManifest, DiskPayload,
+    DiskPublicationStats, DiskReadPin, DiskReadStats, DiskRecoveredTokens, DiskRetireResult,
+    DiskStagingAccess, DiskStartupStats, DiskTokenStorage, DiskTokens, DiskUseHistory,
+    DiskWriteBuffer, DiskWriteSource, HeldTokens, MAX_MANIFEST_BYTES, WordHasher, disk_file_hash,
+    disk_file_key, payload_key_hash,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -277,7 +279,6 @@ struct LiveIds {
 }
 
 const ID_USED: u8 = 1;
-const ID_MARKED: u8 = 2;
 const ID_MAX_LOAD_PERCENT: usize = 70;
 const ID_INITIAL_SLOTS: usize = 16;
 
@@ -293,9 +294,8 @@ const ID_INITIAL_SLOTS: usize = 16;
 /// in differs.
 struct IdSet {
     slots: Vec<DiskFileId>,
-    /// Per slot: [`ID_USED`] and [`ID_MARKED`]. An all-zero id is a legal
-    /// file id, so the state, not the key, tells a free slot from an
-    /// occupied one.
+    /// Per slot: [`ID_USED`]. An all-zero id is a legal file id, so the
+    /// state, not the key, tells a free slot from an occupied one.
     state: Vec<u8>,
     size: usize,
 }
@@ -339,21 +339,6 @@ impl IdSet {
 
     fn contains(&self, id: &DiskFileId) -> bool {
         self.state[self.probe(id)] & ID_USED != 0
-    }
-
-    /// Marks distinguish the ids a retirement asks about, so the same table
-    /// serves a sweep (`contains`) and a retirement (`mark`, then
-    /// `unmarked`). A slot starts unmarked and keeps its mark across a
-    /// rehash.
-    fn mark(&mut self, id: &DiskFileId) {
-        let slot = self.probe(id);
-        if self.state[slot] & ID_USED != 0 {
-            self.state[slot] |= ID_MARKED;
-        }
-    }
-
-    fn unmarked(&self) -> impl Iterator<Item = &DiskFileId> {
-        self.slots.iter().zip(&self.state).filter(|(_, state)| **state == ID_USED).map(|(id, _)| id)
     }
 
     /// Ids the table holds at the load factor. Both the growth test and the
@@ -481,6 +466,126 @@ fn each_reference(
         }
     }
     Ok(())
+}
+
+/// A claim-index key, hashed as Gufo's `KeyHash` ([`payload_key_hash`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClaimKey(PayloadKey);
+
+impl Hash for ClaimKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (private_file, key) = &self.0;
+        state.write_u64(payload_key_hash(*private_file, key));
+    }
+}
+
+/// What a later publication must agree with about one payload file
+/// (`ClaimEntry`, Gufo #1593), held for every indexed entry so publication
+/// and retirement answer from the index instead of walking the tier.
+/// Geometry and digest are single-valued per file: sharing requires equal
+/// geometry and an equal digest, enforced at every commit and by recovery,
+/// so one row describes every owner.
+struct ClaimRow {
+    /// Carries the payload's bytes and checksum: sharing requires equal
+    /// geometry, so one row answers reuse without fields of its own.
+    geometry: Geometry,
+    compatibility: CompatibilityDigest,
+    owners: u32,
+    /// Charged per row ([`CLAIM_BYTES`]), held until the file's last owner
+    /// goes. Not in the catalog's metadata allowance; opening a store admits
+    /// one row per file its manifests reference.
+    _charge: ResourceCharge,
+}
+
+/// One row per payload file the indexed entries reference, under the index
+/// lock.
+type Claims = HashMap<ClaimKey, ClaimRow, BuildHasherDefault<WordHasher>>;
+
+/// Slot, links and allocator overhead per claim, derived like the
+/// catalog's per-reference constant.
+const CLAIM_BYTES: usize = std::mem::size_of::<(ClaimKey, ClaimRow)>() + 64;
+
+/// Registers one manifest's references (`IndexClaimRefs`). With `changed`,
+/// every key this call touched is reported, newest last, so an unwinding
+/// publication can give back exactly what it took: a row's ledger
+/// admission can fail partway, and a charge held as a claim cannot fund
+/// another reservation.
+fn index_claims(
+    ledger: &ResourceLedger,
+    claims: &mut Claims,
+    m: &DiskManifest,
+    mut changed: Option<&mut Vec<PayloadKey>>,
+) -> Result<()> {
+    each_reference(m, &mut |private_file, file, geometry| {
+        let key = payload_key(private_file, &file);
+        match claims.get_mut(&ClaimKey(key)) {
+            Some(row) => {
+                // Disagreement cannot be a legal store state: every earlier
+                // commit validated its geometry and digest against this
+                // row. The payload's bytes and checksum are part of the
+                // geometry.
+                if row.geometry != geometry || row.compatibility != m.compatibility {
+                    return invalid();
+                }
+                row.owners += 1;
+            }
+            None => {
+                let charge = charge(ledger, CLAIM_BYTES)?;
+                claims.insert(
+                    ClaimKey(key),
+                    ClaimRow {
+                        geometry,
+                        compatibility: m.compatibility,
+                        owners: 1,
+                        _charge: charge,
+                    },
+                );
+            }
+        }
+        if let Some(changed) = changed.as_deref_mut() {
+            changed.push(key);
+        }
+        Ok(())
+    })
+}
+
+/// Gives back what [`index_claims`] reported as changed (`RollbackClaims`).
+/// Validation refuses a manifest that references one file at two
+/// positions, so a publication registers each distinct key at most once.
+fn rollback_claims(claims: &mut Claims, changed: &[PayloadKey]) {
+    for &key in changed {
+        let Some(row) = claims.get_mut(&ClaimKey(key)) else {
+            continue;
+        };
+        row.owners -= 1;
+        if row.owners == 0 {
+            claims.remove(&ClaimKey(key));
+        }
+    }
+}
+
+/// Retires one manifest's references together with the entry's removal
+/// (`UnlinkClaimRefs`), and returns the payload files that lost their last
+/// owner. Distinct ids per manifest make one decrement each. A live entry's
+/// reference missing from the index means table and entries disagree: the
+/// caller hands the store to recovery rather than unlink payload on a count
+/// that cannot be trusted, which the second value asks for.
+fn unlink_claims(claims: &mut Claims, m: &DiskManifest) -> (Vec<(bool, DiskFileId)>, bool) {
+    let mut gone = Vec::new();
+    let mut missing = false;
+    for (private_file, p) in references(m) {
+        let key = ClaimKey(payload_key(private_file, &p.file));
+        let Some(row) = claims.get_mut(&key) else {
+            missing = true;
+            continue;
+        };
+        row.owners -= 1;
+        if row.owners == 0 {
+            gone.push((private_file, p.file));
+            claims.remove(&key);
+        }
+    }
+    (gone, missing)
 }
 
 /// One discovered or published checkpoint of the store, as
@@ -731,6 +836,33 @@ struct IndexState {
     /// The charge of `entries`' capacity.
     _capacity: ResourceCharge,
     next_epoch: u64,
+    /// The payload files `entries` reference, with their owner counts
+    /// (Gufo #1593). A publication joins once its payloads are durable,
+    /// before its manifest names them; a retirement leaves with its entry.
+    claims: Claims,
+}
+
+impl IndexState {
+    /// Cross-checks the claim index against a full walk of the entries
+    /// (`CheckClaims`).
+    #[cfg(feature = "testing")]
+    fn check_claims(&self) -> Result<()> {
+        let mut walked: HashMap<PayloadKey, u32> = HashMap::new();
+        for entry in &self.entries {
+            for (private_file, p) in references(&entry.manifest) {
+                *walked.entry(payload_key(private_file, &p.file)).or_default() += 1;
+            }
+        }
+        if walked.len() != self.claims.len() {
+            return Err(Error::Logic("claim index size drifted from the tier"));
+        }
+        for (key, owners) in walked {
+            if self.claims.get(&ClaimKey(key)).is_none_or(|row| row.owners != owners) {
+                return Err(Error::Logic("claim index owners drifted from the tier"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The I/O lock ([`StoreShared::lock_io`]). Its fields drop in order: the
@@ -996,10 +1128,24 @@ impl StoreShared {
     /// Removes a managed file, if present and managed (a regular file with
     /// one link); other entries stay. True when a file was removed.
     fn remove(&self, area: Area, name: &str) -> Result<bool> {
-        let info = match fsio::stat_at(self.dir(area), name) {
-            Ok(info) => info,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(io_error("stat cache removal", error)),
+        self.remove_known(area, name, None)
+    }
+
+    /// [`Self::remove`] with `known`, the status a directory listing in
+    /// progress observed. No path rewrites a file in place (even a `uses/`
+    /// record is replaced by unlinking and renaming a new one under the I/O
+    /// lock), so a listing's status stays true until the unlink; passing it
+    /// drops the second stat per removal (Gufo #1576). A byte counter fed
+    /// from a listing can drift when a file vanishes or changes underneath
+    /// it; the full-scan recompute after the sweep restores the authority.
+    fn remove_known(&self, area: Area, name: &str, known: Option<&FileInfo>) -> Result<bool> {
+        let info = match known {
+            Some(info) => *info,
+            None => match fsio::stat_at(self.dir(area), name) {
+                Ok(info) => info,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(io_error("stat cache removal", error)),
+            },
         };
         if !info.managed() {
             return Ok(false);
@@ -1009,9 +1155,13 @@ impl StoreShared {
         {
             self.forget_verified(payload_key(area == Area::Private, &id));
         }
-        self.io
-            .unlink(self.dir(area), name)
-            .map_err(|error| io_error("remove cache file", error))?;
+        match self.io.unlink(self.dir(area), name) {
+            Ok(()) => {}
+            Err(error) if known.is_some() && error.kind() == ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(io_error("remove cache file", error)),
+        }
         let mut stats = lock(&self.stats);
         stats.managed_bytes = stats.managed_bytes.saturating_sub(info.size);
         Ok(true)
@@ -1074,14 +1224,14 @@ impl StoreShared {
         // publisher waits for (Gufo #1472).
         let live = self.live_ids();
         let sweep = |st: &mut IoState, area: Area, live: Option<&IdSet>| -> Result<()> {
-            for (name, _) in self.scan(area)? {
+            for (name, info) in self.scan(area)? {
                 // No manifest references a temporary: each is a publication
                 // that never renamed, so every one is an orphan and needs no
                 // lookup.
                 if let Some(id) = parse_name(&name)
                     && live.is_none_or(|live| !live.contains(&id))
                 {
-                    let _ = self.remove(area, &disk_file_name(id))?;
+                    let _ = self.remove_known(area, &disk_file_name(id), Some(&info))?;
                 }
             }
             self.sync(st, self.dir(area))
@@ -1366,11 +1516,12 @@ impl StoreShared {
 
     /// Applies startup's reference rules to the publication candidate, the
     /// last entry. Indexed entries were validated against each other, so
-    /// only pairs involving the candidate can conflict. The catalog is sized
-    /// by the candidate rather than by every reference on disk: charged
-    /// while the RAM cache fills its share of the ledger, a full catalog
-    /// would refuse every later publication (#1121, #1030).
-    fn validate_candidate(&self, entries: &[Entry]) -> Result<()> {
+    /// only pairs involving the candidate can conflict, and the claim index
+    /// carries the other side of every pair (Gufo #1593). The candidate's
+    /// own claims are sized by the candidate rather than by every reference
+    /// on disk: charged while the RAM cache fills its share of the ledger, a
+    /// full catalog would refuse every later publication (#1121, #1030).
+    fn validate_candidate(&self, entries: &[Entry], claims: &Claims) -> Result<()> {
         let Some((candidate, stored)) = entries.split_last() else {
             return Err(Error::Logic("no publication candidate"));
         };
@@ -1380,29 +1531,33 @@ impl StoreShared {
             &self.ledger,
             (count * (std::mem::size_of::<(PayloadKey, Geometry)>() + 64)).max(1),
         )?;
-        let mut claims: BTreeMap<PayloadKey, Geometry> = BTreeMap::new();
-        each_reference(candidate, &mut |private_file, file, geometry| match claims
+        let mut candidate_claims: BTreeMap<PayloadKey, Geometry> = BTreeMap::new();
+        each_reference(candidate, &mut |private_file, file, geometry| match candidate_claims
             .get(&payload_key(private_file, &file))
         {
             None => {
-                claims.insert(payload_key(private_file, &file), geometry);
+                candidate_claims.insert(payload_key(private_file, &file), geometry);
                 Ok(())
             }
             Some(existing) if private_file || *existing != geometry => invalid(),
             Some(_) => Ok(()),
         })?;
-        for entry in stored {
-            let m = &entry.manifest;
-            if m.checkpoint == candidate.checkpoint {
+        // Shared payload files require an equal digest and equal geometry; a
+        // private file hit is an alias, since the candidate is not indexed
+        // yet.
+        for (key, geometry) in &candidate_claims {
+            let Some(owner) = claims.get(&ClaimKey(*key)) else {
+                continue;
+            };
+            if key.0
+                || owner.compatibility != candidate.compatibility
+                || owner.geometry != *geometry
+            {
                 return invalid();
             }
-            let compatible = m.compatibility == candidate.compatibility;
-            each_reference(m, &mut |private_file, file, geometry| match claims
-                .get(&payload_key(private_file, &file))
-            {
-                Some(claim) if private_file || !compatible || *claim != geometry => invalid(),
-                _ => Ok(()),
-            })?;
+        }
+        if stored.iter().any(|entry| entry.manifest.checkpoint == candidate.checkpoint) {
+            return invalid();
         }
         Ok(())
     }
@@ -1495,21 +1650,22 @@ impl StoreShared {
                 _ => return invalid(),
             }
         }
-        // Collect only this publication's claims in one pass over retained
-        // manifests. The I/O lock keeps ownership stable until publication
-        // ends.
+        // Look this publication's claims up in the index: the row of a
+        // claimed file holds the payload every owner shares, so reuse and new
+        // bytes are known per candidate reference without walking the tier
+        // (Gufo #1593). The I/O lock keeps ownership stable until publication
+        // ends; the index lock here guards the table.
         if !dependencies.is_empty() {
             let index = lock(&self.index);
-            for entry in &index.entries {
-                for (private_file, payload) in references(&entry.manifest) {
-                    if let Some(d) = dependencies.get_mut(&payload_key(private_file, &payload.file))
-                    {
-                        match d.attested {
-                            None => d.attested = Some(*payload),
-                            Some(attested) if attested != *payload => d.conflicting = true,
-                            Some(_) => {}
-                        }
-                    }
+            for (key, d) in dependencies.iter_mut() {
+                if let Some(claimed) = index.claims.get(&ClaimKey(*key)) {
+                    // Key equality carries the file id: owners agree on it
+                    // as on every value of the row.
+                    d.attested = Some(DiskPayload {
+                        file: d.payload.file,
+                        bytes: claimed.geometry.bytes,
+                        checksum: claimed.geometry.checksum,
+                    });
                 }
             }
         }
@@ -1558,9 +1714,9 @@ impl StoreShared {
                     d.payload.checksum = attested.checksum;
                     d.inherited_checksum = true;
                 }
-                // Reject conflicting claims before I/O can quarantine valid
-                // owners.
-                if d.conflicting || d.payload != attested {
+                // Reject a claim the index disagrees with before I/O can
+                // quarantine a valid owner.
+                if d.payload != attested {
                     return invalid();
                 }
                 self.verify(st, area, &d.payload, staging, access)?;
@@ -1613,8 +1769,9 @@ impl StoreShared {
         index.next_epoch += 1;
         index.entries.push(candidate);
         let mut manifest_attempted = false;
+        let mut claims_registered: Vec<PayloadKey> = Vec::new();
         let written = (|| -> Result<()> {
-            self.validate_candidate(&index.entries)?;
+            self.validate_candidate(&index.entries, &index.claims)?;
             drop(index);
             // The candidate is invisible to pinned snapshots until committed.
             // Reuse comes from filesystem existence after validating claims,
@@ -1811,16 +1968,21 @@ impl StoreShared {
             st.step(Step::DependenciesSynced);
             let final_manifest = {
                 let mut index = lock(&self.index);
-                let entry = index
-                    .entries
-                    .last_mut()
-                    .ok_or(Error::Logic("missing publication candidate"))?;
+                let IndexState { entries, claims, .. } = &mut *index;
+                let entry =
+                    entries.last_mut().ok_or(Error::Logic("missing publication candidate"))?;
                 if !entry.available {
                     return Err(Error::Runtime("checkpoint dependency quarantined".into()));
                 }
                 if streamed {
                     apply_checksums(Arc::make_mut(&mut entry.manifest), &dependencies, false);
                 }
+                // The payload bytes are durable and their checksums final;
+                // the claim index joins them before the manifest names them.
+                // A failure from here on rolls the registration back, and a
+                // store that had already started writing its manifest
+                // recovers from disk either way (Gufo #1593).
+                index_claims(&self.ledger, claims, &entry.manifest, Some(&mut claims_registered))?;
                 // Releases skip the candidate until it is durable.
                 streamed.then(|| (entry.manifest.clone(), self.held(entry)))
             };
@@ -1858,6 +2020,7 @@ impl StoreShared {
                 st.recovery_required = true;
             }
             index.entries.pop();
+            rollback_claims(&mut index.claims, &claims_registered);
             drop(index);
             // Conservatively keep every byte as an orphan once the manifest
             // may be durable. Recovery removes manifests durably before
@@ -2134,7 +2297,7 @@ impl StoreShared {
         epoch: u64,
     ) -> Result<DiskRetireResult> {
         Self::require_recovered(st)?;
-        let retired = {
+        let (retired, gone) = {
             let mut index = lock(&self.index);
             let Some(position) =
                 index.entries.iter().position(|entry| entry.manifest.checkpoint == checkpoint)
@@ -2151,35 +2314,33 @@ impl StoreShared {
             // Remove the index claim before unlinking: an I/O error can report
             // an uncertain outcome even when the entry disappeared. Keep
             // dependencies until the manifest-directory barrier succeeds.
-            index.entries.remove(position)
+            let retired = index.entries.remove(position);
+            // The entry's claims leave with it; a count that did not follow
+            // hands the store to recovery.
+            let (gone, missing) = unlink_claims(&mut index.claims, &retired.manifest);
+            if missing {
+                st.recovery_required = true;
+            }
+            (retired, gone)
         };
         let removed = (|| -> Result<()> {
             self.remove(Area::Manifests, &disk_file_name(retired.file))?;
             self.sync(st, &self.manifests)?;
-            // The retired manifest's payload ids, and which of them a
-            // manifest that remains still references (a descendant inherits
-            // its ancestor's chunks). One pass marks all of them: asking
-            // every manifest per file is O(retired files x references),
-            // seconds per eviction on a full cache (Gufo #1472).
-            let mut retired_ids = [IdSet::new(), IdSet::new()];
-            let owned_chunks = retired.manifest.components.iter().map(|c| c.chunks.len()).sum();
-            retired_ids[0].reserve(owned_chunks);
-            for (private_file, p) in references(&retired.manifest) {
-                retired_ids[usize::from(private_file)].insert(&p.file);
-            }
-            for entry in &lock(&self.index).entries {
-                for (private_file, p) in references(&entry.manifest) {
-                    retired_ids[usize::from(private_file)].mark(&p.file);
-                }
-            }
-            // Unlinked in id order, as before: the order is what the
-            // filesystem sees, and sorting the distinct ids is cheap (Gufo
-            // #1551).
+            // A payload file is free when its last owner leaves: the claim
+            // index counted the remaining owners as the entry came out of
+            // the index, so a retirement answers from its own reference list
+            // instead of consulting the rest of the tier (Gufo #1593). A
+            // descendant inherits its ancestors' chunks, and their claims
+            // have been holding the files. Unlinked in id order, as before:
+            // the order is what the filesystem sees.
             for private_file in [false, true] {
-                let mut gone: Vec<DiskFileId> =
-                    retired_ids[usize::from(private_file)].unmarked().copied().collect();
-                gone.sort_unstable_by_key(disk_file_key);
-                for id in gone {
+                let mut files: Vec<DiskFileId> = gone
+                    .iter()
+                    .filter(|(kind, _)| *kind == private_file)
+                    .map(|&(_, id)| id)
+                    .collect();
+                files.sort_unstable_by_key(disk_file_key);
+                for id in files {
                     self.remove(payload_area(private_file), &disk_file_name(id))?;
                 }
             }
@@ -2200,26 +2361,18 @@ impl StoreShared {
 }
 
 /// One payload a publication depends on: the caller's claim, the buffer or
-/// source that writes it, and what the retained manifests attest for it.
+/// source that writes it, and what the claim index attests for it.
 struct Dependency {
     payload: DiskPayload,
     buffer: Option<usize>,
     source: Option<usize>,
     attested: Option<DiskPayload>,
-    conflicting: bool,
     inherited_checksum: bool,
 }
 
 impl Dependency {
     fn new(payload: DiskPayload) -> Self {
-        Self {
-            payload,
-            buffer: None,
-            source: None,
-            attested: None,
-            conflicting: false,
-            inherited_checksum: false,
-        }
+        Self { payload, buffer: None, source: None, attested: None, inherited_checksum: false }
     }
 }
 
@@ -3016,6 +3169,14 @@ impl DiskStore {
     pub fn set_crash_hook(&self, hook: Box<dyn Fn(super::DiskPublicationStep) + Send + Sync>) {
         self.shared.lock_io().crash_hook = Some(hook);
     }
+
+    /// Fails if the claim index of per-file owners drifted from a full walk
+    /// of the store's entries (`CheckClaimsForTesting`, Gufo #1593).
+    #[cfg(feature = "testing")]
+    pub fn check_claims_for_testing(&self) -> Result<()> {
+        let _io = self.shared.lock_io();
+        lock(&self.shared.index).check_claims()
+    }
 }
 
 impl Drop for DiskStore {
@@ -3084,6 +3245,15 @@ impl StoreShared {
             }
         }
         self.validate_references(&mut entries, &mut stats)?;
+        // The claim index holds the surviving entries only: validation saw
+        // every entry, rejected ones included, and a rejected first claim
+        // must not become the row later publications agree with. Its
+        // working map and charge are gone by now, so the rows do not stack
+        // on their peak (Gufo #1593).
+        let mut claims = Claims::default();
+        for entry in &entries {
+            index_claims(&self.ledger, &mut claims, &entry.manifest, None)?;
+        }
         // Rejected manifests still own on-disk claims until durably
         // reclaimed; a new write could otherwise fill their missing
         // dependencies and resurrect conflicting checkpoints on restart.
@@ -3100,6 +3270,7 @@ impl StoreShared {
         index.entries = entries;
         index._capacity = capacity;
         index.next_epoch = next_epoch;
+        index.claims = claims;
         Ok(())
     }
 }
