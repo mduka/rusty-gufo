@@ -1,6 +1,6 @@
 //! The DFlash2 drafter (incoai's Inkling-2-Mini-DFlash2) on the released
-//! files, beside `spec_model.rs` (which runs its checks with whichever
-//! drafter `GUFO_INKLING2_DSPARK_MODEL` names):
+//! files, beside `spec_model.rs` (which runs its drafter checks with it
+//! too):
 //!
 //! - `greedy_speculative_decoding_equals_plain_decoding`: a real chat
 //!   prompt (the prefill injects the drafter context through the dense F16
@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use gufo_hip::MappedFile;
-use gufo_inkling2::drafter::{self, Coupled, Kind, MAX_DRAFT};
+use gufo_inkling2::drafter::{self, Coupled, MAX_DRAFT};
 use gufo_inkling2::engine::{Engine, ProposeRequest, Session};
 use gufo_inkling2::text::chat_template::{Message, Prefix, RenderOptions, render_and_tokenize};
 use gufo_inkling2::text::tokenizer::Tokenizer;
@@ -72,12 +72,6 @@ fn engine() -> MutexGuard<'static, Engine> {
             engine
                 .attach_drafter(&draft)
                 .unwrap_or_else(|e| panic!("{}: drafter: {e}", draft.display()));
-            assert_eq!(
-                engine.drafter().map(|d| d.kind()),
-                Some(Kind::Dflash2),
-                "{} is not a DFlash2 drafter: these checks are DFlash2's",
-                draft.display()
-            );
             Mutex::new(engine)
         })
         .lock()

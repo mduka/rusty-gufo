@@ -1,5 +1,5 @@
 //! The Inkling 2 Mini engine (`engine.{hpp,cpp}`): the weights on the
-//! device, sessions, prefill in ubatches of 4,096 tokens (layer groups,
+//! device, sessions, prefill in passes of up to 6,144 tokens (layer groups,
 //! cancellation points, in-pass checkpoints, a logits sink), and decode and
 //! verification steps of up to 64 rows as one captured graph per shape,
 //! whose per-step inputs (tokens, positions, the sessions' slot entries) sit
@@ -31,19 +31,20 @@
 //!   the first step). The losing layout of the prefetch calibration keeps its
 //!   graph.
 //! - The dense GEMMs' work items come from `gemm_dense_items` on the device
-//!   per ubatch shape, not from a host upload.
+//!   per ubatch shape (and for the rows the last visit keeps), not from a
+//!   host upload.
 //! - Router configurations other than 128 experts with 8 per token are
 //!   refused at load (RouterTopK is not ported).
-//! - The drafter (DSpark or DFlash2, [`Engine::attach_drafter`]) works on
+//! - The drafter (DFlash2, [`Engine::attach_drafter`]) works on
 //!   the same stream: its injections after decode steps and commits and its
 //!   proposals run there in the C++ order, where the C++ queues them on the
 //!   decode stream. The decode graphs' feature copies are 2D copy nodes
 //!   ([`gufo_hip::Stream::graph_copy_2d`], the C++ `hipMemcpy2DAsync`).
 //! - The ubatch's drafter rows (`draft_from`, `draft_ranges`) are locals of
-//!   the pass, so a yield neither saves nor restores them; the DFlash2
-//!   features' yield spill is F16 like the features (the C++ sizes it in
-//!   floats).
-//! - An interior checkpoint's drafter context and Markov vector stay with
+//!   the pass, so a yield neither saves nor restores them; the features'
+//!   yield spill is F16 like the features (the C++ sizes it in floats).
+//! - An interior checkpoint's drafter context and Markov vector (unused
+//!   since the DSpark drafter's removal, kept as the C++ keeps it) stay with
 //!   its convolution histories in the storage [`Engine::forward_through`]
 //!   hands over ([`CheckpointStorage`]).
 //! - A drafter attaches before the first session and only once: the call
@@ -74,7 +75,7 @@ use crate::device_weights::DeviceWeights;
 use crate::drafter::{self, Drafter};
 use crate::state_layout::{
     DraftShape, SessionBuffers, SessionStateLayout, UBATCH, VISITS, WINDOW_ROWS,
-    can_capture_in_pass, declare_session_state, slot_phys,
+    can_capture_in_pass, declare_session_state, next_pass, slot_phys,
 };
 use crate::weights::Inkling2Weights;
 
@@ -114,11 +115,11 @@ pub(crate) const MSG_INV_TOKENS: usize = 1024;
 /// A visit of a longer ubatch also checks for cancellation between its
 /// attention and expert halves (`kMidVisitCancelTokens`).
 pub(crate) const MID_VISIT_CANCEL_TOKENS: usize = 2048;
-/// From this ubatch size the controllers' apply also normalises the rows
-/// (`kFusedCtlNormTokens`).
-pub(crate) const FUSED_CTL_NORM_TOKENS: usize = 512;
 /// Ubatches at least this long use 128-token GEMM tiles (`kWideTileTokens`).
 pub(crate) const WIDE_TILE_TOKENS: usize = 256;
+/// ... and from this length 256-token tiles, dense and routed experts
+/// (`kTile256Tokens`).
+pub(crate) const TILE256_TOKENS: usize = 512;
 /// Token strides (floats) of the decode buffers (`kSIn`, `kSCtl`, `kSProj`).
 pub(crate) const S_IN: usize = 3 * EMBD;
 pub(crate) const S_CTL: usize = 4 * EMBD;
@@ -269,9 +270,9 @@ pub struct InputRows<'a> {
 /// `position` tokens. `conv` is the `[48][6656][3]` convolution histories
 /// of an interior checkpoint (none at the pass's end, where the session's
 /// own are current), `logits` its logits (empty at the end: the session's).
-/// With a drafter, `draft_f` is an interior checkpoint's Markov vector
-/// `[2304]` (none at the end: the session's) and the drafter context holds
-/// rows `[draft_first, draft_valid)` and the Markov vector of `draft_f_pos`.
+/// With a drafter, `draft_f` is an interior checkpoint's (unused) Markov
+/// vector `[2304]` (none at the end: the session's) and the drafter context
+/// holds rows `[draft_first, draft_valid)`, the last of them `draft_f_pos`.
 pub struct PrefillCheckpoint<'a> {
     pub position: usize,
     pub valid_end: usize,
@@ -284,12 +285,12 @@ pub struct PrefillCheckpoint<'a> {
     pub draft_f: Option<DeviceSlice<'a, f32>>,
     pub draft_first: usize,
     pub draft_valid: usize,
-    /// None: no Markov context (`static_cast<size_t>(-1)`; no drafter).
+    /// None: nothing injected (`static_cast<size_t>(-1)`; no drafter).
     pub draft_f_pos: Option<usize>,
 }
 
 /// A drafter context (`Drafter::State`'s bounds): rows `[first, valid)` are
-/// injected and the Markov vector is that of `f_pos`.
+/// injected, the last of them `f_pos`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DraftContext {
     pub first: usize,
@@ -377,7 +378,7 @@ pub struct Session {
     verify_row0: usize,
     bytes: usize,
     account: Option<Arc<StateAccount>>,
-    /// The global slots' K/V regions (the drafter's global layers' too).
+    /// The global slots' K/V regions.
     regions: Vec<Arc<StateRegion>>,
     hooks: Option<Box<dyn SessionHooks>>,
     /// The drafter's context rows and Markov vector, with a drafter.
@@ -522,8 +523,8 @@ impl Session {
     }
 
     /// After [`Session::set_frontier`]: the restored drafter context, when
-    /// it reaches the frontier (rows a window still holds and the Markov
-    /// vector of the last token); anything else restarts at the frontier
+    /// it reaches the frontier (rows a window still holds up to the last
+    /// token); anything else restarts at the frontier
     /// (`SessionStateAccess::DraftIn`). `f_pos` is the checkpoint's 64-bit
     /// field (`u64::MAX`: none).
     pub(crate) fn draft_in(&mut self, first: u64, valid: u64, f_pos: u64) {
@@ -740,8 +741,15 @@ impl Engine {
         if gufo_hip::vmm::demand_mapped() { self.layout.context_bytes() } else { 0 }
     }
 
+    /// Most tokens of one prefill pass (`kUbatch`).
     pub fn ubatch(&self) -> u32 {
         self.ubatch
+    }
+
+    /// Tokens of the next prefill pass when `remaining` tokens are left
+    /// (`NextPass`).
+    pub fn next_pass(&self, remaining: usize) -> usize {
+        next_pass(remaining, self.ubatch)
     }
 
     pub fn max_context(&self) -> u32 {
@@ -785,25 +793,14 @@ impl Engine {
         let table = SlotTable::with_histories(&self.stream, table, slots, conv)?;
         let draft = match (&self.drafter, draft_f) {
             (None, _) => None,
-            (Some(d), Some(f)) if draft_k.len() == d.layers() && draft_v.len() == d.layers() => {
-                let (mut cap, mut window) = (Vec::new(), Vec::new());
-                for l in 0..d.layers() {
-                    let w = d.window_layer(l);
-                    cap.push(if w { ring as usize } else { self.max_context as usize });
-                    window.push(w);
-                    if !w {
-                        for b in [&draft_k[l], &draft_v[l]] {
-                            if let Some(region) = b.state_region() {
-                                regions.push(Arc::clone(region));
-                            }
-                        }
-                    }
-                }
+            (Some(_), Some(f))
+                if draft_k.len() == drafter::LAYERS && draft_v.len() == drafter::LAYERS =>
+            {
                 Some(drafter::State {
                     k: draft_k,
                     v: draft_v,
-                    cap,
-                    window,
+                    cap: vec![ring as usize; drafter::LAYERS],
+                    window: vec![true; drafter::LAYERS],
                     f,
                     first: 0,
                     valid: 0,
@@ -1343,7 +1340,7 @@ impl Engine {
         Ok(out)
     }
 
-    /// Loads the DSpark or DFlash2 drafter at `path` (`AttachDrafter`):
+    /// Loads the DFlash2 drafter at `path` (`AttachDrafter`):
     /// before the first session, which then also holds the drafter's
     /// context that every forward, decode step and commit extends. It needs
     /// the Q8_0 token embedding and LM head (it reads both). The decode
@@ -1357,20 +1354,16 @@ impl Engine {
             return fail("a drafter is attached already");
         }
         if self.model.token_embd.ty != GgmlType::Q8_0 || !self.model.head_fast {
-            return fail("DSpark needs the Q8_0 token embedding and LM head");
+            return fail("DFlash2 needs the Q8_0 token embedding and LM head");
         }
         let target = draft_target(&self.model)?;
         let mut d = Drafter::open(&self.stream, path, &target)?;
         let u = self.ubatch as usize;
-        if d.dflash2() {
-            // F16 features and the dense injection's scratch
-            if self.prefill.feat16.is_none() {
-                self.prefill.feat16 = Some(scratch::alloc(&self.stream, u * FEATURE_FLOATS)?);
-            }
-            d.ensure_prefill_scratch(&self.stream, u)?;
-        } else if self.prefill.feat.is_none() {
-            self.prefill.feat = Some(scratch::alloc(&self.stream, u * FEATURE_FLOATS)?);
+        // F16 features and the dense injection's scratch
+        if self.prefill.feat16.is_none() {
+            self.prefill.feat16 = Some(scratch::alloc(&self.stream, u * FEATURE_FLOATS)?);
         }
+        d.ensure_prefill_scratch(&self.stream, u)?;
         if self.prefill.cp_draft_f.is_none() {
             self.prefill.cp_draft_f =
                 Some(scratch::alloc(&self.stream, MAX_PASS_CHECKPOINTS * EMBD)?);
@@ -1379,7 +1372,7 @@ impl Engine {
         self.graphs.clear();
         self.weight_bytes += d.weight_bytes();
         // window rings hold the drafter's windows too
-        self.ring_window = (WINDOW_ROWS as u32).max(d.window_rows() as u32);
+        self.ring_window = (WINDOW_ROWS as u32).max(drafter::WINDOW as u32);
         self.layout = declare_session_state(
             &self.model.config,
             self.max_context,

@@ -1,45 +1,40 @@
-//! The drafters of Inkling 2 Mini (`dspark.{hpp,cpp}`, `dflash2.{hpp,cpp}`).
+//! The drafter of Inkling 2 Mini (`drafter.hpp`, `dflash2.{hpp,cpp}`):
+//! incoai's DFlash2 drafter (a GGUF made by
+//! `tools/models/inkling2/convert_dflash2.py`).
 //!
-//! DSpark (Unsloth's dspark-Inkling-2-Mini GGUF, architecture `dflash`) is
-//! the checkpoint's own 3-layer block drafter. The target's hidden states at
-//! four layer visits (the inputs of visits 5, 23 and 41 and the final normed
-//! output) are mixed per drafter layer into context K/V rows ("injection",
-//! one row per committed token). A draft block [anchor, mask x 7] at the
-//! next positions attends to that context (two sliding-window layers, one
-//! global) and to itself (non-causal), and a gated RNN Markov head chains
-//! the proposals: row i's logits are the target's LM head applied to
-//! h_i + W_o(latent_i) + b_o, latent_i depending on the previous proposal.
-//! The drafter only proposes: the engine's verification checks every
-//! proposal exactly, so its arithmetic is not part of the model's numerical
-//! contract.
+//! The target's hidden states at four layer visits (the inputs of visits 5,
+//! 23 and 41 and the final normed output) are fused per committed token into
+//! context K/V rows of five sliding-window layers ("injection"). A draft
+//! block [anchor, mask x 7] at the next positions attends to that context
+//! and to itself (non-causal), and a candidate selector chains the proposals
+//! through the target head's best candidates per position. The drafter only
+//! proposes: the engine's verification checks every proposal exactly, so its
+//! arithmetic is not part of the model's numerical contract.
 //!
-//! The same type also runs incoai's DFlash2 drafter: five sliding-window
-//! layers over the same four features, fused by one projection, and a
-//! candidate selector instead of the Markov head.
-//!
-//! [`Drafter`] holds either drafter: [`dspark::Dspark`] (`dspark.cpp`'s
-//! `Drafter::Impl`) or [`dflash2::Dflash2`] (`dflash2.cpp`'s `Drafter::D2`),
-//! chosen by the GGUF as `Drafter::Open` does.
+//! [`Drafter`] holds [`dflash2::Dflash2`] (`dflash2.cpp`'s `Drafter::D2`).
+//! Gufo removed the checkpoint's own DSpark drafter (#1573): opening a
+//! DSpark GGUF is refused with a message naming DFlash2.
 
 mod dflash2;
-mod dspark;
 
 use std::path::Path;
 use std::sync::Arc;
 
 use gufo_core::gguf::Gguf;
-use gufo_hip::{DeviceBuffer, DeviceSlice, DeviceSliceMut, F16, MappedFile, QuantSlice, Stream};
+use gufo_hip::{DeviceBuffer, DeviceSlice, F16, MappedFile, QuantSlice, Stream};
 
 use crate::engine::{Error, Result};
 
-/// Context layers of the larger drafter (DFlash2; `Drafter::kMaxLayers`).
+/// Context layers a session's drafter state holds (`Drafter::kMaxLayers`).
 pub const MAX_LAYERS: usize = crate::state_layout::MAX_DRAFT_LAYERS;
+/// The drafter's context layers; each keeps a window, a ring
+/// (`Drafter::kLayers`).
+pub const LAYERS: usize = 5;
+/// Context rows a window layer reads; the cache keeps them
+/// (`Drafter::kWindow`).
+pub const WINDOW: usize = 2048;
 /// Proposals of one block (`Drafter::kMaxDraft`).
 pub const MAX_DRAFT: usize = 7;
-/// Context rows a DSpark window layer reads (`Drafter::kWindow`).
-pub const WINDOW: usize = 1024;
-/// Context rows a DFlash2 layer reads (`Drafter::kD2Window`).
-pub const D2_WINDOW: usize = 2048;
 /// Floats of one token's feature row, `[4][2304]` (`kFeatureFloats`).
 pub const FEATURE_FLOATS: usize = 4 * 2304;
 /// Rows of one batched injection, all sessions together (`kMaxRows`).
@@ -67,20 +62,22 @@ pub struct Target<'a> {
 /// Per-session drafter state (`Drafter::State`; buffers declared with the
 /// session). Context rows of positions `[first, valid)` are injected (after
 /// a restore the context starts again at the restored position, and drafts
-/// attend to what there is); `f` is the Markov context of position `f_pos`.
+/// attend to what there is). `f_pos` is the last injected position (a
+/// restore checks it); `f`, the removed DSpark drafter's Markov vector, is
+/// unused but keeps its place in the cache layout.
 pub struct State {
     /// F16 `[cap][1024]` per layer.
     pub k: Vec<DeviceBuffer<F16>>,
     pub v: Vec<DeviceBuffer<F16>>,
-    /// Rows per layer (window layers: rings).
+    /// Rows per layer (rings).
     pub cap: Vec<usize>,
-    /// Whether the layer keeps a window (a ring).
+    /// Whether the layer keeps a window (a ring): every layer does.
     pub window: Vec<bool>,
     /// `[2304]`.
     pub f: DeviceBuffer<f32>,
     pub first: usize,
     pub valid: usize,
-    /// None: no Markov context (`static_cast<size_t>(-1)`).
+    /// None: nothing injected (`static_cast<size_t>(-1)`).
     pub f_pos: Option<usize>,
 }
 
@@ -91,15 +88,6 @@ impl State {
         self.valid = 0;
         self.f_pos = None;
     }
-}
-
-/// An in-pass capture of row `row`'s Markov context vector during an
-/// injection (`InjectCapture`), into `[slot * 2304 ..]` of the capture
-/// storage the injection gets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InjectCapture {
-    pub row: usize,
-    pub slot: usize,
 }
 
 /// One session's rows of a batched injection (`Drafter::Rows`).
@@ -147,99 +135,35 @@ pub struct Request<'a> {
     pub done: usize,
 }
 
-/// Which drafter a GGUF holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Dspark,
-    Dflash2,
-}
-
 /// A loaded drafter (`Drafter`): its weights and scratch on the device.
 pub struct Drafter {
-    imp: Imp,
-}
-
-enum Imp {
-    Dspark(Box<dspark::Dspark>),
-    Dflash2(Box<dflash2::Dflash2>),
-}
-
-fn fail<T>(why: impl std::fmt::Display) -> Result<T> {
-    Err(Error::Failed(format!("inkling2: drafter: {why}")))
+    d2: Box<dflash2::Dflash2>,
 }
 
 impl Drafter {
-    /// Loads the draft GGUF at `path` (`Drafter::Open`): incoai's DFlash2
-    /// drafter when it has `selector_hidden.weight`, else the DSpark
-    /// drafter (architecture `dflash`).
+    /// Loads the DFlash2 draft GGUF at `path` (`Drafter::Open`); a DSpark
+    /// GGUF is refused.
     pub fn open(stream: &Stream, path: &Path, target: &Target<'_>) -> Result<Self> {
         let file = MappedFile::open(path)
             .map_err(|e| Error::Failed(format!("inkling2: drafter: {}: {e}", path.display())))?;
         let file = Arc::new(file);
         let gguf = Gguf::parse(file.bytes())
             .map_err(|e| Error::Failed(format!("inkling2: drafter: {}: {e}", path.display())))?;
-        let imp = if gguf.tensor("selector_hidden.weight").is_some() {
-            Imp::Dflash2(Box::new(dflash2::Dflash2::open(stream, &file, &gguf, target)?))
-        } else {
-            if gguf.string("general.architecture") != Some(&b"dflash"[..]) {
-                return fail("not a DFlash/DSpark GGUF");
-            }
-            Imp::Dspark(Box::new(dspark::Dspark::open(stream, &file, &gguf, target)?))
-        };
-        Ok(Self { imp })
+        Ok(Self { d2: Box::new(dflash2::Dflash2::open(stream, &file, &gguf, target)?) })
     }
 
     pub fn weight_bytes(&self) -> usize {
-        match &self.imp {
-            Imp::Dspark(d) => d.weight_bytes(),
-            Imp::Dflash2(d) => d.weight_bytes(),
-        }
+        self.d2.weight_bytes()
     }
 
-    pub fn kind(&self) -> Kind {
-        match self.imp {
-            Imp::Dspark(_) => Kind::Dspark,
-            Imp::Dflash2(_) => Kind::Dflash2,
-        }
-    }
-
-    /// Whether this is the DFlash2 drafter.
-    pub fn dflash2(&self) -> bool {
-        self.kind() == Kind::Dflash2
-    }
-
-    /// Whether layer `l` of the DSpark drafter keeps only a window
-    /// (`Drafter::WindowLayer`).
-    pub fn dspark_window_layer(l: usize) -> bool {
-        l != 1
-    }
-
-    /// The drafter's context layers.
-    pub fn layers(&self) -> usize {
-        if self.dflash2() { 5 } else { 3 }
-    }
-
-    /// Whether layer `l` keeps a window.
-    pub fn window_layer(&self, l: usize) -> bool {
-        self.dflash2() || Self::dspark_window_layer(l)
-    }
-
-    /// Context rows a window layer reads (the cache keeps them).
-    pub fn window_rows(&self) -> usize {
-        if self.dflash2() { D2_WINDOW } else { WINDOW }
-    }
-
-    /// Whether [`Self::propose`] can run at `pos` (context and Markov state
-    /// present).
+    /// Whether [`Self::propose`] can run at `pos` (context present).
     pub fn ready(&self, st: &State, pos: usize) -> bool {
-        pos > 0 && st.valid == pos && (self.dflash2() || st.f_pos == Some(pos - 1))
+        pos > 0 && st.valid == pos
     }
 
     /// Injects the features `[n][4][2304]` of positions `[pos0, pos0 + n)`
     /// (`Inject`). After a gap (`pos0 > valid`) the context restarts at
-    /// `pos0`. `captures` write their rows' Markov vectors into
-    /// `capture_storage` (DSpark; DFlash2 has no Markov vector).
-    #[allow(clippy::too_many_arguments)]
+    /// `pos0`.
     pub fn inject(
         &mut self,
         stream: &Stream,
@@ -248,15 +172,8 @@ impl Drafter {
         feats: DeviceSlice<'_, f32>,
         pos0: usize,
         n: usize,
-        captures: &[InjectCapture],
-        capture_storage: Option<DeviceSliceMut<'_, f32>>,
     ) -> Result<()> {
-        match &mut self.imp {
-            Imp::Dspark(d) => {
-                d.inject(stream, target, st, feats, pos0, n, captures, capture_storage)
-            }
-            Imp::Dflash2(d) => d.inject_rows(stream, target, &mut [Rows { st, feats, pos0, n }]),
-        }
+        self.d2.inject_rows(stream, target, &mut [Rows { st, feats, pos0, n }])
     }
 
     /// [`Self::inject`] for several sessions' rows ([`MAX_ROWS`] in all) at
@@ -268,27 +185,19 @@ impl Drafter {
         target: &Target<'_>,
         rows: &mut [Rows<'_>],
     ) -> Result<()> {
-        match &mut self.imp {
-            Imp::Dspark(d) => d.inject_rows(stream, target, rows),
-            Imp::Dflash2(d) => d.inject_rows(stream, target, rows),
-        }
+        self.d2.inject_rows(stream, target, rows)
     }
 
-    /// The DFlash2 prefill injection's scratch for `rows` rows
+    /// The prefill injection's scratch for `rows` rows
     /// (`PrefillScratchFloats` + `SetPrefillScratch`): allocated once
-    /// before the first [`Self::inject_prefill16`]. The DSpark drafter has
-    /// none.
+    /// before the first [`Self::inject_prefill16`].
     pub fn ensure_prefill_scratch(&mut self, stream: &Stream, rows: usize) -> Result<()> {
-        match &mut self.imp {
-            Imp::Dspark(_) => Ok(()),
-            Imp::Dflash2(d) => d.ensure_prefill_scratch(stream, rows),
-        }
+        self.d2.ensure_prefill_scratch(stream, rows)
     }
 
-    /// DFlash2 prefill injection (`InjectPrefill16`): the features as F16
+    /// Prefill injection (`InjectPrefill16`): the features as F16
     /// (`[n][4][2304]`) through dense F16 GEMMs (every row the same whatever
     /// the chunking; decode steps' rows take the int8 GEMVs).
-    #[allow(clippy::too_many_arguments)]
     pub fn inject_prefill16(
         &mut self,
         stream: &Stream,
@@ -298,10 +207,7 @@ impl Drafter {
         pos0: usize,
         n: usize,
     ) -> Result<()> {
-        match &mut self.imp {
-            Imp::Dspark(_) => fail("F16 prefill injection is DFlash2's"),
-            Imp::Dflash2(d) => d.inject_prefill16(stream, target, st, feats, pos0, n),
-        }
+        self.d2.inject_prefill16(stream, target, st, feats, pos0, n)
     }
 
     /// Up to `n` (<= [`MAX_DRAFT`]) proposals after `anchor` at `pos`, and
@@ -337,9 +243,6 @@ impl Drafter {
         target: &Target<'_>,
         requests: &mut [Request<'_>],
     ) -> Result<()> {
-        match &mut self.imp {
-            Imp::Dspark(d) => d.propose_batch(stream, target, requests),
-            Imp::Dflash2(d) => d.propose_batch(stream, target, requests),
-        }
+        self.d2.propose_batch(stream, target, requests)
     }
 }

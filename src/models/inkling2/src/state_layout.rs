@@ -11,8 +11,9 @@
 //! one buffer in slot order, the checkpoints' convolution component, which a
 //! capture or restore copies whole. A device table of the 48 slots and the
 //! last token's logits complete it; with a drafter its context
-//! rows (DSpark: two window layers and one global layer; DFlash2: five
-//! window layers of 2,048 rows) and its Markov vector join them.
+//! rows (DFlash2: five window layers of 2,048 rows) join them, with the
+//! unused Markov vector of the removed DSpark drafter, which keeps the
+//! component ids.
 //!
 //! For the cache, the full-attention slots are append rows, the
 //! sliding-window slots window rows (the last 1,024, or the drafter's 2,048),
@@ -60,21 +61,22 @@ pub const META_BYTES: usize = 64;
 /// Drafter layers after the 48 target slots: slot `VISITS + l`
 /// (`kMaxDraftLayers`, `Drafter::kMaxLayers`).
 pub const MAX_DRAFT_LAYERS: usize = 5;
-/// The drafter's Markov vector, F32 `[2304]` (`kDraftFBytes`).
+/// The removed DSpark drafter's Markov vector, F32 `[2304]`: unused, it
+/// keeps the component ids (`kDraftFBytes`).
 pub const DRAFT_F_BYTES: usize = 2304 * 4;
-/// Tokens of one prefill pass (`Engine::kUbatch`): the window rings hold
-/// one more pass than their window.
-pub const UBATCH: u32 = 4096;
+/// Most tokens of one prefill pass (`Engine::kUbatch`): the window rings
+/// hold one more pass than their window.
+pub const UBATCH: u32 = 6144;
+/// Tokens of a pass that is not the last (`Engine::kPassStride`): a
+/// remainder of up to a ubatch runs as one pass instead of a full pass and a
+/// short one.
+pub const PASS_STRIDE: u32 = 4096;
 /// K/V rows backed past a frontier, one prefill key tile
 /// (`Session::kKvMarginRows`): the margin of the session's account.
 pub const KV_MARGIN_ROWS: usize = 64;
 /// One entry of the device slot table: K, V and convolution pointers, the
 /// row capacity and padding (`fast::SlotEntry`).
 pub const SLOT_ENTRY_BYTES: usize = 32;
-/// Rows a DSpark window layer reads (`Drafter::kWindow`).
-pub const DSPARK_WINDOW: Rows = 1024;
-/// Rows a DFlash2 layer reads (`Drafter::kD2Window`).
-pub const DFLASH2_WINDOW: Rows = 2048;
 
 /// The physical layer of visit slot `slot` (`NewSession`'s `phys`).
 pub fn slot_phys(slot: usize) -> usize {
@@ -98,7 +100,7 @@ pub struct DraftShape {
     pub layers: u32,
     /// Rows a window layer keeps.
     pub window: Rows,
-    /// Layers that keep every position.
+    /// Layers that keep every position (none of the DFlash2 drafter's).
     pub global: [bool; MAX_DRAFT_LAYERS],
 }
 
@@ -114,30 +116,19 @@ impl DraftShape {
         Self::default()
     }
 
-    /// The DSpark drafter: three layers, layer 1 global
-    /// (`Drafter::WindowLayer`), windows of 1,024 rows.
-    pub fn dspark() -> Self {
-        let mut global = [false; MAX_DRAFT_LAYERS];
-        global[1] = true;
-        Self { layers: 3, window: DSPARK_WINDOW, global }
-    }
-
-    /// The DFlash2 drafter: five window layers of 2,048 rows.
+    /// The DFlash2 drafter: five layers (`Drafter::kLayers`), every one
+    /// keeping a window of 2,048 rows (`Drafter::kWindow`).
     pub fn dflash2() -> Self {
-        Self { layers: 5, window: DFLASH2_WINDOW, global: [false; MAX_DRAFT_LAYERS] }
+        Self {
+            layers: crate::drafter::LAYERS as u32,
+            window: crate::drafter::WINDOW as Rows,
+            global: [false; MAX_DRAFT_LAYERS],
+        }
     }
 
     /// The shape of `drafter` (none: no drafter; `DraftShape::Of`).
     pub fn of(drafter: Option<&crate::drafter::Drafter>) -> Self {
-        let Some(d) = drafter else {
-            return Self::none();
-        };
-        let layers = d.layers().min(MAX_DRAFT_LAYERS);
-        let mut global = [false; MAX_DRAFT_LAYERS];
-        for (l, g) in global.iter_mut().enumerate().take(layers) {
-            *g = !d.window_layer(l);
-        }
-        Self { layers: layers as u32, window: d.window_rows() as Rows, global }
+        if drafter.is_some() { Self::dflash2() } else { Self::none() }
     }
 
     /// Rows of the window rings with this drafter attached: the longer of
@@ -153,11 +144,20 @@ impl DraftShape {
     }
 }
 
+/// Tokens of the next prefill pass when `remaining` tokens are left and a
+/// pass takes at most `ubatch` (`Engine::NextPass`): all of them up to a
+/// ubatch, else [`PASS_STRIDE`].
+pub fn next_pass(remaining: usize, ubatch: u32) -> usize {
+    let ubatch = ubatch as usize;
+    if remaining <= ubatch { remaining } else { ubatch.min(PASS_STRIDE as usize) }
+}
+
 /// Whether a checkpoint at `boundary` can be captured inside the prefill
-/// pass that consumes `consumed` tokens from `offset` in passes of `ubatch`
-/// (`Engine::CanCaptureInPass`): a boundary that ends its pass always can; one
-/// inside a pass only while the window rows it needs, from the first chunk
-/// of the longest window on, survive the rest of that pass in the rings.
+/// that consumes `consumed` tokens from `offset` in the passes of
+/// [`next_pass`] (`Engine::CanCaptureInPass`): a boundary that ends its pass
+/// always can; one inside a pass only while the window rows it needs, from
+/// the first chunk of the longest window on, survive the rest of that pass
+/// in the rings.
 pub fn can_capture_in_pass(
     offset: usize,
     consumed: usize,
@@ -168,10 +168,12 @@ pub fn can_capture_in_pass(
     if consumed == 0 || boundary <= offset || boundary >= offset + consumed {
         return false;
     }
+    // The pass holding `boundary`.
+    let mut u_end = offset + next_pass(consumed, ubatch);
+    while u_end < boundary {
+        u_end += next_pass(offset + consumed - u_end, ubatch);
+    }
     let ubatch = ubatch as usize;
-    let u_idx = (boundary - offset - 1) / ubatch;
-    let u_start = offset + u_idx * ubatch;
-    let u_end = (offset + consumed).min(u_start + ubatch);
     if boundary == u_end {
         return true;
     }
@@ -611,9 +613,8 @@ mod tests {
 
     #[test]
     fn ring_rows_are_window_plus_one_pass() {
-        assert_eq!(DraftShape::none().ring_rows(UBATCH), 1024 + 4096);
-        assert_eq!(DraftShape::dspark().ring_rows(UBATCH), 1024 + 4096);
-        assert_eq!(DraftShape::dflash2().ring_rows(UBATCH), 2048 + 4096);
+        assert_eq!(DraftShape::none().ring_rows(UBATCH), 1024 + 6144);
+        assert_eq!(DraftShape::dflash2().ring_rows(UBATCH), 2048 + 6144);
         assert_eq!(DraftShape::none().ring_rows(2048), 3072);
     }
 
@@ -633,9 +634,9 @@ mod tests {
                 d.buffers().iter().filter(|b| b.kind == gufo_mem::StateKind::Context).count(),
                 16
             );
-            // 80 rings of 5,120 rows: 800 MiB.
+            // 80 rings of 7,168 rows: 1,120 MiB.
             let rings = 80 * 2048 * ring;
-            assert_eq!(rings, 800 << 20);
+            assert_eq!(rings, 1120 << 20);
             let fixed = rings + 48 * 79_872 + 48 * 32 + 200_058 * 4;
             assert_eq!(layout.session_bytes(), 32 * 1024 * context as usize + fixed);
             // Pages: every region rounds up to whole 2 MiB pages.
@@ -646,7 +647,7 @@ mod tests {
         // and the logits.
         let layout = declare_session_state(&c, 4096, ring as u32, &DraftShape::none()).unwrap();
         let d = &layout.declaration;
-        assert_eq!(d.buffer_bytes(layout.k[0], StateBytes::Size), Some(2048 * 5120));
+        assert_eq!(d.buffer_bytes(layout.k[0], StateBytes::Size), Some(2048 * 7168));
         assert_eq!(d.buffer_bytes(layout.v[5], StateBytes::Size), Some(2048 * 4096));
         assert_eq!(d.buffer_bytes(layout.conv, StateBytes::Size), Some(48 * 79_872));
         assert_eq!(d.buffer_bytes(layout.table, StateBytes::Size), Some(1536));
@@ -661,23 +662,12 @@ mod tests {
     fn drafter_state() {
         let c = config();
         let context = 32_000u32;
-        let dspark = DraftShape::dspark();
-        let ring = dspark.ring_rows(UBATCH);
-        let plain = declare_session_state(&c, context, ring, &DraftShape::none()).unwrap();
-        let layout = declare_session_state(&c, context, ring, &dspark).unwrap();
-        // Layers 0 and 2 are rings, layer 1 a context region, then the
-        // Markov vector.
-        let ring_bytes = 2048 * ring as usize;
-        assert_eq!(
-            layout.session_bytes() - plain.session_bytes(),
-            4 * ring_bytes + 2 * 2048 * context as usize + 9216
-        );
-        assert_eq!(layout.context_bytes() - plain.context_bytes(), 2 * 2048 * context as usize);
+        // Five rings per K and V, then the (unused) Markov vector.
         let dflash2 = DraftShape::dflash2();
         let ring = dflash2.ring_rows(UBATCH);
         let plain = declare_session_state(&c, context, ring, &DraftShape::none()).unwrap();
         let layout = declare_session_state(&c, context, ring, &dflash2).unwrap();
-        assert_eq!(layout.session_bytes() - plain.session_bytes(), 10 * 2048 * 6144 + 9216);
+        assert_eq!(layout.session_bytes() - plain.session_bytes(), 10 * 2048 * 8192 + 9216);
         assert_eq!(layout.context_bytes(), plain.context_bytes());
         assert_eq!(layout.draft_k.len(), 5);
         assert_eq!(layout.draft_f.map(StateBufferId::index), Some(99 + 10));
@@ -721,43 +711,36 @@ mod tests {
         assert!(!layout.drafter());
         assert_eq!(
             (layout.vocab(), layout.logits_bytes(), layout.ring_rows()),
-            (200_058, 800_232, 5120)
+            (200_058, 800_232, 7168)
         );
         // Rows and histories of a session: 8 x 2 global streams, 40 x 2 rings.
-        assert_eq!(layout.session_bytes(1000), 3_833_856 + 16 * 2048 * 1000 + 80 * 2048 * 5120);
+        assert_eq!(layout.session_bytes(1000), 3_833_856 + 16 * 2048 * 1000 + 80 * 2048 * 7168);
     }
 
     #[test]
     fn drafter_components() {
         let c = config();
-        let layout = StateLayout::new(&c, 1024 + 4096, DraftShape::dspark()).unwrap();
-        let comps = &layout.components()[99..];
-        assert_eq!(comps.len(), 7);
-        assert_eq!((comps[0].part, comps[0].descriptor.state_bytes), (Part::DraftF, 9216));
-        let rows: Vec<_> = comps[1..]
-            .iter()
-            .map(|x| (x.part, x.visit, x.global, x.descriptor.kind, x.descriptor.window_rows))
-            .collect();
-        use ComponentKind::{AppendRows, WindowRows};
-        assert_eq!(
-            rows,
-            [
-                (Part::Key, 48, false, WindowRows, 1024),
-                (Part::Value, 48, false, WindowRows, 1024),
-                (Part::Key, 49, true, AppendRows, 0),
-                (Part::Value, 49, true, AppendRows, 0),
-                (Part::Key, 50, false, WindowRows, 1024),
-                (Part::Value, 50, false, WindowRows, 1024),
-            ]
-        );
-        assert_eq!(layout.session_bytes(10), 3_833_856 + 9216 + 18 * 2048 * 10 + 84 * 2048 * 5120);
-        // DFlash2: five window layers of 2,048 rows; the target's windows
-        // stay 1,024.
+        // Five window layers of 2,048 rows after the (unused) Markov vector;
+        // the target's windows stay 1,024.
         let layout = StateLayout::new(&c, 2048 + 4096, DraftShape::dflash2()).unwrap();
         let comps = layout.components();
         assert_eq!(comps.len(), 99 + 11);
+        assert_eq!((comps[99].part, comps[99].descriptor.state_bytes), (Part::DraftF, 9216));
         assert_eq!(comps[3].descriptor.window_rows, 1024);
-        assert!(comps[100..].iter().all(|x| x.descriptor.window_rows == 2048 && !x.global));
+        let rows: Vec<_> = comps[100..]
+            .iter()
+            .map(|x| (x.part, x.visit, x.global, x.descriptor.kind, x.descriptor.window_rows))
+            .collect();
+        let want: Vec<_> = (48..53)
+            .flat_map(|v| {
+                [Part::Key, Part::Value].map(|p| (p, v, false, ComponentKind::WindowRows, 2048))
+            })
+            .collect();
+        assert_eq!(rows, want);
+        assert_eq!(
+            layout.session_bytes(10),
+            3_833_856 + 9216 + 16 * 2048 * 10 + 90 * 2048 * (2048 + 4096)
+        );
         // A ring must hold the longest window and a chunk.
         assert!(StateLayout::new(&c, 2048 + 254, DraftShape::dflash2()).is_err());
         assert!(StateLayout::new(&c, 2048 + 255, DraftShape::dflash2()).is_ok());
@@ -800,6 +783,18 @@ mod tests {
     }
 
     #[test]
+    fn passes() {
+        // A remainder of up to a ubatch is one pass; longer prefills go in
+        // strides.
+        assert_eq!(next_pass(100, UBATCH), 100);
+        assert_eq!(next_pass(6144, UBATCH), 6144);
+        assert_eq!(next_pass(6145, UBATCH), 4096);
+        assert_eq!(next_pass(20_000, UBATCH), 4096);
+        // A ubatch below the stride is the stride.
+        assert_eq!(next_pass(5000, 2048), 2048);
+    }
+
+    #[test]
     fn in_pass_checkpoints() {
         let (u, w) = (UBATCH, 1024);
         // The end of a pass, and outside the pass.
@@ -813,12 +808,15 @@ mod tests {
         assert!(can_capture_in_pass(0, 8192, 1024, u, w));
         // A short last pass.
         assert!(can_capture_in_pass(4096, 1000, 4500, u, w));
-        // Every interior boundary of a full pass fits: the ring is window +
-        // pass.
+        // Every interior boundary of two strides fits: the ring is window +
+        // ubatch.
         assert!((1..8192).all(|b| can_capture_in_pass(0, 8192, b, u, w)));
-        // A pass that starts off a chunk boundary can lose them: the rows
-        // from 3,072 on span 5,220 rows at the end of the pass at 8,292.
-        assert!(!can_capture_in_pass(100, 8192, 4197, u, w));
-        assert!(can_capture_in_pass(100, 8192, 4196, u, w));
+        // A stride and a remainder of a whole ubatch from off a chunk
+        // boundary can lose them: the rows from 3,072 on span 7,268 rows at
+        // the end of the second pass at 10,340.
+        assert!(can_capture_in_pass(100, 10_240, 4196, u, w));
+        assert!(!can_capture_in_pass(100, 10_240, 4197, u, w));
+        assert!(!can_capture_in_pass(100, 10_240, 4351, u, w));
+        assert!(can_capture_in_pass(100, 10_240, 4352, u, w));
     }
 }

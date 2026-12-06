@@ -162,6 +162,16 @@ bool AddStates(const float* const* states, std::uint32_t n, kf::MixJob* j) {
   return true;
 }
 
+/// AddStates with the states' optional F16 copies (MixJob::sh).
+bool AddStates16(const float* const* states, const void* const* states16,
+                 std::uint32_t n, kf::MixJob* j) {
+  if (!AddStates(states, n, j))
+    return false;
+  for (std::uint32_t i = 0; i < n; ++i)
+    j->sh[i] = states16[i];
+  return true;
+}
+
 // --- decode attention
 // ------------------------------------------------------------
 
@@ -236,19 +246,18 @@ bool MakeCtl(const float* x, std::uint32_t x_step, std::uint32_t xstride,
   return true;
 }
 
-bool MakeCtlP(const float* x, std::uint32_t x_step, std::uint32_t ldx,
-              const float* msg, std::uint32_t ldm, const float* minv,
-              const float* xinv, std::uint32_t jobs, std::uint32_t t,
-              kf::CtlPJobs* cj) {
+/// MakeCtlP without the input pointers (x and msg): the strides and the
+/// inverse RMS.
+bool MakeCtlPShape(std::uint32_t x_step, std::uint32_t ldx, std::uint32_t ldm,
+                   const float* minv, const float* xinv, std::uint32_t jobs,
+                   std::uint32_t t, kf::CtlPJobs* cj) {
   if (jobs == 0 || jobs > 3 || t == 0 || (x_step != 0 && x_step != kEmbd) ||
       !Fit({ldx, ldm, t}))
     return false;
   cj->n = I(jobs);
   for (std::uint32_t j = 0; j < jobs; ++j) {
     kf::CtlPJob& c = cj->j[j];
-    c.x = x + static_cast<std::size_t>(j) * x_step;
     c.ldx = I(ldx);
-    c.msg = msg + static_cast<std::size_t>(j) * kEmbd;
     c.ldm = I(ldm);
     c.minv = minv != nullptr ? minv + static_cast<std::size_t>(j) * t : nullptr;
     c.xinv = xinv != nullptr
@@ -258,20 +267,43 @@ bool MakeCtlP(const float* x, std::uint32_t x_step, std::uint32_t ldx,
   return true;
 }
 
+bool MakeCtlP(const float* x, std::uint32_t x_step, std::uint32_t ldx,
+              const float* msg, std::uint32_t ldm, const float* minv,
+              const float* xinv, std::uint32_t jobs, std::uint32_t t,
+              kf::CtlPJobs* cj) {
+  if (!MakeCtlPShape(x_step, ldx, ldm, minv, xinv, jobs, t, cj))
+    return false;
+  for (std::uint32_t j = 0; j < jobs; ++j) {
+    cj->j[j].x = x + static_cast<std::size_t>(j) * x_step;
+    cj->j[j].msg = msg + static_cast<std::size_t>(j) * kEmbd;
+  }
+  return true;
+}
+
 }  // namespace
 
 // --- kernels.hpp -------------------------------------------------------------
 
-bool MixStates(const float* const* states, std::uint32_t n, const float* query,
-               std::uint32_t nq, std::uint32_t dim, std::uint32_t t_count,
-               float* out, float eps, float* inv_out, hipStream_t stream) {
+bool MixStates(const float* const* states, const void* const* states16,
+               std::uint32_t n, const float* query, std::uint32_t nq,
+               std::uint32_t dim, std::uint32_t t_count, float* out, float eps,
+               float* inv_out, void* out16, hipStream_t stream) {
   if (n == 0 || n > 8 || nq == 0 || nq > 4 || dim == 0 || t_count == 0 ||
-      !Fit({dim, t_count}))
+      !Fit({dim, t_count}) || (out == nullptr) == (out16 == nullptr))
+    return false;
+  // Only the 2304-wide kernel reads or writes F16 rows.
+  bool half = out16 != nullptr;
+  for (std::uint32_t i = 0; i < n; ++i)
+    half = half || states16[i] != nullptr;
+  if (half && dim != kEmbd)
     return false;
   kh::MixStates st{};
-  for (std::uint32_t i = 0; i < n; ++i)
+  for (std::uint32_t i = 0; i < n; ++i) {
+    st.h16[st.n] = states16[i];
     st.ptr[st.n++] = states[i];
-  kh::Mix(stream, st, query, I(nq), I(dim), I(t_count), out, eps, inv_out);
+  }
+  kh::Mix(stream, st, query, I(nq), I(dim), I(t_count), out, eps, inv_out,
+          out16);
   return true;
 }
 
@@ -554,22 +586,23 @@ bool Touch(const void* const* ranges, const std::size_t* bytes,
 
 // --- fast.hpp: mixes, norms, loop controllers --------------------------------
 
-bool MixRows(const float* const* states, std::uint32_t n, const float* query,
-             std::uint32_t nq, float* out0, float* out1, float* out2,
-             void* half0, void* half1, void* half2, const float* nw0,
-             const float* nw1, const float* nw2, std::uint32_t ntok, float eps,
-             hipStream_t stream) {
+bool MixRows(const float* const* states, const void* const* states16,
+             std::uint32_t n, const float* query, std::uint32_t nq, float* out0,
+             float* out1, float* out2, void* half0, void* half1, void* half2,
+             const float* nw0, const float* nw1, const float* nw2,
+             std::uint32_t ntok, float eps, hipStream_t stream) {
   float* const out[3] = {out0, out1, out2};
   void* const half[3] = {half0, half1, half2};
   const float* const nw[3] = {nw0, nw1, nw2};
   kf::MixJob j{};
   if (nq == 0 || nq > 3 || ntok == 0 || ntok > 65535 ||
-      !AddStates(states, n, &j))
+      !AddStates16(states, states16, n, &j))
     return false;
-  // Every query writes its own rows; none is left for `out`.
+  // Every query writes its own rows (F32, F16 or both); none is left for
+  // `out`.
   for (std::uint32_t q = 0; q < 3; ++q)
-    if ((q < nq) != (out[q] != nullptr) ||
-        (q >= nq && (half[q] != nullptr || nw[q] != nullptr)))
+    if ((q < nq) != (out[q] != nullptr || half[q] != nullptr) ||
+        (q >= nq && nw[q] != nullptr))
       return false;
   j.query = query;
   j.out = nullptr;
@@ -970,32 +1003,89 @@ bool RowsLinearSample(const float* logits, std::uint32_t rows,
 // --- fast.hpp: prefill
 // ---------------------------------------------------------
 
+namespace {
+/// DenseItemsOf's layout: the count, then `slots` experts, first rows and
+/// row counts.
+kf::GemmItems DenseItems(const std::int32_t* items, std::uint32_t slots,
+                         std::uint32_t tile) {
+  auto* it = const_cast<std::int32_t*>(items);
+  return {it,
+          it + 1,
+          it + 1 + slots,
+          it + 1 + 2 * std::size_t{slots},
+          I(slots),
+          I(tile)};
+}
+
+/// Rows of W a dense GEMM's tile takes: 64 (64-token items) or 128.
+std::uint32_t DenseRows(std::uint32_t tile) {
+  return tile == 64 ? 64 : 128;
+}
+
+/// fast.hip's k_gemm_items, for the 256-token items DenseItemsOf refuses.
+__global__ void k_dense_items(int m, int tile, int* it, int slots) {
+  const int i = threadIdx.x, n = (m + tile - 1) / tile;
+  if (i == 0)
+    it[0] = n;
+  if (i < n) {
+    it[1 + i] = 0;
+    it[1 + slots + i] = tile * i;
+    it[1 + 2 * slots + i] = min(tile, m - tile * i);
+  }
+}
+}  // namespace
+
 bool GemmDense(const void* w, std::uint32_t m, std::uint32_t k, const void* ah,
                float* out, const std::int32_t* items, std::uint32_t tokens,
                std::uint32_t tile, hipStream_t stream) {
-  if ((tile != 64 && tile != 128) || m == 0 || m % tile != 0 ||
+  if ((tile != 64 && tile != 128 && tile != 256) || m == 0 ||
+      m % DenseRows(tile) != 0 ||
       (k != 2304 && k != 3072 && (k != 9216 || tile != 64)) || tokens == 0 ||
       !Fit({m}))
     return false;
   const std::uint32_t slots = (tokens + tile - 1) / tile;
   if (slots > 1024)
     return false;
-  // DenseItemsOf's layout: the count, then `slots` experts, first rows and
-  // row counts.
-  const kf::GemmItems it{items,
-                         items + 1,
-                         items + 1 + slots,
-                         items + 1 + 2 * std::size_t{slots},
-                         I(slots),
-                         I(tile)};
-  kf::GemmDense(stream, w, I(m), I(k), ah, out, it);
+  kf::GemmDense(stream, w, I(m), I(k), ah, out, DenseItems(items, slots, tile));
+  return true;
+}
+
+bool GemmDenseMulti(const void* w0, std::uint32_t m0, const void* ah0,
+                    float* out0, const void* w1, std::uint32_t m1,
+                    const void* ah1, float* out1, const void* w2,
+                    std::uint32_t m2, const void* ah2, float* out2,
+                    const void* w3, std::uint32_t m3, const void* ah3,
+                    float* out3, const void* w4, std::uint32_t m4,
+                    const void* ah4, float* out4, const std::int32_t* items,
+                    std::uint32_t tokens, std::uint32_t tile,
+                    hipStream_t stream) {
+  const kf::DenseJob jobs[5] = {{w0, I(m0), ah0, out0},
+                                {w1, I(m1), ah1, out1},
+                                {w2, I(m2), ah2, out2},
+                                {w3, I(m3), ah3, out3},
+                                {w4, I(m4), ah4, out4}};
+  if (tile != 256 || tokens == 0)
+    return false;
+  for (const std::uint32_t m : {m0, m1, m2, m3, m4})
+    if (m == 0 || m % 128 != 0 || !Fit({m}))
+      return false;
+  const std::uint32_t slots = (tokens + tile - 1) / tile;
+  if (slots > 1024)
+    return false;
+  kf::GemmDenseMulti(stream, jobs, 5, DenseItems(items, slots, tile));
   return true;
 }
 
 void GemmDenseItems(std::int32_t* items, std::uint32_t tokens,
                     std::uint32_t tile, hipStream_t stream) {
-  // The contract keeps tile at 64 or 128 and ceil(tokens / tile) <= 1024.
+  // The contract keeps tile at 64, 128 or 256 and ceil(tokens / tile) <=
+  // 1024.
   const std::uint32_t slots = (tokens + tile - 1) / tile;
+  if (tile == 256) {
+    k_dense_items<<<1, slots, 0, stream>>>(I(tokens), I(tile), items,
+                                            I(slots));
+    return;
+  }
   kf::DenseItemsOf(stream, I(tokens), I(tile), items, I(slots));
 }
 
@@ -1026,8 +1116,8 @@ kf::MoeWs RouteWs(const std::int32_t* route, const float* posw, std::uint32_t p,
 }
 
 bool RouteGeometry(std::uint32_t p, std::uint32_t tile) {
-  return (tile == 32 || tile == 64 || tile == 128) && p != 0 && p % 8 == 0 &&
-         Fit({MoeRouteWords(p, tile)});
+  return (tile == 32 || tile == 64 || tile == 128 || tile == 256) && p != 0 &&
+         p % 8 == 0 && Fit({MoeRouteWords(p, tile)});
 }
 }  // namespace
 
@@ -1059,7 +1149,7 @@ bool MoeGuPrefill(const void* w, int type, const float* escale, const void* ah,
 }
 
 bool MoeDownPrefill(const void* w, int type, const float* escale,
-                    const void* act16, float* pairs, const std::int32_t* ids,
+                    const void* act16, void* pairs, const std::int32_t* ids,
                     const std::int32_t* route, const float* posw,
                     std::uint32_t p, std::uint32_t tile, hipStream_t stream) {
   (void)ids;
@@ -1068,9 +1158,23 @@ bool MoeDownPrefill(const void* w, int type, const float* escale,
     return false;
   int max_items = 0;
   const kf::MoeWs ws = RouteWs(route, posw, p, tile, &max_items);
-  kf::MoeDownPrefill(stream, fmt, I(tile), w, escale, act16, pairs, ws,
-                     max_items, kEmbd);
+  // Gufo's float* `ye`, which the kernel writes as F16 rows.
+  kf::MoeDownPrefill(stream, fmt, I(tile), w, escale, act16,
+                     static_cast<float*>(pairs), ws, max_items, kEmbd);
   return true;
+}
+
+void MoeTail(const void* pairs, float* state, const float* w, float* cur,
+             int t, int c, float scale, const float* sw, hipStream_t stream) {
+  kf::MoeTail(stream, static_cast<const float*>(pairs), state, w, cur, t, c,
+              scale, sw);
+}
+
+void MoeTailStateCapture(const void* pairs, const float* old_state,
+                         float* dst_state, int t, int c, const float* sw,
+                         hipStream_t stream) {
+  kf::MoeTailStateCapture(stream, static_cast<const float*>(pairs), old_state,
+                          dst_state, t, c, sw);
 }
 
 bool AttnPrefill(std::uint32_t n, std::uint32_t pos0, std::uint32_t cap,
@@ -1081,11 +1185,13 @@ bool AttnPrefill(std::uint32_t n, std::uint32_t pos0, std::uint32_t cap,
                  const float* rclip, void* kc, void* vc, void* qn, float* rn,
                  const void* bt, const float* sink, const float* gate,
                  float* out, void* out16, float qk_thr, float r_thr, float eps,
-                 float tau_floor, float tau_alpha, hipStream_t stream) {
-  // Positions stay below 2^30 (as in decode); either output is written.
+                 float tau_floor, float tau_alpha, std::uint32_t qfrom,
+                 hipStream_t stream) {
+  // Positions stay below 2^30 (as in decode); either output is written; one
+  // query row at least.
   if (n == 0 || cap == 0 || !Fit({cap}) || n > (1U << 30) ||
       pos0 > (1U << 30) - n || (kdyn == nullptr) != (vdyn == nullptr) ||
-      (out == nullptr && out16 == nullptr))
+      (out == nullptr && out16 == nullptr) || qfrom >= n)
     return false;
   kf::PrefillAttn a{};
   a.n = I(n);
@@ -1119,6 +1225,7 @@ bool AttnPrefill(std::uint32_t n, std::uint32_t pos0, std::uint32_t cap,
   a.eps = eps;
   a.tau_floor = tau_floor;
   a.tau_alpha = tau_alpha;
+  a.qfrom = I(qfrom);
   kf::AttnPrefill(stream, a);
   return true;
 }
@@ -1165,31 +1272,70 @@ bool CtlPrefillBf16(const float* x, std::uint32_t x_step, std::uint32_t ldx,
   return true;
 }
 
-bool CtlPrefillNorm(const float* x, std::uint32_t x_step, std::uint32_t ldx,
-                    const float* msg, std::uint32_t ldm, const float* minv,
-                    const float* xinv, const void* const* down,
-                    const void* const* gain4, const void* const* forget4,
-                    const float* const* nw, float* const* g64,
-                    void* const* half, std::uint32_t jobs, float* out0,
-                    float* out1, float* out2, std::uint32_t t, float eps,
-                    hipStream_t stream) {
+namespace {
+/// The fused jobs' weights and outputs (k_ctl_fused reads down, gain,
+/// forget, nw and writes nout16 and, when given, nout).
+bool FusedCtl(kf::CtlPJobs& cj, std::uint32_t jobs, const void* const* down,
+              const void* const* gain, const void* const* forget,
+              const float* const* nw, void* const* half, float* out0,
+              float* out1, float* out2, bool in16) {
   float* const out[3] = {out0, out1, out2};
-  kf::CtlPJobs cj{};
-  if (!MakeCtlP(x, x_step, ldx, msg, ldm, minv, xinv, jobs, t, &cj))
-    return false;
   for (std::uint32_t j = jobs; j < 3; ++j)
     if (out[j] != nullptr)
       return false;
   for (std::uint32_t j = 0; j < jobs; ++j) {
     kf::CtlPJob& c = cj.j[j];
     c.down = down[j];
-    c.g64 = g64[j];
+    c.gain = gain[j];
+    c.forget = forget[j];
     c.half = 1;
     c.nw = nw[j];
-    c.gain4 = gain4[j];
-    c.forget4 = forget4[j];
     c.nout = out[j];
     c.nout16 = half[j];
+    c.in16 = in16 ? 1 : 0;
+  }
+  return true;
+}
+}  // namespace
+
+bool CtlPrefillNorm(const float* x, std::uint32_t x_step, std::uint32_t ldx,
+                    const float* msg, std::uint32_t ldm, const float* minv,
+                    const float* xinv, const void* const* down,
+                    const void* const* gain, const void* const* forget,
+                    const float* const* nw, void* const* half,
+                    std::uint32_t jobs, float* out0, float* out1, float* out2,
+                    std::uint32_t t, float eps, hipStream_t stream) {
+  kf::CtlPJobs cj{};
+  if (!MakeCtlP(x, x_step, ldx, msg, ldm, minv, xinv, jobs, t, &cj) ||
+      !FusedCtl(cj, jobs, down, gain, forget, nw, half, out0, out1, out2,
+                false))
+    return false;
+  kf::CtlPrefill(stream, cj, I(t), eps);
+  return true;
+}
+
+bool CtlPrefillNorm16(const void* x, std::uint32_t x_step, std::uint32_t ldx,
+                      const void* msg, std::uint32_t ldm, const float* minv,
+                      const float* xinv, const void* const* down,
+                      const void* const* gain, const void* const* forget,
+                      const float* const* nw, void* const* half,
+                      std::uint32_t jobs, float* out0, float* out1,
+                      float* out2, std::uint32_t t, float eps,
+                      hipStream_t stream) {
+  kf::CtlPJobs cj{};
+  if (!MakeCtlPShape(x_step, ldx, ldm, minv, xinv, jobs, t, &cj) ||
+      !FusedCtl(cj, jobs, down, gain, forget, nw, half, out0, out1, out2,
+                true))
+    return false;
+  // MakeCtlP's pointers in F16 elements (Gufo's H16At): job j reads x +
+  // j * x_step and msg + j * 2304.
+  const auto* xh = static_cast<const _Float16*>(x);
+  const auto* mh = static_cast<const _Float16*>(msg);
+  for (std::uint32_t j = 0; j < jobs; ++j) {
+    cj.j[j].x = reinterpret_cast<const float*>(
+        xh + static_cast<std::size_t>(j) * x_step);
+    cj.j[j].msg = reinterpret_cast<const float*>(
+        mh + static_cast<std::size_t>(j) * kEmbd);
   }
   kf::CtlPrefill(stream, cj, I(t), eps);
   return true;
@@ -1209,6 +1355,11 @@ bool RouterPrefillBf16(const void* w, const float* x, float* logits,
     return false;
   kf::RouterPrefill(stream, w, x, logits, I(t), true);
   return true;
+}
+
+void Skinny16Prefill(const void* h16, const float* w, int rows, float* out,
+                     int ldo, int t, hipStream_t stream) {
+  kf::Skinny16Prefill(stream, h16, w, 0, rows, out, ldo, t);
 }
 
 }  // namespace gufo::models::inkling2::flat

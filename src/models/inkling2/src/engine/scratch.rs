@@ -61,6 +61,12 @@ pub(crate) struct Prefill {
     pub bankout: DeviceBuffer<f32>,
     pub blocks: [DeviceBuffer<f32>; 6],
     pub bank: [DeviceBuffer<f32>; 4],
+    /// F16 copies of the finished blocks, the bank and the bank's end state
+    /// (`blocks16`, `bank16`, `bankout16`): the mixes read them instead.
+    /// Swapped together with their F32 buffers; a resume makes them again.
+    pub blocks16: [DeviceBuffer<F16>; 6],
+    pub bank16: [DeviceBuffer<F16>; 4],
+    pub bankout16: DeviceBuffer<F16>,
     pub ao: DeviceBuffer<f32>,
     /// `[U][3][2304]`
     pub mixed: DeviceBuffer<f32>,
@@ -91,7 +97,9 @@ pub(crate) struct Prefill {
     pub wts: DeviceBuffer<f32>,
     pub dynk: DeviceBuffer<f32>,
     pub dynv: DeviceBuffer<f32>,
-    /// Per-(token, slot) expert outputs, `[U][8][2304]`.
+    /// Per-(token, slot) expert outputs, `[U][8][2304]`: F16 rows without
+    /// the routing weight from the fast kernels (in the first half), F32
+    /// from the generic ones.
     pub ye: DeviceBuffer<f32>,
     pub ids: DeviceIndices,
     pub tok: DeviceIndices,
@@ -125,15 +133,13 @@ pub(crate) struct Prefill {
     /// The live activations around a yield (`spill_buf`), from the first one.
     pub spill: Option<Vec<DeviceBuffer<f32>>>,
     /// The drafter's features of the ubatch's rows from `draft_from` on,
-    /// `[U][4][2304]`: F32 (`p_feat`), or F16 for DFlash2 (`p_feat16`);
+    /// F16 `[U][4][2304]` (`p_feat16`, the dense injection GEMMs' input);
     /// made when the drafter attaches.
-    pub feat: Option<DeviceBuffer<f32>>,
     pub feat16: Option<DeviceBuffer<F16>>,
     /// The features around a yield (`p_feat_spill`), from the first one.
-    pub feat_spill: Option<DeviceBuffer<f32>>,
     pub feat16_spill: Option<DeviceBuffer<F16>>,
-    /// The Markov vectors of up to [`MAX_PASS_CHECKPOINTS`] interior
-    /// checkpoints, `[slot][2304]` (`cp_draft_f`; with a drafter).
+    /// The (unused) Markov vectors of up to [`MAX_PASS_CHECKPOINTS`]
+    /// interior checkpoints, `[slot][2304]` (`cp_draft_f`; with a drafter).
     pub cp_draft_f: Option<DeviceBuffer<f32>>,
 }
 
@@ -149,6 +155,9 @@ impl Prefill {
             bankout: alloc(stream, u * e)?,
             blocks: bufs(stream, u * e)?,
             bank: bufs(stream, u * e)?,
+            blocks16: bufs(stream, u * e)?,
+            bank16: bufs(stream, u * e)?,
+            bankout16: alloc(stream, u * e)?,
             ao: alloc(stream, u * e)?,
             mixed: alloc(stream, u * 3 * e)?,
             ctl: bufs(stream, u * e)?,
@@ -192,9 +201,7 @@ impl Prefill {
             moe: alloc(stream, if generic_moe { u } else { 1 } * e)?,
             cp_conv: Some(alloc(stream, MAX_PASS_CHECKPOINTS * CP_CONV_FLOATS)?),
             spill: None,
-            feat: None,
             feat16: None,
-            feat_spill: None,
             feat16_spill: None,
             cp_draft_f: None,
         })

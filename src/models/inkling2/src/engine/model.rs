@@ -425,4 +425,16 @@ impl Model {
     pub fn generic_moe(&self) -> bool {
         self.layers.iter().any(|f| f.moe.is_none())
     }
+
+    /// The loop controllers' prefill inputs (the mixes of their visit and
+    /// the messages) are F16 rows: every core visit takes the fused F16
+    /// controllers (BF16 controller weights, the F16 projection and expert
+    /// paths), the only readers of those rows (`Msg16`).
+    pub fn msg16(&self) -> bool {
+        let c = &self.config;
+        self.ctl_half
+            && self.layers[c.core_start as usize..c.core_end as usize]
+                .iter()
+                .all(|f| f.proj && f.moe.is_some())
+    }
 }

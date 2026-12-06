@@ -1,10 +1,12 @@
 # Inkling 2 Mini: checks
 
-The engine, drafters, vision encoder and serving runner run in Rust; the
-device code is Gufo v0.39.0's ([UPSTREAM](../../../../src/models/inkling2/UPSTREAM.md)).
+The engine, drafter, vision encoder and serving runner run in Rust; the
+device code is Gufo v0.40.0's, which removed the DSpark drafter (#1573) and
+changed the prefill's arithmetic (#1589)
+([UPSTREAM](../../../../src/models/inkling2/UPSTREAM.md)).
 The C++ reference programs live in
 [`src/models/inkling2/tests/reference`](../../../../src/models/inkling2/tests/reference)
-(`build.sh` builds them against a v0.39.0 tree with its release preset):
+(`build.sh` builds them against a v0.40.0 tree with its release preset):
 Gufo's own teacher-forcing oracle (`tests/oracle/oracle.cpp`), `greedy.cpp`
 and `vision_dump.cpp`.
 
@@ -12,7 +14,7 @@ and `vision_dump.cpp`.
 
 The tokenizer, chat template, tool dialect and stream decoder against Gufo's
 goldens (`text.rs`; `text_model.rs` with the released GGUF's tokenizer), the
-probe, the weights' layout and the DSpark width policy (`dspark_policy.rs`,
+probe, the weights' layout and the draft width policy (`draft_policy.rs`,
 bit-identical to the C++ policy over 200,000 random operations):
 
 ```sh
@@ -22,18 +24,17 @@ cargo test -p gufo-inkling2 --features models --test text_model
 
 ## Kernels
 
-The kernel crate's launchers keep Gufo's extents (`extents.rs`); the DSpark
-head and the DFlash2 kernels against Gufo's kernel tests (`dspark_head.rs`,
-`dflash2_kernels.rs`):
+The kernel crate's launchers keep Gufo's extents (`extents.rs`); the DFlash2
+kernels against Gufo's kernel tests (`dflash2_kernels.rs`):
 
 ```sh
 cargo test --profile gpu-test -p gufo-inkling2-kernels --features gpu
 ```
 
-## Engine, cache, drafters and vision
+## Engine, cache, drafter and vision
 
 With `GUFO_INKLING2_MODEL`, `GUFO_INKLING2_MMPROJ`,
-`GUFO_INKLING2_DSPARK_MODEL` naming the files and the C++ fixtures in
+`GUFO_INKLING2_DFLASH_MODEL` naming the files and the C++ fixtures in
 `GUFO_INKLING2_ORACLE`, `GUFO_INKLING2_GREEDY` and `GUFO_INKLING2_VISION`:
 
 - `engine_model.rs`: greedy tokens and the oracle's teacher-forced dumps
@@ -42,11 +43,12 @@ With `GUFO_INKLING2_MODEL`, `GUFO_INKLING2_MMPROJ`,
   C++ engine's invariants.
 - `cache_model.rs` (`tests/cache/cache_test.cpp`): chunk invariance,
   capture and restore through the host's inventory adapter (rows in
-  256-row pieces, also from inside the guard of a prefill step), layered
-  and nested paused prefills, in-pass checkpoints.
+  256-row pieces, also from inside the guard of a prefill step, on the
+  streams of its transfer pool), layered and nested paused prefills,
+  in-pass checkpoints.
 - `conformance.rs`: the engine through the host's conformance checks
-  (`gufo-engine-runner`, feature `testing`), without a drafter, with DSpark
-  and with DFlash2 (`GUFO_INKLING2_DFLASH_MODEL`): checkpoints of 3, 1,031,
+  (`gufo-engine-runner`, feature `testing`), without a drafter and with
+  DFlash2: checkpoints of 3, 1,031,
   4,700 and 9,000 tokens (the last past the window rings' first lap)
   restore to the same components, frontier and greedy tokens, also from the
   global rows the adapter lends; a prefill in four layer groups equals an
@@ -56,28 +58,31 @@ With `GUFO_INKLING2_MODEL`, `GUFO_INKLING2_MMPROJ`,
   proposals and verification equal lone ones.
 - `vision_model.rs`: the encoder's rows equal the C++ rows bit for bit for
   every dump; the prompt path hands each prefill chunk its rows.
-- `dspark_model.rs` (`GUFO_INKLING2_DSPARK_MODEL` the DSpark GGUF): mixed
-  batches propose what each request proposes alone, `More` stops where it
-  should, and a greedy request in a coupled batch drafts through the dense
-  head what its sketch route drafts alone (#1500's promise, on real
-  weights).
-- `dflash2_model.rs` (`GUFO_INKLING2_DFLASH_MODEL`): speculative decoding
+- `dflash2_model.rs`: speculative decoding
   with DFlash2 equals plain decoding; batches equal lone proposals; the
   Q8_0 head path; `More`.
 
 ```sh
 cargo test --profile gpu-test -p gufo-inkling2 --features gpu,models \
   --test engine_model --test cache_model --test conformance --test spec_model \
-  --test vision_model --test dspark_model --test dflash2_model
+  --test vision_model --test dflash2_model
 ```
 
 ## Results
 
-2026-12-03, gfx1151, ROCm 10.1, against fixtures recorded from Gufo v0.39.0's
-C++ build on the revisions of the [model page](../../../models/inkling-2-mini/README.md):
+Gufo #1589 changed the prefill's arithmetic (F16 copies of the finished
+blocks, the messages and the expert rows, BF16 WMMA controllers, one-exp
+tanh and SITU), so the engine's fixtures (`GUFO_INKLING2_ORACLE`,
+`GUFO_INKLING2_GREEDY`) are to be recorded again from v0.40.0's C++ build;
+the vision encoder did not change. The results below are the last ones,
+before #1589.
 
-- Launch extents: all 132 launchers within their declared extents; the
-  DSpark head and DFlash2 kernel tests pass.
+2026-12-03, gfx1151, ROCm 10.1, against fixtures recorded from Gufo v0.39.0's
+C++ build on the revisions of the [model page](../../../models/inkling-2-mini/README.md),
+before the DSpark drafter's removal (its checks are gone since):
+
+- Launch extents: all 132 launchers within their declared extents (115
+  since); the DSpark head and DFlash2 kernel tests pass.
 - `engine_model`: greedy tokens (2,600-token prompt, 128 steps) equal the
   C++ engine's; the oracle's prefill, one-token decodes and the first row
   after each of the 48 visits are bit-identical (logits and top-64 order).

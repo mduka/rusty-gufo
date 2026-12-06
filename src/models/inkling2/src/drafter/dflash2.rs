@@ -3,7 +3,7 @@
 //! projection, and the candidate selector.
 //!
 //! Context: each committed token's four features `[f5; f23; f41; f48]` (the
-//! rows the DSpark drafter reads) become `c = rms_norm(fc . f)`, and every
+//! target rows the engine captures) become `c = rms_norm(fc . f)`, and every
 //! layer keeps `K = rope(k_norm(W_k c))`, `V = W_v c` in a ring of the last
 //! 2048 positions. A block `[anchor, mask x 7]` at positions `pos..pos + 7`
 //! runs five layers (non-causal attention over the context window and the
@@ -38,7 +38,7 @@ use gufo_hip::{
 };
 use gufo_inkling2_kernels::{self as k, dflash2 as d2};
 
-use super::{D2_WINDOW, FEATURE_FLOATS, MAX_DRAFT, MAX_SESSIONS, Request, Rows, State, Target};
+use super::{FEATURE_FLOATS, MAX_DRAFT, MAX_SESSIONS, Request, Rows, State, Target, WINDOW};
 use crate::engine::{Error, Result, launched};
 
 /// Hidden width, attention widths, the FFN width, the block.
@@ -94,7 +94,7 @@ fn pinned(len: usize) -> Result<PinnedBuffer<u32>> {
     PinnedBuffer::zeroed(len).map_err(|e| Error::Failed(format!("inkling2 dflash2: pinned: {e}")))
 }
 
-/// A weight matrix (`D2::Mat`): Q8_0 (the DSpark drafter's int8 WMMA GEMV)
+/// A weight matrix (`D2::Mat`): Q8_0 (`q8::Gemv8`'s int8 WMMA GEMV)
 /// or a K-quant of the Q4_K_M recipe (Q4_K, Q6_K: `d2::GemvK`). Activations
 /// are F16, quantized to int8 per 32 values by the GEMVs.
 struct Mat {
@@ -394,7 +394,7 @@ fn gemv(
         if ty == GgmlType::Q8_0 {
             if !q8 {
                 launched(
-                    k::dsp_quant_q8(
+                    k::q8_quant_q8(
                         stream,
                         x16,
                         rows,
@@ -402,12 +402,12 @@ fn gemv(
                         quant.qa8.as_mut_slice(),
                         quant.qs8.as_mut_slice(),
                     ),
-                    "dsp_quant_q8",
+                    "q8_quant_q8",
                 )?;
             }
             q8 = true;
             launched(
-                k::dsp_gemv8nq(
+                k::q8_gemv8nq(
                     stream,
                     n,
                     &ws,
@@ -418,7 +418,7 @@ fn gemv(
                     quant.qa8.as_slice(),
                     quant.qs8.as_slice(),
                 ),
-                "dsp_gemv8nq",
+                "q8_gemv8nq",
             )?;
         } else if kquant {
             launched(
@@ -503,6 +503,10 @@ impl Dflash2 {
         if r.string("general.architecture") != Some(&b"dflash"[..]) {
             return bad("not a DFlash2 GGUF");
         }
+        if r.tensor("selector_hidden.weight").is_none() && r.u32("dflash.block_count") == Some(3) {
+            return bad("a DSpark drafter; Inkling 2 Mini drafts with DFlash2 \
+                 (Inkling-2-Mini-DFlash2-Q4_K_M.gguf) only");
+        }
         let hyper = [
             ("dflash.block_count", 5),
             ("dflash.embedding_length", 2304),
@@ -524,8 +528,8 @@ impl Dflash2 {
         {
             return bad("unsupported DFlash2 selector softcap mode");
         }
-        // the inputs of visits 5, 23 and 41 and the final norm (the DSpark
-        // drafter's features)
+        // the inputs of visits 5, 23 and 41 and the final norm (the features
+        // the engine captures)
         let ids: Vec<i64> = match r.metadata("dflash.target_layers") {
             Some(Value::UIntArray(v)) => v.iter().map(|&x| x as i64).collect(),
             Some(Value::IntArray(v)) => v.clone(),
@@ -696,24 +700,18 @@ impl Dflash2 {
         let h_out = pinned(2 * S * B)?;
         // The mask row: the target's normed embedding of the mask token.
         stream.upload_indices(&[mask_id], &mut blk.d_anchor)?;
-        launched(
-            k::dsp_embed(
-                stream,
-                target.token_embd,
-                target.token_embd_norm,
-                blk.d_anchor.slice(0..1),
-                blk.y.slice(0..E),
-                w.layers[0].attn_norm.view(),
-                blk.x.as_mut_slice(),
-                blk.h.as_mut_slice(),
-                blk.h16.as_mut_slice(),
-                eps,
-                None,
-                None,
-                0,
-                vocab as usize,
-            ),
-            "dsp_embed",
+        k::q8_embed(
+            stream,
+            target.token_embd,
+            target.token_embd_norm,
+            blk.d_anchor.slice(0..1),
+            blk.y.slice(0..E),
+            w.layers[0].attn_norm.view(),
+            blk.x.as_mut_slice(),
+            blk.h.as_mut_slice(),
+            blk.h16.as_mut_slice(),
+            eps,
+            vocab as usize,
         )?;
         stream.copy(blk.x.slice(0..E), blk.mask.as_mut_slice())?;
         stream.synchronize()?;
@@ -838,13 +836,13 @@ impl Dflash2 {
                 )?;
             } else {
                 launched(
-                    k::dsp_to_half(
+                    k::q8_to_half(
                         stream,
                         f,
                         p.n * FEATURE_FLOATS,
                         inj.f16.slice_mut(off * FEATURE_FLOATS..(off + p.n) * FEATURE_FLOATS),
                     ),
-                    "dsp_to_half",
+                    "q8_to_half",
                 )?;
             }
             off += p.n;
@@ -1231,7 +1229,7 @@ impl Dflash2 {
                 )?;
                 // block row 0 sees keys within 2047 positions (the
                 // checkpoint's q - k < 2048); later rows reach as far
-                let window = D2_WINDOW - 1;
+                let window = WINDOW - 1;
                 let lo = st.first.max(rq.pos.saturating_sub(window));
                 let nkeys = rq.pos.saturating_sub(lo) + B;
                 // the wo input's int8 copy (session g's rows), else F16
@@ -1485,7 +1483,7 @@ impl Dflash2 {
             )?;
         } else {
             launched(
-                k::dsp_gemv8(
+                k::q8_gemv8(
                     stream,
                     target.output,
                     head_rows32,
@@ -1496,7 +1494,7 @@ impl Dflash2 {
                     quant.qa.as_mut_slice(),
                     quant.qs.as_mut_slice(),
                 ),
-                "dsp_gemv8",
+                "q8_gemv8",
             )?;
             launched(
                 k::d2_top_k(

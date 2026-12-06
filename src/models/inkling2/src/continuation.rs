@@ -110,8 +110,8 @@ fn general(value: f64) -> String {
 /// cache) it is stable across processes; otherwise `process` names this
 /// process's engine, so a RAM-only cache never leaks across loads.
 /// `drafter` is the attached drafter (a drafter's context rows are part of
-/// the checkpoints): `dspark` or `dflash2` and its GGUF's fingerprint
-/// (`None`: this process's).
+/// the checkpoints): its kind (`dflash2`, the only one) and its GGUF's
+/// fingerprint (`None`: this process's).
 pub fn compatibility_identity(
     tokenizer: &TokenizerData<'_>,
     c: &Inkling2Config,

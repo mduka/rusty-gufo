@@ -10,11 +10,11 @@
 //! With `--mmproj` the vision encoder turns a request's images into the
 //! rows that replace their placeholder tokens ([`crate::vision::prompt`]).
 //!
-//! Where this port differs from Gufo v0.39.0:
+//! Where this port differs from Gufo v0.40.0:
 //!
 //! - A prefill pass split into layer groups pauses between them, where the C++ engine
 //!   calls the host's yield; the state holds the paused pass
-//!   ([`Engine::begin_forward`]). A step is at most one ubatch, as in the
+//!   ([`Engine::begin_forward`]). A step is at most one pass, as in the
 //!   C++, and its in-pass checkpoints are exposed after its last group
 //!   ([`crate::continuation`]), where the C++ consumer reads each inside the
 //!   pass; the session's rows are the same.
@@ -40,17 +40,17 @@ use gufo_core::text::{
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, MappedFile};
 
 use crate::continuation::{self, InPassStep, Reached};
-use crate::drafter::{self, Coupled};
-use crate::dspark_policy::{
-    CopyBackoff, DsparkBackoff, DsparkCalibration, DsparkCosts, choose_dspark_batch_widths,
-    choose_dspark_width,
+use crate::draft_policy::{
+    CopyBackoff, DraftBackoff, DraftCalibration, DraftCosts, choose_draft_batch_widths,
+    choose_draft_width,
 };
+use crate::drafter::{self, Coupled};
 use crate::engine::{
     self, CP_CONV_FLOATS, Engine, ForwardProgress, LinearSample, MAX_BATCH_VERIFY_ROWS,
     MAX_DECODE_BATCH, MAX_PASS_CHECKPOINTS, MAX_VERIFY_ROWS, PassCall, PrefillCheckpoint,
     ProposeRequest, Session,
 };
-use crate::state_layout::{Block, can_capture_in_pass};
+use crate::state_layout::{Block, can_capture_in_pass, next_pass};
 use crate::text::gguf_meta::TokenizerData;
 use crate::text::tokenizer::Tokenizer;
 use crate::text::tool_dialect as dialect;
@@ -66,8 +66,6 @@ pub const MODEL_ID: &str = "inkling-2-mini";
 /// arrival waits for at most one such pass (about 0.9 s). A prompt nobody
 /// can join takes the engine's wider passes (`kSharedPassTokens`).
 const SHARED_PASS_TOKENS: usize = 2048;
-/// Prompt tokens of one prefill step: one engine ubatch (`kMaxStepTokens`).
-const MAX_STEP_TOKENS: usize = 4096;
 /// Layer groups a prefill pass may be split into (`kMaxLayerGroups`).
 const MAX_LAYER_GROUPS: usize = 16;
 /// The context the model was trained for (`NativeContext`'s fallback).
@@ -75,7 +73,7 @@ const NATIVE_CONTEXT: u32 = 1_048_576;
 
 static NEXT_RUNNER: AtomicU64 = AtomicU64::new(1);
 
-/// Rows of an ordinary DSpark verification: the anchor and seven drafts
+/// Rows of an ordinary draft verification: the anchor and seven drafts
 /// (`kNarrowRows`).
 const NARROW_ROWS: usize = drafter::MAX_DRAFT + 1;
 /// Generated tokens that must match a source beyond the DFlash2 drafter's
@@ -130,14 +128,12 @@ fn slot<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The drafter a runner loads (`--speculative`): both run behind the same
+/// The drafter a runner loads (`--speculative`), run behind the
 /// speculative loop (`Engine::propose`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Drafting {
     #[default]
     None,
-    /// `--speculative dspark --dspark-model`.
-    Dspark,
     /// `--speculative dflash2 --dflash-model`.
     Dflash2,
 }
@@ -264,7 +260,7 @@ impl Default for Turn {
 /// `copy_backoff` and wide copies). Per request.
 #[derive(Default)]
 pub(crate) struct Spec {
-    backoff: DsparkBackoff,
+    backoff: DraftBackoff,
     /// The index of [`Turn::history`].
     lookup: PromptLookup<i32>,
     copy_backoff: CopyBackoff,
@@ -295,51 +291,48 @@ enum CalKind {
     CopiedSampled,
 }
 
-/// The DSpark width policy, shared by the requests (what `dsp_mutex_`
+/// The draft width policy, shared by the requests (what `dsp_mutex_`
 /// guards).
 struct Policy {
-    cal: DsparkCalibration,
-    cal_coupled: DsparkCalibration,
+    cal: DraftCalibration,
+    cal_coupled: DraftCalibration,
     /// Copied proposals (prompt lookup) of greedy and of sampled requests.
-    cal_copy: DsparkCalibration,
-    cal_copy_sampled: DsparkCalibration,
+    cal_copy: DraftCalibration,
+    cal_copy_sampled: DraftCalibration,
     /// What a plain step costs greedy and sampled requests.
     plain_greedy_ms: f64,
     plain_sampled_ms: f64,
-    costs: DsparkCosts,
+    costs: DraftCosts,
     /// Batched cycles: costs by total rows (several sessions' rows; plain
     /// batched steps too) and a back-off per batch width.
-    costs_batch: DsparkCosts,
-    batch_backoff: [DsparkBackoff; MAX_DECODE_BATCH + 1],
+    costs_batch: DraftCosts,
+    batch_backoff: [DraftBackoff; MAX_DECODE_BATCH + 1],
     /// Measured plain batched steps by request count (0: none yet).
     plain_batch_ms: [f64; MAX_DECODE_BATCH + 1],
 }
 
 impl Policy {
-    fn new(dflash2: bool) -> Self {
+    fn new(has_drafter: bool) -> Self {
         let mut policy = Self {
-            cal: DsparkCalibration::default(),
-            cal_coupled: DsparkCalibration::default(),
-            cal_copy: DsparkCalibration::default(),
-            cal_copy_sampled: DsparkCalibration::default(),
+            cal: DraftCalibration::default(),
+            cal_coupled: DraftCalibration::default(),
+            cal_copy: DraftCalibration::default(),
+            cal_copy_sampled: DraftCalibration::default(),
             plain_greedy_ms: 20.2,
             plain_sampled_ms: 20.8,
-            costs: DsparkCosts::default(),
-            costs_batch: DsparkCosts::batched(),
-            batch_backoff: [DsparkBackoff::default(); MAX_DECODE_BATCH + 1],
+            costs: DraftCosts::default(),
+            costs_batch: DraftCosts::batched(),
+            batch_backoff: [DraftBackoff::default(); MAX_DECODE_BATCH + 1],
             plain_batch_ms: [0.0; MAX_DECODE_BATCH + 1],
         };
-        if dflash2 {
-            policy.cal = DsparkCalibration::dflash2(false);
-            policy.cal_coupled = DsparkCalibration::dflash2(true);
-        } else {
-            policy.costs = policy.costs.dspark();
-            policy.costs_batch = policy.costs_batch.dspark();
+        if has_drafter {
+            policy.cal = DraftCalibration::dflash2(false);
+            policy.cal_coupled = DraftCalibration::dflash2(true);
         }
         policy
     }
 
-    fn cal(&self, kind: CalKind) -> &DsparkCalibration {
+    fn cal(&self, kind: CalKind) -> &DraftCalibration {
         match kind {
             CalKind::Drafted => &self.cal,
             CalKind::Coupled => &self.cal_coupled,
@@ -348,7 +341,7 @@ impl Policy {
         }
     }
 
-    fn cal_mut(&mut self, kind: CalKind) -> &mut DsparkCalibration {
+    fn cal_mut(&mut self, kind: CalKind) -> &mut DraftCalibration {
         match kind {
             CalKind::Drafted => &mut self.cal,
             CalKind::Coupled => &mut self.cal_coupled,
@@ -545,8 +538,8 @@ pub struct Inkling2Runner {
     t_invoke: Token,
     /// Proposals per request and cycle (0: no drafter).
     max_draft: usize,
-    /// The drafter is DFlash2's.
-    dflash2: bool,
+    /// A DFlash2 drafter is attached.
+    has_drafter: bool,
     /// Context rows the drafter reads (copies from beyond them: `CopyFar`).
     draft_window: usize,
     policy: Mutex<Policy>,
@@ -573,13 +566,9 @@ impl Inkling2Runner {
             (tok, native_context(&gguf))
         };
         let max_context = if options.max_context != 0 { options.max_context } else { native };
-        let drafting = options.drafting != Drafting::None;
+        let drafting = options.drafting == Drafting::Dflash2;
         if drafting && options.draft_model_path.as_os_str().is_empty() {
-            return Err(Error::invalid(if options.drafting == Drafting::Dflash2 {
-                "inkling2: DFlash2 needs --dflash-model"
-            } else {
-                "inkling2: DSpark needs --dspark-model"
-            }));
+            return Err(Error::invalid("inkling2: DFlash2 needs --dflash-model"));
         }
         let mut engine = Engine::create(file.clone(), max_context).map_err(engine_error)?;
         if drafting {
@@ -624,9 +613,7 @@ impl Inkling2Runner {
                 engine.ubatch(),
                 fingerprint.as_deref(),
                 &format!("{}:{}:{id}", path.display(), std::process::id()),
-                engine.drafter().map(|d| {
-                    (if d.dflash2() { "dflash2" } else { "dspark" }, draft_fingerprint.as_deref())
-                }),
+                engine.drafter().map(|_| ("dflash2", draft_fingerprint.as_deref())),
             )
         };
         let vision = if options.vision_model_path.as_os_str().is_empty() {
@@ -640,18 +627,18 @@ impl Inkling2Runner {
             })?)
         };
         let id_of = |spelling: &str| tok.find_special(spelling.as_bytes()).unwrap_or(u32::MAX);
-        let dflash2 = engine.drafter().is_some_and(drafter::Drafter::dflash2);
+        let has_drafter = engine.has_drafter();
         // --draft-tokens (the provider's default: the drafter's whole block)
-        let max_draft = if engine.has_drafter() {
+        let max_draft = if has_drafter {
             (options.max_draft_tokens as usize).min(drafter::MAX_DRAFT)
         } else {
             0
         };
         Ok(Self {
             max_draft,
-            dflash2,
-            draft_window: engine.drafter().map_or(0, drafter::Drafter::window_rows),
-            policy: Mutex::new(Policy::new(dflash2)),
+            has_drafter,
+            draft_window: if has_drafter { drafter::WINDOW } else { 0 },
+            policy: Mutex::new(Policy::new(has_drafter)),
             selection_threads: std::thread::available_parallelism()
                 .map_or(1, usize::from)
                 .saturating_sub(1)
@@ -1175,7 +1162,7 @@ impl Inkling2Runner {
         spec.lookup.extend(&turn.history, false);
         let backing_off = spec.copy_backoff.skip > 0; // one skip per step
         let mut n = self.copy_after(turn, spec, &[], limit, drafts, start);
-        if n == 0 && self.dflash2 && !backing_off {
+        if n == 0 && self.has_drafter && !backing_off {
             n = self.copy_far(turn, spec, limit, drafts, start);
         }
         conf[..n].fill(0.95); // the bin of an established copy
@@ -1419,8 +1406,9 @@ impl Inkling2Runner {
     }
 
     /// One prefill step (`Prefill`; with boundaries `PrefillThrough`):
-    /// at most one ubatch. A step with boundaries stops after its pass at
-    /// each, in order ([`TextPrefillProgress::Boundary`]).
+    /// at most one pass of the engine (`NextPass`). A step with boundaries
+    /// stops after its pass at each, in order
+    /// ([`TextPrefillProgress::Boundary`]).
     fn start_prefill(
         &self,
         state: &mut Inkling2State,
@@ -1436,7 +1424,9 @@ impl Inkling2Runner {
         if offset >= prompt.len() {
             return Err(Error::logic("Inkling 2 Mini prefill has no input"));
         }
-        let consumed = (prompt.len() - offset).min(max_input_tokens.max(1)).min(MAX_STEP_TOKENS);
+        let remaining = prompt.len() - offset;
+        let consumed =
+            remaining.min(max_input_tokens.max(1)).min(next_pass(remaining, self.ubatch));
         if boundaries.len() > MAX_PASS_CHECKPOINTS {
             return Err(Error::logic("invalid Inkling 2 Mini in-pass checkpoint request"));
         }
@@ -1577,7 +1567,7 @@ impl Inkling2Runner {
     /// token, or a selection from the session's logits) is emitted, the
     /// drafter proposes up to seven tokens after it (or the request's
     /// context is copied), and one verification step evaluates the anchor
-    /// and the first W proposals (W from [`choose_dspark_width`]);
+    /// and the first W proposals (W from [`choose_draft_width`]);
     /// [`Self::resolve`] keeps the proposals the request's own selections
     /// confirm. So every emitted token and draw is the one plain decoding
     /// gives. Without proposals the step is a plain one-token decode.
@@ -1640,7 +1630,7 @@ impl Inkling2Runner {
                 copy_only = true;
             }
         }
-        if copy_width == 0 && lookup_ready && greedy && self.dflash2 {
+        if copy_width == 0 && lookup_ready && greedy && self.has_drafter {
             let limit = (NARROW_ROWS - 1).min(budget).min(rows_room);
             let c = self.copy_far(turn, spec, limit, &mut drafts, &mut copy_start);
             if c > 0 {
@@ -1662,7 +1652,7 @@ impl Inkling2Runner {
             );
             if c > 0 {
                 let policy = self.policy();
-                copy_width = choose_dspark_width(
+                copy_width = choose_draft_width(
                     &conf[..c],
                     &policy.cal_copy_sampled,
                     &policy.costs,
@@ -1688,7 +1678,7 @@ impl Inkling2Runner {
                     // stop once the width policy would not verify another
                     let mut more = |i: usize, p: &[f32]| {
                         let policy = self.policy();
-                        choose_dspark_width(&p[..i], policy.cal(cal), &policy.costs, None) == i
+                        choose_draft_width(&p[..i], policy.cal(cal), &policy.costs, None) == i
                     };
                     n = engine
                         .propose(
@@ -1713,7 +1703,7 @@ impl Inkling2Runner {
             if copied {
                 copy_width
             } else if n > 0 {
-                choose_dspark_width(&conf[..n], policy.cal(cal), &policy.costs, None)
+                choose_draft_width(&conf[..n], policy.cal(cal), &policy.costs, None)
             } else {
                 0
             }
@@ -1832,7 +1822,7 @@ impl Inkling2Runner {
             if n == 0 && !copied {
                 *plain += 0.1 * (cycle - *plain);
             } else if !copied && copy_width == 0 {
-                spec.backoff.observe(keep, cycle, *plain, DsparkBackoff::LONE_MIN_GAIN);
+                spec.backoff.observe(keep, cycle, *plain, DraftBackoff::LONE_MIN_GAIN);
             }
         }
         if width > 0 {
@@ -2279,7 +2269,7 @@ impl Inkling2Runner {
             turn.history.extend_from_slice(&c.tokens);
         }
         let spec = &mut state.spec;
-        spec.backoff = DsparkBackoff::default();
+        spec.backoff = DraftBackoff::default();
         spec.copy_backoff = CopyBackoff::default();
         spec.copy_run = false;
         spec.copy_rows = 0;
@@ -2399,7 +2389,7 @@ impl Inkling2Runner {
     /// or a selection from the session's logits) are emitted, each drafts
     /// after its anchor, and one verification step evaluates every anchor
     /// and the proposals the joint width policy keeps
-    /// ([`choose_dspark_batch_widths`]: rows go to the drafts most likely
+    /// ([`choose_draft_batch_widths`]: rows go to the drafts most likely
     /// to survive while they pay for their share of the step);
     /// [`Self::resolve`] then keeps, per request, the proposals its own
     /// selections confirm. Without proposals the step is a batched
@@ -2478,7 +2468,8 @@ impl Inkling2Runner {
                 // drafted row costs the DFlash2 drafter's head a row (up to
                 // 32 in all keep the 2-bit head)
                 let bi = b as isize;
-                let share = if self.dflash2 { 2.max((2 * room / bi).min(32 / bi)) } else { room };
+                let share =
+                    if self.has_drafter { 2.max((2 * room / bi).min(32 / bi)) } else { room };
                 let verify_room = engine.verify_rows(&d.state.session) - 1;
                 let limit = self
                     .max_draft
@@ -2591,10 +2582,9 @@ impl Inkling2Runner {
             let w = {
                 let policy = self.policy();
                 let p: Vec<&[f32]> = lanes.iter().map(|l| &l.conf[..l.n]).collect();
-                let c: Vec<&DsparkCalibration> =
-                    lanes.iter().map(|l| policy.cal(l.cal())).collect();
+                let c: Vec<&DraftCalibration> = lanes.iter().map(|l| policy.cal(l.cal())).collect();
                 let mut w = [0usize; MAX_DECODE_BATCH];
-                choose_dspark_batch_widths(&p, &c, &policy.costs_batch, draft_ms, &mut w);
+                choose_draft_batch_widths(&p, &c, &policy.costs_batch, draft_ms, &mut w);
                 w
             };
             for (l, &w) in lanes.iter_mut().zip(&w) {

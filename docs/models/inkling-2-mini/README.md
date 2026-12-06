@@ -3,8 +3,7 @@
 Thinking Machines' 26B mixture-of-experts model that reads text and images
 and writes text, on gfx1151. Supported target: Unsloth's
 `Inkling-2-Mini-UD-Q4_K_XL.gguf`, which keeps the checkpoint's native NVFP4
-experts. Optional BF16 vision projector; optional DFlash2 or DSpark
-drafter.
+experts. Optional BF16 vision projector; optional DFlash2 drafter.
 
 ## Files
 
@@ -13,15 +12,13 @@ drafter.
 | `Inkling-2-Mini-UD-Q4_K_XL.gguf` | `unsloth/Inkling-2-Mini-GGUF` at `8078d149286eec7193795413b9e0643da6d11fa1` | Text |
 | `mmproj-BF16.gguf` | the same | Images |
 | `Inkling-2-Mini-DFlash2-Q4_K_M.gguf` | `gufo-org/Inkling-2-Mini-DFlash2-GGUF` at `96e03104870e60b3ac1220ed24150bba9c4eb5a6` | DFlash2 |
-| `dspark-Inkling-2-Mini-Q8_0.gguf` | `unsloth/Inkling-2-Mini-GGUF` at `8078d149286eec7193795413b9e0643da6d11fa1` | DSpark |
 
 ```sh
 gufo model install inkling-2-mini
 ```
 
-Install fetches every file but the DSpark drafter, with their SHA-256
-checked ([model files](../../CLI.md#model-files)); add `--component dspark`
-for it. It prints each file's path.
+Install fetches every file, with their SHA-256 checked
+([model files](../../CLI.md#model-files)), and prints each file's path.
 
 ## Run
 
@@ -55,13 +52,19 @@ drop it): send images through `gufo serve`.
 | --- | --- | --- |
 | AR | none | The model produces one token per step. |
 | DFlash2 | `--speculative dflash2 --dflash-model PATH` | incoai's DFlash2 drafter proposes seven tokens in one pass, choosing a path through its 16 best candidates per position; one step checks them and keeps those the model agrees with. |
-| DSpark | `--speculative dspark --dspark-model PATH` | The model's own drafter proposes up to seven tokens (fewer when it is unsure); the step that checks them is the same. |
 
-Both drafters return exactly AR's tokens, greedy or sampled; they change
-only the speed. Requests decoding together (`--sessions` above 1) draft
-together and are checked in one shared step. Both also propose copies of
+DFlash2 returns exactly AR's tokens, greedy or sampled; it changes only
+the speed. Requests decoding together (`--sessions` above 1) draft
+together and are checked in one shared step. It also proposes copies of
 earlier text, up to 64 tokens per step, reported in `timings` as
 `lookup_n` / `lookup_n_accepted`.
+
+The model's own DSpark drafter (Unsloth's
+`dspark-Inkling-2-Mini-Q8_0.gguf`) no longer runs, as in Gufo #1573:
+`--speculative dspark`, `--dspark-model` and a DSpark GGUF as
+`--dflash-model` are refused. Gufo measured DFlash2 16% faster on a mix of
+14 short prompts; only on questions about a pasted source file of about
+10,000 tokens was DSpark faster, by 5 to 12%.
 
 ## Sampling and thinking
 
@@ -97,6 +100,6 @@ sees each token's own bytes: `<|content_thinking|>` opens the thought and
 
 ## Verification
 
-The engine, vision encoder and drafters are checked against dumps of Gufo
-v0.39.0's C++ build on the revisions above; the checks are listed in
+The engine, vision encoder and drafter are checked against dumps of Gufo
+v0.40.0's C++ build on the revisions above; the checks are listed in
 [Inkling 2 Mini checks](../../development/models/inkling-2-mini/CHECKS.md).

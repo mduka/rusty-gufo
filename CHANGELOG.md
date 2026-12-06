@@ -17,10 +17,13 @@ Notable user-facing changes are recorded here. Versions follow
 * Inkling 2 Mini (Thinking Machines), as in Gufo 0.39.0: Unsloth's
   UD-Q4_K_XL GGUF with its native NVFP4 experts through `prompt`, `chat`,
   `bench` and `serve llm` (`gufo model install inkling-2-mini`), images with
-  `--mmproj` in `serve`, the DFlash2 and DSpark drafters, the native context
+  `--mmproj` in `serve`, the DFlash2 drafter (the DSpark drafter removed as
+  in Gufo #1573), the native context
   of 1,048,576 tokens mapped as a conversation grows, repeated thoughts,
   thinking levels per reasoning effort and its tool-call dialect; long
-  prefills pause between layer groups so other sessions keep decoding.
+  prefills pause between layer groups so other sessions keep decoding, and
+  run in passes of up to 6,144 tokens with Gufo #1589's faster kernels
+  (256-token tiles, fused loop controllers, F16 intermediate rows).
 * With reasoning off, a model whose prompt leaves the choice to it (a Loom
   package that reports the automatic output state) may still think before
   constrained output, and a reasoning budget waits for its start tag, as in

@@ -1,7 +1,7 @@
-// Flat launchers for the Inkling 2 Mini drafters' kernels
-// (adapters_drafters.hpp): the struct arguments of hip/dspark.hpp,
-// hip/dflash2.hpp and fast::GemmDenseK filled as Gufo v0.39.0's dspark.cpp
-// and dflash2.cpp fill them.
+// Flat launchers for the Inkling 2 Mini DFlash2 drafter's kernels
+// (adapters_drafters.hpp): the struct arguments of hip/q8_ops.hpp,
+// hip/dflash2.hpp and fast::GemmDenseK filled as Gufo v0.40.0's dflash2.cpp
+// fills them.
 #include <hip/hip_runtime.h>
 
 #include <bit>
@@ -12,8 +12,8 @@
 #include <initializer_list>
 
 #include "src/models/inkling2/hip/dflash2.hpp"
-#include "src/models/inkling2/hip/dspark.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
+#include "src/models/inkling2/hip/q8_ops.hpp"
 #include "src/models/inkling2/kernels/adapters_drafters.hpp"
 
 namespace gufo::models::inkling2::flat {
@@ -25,7 +25,7 @@ constexpr std::uint32_t kTypeQ8_0 = 8, kTypeQ2K = 10, kTypeQ4K = 12,
                         kTypeQ6K = 14;
 /// Rows of the GEMVs' int8 activation tiles and their most rows.
 constexpr std::uint32_t kTileRows = 16, kMaxGemvRows = 64;
-/// dsp::Gemv8Set holds three matrices.
+/// q8's Gemv8Set holds three matrices.
 constexpr std::uint32_t kMaxGemv8Mats = 3;
 
 /// Every value fits the kernels' `int`.
@@ -44,15 +44,6 @@ int I(std::size_t v) {
 std::size_t QuantWarps(std::uint32_t nrows, std::uint32_t k) {
   return std::size_t{(nrows + kTileRows - 1) / kTileRows} * kTileRows *
          (k / 32);
-}
-
-/// A producer's Q8 copy of rows [row0, row0 + rows): none, or qa and qs.
-bool MakeQuant(void* qa, float* qs, std::uint32_t row0, std::size_t rows,
-               dsp::QuantOut* q) {
-  if ((qa == nullptr) != (qs == nullptr) || !FitInt({row0 + rows}))
-    return false;
-  *q = {qa, qs, I(row0)};
-  return true;
 }
 
 /// A producer's int8 copy of rows [row0, row0 + rows): none, or qa, qs, xs.
@@ -126,306 +117,50 @@ __global__ void __launch_bounds__(256)
 
 }  // namespace
 
-// --- hip/dspark.hpp
-// ------------------------------------------------------------
+// --- hip/q8_ops.hpp
+// -----------------------------------------------------------
 
-bool DspMix(const float* feat, float alpha00, float alpha01, float alpha02,
-            float alpha03, float alpha10, float alpha11, float alpha12,
-            float alpha13, float alpha20, float alpha21, float alpha22,
-            float alpha23, float alpha30, float alpha31, float alpha32,
-            float alpha33, const float* w0, const float* w1, const float* w2,
-            const float* w3, float* out, void* out16, std::uint32_t n,
-            float eps, std::uint32_t ld16, hipStream_t stream) {
-  if (n == 0 || ld16 < n || !FitInt({n, ld16}))
-    return false;
-  const float alpha[4][4] = {{alpha00, alpha01, alpha02, alpha03},
-                             {alpha10, alpha11, alpha12, alpha13},
-                             {alpha20, alpha21, alpha22, alpha23},
-                             {alpha30, alpha31, alpha32, alpha33}};
-  dsp::MixArgs a{};
-  a.feat = feat;
-  std::memcpy(a.alpha, alpha, sizeof a.alpha);
-  a.w[0] = w0;
-  a.w[1] = w1;
-  a.w[2] = w2;
-  a.w[3] = w3;
-  a.out = out;
-  a.out16 = static_cast<_Float16*>(out16);
-  a.n = I(n);
-  a.eps = eps;
-  a.ld16 = I(ld16);
-  dsp::Mix(stream, a);
-  return true;
+void Q8Embed(const void* token_embd, const float* tok_norm,
+             const std::int32_t* anchor, const float* mask, const float* w,
+             float* x, float* h, void* h16, float eps, hipStream_t stream) {
+  q8::Embed(stream, token_embd, tok_norm, anchor, mask, w, x, h,
+            static_cast<_Float16*>(h16), eps);
 }
 
-bool DspKvStore(const float* k, const float* v, std::uint32_t ldk,
-                std::uint32_t ldv, const float* knorm, void* kc, void* vc,
-                std::uint32_t cap, std::uint32_t pos0, std::uint32_t n,
-                float theta, float eps, hipStream_t stream) {
-  if (n == 0 || cap == 0 || ldk < dsp::kKV || ldv < dsp::kKV ||
-      !FitInt({ldk, ldv, cap, std::size_t{pos0} + n}))
-    return false;
-  dsp::KvStoreArgs a{};
-  a.k = k;
-  a.v = v;
-  a.ldk = I(ldk);
-  a.ldv = I(ldv);
-  a.knorm = knorm;
-  a.kc = static_cast<_Float16*>(kc);
-  a.vc = static_cast<_Float16*>(vc);
-  a.cap = I(cap);
-  a.pos0 = I(pos0);
-  a.n = I(n);
-  a.theta = theta;
-  a.eps = eps;
-  dsp::KvStore(stream, a);
-  return true;
-}
-
-bool DspEmbed(const void* token_embd, const float* tok_norm,
-              const std::int32_t* anchor, const float* mask, const float* w,
-              float* x, float* h, void* h16, float eps, void* qa, float* qs,
-              std::uint32_t row0, hipStream_t stream) {
-  dsp::QuantOut q{};
-  if (!MakeQuant(qa, qs, row0, dsp::kBlock, &q))
-    return false;
-  dsp::Embed(stream, token_embd, tok_norm, anchor, mask, w, x, h,
-             static_cast<_Float16*>(h16), eps, q);
-  return true;
-}
-
-void DspQkNormRope(float* q, float* k, const float* qnorm, const float* knorm,
-                   const std::int32_t* pos, float theta, float eps,
-                   hipStream_t stream) {
-  dsp::QkNormRope(stream, q, k, qnorm, knorm, pos, theta, eps);
-}
-
-bool DspAttn(const float* q, const float* k, const float* v, const void* kc,
-             const void* vc, std::uint32_t cap, const std::int32_t* pos,
-             std::uint32_t window, std::uint32_t first, float* ws, void* out16,
-             std::uint32_t nsplits, void* qa, float* qs, std::uint32_t row0,
+bool Q8Gemv8(const void* w, std::uint32_t m, std::uint32_t k, const void* x,
+             float* y, std::uint32_t nrows, void* qa, float* qs,
              hipStream_t stream) {
-  dsp::AttnArgs a{};
-  if (!AttnFits(cap, window, first, nsplits, dsp::kAttnSplits) ||
-      !MakeQuant(qa, qs, row0, dsp::kBlock, &a.quant))
-    return false;
-  a.q = q;
-  a.k = k;
-  a.v = v;
-  a.kc = static_cast<const _Float16*>(kc);
-  a.vc = static_cast<const _Float16*>(vc);
-  a.cap = I(cap);
-  a.pos = pos;
-  a.window = I(window);
-  a.first = I(first);
-  a.ws = ws;
-  a.out16 = static_cast<_Float16*>(out16);
-  a.nsplits = I(nsplits);
-  dsp::Attn(stream, a);
-  return true;
-}
-
-bool DspAddNorm(float* x, const float* y, const float* w, float* h, void* h16,
-                std::uint32_t n, float eps, void* qa, float* qs,
-                std::uint32_t row0, hipStream_t stream) {
-  dsp::QuantOut q{};
-  if (n == 0 || !FitInt({n}) || !MakeQuant(qa, qs, row0, n, &q))
-    return false;
-  dsp::AddNorm(stream, x, y, w, h, static_cast<_Float16*>(h16), I(n), eps, q);
-  return true;
-}
-
-bool DspSwiglu(const float* g, const float* u, void* out16, std::uint32_t n,
-               void* qa, float* qs, std::uint32_t row0, hipStream_t stream) {
-  // k_swiglu leaves in whole waves, and a 32-value block of the Q8 copy is
-  // one wave's.
-  dsp::QuantOut q{};
-  if (n == 0 || n % 32 != 0 || !FitInt({std::size_t{n} + 255}) ||
-      !MakeQuant(qa, qs, row0, (std::size_t{n} + dsp::kFf - 1) / dsp::kFf, &q))
-    return false;
-  dsp::Swiglu(stream, g, u, static_cast<_Float16*>(out16), I(n), q);
-  return true;
-}
-
-bool DspMarkovStep(const void* w1, const void* wj, const float* bj,
-                   const float* h, const float* f, float* state, float* joint,
-                   const std::int32_t* prev, std::uint32_t row,
-                   hipStream_t stream) {
-  if (!FitInt({row}))
-    return false;
-  dsp::MarkovArgs a{};
-  a.w1 = static_cast<const uint16_t*>(w1);
-  a.wj = static_cast<const uint16_t*>(wj);
-  a.bj = bj;
-  a.h = h;
-  a.f = f;
-  a.state = state;
-  a.joint = joint;
-  a.prev = prev;
-  a.row = I(row);
-  dsp::MarkovStep(stream, a);
-  return true;
-}
-
-bool DspLrLogits8Batch(const void* pt, const float* ps, const float* cb,
-                       const float* const* base, const float* const* lat,
-                       float* const* out, float* const* acc,
-                       std::uint32_t count, std::uint32_t n,
-                       hipStream_t stream) {
-  // Four rows per thread (n % 4 == 0), up to 8 sessions.
-  if (count == 0 || count > 8 || n == 0 || n % 4 != 0 ||
-      !FitInt({std::size_t{n} + 1024}))
-    return false;
-  dsp::LrBatch b{};
-  for (std::uint32_t s = 0; s < count; ++s) {
-    b.base[s] = base[s];
-    b.lat[s] = lat[s];
-    b.out[s] = out[s];
-    b.acc[s] = acc[s];
-  }
-  b.count = I(count);
-  dsp::LrLogits8Batch(stream, static_cast<const int8_t*>(pt), ps, cb, b, I(n));
-  return true;
-}
-
-bool DspQuantPtBf16(const void* src, std::uint32_t n, void* q, float* scale,
-                    hipStream_t stream) {
-  if (n == 0 || !FitInt({std::size_t{n} + 255}))
-    return false;
-  dsp::QuantPtBf16(stream, static_cast<const uint16_t*>(src), I(n),
-                   static_cast<int8_t*>(q), scale);
-  return true;
-}
-
-bool DspRowNormSqBf16(const void* src, std::uint32_t rows, float* out,
-                      hipStream_t stream) {
-  if (rows == 0 || !FitInt({std::size_t{rows} + 7}))
-    return false;
-  dsp::RowNormSqBf16(stream, static_cast<const uint16_t*>(src), I(rows), out);
-  return true;
-}
-
-bool DspArgmax(const float* logits, std::uint32_t n, const std::int32_t* map,
-               float* ws, std::int32_t* tokens, std::uint32_t row,
-               std::int32_t* prev, float* conf, hipStream_t stream) {
-  // k_argmax1's grid-stride loop runs 128 blocks of 256 past n.
-  if (n == 0 || !FitInt({std::size_t{n} + 128 * 256, row}))
-    return false;
-  dsp::Argmax(stream, logits, I(n), map, ws, tokens, I(row), prev, conf);
-  return true;
-}
-
-bool DspGemv8(const void* w, std::uint32_t m, std::uint32_t k, const void* x,
-              float* y, std::uint32_t nrows, void* qa, float* qs,
-              hipStream_t stream) {
   int mm[1];
   if (!Gemv8Fits(1, &m, k, nrows, mm))
     return false;
-  dsp::Gemv8(stream, w, mm[0], I(k), static_cast<const _Float16*>(x), y,
-             I(nrows), qa, qs);
+  q8::Gemv8(stream, w, mm[0], I(k), static_cast<const _Float16*>(x), y,
+            I(nrows), qa, qs);
   return true;
 }
 
-bool DspQuantQ8(const void* x, std::uint32_t nrows, std::uint32_t k, void* qa,
-                float* qs, hipStream_t stream) {
+bool Q8QuantQ8(const void* x, std::uint32_t nrows, std::uint32_t k, void* qa,
+               float* qs, hipStream_t stream) {
   if (nrows == 0 || k == 0 || k % 32 != 0 ||
       !FitInt({nrows, k, QuantWarps(nrows, k) + 7}))
     return false;
-  dsp::QuantQ8(stream, static_cast<const _Float16*>(x), I(nrows), I(k), qa, qs);
+  q8::QuantQ8(stream, static_cast<const _Float16*>(x), I(nrows), I(k), qa, qs);
   return true;
 }
 
-bool DspGemv8NQ(std::uint32_t n, const void* const* w, const std::uint32_t* m,
-                std::uint32_t k, float* const* y, std::uint32_t nrows,
-                const void* qa, const float* qs, hipStream_t stream) {
+bool Q8Gemv8NQ(std::uint32_t n, const void* const* w, const std::uint32_t* m,
+               std::uint32_t k, float* const* y, std::uint32_t nrows,
+               const void* qa, const float* qs, hipStream_t stream) {
   int mm[kMaxGemv8Mats];
   if (!Gemv8Fits(n, m, k, nrows, mm))
     return false;
-  dsp::Gemv8NQ(stream, I(n), w, mm, I(k), y, I(nrows), qa, qs);
+  q8::Gemv8NQ(stream, I(n), w, mm, I(k), y, I(nrows), qa, qs);
   return true;
 }
 
-bool DspSketchGemvQ(const void* sketch, std::uint32_t m, float* y,
-                    std::uint32_t nrows, const void* qa, const float* qs,
-                    hipStream_t stream) {
-  if (nrows == 0 || nrows > kMaxGemvRows || m == 0 || m % kTileRows != 0 ||
-      !FitInt({m}))
-    return false;
-  dsp::SketchGemvQ(stream, sketch, I(m), y, I(nrows), qa, qs);
-  return true;
-}
-
-bool DspGemv8N(std::uint32_t n, const void* const* w, const std::uint32_t* m,
-               std::uint32_t k, const void* x, float* const* y,
-               std::uint32_t nrows, void* qa, float* qs, hipStream_t stream) {
-  int mm[kMaxGemv8Mats];
-  if (!Gemv8Fits(n, m, k, nrows, mm))
-    return false;
-  dsp::Gemv8N(stream, I(n), w, mm, I(k), static_cast<const _Float16*>(x), y,
-              I(nrows), qa, qs);
-  return true;
-}
-
-bool DspBuildSketch2(const void* q8, std::uint32_t m, void* out,
-                     hipStream_t stream) {
-  // k_sketch_scale: a thread per 32-weight group of the m rows.
-  if (m == 0 || m % kTileRows != 0 ||
-      !FitInt({std::size_t{m} * (dsp::kEmbd / 32) + 255}))
-    return false;
-  dsp::BuildSketch2(stream, q8, I(m), out);
-  return true;
-}
-
-bool DspSketchGemv(const void* sketch, std::uint32_t m, const void* x, float* y,
-                   std::uint32_t nrows, void* qa, float* qs,
-                   hipStream_t stream) {
-  if (nrows == 0 || nrows > kMaxGemvRows || m == 0 || m % kTileRows != 0 ||
-      !FitInt({m}))
-    return false;
-  dsp::SketchGemv(stream, sketch, I(m), static_cast<const _Float16*>(x), y,
-                  I(nrows), qa, qs);
-  return true;
-}
-
-bool DspRescoreArgmax(float* logits, std::uint32_t n, const void* head,
-                      std::uint32_t row, const void* qa, const float* qs,
-                      const float* lra, const float* ps, const float* cb,
-                      float margin, float* wsm, const std::int32_t* map,
-                      float* ws, std::int32_t* tokens, std::uint32_t slot,
-                      std::int32_t* prev, float* conf, hipStream_t stream) {
-  // The grid-stride loops run 128 blocks of 256 past n.
-  if (n == 0 || !FitInt({std::size_t{n} + 128 * 256, row, slot}))
-    return false;
-  dsp::RescoreArgmax(stream, logits, I(n), head, I(row), qa, qs, lra, ps, cb,
-                     margin, wsm, map, ws, tokens, I(slot), prev, conf);
-  return true;
-}
-
-bool DspCoupledSample(const float* logits, std::uint32_t n,
-                      const std::int32_t* map, float softcap, float temperature,
-                      float min_p, float u, float* ws, std::int32_t* tokens,
-                      std::uint32_t row, std::int32_t* prev, float* conf,
-                      hipStream_t stream) {
-  // 128 chunks of (n + 127) / 128 values, each walked in 256 slices.
-  if (n == 0 || !FitInt({std::size_t{n} * 2, row}))
-    return false;
-  dsp::CoupledSample(stream, logits, I(n), map, softcap, temperature, min_p, u,
-                     ws, tokens, I(row), prev, conf);
-  return true;
-}
-
-bool DspToHalf(const float* src, std::size_t n, void* dst, hipStream_t stream) {
+bool Q8ToHalf(const float* src, std::size_t n, void* dst, hipStream_t stream) {
   if (n == 0 || !FitInt({(n + 255) / 256}))
     return false;
-  dsp::ToHalf(stream, src, n, static_cast<_Float16*>(dst));
-  return true;
-}
-
-bool DspGatherQ8Rows(const void* src, const std::int32_t* ids, std::uint32_t n,
-                     void* dst, hipStream_t stream) {
-  if (n == 0 || !FitInt({n}))
-    return false;
-  dsp::GatherQ8Rows(stream, src, ids, I(n), dst);
+  q8::ToHalf(stream, src, n, static_cast<_Float16*>(dst));
   return true;
 }
 

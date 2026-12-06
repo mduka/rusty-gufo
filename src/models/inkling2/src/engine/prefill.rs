@@ -1,12 +1,13 @@
 //! Prefill (`Engine::Forward`, `Engine::Impl::Ubatch`, `Layer`, `Moe`,
-//! `MaybeYield`, `CancelPoint`): the tokens in ubatches of up to 4,096, each
-//! through the 48 visits, with yields to other sessions between layer
+//! `MaybeYield`, `CancelPoint`): the tokens in passes of up to 6,144
+//! (`NextPass`), each through the 48 visits, with yields to other sessions
+//! between layer
 //! groups, cancellation points, in-pass checkpoints and the logits of the
 //! rows the caller asks for. With a drafter, each ubatch also captures the
 //! features of the rows the drafter takes and injects them at its end.
 
 use gufo_hip::{
-    DeviceBuffer, DeviceCopy, DeviceSlice, DeviceSliceMut, Event, F16, Fork, LaunchError, Stream,
+    DeviceBuffer, DeviceSlice, DeviceSliceMut, Event, F16, Fork, GgmlType, LaunchError, Stream,
 };
 use gufo_inkling2_kernels as k;
 
@@ -14,12 +15,12 @@ use super::model::{Layer, Model, Tensor};
 use super::scratch::{CP_CONV_FLOATS, Prefill, indices};
 use super::{
     CONV_CHANNELS, CONV_OFF_ATTN, CONV_OFF_FFN, CONV_OFF_K, CONV_OFF_V, CheckpointStorage,
-    DraftContext, EMBD, Engine, Error, FEATURE_FLOATS, FUSED_CTL_NORM_TOKENS, ForwardProgress,
-    InputRows, KV, LOGIT_CHUNK, MAX_PASS_CHECKPOINTS, MID_VISIT_CANCEL_TOKENS, MSG_INV_TOKENS,
-    PassCall, PrefillCheckpoint, Q, REL, Result, Session, Tap, WIDE_TILE_TOKENS, draft_target,
-    feature_index, from, from_mut, launched, tail,
+    DraftContext, EMBD, Engine, Error, FEATURE_FLOATS, ForwardProgress, InputRows, KV, LOGIT_CHUNK,
+    MAX_PASS_CHECKPOINTS, MID_VISIT_CANCEL_TOKENS, MSG_INV_TOKENS, PassCall, PrefillCheckpoint, Q,
+    REL, Result, Session, TILE256_TOKENS, Tap, WIDE_TILE_TOKENS, draft_target, feature_index, from,
+    from_mut, launched, tail,
 };
-use crate::drafter::InjectCapture;
+use crate::drafter;
 
 type LResult<T> = std::result::Result<T, LaunchError>;
 
@@ -62,8 +63,6 @@ struct UbatchCp {
 struct UbDraft {
     from: usize,
     ranges: Vec<(usize, usize)>,
-    /// The DFlash2 drafter's prefill features are F16 (`F16Features`).
-    f16: bool,
 }
 
 /// The running ubatch (`T`, `pos0`, `nblocks` and the bank's size).
@@ -72,6 +71,10 @@ struct Ub {
     pos0: usize,
     nblocks: usize,
     bank_n: usize,
+    /// Rows of the residual states (`cur`, `ao`, the blocks and their F16
+    /// copies) before the rows the visit runs: the rows the last visit
+    /// skips from its output projection on (`shift`), else 0.
+    r0: usize,
     /// The double buffer of the visit's message inverse RMS (`msg_inv`).
     msg_inv: Option<usize>,
     /// The drafter's rows (with a drafter).
@@ -79,10 +82,16 @@ struct Ub {
 }
 
 impl Ub {
-    /// Tokens per dense GEMM item: long ubatches use the 128-token kernel
-    /// (`DenseTile`).
+    /// Tokens per dense GEMM item: long ubatches use the 128- and 256-token
+    /// kernels (`DenseTile`).
     fn tile(&self) -> u32 {
-        if self.t >= WIDE_TILE_TOKENS { 128 } else { 64 }
+        if self.t >= TILE256_TOKENS {
+            256
+        } else if self.t >= WIDE_TILE_TOKENS {
+            128
+        } else {
+            64
+        }
     }
 
     /// The drafter's rows when the ubatch has any (`dsp && draft_from < T`).
@@ -92,36 +101,19 @@ impl Ub {
 }
 
 /// Captures `rows` rows of `src` as feature `f` of the prefill features
-/// (`CaptureFeatureP`): an F32 copy (`CaptureFeature`), or for DFlash2 the
-/// F16 conversion (`CvtF16Rows`).
+/// (`CaptureFeatureP`): their F16 conversion (`CvtF16Rows`).
 fn capture_feature(
     s: &Stream,
     src: DeviceSlice<'_, f32>,
     rows: usize,
     f: usize,
-    f16: bool,
-    feat: Option<&mut DeviceBuffer<f32>>,
     feat16: Option<&mut DeviceBuffer<F16>>,
 ) -> LResult<()> {
-    let missing = LaunchError::InvalidArgument {
-        param: "feat",
+    let h = feat16.ok_or(LaunchError::InvalidArgument {
+        param: "feat16",
         reason: "the drafter's features are missing",
-    };
-    if f16 {
-        let h = feat16.ok_or(missing)?;
-        k::cvt_f16_rows(
-            s,
-            src,
-            rows as i32,
-            EMBD as i32,
-            from_mut(h, f * EMBD),
-            FEATURE_FLOATS as i32,
-        )
-    } else {
-        let dst = feat.ok_or(missing)?;
-        s.copy_2d(src, EMBD, from_mut(dst, f * EMBD), FEATURE_FLOATS, EMBD, rows)?;
-        Ok(())
-    }
+    })?;
+    k::cvt_f16_rows(s, src, rows as i32, EMBD as i32, from_mut(h, f * EMBD), FEATURE_FLOATS as i32)
 }
 
 /// The checkpoint captures a visit writes: `(local_t, offset)` of each
@@ -134,8 +126,7 @@ struct Captures<'c> {
 impl Captures<'_> {
     /// Captures the history `old` of `channels` channels at `conv_off` of
     /// visit slot `slot` after each checkpoint's tokens of `x`
-    /// (`ConvStateCapture`, or `MoeTailStateCapture` with `pairs`).
-    #[allow(clippy::too_many_arguments)]
+    /// (`ConvStateCapture`).
     fn capture(
         &mut self,
         s: &Stream,
@@ -144,18 +135,34 @@ impl Captures<'_> {
         slot: usize,
         conv_off: usize,
         channels: usize,
-        pairs: bool,
     ) -> LResult<()> {
         let Some(store) = self.store.as_deref_mut() else {
             return Ok(());
         };
         for &(local_t, base) in &self.cps {
             let dst = from_mut(store, base + slot * HISTORY + conv_off * 3);
-            if pairs {
-                k::moe_tail_state_capture(s, x, old, dst, local_t as i32, channels as i32)?;
-            } else {
-                k::conv_state_capture(s, x, old, dst, local_t as i32, channels as i32)?;
-            }
+            k::conv_state_capture(s, x, old, dst, local_t as i32, channels as i32)?;
+        }
+        Ok(())
+    }
+
+    /// The expert post-convolution's history `old` of visit slot `slot`
+    /// after each checkpoint's tokens of the F16 slot rows `pairs`, weighted
+    /// by `wts` (`MoeTailStateCapture`).
+    fn capture_pairs(
+        &mut self,
+        s: &Stream,
+        pairs: DeviceSlice<'_, F16>,
+        wts: DeviceSlice<'_, f32>,
+        old: DeviceSlice<'_, f32>,
+        slot: usize,
+    ) -> LResult<()> {
+        let Some(store) = self.store.as_deref_mut() else {
+            return Ok(());
+        };
+        for &(local_t, base) in &self.cps {
+            let dst = from_mut(store, base + slot * HISTORY + CONV_OFF_FFN * 3);
+            k::moe_tail_state_capture(s, pairs, old, dst, local_t as i32, EMBD as i32, wts)?;
         }
         Ok(())
     }
@@ -201,6 +208,47 @@ macro_rules! src {
             Src::Ctl(j) => $p.ctl[j].as_slice(),
         }
     };
+}
+
+/// F16 rows kept in an F32 buffer (`H16At`'s rows).
+fn half_rows(x: DeviceSlice<'_, f32>) -> LResult<DeviceSlice<'_, F16>> {
+    x.cast::<F16>().ok_or(LaunchError::InvalidArgument {
+        param: "rows",
+        reason: "F16 rows of a misaligned F32 view",
+    })
+}
+
+/// [`half_rows`] of rows written.
+fn half_rows_mut(x: DeviceSliceMut<'_, f32>) -> LResult<DeviceSliceMut<'_, F16>> {
+    x.cast::<F16>().ok_or(LaunchError::InvalidArgument {
+        param: "rows",
+        reason: "F16 rows of a misaligned F32 view",
+    })
+}
+
+/// F16 controller inputs reach only the fused controllers of a mixed visit.
+fn f16_inputs() -> LaunchError {
+    LaunchError::InvalidArgument {
+        param: "msg16",
+        reason: "F16 controller inputs outside the fused controllers",
+    }
+}
+
+/// The states a mix reads (`States(cur)`), from value `off` of each: the
+/// finished blocks, read from their F16 copies, and `cur`.
+type MixInputs<'p> = (Vec<DeviceSlice<'p, f32>>, Vec<Option<DeviceSlice<'p, F16>>>);
+
+fn states<'p>(
+    blocks: &'p [DeviceBuffer<f32>],
+    blocks16: &'p [DeviceBuffer<F16>],
+    cur: &'p DeviceBuffer<f32>,
+    off: usize,
+) -> MixInputs<'p> {
+    let mut f32s: Vec<_> = blocks.iter().map(|b| from(b, off)).collect();
+    f32s.push(from(cur, off));
+    let mut f16s: Vec<_> = blocks16.iter().map(|b| Some(from(b, off))).collect();
+    f16s.push(None);
+    (f32s, f16s)
 }
 
 /// The prefill's side stream (`ps`) and its events: the fork and join of a
@@ -250,9 +298,10 @@ impl<'e> Streams<'e> {
 }
 
 /// The message mixes of core layer `il` for its visit, into the double
-/// buffer of its parity, with their inverse RMS on long ubatches (the
-/// `launch_msgs` of `Ubatch`): on the side stream after the main stream's
-/// work so far (`ev_bank`). The fork ends where the visit waits for them
+/// buffer of its parity (F16 rows with [`Model::msg16`]), with their inverse
+/// RMS on long ubatches (the `launch_msgs` of `Ubatch`): on the side stream
+/// after the main stream's work so far (`ev_bank`). The mixes read the
+/// bank's F16 copies. The fork ends where the visit waits for them
 /// (`ev_msg`); until then the side reads the bank and writes the buffer.
 fn launch_msgs<'e>(
     s: &'e Stream,
@@ -269,29 +318,41 @@ fn launch_msgs<'e>(
     for state in p.bank[..ub.bank_n].iter().chain([&p.bankout]) {
         fork.lend(state.allocation())?;
     }
+    for state in p.bank16[..ub.bank_n].iter().chain([&p.bankout16]) {
+        fork.lend(state.allocation())?;
+    }
     fork.hand_over(p.msgs[b].allocation())?;
     if long {
         fork.hand_over(p.minv[b].allocation())?;
     }
     let states: Vec<DeviceSlice<'_, f32>> =
         p.bank[..ub.bank_n].iter().chain([&p.bankout]).map(|x| x.as_slice()).collect();
+    let states16: Vec<Option<DeviceSlice<'_, F16>>> =
+        p.bank16[..ub.bank_n].iter().chain([&p.bankout16]).map(|x| Some(x.as_slice())).collect();
     let query = m.msgq_all.slice((il - c.core_start as usize) * 4 * EMBD..m.msgq_all.len());
     let [m0, m1] = &mut p.msgs;
     let [i0, i1] = &mut p.minv;
     let (out, inv) = if b == 0 { (m0, i0) } else { (m1, i1) };
     let inv = long.then(|| inv.as_mut_slice());
+    let (out, out16) = if m.msg16() {
+        (None, Some(half_rows_mut(out.as_mut_slice())?))
+    } else {
+        (Some(out.as_mut_slice()), None)
+    };
     launched(
         k::mix_states(
             fork.side(),
             &states,
+            &states16,
             states.len() as u32,
             query,
             4,
             EMBD as u32,
             ub.t as u32,
-            out.as_mut_slice(),
+            out,
             c.rms_eps,
             inv,
+            out16,
         ),
         "mix_states",
     )?;
@@ -326,6 +387,60 @@ fn dense(
     )
 }
 
+/// The five attention projections in one launch (`GemmDenseMulti`): q,
+/// gate, k, v and rel, Q8_0 of 2,304 columns, over the ubatch's 256-token
+/// work items.
+fn dense_multi(
+    s: &Stream,
+    l: &Layer,
+    [a_q, a_k, a_v]: [DeviceSlice<'_, F16>; 3],
+    [qb, gb, kb, vb, rb]: [&mut DeviceBuffer<f32>; 5],
+    items: &gufo_hip::DeviceIndices,
+    ub: &Ub,
+) -> LResult<()> {
+    let tile = ub.tile();
+    let words = k::sizes::dense_item_words(ub.t, tile as usize);
+    let (wq, wg, wk, wv, wr) = (&l.attn_q, &l.attn_gate, &l.attn_k, &l.attn_v, &l.attn_rel);
+    launched(
+        k::gemm_dense_multi(
+            s,
+            wq.q(),
+            wq.rows(),
+            a_q,
+            qb.as_mut_slice(),
+            wg.q(),
+            wg.rows(),
+            a_q,
+            gb.as_mut_slice(),
+            wk.q(),
+            wk.rows(),
+            a_k,
+            kb.as_mut_slice(),
+            wv.q(),
+            wv.rows(),
+            a_v,
+            vb.as_mut_slice(),
+            wr.q(),
+            wr.rows(),
+            a_q,
+            rb.as_mut_slice(),
+            items.slice(0..words),
+            ub.t as u32,
+            tile,
+            items.bound() as usize,
+        ),
+        "gemm_dense_multi",
+    )
+}
+
+/// Whether one dense GEMM launch takes all five attention projections:
+/// Q8_0 of 2,304 columns each.
+fn multi_q8(l: &Layer) -> bool {
+    [&l.attn_q, &l.attn_gate, &l.attn_k, &l.attn_v, &l.attn_rel]
+        .iter()
+        .all(|w| w.ty == GgmlType::Q8_0 && w.cols() as usize == EMBD)
+}
+
 /// A generic GEMM over the ubatch (`G`).
 #[allow(clippy::too_many_arguments)]
 fn gemm(
@@ -350,7 +465,11 @@ fn dense_items(s: &Stream, p: &mut Prefill, ub: &Ub) -> LResult<()> {
 }
 
 /// The attention half of a visit: inputs, projections, attention, output
-/// projection and its post-convolution (`Layer` A to E).
+/// projection and its post-convolution (`Layer` A to E). `skip`: rows the
+/// visit leaves out from its output projection on (the last visit's
+/// `need_from`, [`layer`]): the K/V write and the histories take every row,
+/// the attention the queries from row `skip` on, and from there `ub` holds
+/// the rows from `skip` on (`shift`) until [`layer`] restores it.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 fn attention(
@@ -364,6 +483,7 @@ fn attention(
     ip: usize,
     slot: usize,
     msg: Option<usize>,
+    skip: usize,
 ) -> LResult<()> {
     let c = &m.config;
     let l: &Layer = &m.layers[ip];
@@ -371,18 +491,15 @@ fn attention(
     let t = ub.t;
     let eps = c.rms_eps;
     let half = m.ctl_half;
+    // F16 controller inputs
+    let m16 = msg.is_some() && m.msg16();
+    // Every reader of the normalised attention inputs takes their F16
+    // copies (the projections and the padded skinny products): no F32 rows.
+    let f16_only = l.proj && l.tiny_pad();
     if let Some(d) = ub.drafted()
         && let Some(f) = feature_index(slot)
     {
-        capture_feature(
-            s,
-            from(&p.cur, d.from * EMBD),
-            t - d.from,
-            f,
-            d.f16,
-            p.feat.as_mut(),
-            p.feat16.as_mut(),
-        )?;
+        capture_feature(s, from(&p.cur, d.from * EMBD), t - d.from, f, p.feat16.as_mut())?;
     }
 
     // A. attention inputs
@@ -393,9 +510,8 @@ fn attention(
     let mut have16 = false;
     if let Some(arq) = &l.attn_res_query {
         let nq = if swa { 1 } else { 3 };
-        let mut states: Vec<DeviceSlice<'_, f32>> =
-            p.blocks[..ub.nblocks].iter().map(|b| b.as_slice()).collect();
-        states.push(p.cur.as_slice());
+        let nb = ub.nblocks;
+        let (states, states16) = states(&p.blocks[..nb], &p.blocks16[..nb], &p.cur, ub.r0 * EMBD);
         if msg.is_none() {
             let [o0, o1, o2] = &mut p.inp;
             let n = |j: usize| -> LResult<Option<DeviceSlice<'_, f32>>> {
@@ -405,12 +521,13 @@ fn attention(
                 k::mix_rows(
                     s,
                     &states,
+                    &states16,
                     states.len() as u32,
                     arq.f()?,
                     nq as u32,
-                    o0.as_mut_slice(),
-                    (nq > 1).then(|| o1.as_mut_slice()),
-                    (nq > 2).then(|| o2.as_mut_slice()),
+                    (!f16_only).then(|| o0.as_mut_slice()),
+                    (!f16_only && nq > 1).then(|| o1.as_mut_slice()),
+                    (!f16_only && nq > 2).then(|| o2.as_mut_slice()),
                     l.proj.then(|| p.iq16.as_mut_slice()),
                     (l.proj && nq > 1).then(|| p.ik16.as_mut_slice()),
                     (l.proj && nq > 2).then(|| p.iv16.as_mut_slice()),
@@ -427,21 +544,29 @@ fn attention(
         } else {
             // The controllers that follow read the mixes' inverse RMS
             // instead of re-reading the rows.
+            let (out, out16) = if m16 {
+                (None, Some(half_rows_mut(p.mixed.as_mut_slice())?))
+            } else {
+                (Some(p.mixed.as_mut_slice()), None)
+            };
             launched(
                 k::mix_states(
                     s,
                     &states,
+                    &states16,
                     states.len() as u32,
                     arq.f()?,
                     nq as u32,
                     EMBD as u32,
                     t as u32,
-                    p.mixed.as_mut_slice(),
+                    out,
                     eps,
                     Some(p.xinv.as_mut_slice()),
+                    out16,
                 ),
                 "mix_states",
             )?;
+            // (with F16 rows the offsets and strides count F16 values)
             for (j, x) in inp.iter_mut().enumerate() {
                 *x = (Src::Mixed(if swa { 0 } else { j } * EMBD), nq * EMBD);
             }
@@ -454,85 +579,109 @@ fn attention(
             (Src::Mixed(a), Src::Mixed(b)) => (b - a) as u32,
             _ => 0,
         };
-        // The controllers read the mixes (or cur), never a controller output.
-        let x = match x0 {
-            Src::Mixed(off) => from(&p.mixed, off),
-            _ => p.cur.as_slice(),
-        };
-        let msg_view = p.msgs[b].as_slice();
         let minv = ub.msg_inv.map(|i| p.minv[i].as_slice());
         let xinv = Some(p.xinv.as_slice());
-        let (g0, rest) = p.gate64.as_mut_slice().split_at(p.u * 64);
-        let (g1, g2) = rest.split_at(p.u * 64);
-        let mut g64 = [g0, g1, g2];
-        // The input norms run inside the controllers' apply (same values).
-        if half && l.proj && t >= FUSED_CTL_NORM_TOKENS {
-            let bf = |f: fn(
-                &super::model::Controller,
-            ) -> &Option<gufo_hip::DeviceTensor<gufo_hip::Bf16>>| {
-                ctls[..3]
-                    .iter()
-                    .map(|c| {
-                        f(c).as_ref().map(|t| t.view()).ok_or(LaunchError::InvalidArgument {
-                            param: "ctl",
-                            reason: "a BF16 copy is missing",
-                        })
+        let bf = |f: fn(
+            &super::model::Controller,
+        ) -> &Option<gufo_hip::DeviceTensor<gufo_hip::Bf16>>| {
+            ctls[..3]
+                .iter()
+                .map(|c| {
+                    f(c).as_ref().map(|t| t.view()).ok_or(LaunchError::InvalidArgument {
+                        param: "ctl",
+                        reason: "a BF16 copy is missing",
                     })
-                    .collect::<LResult<Vec<_>>>()
-            };
+                })
+                .collect::<LResult<Vec<_>>>()
+        };
+        // The input norms run inside the controllers' apply (same values).
+        if half && l.proj {
             let down = bf(|c| &c.down16)?;
-            let gain4 = bf(|c| &c.gain4)?;
-            let forget4 = bf(|c| &c.forget4)?;
+            let gain = bf(|c| &c.gain16)?;
+            let forget = bf(|c| &c.forget16)?;
             let nw =
                 (0..3).map(|j| l.input_norm(j).and_then(Tensor::f)).collect::<LResult<Vec<_>>>()?;
             let mut halves = [p.iq16.as_mut_slice(), p.ik16.as_mut_slice(), p.iv16.as_mut_slice()];
             let [o0, o1, o2] = &mut p.inp;
-            // Only the sink projection reads an F32 window-layer input (q's).
-            launched(
+            // Only the sink projection reads an F32 window-layer input (q's),
+            // and none when the skinny products read the F16 copies.
+            let out0 = (!f16_only).then(|| o0.as_mut_slice());
+            let out1 = (!f16_only && !swa).then(|| o1.as_mut_slice());
+            let out2 = (!f16_only && !swa).then(|| o2.as_mut_slice());
+            let r = if m16 {
+                let Src::Mixed(off) = x0 else {
+                    return Err(f16_inputs());
+                };
+                k::ctl_prefill_norm16(
+                    s,
+                    tail(half_rows(p.mixed.as_slice())?, off),
+                    x_step,
+                    ld as u32,
+                    half_rows(p.msgs[b].as_slice())?,
+                    (4 * EMBD) as u32,
+                    minv,
+                    xinv,
+                    &down,
+                    &gain,
+                    &forget,
+                    &nw,
+                    &mut halves,
+                    3,
+                    out0,
+                    out1,
+                    out2,
+                    t as u32,
+                    eps,
+                )
+            } else {
+                // The controllers read the mixes (or cur), never a
+                // controller output.
+                let x = match x0 {
+                    Src::Mixed(off) => from(&p.mixed, off),
+                    _ => p.cur.as_slice(),
+                };
                 k::ctl_prefill_norm(
                     s,
                     x,
                     x_step,
                     ld as u32,
-                    msg_view,
+                    p.msgs[b].as_slice(),
                     (4 * EMBD) as u32,
                     minv,
                     xinv,
                     &down,
-                    &gain4,
-                    &forget4,
+                    &gain,
+                    &forget,
                     &nw,
-                    &mut g64,
                     &mut halves,
                     3,
-                    Some(o0.as_mut_slice()),
-                    (!swa).then(|| o1.as_mut_slice()),
-                    (!swa).then(|| o2.as_mut_slice()),
+                    out0,
+                    out1,
+                    out2,
                     t as u32,
                     eps,
-                ),
-                "ctl_prefill_norm",
-            )?;
+                )
+            };
+            launched(r, "ctl_prefill_norm")?;
             normed = true;
             have16 = true;
         } else {
+            if m16 {
+                return Err(f16_inputs());
+            }
+            // The controllers read the mixes (or cur), never a controller
+            // output.
+            let x = match x0 {
+                Src::Mixed(off) => from(&p.mixed, off),
+                _ => p.cur.as_slice(),
+            };
+            let msg_view = p.msgs[b].as_slice();
+            let (g0, rest) = p.gate64.as_mut_slice().split_at(p.u * 64);
+            let (g1, g2) = rest.split_at(p.u * 64);
+            let mut g64 = [g0, g1, g2];
             let [c0, c1, c2] = &mut p.ctl;
             let mut out = [c0.as_mut_slice(), c1.as_mut_slice(), c2.as_mut_slice()];
             let r = if half {
-                let bf = |f: fn(
-                    &super::model::Controller,
-                )
-                    -> &Option<gufo_hip::DeviceTensor<gufo_hip::Bf16>>| {
-                    ctls[..3]
-                        .iter()
-                        .map(|c| {
-                            f(c).as_ref().map(|t| t.view()).ok_or(LaunchError::InvalidArgument {
-                                param: "ctl",
-                                reason: "a BF16 copy is missing",
-                            })
-                        })
-                        .collect::<LResult<Vec<_>>>()
-                };
                 k::ctl_prefill_bf16(
                     s,
                     x,
@@ -678,36 +827,59 @@ fn attention(
         } else {
             p.iv16.as_slice()
         };
-        // q and gate fill the GPU; k, v, rel and the skinny projections
-        // have few blocks each and run beside them on the side stream.
-        let fork = s.fork(&side.stream, &side.fork, &side.join)?;
-        let read = [&p.iq16, &p.ik16, &p.iv16].map(|x| x.allocation());
-        for memory in read.into_iter().chain([p.items.view().values().allocation()]) {
-            fork.lend(memory)?;
-        }
-        for memory in [&p.kb, &p.vb, &p.rb] {
-            fork.hand_over(memory.allocation())?;
-        }
-        if l.tiny_pad() {
-            for memory in &p.inp {
-                fork.lend(memory.allocation())?;
+        let a16 = [a_q, a_k, a_v];
+        if ub.tile() == 256 && multi_q8(l) {
+            // One launch for the five products (the small ones alone fill
+            // few blocks); the skinny products run beside it.
+            let fork = if l.tiny_pad() {
+                let fork = s.fork(&side.stream, &side.fork, &side.join)?;
+                for memory in [&p.iq16, &p.ik16, &p.iv16] {
+                    fork.lend(memory.allocation())?;
+                }
+                for memory in [&p.sb, &p.dynk, &p.dynv] {
+                    fork.hand_over(memory.allocation())?;
+                }
+                skinny16(fork.side(), l, a16, &mut p.sb, &mut p.dynk, &mut p.dynv, ub, swa)?;
+                Some(fork)
+            } else {
+                None
+            };
+            let outs = [&mut p.qb, &mut p.gb, &mut p.kb, &mut p.vb, &mut p.rb];
+            dense_multi(s, l, a16, outs, &p.items, ub)?;
+            // (`ev_join`: recorded on the side after its launches, waited
+            // for here)
+            if let Some(fork) = fork {
+                fork.join()?;
             }
-            for memory in [&p.sb, &p.dynk, &p.dynv] {
+        } else {
+            // q and gate fill the GPU; k, v, rel and the skinny projections
+            // have few blocks each and run beside them on the side stream.
+            let fork = s.fork(&side.stream, &side.fork, &side.join)?;
+            let read = [&p.iq16, &p.ik16, &p.iv16].map(|x| x.allocation());
+            for memory in read.into_iter().chain([p.items.view().values().allocation()]) {
+                fork.lend(memory)?;
+            }
+            for memory in [&p.kb, &p.vb, &p.rb] {
                 fork.hand_over(memory.allocation())?;
             }
+            if l.tiny_pad() {
+                for memory in [&p.sb, &p.dynk, &p.dynv] {
+                    fork.hand_over(memory.allocation())?;
+                }
+            }
+            let ps = fork.side();
+            dense(ps, &l.attn_k, a_k, p.kb.as_mut_slice(), &p.items, ub)?;
+            dense(ps, &l.attn_v, a_v, p.vb.as_mut_slice(), &p.items, ub)?;
+            dense(ps, &l.attn_rel, a_q, p.rb.as_mut_slice(), &p.items, ub)?;
+            if l.tiny_pad() {
+                skinny16(ps, l, a16, &mut p.sb, &mut p.dynk, &mut p.dynv, ub, swa)?;
+            }
+            dense(s, &l.attn_q, a_q, p.qb.as_mut_slice(), &p.items, ub)?;
+            dense(s, &l.attn_gate, a_q, p.gb.as_mut_slice(), &p.items, ub)?;
+            // (`ev_join`: recorded on the side after its launches, waited for
+            // here)
+            fork.join()?;
         }
-        let ps = fork.side();
-        dense(ps, &l.attn_k, a_k, p.kb.as_mut_slice(), &p.items, ub)?;
-        dense(ps, &l.attn_v, a_v, p.vb.as_mut_slice(), &p.items, ub)?;
-        dense(ps, &l.attn_rel, a_q, p.rb.as_mut_slice(), &p.items, ub)?;
-        if l.tiny_pad() {
-            skinny(ps, l, &p.inp, &mut p.sb, &mut p.dynk, &mut p.dynv, ub, swa, [iq, ik, iv])?;
-        }
-        dense(s, &l.attn_q, a_q, p.qb.as_mut_slice(), &p.items, ub)?;
-        dense(s, &l.attn_gate, a_q, p.gb.as_mut_slice(), &p.items, ub)?;
-        // (`ev_join`: recorded on the side after its launches, waited for
-        // here)
-        fork.join()?;
     } else {
         gemm(s, &l.attn_q, p.inp[iq].as_slice(), EMBD, p.qb.as_mut_slice(), Q, t, None)?;
         gemm(s, &l.attn_k, p.inp[ik].as_slice(), EMBD, p.kb.as_mut_slice(), KV, t, None)?;
@@ -767,6 +939,7 @@ fn attention(
                 eps,
                 c.log_scale_floor as f32,
                 c.log_scale_alpha,
+                skip as u32,
             ),
             "attn_prefill",
         )?;
@@ -797,6 +970,16 @@ fn attention(
             KV as i32,
         )?;
     }
+    // Rows [skip, T) from here: the residual states are read from row
+    // `skip`, T shrinks and the dense GEMM items with it until the end of
+    // the visit (`shift`).
+    if skip > 0 {
+        ub.r0 = skip;
+        ub.t = t - skip;
+        dense_items(s, p, ub)?;
+    }
+    let t = ub.t;
+    let off = ub.r0 * EMBD;
     if l.oproj {
         dense(s, &l.attn_output, p.ob16.as_slice(), p.aop.as_mut_slice(), &p.items, ub)?;
     } else {
@@ -810,7 +993,6 @@ fn attention(
         slot,
         CONV_OFF_ATTN,
         EMBD,
-        false,
     )?;
     let scale = 1.0 / 5f32.sqrt();
     let hist = from_mut_hist(ss, slot, CONV_OFF_ATTN);
@@ -820,7 +1002,7 @@ fn attention(
             p.aop.as_slice(),
             hist,
             l.attn_post_conv.f()?,
-            p.cur.as_mut_slice(),
+            from_mut(&mut p.cur, off),
             t as i32,
             EMBD as i32,
             scale,
@@ -832,7 +1014,7 @@ fn attention(
             hist.as_const(),
             l.attn_post_conv.f()?,
             None,
-            p.ao.as_mut_slice(),
+            from_mut(&mut p.ao, off),
             t as i32,
             EMBD as i32,
             128,
@@ -845,9 +1027,10 @@ fn attention(
             t as i32,
             EMBD as i32,
         )?;
-        // The partial sum so far becomes a finished block; the next one
-        // starts at the attention output. Nothing before this point writes
-        // `cur`, so swapping buffers replaces two copies.
+        // The partial sum so far becomes a finished block, with the F16
+        // copy the mixes read; the next one starts at the attention output.
+        // Nothing before this point writes `cur`, so swapping buffers
+        // replaces two copies.
         let i = ub.nblocks;
         if i >= p.blocks.len() {
             return Err(LaunchError::InvalidArgument {
@@ -857,6 +1040,7 @@ fn attention(
         }
         std::mem::swap(&mut p.cur, &mut p.blocks[i]);
         ub.nblocks += 1;
+        k::cvt_f16(s, from(&p.blocks[i], off), from_mut(&mut p.blocks16[i], off), t * EMBD)?;
         std::mem::swap(&mut p.cur, &mut p.ao);
     }
     Ok(())
@@ -930,6 +1114,28 @@ fn skinny(
     Ok(())
 }
 
+/// [`skinny`] from the inputs' F16 copies `a16` (q, k, v; `SkinnyProj`
+/// with `a16`).
+#[allow(clippy::too_many_arguments)]
+fn skinny16(
+    s: &Stream,
+    l: &Layer,
+    a16: [DeviceSlice<'_, F16>; 3],
+    sb: &mut DeviceBuffer<f32>,
+    dynk: &mut DeviceBuffer<f32>,
+    dynv: &mut DeviceBuffer<f32>,
+    ub: &Ub,
+    swa: bool,
+) -> LResult<()> {
+    let t = ub.t as i32;
+    k::skinny16_prefill(s, a16[0], padded(&l.sink_f)?, 24, sb.as_mut_slice(), 24, t)?;
+    if !swa {
+        k::skinny16_prefill(s, a16[1], padded(&l.kconv_f)?, 32, dynk.as_mut_slice(), 32, t)?;
+        k::skinny16_prefill(s, a16[2], padded(&l.vconv_f)?, 32, dynv.as_mut_slice(), 32, t)?;
+    }
+    Ok(())
+}
+
 /// The expert half of a visit: input mix, controllers, norm, routed
 /// experts and their post-convolution (`Layer` F and G, `Moe`). `next`:
 /// the core layer whose messages are mixed beside the expert GEMM; the
@@ -952,25 +1158,28 @@ fn experts<'e>(
     let c = &m.config;
     let l: &Layer = &m.layers[ip];
     let t = ub.t;
+    let row0 = ub.r0 * EMBD;
     let eps = c.rms_eps;
     let half = m.ctl_half;
+    // F16 controller inputs
+    let m16 = msg.is_some() && m.msg16();
 
     // F. MoE input
     let mut hin_ctl = false;
     let mut h_done = false;
     {
-        let mut states: Vec<DeviceSlice<'_, f32>> =
-            p.blocks[..ub.nblocks].iter().map(|b| b.as_slice()).collect();
-        states.push(p.cur.as_slice());
+        let nb = ub.nblocks;
+        let (states, states16) = states(&p.blocks[..nb], &p.blocks16[..nb], &p.cur, row0);
         if msg.is_none() {
             launched(
                 k::mix_rows(
                     s,
                     &states,
+                    &states16,
                     states.len() as u32,
                     l.ffn_res_query.f()?,
                     1,
-                    p.h.as_mut_slice(),
+                    Some(p.h.as_mut_slice()),
                     None,
                     None,
                     l.moe.is_some().then(|| p.h16.as_mut_slice()),
@@ -986,18 +1195,25 @@ fn experts<'e>(
             )?;
             h_done = true;
         } else {
+            let (out, out16) = if m16 {
+                (None, Some(half_rows_mut(p.mixf.as_mut_slice())?))
+            } else {
+                (Some(p.mixf.as_mut_slice()), None)
+            };
             launched(
                 k::mix_states(
                     s,
                     &states,
+                    &states16,
                     states.len() as u32,
                     l.ffn_res_query.f()?,
                     1,
                     EMBD as u32,
                     t as u32,
-                    p.mixf.as_mut_slice(),
+                    out,
                     eps,
                     Some(p.xinv.as_mut_slice()),
+                    out16,
                 ),
                 "mix_states",
             )?;
@@ -1005,44 +1221,70 @@ fn experts<'e>(
     }
     if let Some(b) = msg {
         let ctl = &l.controllers()?[3];
-        let msg_view = from(&p.msgs[b], 3 * EMBD);
         let minv = ub.msg_inv.map(|i| from(&p.minv[i], 3 * t));
         let xinv = Some(p.xinv.as_slice());
         let missing =
             || LaunchError::InvalidArgument { param: "ctl", reason: "a BF16 copy is missing" };
-        let mut g64 = [p.gate64.slice_mut(0..p.u * 64)];
-        if half && l.moe.is_some() && t >= FUSED_CTL_NORM_TOKENS {
+        if half && l.moe.is_some() {
             let down = [ctl.down16.as_ref().ok_or_else(missing)?.view()];
-            let gain4 = [ctl.gain4.as_ref().ok_or_else(missing)?.view()];
-            let forget4 = [ctl.forget4.as_ref().ok_or_else(missing)?.view()];
+            let gain = [ctl.gain16.as_ref().ok_or_else(missing)?.view()];
+            let forget = [ctl.forget16.as_ref().ok_or_else(missing)?.view()];
+            let nw = [l.ffn_norm.f()?];
             let mut halves = [p.h16.as_mut_slice()];
-            launched(
+            let h = Some(p.h.as_mut_slice());
+            let r = if m16 {
+                k::ctl_prefill_norm16(
+                    s,
+                    half_rows(p.mixf.as_slice())?,
+                    0,
+                    EMBD as u32,
+                    tail(half_rows(p.msgs[b].as_slice())?, 3 * EMBD),
+                    (4 * EMBD) as u32,
+                    minv,
+                    xinv,
+                    &down,
+                    &gain,
+                    &forget,
+                    &nw,
+                    &mut halves,
+                    1,
+                    h,
+                    None,
+                    None,
+                    t as u32,
+                    eps,
+                )
+            } else {
                 k::ctl_prefill_norm(
                     s,
                     p.mixf.as_slice(),
                     0,
                     EMBD as u32,
-                    msg_view,
+                    from(&p.msgs[b], 3 * EMBD),
                     (4 * EMBD) as u32,
                     minv,
                     xinv,
                     &down,
-                    &gain4,
-                    &forget4,
-                    &[l.ffn_norm.f()?],
-                    &mut g64,
+                    &gain,
+                    &forget,
+                    &nw,
                     &mut halves,
                     1,
-                    Some(p.h.as_mut_slice()),
+                    h,
                     None,
                     None,
                     t as u32,
                     eps,
-                ),
-                "ctl_prefill_norm",
-            )?;
+                )
+            };
+            launched(r, "ctl_prefill_norm")?;
             h_done = true;
         } else {
+            if m16 {
+                return Err(f16_inputs());
+            }
+            let msg_view = from(&p.msgs[b], 3 * EMBD);
+            let mut g64 = [p.gate64.slice_mut(0..p.u * 64)];
             let mut out = [p.ctl[0].as_mut_slice()];
             let r = if half {
                 k::ctl_prefill_bf16(
@@ -1141,7 +1383,13 @@ fn experts<'e>(
     let dscale = l.ffn_down_scale.as_ref().map(Tensor::f).transpose()?;
     let scale = 1.0 / 5f32.sqrt();
     if l.moe.is_some() {
-        let tile = if t >= 512 { 128 } else { 32 };
+        let tile = if t >= TILE256_TOKENS {
+            256
+        } else if t >= 512 {
+            128
+        } else {
+            32
+        };
         let words = k::sizes::route_words(pairs, tile as usize);
         let route_bound = p.route.bound() as usize;
         launched(
@@ -1180,15 +1428,16 @@ fn experts<'e>(
             ),
             "moe_gu_prefill",
         )?;
-        // per-(token, slot) outputs go to `ye`, then are summed in slot
-        // order (no F32 atomics: two identical prefills give identical bits)
+        // per-(token, slot) outputs go to `ye` as F16 rows without the
+        // routing weight, then are weighted and summed in slot order (no F32
+        // atomics: two identical prefills give identical bits)
         launched(
             k::moe_down_prefill(
                 s,
                 l.ffn_down_exps.q(),
                 dscale,
                 p.act16.as_slice(),
-                p.ye.as_mut_slice(),
+                half_rows_mut(p.ye.as_mut_slice())?,
                 p.ids.slice(0..pairs),
                 p.route.slice(0..words),
                 p.posw.as_slice(),
@@ -1199,24 +1448,23 @@ fn experts<'e>(
             ),
             "moe_down_prefill",
         )?;
-        cap.capture(
+        cap.capture_pairs(
             s,
-            p.ye.as_slice(),
+            half_rows(p.ye.as_slice())?,
+            p.wts.as_slice(),
             tail(ss.table.history(slot), CONV_OFF_FFN * 3),
             slot,
-            CONV_OFF_FFN,
-            EMBD,
-            true,
         )?;
         k::moe_tail(
             s,
-            p.ye.as_slice(),
+            half_rows(p.ye.as_slice())?,
             from_mut_hist(ss, slot, CONV_OFF_FFN),
             l.ffn_post_conv.f()?,
-            p.cur.as_mut_slice(),
+            from_mut(&mut p.cur, row0),
             t as i32,
             EMBD as i32,
             scale,
+            p.wts.as_slice(),
         )?;
     } else {
         // The generic expert kernels. As in the C++, this path does not mix
@@ -1295,7 +1543,6 @@ fn experts<'e>(
             slot,
             CONV_OFF_FFN,
             EMBD,
-            false,
         )?;
         let hist = from_mut_hist(ss, slot, CONV_OFF_FFN);
         k::conv(
@@ -1304,7 +1551,7 @@ fn experts<'e>(
             hist.as_const(),
             l.ffn_post_conv.f()?,
             None,
-            p.ao.as_mut_slice(),
+            from_mut(&mut p.ao, row0),
             t as i32,
             EMBD as i32,
             128,
@@ -1317,7 +1564,7 @@ fn experts<'e>(
             t as i32,
             EMBD as i32,
         )?;
-        k::add_in_place(s, p.ao.as_slice(), p.cur.as_mut_slice(), (t * EMBD) as i32)?;
+        k::add_in_place(s, from(&p.ao, row0), from_mut(&mut p.cur, row0), (t * EMBD) as i32)?;
     }
     Ok(mixes)
 }
@@ -1375,7 +1622,6 @@ fn yield_point(st: Streams<'_>, run: &mut Run, cancelled: Cancelled<'_>) -> Resu
 /// of the pass's own.
 pub(crate) struct Spilled {
     live: Vec<DeviceBuffer<f32>>,
-    feat: Option<DeviceBuffer<f32>>,
     feat16: Option<DeviceBuffer<F16>>,
 }
 
@@ -1395,29 +1641,24 @@ fn spill(s: &Stream, p: &mut Prefill, ub: &Ub) -> Result<Spilled> {
     for (src, saved) in p.live_mut().into_iter().zip(live.iter_mut()) {
         s.copy(src.slice(0..rows), saved.slice_mut(0..rows))?;
     }
-    let mut out = Spilled { live, feat: None, feat16: None };
+    let mut out = Spilled { live, feat16: None };
     if let Some(d) = ub.drafted() {
         let n = (ub.t - d.from) * FEATURE_FLOATS;
-        if d.f16 {
-            let area = p.feat16_spill.take();
-            out.feat16 = Some(spill_features(s, p.feat16.as_ref(), area, p.u, n)?);
-        } else {
-            let area = p.feat_spill.take();
-            out.feat = Some(spill_features(s, p.feat.as_ref(), area, p.u, n)?);
-        }
+        let area = p.feat16_spill.take();
+        out.feat16 = Some(spill_features(s, p.feat16.as_ref(), area, p.u, n)?);
     }
     Ok(out)
 }
 
 /// The first `n` values of the features into `area` (made at the first
 /// spill).
-fn spill_features<T: DeviceCopy>(
+fn spill_features(
     s: &Stream,
-    live: Option<&DeviceBuffer<T>>,
-    area: Option<DeviceBuffer<T>>,
+    live: Option<&DeviceBuffer<F16>>,
+    area: Option<DeviceBuffer<F16>>,
     u: usize,
     n: usize,
-) -> Result<DeviceBuffer<T>> {
+) -> Result<DeviceBuffer<F16>> {
     let live = live.ok_or_else(missing_features)?;
     let mut area = match area {
         Some(area) => area,
@@ -1427,8 +1668,9 @@ fn spill_features<T: DeviceCopy>(
     Ok(area)
 }
 
-/// Copies a paused ubatch's rows back (`Unspill`); its spill areas go back
-/// to the engine where the engine's own are taken.
+/// Copies a paused ubatch's rows back and makes their F16 copies again
+/// (`Unspill`); its spill areas go back to the engine where the engine's own
+/// are taken.
 fn unspill(s: &Stream, p: &mut Prefill, ub: &Ub, area: Spilled) -> Result<()> {
     let rows = ub.t * EMBD;
     for (dst, saved) in p.live_mut().into_iter().zip(area.live.iter()) {
@@ -1436,18 +1678,20 @@ fn unspill(s: &Stream, p: &mut Prefill, ub: &Ub, area: Spilled) -> Result<()> {
     }
     if let Some(d) = ub.drafted() {
         let n = (ub.t - d.from) * FEATURE_FLOATS;
-        if d.f16 {
-            let (Some(saved), Some(live)) = (area.feat16.as_ref(), p.feat16.as_mut()) else {
-                return Err(missing_features());
-            };
-            s.copy(saved.slice(0..n), live.slice_mut(0..n))?;
-        } else {
-            let (Some(saved), Some(live)) = (area.feat.as_ref(), p.feat.as_mut()) else {
-                return Err(missing_features());
-            };
-            s.copy(saved.slice(0..n), live.slice_mut(0..n))?;
-        }
+        let (Some(saved), Some(live)) = (area.feat16.as_ref(), p.feat16.as_mut()) else {
+            return Err(missing_features());
+        };
+        s.copy(saved.slice(0..n), live.slice_mut(0..n))?;
     }
+    // The F16 copies the mixes read (other sessions used those buffers).
+    let n = ub.t * EMBD;
+    for (x, h) in p.blocks[..ub.nblocks].iter().zip(&mut p.blocks16) {
+        k::cvt_f16(s, x.as_slice(), h.as_mut_slice(), n)?;
+    }
+    for (x, h) in p.bank.iter().zip(&mut p.bank16) {
+        k::cvt_f16(s, x.as_slice(), h.as_mut_slice(), n)?;
+    }
+    k::cvt_f16(s, p.bankout.as_slice(), p.bankout16.as_mut_slice(), n)?;
     return_spill(p, area);
     Ok(())
 }
@@ -1455,12 +1699,9 @@ fn unspill(s: &Stream, p: &mut Prefill, ub: &Ub, area: Spilled) -> Result<()> {
 /// Gives spill areas to the engine where its own are taken; the areas of a
 /// pass paused inside another's pause go.
 fn return_spill(p: &mut Prefill, area: Spilled) {
-    let Spilled { live, feat, feat16 } = area;
+    let Spilled { live, feat16 } = area;
     if p.spill.is_none() {
         p.spill = Some(live);
-    }
-    if p.feat_spill.is_none() {
-        p.feat_spill = feat;
     }
     if p.feat16_spill.is_none() {
         p.feat16_spill = feat16;
@@ -1480,7 +1721,12 @@ fn tap(s: &Stream, p: &Prefill, tap: &mut Option<Tap>, visit: usize, what: &str)
 
 /// One visit (`Layer`), with the cancellation point between its halves on
 /// long ubatches. `next`: the core layer whose messages the visit mixes
-/// beside its experts; their fork comes back open.
+/// beside its experts; their fork comes back open. `need_from`: the first
+/// row whose output is read (0: all; a ubatch without checkpoints). From
+/// the K/V write on, rows before `need_from` less 6 are skipped (two causal
+/// 4-tap convolutions follow the attention); the last 3 rows, which the
+/// convolution histories keep, always run. Every kernel is per row, so the
+/// rows that run are bit-identical.
 #[allow(clippy::too_many_arguments)]
 fn layer<'e>(
     st: Streams<'e>,
@@ -1495,12 +1741,27 @@ fn layer<'e>(
     slot: usize,
     msg: Option<usize>,
     next: Option<usize>,
+    need_from: usize,
 ) -> Result<Option<Fork<'e>>> {
-    attention(st.s, st.side, m, p, ss, ub, cap, ip, slot, msg)?;
-    if ub.t > MID_VISIT_CANCEL_TOKENS {
-        cancel_point(st, run, cancelled)?;
-    }
-    Ok(experts(st.s, st.side, m, p, ss, ub, cap, ip, slot, msg, next)?)
+    let full = ub.t;
+    let skip = if need_from > 0 && msg.is_none() {
+        need_from.min(full.saturating_sub(3)).saturating_sub(6)
+    } else {
+        0
+    };
+    let mut halves = || -> Result<Option<Fork<'e>>> {
+        attention(st.s, st.side, m, p, ss, ub, cap, ip, slot, msg, skip)?;
+        if ub.t > MID_VISIT_CANCEL_TOKENS {
+            cancel_point(st, run, cancelled)?;
+        }
+        Ok(experts(st.s, st.side, m, p, ss, ub, cap, ip, slot, msg, next)?)
+    };
+    let result = halves();
+    // All rows again (`Restore`); the dense items stay those of the rows
+    // that ran, which nothing reads before the next ubatch makes its own.
+    ub.t = full;
+    ub.r0 = 0;
+    result
 }
 
 /// The running ubatch of a pass, between two of its visits (`Ubatch`'s
@@ -1593,7 +1854,12 @@ pub(crate) fn begin(
         }
     }
     check_rows(call.rows, tokens.len())?;
-    let ubatches = tokens.len().div_ceil(e.ubatch as usize);
+    let mut ubatches = 0;
+    let mut d = 0;
+    while d < tokens.len() {
+        d += e.next_pass(tokens.len() - d);
+        ubatches += 1;
+    }
     let pass = PausedPass {
         tokens: tokens.to_vec(),
         checkpoints: checkpoints.to_vec(),
@@ -1707,7 +1973,7 @@ fn advance(
         let Some(u) = pass.ub.as_mut() else {
             return Err(Error::Failed("inkling2: the pass lost its ubatch".into()));
         };
-        if visits(e, s, u, &mut pass.run, call.cancelled)? {
+        if visits(e, s, u, &mut pass.run, call.cancelled, call.sink.is_some())? {
             return Ok(true);
         }
         let Some(mut u) = pass.ub.take() else {
@@ -1749,7 +2015,7 @@ fn advance(
 fn start_ubatch(e: &mut Engine, s: &Session, pass: &mut PausedPass) -> Result<()> {
     let tokens = pass.tokens.len();
     let checkpoints = &pass.checkpoints;
-    let n = (e.ubatch as usize).min(tokens - pass.done);
+    let n = e.next_pass(tokens - pass.done);
     let u_start = s.pos;
     let u_end = u_start + n;
     // checkpoints at or after u_start
@@ -1775,10 +2041,9 @@ fn start_ubatch(e: &mut Engine, s: &Session, pass: &mut PausedPass) -> Result<()
     // The drafter's rows of this ubatch, and the drafter context at each
     // checkpoint (from the session's context before the ubatch).
     let draft = match (&e.drafter, s.draft.as_ref()) {
-        (Some(d), Some(st)) => {
-            let window = d.dflash2().then(|| d.window_rows());
+        (Some(_), Some(st)) => {
             let ranges = draft_ranges(
-                window,
+                drafter::WINDOW,
                 u_start,
                 u_end,
                 &checkpoints[cp_from..],
@@ -1791,7 +2056,7 @@ fn start_ubatch(e: &mut Engine, s: &Session, pass: &mut PausedPass) -> Result<()
                     f_pos: Some(cp.position - 1),
                 });
             }
-            Some(UbDraft { from: ranges.first().map_or(n, |r| r.0), ranges, f16: d.dflash2() })
+            Some(UbDraft { from: ranges.first().map_or(n, |r| r.0), ranges })
         }
         (Some(_), None) => {
             return Err(Error::Failed("inkling2: a session without the drafter's context".into()));
@@ -1800,7 +2065,7 @@ fn start_ubatch(e: &mut Engine, s: &Session, pass: &mut PausedPass) -> Result<()
     };
     let has_draft = draft.is_some();
     let mut u = UbRun {
-        ub: Ub { t: n, pos0: u_start, nblocks: 0, bank_n: 0, msg_inv: None, draft },
+        ub: Ub { t: n, pos0: u_start, nblocks: 0, bank_n: 0, r0: 0, msg_inv: None, draft },
         first: pass.done,
         last: pass.done + n == tokens,
         u_end,
@@ -1941,11 +2206,24 @@ fn visits(
     u: &mut UbRun,
     run: &mut Run,
     cancelled: Cancelled<'_>,
+    has_sink: bool,
 ) -> Result<bool> {
     let st = Streams { s: &e.stream, side: &e.prefill_side, visits: &e.visit_events };
     let (s, m, p, taps) = (st.s, &e.model, &mut e.prefill, &mut e.tap);
     let c = &m.config;
     let t = u.ub.t;
+    // The last visit's outputs are read only by the head (rows from the
+    // drafter's first row, or the last row) and by the convolution
+    // histories.
+    let need_last = if !has_sink && taps.is_none() && u.cps.is_empty() {
+        match u.ub.drafted() {
+            Some(d) => d.from,
+            None if u.last => t - 1,
+            None => t,
+        }
+    } else {
+        0
+    };
     // The open fork of the next core layer's message mixes (`launch_msgs`),
     // until its visit waits for them (`ev_msg`).
     let mut mixes: Option<(usize, Fork<'_>)> = None;
@@ -1981,10 +2259,12 @@ fn visits(
                 // The previous pass's core blocks and end state become the
                 // message bank (buffer swaps).
                 for i in u.prelude_n + 1..u.ub.nblocks {
+                    std::mem::swap(&mut p.blocks16[i], &mut p.bank16[u.ub.bank_n]);
                     std::mem::swap(&mut p.blocks[i], &mut p.bank[u.ub.bank_n]);
                     u.ub.bank_n += 1;
                 }
                 std::mem::swap(&mut p.cur, &mut p.bankout);
+                k::cvt_f16(s, p.bankout.as_slice(), p.bankout16.as_mut_slice(), t * EMBD)?;
                 k::copy(s, p.prelude.as_slice(), p.cur.as_mut_slice(), (t * EMBD) as i32)?;
                 u.ub.nblocks = u.prelude_n;
                 // A layer's messages depend only on the bank: the next
@@ -2018,11 +2298,14 @@ fn visits(
                 at.slot,
                 Some(b),
                 at.side,
+                0,
             );
             u.ub.msg_inv = None;
             next?
         } else {
-            layer(st, m, p, ss, &mut u.ub, run, cancelled, &mut cap, at.ip, at.slot, None, None)?
+            let need = if v >= core_end && at.ip + 1 == n_phys { need_last } else { 0 };
+            let (ip, slot) = (at.ip, at.slot);
+            layer(st, m, p, ss, &mut u.ub, run, cancelled, &mut cap, ip, slot, None, None, need)?
         };
         if let (Some(il), Some(fork)) = (at.side, next) {
             mixes = Some((il, fork));
@@ -2085,21 +2368,21 @@ fn end_ubatch(
     let v = c.n_vocab_text as usize;
     {
         let (s, m, p) = (&e.stream, &e.model, &mut e.prefill);
-        let off = out_from * EMBD;
-        let mut states: Vec<DeviceSlice<'_, f32>> =
-            p.blocks[..ub.nblocks].iter().map(|b| from(b, off)).collect();
-        states.push(from(&p.cur, off));
+        let (nb, off) = (ub.nblocks, out_from * EMBD);
+        let (states, states16) = states(&p.blocks[..nb], &p.blocks16[..nb], &p.cur, off);
         launched(
             k::mix_states(
                 s,
                 &states,
+                &states16,
                 states.len() as u32,
                 m.output_res_query.f()?,
                 1,
                 EMBD as u32,
                 out_n as u32,
-                p.mixf.as_mut_slice(),
+                Some(p.mixf.as_mut_slice()),
                 eps,
+                None,
                 None,
             ),
             "mix_states",
@@ -2125,12 +2408,10 @@ fn end_ubatch(
                 from(&p.hn, (d.from - out_from) * EMBD),
                 t - d.from,
                 3,
-                d.f16,
-                p.feat.as_mut(),
                 p.feat16.as_mut(),
             )?;
         }
-        inject_ubatch(e, ss, ub, d, cps, has_interior, u.draft_store.as_mut())?;
+        inject_ubatch(e, ss, ub, d)?;
         if !last && sink.is_none() && cps.is_empty() {
             return Ok(());
         }
@@ -2239,80 +2520,41 @@ fn publish(e: &mut Engine, u: &UbRun, call: &mut PassCall<'_>) -> Result<()> {
 }
 
 /// Injects the ubatch's drafter rows into the session's drafter context
-/// (the end of `Ubatch`): DFlash2's ranges through the F16 dense path
-/// (`InjectPrefill16`), else every row from `draft_from` on (`Inject`), with
-/// each interior checkpoint's Markov vector captured into its slot of
-/// `draft_store`.
-fn inject_ubatch(
-    e: &mut Engine,
-    ss: &mut Session,
-    ub: &Ub,
-    d: &UbDraft,
-    cps: &[UbatchCp],
-    has_interior: bool,
-    draft_store: Option<&mut DeviceBuffer<f32>>,
-) -> Result<()> {
+/// (the end of `Ubatch`): the ranges through the F16 dense path
+/// (`InjectPrefill16`).
+fn inject_ubatch(e: &mut Engine, ss: &mut Session, ub: &Ub, d: &UbDraft) -> Result<()> {
     let Engine { stream, model, prefill, drafter, .. } = e;
     let (Some(dsp), Some(st)) = (drafter.as_mut(), ss.draft.as_mut()) else {
         return Err(Error::Failed("inkling2: a session without the drafter's context".into()));
     };
     let target = draft_target(model)?;
-    let missing = || Error::Failed("inkling2: the drafter's features are missing".into());
-    if d.f16 {
-        let feats = prefill.feat16.as_ref().ok_or_else(missing)?;
-        for &(a, b) in &d.ranges {
-            dsp.inject_prefill16(
-                stream,
-                &target,
-                st,
-                feats.slice((a - d.from) * FEATURE_FLOATS..(b - d.from) * FEATURE_FLOATS),
-                ub.pos0 + a,
-                b - a,
-            )?;
-        }
-        return Ok(());
+    let feats = prefill.feat16.as_ref().ok_or_else(missing_features)?;
+    for &(a, b) in &d.ranges {
+        dsp.inject_prefill16(
+            stream,
+            &target,
+            st,
+            feats.slice((a - d.from) * FEATURE_FLOATS..(b - d.from) * FEATURE_FLOATS),
+            ub.pos0 + a,
+            b - a,
+        )?;
     }
-    let mut captures = Vec::new();
-    if has_interior && draft_store.is_some() {
-        for cp in cps {
-            // row local_t - 1 at or after draft_from
-            if let Some(slot) = cp.slot
-                && cp.local_t > d.from
-            {
-                captures.push(InjectCapture { row: cp.local_t - 1 - d.from, slot });
-            }
-        }
-    }
-    let feats = prefill.feat.as_ref().ok_or_else(missing)?;
-    let n = ub.t - d.from;
-    dsp.inject(
-        stream,
-        &target,
-        st,
-        feats.slice(0..n * FEATURE_FLOATS),
-        ub.pos0 + d.from,
-        n,
-        &captures,
-        draft_store.map(|b| b.as_mut_slice()),
-    )
+    Ok(())
 }
 
 /// The ubatch rows `[u_start, u_end)` of a pass the drafter takes
-/// (`Engine::Forward`): DFlash2 reads only the rows within its window before
-/// a checkpoint at or after the ubatch's start or the end of the pass at
-/// `pass_end`, so the ubatch injects those ranges (merged, ascending; after
-/// a skipped row the context restarts, and every window it is read through
-/// is whole: the same drafts); other drafters take every row.
+/// (`Engine::Forward`): the windowed drafter reads only the rows within its
+/// window `win` before a checkpoint at or after the ubatch's start or the
+/// end of the pass at `pass_end`, so the ubatch injects those ranges
+/// (merged, ascending; after a skipped row the context restarts, and every
+/// window it is read through is whole: the same drafts).
 fn draft_ranges(
-    dflash2_window: Option<usize>,
+    win: usize,
     u_start: usize,
     u_end: usize,
     checkpoints: &[usize],
     pass_end: usize,
 ) -> Vec<(usize, usize)> {
-    let Some(win) = dflash2_window else {
-        return vec![(0, u_end - u_start)];
-    };
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut need = |end: usize| {
         if end <= u_start {

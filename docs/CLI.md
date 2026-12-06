@@ -125,8 +125,8 @@ distribution, but need not match an autoregressive run's sequence for the same
 seed. Speed depends on acceptance and verification cost.
 
 - `--speculative` — `dflash2` for Qwen3.8 27B, Inkling 2 Mini and for
-  Nemotron 3.5 Bolt with its LiLiCorr drafter, `dspark` for DeepSeek V4 Flash
-  and Inkling 2 Mini, `mtp` for Flash-Next and Gemma 4, or `off`. Every mode works in `prompt`, `chat`, `bench` and
+  Nemotron 3.5 Bolt with its LiLiCorr drafter, `dspark` for DeepSeek V4 Flash,
+  `mtp` for Flash-Next and Gemma 4, or `off`. Every mode works in `prompt`, `chat`, `bench` and
   HTTP serving. A Loom package drafts with its own drafter, so it needs no
   draft model option, and refuses `--speculative` without one.
 - `--dflash-model` — path to the DFlash2 companion draft.

@@ -239,9 +239,8 @@ responsible for the terms governing their location and use.
 
 ### Inkling 2 Mini
 
-- **Artifact**: Unsloth's `Inkling-2-Mini-UD-Q4_K_XL.gguf`, vision
-  projector `mmproj-BF16.gguf` and DSpark drafter
-  `dspark-Inkling-2-Mini-Q8_0.gguf`
+- **Artifact**: Unsloth's `Inkling-2-Mini-UD-Q4_K_XL.gguf` and vision
+  projector `mmproj-BF16.gguf`
   ([unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
   at `8078d149286eec7193795413b9e0643da6d11fa1`), and the DFlash2 drafter
   `Inkling-2-Mini-DFlash2-Q4_K_M.gguf`
@@ -249,7 +248,7 @@ responsible for the terms governing their location and use.
   at `96e03104870e60b3ac1220ed24150bba9c4eb5a6`).
 - **License**: Apache-2.0, as the model cards declare. rusty-gufo neither
   ships nor automatically downloads these weights.
-- **Reference implementation**: Gufo v0.39.0's C++ build; development-only.
+- **Reference implementation**: Gufo v0.40.0's C++ build; development-only.
 
 ### OmniVoice
 

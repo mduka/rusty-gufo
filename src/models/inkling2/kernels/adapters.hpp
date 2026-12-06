@@ -28,10 +28,14 @@ inline constexpr std::uint32_t kVisits = 48;
 
 // --- kernels.hpp -------------------------------------------------------------
 
-/// hip::Mix of `n` states.
-bool MixStates(const float* const* states, std::uint32_t n, const float* query,
-               std::uint32_t nq, std::uint32_t dim, std::uint32_t t_count,
-               float* out, float eps, float* inv_out, hipStream_t stream);
+/// hip::Mix of `n` states, reading the F16 copy states16[i] instead of
+/// states[i] where given (dim 2304). The rows go to `out`, or as F16 to
+/// `out16` (dim 2304; the inverse RMS is then summed from the F16 values):
+/// exactly one of the two is given.
+bool MixStates(const float* const* states, const void* const* states16,
+               std::uint32_t n, const float* query, std::uint32_t nq,
+               std::uint32_t dim, std::uint32_t t_count, float* out, float eps,
+               float* inv_out, void* out16, hipStream_t stream);
 
 /// hip::Softcap of `n` values.
 bool Softcap(float* x, std::size_t n, float cap, hipStream_t stream);
@@ -156,13 +160,15 @@ bool Touch(const void* const* ranges, const std::size_t* bytes,
 
 // --- fast.hpp: mixes, norms, loop controllers --------------------------------
 
-/// fast::Mix of a prefill ubatch: query q's rows go to out_q (and its F16
-/// copy to half_q when given), normalised with nw_q when given (q < nq <= 3).
-bool MixRows(const float* const* states, std::uint32_t n, const float* query,
-             std::uint32_t nq, float* out0, float* out1, float* out2,
-             void* half0, void* half1, void* half2, const float* nw0,
-             const float* nw1, const float* nw2, std::uint32_t ntok, float eps,
-             hipStream_t stream);
+/// fast::Mix of a prefill ubatch, reading the F16 copy states16[i] instead of
+/// states[i] where given: query q's rows go to out_q and its F16 copy to
+/// half_q, each when given (one of them at least), normalised with nw_q when
+/// given (q < nq <= 3).
+bool MixRows(const float* const* states, const void* const* states16,
+             std::uint32_t n, const float* query, std::uint32_t nq, float* out0,
+             float* out1, float* out2, void* half0, void* half1, void* half2,
+             const float* nw0, const float* nw1, const float* nw2,
+             std::uint32_t ntok, float eps, hipStream_t stream);
 /// fast::Mix of a decode step into out[t * ostride + q * 2304 + c]; nw_q
 /// normalises query q < 3 when given.
 bool MixOut(const float* const* states, std::uint32_t n, const float* query,
@@ -294,8 +300,22 @@ bool RowsLinearSample(const float* logits, std::uint32_t rows,
 bool GemmDense(const void* w, std::uint32_t m, std::uint32_t k, const void* ah,
                float* out, const std::int32_t* items, std::uint32_t tokens,
                std::uint32_t tile, hipStream_t stream);
+/// fast::GemmDenseMulti of five jobs (the attention projections' q, gate, k,
+/// v and rel, in the engine's order): job j's out_j [tokens][m_j] = W_j
+/// (Q8_0, K 2304) x ah_j, 256-token items only.
+bool GemmDenseMulti(const void* w0, std::uint32_t m0, const void* ah0,
+                    float* out0, const void* w1, std::uint32_t m1,
+                    const void* ah1, float* out1, const void* w2,
+                    std::uint32_t m2, const void* ah2, float* out2,
+                    const void* w3, std::uint32_t m3, const void* ah3,
+                    float* out3, const void* w4, std::uint32_t m4,
+                    const void* ah4, float* out4, const std::int32_t* items,
+                    std::uint32_t tokens, std::uint32_t tile,
+                    hipStream_t stream);
 /// fast::DenseItemsOf: the work items of GemmDense over `tokens` rows in
-/// `tile`-row items (64 or 128, at most 1024 items).
+/// `tile`-row items (64, 128 or 256, at most 1024 items). DenseItemsOf
+/// takes 64 and 128; the 256-token items come from the same arithmetic in
+/// the adapter's own kernel (Gufo uploads them from the host).
 void GemmDenseItems(std::int32_t* items, std::uint32_t tokens,
                     std::uint32_t tile, hipStream_t stream);
 
@@ -311,13 +331,24 @@ bool MoeGuPrefill(const void* w, int type, const float* escale, const void* ah,
                   void* act16, const std::int32_t* ids,
                   const std::int32_t* route, std::uint32_t p,
                   std::uint32_t tile, float beta, float lb, hipStream_t stream);
+/// The (token, slot) rows go to `pairs` as F16 [p][2304], without the
+/// routing weight (MoeTail applies it).
 bool MoeDownPrefill(const void* w, int type, const float* escale,
-                    const void* act16, float* pairs, const std::int32_t* ids,
+                    const void* act16, void* pairs, const std::int32_t* ids,
                     const std::int32_t* route, const float* posw,
                     std::uint32_t p, std::uint32_t tile, hipStream_t stream);
+/// fast::MoeTail and fast::MoeTailStateCapture over the F16 slot rows
+/// MoeDownPrefill wrote, weighted by `sw` [t][8].
+void MoeTail(const void* pairs, float* state, const float* w, float* cur, int t,
+             int c, float scale, const float* sw, hipStream_t stream);
+void MoeTailStateCapture(const void* pairs, const float* old_state,
+                         float* dst_state, int t, int c, const float* sw,
+                         hipStream_t stream);
 
 /// fast::AttnPrefill with the K/V short convolutions in the cache write: the
-/// histories are conv[0 .. 3072) (K) and conv[3072 .. 6144) (V).
+/// histories are conv[0 .. 3072) (K) and conv[3072 .. 6144) (V). Queries from
+/// row `qfrom` on (PrefillAttn::qfrom): every K/V row is written; qn, rn,
+/// out and out16 hold rows [qfrom, n) from their start.
 bool AttnPrefill(std::uint32_t n, std::uint32_t pos0, std::uint32_t cap,
                  bool swa, const float* kraw, const float* vraw,
                  const float* conv, const float* kw, const float* vw,
@@ -326,7 +357,8 @@ bool AttnPrefill(std::uint32_t n, std::uint32_t pos0, std::uint32_t cap,
                  const float* rclip, void* kc, void* vc, void* qn, float* rn,
                  const void* bt, const float* sink, const float* gate,
                  float* out, void* out16, float qk_thr, float r_thr, float eps,
-                 float tau_floor, float tau_alpha, hipStream_t stream);
+                 float tau_floor, float tau_alpha, std::uint32_t qfrom,
+                 hipStream_t stream);
 
 /// fast::CtlPrefill: job j reads x + j * x_step (token stride ldx), msg +
 /// j * 2304 (stride ldm), minv + j * t and xinv + (x_step ? j * t : 0) when
@@ -343,22 +375,33 @@ bool CtlPrefillBf16(const float* x, std::uint32_t x_step, std::uint32_t ldx,
                     const void* const* gain, const void* const* forget,
                     float* const* g64, float* const* out, std::uint32_t jobs,
                     std::uint32_t t, float eps, hipStream_t stream);
-/// CtlPrefill with the input norms fused into the apply (BF16 weights,
-/// gain/forget in CtlWeightsK4's layout): job j writes its normalised rows
-/// to half[j] (F16) and, when given, to out_j (F32).
+/// CtlPrefill with the input norms (k_ctl_fused: BF16 down, gain and forget):
+/// job j writes its normalised rows to half[j] (F16) and, when given, to
+/// out_j (F32). CtlPrefillNorm16 reads x and msg as F16 rows (CtlPJob::in16;
+/// steps and strides in elements).
 bool CtlPrefillNorm(const float* x, std::uint32_t x_step, std::uint32_t ldx,
                     const float* msg, std::uint32_t ldm, const float* minv,
                     const float* xinv, const void* const* down,
-                    const void* const* gain4, const void* const* forget4,
-                    const float* const* nw, float* const* g64,
-                    void* const* half, std::uint32_t jobs, float* out0,
-                    float* out1, float* out2, std::uint32_t t, float eps,
-                    hipStream_t stream);
+                    const void* const* gain, const void* const* forget,
+                    const float* const* nw, void* const* half,
+                    std::uint32_t jobs, float* out0, float* out1, float* out2,
+                    std::uint32_t t, float eps, hipStream_t stream);
+bool CtlPrefillNorm16(const void* x, std::uint32_t x_step, std::uint32_t ldx,
+                      const void* msg, std::uint32_t ldm, const float* minv,
+                      const float* xinv, const void* const* down,
+                      const void* const* gain, const void* const* forget,
+                      const float* const* nw, void* const* half,
+                      std::uint32_t jobs, float* out0, float* out1, float* out2,
+                      std::uint32_t t, float eps, hipStream_t stream);
 
 bool RouterPrefill(const float* w, const float* x, float* logits,
                    std::uint32_t t, hipStream_t stream);
 bool RouterPrefillBf16(const void* w, const float* x, float* logits,
                        std::uint32_t t, hipStream_t stream);
+/// fast::Skinny16Prefill of the F32 (BF16-valued) weights: out[t * ldo + r]
+/// = W[r] . h16[t] for r < rows (1 to 32; the kernel reads rows 0 .. 32).
+void Skinny16Prefill(const void* h16, const float* w, int rows, float* out,
+                     int ldo, int t, hipStream_t stream);
 
 // --- vision/vision_encoder.hip (adapters_vision.hip)
 // --------------------------

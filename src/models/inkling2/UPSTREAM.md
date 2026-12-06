@@ -1,13 +1,17 @@
 # Inkling 2 Mini upstream
 
-The crate ports Gufo v0.39.0's `src/models/inkling2` (`ca42c176`), which
-Gufo imported from `headbouyJB/inkling2-gufo` 0.1.2
+The crate ports Gufo v0.40.0's `src/models/inkling2` (`37f2000f`), which
+changed it after v0.39.0 (`ca42c176`) in two commits: #1573 (`f7bd605e`:
+the DSpark drafter removed, DFlash2 the only drafter, the shared Q8_0
+kernels in `hip/q8_ops`) and #1589 (`223dd019`: prefill passes of up to
+6,144 tokens, 256-token tiles, fused loop controllers and F16 intermediate
+rows). Gufo imported the directory from `headbouyJB/inkling2-gufo` 0.1.2
 (`8bb6cd5`, MIT, [LICENSE.inkling2](LICENSE.inkling2)); the material
 that code took from llama.cpp is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## Device code
 
-- `hip/` (`kernels`, `fast`, `dspark`, `dflash2`, `.hip` and `.hpp`):
+- `hip/` (`kernels`, `fast`, `q8_ops`, `dflash2`, `.hip` and `.hpp`):
   Gufo's files byte for byte.
 - `vision/vision_image.hpp`: Gufo's file byte for byte.
 - `vision/vision_encoder.hip`: Gufo's file up to its host part, the kernels
@@ -25,14 +29,21 @@ that code took from llama.cpp is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
   They add one launch Gufo does not make: `d2_bound_ids` maps a DFlash2
   candidate id outside the vocabulary to 0 before the codebook gathers
   read it (Gufo reads row 0x7fffffff when a row has fewer than 16 non-NaN
-  values); with finite logits the drafts are Gufo's.
+  values); with finite logits the drafts are Gufo's. The dense GEMMs' work
+  items come from the device (`GemmDenseItems`: `DenseItemsOf`, and for
+  256-token items, which it refuses, an adapter kernel with its
+  arithmetic) where Gufo uploads them from the host; the values are the
+  same.
 
 ## Host code
 
 Everything under `src/` is Rust: the tokenizer, chat template and tool
 dialect (`src/text`), configuration, probe, weights and state layout, the
-engine (`src/engine`), the drafters (`src/drafter`), the DSpark width
+engine (`src/engine`), the drafter (`src/drafter`), the draft width
 policy, the vision encoder and projector (`src/vision`), the serving runner
 and the cache adapter. Each file names the C++ file it ports. Where the
 port behaves differently is listed at the top of `src/runner.rs` and in
-[PARITY](../../../docs/development/PARITY.md).
+[PARITY](../../../docs/development/PARITY.md). #1589's transfer leases
+(`SessionStateAccess` queuing the cache's copies on its lease) have no
+counterpart here: the host's inventory adapter moves every component, on
+the streams of its transfer pool.

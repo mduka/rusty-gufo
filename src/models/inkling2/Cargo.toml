@@ -20,7 +20,7 @@ include = [
 # Tests that need a gfx1151 device: cargo test -p gufo-inkling2 --features gpu
 gpu = []
 # Tests that need the released files (GUFO_INKLING2_MODEL, GUFO_INKLING2_MMPROJ,
-# GUFO_INKLING2_DSPARK_MODEL, GUFO_INKLING2_DFLASH_MODEL): --features gpu,models
+# GUFO_INKLING2_DFLASH_MODEL): --features gpu,models
 models = []
 
 [dependencies]

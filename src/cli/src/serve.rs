@@ -951,9 +951,9 @@ fn start_nemotron(
     Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
-/// Inkling 2 Mini text serving, autoregressive or with its DSpark or
-/// DFlash2 drafter, and with `--mmproj` image input, with the checks of the
-/// extension's `CreateInkling2TextRunner`.
+/// Inkling 2 Mini text serving, autoregressive or with its DFlash2 drafter,
+/// and with `--mmproj` image input, with the checks of the extension's
+/// `CreateInkling2TextRunner`.
 fn start_inkling2(
     options: &LlmOptions,
     session_count: usize,
@@ -978,9 +978,9 @@ fn start_inkling2(
 }
 
 /// The runner options of Inkling 2 Mini (`CreateInkling2TextRunner`'s
-/// checks): DSpark (`--speculative dspark --dspark-model`) or DFlash2
-/// (`--speculative dflash2 --dflash-model`) drafting, nothing else; and
-/// the vision projector of `--mmproj`.
+/// checks): DFlash2 (`--speculative dflash2 --dflash-model`) drafting,
+/// nothing else (the DSpark drafter was removed: Gufo #1573); and the
+/// vision projector of `--mmproj`.
 pub(crate) fn inkling2_options(
     model: &str,
     max_context: u32,
@@ -993,12 +993,15 @@ pub(crate) fn inkling2_options(
     use gufo_inkling2::runner::{Drafting, RunnerOptions};
     let drafting = match speculative {
         serve_cli::SpeculativeBackend::Disabled => Drafting::None,
-        serve_cli::SpeculativeBackend::DSpark => Drafting::Dspark,
         serve_cli::SpeculativeBackend::DFlash => Drafting::Dflash2,
-        serve_cli::SpeculativeBackend::Mtp => {
+        serve_cli::SpeculativeBackend::DSpark => {
             return Err(Error::invalid(
-                "inkling2: the speculative backends are dspark and dflash2",
+                "inkling2: the DSpark drafter was removed; use DFlash2 (--dflash-model \
+                 Inkling-2-Mini-DFlash2-Q4_K_M.gguf)",
             ));
+        }
+        serve_cli::SpeculativeBackend::Mtp => {
+            return Err(Error::invalid("inkling2: the speculative backend is dflash2"));
         }
     };
     Ok(RunnerOptions {

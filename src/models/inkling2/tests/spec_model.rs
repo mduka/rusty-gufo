@@ -9,7 +9,7 @@
 //!    to it ([`Engine::commit_verify`]). Every kept row's logits, and those
 //!    of a one-token decode after the last commit, must equal the
 //!    reference's byte for byte.
-//! 2. `dspark_speculative_decoding_equals_plain_decoding`: greedy
+//! 2. `drafted_speculative_decoding_equals_plain_decoding`: greedy
 //!    speculative decoding of a real chat prompt with the drafter's
 //!    proposals must produce plain decoding's tokens and keep at least
 //!    [`MIN_ACCEPTANCE`] of the proposals; and
@@ -32,9 +32,9 @@
 //!
 //! `cargo test --profile gpu-test -p gufo-inkling2 --features gpu,models
 //! --test spec_model`, with `GUFO_INKLING2_MODEL` naming the GGUF and
-//! `GUFO_INKLING2_DSPARK_MODEL` the DSpark (or DFlash2) draft GGUF, which
-//! attaches at the load, before any session, as the C++ test's `--dspark`
-//! (parts 1 and 3 then run with the drafter's context too). A missing model
+//! `GUFO_INKLING2_DFLASH_MODEL` the DFlash2 draft GGUF, which attaches at
+//! the load, before any session, as the C++ test's `--draft` (parts 1 and 3
+//! then run with the drafter's context too). A missing model
 //! or device fails: none of them is a pass.
 
 #![cfg(all(feature = "gpu", feature = "models"))]
@@ -59,7 +59,7 @@ const PROMPT: usize = 600;
 /// Greedy tokens checked (`--tokens`).
 const TOKENS: usize = 48;
 /// Share of the proposals speculative decoding must keep
-/// (`--min-acceptance`; 26% on the C++ test's prompt with UD-Q4_K_XL).
+/// (`--min-acceptance`; 63.5% on the C++ test's prompt with UD-Q4_K_XL).
 const MIN_ACCEPTANCE: f64 = 0.2;
 
 fn model_path() -> PathBuf {
@@ -69,20 +69,20 @@ fn model_path() -> PathBuf {
     )
 }
 
-fn dspark_path() -> Option<PathBuf> {
-    std::env::var_os("GUFO_INKLING2_DSPARK_MODEL").filter(|p| !p.is_empty()).map(PathBuf::from)
+fn draft_path() -> Option<PathBuf> {
+    std::env::var_os("GUFO_INKLING2_DFLASH_MODEL").filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
 /// The drafter's GGUF, which the drafter tests need.
-fn require_dspark() -> PathBuf {
-    dspark_path().expect(
-        "GUFO_INKLING2_DSPARK_MODEL must name the DSpark (or DFlash2) draft GGUF: the drafter \
-         checks run on it",
+fn require_draft() -> PathBuf {
+    draft_path().expect(
+        "GUFO_INKLING2_DFLASH_MODEL must name the DFlash2 draft GGUF: the drafter checks run \
+         on it",
     )
 }
 
 /// The engine, loaded once per test binary, with the drafter attached
-/// before any session when `GUFO_INKLING2_DSPARK_MODEL` names one.
+/// before any session when `GUFO_INKLING2_DFLASH_MODEL` names one.
 fn engine() -> MutexGuard<'static, Engine> {
     static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
     ENGINE
@@ -93,7 +93,7 @@ fn engine() -> MutexGuard<'static, Engine> {
                 .unwrap_or_else(|e| panic!("{}: cannot open: {e}", path.display()));
             let mut engine = Engine::create(file, CONTEXT)
                 .unwrap_or_else(|e| panic!("{}: engine: {e}", path.display()));
-            if let Some(draft) = dspark_path() {
+            if let Some(draft) = draft_path() {
                 engine
                     .attach_drafter(&draft)
                     .unwrap_or_else(|e| panic!("{}: drafter: {e}", draft.display()));
@@ -169,7 +169,7 @@ fn verification_rows_equal_one_token_decoding() {
     let v = e.config().n_vocab_text as usize;
     let (want, lg) = reference(&mut e, &p, TOKENS + 64);
     let mut failures = Vec::new();
-    // 2 to 8 rows (the drafts), and the wide copy steps (int8 WMMA
+    // 2 to 8 rows (a draft cycle), and the wide copy steps (int8 WMMA
     // projections, grouped experts, chunked attention)
     for r in [2usize, 3, 4, 5, 6, 7, 8, 9, 16, 33, 64] {
         let mut sp = prefill(&mut e, &p);
@@ -323,8 +323,8 @@ fn chat_prompt() -> Vec<i32> {
 }
 
 #[test]
-fn dspark_speculative_decoding_equals_plain_decoding() {
-    require_dspark();
+fn drafted_speculative_decoding_equals_plain_decoding() {
+    require_draft();
     let mut e = engine();
     assert!(e.has_drafter(), "the drafter did not attach");
     let v = e.config().n_vocab_text as usize;
@@ -361,7 +361,7 @@ fn dspark_speculative_decoding_equals_plain_decoding() {
     let equal = got.iter().zip(&want).take(n).take_while(|(a, b)| a == b).count();
     let rate = if drafted > 0 { accepted as f64 / drafted as f64 } else { 0.0 };
     eprintln!(
-        "dspark: {n} tokens, {equal} equal to plain decoding, {accepted} of {drafted} proposals \
+        "draft: {n} tokens, {equal} equal to plain decoding, {accepted} of {drafted} proposals \
          accepted ({:.1}%, at least {:.1}% required)",
         100.0 * rate,
         100.0 * MIN_ACCEPTANCE
@@ -372,7 +372,7 @@ fn dspark_speculative_decoding_equals_plain_decoding() {
 
 #[test]
 fn proposals_of_several_sessions_equal_lone_proposals() {
-    require_dspark();
+    require_draft();
     let mut e = engine();
     assert!(e.has_drafter(), "the drafter did not attach");
     let ids = filler_prompt();

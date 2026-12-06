@@ -30,16 +30,16 @@ use gufo_hip::{DeviceSlice, DeviceSliceMut, Stream};
 use gufo_mem::StateAccount;
 
 use super::{
-    Inkling2PromptContext, Inkling2Runner, Inkling2State, MAX_LAYER_GROUPS, MAX_STEP_TOKENS,
-    MODEL_ID, SHARED_PASS_TOKENS, engine_error,
+    Inkling2PromptContext, Inkling2Runner, Inkling2State, MAX_LAYER_GROUPS, MODEL_ID,
+    SHARED_PASS_TOKENS, engine_error,
 };
 use crate::continuation::{Reached, STATE_ABI, lock};
 use crate::engine::{
     CheckpointStorage, FrontierLogits, MAX_DECODE_BATCH, MAX_PASS_CHECKPOINTS, MAX_VERIFY_ROWS,
 };
 use crate::state_layout::{
-    Block, DraftShape, KV_ROW_BYTES, META_BYTES, Part, ROWS_PER_CHUNK, StateLayout, StateMeta,
-    VISITS, can_capture_in_pass,
+    Block, DraftShape, KV_ROW_BYTES, META_BYTES, PASS_STRIDE, Part, ROWS_PER_CHUNK, StateLayout,
+    StateMeta, VISITS, can_capture_in_pass, next_pass,
 };
 use crate::text::gufo_adapter as ga;
 use crate::vision::prompt::{cache_identity, image_counts, place_images, refuse_images};
@@ -586,16 +586,18 @@ impl Inkling2Engine {
             (layout, engine.prefill_checkpoint_scratch_bytes())
         };
         let inventory = inventory(&layout, runner.max_context);
+        let stride = (PASS_STRIDE.min(runner.ubatch)) as usize;
         let info = EngineInfo {
             model_id: MODEL_ID.into(),
             state_abi: STATE_ABI.into(),
             max_context: runner.max_context,
             logit_width: runner.vocab_text,
             step_tokens: SHARED_PASS_TOKENS,
-            pass_tokens: MAX_STEP_TOKENS,
-            // A step is one ubatch: the cache plans checkpoints at its ends.
-            chunk_rows: runner.ubatch as usize,
-            tail_rows: 0,
+            pass_tokens: runner.ubatch as usize,
+            // A step is one pass (`NextPass`): strides, and a remainder of up
+            // to a ubatch at once. The cache plans checkpoints at their ends.
+            chunk_rows: stride,
+            tail_rows: runner.ubatch as usize - stride,
             max_layer_groups: MAX_LAYER_GROUPS,
             max_batch: MAX_DECODE_BATCH,
             // The streamed pieces are the text (`piece`).
@@ -826,6 +828,19 @@ impl Engine for Inkling2Engine {
 
     fn resume_pass(&self, state: &mut Inkling2State) -> Result<PassProgress> {
         pass_progress(self.runner.resume_prefill(state))
+    }
+
+    /// A step is one pass of the engine (`NextPass`): a remainder of up to
+    /// a ubatch at once, else a stride.
+    fn step_end(
+        &self,
+        _state: &Inkling2State,
+        prompt: &[Token],
+        offset: usize,
+        budget: usize,
+    ) -> usize {
+        let remaining = prompt.len().saturating_sub(offset);
+        offset + budget.min(remaining).min(next_pass(remaining, self.runner.ubatch))
     }
 
     /// `CanCaptureInPass`; a checkpoint takes the step's storage for its

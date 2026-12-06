@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Inkling 2 dump programs, PROGRAM.cpp beside this script or Gufo's
 # own src/models/inkling2/tests/oracle/PROGRAM.cpp (oracle), against a Gufo
-# v0.39.0 source tree built
+# v0.40.0 source tree built
 # with its release preset (docs/development/PARITY.md, "The C++ reference"):
 # each compiles with the flags of the model's runner.cpp and links with the
 # gufo binary's link line. The programs land in the current directory.

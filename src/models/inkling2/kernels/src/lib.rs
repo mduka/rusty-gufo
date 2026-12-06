@@ -1,4 +1,4 @@
-//! Inkling 2 Mini kernels (Gufo v0.39.0's `src/models/inkling2/hip`). The
+//! Inkling 2 Mini kernels (Gufo v0.40.0's `src/models/inkling2/hip`). The
 //! launchers are generated from `launch.toml`; the generated FFI calls are
 //! the crate's only `unsafe`. [`sizes`] holds the kernels' fixed geometry and
 //! the sizes of the scratch buffers the launch contracts take.
@@ -156,107 +156,8 @@ pub mod sizes {
     }
 }
 
-/// The DSpark drafter's fixed geometry (`hip/dspark.hpp`, `dspark.cpp`) and
-/// the scratch sizes its `dsp_*` launchers take.
-pub mod dspark {
-    /// Hidden width, attention widths, heads and the FFN width (`kEmbd`,
-    /// `kQ`, `kKV`, `kHead`, `kHeads`, `kKvHeads`, `kFf`).
-    pub const EMBD: usize = 2304;
-    pub const Q: usize = 3072;
-    pub const KV: usize = 1024;
-    pub const HEAD: usize = 128;
-    pub const HEADS: usize = 24;
-    pub const KV_HEADS: usize = 8;
-    pub const FF: usize = 9216;
-    /// Markov rank and the joint projection's inputs (`kRank`, `kJoint`).
-    pub const RANK: usize = 256;
-    pub const JOINT: usize = 2 * RANK + 2 * EMBD;
-    /// Block rows, feature rows per token and context layers (`kBlock`,
-    /// `kFeat`, `kLayers`).
-    pub const BLOCK: usize = 8;
-    pub const FEAT: usize = 4;
-    pub const LAYERS: usize = 3;
-    /// Most splits of the block attention (`kAttnSplits`).
-    pub const ATTN_SPLITS: usize = 32;
-    /// Floats of a Markov step's joint scratch: 768 joint rows, then the
-    /// latent.
-    pub const MARKOV_JOINT: usize = 4 * RANK;
-    /// Floats of the argmax workspace (128 blocks of 3), of the coupled
-    /// sampler's (`3 * 128 + 1`) and of RescoreArgmax's block maxima.
-    pub const ARGMAX_WS: usize = 384;
-    pub const COUPLED_WS: usize = 3 * 128 + 1;
-    pub const BLOCK_MAXIMA: usize = 128;
-    /// Bytes of a Q8_0 row of 2304 values.
-    pub const Q8_ROW_BYTES: usize = EMBD / 32 * 34;
-    /// Bytes per row of the proposal head's two-bit sketch.
-    pub const SKETCH_ROW_BYTES: usize = EMBD / 32 * 9 + 4;
-
-    /// Bytes of the two-bit sketch of an `m`-row head (`Sketch2Bytes`).
-    pub const fn sketch2_bytes(m: usize) -> usize {
-        m * (EMBD / 32) * 9 + m * 4
-    }
-
-    /// Splits of the block attention over `nkeys` keys (context rows + 8),
-    /// as `ProposeBatch` chooses them.
-    pub const fn attn_splits(nkeys: usize) -> usize {
-        let n = nkeys.div_ceil(128);
-        if n < 2 {
-            2
-        } else if n > ATTN_SPLITS {
-            ATTN_SPLITS
-        } else {
-            n
-        }
-    }
-
-    /// Floats of the block attention's split workspace for `nsplits` splits.
-    pub const fn attn_ws_floats(nsplits: usize) -> usize {
-        HEADS * nsplits * BLOCK * (HEAD + 2)
-    }
-
-    /// Bytes of the int8 activation tiles (`qa`) of `rows` rows of `k`
-    /// values: 16-row tiles of k / 32 blocks.
-    pub const fn quant_bytes(rows: usize, k: usize) -> usize {
-        rows.div_ceil(16) * (k / 32) * 512
-    }
-
-    /// Floats of their scales (`qs`).
-    pub const fn quant_scales(rows: usize, k: usize) -> usize {
-        rows.div_ceil(16) * (k / 32) * 16
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn geometry_matches_the_cpp_header() {
-            assert_eq!(
-                (EMBD, Q, KV, HEAD, HEADS, KV_HEADS, FF),
-                (2304, 3072, 1024, 128, 24, 8, 9216)
-            );
-            assert_eq!((RANK, JOINT, BLOCK, FEAT, LAYERS), (256, 5120, 8, 4, 3));
-            assert_eq!((ATTN_SPLITS, MARKOV_JOINT, COUPLED_WS), (32, 1024, 385));
-            assert_eq!((Q8_ROW_BYTES, SKETCH_ROW_BYTES), (2448, 652));
-            assert_eq!(sketch2_bytes(65536), 65536 * 652);
-            assert_eq!(sketch2_bytes(16), 16 * 72 * 9 + 64);
-            // ProposeBatch: clamp((nkeys + 127) / 128, 2, kAttnSplits).
-            assert_eq!(
-                [attn_splits(8), attn_splits(300), attn_splits(1032), attn_splits(9000)],
-                [2, 3, 9, 32]
-            );
-            // Drafter::Impl::wsa.
-            assert_eq!(attn_ws_floats(ATTN_SPLITS), 24 * 32 * 8 * 130);
-            // Drafter::Impl::qa and qs: 8 sessions of 8 rows of up to 9216.
-            assert_eq!(quant_bytes(64, 9216), 8 * 8 * 9216);
-            assert_eq!(quant_scales(64, 9216), 8 * 8 * (9216 / 32));
-            assert_eq!(quant_bytes(8, 2304), 72 * 512);
-        }
-    }
-}
-
 /// The DFlash2 drafter's fixed geometry (`hip/dflash2.hpp`, `dflash2.cpp`)
-/// and the scratch sizes its `d2_*` launchers take.
+/// and the scratch sizes its `d2_*` and `q8_*` launchers take.
 pub mod dflash2 {
     /// Hidden width, attention widths, heads and the FFN width (`kEmbd`,
     /// `kQ`, `kKV`, `kHead`, `kHeads`, `kKvHeads`, `kFf`).
@@ -267,7 +168,7 @@ pub mod dflash2 {
     pub const HEADS: usize = 32;
     pub const KV_HEADS: usize = 8;
     pub const FF: usize = 6912;
-    /// Block rows and context layers (`kBlock`; `Drafter::layers`).
+    /// Block rows and context layers (`kBlock`; `Drafter::kLayers`).
     pub const BLOCK: usize = 8;
     pub const LAYERS: usize = 5;
     /// Convolution groups of 16 channels and the coefficients of a row
@@ -287,7 +188,7 @@ pub mod dflash2 {
     pub const ATTN_SPLITS: usize = 32;
     pub const MAX_SELECT: usize = 8;
     pub const MAX_GEMV_MATS: usize = 12;
-    /// Context rows a layer keeps (`Drafter::kD2Window`); the block attends
+    /// Context rows a layer keeps (`Drafter::kWindow`); the block attends
     /// to the `WINDOW - 1` positions before it.
     pub const WINDOW: usize = 2048;
     /// Most proposals of a selected sequence (`SelectSeq::u`).

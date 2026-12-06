@@ -1,5 +1,5 @@
-//! Adaptive DSpark verification width for Inkling 2 Mini (host only;
-//! `dspark_policy.hpp`).
+//! Adaptive draft verification width for Inkling 2 Mini (host only;
+//! `draft_policy.hpp`).
 //!
 //! A cycle drafts up to seven tokens (the drafter's block; cheap: about a
 //! tenth of a decode step for the block and a twentieth per chained token,
@@ -16,10 +16,10 @@
 //! `double`, `f32` where it uses `float`, `std::min` and `std::max` by their
 //! comparisons), so the widths match.
 
-/// The calibration's bins (`DsparkCalibration::kBins`).
+/// The calibration's bins (`DraftCalibration::kBins`).
 const BINS: usize = 14;
 /// The most rows a verification step's policy considers
-/// (`DsparkCosts::kMaxRows`).
+/// (`DraftCosts::kMaxRows`).
 const MAX_ROWS: usize = 32;
 
 /// `std::min` for doubles: `b < a ? b : a`.
@@ -33,17 +33,17 @@ fn max_f64(a: f64, b: f64) -> f64 {
 }
 
 /// P(accepted | the drafter's probability), as running counts that start from
-/// a measured prior (16 chat prompts, greedy and sampled). The drafter is
-/// over-confident and most of its proposals sit above 0.9, where acceptance
-/// still spans 0.6 to 0.95: tenths below 0.9, then bins by how close to 1.
+/// a measured prior: tenths below 0.9, then bins by how close to 1. The
+/// default prior (measured on the former DSpark drafter, 16 chat prompts,
+/// greedy and sampled) starts the copy drafts' calibration.
 #[derive(Debug, Clone, PartialEq)]
-pub struct DsparkCalibration {
+pub struct DraftCalibration {
     seen: [f64; BINS],
     hit: [f64; BINS],
 }
 
-impl Default for DsparkCalibration {
-    /// The DSpark drafter's prior.
+impl Default for DraftCalibration {
+    /// The default prior.
     fn default() -> Self {
         Self::from_prior([
             0.03, 0.08, 0.1, 0.15, 0.25, 0.3, 0.36, 0.48, 0.5, 0.65, 0.66, 0.82, 0.84, 0.95,
@@ -51,17 +51,15 @@ impl Default for DsparkCalibration {
     }
 }
 
-impl DsparkCalibration {
+impl DraftCalibration {
     /// `kBins`.
     pub const BINS: usize = BINS;
     const PRIOR_WEIGHT: f64 = 16.0;
     const WINDOW: f64 = 1024.0;
 
     /// The DFlash2 drafter's prior (every draft verified, 8 chat prompts x
-    /// 400 tokens, its Q4_K_M and mixed drafters): far better calibrated than
-    /// DSpark's, and its coupled (sampled) draws are kept far more often at low
-    /// probability. DSpark's prior made the greedy policy stop exploring bins
-    /// it underrates (0.4-0.5: prior 0.25, measured 0.44) (`Dflash2`).
+    /// 400 tokens, its Q4_K_M and mixed drafters). Its coupled (sampled)
+    /// draws are kept far more often at low probability (`Dflash2`).
     pub fn dflash2(coupled: bool) -> Self {
         if coupled {
             Self::from_prior([
@@ -113,15 +111,15 @@ impl DsparkCalibration {
     }
 }
 
-/// Strix Halo, short context (inkling2_bench --spec / --dspark; beyond 16
-/// rows: the last measured step per row)
+/// Strix Halo, short context (inkling2_bench --spec; beyond 16 rows: the
+/// last measured step per row)
 const START: [f64; MAX_ROWS + 1] = [
     0.0, 20.2, 26.2, 31.0, 35.5, 40.5, 45.3, 50.0, 54.9, 58.0, 60.5, 63.0, 65.5, 67.5, 69.5, 71.5,
     73.5, 75.5, 77.5, 79.5, 81.5, 83.5, 85.5, 87.5, 89.5, 91.5, 93.5, 95.5, 97.5, 99.5, 101.5,
     103.5, 105.5,
 ];
 
-/// [`DsparkCosts::batched`]'s starting table (beyond 16 rows: fewer new
+/// [`DraftCosts::batched`]'s starting table (beyond 16 rows: fewer new
 /// experts per row as the union fills up)
 const BATCHED_START: [f64; MAX_ROWS + 1] = [
     0.0, 21.9, 29.3, 35.5, 42.8, 47.8, 53.0, 58.0, 63.0, 67.5, 72.0, 76.5, 81.0, 85.5, 90.0, 94.5,
@@ -136,18 +134,16 @@ fn ema(v: &mut f64, x: f64) {
 
 /// Cycle costs in milliseconds, as running averages of the measured times.
 #[derive(Debug, Clone, PartialEq)]
-pub struct DsparkCosts {
+pub struct DraftCosts {
     start: [f64; MAX_ROWS + 1],
     verify: [f64; MAX_ROWS + 1],
     age: [usize; MAX_ROWS + 1],
     seen: [bool; MAX_ROWS + 1],
-    max_rows: usize,
-    follow_shape: bool,
     draft_base: f64,
     draft_step: f64,
 }
 
-impl Default for DsparkCosts {
+impl Default for DraftCosts {
     /// The starting costs of one session's steps.
     fn default() -> Self {
         Self {
@@ -155,15 +151,13 @@ impl Default for DsparkCosts {
             verify: START,
             age: [0; MAX_ROWS + 1],
             seen: [false; MAX_ROWS + 1],
-            max_rows: MAX_ROWS,
-            follow_shape: true,
             draft_base: 2.8,
             draft_step: 0.25,
         }
     }
 }
 
-impl DsparkCosts {
+impl DraftCosts {
     /// `kMaxRows`.
     pub const MAX_ROWS: usize = MAX_ROWS;
     const STALE: usize = 256;
@@ -177,19 +171,7 @@ impl DsparkCosts {
     /// The most rows a step's policy considers (`MaxRows`).
     #[must_use]
     pub fn max_rows(&self) -> usize {
-        self.max_rows
-    }
-
-    /// The DSpark drafter's costs: up to 16 rows, unmeasured widths only relax
-    /// towards the starting table (the policy DSpark was tuned with; 32 rows
-    /// and the table's shape through the latest measurement made 8 DSpark
-    /// users 3.6% slower) (`Dspark`).
-    #[must_use]
-    pub fn dspark(&self) -> Self {
-        let mut c = self.clone();
-        c.max_rows = 16;
-        c.follow_shape = false;
-        c
+        MAX_ROWS
     }
 
     /// Starting costs of steps whose rows belong to several sessions (their
@@ -217,28 +199,12 @@ impl DsparkCosts {
     /// table's shape through the width just measured, when that is lower).
     /// Widths never measured follow that shape directly (`ObserveVerify`).
     pub fn observe_verify(&mut self, rows: usize, ms: f64) {
-        if rows > self.max_rows {
+        if rows > MAX_ROWS {
             return;
         }
         let x = min_f64(ms, 2.0 * self.verify[rows]);
         ema(&mut self.verify[rows], x);
         self.age[rows] = 0;
-        if !self.follow_shape {
-            let scale = self.verify[1] / self.start[1];
-            for r in 2..=self.max_rows {
-                if r == rows {
-                    continue;
-                }
-                self.age[r] += 1;
-                if self.age[r] < Self::STALE {
-                    continue;
-                }
-                if self.verify[r] > self.start[r] * scale {
-                    ema(&mut self.verify[r], self.start[r] * scale);
-                }
-            }
-            return;
-        }
         // the starting table's shape through this measurement (its steps scaled
         // by the one-row cost)
         self.seen[rows] = true;
@@ -281,12 +247,12 @@ impl DsparkCosts {
 /// with E = 1 + the survival of each prefix and cost = the drafting already
 /// spent + Verify(W+1). `draft_ms` is what the proposals cost (`None`: the
 /// drafter's measured cost of n tokens, the C++ default of -1; copied
-/// proposals cost nothing) (`ChooseDsparkWidth`).
+/// proposals cost nothing) (`ChooseDraftWidth`).
 #[must_use]
-pub fn choose_dspark_width(
+pub fn choose_draft_width(
     p: &[f32],
-    cal: &DsparkCalibration,
-    cost: &DsparkCosts,
+    cal: &DraftCalibration,
+    cost: &DraftCosts,
     draft_ms: Option<f64>,
 ) -> usize {
     let draft_ms = draft_ms.unwrap_or_else(|| cost.draft(p.len()));
@@ -315,11 +281,11 @@ pub fn choose_dspark_width(
 /// every row count that is the best allocation), and the count that maximises
 /// E\[emitted\] / (drafting already spent + Verify(rows)) is kept. w\[i\]
 /// receives each session's width (its rows minus the anchor); `cal` and `w`
-/// have an entry per session (`ChooseDsparkBatchWidths`).
-pub fn choose_dspark_batch_widths(
+/// have an entry per session (`ChooseDraftBatchWidths`).
+pub fn choose_draft_batch_widths(
     p: &[&[f32]],
-    cal: &[&DsparkCalibration],
-    cost: &DsparkCosts,
+    cal: &[&DraftCalibration],
+    cost: &DraftCosts,
     draft_ms: f64,
     w: &mut [usize],
 ) {
@@ -406,7 +372,7 @@ impl CopyBackoff {
 /// noisy and drafting gains much more on average. Batched steps tolerate
 /// nothing: with few rows left to draft in, the gain is small either way.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct DsparkBackoff {
+pub struct DraftBackoff {
     /// plain steps left before the next drafted cycle
     pub skip: usize,
     /// the last back-off length
@@ -416,7 +382,7 @@ pub struct DsparkBackoff {
     pub cycles: usize,
 }
 
-impl DsparkBackoff {
+impl DraftBackoff {
     /// The `min_gain` of a lone request (the C++ default argument).
     pub const LONE_MIN_GAIN: f64 = 0.97;
 
@@ -460,7 +426,7 @@ mod tests {
     fn bins_follow_the_edges() {
         let prior =
             [0.03, 0.08, 0.1, 0.15, 0.25, 0.3, 0.36, 0.48, 0.5, 0.65, 0.66, 0.82, 0.84, 0.95];
-        let cal = DsparkCalibration::default();
+        let cal = DraftCalibration::default();
         // a weight of 16 scales exactly: the estimate is the prior itself
         for (p, bin) in [
             (-1.0f32, 0),
@@ -479,17 +445,17 @@ mod tests {
         ] {
             assert_eq!(cal.estimate(p), prior[bin], "p {p}");
         }
-        assert_eq!(DsparkCalibration::dflash2(true).estimate(0.0), 0.18);
-        assert_eq!(DsparkCalibration::dflash2(false).estimate(0.0), 0.10);
+        assert_eq!(DraftCalibration::dflash2(true).estimate(0.0), 0.18);
+        assert_eq!(DraftCalibration::dflash2(false).estimate(0.0), 0.10);
     }
 
     #[test]
     fn calibration_learns_and_forgets() {
-        let mut cal = DsparkCalibration::default();
+        let mut cal = DraftCalibration::default();
         cal.observe(0.0, true);
         assert_eq!(cal.estimate(0.0), (16.0 * 0.03 + 1.0) / 17.0);
         // 1024 outcomes stay; the next halves the counts
-        let mut cal = DsparkCalibration::default();
+        let mut cal = DraftCalibration::default();
         for _ in 0..1008 {
             cal.observe(0.05, false);
         }
@@ -501,18 +467,16 @@ mod tests {
 
     #[test]
     fn costs() {
-        let costs = DsparkCosts::default();
+        let costs = DraftCosts::default();
         assert_eq!((costs.max_rows(), costs.verify(1), costs.verify(32)), (32, 20.2, 105.5));
         assert_eq!(costs.draft(4), 2.8 + 0.25 * 4.0);
-        let dspark = costs.dspark();
-        assert_eq!((dspark.max_rows(), dspark.verify(2)), (16, 26.2));
-        let batched = DsparkCosts::batched();
+        let batched = DraftCosts::batched();
         assert_eq!((batched.max_rows(), batched.verify(1), batched.verify(32)), (32, 21.9, 140.6));
 
         // rows beyond the policy's are not measured
-        let mut d = dspark.clone();
-        d.observe_verify(17, 1.0);
-        assert_eq!(d, dspark);
+        let mut d = costs.clone();
+        d.observe_verify(33, 1.0);
+        assert_eq!(d, costs);
 
         // one sample moves by 5% of at most twice the estimate; widths never
         // measured follow the table's shape through it when that is lower
@@ -524,10 +488,6 @@ mod tests {
         c.observe_verify(2, 0.0);
         let v2 = 26.2 + 0.05 * (0.0 - 26.2);
         assert_eq!((c.verify(2), c.verify(3)), (v2, v2 + (31.0 - 26.2) * 1.0));
-        // DSpark's costs leave unmeasured widths at the table until stale
-        let mut d = dspark.clone();
-        d.observe_verify(2, 0.0);
-        assert_eq!(d.verify(3), 31.0);
 
         // the per-token part first, then the base from the new step
         let mut c = costs.clone();
@@ -539,11 +499,11 @@ mod tests {
 
     #[test]
     fn widths_without_drafts() {
-        let cal = DsparkCalibration::default();
-        let costs = DsparkCosts::default();
-        assert_eq!(choose_dspark_width(&[], &cal, &costs, None), 0);
+        let cal = DraftCalibration::default();
+        let costs = DraftCosts::default();
+        assert_eq!(choose_draft_width(&[], &cal, &costs, None), 0);
         let mut w = [7; 2];
-        choose_dspark_batch_widths(&[&[], &[]], &[&cal, &cal], &costs, 0.0, &mut w);
+        choose_draft_batch_widths(&[&[], &[]], &[&cal, &cal], &costs, 0.0, &mut w);
         assert_eq!(w, [0, 0]);
     }
 
@@ -561,14 +521,14 @@ mod tests {
         copy.observe(4, 2);
         assert_eq!((copy.skip, copy.penalty), (0, 0));
 
-        let mut backoff = DsparkBackoff::default();
+        let mut backoff = DraftBackoff::default();
         for penalty in [8, 16, 32, 64, 64] {
             // one token per 2 ms against 1 ms plain steps
             for _ in 0..7 {
-                backoff.observe(1, 2.0, 1.0, DsparkBackoff::LONE_MIN_GAIN);
+                backoff.observe(1, 2.0, 1.0, DraftBackoff::LONE_MIN_GAIN);
             }
             assert_eq!(backoff.cycles, 7);
-            backoff.observe(1, 2.0, 1.0, DsparkBackoff::LONE_MIN_GAIN);
+            backoff.observe(1, 2.0, 1.0, DraftBackoff::LONE_MIN_GAIN);
             assert_eq!((backoff.skip, backoff.penalty), (penalty, penalty));
             assert_eq!((backoff.tokens, backoff.ms, backoff.cycles), (0.0, 0.0, 0));
         }
