@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn the_header_names_the_sdk() {
-        assert_eq!(HRX_LOOM, "0.2.0");
+        assert_eq!(HRX_LOOM, "0.3.0");
         let header = include_str!("../loom_text_embed.h");
         assert!(header.contains(&format!("#define LOOM_TEXT_EMBED_ABI_VERSION {ABI_VERSION}\n")));
     }

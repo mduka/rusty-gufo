@@ -19,7 +19,7 @@ library `libloom_text_embed` ([verification](#verification)).
 
 Any loom-fun text package, including Qwen3, Qwen3.5, Qwen3.8, Gemma, gpt-oss,
 Llama 3.2 and more. New packages work without an update of rusty-gufo, as
-long as they are built for the runtime's Loom SDK series (0.2). Image
+long as they are built for the runtime's Loom SDK series (0.3). Image
 generation packages aren't supported.
 
 ## Run
@@ -52,9 +52,10 @@ Useful options:
 
 ## The Loom runtime
 
-The runtime library is not built by Cargo. Build it from hrx-system v0.2.0
-(the release loom-fun packages target, with Gufo v0.36.0's
-`src/models/loom/embed` sources), then let rusty-gufo find it. It is looked
+The runtime library is not built by Cargo. Build it from hrx-system v0.3.0
+(`e2c41a72`, the release loom-fun packages target, with Gufo v0.40.0's
+`src/models/loom/embed` sources and `-DLOOM_IMPORT_CXX=ON`, which packages
+with C++ program sources need), then let rusty-gufo find it. It is looked
 for, in order:
 
 1. `GUFO_LOOM_LIBRARY`, a path to `libloom_text_embed.so`: tried alone when
@@ -78,9 +79,10 @@ gfx1151, `chat-gfx1150`/`chat-gfx1152` on those APUs, `chat-r9700` or
 - A Loom model and a HIP model can't share one `gufo serve`: libamdf and
   ROCm's runtime cannot share the GPU in one process, so a server that
   loads a Loom package makes no HIP call. Run them in separate servers.
-- With the default locked-memory limit (`ulimit -l`, often 8 MiB), Loom
-  reads the weights into host memory at load; raise the limit to let it
-  stream them from disk. In a container, add
+- Loom streams the weights from disk through pinned staging buffers. The
+  runtime raises the soft locked-memory limit (`ulimit -l`) to the hard one;
+  since Loom 0.3.0 loading works under the default limit (often 8 MiB) too,
+  and a higher limit gives staging more room. In a container, add
   `--security-opt seccomp=unconfined --ulimit memlock=-1`.
 
 ## Limits

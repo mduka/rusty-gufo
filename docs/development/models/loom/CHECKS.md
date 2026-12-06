@@ -112,3 +112,9 @@ image and the cache reuse.
   serves tool requests unconstrained, as under Gufo 0.36.0. The commit's
   `auto_on_device` dialect flag, which keeps harmony's and Glimmer's
   automatic tool use on the device, is ported.
+- Loom SDK 0.3.0 (Gufo #1588): `loom_text_embed.h` is Gufo v0.40.0's (the
+  SDK define only; ABI 2 and every layout `layout.c` asserts are
+  unchanged), so the runtime refuses packages of the 0.2 series. The
+  comparison above ran on SDK 0.2.0; a run with a 0.3 package
+  (`loom-fun/unsloth-Qwen3.5-2B-loom` at `0cda9705`, Gufo's functional
+  pin) and the runtime Gufo v0.40.0 builds is still to do.

@@ -98,20 +98,20 @@ Timings are observations; this runner does not perform matched baseline timing
 qualification. Long recordings, broad language/voice quality and
 speaker-similarity scoring remain separate coverage.
 
-Speed comparisons use a pinned main revision and candidate, matching the
-runner, toolchain, weights, settings and request histories. `service_phases.py`
-uses server-emitted request timings and work counters: ASR `Server-Timing`
-phases, TTS synthesis time and codec/audio work, image prompt encoding, denoising
-and VAE decoding with the size and step count (a first image, which loads the
+Speed comparisons use a pinned main revision and candidate, matching the runner,
+toolchain, weights, settings and request histories. `service_phases.py` uses
+server-emitted request timings and work counters: ASR `Server-Timing` phases,
+TTS synthesis time and codec/audio work, image prompt encoding, denoising and
+VAE decoding with the size and step count (a first image, which loads the
 weights, and a warm replay), and embedding request duration and token/input
-counts. ASR and TTS arms also time each event of one WebSocket session: each
-transcript delta and the completion from the commit, and each sentence's start,
-binary audio frames and done from the `input.text` send (`websocket.jsonl` keeps
-the events). Other client latency and first-output observations remain
-separate. Each request and phase retains every paired repeat at the existing
-5% and 10 ms thresholds, with the first revision alternating per repeat;
-mismatched work stays inconclusive. A phase slower in every repeat gets more
-balanced pairs, as in `phases.py`.
+counts. ASR and TTS arms also time milestones of one WebSocket session: the
+first transcript delta and the completion from the commit, and each sentence's
+first audio frame and the session's end from the `input.text` send
+(`websocket.jsonl` keeps every event). Other client latency and first-output
+observations remain separate. Each request and phase retains every paired repeat
+at the existing 5% and 10 ms thresholds, with the first revision alternating per
+repeat; mismatched work stays inconclusive. A phase slower in every repeat gets
+more balanced pairs, as in `phases.py`.
 
 ```sh
 python3 tests/functional/service_phases.py tts --variant base \
