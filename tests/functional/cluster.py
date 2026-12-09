@@ -82,11 +82,32 @@ def command(group, binary, weights, output):
     return args
 
 
-def execute(plan, binary, weights, output):
+def servers(group, manifest):
+    """Gufo's server split (`devlab_plan.shard`): suites that read server-wide
+    cache state get a server of their own (`"isolation": "server"`) or share
+    one with their pool (another name); the rest share one."""
+    isolation = {name: suite.get("isolation", "shared")
+                 for name, suite in manifest["suites"].items()}
+    shared = [suite for suite in group["suites"] if isolation.get(suite, "shared") == "shared"]
+    parts = ([shared] if shared else []) + [
+        [suite] for suite in group["suites"] if isolation.get(suite) == "server"]
+    for pool in sorted({isolation[suite] for suite in group["suites"]
+                        if isolation.get(suite, "shared") not in ("shared", "server")}):
+        parts.append([suite for suite in group["suites"] if isolation.get(suite) == pool])
+    if len(parts) == 1:
+        return [group]
+    return [{**group, "suites": suites, "server": number}
+            for number, suites in enumerate(parts, 1)]
+
+
+def execute(plan, binary, weights, output, manifest=None):
+    manifest = manifest or json.loads((HERE / "impact.json").read_text())
     output.mkdir(parents=True, exist_ok=False)
     rows = []
-    for group in plan["groups"]:
+    for group in (server for group in plan["groups"] for server in servers(group, manifest)):
         name = group["profile"].replace("/", "-") + "-" + group["configuration"]
+        if group.get("server"):
+            name += "-" + str(group["server"])
         args = command(group, binary, weights, output / name)
         print("Running", name, ":", ", ".join(group["suites"]), flush=True)
         log_path = output / (name + ".log")
@@ -104,6 +125,7 @@ def execute(plan, binary, weights, output):
               ("passed" if rows else "no-functional-impact"),
               "scope": "Selected LLM candidate correctness",
               "timing_qualification": "not performed; --record-baseline captures observations",
+              "tier": plan.get("tier", "full"), "release_only": plan.get("release_only", []),
               "groups": rows, "deferred": plan["deferred"],
               "out_of_scope": plan["out_of_scope"], "obligations": plan["obligations"]}
     (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")

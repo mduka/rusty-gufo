@@ -114,15 +114,86 @@ class ImpactTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             impact.plan(self.manifest, paths, ["flash-next-q4/typo"])
 
+    def test_pr_tier_defers_release_suites_unless_escalated(self):
+        dflash2 = ["flash-next-q4/dflash2"]
+        full = impact.plan(self.manifest, ["src/serving/src/openai_chat/mod.rs"], dflash2)
+        pr = impact.plan(self.manifest, ["src/serving/src/openai_chat/mod.rs"], dflash2, "pr")
+        self.assertEqual((full["tier"], pr["tier"]), ("full", "pr"))
+        self.assertFalse(full["release_only"])
+        deferred = {row["suite"] for row in pr["release_only"]}
+        self.assertLessEqual({"cache-stalls", "cache-depth", "reasoning-budget"}, deferred)
+        self.assertEqual({group["configuration"] for group in pr["groups"]}, {"standard"})
+        self.assertEqual({row["suite"] for row in full["selected"]},
+                         deferred | {row["suite"] for row in pr["selected"]})
+        # Cache code escalates the deep cache suites; model kernels escalate depth only.
+        cache = impact.plan(self.manifest, ["src/runtime/cache/src/ledger.rs"], dflash2, "pr")
+        self.assertNotIn("cache-stalls", {row["suite"] for row in cache["release_only"]})
+        stalls = next(row for row in cache["selected"] if row["suite"] == "cache-stalls")
+        self.assertEqual(stalls["escalated_by"], ["src/runtime/cache/src/ledger.rs"])
+        kernel = impact.plan(self.manifest, ["src/models/qwen38_flash_next/src/engine/mod.rs"],
+                             dflash2, "pr")
+        names = {row["suite"] for row in kernel["selected"]}
+        self.assertIn("cache-depth", names)
+        self.assertNotIn("cache-stalls", names)
+        # Editing a release suite runs it.
+        own = impact.plan(self.manifest, ["tests/functional/cache_stalls.py"], dflash2, "pr")
+        self.assertIn("cache-stalls", {row["suite"] for row in own["selected"]})
+        with self.assertRaises(ValueError):
+            impact.plan(self.manifest, [], dflash2, "nightly")
+        broken = copy.deepcopy(self.manifest)
+        broken["suites"]["discovery"]["escalate"] = ["src/**"]
+        with self.assertRaises(ValueError):
+            impact.validate(broken, impact.suite_names(HERE / "suites.py"))
+
+    def test_executor_reports_the_plan_tier(self):
+        plan = impact.plan(self.manifest, ["src/serving/src/openai_chat/mod.rs"],
+                           ["flash-next-q4/dflash2"], "pr")
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
+            output = Path(directory) / "results"
+            with patch("cluster.subprocess.run",
+                       return_value=subprocess.CompletedProcess([], 0)):
+                self.assertEqual(cluster.execute(plan, Path("/binary"), Path("/weights"), output), 0)
+            report = json.loads((output / "summary.json").read_text())
+        self.assertEqual(report["tier"], "pr")
+        self.assertTrue(report["release_only"])
+        # Every tier runs the same transport rotation; the runner takes no tier.
+        self.assertNotIn("--tier", report["groups"][0]["command"])
+
+    def test_suites_reading_server_wide_cache_state_get_servers_of_their_own(self):
+        # Gufo's devlab split: shared suites first, then one server per
+        # isolated suite, then one per named pool.
+        group = {"profile": "flash-next-q4/dflash2", "configuration": "standard",
+                 "settings": self.manifest["configurations"]["standard"],
+                 "suites": ["discovery", "image-count", "cache-edits", "tool-images",
+                            "cache-growth", "logprobs"]}
+        servers = cluster.servers(group, self.manifest)
+        self.assertEqual([(server["server"], server["suites"]) for server in servers],
+                         [(1, ["discovery", "logprobs"]), (2, ["image-count"]),
+                          (3, ["tool-images"]), (4, ["cache-edits", "cache-growth"])])
+        shared = {**group, "suites": ["discovery", "logprobs"]}
+        self.assertEqual(cluster.servers(shared, self.manifest), [shared])
+        plan = {"groups": [group], "deferred": [], "out_of_scope": [], "obligations": []}
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
+            output = Path(directory) / "results"
+            with patch("cluster.subprocess.run",
+                       return_value=subprocess.CompletedProcess([], 0)) as run:
+                self.assertEqual(cluster.execute(plan, Path("/binary"), Path("/weights"), output), 0)
+            self.assertEqual(run.call_count, 4)
+            outputs = [args[args.index("--output") + 1] for (args,), _ in run.call_args_list]
+        self.assertEqual([Path(path).name for path in outputs],
+                         [f"flash-next-q4-dflash2-standard-{number}" for number in range(1, 5)])
+
     def test_executor_retains_failed_groups_and_runs_both_modes(self):
         plan = impact.plan(self.manifest, ["src/models/qwen38_flash_next/src/engine/mod.rs"], ["flash-next-q4"])
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
             output = Path(directory) / "results"
+            servers = [server for group in plan["groups"]
+                       for server in cluster.servers(group, self.manifest)]
             codes = [subprocess.CompletedProcess([], 1)] + [
-                subprocess.CompletedProcess([], 0) for _ in plan["groups"][1:]]
+                subprocess.CompletedProcess([], 0) for _ in servers[1:]]
             with patch("cluster.subprocess.run", side_effect=codes) as run:
                 self.assertEqual(cluster.execute(plan, Path("/binary"), Path("/weights"), output), 1)
-            self.assertEqual(run.call_count, len(plan["groups"]))
+            self.assertEqual(run.call_count, len(servers))
             report = json.loads((output / "summary.json").read_text())
             self.assertEqual(report["status"], "failed")
             self.assertEqual({row["profile"] for row in report["groups"]},

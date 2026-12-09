@@ -331,7 +331,14 @@ covering every third-party import here.
 
 `cluster.py` executes each configuration group with a fresh server/cache history
 and continues to other groups after a failure, removing each group's disk cache
-once it finishes. Candidate correctness uses
+once it finishes. Suites that read server-wide cache state (RAM budget, disk
+turnover, shared-prefix leaders) that earlier suites change carry an
+`isolation` in [impact.json](impact.json): `"server"` gets a server of its own,
+another name one server shared by that pool, as Gufo's Devlab splits its
+groups. Run together with the rest, `image-count` and `tool-images` find the
+cache full and fail its exact repeats on Gufo's C++ build as well. Suites
+marked `"tier": "release"` are left out of `impact.py --tier pr` plans unless a
+changed path matches their `escalate` patterns. Candidate correctness uses
 `--record-baseline` to capture observations; this does **not** qualify timing
 regressions. Failures fail the run. Deferred cache rollout suites,
 other-model coverage, numerical checks and agent-client replays remain named
