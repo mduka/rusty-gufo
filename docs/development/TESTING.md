@@ -20,7 +20,11 @@ weights.
 checks. GPU tests sit behind each package's `gpu` feature, tests that read
 model files behind `models` or `#[ignore]`. A test whose model or device is
 absent fails with an explicit message; that is not a quality pass. Model
-QUALITY checks are `#[ignore]` tests run explicitly:
+QUALITY checks, and model tests too large for the gate (MiniMax H3's
+50-layer prompt encoder, VisualVAE, denoiser, 37,716-row block and
+end-to-end tests, which load up to 40 GiB; its
+[checks](models/minimax-h3/CHECKS.md#with-the-checkpoint)), are `#[ignore]`
+tests run explicitly:
 
 ```sh
 cargo test --profile gpu-test -p gufo-deepseek-v4-flash \
@@ -147,10 +151,24 @@ instead (default `target/qwen35moe`). Each model's
 largest models take 80 to 100 GB each. Loom packages need no file for their
 tests (a fake runtime stands in); serving one needs the Loom runtime,
 which `GUFO_LOOM_LIBRARY` can name ([Loom packages](../models/loom/README.md#the-loom-runtime)).
+The MiniMax H3 tests read the snapshot directory that holds `FL2VA/` from
+`GUFO_H3_MODEL_ROOT` (Gufo's name), which has no default, and inspect it
+against the source manifest the crate embeds, or the one
+`GUFO_H3_SOURCE_MANIFEST` names. Its keyframe end-to-end test reads Gufo's
+512² keyframe (`tests/fixtures/minimax_h3/video-vae-encoder-keyframe-512.png`
+of a v0.40.0 checkout) from `GUFO_H3_KEYFRAME_512`;
+`GUFO_MINIMAX_H3_PROMPT_STAGES`, `GUFO_MINIMAX_H3_PROMPT_LAYERS` and
+`GUFO_MINIMAX_H3_KEYFRAME_STAGE` choose the prompt and keyframe stages its
+tests compare ([checks](models/minimax-h3/CHECKS.md#what-the-tests-read)).
+The gate runs its tests that are not ignored, so it needs the snapshot and
+the [dumps](#local-fixtures) as well.
+Its MP4 tests (`media.rs`) need the `ffmpeg` and `ffprobe` programs
+(`GUFO_FFMPEG`, `GUFO_FFPROBE`); without them they print a skip and pass, as
+Gufo's test exits 77.
 
 ## Local fixtures
 
-Most fixtures are in the repository. Four sets are too large and are
+Most fixtures are in the repository. Five sets are too large and are
 recorded locally; the tests that read them fail with the path they expect:
 
 | Set | Variable (default) | Read by | Recorded by |
@@ -159,6 +177,7 @@ recorded locally; the tests that read them fail with the path they expect:
 | Qwen4 35B-A3B C++ dumps | `GUFO_QWEN4_FIXTURES` (`target/qwen4-35b-a3b`) | The Qwen4 35B-A3B forward and session tests | As the Flash-Next dumps, with `src/models/qwen4_35b_a3b/tests/reference/cpp_*.cpp` built against Gufo v0.40.0; the commands, with the 50-token prompt also in passes of 32 and 16 rows, are in its [checks](models/qwen4-35b-a3b/CHECKS.md#on-the-device) |
 | Dense Qwen MTP test head | `GUFO_QWEN27B_MTP` (`target/qwen-mtp/qwen36-mtp-head.gguf`) | `gufo-qwen35`'s MTP test | `src/models/qwen35/tests/reference/mtp_test_head.py` from the Qwen3.6 27B MTP GGUF |
 | Qwen-Image C++ dumps and PNG corpus | `QWEN_IMAGE_CPP_DUMPS`, `QWEN_IMAGE_PNG_CORPUS` (`target/image-ref/cpp`, `/png`) | Only the ignored recording and comparison tests of `gufo-qwen-image-21` | `src/models/qwen_image_21/tests/reference/cpp_reference.cpp` and the ignored `write_png_corpus` test |
+| MiniMax H3 C++ dumps (about 5 GB) | `GUFO_MINIMAX_H3_FIXTURES` (`target/minimax-h3`) | Every `gufo-minimax-h3` test that compares with the C++ build: the host dump's (`--features models`), the model and the end-to-end tests | `src/models/minimax_h3/tests/reference/cpp_*_dump.cpp`, built against Gufo v0.40.0 by `tests/reference/build.sh`, and Gufo's C++ `gufo video` for the `cli/` cases; one directory per stage with an `index.json` of SHA-256s, written last. The stages: `host`; `prompt/{p6,p60,p1k}-L50`, `-L4` and `-no-prefetch-L4`; `block/{0,49}-{528,1872,7136}-{row_parallel,scalar}`, and `block/{0,49}-37716-row_parallel` for the ignored tests (to be recorded); `denoiser/{dev,exact-3,fast,dev-keyframe}`; `vae/{dev,dev-cli,exact-3,dev-keyframe}`; `keyframe/{dev-first-last,exact-first-last,exact-last-1664}`; `cli/{dev,dev-keyframe,exact,fast}`. The commands are in its [checks](models/minimax-h3/CHECKS.md#recording-the-c-dumps) |
 
 The Qwen3-ASR tests, the Qwen3-TTS Base voice-clone tests and the ASR
 benchmark also read Qwen's English example, which is Qwen's recording and
@@ -197,7 +216,10 @@ The CLI's help texts, usage errors and exit codes are Gufo v0.40.0's goldens
 too (Gufo #1518, #1580): `src/cli/tests/fixtures/cli_parity/` holds its help
 text of every parser and its `cases.jsonl` verbatim, and
 `serve_cli_cases.json` the `gufo serve` invocations that get past the parser,
-recorded from Gufo's v0.40.0 C++ host without its startup log lines.
+recorded from Gufo's v0.40.0 C++ host without its startup log lines, and
+`video_cli_cases.json` the `gufo video` invocations refused by the checks
+after the parser, written from Gufo's `video.cpp` and replayed against its
+C++ build.
 `src/cli/tests/reference/cli_parity.py --record` and `serve_cli_cases.py`
 record them from Gufo's binary. `cargo test -p gufo --test cli_parity`
 replays both against `gufo` in empty directories;

@@ -24,6 +24,7 @@ describes, and mind their licenses.
 | EmbeddingGemma 2 | BF16 safetensors | Text, images, video, audio → embeddings | [EmbeddingGemma 2](embeddinggemma-2/README.md) |
 | Qwen3-Reranker-0.6B | BF16 safetensors | Query and text documents → relevance scores | [Qwen3-Reranker-0.6B](qwen3-reranker-0.6b/README.md) |
 | Qwen-Image-2.1 | BF16 safetensors | Text, images → images | [Qwen-Image-2.1](qwen-image-2.1/README.md) |
+| MiniMax H3 | BF16 and F32 safetensors (FL2VA) | Text, first and last frames → video with sound | [MiniMax H3](minimax-h3/README.md) |
 | Loom packages | Any loom-fun text package (`gufo model install loom-fun/<NAME>`), run by the Loom runtime | Text, images → text | [Loom packages](loom/README.md) |
 
 Each page gives the files with their pinned revisions, how to run the model,

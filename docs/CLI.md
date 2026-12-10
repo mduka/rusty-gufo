@@ -20,12 +20,13 @@ commands it applies to (`gufo serve llm`, `prompt`, `chat`, `bench`);
 `gufo <command> --help` lists exactly which command takes which, with its
 default.
 
-The supported model types are LLM, image, audio (TTS, ASR), embeddings and
-reranking.
+The supported model types are LLM, image, video, audio (TTS, ASR),
+embeddings and reranking.
 `gufo serve embedding` provides [EmbeddingGemma 2 embeddings](SERVER.md#embeddings)
 of text, images, video and audio.
 `gufo serve rerank` provides [Qwen3-Reranker-0.6B relevance scores](SERVER.md#reranking).
 `gufo serve image` provides [Qwen-Image-2.1 generation and editing](models/qwen-image-2.1/README.md).
+`gufo serve video` and `gufo video` provide [MiniMax H3 video generation](models/minimax-h3/README.md).
 
 ### LLM or text
 
@@ -241,6 +242,41 @@ gufo serve image --model "$MODEL_DIR" --lora voxel=/models/loras/voxel.safetenso
   --lora-default voxel:0.8
 ```
 
+### Video
+
+Use `gufo serve video --model DIR` to serve
+[MiniMax H3](models/minimax-h3/README.md) at `POST /v1/videos`, with each
+job's status, download and deletion under `/v1/videos/{id}`. At startup the
+process checks `DIR` against the pinned source manifest and refuses to start
+when its files do not match the pinned FL2VA checkpoint's (`Error enabling
+MiniMax H3 video service: ...`, status 1); the weights load for each job, so
+an idle server holds no model memory.
+
+- `--model` (`-m`) is the MiniMax H3 directory, the one that holds `FL2VA/`,
+  or the installed ID `minimax-h3`; without it the command prints its usage
+  and exits with status 2
+- `--root DIR` is where jobs keep their files, `video-jobs` in the working
+  directory by default; it is created when missing, and finished videos in it
+  survive a restart
+- `--ttl SEC` is how long a finished job and its files are kept, 3600 seconds
+  by default; it must be positive
+- `--manifest PATH` checks the model against a copy of the pinned source
+  manifest instead of the one built into `gufo`; another manifest is refused
+- `--served-model-name` adds a model ID that clients may send; repeat it for
+  more. Every such ID acts as `minimax-h3`, which the server always accepts
+  with its preset names (`minimax-h3-exact`, `-fast`, `-aggressive`, `-dev`,
+  `-fullres`)
+
+The command takes the shared server options. The server runs one job at a time
+and queues one more, whatever `--sessions` says, and further requests get 429.
+Keyframes sent with a request count toward `--max-request-bytes`, 8 MiB by
+default. The [server guide](SERVER.md#videos) lists the request fields, the
+job states and the errors.
+
+```sh
+gufo serve --port 8080 video --model minimax-h3 --root video-jobs --ttl 3600
+```
+
 ### Server options (all modalities)
 
 These apply to every modality, before or after the subcommand:
@@ -259,7 +295,7 @@ These apply to every modality, before or after the subcommand:
   embedding server packs waiting text requests into shared device batches and
   runs each request with images in its own batch; the rerank server runs one
   request on the device at a time. `--max-connections` bounds the waiting
-  requests.
+  requests. The video server runs one job and queues one more.
 - `--max-connections` — maximum HTTP connections serving a request. In
   practice: clients beyond the limit are refused (503) instead of piling up.
   A connection stops counting once its response is fully written, so a client
@@ -301,13 +337,14 @@ These apply to every modality, before or after the subcommand:
 
 | Command | Purpose |
 | --- | --- |
-| `gufo serve` | The OpenAI-compatible server, one model per process: `llm`, `tts`, `asr`, `embedding`, `rerank` or `image` ([server](SERVER.md)) |
+| `gufo serve` | The OpenAI-compatible server, one model per process: `llm`, `tts`, `asr`, `embedding`, `rerank`, `image` or `video` ([server](SERVER.md)) |
 | `gufo arbiter` | Shares the GPU between servers started with `--arbiter` ([sharing the GPU](ARBITER.md)) |
 | `gufo chat` | An interactive conversation in the terminal |
 | `gufo prompt` | One request, then exit |
 | `gufo bench` | Prompt-processing and generation throughput, in llama-bench's table |
 | `gufo eval` | The pinned DS4 capability questions against a running OpenAI-compatible server |
 | `gufo transcribe` | Speech recognition of a WAV, FLAC, MP3 or Ogg Vorbis file with Qwen3-ASR 1.7B or Nemotron 3.5 ASR, also live (WAV) |
+| `gufo video` | One [MiniMax H3](models/minimax-h3/README.md) video from a prompt, written as an MP4 or as frames ([video generation](#video-generation)) |
 | `gufo diagnose` | System, driver, memory and GPU checks |
 | `gufo model` | Downloads, lists, updates, verifies and removes [model weights](#model-files) |
 
@@ -316,7 +353,7 @@ options and invalid combinations return an error instead of being ignored.
 The command lines are Gufo's, parsed as Gufo 0.40.0 parses them: help goes to
 standard output, and a usage error names the option and exits with status 2.
 The help of a command can name Gufo features this build does not have (CPU
-execution, video, speech and decision commands, extension models); such
+execution, the speech and decision commands, extension models); such
 command lines are refused with an error and status 2
 ([relation to Gufo](development/PARITY.md#not-carried-over)).
 
@@ -331,11 +368,78 @@ gufo serve --port 8081 tts --model models/Qwen3-TTS-12Hz-1.7B-Base \
   --voice narrator=voices/narrator.wav --voice-text narrator=voices/narrator.txt
 gufo serve --port 8082 embedding --model models/embeddinggemma-2
 gufo serve --port 8083 rerank --model models/Qwen3-Reranker-0.6B
+gufo serve --port 8084 video --model models/MiniMax-H3
 ```
 
 `gufo serve --help` lists the server options and `gufo serve llm --help` (or
-`tts`, `asr`, `embedding`, `rerank`, `image`) those of a model type. The model pages
+`tts`, `asr`, `embedding`, `rerank`, `image`, `video`) those of a model type. The model pages
 under [docs/models](models/README.md) give each model's command.
+
+### Video generation
+
+`gufo video` generates one [MiniMax H3](models/minimax-h3/README.md) video in
+its own process, without the server. The prompt is the words after the
+options, joined with spaces:
+
+```sh
+gufo video --model minimax-h3 --preset exact --frames 124 --output fox.mp4 \
+  "A red fox walking through snow"
+```
+
+The preset sets the canvas, the frame count, the denoising steps and whether
+an MP4 is written ([presets](models/minimax-h3/README.md#presets)); the
+options below override it.
+
+- `--model` (`-m`) — the MiniMax H3 directory or the installed ID
+  `minimax-h3`. Required, as is the prompt.
+- `--output` (`-o`) — the MP4 to write. Required unless the preset (`dev`) or
+  `--no-mux` writes none.
+- `--preset` — `exact` (default), `exact-1344x768`, `fast`, `aggressive` or
+  `dev`.
+- `--first-frame`, `--last-frame` — PNG, JPEG or WebP keyframes the video
+  starts or ends on; the first one sets the aspect ratio
+  ([first and last frames](models/minimax-h3/README.md#first-and-last-frames)).
+- `--seed` — the noise seed, 42 by default.
+- `--width`, `--height` — the canvas the model generates at: multiples of 32,
+  with at most the area of the released rule's largest canvas, 1856 × 576.
+- `--output-width`, `--output-height` — the MP4's size, even; the frames
+  are scaled to it.
+- `--frames` — the frame count, 22 + 17n up to 345, at 24 frames per second.
+- `--steps` — the denoising steps, 2 to 1000.
+- `--blocks` — the transformer blocks that run, 3 to 50.
+- `--reuse` — runs the transformer on every Nth step only, and on the first
+  and last, extrapolating the velocity in between; 1 (off) to 32.
+- `--attention-kernel` — `row-parallel` (default) or `scalar`, a diagnostic.
+- `--frames-dir` — writes the decoded frames there as `frame-NNNN.ppm`.
+  Required when no MP4 is written (`dev`, `--no-mux`).
+- `--selected-frames` — decodes only these frames: `first`, `middle`, `last`
+  or frame indices, comma-separated. Needs `--no-mux`.
+- `--no-mux` — writes no MP4. Needs `--frames-dir`.
+- `--no-audio` — skips the audio decoder. Needs `--no-mux`.
+- `--latents-dir` — writes the final F32 video and audio latents there with a
+  `manifest.json`.
+- `--manifest` — checks the model against a copy of the pinned source
+  manifest instead of the built-in one.
+- `--parameters` — the parameters report, written before the generation:
+  preset, canvas, frames, steps, seed and the prompt's SHA-256, never the
+  prompt. By default `<output>.parameters.json`, or
+  `<frames-dir>.parameters.json` when no MP4 is written.
+- `--report` — the timing and memory report, written after the generation,
+  with the canvas actually generated. By default `<output>.telemetry.json` or
+  `<frames-dir>.telemetry.json`.
+- `--profile` — prints each phase's progress to standard error
+  (`h3: denoiser 12/49`), then the timing and memory report.
+
+The command exits with status 0 when the outputs and reports are written; 2
+on a usage error, such as an unknown option or value, a missing model or
+prompt, an unknown preset, an option without the one it needs (`--no-mux`
+without `--frames-dir`) or parameters the model cannot run; 1 when the
+generation fails (model files that do not match the manifest, a prompt over
+4,096 tokens, a keyframe outside 1:4 to 4:1, no `ffmpeg`) or a report cannot
+be written; and 130 when Ctrl+C cancels the generation, which stops at its
+next step. A failed or cancelled generation
+leaves no MP4 behind. MP4 output needs `ffmpeg` and `ffprobe`
+([files](models/minimax-h3/README.md#files)).
 
 ### Benchmarks
 

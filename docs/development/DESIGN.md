@@ -27,7 +27,8 @@ What it buys:
 
 - **Hand-written `unsafe` lives in three crates.** It is confined to
   `gufo-hip` (the GPU), `gufo-ffmpeg` (the FFmpeg calls of video
-  decoding) and `gufo-loom-embed` (the calls into the Loom runtime), apart
+  decoding and the pipe handoff to the `ffmpeg` program of MP4 output) and
+  `gufo-loom-embed` (the calls into the Loom runtime), apart
   from the kernel build script's jobserver handoff; kernel
   crates allow `unsafe` only in their generated launcher module, every other
   crate forbids it, and `tools/ci/check-unsafe.py` enforces that.
@@ -63,11 +64,11 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | --- | --- | --- |
 | `gufo` | `src/cli` | The binary: every command and the model bindings of `serve` |
 | `gufo-cli` | `src/cli/dispatch` | Gufo's command lines at Gufo's path, without its C ABI: every command line parsed with clap into a typed request and dispatched to the host the binary implements; rusty-gufo's own options and `gufo arbiter` in `src/rusty_gufo.rs` |
-| `gufo-serve` | `src/serving` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side, the TTS, ASR, embedding, rerank and image services over `gufo-ext-tts`, `gufo-ext-asr`, `gufo-ext-embedding`, `gufo-ext-rerank` and `gufo-ext-image` models; no HIP |
+| `gufo-serve` | `src/serving` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side, the TTS, ASR, embedding, rerank and image services and the video job service over `gufo-ext-tts`, `gufo-ext-asr`, `gufo-ext-embedding`, `gufo-ext-rerank`, `gufo-ext-image` and `gufo-ext-video` models; no HIP |
 | `gufo-cache` | `src/runtime/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
 | `gufo-mem` | `src/runtime/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), pages shared with checkpoints (the park, restores by mapping, page copies behind the barrier), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, the scratch arena of wide passes, and the traits that backend implements |
 | `gufo-core` | `src/core` | GGUF, tokenizers, sampling, grammars, the text runner interface |
-| `gufo-audio-decode`, `gufo-base64`, `gufo-gguf`, `gufo-jpeg-decode`, `gufo-json`, `gufo-png`, `gufo-resample`, `gufo-safetensors`, `gufo-tokenizer-json`, `gufo-wav-decode` (`src/formats/<component>`); `gufo-chat-request`, `gufo-chat-response`, `gufo-embedding-request`, `gufo-http`, `gufo-http-client`, `gufo-http-server`, `gufo-image-request`, `gufo-speech-request`, `gufo-realtime-voice`, `gufo-speech-stream`, `gufo-websocket` (`src/protocol/<component>`); `gufo-generation-parse` (`src/serving/text/generation_parse`); `gufo-metrics` (`src/serving/metrics`); `gufo-sha1` (`src/platform/sha1`); `gufo-cache-manifest` (`src/runtime/cache/cache_manifest`); `gufo-json-schema` (`src/runtime/constraint/json_schema`) | Gufo's layout | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
+| `gufo-audio-decode`, `gufo-base64`, `gufo-gguf`, `gufo-jpeg-decode`, `gufo-json`, `gufo-png`, `gufo-resample`, `gufo-safetensors`, `gufo-tokenizer-json`, `gufo-wav-decode` (`src/formats/<component>`); `gufo-chat-request`, `gufo-chat-response`, `gufo-embedding-request`, `gufo-http`, `gufo-http-client`, `gufo-http-server`, `gufo-image-request`, `gufo-speech-request`, `gufo-realtime-voice`, `gufo-speech-stream`, `gufo-video-request`, `gufo-websocket` (`src/protocol/<component>`); `gufo-generation-parse` (`src/serving/text/generation_parse`); `gufo-metrics` (`src/serving/metrics`); `gufo-sha1` (`src/platform/sha1`); `gufo-cache-manifest` (`src/runtime/cache/cache_manifest`); `gufo-json-schema` (`src/runtime/constraint/json_schema`) | Gufo's layout | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
 | `gufo-eval` | `src/tooling/eval` | `gufo eval` against an OpenAI-compatible server |
 | `gufo-ext-llm` | `src/ext/llm` | The extension API's LLM contract (prototype): an engine's forward pass over an inventoried state (append, window and private components, on the device or the host), its tokenizer, prompt format and image input, the logit head the host's sampler asks for, speculation rounds over lanes that draw with the host's sampler |
 | `gufo-engine-runner` | `src/ext/engine_runner` | The host side of an LLM engine: the text runner over it (prefill steps with layer groups, lookahead and in-pass boundaries, image encoding, selection, batching, rounds in turn, shared rounds or shared passes) and the component-cache adapter derived from its inventory, with settled or gathered copies or append rows lent at fixed device addresses |
@@ -76,11 +77,12 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | `gufo-ext-embedding` | `src/ext/embedding` | The extension API's embedding contract (prototype): a loaded model declares its model ID and whether it admits requests itself and embeds one request's text, image, video and audio inputs per call, reading their media through the host; no HIP |
 | `gufo-ext-rerank` | `src/ext/rerank` | The extension API's rerank contract (prototype): a loaded model declares its model ID and scores one request's documents against its query per call, owning the template, tokenization, truncation and batching; the host keeps the routes, `top_n`, sorting and `usage`; no HIP |
 | `gufo-ext-image` | `src/ext/image` | The extension API's image generation contract (prototype): a loaded model declares its model ID, whether it admits requests itself and its capabilities, generates one image per call, registers LoRA adapters, reports a lost device and decodes and encodes the images of requests and results; no HIP |
+| `gufo-ext-video` | `src/ext/video` | The extension API's video generation contract (prototype): a loaded model declares its model ID and aliases, resolves presets and durations, checks parameters, writes the parameters and telemetry reports and generates one video per call, polling the host's cancellation check and reporting its progress; the host keeps request decoding, the job queue, keyframe staging and the HTTP API; no HIP |
 | `gufo-extension-manager` | `src/ext/extension_manager` | Gufo's `gufo model` in Rust at Gufo's path, without its C ABI and the extension commands: the catalog of pinned weights, the store, install, update, remove, verify, list and `--model <ID>`, over a host trait |
 | `gufo-model` | `src/cli/model` | `gufo model`'s host: the built-in catalog (each model crate's `models.json` and `models.lock.json`), console, store lock, SHA-256, Hugging Face downloads, model sources; host-only |
 | `gufo-formats` | `src/runtime/quant` | GGML storage formats and block geometry |
 | `gufo-hip` | `src/runtime/hip` | Streams, memory, graphs, weights, BLAS: the hand-written `unsafe` of the GPU |
-| `gufo-ffmpeg` | `src/ffmpeg` | Video decoding through FFmpeg, loaded on the first video: the `unsafe` of the FFmpeg calls |
+| `gufo-ffmpeg` | `src/ffmpeg` | Video decoding through FFmpeg, loaded on the first video, and MP4 output through the `ffmpeg` and `ffprobe` programs: the `unsafe` of the FFmpeg calls and of the pipe handoff to the `ffmpeg` child |
 | `gufo-loom-embed` | `src/models/loom/embed` | The Loom runtime (`libloom_text_embed`), loaded when the first Loom package opens: the `unsafe` of its C API, behind a safe trait |
 | `gufo-kernel-build` | `src/kernel_build` | `launch.toml` to C++ shim and Rust wrappers, `hipcc` |
 | `gufo-cli-kernels` | `src/cli/kernels` | The binary's own kernels (the allocation benchmark of `gufo diagnose`) |
@@ -90,12 +92,13 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 The models are `qwen35` (the `qwen35` architecture: Qwen3.8 27B and the
 dense Qwen3.5 family), `qwen38_flash_next`, `deepseek_v4_flash`,
 `qwen35moe` (Qwen3.6 35B-A3B), `qwen3_asr`, `qwen3_tts`, `qwen_image_21`,
-`embedding_gemma2`, `qwen3_reranker` (Qwen3-Reranker-0.6B), `gemma4`,
-`inkling2` (Inkling 2 Mini), `nemotron` (Nemotron 3.5 Bolt), `nemotron_asr`
-(Nemotron 3.5 ASR), `omnivoice`, `voxcpm` (VoxCPM2) and `loom` (loom-fun
-packages, on the Loom runtime instead of HIP kernels). Each implements its
-capability's contract (`gufo-ext-llm`, `gufo-ext-tts`, `gufo-ext-asr`,
-`gufo-ext-embedding`, `gufo-ext-rerank`, `gufo-ext-image`) but `loom`: a
+`embedding_gemma2`, `qwen3_reranker` (Qwen3-Reranker-0.6B), `minimax_h3`
+(MiniMax H3), `gemma4`, `inkling2` (Inkling 2 Mini), `nemotron` (Nemotron
+3.5 Bolt), `nemotron_asr` (Nemotron 3.5 ASR), `omnivoice`, `voxcpm`
+(VoxCPM2) and `loom` (loom-fun packages, on the Loom runtime instead of HIP
+kernels). Each implements its capability's contract (`gufo-ext-llm`,
+`gufo-ext-tts`, `gufo-ext-asr`, `gufo-ext-embedding`, `gufo-ext-rerank`,
+`gufo-ext-image`, `gufo-ext-video`) but `loom`: a
 Loom row's checkpoints are pins inside the Loom runtime, not bytes an
 engine's inventory could name, so it implements the text runner interface of
 `gufo-core` itself.
@@ -124,7 +127,7 @@ rest once for every engine: the text runner (prefill steps, layer groups,
 in-pass boundaries, selection with the host's sampler, batching) and the
 component-cache adapter (fences, settled or gathered copies, lent rows,
 restore checks). The other capabilities have contracts of their own without
-HIP (`gufo-ext-tts`, `-asr`, `-embedding`, `-rerank`, `-image`).
+HIP (`gufo-ext-tts`, `-asr`, `-embedding`, `-rerank`, `-image`, `-video`).
 
 What the lower boundary gains:
 
@@ -185,6 +188,19 @@ The rules that follow from this:
    metadata and registered by generated code, then loadable modules as a
    proof of concept.
 
+The video contract (`gufo-ext-video`) is Gufo's `VideoProvider` and
+`VideoRunner` as one trait, `VideoModel`: the model resolves presets and
+durations, checks parameters and writes the parameters and telemetry
+reports, which the job service in `gufo-serve` asks it for (the service
+keeps Gufo's request rules: model names, sizes and output formats), and the
+binary hands the service the model's `resolve` as a hook that checks the
+model root before the server admits requests. Errors are `Result`s instead
+of `std::string*` out-parameters. Cancellation is the host's check itself
+(a `Fn() -> bool` that helper threads of the model may call too), which the
+model polls where Gufo reads its `CancellationToken`; Gufo's provider sets
+that token from a watcher thread that polls the host's check every 10 ms,
+and here no thread wakes while the GPU works.
+
 ## Safety model
 
 ### `unsafe` policy
@@ -202,7 +218,11 @@ The rules that follow from this:
   calls, and FFmpeg's IO and interrupt callbacks into the decoder. Struct
   fields go through a C shim compiled against the build's headers
   (`src/ffmpeg/shim/fields.c`), so no Rust code assumes FFmpeg's layouts, and
-  libraries of another major version than the headers are refused.
+  libraries of another major version than the headers are refused. Its MP4
+  output (`mux`) loads no library: it starts the `ffmpeg` program with
+  `std::process`, and its one `unsafe` is the `pre_exec` hook in which the
+  forked child clears close-on-exec on the audio pipe's read end (an
+  async-signal-safe `fcntl`), so no other spawn in the process inherits it.
 - `gufo-loom-embed` holds the boundary of the Loom runtime: `dlopen` of
   `libloom_text_embed` when the first package opens, and its C API (upstream's
   `loom_text_embed.h`, copied verbatim). `layout.c`, compiled by its build
@@ -275,12 +295,19 @@ remain a review item.
   `CachedCopy` (device copies from the registered mapping into exactly sized
   arenas), `Map` (the registered mapping itself) and `HostCopy` (a
   huge-page copy, registered read-only). Tensors exist only after `finish()`,
-  so no stream reads a weight still being copied.
+  so no stream reads a weight still being copied. `MappedFile::open_range`
+  maps one page-aligned interval of a file, and `device_bytes` registers a
+  mapping read-only for the device for as long as a view of it lives
+  (MiniMax H3's prompt encoder, as Gufo's `OpenRange`).
 - BLAS: `Blas` (hipBLAS) and `BlasLt` (hipBLASLt with per-shape plans and
   workspace) behind `src/runtime/hip/shim/blas.cpp`, whose `static_assert`s check
   every call and struct against the installed ROCm headers. Operands are
   checked like launch arguments; the model's `AlgoPolicy` chooses the
-  algorithm, since that decides the accumulation order.
+  algorithm, since that decides the accumulation order. `RocBlas` calls
+  rocBLAS's `gemm_ex` and `gemm_strided_batched_ex` with BF16 or F32
+  operands and F32 compute, with the standard algorithm or a pinned
+  solution index whose refusal returns rocBLAS's status, so the caller can
+  fall back as Gufo's MiniMax H3 code does.
 - Cache transfers (feature `cache`): `cache_backing.rs` with pinned pages,
   transfer streams and Gufo's snapshot copy, whose kernel is copied verbatim
   into `src/runtime/hip/shim/snapshot_copy.hip` behind a C launcher; the transfer

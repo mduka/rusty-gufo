@@ -13,6 +13,7 @@ members = [
   "src/ext/embedding",
   "src/ext/rerank",
   "src/ext/image",
+  "src/ext/video",
   "src/ext/extension_manager",
   "src/serving",
   "src/core",
@@ -35,6 +36,7 @@ members = [
   "src/protocol/embedding_request",
   "src/protocol/speech_request",
   "src/protocol/image_request",
+  "src/protocol/video_request",
   "src/protocol/speech_stream",
   "src/protocol/realtime_voice",
   "src/protocol/http_client",
@@ -59,6 +61,8 @@ members = [
   "src/models/inkling2/kernels",
   "src/models/loom",
   "src/models/loom/embed",
+  "src/models/minimax_h3",
+  "src/models/minimax_h3/kernels",
   "src/models/nemotron",
   "src/models/nemotron/kernels",
   "src/models/nemotron_asr",
@@ -114,6 +118,8 @@ gufo-ext-embedding = { path = "src/ext/embedding" }
 gufo-ext-rerank = { path = "src/ext/rerank" }
 # The image generation contract, without HIP for the serving layer.
 gufo-ext-image = { path = "src/ext/image" }
+# The video generation contract, without HIP for the serving layer.
+gufo-ext-video = { path = "src/ext/video" }
 # Gufo 0.39.0's audio decoder (symphonia) without Opus: EmbeddingGemma 2
 # audio, Nemotron ASR uploads, and the strict WAV reader of serve, Qwen3-ASR
 # and Qwen3-TTS.
@@ -162,6 +168,9 @@ gufo-speech-request = { path = "src/protocol/speech_request" }
 # Gufo 0.39.0's image request decoder, verbatim: `/v1/images/*` and
 # `/sdapi/v1/txt2img` and `img2img` bodies.
 gufo-image-request = { path = "src/protocol/image_request" }
+# Gufo 0.40.0's video request decoder, verbatim: `/v1/videos` JSON and
+# multipart bodies.
+gufo-video-request = { path = "src/protocol/video_request" }
 # Gufo 0.39.0's speech stream session, verbatim: the
 # `/v1/audio/speech/stream` WebSocket protocol.
 gufo-speech-stream = { path = "src/protocol/speech_stream" }

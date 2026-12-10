@@ -19,8 +19,9 @@ from pathlib import Path
 from typing import List
 
 # The gufo-hip crate itself; other crates below src/runtime/hip (e.g. smoke) are checked.
-# gufo-ffmpeg holds the FFmpeg calls of video decoding, gufo-loom-embed the
-# calls into the Loom runtime (libloom_text_embed).
+# gufo-ffmpeg holds the FFmpeg calls of video decoding and the MP4 muxer's
+# pre_exec hook, gufo-loom-embed the calls into the Loom runtime
+# (libloom_text_embed).
 UNSAFE_ANYWHERE = ("src/runtime/hip/src/", "src/runtime/hip/build.rs", "src/ffmpeg/src/",
                    "src/models/loom/embed/src/")
 UNSAFE_CRATE_ROOTS = {"src/runtime/hip/src/lib.rs", "src/ffmpeg/src/lib.rs",

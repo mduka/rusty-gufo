@@ -1,0 +1,22 @@
+[
+{"args": ["A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: MiniMax H3 video requires --model and a prompt\n"},
+{"args": ["-m", "m"], "exit": 2, "stdout": "@help:video", "stderr": "Error: MiniMax H3 video requires --model and a prompt\n"},
+{"args": ["-m", "m", "--preset", "turbo", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: unknown MiniMax H3 preset; expected exact, exact-1344x768, fast, aggressive, or dev\n"},
+{"args": ["-m", "m", "-o", "o.mp4", "--attention-kernel", "fast", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: --attention-kernel must be row-parallel or scalar\n"},
+{"args": ["-m", "m", "--preset", "dev", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: --no-mux requires --frames-dir\n"},
+{"args": ["-m", "m", "--no-mux", "-o", "o.mp4", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: --no-mux requires --frames-dir\n"},
+{"args": ["-m", "m", "-o", "o.mp4", "--no-audio", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: --no-audio requires --no-mux\n"},
+{"args": ["-m", "m", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: the selected H3 preset requires --output\n"},
+{"args": ["-m", "m", "--preset", "fast", "--frames-dir", "f", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: the selected H3 preset requires --output\n"},
+{"args": ["-m", "m", "--preset", "dev", "--frames-dir", "f", "--selected-frames", "first,x", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: invalid MiniMax H3 selected frame: x\n"},
+{"args": ["-m", "m", "--preset", "dev", "--frames-dir", "f", "--selected-frames=", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: invalid MiniMax H3 selected frame: \n"},
+{"args": ["-m", "m", "-o", "o.mp4", "--steps", "1", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: invalid MiniMax H3 generation parameters\n"},
+{"args": ["-m", "m", "-o", "o.mp4", "--reuse", "0", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: invalid MiniMax H3 generation parameters\n"},
+{"args": ["-m", "m", "-o", "o.mp4", "--blocks", "51", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: invalid MiniMax H3 generation parameters\n"},
+{"args": ["-m", "m", "-o", "o.mp4", "--output-width", "511", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: invalid MiniMax H3 generation parameters\n"},
+{"args": ["-m", "m", "--preset", "dev", "--frames-dir", "f", "--selected-frames", "30", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: MiniMax H3 selected frames must be increasing and in range\n"},
+{"args": ["-m", "m", "-o", "o.mp4", "--selected-frames", "first", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: MiniMax H3 MP4 output requires audio and every video frame\n"},
+{"args": ["-m", "m", "-o", "o.mp4", "--frames", "5", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: MiniMax H3 VisualVAE decoding requires at least 22 aligned frames\n"},
+{"args": ["-m", "m", "-o", "o.mp4", "--frames", "23", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: MiniMax H3 generation requires a legal frame count\n"},
+{"args": ["-m", "m", "-o", "o.mp4", "--width", "100", "A fox"], "exit": 2, "stdout": "@help:video", "stderr": "Error: MiniMax H3 width and height must be multiples of 32 and at least 32\n"}
+]

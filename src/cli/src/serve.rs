@@ -15,6 +15,7 @@ use gufo_ext_asr::AsrModel;
 use gufo_ext_embedding::MAX_INPUT_TOKENS;
 use gufo_ext_rerank::RerankModel;
 use gufo_ext_tts::TtsModel;
+use gufo_minimax_h3::video_model::{MinimaxH3, PROVIDER_ID};
 use gufo_nemotron_asr::asr::NemotronAsr;
 use gufo_omnivoice::tts::OmniVoiceTts;
 use gufo_qwen_image_21::image_model::QwenImage;
@@ -38,13 +39,14 @@ use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
 use gufo_serve::rerank_service::{RerankProvider, RerankService, RerankServiceOptions};
 use gufo_serve::scheduled_backend::ScheduledBackend;
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
+use gufo_serve::video_jobs::{VideoJobService, VideoJobServiceOptions};
 use gufo_voxcpm::tts::VoxCpmTts;
 
 use crate::gpu_queues::{
     QueueProfile, describe_queue_plan, describe_queue_pressure, plan_queues, query_queue_census,
 };
 use crate::sampling_options::text_preset_of;
-use crate::serve_cli::{self, LlmOptions, Modality, SpeechOptions};
+use crate::serve_cli::{self, LlmOptions, Modality, SpeechOptions, VideoOptions};
 
 /// `ModelLoadLog`: start, completion or failure of a model load.
 struct ModelLoadLog {
@@ -155,6 +157,7 @@ fn budget_hardware_queues(modality: &Modality) {
         Modality::Image { .. } => ("image", QueueProfile::Unmeasured),
         Modality::Embedding { .. } => ("embedding", QueueProfile::Unmeasured),
         Modality::Rerank { .. } => ("rerank", QueueProfile::Unmeasured),
+        Modality::Video(_) => ("video", QueueProfile::Unmeasured),
     };
     let census = query_queue_census(Path::new("/sys"));
     let operator = std::env::var("GPU_MAX_HW_QUEUES").ok();
@@ -172,16 +175,22 @@ fn budget_hardware_queues(modality: &Modality) {
 
 /// Runs the `gufo serve` command line gufo-cli parsed: the checks after
 /// the parser (`Error: <message>`, exit status 2), then the model load and
-/// the server; `HOST` and `PORT` come from the process environment.
-pub fn run(request: &gufo_cli::serve::Request) -> u8 {
+/// the server; `HOST` and `PORT` come from the process environment. The flag
+/// asks for the modality's usage after the error, which Gufo's
+/// `LaunchVideoServer` prints when `--model` is missing.
+pub fn run(request: &gufo_cli::serve::Request) -> (u8, bool) {
     let env = |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-    let request = match serve_cli::request_of(request, &env) {
-        Ok(request) => request,
+    match serve_cli::request_of(request, &env) {
+        Ok(request) => (serve(request), false),
         Err(message) => {
             eprintln!("Error: {message}");
-            return 2;
+            (2, message == serve_cli::VIDEO_MODEL_REQUIRED)
         }
-    };
+    }
+}
+
+/// Loads the model of a checked request and runs its server.
+fn serve(request: serve_cli::ServeRequest) -> u8 {
     let server_options = request.server;
     // Armed before the first startup line, so every modality, loader and
     // queue diagnostic follows it.
@@ -217,6 +226,7 @@ pub fn run(request: &gufo_cli::serve::Request) -> u8 {
         Modality::Image { .. } => "image",
         Modality::Embedding { .. } => "embedding",
         Modality::Rerank { .. } => "rerank",
+        Modality::Video(_) => "video",
     };
     let (responses_reasoning_target, api_compat) = match &request.modality {
         Modality::Llm(options) => (options.responses_reasoning_target, options.api_compat),
@@ -249,6 +259,10 @@ pub fn run(request: &gufo_cli::serve::Request) -> u8 {
                 Err(code) => return code,
             }
         }
+        Modality::Video(options) => match load_video(options) {
+            Ok(service) => services.video_jobs = Some(Arc::new(service)),
+            Err(code) => return code,
+        },
         Modality::Llm(mut options) => {
             // Every text runner declares a scheduling profile and the host
             // splits prompt passes beside decoders by layers.
@@ -292,6 +306,7 @@ pub fn run(request: &gufo_cli::serve::Request) -> u8 {
         .or_else(|| services.embeddings.as_ref().map(|e| e.model_id()))
         .or_else(|| services.rerank.as_ref().map(|r| r.model_id()))
         .or_else(|| services.images.as_ref().map(|i| i.model_id().to_owned()))
+        .or_else(|| services.video_jobs.as_ref().map(|_| PROVIDER_ID.to_owned()))
         .unwrap_or_default();
     let host = server_options.host.clone();
     let server = match HttpServer::new(
@@ -511,6 +526,36 @@ fn load_image(
             Err(1)
         }
     }
+}
+
+/// The video job service of `--model` (`LaunchVideoServer`): MiniMax H3,
+/// resolved against the source manifest before the server starts and
+/// loaded per job, or the exit status after printing why it cannot serve.
+fn load_video(options: VideoOptions) -> std::result::Result<VideoJobService, u8> {
+    let mut load_log = ModelLoadLog::new("video_inventory", &options.model);
+    let service = VideoJobService::new(VideoJobServiceOptions {
+        model_root: options.model.clone(),
+        source_manifest: options.manifest,
+        storage_root: options.root,
+        queue_capacity: 1,
+        artifact_ttl: std::time::Duration::from_secs(options.ttl_seconds),
+        // The canonical names select presets, so every supplied name is an
+        // accepted alias of the root `minimax-h3` (Gufo #957).
+        model_aliases: options.served_model_names,
+        validate_model_inventory: true,
+        id_factory: None,
+        now: None,
+        model: Some(Arc::new(MinimaxH3::new(options.model))),
+        resolve: Some(Box::new(|root: &Path, manifest: Option<&Path>| {
+            gufo_minimax_h3::video_model::resolve(root, manifest)
+        })),
+    });
+    if !service.ready() {
+        eprintln!("Error enabling MiniMax H3 video service: {}", service.initialization_error());
+        return Err(1);
+    }
+    load_log.complete("model=minimax-h3 sessions=1 queue_capacity=1 weights=lazy", false);
+    Ok(service)
 }
 
 fn load_tts(

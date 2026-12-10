@@ -294,12 +294,14 @@ dependencies = [
  "gufo-ext-image",
  "gufo-ext-rerank",
  "gufo-ext-tts",
+ "gufo-ext-video",
  "gufo-gemma4",
  "gufo-hip",
  "gufo-inkling2",
  "gufo-kernel-build",
  "gufo-loom",
  "gufo-mem",
+ "gufo-minimax-h3",
  "gufo-model",
  "gufo-nemotron",
  "gufo-nemotron-asr",
@@ -526,6 +528,13 @@ name = "gufo-ext-tts"
 version = "0.1.0"
 
 [[package]]
+name = "gufo-ext-video"
+version = "0.1.0"
+dependencies = [
+ "gufo-core",
+]
+
+[[package]]
 name = "gufo-extension-manager"
 version = "0.1.0"
 dependencies = [
@@ -539,6 +548,7 @@ name = "gufo-ffmpeg"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix",
 ]
 
 [[package]]
@@ -733,6 +743,33 @@ dependencies = [
 [[package]]
 name = "gufo-metrics"
 version = "0.1.0"
+
+[[package]]
+name = "gufo-minimax-h3"
+version = "0.1.0"
+dependencies = [
+ "gufo-core",
+ "gufo-ext-video",
+ "gufo-ffmpeg",
+ "gufo-hip",
+ "gufo-json",
+ "gufo-kernel-build",
+ "gufo-minimax-h3-kernels",
+ "gufo-safetensors",
+ "gufo-tokenizer-json",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "gufo-minimax-h3-kernels"
+version = "0.1.0"
+dependencies = [
+ "gufo-hip",
+ "gufo-kernel-build",
+]
 
 [[package]]
 name = "gufo-model"
@@ -1073,6 +1110,7 @@ dependencies = [
  "gufo-ext-image",
  "gufo-ext-rerank",
  "gufo-ext-tts",
+ "gufo-ext-video",
  "gufo-generation-parse",
  "gufo-http",
  "gufo-http-client",
@@ -1084,6 +1122,7 @@ dependencies = [
  "gufo-realtime-voice",
  "gufo-speech-request",
  "gufo-speech-stream",
+ "gufo-video-request",
  "gufo-websocket",
  "jiff",
  "memchr",
@@ -1117,6 +1156,14 @@ dependencies = [
 name = "gufo-tokenizer-json"
 version = "0.1.0"
 dependencies = [
+ "gufo-json",
+]
+
+[[package]]
+name = "gufo-video-request"
+version = "0.1.0"
+dependencies = [
+ "gufo-http",
  "gufo-json",
 ]
 

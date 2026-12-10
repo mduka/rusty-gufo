@@ -199,6 +199,22 @@ pub struct SpeechOptions {
     pub voice_lang_specs: BTreeMap<String, String>,
 }
 
+/// `serve video` (`VideoServeConfig`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoOptions {
+    pub model: PathBuf,
+    /// The job storage root (default `video-jobs`).
+    pub root: PathBuf,
+    /// `--manifest`; `None` checks the root against the model's own source
+    /// manifest, where Gufo reads its installed copy.
+    pub manifest: Option<PathBuf>,
+    /// Completed artifacts expire after this many seconds (default 3600).
+    pub ttl_seconds: u64,
+    /// Every name is an alias of the root `minimax-h3`: the canonical
+    /// names select presets (Gufo #957).
+    pub served_model_names: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Modality {
     Llm(Box<LlmOptions>),
@@ -224,6 +240,7 @@ pub enum Modality {
         /// The first is primary; empty serves the model's own ID.
         served_model_names: Vec<String>,
     },
+    Video(VideoOptions),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -526,6 +543,10 @@ fn llm_cli_of(config: &cli::text::Config, tokens: &[Vec<u8>]) -> Result<LlmCli, 
     Ok(cli)
 }
 
+/// The refusal of `gufo serve video` without `--model`, after which Gufo
+/// prints the video usage.
+pub const VIDEO_MODEL_REQUIRED: &str = "--model <DIR> is required for video server";
+
 /// What `gufo serve` loads for `request` (`ServeConfigOf`), after the checks
 /// that follow Gufo's parser, in the order rusty-gufo always made them; the
 /// error is the message after `Error: ` (exit status 2). `env` gives `HOST`
@@ -601,10 +622,23 @@ pub fn request_of(
                 default_prompt_name: text(&config.default_prompt_name),
             }
         }
-        cli::Modality::Video(_) => {
-            return Err("gufo serve video is not ported: MiniMax H3 video generation is not \
-                        built in (docs/development/PARITY.md)"
-                .into());
+        // `LaunchVideoServer`'s checks, in its order.
+        cli::Modality::Video(config) => {
+            check_server_options(&server)?;
+            let ttl_seconds = config.ttl_seconds.unwrap_or(3600);
+            if ttl_seconds == 0 || ttl_seconds > i64::MAX as u64 {
+                return Err("--ttl must be a positive duration".into());
+            }
+            if config.model.is_empty() {
+                return Err(VIDEO_MODEL_REQUIRED.into());
+            }
+            Modality::Video(VideoOptions {
+                model: path(&config.model),
+                root: config.root.as_deref().map_or_else(|| PathBuf::from("video-jobs"), path),
+                manifest: config.manifest.as_deref().map(path),
+                ttl_seconds,
+                served_model_names: names(&config.served_model_names),
+            })
         }
         cli::Modality::Decision(_) => {
             return Err("gufo serve decision is not ported: no decision model is built in \
@@ -1460,16 +1494,65 @@ mod tests {
         }
     }
 
-    /// The modalities rusty-gufo does not port parse as Gufo's do and are
+    /// The modality rusty-gufo does not port parses as Gufo's does and is
     /// refused after the parser.
     #[test]
-    fn unported_modalities_are_refused() {
-        for (args, start) in [
-            (&["video", "-m", "x"][..], "gufo serve video is not ported"),
-            (&["decision", "-m", "x"], "gufo serve decision is not ported"),
-        ] {
-            assert!(refused(args).starts_with(start), "{args:?}");
-        }
+    fn the_unported_modality_is_refused() {
+        let message = refused(&["decision", "-m", "x"]);
+        assert!(message.starts_with("gufo serve decision is not ported"), "{message}");
+    }
+
+    /// `serve video` takes `LaunchVideoServer`'s defaults and checks: every
+    /// served name an alias, the manifest only when given.
+    #[test]
+    fn video_requests() {
+        let request = run_request(&["video", "-m", "h3"], &[]);
+        let Modality::Video(options) = request.modality else {
+            panic!("video");
+        };
+        assert_eq!(
+            options,
+            VideoOptions {
+                model: PathBuf::from("h3"),
+                root: PathBuf::from("video-jobs"),
+                manifest: None,
+                ttl_seconds: 3600,
+                served_model_names: Vec::new(),
+            }
+        );
+        let args = [
+            "video",
+            "--model",
+            "h3",
+            "--root",
+            "jobs",
+            "--manifest",
+            "m.json",
+            "--ttl",
+            "60",
+            "--served-model-name",
+            "sora-2",
+            "--served-model-name",
+            "video",
+        ];
+        let Modality::Video(options) = run_request(&args, &[]).modality else {
+            panic!("video");
+        };
+        assert_eq!(options.root, PathBuf::from("jobs"));
+        assert_eq!(options.manifest, Some(PathBuf::from("m.json")));
+        assert_eq!(options.ttl_seconds, 60);
+        assert_eq!(options.served_model_names, ["sora-2", "video"]);
+        assert_eq!(refused(&["video"]), "--model <DIR> is required for video server");
+        // The TTL is checked before the model, the server options first.
+        assert_eq!(refused(&["video", "--ttl", "0"]), "--ttl must be a positive duration");
+        assert_eq!(
+            refused(&["video", "-m", "h3", "--ttl", "9223372036854775808"]),
+            "--ttl must be a positive duration"
+        );
+        assert_eq!(
+            refused(&["video", "-p", "70000", "--ttl", "0"]),
+            "--port must be between 0 and 65535"
+        );
     }
 
     fn wav(path: &Path) {

@@ -5,6 +5,14 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* MiniMax H3 video generation (FL2VA BF16), as in Gufo 0.40.0:
+  `gufo video` renders a prompt, optionally anchored on a first and last
+  frame (`--first-frame`, `--last-frame`), with Gufo's presets, to an MP4
+  through the `ffmpeg` program or to PPM frames and latents, and
+  `gufo serve video` serves it as jobs at `/v1/videos` (JSON or multipart
+  requests with keyframe anchors, status, download, cancellation and
+  recovery after a restart). `gufo model install minimax-h3` fetches the
+  weights; the container image now includes `ffmpeg`.
 * Qwen3-Reranker-0.6B (Qwen) and `gufo serve rerank`, as in Gufo 0.40.0
   (#1443, #1548): the official BF16 safetensors
   (`gufo model install qwen3-reranker-0.6b`) score text documents against a
@@ -41,9 +49,9 @@ Notable user-facing changes are recorded here. Versions follow
   comes from clap (an about line, usage, then the options under their
   headings) on standard output, and an unknown or invalid option is a usage
   error that names it and exits with status 2. Gufo's commands and options
-  rusty-gufo does not implement (`video`, `speak`, `decide`, `extension`,
-  `serve video|decision`, `--cpu`, `bench --enable-yarn`,
-  `serve llm --trace`) parse as Gufo's and are then refused with status 2.
+  rusty-gufo does not implement (`speak`, `decide`, `extension`,
+  `serve decision`, `--cpu`, `bench --enable-yarn`, `serve llm --trace`)
+  parse as Gufo's and are then refused with status 2.
 * The Loom runtime is hrx-system v0.3.0, as in Gufo 0.40.0 (#1588): packages
   built for Loom SDK 0.3 serve, those of the 0.2 series are refused (install
   the package again for the new runtime), and loading no longer needs a

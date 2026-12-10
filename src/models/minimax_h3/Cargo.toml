@@ -1,0 +1,56 @@
+[package]
+name = "gufo-minimax-h3"
+version = "0.1.0"
+description = "MiniMax H3 FL2VA text- and keyframe-to-video generation with audio (BF16 safetensors) on gfx1151"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+# The kernels and reference programs of this model share the directory.
+include = [
+    "Cargo.toml",
+    "build.rs",
+    "src/**/*.rs",
+    "tests/*.rs",
+    "MINIMAX_H3_FL2VA_BF16.source-manifest.json",
+    "models.json",
+    "models.lock.json",
+]
+
+[features]
+# Tests that need a gfx1151 device: cargo test -p gufo-minimax-h3 --features gpu
+gpu = []
+# Tests that need the checkpoint (GUFO_H3_MODEL_ROOT) or the C++ reference
+# dumps (GUFO_MINIMAX_H3_FIXTURES): --features models, with gpu on the device
+models = []
+
+[dependencies]
+gufo-core.workspace = true
+# The model of `gufo video` and `gufo serve video` (video_model).
+gufo-ext-video.workspace = true
+# The MP4 muxer and its delivery check (media).
+gufo-ffmpeg.workspace = true
+gufo-hip.workspace = true
+# The source manifest, the component configs and the parameters and
+# telemetry reports.
+gufo-json.workspace = true
+gufo-minimax-h3-kernels = { path = "kernels" }
+gufo-safetensors.workspace = true
+gufo-tokenizer-json.workspace = true
+# Page faults and swap of the phase residency telemetry (residency).
+rustix.workspace = true
+# The source manifest's and packed layouts' SHA-256.
+sha2.workspace = true
+# The tokenizer's NFC (ICU's normalizer in Gufo; gufo-core checks the tables
+# against ICU).
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+# Synthetic model roots of the runtime tests.
+tempfile.workspace = true
+
+[build-dependencies]
+gufo-kernel-build.workspace = true
+
+[lints]
+workspace = true

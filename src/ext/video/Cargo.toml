@@ -1,0 +1,16 @@
+[package]
+name = "gufo-ext-video"
+version = "0.1.0"
+description = "The extension API's video generation contract: a loaded model resolves presets, durations and parameters and generates one video per call, cancellable and with progress; no HIP, so HIP-free hosts take it"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The error whose kind decides a failure's status (`std::invalid_argument`
+# and the rest), as the host's other errors.
+gufo-core.workspace = true
+
+[lints]
+workspace = true

@@ -2,11 +2,6 @@
   "help": {
     "serve": [
       {
-        "old": "  video      Serve MiniMax H3 video generation endpoint (/v1/video/generations)\n",
-        "new": "",
-        "reason": "MiniMax H3 video generation is not ported: gufo serve video parses as Gufo's and is refused (docs/development/PARITY.md, Not carried over)"
-      },
-      {
         "old": "  decision   Serve decision models (/v1/systemone)\n",
         "new": "",
         "reason": "Decision models are not ported: gufo serve decision parses as Gufo's and is refused (docs/development/PARITY.md, Not carried over)"

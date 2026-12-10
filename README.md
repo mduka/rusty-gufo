@@ -1,9 +1,10 @@
 # rusty-gufo
 
 An open source AI engine for AMD Strix Halo, written in Rust. rusty-gufo
-serves text, speech, embedding and image models through OpenAI-compatible
-APIs from one binary, built and tuned for Ryzen AI MAX+ systems with the
-Radeon 8060S (`gfx1151`) and up to 128 GiB of unified memory.
+serves text, speech, embedding, image and video models through
+OpenAI-compatible APIs from one binary, built and tuned for Ryzen AI MAX+
+systems with the Radeon 8060S (`gfx1151`) and up to 128 GiB of unified
+memory.
 
 Its arbiter lets a whole voice assistant share that one GPU: a language
 model, speech synthesis and speech recognition run as separate servers, and
@@ -25,12 +26,12 @@ speed, load time and memory are measured against that build
 - **Models:** Qwen3.8 27B and the dense Qwen3.5 0.8B to 9B, Qwen3.6 35B-A3B,
   Qwen3.8 Flash-Next, Qwen4 35B-A3B, DeepSeek V4 Flash, Gemma 4, Nemotron 3.5
   Bolt, Qwen3-ASR, Nemotron 3.5 ASR, Qwen3-TTS, OmniVoice, VoxCPM2,
-  EmbeddingGemma 2, Qwen3-Reranker-0.6B and Qwen-Image-2.1.
+  EmbeddingGemma 2, Qwen3-Reranker-0.6B, Qwen-Image-2.1 and MiniMax H3.
 - **Speculative decoding:** DFlash2, MTP, DSpark and LiLiCorr drafters, with
   greedy output identical to decoding without them.
-- **APIs:** OpenAI Chat Completions, Responses, embeddings, audio and images,
-  Anthropic Messages, and the llama.cpp server's extensions; streaming, tools,
-  structured output, reasoning controls and images.
+- **APIs:** OpenAI Chat Completions, Responses, embeddings, audio, images and
+  videos, Anthropic Messages, and the llama.cpp server's extensions;
+  streaming, tools, structured output, reasoning controls and images.
 - **Serving:** concurrent requests in shared batches, conversation caches in
   RAM and on disk, Prometheus metrics.
 
@@ -74,6 +75,7 @@ about 88% of its speed. Rules, interfaces and the measurements:
 | EmbeddingGemma 2 | Text, images, video, audio → embeddings | | [EmbeddingGemma 2](docs/models/embeddinggemma-2/README.md) |
 | Qwen3-Reranker-0.6B | Query and text documents → relevance scores | | [Qwen3-Reranker-0.6B](docs/models/qwen3-reranker-0.6b/README.md) |
 | Qwen-Image-2.1 | Text, images → images | Generation and editing | [Qwen-Image-2.1](docs/models/qwen-image-2.1/README.md) |
+| MiniMax H3 | Text, first and last frames → video with sound | Text to video, keyframe anchors | [MiniMax H3](docs/models/minimax-h3/README.md) |
 | Loom packages (loom-fun) | Text, images → text | On AMD Loom, without ROCm; experimental | [Loom packages](docs/models/loom/README.md) |
 
 Each page gives the files with pinned download commands, the options and the

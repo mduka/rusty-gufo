@@ -90,13 +90,13 @@ are set at build time.
 ## Rules
 
 - **Inference stays equivalent** to each model's C++ reference: the same
-  output tokens from the same inputs (for speech, image and embedding models
-  the audio codes, latents and vectors). Everything around inference may
-  change: JSON member order in responses, audio, image and video encoders,
-  and infrastructure a crate can replace. JSON that reaches the prompt or a
-  grammar keeps its member order and spelling. A change that alters output
-  bits is not merged as an optimization; it is recorded as an option in the
-  model's experiments. Details in [relation to Gufo](PARITY.md).
+  output tokens from the same inputs (for speech, image, video and embedding
+  models the audio codes, latents, frames and vectors). Everything around
+  inference may change: JSON member order in responses, audio, image and video
+  encoders, and infrastructure a crate can replace. JSON that reaches the
+  prompt or a grammar keeps its member order and spelling. A change that
+  alters output bits is not merged as an optimization; it is recorded as an
+  option in the model's experiments. Details in [relation to Gufo](PARITY.md).
 - **Speed, load time and memory** stay at least as good as the reference's,
   by the gates of [performance against Gufo](PARITY.md#performance-against-gufo).
   Successful optimizations become the default path, without extra switches.

@@ -10,9 +10,10 @@ libraries come from the installed ROCm (10.1.0 is qualified).
 `tools/requirements.txt` pins the Python tools, and
 `tools/bench/build-reference.sh` pins the commits of the benchmark reference
 runtimes. The container image of the [Containerfile](Containerfile) also ships
-Ubuntu's FFmpeg libraries and AMD's ROCm runtime packages, under their own
-licenses (their `copyright` files are in the image). Distributions must retain
-the notices of the versions they actually ship.
+Ubuntu's FFmpeg libraries and `ffmpeg` program, and AMD's ROCm runtime
+packages, under their own licenses (their `copyright` files are in the
+image). Distributions must retain the notices of the versions they actually
+ship.
 
 ## Runtime and compiled code
 
@@ -25,7 +26,7 @@ the notices of the versions they actually ship.
 | hipCUB | Headers compiled into kernels | `BSD-3-Clause` | ROCm 10.1.0; installed ROCm | [ROCm/hipCUB](https://github.com/ROCm/hipCUB) |
 | rocPRIM | Headers compiled into kernels | `MIT` | ROCm 10.1.0; installed ROCm | [ROCm/rocm-libraries](https://github.com/ROCm/rocm-libraries) |
 | rocWMMA | Headers compiled into kernels | `MIT` | ROCm 10.1.0; installed ROCm | [ROCm/rocWMMA](https://github.com/ROCm/rocWMMA) |
-| Composable Kernel | Adapted short-attention arithmetic; no library/header dependency | `MIT` | ROCm 10.1.0; installed ROCm | [ROCm/composable_kernel](https://github.com/ROCm/composable_kernel) |
+| Composable Kernel | Adapted short-attention arithmetic in MiniMax H3's `src/models/minimax_h3/attention.hip`, through Gufo; no library/header dependency; [license text](licenses/composable_kernel.txt) | `MIT` | ROCm 7.2.3's, as Gufo adapted it | [ROCm/composable_kernel](https://github.com/ROCm/composable_kernel) |
 | rustls, rustls-webpki, ring (Rust crates) | Compiled in; the HTTPS of `gufo-http-client` (evaluation, `image_url` and `gufo model` downloads) against the system's certificates, with rustls-pki-types, untrusted, subtle and zeroize | `Apache-2.0 OR ISC OR MIT` (rustls); `ISC` (rustls-webpki); `Apache-2.0 AND ISC` (ring) | 0.23.46, 0.103.16, 0.17.14; Cargo.lock | [rustls/rustls](https://github.com/rustls/rustls), [rustls/webpki](https://github.com/rustls/webpki), [ring](https://github.com/briansmith/ring) |
 | hyper, hyper-util, http-body-util, http, tokio, tokio-macros, bytes, httpdate, tokio-rustls, rustls-native-certs, ipnet, tower-service (Rust crates) | Compiled in; `gufo-http-server`, the HTTP/1.1 server transport of `gufo serve`, and `gufo-http-client`, the HTTP/1.1 client of evaluation requests and of `image_url` and `gufo model` downloads over rustls and ring, with socket2, mio and Gufo's other pins | `MIT` (hyper, hyper-util, http-body-util, tokio, tokio-macros, bytes, tower-service); `MIT OR Apache-2.0` (http, httpdate, tokio-rustls, ipnet); `Apache-2.0 OR ISC OR MIT` (rustls-native-certs) | 1.6.0, 0.1.14, 0.1.3, 1.3.1, 1.45.1, 2.5.0, 1.10.1, 1.0.3, 0.26.6, 0.8.5, 2.12.3, 0.3.3; Cargo.lock | [hyperium/hyper](https://github.com/hyperium/hyper), [tokio-rs/tokio](https://github.com/tokio-rs/tokio), [rustls/tokio-rustls](https://github.com/rustls/tokio-rustls), [rustls/rustls-native-certs](https://github.com/rustls/rustls-native-certs) |
 | png / zune-jpeg / image-webp | Compiled in; image decoding and PNG encoding | `MIT OR Apache-2.0` (png, image-webp); `MIT OR Apache-2.0 OR Zlib` (zune-jpeg) | png 0.18.1, zune-jpeg 0.5.15, image-webp 0.2.4; Cargo.lock | [image-png](https://github.com/image-rs/image-png), [zune-image](https://github.com/etemesi254/zune-image), [image-webp](https://github.com/image-rs/image-webp) |
@@ -34,7 +35,7 @@ the notices of the versions they actually ship.
 | sha2 | Compiled in; artifact identities and `gufo model`'s SHA-256 file checks | `MIT OR Apache-2.0` | 0.10.9; Cargo.lock | [RustCrypto](https://github.com/RustCrypto/hashes) |
 | clap, clap_builder, clap_lex, anstyle (Rust crates) | Compiled in; every `gufo` command line (help and usage errors), as Gufo 0.40.0 parses it | `MIT OR Apache-2.0` | 4.5.61, 4.5.61, 1.1.2, 1.0.14; Cargo.lock | [clap-rs/clap](https://github.com/clap-rs/clap) |
 | Other Rust crates | Compiled in: serde, serde_json, jiff, httparse, libc, memchr, rustix, safe_arch, signal-hook, toml, jobserver | `MIT OR Apache-2.0` (rustix also `Apache-2.0 WITH LLVM-exception`, safe_arch also `Zlib`; jiff and memchr `Unlicense OR MIT`) | Cargo.lock | [crates.io](https://crates.io) |
-| FFmpeg | Loaded on the first video embedding (libavformat, libavcodec, libavutil, libswscale); headers compiled into `gufo-ffmpeg`'s field shim; not linked | `LGPL-2.1-or-later` (a build with GPL components: `GPL-2.0-or-later` or `GPL-3.0-or-later`) | installed FFmpeg, the major version of the build's headers (8.x qualified) | [FFmpeg](https://github.com/FFmpeg/FFmpeg) |
+| FFmpeg | Loaded on the first video embedding (libavformat, libavcodec, libavutil, libswscale); headers compiled into `gufo-ffmpeg`'s field shim; not linked. The `ffmpeg` and `ffprobe` programs run as child processes for MiniMax H3's MP4 output | `LGPL-2.1-or-later` (a build with GPL components: `GPL-2.0-or-later` or `GPL-3.0-or-later`) | installed FFmpeg, the major version of the build's headers (8.x qualified) | [FFmpeg](https://github.com/FFmpeg/FFmpeg) |
 | Loom runtime (hrx-system) | `libloom_text_embed`, loaded with `dlopen` when the first Loom package opens; not linked and not built or shipped by Cargo | `Apache-2.0 WITH LLVM-exception` | hrx-system v0.3.0 (`e2c41a72`), as Gufo v0.40.0 pins it; the C API of ABI 2 | [ROCm/hrx-system](https://github.com/ROCm/hrx-system) |
 | Loom extension for Gufo (loom-gufo-extension) | Ported to Rust (`src/models/loom`) through Gufo v0.36.0's `src/models/loom`; its C API header `loom_text_embed.h` copied verbatim into `src/models/loom/embed`, with its license in `src/models/loom/LICENSE` | `MIT` | 0.3.6, as in Gufo v0.36.0 (`4a7d8c6d`) | [loom-fun/loom-gufo-extension](https://github.com/loom-fun/loom-gufo-extension) |
 | GNU C/C++/OpenMP runtimes | System runtime libraries; no source import | `LGPL-2.1-or-later AND (GPL-3.0-or-later WITH GCC-exception-3.1)` | glibc/GCC of the build host | [GNU](https://www.gnu.org/software/) |
@@ -43,6 +44,8 @@ the notices of the versions they actually ship.
 | Qwen chat templates | Reference Jinja and adapted renderer behavior | `Apache-2.0` | `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` (27B), `de4b8e4d43b917e7706784d8bb445c9af86a3540` (Flash-Next) | [Qwen](https://huggingface.co/Qwen/Qwen3.8-27B) |
 | DS4 | Adapted loader, tokenizer, sessions and HIP kernels | `MIT` | `84cc882352757baf628a1776badf7cc54d584e28` | [antirez/ds4](https://github.com/antirez/ds4) |
 | DS4 GB10/GX10 fork | Adapted paired MoE launch code, now HIP | `MIT` | `910501e` | [xangel82/DS4](https://github.com/xangel82/DS4-GB10-GX10-DSpark-CUDA) |
+| h3.c | Adapted H3 geometry, scheduling and sampler, through Gufo's MiniMax H3 port (`src/models/minimax_h3`): the tokenizer (`h3_tokenizer.m`), sampling (`h3_host.c`, `h3_dit.c`), the prompt encoder's layer sequencing (`h3_text_encoder.c`) and the operation boundaries of the HIP kernels (`h3_shaders.metal`); implementation reference | `MIT` | `8974cc055ea9c02fcd14cc27dfda3e1027c05153` | [antirez/h3.c](https://github.com/antirez/h3.c) |
+| ccv TensorOps ancestry | Attribution retained through h3.c | `BSD-3-Clause` | h3.c pin above | [liuliu/ccv](https://github.com/liuliu/ccv) |
 | OmniVoice extension for Gufo | Ported to Rust (`src/models/omnivoice`); its HIP kernels compiled in | `MIT` | `4bf376c` | [gufo-extensions/omnivoice](https://github.com/gufo-extensions/omnivoice) |
 | OmniVoice | Prompt preprocessing, reference and output audio processing, the unmasking schedule and position choice, generation with chunking, and the language table, through the OmniVoice extension | `Apache-2.0` | `08be0b4` | [k2-fsa/OmniVoice](https://github.com/k2-fsa/OmniVoice) |
 | Hugging Face transformers | The OmniVoice audio tokenizer's encoder and decoder (HiggsAudioV2Tokenizer, DAC, HuBERT) and the generator's Qwen3 layers, through the OmniVoice extension; Nemotron 3.5 ASR's `Nemotron3_5AsrForRNNT` and `NemotronAsrStreamingEncoder` (cache-aware FastConformer encoder, language prompt projector, RNN-T prediction and joint networks, greedy decoding), its `NemotronAsrStreamingFeatureExtractor` and the tokenizer's Metaspace decoding, through the Nemotron ASR extension | `Apache-2.0` | `5.22.2` (`6d195c6262a0ac2ef44f7b9a308617562286ff45`) | [huggingface/transformers](https://github.com/huggingface/transformers) |
@@ -87,6 +90,11 @@ The Nemotron rows' license texts are `licenses/nemotron-extension.txt`,
 `licenses/nemotron-omni.txt` and `licenses/pytorch.txt`; its quantized matrix
 kernels are under `licenses/llama.cpp.txt` and
 [src/models/deepseek_v4_flash/LICENSE.ds4](src/models/deepseek_v4_flash/LICENSE.ds4).
+The h3.c and ccv rows' license texts are `licenses/h3.c.txt` and
+`licenses/ccv.txt`, as Gufo v0.40.0 retains them; the rest of MiniMax H3's
+code, adapted from Gufo, keeps Gufo's MIT license (`LICENSE-MIT`). The
+port's import boundaries are recorded in its
+[UPSTREAM](src/models/minimax_h3/UPSTREAM.md).
 
 Upstream license texts are retained in `licenses/` and
 [src/models/deepseek_v4_flash/LICENSE.ds4](src/models/deepseek_v4_flash/LICENSE.ds4).
@@ -100,7 +108,9 @@ and [Qwen4 35B-A3B HIP import](src/models/qwen4_35b_a3b/kernels/rocm/mmq/VENDOR.
 The mikealanni/gufo fork retains the same Copyright (c) 2026 gufo contributors
 notice and MIT text as Gufo's root `LICENSE`.
 
-rusty-gufo loads the installed FFmpeg libraries on demand for video embeddings; a
+rusty-gufo loads the installed FFmpeg libraries on demand for video embeddings, and
+runs the installed `ffmpeg` and `ffprobe` programs as separate processes for
+MiniMax H3's MP4 output; a
 system FFmpeg build can carry GPL terms through its enabled components.
 Redistributors bundling FFmpeg must also provide its applicable license texts
 and corresponding source/build materials, not just rusty-gufo's licenses.
@@ -296,6 +306,31 @@ responsible for the terms governing their location and use.
   these weights.
 - **Reference implementation**: Hugging Face transformers 5.22.2
   (Apache-2.0); development-only.
+
+### MiniMax H3
+
+- **Artifact**: [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3)
+  at `42ed227ee7df40d41602854ae760620d6eb651fe`: the FL2VA text encoder,
+  Omni Transformer, VisualVAE, AudioVAE, tokenizer, scheduler configuration
+  and metadata under `FL2VA/`, as BF16 and F32 safetensors. The checkpoint is
+  access-controlled: every operator obtains access from MiniMax directly.
+- **License**: the MiniMax H3 Community License Agreement dated August 2,
+  2026, or a separate authorization of the operator where it requires one
+  (the license file's SHA-256 at the pinned revision is
+  `59b99642b95ea21630e311198ddbfffbfe05aadba0c2f5d884cbdf4efcc90f44`).
+  Copyright © 2026 MiniMax. All Rights Reserved. rusty-gufo neither ships
+  nor automatically downloads these weights, and having its source grants no
+  right to them.
+- **Serving**: the engine supplies the numerical execution only. Whoever
+  exposes the model through an API is responsible for the publisher's user
+  terms, acceptable use, safeguards, disclosures, reporting, attribution and
+  territorial requirements.
+- **Qwen3-VL-32B encoder component**: the prompt encoder through layer 50
+  and the vision tower are Qwen3-VL weights
+  ([QwenLM/Qwen3-VL](https://github.com/QwenLM/Qwen3-VL), `Apache-2.0`),
+  supplied as part of the pinned checkpoint and not distributed by
+  rusty-gufo.
+- **Reference implementation**: Gufo v0.40.0's C++ build; development-only.
 
 ### Qwen-Image-2.1
 

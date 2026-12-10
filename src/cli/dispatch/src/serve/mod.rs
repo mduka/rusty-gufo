@@ -240,10 +240,11 @@ fn modality_help<C: Command>(host: &impl Host, topic: &[u8], sessions: bool) -> 
 }
 
 /// The modalities, for the overview: name and description.
-// rusty-gufo: the modalities this build serves; `video` and `decision` are
-// not ported, so the binary refuses them.
+// rusty-gufo: the modalities this build serves; `decision` is
+// not ported, so the binary refuses it.
 const MODALITY_HELP: &[(&str, &str)] = &[
     ("llm", "Serve text LLM endpoints (/v1/chat/completions, /v1/completions) [default]"),
+    ("video", "Serve MiniMax H3 video generation endpoint (/v1/video/generations)"),
     ("image", "Serve Qwen-Image-2.1 (/v1/images/generations, /v1/images/edits)"),
     ("tts", "Serve Qwen3-TTS speech synthesis (/v1/audio/speech)"),
     ("asr", "Serve Qwen3-ASR transcription (/v1/audio/transcriptions)"),

@@ -1,0 +1,2132 @@
+# Kernel contract for MiniMax H3 FL2VA (docs/development/DESIGN.md): the
+# kernels of Gufo v0.40.0's src/models/minimax_h3 (`37f2000f`), at Gufo's
+# paths beside this crate, called directly or through the flat adapters of
+# kernels/adapters_*.hpp. Extents are element counts; a launcher without a
+# `stream` parameter takes `hipStream_t` last. Trusted base: a wrong extent
+# compiles and lets a kernel overrun its buffer. Review changes like unsafe
+# code; every launcher needs probes (tests/extents.rs).
+#
+# Every MiniMax translation unit of Gufo's release build compiles with
+# `-O2 -g -DNDEBUG -std=c++20 --offload-arch=gfx1151` and no -ffp-contract
+# flag: gufo-kernel-build's defaults (which also define ENGINE_ENABLE_HIP),
+# so no source adds flags but the include path below.
+#
+# Adapters: the ops headers (*_ops.hip.hpp) define `static __global__`
+# kernels with `inline Launch*` wrappers. Listed in `headers` and called from
+# the generated shim, their kernels would compile into the shim's code
+# object, which has no anchor, so `load_code_objects()` would not load them
+# ahead of the first launch. Each ops header therefore has a translation
+# unit of its own, kernels/adapters_<component>.hip, which includes it once
+# and defines out-of-line launchers with Gufo's parameters in
+# `gufo::minimax_h3::flat::<Gufo's namespace>` that forward to Gufo's
+# (`unsigned long long*` passes as `std::uint64_t*`). The vision tower's and
+# the VisualVAE encoder's own kernels sit in anonymous namespaces of their
+# .hip files: the adapters include trimmed copies of those files and launch
+# them with the grids of Gufo's host code. dense.hip and attention.hip
+# define real launchers (`dit_ops::Launch*`), called directly.
+#
+# Include path: runtime.hpp (reached from dense.hip through dit.hpp, from
+# audio_vae_ops.hip.hpp through audio_vae.hpp, and from the trimmed vision
+# tower and encoder) includes <gufo/ext/platform/mapped_file.hpp>, and the
+# trimmed files include <gufo/ext/experimental/rocblas_gemm.hpp>. Those Gufo
+# headers and the two each includes are copied verbatim under
+# kernels/include (paths as in Gufo's tree), which `-Iinclude` (relative to
+# this crate, the build's working directory) puts ahead of the repository
+# root. Flags that only add a search path leave the device code alone.
+#
+# Recurring layouts: BF16 travels as raw bits (`std::uint16_t`); rows are
+# row-major with the width innermost.
+
+[library]
+name = "minimax_h3"
+root = "../../../.."
+namespace = "gufo::minimax_h3"
+# Every MiniMax launcher passes BF16 as raw bits (`std::uint16_t*`).
+bf16_type = "std::uint16_t"
+headers = [
+  "src/models/minimax_h3/kernels/adapters_prompt_encoder.hpp",
+  "src/models/minimax_h3/kernels/adapters_vision.hpp",
+  "src/models/minimax_h3/kernels/adapters_dit.hpp",
+  "src/models/minimax_h3/dense.hip.hpp",
+  "src/models/minimax_h3/attention.hip.hpp",
+  "src/models/minimax_h3/kernels/adapters_sampling.hpp",
+  "src/models/minimax_h3/kernels/adapters_video_vae.hpp",
+  "src/models/minimax_h3/kernels/adapters_audio_vae.hpp",
+  "src/models/minimax_h3/kernels/adapters_vae_encoder.hpp",
+]
+
+
+# === WP2: prompt encoder and vision tower =====================================
+#
+# prompt_encoder_ops.hip.hpp (12 kernels, 11 launchers, namespace ops),
+# through adapters_prompt_encoder.hip; the 10 kernels of vision_tower.hip
+# (its lines 1-388, launched inline by its host code), which
+# adapters_vision.hip includes.
+
+[[source]]
+path = "src/models/minimax_h3/kernels/adapters_prompt_encoder.hip"
+
+[[source]]
+path = "src/models/minimax_h3/kernels/adapters_vision.hip"
+flags = ["-Iinclude"]
+
+# --- prompt_encoder_ops.hip.hpp (namespace ops): the Qwen3-VL text encoder's
+# BF16 kernels, through the flat launchers of kernels/adapters_prompt_encoder.hpp.
+# Gufo's shapes: hidden 5120, 64 query and 8 key/value heads of 128, FFN
+# 25600, vocabulary 151936, at most 4096 tokens.
+
+[[launcher]]
+name = "prompt_embedding"
+cpp = "flat::ops::LaunchEmbedding"
+returns = "void"
+doc = "`output[t * width + c] = weight[token_ids[t] * width + c]` for t < tokens, c < width; ids at or past `vocabulary` give 0 (the kernel checks them)."
+params = [
+  { name = "weight", kind = "in", elem = "bf16", len = "vocabulary * width" },
+  { name = "token_ids", kind = "in", elem = "u32", len = "tokens" },
+  { name = "output", kind = "out", elem = "bf16", len = "tokens * width" },
+  { name = "tokens", kind = "scalar", type = "u32" },
+  { name = "vocabulary", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+]
+# Grid (ceil(width / 256), tokens).
+requires = ["tokens >= 1", "tokens <= 65535", "width >= 1", "width <= 4294967040"]
+probes = [
+  { tokens = 5, vocabulary = 7, width = 300, token_ids = 6 },
+  { tokens = 3, vocabulary = 4, width = 5, token_ids = 9 },
+]
+
+[[launcher]]
+name = "prompt_rms_norm"
+cpp = "flat::ops::LaunchRmsNorm"
+returns = "void"
+doc = "Row RMSNorm: `output[r] = input[r] * rsqrt(mean(input[r]^2) + epsilon) * weight` over `rows` rows of `width` BF16 values (one 256-thread block per row)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "weight", kind = "in", elem = "bf16", len = "width" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "width >= 1"]
+probes = [
+  { rows = 3, width = 5120, epsilon = 1e-6 },
+  { rows = 2, width = 7, epsilon = 1e-6 },
+]
+
+[[launcher]]
+name = "prompt_head_rms_norm"
+cpp = "flat::ops::LaunchHeadRmsNorm"
+returns = "void"
+doc = "Per-head RMSNorm in place: each `head_dimension` slice of `tensor` ([sequence][heads][head_dimension] BF16) times `rsqrt(mean(x^2) + epsilon) * weight` (grid (sequence, heads), 128 threads)."
+params = [
+  { name = "tensor", kind = "inout", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "weight", kind = "in", elem = "bf16", len = "head_dimension" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "head_dimension", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+requires = ["sequence >= 1", "heads >= 1", "heads <= 65535", "head_dimension >= 1"]
+probes = [
+  { sequence = 3, heads = 8, head_dimension = 128, epsilon = 1e-6 },
+  { sequence = 2, heads = 3, head_dimension = 130, epsilon = 1e-6 },
+]
+
+[[launcher]]
+name = "prompt_prepare_rope"
+cpp = "flat::ops::LaunchPrepareRope"
+returns = "void"
+doc = "RoPE tables for positions 0..sequence: `cosine[r * h + d] = cos(r * theta^(-2d / head_dimension))`, `sine` likewise, h = head_dimension / 2 (one block per row of h threads)."
+params = [
+  { name = "cosine", kind = "out", elem = "f32", len = "sequence * (head_dimension / 2)" },
+  { name = "sine", kind = "out", elem = "f32", len = "sequence * (head_dimension / 2)" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "head_dimension", kind = "scalar", type = "u32" },
+  { name = "theta", kind = "scalar", type = "f32" },
+]
+# The block holds head_dimension / 2 threads.
+requires = ["sequence >= 1", "head_dimension / 2 >= 1", "head_dimension / 2 <= 1024"]
+probes = [
+  { sequence = 5, head_dimension = 128, theta = 5000000.0 },
+  { sequence = 1, head_dimension = 3, theta = 10000.0 },
+]
+
+[[launcher]]
+name = "prompt_rope"
+cpp = "flat::ops::LaunchRope"
+returns = "void"
+doc = "Half-split RoPE in place on `query` ([sequence][query_heads][head_dimension]) and `key` ([sequence][key_value_heads][head_dimension]) with the tables of `prompt_prepare_rope` (grid (sequence, max(query_heads, key_value_heads)), head_dimension / 2 threads)."
+params = [
+  { name = "query", kind = "inout", elem = "bf16", len = "sequence * query_heads * head_dimension" },
+  { name = "key", kind = "inout", elem = "bf16", len = "sequence * key_value_heads * head_dimension" },
+  { name = "cosine", kind = "in", elem = "f32", len = "sequence * (head_dimension / 2)" },
+  { name = "sine", kind = "in", elem = "f32", len = "sequence * (head_dimension / 2)" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "query_heads", kind = "scalar", type = "u32" },
+  { name = "key_value_heads", kind = "scalar", type = "u32" },
+  { name = "head_dimension", kind = "scalar", type = "u32" },
+]
+requires = [
+  "sequence >= 1",
+  "query_heads >= 1",
+  "query_heads <= 65535",
+  "key_value_heads >= 1",
+  "key_value_heads <= 65535",
+  "head_dimension / 2 >= 1",
+  "head_dimension / 2 <= 1024",
+]
+probes = [
+  { sequence = 3, query_heads = 64, key_value_heads = 8, head_dimension = 128 },
+  { sequence = 2, query_heads = 2, key_value_heads = 5, head_dimension = 7 },
+]
+
+# Two kernels behind one launcher: GroupedCausalGqaKernel (grid (sequence,
+# key_value_heads), 64 threads) when query_heads / key_value_heads <= 8 and
+# its scores fit 48 KiB of LDS, else CausalGqaKernel (grid (sequence,
+# query_heads), 128 threads, (sequence + head_dimension + 128) floats of
+# LDS). CausalGqaKernel maps query head h to key/value head
+# h / (query_heads / key_value_heads), so whole groups are required.
+[[launcher]]
+name = "prompt_causal_gqa"
+cpp = "flat::ops::LaunchCausalGqa"
+returns = "void"
+doc = "Causal grouped-query attention over [sequence][heads][head_dimension] BF16 rows: query row r attends to key rows 0..=r of its key/value head (query scaled by `scale` and rounded to BF16 first); the output has the query's layout."
+params = [
+  { name = "query", kind = "in", elem = "bf16", len = "sequence * query_heads * head_dimension" },
+  { name = "key", kind = "in", elem = "bf16", len = "sequence * key_value_heads * head_dimension" },
+  { name = "value", kind = "in", elem = "bf16", len = "sequence * key_value_heads * head_dimension" },
+  { name = "output", kind = "out", elem = "bf16", len = "sequence * query_heads * head_dimension" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "query_heads", kind = "scalar", type = "u32" },
+  { name = "key_value_heads", kind = "scalar", type = "u32" },
+  { name = "head_dimension", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+]
+# The fallback kernel's LDS: (sequence + head_dimension + 128) floats within
+# 64 KiB.
+requires = [
+  "sequence >= 1",
+  "key_value_heads >= 1",
+  "query_heads >= key_value_heads",
+  "query_heads % key_value_heads == 0",
+  "query_heads <= 65535",
+  "head_dimension >= 1",
+  "sequence + head_dimension <= 16256",
+]
+probes = [
+  { sequence = 5, query_heads = 16, key_value_heads = 2, head_dimension = 128, scale = 0.08838835 },
+  { sequence = 3, query_heads = 18, key_value_heads = 2, head_dimension = 8, scale = 0.35355338 },
+  { sequence = 2000, query_heads = 8, key_value_heads = 1, head_dimension = 16, scale = 0.25 },
+]
+
+[[launcher]]
+name = "prompt_add"
+cpp = "flat::ops::LaunchAdd"
+returns = "void"
+doc = "`output = left + right` over `elements` BF16 values (one FP32 sum, one rounding)."
+params = [
+  { name = "left", kind = "in", elem = "bf16", len = "elements" },
+  { name = "right", kind = "in", elem = "bf16", len = "elements" },
+  { name = "output", kind = "out", elem = "bf16", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 5120 }, { elements = 3 }]
+
+# Gufo's residual adds: LaunchAdd(hidden, projection, hidden).
+[[launcher]]
+name = "prompt_add_in_place"
+cpp = "flat::ops::LaunchAdd"
+returns = "void"
+doc = "`values += right` over `elements` BF16 values (`prompt_add` with `values` as left input and output)."
+params = [
+  { name = "left", kind = "alias", of = "values", elem = "bf16", read_only = true },
+  { name = "right", kind = "in", elem = "bf16", len = "elements" },
+  { name = "values", kind = "inout", elem = "bf16", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 5120 }, { elements = 3 }]
+
+[[launcher]]
+name = "prompt_swiglu"
+cpp = "flat::ops::LaunchSwiGlu"
+returns = "void"
+doc = "`output = silu(gate) * up` over `elements` BF16 values."
+params = [
+  { name = "gate", kind = "in", elem = "bf16", len = "elements" },
+  { name = "up", kind = "in", elem = "bf16", len = "elements" },
+  { name = "output", kind = "out", elem = "bf16", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 25600 }, { elements = 3 }]
+
+# Gufo's MLP: LaunchSwiGlu(gate, up, gate).
+[[launcher]]
+name = "prompt_swiglu_in_place"
+cpp = "flat::ops::LaunchSwiGlu"
+returns = "void"
+doc = "`gate = silu(gate) * up` over `elements` BF16 values (`prompt_swiglu` with `gate` as input and output)."
+params = [
+  { name = "input", kind = "alias", of = "gate", elem = "bf16", read_only = true },
+  { name = "up", kind = "in", elem = "bf16", len = "elements" },
+  { name = "gate", kind = "inout", elem = "bf16", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 25600 }, { elements = 3 }]
+
+[[launcher]]
+name = "prompt_prepare_rope_multi"
+cpp = "flat::ops::LaunchPrepareRopeMulti"
+returns = "void"
+doc = "Interleaved mRoPE tables: as `prompt_prepare_rope` with the angle of pair d taken from `positions[r * 3 + (d < 60 ? d % 3 : 0)]` ((t, h, w) per row)."
+params = [
+  { name = "cosine", kind = "out", elem = "f32", len = "sequence * (head_dimension / 2)" },
+  { name = "sine", kind = "out", elem = "f32", len = "sequence * (head_dimension / 2)" },
+  { name = "positions", kind = "in", elem = "i32", len = "sequence * 3" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "head_dimension", kind = "scalar", type = "u32" },
+  { name = "theta", kind = "scalar", type = "f32" },
+]
+requires = ["sequence >= 1", "head_dimension / 2 >= 1", "head_dimension / 2 <= 1024"]
+probes = [
+  { sequence = 5, head_dimension = 128, theta = 5000000.0 },
+  { sequence = 1, head_dimension = 3, theta = 10000.0 },
+]
+
+[[launcher]]
+name = "prompt_replace_rows"
+cpp = "flat::ops::LaunchReplaceRows"
+returns = "void"
+doc = "`matrix[rows[i] * width + c] = source[i * width + c]` for i < row_count (the image placeholders' rows receive the vision embeddings); other rows keep their values."
+params = [
+  { name = "rows", kind = "indices", len = "row_count", below = "matrix_rows" },
+  { name = "source", kind = "in", elem = "bf16", len = "row_count * width" },
+  { name = "matrix", kind = "inout", elem = "bf16", len = "matrix_rows * width" },
+  { name = "row_count", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "matrix_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["row_count >= 1", "width >= 1", "matrix_rows >= 1"]
+probes = [
+  { row_count = 3, width = 5120, matrix_rows = 7, rows = 6 },
+  { row_count = 1, width = 5, matrix_rows = 1, rows = 0 },
+]
+
+[[launcher]]
+name = "prompt_add_rows"
+cpp = "flat::ops::LaunchAddRows"
+returns = "void"
+doc = "DeepStack injection: `matrix[rows[i] * width + c] += source[i * width + c]` for i < row_count (one FP32 sum, one BF16 rounding)."
+params = [
+  { name = "rows", kind = "indices", len = "row_count", below = "matrix_rows" },
+  { name = "source", kind = "in", elem = "bf16", len = "row_count * width" },
+  { name = "matrix", kind = "inout", elem = "bf16", len = "matrix_rows * width" },
+  { name = "row_count", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "matrix_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["row_count >= 1", "width >= 1", "matrix_rows >= 1"]
+probes = [
+  { row_count = 3, width = 5120, matrix_rows = 7, rows = 6 },
+  { row_count = 1, width = 5, matrix_rows = 1, rows = 0 },
+]
+
+# --- vision_tower.hip (trimmed): the Qwen3-VL vision tower's kernels, launched
+# through kernels/adapters_vision.hpp (flat::vision) with the grids of Gufo's
+# host code: kThreads 256, Grid(n) = ceil(n / 256) blocks. Fixed geometry:
+# hidden 1152, 16 heads of 72 (36 rotary pairs), Q | K | V rows of 3456, the
+# 48 x 48 learned position table.
+
+[[launcher]]
+name = "vision_bf16_to_float"
+cpp = "flat::vision::LaunchBf16ToFloat"
+returns = "void"
+doc = "`output[i] = float(input[i])` for i < n."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "n" },
+  { name = "output", kind = "out", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 3456 }, { n = 5 }]
+
+[[launcher]]
+name = "vision_bias"
+cpp = "flat::vision::LaunchBias"
+returns = "void"
+doc = "Linear epilogue: `output[r * cols + c] = bf16(input[r * cols + c] + bias[c])` over `rows` rows of the F32 GEMM result."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "rows * cols" },
+  { name = "bias", kind = "in", elem = "bf16", len = "cols" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * cols" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "cols >= 1"]
+probes = [{ rows = 3, cols = 3456 }, { rows = 1, cols = 5 }]
+
+[[launcher]]
+name = "vision_layer_norm"
+cpp = "flat::vision::LaunchLayerNorm"
+returns = "void"
+doc = "Row LayerNorm (eps 1e-6, affine) over `rows` rows of `cols` BF16 values: `output = (input - mean) * rsqrt(var + eps) * weight + bias` (one 256-thread block per row)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * cols" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * cols" },
+  { name = "weight", kind = "in", elem = "bf16", len = "cols" },
+  { name = "bias", kind = "in", elem = "bf16", len = "cols" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "cols >= 1"]
+probes = [{ rows = 3, cols = 1152 }, { rows = 2, cols = 4608 }, { rows = 1, cols = 3 }]
+
+[[launcher]]
+name = "vision_add"
+cpp = "flat::vision::LaunchAdd"
+returns = "void"
+doc = "`output = left + right` over `n` BF16 values (one FP32 sum, one rounding)."
+params = [
+  { name = "left", kind = "in", elem = "bf16", len = "n" },
+  { name = "right", kind = "in", elem = "bf16", len = "n" },
+  { name = "output", kind = "out", elem = "bf16", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 3456 }, { n = 3 }]
+
+# Gufo's residual adds: AddKernel(x, qkv, x) and AddKernel(x, y, x).
+[[launcher]]
+name = "vision_add_in_place"
+cpp = "flat::vision::LaunchAdd"
+returns = "void"
+doc = "`values += right` over `n` BF16 values (`vision_add` with `values` as left input and output)."
+params = [
+  { name = "left", kind = "alias", of = "values", elem = "bf16", read_only = true },
+  { name = "right", kind = "in", elem = "bf16", len = "n" },
+  { name = "values", kind = "inout", elem = "bf16", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 3456 }, { n = 3 }]
+
+[[launcher]]
+name = "vision_gelu"
+cpp = "flat::vision::LaunchGelu"
+returns = "void"
+doc = "GELU in place over `n` BF16 values: the tanh approximation when `tanh`, else erf."
+params = [
+  { name = "data", kind = "inout", elem = "bf16", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+  { name = "tanh", kind = "scalar", type = "bool" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 4304, tanh = true }, { n = 5, tanh = false }]
+
+[[launcher]]
+name = "vision_rotary"
+cpp = "flat::vision::LaunchRotary"
+returns = "void"
+doc = "Vision RoPE in place on the 16 heads of 72 at column `base_col` of each of `rows` rows (`row_stride` apart): pair p < 36 of row r rotates by `frequencies[(r * 36 + p) * 2]` (cos) and `[.. + 1]` (sin), half-split (grid (rows, 16), 36 threads)."
+params = [
+  { name = "data", kind = "inout", elem = "bf16", len = "(rows - 1) * row_stride + base_col + 1152" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "row_stride", kind = "scalar", type = "u32" },
+  { name = "base_col", kind = "scalar", type = "u32" },
+  { name = "frequencies", kind = "in", elem = "f32", len = "rows * 72" },
+]
+# Rows that overlap would race; Gufo rotates Q (base 0) and K (base 1152) of
+# 3456-wide rows.
+requires = ["rows >= 1", "row_stride >= base_col + 1152"]
+probes = [
+  { rows = 3, row_stride = 3456, base_col = 1152 },
+  { rows = 2, row_stride = 1152, base_col = 0 },
+]
+
+# The kernel's merge-block-major token order and its bilinear sampling
+# (py * 47 / (height - 1)) stay inside the 48 x 48 table only for even
+# grids of at least 2 x 2, which Gufo's EncodeOneVision checks.
+[[launcher]]
+name = "vision_position"
+cpp = "flat::vision::LaunchPosition"
+returns = "void"
+doc = "`output = input + bf16(bilinear(table))`: the 48 x 48 x 1152 learned position table sampled onto the height x width patch grid, tokens in 2 x 2 merge-block order."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "height * width * 1152" },
+  { name = "table", kind = "in", elem = "bf16", len = "48 * 48 * 1152" },
+  { name = "output", kind = "out", elem = "bf16", len = "height * width * 1152" },
+  { name = "height", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+]
+requires = ["height >= 2", "width >= 2", "height % 2 == 0", "width % 2 == 0"]
+probes = [{ height = 2, width = 4 }, { height = 6, width = 2 }]
+
+[[launcher]]
+name = "vision_head_layout"
+cpp = "flat::vision::LaunchHeadLayout"
+returns = "void"
+doc = "Token-major to head-major: `output[(h * rows + r) * 72 + d] = input[r * row_stride + h * 72 + d]` for 16 heads of 72 (Gufo launches rows * 3456 threads, of which rows * 1152 work)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "(rows - 1) * row_stride + 1152" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * 1152" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "row_stride", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1"]
+probes = [{ rows = 3, row_stride = 3456 }, { rows = 2, row_stride = 1152 }]
+
+# The kernel splits its index with `count * 72` in 32 bits.
+[[launcher]]
+name = "vision_tile_out"
+cpp = "flat::vision::LaunchTileOut"
+returns = "void"
+doc = "Attention tile output: the head-major F32 tile [16][count][72] of query rows start..start + count to BF16 rows `destination[(start + r) * 1152 + h * 72 + d]` of a [rows_total][1152] matrix."
+params = [
+  { name = "tile", kind = "in", elem = "f32", len = "count * 1152" },
+  { name = "destination", kind = "inout", elem = "bf16", len = "rows_total * 1152" },
+  { name = "rows_total", kind = "scalar", type = "u32" },
+  { name = "start", kind = "scalar", type = "u32" },
+  { name = "count", kind = "scalar", type = "u32" },
+]
+requires = ["count >= 1", "start + count <= rows_total", "count <= 59652323"]
+probes = [
+  { rows_total = 5, start = 2, count = 3 },
+  { rows_total = 1, start = 0, count = 1 },
+]
+
+[[launcher]]
+name = "vision_softmax"
+cpp = "flat::vision::LaunchSoftmax"
+returns = "void"
+doc = "Row softmax of `scores * scale` over the [16][tile][columns] F32 score buffer, rows 0..count of each head (block h * count + r, 256 threads), into the same layout of `probabilities`; rows count..tile of each head keep their values."
+params = [
+  { name = "scores", kind = "in", elem = "f32", len = "16 * tile * columns" },
+  { name = "probabilities", kind = "inout", elem = "f32", len = "16 * tile * columns" },
+  { name = "columns", kind = "scalar", type = "u32" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "tile", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+]
+requires = ["columns >= 1", "count >= 1", "count <= tile"]
+probes = [
+  { columns = 300, count = 3, tile = 4, scale = 0.11785113 },
+  { columns = 5, count = 5, tile = 5, scale = 1.0 },
+]
+
+
+# === WP3: DiT block ===========================================================
+#
+# dit_ops.hip.hpp (35 kernels, 27 launchers, namespace dit_ops, including the
+# BF16 GEMM check's LaunchFillBf16Pattern and LaunchFirstMismatch) through
+# adapters_dit.hip; dense.hip and attention.hip (non-inline dit_ops::Launch*
+# declared in their .hip.hpp). dense.hip includes dit_ops.hip.hpp too, as in
+# Gufo's build.
+
+[[source]]
+path = "src/models/minimax_h3/kernels/adapters_dit.hip"
+
+[[source]]
+path = "src/models/minimax_h3/dense.hip"
+flags = ["-Iinclude"]
+
+[[source]]
+path = "src/models/minimax_h3/attention.hip"
+
+# --- dit_ops.hip.hpp (first part): conversions, BF16 GEMM check, elementwise,
+# projections, SwiGLU and the AdaLN norms. Row-parallel kernels (rows in
+# blockIdx.y) refuse more than 65,535 rows; Gufo's widest pass has 37,716.
+
+[[launcher]]
+name = "dit_f32_to_bf16"
+cpp = "flat::dit_ops::LaunchF32ToBf16"
+returns = "void"
+doc = "`output[i] = bf16(input[i])` (round to nearest even) for `elements` values."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "elements" },
+  { name = "output", kind = "out", elem = "bf16", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 4097 }, { elements = 1 }]
+
+# Gufo's host code does not call dit_ops::LaunchBf16ToF32.
+[[launcher]]
+name = "dit_bf16_to_f32"
+cpp = "flat::dit_ops::LaunchBf16ToF32"
+returns = "void"
+doc = "`output[i] = f32(input[i])` for `elements` BF16 values."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "elements" },
+  { name = "output", kind = "out", elem = "f32", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 4097 }, { elements = 1 }]
+
+[[launcher]]
+name = "dit_add_bias_f32"
+cpp = "flat::dit_ops::LaunchAddBiasF32"
+returns = "void"
+doc = "`values[r * width + c] += bias[c]` over `rows` F32 rows of `width` values."
+params = [
+  { name = "values", kind = "inout", elem = "f32", len = "rows * width" },
+  { name = "bias", kind = "in", elem = "f32", len = "width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "width >= 1"]
+probes = [{ rows = 3, width = 96 }, { rows = 2, width = 300 }, { rows = 1, width = 1 }]
+
+[[launcher]]
+name = "dit_add_bias_f32_to_bf16"
+cpp = "flat::dit_ops::LaunchAddBiasF32ToBf16"
+returns = "void"
+doc = "`output[r * width + c] = bf16(input[r * width + c] + bias[c])` over `rows` rows of `width` values (the patch projections' bias)."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "rows * width" },
+  { name = "bias", kind = "in", elem = "f32", len = "width" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "width >= 1"]
+probes = [{ rows = 3, width = 5376 }, { rows = 1, width = 7 }]
+
+[[launcher]]
+name = "dit_first_mismatch"
+cpp = "flat::dit_ops::LaunchFirstMismatch"
+returns = "void"
+doc = "`first = min(first, i)` (atomic) for every i < `elements` with `left[i] != right[i]` (bit comparison); the caller presets `first`, Gufo to all ones."
+params = [
+  { name = "left", kind = "in", elem = "bf16", len = "elements" },
+  { name = "right", kind = "in", elem = "bf16", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+  { name = "first", kind = "inout", elem = "u64", len = "1" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 4097 }, { elements = 1 }]
+
+[[launcher]]
+name = "dit_fill_bf16_pattern"
+cpp = "flat::dit_ops::LaunchFillBf16Pattern"
+returns = "void"
+doc = "Fills `elements` BF16 values with Gufo's hashed pattern of (index ^ seed) in [-0.75, 0.75], the BF16 GEMM check's inputs."
+params = [
+  { name = "output", kind = "out", elem = "bf16", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+  { name = "seed", kind = "scalar", type = "u32" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 4097, seed = 1478657 }, { elements = 1, seed = 0 }]
+
+# Gufo's host code calls it only in place (the text refiner's residuals); see
+# dit_add_subtract_in_place.
+[[launcher]]
+name = "dit_add_subtract"
+cpp = "flat::dit_ops::LaunchAddSubtract"
+returns = "void"
+doc = "`output[i] = bf16(left[i] + right[i])`, or `left[i] - right[i]` with `subtract`, for `elements` BF16 values."
+params = [
+  { name = "left", kind = "in", elem = "bf16", len = "elements" },
+  { name = "right", kind = "in", elem = "bf16", len = "elements" },
+  { name = "output", kind = "out", elem = "bf16", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+  { name = "subtract", kind = "scalar", type = "bool" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 4097, subtract = false }, { elements = 1, subtract = true }]
+
+[[launcher]]
+name = "dit_add_subtract_in_place"
+cpp = "flat::dit_ops::LaunchAddSubtract"
+returns = "void"
+doc = "`dit_add_subtract` with `values` as left operand and output: `values[i] = bf16(values[i] +- right[i])`."
+params = [
+  { name = "left", kind = "alias", of = "values", elem = "bf16", read_only = true },
+  { name = "right", kind = "in", elem = "bf16", len = "elements" },
+  { name = "values", kind = "inout", elem = "bf16", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+  { name = "subtract", kind = "scalar", type = "bool" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 4097, subtract = false }, { elements = 1, subtract = true }]
+
+# Gufo's host code does not call dit_ops::LaunchSilu.
+[[launcher]]
+name = "dit_silu"
+cpp = "flat::dit_ops::LaunchSilu"
+returns = "void"
+doc = "`output[i] = bf16(x / (1 + exp(-x)))` with x = `input[i]`, for `elements` BF16 values."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "elements" },
+  { name = "output", kind = "out", elem = "bf16", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 4097 }, { elements = 1 }]
+
+[[launcher]]
+name = "dit_silu_f32"
+cpp = "flat::dit_ops::LaunchSiluF32"
+returns = "void"
+doc = "`output[i] = x / (1 + exp(-x))` with x = `input[i]`, for `elements` F32 values (the timestep MLP)."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "elements" },
+  { name = "output", kind = "out", elem = "f32", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 4097 }, { elements = 1 }]
+
+[[launcher]]
+name = "dit_add_bias_bf16"
+cpp = "flat::dit_ops::LaunchAddBiasBf16"
+returns = "void"
+doc = "`values[r * width + c] = bf16(values[r * width + c] + bias[c])` over `rows` BF16 rows of `width` values."
+params = [
+  { name = "values", kind = "inout", elem = "bf16", len = "rows * width" },
+  { name = "bias", kind = "in", elem = "bf16", len = "width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "width >= 1"]
+probes = [{ rows = 3, width = 5376 }, { rows = 1, width = 7 }]
+
+# The kernel adds no bias for a null `bias`; Gufo always passes one.
+[[launcher]]
+name = "dit_f32_projection"
+cpp = "flat::dit_ops::LaunchF32Projection"
+returns = "void"
+doc = "`output[r * output_width + c] = bias[c] + sum_k input[r * input_width + k] * weight[c * input_width + k]` in F32 (fmaf in k order), weight row-major [output_width][input_width] (the timestep MLP)."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "rows * input_width" },
+  { name = "weight", kind = "in", elem = "f32", len = "output_width * input_width" },
+  { name = "bias", kind = "in", elem = "f32", len = "output_width" },
+  { name = "output", kind = "out", elem = "f32", len = "rows * output_width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "input_width", kind = "scalar", type = "u32" },
+  { name = "output_width", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "output_width >= 1"]
+probes = [
+  { rows = 2, input_width = 256, output_width = 300 },
+  { rows = 1, input_width = 1, output_width = 1 },
+]
+
+# Gufo's host code does not call dit_ops::LaunchPatchProjection; the kernel
+# adds no bias for a null `bias`.
+[[launcher]]
+name = "dit_patch_projection"
+cpp = "flat::dit_ops::LaunchPatchProjection"
+returns = "void"
+doc = "`dit_f32_projection` with one BF16 rounding of each sum: `output[r * output_width + c] = bf16(bias[c] + input[r] . weight[c])`."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "rows * input_width" },
+  { name = "weight", kind = "in", elem = "f32", len = "output_width * input_width" },
+  { name = "bias", kind = "in", elem = "f32", len = "output_width" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * output_width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "input_width", kind = "scalar", type = "u32" },
+  { name = "output_width", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "output_width >= 1"]
+probes = [
+  { rows = 2, input_width = 96, output_width = 300 },
+  { rows = 1, input_width = 1, output_width = 1 },
+]
+
+# Gufo's host code does not call dit_ops::LaunchFinalProjection; the kernel
+# adds no bias for a null `bias`.
+[[launcher]]
+name = "dit_final_projection"
+cpp = "flat::dit_ops::LaunchFinalProjection"
+returns = "void"
+doc = "`output[r * output_width + c] = bias[c] + sum_k f32(input[r * input_width + k]) * weight[c * input_width + k]` with BF16 input and F32 weight and output (fmaf in k order)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * input_width" },
+  { name = "weight", kind = "in", elem = "f32", len = "output_width * input_width" },
+  { name = "bias", kind = "in", elem = "f32", len = "output_width" },
+  { name = "output", kind = "out", elem = "f32", len = "rows * output_width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "input_width", kind = "scalar", type = "u32" },
+  { name = "output_width", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "output_width >= 1"]
+probes = [
+  { rows = 3, input_width = 64, output_width = 130 },
+  { rows = 1, input_width = 1, output_width = 1 },
+]
+
+[[launcher]]
+name = "dit_bf16_silu_lookup"
+cpp = "flat::dit_ops::LaunchBf16SiluLookup"
+returns = "void"
+doc = "`lookup[b] = x / (1 + exp(-x))` (fast exp) for x = the BF16 value of every bit pattern b < 65,536: the SiLU table of the fused FFN."
+params = [
+  { name = "lookup", kind = "out", elem = "f32", len = "65536" },
+]
+probes = [{}]
+
+# With `width % 8 == 0` (Gufo's 14,336) the kernel reads and writes BF16 pairs
+# as 32-bit words: `fused` and `output` must start 4-byte aligned (an even
+# element offset into their allocation), which the contract does not check.
+[[launcher]]
+name = "dit_swiglu"
+cpp = "flat::dit_ops::LaunchSwiGlu"
+returns = "void"
+doc = "`output[r * width + c] = bf16(silu(g) * u)` with g = `fused[r * 2 * width + c]` and u = `fused[r * 2 * width + width + c]` (each row: gate | up)."
+params = [
+  { name = "fused", kind = "in", elem = "bf16", len = "rows * width * 2" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "width >= 1"]
+probes = [
+  { rows = 3, width = 14336 },
+  { rows = 2, width = 7 },
+  { rows = 32768, width = 8 },
+]
+
+[[launcher]]
+name = "dit_rms_norm"
+cpp = "flat::dit_ops::LaunchRmsNorm"
+returns = "void"
+doc = "Row RMSNorm: `output[r * width + c] = bf16(x * rsqrt(mean(x^2) + epsilon) * weight[c])` over `rows` BF16 rows of `width` values (256-thread rows)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "weight", kind = "in", elem = "bf16", len = "width" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "width >= 1"]
+probes = [{ rows = 3, width = 5376, epsilon = 1e-5 }, { rows = 1, width = 7, epsilon = 1e-5 }]
+
+# Gufo normalizes the text refiner's output in place (its final norm). Each
+# thread reads its elements after the row's reduction and writes them once.
+[[launcher]]
+name = "dit_rms_norm_in_place"
+cpp = "flat::dit_ops::LaunchRmsNorm"
+returns = "void"
+doc = "`dit_rms_norm` with `values` as input and output."
+params = [
+  { name = "input", kind = "alias", of = "values", elem = "bf16", read_only = true },
+  { name = "weight", kind = "in", elem = "bf16", len = "width" },
+  { name = "values", kind = "inout", elem = "bf16", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "width >= 1"]
+probes = [{ rows = 3, width = 5376, epsilon = 1e-5 }, { rows = 1, width = 7, epsilon = 1e-5 }]
+
+# Gufo's host code does not call dit_ops::LaunchLayerNorm; the kernel adds no
+# bias for a null `bias`.
+[[launcher]]
+name = "dit_layer_norm"
+cpp = "flat::dit_ops::LaunchLayerNorm"
+returns = "void"
+doc = "Row LayerNorm: `output[r * width + c] = bf16((x - mean) * rsqrt(max(0, mean(x^2) - mean^2) + epsilon) * weight[c] + bias[c])` over `rows` BF16 rows of `width` values."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "weight", kind = "in", elem = "bf16", len = "width" },
+  { name = "bias", kind = "in", elem = "bf16", len = "width" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "width >= 1"]
+probes = [{ rows = 3, width = 5376, epsilon = 1e-6 }, { rows = 1, width = 7, epsilon = 1e-6 }]
+
+[[launcher]]
+name = "dit_final_ada_ln"
+cpp = "flat::dit_ops::LaunchFinalAdaLn"
+returns = "void"
+doc = "The output head's AdaLN: `output[r * width + c] = f32(bf16(rms(x) * weight[c] * (1 + scale[c]) + shift[c]))` over `rows` BF16 rows, with shift and scale the `shift_slot` and `scale_slot` rows of `width` values in `modulation` row `modulation_row` (`[modulation_rows][slots][width]`)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "weight", kind = "in", elem = "bf16", len = "width" },
+  { name = "modulation", kind = "in", elem = "bf16", len = "modulation_rows * slots * width" },
+  { name = "modulation_row", kind = "scalar", type = "u32" },
+  { name = "output", kind = "out", elem = "f32", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "shift_slot", kind = "scalar", type = "u32" },
+  { name = "scale_slot", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+  { name = "modulation_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = [
+  "rows >= 1",
+  "width >= 1",
+  "modulation_row < modulation_rows",
+  "shift_slot < slots",
+  "scale_slot < slots",
+]
+probes = [
+  { rows = 3, width = 5376, slots = 2, shift_slot = 0, scale_slot = 1, modulation_row = 1, modulation_rows = 2, epsilon = 1e-5 },
+  { rows = 1, width = 7, slots = 6, shift_slot = 5, scale_slot = 3, modulation_row = 0, modulation_rows = 1, epsilon = 1e-5 },
+]
+
+# Two launches: the row RMS inverses, then the modulated rows. Below 32,768
+# rows the apply kernel takes 8 values per thread, from 32,768 rows on a pair
+# per step: both read whole 8-value groups (pairs) past the last column
+# unless `width % 8 == 0`, hence the requirement. Pairs are read and written
+# as 32-bit words: `input`, `weight`, `modulation` and `output` must start
+# 4-byte aligned (an even element offset), which the contract does not check.
+[[launcher]]
+name = "dit_ada_ln_split"
+cpp = "flat::dit_ops::LaunchAdaLnSplit"
+returns = "void"
+doc = "The DiT block's AdaLN: `inverse[r] = rsqrt(mean(x_r^2) + epsilon)` and `output[r * width + c] = bf16(x * inverse[r] * weight[c] * (1 + scale[c]) + shift[c])`, with shift and scale the `shift_slot` and `scale_slot` rows of `modulation` row `row_map[r]` (`[modulation_rows][slots][width]`)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "weight", kind = "in", elem = "bf16", len = "width" },
+  { name = "modulation", kind = "in", elem = "bf16", len = "modulation_rows * slots * width" },
+  { name = "row_map", kind = "indices", len = "rows", below = "modulation_rows" },
+  { name = "inverse", kind = "out", elem = "f32", len = "rows" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "shift_slot", kind = "scalar", type = "u32" },
+  { name = "scale_slot", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+  { name = "modulation_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = [
+  "rows >= 1",
+  "width >= 8",
+  "width % 8 == 0",
+  "shift_slot < slots",
+  "scale_slot < slots",
+]
+probes = [
+  { rows = 3, width = 5376, slots = 6, shift_slot = 0, scale_slot = 1, epsilon = 1e-5, modulation_rows = 3, row_map = 2 },
+  { rows = 1, width = 8, slots = 2, shift_slot = 1, scale_slot = 0, epsilon = 1e-5, modulation_rows = 1, row_map = 0 },
+  { rows = 32768, width = 16, slots = 6, shift_slot = 0, scale_slot = 1, epsilon = 1e-5, modulation_rows = 2, row_map = 1 },
+]
+
+# --- dit_ops.hip.hpp (part B): AdaLN apply, gates, QKV norm/RoPE, attention
+
+[[launcher]]
+name = "dit_attention_rms_inverse"
+cpp = "flat::dit_ops::LaunchAttentionRmsInverse"
+returns = "void"
+doc = "`inverse[r] = rsqrt(mean(input[r, :]^2) + epsilon)` over `rows` BF16 rows of `width` values (RmsInverseLongKernel, 256 threads per row)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "inverse", kind = "out", elem = "f32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "width >= 1"]
+probes = [
+  { rows = 3, width = 5376, epsilon = 1e-5 },
+  { rows = 1, width = 7, epsilon = 1e-5 },
+]
+
+# Rows of `modulation` are picked by `row_map`: row r reads modulation row
+# `row_map[r]`, `slots` planes of `width` values each, plane `shift_slot` and
+# `scale_slot`. Both kernels read and write BF16 pairs as 32-bit words (and
+# the vector kernel eight values per thread), so `width` is a multiple of 8.
+[[launcher]]
+name = "dit_ada_ln_apply_prepared"
+cpp = "flat::dit_ops::LaunchAdaLnApplyPrepared"
+returns = "void"
+doc = "`output[r, c] = bf16(input[r, c] * inverse[r] * weight[c] * (1 + scale) + shift)` with shift and scale from planes `shift_slot` and `scale_slot` of modulation row `row_map[r]` (`[modulation_rows][slots][width]`); rows >= 32768 take the row-per-block kernel."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "weight", kind = "in", elem = "bf16", len = "width" },
+  { name = "modulation", kind = "in", elem = "bf16", len = "modulation_rows * slots * width" },
+  { name = "row_map", kind = "indices", len = "rows", below = "modulation_rows" },
+  { name = "inverse", kind = "in", elem = "f32", len = "rows" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "shift_slot", kind = "scalar", type = "u32" },
+  { name = "scale_slot", kind = "scalar", type = "u32" },
+  { name = "modulation_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["rows >= 1", "width >= 8", "width % 8 == 0", "shift_slot < slots", "scale_slot < slots", "modulation_rows >= 1"]
+probes = [
+  { rows = 3, width = 5376, slots = 6, shift_slot = 3, scale_slot = 4, modulation_rows = 2, row_map = 1 },
+  { rows = 2, width = 1032, slots = 2, shift_slot = 1, scale_slot = 0, modulation_rows = 1, row_map = 0 },
+  { rows = 32768, width = 8, slots = 2, shift_slot = 0, scale_slot = 1, modulation_rows = 3, row_map = 2 },
+]
+
+# Gufo's kernel allows `residual == output` (each element is read before its
+# only writer updates it), but Gufo's host code (dit.hip) never passes them
+# equal, so there is no in-place launcher.
+[[launcher]]
+name = "dit_gate_rms_inverse"
+cpp = "flat::dit_ops::LaunchGateRmsInverse"
+returns = "void"
+doc = "`output[r, c] = bf16(residual[r, c] + branch[r, c] * gate)` with the gate from plane `gate_slot` of modulation row `row_map[r]` (`[modulation_rows][slots][width]`), and `inverse[r] = rsqrt(mean(output[r, :]^2) + epsilon)` of the rounded row."
+params = [
+  { name = "residual", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "branch", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "modulation", kind = "in", elem = "bf16", len = "modulation_rows * slots * width" },
+  { name = "row_map", kind = "indices", len = "rows", below = "modulation_rows" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * width" },
+  { name = "inverse", kind = "out", elem = "f32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "gate_slot", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+  { name = "modulation_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["rows >= 1", "width >= 1", "gate_slot < slots", "modulation_rows >= 1"]
+probes = [
+  { rows = 3, width = 5376, slots = 6, gate_slot = 2, epsilon = 1e-5, modulation_rows = 2, row_map = 1 },
+  { rows = 2, width = 13, slots = 1, gate_slot = 0, epsilon = 1e-5, modulation_rows = 1, row_map = 0 },
+]
+
+# Widths that are multiples of 8 take the vector kernel (rows < 32768) or the
+# row-per-block kernel (32-bit pair accesses); other widths the scalar kernel,
+# whose grid has `rows` in y. As for dit_gate_rms_inverse, Gufo never passes
+# `residual == output`.
+[[launcher]]
+name = "dit_gate"
+cpp = "flat::dit_ops::LaunchGate"
+returns = "void"
+doc = "`output[r, c] = bf16(residual[r, c] + branch[r, c] * gate)` with the gate from plane `gate_slot` of modulation row `row_map[r]` (`[modulation_rows][slots][width]`)."
+params = [
+  { name = "residual", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "branch", kind = "in", elem = "bf16", len = "rows * width" },
+  { name = "modulation", kind = "in", elem = "bf16", len = "modulation_rows * slots * width" },
+  { name = "row_map", kind = "indices", len = "rows", below = "modulation_rows" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "gate_slot", kind = "scalar", type = "u32" },
+  { name = "modulation_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = [
+  "rows >= 1",
+  "width >= 1",
+  "gate_slot < slots",
+  "modulation_rows >= 1",
+  "rows <= 65535",
+]
+probes = [
+  { rows = 3, width = 5376, slots = 6, gate_slot = 5, modulation_rows = 2, row_map = 1 },
+  { rows = 2, width = 13, slots = 2, gate_slot = 1, modulation_rows = 1, row_map = 0 },
+  { rows = 32768, width = 8, slots = 1, gate_slot = 0, modulation_rows = 2, row_map = 1 },
+]
+
+# `qkv` rows hold, per head, q | k | v of `head_dimension` values each
+# (`[sequence][heads][3][head_dimension]`). The generic kernel runs one thread
+# per dimension with 128-entry shared sums (head_dimension <= 128; its tree
+# reduction sums correctly only for a power of two, hence 128 %
+# head_dimension == 0); (128, 48) takes the one-wave-per-head kernel. RoPE rotates
+# dimension d < rope_half with d + rope_half. Output rows are row-major
+# `[sequence][heads][head_dimension]`, or head-major `[heads][sequence][...]`
+# with `head_major`.
+[[launcher]]
+name = "dit_grouped_qkv_norm_rope"
+cpp = "flat::dit_ops::LaunchGroupedQkvNormRope"
+returns = "void"
+doc = "Per row and head: RMS-normalize q and k (`query_weight`, `key_weight`), rotate their first `2 * rope_half` dimensions with `rope_cos`/`rope_sin` (`[sequence][rope_half]`), copy v; writes `query`, `key`, `value` row- or head-major."
+params = [
+  { name = "qkv", kind = "in", elem = "bf16", len = "sequence * heads * head_dimension * 3" },
+  { name = "query_weight", kind = "in", elem = "bf16", len = "head_dimension" },
+  { name = "key_weight", kind = "in", elem = "bf16", len = "head_dimension" },
+  { name = "rope_cos", kind = "in", elem = "bf16", len = "sequence * rope_half" },
+  { name = "rope_sin", kind = "in", elem = "bf16", len = "sequence * rope_half" },
+  { name = "query", kind = "out", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "key", kind = "out", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "value", kind = "out", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "head_dimension", kind = "scalar", type = "u32" },
+  { name = "rope_half", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+  { name = "stream", kind = "stream" },
+  { name = "head_major", kind = "scalar", type = "bool" },
+]
+requires = [
+  "sequence >= 1",
+  "heads >= 1",
+  "head_dimension >= 1",
+  "head_dimension <= 128",
+  "rope_half >= 1",
+  "rope_half * 2 <= head_dimension",
+  "heads <= 65535",
+  "128 % head_dimension == 0",
+]
+probes = [
+  { sequence = 3, heads = 5, head_dimension = 128, rope_half = 48, epsilon = 1e-5, head_major = true },
+  { sequence = 2, heads = 3, head_dimension = 128, rope_half = 48, epsilon = 1e-5, head_major = false },
+  { sequence = 2, heads = 3, head_dimension = 64, rope_half = 16, epsilon = 1e-5, head_major = true },
+]
+
+# The text refiner's call (denoiser.hip): no RoPE, null tables and
+# rope_half 0, so the generic kernel only normalizes q and k.
+[[launcher]]
+name = "dit_grouped_qkv_norm"
+cpp = "flat::dit_ops::LaunchGroupedQkvNormRope"
+returns = "void"
+doc = "`dit_grouped_qkv_norm_rope` without RoPE (null tables, `rope_half` 0): RMS-normalize q and k per row and head, copy v."
+params = [
+  { name = "qkv", kind = "in", elem = "bf16", len = "sequence * heads * head_dimension * 3" },
+  { name = "query_weight", kind = "in", elem = "bf16", len = "head_dimension" },
+  { name = "key_weight", kind = "in", elem = "bf16", len = "head_dimension" },
+  { name = "rope_cos", kind = "const", cpp_type = "const std::uint16_t*", value = "nullptr" },
+  { name = "rope_sin", kind = "const", cpp_type = "const std::uint16_t*", value = "nullptr" },
+  { name = "query", kind = "out", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "key", kind = "out", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "value", kind = "out", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "head_dimension", kind = "scalar", type = "u32" },
+  { name = "rope_half", kind = "const", cpp_type = "std::uint32_t", value = "0" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+  { name = "stream", kind = "stream" },
+  { name = "head_major", kind = "scalar", type = "bool" },
+]
+requires = [
+  "sequence >= 1",
+  "heads >= 1",
+  "head_dimension >= 1",
+  "head_dimension <= 128",
+  "heads <= 65535",
+  "128 % head_dimension == 0",
+]
+probes = [
+  { sequence = 3, heads = 5, head_dimension = 128, epsilon = 1e-5, head_major = false },
+  { sequence = 1, heads = 2, head_dimension = 32, epsilon = 1e-5, head_major = true },
+]
+
+# No call in Gufo v0.40.0's host code.
+[[launcher]]
+name = "dit_head_major_to_row_major"
+cpp = "flat::dit_ops::LaunchHeadMajorToRowMajor"
+returns = "void"
+doc = "`output[row][head][d] = input[head][row][d]` for heads of 128 values (`[heads][sequence][128]` to `[sequence][heads][128]`)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "sequence * heads * 128" },
+  { name = "output", kind = "out", elem = "bf16", len = "sequence * heads * 128" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+]
+requires = ["sequence >= 1", "heads >= 1", "heads <= 65535"]
+probes = [{ sequence = 3, heads = 5 }, { sequence = 1, heads = 1 }]
+
+# One block per query row and head; the scores of the row live in dynamic
+# LDS (`sequence` floats, at most 64 KiB). Q, K, V and the output are
+# row-major `[sequence][heads][head_dimension]`.
+[[launcher]]
+name = "dit_full_attention"
+cpp = "flat::dit_ops::LaunchFullAttention"
+returns = "void"
+doc = "Non-causal attention `output = softmax(scale * q k^T) v` per head over `sequence` rows of `[heads][head_dimension]` BF16 values, with key rows in parallel (`row_parallel`) or one lane computing the scores."
+params = [
+  { name = "query", kind = "in", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "key", kind = "in", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "value", kind = "in", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "output", kind = "out", elem = "bf16", len = "sequence * heads * head_dimension" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "head_dimension", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "stream", kind = "stream" },
+  { name = "row_parallel", kind = "scalar", type = "bool" },
+]
+requires = [
+  "sequence >= 1",
+  "sequence <= 16384",
+  "heads >= 1",
+  "head_dimension >= 1",
+  "heads <= 65535",
+]
+probes = [
+  { sequence = 5, heads = 3, head_dimension = 128, scale = 0.08838835, row_parallel = true },
+  { sequence = 130, heads = 2, head_dimension = 128, scale = 0.08838835, row_parallel = false },
+  { sequence = 3, heads = 1, head_dimension = 7, scale = 0.5, row_parallel = true },
+]
+
+# Scores and probabilities are `[heads][sequence][sequence]`. Up to 640 rows
+# the wave kernel writes the exponentials back into `scores` (hence inout);
+# up to 2048 the register-cached kernel; beyond it the shared kernel keeps
+# the row in dynamic LDS (`sequence` floats plus 512 bytes, at most 64 KiB).
+# No call in Gufo v0.40.0's host code.
+[[launcher]]
+name = "dit_softmax_scores_to_bf16"
+cpp = "flat::dit_ops::LaunchSoftmaxScoresToBf16"
+returns = "void"
+doc = "Row softmax of F32 attention scores `[heads][sequence][sequence]` into BF16 probabilities of the same layout; short sequences overwrite `scores` with the exponentials."
+params = [
+  { name = "scores", kind = "inout", elem = "f32", len = "heads * sequence * sequence" },
+  { name = "probabilities", kind = "out", elem = "bf16", len = "heads * sequence * sequence" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+]
+requires = ["sequence >= 1", "sequence <= 16256", "heads >= 1", "heads <= 65535"]
+probes = [
+  { sequence = 7, heads = 3 },
+  { sequence = 700, heads = 2 },
+  { sequence = 2049, heads = 1 },
+]
+
+# --- dense.hip.hpp and attention.hip.hpp (defined in dense.hip, attention.hip)
+#
+# The native projections' packed layout ("[K/16][row][16]"): a [rows][K]
+# matrix stored as K/16 planes of `rows` 16-value chunks, element (r, c) at
+# (c / 16) * rows * 16 + r * 16 + c % 16. Geometry fixed by dit.hpp: hidden
+# 5376, attention width 7168 (56 heads of 128), feed-forward 14336, RoPE half
+# 48, 6 modulation slots per modulation row. The kernels move 16-byte vectors
+# (uint4) and WMMA fragments, so every buffer starts 16-byte aligned (gufo-hip
+# allocations are; a sub-slice must start at a multiple of 8 BF16 values).
+# Several kernels compute `row * 16` in `int`, hence the 2^27 row bounds.
+
+[[launcher]]
+name = "dit_pack_dense"
+cpp = "dit_ops::LaunchPackDense"
+returns = "void"
+doc = "Permutes a row-major `[rows][columns]` BF16 matrix into the packed `[columns / 16][rows][16]` layout, bit for bit."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * columns" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * columns" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "columns", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "(rows + 63) / 64 <= 65535", "columns >= 64", "columns % 64 == 0", "columns < 1073741824"]
+probes = [{ rows = 70, columns = 128 }, { rows = 3, columns = 64 }]
+
+[[launcher]]
+name = "dit_unpack_dense"
+cpp = "dit_ops::LaunchUnpackDense"
+returns = "void"
+doc = "Restores a packed `[columns / 16][rows][16]` BF16 matrix to row-major `[rows][columns]` (the inverse of `dit_pack_dense`)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * columns" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * columns" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "columns", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "(rows + 63) / 64 <= 65535", "columns >= 64", "columns % 64 == 0", "columns < 1073741824"]
+probes = [{ rows = 70, columns = 128 }, { rows = 3, columns = 64 }]
+
+# Fixed geometry: two `dit_pack_dense` of [14336][5376] (gate rows, then up
+# rows); the probe allocates both full weights (2 x 154,140,672 values).
+[[launcher]]
+name = "dit_pack_ffn_up_weights"
+cpp = "dit_ops::LaunchPackFfnUpWeights"
+returns = "void"
+doc = "Packs the fused feed-forward up weight `[2 * 14336][5376]` as two packed halves: gate rows `[336][14336][16]`, then up rows in the same layout."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "2 * 14336 * 5376" },
+  { name = "output", kind = "out", elem = "bf16", len = "2 * 14336 * 5376" },
+]
+probes = [{}]
+
+[[launcher]]
+name = "dit_packed_mlp_ada_ln"
+cpp = "dit_ops::LaunchPackedMlpAdaLn"
+returns = "void"
+doc = "MLP AdaLN (modulation slots 3 shift, 4 scale) into the packed layout: `output[r] = bf16(input[r] * inverse[r] * weight * (1 + scale) + shift)` over 5376 columns, with `modulation[row_map[r]][slot][5376]`, written as `[336][rows][16]`."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * 5376" },
+  { name = "weight", kind = "in", elem = "bf16", len = "5376" },
+  { name = "modulation", kind = "in", elem = "bf16", len = "modulation_rows * 6 * 5376" },
+  { name = "row_map", kind = "indices", len = "rows", below = "modulation_rows" },
+  { name = "inverse", kind = "in", elem = "f32", len = "rows" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * 5376" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "modulation_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["rows >= 1", "(rows + 63) / 64 <= 65535", "modulation_rows >= 1"]
+probes = [{ rows = 70, modulation_rows = 3 }, { rows = 5, modulation_rows = 1, row_map = 0 }]
+
+[[launcher]]
+name = "dit_packed_attention_ada_ln"
+cpp = "dit_ops::LaunchPackedAttentionAdaLn"
+returns = "void"
+doc = "Attention AdaLN (modulation slots 0 shift, 1 scale) into the packed layout: `output[r] = bf16(input[r] * inverse[r] * weight * (1 + scale) + shift)` over 5376 columns, with `modulation[row_map[r]][slot][5376]`, written as `[336][rows][16]`."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "rows * 5376" },
+  { name = "weight", kind = "in", elem = "bf16", len = "5376" },
+  { name = "modulation", kind = "in", elem = "bf16", len = "modulation_rows * 6 * 5376" },
+  { name = "row_map", kind = "indices", len = "rows", below = "modulation_rows" },
+  { name = "inverse", kind = "in", elem = "f32", len = "rows" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * 5376" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "modulation_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["rows >= 1", "(rows + 63) / 64 <= 65535", "modulation_rows >= 1"]
+probes = [{ rows = 70, modulation_rows = 3 }, { rows = 5, modulation_rows = 1, row_map = 0 }]
+
+# The packed QKV weight is the checkpoint's interleaved [56][Q, K, V][128]
+# rows (21504) over K = 5376, packed by `dit_pack_dense`; the probe allocates
+# it whole (115,605,504 values).
+[[launcher]]
+name = "dit_qkv"
+cpp = "dit_ops::LaunchQkv"
+returns = "void"
+doc = "Fused QKV projection of the packed input `[336][rows][16]`: Q and K RMS-normed (eps 1e-5, `query_weight`/`key_weight` of 128) with paired RoPE on dimensions 0..96 (`rope_cos`/`rope_sin` `[rows][48]`), written head-major `[56][rows][128]`; V written as `[56][128][padded]` with `padded = roundUp(rows, 32)` and zero tails."
+params = [
+  { name = "packed_weight", kind = "in", elem = "bf16", len = "21504 * 5376" },
+  { name = "packed_input", kind = "in", elem = "bf16", len = "rows * 5376" },
+  { name = "query_weight", kind = "in", elem = "bf16", len = "128" },
+  { name = "key_weight", kind = "in", elem = "bf16", len = "128" },
+  { name = "rope_cos", kind = "in", elem = "bf16", len = "rows * 48" },
+  { name = "rope_sin", kind = "in", elem = "bf16", len = "rows * 48" },
+  { name = "query", kind = "out", elem = "bf16", len = "rows * 7168" },
+  { name = "key", kind = "out", elem = "bf16", len = "rows * 7168" },
+  { name = "packed_value", kind = "out", elem = "bf16", len = "7168 * ((rows + 31) / 32 * 32)" },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 134217727"]
+probes = [{ rows = 5 }, { rows = 130 }]
+
+# The packed up weight is `dit_pack_ffn_up_weights`' output; the probe
+# allocates it whole (154,140,672 values).
+[[launcher]]
+name = "dit_ffn_up"
+cpp = "dit_ops::LaunchFfnUp"
+returns = "void"
+doc = "Gate and up projections (14336 each, K = 5376) of the packed input `[336][rows][16]`, each rounded to BF16, then SwiGLU through `silu_lookup` (65536 floats indexed by the gate's BF16 bits), written packed as `[896][rows][16]` for `dit_ffn_down`; no launch for zero rows."
+params = [
+  { name = "packed_weight", kind = "in", elem = "bf16", len = "2 * 14336 * 5376" },
+  { name = "packed_input", kind = "in", elem = "bf16", len = "rows * 5376" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * 14336" },
+  { name = "silu_lookup", kind = "in", elem = "f32", len = "65536" },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows <= 134217727"]
+probes = [{ rows = 5 }, { rows = 133 }]
+
+# The packed fc2 weight ([5376][14336] packed by `dit_pack_dense`); the probe
+# allocates it whole (77,070,336 values).
+[[launcher]]
+name = "dit_ffn_down"
+cpp = "dit_ops::LaunchFfnDown"
+returns = "void"
+doc = "Feed-forward down projection 14336 -> 5376 of the packed activations `[896][rows][16]` with the packed weight `[896][5376][16]`, F32 accumulation in increasing K, written row-major `[rows][5376]`; no launch for zero rows."
+params = [
+  { name = "packed_weight", kind = "in", elem = "bf16", len = "5376 * 14336" },
+  { name = "packed_input", kind = "in", elem = "bf16", len = "rows * 14336" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * 5376" },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows <= 134217727"]
+probes = [{ rows = 5 }, { rows = 133 }]
+
+# The packed output weight ([5376][7168] packed by `dit_pack_dense`); the
+# probe allocates it whole (38,535,168 values).
+[[launcher]]
+name = "dit_attention_output"
+cpp = "dit_ops::LaunchAttentionOutput"
+returns = "void"
+doc = "Attention output projection 7168 -> 5376 of the packed attention rows `[448][rows][16]` (`dit_projection_attention`'s output) with the packed weight `[448][5376][16]`, written row-major `[rows][5376]`; no launch for zero rows."
+params = [
+  { name = "packed_weight", kind = "in", elem = "bf16", len = "5376 * 7168" },
+  { name = "packed_input", kind = "in", elem = "bf16", len = "rows * 7168" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * 5376" },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows <= 134217727"]
+probes = [{ rows = 5 }, { rows = 133 }]
+
+# Gufo always passes the scratch (dead QKV memory after the first attention
+# plane); it is touched only above 4096 rows, so it is required at full size
+# for every call. Key and value reads go through buffer descriptors of
+# rows * 256 bytes (Gufo admits at most 131072 rows).
+[[launcher]]
+name = "dit_wmma_attention"
+cpp = "dit_ops::LaunchWmmaAttention"
+returns = "void"
+doc = "Dense noncausal BF16 attention, head dimension 128, scale 1/sqrt(128), of head-major `query`, `key`, `value` `[heads][rows][128]` into row-major `output` `[rows][heads * 128]`; up to 4096 rows in 128-key softmax tiles, above that through values packed into `packed_values` (`[heads][128][roundUp(rows, 32)]`) and an online softmax; `packed_values` is scratch, untouched up to 4096 rows and wholly overwritten above."
+params = [
+  { name = "query", kind = "in", elem = "bf16", len = "heads * rows * 128" },
+  { name = "key", kind = "in", elem = "bf16", len = "heads * rows * 128" },
+  { name = "value", kind = "in", elem = "bf16", len = "heads * rows * 128" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * heads * 128" },
+  { name = "packed_values", kind = "out", elem = "bf16", len = "heads * ((rows + 31) / 32 * 32) * 128" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 131072", "heads >= 1", "heads <= 65535"]
+probes = [{ rows = 70, heads = 3 }, { rows = 4133, heads = 2 }]
+
+[[launcher]]
+name = "dit_projection_attention"
+cpp = "dit_ops::LaunchProjectionAttention"
+returns = "void"
+doc = "Noncausal BF16 attention, head dimension 128, with the online softmax of `dit_wmma_attention` over head-major `query`, `key` `[heads][rows][128]` and `dit_qkv`'s packed values `[heads][128][roundUp(rows, 32)]`, written packed as `[heads * 8][rows][16]` for `dit_attention_output`."
+params = [
+  { name = "query", kind = "in", elem = "bf16", len = "heads * rows * 128" },
+  { name = "key", kind = "in", elem = "bf16", len = "heads * rows * 128" },
+  { name = "packed_values", kind = "in", elem = "bf16", len = "heads * ((rows + 31) / 32 * 32) * 128" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * heads * 128" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 131072", "heads >= 1", "heads <= 65535"]
+probes = [{ rows = 5, heads = 1 }, { rows = 140, heads = 3 }]
+
+
+# === WP4: denoiser ============================================================
+#
+# sampling.hip: the Euler update kernel and HipEulerUpdate, launched through
+# adapters_sampling.hip.
+
+[[source]]
+path = "src/models/minimax_h3/sampling.hip"
+
+[[source]]
+path = "src/models/minimax_h3/kernels/adapters_sampling.hip"
+
+[[launcher]]
+name = "euler_update"
+cpp = "flat::LaunchEulerUpdate"
+returns = "supported"
+doc = "Gufo's HipEulerUpdate: for i < velocity_elements, `v = last[i] + extrapolation * (last[i] - previous[i])`, `s = sample[sample_offset + i]`, `sample[sample_offset + i] = ratio * s + (1 - ratio) * (s + sigma_from_timestep * v)` in F32 without contraction; false (nothing enqueued) for arguments HipEulerUpdate refuses: sigma not finite and positive, ratio outside [0, 1), extrapolation outside [-2, 2], or a device other than an integrated gfx1151."
+params = [
+  { name = "sample", kind = "inout", elem = "f32", len = "sample_elements" },
+  { name = "sample_elements", kind = "scalar", type = "usize" },
+  { name = "sample_offset", kind = "scalar", type = "usize" },
+  { name = "last", kind = "in", elem = "f32", len = "velocity_elements" },
+  { name = "previous", kind = "in", elem = "f32", len = "velocity_elements" },
+  { name = "velocity_elements", kind = "scalar", type = "usize" },
+  { name = "sigma_from_timestep", kind = "scalar", type = "f32" },
+  { name = "ratio", kind = "scalar", type = "f32" },
+  { name = "extrapolation", kind = "scalar", type = "f32" },
+]
+# HipEulerUpdate refuses these too; the wrapper states them for the extents.
+requires = [
+  "velocity_elements >= 1",
+  "sample_offset + velocity_elements <= sample_elements",
+  "velocity_elements <= 1099511627520",
+]
+probes = [
+  { sample_elements = 4096, sample_offset = 0, velocity_elements = 4096, sigma_from_timestep = 0.5, ratio = 0.25, extrapolation = 0.0 },
+  { sample_elements = 1000, sample_offset = 333, velocity_elements = 667, sigma_from_timestep = 1.0, ratio = 0.0, extrapolation = -2.0 },
+]
+
+
+# === WP5: VAEs and conditioning ===============================================
+#
+# video_vae_ops.hip.hpp (13 kernels, 10 launchers) through
+# adapters_video_vae.hip, audio_vae_ops.hip.hpp (14 kernels, 14 launchers)
+# through adapters_audio_vae.hip; video_vae_encoder_ops.hip.hpp (8 kernels, 4
+# launchers) and the AddBiasKernel of video_vae_encoder.hip (its lines 1-152,
+# launched by LaunchAddBias), both through adapters_vae_encoder.hip.
+
+[[source]]
+path = "src/models/minimax_h3/kernels/adapters_video_vae.hip"
+
+[[source]]
+path = "src/models/minimax_h3/kernels/adapters_audio_vae.hip"
+flags = ["-Iinclude"]
+
+[[source]]
+path = "src/models/minimax_h3/kernels/adapters_vae_encoder.hip"
+flags = ["-Iinclude"]
+
+# --- video_vae_ops.hip.hpp (VisualVAE decoder, video_vae.hip) ----------------
+#
+# Rows are row-major F32. add_bias, swiglu and scale_add take a float4 path
+# when `width` is a multiple of four; it reads and writes the same elements
+# (an unaligned view is slower, not wider).
+
+[[launcher]]
+name = "video_vae_add_bias"
+cpp = "flat::video_vae_ops::LaunchAddBias"
+returns = "void"
+doc = "`values[r * width + c] += bias[c]` for `rows` rows of `width` floats (one grid row per row)."
+params = [
+  { name = "values", kind = "inout", elem = "f32", len = "rows * width" },
+  { name = "bias", kind = "in", elem = "f32", len = "width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "width >= 1", "width <= 2147483647"]
+probes = [{ rows = 3, width = 40 }, { rows = 2, width = 5 }]
+
+[[launcher]]
+name = "video_vae_prepare_tile"
+cpp = "flat::video_vae_ops::LaunchPrepareTile"
+returns = "void"
+doc = "Denormalizes one latent tile into position-major rows: `tile_rows[((t * tile_height + y) * tile_width + x) * channels + c] = normalized[c][start_time + t][start_y + y][start_x + x] * deviation[c] + mean[c]` (fmaf), the latent channel-major `[channels][latent_time][latent_height][latent_width]`."
+params = [
+  { name = "normalized", kind = "in", elem = "f32", len = "channels * latent_time * latent_height * latent_width" },
+  { name = "mean", kind = "in", elem = "f32", len = "channels" },
+  { name = "deviation", kind = "in", elem = "f32", len = "channels" },
+  { name = "tile_rows", kind = "out", elem = "f32", len = "tile_time * tile_height * tile_width * channels" },
+  { name = "latent_time", kind = "scalar", type = "u32" },
+  { name = "latent_height", kind = "scalar", type = "u32" },
+  { name = "latent_width", kind = "scalar", type = "u32" },
+  { name = "start_time", kind = "scalar", type = "u32" },
+  { name = "start_y", kind = "scalar", type = "u32" },
+  { name = "start_x", kind = "scalar", type = "u32" },
+  { name = "tile_time", kind = "scalar", type = "u32" },
+  { name = "tile_height", kind = "scalar", type = "u32" },
+  { name = "tile_width", kind = "scalar", type = "u32" },
+  { name = "channels", kind = "scalar", type = "u32" },
+]
+requires = [
+  "tile_time >= 1",
+  "tile_height >= 1",
+  "tile_width >= 1",
+  "channels >= 1",
+  "start_time + tile_time <= latent_time",
+  "start_y + tile_height <= latent_height",
+  "start_x + tile_width <= latent_width",
+]
+probes = [
+  { latent_time = 9, latent_height = 6, latent_width = 5, start_time = 2, start_y = 1, start_x = 3, tile_time = 7, tile_height = 4, tile_width = 2, channels = 24 },
+  { latent_time = 1, latent_height = 1, latent_width = 1, start_time = 0, start_y = 0, start_x = 0, tile_time = 1, tile_height = 1, tile_width = 1, channels = 3 },
+]
+
+[[launcher]]
+name = "video_vae_rope"
+cpp = "flat::video_vae_ops::LaunchRope"
+returns = "void"
+doc = "The decoder's 3-D RoPE table, 24 frequencies per row (8 each for time, y, x of the tile's `[tile_time][tile_height][tile_width]` patch grid, `2 pi coord / 100^(f / 8)`): `cosine[row * 24 + f]`, `sine[...]` for row < patches, 1 and 0 for the suffix rows up to `sequence`."
+params = [
+  { name = "cosine", kind = "out", elem = "f32", len = "sequence * 24" },
+  { name = "sine", kind = "out", elem = "f32", len = "sequence * 24" },
+  { name = "patches", kind = "scalar", type = "u32" },
+  { name = "sequence", kind = "scalar", type = "u32" },
+  { name = "tile_time", kind = "scalar", type = "u32" },
+  { name = "tile_height", kind = "scalar", type = "u32" },
+  { name = "tile_width", kind = "scalar", type = "u32" },
+]
+# One grid row per sequence row; the patch coordinates divide by the tile
+# sides.
+requires = ["sequence >= 1", "sequence <= 65535", "tile_time >= 1", "tile_height >= 1", "tile_width >= 1"]
+probes = [
+  { patches = 28, sequence = 33, tile_time = 7, tile_height = 2, tile_width = 2 },
+  { patches = 1, sequence = 1, tile_time = 1, tile_height = 1, tile_width = 1 },
+]
+
+[[launcher]]
+name = "video_vae_rms_norm"
+cpp = "flat::video_vae_ops::LaunchRmsNorm"
+returns = "void"
+doc = "`output[r][c] = input[r][c] * rsqrt(mean(input[r]^2) + epsilon) * weight[c]` for `rows` rows of `width` floats, one wave per row, eight rows per block."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "rows * width" },
+  { name = "weight", kind = "in", elem = "f32", len = "width" },
+  { name = "output", kind = "out", elem = "f32", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "width >= 1", "rows <= 2147483647"]
+probes = [{ rows = 9, width = 2048, epsilon = 1e-5 }, { rows = 1, width = 5, epsilon = 1e-5 }]
+
+[[launcher]]
+name = "video_vae_layer_norm"
+cpp = "flat::video_vae_ops::LaunchLayerNorm"
+returns = "void"
+doc = "`output[r][c] = (input[r][c] - mean) * rsqrt(variance + epsilon) * weight[c] + bias[c]` over each of `rows` rows of `width` floats, one wave per row, eight rows per block."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "rows * width" },
+  { name = "weight", kind = "in", elem = "f32", len = "width" },
+  { name = "bias", kind = "in", elem = "f32", len = "width" },
+  { name = "output", kind = "out", elem = "f32", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "width >= 1", "rows <= 2147483647"]
+probes = [{ rows = 9, width = 2048, epsilon = 1e-5 }, { rows = 1, width = 5, epsilon = 1e-5 }]
+
+[[launcher]]
+name = "video_vae_qkv_rope"
+cpp = "flat::video_vae_ops::LaunchVideoQkvRope"
+returns = "void"
+doc = "Splits the fused QKV rows `[rows][heads][q | k | v][head_dimension]` (plus `bias` `[heads][3][head_dimension]`) into head-major-per-row `query`, `key`, `value` `[rows][heads][head_dimension]`: q and k RMS-normalized per head (no weight) and rotated on their first 2 rope_half lanes (half-split pairs, `cosine`/`sine` `[rows][rope_half]`), v biased only. One block of head_dimension threads per (head, row)."
+params = [
+  { name = "qkv", kind = "in", elem = "f32", len = "rows * heads * head_dimension * 3" },
+  { name = "bias", kind = "in", elem = "f32", len = "heads * head_dimension * 3" },
+  { name = "cosine", kind = "in", elem = "f32", len = "rows * rope_half" },
+  { name = "sine", kind = "in", elem = "f32", len = "rows * rope_half" },
+  { name = "query", kind = "out", elem = "f32", len = "rows * heads * head_dimension" },
+  { name = "key", kind = "out", elem = "f32", len = "rows * heads * head_dimension" },
+  { name = "value", kind = "out", elem = "f32", len = "rows * heads * head_dimension" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "head_dimension", kind = "scalar", type = "u32" },
+  { name = "rope_half", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+# The per-head sums live in two shared arrays of 64 floats indexed by lane
+# (block size head_dimension); the halving reduction sums every lane only for
+# a power-of-two head_dimension (Gufo's is 64, rope_half 24). The rotated
+# pair of a lane must stay inside the head's q (k) part.
+requires = [
+  "rows >= 1",
+  "rows <= 65535",
+  "heads >= 1",
+  "head_dimension >= 1",
+  "head_dimension <= 64",
+  "rope_half * 2 <= head_dimension",
+  "heads <= 2147483647",
+]
+probes = [
+  { rows = 5, heads = 3, head_dimension = 64, rope_half = 24, epsilon = 1e-5 },
+  { rows = 1, heads = 1, head_dimension = 8, rope_half = 3, epsilon = 1e-5 },
+]
+
+[[launcher]]
+name = "video_vae_softmax_scores_in_place"
+cpp = "flat::video_vae_ops::LaunchSoftmaxScoresInPlace"
+returns = "void"
+doc = "Row softmax in place over the attention scores `[heads][rows][rows]` (one wave per query row, eight rows per block, one grid row per head)."
+params = [
+  { name = "scores", kind = "inout", elem = "f32", len = "heads * rows * rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "heads >= 1", "heads <= 65535"]
+probes = [{ rows = 9, heads = 3 }, { rows = 1, heads = 1 }]
+
+[[launcher]]
+name = "video_vae_swiglu"
+cpp = "flat::video_vae_ops::LaunchSwiGlu"
+returns = "void"
+doc = "`output[r][c] = silu(fused[r][c] + bias[c]) * (fused[r][width + c] + bias[width + c])` for `rows` rows of `2 width` fused gate | up values (one grid row per row)."
+params = [
+  { name = "fused", kind = "in", elem = "f32", len = "rows * width * 2" },
+  { name = "bias", kind = "in", elem = "f32", len = "width * 2" },
+  { name = "output", kind = "out", elem = "f32", len = "rows * width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "width >= 1", "width <= 2147483647"]
+probes = [{ rows = 3, width = 8192 }, { rows = 2, width = 7 }]
+
+[[launcher]]
+name = "video_vae_scale_add"
+cpp = "flat::video_vae_ops::LaunchScaleAdd"
+returns = "void"
+doc = "`residual[r][c] = fmaf(branch[r][c] + bias[c], scale[c], residual[r][c])` for `rows` rows of `width` floats (one grid row per row)."
+params = [
+  { name = "residual", kind = "inout", elem = "f32", len = "rows * width" },
+  { name = "branch", kind = "in", elem = "f32", len = "rows * width" },
+  { name = "bias", kind = "in", elem = "f32", len = "width" },
+  { name = "scale", kind = "in", elem = "f32", len = "width" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "width >= 1", "width <= 2147483647"]
+probes = [{ rows = 3, width = 2048 }, { rows = 2, width = 5 }]
+
+[[launcher]]
+name = "video_vae_unpack_rgb"
+cpp = "flat::video_vae_ops::LaunchUnpackRgb"
+returns = "void"
+doc = "Unpatchifies the selected frames of a tile's projected rows (`[latent_time][tile_height][tile_width]` patches of 3072 = 3 x 4 x 16 x 16 values) into `rgb` `[frame_count][tile_height * 16][tile_width * 16][3]`, denormalized with the ImageNet mean and deviation and clamped to [0, 1]; frame f (`frames[i]`) is decoded time f + 3 (+ 3 more from frame 17 of a 22-frame chunk); a frame at or past `output_frames` (negative ones included) is skipped."
+params = [
+  { name = "projected", kind = "in", elem = "f32", len = "latent_time * tile_height * tile_width * 3072" },
+  { name = "frames", kind = "in", elem = "i32", len = "frame_count" },
+  { name = "rgb", kind = "out", elem = "f32", len = "frame_count * tile_height * 16 * tile_width * 16 * 3" },
+  { name = "frame_count", kind = "scalar", type = "u32" },
+  { name = "tile_height", kind = "scalar", type = "u32" },
+  { name = "tile_width", kind = "scalar", type = "u32" },
+  { name = "output_frames", kind = "scalar", type = "u32" },
+  { name = "latent_time", kind = "scalar", type = "usize", contract_only = true },
+]
+# A frame below output_frames reads patch time (frame + 6) / 4 at most; the
+# kernel's 32-bit `tile_width * 16` and `tile_height * 16` must not wrap, or
+# `selected` would pass frame_count.
+requires = [
+  "frame_count >= 1",
+  "tile_height >= 1",
+  "tile_height <= 65535",
+  "tile_width >= 1",
+  "tile_width <= 65535",
+  "(output_frames + 5) / 4 < latent_time",
+]
+probes = [
+  { frame_count = 2, tile_height = 1, tile_width = 2, output_frames = 22, latent_time = 7 },
+  { frame_count = 1, tile_height = 1, tile_width = 1, output_frames = 5, latent_time = 3 },
+]
+
+# --- audio_vae_ops.hip.hpp (AudioVAE decoder, audio_vae.hip) -----------------
+#
+# Activations are `[batch][length][channels]` F32 (batch: the two stereo
+# channels, kH3AudioVaeStereoChannels); kH3AudioVaeLatentChannels is 32. The
+# alias-free SnakeBeta filters have 12 taps.
+
+[[launcher]]
+name = "audio_vae_prepare_latent"
+cpp = "flat::audio_vae_ops::LaunchPrepareLatent"
+returns = "void"
+doc = "Denormalizes the audio latent `[32][2][length]` into rows `output[(s * length + t) * 32 + c] = normalized[c][s][t] * deviation[c] + mean[c]` (fmaf)."
+params = [
+  { name = "normalized", kind = "in", elem = "f32", len = "64 * length" },
+  { name = "mean", kind = "in", elem = "f32", len = "32" },
+  { name = "deviation", kind = "in", elem = "f32", len = "32" },
+  { name = "output", kind = "out", elem = "f32", len = "64 * length" },
+  { name = "length", kind = "scalar", type = "u32" },
+]
+requires = ["length >= 1"]
+probes = [{ length = 5 }, { length = 1 }]
+
+[[launcher]]
+name = "audio_vae_weight_norm"
+cpp = "flat::audio_vae_ops::LaunchWeightNorm"
+returns = "void"
+doc = "Weight normalization: `output[r][i] = vector[r][i] * magnitude[r] / |vector[r]|` for `outer` rows of `inner` floats (one block of 256 per row)."
+params = [
+  { name = "vector", kind = "in", elem = "f32", len = "outer * inner" },
+  { name = "magnitude", kind = "in", elem = "f32", len = "outer" },
+  { name = "output", kind = "out", elem = "f32", len = "outer * inner" },
+  { name = "outer", kind = "scalar", type = "u32" },
+  { name = "inner", kind = "scalar", type = "u32" },
+]
+requires = ["outer >= 1", "outer <= 2147483647"]
+probes = [{ outer = 5, inner = 300 }, { outer = 1, inner = 1 }]
+
+[[launcher]]
+name = "audio_vae_weight_norm_transpose"
+cpp = "flat::audio_vae_ops::LaunchWeightNormTranspose"
+returns = "void"
+doc = "Weight normalization of a transposed convolution's `[input_channels][output_channels][kernel]` vector over each input channel's row, written as `output[o][i][k]` (`[output_channels][input_channels][kernel]`)."
+params = [
+  { name = "vector", kind = "in", elem = "f32", len = "input_channels * output_channels * kernel" },
+  { name = "magnitude", kind = "in", elem = "f32", len = "input_channels" },
+  { name = "output", kind = "out", elem = "f32", len = "output_channels * input_channels * kernel" },
+  { name = "input_channels", kind = "scalar", type = "u32" },
+  { name = "output_channels", kind = "scalar", type = "u32" },
+  { name = "kernel", kind = "scalar", type = "u32" },
+]
+# A row's length output_channels * kernel is a 32-bit value in the kernel.
+requires = [
+  "input_channels >= 1",
+  "output_channels * kernel <= 4294967295",
+  "input_channels <= 2147483647",
+]
+probes = [
+  { input_channels = 4, output_channels = 3, kernel = 7 },
+  { input_channels = 1, output_channels = 1, kernel = 1 },
+]
+
+[[launcher]]
+name = "audio_vae_conv1d_im2col"
+cpp = "flat::audio_vae_ops::LaunchConv1dIm2Col"
+returns = "void"
+doc = "Im2col of a padded, dilated 1-D convolution: `columns[((b * output_length + t) * input_channels + i) * kernel + k] = input[b][t - padding + k * dilation][i]`, zero outside `[0, input_length)`."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "batch * input_length * input_channels" },
+  { name = "columns", kind = "out", elem = "f32", len = "batch * output_length * input_channels * kernel" },
+  { name = "batch", kind = "scalar", type = "u32" },
+  { name = "input_length", kind = "scalar", type = "u32" },
+  { name = "input_channels", kind = "scalar", type = "u32" },
+  { name = "output_length", kind = "scalar", type = "u32" },
+  { name = "kernel", kind = "scalar", type = "u32" },
+  { name = "padding", kind = "scalar", type = "u32" },
+  { name = "dilation", kind = "scalar", type = "u32" },
+]
+requires = ["batch >= 1", "output_length >= 1", "input_channels >= 1", "kernel >= 1"]
+probes = [
+  { batch = 2, input_length = 9, input_channels = 3, output_length = 9, kernel = 7, padding = 3, dilation = 1 },
+  { batch = 2, input_length = 5, input_channels = 2, output_length = 5, kernel = 3, padding = 3, dilation = 3 },
+]
+
+[[launcher]]
+name = "audio_vae_conv_transpose1d_im2col"
+cpp = "flat::audio_vae_ops::LaunchConvTranspose1dIm2Col"
+returns = "void"
+doc = "Im2col of a strided transposed 1-D convolution: `columns[((b * output_length + t) * input_channels + i) * kernel + k] = input[b][(t + padding - k) / stride][i]` where that division is exact and the time is in `[0, input_length)`, else zero."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "batch * input_length * input_channels" },
+  { name = "columns", kind = "out", elem = "f32", len = "batch * output_length * input_channels * kernel" },
+  { name = "batch", kind = "scalar", type = "u32" },
+  { name = "input_length", kind = "scalar", type = "u32" },
+  { name = "input_channels", kind = "scalar", type = "u32" },
+  { name = "output_length", kind = "scalar", type = "u32" },
+  { name = "kernel", kind = "scalar", type = "u32" },
+  { name = "stride", kind = "scalar", type = "u32" },
+  { name = "padding", kind = "scalar", type = "u32" },
+]
+requires = ["batch >= 1", "output_length >= 1", "input_channels >= 1", "kernel >= 1", "stride >= 1"]
+probes = [
+  { batch = 2, input_length = 4, input_channels = 3, output_length = 8, kernel = 4, stride = 2, padding = 1 },
+  { batch = 1, input_length = 1, input_channels = 1, output_length = 1, kernel = 1, stride = 1, padding = 0 },
+]
+
+[[launcher]]
+name = "audio_vae_add_conv_bias"
+cpp = "flat::audio_vae_ops::LaunchAddConvBias"
+returns = "void"
+doc = "`output[r * columns + c] += bias[c]` for `rows` rows of `columns` floats."
+params = [
+  { name = "output", kind = "inout", elem = "f32", len = "rows * columns" },
+  { name = "bias", kind = "in", elem = "f32", len = "columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "columns >= 1"]
+probes = [{ rows = 10, columns = 7 }, { rows = 1, columns = 1 }]
+
+# Gufo's host code never calls the direct convolutions (it runs im2col and a
+# rocBLAS GEMM); they compile with the header and keep their launchers.
+[[launcher]]
+name = "audio_vae_conv1d"
+cpp = "flat::audio_vae_ops::LaunchConv1d"
+returns = "void"
+doc = "Direct padded, dilated 1-D convolution: `output[b][t][o] = bias[o] + sum_i,k input[b][t - padding + k * dilation][i] * weight[o][i][k]` (taps outside `[0, input_length)` skipped, no bias when absent)."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "batch * input_length * input_channels" },
+  { name = "weight", kind = "in", elem = "f32", len = "output_channels * input_channels * kernel" },
+  { name = "bias", kind = "in", elem = "f32", len = "output_channels", optional = true },
+  { name = "output", kind = "out", elem = "f32", len = "batch * output_length * output_channels" },
+  { name = "batch", kind = "scalar", type = "u32" },
+  { name = "input_length", kind = "scalar", type = "u32" },
+  { name = "input_channels", kind = "scalar", type = "u32" },
+  { name = "output_length", kind = "scalar", type = "u32" },
+  { name = "output_channels", kind = "scalar", type = "u32" },
+  { name = "kernel", kind = "scalar", type = "u32" },
+  { name = "padding", kind = "scalar", type = "u32" },
+  { name = "dilation", kind = "scalar", type = "u32" },
+]
+requires = ["batch >= 1", "output_length >= 1", "output_channels >= 1"]
+probes = [
+  { batch = 2, input_length = 9, input_channels = 3, output_length = 9, output_channels = 5, kernel = 7, padding = 3, dilation = 1, with = ["bias"] },
+  { batch = 1, input_length = 4, input_channels = 2, output_length = 4, output_channels = 1, kernel = 3, padding = 2, dilation = 2 },
+]
+
+[[launcher]]
+name = "audio_vae_conv_transpose1d"
+cpp = "flat::audio_vae_ops::LaunchConvTranspose1d"
+returns = "void"
+doc = "Direct strided transposed 1-D convolution: `output[b][t][o] = bias[o] + sum_i,k input[b][(t + padding - k) / stride][i] * weight[i][o][k]` over exact divisions inside `[0, input_length)` (no bias when absent)."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "batch * input_length * input_channels" },
+  { name = "weight", kind = "in", elem = "f32", len = "input_channels * output_channels * kernel" },
+  { name = "bias", kind = "in", elem = "f32", len = "output_channels", optional = true },
+  { name = "output", kind = "out", elem = "f32", len = "batch * output_length * output_channels" },
+  { name = "batch", kind = "scalar", type = "u32" },
+  { name = "input_length", kind = "scalar", type = "u32" },
+  { name = "input_channels", kind = "scalar", type = "u32" },
+  { name = "output_length", kind = "scalar", type = "u32" },
+  { name = "output_channels", kind = "scalar", type = "u32" },
+  { name = "kernel", kind = "scalar", type = "u32" },
+  { name = "stride", kind = "scalar", type = "u32" },
+  { name = "padding", kind = "scalar", type = "u32" },
+]
+requires = ["batch >= 1", "output_length >= 1", "output_channels >= 1", "stride >= 1"]
+probes = [
+  { batch = 2, input_length = 4, input_channels = 3, output_length = 8, output_channels = 5, kernel = 4, stride = 2, padding = 1, with = ["bias"] },
+  { batch = 1, input_length = 1, input_channels = 1, output_length = 1, output_channels = 1, kernel = 1, stride = 1, padding = 0 },
+]
+
+# Gufo's host code runs the split upsample / downsample pair instead; this
+# fused form compiles with the header and keeps its launcher.
+[[launcher]]
+name = "audio_vae_alias_free_snake"
+cpp = "flat::audio_vae_ops::LaunchAliasFreeSnake"
+returns = "void"
+doc = "Alias-free SnakeBeta in one pass: 2x upsampling (12-tap `upsample_filter`, replicate-clamped), `x + sin(exp(alpha_log) x)^2 / (exp(beta_log) + 1e-9)` per channel, 2x downsampling (12-tap `downsample_filter`, clamped) back to `[batch][length][channels]`."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "batch * length * channels" },
+  { name = "alpha_log", kind = "in", elem = "f32", len = "channels" },
+  { name = "beta_log", kind = "in", elem = "f32", len = "channels" },
+  { name = "upsample_filter", kind = "in", elem = "f32", len = "12" },
+  { name = "downsample_filter", kind = "in", elem = "f32", len = "12" },
+  { name = "output", kind = "out", elem = "f32", len = "batch * length * channels" },
+  { name = "batch", kind = "scalar", type = "u32" },
+  { name = "length", kind = "scalar", type = "u32" },
+  { name = "channels", kind = "scalar", type = "u32" },
+]
+# The clamps compute `length * 2` as a 32-bit value cast to int, and the
+# upsampled times `up_time + 15` and `time * 2 + tap - 5` stay int.
+requires = ["batch >= 1", "length >= 1", "channels >= 1", "length <= 1073741816"]
+probes = [{ batch = 2, length = 9, channels = 5 }, { batch = 1, length = 1, channels = 1 }]
+
+[[launcher]]
+name = "audio_vae_alias_free_snake_upsample"
+cpp = "flat::audio_vae_ops::LaunchAliasFreeSnakeUpsample"
+returns = "void"
+doc = "First half of the alias-free SnakeBeta: 2x upsampling of `[batch][length][channels]` with the 12-tap `upsample_filter` (source times replicate-clamped) and `x + sin(exp(alpha_log) x)^2 / (exp(beta_log) + 1e-9)`, written as `activated` `[batch][2 length][channels]`."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "batch * length * channels" },
+  { name = "alpha_log", kind = "in", elem = "f32", len = "channels" },
+  { name = "beta_log", kind = "in", elem = "f32", len = "channels" },
+  { name = "upsample_filter", kind = "in", elem = "f32", len = "12" },
+  { name = "activated", kind = "out", elem = "f32", len = "batch * length * 2 * channels" },
+  { name = "batch", kind = "scalar", type = "u32" },
+  { name = "length", kind = "scalar", type = "u32" },
+  { name = "channels", kind = "scalar", type = "u32" },
+]
+# `length * 2` is a 32-bit value, times are int (`up_time + 15`, `time * 2 +
+# tap - 5` must not overflow).
+requires = ["batch >= 1", "length >= 1", "channels >= 1", "length <= 1073741816"]
+probes = [{ batch = 2, length = 9, channels = 5 }, { batch = 1, length = 1, channels = 1 }]
+
+[[launcher]]
+name = "audio_vae_alias_free_snake_downsample"
+cpp = "flat::audio_vae_ops::LaunchAliasFreeSnakeDownsample"
+returns = "void"
+doc = "Second half of the alias-free SnakeBeta: 2x downsampling of `activated` `[batch][2 length][channels]` with the 12-tap `downsample_filter` (times clamped) to `output` `[batch][length][channels]`."
+params = [
+  { name = "activated", kind = "in", elem = "f32", len = "batch * length * 2 * channels" },
+  { name = "downsample_filter", kind = "in", elem = "f32", len = "12" },
+  { name = "output", kind = "out", elem = "f32", len = "batch * length * channels" },
+  { name = "batch", kind = "scalar", type = "u32" },
+  { name = "length", kind = "scalar", type = "u32" },
+  { name = "channels", kind = "scalar", type = "u32" },
+]
+# `length * 2` is a 32-bit value, times are int (`up_time + 15`, `time * 2 +
+# tap - 5` must not overflow).
+requires = ["batch >= 1", "length >= 1", "channels >= 1", "length <= 1073741816"]
+probes = [{ batch = 2, length = 9, channels = 5 }, { batch = 1, length = 1, channels = 1 }]
+
+[[launcher]]
+name = "audio_vae_copy"
+cpp = "flat::audio_vae_ops::LaunchCopy"
+returns = "void"
+doc = "`output[i] = input[i]` for `elements` floats."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "elements" },
+  { name = "output", kind = "out", elem = "f32", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+]
+requires = ["elements >= 1"]
+probes = [{ elements = 4097 }, { elements = 1 }]
+
+[[launcher]]
+name = "audio_vae_add_scaled"
+cpp = "flat::audio_vae_ops::LaunchAddScaled"
+returns = "void"
+doc = "`output[i] = left[i] * left_scale + right[i] * right_scale` for `elements` floats."
+params = [
+  { name = "left", kind = "in", elem = "f32", len = "elements" },
+  { name = "right", kind = "in", elem = "f32", len = "elements" },
+  { name = "output", kind = "out", elem = "f32", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+  { name = "left_scale", kind = "scalar", type = "f32" },
+  { name = "right_scale", kind = "scalar", type = "f32" },
+]
+requires = ["elements >= 1"]
+probes = [
+  { elements = 4097, left_scale = 1.0, right_scale = 1.0 },
+  { elements = 3, left_scale = 0.5, right_scale = 0.25 },
+]
+
+# Gufo's residual sums: LaunchAddScaled(target, branch, target, ...) and
+# LaunchAddScaled(sum, work, sum, ...).
+[[launcher]]
+name = "audio_vae_add_scaled_in_place"
+cpp = "flat::audio_vae_ops::LaunchAddScaled"
+returns = "void"
+doc = "`audio_vae_add_scaled` with `values` as left input and output: `values[i] = values[i] * left_scale + right[i] * right_scale`."
+params = [
+  { name = "left", kind = "alias", of = "values", elem = "f32", read_only = true },
+  { name = "right", kind = "in", elem = "f32", len = "elements" },
+  { name = "values", kind = "inout", elem = "f32", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+  { name = "left_scale", kind = "scalar", type = "f32" },
+  { name = "right_scale", kind = "scalar", type = "f32" },
+]
+requires = ["elements >= 1"]
+probes = [
+  { elements = 4097, left_scale = 1.0, right_scale = 1.0 },
+  { elements = 3, left_scale = 0.3333333, right_scale = 0.3333333 },
+]
+
+[[launcher]]
+name = "audio_vae_clip_and_reorder"
+cpp = "flat::audio_vae_ops::LaunchClipAndReorder"
+returns = "void"
+doc = "Clamps the decoded waveform to [-1, 1] index for index: `channel_major[i] = min(1, max(-1, input[i]))` for the 2 x samples values (no reordering despite the name)."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "2 * samples" },
+  { name = "channel_major", kind = "out", elem = "f32", len = "2 * samples" },
+  { name = "samples", kind = "scalar", type = "u32" },
+]
+requires = ["samples >= 1"]
+probes = [{ samples = 801 }, { samples = 1 }]
+
+# --- video_vae_encoder_ops.hip.hpp (namespace video_vae_encoder_ops) and the
+# AddBiasKernel of the trimmed video_vae_encoder.hip: the VisualVAE encoder's
+# F32 kernels, through kernels/adapters_vae_encoder.hpp. Activations are
+# position-major ([positions][channels]). The float4 paths of
+# vae_encoder_group_norm_silu (channels % 4 == 0) and vae_encoder_add_in_place
+# (elements % 4 == 0) load whole float4s: the buffers must start 16-byte
+# aligned for full speed (gfx1151 tolerates unaligned global loads), which
+# the contract does not check.
+
+# Gufo's host code never calls LaunchFlattenCausalWeight (no call site in
+# v0.40.0's minimax_h3); kept for the complete header.
+[[launcher]]
+name = "vae_encoder_flatten_causal_weight"
+cpp = "flat::video_vae_encoder_ops::LaunchFlattenCausalWeight"
+returns = "void"
+doc = "The last temporal tap of a causal Conv3d weight [out][in][temporal][taps] as the row-major [out][in * taps] F32 GEMM matrix: `destination[(o * in + i) * taps + t] = source[((o * in + i) * temporal + temporal - 1) * taps + t]`."
+params = [
+  { name = "source", kind = "in", elem = "f32", len = "out_channels * in_channels * temporal * taps" },
+  { name = "destination", kind = "out", elem = "f32", len = "out_channels * in_channels * taps" },
+  { name = "out_channels", kind = "scalar", type = "u32" },
+  { name = "in_channels", kind = "scalar", type = "u32" },
+  { name = "taps", kind = "scalar", type = "u32" },
+  { name = "temporal", kind = "scalar", type = "u32" },
+]
+requires = ["out_channels >= 1", "in_channels >= 1", "taps >= 1", "temporal >= 1"]
+probes = [
+  { out_channels = 3, in_channels = 5, taps = 9, temporal = 3 },
+  { out_channels = 1, in_channels = 1, taps = 1, temporal = 1 },
+]
+
+# Columns of output positions base..base + count of an out_height x out_width
+# plane, row-major; position p = (y, x) reads input rows y * stride + 0..3 -
+# pad_top (columns likewise), mirrored once by ReflectIndex, which stays in
+# range only for -(in - 1) <= index <= 2 * (in - 1): the requirements bound
+# the first and last rows (and columns, conservatively over the whole
+# width). out_height only reaches the C++ launcher (unused by the kernel).
+# The kernel's int32 reflect arithmetic needs extents below 2^30 and the
+# unreflected row and column (`y * stride + 2`) below 2^31.
+[[launcher]]
+name = "vae_encoder_im2col_reflect"
+cpp = "flat::video_vae_encoder_ops::LaunchIm2ColReflect"
+returns = "void"
+doc = "im2col of a 3 x 3 convolution over a reflect-padded position-major [in_height][in_width][channels] plane: `columns[(q * channels + c) * 9 + ky * 3 + kx]` for output positions base + q, q < count."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "in_height * in_width * channels" },
+  { name = "columns", kind = "out", elem = "f32", len = "count * channels * 9" },
+  { name = "in_height", kind = "scalar", type = "u32" },
+  { name = "in_width", kind = "scalar", type = "u32" },
+  { name = "out_height", kind = "scalar", type = "u32" },
+  { name = "out_width", kind = "scalar", type = "u32" },
+  { name = "channels", kind = "scalar", type = "u32" },
+  { name = "stride", kind = "scalar", type = "u32" },
+  { name = "pad_top", kind = "scalar", type = "i32" },
+  { name = "pad_left", kind = "scalar", type = "i32" },
+  { name = "base", kind = "scalar", type = "u32" },
+  { name = "count", kind = "scalar", type = "u32" },
+]
+requires = [
+  "count >= 1",
+  "channels >= 1",
+  "out_width >= 1",
+  "stride >= 1",
+  "in_height <= 1073741824",
+  "in_width <= 1073741824",
+  "pad_top + 1 <= in_height",
+  "pad_left + 1 <= in_width",
+  "(base + count - 1) / out_width * stride + 2 <= 2 * in_height - 2 + pad_top",
+  "(out_width - 1) * stride + 2 <= 2 * in_width - 2 + pad_left",
+  "(base + count - 1) / out_width * stride + 2 <= 2147483647",
+  "(out_width - 1) * stride + 2 <= 2147483647",
+]
+probes = [
+  { in_height = 6, in_width = 6, out_height = 6, out_width = 6, channels = 5, stride = 1, pad_top = 1, pad_left = 1, base = 0, count = 36 },
+  { in_height = 8, in_width = 8, out_height = 4, out_width = 4, channels = 3, stride = 2, pad_top = 0, pad_left = 0, base = 4, count = 10 },
+  { in_height = 7, in_width = 5, out_height = 4, out_width = 3, channels = 2, stride = 2, pad_top = 1, pad_left = 1, base = 0, count = 12 },
+]
+
+# Three kernels: per (32-position chunk, group) partial sums, per-group
+# statistics, then the normalize + SiLU pass (float4 when channels % 4 == 0,
+# grid (ceil(channels / 4 / 256), positions); scalar otherwise). Gufo's
+# 256-pixel tiles launch 65,536 positions as the float4 pass's grid y, which
+# gfx1151 accepts; nothing larger is known to launch.
+[[launcher]]
+name = "vae_encoder_group_norm_silu"
+cpp = "flat::video_vae_encoder_ops::LaunchGroupNormSilu"
+returns = "void"
+doc = "GroupNorm (`groups` groups, affine) then SiLU over a position-major [positions][channels] F32 plane, statistics through the fixed-order scratch `sums`/`squares` ([ceil(positions / 32)][groups]) and `means`/`inverses` ([groups])."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "positions * channels" },
+  { name = "weight", kind = "in", elem = "f32", len = "channels" },
+  { name = "bias", kind = "in", elem = "f32", len = "channels" },
+  { name = "sums", kind = "out", elem = "f32", len = "(positions + 31) / 32 * groups" },
+  { name = "squares", kind = "out", elem = "f32", len = "(positions + 31) / 32 * groups" },
+  { name = "means", kind = "out", elem = "f32", len = "groups" },
+  { name = "inverses", kind = "out", elem = "f32", len = "groups" },
+  { name = "output", kind = "out", elem = "f32", len = "positions * channels" },
+  { name = "positions", kind = "scalar", type = "u32" },
+  { name = "channels", kind = "scalar", type = "u32" },
+  { name = "groups", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+requires = [
+  "positions >= 1",
+  "positions <= 65536",
+  "groups >= 1",
+  "groups <= 65535",
+  "channels >= groups",
+  "channels % groups == 0",
+]
+probes = [
+  { positions = 40, channels = 64, groups = 32, epsilon = 1e-6 },
+  { positions = 5, channels = 6, groups = 3, epsilon = 1e-6 },
+]
+
+# Gufo's GroupNormSilu(plane, ..., plane): every thread of the last pass reads
+# its own elements before it writes them.
+[[launcher]]
+name = "vae_encoder_group_norm_silu_in_place"
+cpp = "flat::video_vae_encoder_ops::LaunchGroupNormSilu"
+returns = "void"
+doc = "`vae_encoder_group_norm_silu` with `plane` as input and output."
+params = [
+  { name = "input", kind = "alias", of = "plane", elem = "f32", read_only = true },
+  { name = "weight", kind = "in", elem = "f32", len = "channels" },
+  { name = "bias", kind = "in", elem = "f32", len = "channels" },
+  { name = "sums", kind = "out", elem = "f32", len = "(positions + 31) / 32 * groups" },
+  { name = "squares", kind = "out", elem = "f32", len = "(positions + 31) / 32 * groups" },
+  { name = "means", kind = "out", elem = "f32", len = "groups" },
+  { name = "inverses", kind = "out", elem = "f32", len = "groups" },
+  { name = "plane", kind = "inout", elem = "f32", len = "positions * channels" },
+  { name = "positions", kind = "scalar", type = "u32" },
+  { name = "channels", kind = "scalar", type = "u32" },
+  { name = "groups", kind = "scalar", type = "u32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+]
+requires = [
+  "positions >= 1",
+  "positions <= 65536",
+  "groups >= 1",
+  "groups <= 65535",
+  "channels >= groups",
+  "channels % groups == 0",
+]
+probes = [
+  { positions = 40, channels = 64, groups = 32, epsilon = 1e-6 },
+  { positions = 5, channels = 6, groups = 3, epsilon = 1e-6 },
+]
+
+[[launcher]]
+name = "vae_encoder_add_in_place"
+cpp = "flat::video_vae_encoder_ops::LaunchAddInPlace"
+returns = "void"
+doc = "Residual add `destination += source` over `elements` F32 values (float4 when elements % 4 == 0)."
+params = [
+  { name = "destination", kind = "inout", elem = "f32", len = "elements" },
+  { name = "source", kind = "in", elem = "f32", len = "elements" },
+  { name = "elements", kind = "scalar", type = "usize" },
+]
+requires = ["elements >= 1", "elements <= 17179869180"]
+probes = [{ elements = 4096 }, { elements = 7 }]
+
+[[launcher]]
+name = "vae_encoder_add_bias"
+cpp = "flat::video_vae_encoder::LaunchAddBias"
+returns = "void"
+doc = "Bias broadcast-add over a position-major output: `output[p * channels + c] += bias[c]` for p < batch."
+params = [
+  { name = "output", kind = "inout", elem = "f32", len = "batch * channels" },
+  { name = "bias", kind = "in", elem = "f32", len = "channels" },
+  { name = "batch", kind = "scalar", type = "u32" },
+  { name = "channels", kind = "scalar", type = "u32" },
+]
+requires = ["batch >= 1", "channels >= 1"]
+probes = [{ batch = 4096, channels = 3 }, { batch = 3, channels = 128 }]

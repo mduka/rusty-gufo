@@ -11,7 +11,11 @@
 //! `tests/fixtures/serve_cli_cases.json` adds `gufo serve` cases that get past
 //! the parser, recorded from Gufo's C++ build without its startup log lines
 //! (`tests/reference/`); the ones whose parser Gufo 0.40.0 replaced replay
-//! gufo-cli's reply. `rusty-gufo.json` lists where rusty-gufo differs on
+//! gufo-cli's reply. `tests/fixtures/video_cli_cases.json` adds `gufo video`
+//! cases refused by the checks after the parser (`ResolveVideoOptions` of
+//! Gufo 0.40.0's `src/cli/video/video.cpp`: its message, the usage, exit 2),
+//! written from that source; they stop before anything loads or is written.
+//! `rusty-gufo.json` lists where rusty-gufo differs on
 //! purpose, each with its reason: its edits to the help texts and the cases
 //! whose reply differs.
 //!
@@ -458,15 +462,20 @@ fn gufo_cli_parity_cases() {
 /// `serve_cli_cases.json`: arguments after `gufo serve`, environment and
 /// reply.
 fn serve_cases() -> Vec<Case> {
-    let cases: Value =
-        serde_json::from_str(&read(&fixtures().join("serve_cli_cases.json"))).unwrap();
+    command_cases("serve_cli_cases.json", b"serve")
+}
+
+/// The cases of `file`: arguments after `gufo <command>`, environment and
+/// reply.
+fn command_cases(file: &str, command: &[u8]) -> Vec<Case> {
+    let cases: Value = serde_json::from_str(&read(&fixtures().join(file))).unwrap();
     cases
         .as_array()
         .unwrap()
         .iter()
         .map(|case| {
             let args = case["args"].as_array().unwrap().iter().map(bytes);
-            let argv: Vec<Vec<u8>> = std::iter::once(b"serve".to_vec()).chain(args).collect();
+            let argv: Vec<Vec<u8>> = std::iter::once(command.to_vec()).chain(args).collect();
             let env: Vec<(String, String)> = case["env"].as_object().map_or_else(Vec::new, |env| {
                 env.iter()
                     .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned()))
@@ -485,6 +494,20 @@ fn gufo_serve_cases() {
     let runner = Runner::new();
     let cases = serve_cases();
     assert!(cases.len() > 100, "{}", cases.len());
+    let (failures, counts) = replay(&runner, &differences, &cases);
+    let leftovers = runner.leftovers();
+    assert!(leftovers.is_empty(), "the probes wrote files: {leftovers:?}");
+    report(&failures, &counts);
+}
+
+/// `video_cli_cases.json`: `gufo video` invocations refused by the checks
+/// after the parser, before the model loads or a report is written.
+#[test]
+fn gufo_video_cases() {
+    let differences = Differences::load();
+    let runner = Runner::new();
+    let cases = command_cases("video_cli_cases.json", b"video");
+    assert!(cases.len() > 10, "{}", cases.len());
     let (failures, counts) = replay(&runner, &differences, &cases);
     let leftovers = runner.leftovers();
     assert!(leftovers.is_empty(), "the probes wrote files: {leftovers:?}");

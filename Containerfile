@@ -76,7 +76,7 @@ ARG ROCM_PACKAGE_REVISION
 RUN series=${ROCM_RELEASE%.*} version=${ROCM_RELEASE}-${ROCM_PACKAGE_REVISION} \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-      libavformat62 libavcodec62 libavutil60 libswscale9 \
+      ffmpeg libavformat62 libavcodec62 libavutil60 libswscale9 \
       amdrocm-base${series}=${version} amdrocm-runtime${series}=${version} \
       amdrocm-blas-host${series}=${version} amdrocm-blas${series}-gfx1151=${version} \
  && rm -rf /var/lib/apt/lists/*

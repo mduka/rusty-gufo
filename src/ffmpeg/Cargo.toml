@@ -1,7 +1,7 @@
 [package]
 name = "gufo-ffmpeg"
 version = "0.1.0"
-description = "FFmpeg video decoding, loaded on first use; unsafe confined to the FFmpeg calls"
+description = "FFmpeg video decoding, loaded on first use, and MP4 output through the ffmpeg executable; unsafe confined to the FFmpeg calls and the muxer's pre_exec hook"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 libc.workspace = true
+# The muxer's pipes, non-blocking writes, poll and SIGTERM (mux).
+rustix.workspace = true
 
 [lints]
 workspace = true

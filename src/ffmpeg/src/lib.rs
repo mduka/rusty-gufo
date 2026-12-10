@@ -1,5 +1,6 @@
 //! FFmpeg video decoding for embedding inputs, loaded on the first video
-//! (`video_processor.cpp`'s `FFmpegApi` and `Decoder`).
+//! (`video_processor.cpp`'s `FFmpegApi` and `Decoder`), and MP4 output
+//! through the `ffmpeg` and `ffprobe` executables ([`mux`]).
 //!
 //! gufo does not link FFmpeg: libavformat, libavcodec, libavutil and
 //! libswscale are opened with `dlopen` from the versioned files the build
@@ -10,11 +11,13 @@
 //! FFmpeg keeps struct layouts only within one.
 //!
 //! The only `unsafe` of this crate is the FFmpeg boundary: loading, the
-//! calls, and the callbacks FFmpeg makes into the decoder.
+//! calls, and the callbacks FFmpeg makes into the decoder; and the muxer's
+//! `pre_exec` hook, which hands the audio pipe to the `ffmpeg` child.
 
 mod api;
 mod decoder;
 mod library;
+pub mod mux;
 
 pub use decoder::{Budget, Decoder, Frame};
 

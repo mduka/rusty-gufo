@@ -199,15 +199,16 @@ impl gufo_cli::Host for Cli {
         refuse("gufo speak is not ported: no speech model here implements it")
     }
 
-    fn video(&self, _: &gufo_cli::video::Request) -> (i32, bool) {
-        (refuse("gufo video is not ported: MiniMax H3 video generation is not built in"), false)
+    fn video(&self, request: &gufo_cli::video::Request) -> (i32, bool) {
+        crate::video::run(request)
     }
 
     /// Standard output and error stay as Rust buffers them.
     fn prepare_serve_process(&self) {}
 
     fn run_server(&self, _: &Registry, request: &serve::Request) -> (i32, bool) {
-        (i32::from(crate::serve::run(request)), false)
+        let (code, print_usage) = crate::serve::run(request);
+        (i32::from(code), print_usage)
     }
 
     fn prompt(

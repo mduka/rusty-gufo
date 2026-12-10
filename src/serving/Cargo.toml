@@ -16,6 +16,7 @@ gufo-chat-request.workspace = true
 gufo-embedding-request.workspace = true
 gufo-speech-request.workspace = true
 gufo-image-request.workspace = true
+gufo-video-request.workspace = true
 gufo-speech-stream.workspace = true
 gufo-realtime-voice.workspace = true
 gufo-metrics.workspace = true
@@ -34,6 +35,8 @@ gufo-ext-embedding.workspace = true
 gufo-ext-image.workspace = true
 # The rerank contract the rerank service serves (no HIP).
 gufo-ext-rerank.workspace = true
+# The video generation contract the video service serves (no HIP).
+gufo-ext-video.workspace = true
 gufo-http.workspace = true
 gufo-http-client.workspace = true
 gufo-http-server.workspace = true

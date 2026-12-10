@@ -21,6 +21,7 @@ mod serve;
 mod serve_cli;
 mod speculative;
 mod transcribe;
+mod video;
 
 use std::os::unix::ffi::OsStringExt as _;
 

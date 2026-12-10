@@ -21,7 +21,7 @@ organization, or account behavior.
 
 The only supported production platform is Linux x86-64 on Strix Halo.
 
-Contents: [The executable and its models](#the-executable-and-its-models) · [Endpoints](#endpoints) · [Embeddings](#embeddings) · [Reranking](#reranking) · [OpenAI input token counts](#openai-input-token-counts) · [Responses API Subset](#responses-api-subset) · [Chat Completions Adapter](#chat-completions-adapter) · [Model Discovery](#model-discovery) · [Errors](#errors) · [Authentication and Exposure](#authentication-and-exposure) · [Lifecycle and limits](#lifecycle-and-limits) · [Metrics](#metrics) · [Troubleshooting logs](#troubleshooting-logs)
+Contents: [The executable and its models](#the-executable-and-its-models) · [Endpoints](#endpoints) · [Embeddings](#embeddings) · [Reranking](#reranking) · [Videos](#videos) · [OpenAI input token counts](#openai-input-token-counts) · [Responses API Subset](#responses-api-subset) · [Chat Completions Adapter](#chat-completions-adapter) · [Model Discovery](#model-discovery) · [Errors](#errors) · [Authentication and Exposure](#authentication-and-exposure) · [Lifecycle and limits](#lifecycle-and-limits) · [Metrics](#metrics) · [Troubleshooting logs](#troubleshooting-logs)
 
 ## The executable and its models
 
@@ -32,8 +32,8 @@ The executable provides subcommands rather than separate inference binaries:
 `serve` (this page), `arbiter` ([sharing the GPU](ARBITER.md)), `prompt` and
 `chat` (one prompt or an interactive conversation, loading the model in
 their own process), `bench`, `eval`, `transcribe` (the Qwen3-ASR route of the
-transcription endpoint) and `diagnose`. Their options are in
-[command-line interface](CLI.md).
+transcription endpoint), `video` (one MiniMax H3 video without the server)
+and `diagnose`. Their options are in [command-line interface](CLI.md).
 
 ### Text serving
 
@@ -352,12 +352,12 @@ follows `--log-level` like the rest of the startup diagnostics; the
 | `serve llm` | 2 | 3 |
 | `serve tts` | 1 | 2 |
 | `serve asr` | 1 | 2 |
-| `serve image`, `serve embedding` | runtime default | up to 5 |
+| `serve image`, `serve video`, `serve embedding` | runtime default | up to 5 |
 
 Text and audio caps are measured to cost no throughput: `serve llm` is flat from
 the runtime default down to a single queue at one and at four concurrent
-requests, and both audio servers are flat within run-to-run noise. Image
-and embedding are unmeasured, so they keep the runtime default
+requests, and both audio servers are flat within run-to-run noise. Image,
+video and embedding are unmeasured, so they keep the runtime default
 unless the device is too busy to hold it.
 
 The cap is only ever lowered to fit the free slots, never raised to fill them,
@@ -505,11 +505,14 @@ A text server (`gufo serve llm`) answers:
 | `GET` | `/sdapi/v1/loras` | `gufo serve image`: the `--lora` adapters, as stable-diffusion.cpp lists them. A text server answers 501 |
 | `GET` | `/sdapi/v1/options`, `/sdapi/v1/sd-models`, `/sdapi/v1/samplers`, `/sdapi/v1/schedulers`, `/sdapi/v1/upscalers`, `/sdapi/v1/latent-upscale-modes`, `/sdapi/v1/progress` | `gufo serve image`: A1111 discovery |
 | `POST` | `/sdapi/v1/options` | `gufo serve image`: accepts the served model as `sd_model_checkpoint` |
+| `POST` | `/v1/videos` | `gufo serve video` (MiniMax H3): creates a job ([videos](#videos)). Other servers answer 503 |
+| `GET` | `/v1/videos/{id}`, `/v1/videos/{id}/content` | `gufo serve video`: a job's status, and its video once completed |
+| `DELETE` | `/v1/videos/{id}` | `gufo serve video`: cancels a job and deletes its files |
 
 As in llama.cpp, vLLM, TEI and Ollama, these routes ignore request fields they
 do not know, so a client that adds one still works. Known fields whose behavior
-a route cannot provide, such as transcription timestamps or video image
-conditioning, are refused with 400 rather than dropped.
+a route cannot provide, such as transcription timestamps or video reference
+images, are refused with 400 rather than dropped.
 
 Use `gufo serve image --model SNAPSHOT_DIR` for
 [Qwen-Image-2.1](models/qwen-image-2.1/README.md) and its eight-step Turbo
@@ -938,6 +941,148 @@ shuts the server down as described under [Lifecycle and
 limits](#lifecycle-and-limits). A model that returns the wrong number of
 scores, or a non-finite one, is a 500. The usual authentication,
 `--max-request-bytes` and request logging apply.
+
+## Videos
+
+`gufo serve video` generates [MiniMax H3](models/minimax-h3/README.md) videos
+with sound from a prompt, optionally starting from a first frame, ending on a
+last frame, or both:
+
+```sh
+./target/release/gufo serve --port 8080 video --model minimax-h3 \
+  --root video-jobs --ttl 3600
+```
+
+`--model` must name the pinned FL2VA checkpoint: the process checks it against
+the source manifest at startup and refuses to start on anything else.
+`--root` holds the jobs' files, `--ttl` sets how long a finished job is kept,
+and `--served-model-name` adds IDs that act as `minimax-h3`
+([CLI](CLI.md#video)). The weights load for each job, so an idle server holds
+no model memory.
+
+Generation is asynchronous, as in OpenAI's video API:
+
+1. `POST /v1/videos` creates a job and answers 202 with its status and a
+   `Location: /v1/videos/{id}` header.
+2. `GET /v1/videos/{id}` reports its status and progress.
+3. `GET /v1/videos/{id}/content` downloads the MP4 once the job has
+   completed, with HTTP range requests.
+4. `DELETE /v1/videos/{id}` cancels the job at any stage and deletes its
+   files.
+
+Other methods on these paths return 405 `method_not_allowed`; there is no
+job list, so `GET /v1/videos` is a 405 as well. A server without a video
+service answers every video route with 503 `video_service_unavailable`.
+
+```sh
+curl http://127.0.0.1:8080/v1/videos -H 'Content-Type: application/json' -d '{
+  "model": "minimax-h3",
+  "prompt": "A red fox walking through snow",
+  "size": "512x512",
+  "seconds": 5,
+  "gufo": {"seed": 42}
+}'
+```
+
+```json
+{"id": "video_3f9a0c51d2e84b7a6c1d0e9f", "object": "video",
+ "schema": "gufo.video-api.v1", "created_at": 1796900000, "status": "queued",
+ "progress": 0, "model": "minimax-h3", "size": "512x512", "seconds": "5",
+ "output_format": "mp4", "completed_at": null, "expires_at": null,
+ "error": null}
+```
+
+The body is JSON (`Content-Type: application/json`, or no content type) or
+`multipart/form-data`, as OpenAI's video API takes it, in which the `gufo`
+field carries its JSON object as text and keyframes come as file parts.
+Another media type is a 415 `unsupported_media_type`. A form holds at most 16
+fields, each name once, and file parts other than the keyframes read as empty
+text. Unknown members are ignored.
+
+| Field | Rule |
+| --- | --- |
+| `model` | Required. `minimax-h3`, a preset name (`minimax-h3-exact`, `minimax-h3-fast`, `minimax-h3-aggressive`, `minimax-h3-dev`, or `minimax-h3-fullres` for `exact-1344x768`) or a `--served-model-name` ID, which acts as `minimax-h3`; another is a 400 `invalid_model` |
+| `prompt` | Required and non-empty, up to 4,096 tokens: a longer prompt fails the job rather than the request |
+| `seconds` | Required, a number or a string: `1` (22 frames, a diagnostic length) or 5 to 14.375, rounded up to the frame counts the model supports at 24 frames per second (5 gives 124 frames, 10 gives 243, 14.375 the most, 345). Another value is a 400 `invalid_seconds` |
+| `size` | `512x512` by default, or `1344x768`; `256x256` with `dev`. With `minimax-h3` or an alias and no `gufo.preset`, `1344x768` selects `exact-1344x768` and any other size `exact` |
+| `first_frame`, `last_frame` | Optional keyframes: a file part, or a string holding a base64 PNG, JPEG or WebP `data:` URL, at most 20 MiB each. Remote URLs are not fetched. Anything else, an empty or larger image, or one that does not decode is a 400 `invalid_frame_image` |
+| `gufo.preset` | `exact`, `exact-1344x768`, `fast`, `aggressive` or `dev`; another is a 400 `invalid_preset`. With a preset name as `model`, it must name that preset, else 400 `preset_model_mismatch` |
+| `gufo.seed` | The noise seed, an integer from 0 to 2^53 − 1; 42 by default |
+| `gufo.output_format` | `mp4` (default) or `ppm`. `ppm` needs `dev` and `size: "256x256"` and returns one frame; `mp4` refuses `dev`. Either mismatch is a 400 `invalid_output_format` |
+| `gufo.selected_frame` | With `ppm`, the frame to return, by default the middle one |
+| `gufo.frames` | Optional; must equal the frame count of `seconds`, else 400 `invalid_frames` |
+| `input_reference`, `references` | Image and video references are not supported: 400 `unsupported_input_reference` |
+
+`gufo` holds only these members; another member, or a `gufo` that is not an
+object, is a 400 `invalid_strix_options`. MP4 jobs come in two sizes:
+`512x512` with `exact`, `fast` or `aggressive`, and `1344x768` with
+`exact-1344x768`; another combination is a 400 `invalid_video_request`.
+
+With a keyframe, the preset sets the pixel budget and the first keyframe (or
+a lone last one) the aspect ratio, between 1:4 and 4:1, so the video follows
+the keyframe's shape instead of being squeezed into `size`. The job's `size`
+stays as requested, and its `telemetry.json` records the canvas generated
+([first and last frames](models/minimax-h3/README.md#first-and-last-frames)).
+A keyframe outside 1:4 to 4:1 fails the job.
+
+`GET /v1/videos/{id}` returns the job's status object, as above:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | `video_` and 24 hexadecimal digits |
+| `status` | `queued`, `in_progress`, `completed`, `failed` or `cancelled` |
+| `progress` | 0 while queued, 1 when the job starts, then by phase up to 99: the model check to 3, the prompt to 10, denoising to 80, the video decoder to 90 and the audio decoder to 97; 100 once completed |
+| `model`, `size`, `seconds`, `output_format` | As requested; an alias reads `minimax-h3` |
+| `created_at`, `completed_at`, `expires_at` | Unix seconds; the last two are `null` until the job ends |
+| `error` | `null`, or the `code` and `message` of a job that did not complete: `generation_failed`, `storage_error` or `cancelled` |
+
+A failed generation reports only `video generation failed`; the server log
+names the reason (`event=backend_failed`).
+
+`GET /v1/videos/{id}/content` returns the MP4 as `video/mp4`, or the PPM
+frame as `image/x-portable-pixmap`, with `Content-Disposition: attachment;
+filename="<id>.mp4"` (`.ppm`) and `Accept-Ranges: bytes`. One byte range
+(`bytes=0-1023`, `bytes=1024-` or `bytes=-1024`) returns 206 with
+`Content-Range`; several ranges, or one outside the file, return 416
+`invalid_range` with `Content-Range: bytes */<size>`. A job that has not
+completed returns 409 `video_not_ready`, failed and cancelled jobs included,
+and an output file that has gone missing 503 `video_content_unavailable`.
+
+`DELETE /v1/videos/{id}` takes a queued job out of the queue, or stops a
+running one at its next step, and deletes the job's directory, keyframes
+included. It answers `{"id": "<id>", "object": "video.deleted", "deleted":
+true}`; the ID then returns 404 `video_not_found`, as unknown and malformed
+IDs do.
+
+One worker runs the jobs, one at a time, and one more job may wait; a request
+beyond that is a 429 `video_queue_full` with `Retry-After: 1`. A job that
+completed, failed or was cancelled expires `--ttl` seconds (3600 by default)
+after it ended: the next request to a video route deletes its directory, and
+its ID returns 404.
+
+Each job keeps its files in `<root>/<id>/`: `job.json` (the status, schema
+`gufo.video-job.v2`, with the SHA-256 of its keyframes), `parameters.json`
+(the generation parameters with the prompt's SHA-256), `telemetry.json`
+(timings, memory and the canvas generated), `output.mp4` or `output.ppm`, and
+the keyframes as uploaded (`first_frame.img`, `last_frame.img`). The prompt is
+never written to disk, and the server wipes its copy once generation has
+taken it. At startup the server reads every job directory under `--root`:
+completed jobs that have not expired and still have their output come back
+with their status and download, also from `gufo.video-job.v1` files; queued,
+running and failed jobs, expired ones and directories whose `job.json` does
+not read are deleted, and so are half-written files. Directories whose names
+are not job IDs are left alone.
+
+Other errors of `POST /v1/videos`: 400 `parse_error` (invalid JSON),
+`invalid_body` (not an object), `invalid_multipart_form` (a bad boundary,
+more than 16 fields, a repeated field, or a `gufo` field that is not a JSON
+object), `invalid_parameter_type` (`model`, `prompt` or `size` not a string),
+`missing_required_parameter` (no `model`, `prompt` or `seconds`),
+`invalid_seed`, `invalid_selected_frame` and `invalid_frames` (also for
+parameters the model cannot run); 413 `payload_too_large` for a body over
+`--max-request-bytes`, 8 MiB by default, in which a base64 keyframe takes a
+third more than its file; and 503 `video_service_unavailable` when the job's
+files cannot be written. The usual authentication and request logging apply.
 
 ## Tokenizing
 
@@ -1473,20 +1618,26 @@ Verify with `tests/functional/openai_sdk.py --suite tools`,
 ## Model Discovery
 
 `GET /v1/models` lists the configured text model and ready audio,
-image, embedding and rerank services, one entry per served ID. Entries provide `id`, `object`, `created` and `owned_by`; the text
+image, video, embedding and rerank services, one entry per served ID. Entries provide `id`, `object`, `created` and `owned_by`; the text
 entry also provides `context_length` and `architecture.input_modalities`: `["text"]`
 for text-only serving or `["text", "image"]` when a vision encoder is loaded.
 Image support reflects the loaded projector, not the model name; launching a
 vision-capable model without its projector advertises text only. Audio
-entries describe their capability. Send the returned model ID in requests.
+and video entries describe their capability. Send the returned model ID in requests.
 Every modality takes `--served-model-name` repeatedly: the first ID is
 primary and the others are accepted aliases, so llama-swap `aliases:` entries
 reach the process unchanged; a duplicate fails at startup. Text responses
 report the ID the request named, other services their primary ID. Requests
-naming another model get 404, except the audio routes, which answer 400
-`invalid_model`. Besides its IDs, a Qwen3-TTS server also accepts
+naming another model get 404, except the audio and video routes, which answer
+400 `invalid_model`. Besides its IDs, a Qwen3-TTS server also accepts
 `qwen3-tts`, and a Qwen3-ASR server `qwen3-asr` and `qwen3-asr-1.7b`;
-OmniVoice, VoxCPM2 and Nemotron ASR answer only to their IDs.
+OmniVoice, VoxCPM2 and Nemotron ASR answer only to their IDs. A video server
+lists `minimax-h3`, then its preset names `minimax-h3-exact`,
+`minimax-h3-fast`, `minimax-h3-aggressive`, `minimax-h3-dev` and
+`minimax-h3-fullres`, then the `--served-model-name` IDs, each with
+`"capability": "video"`; all but `minimax-h3` carry `"root": "minimax-h3"`.
+There the option adds aliases of `minimax-h3` rather than a primary ID, and a
+job requested under an alias reports `minimax-h3`.
 
 `GET /` answers like `/health`: 200 once the model is loaded, 503 while it
 loads or after the GPU context was lost. llama-swap's Load button and its
@@ -1823,7 +1974,7 @@ A process serves one model class, and `/metrics` (alias `/v1/metrics`)
 answers from that class's registry: the text backend's, else the embedding
 service's, else the ASR service's, else the rerank service's. Embedding, ASR
 and rerank servers export no `llamacpp:*` family; servers without a registry,
-such as the TTS and image servers, answer 404.
+such as the TTS, image and video servers, answer 404.
 The embedding service owns its registry and records where calls reach the
 service, so HTTP requests and direct callers count alike; the readiness and
 device-lost gates (503) and the handler's 400 rejections of a malformed body
@@ -1960,7 +2111,8 @@ interface, and in-process recovery after a device reset or suspend/resume.
 Server lifecycle and request logs go to stderr. Each request gets an
 `X-Request-ID` response header matching its `request=rN` log entries. Inference
 requests log receipt and completion; streaming completion is logged after the
-stream ends. Successful health/metrics polls are quiet at the default level.
+stream ends. Successful health/metrics polls and video status polls
+(`GET /v1/videos/{id}`) are quiet at the default level.
 
 Set verbosity with `--log-level <error|warn|info|debug>` (default `info`);
 `-v`/`--verbose` is shorthand for `--log-level=debug` and cannot combine with
@@ -2059,5 +2211,11 @@ Startup qualification measures process launch through first prefill and first
 token, including work deferred until the first request.
 
 Audio summaries include model, duration and generation/transcription timings.
+Video jobs log `event=queued`, `event=started` (preset, size, frames, steps,
+seed and memory), `event=progress` for each phase at most every tenth of it
+and `event=finished` (state, elapsed time, error code), each with `job=<id>`;
+a failed generation adds `event=backend_failed` with its reason. The video
+server's startup checks the model files; the weights load in the worker for
+each job. The prompt is not logged.
 Control characters are escaped in log lines.
 

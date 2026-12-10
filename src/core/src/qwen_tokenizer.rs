@@ -11,11 +11,33 @@ use crate::gguf::Gguf;
 use crate::json::{self, Value};
 use crate::json_constraint::{ConstraintVocabulary, Piece};
 
+/// The shared Qwen vocabulary's control tokens, Gufo's `tokenization::k*`
+/// (`src/families/qwen/control_tokens/control_tokens.hpp`), for crates that
+/// look them up by name.
+pub mod control_tokens {
+    pub const END_OF_TEXT: &str = "<|endoftext|>";
+    pub const IM_START: &str = "<|im_start|>";
+    pub const IM_END: &str = "<|im_end|>";
+    pub const OBJECT_REF_START: &str = "<|object_ref_start|>";
+    pub const OBJECT_REF_END: &str = "<|object_ref_end|>";
+    pub const BOX_START: &str = "<|box_start|>";
+    pub const BOX_END: &str = "<|box_end|>";
+    pub const QUAD_START: &str = "<|quad_start|>";
+    pub const QUAD_END: &str = "<|quad_end|>";
+    pub const VISION_START: &str = "<|vision_start|>";
+    pub const VISION_END: &str = "<|vision_end|>";
+    pub const VISION_PAD: &str = "<|vision_pad|>";
+    pub const IMAGE_PAD: &str = "<|image_pad|>";
+    pub const VIDEO_PAD: &str = "<|video_pad|>";
+}
+
+use control_tokens as ct;
+
 /// Added tokens the C++ loader recognises by name, besides every `<|...|>`.
 const NAMED_SPECIAL: [&str; 21] = [
-    "<|endoftext|>",
-    "<|im_start|>",
-    "<|im_end|>",
+    ct::END_OF_TEXT,
+    ct::IM_START,
+    ct::IM_END,
     "<tool_call>",
     "</tool_call>",
     "<tool_response>",
@@ -26,14 +48,14 @@ const NAMED_SPECIAL: [&str; 21] = [
     "<tts_text_bos>",
     "<tts_text_eod>",
     "<tts_text_bos_single>",
-    "<|object_ref_start|>",
-    "<|object_ref_end|>",
-    "<|vision_start|>",
-    "<|vision_end|>",
-    "<|image_pad|>",
-    "<|video_pad|>",
-    "<|quad_start|>",
-    "<|quad_end|>",
+    ct::OBJECT_REF_START,
+    ct::OBJECT_REF_END,
+    ct::VISION_START,
+    ct::VISION_END,
+    ct::IMAGE_PAD,
+    ct::VIDEO_PAD,
+    ct::QUAD_START,
+    ct::QUAD_END,
 ];
 
 fn is_special(token: &[u8]) -> bool {

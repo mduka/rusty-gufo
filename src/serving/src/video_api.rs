@@ -1,6 +1,8 @@
-//! OpenAI-style `/v1/videos` over the MiniMax H3 job queue
-//! (`src/cli/serve/video_api.cpp`): create from JSON or multipart forms,
-//! status lookup, content with single byte ranges, and deletion.
+//! OpenAI-style `/v1/videos` over the MiniMax H3 job queue (Gufo v0.40.0's
+//! `src/serving/api/video_api.cpp`): create from JSON or multipart forms,
+//! decoded by `gufo-video-request` (Gufo's Rust decoder) with the model's
+//! preset, output-format and keyframe checks here, status lookup, content
+//! with single byte ranges, and deletion.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -8,18 +10,16 @@ use std::sync::Arc;
 
 use gufo_core::json::Value;
 use gufo_core::text::{Error, Result};
+use gufo_video_request::{
+    Failure, GufoVideoAccepted, Host, KEYFRAME_DATA_URL, KEYFRAME_NONE, KEYFRAME_UPLOAD, Outcome,
+};
 
 use crate::http::{HttpRequest, HttpResponse};
-use crate::multipart::{self, Failure, Limits};
+use crate::image_url::{ImageReadBudget, MAX_ENCODED_IMAGE_BYTES, read_image_url};
 use crate::video_jobs::{VideoJobRequest, VideoJobResult, VideoJobService, VideoJobSnapshot};
-use crate::video_model::{
-    resolve_duration_frames, resolve_generation_preset, validate_generation_parameters,
-};
 
 pub const VIDEO_API_SCHEMA: &str = "gufo.video-api.v1";
 const VIDEOS_PATH: &str = "/v1/videos";
-const MAXIMUM_EXACT_JSON_INTEGER: f64 = 9_007_199_254_740_991.0;
-const MAXIMUM_MULTIPART_FIELDS: usize = 16;
 
 fn dump(value: &Value) -> Vec<u8> {
     // Every value built here holds finite numbers only.
@@ -74,361 +74,267 @@ fn snapshot_response(status: u16, reason: &str, snapshot: &VideoJobSnapshot) -> 
     response
 }
 
-fn has_only_members(value: &Value, allowed: &[&str]) -> bool {
-    value.members().iter().all(|(key, _)| allowed.contains(&key.as_str()))
+/// What the video request decoder asks and reports (`VideoDecoder`).
+struct VideoDecoder<'s> {
+    service: &'s VideoJobService,
+    request: VideoJobRequest,
+    preset: String,
+    duration_frames: i32,
+    frames: Option<i32>,
+    selected_frame: Option<i32>,
+    first_source: u8,
+    last_source: u8,
+    first_url: Vec<u8>,
+    last_url: Vec<u8>,
 }
 
-fn media_type(content_type: &str) -> &str {
-    let media = match content_type.find(';') {
-        Some(semicolon) => &content_type[..semicolon],
-        None => content_type,
-    };
-    media.trim_matches(|c: char| c.is_ascii() && (c.is_ascii_whitespace() || c == '\x0b'))
+/// Accepted text: requests are text here, so bytes that are not UTF-8 (form
+/// fields) become U+FFFD, where Gufo keeps them in a `std::string`.
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// What `parse_multipart_body` read.
-enum Form {
-    /// The body is not `multipart/form-data`: the JSON path reads it.
-    NotFormData,
-    /// The form's fields as a JSON object.
-    Fields(Value),
-    /// A malformed form, with the message of its 400.
-    Invalid(String),
-}
+impl Host for VideoDecoder<'_> {
+    fn normalize_model(&mut self, name: &[u8]) -> Outcome<bool> {
+        // Model IDs are UTF-8; other bytes name no model and stay.
+        let Ok(given) = std::str::from_utf8(name) else {
+            return Ok(false);
+        };
+        let model = self.service.normalize_model(given);
+        if model == given {
+            return Ok(false);
+        }
+        // Normalization names the root model or keeps the name.
+        if model == "minimax-h3" { Ok(true) } else { Err(Failure::Internal) }
+    }
 
-/// `ParseMultipartBody`: text fields become strings, file fields empty
-/// strings, and a text `gufo` field its JSON object. `Err` only when the
-/// parser cannot allocate.
-fn parse_multipart_body(request: &HttpRequest) -> Result<Form> {
-    let mut result = Value::object();
-    let mut error = String::new();
-    let form = multipart::parse(
-        &request.header("content-type"),
-        &request.body,
-        Limits { max_fields: MAXIMUM_MULTIPART_FIELDS, unique_names: true },
-        &mut |field| {
-            if field.name == "gufo" && !field.has_filename {
-                match gufo_core::json::parse(field.content) {
-                    Ok(extension) if extension.is_object() => result.set(&field.name, extension),
-                    Ok(_) => {
-                        error = "multipart 'gufo' field must contain a JSON object".into();
-                        return false;
-                    }
-                    Err(_) => {
-                        error = "multipart 'gufo' field must contain valid JSON".into();
-                        return false;
-                    }
-                }
-            } else if field.has_filename {
-                result.set(&field.name, "");
-            } else {
-                result.set(&field.name, String::from_utf8_lossy(field.content).into_owned());
+    fn duration_frames(&mut self, seconds: &[u8]) -> Outcome<std::result::Result<i32, Vec<u8>>> {
+        Ok(match self.service.model() {
+            Some(model) => model
+                .resolve_duration_frames(&String::from_utf8_lossy(seconds))
+                .map_err(|error| error.message().as_bytes().to_vec()),
+            None => Err(b"video provider 'minimax-h3' not available".to_vec()),
+        })
+    }
+
+    fn accept(&mut self, accepted: &GufoVideoAccepted<'_>) -> Outcome<()> {
+        let request = &mut self.request;
+        request.model = text(accepted.model);
+        request.prompt = text(accepted.prompt);
+        request.size = text(accepted.size);
+        request.seconds = text(accepted.seconds);
+        request.output_format = text(accepted.output_format);
+        request.seed = accepted.seed;
+        self.preset = text(accepted.preset);
+        self.duration_frames = accepted.duration_frames;
+        self.frames = (accepted.frames >= 0).then_some(accepted.frames);
+        self.selected_frame = (accepted.selected_frame >= 0).then_some(accepted.selected_frame);
+        // Uploads are copied once, into the request; data URLs load later.
+        let keyframe = |source: u8, bytes: &[u8], upload: &mut Vec<u8>, url: &mut Vec<u8>| {
+            if source == KEYFRAME_UPLOAD {
+                *upload = bytes.to_vec();
+            } else if source == KEYFRAME_DATA_URL {
+                *url = bytes.to_vec();
             }
-            true
-        },
-    );
-    Ok(match form {
-        Ok(()) => Form::Fields(result),
-        Err(Failure::NotFormData) => Form::NotFormData,
-        Err(Failure::Stopped) => Form::Invalid(error),
-        Err(Failure::Boundary) => {
-            Form::Invalid("multipart video request has an invalid boundary".into())
-        }
-        Err(Failure::TooManyFields) => {
-            Form::Invalid("multipart video request contains too many fields".into())
-        }
-        Err(Failure::Duplicate(_)) => {
-            Form::Invalid("multipart video request repeats a field".into())
-        }
-        Err(Failure::Malformed(message)) => Form::Invalid(message.into()),
-        Err(Failure::NoMemory) => {
-            return Err(Error::runtime("Rust multipart parser failed internally"));
-        }
-    })
+            source
+        };
+        self.first_source = keyframe(
+            accepted.first_frame_source,
+            accepted.first_frame,
+            &mut request.first_frame_bytes,
+            &mut self.first_url,
+        );
+        self.last_source = keyframe(
+            accepted.last_frame_source,
+            accepted.last_frame,
+            &mut request.last_frame_bytes,
+            &mut self.last_url,
+        );
+        Ok(())
+    }
 }
 
-fn json_unsigned(value: Option<&Value>) -> Option<u64> {
-    let value = value?;
-    if !value.is_number() {
+/// Loads and checks one keyframe anchor (Gufo issue #177): a multipart file
+/// part or a base64 data URL, decodable as PNG, JPEG or WebP before
+/// admission; the service stages the raw bytes in the job directory.
+fn load_keyframe(field: &str, source: u8, url: &[u8], out: &mut Vec<u8>) -> Option<String> {
+    if source == KEYFRAME_NONE {
         return None;
     }
-    let number = value.as_double(-1.0);
-    if !number.is_finite()
-        || number < 0.0
-        || number > MAXIMUM_EXACT_JSON_INTEGER
-        || number.floor() != number
-    {
-        return None;
-    }
-    Some(number as u64)
-}
-
-fn json_frame(value: Option<&Value>) -> Option<i32> {
-    json_unsigned(value).and_then(|n| i32::try_from(n).ok())
-}
-
-fn is_unsupported_conditioning(body: &Value) -> bool {
-    ["input_reference", "first_frame", "last_frame", "references"]
-        .iter()
-        .any(|key| body.contains(key))
-}
-
-fn create_video(request: &HttpRequest, service: &VideoJobService) -> Result<HttpResponse> {
-    let body = match parse_multipart_body(request)? {
-        Form::Fields(body) => body,
-        Form::Invalid(message) => {
-            return Ok(error(400, "Bad Request", &message, "invalid_multipart_form"));
-        }
-        Form::NotFormData => {
-            let content_type = request.header("content-type");
-            if !content_type.is_empty()
-                && !media_type(&content_type).eq_ignore_ascii_case("application/json")
-            {
-                return Ok(error(
-                    415,
-                    "Unsupported Media Type",
-                    "video requests must use application/json or multipart/form-data",
-                    "unsupported_media_type",
+    if source == KEYFRAME_DATA_URL {
+        // Only inline data URLs: the endpoint never fetches remote imagery
+        // on the client's behalf (the decoder passes `data:` URLs only).
+        let mut budget = ImageReadBudget::default();
+        let read = std::str::from_utf8(url)
+            .map_err(|_| Error::invalid("invalid data URL"))
+            .and_then(|url| read_image_url(url, &mut budget));
+        match read {
+            Ok(bytes) => *out = bytes,
+            Err(_) => {
+                out.clear();
+                return Some(format!(
+                    "'{field}' could not be read; provide an image data URL or file upload"
                 ));
             }
-            match gufo_core::json::parse(&request.body) {
-                Ok(body) => body,
-                Err(_) => {
-                    return Ok(error(
-                        400,
-                        "Bad Request",
-                        "request body must be valid JSON",
-                        "parse_error",
-                    ));
-                }
-            }
         }
-    };
-    Ok(create_video_job(body, service))
+    } else if source != KEYFRAME_UPLOAD {
+        return Some(format!("'{field}' must be a base64 image data URL or file upload"));
+    }
+    if out.is_empty() || out.len() > MAX_ENCODED_IMAGE_BYTES {
+        return Some(format!("'{field}' is empty or exceeds the encoded image limit"));
+    }
+    match gufo_core::image::decode_image(out) {
+        Ok(image) if image.width != 0 && image.height != 0 => None,
+        _ => Some(format!("'{field}' is not a decodable PNG, JPEG, or WebP image")),
+    }
 }
 
-/// The job a request body asks for, or why it is refused.
-fn create_video_job(body: Value, service: &VideoJobService) -> HttpResponse {
-    if !body.is_object() {
-        return error(400, "Bad Request", "request body must be a JSON object", "invalid_body");
-    }
-    // Unknown members are ignored, as in the other OpenAI-compatible
-    // servers; known conditioning fields are refused rather than silently
-    // dropped.
-    if is_unsupported_conditioning(&body) {
-        return error(
-            400,
-            "Bad Request",
-            "image and ordered-reference conditioning are not supported",
-            "unsupported_input_reference",
-        );
-    }
-    let (model_value, prompt_value, size_value) =
-        (body.find("model"), body.find("prompt"), body.find("size"));
-    if !model_value.is_some_and(Value::is_string)
-        || !prompt_value.is_some_and(Value::is_string)
-        || size_value.is_some_and(|s| !s.is_string())
-    {
-        return error(
-            400,
-            "Bad Request",
-            "'model', 'prompt', and optional 'size' must be strings",
-            "invalid_parameter_type",
-        );
-    }
-    let model = body.member_str("model", "");
-    let prompt = body.member_str("prompt", "");
-    let size = body.member_str("size", "512x512");
-    let seconds = match body.find("seconds") {
-        Some(Value::String(s)) => s.clone(),
-        Some(value @ Value::Number(..)) => value.dump().unwrap_or_default(),
-        _ => String::new(),
+/// `DecodeVideoRequest`: the job a `POST /v1/videos` body asks for, or the
+/// response that refuses it; `Err` where Gufo throws.
+pub fn decode_video_request(
+    request: &HttpRequest,
+    service: &VideoJobService,
+) -> Result<std::result::Result<VideoJobRequest, HttpResponse>> {
+    let content_type = request.header("content-type");
+    let mut decoder = VideoDecoder {
+        service,
+        request: VideoJobRequest::default(),
+        preset: String::new(),
+        duration_frames: 0,
+        frames: None,
+        selected_frame: None,
+        first_source: KEYFRAME_NONE,
+        last_source: KEYFRAME_NONE,
+        first_url: Vec::new(),
+        last_url: Vec::new(),
     };
-    if model.is_empty() || prompt.is_empty() || seconds.is_empty() {
-        return error(
-            400,
-            "Bad Request",
-            "'model', 'prompt', and 'seconds' are required",
-            "missing_required_parameter",
-        );
+    // A panic is an internal failure, as Gufo's C boundary reports it.
+    let body = &request.body;
+    let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        gufo_video_request::decode(content_type.as_bytes(), body, &mut decoder)
+    }))
+    .unwrap_or(Err(Failure::Internal));
+    match status {
+        Ok(()) => {}
+        Err(Failure::Rejected(status @ (400 | 415), code, message)) => {
+            let reason = if status == 415 { "Unsupported Media Type" } else { "Bad Request" };
+            let message = String::from_utf8_lossy(&message);
+            return Ok(Err(error(status as u16, reason, &message, code)));
+        }
+        Err(Failure::Rejected(..)) => {
+            return Err(Error::logic("video decoder rejected with a status it does not answer"));
+        }
+        // libstdc++'s `std::bad_alloc::what()`.
+        Err(Failure::NoMemory) => return Err(Error::runtime("std::bad_alloc")),
+        Err(Failure::MultipartInternal) => {
+            return Err(Error::runtime("Rust multipart parser failed internally"));
+        }
+        Err(Failure::Stopped | Failure::Internal) => {
+            return Err(Error::logic("video request decoder failed"));
+        }
     }
-    let duration_frames = match resolve_duration_frames(&seconds) {
-        Ok(frames) => frames,
-        Err(message) => return error(400, "Bad Request", &message, "invalid_seconds"),
+    let unavailable = || "video provider 'minimax-h3' not available".to_owned();
+    let model = service.model();
+    let resolved = match model {
+        Some(model) => model.resolve_preset(&decoder.preset).map_err(|e| e.message().to_owned()),
+        None => Err(unavailable()),
     };
-    let mut preset = if size == "1344x768" { "exact-1344x768" } else { "exact" }.to_owned();
-    let model_preset = match model.as_str() {
-        "minimax-h3-exact" => "exact",
-        "minimax-h3-fast" => "fast",
-        "minimax-h3-aggressive" => "aggressive",
-        "minimax-h3-dev" => "dev",
-        "minimax-h3-fullres" => "exact-1344x768",
-        "minimax-h3" => "",
-        _ => {
-            return error(400, "Bad Request", "unsupported video model", "invalid_model");
-        }
-    };
-    if !model_preset.is_empty() {
-        preset = model_preset.to_owned();
-    }
-    let mut output_format = "mp4".to_owned();
-    let mut seed = 42;
-    let mut frames = None;
-    let mut selected_frame = None;
-    let mut preset_explicit = false;
-    if let Some(extension) = body.find("gufo") {
-        if !extension.is_object()
-            || !has_only_members(
-                extension,
-                &["preset", "seed", "frames", "output_format", "selected_frame"],
-            )
-        {
-            return error(
-                400,
-                "Bad Request",
-                "'gufo' must contain only supported video options",
-                "invalid_strix_options",
-            );
-        }
-        if let Some(value) = extension.find("preset") {
-            if !value.is_string() {
-                return error(
-                    400,
-                    "Bad Request",
-                    "'gufo.preset' must be a string",
-                    "invalid_preset",
-                );
-            }
-            preset = value.str().to_owned();
-            preset_explicit = true;
-        }
-        if extension.find("output_format").is_some_and(|v| !v.is_string()) {
-            return error(
-                400,
-                "Bad Request",
-                "'gufo.output_format' must be a string",
-                "invalid_output_format",
-            );
-        }
-        output_format = extension.member_str("output_format", &output_format);
-        if extension.contains("seed") {
-            match json_unsigned(extension.find("seed")) {
-                Some(parsed) => seed = parsed,
-                None => {
-                    return error(
-                        400,
-                        "Bad Request",
-                        "'gufo.seed' must be a non-negative exact integer",
-                        "invalid_seed",
-                    );
-                }
-            }
-        }
-        if extension.contains("frames") {
-            frames = json_frame(extension.find("frames"));
-            if frames.is_none() {
-                return error(
-                    400,
-                    "Bad Request",
-                    "'gufo.frames' must be a positive legal frame count",
-                    "invalid_frames",
-                );
-            }
-        }
-        if extension.contains("selected_frame") {
-            selected_frame = json_frame(extension.find("selected_frame"));
-            if selected_frame.is_none() {
-                return error(
-                    400,
-                    "Bad Request",
-                    "'gufo.selected_frame' must be a non-negative integer",
-                    "invalid_selected_frame",
-                );
-            }
-        }
-    }
-    if preset_explicit && !model_preset.is_empty() && preset != model_preset {
-        return error(
-            400,
-            "Bad Request",
-            "model alias and 'gufo.preset' must select the same preset",
-            "preset_model_mismatch",
-        );
-    }
-    let mut parameters = match resolve_generation_preset(&preset) {
+    let mut parameters = match resolved {
         Ok(parameters) => parameters,
-        Err(message) => return error(400, "Bad Request", &message, "invalid_preset"),
+        Err(message) => return Ok(Err(error(400, "Bad Request", &message, "invalid_preset"))),
     };
-    parameters.frames = frames.unwrap_or(duration_frames);
-    match output_format.as_str() {
+    let job = &mut decoder.request;
+    parameters.frames = decoder.frames.unwrap_or(decoder.duration_frames);
+    match job.output_format.as_str() {
         "ppm" => {
-            if parameters.preset != "development-256" || size != "256x256" {
-                return error(
+            if parameters.preset != "development-256" || job.size != "256x256" {
+                return Ok(Err(error(
                     400,
                     "Bad Request",
                     "PPM output requires preset 'dev' and size '256x256'",
                     "invalid_output_format",
-                );
+                )));
             }
-            parameters.selected_frames = vec![selected_frame.unwrap_or(parameters.frames / 2)];
+            parameters.selected_frames =
+                vec![decoder.selected_frame.unwrap_or(parameters.frames / 2)];
         }
         "mp4" => {
-            if !parameters.mux || selected_frame.is_some() {
-                return error(
+            if !parameters.mux || decoder.selected_frame.is_some() {
+                return Ok(Err(error(
                     400,
                     "Bad Request",
                     "MP4 output requires a supported preset, duration, and resolution combination",
                     "invalid_output_format",
-                );
+                )));
             }
         }
         _ => {
-            return error(
+            return Ok(Err(error(
                 400,
                 "Bad Request",
                 "'gufo.output_format' must be 'mp4' or 'ppm'",
                 "invalid_output_format",
-            );
+            )));
         }
     }
-    if let Err(message) = validate_generation_parameters(&parameters) {
-        return error(400, "Bad Request", &message, "invalid_frames");
+    let validated = match model {
+        Some(model) => model.validate_parameters(&parameters).map_err(|e| e.message().to_owned()),
+        None => Err(unavailable()),
+    };
+    if let Err(message) = validated {
+        return Ok(Err(error(400, "Bad Request", &message, "invalid_frames")));
     }
-    if parameters.frames != duration_frames {
-        return error(
+    if parameters.frames != decoder.duration_frames {
+        return Ok(Err(error(
             400,
             "Bad Request",
             "'gufo.frames' must match the aligned 'seconds' duration",
             "invalid_frames",
-        );
+        )));
     }
-    let created = service.create(&VideoJobRequest {
-        model,
-        prompt,
-        size,
-        seconds,
-        output_format,
-        parameters,
-        seed,
-    });
+    let first_error = load_keyframe(
+        "first_frame",
+        decoder.first_source,
+        &decoder.first_url,
+        &mut job.first_frame_bytes,
+    );
+    let last_error = load_keyframe(
+        "last_frame",
+        decoder.last_source,
+        &decoder.last_url,
+        &mut job.last_frame_bytes,
+    );
+    if let Some(message) = first_error.or(last_error) {
+        return Ok(Err(error(400, "Bad Request", &message, "invalid_frame_image")));
+    }
+    job.parameters = parameters;
+    Ok(Ok(std::mem::take(job)))
+}
+
+fn create_video(request: &HttpRequest, service: &VideoJobService) -> Result<HttpResponse> {
+    let job = match decode_video_request(request, service)? {
+        Ok(job) => job,
+        Err(rejection) => return Ok(rejection),
+    };
+    let created = service.create(&job);
     if created.result == VideoJobResult::QueueFull {
-        return error(429, "Too Many Requests", &created.error, "video_queue_full")
-            .with_header("Retry-After", "1");
+        return Ok(error(429, "Too Many Requests", &created.error, "video_queue_full")
+            .with_header("Retry-After", "1"));
     }
     let job = match (&created.result, &created.job) {
         (VideoJobResult::Ok, Some(job)) => job,
         _ => {
             let unavailable = created.result == VideoJobResult::IoError;
-            return error(
+            return Ok(error(
                 if unavailable { 503 } else { 400 },
                 if unavailable { "Service Unavailable" } else { "Bad Request" },
                 &created.error,
                 if unavailable { "video_service_unavailable" } else { "invalid_video_request" },
-            );
+            ));
         }
     };
-    snapshot_response(202, "Accepted", job)
-        .with_header("Location", format!("/v1/videos/{}", job.id))
+    Ok(snapshot_response(202, "Accepted", job)
+        .with_header("Location", format!("/v1/videos/{}", job.id)))
 }
 
 fn lookup_video(id: &str, service: &VideoJobService) -> HttpResponse {

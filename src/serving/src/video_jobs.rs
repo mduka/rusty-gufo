@@ -1,13 +1,18 @@
-//! The MiniMax H3 text-to-video job queue (`src/cli/serve/video_jobs.cpp`):
-//! bounded admission, one worker thread, job state persisted atomically to
-//! `<storage_root>/<id>/job.json`, recovery of completed jobs at startup,
-//! expiry after the artifact TTL and cancellation by deletion. Prompts are
-//! never persisted and are wiped as soon as generation took them.
+//! The MiniMax H3 video job queue (Gufo v0.40.0's
+//! `src/serving/vision/video_jobs.cpp`): bounded admission, one worker
+//! thread, job state persisted atomically to `<storage_root>/<id>/job.json`
+//! (schema `gufo.video-job.v2`; recovery also reads v1), keyframe anchors
+//! staged in the job directory with their SHA-256, recovery of completed
+//! jobs at startup, expiry after the artifact TTL, cancellation by deletion
+//! and model aliases. Prompts are never persisted and are wiped as soon as
+//! generation took them.
 //!
-//! Generation and the checkpoint inventory check are injected
-//! ([`VideoRunner`], [`InventoryCheck`]). No model implements them yet: the
-//! service waits for a GGUF-based MiniMax H3 implementation
-//! (docs/development/PARITY.md).
+//! The model is a [`VideoModel`] (Gufo's video provider and its runner):
+//! presets, durations, parameter checks and the reports come from it, and
+//! generation polls the job's cancellation flag through the host's check
+//! instead of a token that a watcher thread sets. Checking the model root
+//! before admitting requests is the `resolve` hook, as the provider's
+//! `resolve` is Gufo's.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -19,16 +24,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use gufo_core::json::Value;
+use gufo_ext_video::{VideoModel, VideoParameters, VideoRequest};
+use sha2::{Digest, Sha256};
 
 use crate::logging::{self, LogLevel};
-pub use crate::video_model::{
-    CancellationToken, GenerationParameters, GenerationRequest, GenerationTelemetry,
-    InventoryCheck, VideoRunner,
-};
-use crate::video_model::{
-    generation_parameters_json, generation_telemetry_json, resolve_duration_frames, sha256_hex,
-    validate_generation_parameters,
-};
+
+/// `provider->resolve`: checks the model root against the source manifest
+/// (`None`: the model's own) before the service admits requests.
+pub type VideoModelResolve =
+    Box<dyn Fn(&Path, Option<&Path>) -> gufo_core::text::Result<()> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VideoJobStatus {
@@ -70,8 +74,16 @@ pub struct VideoJobRequest {
     pub size: String,
     pub seconds: String,
     pub output_format: String,
-    pub parameters: GenerationParameters,
+    pub parameters: VideoParameters,
     pub seed: u64,
+    /// Uploaded keyframe bytes for conditioning (Gufo issue #177), already
+    /// decoded and validated at admission. Empty selects no anchor.
+    /// [`VideoJobService::create`] stages each non-empty one as
+    /// `first_frame.img`/`last_frame.img` inside the job directory, so
+    /// cancellation, deletion and expiry reclaim the uploaded imagery
+    /// together with the generated output.
+    pub first_frame_bytes: Vec<u8>,
+    pub last_frame_bytes: Vec<u8>,
 }
 
 impl Default for VideoJobRequest {
@@ -82,8 +94,10 @@ impl Default for VideoJobRequest {
             size: "512x512".into(),
             seconds: "1".into(),
             output_format: "mp4".into(),
-            parameters: GenerationParameters::default(),
+            parameters: VideoParameters::default(),
             seed: 42,
+            first_frame_bytes: Vec::new(),
+            last_frame_bytes: Vec::new(),
         }
     }
 }
@@ -102,6 +116,10 @@ pub struct VideoJobSnapshot {
     pub output_format: String,
     pub error_code: String,
     pub error_message: String,
+    /// SHA-256 of the staged keyframe bytes as uploaded ("" when absent),
+    /// kept in `job.json` so the job's provenance survives recovery.
+    pub first_frame_sha256: String,
+    pub last_frame_sha256: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -113,33 +131,42 @@ pub struct VideoJobContent {
 
 pub struct VideoJobServiceOptions {
     pub model_root: PathBuf,
-    pub source_manifest: PathBuf,
+    /// The source manifest the model checks the root against; `None`
+    /// selects the model's own, where Gufo passes its installed copy.
+    pub source_manifest: Option<PathBuf>,
     pub storage_root: PathBuf,
     pub queue_capacity: usize,
     pub artifact_ttl: Duration,
-    /// Inspects the checkpoint before admitting requests; needs
-    /// `inventory_check`.
+    /// Additional IDs accepted from requests. They behave as the root
+    /// `minimax-h3` name; the preset-selecting variants stay fixed (Gufo
+    /// #957).
+    pub model_aliases: Vec<String>,
+    /// Resolves the model root before admitting requests (`resolve`).
     pub validate_model_inventory: bool,
     pub id_factory: Option<Box<dyn Fn() -> String + Send + Sync>>,
     /// Unix seconds.
     pub now: Option<Box<dyn Fn() -> i64 + Send + Sync>>,
-    pub runner: Option<VideoRunner>,
-    pub inventory_check: Option<InventoryCheck>,
+    /// The loaded model: Gufo's provider and runner.
+    pub model: Option<Arc<dyn VideoModel>>,
+    /// The provider's `resolve`; `None` accepts every root, as a provider
+    /// without one does.
+    pub resolve: Option<VideoModelResolve>,
 }
 
 impl Default for VideoJobServiceOptions {
     fn default() -> Self {
         Self {
             model_root: PathBuf::new(),
-            source_manifest: PathBuf::new(),
+            source_manifest: None,
             storage_root: PathBuf::new(),
             queue_capacity: 1,
             artifact_ttl: Duration::from_secs(3600),
+            model_aliases: Vec::new(),
             validate_model_inventory: true,
             id_factory: None,
             now: None,
-            runner: None,
-            inventory_check: None,
+            model: None,
+            resolve: None,
         }
     }
 }
@@ -163,6 +190,29 @@ pub struct VideoJobContentResult {
     pub result: VideoJobResult,
     pub content: Option<VideoJobContent>,
     pub error: String,
+}
+
+/// `ResolveDurationFrames` through the model; `None` without one.
+fn resolve_duration_frames(model: Option<&dyn VideoModel>, seconds: &str) -> Option<i32> {
+    model.and_then(|model| model.resolve_duration_frames(seconds).ok())
+}
+
+/// `ValidateGenerationParameters` through the model; false without one.
+fn validate_generation_parameters(
+    model: Option<&dyn VideoModel>,
+    parameters: &VideoParameters,
+) -> bool {
+    model.is_some_and(|model| model.validate_parameters(parameters).is_ok())
+}
+
+/// `GenerationParametersJson` through the model; `{}` without one.
+fn generation_parameters_json(
+    model: Option<&dyn VideoModel>,
+    parameters: &VideoParameters,
+    seed: u64,
+    prompt_sha256: &str,
+) -> String {
+    model.map_or_else(|| "{}".into(), |m| m.parameters_json(parameters, seed, prompt_sha256))
 }
 
 fn is_h3_model(model: &str) -> bool {
@@ -189,10 +239,10 @@ fn model_matches_preset(model: &str, preset: &str) -> bool {
         )
 }
 
-fn matches_output_contract(request: &VideoJobRequest) -> bool {
+fn matches_output_contract(model: Option<&dyn VideoModel>, request: &VideoJobRequest) -> bool {
     let p = &request.parameters;
-    match resolve_duration_frames(&request.seconds) {
-        Ok(frames) if p.frames == frames && model_matches_preset(&request.model, &p.preset) => {}
+    match resolve_duration_frames(model, &request.seconds) {
+        Some(frames) if p.frames == frames && model_matches_preset(&request.model, &p.preset) => {}
         _ => return false,
     }
     if request.output_format == "mp4" {
@@ -263,6 +313,11 @@ fn is_video_id(id: &str) -> bool {
         && id[6..].bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+/// Lowercase hex SHA-256 (`crypto::Sha256Hex`).
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// A regular, non-symlinked file whose canonical path lies strictly inside
 /// `storage_root`; returns its size (`IsSafeRegularContent`).
 fn safe_regular_content(storage_root: &Path, candidate: &Path) -> Option<u64> {
@@ -306,6 +361,33 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The persisted `job.json` schema. v2 (Gufo issue #177) adds an optional
+/// `keyframes` provenance object; recovery still accepts v1, so completed
+/// jobs from before keyframes come back unchanged.
+const VIDEO_JOB_SCHEMA: &str = "gufo.video-job.v2";
+const LEGACY_VIDEO_JOB_SCHEMA: &str = "gufo.video-job.v1";
+const FIRST_FRAME_FILE_NAME: &str = "first_frame.img";
+const LAST_FRAME_FILE_NAME: &str = "last_frame.img";
+
+/// Appends the keyframe provenance block of the job directory to a JSON
+/// object (`AddKeyframeProvenance`).
+fn add_keyframe_provenance(root: Value, snapshot: &VideoJobSnapshot) -> Value {
+    if snapshot.first_frame_sha256.is_empty() && snapshot.last_frame_sha256.is_empty() {
+        return root;
+    }
+    let mut keyframes = Value::object();
+    let provenance =
+        |file: &str, sha256: &str| Value::object().with("file", file).with("sha256", sha256);
+    if !snapshot.first_frame_sha256.is_empty() {
+        keyframes
+            .set("first_frame", provenance(FIRST_FRAME_FILE_NAME, &snapshot.first_frame_sha256));
+    }
+    if !snapshot.last_frame_sha256.is_empty() {
+        keyframes.set("last_frame", provenance(LAST_FRAME_FILE_NAME, &snapshot.last_frame_sha256));
+    }
+    root.with("keyframes", keyframes)
+}
+
 fn snapshot_json(snapshot: &VideoJobSnapshot) -> String {
     let error = if snapshot.error_code.is_empty() {
         Value::Null
@@ -315,7 +397,7 @@ fn snapshot_json(snapshot: &VideoJobSnapshot) -> String {
             .with("message", snapshot.error_message.as_str())
     };
     let root = Value::object()
-        .with("schema", "gufo.video-job.v1")
+        .with("schema", VIDEO_JOB_SCHEMA)
         .with("id", snapshot.id.as_str())
         .with("status", snapshot.status.name())
         .with("progress", snapshot.progress)
@@ -328,7 +410,7 @@ fn snapshot_json(snapshot: &VideoJobSnapshot) -> String {
         .with("output_format", snapshot.output_format.as_str())
         .with("error", error);
     // Every member is finite, so serialisation cannot fail.
-    root.dump().unwrap_or_default() + "\n"
+    add_keyframe_provenance(root, snapshot).dump().unwrap_or_default() + "\n"
 }
 
 fn progress_percent(phase: &str, completed: i32, total: i32) -> i32 {
@@ -365,13 +447,49 @@ struct JobData {
 struct Job {
     id: String,
     directory: PathBuf,
-    cancellation: CancellationToken,
+    /// The staged keyframe anchors inside `directory` (Gufo issue #177);
+    /// `None` for a text-only job. They share the directory's lifetime.
+    first_frame_path: Option<PathBuf>,
+    last_frame_path: Option<PathBuf>,
+    cancelled: AtomicBool,
     data: Mutex<JobData>,
 }
 
 impl Job {
+    fn new(
+        id: String,
+        directory: PathBuf,
+        snapshot: VideoJobSnapshot,
+        request: VideoJobRequest,
+    ) -> Self {
+        Self {
+            id,
+            directory,
+            first_frame_path: None,
+            last_frame_path: None,
+            cancelled: AtomicBool::new(false),
+            data: Mutex::new(JobData {
+                snapshot,
+                request,
+                content_path: PathBuf::new(),
+                media_type: String::new(),
+                deleted: false,
+                logged_phase: String::new(),
+                logged_bucket: -1,
+            }),
+        }
+    }
+
     fn data(&self) -> MutexGuard<'_, JobData> {
         self.data.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }
 
@@ -391,6 +509,8 @@ struct Shared {
 }
 
 pub struct VideoJobService {
+    model: Option<Arc<dyn VideoModel>>,
+    model_aliases: Vec<String>,
     shared: Option<Arc<Shared>>,
     initialization_error: String,
     worker: Option<JoinHandle<()>>,
@@ -399,6 +519,10 @@ pub struct VideoJobService {
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn model(&self) -> Option<&dyn VideoModel> {
+        self.options.model.as_deref()
     }
 
     fn now(&self) -> i64 {
@@ -500,11 +624,13 @@ impl Shared {
             && integral(expires_at)
             && expires_at > completed_at
             && expires_at <= limit;
-        if value.member_str("schema", "") != "gufo.video-job.v1"
+        let schema = value.member_str("schema", "");
+        // v1 (before keyframes) and v2 (with their provenance) snapshots.
+        if (schema != VIDEO_JOB_SCHEMA && schema != LEGACY_VIDEO_JOB_SCHEMA)
             || !is_video_id(&snapshot.id)
             || snapshot.id != directory_id
             || !is_h3_model(&snapshot.model)
-            || resolve_duration_frames(&snapshot.seconds).is_err()
+            || resolve_duration_frames(self.model(), &snapshot.seconds).is_none()
             || !valid_output
             || !valid_numbers
             || expires_at <= now as f64
@@ -516,27 +642,30 @@ impl Shared {
         snapshot.created_at = created_at as i64;
         snapshot.completed_at = completed_at as i64;
         snapshot.expires_at = expires_at as i64;
-        snapshot.status = VideoJobStatus::Completed;
+        // The optional v2 provenance; v1 documents carry none.
+        if let Some(keyframes) = value.find("keyframes").filter(|k| k.is_object()) {
+            if let Some(first) = keyframes.find("first_frame").filter(|f| f.is_object()) {
+                snapshot.first_frame_sha256 = first.member_str("sha256", "");
+            }
+            if let Some(last) = keyframes.find("last_frame").filter(|l| l.is_object()) {
+                snapshot.last_frame_sha256 = last.member_str("sha256", "");
+            }
+        }
         let (content_path, media_type) = if snapshot.output_format == "mp4" {
             (path.join("output.mp4"), "video/mp4")
         } else {
             (path.join("output.ppm"), "image/x-portable-pixmap")
         };
         safe_regular_content(&self.canonical_storage_root, &content_path)?;
-        Some(Job {
-            id: snapshot.id.clone(),
-            directory: path.to_path_buf(),
-            cancellation: CancellationToken::default(),
-            data: Mutex::new(JobData {
-                snapshot,
-                request: VideoJobRequest::default(),
-                content_path,
-                media_type: media_type.into(),
-                deleted: false,
-                logged_phase: String::new(),
-                logged_bucket: -1,
-            }),
-        })
+        snapshot.status = VideoJobStatus::Completed;
+        let job =
+            Job::new(snapshot.id.clone(), path.to_path_buf(), snapshot, VideoJobRequest::default());
+        {
+            let mut data = job.data();
+            data.content_path = content_path;
+            data.media_type = media_type.into();
+        }
+        Some(job)
     }
 
     fn update_progress(&self, job: &Job, phase: &str, completed: i32, total: i32) {
@@ -635,19 +764,17 @@ impl Shared {
                 logging::memory_status()
             ),
         );
-        let mut generation = GenerationRequest {
-            model_root: self.options.model_root.clone(),
+        let mut generation = VideoRequest {
+            model_root: Some(self.options.model_root.clone()),
             source_manifest: self.options.source_manifest.clone(),
-            output_path: job.directory.join("output.mp4"),
-            frames_directory: if output_format == "ppm" {
-                job.directory.join("frames")
-            } else {
-                PathBuf::new()
-            },
-            latents_directory: PathBuf::new(),
+            output_path: Some(job.directory.join("output.mp4")),
+            frames_directory: (output_format == "ppm").then(|| job.directory.join("frames")),
+            latents_directory: None,
             prompt: String::new(),
             seed,
             parameters,
+            first_frame_path: job.first_frame_path.clone(),
+            last_frame_path: job.last_frame_path.clone(),
         };
         {
             // Delete can clear a queued or active prompt concurrently.
@@ -657,8 +784,10 @@ impl Shared {
             wipe(&mut data.request.prompt);
         }
         let prompt_hash = sha256_hex(generation.prompt.as_bytes());
+        // Gufo writes the model's report alone: its `ParametersReportJson`,
+        // which would merge the keyframe provenance, has no caller.
         let parameters_json =
-            generation_parameters_json(&generation.parameters, seed, &prompt_hash);
+            generation_parameters_json(self.model(), &generation.parameters, seed, &prompt_hash);
         if write_atomic(&job.directory.join("parameters.json"), parameters_json.as_bytes()).is_err()
         {
             wipe(&mut generation.prompt);
@@ -666,30 +795,31 @@ impl Shared {
             self.fail_locked(job, &mut state, "cannot persist video job parameters");
             return;
         }
-        let mut telemetry = GenerationTelemetry::default();
-        let outcome = match &self.options.runner {
-            Some(runner) => {
+        let outcome = match self.model() {
+            Some(model) => {
                 let mut progress = |phase: &str, completed: i32, total: i32| {
                     self.update_progress(job, phase, completed, total);
                 };
+                let is_cancelled = || job.is_cancelled();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    runner(&generation, &job.cancellation, &mut progress, &mut telemetry)
+                    model.generate(&generation, &is_cancelled, &mut progress)
                 }))
-                .unwrap_or_else(|_| Err("video generation backend failed unexpectedly".into()))
+                .map_err(|_| "video generation backend failed unexpectedly".to_owned())
+                .and_then(|outcome| outcome.map_err(|error| error.message().to_owned()))
             }
-            None => Err("video generation backend is unavailable".into()),
+            None => Err("video generation backend is unavailable".to_owned()),
         };
         wipe(&mut generation.prompt);
         let success = outcome.is_ok();
         if let Err(error) = &outcome
-            && !job.cancellation.is_cancelled()
+            && !job.is_cancelled()
         {
             logging::error("video", &format!("job={} event=backend_failed detail={error}", job.id));
         }
 
         let mut content_path = PathBuf::new();
         let mut media_type = String::new();
-        let mut output_ready = success && !job.cancellation.is_cancelled();
+        let mut output_ready = success && !job.is_cancelled();
         if output_ready && output_format == "mp4" {
             content_path = job.directory.join("output.mp4");
             media_type = "video/mp4".into();
@@ -709,15 +839,17 @@ impl Shared {
                 safe_regular_content(&self.canonical_storage_root, &content_path).is_some();
         }
         let mut storage_failure = false;
-        if output_ready
-            && write_atomic(
-                &job.directory.join("telemetry.json"),
-                generation_telemetry_json(&telemetry).as_bytes(),
-            )
-            .is_err()
-        {
-            output_ready = false;
-            storage_failure = true;
+        if output_ready {
+            let telemetry_json = match (&outcome, self.model()) {
+                (Ok(telemetry), Some(model)) => model.telemetry_json(telemetry),
+                _ => "{}".into(),
+            };
+            if write_atomic(&job.directory.join("telemetry.json"), telemetry_json.as_bytes())
+                .is_err()
+            {
+                output_ready = false;
+                storage_failure = true;
+            }
         }
 
         let (snapshot, deleted) = {
@@ -734,7 +866,7 @@ impl Shared {
                 if output_ready {
                     snapshot.status = VideoJobStatus::Completed;
                     snapshot.progress = 100;
-                } else if job.cancellation.is_cancelled() {
+                } else if job.is_cancelled() {
                     snapshot.status = VideoJobStatus::Cancelled;
                     snapshot.error_code = "cancelled".into();
                     snapshot.error_message = "video generation was cancelled".into();
@@ -789,35 +921,48 @@ impl Shared {
     }
 }
 
+/// Writes one keyframe anchor into the job directory and returns its
+/// SHA-256 (`stage_keyframe` of `Create`).
+fn stage_keyframe(directory: &Path, destination: &Path, bytes: &[u8]) -> Option<String> {
+    fs::create_dir_all(directory).ok()?;
+    let mut file = fs::File::create(destination).ok()?;
+    file.write_all(bytes).ok()?;
+    Some(sha256_hex(bytes))
+}
+
 impl VideoJobService {
     pub fn new(options: VideoJobServiceOptions) -> Self {
-        let failed =
-            |error: String| Self { shared: None, initialization_error: error, worker: None };
+        let model = options.model.clone();
+        let model_aliases = options.model_aliases.clone();
+        let failed = |error: String| Self {
+            model: model.clone(),
+            model_aliases: model_aliases.clone(),
+            shared: None,
+            initialization_error: error,
+            worker: None,
+        };
         if options.model_root.as_os_str().is_empty()
-            || options.source_manifest.as_os_str().is_empty()
             || options.storage_root.as_os_str().is_empty()
             || options.queue_capacity == 0
             || options.artifact_ttl.as_secs() == 0
         {
             return failed("invalid MiniMax H3 video job configuration".into());
         }
-        if options.runner.is_none() {
-            return failed(
-                "MiniMax H3 video serving requires a ROCm HIP-enabled build; no CPU inference \
-                 fallback is provided"
-                    .into(),
-            );
-        }
         if options.validate_model_inventory {
-            let Some(check) = &options.inventory_check else {
-                return failed(
-                    "MiniMax H3 video serving requires a ROCm HIP-enabled build; no CPU inference \
-                     fallback is provided"
-                        .into(),
-                );
+            let resolved = match (&options.model, &options.resolve) {
+                (None, _) => Err(String::new()),
+                (Some(_), None) => Ok(()),
+                (Some(_), Some(resolve)) => {
+                    resolve(&options.model_root, options.source_manifest.as_deref())
+                        .map_err(|error| error.message().to_owned())
+                }
             };
-            if let Err(error) = check(&options.model_root, &options.source_manifest) {
-                return failed(error);
+            if let Err(error) = resolved {
+                return failed(if error.is_empty() {
+                    "MiniMax H3 model not resolved".into()
+                } else {
+                    error
+                });
             }
         }
         if let Err(error) = fs::create_dir_all(&options.storage_root) {
@@ -848,6 +993,8 @@ impl VideoJobService {
             .spawn(move || worker_shared.run());
         match worker {
             Ok(worker) => Self {
+                model,
+                model_aliases,
                 shared: Some(shared),
                 initialization_error: String::new(),
                 worker: Some(worker),
@@ -864,6 +1011,31 @@ impl VideoJobService {
         self.initialization_error.clone()
     }
 
+    /// The model the service generates with, whose presets, durations and
+    /// checks the API applies before admission.
+    pub fn model(&self) -> Option<&dyn VideoModel> {
+        self.model.as_deref()
+    }
+
+    /// True for a canonical `minimax-h3` name or a configured alias (Gufo
+    /// #957).
+    pub fn serves_model(&self, name: &str) -> bool {
+        is_h3_model(name) || self.model_aliases.iter().any(|alias| alias == name)
+    }
+
+    /// The request's name as a canonical model: aliases map to the root
+    /// `minimax-h3`, unknown names are returned unchanged for rejection.
+    pub fn normalize_model(&self, name: &str) -> String {
+        if is_h3_model(name) {
+            return name.to_owned();
+        }
+        if self.serves_model(name) { "minimax-h3".to_owned() } else { name.to_owned() }
+    }
+
+    pub fn model_aliases(&self) -> &[String] {
+        &self.model_aliases
+    }
+
     pub fn create(&self, request: &VideoJobRequest) -> VideoJobCreateResult {
         let reject = |result: VideoJobResult, error: &str| VideoJobCreateResult {
             result,
@@ -877,19 +1049,31 @@ impl VideoJobService {
             || request.prompt.is_empty()
             || request.prompt.contains('\0')
             || (request.output_format != "mp4" && request.output_format != "ppm")
-            || validate_generation_parameters(&request.parameters).is_err()
-            || !matches_output_contract(request)
+            || !validate_generation_parameters(shared.model(), &request.parameters)
+            || !matches_output_contract(shared.model(), request)
         {
             return reject(VideoJobResult::Invalid, "invalid MiniMax H3 video job request");
         }
         let id =
             shared.options.id_factory.as_ref().map_or_else(random_video_id, |factory| factory());
-        let mut job_request = request.clone();
+        // The staged files carry the keyframes; the queued request keeps no
+        // copy of their bytes, where Gufo's keeps the whole request.
+        let mut job_request = VideoJobRequest {
+            model: request.model.clone(),
+            prompt: request.prompt.clone(),
+            size: request.size.clone(),
+            seconds: request.seconds.clone(),
+            output_format: request.output_format.clone(),
+            parameters: request.parameters.clone(),
+            seed: request.seed,
+            first_frame_bytes: Vec::new(),
+            last_frame_bytes: Vec::new(),
+        };
         if !is_video_id(&id) {
             wipe(&mut job_request.prompt);
             return reject(VideoJobResult::Invalid, "video job ID factory returned an invalid ID");
         }
-        let snapshot = VideoJobSnapshot {
+        let mut snapshot = VideoJobSnapshot {
             id: id.clone(),
             status: VideoJobStatus::Queued,
             created_at: shared.now(),
@@ -922,20 +1106,38 @@ impl VideoJobService {
                 }
                 Ok(false) => {}
             }
-            let job = Arc::new(Job {
-                id: id.clone(),
-                directory: directory.clone(),
-                cancellation: CancellationToken::default(),
-                data: Mutex::new(JobData {
-                    snapshot: snapshot.clone(),
-                    request: job_request,
-                    content_path: PathBuf::new(),
-                    media_type: String::new(),
-                    deleted: false,
-                    logged_phase: String::new(),
-                    logged_bucket: -1,
-                }),
+            // Keyframe anchors go into the job directory (Gufo issue #177),
+            // so deletion and expiry reclaim them with the outputs; the
+            // snapshot carries their SHA-256 before `job.json` is written.
+            let stage = |bytes: &[u8], name: &str, sha256: &mut String| {
+                if bytes.is_empty() {
+                    return Some(None);
+                }
+                let destination = directory.join(name);
+                *sha256 = stage_keyframe(&directory, &destination, bytes)?;
+                Some(Some(destination))
+            };
+            let first = stage(
+                &request.first_frame_bytes,
+                FIRST_FRAME_FILE_NAME,
+                &mut snapshot.first_frame_sha256,
+            );
+            let last = first.as_ref().and_then(|_| {
+                stage(
+                    &request.last_frame_bytes,
+                    LAST_FRAME_FILE_NAME,
+                    &mut snapshot.last_frame_sha256,
+                )
             });
+            let (Some(first_frame_path), Some(last_frame_path)) = (first, last) else {
+                let _ = fs::remove_dir_all(&directory);
+                wipe(&mut job_request.prompt);
+                return reject(VideoJobResult::IoError, "cannot stage keyframe anchors");
+            };
+            let mut job = Job::new(id.clone(), directory.clone(), snapshot.clone(), job_request);
+            job.first_frame_path = first_frame_path;
+            job.last_frame_path = last_frame_path;
+            let job = Arc::new(job);
             state.jobs.insert(id.clone(), job.clone());
             state.queue.push_back(job.clone());
             if let Err(error) = shared.persist(&snapshot) {
@@ -1033,7 +1235,7 @@ impl VideoJobService {
                 wipe(&mut data.request.prompt);
                 data.snapshot.clone()
             };
-            job.cancellation.cancel();
+            job.cancel();
             let was_active = state.active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &job));
             state.queue.retain(|queued| !Arc::ptr_eq(queued, &job));
             (job, snapshot, was_active)
@@ -1059,10 +1261,10 @@ impl Drop for VideoJobService {
         {
             let state = shared.state();
             if let Some(active) = &state.active {
-                active.cancellation.cancel();
+                active.cancel();
             }
             for job in &state.queue {
-                job.cancellation.cancel();
+                job.cancel();
                 wipe(&mut job.data().request.prompt);
             }
         }

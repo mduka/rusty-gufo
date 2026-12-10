@@ -319,19 +319,21 @@ pub(super) fn list_models(
         data.push(entry);
     }
     if let Some(video) = services.video_jobs.as_ref().filter(|v| v.ready()) {
-        let _ = video;
         data.push(
             model_entry("minimax-h3", "operator-supplied-minimax").with("capability", "video"),
         );
-        for preset in [
+        // The preset-selecting names, then the configured
+        // `--served-model-name` aliases of the root model (Gufo #957).
+        let presets = [
             "minimax-h3-exact",
             "minimax-h3-fast",
             "minimax-h3-aggressive",
             "minimax-h3-dev",
             "minimax-h3-fullres",
-        ] {
+        ];
+        for id in presets.into_iter().chain(video.model_aliases().iter().map(String::as_str)) {
             data.push(
-                model_entry(preset, "operator-supplied-minimax")
+                model_entry(id, "operator-supplied-minimax")
                     .with("root", "minimax-h3")
                     .with("capability", "video"),
             );

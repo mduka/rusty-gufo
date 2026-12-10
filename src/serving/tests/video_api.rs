@@ -1,18 +1,27 @@
-//! Port of `tests/cli/video_api_test.cpp`.
+//! Port of Gufo v0.40.0's `tests/serving/api/video_api_test.cpp`, with the
+//! fake runner as the generation of a fake MiniMax H3 model
+//! (`fake_video`), whose presets and checks Gufo's test takes from the
+//! registered provider.
+
+mod fake_video;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_core::json::Value;
+use gufo_core::text::Error;
+use gufo_ext_video::{
+    CancellationCheck, VideoError, VideoModel, VideoProgress, VideoRequest, VideoTelemetry,
+};
 use gufo_serve::http::{HttpRequest, HttpResponse};
 use gufo_serve::video_api::handle_video_api_request;
-use gufo_serve::video_jobs::{
-    CancellationToken, GenerationRequest, VideoJobService, VideoJobServiceOptions, VideoRunner,
-};
-use gufo_serve::video_model::GenerationProgress;
+use gufo_serve::video_jobs::{VideoJobService, VideoJobServiceOptions};
+use sha2::{Digest, Sha256};
+
+use fake_video::FakeVideoModel;
 
 fn next_id() -> String {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -23,13 +32,17 @@ fn next_id() -> String {
 struct RunnerState {
     released: bool,
     calls: usize,
-    latest: GenerationRequest,
+    latest: VideoRequest,
 }
 
 struct FakeRunner {
     blocked: bool,
     state: Mutex<RunnerState>,
     condition: Condvar,
+}
+
+fn failed(message: impl Into<String>) -> VideoError {
+    VideoError::Failed(Error::runtime(message))
 }
 
 impl FakeRunner {
@@ -39,10 +52,10 @@ impl FakeRunner {
 
     fn run(
         &self,
-        request: &GenerationRequest,
-        cancellation: &CancellationToken,
-        progress: &mut GenerationProgress<'_>,
-    ) -> Result<(), String> {
+        request: &VideoRequest,
+        cancellation: CancellationCheck<'_>,
+        progress: VideoProgress<'_>,
+    ) -> Result<VideoTelemetry, VideoError> {
         {
             let mut state = self.state.lock().expect("runner");
             state.calls += 1;
@@ -52,27 +65,27 @@ impl FakeRunner {
         progress("denoiser", 1, 2);
         {
             let mut state = self.state.lock().expect("runner");
-            while self.blocked && !state.released && !cancellation.is_cancelled() {
+            while self.blocked && !state.released && !cancellation() {
                 state =
                     self.condition.wait_timeout(state, Duration::from_millis(5)).expect("runner").0;
             }
         }
-        if cancellation.is_cancelled() {
-            return Err("cancelled".into());
+        if cancellation() {
+            return Err(failed("cancelled"));
         }
+        let io = |error: std::io::Error| failed(error.to_string());
         if request.parameters.mux {
-            fs::create_dir_all(request.output_path.parent().expect("parent"))
-                .map_err(|e| e.to_string())?;
-            fs::write(&request.output_path, "fake-video-content").map_err(|e| e.to_string())
+            let output = request.output_path.as_ref().expect("output path");
+            fs::create_dir_all(output.parent().expect("parent")).map_err(io)?;
+            fs::write(output, "fake-video-content").map_err(io)?;
         } else {
-            fs::create_dir_all(&request.frames_directory).map_err(|e| e.to_string())?;
+            let frames = request.frames_directory.as_ref().expect("frames directory");
+            fs::create_dir_all(frames).map_err(io)?;
             let frame = request.parameters.selected_frames[0];
-            fs::write(
-                request.frames_directory.join(format!("frame-{frame:04}.ppm")),
-                "P6\n1 1\n255\nabc",
-            )
-            .map_err(|e| e.to_string())
+            fs::write(frames.join(format!("frame-{frame:04}.ppm")), "P6\n1 1\n255\nabc")
+                .map_err(io)?;
         }
+        Ok(VideoTelemetry::default())
     }
 
     fn wait_for_calls(&self, expected: usize) {
@@ -89,30 +102,44 @@ impl FakeRunner {
         self.condition.notify_all();
     }
 
-    fn latest(&self) -> GenerationRequest {
+    fn latest(&self) -> VideoRequest {
         self.state.lock().expect("runner").latest.clone()
     }
 }
 
-fn service(root: &Path, runner: &Arc<FakeRunner>) -> Arc<VideoJobService> {
+/// `Options`: the fake runner as the model's generation; `model` is false
+/// for a service without a model (Gufo's test before the provider is
+/// registered).
+fn options(root: &Path, runner: &Arc<FakeRunner>, model: bool) -> VideoJobServiceOptions {
     let runner = runner.clone();
-    let boxed: VideoRunner = Box::new(move |request, cancellation, progress, _| {
-        runner.run(request, cancellation, progress)
+    let model: Option<Arc<dyn VideoModel>> = model.then(|| {
+        FakeVideoModel::new(Box::new(move |request, cancellation, progress| {
+            runner.run(request, cancellation, progress)
+        })) as Arc<dyn VideoModel>
     });
-    let service = VideoJobService::new(VideoJobServiceOptions {
+    VideoJobServiceOptions {
         model_root: "/private/models/MiniMax-H3".into(),
-        source_manifest: "/private/manifest.json".into(),
+        source_manifest: Some("/private/manifest.json".into()),
         storage_root: root.to_path_buf(),
         queue_capacity: 1,
         artifact_ttl: Duration::from_secs(60),
+        model_aliases: Vec::new(),
         validate_model_inventory: false,
         id_factory: Some(Box::new(next_id)),
         now: Some(Box::new(|| 1000)),
-        runner: Some(boxed),
-        inventory_check: None,
-    });
+        model,
+        resolve: None,
+    }
+}
+
+fn ready(options: VideoJobServiceOptions) -> Arc<VideoJobService> {
+    let service = VideoJobService::new(options);
     assert!(service.ready(), "{}", service.initialization_error());
     Arc::new(service)
+}
+
+fn service(root: &Path, runner: &Arc<FakeRunner>) -> Arc<VideoJobService> {
+    ready(options(root, runner, true))
 }
 
 fn send(
@@ -142,6 +169,10 @@ fn post(service: &Arc<VideoJobService>, body: &str) -> HttpResponse {
     send(service, "POST", "/v1/videos", body.as_bytes(), "", "")
 }
 
+fn post_json(service: &Arc<VideoJobService>, body: &str) -> HttpResponse {
+    send(service, "POST", "/v1/videos", body.as_bytes(), "", "application/json")
+}
+
 fn get(service: &Arc<VideoJobService>, path: &str) -> HttpResponse {
     send(service, "GET", path, b"", "", "")
 }
@@ -161,6 +192,28 @@ fn multipart(boundary: &str, fields: &[(&str, &str)]) -> Vec<u8> {
     body.into_bytes()
 }
 
+/// `MultipartWithFile`: the text fields, then one file part.
+fn multipart_with_file(
+    boundary: &str,
+    fields: &[(&str, &str)],
+    file_field: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let mut body = multipart(boundary, fields);
+    body.truncate(body.len() - boundary.len() - 6);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; \
+             filename=\"{filename}\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
 fn created_id(response: &HttpResponse) -> String {
     gufo_core::json::parse(&response.body).expect("JSON").member_str("id", "")
 }
@@ -174,6 +227,46 @@ fn wait_completed(service: &Arc<VideoJobService>, id: &str) {
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("video API job did not complete");
+}
+
+/// An 8x8 RGB PNG (deterministic), shared by the keyframe anchor tests.
+const TEST_PNG_HEX: &str = concat!(
+    "89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc000000d3",
+    "49",
+    "44415478da01c80037ff00890e1b896bb8a51d9175f4f62070f7458b646d01cd846a820061",
+    "25",
+    "9381f9d054edc912acceee87efd4e2fcb59d8530c7da0045b40b0b32e8b78d01e387a69985",
+    "e7",
+    "d495948ef83db07832006e99832f770077db39e9e57ef74adf95032c71f1f5badb8a002fb5",
+    "fb",
+    "e52618bcb871f32656b9b6d7128bc4136aad9351e20078e9738ea030a904a918aa2eeea9cf",
+    "75",
+    "8f5ce44265893b3a005613eb7a4548db9fe13fd1068003c7926df491591d77f792006f1563",
+    "62",
+    "7560ef6a1999fadeb3a4bf69878c838ed546e6ea8a8b677f8f947a010000000049454e44ae",
+    "42",
+    "6082",
+);
+
+fn hex_to_bytes(hex: &str) -> Vec<u8> {
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("hex"), 16).expect("hex"))
+        .collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `StagedSha256`.
+fn staged_sha256(path: &Path) -> String {
+    sha256_hex(&fs::read(path).expect("staged anchor"))
+}
+
+fn path(path: &Option<PathBuf>) -> &Path {
+    path.as_deref().expect("staged anchor path")
 }
 
 #[test]
@@ -250,7 +343,11 @@ fn lifecycle_and_range() {
 fn validation() {
     let base = tempfile::tempdir().expect("tempdir");
     let runner = FakeRunner::new(false);
-    let service = service(&base.path().join("validation"), &runner);
+    let mut options = options(&base.path().join("validation"), &runner, true);
+    // One configured alias exercises the repeated --served-model-name path
+    // (Gufo #957); every other name check below stays unserved.
+    options.model_aliases = vec!["swap-alias".into()];
+    let service = ready(options);
     let fullres = post(
         &service,
         r#"{"model":"minimax-h3","prompt":"A goalkeeper saves a shot","size":"1344x768","seconds":5}"#,
@@ -267,6 +364,28 @@ fn validation() {
         "API maps 1344x768 five-second request to the exact preset"
     );
     wait_completed(&service, &created_id(&fullres));
+
+    // A configured alias creates a job on the root model and reports the
+    // canonical ID; an unserved name stays rejected (Gufo #957).
+    let aliased =
+        post(&service, r#"{"model":"swap-alias","prompt":"x","size":"1344x768","seconds":5}"#);
+    assert!(
+        aliased.status == 202 && text(&aliased).contains("\"model\":\"minimax-h3\""),
+        "configured aliases create root-model jobs: {}",
+        text(&aliased)
+    );
+    runner.wait_for_calls(2);
+    assert_eq!(
+        runner.latest().parameters.preset,
+        "exact-1344x768",
+        "the alias request resolves like the root model"
+    );
+    wait_completed(&service, &created_id(&aliased));
+    assert_eq!(
+        post(&service, r#"{"model":"swap-typo","prompt":"x","seconds":"1"}"#).status,
+        400,
+        "names the video process does not serve stay rejected"
+    );
 
     let expect_error = |body: &str, code: &str, message: &str| {
         let response = post(&service, body);
@@ -351,7 +470,7 @@ fn validation() {
         "multipart/form-data; boundary=\"gufo-openai-video-boundary\"",
     );
     assert_eq!(accepted.status, 202, "OpenAI-style multipart text-to-video request is admitted");
-    runner.wait_for_calls(2);
+    runner.wait_for_calls(3);
     assert_eq!(
         runner.latest().parameters.preset,
         "fast-384",
@@ -624,4 +743,125 @@ fn queue_saturation() {
     );
     runner.wait_for_calls(2);
     runner.release();
+}
+
+#[test]
+fn keyframe_anchors() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let runner = FakeRunner::new(false);
+    let service = service(&base.path().join("keyframes"), &runner);
+    let png = hex_to_bytes(TEST_PNG_HEX);
+    let png_sha = sha256_hex(&png);
+
+    let created_body = format!(
+        r#"{{"model":"minimax-h3-dev","prompt":"anchor adherence","size":"256x256","seconds":"1","gufo":{{"output_format":"ppm"}},"first_frame":"data:image/png;base64,{}"}}"#,
+        gufo_base64::encode_to_string(&png)
+    );
+    let created = post_json(&service, &created_body);
+    assert_eq!(created.status, 202, "keyframe data URL request is accepted: {}", text(&created));
+    let id = created_id(&created);
+    runner.wait_for_calls(1);
+    let generation = runner.latest();
+    assert!(
+        generation.first_frame_path.is_some() && generation.last_frame_path.is_none(),
+        "first-frame anchor reaches the runner alone"
+    );
+    let first = path(&generation.first_frame_path);
+    assert!(first.exists(), "the staged anchor file exists inside the job directory");
+    assert_eq!(staged_sha256(first), png_sha, "staged anchor bytes are verbatim");
+    // Read job.json only once the worker is done replacing it.
+    wait_completed(&service, &id);
+    let persisted =
+        fs::read_to_string(first.parent().expect("job directory").join("job.json")).expect("job");
+    assert!(
+        persisted.contains("keyframes") && persisted.contains(&png_sha),
+        "job.json records keyframe provenance: {persisted}"
+    );
+    let deleted = send(&service, "DELETE", &format!("/v1/videos/{id}"), b"", "", "");
+    assert!(
+        deleted.status == 200 && !first.exists(),
+        "DELETE sweeps staged anchors with the job directory"
+    );
+
+    let boundary = "gufo-keyframe-boundary";
+    let body = multipart_with_file(
+        boundary,
+        &[
+            ("model", "minimax-h3-dev"),
+            ("prompt", "multipart anchor"),
+            ("size", "256x256"),
+            ("seconds", "1"),
+            ("gufo", r#"{"output_format":"ppm"}"#),
+        ],
+        "last_frame",
+        "scene.png",
+        &png,
+    );
+    let uploaded = send(
+        &service,
+        "POST",
+        "/v1/videos",
+        &body,
+        "",
+        "multipart/form-data; boundary=gufo-keyframe-boundary",
+    );
+    assert_eq!(uploaded.status, 202, "multipart keyframe file part is accepted");
+    runner.wait_for_calls(2);
+    let from_upload = runner.latest();
+    assert!(
+        from_upload.first_frame_path.is_none() && from_upload.last_frame_path.is_some(),
+        "multipart last_frame anchor reaches the runner"
+    );
+    assert_eq!(
+        staged_sha256(path(&from_upload.last_frame_path)),
+        png_sha,
+        "multipart staged anchor bytes are verbatim"
+    );
+    wait_completed(&service, &created_id(&uploaded));
+
+    let rejected = |body: &str, code: &str, message: &str| {
+        let response = post_json(&service, body);
+        assert!(
+            response.status == 400 && text(&response).contains(code),
+            "{message}: {}",
+            text(&response)
+        );
+    };
+    rejected(
+        r#"{"model":"minimax-h3","prompt":"x","seconds":5,"first_frame":"data:image/png;base64,!!!!not base64!!!!"}"#,
+        "invalid_frame_image",
+        "an undecodable data URL anchor is rejected",
+    );
+    rejected(
+        r#"{"model":"minimax-h3","prompt":"x","seconds":5,"first_frame":"https://example.com/frame.png"}"#,
+        "invalid_frame_image",
+        "a remote URL anchor is rejected without fetching",
+    );
+    rejected(
+        r#"{"model":"minimax-h3","prompt":"x","seconds":5,"first_frame":7}"#,
+        "invalid_frame_image",
+        "a non-string anchor is rejected",
+    );
+    rejected(
+        r#"{"model":"minimax-h3","prompt":"x","seconds":5,"references":["a"]}"#,
+        "unsupported_input_reference",
+        "ordered references remain rejected while keyframes work",
+    );
+}
+
+/// Before registration: the decoder's first provider call reports the
+/// missing provider as a duration error (here: a service without a model).
+#[test]
+fn provider_absent() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let runner = FakeRunner::new(false);
+    let service = ready(options(&base.path().join("absent"), &runner, false));
+    let response = post(&service, r#"{"model":"minimax-h3","prompt":"x","seconds":"5"}"#);
+    assert!(
+        response.status == 400
+            && text(&response).contains("\"code\":\"invalid_seconds\"")
+            && text(&response).contains("video provider 'minimax-h3' not available"),
+        "an absent provider rejects the duration: {}",
+        text(&response)
+    );
 }

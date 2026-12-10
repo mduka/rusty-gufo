@@ -8,8 +8,8 @@ use crate::dispatch::print;
 
 /// The commands, in help order: name and description.
 // rusty-gufo: the commands this build runs. `arbiter` is rusty-gufo's own;
-// `video`, `speak`, `decide` and `extension` are not ported, so the binary
-// refuses them.
+// `speak`, `decide` and `extension` are not ported, so the binary refuses
+// them.
 const COMMANDS: &[(&str, &str)] = &[
     ("serve", "Start the OpenAI-compatible HTTP server"),
     ("arbiter", "Share the GPU between serve processes"),
@@ -17,6 +17,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("chat", "Start an interactive terminal conversation"),
     ("bench", "Benchmark prompt processing and token generation"),
     ("eval", "Evaluate an OpenAI-compatible text server"),
+    ("video", "Generate MiniMax H3 text-to-video"),
     ("transcribe", "Transcribe WAV audio with a speech recognition model"),
     ("diagnose", "Inspect system hardware, memory, and drivers"),
     ("model", "Download, list, update and remove model weights"),
@@ -30,8 +31,7 @@ fn command(program: &[u8]) -> Command {
     );
     let mut command = Command::new("gufo")
         .bin_name(program)
-        // rusty-gufo: without MiniMax H3 video generation.
-        .about("Fast LLM & DiT inference engine for AMD Strix Halo (gfx1151).")
+        .about("Fast LLM & DiT video inference engine for AMD Strix Halo (gfx1151).")
         .after_help(after)
         .no_binary_name(true)
         .disable_help_flag(true)

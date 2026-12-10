@@ -23,6 +23,7 @@ to make it faster. How to use a model is on its page under
 | EmbeddingGemma 2 | `src/models/embedding_gemma2` | Gufo v0.34.0 | [checks](embeddinggemma-2/CHECKS.md) | [experiments](embeddinggemma-2/EXPERIMENTS.md) |
 | Qwen3-Reranker-0.6B | `src/models/qwen3_reranker` | Gufo v0.40.0 | [checks](qwen3-reranker-0.6b/CHECKS.md) | [experiments](qwen3-reranker-0.6b/EXPERIMENTS.md) |
 | Qwen-Image-2.1 | `src/models/qwen_image_21` | Gufo v0.34.0 | [checks](qwen-image-2.1/CHECKS.md) | [experiments](qwen-image-2.1/EXPERIMENTS.md) |
+| MiniMax H3 | `src/models/minimax_h3` | Gufo v0.40.0 | [checks](minimax-h3/CHECKS.md) | [experiments](minimax-h3/EXPERIMENTS.md) |
 | Loom packages | `src/models/loom` | Gufo v0.36.0 (`src/models/loom`) | [checks](loom/CHECKS.md) | [experiments](loom/EXPERIMENTS.md) |
 
 The extensions are built on the Gufo revisions [relation to Gufo](../PARITY.md)
