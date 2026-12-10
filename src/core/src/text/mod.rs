@@ -14,11 +14,11 @@ pub use error::{
     SCHEDULER_FAILED_MESSAGE,
 };
 pub use runner::{
-    CacheLog, CancellationCheck, ComponentCacheResources, ContinuationInputPrefix, DeviceStatus,
-    HOST_SNAPSHOT_HEADROOM_BYTES, HostMemorySample, InitialOutputState, NoPromptContext,
-    PromptContext, ReasoningMarkup, ReasoningTags, Sampler, TextDecodeSelection, TextDecodeStep,
-    TextExecutionPlan, TextExecutionPlanKind, TextModelRunner, TextPrefillPass,
-    TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
+    BatchFallbackLog, BatchFallbacks, CacheLog, CancellationCheck, ComponentCacheResources,
+    ContinuationInputPrefix, DeviceStatus, HOST_SNAPSHOT_HEADROOM_BYTES, HostMemorySample,
+    InitialOutputState, NoPromptContext, PromptContext, ReasoningMarkup, ReasoningTags, Sampler,
+    TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextExecutionPlanKind, TextModelRunner,
+    TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
     TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerMeasuredResources,
     TextRunnerNgramRows, TextRunnerResourceClaim, TextRunnerState, TextSchedulingProfile, Token,
     cgroup_available_bytes, component_cache_hooks, default_advance_batch, default_decode_batch,

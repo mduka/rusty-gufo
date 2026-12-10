@@ -11,8 +11,8 @@ use std::time::Instant;
 use gufo_core::json_constraint::{ConstraintVocabulary, Piece, ToolFormat, ToolSyntax};
 use gufo_core::sampling::{SamplerState, SamplingConfig, collect_logprobs};
 use gufo_core::text::{
-    self, ChatRequest, Error, InitialOutputState, PromptContext, ReasoningMarkup, ReasoningTags,
-    Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner,
+    self, BatchFallbacks, ChatRequest, Error, InitialOutputState, PromptContext, ReasoningMarkup,
+    ReasoningTags, Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner,
     TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
     TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
     TextSchedulingProfile, Token,
@@ -1236,6 +1236,10 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
             }
             _ => text::default_decode_step(self, slot, max_tokens, sampler),
         })
+    }
+
+    fn batch_fallbacks(&self) -> BatchFallbacks {
+        self.engine.batch_fallbacks()
     }
 
     /// Requests decoding together: with shared rounds one verification pass

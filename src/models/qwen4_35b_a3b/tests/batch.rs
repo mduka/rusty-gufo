@@ -2,7 +2,8 @@
 //! positions decode and verify chains together, and every logit row equals
 //! the session's own forward bit for bit (shared projections, private
 //! state, the batched Gated DeltaNet), also where the batch is wider than
-//! one vector tile:
+//! one vector tile. The same holds with separate attention projections,
+//! which a model file whose Q/K/V are not all Q8_0 keeps:
 //! cargo test -p gufo-qwen4-35b-a3b --features gpu --test batch
 
 #![cfg(feature = "gpu")]
@@ -11,12 +12,13 @@
 mod common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common::trunk_path;
 use gufo_hip::{MappedFile, Stream};
 use gufo_qwen4_35b_a3b::batch::BatchItem;
-use gufo_qwen4_35b_a3b::device::DeviceModel;
+use gufo_qwen4_35b_a3b::config::Config;
+use gufo_qwen4_35b_a3b::device::{Block, DeviceModel};
 use gufo_qwen4_35b_a3b::executor::{Executor, ForwardMode, Options, SessionMode};
 use gufo_qwen4_35b_a3b::ngram::NgramTable;
 use gufo_qwen4_35b_a3b::weights::{GgufFiles, ModelTensors};
@@ -37,14 +39,54 @@ fn prompt() -> Vec<i32> {
         .collect()
 }
 
+/// One model load at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 #[test]
 fn batched_forwards_match_isolated_ones() {
+    batched_forwards_match_isolated(false);
+}
+
+/// The batch projects separate Q, K and V over all rows and every session
+/// reads its query/gate rows at their own stride, as Gufo's
+/// `ForwardBatchImpl` does. The trunk's stacked Q8_0 rows stand in for
+/// such a file's projections. It refused them, so every batch of such a
+/// model fell back to one session at a time.
+#[test]
+fn batched_forwards_with_separate_attention_projections_match_isolated_ones() {
+    batched_forwards_match_isolated(true);
+}
+
+/// Splits every stacked [q|gate ; k ; v] projection into three matrices
+/// sharing its rows.
+fn separate_attention_projections(device: &mut DeviceModel, c: &Config) {
+    let (q_rows, kv_rows) = (2 * c.attention_q_dim(), c.attention_kv_dim());
+    let mut split = 0;
+    for layer in &mut device.layers {
+        if let Block::Attention(a) = &mut layer.block {
+            let qkv = a.qkv.take().unwrap();
+            assert_eq!(qkv.rows, q_rows + 2 * kv_rows);
+            a.q = qkv.first_rows(q_rows);
+            a.k = qkv.last_rows(2 * kv_rows).and_then(|kv| kv.first_rows(kv_rows));
+            a.v = qkv.last_rows(kv_rows);
+            assert!(a.q.is_some() && a.k.is_some() && a.v.is_some());
+            split += 1;
+        }
+    }
+    assert!(split > 0, "no attention layer to split");
+}
+
+fn batched_forwards_match_isolated(separate: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let files = GgufFiles::open(&trunk_path()).unwrap();
     let model = ModelTensors::bind(&files.parse().unwrap()).unwrap();
     let mapped: Vec<Arc<MappedFile>> =
         files.paths.iter().map(|p| MappedFile::open(p).unwrap()).collect();
     let stream = Stream::new().unwrap();
-    let device = DeviceModel::upload(&stream, &model, &mapped, None).unwrap();
+    let mut device = DeviceModel::upload(&stream, &model, &mapped, None).unwrap();
+    if separate {
+        separate_attention_projections(&mut device, &model.config);
+    }
     let table = model.ple_table.as_ref().unwrap();
     let shard = std::fs::File::open(&files.paths[table.shard]).unwrap();
     let ngram = NgramTable::open(

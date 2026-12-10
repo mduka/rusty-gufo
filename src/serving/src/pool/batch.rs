@@ -3,6 +3,26 @@
 use super::*;
 
 impl<R: TextModelRunner> TextRunnerPool<R> {
+    /// Logs and counts the batches the runner decoded one request at a time
+    /// since the last call ([`TextModelRunner::batch_fallbacks`]).
+    fn note_batch_fallbacks(&self, requests: usize) {
+        let fallbacks = self.validated.runner.batch_fallbacks();
+        let seen = self.batch_fallbacks_seen.swap(fallbacks.count, Ordering::AcqRel);
+        if fallbacks.count <= seen {
+            return;
+        }
+        let new = fallbacks.count - seen;
+        crate::metrics::metrics().decode_batch_fallbacks.add(new);
+        logging::debug(
+            "scheduler",
+            &format!(
+                "a batch of {requests} requests fell back to decoding one at a time ({} so far): {}",
+                fallbacks.count,
+                fallbacks.last_reason.as_deref().unwrap_or("no reason given"),
+            ),
+        );
+    }
+
     /// The smallest batched plan covering `ready_requests`, else the widest,
     /// else serial.
     pub fn select_decode_plan(&self, ready_requests: usize) -> Result<TextExecutionPlan> {
@@ -77,7 +97,9 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                 .ok_or_else(|| Error::logic("invalid request in batched text advance"))?;
             advances.push(TextRunnerAdvance { state: inner.state_mut()?, token });
         }
-        let results = self.validated.runner.advance_batch(&mut advances)?;
+        let results = self.validated.runner.advance_batch(&mut advances);
+        self.note_batch_fallbacks(advances.len());
+        let results = results?;
         drop(advances);
         if results.len() != inners.len() {
             return Err(Error::runtime("text runner returned an invalid advance batch size"));
@@ -137,7 +159,9 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             let (state, sampler) = inner.state_and_sampler()?;
             decodes.push(TextRunnerDecode { state, max_tokens: budget, sampler });
         }
-        let steps = self.validated.runner.decode_batch(&mut decodes)?;
+        let steps = self.validated.runner.decode_batch(&mut decodes);
+        self.note_batch_fallbacks(decodes.len());
+        let steps = steps?;
         drop(decodes);
         if steps.len() != inners.len() {
             return Err(Error::runtime("text runner returned an invalid decode batch size"));

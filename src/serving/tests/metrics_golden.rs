@@ -1,7 +1,9 @@
 //! Port of Gufo 0.39.0's `tests/serving/metrics/metrics_golden_test.cpp`:
 //! the text server's `/metrics` scraped after each recorded step equals
-//! Gufo's golden (`tests/fixtures/metrics/text_server.golden`) byte for byte.
-//! Its own binary, so the process-wide counters start at zero.
+//! Gufo's golden (`tests/fixtures/metrics/text_server.golden`) byte for byte,
+//! once rusty-gufo's own families ([`OWN_FAMILIES`]) are taken out; those are
+//! checked to be present instead. Its own binary, so the process-wide
+//! counters start at zero.
 
 mod common;
 mod http_fixture;
@@ -13,6 +15,28 @@ use gufo_serve::metrics::{metrics, record_server_metrics};
 use http_fixture::{RunningServer, body_of, expect_status};
 
 const GOLDEN: &str = include_str!("../../../tests/fixtures/metrics/text_server.golden");
+
+/// The text registry's families Gufo does not have (docs/SERVER.md).
+const OWN_FAMILIES: &[&str] = &["gufo_decode_batch_fallbacks_total"];
+
+/// The scrape without [`OWN_FAMILIES`], after checking each is there.
+fn without_own_families(body: &str) -> String {
+    let sample = |line: &str, family: &str| {
+        line.strip_prefix(family).is_some_and(|rest| rest.starts_with([' ', '{']))
+    };
+    for family in OWN_FAMILIES {
+        assert!(body.contains(&format!("# TYPE {family} ")), "{family} missing:\n{body}");
+    }
+    body.lines()
+        .filter(|line| {
+            !OWN_FAMILIES.iter().any(|family| {
+                let comment = line.strip_prefix("# HELP ").or_else(|| line.strip_prefix("# TYPE "));
+                comment.is_some_and(|rest| sample(rest, family)) || sample(line, family)
+            })
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
 
 fn seed_scheduler_counters(device_lost: u64, processing: i64, deferred: i64) {
     let metrics = metrics();
@@ -45,7 +69,7 @@ fn scrape(server: &RunningServer) -> String {
     expect_status(&response, 200);
     let head = &response[..response.find("\r\n\r\n").expect("head")];
     assert!(head.contains("Content-Type: text/plain; version=0.0.4\r\n"), "{head}");
-    body_of(&response).to_owned()
+    without_own_families(body_of(&response))
 }
 
 #[test]

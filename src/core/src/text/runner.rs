@@ -218,6 +218,38 @@ pub struct TextRunnerResourceClaim {
     pub demand_mapped_state_bytes: Option<usize>,
 }
 
+/// Batches of concurrent requests that a runner's engine decoded one request
+/// at a time instead, after the batch itself failed: how many so far and why
+/// the last one did. Gufo's engines fall back silently; rusty-gufo reports it
+/// (`TextModelRunner::batch_fallbacks`) so the fallback is visible in the log,
+/// in `/metrics` and to tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchFallbacks {
+    pub count: u64,
+    pub last_reason: Option<String>,
+}
+
+/// An engine's record of its [`BatchFallbacks`], shared with whoever reads
+/// them, so that reading takes none of the engine's locks.
+#[derive(Debug, Default)]
+pub struct BatchFallbackLog {
+    fallbacks: std::sync::Mutex<BatchFallbacks>,
+}
+
+impl BatchFallbackLog {
+    /// One more batch fell back, for `reason`.
+    pub fn record(&self, reason: &str) {
+        let mut fallbacks =
+            self.fallbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        fallbacks.count += 1;
+        fallbacks.last_reason = Some(reason.to_owned());
+    }
+
+    pub fn snapshot(&self) -> BatchFallbacks {
+        self.fallbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TextRunnerMeasuredResources {
     pub per_request_state_bytes: Option<usize>,
@@ -837,6 +869,12 @@ pub trait TextModelRunner: Send + Sync + 'static {
         Ok(default_advance_batch(self, advances))
     }
 
+    /// Batches that fell back to one request at a time after failing
+    /// ([`BatchFallbacks`]); none for a runner whose engine never batches.
+    fn batch_fallbacks(&self) -> BatchFallbacks {
+        BatchFallbacks::default()
+    }
+
     fn checkpoint_position(&self, state: &Self::State) -> Result<usize>;
 
     /// The component cache's adapter and backing (Gufo
@@ -1179,4 +1217,21 @@ pub const HOST_SNAPSHOT_HEADROOM_BYTES: u64 = 4 << 30;
 /// of a fresh sample.
 pub fn host_snapshot_ceiling_bytes() -> usize {
     usize::try_from(sample_host_memory().snapshot_ceiling_bytes()).unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+mod batch_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn the_log_counts_fallbacks_and_keeps_the_last_reason() {
+        let log = BatchFallbackLog::default();
+        assert_eq!(log.snapshot(), BatchFallbacks::default());
+        log.record("first");
+        log.record("second");
+        assert_eq!(
+            log.snapshot(),
+            BatchFallbacks { count: 2, last_reason: Some("second".to_owned()) }
+        );
+    }
 }

@@ -10,12 +10,14 @@ use gufo_cache::ResourceLedger;
 use gufo_cache::testing::FakeAdapter;
 use gufo_core::sampling::SamplingConfig;
 use gufo_core::text::{
-    CancellationCheck, ChatRequest, ComponentCacheResources, Error, ErrorKind, NoPromptContext,
-    Result, Sampler, TextDecodeSelection, TextExecutionPlan, TextModelRunner, TextPrefillStep,
-    TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDescriptor, TextRunnerMeasuredResources,
-    TextRunnerResourceClaim, TextRunnerState, TextSchedulingProfile, Token,
+    BatchFallbackLog, BatchFallbacks, CancellationCheck, ChatRequest, ComponentCacheResources,
+    Error, ErrorKind, NoPromptContext, Result, Sampler, TextDecodeSelection, TextExecutionPlan,
+    TextModelRunner, TextPrefillStep, TextRunnerAdvance, TextRunnerCapabilities,
+    TextRunnerDescriptor, TextRunnerMeasuredResources, TextRunnerResourceClaim, TextRunnerState,
+    TextSchedulingProfile, Token,
 };
 use gufo_serve::component_text_cache::component_cache_json;
+use gufo_serve::logging::{self, LogLevel};
 use gufo_serve::pool::{AcquireOptions, TextRunnerPool, parse_ram_cache_option};
 use gufo_serve::sched::PREFILL_UNIT_TOKENS;
 
@@ -126,6 +128,7 @@ struct FakeRunner {
     state_capacity_bytes: usize,
     max_context: u32,
     frontiers: Frontiers<FakeFrontier>,
+    fallbacks: Arc<BatchFallbackLog>,
 }
 
 impl FakeRunner {
@@ -139,6 +142,7 @@ impl FakeRunner {
             state_capacity_bytes,
             max_context: 64,
             frontiers: Frontiers::default(),
+            fallbacks: Arc::default(),
         }
     }
 
@@ -327,6 +331,10 @@ impl TextModelRunner for FakeRunner {
     fn checkpoint_position(&self, state: &FakeState) -> Result<usize> {
         Ok(state.fields.frontier.position)
     }
+
+    fn batch_fallbacks(&self) -> BatchFallbacks {
+        self.fallbacks.snapshot()
+    }
 }
 
 fn pool(runner: FakeRunner, states: usize) -> TextRunnerPool<FakeRunner> {
@@ -441,6 +449,43 @@ fn request_binds_and_clears_cancellation() {
         lock(&stats).cancellation_clears >= 1,
         "request clears its cancellation check before releasing state"
     );
+}
+
+/// A batch the runner ran one request at a time after it failed logs the
+/// reason at debug level and counts once in `/metrics`; the next batch
+/// without a new fallback does neither.
+#[test]
+fn a_batch_fallback_is_logged_and_counted_once() {
+    let stats = stats();
+    let runner = FakeRunner::new(&stats);
+    let fallbacks = Arc::clone(&runner.fallbacks);
+    let pool = pool(runner, 2);
+    let mut first = pool.acquire(vec![1]).expect("acquire");
+    let mut second = pool.acquire(vec![2]).expect("acquire");
+    assert!(first.prefill(1).expect("prefill").decode_ready);
+    assert!(second.prefill(1).expect("prefill").decode_ready);
+    let plan = pool.select_decode_plan(2).expect("plan");
+    let count = || {
+        gufo_serve::metrics::sample("gufo_decode_batch_fallbacks_total")
+            .and_then(|value| value.parse::<u64>().ok())
+            .expect("the counter renders")
+    };
+    let before = count();
+    fallbacks.record("batched decoding needs the stacked attention projection");
+    for round in 0..2 {
+        first.select_next().expect("select");
+        second.select_next().expect("select");
+        let (results, log) = logging::capture_at(LogLevel::Debug, || {
+            pool.advance_batch(&mut [&mut first, &mut second], &plan)
+        });
+        assert!(results.expect("advance batch").iter().all(|r| r.is_ok()));
+        let line = "[DEBUG] [scheduler] a batch of 2 requests fell back to decoding one at a \
+                    time (1 so far): batched decoding needs the stacked attention projection";
+        assert_eq!(log.contains(line), round == 0, "round {round}: {log}");
+        assert_eq!(count() - before, 1, "round {round}");
+    }
+    first.invalidate();
+    second.invalidate();
 }
 
 #[test]

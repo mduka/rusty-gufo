@@ -12,6 +12,14 @@ Notable user-facing changes are recorded here. Versions follow
   `/v2/rerank`, with an optional `instruction`, `top_n` and `truncate`; a
   document's score is the same bits whatever else the request holds. The
   Qwen tokenizer also loads a Hugging Face `tokenizer.json` (#1359, #1442).
+* Qwen4 35B-A3B and Qwen3.8 Flash-Next decode and draft concurrent sessions
+  in one batch whatever their attention projections are stored as, as Gufo
+  does: separate projections (Qwen4's own MTP block, or a model file whose
+  projections are not all Q8_0) made every batch fall back to one session
+  at a time, and four sampled Qwen4 sessions were 49 % slower per token than
+  Gufo's C++ build. A batch that still fails and falls back is no longer
+  silent: `/metrics` counts it (`gufo_decode_batch_fallbacks_total`) and
+  `--log-level debug` logs the reason.
 * A conversation whose streamed reply was cancelled during a speculative step
   (MTP or DFlash2, as with Qwen4 35B-A3B and Qwen3.8 Flash-Next) keeps its
   cached prefix for the next request, as in Gufo: the cancelled step no

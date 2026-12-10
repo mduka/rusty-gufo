@@ -2765,6 +2765,7 @@ impl Core {
             w: self.widths,
             row,
             inject_at: None,
+            qg_at: None,
             mask_words: self.mask_words,
             wide_mixer: self.wide_mixer,
             checkpoints: Vec::new(),
@@ -3372,6 +3373,7 @@ mod invalid_routing {
 
     #[test]
     fn invalid_expert_routing_is_rejected_before_the_expert_gemms() {
+        let _serial = crate::MODEL_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut executor = executor();
         let vocab = executor.config().vocab_size as usize;
         let mut expected = vec![0f32; vocab];

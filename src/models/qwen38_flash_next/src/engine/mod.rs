@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_core::sampling::{self, SamplerState, SamplingDistribution, TokenId};
+use gufo_core::text::BatchFallbackLog;
 use gufo_hip::{CodeObjectLoad, MappedFile, Stream};
 use gufo_qwen::vision::{Encoder, Prompt};
 
@@ -208,6 +209,8 @@ pub struct Model {
     d2_specials: Option<Vec<i32>>,
     /// See [`Model::expanded_q8_0_tensors`].
     expanded_q8_0: usize,
+    /// See [`Model::batch_fallback_log`].
+    batch_fallbacks: Arc<BatchFallbackLog>,
 }
 
 /// Draft cycles and their acceptance (`SpeculativeStats`).
@@ -568,7 +571,15 @@ impl Model {
             dflash,
             d2_specials,
             expanded_q8_0,
+            batch_fallbacks: Arc::default(),
         })
+    }
+
+    /// Batches that fell back to one session at a time after failing
+    /// ([`Model::decode_batch`], [`Model::evaluate_batch`]), readable without
+    /// the model's lock.
+    pub fn batch_fallback_log(&self) -> Arc<BatchFallbackLog> {
+        Arc::clone(&self.batch_fallbacks)
     }
 
     /// Trunk tensors the official GGUF keeps in F32 but this artifact stores

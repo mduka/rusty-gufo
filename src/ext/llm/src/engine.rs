@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use gufo_core::text::{CancellationCheck, DeviceStatus, Result, TextRunnerNgramRows, Token};
+use gufo_core::text::{
+    BatchFallbacks, CancellationCheck, DeviceStatus, Result, TextRunnerNgramRows, Token,
+};
 use gufo_hip::{DeviceSlice, DeviceSliceMut, Stream};
 use gufo_mem::StateAccount;
 
@@ -485,6 +487,13 @@ pub trait Engine: Send + Sync + 'static {
 
     fn poll_device(&self) -> DeviceStatus {
         DeviceStatus::Usable
+    }
+
+    /// Batches of concurrent requests this engine decoded one at a time
+    /// after the batch itself failed ([`BatchFallbacks`]); read without the
+    /// engine's locks. An engine that never batches keeps the default.
+    fn batch_fallbacks(&self) -> BatchFallbacks {
+        BatchFallbacks::default()
     }
 }
 

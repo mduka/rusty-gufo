@@ -19,7 +19,14 @@ with `--ignored` also several deep inside long passes at 32K context
 (`CheckDeepPrefillCheckpoints`). Capacity-limited serving steps from an
 unaligned frontier end on the selection block (`prefill_steps.rs`,
 `CheckUnalignedContinuationPasses`). Batched chains, also wider than one
-vector tile, equal their sessions' own forwards (`batch.rs`); compact sampled
+vector tile, equal their sessions' own forwards (`batch.rs`), also with
+separate attention projections, which a model file whose Q/K/V are not all
+Q8_0 keeps (the stacked rows split for the test); three sessions draft
+through an MTP block with separate projections in batches as in their own
+steps, and its batched catch-up runs (library test
+`separate_mtp_projections`, the shared drafter's rows split). Both batches
+refused separate projections before, so every batch of such a model fell
+back to one session at a time; compact sampled
 verification under a grammar decides each row as its full row does
 (`grammar_verification.rs`, on the model's rows; `verification.rs`, on
 synthetic ones):
@@ -27,6 +34,8 @@ synthetic ones):
 ```sh
 cargo test -p gufo-qwen38-flash-next --lib
 cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --lib invalid_routing
+cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --lib separate_mtp_projections
+cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --test batch
 cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu \
   --test quality --test serving --test snapshot --test checkpoint -- --ignored --nocapture
 ```

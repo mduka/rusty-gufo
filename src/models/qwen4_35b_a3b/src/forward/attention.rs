@@ -153,17 +153,18 @@ impl Pass<'_> {
                 a.k.as_ref().ok_or("missing key projection")?,
                 a.v.as_ref().ok_or("missing value projection")?,
             );
+            let qg_at = self.qg_at.unwrap_or(r * w.qg);
             if !projections_ready {
                 let x = at(&self.s.mixed, r * w.hidden);
                 let xq = self.ctx.quantize(x, n, c.hidden_size)?;
-                self.ctx.dense_q(q, &xq, self.s.phase.slice_mut(self.s.qg.at(r * w.qg)))?;
+                self.ctx.dense_q(q, &xq, self.s.phase.slice_mut(self.s.qg.at(qg_at)))?;
                 self.ctx.dense_q(kk, &xq, self.s.phase.slice_mut(self.s.k.at(r * w.kv)))?;
                 self.ctx.dense_q(v, &xq, self.s.phase.slice_mut(self.s.v.at(r * w.kv)))?;
             }
-            let ([qg], [q, gate]) = self.s.phase.views(
-                [self.s.qg.at(r * w.qg)],
-                [self.s.q.at(r * w.q), self.s.attn_gate.at(r * w.q)],
-            );
+            let ([qg], [q, gate]) = self
+                .s
+                .phase
+                .views([self.s.qg.at(qg_at)], [self.s.q.at(r * w.q), self.s.attn_gate.at(r * w.q)]);
             k::unpack_q_gate(stream, qg, 2 * c.attention_q_dim(), q, gate, n, heads, d)
                 .map_err(launch_error("attention unpack"))?;
         }

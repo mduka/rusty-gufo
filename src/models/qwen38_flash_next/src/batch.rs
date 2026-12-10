@@ -724,10 +724,6 @@ impl Executor {
             let mtp_position = item.session.mtp.as_ref().map_or(0, |m| m.position);
             item.session.preserve(item.session.position, mtp_position)?;
         }
-        let model = std::sync::Arc::clone(&self.core.model);
-        if model.layers.iter().any(|l| matches!(&l.block, Block::Attention(a) if a.qkv.is_none())) {
-            return Err("batched decoding needs the stacked attention projection".into());
-        }
         let mut offsets = [0u32; BATCH_SESSIONS];
         let mut sparse = [false; BATCH_SESSIONS];
         let mut complete = [0u32; BATCH_SESSIONS];
@@ -1451,15 +1447,28 @@ impl Core {
                         rows,
                     )?;
                 }
-                Block::Attention(a) => {
-                    let qkv = a.qkv.as_ref().ok_or("missing attention projection")?;
-                    pass.ctx.dense_batch(
+                Block::Attention(a) => match &a.qkv {
+                    Some(qkv) => pass.ctx.dense_batch(
                         qkv,
                         at(&pass.s.mixed, 0),
                         pass.s.phase.slice_mut(pass.s.qg.at(0)),
                         rows,
-                    )?;
-                }
+                    )?,
+                    // Separate projections: the query/gate rows keep their
+                    // own stride, which each session's attention reads
+                    // (`qg_at`).
+                    None => {
+                        let projections = [
+                            (a.q.as_ref().ok_or("missing query projection")?, pass.s.qg),
+                            (a.k.as_ref().ok_or("missing key projection")?, pass.s.k),
+                            (a.v.as_ref().ok_or("missing value projection")?, pass.s.v),
+                        ];
+                        for (m, region) in projections {
+                            let out = pass.s.phase.slice_mut(region.at(0));
+                            pass.ctx.dense_batch(m, at(&pass.s.mixed, 0), out, rows)?;
+                        }
+                    }
+                },
             }
             match &layer.block {
                 Block::Linear(l) if batch_gdn => self.gdn_batch(stream, items, b, l, il)?,
@@ -1534,6 +1543,9 @@ impl Core {
                         };
                         self.use_scratch();
                         let mut pass = self.pass(stream, r);
+                        if a.qkv.is_none() {
+                            pass.qg_at = Some(r * 2 * w.q);
+                        }
                         pass.attention(a, cache, &attention_control, n, false, true, false, None)?;
                     }
                 }
@@ -1826,19 +1838,19 @@ impl Core {
         let Block::Attention(a) = &l.block else {
             return Err("the MTP block has no attention".into());
         };
-        let qkv = a.qkv.as_ref().ok_or("missing attention projection")?;
         let w = self.widths;
         let hc = w.hc;
         let max_speculative = self.options.max_speculative;
         // Only K/V for every session (a copy or an ordinary target step):
-        // the packed projection's K/V rows keep its arithmetic.
-        let kv = if items.iter().all(|i| i.kv_only) {
-            Some(
+        // the packed projection's K/V rows keep its arithmetic. Separate
+        // projections run the whole block, as `MtpForwardBatch`'s
+        // `cache_only` does.
+        let kv = match &a.qkv {
+            Some(qkv) if items.iter().all(|i| i.kv_only) => Some(
                 qkv.last_rows(2 * c.attention_kv_dim())
                     .ok_or("batched MTP cache projection failed")?,
-            )
-        } else {
-            None
+            ),
+            _ => None,
         };
         self.reset_route();
         stream.upload_indices_async(&mut self.host.tokens, rows as usize, &mut self.s.tokens)?;
@@ -1943,12 +1955,28 @@ impl Core {
                         rows,
                     )?;
                 }
-                None => pass.ctx.dense_batch(
-                    qkv,
-                    at(&pass.s.mixed, 0),
-                    pass.s.phase.slice_mut(pass.s.qg.at(0)),
-                    rows,
-                )?,
+                None => match &a.qkv {
+                    Some(qkv) => pass.ctx.dense_batch(
+                        qkv,
+                        at(&pass.s.mixed, 0),
+                        pass.s.phase.slice_mut(pass.s.qg.at(0)),
+                        rows,
+                    )?,
+                    // Separate projections: the query/gate rows keep their
+                    // own stride, which each session's attention reads
+                    // (`qg_at`).
+                    None => {
+                        let projections = [
+                            (a.q.as_ref().ok_or("missing query projection")?, pass.s.qg),
+                            (a.k.as_ref().ok_or("missing key projection")?, pass.s.k),
+                            (a.v.as_ref().ok_or("missing value projection")?, pass.s.v),
+                        ];
+                        for (m, region) in projections {
+                            let out = pass.s.phase.slice_mut(region.at(0));
+                            pass.ctx.dense_batch(m, at(&pass.s.mixed, 0), out, rows)?;
+                        }
+                    }
+                },
             }
         }
         if let Some(kv) = &kv {
@@ -2079,6 +2107,9 @@ impl Core {
             };
             self.use_scratch();
             let mut pass = self.pass(stream, r);
+            if a.qkv.is_none() {
+                pass.qg_at = Some(r * 2 * w.q);
+            }
             pass.attention(a, &mut mtp.attention, &attention_control, n, false, true, false, None)?;
         }
         // Attention kept every catch-up row; only each final residual feeds

@@ -61,6 +61,21 @@ cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu \
   --test quality --test serving --test snapshot --test checkpoint -- --ignored --nocapture
 ```
 
+These tests draft through the MTP file, whose attention projections are
+stacked. The model file's own MTP block keeps them separate (Q5_K,
+re-encoded as Q8_0): a library test decodes three sessions, sampled and
+greedy, through it in batches against their own steps priced at the cohort
+width, and runs its batched catch-up, which refused the separate
+projections before, so that every batch fell back to one session at a time.
+The trunk's batch takes separate projections the same way, which a model
+file whose Q/K/V are not all Q8_0 keeps: `batch.rs` splits the stacked rows
+and its chains still equal their sessions' own forwards bit for bit:
+
+```sh
+cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --lib own_mtp_block
+cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --test batch
+```
+
 The forward and session tests read the C++ dumps from `GUFO_QWEN4_FIXTURES`
 (default `target/qwen4-35b-a3b`; [local fixtures](../../TESTING.md#local-fixtures)):
 the prompts from `tests/prompt_fixtures.rs`, then

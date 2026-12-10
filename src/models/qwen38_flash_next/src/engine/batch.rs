@@ -40,11 +40,13 @@ impl Model {
                 active[i] = true;
             }
         }
-        let shared = if active.iter().any(|&a| a) {
-            self.decode_batch_active(requests, &active, &mut outcomes).err().unwrap_or_default()
+        let batch = if active.iter().any(|&a| a) {
+            self.decode_batch_active(requests, &active, &mut outcomes)
         } else {
-            String::new()
+            Ok(())
         };
+        let shared = batch.as_ref().err().cloned().unwrap_or_default();
+        let mut alone = 0;
         let mut results = Vec::with_capacity(requests.len());
         for (i, r) in requests.iter_mut().enumerate() {
             let outcome = &mut outcomes[i];
@@ -57,6 +59,7 @@ impl Model {
                     r.session.valid = true;
                     r.sampler.restore_draw_state(draws[i]);
                     r.session.lookup.restore(lookups[i]);
+                    alone += 1;
                     match self.decode_step(r.session, r.max_tokens, r.sampler, r.stop_at_eos, 1) {
                         Ok(result) => {
                             outcome.completed = true;
@@ -83,7 +86,22 @@ impl Model {
                 results.push(Err(std::mem::take(&mut outcome.error)));
             }
         }
+        self.note_fallback(&batch, alone);
         results
+    }
+
+    /// Records a batch that failed and left `alone` sessions to their own
+    /// steps.
+    fn note_fallback(&self, batch: &Result<(), String>, alone: usize) {
+        if let Err(reason) = batch
+            && alone > 0
+        {
+            self.batch_fallbacks.record(if reason.is_empty() {
+                "batch execution failed"
+            } else {
+                reason
+            });
+        }
     }
 
     /// Appends one token to each of several sessions (`EvaluateBatch`), with
@@ -119,11 +137,13 @@ impl Model {
                 active[i] = true;
             }
         }
-        let shared = if active.iter().any(|&a| a) {
-            self.evaluate_batch_active(requests, &active, &mut outcomes).err().unwrap_or_default()
+        let batch = if active.iter().any(|&a| a) {
+            self.evaluate_batch_active(requests, &active, &mut outcomes)
         } else {
-            String::new()
+            Ok(())
         };
+        let shared = batch.as_ref().err().cloned().unwrap_or_default();
+        let mut alone = 0;
         let mut results = Vec::with_capacity(requests.len());
         for (i, r) in requests.iter_mut().enumerate() {
             let outcome = &mut outcomes[i];
@@ -132,6 +152,7 @@ impl Model {
                     outcome.error = "generation cancelled".into();
                 } else if r.session.native.mutation_epoch() == epochs[i] {
                     r.session.valid = true;
+                    alone += 1;
                     match self.evaluate(r.session, r.token) {
                         Ok(()) => outcome.completed = true,
                         Err(e) => outcome.error = e,
@@ -155,6 +176,7 @@ impl Model {
                 results.push(Err(std::mem::take(&mut outcome.error)));
             }
         }
+        self.note_fallback(&batch, alone);
         results
     }
 
@@ -512,5 +534,169 @@ impl Model {
             }
         }
         Ok(())
+    }
+}
+
+/// Separate attention projections in the MTP block (a drafter file whose
+/// Q/K/V are not all Q8_0 keeps them) draft their sessions in one batch, as
+/// `MtpForwardBatch` does: each session's tokens, RNG, acceptance and
+/// logits equal those of its own steps priced at the cohort width, and the
+/// batched catch-up runs. The shared Q8_0 drafter's stacked rows stand in
+/// for such projections. It refused them, so every batch fell back to one
+/// session at a time:
+/// cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --lib separate_mtp_projections
+#[cfg(all(test, feature = "gpu"))]
+#[allow(clippy::unwrap_used)]
+mod separate_mtp_projections {
+    use gufo_core::sampling::SamplingConfig;
+
+    use super::*;
+    use crate::device::Block;
+
+    /// A model file from the environment; unset, the variable itself, so
+    /// the failure says what to set.
+    fn model_path(variable: &str) -> PathBuf {
+        std::env::var_os(variable)
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| PathBuf::from(format!("${variable}")), PathBuf::from)
+    }
+
+    /// Splits the MTP block's stacked [q|gate ; k ; v] projection into three
+    /// matrices sharing its rows.
+    fn separate_mtp_projections(model: &mut Model) {
+        let c = model.executor.config().clone();
+        let (q_rows, kv_rows) = (2 * c.attention_q_dim(), c.attention_kv_dim());
+        let device = Arc::get_mut(&mut model.executor.core.model)
+            .expect("the executor alone holds the device model");
+        let Some(Block::Attention(a)) = device.mtp.as_mut().map(|l| &mut l.block) else {
+            panic!("no MTP attention block loaded");
+        };
+        let qkv = a.qkv.take().expect("the shared drafter stacks its projections");
+        assert_eq!(qkv.rows, q_rows + 2 * kv_rows);
+        a.q = qkv.first_rows(q_rows);
+        a.k = qkv.last_rows(2 * kv_rows).and_then(|kv| kv.first_rows(kv_rows));
+        a.v = qkv.last_rows(kv_rows);
+        assert!(a.q.is_some() && a.k.is_some() && a.v.is_some());
+    }
+
+    fn argmax(logits: &[f32]) -> i32 {
+        let mut best = 0;
+        for (i, &value) in logits.iter().enumerate() {
+            if value > logits[best] {
+                best = i;
+            }
+        }
+        best as i32
+    }
+
+    fn exact(expected: &[f32], actual: &[f32], what: &str) {
+        assert!(
+            expected.len() == actual.len()
+                && expected.iter().zip(actual).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{what}"
+        );
+    }
+
+    #[test]
+    fn sessions_draft_together_through_separate_mtp_projections() {
+        let _serial = crate::MODEL_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        const WIDTH: usize = 3;
+        let mut model = Model::load(
+            &model_path("GUFO_FLASH_NEXT_MODEL"),
+            ModelOptions {
+                mtp_model_path: Some(model_path("GUFO_FLASH_NEXT_MTP_MODEL")),
+                max_draft_tokens: 7,
+                decode_concurrency: WIDTH as u32,
+                ..ModelOptions::default()
+            },
+        )
+        .unwrap();
+        separate_mtp_projections(&mut model);
+        let (mut serial, mut batched) = (Vec::new(), Vec::new());
+        let (mut serial_samplers, mut batch_samplers) = (Vec::new(), Vec::new());
+        for i in 0..WIDTH {
+            let prompt =
+                model.tokenize(&format!("Batch request {i}: Continue red, blue, blue, red,"));
+            let mut s = model.create_session(SessionMode::Speculative, 4096).unwrap();
+            let mut b = model.create_session(SessionMode::Speculative, 4096).unwrap();
+            model.sync(&mut s, &prompt).unwrap();
+            let snapshot = model.save_snapshot(&mut s).unwrap();
+            model.restore_snapshot(&mut b, &snapshot).unwrap();
+            // The serving A/B's sampling (T = 0.8, seeded) beside a greedy
+            // member.
+            let config = SamplingConfig {
+                temperature: if i == 0 { 0.0 } else { 0.8 },
+                seed: 42 + i as i64,
+                ..SamplingConfig::default()
+            };
+            let history: Vec<TokenId> = prompt.iter().map(|&t| t as TokenId).collect();
+            serial_samplers.push(SamplerState::new(config.clone(), &history).unwrap());
+            batch_samplers.push(SamplerState::new(config, &history).unwrap());
+            serial.push(s);
+            batched.push(b);
+        }
+        for cycle in 0..4usize {
+            // Ragged budgets: the cohort's catch-up and verification rows
+            // exceed one eight-row tile.
+            let budgets: Vec<usize> = (0..WIDTH).map(|i| 2 + (i * 3 + cycle * 5) % 7).collect();
+            let mut expected = Vec::new();
+            for i in 0..WIDTH {
+                let step = model.decode_step(
+                    &mut serial[i],
+                    budgets[i],
+                    &mut serial_samplers[i],
+                    false,
+                    WIDTH as u32,
+                );
+                expected.push(step.unwrap());
+            }
+            let mut requests: Vec<DecodeRequest<'_>> = batched
+                .iter_mut()
+                .zip(batch_samplers.iter_mut())
+                .zip(&budgets)
+                .map(|((session, sampler), &max_tokens)| DecodeRequest {
+                    session,
+                    max_tokens,
+                    sampler,
+                    stop_at_eos: false,
+                })
+                .collect();
+            let results = model.decode_batch(&mut requests);
+            drop(requests);
+            for (i, result) in results.into_iter().enumerate() {
+                assert!(
+                    expected[i] == result.unwrap()
+                        && serial[i].statistics() == batched[i].statistics()
+                        && serial_samplers[i].rng_state() == batch_samplers[i].rng_state()
+                        && serial[i].tokens() == batched[i].tokens(),
+                    "batched decode tokens, RNG or acceptance differ in cycle {cycle} row {i}"
+                );
+                exact(
+                    serial[i].logits(),
+                    batched[i].logits(),
+                    &format!("batched MTP frontier differs in cycle {cycle} row {i}"),
+                );
+            }
+        }
+        assert!(batched.iter().any(|s| s.statistics().drafted > 0), "the cohort never drafted");
+        assert_eq!(
+            model.batch_fallback_log().snapshot(),
+            gufo_core::text::BatchFallbacks::default(),
+            "a batch fell back to one session at a time"
+        );
+        // The batched catch-up itself, as before an evaluated token: every
+        // draft block reaches its session's tokens.
+        let behind = batched
+            .iter()
+            .filter(|s| (model.executor.mtp_position(&s.native) as usize) < s.tokens.len())
+            .count();
+        assert!(behind > 1, "the catch-up would not batch");
+        let anchors: Vec<i32> = batched.iter().map(|s| argmax(&s.logits)).collect();
+        let mut catch_up: Vec<(&mut Session, i32)> = batched.iter_mut().zip(anchors).collect();
+        model.draft_catch_up_batch(&mut catch_up, &[]).unwrap();
+        drop(catch_up);
+        for s in &batched {
+            assert_eq!(model.executor.mtp_position(&s.native) as usize, s.tokens.len());
+        }
     }
 }

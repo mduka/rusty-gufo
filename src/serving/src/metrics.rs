@@ -263,6 +263,7 @@ pub struct TextMetrics {
     pub requests_finished_stop: Counter,
     pub requests_finished_length: Counter,
     pub request_preemptions: Counter,
+    pub decode_batch_fallbacks: Counter,
     pub shared_state: SharedStateMetrics,
     pub prompt_state: PromptStateMetrics,
 }
@@ -398,6 +399,10 @@ impl TextMetrics {
             "gufo_request_preemptions_total",
             "Requests stopped to free shared session state",
         );
+        let decode_batch_fallbacks = m.counter(
+            "gufo_decode_batch_fallbacks_total",
+            "Batches of concurrent requests decoded one request at a time after the batch failed",
+        );
 
         let mut shared = Optional::default();
         let shared_state = SharedStateMetrics {
@@ -516,6 +521,7 @@ impl TextMetrics {
             requests_finished_stop,
             requests_finished_length,
             request_preemptions,
+            decode_batch_fallbacks,
             shared_state,
             prompt_state,
         }

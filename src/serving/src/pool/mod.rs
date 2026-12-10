@@ -10,6 +10,7 @@
 //! keep running.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -296,6 +297,8 @@ pub struct TextRunnerPool<R: TextModelRunner> {
     shared_prefix_max_boundaries: usize,
     /// Replaces the live host sample, for tests.
     host_sampler: Mutex<Option<HostSampler>>,
+    /// The runner's batch fallbacks already logged and counted.
+    batch_fallbacks_seen: AtomicU64,
     /// Dropped after the cache: the cap outlives the sessions' regions.
     _shared_state_cap: SharedStateCap,
 }
@@ -361,6 +364,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             shared_prefix_min_tokens: disk.map_or(0, |d| d.shared_prefix_min_tokens),
             shared_prefix_max_boundaries: disk.map_or(0, |d| d.shared_prefix_max_boundaries),
             host_sampler: Mutex::new(None),
+            batch_fallbacks_seen: AtomicU64::new(0),
             _shared_state_cap: shared_state_cap,
         })
     }

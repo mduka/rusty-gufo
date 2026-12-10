@@ -36,3 +36,9 @@ pub mod weights;
 pub const MODEL_MANIFEST: &str = include_str!("../models.json");
 /// See [`MODEL_MANIFEST`].
 pub const MODEL_LOCK: &str = include_str!("../models.lock.json");
+
+/// One whole-model load at a time among the library's GPU tests: `cargo test`
+/// runs them on parallel threads, and two Flash-Next loads exceed the
+/// device's memory (the machine stalled on 2026-12-09).
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) static MODEL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());

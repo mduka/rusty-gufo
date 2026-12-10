@@ -43,8 +43,9 @@ use gufo_core::json_constraint::ToolFormat;
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_core::sampling::{SamplerState, TokenLogprobs, collect_logprobs};
 use gufo_core::text::{
-    self, CancellationCheck, ChatRequest, ContinuationInputPrefix, Error, InitialOutputState,
-    PromptContext, ReasoningTags, Result, TextPreparedPrompt, TextRunnerNgramRows, Token,
+    self, BatchFallbackLog, BatchFallbacks, CancellationCheck, ChatRequest,
+    ContinuationInputPrefix, Error, InitialOutputState, PromptContext, ReasoningTags, Result,
+    TextPreparedPrompt, TextRunnerNgramRows, Token,
 };
 use gufo_engine_runner::EngineRunner;
 use gufo_ext_llm::{
@@ -1278,6 +1279,8 @@ impl PromptFormat<Qwen4Prompt> for Qwen4Text {
 /// text side and the inventory.
 pub struct Qwen4Engine {
     model: Arc<Mutex<Model>>,
+    /// The model's batch fallbacks, read without the model lock.
+    batch_fallbacks: Arc<BatchFallbackLog>,
     /// Plans the steps and the n-gram read-ahead and releases the wide pass
     /// scratch at idle, without the model lock.
     steps: PrefillSteps,
@@ -1446,6 +1449,7 @@ impl Qwen4Engine {
             max_speculative,
             expanded_q8_0: model.expanded_q8_0_tensors(),
             steps,
+            batch_fallbacks: model.batch_fallback_log(),
             model: Arc::new(Mutex::new(model)),
         })
     }
@@ -1853,6 +1857,10 @@ impl Engine for Qwen4Engine {
             DeviceProbeStatus::Pending => text::DeviceStatus::Pending,
             DeviceProbeStatus::Lost => text::DeviceStatus::Lost,
         }
+    }
+
+    fn batch_fallbacks(&self) -> BatchFallbacks {
+        self.batch_fallbacks.snapshot()
     }
 }
 

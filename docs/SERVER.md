@@ -1770,7 +1770,12 @@ unless `cache_prompt` is off, `gufo_prefix_cache_queries_total` the prompt
 and `gufo_prefix_cache_hits_total` the tokens reused.
 `gufo_request_preemptions_total` counts requests stopped to free shared
 session state. These families follow Gufo 0.39.0, whose GPUStack dashboards
-read them.
+read them. `gufo_decode_batch_fallbacks_total` is rusty-gufo's own: it
+counts batches of concurrent requests that the model decoded one request at
+a time after the batch itself failed (Qwen4 35B-A3B and Qwen3.8 Flash-Next
+report them; Gufo falls back silently). Each such batch also logs a
+`[scheduler]` line with the reason at `--log-level debug`. The output stays
+the same; only the decode is slower.
 When the scheduler finishes or cancels a request, whether or not the client
 reads the result, it adds the request's cached prompt tokens
 (`llamacpp:prompt_tokens_cached_total`), prefill and decode seconds
@@ -1810,7 +1815,9 @@ lines with `_sum` and `_count`; its bounds and sum print in the shortest form
 that reads back exactly, and a non-finite observation counts in `+Inf` and
 `_count` but not in `_sum`. A scrape sets the gauges and renders them under
 one mutex. [`metrics_golden.rs`](../src/serving/tests/metrics_golden.rs)
-compares the text server's body with Gufo's golden byte for byte.
+compares the text server's body with Gufo's golden byte for byte, without
+rusty-gufo's own `gufo_decode_batch_fallbacks_total`, whose presence it checks
+separately.
 
 A process serves one model class, and `/metrics` (alias `/v1/metrics`)
 answers from that class's registry: the text backend's, else the embedding

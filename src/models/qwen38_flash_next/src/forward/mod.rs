@@ -137,6 +137,11 @@ pub(crate) struct Pass<'e> {
     /// Element offset of the inject partial sums when it differs from the
     /// scalar layout (the draft block's tail keeps its producer's stride).
     pub inject_at: Option<usize>,
+    /// Element offset of the query/gate rows when separate attention
+    /// projections of a batch left them at their own stride, `2 * q` per
+    /// row, instead of the stacked projection's (`view.qg` of
+    /// `ForwardBatchImpl` and `MtpForwardBatch`).
+    pub qg_at: Option<usize>,
     pub mask_words: u32,
     pub wide_mixer: bool,
     /// The prefill checkpoints the pass captures on its way, ascending.
