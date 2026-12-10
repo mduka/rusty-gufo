@@ -44,6 +44,8 @@ use crate::openai_chat::{
     ApiCompat, ResponsesReasoningTarget, count_openai_input_tokens, handle_apply_template,
     handle_openai_chat, handle_openai_chat_input_tokens, sse,
 };
+use crate::rerank_api::{handle_rerank_api_request, is_rerank_api_path};
+use crate::rerank_service::RerankService;
 use crate::sampling_request::{parse_sampling_config, read_integer};
 use crate::sdapi;
 use crate::stop_sequences::{StopSequenceFormat, parse_stop_sequences};
@@ -83,6 +85,7 @@ pub struct HttpServices {
     pub asr: Option<Arc<AsrService>>,
     pub images: Option<Arc<ImageService>>,
     pub embeddings: Option<Arc<EmbeddingService>>,
+    pub rerank: Option<Arc<RerankService>>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -228,15 +231,18 @@ struct Shared {
 }
 
 /// The backend's permanent failure (a lost device, a failed scheduler) or
-/// the embedding or image service's lost device, if any; the first
+/// the embedding, rerank or image service's lost device, if any; the first
 /// observation runs the hook. Health, readiness and generation answer 503
 /// with its code from then on.
 fn fatal_failure(shared: &Shared) -> Option<GenerationErrorCode> {
     let code = shared.backend.as_ref().and_then(|b| b.fatal_failure()).or_else(|| {
         let embeddings = shared.services.embeddings.as_ref();
+        let rerank = shared.services.rerank.as_ref();
         let images = shared.services.images.as_ref();
-        (embeddings.is_some_and(|e| e.device_lost()) || images.is_some_and(|i| i.device_lost()))
-            .then_some(GenerationErrorCode::DeviceLost)
+        (embeddings.is_some_and(|e| e.device_lost())
+            || rerank.is_some_and(|r| r.device_lost())
+            || images.is_some_and(|i| i.device_lost()))
+        .then_some(GenerationErrorCode::DeviceLost)
     })?;
     if !shared.fatal_failure_reported.swap(true, Ordering::AcqRel)
         && let Some(hook) = shared.fatal_failure_hook.get()
@@ -377,6 +383,8 @@ impl HttpServer {
         self.add_fn("POST", "/v1/rerank", not_implemented);
         self.add_fn("POST", "/v1/reranking", not_implemented);
         self.add_fn("POST", "/rerank", not_implemented);
+        self.add_fn("POST", "/reranking", not_implemented);
+        self.add_fn("POST", "/v2/rerank", not_implemented);
         self.add_fn("POST", "/infill", not_implemented);
         self.add_fn("POST", "/completion", llama_completion);
         self.add_fn("POST", "/apply-template", handle_apply_template);
@@ -532,11 +540,13 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
         let asr_ready = services.asr.is_some();
         let video_ready = services.video_jobs.as_ref().is_some_and(|v| v.ready());
         let embeddings_ready = services.embeddings.as_ref().is_some_and(|e| e.ready());
+        let rerank_ready = services.rerank.as_ref().is_some_and(|r| r.ready());
         if !(backend_ready
             || video_ready
             || tts_ready
             || asr_ready
             || embeddings_ready
+            || rerank_ready
             || services.images.is_some())
         {
             return Ok(service_unavailable("model service is not ready", "not_ready"));
@@ -547,6 +557,9 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
             (_, _, Some(tts), _) if tts_ready => tts.model_id(),
             _ if embeddings_ready => {
                 services.embeddings.as_ref().map_or_else(String::new, |e| e.model_id())
+            }
+            _ if rerank_ready => {
+                services.rerank.as_ref().map_or_else(String::new, |r| r.model_id())
             }
             (_, _, _, Some(images)) => images.model_id().to_owned(),
             _ => "minimax-h3".to_owned(),
@@ -633,9 +646,29 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
         }
         return Ok(response);
     }
+    // Likewise: without a rerank service the llama-server stubs answer.
+    if is_rerank_api_path(path)
+        && let Some(rerank) = &services.rerank
+    {
+        if let Some(code) = fatal_failure(shared) {
+            return Ok(fatal_failure_response(code));
+        }
+        if !rerank.ready() {
+            return Ok(service_unavailable(
+                "rerank service is not ready",
+                "rerank_service_unavailable",
+            ));
+        }
+        let response = handle_rerank_api_request(request, rerank);
+        // The request that finds the device lost runs the shutdown hook.
+        if let Some(code) = fatal_failure(shared) {
+            return Ok(fatal_failure_response(code));
+        }
+        return Ok(response);
+    }
     // One model class per process: the text backend's registry, else the
-    // embedding service's, else the ASR service's (`MetricsEndpoint`); other
-    // servers answer 404.
+    // embedding service's, else the ASR service's, else the rerank service's
+    // (`MetricsEndpoint`); other servers answer 404.
     if method == "GET" && (path == "/metrics" || path == "/v1/metrics") {
         if let Some(backend) = &shared.backend {
             return llama_metrics(request, backend);
@@ -645,6 +678,9 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
         }
         if let Some(asr) = &services.asr {
             return Ok(prometheus_text(asr.render_metrics()));
+        }
+        if let Some(rerank) = &services.rerank {
+            return Ok(prometheus_text(rerank.render_metrics()));
         }
     }
     if let Some(backend) = &shared.backend {

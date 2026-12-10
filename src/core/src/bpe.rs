@@ -72,7 +72,9 @@ pub enum PreTokenizer {
     Qwen35,
     /// NFC, then the pieces of the Qwen2 split regex of `tokenizer.json`,
     /// whose letter runs exclude combining marks (Qwen-Image-2.1, where the
-    /// C++ tokenizer runs the regex through ICU).
+    /// C++ tokenizer runs the regex through ICU), and the same split of the
+    /// Qwen3 tokenizer.json files (Qwen3-Reranker; Gufo's `kQwen3`
+    /// pre-tokenizer, `Qwen35PieceEnd` without marks in words).
     Qwen2,
     /// The pieces of Qwen's split regex without NFC, and a piece that is a
     /// vocabulary entry is that entry, even where no merge chain reaches it

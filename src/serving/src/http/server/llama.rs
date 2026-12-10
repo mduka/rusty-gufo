@@ -361,5 +361,8 @@ pub(super) fn list_models(
             "embedding",
         );
     }
+    if let Some(rerank) = services.rerank.as_ref().filter(|r| r.ready()) {
+        served(&rerank.model_id(), rerank.model_aliases(), "gufo", "rerank");
+    }
     ok(&Value::object().with("object", "list").with("data", data))
 }

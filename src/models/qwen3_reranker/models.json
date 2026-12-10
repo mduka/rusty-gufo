@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "name": "qwen3_reranker",
+  "version": "0.1.0",
+  "models": [
+    {
+      "id": "qwen3-reranker-0.6b",
+      "provider": "qwen3-reranker",
+      "license": "apache-2.0",
+      "description": "Qwen3-Reranker-0.6B, official BF16 safetensors",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "entry": ".",
+          "source": {
+            "hf": "Qwen/Qwen3-Reranker-0.6B",
+            "revision": "e61197ed45024b0ed8a2d74b80b4d909f1255473"
+          },
+          "include": [
+            "config.json",
+            "model.safetensors",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "vocab.json",
+            "merges.txt",
+            "chat_template.jinja",
+            "generation_config.json"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -27,6 +27,7 @@ gufo-core.workspace = true
 gufo-ext-asr.workspace = true
 gufo-ext-embedding.workspace = true
 gufo-ext-image.workspace = true
+gufo-ext-rerank.workspace = true
 gufo-ext-tts.workspace = true
 gufo-model.workspace = true
 gufo-serve.workspace = true
@@ -43,6 +44,7 @@ gufo-qwen35 = { path = "../models/qwen35" }
 gufo-qwen35moe = { path = "../models/qwen35moe" }
 gufo-qwen38-flash-next = { path = "../models/qwen38_flash_next" }
 gufo-qwen3-asr = { path = "../models/qwen3_asr" }
+gufo-qwen3-reranker = { path = "../models/qwen3_reranker" }
 gufo-qwen3-tts = { path = "../models/qwen3_tts" }
 gufo-qwen4-35b-a3b = { path = "../models/qwen4_35b_a3b" }
 gufo-qwen-image-21 = { path = "../models/qwen_image_21" }

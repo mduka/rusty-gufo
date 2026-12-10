@@ -2,8 +2,8 @@
 //! with its restart-safe disk tier, the runner pool that leases states to
 //! requests and the single-owner scheduler that drives them.
 //! On top: the HTTP transport, the OpenAI-compatible and llama.cpp routes,
-//! and the audio, image, video and embeddings APIs over injectable model
-//! services.
+//! and the audio, image, video, embeddings and rerank APIs over injectable
+//! model services.
 
 #![forbid(unsafe_code)]
 
@@ -36,6 +36,9 @@ pub mod multipart;
 pub mod openai_chat;
 pub mod pool;
 pub mod publication_wait;
+pub mod rerank_api;
+pub mod rerank_metrics;
+pub mod rerank_service;
 pub mod response_format;
 pub mod sampling_request;
 pub mod sched;

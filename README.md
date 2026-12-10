@@ -25,7 +25,7 @@ speed, load time and memory are measured against that build
 - **Models:** Qwen3.8 27B and the dense Qwen3.5 0.8B to 9B, Qwen3.6 35B-A3B,
   Qwen3.8 Flash-Next, Qwen4 35B-A3B, DeepSeek V4 Flash, Gemma 4, Nemotron 3.5
   Bolt, Qwen3-ASR, Nemotron 3.5 ASR, Qwen3-TTS, OmniVoice, VoxCPM2,
-  EmbeddingGemma 2 and Qwen-Image-2.1.
+  EmbeddingGemma 2, Qwen3-Reranker-0.6B and Qwen-Image-2.1.
 - **Speculative decoding:** DFlash2, MTP, DSpark and LiLiCorr drafters, with
   greedy output identical to decoding without them.
 - **APIs:** OpenAI Chat Completions, Responses, embeddings, audio and images,
@@ -72,6 +72,7 @@ about 88% of its speed. Rules, interfaces and the measurements:
 | OmniVoice | Text, reference audio → speech in 646 languages | Automatic voice, voice design, cloning | [OmniVoice](docs/models/omnivoice/README.md) |
 | VoxCPM2 | Text, reference audio → speech in 30 languages | Automatic voice, voice design, cloning | [VoxCPM2](docs/models/voxcpm2/README.md) |
 | EmbeddingGemma 2 | Text, images, video, audio → embeddings | | [EmbeddingGemma 2](docs/models/embeddinggemma-2/README.md) |
+| Qwen3-Reranker-0.6B | Query and text documents → relevance scores | | [Qwen3-Reranker-0.6B](docs/models/qwen3-reranker-0.6b/README.md) |
 | Qwen-Image-2.1 | Text, images → images | Generation and editing | [Qwen-Image-2.1](docs/models/qwen-image-2.1/README.md) |
 | Loom packages (loom-fun) | Text, images → text | On AMD Loom, without ROCm; experimental | [Loom packages](docs/models/loom/README.md) |
 

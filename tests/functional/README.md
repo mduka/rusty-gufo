@@ -6,9 +6,9 @@ OpenAI SDK. Use production binaries (`cargo build --release -p gufo`, then
 [AGENTS.md](AGENTS.md) holds the rules for writing and changing suites: cheap,
 deterministic and independent of their order.
 
-Contents: [Embedding, ASR, TTS and image service checks](#embedding-asr-tts-and-image-service-checks) · [Qwen 27B deep histories and cancellation](#qwen-27b-deep-histories-and-cancellation) · [Prompt lookup and generation quality](#prompt-lookup-and-generation-quality) · [Embeddings and Flash-Next startup identity](#embeddings-and-flash-next-startup-identity) · [Selecting suites and running plans](#selecting-suites-and-running-plans) · [Startup loading and device loss](#startup-loading-and-device-loss) · [The text API suites (`run.py`)](#the-text-api-suites-runpy) · [Coding-agent replays](#coding-agent-replays) · [Cache checks](#cache-checks) · [Timing comparison](#timing-comparison) · [Embedding image and audio checks](#embedding-image-and-audio-checks)
+Contents: [Embedding, ASR, TTS, image and rerank service checks](#embedding-asr-tts-image-and-rerank-service-checks) · [Qwen 27B deep histories and cancellation](#qwen-27b-deep-histories-and-cancellation) · [Prompt lookup and generation quality](#prompt-lookup-and-generation-quality) · [Embeddings and Flash-Next startup identity](#embeddings-and-flash-next-startup-identity) · [Selecting suites and running plans](#selecting-suites-and-running-plans) · [Startup loading and device loss](#startup-loading-and-device-loss) · [The text API suites (`run.py`)](#the-text-api-suites-runpy) · [Coding-agent replays](#coding-agent-replays) · [Cache checks](#cache-checks) · [Timing comparison](#timing-comparison) · [Embedding image and audio checks](#embedding-image-and-audio-checks)
 
-## Embedding, ASR, TTS and image service checks
+## Embedding, ASR, TTS, image and rerank service checks
 
 `model_services.py` starts an isolated loopback production server, checks readiness
 and advertised model identity, runs real HTTP inference, and shuts down its owned
@@ -39,6 +39,10 @@ python3 tests/functional/model_services.py image \
   --lora fix=models/loras/qwen-image-2.1-fix-1.0-comfy.safetensors \
   --lora fix-again=models/loras/qwen-image-2.1-fix-1.0-comfy.safetensors \
   --lora-default fix:0.5 --output artifacts/model-services/image-1
+
+python3 tests/functional/model_services.py rerank \
+  --binary target/release/gufo --model models/Qwen3-Reranker-0.6B \
+  --output artifacts/model-services/rerank-1
 ```
 
 Image takes the complete Qwen-Image-2.1 or Turbo snapshot (the directory with
@@ -74,6 +78,7 @@ VoiceDesign model (fixed English voice instructions). Neither requires a clone.
 | Embedding | The default three-request smoke check covers text, image, video, mixed video/audio/image input, malformed-video rejection and recovery. `--embedding-suite full` retains the text, image, audio and video HTTP suites: independent reference vectors, dimensions, normalization, encodings, batch ordering, concurrent requests, image/audio formats, multiple clips, audio/text/image interleaving, ignored unknown members, llama.cpp `content`/`embd_normalize`, invalid inputs, cancellation and recovery |
 | ASR | English transcript WER ≤ 0.15, exact greedy replay, JSON/text/verbose formats, complete SSE matching buffered output, concurrent speech/silence, ignored unknown fields, rejected options (including timestamps and logprobs), malformed WAV recovery, stream cancellation and subsequent valid inference |
 | Image | 512 × 512, 8 steps. `--image-suite smoke` keeps discovery, parity, replay, one reference edit, errors and recovery. OpenAI SDK generation equals sdapi `txt2img` pixel for pixel and replays; `cfg_scale` equals `guidance_scale`, and a negative prompt alone stays unguided on both APIs; `lora` defaults, `[]`, two adapters and repeated paths equal their OpenAI `loras`, with unknown and missing paths refused; `img2img` equals `image` + `strength`, including the 0.75 default strength and the init image's size; `batch_size` equals `n`; Open WebUI and SillyTavern request bodies; neither API reads the other's fields; sdapi `{"error"}` and OpenAI error shapes; discovery routes and recovery; the server log names the `generate`, `txt2img`, `edit` and `img2img` modes, and edits one reference |
+| Rerank | The five rerank routes return the same scores, with the relevant passage first; a document scores the same bits alone, reordered or beside others; `top_n` with `return_documents`; `instruction` changes the score; an image part is 400 `unsupported_input`; an over-length pair is 400 `context_length_exceeded` and scores with `truncate`; another model ID is 404 `model_not_found`; recovery after the errors |
 | TTS | Voice discovery, valid non-silent mono PCM16 audio at the sample rate of the server's WAV responses, two fixed texts with ASR WER ≤ 0.25, exact same-seed warm replay, WAV/PCM/SSE equality, different concurrent texts/seeds, ignored unknown fields, rejected inputs, stream cancellation and subsequent valid inference |
 
 Audio cancellation must appear against the cancelled request's ID in the server

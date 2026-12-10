@@ -48,3 +48,27 @@ fn log_level_changes_startup_output() {
     // The load error itself is an error at every tier.
     assert!(failed_load(&["--log-level", "error"]).contains("Error loading model"));
 }
+
+/// `serve rerank` on a directory no reranking model claims stops before any
+/// weights load, with Gufo's message and exit status 1, after the rerank
+/// queue budget and load log lines.
+#[test]
+fn rerank_refuses_a_directory_no_model_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_gufo"))
+        .args(["serve", "rerank", "--model"])
+        .arg(dir.path())
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!(
+        "Error enabling rerank service: rerank provider not available for model: {}",
+        dir.path().display()
+    );
+    assert!(stderr.contains(&expected), "{stderr}");
+    assert!(stderr.contains("event=queue_budget kind=rerank"), "{stderr}");
+    assert!(stderr.contains("event=load_started kind=rerank"), "{stderr}");
+    assert!(stderr.contains("event=load_failed kind=rerank"), "{stderr}");
+}

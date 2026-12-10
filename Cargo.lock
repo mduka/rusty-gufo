@@ -292,6 +292,7 @@ dependencies = [
  "gufo-ext-asr",
  "gufo-ext-embedding",
  "gufo-ext-image",
+ "gufo-ext-rerank",
  "gufo-ext-tts",
  "gufo-gemma4",
  "gufo-hip",
@@ -306,6 +307,7 @@ dependencies = [
  "gufo-qwen",
  "gufo-qwen-image-21",
  "gufo-qwen3-asr",
+ "gufo-qwen3-reranker",
  "gufo-qwen3-tts",
  "gufo-qwen35",
  "gufo-qwen35moe",
@@ -510,6 +512,13 @@ dependencies = [
  "gufo-core",
  "gufo-hip",
  "gufo-mem",
+]
+
+[[package]]
+name = "gufo-ext-rerank"
+version = "0.1.0"
+dependencies = [
+ "gufo-ext-embedding",
 ]
 
 [[package]]
@@ -885,6 +894,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-qwen3-reranker"
+version = "0.1.0"
+dependencies = [
+ "gufo-core",
+ "gufo-ext-rerank",
+ "gufo-hip",
+ "gufo-kernel-build",
+ "gufo-qwen3-reranker-kernels",
+ "gufo-safetensors",
+ "tempfile",
+]
+
+[[package]]
+name = "gufo-qwen3-reranker-kernels"
+version = "0.1.0"
+dependencies = [
+ "gufo-hip",
+ "gufo-kernel-build",
+]
+
+[[package]]
 name = "gufo-qwen3-tts"
 version = "0.1.0"
 dependencies = [
@@ -1041,6 +1071,7 @@ dependencies = [
  "gufo-ext-asr",
  "gufo-ext-embedding",
  "gufo-ext-image",
+ "gufo-ext-rerank",
  "gufo-ext-tts",
  "gufo-generation-parse",
  "gufo-http",

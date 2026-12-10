@@ -1,0 +1,325 @@
+# Kernel contract for the Qwen3-Reranker kernels (docs/development/DESIGN.md).
+# Extents are element counts; every C++ launcher takes `hipStream_t` last.
+# Trusted base: a wrong extent compiles and lets a kernel overrun its buffer.
+# Review changes like unsafe code; every launcher needs probes
+# (tests/extents.rs).
+#
+# The kernels are Gufo v0.40.0's (src/models/qwen3_reranker/hip), copied
+# verbatim to the same path. BF16 and f16 travel as raw `std::uint16_t` bits
+# there. The launchers are the `k::` wrappers of kernels.hpp; two of them run
+# the same C++ function with and without its optional row map.
+#
+# Constants of kernels.hpp the extents use: the hidden width 1024, the f32
+# residual pitch kLdR = 1056, the qkv projection's 4096 rows, the
+# head_dim 128, and the attention fragment layouts: 8 kv heads x 8 d chunks x
+# 256 halves per 16-key tile (16384 per tile of K or V), 16 heads x 8 chunks x
+# 256 halves per 16-query tile of Q (32768).
+#
+# The attention's tile table (`tiles`, four words per tile: first query row,
+# query count, slot base, first position) is plan data the contract cannot
+# bound value by value: the model crate builds it (src/plan.rs, the port of
+# rr_attn.hpp's BuildPlan) and checks every tile against the launch's rows and
+# key tiles before the upload (`AttnPlan::check`).
+
+[library]
+name = "qwen3_reranker"
+root = "../../../.."
+namespace = "gufo::models::qwen3_reranker::k"
+bf16_type = "std::uint16_t"
+f16_type = "std::uint16_t"
+headers = ["src/models/qwen3_reranker/hip/kernels.hpp"]
+
+# The extension's gufo_qwen3_reranker_hip target: the preset's -O2 -g
+# -DNDEBUG -std=c++20 -Wall -Wextra -Wpedantic.
+[[source]]
+path = "src/models/qwen3_reranker/hip/kernels.hip"
+flags = ["-Wpedantic"]
+
+# --- GEMMs (rr_gemm.hpp) ------------------------------------------------------
+
+[[launcher]]
+name = "gemm"
+cpp = "Gemm"
+returns = "void"
+doc = "`y[t][n] = sum_k x[t][k] * w[n][k]`: BF16 inputs, f32 accumulation and output, batch-invariant (strictly increasing 16-wide WMMA steps over k from zero, no split-K)."
+params = [
+  { name = "w", kind = "in", elem = "bf16", len = "n * ldw" },
+  { name = "x", kind = "in", elem = "bf16", len = "tokens * ldx" },
+  { name = "y", kind = "out", elem = "f32", len = "tokens * ldy" },
+  { name = "tokens", kind = "scalar", type = "i32" },
+  { name = "n", kind = "scalar", type = "i32" },
+  { name = "k", kind = "scalar", type = "i32" },
+  { name = "ldw", kind = "scalar", type = "i32" },
+  { name = "ldx", kind = "scalar", type = "i32" },
+  { name = "ldy", kind = "scalar", type = "i32" },
+]
+requires = ["n >= 128", "n % 128 == 0", "k >= 32", "k % 32 == 0", "ldw >= k", "ldx >= k", "ldw % 8 == 0", "ldx % 8 == 0", "ldy >= n"]
+probes = [
+  { tokens = 3, n = 128, k = 64, ldw = 128, ldx = 72, ldy = 136 },
+  { tokens = 300, n = 256, k = 96, ldw = 96, ldx = 104, ldy = 256 },
+  { tokens = 1100, n = 128, k = 128, ldw = 136, ldx = 128, ldy = 128 },
+]
+
+[[launcher]]
+name = "gemm_resid"
+cpp = "GemmResid"
+returns = "void"
+doc = "`resid[t][:] += x w^T`, bit-identical to `gemm` followed by an f32 add of the result into `resid`."
+params = [
+  { name = "w", kind = "in", elem = "bf16", len = "n * ldw" },
+  { name = "x", kind = "in", elem = "bf16", len = "tokens * ldx" },
+  { name = "resid", kind = "inout", elem = "f32", len = "tokens * ldr" },
+  { name = "tokens", kind = "scalar", type = "i32" },
+  { name = "n", kind = "scalar", type = "i32" },
+  { name = "k", kind = "scalar", type = "i32" },
+  { name = "ldw", kind = "scalar", type = "i32" },
+  { name = "ldx", kind = "scalar", type = "i32" },
+  { name = "ldr", kind = "scalar", type = "i32" },
+]
+requires = ["n >= 128", "n % 128 == 0", "k >= 32", "k % 32 == 0", "ldw >= k", "ldx >= k", "ldw % 8 == 0", "ldx % 8 == 0", "ldr >= n"]
+probes = [
+  { tokens = 5, n = 128, k = 64, ldw = 64, ldx = 64, ldr = 136 },
+  { tokens = 260, n = 256, k = 96, ldw = 104, ldx = 96, ldr = 256 },
+]
+
+[[launcher]]
+name = "gemm_resid_norm"
+cpp = "GemmResidNorm"
+returns = "void"
+doc = "`gemm_resid`, then `xn_out[t] = bf16(rmsnorm(resid[t]) * norm_w)` for every row, done by the last feature block of each 256-token tile to arrive; bit-identical to `gemm_resid` then `add_norm`. `counters` (one per 256-token tile) must be zero on entry and are left zero."
+params = [
+  { name = "w", kind = "in", elem = "bf16", len = "n * ldw" },
+  { name = "x", kind = "in", elem = "bf16", len = "tokens * ldx" },
+  { name = "resid", kind = "inout", elem = "f32", len = "tokens * ldr" },
+  { name = "tokens", kind = "scalar", type = "i32" },
+  { name = "n", kind = "scalar", type = "i32" },
+  { name = "k", kind = "scalar", type = "i32" },
+  { name = "ldw", kind = "scalar", type = "i32" },
+  { name = "ldx", kind = "scalar", type = "i32" },
+  { name = "ldr", kind = "scalar", type = "i32" },
+  { name = "counters", kind = "inout", elem = "i32", len = "(tokens + 255) / 256" },
+  { name = "norm_w", kind = "in", elem = "bf16", len = "n" },
+  { name = "xn_out", kind = "out", elem = "bf16", len = "tokens * ldn" },
+  { name = "ldn", kind = "scalar", type = "i32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["n == 1024", "k >= 64", "k % 64 == 0", "ldw >= k", "ldx >= k", "ldw % 8 == 0", "ldx % 8 == 0", "ldr >= n", "ldr % 4 == 0", "ldn >= n", "ldn % 4 == 0"]
+probes = [
+  { tokens = 3, n = 1024, k = 64, ldw = 64, ldx = 64, ldr = 1056, ldn = 1088, eps = 1e-6 },
+  { tokens = 300, n = 1024, k = 128, ldw = 192, ldx = 128, ldr = 1024, ldn = 1024, eps = 1e-6 },
+]
+
+[[launcher]]
+name = "gemm_gate_up_silu"
+cpp = "GemmGateUpSilu"
+returns = "void"
+doc = "`out[t][f] = bf16(silu(gate) * up)` with `w = [gate (inter rows); up (inter rows)]`; bit-identical to `gemm` and a separate SiLU-times-up kernel."
+params = [
+  { name = "w", kind = "in", elem = "bf16", len = "2 * inter * ldw" },
+  { name = "x", kind = "in", elem = "bf16", len = "tokens * ldx" },
+  { name = "out", kind = "out", elem = "bf16", len = "tokens * ldo" },
+  { name = "tokens", kind = "scalar", type = "i32" },
+  { name = "inter", kind = "scalar", type = "i32" },
+  { name = "k", kind = "scalar", type = "i32" },
+  { name = "ldw", kind = "scalar", type = "i32" },
+  { name = "ldx", kind = "scalar", type = "i32" },
+  { name = "ldo", kind = "scalar", type = "i32" },
+]
+requires = ["inter >= 64", "inter % 64 == 0", "k >= 32", "k % 32 == 0", "ldw >= k", "ldx >= k", "ldw % 8 == 0", "ldx % 8 == 0", "ldo >= inter"]
+probes = [
+  { tokens = 7, inter = 64, k = 64, ldw = 64, ldx = 64, ldo = 72 },
+  { tokens = 1030, inter = 192, k = 96, ldw = 96, ldx = 96, ldo = 192 },
+]
+
+[[launcher]]
+name = "gemm_qkv_prep"
+cpp = "GemmQkvPrep"
+returns = "void"
+doc = "The qkv projection (4096 rows: 16 Q heads, 8 K heads, 8 V heads of 128) with qk-norm and RoPE fused: Q as f16(q / sqrt(128)) into its tile fragment slot `q_row_slot[row]`, K (norm, RoPE, f16) and V (f16) into every key slot of the row (`row_slots[row_slot_off[row]..row_slot_off[row + 1]]`). `kf`, `vf` and `qf` must be zeroed once per batch."
+params = [
+  { name = "w", kind = "in", elem = "bf16", len = "4096 * ldw" },
+  { name = "x", kind = "in", elem = "bf16", len = "tokens * ldx" },
+  { name = "tokens", kind = "scalar", type = "i32" },
+  { name = "ldw", kind = "scalar", type = "i32" },
+  { name = "ldx", kind = "scalar", type = "i32" },
+  { name = "pos", kind = "in", elem = "i32", len = "tokens" },
+  { name = "q_norm", kind = "in", elem = "bf16", len = "128" },
+  { name = "k_norm", kind = "in", elem = "bf16", len = "128" },
+  { name = "inv_freq", kind = "in", elem = "f32", len = "64" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "row_slot_off", kind = "indices", signed = true, len = "tokens + 1", below = "slot_count + 1" },
+  { name = "row_slots", kind = "indices", signed = true, len = "slot_count", below = "nkt * 16" },
+  { name = "kf", kind = "inout", elem = "f16", len = "nkt * 16384" },
+  { name = "vf", kind = "inout", elem = "f16", len = "nkt * 16384" },
+  { name = "nkt", kind = "scalar", type = "u32" },
+  { name = "qf", kind = "inout", elem = "f16", len = "ntiles * 32768" },
+  { name = "q_row_slot", kind = "indices", signed = true, padded = true, len = "tokens", below = "ntiles * 16" },
+  # Entries of `row_slots` and tiles of `qf`; neither is a C++ argument.
+  { name = "slot_count", kind = "scalar", type = "usize", contract_only = true },
+  { name = "ntiles", kind = "scalar", type = "u32", contract_only = true },
+]
+requires = ["ldw >= 1024", "ldx >= 1024", "ldw % 8 == 0", "ldx % 8 == 0", "nkt >= 1", "ntiles >= 1"]
+probes = [
+  { tokens = 3, ldw = 1024, ldx = 1088, eps = 1e-6, slot_count = 3, nkt = 2, ntiles = 2 },
+  { tokens = 300, ldw = 1088, ldx = 1024, eps = 1e-6, slot_count = 300, nkt = 19, ntiles = 20 },
+]
+
+# --- Attention (rr_attn.hpp, rr_kvprep.hpp) ----------------------------------
+
+[[launcher]]
+name = "kv_prep_frag"
+cpp = "KvPrepFrag"
+returns = "void"
+doc = "K (qk-norm, RoPE, f16) and V (f16) of f32 projections (K at column 0, V at column 1024 of each `ld_kv` row) into every key slot of their row, as `gemm_qkv_prep`'s epilogue writes them."
+params = [
+  { name = "ksrc", kind = "in", elem = "f32", len = "rows * ld_kv" },
+  { name = "ld_kv", kind = "scalar", type = "i32" },
+  { name = "pos", kind = "in", elem = "i32", len = "rows" },
+  { name = "k_norm", kind = "in", elem = "bf16", len = "128" },
+  { name = "inv_freq", kind = "in", elem = "f32", len = "64" },
+  { name = "row_slot_off", kind = "indices", signed = true, len = "rows + 1", below = "slot_count + 1" },
+  { name = "row_slots", kind = "indices", signed = true, len = "slot_count", below = "nkt * 16" },
+  { name = "kf", kind = "inout", elem = "f16", len = "nkt * 16384" },
+  { name = "vf", kind = "inout", elem = "f16", len = "nkt * 16384" },
+  { name = "nkt", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "slot_count", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["ld_kv >= 2048", "nkt >= 1"]
+probes = [
+  { ld_kv = 2048, rows = 3, eps = 1e-6, slot_count = 3, nkt = 1 },
+  { ld_kv = 2112, rows = 40, eps = 1e-6, slot_count = 40, nkt = 3 },
+]
+
+[[launcher]]
+name = "attention_packed"
+cpp = "AttentionPacked"
+returns = "void"
+doc = "Causal GQA attention over the plan's tiles: Q in the tile fragment layout, K and V in the key fragment layouts, the BF16 context of every query row into `out` (row pitch `ldo`). The tile table is the model crate's checked plan."
+params = [
+  { name = "q_f32", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "q_frag", kind = "in", elem = "f16", len = "ntiles * 32768" },
+  { name = "kf", kind = "in", elem = "f16", len = "nkt * 16384" },
+  { name = "vf", kind = "in", elem = "f16", len = "nkt * 16384" },
+  { name = "out", kind = "inout", elem = "bf16", len = "rows * ldo" },
+  { name = "tiles", kind = "in", elem = "u32", len = "ntiles * 4" },
+  { name = "ntiles", kind = "scalar", type = "u32" },
+  { name = "nkt", kind = "scalar", type = "u32" },
+  { name = "ldo", kind = "scalar", type = "i32" },
+  # Query rows of `out`; not a C++ argument.
+  { name = "rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["ntiles % 2 == 0", "nkt >= 1", "ldo >= 2048", "ldo % 8 == 0"]
+probes = [
+  # Every tile word 1: query row 1 at position 1 over the key tiles 0 and 1.
+  { ntiles = 2, nkt = 2, ldo = 2048, rows = 16, tiles = 1 },
+  { ntiles = 4, nkt = 4, ldo = 2112, rows = 40, tiles = 1 },
+]
+
+# --- Row kernels (kernels.hip) ------------------------------------------------
+
+[[launcher]]
+name = "embed_gather"
+cpp = "EmbedGather"
+returns = "void"
+doc = "`resid[t] = f32(embed[ids[t]])` (exact), residual rows at pitch 1056."
+params = [
+  { name = "resid", kind = "out", elem = "f32", len = "tokens * 1056" },
+  { name = "embed", kind = "in", elem = "bf16", len = "vocab * 1024" },
+  { name = "ids", kind = "indices", signed = true, len = "tokens", below = "vocab" },
+  { name = "tokens", kind = "scalar", type = "i32" },
+  { name = "vocab", kind = "scalar", type = "usize", contract_only = true },
+]
+probes = [
+  { tokens = 5, vocab = 3 },
+  { tokens = 1, vocab = 1 },
+]
+
+[[launcher]]
+name = "add_norm"
+cpp = "AddNorm"
+returns = "void"
+doc = "`out[r] = bf16(rmsnorm(resid[r]) * w)` for every row (the C++ function without its row map and delta)."
+params = [
+  { name = "resid", kind = "inout", elem = "f32", len = "rows * 1056" },
+  { name = "rows_map", kind = "const", cpp_type = "const std::int32_t*", value = "nullptr" },
+  { name = "delta", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "w", kind = "in", elem = "bf16", len = "1024" },
+  { name = "out", kind = "out", elem = "bf16", len = "rows * ld_out" },
+  { name = "ld_out", kind = "scalar", type = "i32" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["ld_out >= 1024"]
+probes = [
+  { ld_out = 1088, rows = 3, eps = 1e-6 },
+  { ld_out = 1024, rows = 1, eps = 1e-6 },
+]
+
+[[launcher]]
+name = "add_norm_rows"
+cpp = "AddNorm"
+returns = "void"
+doc = "For each row r: `resid[rows_map[r]] += delta[r]`, then `out[r] = bf16(rmsnorm(resid[rows_map[r]]) * w)`."
+params = [
+  { name = "resid", kind = "inout", elem = "f32", len = "resid_rows * 1056" },
+  { name = "rows_map", kind = "indices", signed = true, len = "rows", below = "resid_rows" },
+  { name = "delta", kind = "in", elem = "f32", len = "rows * 1024" },
+  { name = "w", kind = "in", elem = "bf16", len = "1024" },
+  { name = "out", kind = "out", elem = "bf16", len = "rows * ld_out" },
+  { name = "ld_out", kind = "scalar", type = "i32" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "resid_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["ld_out >= 1024"]
+probes = [
+  { ld_out = 1088, rows = 3, eps = 1e-6, resid_rows = 5 },
+  { ld_out = 1024, rows = 1, eps = 1e-6, resid_rows = 1 },
+]
+
+[[launcher]]
+name = "gather_rows_bf16"
+cpp = "GatherRowsBf16"
+returns = "void"
+doc = "`out[r] = in[rows_map[r]]`, 1024 BF16 each."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "in_rows * ld_in" },
+  { name = "rows_map", kind = "indices", signed = true, len = "rows", below = "in_rows" },
+  { name = "out", kind = "out", elem = "bf16", len = "rows * ld_out" },
+  { name = "ld_in", kind = "scalar", type = "i32" },
+  { name = "ld_out", kind = "scalar", type = "i32" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "in_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["ld_in >= 1024", "ld_in % 8 == 0", "ld_out >= 1024", "ld_out % 8 == 0"]
+probes = [
+  { ld_in = 1088, ld_out = 1088, rows = 3, in_rows = 7 },
+  { ld_in = 1024, ld_out = 1032, rows = 1, in_rows = 1 },
+]
+
+[[launcher]]
+name = "head"
+cpp = "Head"
+returns = "void"
+doc = "For pair p: `resid[rows_map[p]] += delta[p]` (when given), the f32 final norm, and the two head rows' dot products: `l_yes`, `l_no` and `margin = l_yes - l_no`; `hidden_out` (when given) receives the f32 normed row."
+params = [
+  { name = "resid", kind = "inout", elem = "f32", len = "resid_rows * 1056" },
+  { name = "rows_map", kind = "indices", signed = true, len = "pairs", below = "resid_rows" },
+  { name = "delta", kind = "in", elem = "f32", len = "pairs * 1024", optional = true },
+  { name = "norm_w", kind = "in", elem = "bf16", len = "1024" },
+  { name = "head_yes", kind = "in", elem = "bf16", len = "1024" },
+  { name = "head_no", kind = "in", elem = "bf16", len = "1024" },
+  { name = "l_yes", kind = "out", elem = "f32", len = "pairs" },
+  { name = "l_no", kind = "out", elem = "f32", len = "pairs" },
+  { name = "margin", kind = "out", elem = "f32", len = "pairs" },
+  { name = "hidden_out", kind = "out", elem = "f32", len = "pairs * 1024", optional = true },
+  { name = "pairs", kind = "scalar", type = "i32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "resid_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+probes = [
+  { pairs = 3, eps = 1e-6, resid_rows = 5, with = ["delta", "hidden_out"] },
+  { pairs = 1, eps = 1e-6, resid_rows = 1 },
+]

@@ -2,8 +2,8 @@
 //! modality's model, builds its service and runs the HTTP server. Dense
 //! Qwen3.8, Qwen3.6 35B-A3B, Qwen3.8-Flash-Next, DeepSeek V4 Flash, Nemotron
 //! 3.5 Bolt and Gemma 4 (text) run under the pool and scheduler; ASR, TTS
-//! (Qwen3-TTS, OmniVoice, VoxCPM2), image and embeddings have their own
-//! services.
+//! (Qwen3-TTS, OmniVoice, VoxCPM2), image, embeddings and reranking have
+//! their own services.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -13,11 +13,13 @@ use gufo_core::text::{ChatRequest, Error, GenerationErrorCode, Result, TextModel
 use gufo_embedding_gemma2::embedding::EmbeddingGemma2;
 use gufo_ext_asr::AsrModel;
 use gufo_ext_embedding::MAX_INPUT_TOKENS;
+use gufo_ext_rerank::RerankModel;
 use gufo_ext_tts::TtsModel;
 use gufo_nemotron_asr::asr::NemotronAsr;
 use gufo_omnivoice::tts::OmniVoiceTts;
 use gufo_qwen_image_21::image_model::QwenImage;
 use gufo_qwen3_asr::asr::Qwen3Asr;
+use gufo_qwen3_reranker::Qwen3Reranker;
 use gufo_qwen3_tts::tts::Qwen3Tts;
 use gufo_qwen35::dflash::policy::DraftPolicy;
 use gufo_qwen35::runner::{DFlashOptions as QwenDFlashOptions, RunnerOptions as QwenRunnerOptions};
@@ -33,6 +35,7 @@ use gufo_serve::http::server::{HttpServer, HttpServices, LoadStage, LoadingRespo
 use gufo_serve::image_api::{ImageLoraOptions, ImageService, ImageServiceOptions};
 use gufo_serve::logging;
 use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
+use gufo_serve::rerank_service::{RerankProvider, RerankService, RerankServiceOptions};
 use gufo_serve::scheduled_backend::ScheduledBackend;
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
 use gufo_voxcpm::tts::VoxCpmTts;
@@ -151,6 +154,7 @@ fn budget_hardware_queues(modality: &Modality) {
         Modality::Asr(_) => ("asr", QueueProfile::Audio),
         Modality::Image { .. } => ("image", QueueProfile::Unmeasured),
         Modality::Embedding { .. } => ("embedding", QueueProfile::Unmeasured),
+        Modality::Rerank { .. } => ("rerank", QueueProfile::Unmeasured),
     };
     let census = query_queue_census(Path::new("/sys"));
     let operator = std::env::var("GPU_MAX_HW_QUEUES").ok();
@@ -212,6 +216,7 @@ pub fn run(request: &gufo_cli::serve::Request) -> u8 {
         Modality::Asr(_) => "asr",
         Modality::Image { .. } => "image",
         Modality::Embedding { .. } => "embedding",
+        Modality::Rerank { .. } => "rerank",
     };
     let (responses_reasoning_target, api_compat) = match &request.modality {
         Modality::Llm(options) => (options.responses_reasoning_target, options.api_compat),
@@ -235,6 +240,12 @@ pub fn run(request: &gufo_cli::serve::Request) -> u8 {
         Modality::Embedding { model, served_model_names, default_prompt_name } => {
             match load_embedding(&model, &served_model_names, &default_prompt_name) {
                 Ok(service) => services.embeddings = Some(Arc::new(service)),
+                Err(code) => return code,
+            }
+        }
+        Modality::Rerank { model, served_model_names } => {
+            match load_rerank(&model, &served_model_names) {
+                Ok(service) => services.rerank = Some(Arc::new(service)),
                 Err(code) => return code,
             }
         }
@@ -279,6 +290,7 @@ pub fn run(request: &gufo_cli::serve::Request) -> u8 {
         .or_else(|| services.tts.as_ref().map(|t| t.model_id()))
         .or_else(|| services.asr.as_ref().map(|a| a.model_id()))
         .or_else(|| services.embeddings.as_ref().map(|e| e.model_id()))
+        .or_else(|| services.rerank.as_ref().map(|r| r.model_id()))
         .or_else(|| services.images.as_ref().map(|i| i.model_id().to_owned()))
         .unwrap_or_default();
     let host = server_options.host.clone();
@@ -446,6 +458,31 @@ fn load_embedding(
     }
     load_log
         .complete(&format!("model={} context_tokens={MAX_INPUT_TOKENS}", service.model_id()), true);
+    Ok(service)
+}
+
+/// The reranking models built in (`RerankProvider`s): Qwen3-Reranker.
+const RERANK_PROVIDERS: &[RerankProvider] = &[RerankProvider {
+    id: "qwen3-reranker",
+    probe: gufo_qwen3_reranker::probe,
+    resolve: gufo_qwen3_reranker::resolve,
+    create: |root| Qwen3Reranker::load(root).map(|model| Box::new(model) as Box<dyn RerankModel>),
+}];
+
+/// The rerank service of `--model` (`LaunchRerankServer`), or the exit status
+/// after printing why it cannot serve.
+fn load_rerank(model: &Path, names: &[String]) -> std::result::Result<RerankService, u8> {
+    let (model_id, model_aliases) = served_ids(names);
+    let mut load_log = ModelLoadLog::new("rerank", model);
+    let service = RerankService::open(
+        RERANK_PROVIDERS,
+        RerankServiceOptions { model_root: model.to_path_buf(), model_id, model_aliases },
+    );
+    if !service.ready() {
+        eprintln!("Error enabling rerank service: {}", service.initialization_error());
+        return Err(1);
+    }
+    load_log.complete(&format!("model={}", service.model_id()), true);
     Ok(service)
 }
 

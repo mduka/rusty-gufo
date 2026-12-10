@@ -22,6 +22,7 @@ describes, and mind their licenses.
 | OmniVoice | float32 safetensors | Text, reference audio → speech in 646 languages | [OmniVoice](omnivoice/README.md) |
 | VoxCPM2 | BF16 safetensors, or audio.cpp's BF16/Q8_0 GGUF | Text, reference audio → speech in 30 languages | [VoxCPM2](voxcpm2/README.md) |
 | EmbeddingGemma 2 | BF16 safetensors | Text, images, video, audio → embeddings | [EmbeddingGemma 2](embeddinggemma-2/README.md) |
+| Qwen3-Reranker-0.6B | BF16 safetensors | Query and text documents → relevance scores | [Qwen3-Reranker-0.6B](qwen3-reranker-0.6b/README.md) |
 | Qwen-Image-2.1 | BF16 safetensors | Text, images → images | [Qwen-Image-2.1](qwen-image-2.1/README.md) |
 | Loom packages | Any loom-fun text package (`gufo model install loom-fun/<NAME>`), run by the Loom runtime | Text, images → text | [Loom packages](loom/README.md) |
 

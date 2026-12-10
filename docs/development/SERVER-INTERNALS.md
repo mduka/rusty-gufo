@@ -246,6 +246,9 @@ numbers are the double that shortest float text spells (0.8, not
   A1111 image APIs with a recording runner and a fake codec (Gufo's
   `model_test.cpp` HTTP cases and `sdapi_test.cpp`), image-server routing and
   the lost-device report.
+- `cargo test -p gufo-serve --test rerank_api --test rerank_http`: the rerank
+  routes, service and metrics with fake models (Gufo's `rerank_api_test.cpp`
+  and the `TestRerankService` cases of `http_server_test.cpp`).
 - `cargo test -p gufo-serve --lib sched` and `--test scheduler`: the
   work-unit policy (Gufo's `policy_test.cpp`) and the scheduler with a fake
   runner, layer-split passes included.

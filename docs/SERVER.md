@@ -21,7 +21,7 @@ organization, or account behavior.
 
 The only supported production platform is Linux x86-64 on Strix Halo.
 
-Contents: [The executable and its models](#the-executable-and-its-models) · [Endpoints](#endpoints) · [Embeddings](#embeddings) · [OpenAI input token counts](#openai-input-token-counts) · [Responses API Subset](#responses-api-subset) · [Chat Completions Adapter](#chat-completions-adapter) · [Model Discovery](#model-discovery) · [Errors](#errors) · [Authentication and Exposure](#authentication-and-exposure) · [Lifecycle and limits](#lifecycle-and-limits) · [Metrics](#metrics) · [Troubleshooting logs](#troubleshooting-logs)
+Contents: [The executable and its models](#the-executable-and-its-models) · [Endpoints](#endpoints) · [Embeddings](#embeddings) · [Reranking](#reranking) · [OpenAI input token counts](#openai-input-token-counts) · [Responses API Subset](#responses-api-subset) · [Chat Completions Adapter](#chat-completions-adapter) · [Model Discovery](#model-discovery) · [Errors](#errors) · [Authentication and Exposure](#authentication-and-exposure) · [Lifecycle and limits](#lifecycle-and-limits) · [Metrics](#metrics) · [Troubleshooting logs](#troubleshooting-logs)
 
 ## The executable and its models
 
@@ -485,7 +485,8 @@ A text server (`gufo serve llm`) answers:
 | `GET` | `/health` (aliases `/v1/health`, `/healthz`, `/`) | Process liveness and GPU context |
 | `GET` | `/ready` (aliases `/v1/ready`, `/readyz`) | Model and backend readiness |
 | `GET` | `/metrics` (alias `/v1/metrics`) | Prometheus-format operational metrics |
-| `POST` | `/infill`, `/v1/rerank`, `/v1/reranking`, `/rerank` | Not implemented: 501 |
+| `POST` | `/infill` | Not implemented: 501 |
+| `POST` | `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`, `/v2/rerank` | 501 on a text server; `gufo serve rerank` serves them ([reranking](#reranking)) |
 
 ### Other model services
 
@@ -493,6 +494,7 @@ A text server (`gufo serve llm`) answers:
 | --- | --- | --- |
 | `POST` | `/v1/embeddings` | EmbeddingGemma 2 serving is configured with `gufo serve embedding`.  A text server answers 501, and other servers answer 404 |
 | `POST` | `/embeddings`, `/embedding` | llama.cpp's non-OpenAI embeddings form, on the same `gufo serve embedding` process; other servers answer 404 |
+| `POST` | `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`, `/v2/rerank` | `gufo serve rerank` (Qwen3-Reranker-0.6B). A text server answers 501, and other servers answer 404 |
 | `POST` | `/v1/audio/transcriptions` | `gufo serve asr` (Qwen3-ASR, Nemotron 3.5 ASR) |
 | `GET` | `/v1/realtime?intent=transcription` | `gufo serve asr`: OpenAI's realtime transcription WebSocket, live for Nemotron 3.5 ASR |
 | `POST` | `/v1/audio/speech` | `gufo serve tts` (Qwen3-TTS, OmniVoice, VoxCPM2) |
@@ -855,6 +857,87 @@ Typed items follow llama.cpp's form: `{"content":[{"type":"image_url","image_url
 On both routes, `embd_normalize` is accepted only as `2`, the Euclidean default that every EmbeddingGemma 2 vector already has; other values return 400 `unsupported_embd_normalize`.  As in llama.cpp, the native form validates `encoding_format` but always returns floats.  `dimensions`, `mm_processor_kwargs`, `prompt_name`, `truncate` and `user` behave as on `/v1/embeddings`.  Token arrays and per-token (`--pooling none`) output stay unsupported, and unknown members are ignored.
 
 **Task prefixes.** EmbeddingGemma 2 was trained with short task prefixes, and by default the server does not add them, so clients must.  Queries use `task: search result | query: {text}`, and documents use `title: none | text: {text}`, or `title: {title} | text: {text}` when a title is known.  Omitting the prefixes still works but lowers retrieval quality.  Embed a query and its documents with matching conventions.  A client that cannot change its input can send `"prompt_name"` with a name from the checkpoint's `config_sentence_transformers.json` `prompts` (for example `query` or `document`), and `--default-prompt-name NAME` applies one to requests that name none.  As the model card advises, the default skips inputs without text, so images and audio alone embed unprefixed; a requested `prompt_name` prefixes every input, as in sentence-transformers.  An empty `prompt_name` applies none, even with a default.  An unknown name returns 400 `invalid_prompt_name`, and an unknown `--default-prompt-name` fails startup.  `usage` counts the prompt's tokens.
+
+## Reranking
+
+`gufo serve rerank` scores documents against a query, so a search can reorder
+its results before showing them or handing them to a language model. The
+built-in model is [Qwen3-Reranker-0.6B](models/qwen3-reranker-0.6b/README.md)
+(`Qwen/Qwen3-Reranker-0.6B`, the official BF16 safetensors):
+
+```sh
+./target/release/gufo serve --port 8080 rerank --model models/Qwen3-Reranker-0.6B
+```
+
+`--model` must name a Qwen3-Reranker-0.6B checkpoint directory; the process
+refuses to start on any other directory. `--served-model-name` overrides the
+model ID `qwen3-reranker-0.6b` and, repeated, adds aliases. The process takes
+the shared server options but not `--sessions` or `--context`.
+
+`POST /v1/rerank`, `/v1/reranking`, `/rerank` and `/reranking` (the routes
+llama-server serves and llama-swap forwards) and Cohere's `/v2/rerank` (which
+vLLM also serves, and where Cohere's SDK v2, LangChain's and LlamaIndex's
+`CohereRerank` and LiteLLM's `cohere/` provider post) share one handler. The
+server answers them before the route table, so a rerank-only server needs no
+text backend. Without a rerank service a text server answers these routes
+with 501, and other servers with 404. llama-swap does not route `/v2/rerank`
+by model; give Cohere clients the base URL
+`http://<llama-swap>/upstream/<model>`, which it forwards with the prefix
+removed.
+
+```sh
+curl http://localhost:8080/v1/rerank -d '{
+  "query": "capital of France",
+  "documents": ["Paris is the capital of France.", "Bananas are yellow."],
+  "top_n": 1
+}'
+```
+
+```json
+{"model": "qwen3-reranker-0.6b", "object": "list",
+ "usage": {"prompt_tokens": 61, "total_tokens": 61},
+ "results": [{"index": 0, "relevance_score": 0.99}]}
+```
+
+The response format is llama-server's; requests are checked more strictly
+(see the table). A body with `texts` is the TEI form and is answered with a
+bare array of `{"index", "score"}` objects, plus `text` when `return_text` is
+true. Any other body is the Jina form and is answered as above. Both are
+sorted by descending score, with equal scores in input order, and cut to
+`top_n`. `usage` sums the tokens of every document scored, not only the ones
+returned. Scores are written with enough digits to read back the same float.
+
+| Field | Rule |
+| --- | --- |
+| `query` | Required. A string, a `{"text", "image"}` object or `{"content": [...]}`; empty is a 400 `empty_query` |
+| `documents`, else `texts` | A non-empty array of strings, `{"text", "image"}` objects or `{"content": [...]}` objects, at most 2,048; more is a 400 `too_many_documents` |
+| `text`, `image` | llama-server's object form: each a string or a non-empty array of strings, the images after the text. An image is a URL, a data URL or raw base64 |
+| `content` | The typed parts of [embeddings](#embeddings), in order: `text`, `image_url`, `input_video` and `input_audio` (`data` or `url`), plus vLLM's `video_url` (`{"url"}`). Another type is a 400 `unsupported_input`; only empty text is a 400 `empty_input` |
+| `top_n` | An integer from 0; defaults to the document count and is clamped to it. Negative is a 400 `invalid_top_n` |
+| `return_text` | Read in the TEI form only |
+| `return_documents` | Read in the Jina form only, default false as in llama-server. Each result then carries `document`: `{"text": ...}` for a string, the object as sent otherwise, as vLLM and Jina return it |
+| `instruction` | The task of an instruction-following reranker; empty takes the model's default |
+| `truncate` | `false` by default: a query and document over the model's limit is a 400 `context_length_exceeded` naming the document; `true` cuts the end of the document instead |
+| `model` | Optional; a served ID or alias, else 404 `model_not_found`. The response carries the primary ID |
+| Any member other than `text`, `image` or `content` (such as `video`) in a query or document | 400 `unsupported_input`. Null members are ignored; `text` or `image` with `content` is a 400 |
+
+As in llama.cpp, unknown request members are ignored. The service hands the
+whole request to the model in one call, the query and each document as
+ordered parts. Qwen3-Reranker reads text only: an image, audio or video part
+is a 400 `unsupported_input` naming the input. Its scores are the model's
+probability that a document meets the query, from 0 to 1, and a document's
+score does not depend on the other documents of the request or their order;
+the [model page](models/qwen3-reranker-0.6b/README.md) has the prompt, the
+token limit and the instruction. Other errors: 400 `parse_error`,
+`invalid_request_body`, `missing_query`, `invalid_documents`,
+`invalid_parameter_type` and `invalid_input` (a query and instruction too
+long to leave room for any document), 499 `cancelled` on a client
+disconnect, 500 `rerank_failed`, 503 `rerank_service_unavailable` for a
+service that is not ready and 503 `device_lost` after a GPU failure, which
+shuts the server down as described under [Lifecycle and
+limits](#lifecycle-and-limits). A model that returns the wrong number of
+scores, or a non-finite one, is a 500. The usual authentication,
+`--max-request-bytes` and request logging apply.
 
 ## Tokenizing
 
@@ -1390,7 +1473,7 @@ Verify with `tests/functional/openai_sdk.py --suite tools`,
 ## Model Discovery
 
 `GET /v1/models` lists the configured text model and ready audio,
-image, and embedding services, one entry per served ID. Entries provide `id`, `object`, `created` and `owned_by`; the text
+image, embedding and rerank services, one entry per served ID. Entries provide `id`, `object`, `created` and `owned_by`; the text
 entry also provides `context_length` and `architecture.input_modalities`: `["text"]`
 for text-only serving or `["text", "image"]` when a vision encoder is loaded.
 Image support reflects the loaded projector, not the model name; launching a
@@ -1589,6 +1672,8 @@ loss permanent for the process:
 - `gufo serve embedding` probes the same way after a failed device batch. It
   logs `event=device_lost` once, and its failing and later `/v1/embeddings`
   requests return 503 `device_lost`;
+- `gufo serve rerank` returns 503 `device_lost` from the request whose model
+  reports a lost device, and from every later rerank request;
 - `gufo serve` logs `event=device_lost_shutdown`, runs the `SIGTERM` shutdown
   and exits with status 75 (`EX_TEMPFAIL`), also when an external `SIGTERM`
   stops it after the loss. Teardown can block on the dead device, so the
@@ -1729,9 +1814,9 @@ compares the text server's body with Gufo's golden byte for byte.
 
 A process serves one model class, and `/metrics` (alias `/v1/metrics`)
 answers from that class's registry: the text backend's, else the embedding
-service's, else the ASR service's. Embedding and ASR servers export no
-`llamacpp:*` family; servers without a registry, such as the TTS and image
-servers, answer 404.
+service's, else the ASR service's, else the rerank service's. Embedding, ASR
+and rerank servers export no `llamacpp:*` family; servers without a registry,
+such as the TTS and image servers, answer 404.
 The embedding service owns its registry and records where calls reach the
 service, so HTTP requests and direct callers count alike; the readiness and
 device-lost gates (503) and the handler's 400 rejections of a malformed body
@@ -1773,6 +1858,24 @@ detect a lost device, so an ASR server exports no `gufo_device_lost_total`.
 | `gufo_asr_requests_in_flight` | gauge | Calls admitted and not yet finished |
 | `gufo_asr_live_sessions`, `gufo_asr_voice_sessions` | gauge | Open realtime sessions; voice conversations are not served here, so the voice gauge stays 0 |
 | `gufo_asr_sessions_total{kind}` | counter | Realtime sessions opened, by `live` or `voice` |
+
+The rerank service owns its registry the same way. The readiness and
+device-lost gates (503) and the handler's 400 rejections of a malformed body
+run before the service and count nowhere. A call counts once, as `ok`,
+`invalid` (`InputTooLong`, `InvalidInput`, `UnsupportedInput`), `error`
+(`Failed`, or a service that is not ready), `cancelled` or `device_lost`;
+after the model reports `Ok` the call still returns `Cancelled` when the
+caller's cancellation check is true, and `Failed` when the scores do not hold
+one finite score and one token count per document.
+
+| Family | Type | Meaning |
+|---|---|---|
+| `gufo_rerank_requests_total{status}` | counter | Requests by outcome (`ok`, `error`, `invalid`, `cancelled`, `device_lost`) |
+| `gufo_rerank_documents_total` | counter | Documents received by the service, including those of a request it then rejects |
+| `gufo_rerank_input_tokens_total` | counter | Tokens evaluated by successful requests, after truncation |
+| `gufo_rerank_request_seconds` | histogram | Time from admission to the end of a request, in buckets from 5 ms to 30 s |
+| `gufo_rerank_requests_in_flight` | gauge | Requests admitted and not yet finished |
+| `gufo_device_lost_total` | counter | Confirmed GPU context losses, counted when the service first reports a lost device |
 
 ### Shared session state
 

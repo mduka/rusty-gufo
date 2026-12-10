@@ -61,7 +61,7 @@ fn encode_base64_floats(values: &[f32]) -> String {
 /// `std::to_chars(float)`: the shortest digits that parse back to the same
 /// float, in fixed or scientific notation, whichever is shorter (fixed on a
 /// tie); exponents have a sign and at least two digits.
-fn format_f32(value: f32) -> String {
+pub(crate) fn format_f32(value: f32) -> String {
     if value == 0.0 {
         return if value.is_sign_negative() { "-0" } else { "0" }.into();
     }

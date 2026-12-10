@@ -12,11 +12,6 @@
         "reason": "Decision models are not ported: gufo serve decision parses as Gufo's and is refused (docs/development/PARITY.md, Not carried over)"
       },
       {
-        "old": "  rerank     Serve reranking models (/v1/rerank, /v1/reranking, /rerank)\n",
-        "new": "",
-        "reason": "Reranking models are not ported: gufo serve rerank parses as Gufo's and is refused (docs/development/PARITY.md, Not carried over)"
-      },
-      {
         "old": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n",
         "new": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n      --api-key <KEY>          Require Bearer or X-Api-Key authorization outside health routes\n      --arbiter <HOST:PORT>    Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N>  Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n",
         "reason": "rusty-gufo's server options --api-key, --arbiter and --sse-ping-interval, accepted on either side of the modality (docs/development/PARITY.md, Only in rusty-gufo)"

@@ -20,9 +20,11 @@ commands it applies to (`gufo serve llm`, `prompt`, `chat`, `bench`);
 `gufo <command> --help` lists exactly which command takes which, with its
 default.
 
-The supported model types are LLM, image, audio (TTS, ASR) and embeddings.
+The supported model types are LLM, image, audio (TTS, ASR), embeddings and
+reranking.
 `gufo serve embedding` provides [EmbeddingGemma 2 embeddings](SERVER.md#embeddings)
 of text, images, video and audio.
+`gufo serve rerank` provides [Qwen3-Reranker-0.6B relevance scores](SERVER.md#reranking).
 `gufo serve image` provides [Qwen-Image-2.1 generation and editing](models/qwen-image-2.1/README.md).
 
 ### LLM or text
@@ -211,6 +213,19 @@ The command takes the shared server options but not `--sessions` or `--context`,
 gufo serve --port 8080 embedding --model ./models/embeddinggemma-2
 ```
 
+### Reranking
+
+Use `gufo serve rerank --model DIR` to serve [Qwen3-Reranker-0.6B](models/qwen3-reranker-0.6b/README.md), `Qwen/Qwen3-Reranker-0.6B`, at `POST /v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking` and `/v2/rerank`.  It scores each document against the query.  The process loads one checkpoint and refuses to start when `DIR` is not a Qwen3-Reranker-0.6B checkpoint.
+
+- `--model` (`-m`) is the Qwen3-Reranker model directory
+- `--served-model-name` is the model ID that clients send and `/v1/models` reports, `qwen3-reranker-0.6b` by default; repeat it to accept aliases, the first being primary
+
+The command takes the shared server options but not `--sessions` or `--context`: the model packs the documents of a request into its own device batches and fixes the pair length.  The [server guide](SERVER.md#reranking) lists the request fields and errors.
+
+```sh
+gufo serve --port 8080 rerank --model ./models/Qwen3-Reranker-0.6B
+```
+
 ### Images
 
 Use `gufo serve image --model DIR` for [Qwen-Image-2.1](models/qwen-image-2.1/README.md) or its eight-step Turbo checkpoint.
@@ -242,8 +257,9 @@ These apply to every modality, before or after the subcommand:
   ([server guide](SERVER.md#shared-session-state)). This option applies to
   LLM serving; image and speech servers use their own bounded queues. The
   embedding server packs waiting text requests into shared device batches and
-  runs each request with images in its own batch. `--max-connections` bounds
-  the waiting requests.
+  runs each request with images in its own batch; the rerank server runs one
+  request on the device at a time. `--max-connections` bounds the waiting
+  requests.
 - `--max-connections` — maximum HTTP connections serving a request. In
   practice: clients beyond the limit are refused (503) instead of piling up.
   A connection stops counting once its response is fully written, so a client
@@ -285,7 +301,7 @@ These apply to every modality, before or after the subcommand:
 
 | Command | Purpose |
 | --- | --- |
-| `gufo serve` | The OpenAI-compatible server, one model per process: `llm`, `tts`, `asr`, `embedding` or `image` ([server](SERVER.md)) |
+| `gufo serve` | The OpenAI-compatible server, one model per process: `llm`, `tts`, `asr`, `embedding`, `rerank` or `image` ([server](SERVER.md)) |
 | `gufo arbiter` | Shares the GPU between servers started with `--arbiter` ([sharing the GPU](ARBITER.md)) |
 | `gufo chat` | An interactive conversation in the terminal |
 | `gufo prompt` | One request, then exit |
@@ -314,10 +330,11 @@ gufo serve --port 8080 llm --model models/qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_XL.ggu
 gufo serve --port 8081 tts --model models/Qwen3-TTS-12Hz-1.7B-Base \
   --voice narrator=voices/narrator.wav --voice-text narrator=voices/narrator.txt
 gufo serve --port 8082 embedding --model models/embeddinggemma-2
+gufo serve --port 8083 rerank --model models/Qwen3-Reranker-0.6B
 ```
 
 `gufo serve --help` lists the server options and `gufo serve llm --help` (or
-`tts`, `asr`, `embedding`, `image`) those of a model type. The model pages
+`tts`, `asr`, `embedding`, `rerank`, `image`) those of a model type. The model pages
 under [docs/models](models/README.md) give each model's command.
 
 ### Benchmarks

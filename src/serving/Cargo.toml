@@ -32,6 +32,8 @@ gufo-ext-asr.workspace = true
 gufo-ext-embedding.workspace = true
 # The image generation contract the image service serves (no HIP).
 gufo-ext-image.workspace = true
+# The rerank contract the rerank service serves (no HIP).
+gufo-ext-rerank.workspace = true
 gufo-http.workspace = true
 gufo-http-client.workspace = true
 gufo-http-server.workspace = true

@@ -219,6 +219,11 @@ pub enum Modality {
         /// applies none.
         default_prompt_name: String,
     },
+    Rerank {
+        model: PathBuf,
+        /// The first is primary; empty serves the model's own ID.
+        served_model_names: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -606,10 +611,15 @@ pub fn request_of(
                         (docs/development/PARITY.md)"
                 .into());
         }
-        cli::Modality::Rerank(_) => {
-            return Err("gufo serve rerank is not ported: no reranking model is built in \
-                        (docs/development/PARITY.md)"
-                .into());
+        cli::Modality::Rerank(config) => {
+            check_server_options(&server)?;
+            if config.model.is_empty() {
+                return Err("--model <DIR> is required for rerank server".into());
+            }
+            Modality::Rerank {
+                model: path(&config.model),
+                served_model_names: names(&config.served_model_names),
+            }
         }
     };
     Ok(ServeRequest { server, modality })
@@ -1427,6 +1437,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_rerank_modality_resolves() {
+        let request = run_request(&["-p", "8091", "rerank", "--model", "qr"], &[]);
+        assert_eq!(request.server.port, 8091);
+        assert_eq!(
+            request.modality,
+            Modality::Rerank { model: "qr".into(), served_model_names: Vec::new() }
+        );
+        let request = run_request(
+            &["rerank", "-m", "qr", "--served-model-name", "ranker", "--served-model-name=r2"],
+            &[],
+        );
+        assert!(matches!(
+            request.modality,
+            Modality::Rerank { served_model_names, .. } if served_model_names == ["ranker", "r2"]
+        ));
+        assert_eq!(refused(&["rerank"]), "--model <DIR> is required for rerank server");
+        // The parser refuses the options of other modalities.
+        for args in [&["rerank", "-m", "x", "-j", "2"][..], &["rerank", "--context", "8"]] {
+            assert_eq!(parse(args, &[]).map(|_| ()), Err((2, String::new())), "{args:?}");
+        }
+    }
+
     /// The modalities rusty-gufo does not port parse as Gufo's do and are
     /// refused after the parser.
     #[test]
@@ -1434,7 +1467,6 @@ mod tests {
         for (args, start) in [
             (&["video", "-m", "x"][..], "gufo serve video is not ported"),
             (&["decision", "-m", "x"], "gufo serve decision is not ported"),
-            (&["rerank", "-m", "x"], "gufo serve rerank is not ported"),
         ] {
             assert!(refused(args).starts_with(start), "{args:?}");
         }

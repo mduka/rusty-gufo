@@ -5,6 +5,13 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* Qwen3-Reranker-0.6B (Qwen) and `gufo serve rerank`, as in Gufo 0.40.0
+  (#1443, #1548): the official BF16 safetensors
+  (`gufo model install qwen3-reranker-0.6b`) score text documents against a
+  query at `POST /v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking` and
+  `/v2/rerank`, with an optional `instruction`, `top_n` and `truncate`; a
+  document's score is the same bits whatever else the request holds. The
+  Qwen tokenizer also loads a Hugging Face `tokenizer.json` (#1359, #1442).
 * A conversation whose streamed reply was cancelled during a speculative step
   (MTP or DFlash2, as with Qwen4 35B-A3B and Qwen3.8 Flash-Next) keeps its
   cached prefix for the next request, as in Gufo: the cancelled step no
@@ -27,7 +34,7 @@ Notable user-facing changes are recorded here. Versions follow
   headings) on standard output, and an unknown or invalid option is a usage
   error that names it and exits with status 2. Gufo's commands and options
   rusty-gufo does not implement (`video`, `speak`, `decide`, `extension`,
-  `serve video|decision|rerank`, `--cpu`, `bench --enable-yarn`,
+  `serve video|decision`, `--cpu`, `bench --enable-yarn`,
   `serve llm --trace`) parse as Gufo's and are then refused with status 2.
 * The Loom runtime is hrx-system v0.3.0, as in Gufo 0.40.0 (#1588): packages
   built for Loom SDK 0.3 serve, those of the 0.2 series are refused (install

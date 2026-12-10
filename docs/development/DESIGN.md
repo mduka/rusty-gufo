@@ -63,7 +63,7 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | --- | --- | --- |
 | `gufo` | `src/cli` | The binary: every command and the model bindings of `serve` |
 | `gufo-cli` | `src/cli/dispatch` | Gufo's command lines at Gufo's path, without its C ABI: every command line parsed with clap into a typed request and dispatched to the host the binary implements; rusty-gufo's own options and `gufo arbiter` in `src/rusty_gufo.rs` |
-| `gufo-serve` | `src/serving` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side, the TTS, ASR, embedding and image services over `gufo-ext-tts`, `gufo-ext-asr`, `gufo-ext-embedding` and `gufo-ext-image` models; no HIP |
+| `gufo-serve` | `src/serving` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side, the TTS, ASR, embedding, rerank and image services over `gufo-ext-tts`, `gufo-ext-asr`, `gufo-ext-embedding`, `gufo-ext-rerank` and `gufo-ext-image` models; no HIP |
 | `gufo-cache` | `src/runtime/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
 | `gufo-mem` | `src/runtime/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), pages shared with checkpoints (the park, restores by mapping, page copies behind the barrier), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, the scratch arena of wide passes, and the traits that backend implements |
 | `gufo-core` | `src/core` | GGUF, tokenizers, sampling, grammars, the text runner interface |
@@ -74,6 +74,7 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | `gufo-ext-tts` | `src/ext/tts` | The extension API's speech synthesis contract (prototype): a loaded model declares its model ID, sample rate, conditioning and voices and synthesizes one request per call; prepared reference voices for the models; no HIP |
 | `gufo-ext-asr` | `src/ext/asr` | The extension API's speech recognition contract (prototype): a loaded model declares its model ID and whether it admits requests itself, transcribes one request per call and may transcribe live while audio arrives; no HIP |
 | `gufo-ext-embedding` | `src/ext/embedding` | The extension API's embedding contract (prototype): a loaded model declares its model ID and whether it admits requests itself and embeds one request's text, image, video and audio inputs per call, reading their media through the host; no HIP |
+| `gufo-ext-rerank` | `src/ext/rerank` | The extension API's rerank contract (prototype): a loaded model declares its model ID and scores one request's documents against its query per call, owning the template, tokenization, truncation and batching; the host keeps the routes, `top_n`, sorting and `usage`; no HIP |
 | `gufo-ext-image` | `src/ext/image` | The extension API's image generation contract (prototype): a loaded model declares its model ID, whether it admits requests itself and its capabilities, generates one image per call, registers LoRA adapters, reports a lost device and decodes and encodes the images of requests and results; no HIP |
 | `gufo-extension-manager` | `src/ext/extension_manager` | Gufo's `gufo model` in Rust at Gufo's path, without its C ABI and the extension commands: the catalog of pinned weights, the store, install, update, remove, verify, list and `--model <ID>`, over a host trait |
 | `gufo-model` | `src/cli/model` | `gufo model`'s host: the built-in catalog (each model crate's `models.json` and `models.lock.json`), console, store lock, SHA-256, Hugging Face downloads, model sources; host-only |
@@ -89,14 +90,15 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 The models are `qwen35` (the `qwen35` architecture: Qwen3.8 27B and the
 dense Qwen3.5 family), `qwen38_flash_next`, `deepseek_v4_flash`,
 `qwen35moe` (Qwen3.6 35B-A3B), `qwen3_asr`, `qwen3_tts`, `qwen_image_21`,
-`embedding_gemma2`, `gemma4`, `inkling2` (Inkling 2 Mini), `nemotron`
-(Nemotron 3.5 Bolt), `nemotron_asr` (Nemotron 3.5 ASR), `omnivoice`, `voxcpm`
-(VoxCPM2) and `loom` (loom-fun packages, on the Loom runtime instead of HIP
-kernels). Each implements its capability's contract (`gufo-ext-llm`,
-`gufo-ext-tts`, `gufo-ext-asr`, `gufo-ext-embedding`, `gufo-ext-image`) but
-`loom`: a Loom row's checkpoints are pins inside the Loom runtime, not bytes
-an engine's inventory could name, so it implements the text runner interface
-of `gufo-core` itself.
+`embedding_gemma2`, `qwen3_reranker` (Qwen3-Reranker-0.6B), `gemma4`,
+`inkling2` (Inkling 2 Mini), `nemotron` (Nemotron 3.5 Bolt), `nemotron_asr`
+(Nemotron 3.5 ASR), `omnivoice`, `voxcpm` (VoxCPM2) and `loom` (loom-fun
+packages, on the Loom runtime instead of HIP kernels). Each implements its
+capability's contract (`gufo-ext-llm`, `gufo-ext-tts`, `gufo-ext-asr`,
+`gufo-ext-embedding`, `gufo-ext-rerank`, `gufo-ext-image`) but `loom`: a
+Loom row's checkpoints are pins inside the Loom runtime, not bytes an
+engine's inventory could name, so it implements the text runner interface of
+`gufo-core` itself.
 `qwen`
 holds what the Qwen language models share: the chat template, the vision
 encoder and the kernel crate over Gufo's Qwen family HIP sources, which stay
@@ -122,7 +124,7 @@ rest once for every engine: the text runner (prefill steps, layer groups,
 in-pass boundaries, selection with the host's sampler, batching) and the
 component-cache adapter (fences, settled or gathered copies, lent rows,
 restore checks). The other capabilities have contracts of their own without
-HIP (`gufo-ext-tts`, `-asr`, `-embedding`, `-image`).
+HIP (`gufo-ext-tts`, `-asr`, `-embedding`, `-rerank`, `-image`).
 
 What the lower boundary gains:
 

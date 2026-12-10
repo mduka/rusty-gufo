@@ -11,6 +11,7 @@ members = [
   "src/ext/tts",
   "src/ext/asr",
   "src/ext/embedding",
+  "src/ext/rerank",
   "src/ext/image",
   "src/ext/extension_manager",
   "src/serving",
@@ -73,6 +74,8 @@ members = [
   "src/models/qwen38_flash_next/kernels",
   "src/models/qwen3_asr",
   "src/models/qwen3_asr/kernels",
+  "src/models/qwen3_reranker",
+  "src/models/qwen3_reranker/kernels",
   "src/models/qwen3_tts",
   "src/models/qwen3_tts/kernels",
   "src/models/qwen4_35b_a3b",
@@ -107,6 +110,8 @@ gufo-ext-tts = { path = "src/ext/tts" }
 gufo-ext-asr = { path = "src/ext/asr" }
 # The embedding contract, without HIP for the serving layer.
 gufo-ext-embedding = { path = "src/ext/embedding" }
+# The rerank contract, without HIP for the serving layer.
+gufo-ext-rerank = { path = "src/ext/rerank" }
 # The image generation contract, without HIP for the serving layer.
 gufo-ext-image = { path = "src/ext/image" }
 # Gufo 0.39.0's audio decoder (symphonia) without Opus: EmbeddingGemma 2
