@@ -1950,6 +1950,10 @@ impl Engine for QwenEngine {
     type State = QwenSequence;
     type Images = QwenImages;
 
+    // `IsValid`: `guarding || (!restoring && !failed && !reset_failure_)`
+    // (qwen/continuation_adapter.cpp).
+    const GUARD_READS_AFTER_FAILURE: bool = true;
+
     fn info(&self) -> &EngineInfo {
         &self.info
     }

@@ -5,6 +5,12 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* A conversation whose streamed reply was cancelled during a speculative step
+  (MTP or DFlash2, as with Qwen4 35B-A3B and Qwen3.8 Flash-Next) keeps its
+  cached prefix for the next request, as in Gufo: the cancelled step no
+  longer discards the checkpoints that share the session's rows.
+* llama.cpp-style `timings` carry the component cache's report
+  (`timings.component_cache`) again, as Gufo's do.
 * Qwen4 35B-A3B (Qwen), as in Gufo 0.40.0 (#1614, #1624): Unsloth's
   UD-Q4_K_XL GGUF through `prompt`, `chat`, `bench` and `serve llm`
   (`gufo model install qwen4-35b-a3b-q4`), images with `--mmproj`, MTP

@@ -1607,6 +1607,10 @@ impl Engine for Qwen4Engine {
     type State = Qwen4Session;
     type Images = Qwen4Images;
 
+    // `IsValid`: `!restoring && !failed && (guarding || session->IsValid())`
+    // (qwen4_35b_a3b/continuation_adapter.cpp).
+    const GUARD_READS_AFTER_FAILURE: bool = true;
+
     fn info(&self) -> &EngineInfo {
         &self.info
     }

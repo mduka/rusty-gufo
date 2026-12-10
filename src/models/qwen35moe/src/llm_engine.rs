@@ -1791,6 +1791,10 @@ impl<D: ServeDraft> Engine for QwenEngine<D> {
     type State = QwenSequence<D>;
     type Images = QwenImages;
 
+    // `IsValid`: `guarding || (!restoring && !failed && !reset_failure_)`
+    // (the extension's q35/model/continuation_adapter.cpp).
+    const GUARD_READS_AFTER_FAILURE: bool = true;
+
     fn info(&self) -> &EngineInfo {
         &self.info
     }

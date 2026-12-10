@@ -117,6 +117,9 @@ pub(crate) struct ComponentSlot<E: Engine> {
     /// A restore or a load failed before submission; cleared by
     /// invalidation.
     pub(crate) failed: bool,
+    /// The guard copies rows out (`CaptureDuringGuard`): they stay readable
+    /// while a failed or cancelled step leaves the state needing a reset.
+    pub(crate) guarding: AtomicBool,
     /// With gathered transfers: the slot's copies waiting for a gather on
     /// the engine's stream and, for captures, on the adapter's copy stream.
     pub(crate) gather: Option<Arc<GatherQueue>>,
@@ -142,6 +145,7 @@ impl<E: Engine> Default for ComponentSlot<E> {
             tracking: Arc::default(),
             restore: None,
             failed: false,
+            guarding: AtomicBool::new(false),
             gather: None,
             capture_gather: None,
             fence: CaptureFence::default(),
@@ -158,6 +162,11 @@ impl<E: Engine> ComponentSlot<E> {
 
     pub(crate) fn failed(&self) -> bool {
         self.failed || self.tracking.failed.load(Ordering::Acquire)
+    }
+
+    /// The guard is copying rows out ([`Guarding`]).
+    pub(crate) fn guarding(&self) -> bool {
+        self.guarding.load(Ordering::Relaxed)
     }
 
     /// Restoring, failed or with a transfer in flight (`RequireIdle`).
@@ -389,6 +398,27 @@ impl<E: Engine> text::TextRunnerState for EngineSlot<E> {
     }
 }
 
+/// Keeps the slot readable while the guard copies its rows out
+/// (`CaptureDuringGuard`): a step that failed or was cancelled leaves the
+/// state needing a reset, but the rows its writes did not reach are intact,
+/// and checkpoints borrowing them are preserved instead of retired.
+struct Guarding<'a> {
+    flag: &'a AtomicBool,
+    previous: bool,
+}
+
+impl<'a> Guarding<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        Self { previous: flag.swap(true, Ordering::Relaxed), flag }
+    }
+}
+
+impl Drop for Guarding<'_> {
+    fn drop(&mut self) {
+        self.flag.store(self.previous, Ordering::Relaxed);
+    }
+}
+
 /// Calls the guard before rows `first..end` change: every row component's
 /// rows, and for window components the positions one ring earlier, whose
 /// ring slots the writes take.
@@ -404,6 +434,7 @@ pub(crate) fn guard_rows<E: Engine>(
     if first >= end {
         return Ok(());
     }
+    let _guarding = Guarding::new(&slot.component.guarding);
     let ring = Rows::from(handle.ring);
     let all = first == 0 && end == Rows::from(handle.context);
     for row in handle.rows.iter() {
@@ -452,6 +483,7 @@ pub(crate) fn release_rows<E: Engine>(slot: &EngineSlot<E>) {
     let Some(handle) = slot.component.guard.clone() else {
         return;
     };
+    let _guarding = Guarding::new(&slot.component.guarding);
     for row in handle.rows.iter() {
         handle.guard.before_release(slot, row.id, 0, Rows::from(handle.context));
     }

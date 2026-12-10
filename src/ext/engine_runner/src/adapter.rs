@@ -903,8 +903,14 @@ impl<E: Engine> InventoryAdapter<E> {
 impl<E: Engine> Adapter for InventoryAdapter<E> {
     type Slot = EngineSlot<E>;
 
+    /// Not restoring or failed, and holding a frontier, or the guard copies
+    /// rows out of an engine that allows it (`IsValid`:
+    /// `guarding || session->IsValid()`).
     fn is_valid(&self, slot: &EngineSlot<E>) -> bool {
-        slot.component.restore.is_none() && !slot.component.failed() && !slot.engine.needs_reset()
+        slot.component.restore.is_none()
+            && !slot.component.failed()
+            && ((E::GUARD_READS_AFTER_FAILURE && slot.component.guarding())
+                || !slot.engine.needs_reset())
     }
 
     fn backing_plan(&self, ram_bytes: usize) -> Vec<BackingClass> {
@@ -1429,5 +1435,223 @@ mod tests {
         assert_eq!(row_pieces(true, 8, 4, 3, 5), vec![12..20]);
         assert_eq!(row_pieces(true, 8, 4, 6, 10), vec![24..32, 0..8]);
         assert_eq!(row_pieces(true, 8, 4, 8, 10), vec![0..8]);
+    }
+
+    /// A failed or cancelled step leaves the state needing a reset, but the
+    /// guard still copies out the rows checkpoints borrow before a write or
+    /// the reset replaces them (`CaptureDuringGuard` of Gufo's Flash-Next
+    /// and Qwen4 adapters). Refused, the rows were retired, and with them
+    /// the conversation's checkpoints after a cancelled speculative stream.
+    mod guarded_reads {
+        use std::sync::OnceLock;
+
+        use gufo_cache::MutationGuard;
+        use gufo_core::text::{Result, TextRunnerState};
+        use gufo_ext_llm::{
+            DecodeLane, Embedding, EngineInfo, EngineResources, FrontierRow, ImagesPrompt,
+            NoImages, PassInput, PassProgress, PromptFormat, Tokenizer,
+        };
+        use gufo_hip::Stream;
+
+        use super::*;
+
+        /// An engine of one append-row component that runs nothing; `READS`
+        /// is its [`Engine::GUARD_READS_AFTER_FAILURE`].
+        struct Fake<const READS: bool> {
+            info: EngineInfo,
+            inventory: Inventory,
+        }
+
+        /// A state whose last step failed or was cancelled until its reset.
+        #[derive(Default)]
+        struct State {
+            position: u32,
+            failed: bool,
+        }
+
+        impl EngineState for State {
+            fn position(&self) -> u32 {
+                self.position
+            }
+
+            fn frontier(&mut self) -> Result<FrontierRow<'_>> {
+                unreachable!("no selection")
+            }
+
+            fn has_paused_pass(&self) -> bool {
+                false
+            }
+
+            fn invalidate(&mut self) {
+                self.failed = true;
+            }
+
+            fn needs_reset(&self) -> bool {
+                self.failed
+            }
+
+            fn reset(&mut self) -> Result<()> {
+                *self = Self::default();
+                Ok(())
+            }
+
+            fn device(&self, _: u32, _: u32) -> Option<DeviceSlice<'_, u8>> {
+                None
+            }
+
+            fn device_mut(&mut self, _: u32, _: u32) -> Option<DeviceSliceMut<'_, u8>> {
+                None
+            }
+
+            fn begin_restore(&mut self, _: u32, _: &[u32]) -> Result<()> {
+                Ok(())
+            }
+
+            fn finish_restore(&mut self, _: u32, _: &[u8]) -> bool {
+                false
+            }
+        }
+
+        impl<const READS: bool> Engine for Fake<READS> {
+            type State = State;
+            type Images = NoImages;
+
+            const GUARD_READS_AFTER_FAILURE: bool = READS;
+
+            fn info(&self) -> &EngineInfo {
+                &self.info
+            }
+
+            fn resources(&self) -> EngineResources {
+                EngineResources::default()
+            }
+
+            fn tokenizer(&self) -> &dyn Tokenizer {
+                unreachable!("no text")
+            }
+
+            fn prompt_format(&self) -> &dyn PromptFormat<ImagesPrompt<Self>> {
+                unreachable!("no text")
+            }
+
+            fn inventory(&self) -> &Inventory {
+                &self.inventory
+            }
+
+            fn cache_identity(&self) -> Vec<u8> {
+                vec![1]
+            }
+
+            fn new_state(&self) -> Result<State> {
+                Ok(State::default())
+            }
+
+            fn begin_pass(
+                &self,
+                _: &mut State,
+                _: PassInput<'_, Embedding<Self>>,
+                _: usize,
+            ) -> Result<PassProgress> {
+                unreachable!("no passes")
+            }
+
+            fn resume_pass(&self, _: &mut State) -> Result<PassProgress> {
+                unreachable!("no passes")
+            }
+
+            fn decode(&self, _: &mut [DecodeLane<'_, State>]) -> Vec<Result<()>> {
+                unreachable!("no decoding")
+            }
+
+            fn with_stream<T>(&self, _: impl FnOnce(&Stream) -> T) -> T {
+                unreachable!("no device work")
+            }
+        }
+
+        /// Records whether the adapter could read the slot whenever the
+        /// guard ran, as the cache's preservation copies it then.
+        #[derive(Default)]
+        struct Probe<const READS: bool> {
+            adapter: OnceLock<Arc<InventoryAdapter<Fake<READS>>>>,
+            readable: Mutex<Vec<bool>>,
+        }
+
+        impl<const READS: bool> Probe<READS> {
+            fn record(&self, slot: &EngineSlot<Fake<READS>>) {
+                let readable = self.adapter.get().is_some_and(|a| a.is_valid(slot));
+                self.readable.lock().unwrap().push(readable);
+            }
+
+            fn take(&self) -> Vec<bool> {
+                std::mem::take(&mut *self.readable.lock().unwrap())
+            }
+        }
+
+        impl<const READS: bool> MutationGuard<EngineSlot<Fake<READS>>> for Probe<READS> {
+            fn before_overwrite(
+                &self,
+                slot: &EngineSlot<Fake<READS>>,
+                _: ComponentId,
+                _: Rows,
+                _: Rows,
+            ) -> CacheResult<()> {
+                self.record(slot);
+                Ok(())
+            }
+
+            fn before_release(
+                &self,
+                slot: &EngineSlot<Fake<READS>>,
+                _: ComponentId,
+                _: Rows,
+                _: Rows,
+            ) {
+                self.record(slot);
+            }
+        }
+
+        /// Runs a failed state through a guarded write and an invalidation;
+        /// returns what the guard could read at each.
+        fn guarded_reads<const READS: bool>() -> (Vec<bool>, Vec<bool>) {
+            let mut inventory = Inventory::new(64, 1);
+            inventory.append_rows(0, 0, 16, 16);
+            let info = EngineInfo { max_context: 64, max_batch: 1, ..EngineInfo::default() };
+            let engine = Arc::new(Fake::<READS> { info, inventory });
+            let adapter = Arc::new(InventoryAdapter::new(engine, vec![1]).unwrap());
+            let probe = Arc::new(Probe::<READS>::default());
+            assert!(probe.adapter.set(Arc::clone(&adapter)).is_ok());
+            let mut slot = adapter.create_slot(probe.clone()).unwrap();
+            slot.engine.position = 32;
+            assert!(adapter.is_valid(&slot));
+            // A step failed or was cancelled.
+            slot.engine.failed = true;
+            assert!(!adapter.is_valid(&slot));
+            // A write to a state awaiting its reset guards every row first.
+            slot.engine_mut().unwrap();
+            let write = probe.take();
+            assert!(!adapter.is_valid(&slot), "the guard left the state readable");
+            // Invalidation releases the rows before the reset.
+            TextRunnerState::invalidate(&mut slot);
+            let release = probe.take();
+            assert_eq!(slot.engine.position, 0);
+            assert!(adapter.is_valid(&slot));
+            (write, release)
+        }
+
+        #[test]
+        fn a_state_needing_a_reset_reads_while_the_guard_copies_its_rows() {
+            let (write, release) = guarded_reads::<true>();
+            assert_eq!(write, [true], "the guard could not copy the rows a write replaces");
+            assert_eq!(release, [true], "the guard could not copy the rows a reset releases");
+        }
+
+        /// Engines whose reference adapter has no guard exemption (DeepSeek
+        /// V4 Flash's `ds4_session_coherent`) keep retiring the rows.
+        #[test]
+        fn without_the_opt_in_the_guard_cannot_read_a_failed_state() {
+            let (write, release) = guarded_reads::<false>();
+            assert_eq!(write, [false]);
+            assert_eq!(release, [false]);
+        }
     }
 }

@@ -749,6 +749,10 @@ impl Engine for Inkling2Engine {
     type State = Inkling2State;
     type Images = Inkling2Images;
 
+    // `IsValid` is `!restoring && !failed` and never asks the session
+    // (inkling2/cache_adapter.hpp).
+    const GUARD_READS_AFTER_FAILURE: bool = true;
+
     fn info(&self) -> &EngineInfo {
         &self.info
     }

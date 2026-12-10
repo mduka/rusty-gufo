@@ -350,6 +350,14 @@ pub trait Engine: Send + Sync + 'static {
     /// The image input; [`NoImages`](crate::NoImages) for text-only models.
     type Images: ImageInput;
 
+    /// Whether the host's guard may copy out the rows stored states borrow
+    /// while a failed or cancelled step leaves the state needing a reset
+    /// ([`EngineState::needs_reset`]), as the reference adapter's `IsValid`
+    /// allows it when it reads `guarding || ...` (`CaptureDuringGuard`).
+    /// Without it those rows are retired, and the states that borrow them
+    /// with them.
+    const GUARD_READS_AFTER_FAILURE: bool = false;
+
     fn info(&self) -> &EngineInfo;
     fn resources(&self) -> EngineResources;
     fn tokenizer(&self) -> &dyn Tokenizer;

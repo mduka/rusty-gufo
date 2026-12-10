@@ -537,6 +537,10 @@ impl Engine for Gemma4Engine {
     type State = Gemma4Session;
     type Images = Gemma4Images;
 
+    // `IsValid`: `!restoring && !failed && (guarding || session->Position() == 0
+    // || session->IsValid())` (the extension's gemma4/continuation_adapter.cpp).
+    const GUARD_READS_AFTER_FAILURE: bool = true;
+
     fn info(&self) -> &EngineInfo {
         &self.info
     }

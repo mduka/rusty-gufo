@@ -1574,6 +1574,10 @@ impl Engine for FlashNextEngine {
     type State = FlashNextSession;
     type Images = FlashNextImages;
 
+    // `IsValid`: `!restoring && !failed && (guarding || session->IsValid())`
+    // (qwen38_flash_next/continuation_adapter.cpp).
+    const GUARD_READS_AFTER_FAILURE: bool = true;
+
     fn info(&self) -> &EngineInfo {
         &self.info
     }
