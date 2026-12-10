@@ -44,20 +44,51 @@ mod ffi {
         pub fn gufo_blas_destroy(handle: *mut c_void) -> i32;
         pub fn gufo_rocblas_create(handle: *mut *mut c_void, stream: *mut c_void) -> i32;
         pub fn gufo_rocblas_destroy(handle: *mut c_void) -> i32;
-        pub fn gufo_rocblas_gemm_f32(
+        pub fn gufo_rocblas_device_memory_size(handle: *mut c_void, bytes: *mut usize) -> i32;
+        pub fn gufo_rocblas_gemm_ex(
             handle: *mut c_void,
             trans_a: i32,
             trans_b: i32,
             m: i32,
             n: i32,
             k: i32,
-            a: *const f32,
+            alpha: *const f32,
+            a: *const c_void,
+            a_type: i32,
             lda: i32,
-            b: *const f32,
+            b: *const c_void,
+            b_type: i32,
             ldb: i32,
-            c_input: *const f32,
-            c: *mut f32,
+            beta: *const f32,
+            c_input: *const c_void,
+            c: *mut c_void,
+            c_type: i32,
             ldc: i32,
+            algo: i32,
+            solution_index: i32,
+        ) -> i32;
+        pub fn gufo_rocblas_gemm_strided_batched_ex(
+            handle: *mut c_void,
+            trans_a: i32,
+            trans_b: i32,
+            m: i32,
+            n: i32,
+            k: i32,
+            alpha: *const f32,
+            a: *const c_void,
+            a_type: i32,
+            lda: i32,
+            stride_a: i64,
+            b: *const c_void,
+            b_type: i32,
+            ldb: i32,
+            stride_b: i64,
+            beta: *const f32,
+            c: *mut c_void,
+            c_type: i32,
+            ldc: i32,
+            stride_c: i64,
+            batch_count: i32,
         ) -> i32;
         pub fn gufo_blas_gemm_ex(
             handle: *mut c_void,
@@ -233,6 +264,15 @@ impl DataType {
             Self::Bf16 => 14,
         }
     }
+
+    /// The `rocblas_datatype` (checked by `shim/blas.cpp`).
+    fn rocblas_code(self) -> i32 {
+        match self {
+            Self::F32 => 151,
+            Self::F16 => 150,
+            Self::Bf16 => 168,
+        }
+    }
 }
 
 /// Device element types with a BLAS data type.
@@ -308,9 +348,113 @@ fn to_i32(value: usize, param: &'static str) -> Result<i32, LaunchError> {
     i32::try_from(value).map_err(|_| LaunchError::ExtentOverflow { param })
 }
 
-/// A rocBLAS handle bound to one stream, with atomics disabled, for the f32
-/// GEMMs the C++ engines issue through rocBLAS directly (the Qwen3-TTS
-/// speech decoder and encoders). Not recordable. `Send`, not `Sync`.
+/// The algorithm of a rocBLAS GEMM (`rocblas_gemm_algo` with its solution
+/// index).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RocblasAlgo {
+    /// `rocblas_gemm_algo_standard`: the library picks the kernel.
+    Standard,
+    /// `rocblas_gemm_algo_solution_index` with this index; 0 selects the
+    /// library's default solution. Indices belong to one rocBLAS database:
+    /// a library without the index refuses the call with a status
+    /// ([`RocblasStatus`]), and the caller may fall back.
+    Solution(i32),
+}
+
+impl RocblasAlgo {
+    /// The `rocblas_gemm_algo` and solution index (checked by
+    /// `shim/blas.cpp`).
+    fn codes(self) -> (i32, i32) {
+        match self {
+            Self::Standard => (0, 0),
+            Self::Solution(index) => (1, index),
+        }
+    }
+}
+
+/// A rocBLAS call that rocBLAS itself refused or failed: its
+/// `rocblas_status` (never `rocblas_status_success`). Arguments gufo checks
+/// first fail with a [`LaunchError`] instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct RocblasStatus {
+    pub code: i32,
+    pub operation: &'static str,
+}
+
+impl RocblasStatus {
+    fn check(code: i32, operation: &'static str) -> Result<(), Self> {
+        if code == 0 { Ok(()) } else { Err(Self { code, operation }) }
+    }
+}
+
+impl std::fmt::Display for RocblasStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: rocBLAS status {}", self.operation, self.code)
+    }
+}
+
+impl std::error::Error for RocblasStatus {}
+
+impl From<RocblasStatus> for HipError {
+    fn from(status: RocblasStatus) -> Self {
+        HipError::blas(status.code, status.operation)
+    }
+}
+
+impl From<RocblasStatus> for LaunchError {
+    fn from(status: RocblasStatus) -> Self {
+        LaunchError::Hip(status.into())
+    }
+}
+
+/// One GEMM problem of a rocBLAS call: `C = op(A) · op(B)` with `C` of
+/// `m × n`, `op(A)` of `m × k` and `op(B)` of `k × n`, all column-major.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GemmProblem {
+    pub trans_a: Op,
+    pub trans_b: Op,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+}
+
+impl GemmProblem {
+    /// The elements one problem's operands span: `A`, `B` and `C`.
+    fn extents(&self, lda: usize, ldb: usize, ldc: usize) -> Result<[usize; 3], LaunchError> {
+        Ok([
+            stored(self.trans_a, self.m, self.k, lda).extent("a")?,
+            stored(self.trans_b, self.k, self.n, ldb).extent("b")?,
+            Layout::new(self.m, self.n, ldc).extent("c")?,
+        ])
+    }
+
+    /// `m`, `n`, `k`, `lda`, `ldb` and `ldc` as rocBLAS integers.
+    fn dims(&self, lda: usize, ldb: usize, ldc: usize) -> Result<[i32; 6], LaunchError> {
+        Ok([
+            to_i32(self.m, "m")?,
+            to_i32(self.n, "n")?,
+            to_i32(self.k, "k")?,
+            to_i32(lda, "lda")?,
+            to_i32(ldb, "ldb")?,
+            to_i32(ldc, "ldc")?,
+        ])
+    }
+}
+
+/// The stored layout of an operand `op(X)` of `rows × cols`.
+fn stored(op: Op, rows: usize, cols: usize, ld: usize) -> Layout {
+    match op {
+        Op::N => Layout::new(rows, cols, ld),
+        Op::T => Layout::new(cols, rows, ld),
+    }
+}
+
+/// A rocBLAS handle for the GEMMs the C++ engines issue through rocBLAS
+/// directly (the Qwen3-TTS speech decoder and encoders, MiniMax H3): created
+/// as they create theirs (atomics disabled, rocBLAS's own device memory,
+/// host alpha and beta) and bound to one stream, which the C++ code sets
+/// before each call instead. Not recordable. `Send`, not `Sync`.
 pub struct RocBlas {
     handle: *mut c_void,
     stream_id: u64,
@@ -330,11 +474,33 @@ impl RocBlas {
         Ok(Self { handle, stream_id: stream.id(), _not_sync: PhantomData })
     }
 
+    /// The device memory rocBLAS holds for this handle now
+    /// (`rocblas_get_device_memory_size`): the GEMM workspace the C++
+    /// engines report.
+    pub fn device_memory_size(&self) -> Result<usize, HipError> {
+        let mut bytes = 0usize;
+        // SAFETY: live handle and a valid out-pointer.
+        let status = unsafe { ffi::gufo_rocblas_device_memory_size(self.handle, &mut bytes) };
+        blas_check(status, "rocblas_get_device_memory_size")?;
+        Ok(bytes)
+    }
+
+    /// The checks of every call: a healthy stream, this handle's, not
+    /// recording.
+    fn begin(&self, stream: &Stream) -> Result<(), LaunchError> {
+        l::begin(stream)?;
+        if stream.id() != self.stream_id {
+            return Err(HipError::refused("rocBLAS handle used on another stream").into());
+        }
+        if stream.is_recording() {
+            return Err(HipError::refused("rocBLAS calls are not recorded").into());
+        }
+        Ok(())
+    }
+
     /// `C = op(A) · op(B)` in f32 (alpha 1, beta 0; `rocblas_gemm_ex` with
-    /// the standard algorithm): `C` is `m × n`, `op(A)` is `m × k`, `op(B)`
-    /// is `k × n`, all column-major. `c_input` is the GEMM's C operand when
-    /// it is not `c` itself: beta 0 leaves it unread, but rocBLAS runs an
-    /// in-place one-column GEMM as a GEMV with another sum tree.
+    /// the standard algorithm): [`RocBlas::gemm_ex`] for f32 operands, with a
+    /// failed call as an error.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_f32(
         &self,
@@ -349,58 +515,158 @@ impl RocBlas {
         b: DeviceSlice<'_, f32>,
         ldb: usize,
         c_input: Option<DeviceSlice<'_, f32>>,
-        mut c: DeviceSliceMut<'_, f32>,
+        c: DeviceSliceMut<'_, f32>,
         ldc: usize,
     ) -> Result<(), LaunchError> {
-        l::begin(stream)?;
-        if stream.id() != self.stream_id {
-            return Err(HipError::refused("rocBLAS handle used on another stream").into());
-        }
-        if stream.is_recording() {
-            return Err(HipError::refused("rocBLAS calls are not recorded").into());
-        }
-        let stored = |op: Op, rows, cols, ld| match op {
-            Op::N => Layout::new(rows, cols, ld),
-            Op::T => Layout::new(cols, rows, ld),
-        };
-        let a_layout = stored(trans_a, m, k, lda);
-        let b_layout = stored(trans_b, k, n, ldb);
-        let c_layout = Layout::new(m, n, ldc);
-        l::require_in(stream, "a", &a, a_layout.extent("a")?)?;
-        l::require_in(stream, "b", &b, b_layout.extent("b")?)?;
-        l::require_out(stream, "c", &c, c_layout.extent("c")?)?;
+        let problem = GemmProblem { trans_a, trans_b, m, n, k };
+        Ok(self.gemm_ex(
+            stream,
+            problem,
+            a,
+            lda,
+            b,
+            ldb,
+            c_input,
+            c,
+            ldc,
+            RocblasAlgo::Standard,
+        )??)
+    }
+
+    /// `C = op(A) · op(B)` with f32 compute (alpha 1, beta 0;
+    /// `rocblas_gemm_ex`, D = C). `c_input` is the GEMM's C operand when it
+    /// is not `c` itself: beta 0 leaves it unread, but rocBLAS runs an
+    /// in-place GEMM with one output row or column as a GEMV with another
+    /// sum tree (Gufo's `BetaZeroGemmC` keeps C = D on Linux, so its MiniMax
+    /// calls pass `None`).
+    ///
+    /// `Ok(Err(status))` is a call rocBLAS refused or failed, such as a
+    /// [`RocblasAlgo::Solution`] its database lacks, so the caller can fall
+    /// back; the outer error is an argument gufo refused before calling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_ex<A: BlasElement, B: BlasElement, C: BlasElement>(
+        &self,
+        stream: &Stream,
+        problem: GemmProblem,
+        a: DeviceSlice<'_, A>,
+        lda: usize,
+        b: DeviceSlice<'_, B>,
+        ldb: usize,
+        c_input: Option<DeviceSlice<'_, C>>,
+        mut c: DeviceSliceMut<'_, C>,
+        ldc: usize,
+        algo: RocblasAlgo,
+    ) -> Result<Result<(), RocblasStatus>, LaunchError> {
+        self.begin(stream)?;
+        let [a_extent, b_extent, c_extent] = problem.extents(lda, ldb, ldc)?;
+        l::require_in(stream, "a", &a, a_extent)?;
+        l::require_in(stream, "b", &b, b_extent)?;
+        l::require_out(stream, "c", &c, c_extent)?;
         if let Some(c_input) = &c_input {
-            l::require_in(stream, "c_input", c_input, c_layout.extent("c_input")?)?;
+            l::require_in(stream, "c_input", c_input, c_extent)?;
         }
-        let dims = [
-            to_i32(m, "m")?,
-            to_i32(n, "n")?,
-            to_i32(k, "k")?,
-            to_i32(lda, "lda")?,
-            to_i32(ldb, "ldb")?,
-            to_i32(ldc, "ldc")?,
-        ];
+        let dims = problem.dims(lda, ldb, ldc)?;
+        let (algo, solution_index) = algo.codes();
+        let (alpha, beta) = (1.0f32, 0.0f32);
         // SAFETY: every operand belongs to this handle's stream and covers the
         // extent its layout needs (`c_input` that of `c`, or null for `c`);
-        // dimensions fit in i32.
+        // dimensions fit in i32; alpha and beta are host values, which the
+        // handle's default pointer mode reads.
         let status = unsafe {
-            ffi::gufo_rocblas_gemm_f32(
+            ffi::gufo_rocblas_gemm_ex(
                 self.handle,
-                trans_a.code(),
-                trans_b.code(),
+                problem.trans_a.code(),
+                problem.trans_b.code(),
                 dims[0],
                 dims[1],
                 dims[2],
-                a.as_ptr(),
+                &alpha,
+                a.as_ptr().cast(),
+                A::TYPE.rocblas_code(),
                 dims[3],
-                b.as_ptr(),
+                b.as_ptr().cast(),
+                B::TYPE.rocblas_code(),
                 dims[4],
-                c_input.map_or(std::ptr::null(), |c_input| c_input.as_ptr()),
-                c.as_mut_ptr(),
+                &beta,
+                c_input.map_or(std::ptr::null(), |c_input| c_input.as_ptr().cast()),
+                c.as_mut_ptr().cast(),
+                C::TYPE.rocblas_code(),
                 dims[5],
+                algo,
+                solution_index,
             )
         };
-        Ok(blas_check(status, "rocblas_gemm_ex")?)
+        Ok(RocblasStatus::check(status, "rocblas_gemm_ex"))
+    }
+
+    /// `batch.count` problems `C_i = alpha · op(A_i) · op(B_i)` with f32
+    /// compute (beta 0; `rocblas_gemm_strided_batched_ex` with the standard
+    /// algorithm, D = C), operand `i` starting `i` strides into its slice.
+    /// Input problems may overlap (heads interleaved in one row); output
+    /// problems may not.
+    ///
+    /// `Ok(Err(status))` is a call rocBLAS refused or failed; the outer error
+    /// is an argument gufo refused before calling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_strided_batched_ex<A: BlasElement, B: BlasElement, C: BlasElement>(
+        &self,
+        stream: &Stream,
+        problem: GemmProblem,
+        alpha: f32,
+        a: DeviceSlice<'_, A>,
+        lda: usize,
+        b: DeviceSlice<'_, B>,
+        ldb: usize,
+        mut c: DeviceSliceMut<'_, C>,
+        ldc: usize,
+        batch: Strides,
+    ) -> Result<Result<(), RocblasStatus>, LaunchError> {
+        self.begin(stream)?;
+        let [a_matrix, b_matrix, c_matrix] = problem.extents(lda, ldb, ldc)?;
+        if !batch.disjoint_outputs(problem.m, ldc, c_matrix) {
+            return Err(LaunchError::InvalidArgument {
+                param: "c",
+                reason: "output problems overlap",
+            });
+        }
+        l::require_in(stream, "a", &a, batch.extent(batch.a, a_matrix, "a")?)?;
+        l::require_in(stream, "b", &b, batch.extent(batch.b, b_matrix, "b")?)?;
+        l::require_out(stream, "c", &c, batch.extent(batch.c, c_matrix, "c")?)?;
+        let dims = problem.dims(lda, ldb, ldc)?;
+        let count = to_i32(batch.count, "batch")?;
+        let stride =
+            |s: usize, param| i64::try_from(s).map_err(|_| LaunchError::ExtentOverflow { param });
+        let strides = [stride(batch.a, "a")?, stride(batch.b, "b")?, stride(batch.c, "c")?];
+        let beta = 0.0f32;
+        // SAFETY: every operand belongs to this handle's stream and covers the
+        // extent of all its problems; output problems are disjoint; dimensions
+        // fit in i32 and strides in i64; alpha and beta are host values.
+        let status = unsafe {
+            ffi::gufo_rocblas_gemm_strided_batched_ex(
+                self.handle,
+                problem.trans_a.code(),
+                problem.trans_b.code(),
+                dims[0],
+                dims[1],
+                dims[2],
+                &alpha,
+                a.as_ptr().cast(),
+                A::TYPE.rocblas_code(),
+                dims[3],
+                strides[0],
+                b.as_ptr().cast(),
+                B::TYPE.rocblas_code(),
+                dims[4],
+                strides[1],
+                &beta,
+                c.as_mut_ptr().cast(),
+                C::TYPE.rocblas_code(),
+                dims[5],
+                strides[2],
+                count,
+            )
+        };
+        Ok(RocblasStatus::check(status, "rocblas_gemm_strided_batched_ex"))
     }
 }
 

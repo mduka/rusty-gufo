@@ -29,6 +29,14 @@ static_assert(sizeof(hipblasComputeType_t) == sizeof(std::int32_t));
 static_assert(sizeof(hipblasStatus_t) == sizeof(std::int32_t));
 static_assert(sizeof(rocblas_operation) == sizeof(std::int32_t));
 static_assert(sizeof(rocblas_status) == sizeof(std::int32_t));
+static_assert(sizeof(rocblas_datatype) == sizeof(std::int32_t));
+static_assert(sizeof(rocblas_gemm_algo) == sizeof(std::int32_t));
+// The codes Rust passes (blas.rs: DataType::rocblas_code, RocblasAlgo).
+static_assert(rocblas_datatype_f16_r == 150);
+static_assert(rocblas_datatype_f32_r == 151);
+static_assert(rocblas_datatype_bf16_r == 168);
+static_assert(rocblas_gemm_algo_standard == 0);
+static_assert(rocblas_gemm_algo_solution_index == 1);
 
 constexpr std::int32_t kException = -1;
 
@@ -84,9 +92,10 @@ std::int32_t gufo_blas_create_default(void** handle, void* stream) noexcept {
   return status;
 }
 
-// rocBLAS f32 GEMM exactly as the C++ Qwen3-TTS speech decoder and encoders
-// call it (`rocblas_gemm_ex`, f32 compute, standard algorithm, D = C), on a
-// handle bound to one stream with atomics disabled.
+// A rocBLAS handle as the C++ engines create theirs (Qwen3-TTS, MiniMax
+// H3): created, atomics disabled, then bound to one stream. The handle keeps
+// rocBLAS's own device memory (no workspace is set), whose size
+// gufo_rocblas_device_memory_size reports.
 std::int32_t gufo_rocblas_create(void** handle, void* stream) noexcept {
   auto status =
       rocblas_create_handle(reinterpret_cast<rocblas_handle*>(handle));
@@ -109,23 +118,54 @@ std::int32_t gufo_rocblas_destroy(void* handle) noexcept {
   return rocblas_destroy_handle(static_cast<rocblas_handle>(handle));
 }
 
-std::int32_t gufo_rocblas_gemm_f32(void* handle, std::int32_t trans_a,
-                                   std::int32_t trans_b, std::int32_t m,
-                                   std::int32_t n, std::int32_t k,
-                                   const float* a, std::int32_t lda,
-                                   const float* b, std::int32_t ldb,
-                                   const float* c_input, float* c,
-                                   std::int32_t ldc) noexcept {
-  constexpr float alpha = 1.0F;
-  constexpr float beta = 0.0F;
+std::int32_t gufo_rocblas_device_memory_size(void* handle,
+                                             std::size_t* bytes) noexcept {
+  return rocblas_get_device_memory_size(static_cast<rocblas_handle>(handle),
+                                        bytes);
+}
+
+// rocblas_gemm_ex as the C++ engines call it: f32 compute, host alpha and
+// beta (the default pointer mode), D = C with C's type and leading
+// dimension, flags 0. `c_input` is the C operand when it is not D itself
+// (null: D).
+std::int32_t gufo_rocblas_gemm_ex(
+    void* handle, std::int32_t trans_a, std::int32_t trans_b, std::int32_t m,
+    std::int32_t n, std::int32_t k, const float* alpha, const void* a,
+    std::int32_t a_type, std::int32_t lda, const void* b, std::int32_t b_type,
+    std::int32_t ldb, const float* beta, const void* c_input, void* c,
+    std::int32_t c_type, std::int32_t ldc, std::int32_t algo,
+    std::int32_t solution_index) noexcept {
   return rocblas_gemm_ex(
       static_cast<rocblas_handle>(handle),
       static_cast<rocblas_operation>(trans_a),
-      static_cast<rocblas_operation>(trans_b), m, n, k, &alpha, a,
-      rocblas_datatype_f32_r, lda, b, rocblas_datatype_f32_r, ldb, &beta,
-      c_input != nullptr ? c_input : c, rocblas_datatype_f32_r, ldc, c,
-      rocblas_datatype_f32_r, ldc, rocblas_datatype_f32_r,
-      rocblas_gemm_algo_standard, 0, 0);
+      static_cast<rocblas_operation>(trans_b), m, n, k, alpha, a,
+      static_cast<rocblas_datatype>(a_type), lda, b,
+      static_cast<rocblas_datatype>(b_type), ldb, beta,
+      c_input != nullptr ? c_input : c, static_cast<rocblas_datatype>(c_type),
+      ldc, c, static_cast<rocblas_datatype>(c_type), ldc,
+      rocblas_datatype_f32_r, static_cast<rocblas_gemm_algo>(algo),
+      solution_index, 0);
+}
+
+// rocblas_gemm_strided_batched_ex as the C++ engines call it: f32 compute,
+// host alpha and beta, D = C (in place, same stride), the standard
+// algorithm, flags 0.
+std::int32_t gufo_rocblas_gemm_strided_batched_ex(
+    void* handle, std::int32_t trans_a, std::int32_t trans_b, std::int32_t m,
+    std::int32_t n, std::int32_t k, const float* alpha, const void* a,
+    std::int32_t a_type, std::int32_t lda, std::int64_t stride_a, const void* b,
+    std::int32_t b_type, std::int32_t ldb, std::int64_t stride_b,
+    const float* beta, void* c, std::int32_t c_type, std::int32_t ldc,
+    std::int64_t stride_c, std::int32_t batch_count) noexcept {
+  return rocblas_gemm_strided_batched_ex(
+      static_cast<rocblas_handle>(handle),
+      static_cast<rocblas_operation>(trans_a),
+      static_cast<rocblas_operation>(trans_b), m, n, k, alpha, a,
+      static_cast<rocblas_datatype>(a_type), lda, stride_a, b,
+      static_cast<rocblas_datatype>(b_type), ldb, stride_b, beta, c,
+      static_cast<rocblas_datatype>(c_type), ldc, stride_c, c,
+      static_cast<rocblas_datatype>(c_type), ldc, stride_c, batch_count,
+      rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
 }
 
 std::int32_t gufo_blas_destroy(void* handle) noexcept {

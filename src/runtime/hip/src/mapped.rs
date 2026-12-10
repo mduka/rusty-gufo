@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::deferred;
 use crate::error::{HipError, check};
-use crate::memory::Owner;
+use crate::memory::{DeviceTensor, Owner};
 use crate::stream::Stream;
 use crate::sys;
 
@@ -96,6 +96,44 @@ impl MappedFile {
                 libc::MAP_PRIVATE,
                 file.as_raw_fd(),
                 0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(io::Error::last_os_error)?;
+        Ok(Arc::new(Self { ptr, len, file, registration: Mutex::new(Weak::new()) }))
+    }
+
+    /// `len` bytes of `path` from `offset`, mapped read-only on their own
+    /// (Gufo's `MappedFile::OpenRange`): the mapping, its prefault and its
+    /// registration cover only this interval. `offset` is page-aligned and
+    /// the interval lies inside the file.
+    pub fn open_range(path: impl AsRef<Path>, offset: u64, len: usize) -> io::Result<Arc<Self>> {
+        let file = File::open(path.as_ref())?;
+        // SAFETY: sysconf has no preconditions.
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .map_err(|_| io::Error::other("page size unavailable"))?;
+        let file_len = file.metadata()?.len();
+        let end = offset.checked_add(len as u64);
+        if len == 0 || !offset.is_multiple_of(page) || end.is_none_or(|end| end > file_len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mapped range outside the file",
+            ));
+        }
+        let at = libc::off_t::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mapped range offset"))?;
+        // SAFETY: a fresh private read-only mapping of an open descriptor at
+        // a page-aligned offset inside the file.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                at,
             )
         };
         if raw == libc::MAP_FAILED {
@@ -386,6 +424,14 @@ impl MappedFile {
         Ok(owner)
     }
 
+    /// The whole mapping as device bytes the device reads through the host
+    /// mapping (`hipHostRegister` read-only, `hipHostGetDevicePointer`); the
+    /// registration lasts while a view of it lives.
+    pub fn device_bytes(self: &Arc<Self>, stream: &Stream) -> Result<DeviceTensor<u8>, HipError> {
+        let owner = self.register(stream)?;
+        Ok(DeviceTensor::from_shared(owner, 0, self.len))
+    }
+
     pub(crate) fn host_address(&self) -> *mut c_void {
         self.ptr.as_ptr().cast()
     }
@@ -393,7 +439,7 @@ impl MappedFile {
 
 impl Drop for MappedFile {
     fn drop(&mut self) {
-        // SAFETY: mapped in `open` with this length; no registration holds it
+        // SAFETY: mapped in `open` or `open_range` with this length; no registration holds it
         // any more (registrations keep an Arc to the file).
         unsafe {
             let _ = libc::munmap(self.ptr.as_ptr().cast(), self.len);
@@ -463,6 +509,25 @@ mod host_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A range maps only its interval, from a page-aligned offset inside the
+    /// file (`OpenRange`).
+    #[test]
+    fn a_range_maps_its_own_interval() {
+        let path = std::env::temp_dir().join(format!("gufo-range-{}.bin", std::process::id()));
+        let bytes: Vec<u8> = (0..5 * 4096 + 77).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&path, &bytes).expect("write");
+        let range = MappedFile::open_range(&path, 2 * 4096, 2 * 4096 + 77).expect("map");
+        assert_eq!(range.len(), 2 * 4096 + 77);
+        assert_eq!(range.bytes(), &bytes[2 * 4096..4 * 4096 + 77]);
+        range.prefault(0..range.len()).expect("prefault");
+        for (offset, len) in [(4096 + 1, 16), (0, 0), (4 * 4096, 4096 + 78), (u64::MAX - 4095, 1)] {
+            let kind = MappedFile::open_range(&path, offset, len).err().map(|error| error.kind());
+            assert_eq!(kind, Some(io::ErrorKind::InvalidInput), "{offset} {len}");
+        }
+        drop(range);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn released_pages_leave_the_process_and_refault() {
         let path = std::env::temp_dir().join(format!("gufo-release-{}.bin", std::process::id()));
@@ -505,6 +570,28 @@ mod tests {
         // the race against the waiting registration.
         drop(capture);
         assert_eq!(registering.join().unwrap(), Ok(()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The device reads a registered range's bytes, and the file registers
+    /// again once the view is gone.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_device_reads_a_registered_range() {
+        let path =
+            std::env::temp_dir().join(format!("gufo-device-range-{}.bin", std::process::id()));
+        let bytes: Vec<u8> = (0..3 * 4096 + 5).map(|i| (i * 7 % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let range = MappedFile::open_range(&path, 4096, 2 * 4096 + 5).unwrap();
+        let stream = Stream::new().unwrap();
+        for _ in 0..2 {
+            let view = range.device_bytes(&stream).unwrap();
+            let mut copy = stream.alloc::<u8>(view.len()).unwrap();
+            stream.copy(view.view(), copy.as_mut_slice()).unwrap();
+            let mut host = vec![0u8; view.len()];
+            stream.download_blocking(copy.as_slice(), &mut host).unwrap();
+            assert_eq!(host, &bytes[4096..]);
+        }
         let _ = std::fs::remove_file(&path);
     }
 }
