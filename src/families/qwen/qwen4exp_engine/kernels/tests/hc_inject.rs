@@ -75,6 +75,7 @@ fn check_fused_inject_partials(stream: &Stream, tokens: usize) {
         EPS,
         defer.as_mut_slice(),
         Some(inject_w.as_slice()),
+        None,
         parts as u32,
     )
     .unwrap();

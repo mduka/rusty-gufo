@@ -1,7 +1,10 @@
 //! Hyper-connections: the mixer over the residual streams, its rows, and
 //! the combine after each block.
 
+use gufo_hip::{Bf16, Stream};
+
 use super::*;
+use crate::routes::Route;
 
 impl Pass<'_> {
     /// The mixer of `m` over the residual rows at element `res_at`
@@ -25,6 +28,10 @@ impl Pass<'_> {
         half_only: bool,
         no_f32: bool,
     ) -> Result<()> {
+        if !normed {
+            // The mixer's grouped norm reads the residual.
+            self.ensure_res32(n)?;
+        }
         let c = self.c().clone();
         let (r, w) = (self.row, self.w);
         let eps = c.rms_eps;
@@ -344,6 +351,20 @@ impl Pass<'_> {
     /// outputs and Q8_1 rows of the separate kernels: `xn` and its rows in
     /// the slot the combine claimed, `lo`, and `mixed` with its rows in the
     /// next slot.
+    /// Expands a live BF16 residual (`n` rows at this pass's row) back to
+    /// `res` (`EnsureRes32`); nothing to do unless `res16` holds it.
+    pub fn ensure_res32(&mut self, n: u32) -> Result<()> {
+        let count = n as usize * self.c().hc_dim() as usize;
+        expand_res16(
+            self.ctx.stream,
+            self.ctx.route,
+            self.s.res16.as_ref(),
+            &mut self.s.res,
+            self.row * self.w.hc,
+            count,
+        )
+    }
+
     fn hc_mix_fused(&mut self, m: &Mixer, p: PendingCombine, with_inject: bool) -> Result<()> {
         let c = self.c().clone();
         let w = self.w;
@@ -566,6 +587,21 @@ impl Pass<'_> {
                 .cast::<F16>()
                 .ok_or("misaligned F16 view")?;
             let gate = at(&self.s.router, r * w.router + c.num_experts as usize);
+            // A wide prefill layer's fused combine writes the residual as
+            // BF16, reading it from there once it lives there.
+            let res16_ok = self.ctx.route.res16_ok && self.s.res16.is_some();
+            let res_rows = n as usize * w.hc;
+            if !res16_ok {
+                expand_res16(
+                    stream,
+                    self.ctx.route,
+                    self.s.res16.as_ref(),
+                    &mut self.s.res,
+                    r * w.hc,
+                    res_rows,
+                )?;
+            }
+            let res16_in = self.ctx.route.res16_live;
             // Without a norm (the last layer's), the fused combine only
             // updates the residual.
             if self.wide_mixer && self.ctx.matrix_rows(n) {
@@ -579,6 +615,7 @@ impl Pass<'_> {
                 };
                 // The previous combine's deferred residual update comes first.
                 let fused_w = fused_inject.filter(|_| deferred);
+                let res16 = self.s.res16.as_mut().filter(|_| res16_ok).map(|b| at_mut(b, r * w.hc));
                 let fused = if deferred {
                     k::hc_combine_moe_f16_prior(
                         stream,
@@ -601,6 +638,8 @@ impl Pass<'_> {
                         at(&self.s.block_out, r * w.hidden),
                         at(&self.s.hc_defer_w, defer_at),
                         fused_w,
+                        res16,
+                        res16_in,
                         inject_rows,
                     )
                 } else {
@@ -622,14 +661,27 @@ impl Pass<'_> {
                         hidden,
                         streams,
                         eps,
+                        res16,
+                        res16_in,
                     )
                 }
                 .map_err(launch_error("fused MoE combine"))?;
                 if fused == gufo_hip::Launch::Launched {
                     self.ctx.route.inject_fused = fused_w.map(|w| w.address());
+                    if res16_ok {
+                        self.ctx.route.res16_live = true;
+                    }
                     return Ok(());
                 }
             }
+            expand_res16(
+                stream,
+                self.ctx.route,
+                self.s.res16.as_ref(),
+                &mut self.s.res,
+                r * w.hc,
+                res_rows,
+            )?;
             if deferred {
                 // Settle the update before the epilogue rewrites block_out.
                 k::hc_apply_deferred(
@@ -657,6 +709,12 @@ impl Pass<'_> {
             )
             .map_err(launch_error("MoE epilogue"))?;
         }
+        let defer_now = xn_half && defer && streams == 4;
+        // A deferring F16 combine only reads the residual: it may stay BF16.
+        let read16 = self.ctx.route.res16_live && !deferred && defer_now;
+        if !read16 {
+            self.ensure_res32(n)?;
+        }
         if deferred {
             // Only a fused MoE combine follows a deferring one; settle the
             // update before anything else reads the residual.
@@ -672,10 +730,11 @@ impl Pass<'_> {
         }
         if xn_half {
             let gamma = gamma.ok_or("combine without a norm")?;
-            if defer && streams == 4 {
+            if defer_now {
                 // The FFN combine that follows rereads this block output
                 // (42 MB at 4,096 tokens) instead of this combine writing the
                 // residual and the next reading it back (168 MB each).
+                let res16 = self.s.res16.as_ref().filter(|_| read16).map(|b| at(b, r * w.hc));
                 let deferring = k::hc_combine_f16_deferred(
                     stream,
                     at_mut(&mut self.s.res, r * w.hc),
@@ -691,6 +750,7 @@ impl Pass<'_> {
                     eps,
                     at_mut(&mut self.s.hc_defer_w, defer_at),
                     fused_inject,
+                    res16,
                     inject_rows,
                 )
                 .map_err(launch_error("deferred combine"))?;
@@ -778,4 +838,28 @@ impl Pass<'_> {
         )
         .map_err(launch_error("combine"))
     }
+}
+
+/// Expands a live BF16 residual (`count` values from element `at_row`) back
+/// to `res` and marks it expanded (`EnsureRes32`); nothing to do unless
+/// `res16` holds the residual (`route.res16_live`).
+fn expand_res16(
+    stream: &Stream,
+    route: &mut Route,
+    res16: Option<&DeviceBuffer<Bf16>>,
+    res: &mut DeviceBuffer<f32>,
+    at_row: usize,
+    count: usize,
+) -> Result<()> {
+    if !std::mem::take(&mut route.res16_live) {
+        return Ok(());
+    }
+    let res16 = res16.ok_or("a BF16 residual without its rows")?;
+    k::expand_res16(
+        stream,
+        at(res16, at_row).range(0..count),
+        at_mut(res, at_row).range(0..count),
+        count,
+    )
+    .map_err(launch_error("BF16 residual expansion"))
 }

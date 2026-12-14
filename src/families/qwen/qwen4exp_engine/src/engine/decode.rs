@@ -158,6 +158,7 @@ impl Model {
         pending.chain = vec![anchor];
         pending.width = width;
         pending.gated = true;
+        pending.alone = policy::decoding_alone(sampled, batch_drafts.is_some(), occupancy);
         pending.gate = policy::greedy_gate(sampled, batch_drafts.is_some(), occupancy);
         pending.base = base;
         pending.speculative = true;
@@ -234,6 +235,14 @@ impl Model {
                     break;
                 }
                 if pending.gate_stops() {
+                    // A weak final proposal of a request decoding alone is
+                    // not worth its verification row (Gufo #1695).
+                    if pending.alone
+                        && pending.chain.len() > 2
+                        && pending.draft_confidence < self.traits.mtp_alone_drop_probability()
+                    {
+                        pending.chain.pop();
+                    }
                     pending.width = pending.chain.len();
                     break;
                 }
@@ -307,24 +316,43 @@ impl Model {
         // match is one period back; capped at the history, it copied one
         // period a cycle and never reached the copy-first or wide-copy
         // widths. A sampled request indexes only its prompt, and its copies
-        // stay within that source; a model that keeps the capped copies
-        // (`ModelTraits::copies_past_history`) too.
+        // stay within that source.
         let history = s.tokens.len();
         let indexed = s.lookup.indexed_tokens();
         let room = cap - pending.chain.len();
-        let available =
-            if pending.sampled || indexed < history || !self.traits.copies_past_history() {
-                room.min(indexed - found.start)
-            } else {
-                room
-            };
+        let available = if pending.sampled || indexed < history {
+            room.min(indexed - found.start)
+        } else {
+            room
+        };
         if available < minimum {
             return false;
         }
+        // Greedy copies of this answer's previous line take the prompt
+        // list's next entry where that line had its own
+        // (`PromptLookup::splice`, Gufo #1655).
+        let mut spliced = Vec::new();
+        let splice = !pending.sampled
+            && s.lookup.splice(
+                &s.tokens,
+                found.start,
+                room,
+                |t| self.is_line_break_token(t),
+                |t| self.is_blank_token(t),
+                &mut spliced,
+            )
+            && spliced.len() >= minimum;
+        let copy = if splice { spliced.len() } else { available };
         let mut count = 0;
-        while count < available {
+        while count < copy {
             let at = found.start + count;
-            let token = if at < history { s.tokens[at] } else { pending.chain[at - history] };
+            let token = if splice {
+                spliced[count]
+            } else if at < history {
+                s.tokens[at]
+            } else {
+                pending.chain[at - history]
+            };
             pending.chain.push(token);
             count += 1;
             if pending.sampled {

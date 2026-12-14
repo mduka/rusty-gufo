@@ -1,6 +1,7 @@
 //! The component cache's model identities
 //! (`tests/models/qwen38_flash_next/continuation_identity_test.cpp`): the
-//! compatibility identity byte for byte as C++ writes it (C++'s goldens in
+//! compatibility identity byte for byte as C++ writes it (Flash-Next's C++
+//! goldens with Qwen4's state ABI, tags and template digest, in
 //! `fixtures/continuation_identity`), its fingerprint checks, and a process
 //! identity that tells models, contexts, modes, draft lengths and
 //! concurrencies apart.

@@ -101,6 +101,7 @@ fn load(max_batch: u32) -> Loaded {
             max_speculative: 1,
             max_context: 0,
             dflash2_layers: [0; 5],
+            bf16_prefill_residual: false,
         },
     )
     .unwrap();

@@ -30,7 +30,7 @@ namespace gufo::models::qwen38_flash_next::rocm {
     std::size_t state_words, std::uint32_t n_tokens, hipStream_t stream);
 
 /// HcMixQ8FusedRows that first runs the MoE epilogue into `block_out`
-/// (HcFusedMix::moe_out, at most 16 slots), which the combine then reads.
+/// (HcFusedMix::moe_out, at most 10 slots), which the combine then reads.
 /// `next` (optional, `next_bytes`) is HcFusedMix::next, dropped unless
 /// 16-byte aligned and a multiple of 16 bytes; HcMixQ8FusedRows takes it
 /// too.

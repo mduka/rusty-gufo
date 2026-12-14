@@ -33,9 +33,9 @@ pub struct MtpCostTable {
 pub struct ContinuationTags {
     pub model_kind: &'static str,
     pub chat_template: &'static str,
-    /// The digest of the chat template the identity names; Gufo derives it
-    /// from the model's dialect. Qwen4-35B-A3B keeps Gufo v0.40.0's identity
-    /// (Flash-Next's tags and template digest) until its own replaces it.
+    /// The digest of the official template of the model's dialect, which
+    /// Gufo derives from it (`OfficialQwen4TemplateSha256` for Qwen4,
+    /// `OfficialTemplateSha256` otherwise).
     pub chat_template_reference_sha256: &'static str,
 }
 
@@ -56,6 +56,14 @@ pub trait ModelTraits: Debug + Send + Sync {
     /// This model's measured MTP cycle costs, which the draft policy prices
     /// drafts with ([`crate::policy`]).
     fn mtp_costs(&self) -> &'static MtpCostTable;
+
+    /// Whether wide prefill passes keep the hyper-connection residual as
+    /// BF16 between their combines (half the combine traffic; Loom's
+    /// layout), a choice qualified per model against an independent
+    /// reference (`bf16_prefill_residual`, Gufo #1754). Default: F32.
+    fn bf16_prefill_residual(&self) -> bool {
+        false
+    }
 
     /// Accepts a validated trunk or draft config (`AcceptsConfig`). Default:
     /// its geometry is [`ModelTraits::geometry`]. Binding admits every known
@@ -104,12 +112,12 @@ pub trait ModelTraits: Debug + Send + Sync {
         DRAFT_VOCAB_PREFIX
     }
 
-    /// Whether greedy n-gram copies continue past the committed history,
-    /// from the pending chain and their own proposals (Gufo #1601). Default:
-    /// they do, as Gufo's shared engine copies; Qwen4-35B-A3B keeps Gufo
-    /// v0.40.0's copies, capped at the history, until its outputs are
-    /// re-verified with the shared ones.
-    fn copies_past_history(&self) -> bool {
-        true
+    /// A greedy request decoding alone does not verify the final proposal
+    /// of its chain (the one below its gate) when the head's probability
+    /// for it is below this and an earlier proposal remains
+    /// (`MtpAloneDropProbability`, Gufo #1695). Default 0: every chain keeps
+    /// its final proposal.
+    fn mtp_alone_drop_probability(&self) -> f32 {
+        0.0
     }
 }

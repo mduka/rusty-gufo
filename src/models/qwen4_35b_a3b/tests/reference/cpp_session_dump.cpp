@@ -26,11 +26,14 @@
 #include <string>
 #include <vector>
 
-#include "src/models/qwen4_35b_a3b/engine.hpp"
+#include "src/families/qwen/qwen4exp_engine/engine.hpp"
+#include "src/models/qwen4_35b_a3b/kernels/rocm/model_ops.hpp"
+#include "src/models/qwen4_35b_a3b/traits.hpp"
 #include "src/runtime/model/session_mode.hpp"
 #include "src/runtime/sampling/sampling.hpp"
 
-namespace fn = gufo::models::qwen4_35b_a3b;
+namespace fn = gufo::models::qwen4exp;
+namespace target = gufo::models::qwen4_35b_a3b;
 
 namespace {
 
@@ -75,6 +78,8 @@ int main(int argc, char** argv) {
   const float temperature = std::strtof(argv[7], nullptr);
   const std::int64_t seed = std::atoll(argv[8]);
   fn::ModelOptions options;
+  options.traits = &target::Traits();
+  options.ops = &target::rocm::Ops();
   options.max_context =
       argc > 9 ? static_cast<std::uint32_t>(std::atoi(argv[9])) : 4096;
   options.mtp_model_path = argv[2];

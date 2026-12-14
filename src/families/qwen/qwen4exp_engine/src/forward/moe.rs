@@ -208,6 +208,7 @@ impl Pass<'_> {
         h.max_rows = 0;
         h.n_tiles = 0;
         h.wide_tiles = 0;
+        h.down_tiles = 0;
         if !self.ctx.route.expert_matrix_rows(n) {
             return Ok(());
         }
@@ -238,8 +239,9 @@ impl Pass<'_> {
             h.wide_tiles = append(tiles, 128);
         } else {
             h.n_tiles = append(tiles, tile_rows);
+            h.down_tiles = append(tiles, 128) - h.n_tiles;
         }
-        let n_tiles = (h.n_tiles + h.wide_tiles) as usize;
+        let n_tiles = (h.n_tiles + h.wide_tiles + h.down_tiles) as usize;
         h.tile_cols = k::routed_tile_cols_for_counts(&counts);
         if n_tiles != 0 {
             self.ctx.stream.upload_indices_async(
@@ -255,12 +257,14 @@ impl Pass<'_> {
     /// following combine absorbs (`WmmaExperts`).
     pub fn wmma_experts(&self, m: &Moe, n: u32) -> bool {
         let c = self.c();
+        let down = m.down_exps.format();
         self.ctx.route.expert_matrix_rows(n)
             && matches!(m.gate_exps.format(), GgmlType::Q4K | GgmlType::Q5K)
             && m.up_exps.format() == m.gate_exps.format()
-            && matches!(m.down_exps.format(), GgmlType::Q5_1 | GgmlType::Q5K | GgmlType::Q8_0)
+            && matches!(down, GgmlType::Q5_1 | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
             && c.hidden_size.is_multiple_of(256)
             && c.expert_ff.is_multiple_of(64)
+            && (down != GgmlType::Q6K || c.expert_ff.is_multiple_of(256))
     }
 
     /// The routed experts once router and shared expert are queued
@@ -402,9 +406,12 @@ impl Pass<'_> {
             };
             gated_ok?;
             // Prefill takes the gate/up map's 128-token tiles: each wave
-            // decodes its rows' weights once for up to 128 tokens.
+            // decodes its rows' weights once for up to 128 tokens. Q6_K rows
+            // take the 128-row tiles at every width (`down_tiles`).
             let (at_tile, count, tile_rows) = if h.wide_tiles != 0 {
                 (0, h.wide_tiles, 128)
+            } else if m.down_exps.format() == GgmlType::Q6K {
+                (h.n_tiles as usize, h.down_tiles, 128)
             } else {
                 (0, h.n_tiles, h.tile_rows)
             };
@@ -433,6 +440,41 @@ impl Pass<'_> {
                     max_slots,
                 ),
                 "routed F16 down GEMM failed",
+            )?;
+        } else if let Some(slot) = (n == 1 && fused_down_input(m, &c))
+            .then(|| {
+                let x = at(&self.s.mixed, r * w.hidden).range(0..w.hidden);
+                self.ctx.held_q8(x_q8, x, 1, c.hidden_size).and_then(|q| q.slot)
+            })
+            .flatten()
+        {
+            // One token: the gated launch also quantizes the down input
+            // (Gufo #1712).
+            let (ff, hidden) = (w.expert_ff, w.hidden);
+            let scratch_bytes = self.ctx.stage.mmq.len();
+            let ([], [gate_e, down_e]) = self.s.phase.views(
+                [],
+                [self.s.gate_e.at(r * w.used * ff), self.s.down_e.at(r * w.used * hidden)],
+            );
+            launched(
+                k::mmq_moe_gated_down_vec(
+                    stream,
+                    m.gate_exps.view(),
+                    m.up_exps.view(),
+                    self.ctx.stage.x_q8[slot].slice(0..k::q8_1_bytes(1, hidden)),
+                    self.s.ids.slice(ids_at..ids_at + slots),
+                    gate_e.range(0..used as usize * ff),
+                    m.down_exps.view(),
+                    down_e.range(0..used as usize * hidden),
+                    c.expert_ff,
+                    c.hidden_size,
+                    c.num_experts,
+                    used,
+                    self.s.moe_down_q8_state.slice_mut(0..(used * c.expert_ff / 32) as usize),
+                    self.ctx.stage.mmq.as_mut_slice(),
+                    scratch_bytes,
+                ),
+                "routed expert vector projections failed",
             )?;
         } else {
             let ([], [gate_e, up_e]) = self.s.phase.views(
@@ -515,4 +557,27 @@ impl Pass<'_> {
         )
         .map_err(launch_error("MoE epilogue"))
     }
+}
+
+/// Whether a one-token pass quantizes its down input in the gated launch
+/// (`FusedDownInput`, Gufo #1712): gate and up of one shape, `expert_ff` a
+/// multiple of 512 up to [`k::MOE_DOWN_Q8_ROWS`], 2 to 32 routed slots and
+/// formats the launch decodes. Of those widths the launch's down view takes
+/// 512 only (K 512 or 640, a `GGML_ASSERT` in `mmvq.hip.cpp`); Gufo admits
+/// 1,024 too and aborts there, so `expert_ff` 1,024 takes two launches here.
+fn fused_down_input(m: &Moe, c: &Config) -> bool {
+    let (g, u, d) = (&m.gate_exps, &m.up_exps, &m.down_exps);
+    g.format() == u.format()
+        && g.rows == u.rows
+        && g.cols == u.cols
+        && g.experts == u.experts
+        && g.rows == c.expert_ff
+        && g.rows.is_multiple_of(512)
+        && g.rows <= k::MOE_DOWN_Q8_ROWS
+        && g.rows == 512
+        && c.num_experts_used > 1
+        && c.num_experts_used <= 32
+        && d.cols == g.rows
+        && matches!(g.format(), GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q8_0)
+        && matches!(d.format(), GgmlType::Q5_1 | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
 }

@@ -546,8 +546,9 @@ impl Model {
 /// Q/K/V are not all Q8_0 (`GUFO_FLASH_NEXT_MODEL`,
 /// `GUFO_FLASH_NEXT_MTP_MODEL`):
 /// cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib separate_mtp_projections
-/// Qwen4-35B-A3B's own MTP block (Gufo #1614: Q5_K attention projections,
-/// re-encoded as Q8_0 and kept separate; `GUFO_QWEN4_MODEL`):
+/// Qwen4-35B-A3B's own MTP block (Gufo #1614), whose Q5_K attention
+/// projections upload as one Q8_0 stack since Gufo #1712 and draft through
+/// the fused projection (`GUFO_QWEN4_MODEL`):
 /// cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib own_mtp_block
 #[cfg(all(test, feature = "gpu"))]
 #[allow(clippy::unwrap_used)]
@@ -618,14 +619,14 @@ mod batched_drafts {
                 },
             )
             .unwrap();
-            let separate = model
+            let stacked = model
                 .executor
                 .core
                 .model
                 .mtp
                 .as_ref()
-                .is_some_and(|l| matches!(&l.block, Block::Attention(a) if a.qkv.is_none()));
-            assert!(separate, "the model file's MTP block keeps separate attention projections");
+                .is_some_and(|l| matches!(&l.block, Block::Attention(a) if a.qkv.is_some()));
+            assert!(stacked, "the model file's MTP block stacks its attention projections");
             sessions_draft_together(&mut model);
         }
     }
@@ -648,7 +649,7 @@ mod batched_drafts {
         );
     }
 
-    /// The check on a loaded `model` with separate MTP projections.
+    /// The check on a loaded `model`'s MTP block.
     fn sessions_draft_together(model: &mut Model) {
         let (mut serial, mut batched) = (Vec::new(), Vec::new());
         let (mut serial_samplers, mut batch_samplers) = (Vec::new(), Vec::new());

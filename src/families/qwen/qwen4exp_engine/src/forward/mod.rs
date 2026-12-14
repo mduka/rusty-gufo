@@ -246,6 +246,11 @@ impl Pass<'_> {
         prompt: bool,
         checkpoints: &[u32],
     ) -> Result<()> {
+        if !self.dflash.as_deref().is_some_and(|capture| capture.captures(il, n)) {
+            return Ok(());
+        }
+        // The features read the residual as F32.
+        self.ensure_res32(n)?;
         let Some(capture) = self.dflash.as_deref_mut() else {
             return Ok(());
         };

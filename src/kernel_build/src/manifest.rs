@@ -108,7 +108,8 @@ pub struct Param {
     pub optional: bool,
     /// Buffers only (not listed, not optional): the C++ launcher writes it
     /// from the host before it launches, through its device pointer, so it
-    /// must be memory the host addresses at its device address.
+    /// must be memory the host addresses at its device address, which no
+    /// queued work still reads or writes (the probes wait for their fill).
     #[serde(default)]
     pub host_visible: bool,
     /// `indices` and `indices_out`: every value must be below this

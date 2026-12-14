@@ -225,6 +225,21 @@ pub struct Model {
     expanded_q8_0: usize,
     /// See [`Model::batch_fallback_log`].
     batch_fallbacks: Arc<BatchFallbackLog>,
+    /// Per token: bit 0 a line break in its text, bit 1 only spaces and
+    /// tabs ([`token_shapes`]).
+    token_shapes: Vec<u8>,
+}
+
+/// Each token's shape (`TokenShape`): bit 0 when its text contains a line
+/// break, bit 1 when it is only spaces and tabs (an empty text too).
+fn token_shapes(tokenizer: &QwenTokenizer, vocab: u32) -> Vec<u8> {
+    (0..vocab)
+        .map(|t| {
+            let text = tokenizer.decode(&[t]);
+            let blank = text.iter().all(|&b| b == b' ' || b == b'\t');
+            u8::from(text.contains(&b'\n')) | (u8::from(blank) << 1)
+        })
+        .collect()
 }
 
 /// Draft cycles and their acceptance (`SpeculativeStats`).
@@ -357,6 +372,9 @@ struct PendingDecode {
     /// The greedy gate: [`policy::ALONE_GATE_PROBABILITY`] for a request
     /// decoding alone.
     gate: f32,
+    /// Greedy and decoding alone (the gate is
+    /// [`policy::ALONE_GATE_PROBABILITY`]).
+    alone: bool,
     /// The head's probability of `draft`.
     draft_confidence: f32,
     draft_sampler: Option<SamplerState>,
@@ -404,6 +422,7 @@ impl Default for PendingDecode {
             width: 0,
             gated: false,
             gate: policy::GATE_PROBABILITY,
+            alone: false,
             draft_confidence: 1.0,
             draft_sampler: None,
             draft_rng: 0,
@@ -518,6 +537,9 @@ impl Model {
         let vision =
             Encoder::open(path, &sidecar, c.hidden_size).map_err(|e| e.message().to_string())?;
         let tokenizer = QwenTokenizer::from_gguf(&headers[0])?;
+        // The token-shape table decodes the vocabulary once: at load, not
+        // inside the first request's prompt lookup (Gufo #1655).
+        let token_shapes = token_shapes(&tokenizer, c.vocab_size);
         let name = headers[0].string("general.name").map_or_else(
             || traits.display_name().into(),
             |s| String::from_utf8_lossy(s).into_owned(),
@@ -611,6 +633,7 @@ impl Model {
                 max_speculative: max_logit_rows,
                 max_context: options.max_context,
                 dflash2_layers: if dflash_path.is_some() { dflash2::TARGET_LAYERS } else { [0; 5] },
+                bf16_prefill_residual: traits.bf16_prefill_residual(),
             },
         )?;
         // The drafter's scratch belongs to the executor's stream, where its
@@ -643,6 +666,7 @@ impl Model {
             d2_specials,
             expanded_q8_0,
             batch_fallbacks: Arc::default(),
+            token_shapes,
         })
     }
 
@@ -698,6 +722,21 @@ impl Model {
 
     pub fn tokenizer(&self) -> &QwenTokenizer {
         &self.tokenizer
+    }
+
+    /// Whether the token's text contains a line break
+    /// (`IsLineBreakToken`).
+    pub fn is_line_break_token(&self, token: i32) -> bool {
+        self.token_shape(token) & 1 != 0
+    }
+
+    /// Whether the token's text is only spaces and tabs (`IsBlankToken`).
+    pub fn is_blank_token(&self, token: i32) -> bool {
+        self.token_shape(token) & 2 != 0
+    }
+
+    fn token_shape(&self, token: i32) -> u8 {
+        usize::try_from(token).ok().and_then(|t| self.token_shapes.get(t)).copied().unwrap_or(0)
     }
 
     /// `Model::IsStopToken`: the tokenizer's EOS or `<|endoftext|>`.

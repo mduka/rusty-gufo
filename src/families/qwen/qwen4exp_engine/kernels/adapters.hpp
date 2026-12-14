@@ -109,7 +109,8 @@ void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
     std::uint32_t used, const float* inject, std::uint32_t inject_parts,
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
-    std::uint32_t hidden, std::uint32_t streams, float eps, hipStream_t stream);
+    std::uint32_t hidden, std::uint32_t streams, float eps, void* res16,
+    bool res16_in, hipStream_t stream);
 
 /// SiluScaleQ8_1 over `n` rows of `k`, each padded to the tier's width (its
 /// padding blocks left as they are); false unless k % 32 == 0.
@@ -132,7 +133,12 @@ void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
     float* res, const float* block_out, float* inject,
     std::uint32_t inject_parts, const float* gamma, __half* xn, void* xn_q8,
     std::uint32_t n_tokens, std::uint32_t hidden, std::uint32_t streams,
-    float eps, float* defer_w, const float* inject_w, hipStream_t stream);
+    float eps, float* defer_w, const float* inject_w, const void* res16,
+    hipStream_t stream);
+
+/// ExpandRes16 over `count` BF16 residual values (count % 4 == 0).
+void ExpandRes16Rows(const void* src, float* dst, std::size_t count,
+                     hipStream_t stream);
 
 /// HcCombineMoeF16 that first applies a deferred combine's update
 /// (`prior_out`, `prior_w`) and, given `inject_w`, replaces the `inject`
@@ -144,7 +150,7 @@ void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
     std::uint32_t hidden, std::uint32_t streams, float eps,
     const float* prior_out, const float* prior_w, const float* inject_w,
-    hipStream_t stream);
+    void* res16, bool res16_in, hipStream_t stream);
 
 /// DenseF16Gemm over F16 rows `input_stride` elements apart.
 [[nodiscard]] bool DenseF16GemmStrided(const void* w, const __half* x,
@@ -322,6 +328,17 @@ void MmqReleaseStream(hipStream_t stream);
     WeightType type, const void* gate, const void* up, const void* x_q8,
     const std::int32_t* ids, float* out, std::uint32_t m, std::uint32_t k,
     std::uint32_t n_tokens, std::uint32_t n_experts, std::uint32_t n_used,
+    void* scratch, std::size_t scratch_bytes, hipStream_t stream);
+/// One token's routed gate/up with SwiGLU (MmqQ8MoeGatedVec, into
+/// `gate_out`) and down projection over those rows (`down_out`) in two
+/// launches, the gated one also quantizing the down input
+/// (qwen4exp_mmq_moe_gated_down_vec, Gufo #1712). `counters` holds
+/// n_used * m / 32 zeroed words and is left zero.
+[[nodiscard]] bool MmqMoeGatedDownVec(
+    WeightType gate_type, const void* gate, const void* up, const void* x_q8,
+    const std::int32_t* ids, float* gate_out, WeightType down_type,
+    const void* down, float* down_out, std::uint32_t m, std::uint32_t k,
+    std::uint32_t n_experts, std::uint32_t n_used, std::uint32_t* counters,
     void* scratch, std::size_t scratch_bytes, hipStream_t stream);
 
 /// Tiled routed projections with the column-grid hints the executor derives

@@ -11,7 +11,7 @@
 // MTP block; max_logit_rows = max_speculative = 1, as the C++ engine sets
 // them without MTP.
 //
-// Build against a Gufo v0.40.0 source tree ($UPSTREAM) built with its release
+// Build against a Gufo v0.41.0 source tree ($UPSTREAM) built with its release
 // preset, as in docs/development/PARITY.md ("The C++ reference"):
 //   ./build.sh $UPSTREAM cpp_forward_dump
 //   ./cpp_forward_dump MODEL PROMPT OUTDIR prefill|decode N [MAX_CONTEXT]
@@ -28,13 +28,16 @@
 #include <string>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
+#include "src/families/qwen/qwen4exp_model/ngram.hpp"
+#include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
-#include "src/models/qwen4_35b_a3b/kernels/rocm/device_model.hpp"
-#include "src/models/qwen4_35b_a3b/kernels/rocm/executor.hpp"
-#include "src/models/qwen4_35b_a3b/ngram.hpp"
-#include "src/models/qwen4_35b_a3b/weights.hpp"
+#include "src/models/qwen4_35b_a3b/kernels/rocm/model_ops.hpp"
+#include "src/models/qwen4_35b_a3b/traits.hpp"
 
-namespace fn = gufo::models::qwen4_35b_a3b;
+namespace fn = gufo::models::qwen4exp;
+namespace target = gufo::models::qwen4_35b_a3b;
 
 namespace {
 
@@ -95,6 +98,10 @@ int main(int argc, char** argv) {
   Check(reader != nullptr, "open", error);
   auto weights = fn::ModelWeights::Bind(*reader, &error);
   Check(weights.has_value(), "bind", error);
+  const fn::ModelTraits& traits = target::Traits();
+  Check(traits.AcceptsConfig(weights->config, &error) &&
+            traits.AcceptsWeights(*weights, nullptr, &error),
+        "traits", error);
   const auto& c = weights->config;
   std::unique_ptr<fn::NgramTable> ngram;
   if (c.ple_layer >= 0) {
@@ -108,6 +115,8 @@ int main(int argc, char** argv) {
                                               nullptr, &error);
   Check(device != nullptr, "upload", error);
   fn::rocm::Executor::Options options;
+  options.ops = &target::rocm::Ops();
+  options.bf16_prefill_residual = traits.bf16_prefill_residual();
   options.max_batch = max_batch;
   options.max_logit_rows = 1;
   options.max_speculative = 1;

@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use gufo_qwen::chat_template::{Dialect, OFFICIAL_TEMPLATE_SHA256};
+use gufo_qwen::chat_template::{Dialect, OFFICIAL_QWEN4_TEMPLATE_SHA256, OFFICIAL_TEMPLATE_SHA256};
 use gufo_qwen4exp_kernels::Qwen4expOps;
 
 use crate::config::{FLASH_NEXT_GEOMETRY, Geometry, QWEN4_35B_A3B_GEOMETRY};
@@ -18,7 +18,8 @@ pub(crate) struct TestModel {
     geometry: &'static Geometry,
     name: &'static str,
     dialect: Dialect,
-    copies_past_history: bool,
+    state_abi: &'static str,
+    tags: ContinuationTags,
     pub ops: &'static Qwen4expOps,
     /// The variable naming the model's trunk GGUF.
     pub variable: &'static str,
@@ -34,15 +35,11 @@ impl ModelTraits for TestModel {
     }
 
     fn state_abi(&self) -> &'static str {
-        "qwen38-flash-next-rocm-session-v1"
+        self.state_abi
     }
 
     fn continuation_tags(&self) -> ContinuationTags {
-        ContinuationTags {
-            model_kind: "qwen38-flash-next",
-            chat_template: "qwen38-reasoning-compiled-v3",
-            chat_template_reference_sha256: OFFICIAL_TEMPLATE_SHA256,
-        }
+        self.tags
     }
 
     fn chat_dialect(&self) -> Dialect {
@@ -52,10 +49,6 @@ impl ModelTraits for TestModel {
     fn mtp_costs(&self) -> &'static MtpCostTable {
         &FLASH_NEXT_MTP_COSTS
     }
-
-    fn copies_past_history(&self) -> bool {
-        self.copies_past_history
-    }
 }
 
 /// Qwen3.8-Flash-Next: its UD-Q4_K_XL trunk (`GUFO_FLASH_NEXT_MODEL`).
@@ -63,7 +56,12 @@ pub(crate) static FLASH_NEXT: TestModel = TestModel {
     geometry: &FLASH_NEXT_GEOMETRY,
     name: "Qwen3.8-Flash-Next",
     dialect: Dialect::Qwen38,
-    copies_past_history: true,
+    state_abi: "qwen38-flash-next-rocm-session-v1",
+    tags: ContinuationTags {
+        model_kind: "qwen38-flash-next",
+        chat_template: "qwen38-reasoning-compiled-v3",
+        chat_template_reference_sha256: OFFICIAL_TEMPLATE_SHA256,
+    },
     ops: &gufo_qwen38_flash_next_kernels::OPS,
     variable: "GUFO_FLASH_NEXT_MODEL",
 };
@@ -73,7 +71,12 @@ pub(crate) static QWEN4: TestModel = TestModel {
     geometry: &QWEN4_35B_A3B_GEOMETRY,
     name: "Qwen4-35B-A3B",
     dialect: Dialect::Qwen4,
-    copies_past_history: false,
+    state_abi: "qwen4-35b-a3b-rocm-session-v1",
+    tags: ContinuationTags {
+        model_kind: "qwen4-35b-a3b",
+        chat_template: "qwen4-reasoning-compiled-v1",
+        chat_template_reference_sha256: OFFICIAL_QWEN4_TEMPLATE_SHA256,
+    },
     ops: &gufo_qwen4_35b_a3b_kernels::OPS,
     variable: "GUFO_QWEN4_MODEL",
 };

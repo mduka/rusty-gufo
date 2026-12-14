@@ -102,6 +102,16 @@ impl AlgoPolicy for Qwen4expPlans {
     }
 }
 
+/// The hyper-connection pairs of a known geometry, down [rank, 4 x hidden]
+/// and up [4 x hidden, rank] (`IsHcPair`): a llama.cpp-converted BF16
+/// checkpoint keeps both in BF16.
+fn is_hc_pair(m: usize, k: usize) -> bool {
+    crate::config::KNOWN_GEOMETRIES.iter().any(|g| {
+        let (rank, hc_dim) = (g.hc_rank as usize, 4 * g.hidden as usize);
+        (m == rank && k == hc_dim) || (m == hc_dim && k == rank)
+    })
+}
+
 /// Routed tile hints derived from the expert counts of a tiled batch
 /// (`RouteHints`), and the column-grid hints of the tiled tier.
 #[derive(Default, Clone, Copy)]
@@ -113,6 +123,10 @@ pub(crate) struct Hints {
     /// Wide batches' 128-token tiles, which serve the paired gate/up and
     /// the down projections.
     pub wide_tiles: u32,
+    /// A narrower batch's 128-row tiles, after its `n_tiles`: the Q6_K down
+    /// projection takes only the 128-row kernel, so a row's value does not
+    /// depend on the pass width (`routed_down_tiles_`, Gufo #1712).
+    pub down_tiles: u32,
     pub tile_rows: u32,
     pub tile_cols: u32,
 }
@@ -148,6 +162,12 @@ pub(crate) struct Route {
     /// `hc_defer_w`.
     pub defer_residual: bool,
     pub res_deferred: bool,
+    /// A wide prefill layer may keep its residual as BF16 (`res16`): the
+    /// combines read and write it there, and any other reader first
+    /// expands it (`ensure_res32`). `res16_live`: `res16`, not `res`, holds
+    /// the residual (`res16_ok_`, `res16_live_`, Gufo #1754).
+    pub res16_ok: bool,
+    pub res16_live: bool,
     /// The address of the inject weights whose partials the last combine
     /// already wrote to `inject`: the following mixer skips its inject pass.
     pub inject_fused: Option<usize>,
@@ -609,12 +629,17 @@ impl Ctx<'_> {
                 "unquantized F16 GEMM failed",
             );
         }
-        // The indexer query and key projections (and a TP2 rank's halves)
-        // sum in K order for every token: the library's
-        // MT32x32x64 kernel rotates each 32-token tile's K loop by the tile's
-        // index, so a score depended on the token's position modulo 128 in
-        // the chunk and a top-k near-tie could pick another key.
-        if bf16 && hidden_width && matches!(m, 64 | 128 | 256 | 512) {
+        // The indexer query and key projections (and a TP2 rank's halves),
+        // the PLE key (4 x hidden) and value (hidden) projections, and the
+        // hyper-connection pairs of a BF16 checkpoint sum in K order for
+        // every token (`OwnBf16`): the library's MT32x32x64 kernel rotates
+        // each 32-token tile's K loop by the tile's index, so a score
+        // depended on the token's position modulo 128 in the chunk and a
+        // top-k near-tie could pick another key, and the PLE rows on how
+        // passes split a prompt (Gufo #1674, #1712).
+        let own = (hidden_width && (matches!(m, 64 | 128 | 256 | 512) || m == 4 * kk || m == kk))
+            || is_hc_pair(m, kk);
+        if bf16 && own {
             let x =
                 self.stage.x_half.slice(0..count).cast::<Bf16>().ok_or("misaligned BF16 rows")?;
             return launched(

@@ -168,6 +168,9 @@ pub struct Options {
     /// features ([`DflashFeatures`]) at the inputs of these layers (the
     /// completed outputs of layers 5, 15, 25, 35 and 45); all zero: none.
     pub dflash2_layers: [u32; 5],
+    /// Wide prefill passes keep the residual as BF16 between their combines
+    /// (`ModelTraits::bf16_prefill_residual`, Gufo #1754).
+    pub bf16_prefill_residual: bool,
 }
 
 /// Rows of a prompt pass's drafter window: a prompt pass keeps the feature
@@ -238,6 +241,11 @@ impl DflashCapture {
             wide: alloc((MAX_PASS_CHECKPOINTS + 1) * DFLASH_PREFILL_ROWS as usize)?,
             prompt: DflashFeatures::default(),
         })
+    }
+
+    /// Whether an `n`-row pass captures layer `il`'s features.
+    pub fn captures(&self, il: u32, n: u32) -> bool {
+        n != 0 && self.layers.contains(&il)
     }
 
     /// Captures layer `il`'s input features of an `n`-row pass from its
@@ -817,6 +825,7 @@ impl Executor {
             max_speculative: options.max_speculative.clamp(1, max_logit_rows),
             max_context: options.max_context,
             dflash2_layers: options.dflash2_layers,
+            bf16_prefill_residual: options.bf16_prefill_residual,
         };
         let dflash2 = options.dflash2_layers[0] != 0;
         let c = &model.config;
@@ -857,6 +866,7 @@ impl Executor {
             max_logit_rows,
             context_capacity,
             options.ops.hc_mix_q8_fused_state_words,
+            options.bf16_prefill_residual,
         )
         .map_err(|e| format!("executor scratch: {e}"))?;
         // Wide passes run on a second set of the row buffers, whose pages
@@ -869,6 +879,7 @@ impl Executor {
                     &model,
                     max_batch,
                     mask_words,
+                    options.bf16_prefill_residual,
                 )
                 .map_err(|e| format!("wide pass scratch: {e}"))?,
                 passes: Arc::new(WidePasses { arena, max_batch, narrow }),
@@ -961,6 +972,14 @@ impl Executor {
     fn calibrate_decode_overlap(&mut self) -> Result<(), String> {
         let core = &mut self.core;
         core.decode_overlap = false;
+        // rocprofiler-sdk (rocprofv3) deadlocks on a decode graph whose
+        // shared expert runs on the side stream: its queue interception
+        // threads wait on the cross-queue dependency before writing the
+        // packet that satisfies it. Profiled runs keep the serial layout,
+        // whose outputs are the same (Gufo #1712).
+        if module_loaded("librocprofiler-sdk.so.1") {
+            return Ok(());
+        }
         // Only Q8_0 shared experts overlap (see `Pass::moe`).
         let q8_shared = |l: &Layer| {
             [&l.moe.shexp_gate, &l.moe.shexp_up, &l.moe.shexp_down]
@@ -2925,6 +2944,38 @@ impl Core {
         storage: &mut [CheckpointStorage],
         ahead: Option<&dyn PrefetchWeights>,
     ) -> Result<(), Error> {
+        let n = b.n;
+        // A wide prefill pass may keep its residual as BF16 between the
+        // combines of a layer group (Gufo #1754); it leaves the group as F32,
+        // and a failed group drops it with the pass.
+        let res16 = self.options.bf16_prefill_residual
+            && self.s.res16.is_some()
+            && self.route.wide_prefill(n)
+            && self.wide_mixer;
+        let result =
+            self.body_layer_group(stream, session, b, layers, normed, storage, ahead, res16);
+        self.route.res16_ok = false;
+        if result.is_err() {
+            self.route.res16_live = false;
+            return result;
+        }
+        self.pass(stream, 0).ensure_res32(n)
+    }
+
+    /// The layers of [`body_layers`](Self::body_layers); `res16`: the
+    /// group's combines may keep the residual as BF16.
+    #[allow(clippy::too_many_arguments)]
+    fn body_layer_group(
+        &mut self,
+        stream: &Stream,
+        session: &mut Session,
+        b: Body,
+        layers: std::ops::Range<u32>,
+        normed: &mut bool,
+        storage: &mut [CheckpointStorage],
+        ahead: Option<&dyn PrefetchWeights>,
+        res16: bool,
+    ) -> Result<(), Error> {
         let c = self.model.config.clone();
         let model = Arc::clone(&self.model);
         let n = b.n;
@@ -2953,6 +3004,11 @@ impl Core {
                 ..
             } = session;
             let mut pass = self.pass(stream, 0);
+            // The last layer's row windows, the head and PLE read F32 rows.
+            if last || c.is_ple_layer(il) {
+                pass.ensure_res32(n)?;
+            }
+            pass.ctx.route.res16_ok = res16 && !last;
             pass.weights_ahead = ahead;
             pass.checkpoints = storage
                 .iter_mut()
@@ -3310,6 +3366,18 @@ fn lazy_scratch_bytes(c: &Config, options: Options, has_mtp: bool) -> usize {
         + SPARE_BLOCKS * CheckpointStorage::mutable_bytes(c)
 }
 
+/// Whether the process maps a library of this file name (`ModuleLoaded`:
+/// one a profiler preloaded, for example). Loads nothing.
+fn module_loaded(file_name: &str) -> bool {
+    std::fs::read_to_string("/proc/self/maps").is_ok_and(|maps| {
+        maps.lines().any(|line| {
+            line.split_whitespace()
+                .nth(5)
+                .and_then(|path| path.rsplit('/').next())
+                .is_some_and(|name| name == file_name)
+        })
+    })
+}
 /// Gufo #1596's `--invalid-router-only` (`wide_verification_test.cpp`'s
 /// `InvalidRouterChecks` and `CheckPartialRoutes`), on the artifact instead
 /// of Gufo's synthetic model: a prefill whose first router holds a NaN is
@@ -3374,6 +3442,7 @@ mod invalid_routing {
             max_speculative: 8,
             max_context: 0,
             dflash2_layers: [0; 5],
+            bf16_prefill_residual: false,
         };
         Executor::new(Arc::new(device), Some(Arc::new(ngram)), options).unwrap()
     }

@@ -97,7 +97,7 @@ fn long_texts_encode_like_the_cpp_tokenizer() {
 fn qwen4_vocabulary_pieces_match_the_reference_encoder() {
     let tokenizer = tokenizer_of(&model(
         "GUFO_QWEN4_GGUF",
-        "models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a51187d937d87d799be9a10fa30732ee31432c/\
+        "models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/400b9113d44de8dfb8541a690aebbeaf8f597d3b/\
          UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
     ));
     let cases: [(&str, &[u32]); 8] = [

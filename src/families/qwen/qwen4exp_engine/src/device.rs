@@ -467,6 +467,9 @@ enum Queued {
     /// A Q5_K `nextn.eh_proj` (the model file's own MTP block), re-encoded
     /// as Q8_0 on the host and then split.
     SplitReencode(TensorRef),
+    /// Single-expert Q5_K matrices of one width, each re-encoded as Q8_0 on
+    /// the host and stacked along rows into one Q8_0 tensor.
+    StackReencode(Vec<TensorRef>, u64, u64),
 }
 
 /// Queued tensors of one group: loaded tensors after `finish`.
@@ -714,6 +717,27 @@ impl<'s> Uploader<'s> {
                         t.rows,
                         t.cols,
                         t.experts,
+                    ));
+                }
+                Queued::StackReencode(parts, rows, cols) => {
+                    let mut host = Vec::with_capacity(rows as usize * cols as usize / 32 * 34);
+                    for t in &parts {
+                        let part = reencode::to_q8_0(
+                            t.ty,
+                            self.encoded(t)?,
+                            t.rows as usize,
+                            cols as usize,
+                        )
+                        .map_err(|e| format!("{}: {e}", t.name))?;
+                        self.release(t);
+                        host.extend_from_slice(&part);
+                    }
+                    let tensor = self.upload_padded(&host)?;
+                    matrix = Some(Matrix::quant(
+                        QuantTensor::new(tensor, GgmlType::Q8_0),
+                        rows,
+                        cols,
+                        1,
                     ));
                 }
                 Queued::WidenNarrow(parts, rows, cols) => {
@@ -1059,11 +1083,11 @@ impl Group<'_, '_> {
     }
 
     /// A projection the executor runs through `dense` or the routed
-    /// experts (`Projection`): the dense and routed kernels do not decode
-    /// Q6_K, nor the dense ones Q5_K (the model file's MTP block); those are
-    /// re-encoded as Q8_0.
+    /// experts (`Projection`): the dense kernels decode neither Q6_K nor
+    /// Q5_K (the model file's MTP block); those are re-encoded as Q8_0.
+    /// Routed experts keep Q6_K (Gufo #1712).
     fn projection(&mut self, t: &TensorRef) -> Result<Slot, String> {
-        if t.ty == GgmlType::Q6K || (t.ty == GgmlType::Q5K && t.experts == 1) {
+        if matches!(t.ty, GgmlType::Q6K | GgmlType::Q5K) && t.experts == 1 {
             return self.q8_0(t);
         }
         self.matrix(t)
@@ -1120,14 +1144,26 @@ impl Group<'_, '_> {
     /// Matrices of one type and width stacked along rows: Q8_0 into one
     /// decode GEMV, unless `expand_q8` asks for the F32 stack's F16 route
     /// over its dequantized values; F32 (router, alpha/beta) narrowed to F16
-    /// afterwards.
+    /// afterwards. A Q5_K stack (the draft block's query, key and value rows
+    /// of the UD-Q4_K_XL file) is re-encoded as one Q8_0 tensor, which is
+    /// what each part takes on its own: the draft block then keeps the fused
+    /// projection and its cache-only catch-up (Gufo #1712).
     fn stack(&mut self, parts: &[&TensorRef], expand_q8: bool) -> Result<Slot, String> {
         let first = parts[0];
         let ty = first.ty;
-        if parts.iter().any(|t| t.ty != ty || t.cols != first.cols)
-            || !matches!(ty, GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Bf16)
+        let q5_stack = ty == GgmlType::Q5K;
+        if parts.iter().any(|t| t.ty != ty || t.cols != first.cols || (q5_stack && t.experts != 1))
+            || !matches!(ty, GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::Q5K)
         {
-            return Err("stacked upload needs F32, BF16 or Q8_0 tensors of one shape".into());
+            return Err("stacked upload needs F32, BF16, Q8_0 or single-expert Q5_K tensors of \
+                        one shape"
+                .into());
+        }
+        if q5_stack {
+            let rows: u64 = parts.iter().map(|t| t.rows).sum();
+            self.up.max_q8_cols = self.up.max_q8_cols.max(first.cols as usize);
+            let parts = parts.iter().map(|&t| t.clone()).collect();
+            return Ok(Slot(self.push(Queued::StackReencode(parts, rows, first.cols))));
         }
         if ty == GgmlType::Bf16 {
             // GDN alpha/beta in llama.cpp's Q8_0 conversion: widened exactly
@@ -1188,9 +1224,14 @@ impl Group<'_, '_> {
         let hc_attn = self.mixer(&l.hc_attn)?;
         let hc_ffn = self.mixer(&l.hc_ffn)?;
         // Projections of one input share one Q8_0 GEMV where the formats
-        // allow; otherwise they stay separate.
+        // allow; otherwise they stay separate. Q5_K parts (the UD-Q4_K_XL
+        // draft block) are re-encoded as one Q8_0 stack.
         let stackable = |parts: &[&TensorRef]| {
-            parts.iter().all(|t| t.ty == GgmlType::Q8_0 && t.cols == parts[0].cols)
+            let ty = parts[0].ty;
+            matches!(ty, GgmlType::Q8_0 | GgmlType::Q5K)
+                && parts.iter().all(|t| {
+                    t.ty == ty && t.cols == parts[0].cols && (ty != GgmlType::Q5K || t.experts == 1)
+                })
         };
         let block = match &l.mixer {
             MixerKind::Linear(s) => {

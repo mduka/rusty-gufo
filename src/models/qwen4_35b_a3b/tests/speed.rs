@@ -171,6 +171,8 @@ fn executor_speed() {
             max_speculative: 8,
             max_context: 0,
             dflash2_layers: [0; 5],
+            // The model keeps its wide prefill residual as BF16 (traits).
+            bf16_prefill_residual: true,
         },
     )
     .unwrap();

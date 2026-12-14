@@ -204,9 +204,9 @@ constexpr std::uint32_t kFusedDownTiles = kFusedRank / kFusedWaves;
 constexpr std::uint32_t kFusedUnits = kFusedHidden / 32;
 constexpr std::uint32_t kFusedParts = kFusedHidden / kThreads;
 constexpr std::uint32_t kFusedMaxTokens = 8;
-/// Most routed slots the fused MoE epilogue sums (MoeEpilogueKernel's
-/// unrolled route).
-constexpr std::uint32_t kFusedMoeSlots = 16;
+/// Most routed slots the fused MoE epilogue sums: 10 is the widest known
+/// geometry, so a 16-slot unroll would only cost registers.
+constexpr std::uint32_t kFusedMoeSlots = 10;
 
 struct HcFusedState {
   unsigned taken[5];  ///< items taken: combine rows, down tiles, mix units,
@@ -348,7 +348,9 @@ __launch_bounds__(kThreads) __global__
       const std::uint32_t i = (e % kMoeChunks) * kThreads + threadIdx.x;
       const std::uint32_t k = a.moe_k;
       const std::uint32_t dim = kFusedHidden;
-      constexpr std::uint32_t kMaxSlots = 16;
+      // 10 slots cover both known geometries (8 and 10 routed experts per
+      // token); the launch guard rejects anything wider.
+      constexpr std::uint32_t kMaxSlots = kFusedMoeSlots;
       const float* rows = a.moe_out + static_cast<std::size_t>(t) * k * dim + i;
       float w[kMaxSlots];
       float v[kMaxSlots];
@@ -388,7 +390,8 @@ __launch_bounds__(kThreads) __global__
     float* dst = a.res + base;
     const float* src = a.block_out + static_cast<std::size_t>(t) * hidden;
     const float* g = a.gamma + static_cast<std::size_t>(s) * hidden;
-    constexpr std::uint32_t kHeld = 10;
+    // Elements per thread: 8 at hidden 2,048, 10 at 2,560.
+    constexpr std::uint32_t kHeld = (kFusedHidden + kThreads - 1) / kThreads;
     const InjectParts inject_sum(parts, a.inject_parts);
     float r[kHeld];
     float b[kHeld];
@@ -431,24 +434,36 @@ __launch_bounds__(kThreads) __global__
   // ahead, the MMVQ products and FMA chain.
   for (unsigned tile;
        (tile = FusedTake(&st->taken[1], &item)) < kFusedDownTiles;) {
-    FusedWait(&st->done[0], kRows);
     // One row keeps four iterations of loads in flight: its down tiles
     // are latency bound (320 waves). Wider batches hold more registers.
     constexpr int kPrefetch = kTokens == 1 ? 4 : 2;
     const unsigned row = tile * kFusedWaves + wave;
     const auto* input = static_cast<const Q8_1Block*>(a.xn_q8);
     const int part = (lane & 3) * 2;
+    // The first iteration's weights do not depend on the combine: they load
+    // while it runs (one token: tg128 +0.2%, +0.3% at depth 8,192).
+    int v[kPrefetch][2];
+    __half dw[kPrefetch];
+    const auto load_weights = [&](int first) {
+#pragma unroll
+      for (int j = 0; j < kPrefetch; ++j) {
+        const Q8_0Block& wb = down[row * kFusedDimBlocks + first + 8 * j];
+        dw[j] = wb.d;
+        FusedCodes(wb.qs, part, v[j]);
+      }
+    };
+    load_weights(lane / 4);
+    FusedWait(&st->done[0], kRows);
     float sum[kTokens] = {};
     for (int first = lane / 4; first < static_cast<int>(kFusedDimBlocks);
          first += 8 * kPrefetch) {
-      int v[kPrefetch][2], u[kPrefetch][kTokens][2];
-      __half dw[kPrefetch], dx[kPrefetch][kTokens];
+      int u[kPrefetch][kTokens][2];
+      __half dx[kPrefetch][kTokens];
+      if (first != lane / 4)
+        load_weights(first);
 #pragma unroll
       for (int j = 0; j < kPrefetch; ++j) {
         const int kb = first + 8 * j;
-        const Q8_0Block& wb = down[row * kFusedDimBlocks + kb];
-        dw[j] = wb.d;
-        FusedCodes(wb.qs, part, v[j]);
 #pragma unroll
         for (int t = 0; t < kTokens; ++t) {
           const Q8_1Block& x = input[t * kFusedDimBlocks + kb];
@@ -493,9 +508,11 @@ __launch_bounds__(kThreads) __global__
 
   // SiluScaleQ8Kernel into LDS (and, for the first unit, the F32 and Q8_1
   // rows), then mul_mat_vec_q8 over the unit's 4 x 32 up rows and the
-  // unit's HcMixEpilogueKernel<4> wave. Once the combine is done, a unit
-  // loads its first weights, inject weights and norm while the down tiles
-  // run (not before: the combine's few reads would queue behind them).
+  // unit's HcMixEpilogueKernel<4> wave. A unit loads its weights as soon as
+  // it takes the unit: the combine's few reads then queue behind them, but
+  // DRAM no longer idles through the MoE epilogue and the combine (one
+  // token: 30.6 -> 28.8 us per launch on rotating weights). Its inject
+  // weights and norm wait for the combine.
   constexpr int kAhead = kTokens <= 4 ? 16 : 8;
   bool lo_ready = false;
   bool took_unit = false;
@@ -505,27 +522,33 @@ __launch_bounds__(kThreads) __global__
     // first lanes also take the row's remaining blocks.
     const int kb0 = lane / 4;
     const int kqs = (lane % 4) * 2;
-    const bool second = lane < static_cast<int>(kFusedRankBlocks - 8) * 4;
+    // Rank 320 needs a second Q8 block per lane; rank 256 does not, and the
+    // whole second set of loads is dead code there.
+    constexpr bool kSecondBlock = kFusedRankBlocks > 8;
+    const bool second =
+        kSecondBlock && lane < static_cast<int>(kFusedRankBlocks - 8) * 4;
     const int kb1 = second ? kb0 + 8 : kb0;
     const unsigned s = wave / 2;
     const unsigned e0 = (wave % 2) * 16;
     const Q8_0Block* rows =
         up +
         (std::size_t{s} * kFusedHidden + unit * 32 + e0) * kFusedRankBlocks;
-    int v0[kAhead][2], v1[kAhead][2];
-    __half w0[kAhead], w1[kAhead];
+    int v0[kAhead][2], v1[kSecondBlock ? kAhead : 1][2];
+    __half w0[kAhead], w1[kSecondBlock ? kAhead : 1];
     const auto load = [&](int r0) {
 #pragma unroll
       for (int r = 0; r < kAhead; ++r) {
         const Q8_0Block* wr = rows + (r0 + r) * kFusedRankBlocks;
         FusedCodes(wr[kb0].qs, kqs, v0[r]);
-        FusedCodes(wr[kb1].qs, kqs, v1[r]);
         w0[r] = wr[kb0].d;
-        w1[r] = wr[kb1].d;
+        if constexpr (kSecondBlock) {
+          FusedCodes(wr[kb1].qs, kqs, v1[r]);
+          w1[r] = wr[kb1].d;
+        }
       }
     };
-    FusedWait(&st->done[0], kRows);
     load(0);
+    FusedWait(&st->done[0], kRows);
     // The epilogue's operands: wave t's norm and inject weights.
     const std::uint32_t hidden = a.hidden;
     const std::uint32_t i = unit * 32 + lane;
@@ -564,16 +587,18 @@ __launch_bounds__(kThreads) __global__
       __syncthreads();
       lo_ready = true;
     }
-    int u0[kTokens][2], u1[kTokens][2];
-    float d10[kTokens], d11[kTokens];
+    int u0[kTokens][2], u1[kSecondBlock ? kTokens : 1][2];
+    float d10[kTokens], d11[kSecondBlock ? kTokens : 1];
 #pragma unroll
     for (int t = 0; t < kTokens; ++t) {
       const Q8_1Block& x0 = lo_s[t * kFusedRankBlocks + kb0];
-      const Q8_1Block& x1 = lo_s[t * kFusedRankBlocks + kb1];
       FusedCodes(x0.qs, kqs, u0[t]);
-      FusedCodes(x1.qs, kqs, u1[t]);
       d10[t] = __low2float(x0.ds);
-      d11[t] = __low2float(x1.ds);
+      if constexpr (kSecondBlock) {
+        const Q8_1Block& x1 = lo_s[t * kFusedRankBlocks + kb1];
+        FusedCodes(x1.qs, kqs, u1[t]);
+        d11[t] = __low2float(x1.ds);
+      }
     }
     const float zero = Materialize(0.0f);
 #pragma unroll
@@ -593,14 +618,16 @@ __launch_bounds__(kThreads) __global__
           sum[t] =
               __fmaf_rn(__fmul_rn(__half2float(w0[r]), static_cast<float>(dot)),
                         d10[t], zero);
-          if (second) {
-            dot = __builtin_amdgcn_sudot4(true, v1[r][0], true, u1[t][0], 0,
-                                          false);
-            dot = __builtin_amdgcn_sudot4(true, v1[r][1], true, u1[t][1], dot,
-                                          false);
-            sum[t] = __fmaf_rn(
-                __fmul_rn(__half2float(w1[r]), static_cast<float>(dot)), d11[t],
-                sum[t]);
+          if constexpr (kSecondBlock) {
+            if (second) {
+              dot = __builtin_amdgcn_sudot4(true, v1[r][0], true, u1[t][0], 0,
+                                            false);
+              dot = __builtin_amdgcn_sudot4(true, v1[r][1], true, u1[t][1], dot,
+                                            false);
+              sum[t] = __fmaf_rn(
+                  __fmul_rn(__half2float(w1[r]), static_cast<float>(dot)),
+                  d11[t], sum[t]);
+            }
           }
         }
         if constexpr (kTokens == 1) {

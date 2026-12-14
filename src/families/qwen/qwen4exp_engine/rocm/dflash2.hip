@@ -9,6 +9,7 @@
 #include <string>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/dflash2_kernels.hpp"
+#include "src/models/qwen/vision/rope.hpp"
 
 namespace gufo::models::qwen4exp::d2 {
 namespace {
@@ -224,7 +225,7 @@ __device__ __forceinline__ void rope_pair(float& x0, float& x1, int d, int p,
                                           float theta) {
   const float inv = powf(theta, -(2.f * d) / kHead);
   float sn, cs;
-  sincosf(p * inv, &sn, &cs);
+  qwen::vision::RopeSinCos(p * inv, &sn, &cs);
   const float a = x0, b = x1;
   x0 = a * cs - b * sn;
   x1 = b * cs + a * sn;

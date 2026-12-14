@@ -251,10 +251,14 @@ bool HcCombineMoeF16Plain(float* res, const __half* expert_out,
                           std::uint32_t inject_parts, const float* gamma,
                           __half* xn, void* xn_q8, std::uint32_t n_tokens,
                           std::uint32_t hidden, std::uint32_t streams,
-                          float eps, hipStream_t stream) {
+                          float eps, void* res16, bool res16_in,
+                          hipStream_t stream) {
   return HcCombineMoeF16(res, expert_out, weights, shared_out, gate,
                          gate_stride, used, inject, inject_parts, gamma, xn,
-                         xn_q8, n_tokens, hidden, streams, eps, stream);
+                         xn_q8, n_tokens, hidden, streams, eps, stream, nullptr,
+                         nullptr, nullptr, nullptr,
+                         static_cast<std::uint16_t*>(res16),
+                         res16 != nullptr && res16_in);
 }
 
 bool SiluScaleQ8_1Rows(float* x, float scale, void* rows, std::uint32_t n,
@@ -281,7 +285,7 @@ bool HcCombineF16Deferred(float* res, const float* block_out, float* inject,
                           __half* xn, void* xn_q8, std::uint32_t n_tokens,
                           std::uint32_t hidden, std::uint32_t streams,
                           float eps, float* defer_w, const float* inject_w,
-                          hipStream_t stream) {
+                          const void* res16, hipStream_t stream) {
   // Launches nothing unless the four-stream kernel defers; the plain
   // combine is hc_combine_f16.
   if (streams != 4 || hidden % 128 != 0 || hidden > 2560 ||
@@ -290,7 +294,13 @@ bool HcCombineF16Deferred(float* res, const float* block_out, float* inject,
   }
   return HcCombineF16(res, block_out, inject, inject_parts, gamma, xn, xn_q8,
                       n_tokens, hidden, streams, eps, stream, defer_w,
-                      inject_w != nullptr ? inject : nullptr, inject_w);
+                      inject_w != nullptr ? inject : nullptr, inject_w,
+                      static_cast<const std::uint16_t*>(res16));
+}
+
+void ExpandRes16Rows(const void* src, float* dst, std::size_t count,
+                     hipStream_t stream) {
+  ExpandRes16(static_cast<const std::uint16_t*>(src), dst, count, stream);
 }
 
 bool HcCombineMoeF16Prior(float* res, const __half* expert_out,
@@ -302,11 +312,12 @@ bool HcCombineMoeF16Prior(float* res, const __half* expert_out,
                           std::uint32_t hidden, std::uint32_t streams,
                           float eps, const float* prior_out,
                           const float* prior_w, const float* inject_w,
-                          hipStream_t stream) {
+                          void* res16, bool res16_in, hipStream_t stream) {
   return HcCombineMoeF16(
       res, expert_out, weights, shared_out, gate, gate_stride, used, inject,
       inject_parts, gamma, xn, xn_q8, n_tokens, hidden, streams, eps, stream,
-      prior_out, prior_w, inject_w != nullptr ? inject : nullptr, inject_w);
+      prior_out, prior_w, inject_w != nullptr ? inject : nullptr, inject_w,
+      static_cast<std::uint16_t*>(res16), res16 != nullptr && res16_in);
 }
 
 bool DenseF16GemmStrided(const void* w, const __half* x, float* out,
@@ -666,6 +677,22 @@ bool MmqQ8MoeGatedVec(WeightType type, const void* gate, const void* up,
                                     shape.experts, shape.used, stream) == 0;
 }
 
+bool MmqMoeGatedDownVec(WeightType gate_type, const void* gate, const void* up,
+                        const void* x_q8, const std::int32_t* ids,
+                        float* gate_out, WeightType down_type, const void* down,
+                        float* down_out, std::uint32_t m, std::uint32_t k,
+                        std::uint32_t n_experts, std::uint32_t n_used,
+                        std::uint32_t* counters, void* scratch,
+                        std::size_t scratch_bytes, hipStream_t stream) {
+  const Shape shape(m, k, 1, n_experts, n_used);
+  const Scratch scope(scratch, scratch_bytes);
+  return shape.valid && scope.valid &&
+         qwen4exp_mmq_moe_gated_down_vec(
+             static_cast<int>(gate_type), gate, up, x_q8, ids, gate_out,
+             static_cast<int>(down_type), down, down_out, shape.m, shape.k,
+             shape.experts, shape.used, counters, stream) == 0;
+}
+
 bool MmqMoeTiled(WeightType type, const void* w, const float* x,
                  const std::int32_t* ids, float* out, std::uint32_t m,
                  std::uint32_t k, std::uint32_t n_tokens,
@@ -702,6 +729,11 @@ bool MmqMoeTiled(WeightType type, const void* w, const float* x,
     case WeightType::kQ8_0:
       status =
           qwen4exp_mmq_q8_0_moe_raw(w, x, ids, out, shape.m, shape.k, shape.tokens,
+                               shape.experts, shape.used, stream);
+      break;
+    case WeightType::kQ6_K:
+      status =
+          qwen4exp_mmq_q6_K_moe_raw(w, x, ids, out, shape.m, shape.k, shape.tokens,
                                shape.experts, shape.used, stream);
       break;
     default:

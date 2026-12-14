@@ -626,6 +626,16 @@ fn probe_function(l: &Launcher, prefix: &str) -> String {
                             "            stream.upload(&vec![{value}u32; len_{n}], buffer_{n}.slice_mut(0..len_{n}))?;"
                         );
                     }
+                    if p.host_visible {
+                        // The launcher writes it from the host without
+                        // waiting for the stream: a fill still queued would
+                        // land over what the launcher wrote.
+                        let _ = writeln!(
+                            body,
+                            "            // `{n}` is written from the host: the queued fill lands first.\n            \
+                             stream.synchronize()?;"
+                        );
+                    }
                     let view = if kind == Kind::In {
                         format!("buffer_{n}.slice(0..len_{n})")
                     } else {
@@ -1727,6 +1737,28 @@ mod tests {
         assert!(!probe.contains("guard_intact(stream, &buffer_input"), "inputs are not guarded");
         assert!(probe.contains("the launcher declined the probe geometry"));
         assert!(probe.contains("violations.extend(scale(stream)?);"));
+        assert!(!probe.contains("is written from the host"), "device buffers need no wait");
+    }
+
+    #[test]
+    fn probes_wait_for_the_fill_of_a_buffer_the_launcher_writes_from_the_host() {
+        let manifest = MANIFEST.replace(
+            r#"{ name = "output", kind = "out", elem = "f32", len = "rows * cols" },"#,
+            r#"{ name = "output", kind = "out", elem = "f32", len = "rows * cols", host_visible = true },"#,
+        );
+        let rust = rust_bindings(&Manifest::parse(&manifest).unwrap());
+        let probe = &rust[rust.find("pub mod probes").unwrap()..];
+        let allocated = probe
+            .find("let mut buffer_output = stream.alloc_managed::<f32>(len_output + GUARD)?;")
+            .unwrap();
+        let filled =
+            probe.find("stream.fill_bytes(buffer_output.as_mut_slice(), PATTERN)?;").unwrap();
+        let waited = filled
+            + probe[filled..]
+                .find("// `output` is written from the host: the queued fill lands first.\n            stream.synchronize()?;")
+                .unwrap();
+        let launched = probe.find("super::scale(stream,").unwrap();
+        assert!(allocated < filled && filled < waited && waited < launched);
     }
 
     #[test]

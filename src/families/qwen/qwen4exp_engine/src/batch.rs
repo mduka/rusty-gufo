@@ -619,7 +619,11 @@ impl Pass<'_> {
             at_mut(&mut self.s.shexp_out, 0),
             rows,
         )?;
-        if m.gate_exps.format() == GgmlType::Q4K && m.up_exps.format() == GgmlType::Q4K {
+        // Q4_K and Q5_K (Gufo #1697: Qwen4's Q5_K layers, Flash-Next's layer
+        // 2) take the wave32 split kernels past eight rows.
+        if matches!(m.gate_exps.format(), GgmlType::Q4K | GgmlType::Q5K)
+            && m.up_exps.format() == m.gate_exps.format()
+        {
             // Expert weights shared across requests, with the scalar Q8
             // activations and reduction of each; the Q8_1 rows of `mixed`
             // its mixer or the shared expert left serve when still staged.
@@ -1116,13 +1120,13 @@ impl Executor {
         let vocab = c.vocab_size as usize;
         let count = vocab.min(MTP_CANDIDATES);
         let single = n == 1;
-        // Each request keeps the head it chose. A
-        // small-head row's logits are the prefix rows, then the table rows,
-        // `small` wide. When every row reads the small head they go through
-        // one projection over the shared prefix, then one over each
-        // request's own table. A mixed batch reads the full head anyway, so
-        // every row goes through it once and each small-head row gathers its
-        // table rows from its own full logits.
+        // Each request keeps the head it chose. A small-head row's logits
+        // are the prefix rows, then the table rows, `small` wide. Small-head
+        // rows go through one projection over the shared prefix, then one
+        // over each request's own table; the other rows go through the full
+        // head together (Gufo #1694: a mixed batch used to send every row
+        // through the full head and re-project each small-head row's prefix
+        // alone).
         let draft = model.draft.as_ref();
         let prefix = draft.map_or(0, |d| d.prefix.rows as usize);
         let small = prefix + DRAFT_VOCAB_EXTRA_ROWS as usize;
@@ -1138,7 +1142,6 @@ impl Executor {
         {
             subset_rows = 0;
         }
-        let mixed = subset_rows != 0 && subset_rows != n;
         let mut slot = [0usize; BATCH_SESSIONS];
         let (mut a, mut b) = (0, subset_rows);
         for (i, slot) in slot.iter_mut().enumerate().take(n) {
@@ -1149,7 +1152,7 @@ impl Executor {
         let in_subset = |i: usize| slot[i] < subset_rows;
         let rows_of = |i: usize| if in_subset(i) { small } else { vocab };
         let logits_at = |i: usize| {
-            if mixed || single {
+            if single {
                 slot[i] * vocab
             } else if in_subset(i) {
                 slot[i] * small
@@ -1206,61 +1209,44 @@ impl Executor {
                             .and_then(|m| m.draft.as_ref())
                             .ok_or("session without a draft table")
                     };
-                    if subset_rows == 0 || mixed {
+                    if subset_rows != 0 {
+                        let draft = draft.ok_or("no small draft head")?;
+                        let staged = BATCH_SESSIONS * vocab - subset_rows * prefix;
+                        pass.ctx.dense_batch(
+                            &draft.prefix,
+                            at(&pass.s.mixed, 0),
+                            logits.slice_mut(staged..staged + subset_rows * prefix),
+                            subset_rows as u32,
+                        )?;
+                        // Out of the tail into rows of the small head's width.
+                        let (tail, rows) =
+                            (staged..staged + subset_rows * prefix, 0..subset_rows * small);
+                        let ([from], [to]) = logits.views([tail], [rows]);
+                        stream.copy_2d(from, prefix, to, small, prefix, subset_rows)?;
+                        for i in (0..n).filter(|&i| in_subset(i)) {
+                            let q = pass.ctx.quantize(
+                                at(&pass.s.mixed, slot[i] * cols),
+                                1,
+                                cols as u32,
+                            )?;
+                            let at_row = logits_at(i) + prefix;
+                            crate::forward::draft_table_logits(
+                                &mut pass.ctx,
+                                tables(i)?,
+                                &q,
+                                vocab as u32,
+                                logits.slice_mut(at_row..at_row + DRAFT_VOCAB_EXTRA_ROWS as usize),
+                            )?;
+                        }
+                    }
+                    if subset_rows != n {
+                        let full =
+                            subset_rows * small..subset_rows * small + (n - subset_rows) * vocab;
                         pass.ctx.dense_batch(
                             &model.output,
-                            at(&pass.s.mixed, 0),
-                            logits.slice_mut(0..n * vocab),
-                            n as u32,
-                        )?;
-                        for i in (0..n).filter(|&i| in_subset(i)) {
-                            let at_row = logits_at(i);
-                            k::gather_draft_logits(
-                                stream,
-                                logits.slice_mut(at_row..at_row + vocab),
-                                tables(i)?.ids.view(),
-                                prefix as u32,
-                                DRAFT_VOCAB_EXTRA_ROWS,
-                                vocab as u32,
-                            )
-                            .map_err(launch_error("draft logit gather"))?;
-                            // A requantized prefix scores its rows as alone;
-                            // the table rows above keep the full head's
-                            // values either way.
-                            if let Some(draft) = draft.filter(|d| d.requantized()) {
-                                pass.ctx.dense(
-                                    &draft.prefix,
-                                    at(&pass.s.mixed, slot[i] * cols),
-                                    logits.slice_mut(at_row..at_row + prefix),
-                                    1,
-                                )?;
-                            }
-                        }
-                        return Ok(());
-                    }
-                    let draft = draft.ok_or("no small draft head")?;
-                    let staged = BATCH_SESSIONS * vocab - subset_rows * prefix;
-                    pass.ctx.dense_batch(
-                        &draft.prefix,
-                        at(&pass.s.mixed, 0),
-                        logits.slice_mut(staged..staged + subset_rows * prefix),
-                        subset_rows as u32,
-                    )?;
-                    // Out of the tail into rows of the small head's width.
-                    let (tail, rows) =
-                        (staged..staged + subset_rows * prefix, 0..subset_rows * small);
-                    let ([from], [to]) = logits.views([tail], [rows]);
-                    stream.copy_2d(from, prefix, to, small, prefix, subset_rows)?;
-                    for i in (0..n).filter(|&i| in_subset(i)) {
-                        let q =
-                            pass.ctx.quantize(at(&pass.s.mixed, slot[i] * cols), 1, cols as u32)?;
-                        let at_row = logits_at(i) + prefix;
-                        crate::forward::draft_table_logits(
-                            &mut pass.ctx,
-                            tables(i)?,
-                            &q,
-                            vocab as u32,
-                            logits.slice_mut(at_row..at_row + DRAFT_VOCAB_EXTRA_ROWS as usize),
+                            at(&pass.s.mixed, subset_rows * cols),
+                            logits.slice_mut(full),
+                            (n - subset_rows) as u32,
                         )?;
                     }
                     Ok(())

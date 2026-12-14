@@ -11,8 +11,8 @@ use std::sync::{Arc, OnceLock};
 use gufo_hip::scratch_arena::{self, ScratchArena};
 use gufo_hip::vmm::SessionState;
 use gufo_hip::{
-    DeviceBuffer, DeviceCopy, DeviceIndices, F16, GraphCache, HipError, IndexSpec, PinnedBuffer,
-    Stream,
+    Bf16, DeviceBuffer, DeviceCopy, DeviceIndices, F16, GraphCache, HipError, IndexSpec,
+    PinnedBuffer, Stream,
 };
 use gufo_mem::{RegionShape, StateBufferId, StateDeclaration};
 use gufo_qwen::vision::VisionInput;
@@ -354,6 +354,9 @@ pub(crate) struct Scratch {
     /// The linear, attention and expert stages' regions.
     pub phase: DeviceBuffer<f32>,
     pub res: DeviceBuffer<f32>,
+    /// The residual as BF16 between a wide prefill pass's combines, for a
+    /// model that keeps it so (`ModelTraits::bf16_prefill_residual`).
+    pub res16: Option<DeviceBuffer<Bf16>>,
     pub xn: DeviceBuffer<f32>,
     pub xn_half: DeviceBuffer<F16>,
     pub xn_q8t: DeviceBuffer<u8>,
@@ -373,6 +376,9 @@ pub(crate) struct Scratch {
     pub gdn_fused_state: DeviceBuffer<u32>,
     pub router_fused_state: DeviceBuffer<u32>,
     pub indexer_fused_state: DeviceBuffer<u32>,
+    /// The one-token gated expert launch's group counters, zeroed once
+    /// alike (`moe_down_q8_state_`, `mmq_moe_gated_down_vec`, Gufo #1712).
+    pub moe_down_q8_state: DeviceBuffer<u32>,
     /// The two counters of the sketched draft head's launches
     /// (`DraftSketch::counters`), zeroed once alike; this executor's own.
     pub draft_sketch_counters: DeviceBuffer<u32>,
@@ -493,6 +499,7 @@ pub(crate) struct RowScratch {
     pub tokens: DeviceIndices,
     pub phase: DeviceBuffer<f32>,
     pub res: DeviceBuffer<f32>,
+    pub res16: Option<DeviceBuffer<Bf16>>,
     pub xn: DeviceBuffer<f32>,
     pub xn_half: DeviceBuffer<F16>,
     pub xn_q8t: DeviceBuffer<u8>,
@@ -544,12 +551,13 @@ pub(crate) struct RowScratch {
 
 impl RowScratch {
     /// The row buffers of `rows` rows from `memory`; `mask_words` sizes the
-    /// sparse-mask rows.
+    /// sparse-mask rows, `bf16_residual` adds the BF16 residual rows.
     pub fn carve(
         memory: RowMemory<'_>,
         model: &DeviceModel,
         rows: u32,
         mask_words: u32,
+        bf16_residual: bool,
     ) -> Result<Self, HipError> {
         let c = &model.config;
         let t = rows as usize;
@@ -607,6 +615,7 @@ impl RowScratch {
             tokens: indices(t, signed(c.vocab_size))?,
             phase: memory.alloc(layout.end)?,
             res: memory.alloc(t * hc_dim)?,
+            res16: if bf16_residual { Some(memory.alloc(t * hc_dim)?) } else { None },
             xn: memory.alloc(t * hc_dim)?,
             xn_half: memory.alloc(t * hc_dim)?,
             xn_q8t: memory.alloc(k::q8_tiled_bytes(t, hc_dim))?,
@@ -667,6 +676,7 @@ impl RowScratch {
             tokens,
             phase,
             res,
+            res16,
             xn,
             xn_half,
             xn_q8t,
@@ -718,6 +728,7 @@ impl RowScratch {
         std::mem::swap(tokens, &mut s.tokens);
         std::mem::swap(phase, &mut s.phase);
         std::mem::swap(res, &mut s.res);
+        std::mem::swap(res16, &mut s.res16);
         std::mem::swap(xn, &mut s.xn);
         std::mem::swap(xn_half, &mut s.xn_half);
         std::mem::swap(xn_q8t, &mut s.xn_q8t);
@@ -770,7 +781,9 @@ impl Scratch {
     /// staging, which both row sets share, holds `max_batch` rows, the
     /// widest pass. `context_capacity` sizes the sparse-mask rows: the
     /// native context or a longer YaRN one; `hc_fused_state_words` is the
-    /// model's fused mixer state (`Qwen4expOps::hc_mix_q8_fused_state_words`).
+    /// model's fused mixer state (`Qwen4expOps::hc_mix_q8_fused_state_words`);
+    /// `bf16_residual` adds the BF16 residual rows of wide prefill passes.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         stream: &Stream,
         model: &DeviceModel,
@@ -779,6 +792,7 @@ impl Scratch {
         max_logit_rows: u32,
         context_capacity: u32,
         hc_fused_state_words: usize,
+        bf16_residual: bool,
     ) -> Result<(Self, Stage, Host, u32), HipError> {
         let c = &model.config;
         let t = max_batch as usize;
@@ -798,6 +812,7 @@ impl Scratch {
             tokens,
             phase,
             res,
+            res16,
             xn,
             xn_half,
             xn_q8t,
@@ -842,11 +857,12 @@ impl Scratch {
             x_half,
             x_q8t,
             mmq,
-        } = RowScratch::carve(RowMemory::Whole(stream), model, narrow, mask_words)?;
+        } = RowScratch::carve(RowMemory::Whole(stream), model, narrow, mask_words, bf16_residual)?;
         let scratch = Self {
             tokens,
             phase,
             res,
+            res16,
             xn,
             xn_half,
             xn_q8t,
@@ -860,6 +876,7 @@ impl Scratch {
             gdn_fused_state: alloc::<u32>(stream, k::GDN_FUSED_STATE_WORDS)?,
             router_fused_state: alloc::<u32>(stream, k::ROUTER_FUSED_STATE_WORDS)?,
             indexer_fused_state: alloc::<u32>(stream, k::INDEXER_FUSED_STATE_WORDS)?,
+            moe_down_q8_state: alloc::<u32>(stream, k::MOE_DOWN_Q8_STATE_WORDS)?,
             draft_sketch_counters: alloc::<u32>(stream, 2)?,
             lo_q8: alloc::<u8>(stream, k::q8_1_bytes(VEC_BATCH as usize, c.hc_low_rank as usize))?,
             qkvz,

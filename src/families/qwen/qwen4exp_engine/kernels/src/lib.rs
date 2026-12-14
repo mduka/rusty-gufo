@@ -51,6 +51,18 @@ pub const fn inject_parts_vec4(hidden: u32) -> u32 {
 /// rows of 64 value heads (`GdnFusedStateBytes() / 4`).
 pub const GDN_FUSED_STATE_WORDS: usize = 5 + 8 * 2 * 64;
 
+/// Most expert rows (`expert_ff`) the one-token gated-down launch serves
+/// (`kMoeDownQ8Rows`), and the words of its zeroed group counters: 32 slots
+/// of `MOE_DOWN_Q8_ROWS / 32` (`moe_down_q8_state_`, Gufo #1712).
+pub const MOE_DOWN_Q8_ROWS: u32 = 1024;
+pub const MOE_DOWN_Q8_STATE_WORDS: usize = 32 * (MOE_DOWN_Q8_ROWS as usize / 32);
+
+/// Scratch of `mmq_moe_gated_down_vec`: the down input's Q8_1 rows, the
+/// sorted IDs and each rank's slot.
+pub const fn moe_gated_down_vec_scratch(n_used: usize, m: usize) -> usize {
+    round_256(n_used * (m / 32) * 36 + 8 * n_used)
+}
+
 /// `u32` words of `router_fused`'s counters (`RouterFusedStateBytes() / 4`).
 pub const ROUTER_FUSED_STATE_WORDS: usize = 2;
 
@@ -72,8 +84,9 @@ pub const GDN_PENDING_TABLE_BYTES: usize = 8 * 31;
 /// (`GdnChainLayers::kMax`).
 pub const GDN_CHAIN_LAYERS: u32 = 40;
 
-/// Most routed slots `hc_mix_q8_fused_moe` sums (`kFusedMoeSlots`).
-pub const FUSED_MOE_SLOTS: u32 = 16;
+/// Most routed slots `hc_mix_q8_fused_moe` sums (`kFusedMoeSlots`): 10, the
+/// widest known geometry (8 and 10 routed experts per token, Gufo #1705).
+pub const FUSED_MOE_SLOTS: u32 = 10;
 
 /// Most checkpoints one prefill pass captures in place: the checkpoint slots
 /// of `gated_delta_net*` and `dense_f16_ssm_gemm` (`kMaxPassCheckpoints`).
@@ -121,9 +134,10 @@ const fn round_256(bytes: usize) -> usize {
     bytes.div_ceil(256) * 256
 }
 
-/// Scratch of `mmq_moe_vec` and `mmq_moe_vec_pair`: the Q8_1 rows.
+/// Scratch of `mmq_moe_vec` and `mmq_moe_vec_pair`: the Q8_1 rows and the
+/// expert-ordered slot maps of the down projection's route.
 pub const fn moe_vec_scratch(n_tokens: usize, k: usize) -> usize {
-    round_256(q8_1_bytes(n_tokens, k))
+    round_256(q8_1_bytes(n_tokens, k) + 8 * n_tokens)
 }
 
 /// Scratch of `mmq_moe_gated_vec`: the Q8_1 rows and a bound on both
@@ -283,6 +297,10 @@ mod tests {
         assert_eq!(mtp_candidate_workspace(50), 128);
         // The launch contract's minimum for 12 rows of 10 experts.
         assert_eq!(moe_gated_vec_scratch(12, 2560, 10), 58_112);
+        // Qwen4's decode down projection (eight slot rows of 512): the Q8_1
+        // rows alone fill 4,608 bytes, and the route's pool takes them with
+        // 64 bytes of slot maps in one 256-byte-aligned allocation.
+        assert_eq!(moe_vec_scratch(8, 512), 4864);
     }
 
     #[test]

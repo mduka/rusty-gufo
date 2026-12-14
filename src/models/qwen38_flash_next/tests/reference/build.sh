@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds the C++ dump programs here against a Gufo v0.40.0 source tree built
+# Builds the C++ dump programs here against a Gufo v0.41.0 source tree built
 # with its release preset (docs/development/PARITY.md, "The C++ reference"):
-# each compiles with the flags of the model's runner.cpp and links with the
+# each compiles with the flags of the model's provider.cpp and links with the
 # gufo binary's link line. The programs land in the current directory.
 #   ./build.sh UPSTREAM PROGRAM...   e.g. ./build.sh ~/gufo cpp_forward_dump
 set -euo pipefail
@@ -12,7 +12,7 @@ out=$PWD
 flags=$(python3 - "$B" <<'PY'
 import json, shlex, sys
 for entry in json.load(open(sys.argv[1] + '/compile_commands.json')):
-    if entry['file'].endswith('qwen38_flash_next/runner.cpp'):
+    if entry['file'].endswith('models/qwen38_flash_next/provider.cpp'):
         args, out, skip = shlex.split(entry['command'])[1:], [], False
         for arg in args:
             if skip:

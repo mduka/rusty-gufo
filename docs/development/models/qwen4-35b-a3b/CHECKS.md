@@ -21,9 +21,12 @@ not), the draft identity of the model file's own MTP block, the upload's
 host re-encodings (IQ4_NL exactly; Q5_K and Q6_K rows dequantized and
 quantized to Q8_0 with the C++ host arithmetic; F16 and BF16 widened
 exactly), and Flash-Next's n-gram, MTP policy, continuation and inventory
-checks. The compatibility identity keeps Flash-Next's bytes, as Gufo
-v0.40.0's Qwen4 package writes them, against C++'s goldens
-(`continuation_identity.rs`):
+checks. The compatibility identity is Qwen4's own, as Gufo v0.41.0's
+`Qwen4expCompatibilityIdentity` writes it: state ABI
+`qwen4-35b-a3b-rocm-session-v1`, model kind `qwen4-35b-a3b`, chat template
+`qwen4-reasoning-compiled-v1` and the digest of Qwen4's official template.
+Gufo keeps goldens for Flash-Next only; Qwen4's are those with these four
+lines (`continuation_identity.rs`):
 
 ```sh
 cargo test -p gufo-qwen4exp --lib
@@ -52,7 +55,7 @@ cargo test --profile gpu-test -p gufo-qwen4-35b-a3b-kernels --features gpu
 On the artifact: the upload (`upload.rs`: weights kept as stored byte for
 byte, the re-encoded ones at their Q8_0 size, the Q6_K head, the F16
 stacks, the split MTP projection, and DFlash2 refused on the uploaded
-model), the forward and session dumps of Gufo v0.40.0's C++ build
+model), the forward and session dumps of Gufo v0.41.0's C++ build
 (`forward.rs`, `session.rs`), and Flash-Next's model tests (`quality.rs`,
 `serving.rs`, `snapshot.rs`, `checkpoint.rs`, `batch.rs`,
 `component_adapter.rs`, `conformance.rs` and the rest), where they hold for
@@ -69,15 +72,16 @@ cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu \
 ```
 
 These tests draft through the MTP file, whose attention projections are
-stacked. The model file's own MTP block keeps them separate (Q5_K,
-re-encoded as Q8_0): a library test decodes three sessions, sampled and
-greedy, through it in batches against their own steps priced at the cohort
-width, and runs its batched catch-up (the engine's library test), which
-refused the separate
-projections before, so that every batch fell back to one session at a time.
-The trunk's batch takes separate projections the same way, which a model
-file whose Q/K/V are not all Q8_0 keeps: `batch.rs` splits the stacked rows
-and its chains still equal their sessions' own forwards bit for bit:
+stacked. Since Gufo #1712 the model file's own MTP block stacks its Q5_K
+query, key and value rows too, re-encoded as one Q8_0 tensor: a library
+test decodes three sessions, sampled and greedy, through it in batches
+against their own steps priced at the cohort width, and runs its batched
+catch-up (the engine's library test). Separate MTP projections, which a
+drafter whose Q/K/V are not all Q8_0 or Q5_K keeps, are Flash-Next's check
+(`separate_mtp_projections`). The trunk's batch takes separate projections
+the same way, which a model file whose Q/K/V are not all Q8_0 keeps:
+`batch.rs` splits the stacked rows and its chains still equal their
+sessions' own forwards bit for bit:
 
 ```sh
 cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib own_mtp_block
@@ -89,7 +93,7 @@ The forward and session tests read the C++ dumps from `GUFO_QWEN4_FIXTURES`
 (default `target/qwen4-35b-a3b`; [local fixtures](../../TESTING.md#local-fixtures)):
 the prompts from `tests/prompt_fixtures.rs`, then
 `src/models/qwen4_35b_a3b/tests/reference/cpp_*.cpp` built against Gufo
-v0.40.0 (`tests/reference/build.sh`), run in that directory with `$M` the
+v0.41.0 (`tests/reference/build.sh`), run in that directory with `$M` the
 first trunk shard and `$MTP` the MTP file:
 
 ```sh
@@ -107,37 +111,64 @@ cd target/qwen4-35b-a3b
 ./cpp_session_dump $M $MTP prompt50.bin cpp-batch-greedy50 3 16 0 0
 ```
 
-The first run on the device (December 6, 2026) passed the kernel crate,
-`binding.rs`, `upload.rs`, the forward and session dumps bit for bit,
-`conformance.rs`, `batch.rs`, `borrowed.rs`, `draft_vocab.rs`,
-`grammar_verification.rs`, `layered_prefill.rs`, `penalty.rs`,
-`serving.rs`, `snapshot.rs`, `speed.rs`, `verification.rs` and `vision.rs`.
-The checks of the next section, carried over from Flash-Next, failed there
-and now state Qwen4's contract; they have not run on the device in that
-form yet.
+The first run on the device (December 6, 2026, against Gufo v0.40.0)
+passed the kernel crate, `binding.rs`, `upload.rs`, the forward and session
+dumps bit for bit, `conformance.rs`, `batch.rs`, `borrowed.rs`,
+`draft_vocab.rs`, `grammar_verification.rs`, `layered_prefill.rs`,
+`penalty.rs`, `serving.rs`, `snapshot.rs`, `speed.rs`, `verification.rs`
+and `vision.rs`. The checks of the next section, carried over from
+Flash-Next, failed there and state Qwen4's contract. Gufo v0.41.0 changes
+Qwen4's prompt logits (#1674, #1754) and its text (#1712); against its
+dumps (December 11, 2026) every test of the crate passed, the forward and
+session dumps bit for bit, and the next section's checks in the form Gufo
+v0.41.0's own test gives them.
 
 ## Pass splits and in-pass checkpoints
 
-Qwen4's prefill depends on how passes split a short prompt and on the
-in-pass checkpoint points, as Gufo's C++ executor's does; Flash-Next's does
-not. The evidence:
+Up to Gufo v0.40.0, Qwen4's prefill depended on how passes split a short
+prompt and on the in-pass checkpoint points; Flash-Next's did not. The BF16
+PLE key and value projections took hipBLASLt, whose kernel follows the pass
+width. Gufo #1674 routes them through the chunk-invariant `DenseBf16Gemm`
+(`dense_bf16_gemm.rs`: a row's result at those shapes does not depend on
+its place in the batch), and #1712 sends the Q6_K down experts to the 128-row kernel at
+every pass width; Gufo then measured identical logits for passes of 2,048,
+700, 512 and 333 rows. Since #1754 a pass wider than 8 rows keeps the
+residual as BF16 between its combines, so a narrower prompt pass (the
+2-row tail of the 50-token prompt in passes of 16) still rounds otherwise.
+Gufo runs none of the checks below on Qwen4.
 
-- Gufo's executor (`cpp_forward_dump`, v0.40.0) gives other logits for the
-  50-token prompt prefilled in passes of 64, 32 or 16 rows; for the
-  2,600-token prompt passes of 4,096, 2,048 and 1,024 rows give the same.
-  This engine matches each bit for bit (`forward.rs`, `cpp-prefill50-b32`
-  and `-b16`).
+The evidence against v0.40.0, which these checks were first written for:
+
+- Gufo's executor (`cpp_forward_dump`) gave other logits for the 50-token
+  prompt prefilled in passes of 64, 32 or 16 rows; for the 2,600-token
+  prompt passes of 4,096, 2,048 and 1,024 rows gave the same. This engine
+  matched each bit for bit (`forward.rs`, `cpp-prefill50-b32` and `-b16`,
+  which v0.41.0's dumps record again).
 - Gufo's own Flash-Next `continuation_adapter_test.cpp`, built for the
-  `qwen4_35b_a3b` namespace, fails on Qwen4 as Flash-Next's checks here
-  did: `--in-pass-only` passes the autoregressive and MTP in-pass cases at
-  their points in the first rows, then gives the in-pass checkpoint at
+  `qwen4_35b_a3b` namespace, failed on Qwen4 as Flash-Next's checks here
+  did: `--in-pass-only` passed the autoregressive and MTP in-pass cases at
+  their points in the first rows, then gave the in-pass checkpoint at
   6,144 other bytes than a pass ending there, in the same components (1, 6
-  to 11, 13 to 21 and on); `--yarn-only` measures a mean logit distance of
+  to 11, 13 to 21 and on); `--yarn-only` measured a mean logit distance of
   0.68 after the dynamic YaRN restore, above its 0.5 bound ("restored
-  session left its factor"). Gufo runs none of these checks on Qwen4.
+  session left its factor").
 
-So an in-pass checkpoint, or a prompt split elsewhere, can change later
-tokens against an uncached run, as in Gufo. The checks state what holds:
+Against v0.41.0 the same program, Gufo v0.41.0's test with Qwen4's traits
+and operator table (`ModelOptions::traits` and `ops`, as its
+`flash_next_options.hpp` binds Flash-Next's), gives:
+
+- `--yarn-only`: a mean logit distance of 0.453078, within the 0.5 bound;
+  this engine measures the same.
+- `--in-pass-only`: without device headroom, where each boundary ends a
+  pass of its own, every in-pass case passes; with headroom the single
+  in-pass checkpoints pass, and of several in one prompt the one five rows
+  into the first pass has other bytes than a 5-row pass ending there,
+  which keeps the F32 residual. The 90 components that differ are those
+  this engine's differ in (1, 5 to 10, 12 to 20 and on).
+
+So an in-pass checkpoint, or a prompt split elsewhere, can still change
+later tokens against an uncached run, as in Gufo. The checks state what
+holds:
 
 - `checkpoint.rs`: an in-pass checkpoint has its claimed size, reports its
   capture time, restores byte for byte after a reset, and its borrowed and
@@ -149,11 +180,10 @@ tokens against an uncached run, as in Gufo. The checks state what holds:
 - `component_adapter.rs`: a component checkpoint inside a pass has the
   bytes of the engine's own in-pass checkpoint and continues as it does;
   of several points in one prompt, all have the positions of a pass ending
-  there and the two in the first rows its bytes, and the unaligned one
-  restores into two slots and resumes alike. The dynamic YaRN restore keeps
-  the cached keys in the native rotation row by row and gives Gufo's
-  distance for Qwen4, 0.679465 (bit-equal to C++), instead of Flash-Next's
-  bound of 0.5.
+  there (their bytes are not compared), and the unaligned one restores
+  into two slots and resumes alike. The dynamic YaRN restore keeps the
+  cached keys in the native rotation row by row and stays within
+  Flash-Next's bound of 0.5, as Gufo's does.
 - `prefill_steps.rs`: capacity-limited steps end on the selection block;
   Flash-Next's comparison with one sync from the frontier is left out.
 - `quality.rs` (ignored): Flash-Next's prefill chunk check is left out,
@@ -162,8 +192,9 @@ tokens against an uncached run, as in Gufo. The checks state what holds:
 
 ## Open gaps
 
-- The checks of [pass splits](#pass-splits-and-in-pass-checkpoints) in
-  their Qwen4 form await a run on the device.
+- Flash-Next's forms of `prefill_steps.rs` and `quality.rs` (the
+  comparison with one sync from the frontier, the prefill chunk check) have
+  not been tried against v0.41.0; Gufo runs neither on Qwen4.
 - Gufo's operator checks of the WMMA causal attention at 16 heads
   (`attention_ops_test`) and of the routed pass routes at Qwen4's
   2048 x 512, top-8 shape (`routed_wmma_ops_test`) have no Rust counterpart;
@@ -171,4 +202,7 @@ tokens against an uncached run, as in Gufo. The checks state what holds:
 - Flash-Next's DFlash2 snapshot beside a peer's decode (Gufo #1607) has no
   counterpart: the model refuses DFlash2.
 - Gufo's F32 reference probe, MTP audit and quality measurements went with
-  the C++ engine ([quality](https://github.com/gufo-org/gufo/blob/v0.40.0/docs/internal/models/qwen4-35b-a3b/QUALITY.md)).
+  the C++ engine ([quality](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/models/qwen4-35b-a3b/QUALITY.md)).
+- Gufo's check that `RopeSinCos` gives `sincosf`'s bits (#1763,
+  `attention_ops_test`) has no Rust counterpart; the ISA comparison with
+  Gufo's build covers the kernels that call it.

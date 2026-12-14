@@ -200,7 +200,7 @@ responsible for the terms governing their location and use.
 ### Qwen4 35B-A3B
 
 - **Artifact**: [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
-  at `85a51187d937d87d799be9a10fa30732ee31432c`: the UD-Q4_K_XL shards, the
+  at `400b9113d44de8dfb8541a690aebbeaf8f597d3b`: the UD-Q4_K_XL shards, the
   Q8_0 MTP file and the BF16 vision sidecar.
 - **License**: Apache-2.0, as Gufo's model catalog declares for it.
   rusty-gufo neither ships nor automatically downloads these weights.

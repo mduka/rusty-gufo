@@ -117,12 +117,18 @@ pub fn cycle_costs(
     costs
 }
 
+/// Whether a chain is greedy and decoding alone, with no planned batch and
+/// no other request in the pass (`PendingDecode::alone`, Gufo #1695).
+pub const fn decoding_alone(sampled: bool, planned_batch: bool, occupancy: u32) -> bool {
+    !sampled && !planned_batch && occupancy <= 1
+}
+
 /// The confidence gate of a greedy chain (`PrepareDecode`, Gufo #1459):
-/// [`ALONE_GATE_PROBABILITY`] for a request decoding alone, with no planned
-/// batch and no other request in the pass, else [`GATE_PROBABILITY`].
-/// Sampled chains gate on [`SAMPLED_GATE_PROBABILITY`] instead.
+/// [`ALONE_GATE_PROBABILITY`] for a request decoding alone
+/// ([`decoding_alone`]), else [`GATE_PROBABILITY`]. Sampled chains gate on
+/// [`SAMPLED_GATE_PROBABILITY`] instead.
 pub const fn greedy_gate(sampled: bool, planned_batch: bool, occupancy: u32) -> f32 {
-    if !sampled && !planned_batch && occupancy <= 1 {
+    if decoding_alone(sampled, planned_batch, occupancy) {
         ALONE_GATE_PROBABILITY
     } else {
         GATE_PROBABILITY

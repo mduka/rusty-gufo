@@ -1110,7 +1110,7 @@ mod hugging_face_tokens {
         std::env::var_os("GUFO_QWEN4_GGUF").map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap()).join(
                 ".cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/\
-                     85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL/\
+                     400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/\
                      Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
             )
         })

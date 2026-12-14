@@ -39,6 +39,14 @@ pub const RESUME_MIN_MATCH: usize = 5;
 /// [`RESUME_BACK`] tokens before it (the output repeated a few tokens).
 pub const RESUME_WINDOW: usize = 512;
 pub const RESUME_BACK: usize = 8;
+/// Structured copies ([`PromptLookup::splice`]): a field is at least this
+/// many tokens of an earlier answer line matching a whole prompt line up to
+/// its line break.
+pub const SPLICE_MIN_FIELD: usize = 6;
+/// Prompt occurrences of a field's first tokens examined, and the longest
+/// list entry spliced in.
+pub const SPLICE_CANDIDATES: usize = 64;
+pub const SPLICE_MAX_FIELD: usize = 64;
 
 /// A token ID the index keys on: the low 21 bits of its two's-complement
 /// value, as the C++ `PromptLookup<TokenId>` packs `std::int32_t` and
@@ -162,7 +170,9 @@ impl<T: LookupToken> PromptLookup<T> {
     /// Records a verified copy of `proposed` tokens from committed index
     /// `start` of which `accepted` were kept; the copied text continues at
     /// `start + accepted`. Only a mostly accepted copy enables short
-    /// matches.
+    /// matches. After a splice the accepted tokens need not map one to one
+    /// onto the source (entries differ in length); the resume window absorbs
+    /// the offset.
     pub fn observe(&mut self, start: usize, proposed: usize, accepted: usize) {
         self.resume = (2 * accepted >= proposed).then_some(start + accepted);
     }
@@ -196,6 +206,115 @@ impl<T: LookupToken> PromptLookup<T> {
         }
         // The newest key (ending at committed.len()) has no continuation yet;
         // it is indexed once the next token commits.
+    }
+
+    /// Structured copy (greedy, `Splice`, Gufo #1655): an answer repeating
+    /// a line template over a list in the prompt (tool calls over listed
+    /// files) copies its previous line, which holds the previous entry. When
+    /// the copy from `start` holds a run of [`SPLICE_MIN_FIELD`] or more
+    /// tokens ending a prompt line (entry j), and the next prompt line starts
+    /// like that line (not only blanks), `out` gets the copy with entry
+    /// j + 1 in place of the run, up to `limit` tokens. Returns false with
+    /// `out` empty otherwise.
+    pub fn splice(
+        &self,
+        committed: &[T],
+        start: usize,
+        limit: usize,
+        is_break: impl Fn(T) -> bool,
+        is_blank: impl Fn(T) -> bool,
+        out: &mut Vec<T>,
+    ) -> bool {
+        out.clear();
+        let Some(request_start) = self.request_start else {
+            return false;
+        };
+        if start < request_start || start >= committed.len() || limit <= KEY_TOKENS {
+            return false;
+        }
+        let source_end = committed.len().min(start + limit);
+        let mut a = start;
+        while a + KEY_TOKENS <= source_end {
+            let mut end = self.head.find(key(&committed[a..a + KEY_TOKENS]));
+            let mut n = 0;
+            while n < SPLICE_CANDIDATES && end != NONE {
+                let end_at = end as usize;
+                let next_candidate = self.prev[end_at];
+                n += 1;
+                // The prompt run's start.
+                let ps = end_at - KEY_TOKENS;
+                if end_at >= request_start || ps == 0 {
+                    end = next_candidate;
+                    continue;
+                }
+                // Extend the run forward to the prompt line's break.
+                let mut len = KEY_TOKENS;
+                while end_at + (len - KEY_TOKENS) < request_start
+                    && a + len < committed.len()
+                    && !is_break(committed[ps + len])
+                    && committed[a + len] == committed[ps + len]
+                {
+                    len += 1;
+                }
+                let brk = ps + len;
+                if len < SPLICE_MIN_FIELD || brk >= request_start || !is_break(committed[brk]) {
+                    end = next_candidate;
+                    continue;
+                }
+                // The run's offset in its prompt line, and the next line's
+                // same span. The template before the run is short: a line
+                // starting further back (minified JSON, base64) is not
+                // walked.
+                let mut line = ps;
+                while line > 0 && ps - line < SPLICE_MAX_FIELD && !is_break(committed[line - 1]) {
+                    line -= 1;
+                }
+                if line > 0 && !is_break(committed[line - 1]) {
+                    end = next_candidate;
+                    continue;
+                }
+                let (offset, next) = (ps - line, brk + 1);
+                if next + offset >= request_start {
+                    end = next_candidate;
+                    continue;
+                }
+                let (mut same, mut marked) = (offset != 0, false);
+                let mut i = 0;
+                while i < offset && same {
+                    same = committed[line + i] == committed[next + i];
+                    marked = marked || !is_blank(committed[line + i]);
+                    i += 1;
+                }
+                if !same || !marked {
+                    end = next_candidate;
+                    continue;
+                }
+                let mut next_end = next + offset;
+                while next_end < request_start
+                    && next_end - next - offset < SPLICE_MAX_FIELD
+                    && !is_break(committed[next_end])
+                {
+                    next_end += 1;
+                }
+                if next_end >= request_start
+                    || !is_break(committed[next_end])
+                    || next_end == next + offset
+                {
+                    end = next_candidate;
+                    continue;
+                }
+                // Template before the run, entry j + 1, template after the
+                // run.
+                let pieces = committed[start..a]
+                    .iter()
+                    .chain(&committed[next + offset..next_end])
+                    .chain(&committed[a + len..]);
+                out.extend(pieces.take(limit).copied());
+                return true;
+            }
+            a += 1;
+        }
+        false
     }
 
     /// Copies must end inside the indexed source, even when the query's
@@ -632,5 +751,96 @@ mod tests {
         assert!(lookup.step(committed.len()));
         lookup.extend(&committed, false);
         assert_eq!(lookup.find(&committed, &[21], MIN_MATCH, false).length, 0);
+    }
+
+    /// Structured copy: the prompt lists entries `U P1..P6 X_i S <break>`;
+    /// the answer writes `T.. Q P1..P6 X_i S E1 E2 <break>` per entry (Q
+    /// differs from U, as a quote fused with the path's first segment does).
+    /// A copy of the answer's previous line splices in the next entry where
+    /// that line had its own (upstream `CheckSplice`, Gufo #1655).
+    #[test]
+    fn splices_the_next_list_entry() {
+        const BREAK: i32 = 9;
+        const S: i32 = 8;
+        const E1: i32 = 7;
+        const E2: i32 = 6;
+        const U: i32 = 5;
+        const Q: i32 = 4;
+        let is_break = |t: i32| t == BREAK;
+        let is_blank = |_: i32| false;
+        let prefix = range(100, 6);
+        let template = range(200, 4);
+        // The list follows a line break.
+        let mut committed = vec![1, 2, BREAK];
+        for i in 0..4 {
+            committed.push(U);
+            committed.extend(&prefix);
+            committed.extend([300 + i, S, BREAK]);
+        }
+        let mut lookup = PromptLookup::<i32>::default();
+        lookup.begin_request();
+        assert!(!lookup.step(committed.len()), "a request's first step copied");
+        let line0 = committed.len();
+        committed.extend(&template);
+        committed.push(Q);
+        committed.extend(&prefix);
+        committed.extend([300, S, E1, E2, BREAK]);
+        lookup.extend(&committed, false);
+        let mut out = Vec::new();
+        // A copy of line 0 from its template start: entry 1 replaces entry 0.
+        assert!(lookup.splice(&committed, line0, 16, is_break, is_blank, &mut out));
+        let mut want = template.clone();
+        want.push(Q);
+        want.extend(&prefix);
+        want.extend([301, S, E1, E2, BREAK]);
+        assert_eq!(out, want, "the splice is not template, entry 1, template");
+        // The limit bounds the proposal.
+        assert!(lookup.splice(&committed, line0, 8, is_break, is_blank, &mut out));
+        assert_eq!(out.len(), 8, "the splice exceeded its limit");
+        // A source in the prompt, or a window without a field, keeps the
+        // plain copy.
+        assert!(!lookup.splice(&committed, 3, 16, is_break, is_blank, &mut out));
+        assert!(out.is_empty(), "a prompt source was spliced");
+        assert!(
+            !lookup.splice(&committed, line0, 4, is_break, is_blank, &mut out),
+            "a window without a whole field was spliced"
+        );
+        // A blank shared prefix (indentation) does not make a list.
+        let all_blank = |t: i32| t == U || t == Q || (100..106).contains(&t);
+        assert!(
+            !lookup.splice(&committed, line0, 16, is_break, all_blank, &mut out),
+            "a blank shared prefix was spliced"
+        );
+    }
+
+    /// Prompt lines whose text before the run is longer than
+    /// [`SPLICE_MAX_FIELD`] (minified JSON, base64) are not walked back to
+    /// their start, nor spliced (upstream `CheckSpliceLongLine`).
+    #[test]
+    fn long_prompt_lines_are_not_spliced() {
+        const BREAK: i32 = 9;
+        const S: i32 = 8;
+        let is_break = |t: i32| t == BREAK;
+        let is_blank = |_: i32| false;
+        let lead = range(500, SPLICE_MAX_FIELD + 6);
+        let prefix = range(100, 6);
+        let mut committed = vec![1, 2, BREAK];
+        for i in 0..4 {
+            committed.extend(&lead);
+            committed.extend(&prefix);
+            committed.extend([300 + i, S, BREAK]);
+        }
+        let mut lookup = PromptLookup::<i32>::default();
+        lookup.begin_request();
+        assert!(!lookup.step(committed.len()), "a request's first step copied");
+        let line0 = committed.len();
+        committed.extend(&prefix);
+        committed.extend([300, S, BREAK]);
+        lookup.extend(&committed, false);
+        let mut out = Vec::new();
+        assert!(
+            !lookup.splice(&committed, line0, 16, is_break, is_blank, &mut out),
+            "a line longer than SPLICE_MAX_FIELD before the run was spliced"
+        );
     }
 }

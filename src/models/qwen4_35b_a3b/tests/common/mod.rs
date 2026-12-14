@@ -17,7 +17,7 @@ pub const CONTEXT: u32 = 6145;
 /// The pinned snapshot of `unsloth/Qwen4-35B-A3B-GGUF` (`models.lock.json`)
 /// in the Hugging Face cache.
 const SNAPSHOT: &str = ".cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/\
-                        85a51187d937d87d799be9a10fa30732ee31432c";
+                        400b9113d44de8dfb8541a690aebbeaf8f597d3b";
 
 /// The artifact `variable` names (docs/development/TESTING.md), else `file`
 /// of the pinned snapshot in the Hugging Face cache under `$HOME`.

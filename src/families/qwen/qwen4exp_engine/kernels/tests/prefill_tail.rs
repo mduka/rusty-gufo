@@ -2,13 +2,15 @@
 //! the fused MoE combine without the last layer's unused norm writes the same
 //! residual as with it and as the separate epilogue plus combine, and block
 //! selection over bounded score scratch (compact rows, ragged chunks) gives
-//! the masks of one full-stride launch:
+//! the masks of one full-stride launch; a wide prefill's BF16 residual
+//! (Gufo #1754) holds the F32 combine's values rounded to nearest even, and
+//! the norm and a deferring combine read it as those values:
 //! cargo test --profile gpu-test -p gufo-qwen4exp-kernels --features gpu --test prefill_tail
 
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
 
-use gufo_hip::{DeviceBuffer, DeviceCopy, F16, IndexSpec, Launch, Stream};
+use gufo_hip::{Bf16, DeviceBuffer, DeviceCopy, F16, IndexSpec, Launch, Stream};
 use gufo_qwen4exp_kernels as k;
 
 /// A deterministic value in `[-scale, scale)`.
@@ -82,6 +84,8 @@ fn residual_only_combine_keeps_the_residual() {
             HIDDEN as u32,
             STREAMS as u32,
             1e-6,
+            None,
+            false,
         )
         .unwrap();
         assert_eq!(launched, Launch::Launched, "normalize {normalize}");
@@ -127,6 +131,92 @@ fn residual_only_combine_keeps_the_residual() {
         residual_only,
         "fusing the residual-only combine changed it"
     );
+}
+
+#[test]
+fn bf16_residual_holds_the_rounded_f32_residual() {
+    const TOKENS: usize = 130;
+    const HIDDEN: usize = 2048;
+    const STREAMS: usize = 4;
+    const USED: usize = 8;
+    const GATE_STRIDE: usize = 257;
+    let stream = Stream::new().unwrap();
+    let mut seed = 0x2468A;
+    let hc = STREAMS * HIDDEN;
+    let parts = k::inject_parts_vec4(HIDDEN as u32) as usize;
+    let residual = random(&mut seed, TOKENS * hc, 1.0);
+    let experts = upload(&stream, &random(&mut seed, TOKENS * USED * HIDDEN, 0.5));
+    let mut experts_half = stream.alloc::<F16>(TOKENS * USED * HIDDEN).unwrap();
+    k::narrow_f16(&stream, experts.as_slice(), experts_half.as_mut_slice(), TOKENS * USED * HIDDEN)
+        .unwrap();
+    let weights = upload(&stream, &random(&mut seed, TOKENS * USED, 1.0));
+    let shared = upload(&stream, &random(&mut seed, TOKENS * HIDDEN, 0.5));
+    let gate = upload(&stream, &random(&mut seed, TOKENS * GATE_STRIDE, 2.0));
+    let inject = upload(&stream, &random(&mut seed, TOKENS * STREAMS * parts, 0.5));
+    let gamma: Vec<f32> = (0..hc).map(|_| 1.0 + uniform(&mut seed, 0.5)).collect();
+    let gamma = upload(&stream, &gamma);
+    let rounded =
+        |values: &[f32]| -> Vec<u16> { values.iter().map(|&v| Bf16::from_f32(v).0).collect() };
+
+    // One fused combine from `res`, or into `res16` (read from res16 when
+    // `res16_in`): the residual it leaves and the F16 norm.
+    let combine =
+        |res: &mut DeviceBuffer<f32>, res16: Option<&mut DeviceBuffer<Bf16>>, res16_in: bool| {
+            let mut xn = stream.alloc::<F16>(TOKENS * hc).unwrap();
+            let mut xn_q8 = stream.alloc::<u8>(TOKENS.div_ceil(128) * 8 * (hc / 32) * 576).unwrap();
+            let launched = k::hc_combine_moe_f16(
+                &stream,
+                res.as_mut_slice(),
+                experts_half.as_slice(),
+                weights.as_slice(),
+                shared.as_slice(),
+                gate.as_slice(),
+                GATE_STRIDE as u32,
+                USED as u32,
+                inject.as_slice(),
+                parts as u32,
+                Some(gamma.as_slice()),
+                Some(xn.as_mut_slice()),
+                Some(xn_q8.as_mut_slice()),
+                TOKENS as u32,
+                HIDDEN as u32,
+                STREAMS as u32,
+                1e-6,
+                res16.map(|b| b.as_mut_slice()),
+                res16_in,
+            )
+            .unwrap();
+            assert_eq!(launched, Launch::Launched, "res16_in {res16_in}");
+            download(&stream, &xn).iter().map(|h| h.0).collect::<Vec<u16>>()
+        };
+
+    // F32 rows in, BF16 rows out: the F32 combine's values, rounded; the
+    // norm is the F32 combine's.
+    let mut res = upload(&stream, &residual);
+    let xn_f32 = combine(&mut res, None, false);
+    let after_f32 = download(&stream, &res);
+    let mut res_in = upload(&stream, &residual);
+    let mut res16 = stream.alloc::<Bf16>(TOKENS * hc).unwrap();
+    let xn_bf16 = combine(&mut res_in, Some(&mut res16), false);
+    assert_eq!(xn_bf16, xn_f32, "the BF16 residual changed the norm");
+    assert_eq!(bits(&download(&stream, &res_in)), bits(&residual), "the F32 rows were written");
+    let held: Vec<u16> = download(&stream, &res16).iter().map(|b| b.0).collect();
+    assert_eq!(held, rounded(&after_f32), "BF16 residual");
+
+    // The expansion gives the BF16 values; BF16 rows in equal those values
+    // as F32 rows in.
+    let mut expanded = stream.alloc::<f32>(TOKENS * hc).unwrap();
+    k::expand_res16(&stream, res16.as_slice(), expanded.as_mut_slice(), TOKENS * hc).unwrap();
+    let expanded_host = download(&stream, &expanded);
+    let widened: Vec<u32> = held.iter().map(|&b| u32::from(b) << 16).collect();
+    assert_eq!(bits(&expanded_host), widened, "expansion");
+    let xn_again = combine(&mut expanded, None, false);
+    let after_again = download(&stream, &expanded);
+    let mut unused = upload(&stream, &residual);
+    let xn_from16 = combine(&mut unused, Some(&mut res16), true);
+    assert_eq!(xn_from16, xn_again, "reading the BF16 rows changed the norm");
+    let held: Vec<u16> = download(&stream, &res16).iter().map(|b| b.0).collect();
+    assert_eq!(held, rounded(&after_again), "BF16 residual read back");
 }
 
 #[test]

@@ -12,7 +12,7 @@ separate Q8_0 MTP file; optional BF16 vision projector.
 
 | File | Repository and revision | Needed for |
 | --- | --- | --- |
-| `UD-Q4_K_XL/*` (two shards) | `unsloth/Qwen4-35B-A3B-GGUF` at `85a51187d937d87d799be9a10fa30732ee31432c` | Text, and the model's MTP head |
+| `UD-Q4_K_XL/*` (two shards) | `unsloth/Qwen4-35B-A3B-GGUF` at `400b9113d44de8dfb8541a690aebbeaf8f597d3b` | Text, and the model's MTP head |
 | `mmproj-BF16.gguf` | the same | Images |
 | `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` | the same | A separate MTP head (optional) |
 
@@ -26,7 +26,7 @@ separate 2.0 GB MTP head. Or download them:
 
 ```sh
 hf download unsloth/Qwen4-35B-A3B-GGUF \
-  --revision 85a51187d937d87d799be9a10fa30732ee31432c \
+  --revision 400b9113d44de8dfb8541a690aebbeaf8f597d3b \
   --include "UD-Q4_K_XL/*" "mmproj-BF16.gguf" \
   --local-dir models/qwen4-35b-a3b
 ```

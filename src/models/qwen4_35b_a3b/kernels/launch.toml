@@ -72,7 +72,7 @@ probes = [
 name = "hc_mix_q8_fused_moe"
 cpp = "HcMixQ8FusedMoeRows"
 returns = "supported"
-doc = "hc_mix_q8_fused that first computes block_out as moe_epilogue of the routed slot rows (Gufo #1459, HcFusedMix::moe_out, at most 16 slots), byte for byte that launch followed by hc_mix_q8_fused."
+doc = "hc_mix_q8_fused that first computes block_out as moe_epilogue of the routed slot rows (Gufo #1459, HcFusedMix::moe_out, at most 10 slots), byte for byte that launch followed by hc_mix_q8_fused."
 params = [
   { name = "down", kind = "quant", rows = "rank", cols = "streams * hidden", formats = ["Q8_0"] },
   { name = "up", kind = "quant", rows = "streams * hidden", cols = "rank", formats = ["Q8_0"] },
@@ -114,7 +114,7 @@ params = [
 # is not part of the contract: the executor zeroes the buffer once and only
 # this launcher writes it (a nonzero counter skips work or spins, it does
 # not reach outside the declared buffers).
-requires = ["moe_k >= 1", "moe_k <= 16", "n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
+requires = ["moe_k >= 1", "moe_k <= 10", "n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
 probes = [
   { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2048, streams = 4, rank = 256, inject_parts = 8, inject_len = 256, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 4096, moe_k = 8, moe_gate_stride = 257, with = ["inject_w", "mixed_q8", "next"] },
 ]
