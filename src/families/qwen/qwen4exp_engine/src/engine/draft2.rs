@@ -3,7 +3,7 @@
 //! proposals with their widths, and the cached window a restore brings.
 
 use super::*;
-use crate::dflash2::{Request, WINDOW, WINDOW_HEADER_BYTES, WINDOW_ROW_BYTES, WindowHeader};
+use crate::dflash2::{Request, WINDOW, WINDOW_HEADER_BYTES, WindowHeader};
 use crate::dflash2_policy::{self as d2policy, BatchSession, BlockGrammar};
 
 /// The request's grammar for [`d2policy::fit_block`] (`SamplerGrammar`).
@@ -74,15 +74,10 @@ impl Model {
         // only the last window of rows is ever read
         let lo = offset.max(range.first).max(end.saturating_sub(WINDOW as u32));
         let rows = self.executor.dflash_feature_rows(&features).ok_or("DFlash2 features")?;
-        let at = (range.row + lo - range.first) as usize * dflash2::FEATURE_VALUES;
+        let values = dflash.feature_values();
+        let at = (range.row + lo - range.first) as usize * values;
         let n = (end - lo) as usize;
-        dflash.inject(
-            stream,
-            st,
-            rows.range(at..at + n * dflash2::FEATURE_VALUES),
-            pos0 + (lo - offset) as usize,
-            n,
-        )
+        dflash.inject(stream, st, rows.range(at..at + n * values), pos0 + (lo - offset) as usize, n)
     }
 
     /// Fills an in-pass checkpoint's drafter window after its pass, before
@@ -118,6 +113,7 @@ impl Model {
             ring_lo = lo.max(st.first).max(pos0.saturating_sub(WINDOW));
         }
         let ring = st.context_bytes().ok_or("DFlash2 context ring")?;
+        let row_bytes = dflash.window_row_bytes();
         let mut at = 0;
         let mut p = ring_lo;
         while p < pass_lo {
@@ -126,8 +122,8 @@ impl Model {
             let target = out.reborrow().cast::<u8>().ok_or("DFlash2 checkpoint window")?;
             stream
                 .copy(
-                    ring.range(r * WINDOW_ROW_BYTES..(r + n) * WINDOW_ROW_BYTES),
-                    target.range(at * WINDOW_ROW_BYTES..(at + n) * WINDOW_ROW_BYTES),
+                    ring.range(r * row_bytes..(r + n) * row_bytes),
+                    target.range(at * row_bytes..(at + n) * row_bytes),
                 )
                 .map_err(|e| format!("DFlash2 checkpoint window: {e}"))?;
             at += n;
@@ -138,8 +134,8 @@ impl Model {
         {
             let n = boundary - pass_lo;
             let row = range.row as usize + (pass_lo - pos0 - range.first as usize);
-            let values = dflash2::FEATURE_VALUES;
-            let e = WINDOW_ROW_BYTES / 2;
+            let values = dflash.feature_values();
+            let e = dflash.width();
             dflash.encode(
                 stream,
                 rows.range(row * values..(row + n) * values),
@@ -312,18 +308,23 @@ impl Model {
     ) -> Result<(), String> {
         let mut rq = self.d2_request(s, pending, sampler, anchor)?;
         {
-            let (Some(st), Some(dflash)) = (s.d2.as_ref(), self.dflash.as_mut()) else {
+            let (Some(st), Some(dflash)) = (s.d2.as_mut(), self.dflash.as_mut()) else {
                 return Err("DFlash2 proposal without the drafter".into());
             };
-            dflash.propose(self.executor.stream(), std::slice::from_mut(&mut rq), &[st])?;
+            dflash.propose(self.executor.stream(), std::slice::from_mut(&mut rq), &mut [st])?;
         }
         constrain_drafts(&mut rq, sampler);
-        let cal = if pending.sampled { &s.d2_cal_sampled } else { &s.d2_cal };
-        let width = d2policy::choose_width(
+        let (cal, rate) = if pending.sampled {
+            (&s.d2_cal_sampled, &s.d2_rate_sampled)
+        } else {
+            (&s.d2_cal, &s.d2_rate)
+        };
+        let width = d2policy::choose_session_width(
             &rq.top[..rq.n],
             cal,
+            &s.d2_costs,
+            rate,
             pending.base,
-            d2policy::draft_ms(1),
             !pending.sampled,
         );
         self.d2_append(s, pending, &rq, width, stop_at_eos)
@@ -367,27 +368,33 @@ impl Model {
         }
         // Every session proposes its whole block: the joint widths use them
         // (capping eight sessions at four drafts each cost 0.8%, at two
-        // 3.5%). Greedy sessions share one drafter pass. A batched pass
-        // rounds unlike a single one, and a sampled session's drafts decide
-        // its text, so each sampled session drafts alone: a seeded request
-        // replays in any batch.
+        // 3.5%). The sessions share one drafter pass. A sampled session's
+        // drafts decide its text, and a seeded request replays in any batch:
+        // the pass then rounds every row as when its session drafts alone,
+        // and the draft-vocabulary and whole-head requests take a pass each,
+        // so that its candidates do not depend on its neighbours (Gufo
+        // #1775).
+        let any_sampled = rq.iter().any(|r| r.sampled);
+        let leads = |r: &Request| !any_sampled || r.subset;
         let order: Vec<usize> =
-            (0..n).filter(|&g| !rq[g].sampled).chain((0..n).filter(|&g| rq[g].sampled)).collect();
-        let shared = order.iter().filter(|&&g| !rq[g].sampled).count();
+            (0..n).filter(|&g| leads(&rq[g])).chain((0..n).filter(|&g| !leads(&rq[g]))).collect();
+        let first = order.iter().filter(|&&g| leads(&rq[g])).count();
         let mut rq: Vec<Request> = order.iter().map(|&g| rq[g]).collect();
         let who: Vec<usize> = order.iter().map(|&g| who[g]).collect();
         {
             let dflash = self.dflash.as_mut().ok_or("DFlash2 proposal without the drafter")?;
             let stream = self.executor.stream();
-            let states = who
+            let mut slots: Vec<Option<&mut dflash2::State>> =
+                requests.iter_mut().map(|r| r.session.d2.as_mut()).collect();
+            let mut states = who
                 .iter()
-                .map(|&i| requests[i].session.d2.as_ref().ok_or("DFlash2 session without state"))
+                .map(|&i| slots[i].take().ok_or("DFlash2 session without state"))
                 .collect::<Result<Vec<_>, _>>()?;
-            if shared != 0 {
-                dflash.propose(stream, &mut rq[..shared], &states[..shared])?;
+            if first != 0 {
+                dflash.propose(stream, &mut rq[..first], &mut states[..first])?;
             }
-            for g in shared..n {
-                dflash.propose(stream, &mut rq[g..g + 1], &states[g..g + 1])?;
+            if first != n {
+                dflash.propose(stream, &mut rq[first..], &mut states[first..])?;
             }
         }
         for (g, &i) in who.iter().enumerate() {
@@ -405,11 +412,14 @@ impl Model {
                 greedy.push(g);
                 continue;
             }
-            widths[g] = d2policy::choose_width(
+            // The rule it takes alone, with its own calibration and rate.
+            let own = &*requests[i].session;
+            widths[g] = d2policy::choose_session_width(
                 &rq[g].top[..rq[g].n],
-                &requests[i].session.d2_cal_sampled,
+                &own.d2_cal_sampled,
+                &own.d2_costs,
+                &own.d2_rate_sampled,
                 p.base,
-                d2policy::draft_ms(1),
                 false,
             );
             fixed_rows += 1 + widths[g];
@@ -424,10 +434,12 @@ impl Model {
                     cal: &requests[who[g]].session.d2_cal,
                 })
                 .collect();
+            let costs = requests[who[greedy[0]]].session.d2_costs;
             let joint = d2policy::choose_batch_widths(
                 &sessions,
+                &costs,
                 context,
-                d2policy::draft_ms(n),
+                costs.draft(n),
                 true,
                 fixed_rows,
                 fixed_sessions,
@@ -443,17 +455,23 @@ impl Model {
         Ok(())
     }
 
-    /// Calibrates on a cycle's observed drafts: those kept and the first
-    /// rejected (`FinishDecode`).
+    /// Calibrates on a cycle's observed drafts (those kept and the first
+    /// rejected) and moves the long-run rate by the cycle's emitted tokens
+    /// over its verified drafts' price (`FinishDecode`).
     pub(super) fn d2_observe(s: &mut Session, pending: &PendingDecode, keep: u32, stop: bool) {
         if !pending.d2 {
             return;
         }
-        let cal = if pending.sampled { &mut s.d2_cal_sampled } else { &mut s.d2_cal };
+        let (cal, rate) = if pending.sampled {
+            (&mut s.d2_cal_sampled, &mut s.d2_rate_sampled)
+        } else {
+            (&mut s.d2_cal, &mut s.d2_rate)
+        };
         let seen = pending.d2_drafts.min((keep - 1 + u32::from(!stop)) as usize);
         for j in 0..seen {
             cal.observe(pending.d2_top[j], j + 1 < keep as usize);
         }
+        rate.observe(keep, pending.d2_drafts as u32, pending.base);
     }
 
     /// The cached window of a capture (`CapturePrivatePiece`): at an

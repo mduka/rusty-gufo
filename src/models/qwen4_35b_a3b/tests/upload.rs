@@ -1,7 +1,8 @@
 //! Uploads the local artifact with its MTP sidecar and compares samples
 //! with the files: weights kept as stored byte for byte, the ones re-encoded
 //! as Q8_0 (Gufo #1614) at their Q8_0 size, zero tails, the F16 stacks and
-//! the split MTP projection; DFlash2 is refused on the uploaded model:
+//! the split MTP projection; a DFlash2 drafter reads the uploaded embedding
+//! and head:
 //! cargo test -p gufo-qwen4-35b-a3b --features gpu --test upload
 
 #![cfg(feature = "gpu")]
@@ -167,9 +168,7 @@ fn the_artifact_uploads_with_its_mtp_block() {
         assert_eq!(hidden, source[half..]);
     }
 
-    // DFlash2's drafter reads Flash-Next's 2560-wide embedding and head.
-    assert_eq!(
-        dflash2_target(&device).unwrap_err(),
-        "DFlash2 needs the Q8_0 token embedding and output head"
-    );
+    // A DFlash2 drafter reads the Q8_0 embedding and head of the hidden
+    // size (Gufo #1660).
+    assert_eq!(dflash2_target(&device), Ok(()));
 }

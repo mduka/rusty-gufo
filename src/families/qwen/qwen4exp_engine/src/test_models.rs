@@ -9,7 +9,7 @@ use gufo_qwen4exp_kernels::Qwen4expOps;
 
 use crate::config::{FLASH_NEXT_GEOMETRY, Geometry, QWEN4_35B_A3B_GEOMETRY};
 use crate::engine::ModelOptions;
-use crate::model_traits::{ContinuationTags, ModelTraits, MtpCostTable};
+use crate::model_traits::{ContinuationTags, Dflash2PolicyTable, ModelTraits, MtpCostTable};
 use crate::policy::FLASH_NEXT_MTP_COSTS;
 
 /// A model of the checks.
@@ -48,6 +48,10 @@ impl ModelTraits for TestModel {
 
     fn mtp_costs(&self) -> &'static MtpCostTable {
         &FLASH_NEXT_MTP_COSTS
+    }
+
+    fn dflash2_policy(&self) -> &'static Dflash2PolicyTable {
+        &crate::dflash2_policy::FLASH_NEXT_DFLASH2_POLICY
     }
 }
 

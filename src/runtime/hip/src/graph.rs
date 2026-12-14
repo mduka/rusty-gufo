@@ -543,6 +543,11 @@ impl<K: Eq + Hash> GraphCache<K> {
         self.entries.len()
     }
 
+    /// Whether `key` has run before (warm, captured or eager-only).
+    pub fn contains(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

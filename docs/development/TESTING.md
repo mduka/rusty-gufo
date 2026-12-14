@@ -144,8 +144,9 @@ directory), `GUFO_VOXCPM_MODEL`, `GUFO_VOXCPM_GGUF` and
 (the Qwen3-Reranker-0.6B Hugging Face directory, as Gufo's devlab names it). Unset, the
 variable's name stands in for the path, so the failure says what to set.
 The Qwen4 35B-A3B tests read `GUFO_QWEN4_MODEL` (the first of the two
-UD-Q4_K_XL shards), `GUFO_QWEN4_MTP_MODEL` (the Q8_0 MTP file) and
-`GUFO_QWEN4_MMPROJ`, else those files of the pinned snapshot.
+UD-Q4_K_XL shards), `GUFO_QWEN4_MTP_MODEL` (the Q8_0 MTP file),
+`GUFO_QWEN4_MMPROJ` and `GUFO_QWEN4_DFLASH_MODEL` (RadixArk's DFlash2
+drafter, gufo-org's upload), else those files of the pinned snapshots.
 `GUFO_QWEN35MOE_FIXTURES` names the local Qwen3.6 35B-A3B reference set
 instead (default `target/qwen35moe`). Each model's
 [page](../models/README.md) gives its files and how to download them; the
@@ -174,7 +175,7 @@ recorded locally; the tests that read them fail with the path they expect:
 
 | Set | Variable (default) | Read by | Recorded by |
 | --- | --- | --- | --- |
-| Flash-Next C++ dumps (2.3 GB) | `GUFO_FLASH_NEXT_FIXTURES` (`target/flash-next`) | The Flash-Next forward and session tests | The prompts from `tests/prompt_fixtures.rs` (the first tokens of `docs/development/DESIGN.md`), then `src/models/qwen38_flash_next/tests/reference/cpp_*.cpp`, built against Gufo v0.41.0 with the same ROCm as the Rust build (`tests/reference/build.sh`; each file's header gives the arguments): the kernels are Gufo's, but another compiler orders their arithmetic differently |
+| Flash-Next C++ dumps (2.3 GB) | `GUFO_FLASH_NEXT_FIXTURES` (`target/flash-next`) | The Flash-Next forward and session tests | The prompts from `tests/prompt_fixtures.rs` (the first tokens of `docs/development/DESIGN.md`), then `src/models/qwen38_flash_next/tests/reference/cpp_*.cpp`, built against Gufo v0.41.0 with the same ROCm as the Rust build (`tests/reference/build.sh`; each file's header gives the arguments): the kernels are Gufo's, but another compiler orders their arithmetic differently. The DFlash2 sessions are `cpp_session_dump`'s with `dflash2=DRAFTER` in place of the MTP file (the `cpp-dflash2-*` directories, as Qwen4's [checks](models/qwen4-35b-a3b/CHECKS.md#on-the-device) list them) |
 | Qwen4 35B-A3B C++ dumps | `GUFO_QWEN4_FIXTURES` (`target/qwen4-35b-a3b`) | The Qwen4 35B-A3B forward and session tests | As the Flash-Next dumps, with `src/models/qwen4_35b_a3b/tests/reference/cpp_*.cpp` built against Gufo v0.41.0 on Unsloth's upload `400b9113`; the commands, with the 50-token prompt also in passes of 32 and 16 rows, are in its [checks](models/qwen4-35b-a3b/CHECKS.md#on-the-device) |
 | Dense Qwen MTP test head | `GUFO_QWEN27B_MTP` (`target/qwen-mtp/qwen36-mtp-head.gguf`) | `gufo-qwen35`'s MTP test | `src/models/qwen35/tests/reference/mtp_test_head.py` from the Qwen3.6 27B MTP GGUF |
 | Qwen-Image C++ dumps and PNG corpus | `QWEN_IMAGE_CPP_DUMPS`, `QWEN_IMAGE_PNG_CORPUS` (`target/image-ref/cpp`, `/png`) | Only the ignored recording and comparison tests of `gufo-qwen-image-21` | `src/models/qwen_image_21/tests/reference/cpp_reference.cpp` and the ignored `write_png_corpus` test |

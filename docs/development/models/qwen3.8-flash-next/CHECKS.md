@@ -109,10 +109,11 @@ the end, with and without rollback rows and alpha/beta projected or given
 (`CheckChainedPasses`), the router (`CheckRouterFused`), the sparse
 indexer, the sketched draft head's exact candidate rows, argmax and counters
 (`CheckQ4KSketch`) (`fused_decode.rs`), the fused mixer with the MoE
-epilogue as its first phase (`hc_mix.rs`), and the DFlash2 drafter's context
-GEMV rows against their pass split, top-k against a host sort and the
-target features' stream mean (`dflash2_ops.rs`, part of Gufo #1550's
-`dflash2_ops_test`):
+epilogue as its first phase (`hc_mix.rs`), and the DFlash2 drafters' kernels
+at both drafters' widths: context GEMV rows against their pass split
+(passes of up to eight rows, and row-invariant ones up to 64), top-k
+against a host sort and the target features, stream mean and mixed read
+(`dflash2_ops.rs`, part of Gufo v0.41.0's `dflash2_ops_test`):
 
 This model's kernel crate holds its operator table, the fused decode mixer
 at its geometry (`rocm/model_ops.hip.cpp`), and probes its launchers'

@@ -29,9 +29,10 @@ fn code(iscale: f32, x: f32, min: f32) -> i32 {
 }
 
 /// `make_qkx2_quants(32, 15, x, w, L, &the_min, Laux, -1, 0.1, 20, false)`
-/// in plain IEEE single precision (Rust never contracts): the scale and the
-/// negated minimum.
-fn qkx2(x: &[f32], w: &[f32]) -> (f32, f32) {
+/// in plain IEEE single precision (Rust never contracts): the scale, the
+/// negated minimum and the best step's codes `L` (which a sub-block keeps
+/// when its 6-bit scale rounds to zero, as in ggml).
+fn qkx2(x: &[f32], w: &[f32]) -> (f32, f32, [u8; 32]) {
     let (mut min, mut max) = (x[0], x[0]);
     let mut sum_w = w[0];
     let mut sum_x = sum_w * x[0];
@@ -45,13 +46,15 @@ fn qkx2(x: &[f32], w: &[f32]) -> (f32, f32) {
         min = 0.0;
     }
     if max == min {
-        return (0.0, -min);
+        return (0.0, -min, [0; 32]);
     }
     let mut iscale = 15.0f32 / (max - min);
     let mut scale = 1.0 / iscale;
     let mut best = 0.0f32;
+    let mut codes = [0u8; 32];
     for i in 0..32 {
         let l = code(iscale, x[i], min);
+        codes[i] = l as u8;
         let diff = scale * l as f32 + min - x[i];
         best += w[i] * (diff * diff);
     }
@@ -81,18 +84,22 @@ fn qkx2(x: &[f32], w: &[f32]) -> (f32, f32) {
             error += w[i] * (diff * diff);
         }
         if error < best {
+            for i in 0..32 {
+                codes[i] = code(iscale, x[i], min) as u8;
+            }
             best = error;
             scale = this_scale;
             min = this_min;
         }
     }
-    (scale, -min)
+    (scale, -min, codes)
 }
 
 /// `quantize_row_q4_K_ref` of one superblock of 256 values into 144 bytes.
 fn host_q4k(x: &[f32], out: &mut [u8]) {
     let (mut scales, mut mins) = ([0f32; 8], [0f32; 8]);
     let (mut max_scale, mut max_min) = (0f32, 0f32);
+    let mut codes = [0u8; 256];
     for j in 0..8 {
         let v = &x[32 * j..32 * j + 32];
         let mut sum_x2 = 0f32;
@@ -101,7 +108,9 @@ fn host_q4k(x: &[f32], out: &mut [u8]) {
         }
         let av_x = (sum_x2 / 32.0).sqrt();
         let w: Vec<f32> = v.iter().map(|value| av_x + value.abs()).collect();
-        (scales[j], mins[j]) = qkx2(v, &w);
+        let search;
+        (scales[j], mins[j], search) = qkx2(v, &w);
+        codes[32 * j..32 * j + 32].copy_from_slice(&search);
         max_scale = max_scale.max(scales[j]);
         max_min = max_min.max(mins[j]);
     }
@@ -127,7 +136,7 @@ fn host_q4k(x: &[f32], out: &mut [u8]) {
     out[..2].copy_from_slice(&d.0.to_le_bytes());
     out[2..4].copy_from_slice(&dmin.0.to_le_bytes());
     out[4..16].copy_from_slice(&packed);
-    let mut codes = [0u8; 256];
+    // A zero 6-bit scale keeps the search's codes, as ggml does.
     for j in 0..8 {
         let scale = d.to_f32() * f32::from(sc[j]);
         let shift = dmin.to_f32() * f32::from(m[j]);

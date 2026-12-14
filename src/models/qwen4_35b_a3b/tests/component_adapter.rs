@@ -11,8 +11,10 @@
 //! draft residual and the length policy. Guards see borrowed rows intact
 //! before any write, reset or release replaces them; pending transfers block
 //! execution and invalidation; a missing piece and a failed submission latch.
-//! Flash-Next's DFlash2 snapshot beside a peer's decode (Gufo #1607) has no
-//! counterpart: this model refuses the drafter.
+//! A DFlash2 session's snapshot beside a peer's decode (Gufo #1607, as
+//! Flash-Next's) holds the live drafter window of RadixArk's drafter
+//! (`GUFO_QWEN4_DFLASH_MODEL`, else the pinned one in the Hugging Face
+//! cache).
 //!
 //! Qwen4's prefill depends on where passes split and on the in-pass
 //! checkpoint points, in Gufo's C++ executor as here
@@ -27,9 +29,10 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Mutex, PoisonError};
 
-use common::{Runner, State, mtp_path, trunk_path, vision_sidecar};
+use common::{Runner, State, dflash_path, mtp_path, trunk_path, vision_sidecar};
 use gufo_cache::{
     Adapter, CheckpointPurpose, CheckpointRequest, ComponentId, ComponentPosition,
     ExecutionHistory, IdleSpillConfig, InputIdentity, LeasedSlot, MutationGuard, Region,
@@ -46,6 +49,7 @@ use gufo_hip::cache_backing::{
     PinnedPages, RESTORE_LEASES, RESTORE_PRIORITY, RESTORE_STREAMS, TransferPool,
 };
 use gufo_hip::copy_engine::device_copy_engine;
+use gufo_qwen4_35b_a3b::dflash2::{WindowHeader, window_bytes};
 use gufo_qwen4_35b_a3b::engine::{Model, ModelOptions, Session};
 use gufo_qwen4_35b_a3b::llm_engine::{self, Qwen4expEngine};
 use gufo_qwen4_35b_a3b::rope_scaling::RopeScaling;
@@ -333,6 +337,22 @@ impl Fixture {
 
     fn with_streams(mtp: bool, streams: TransferPool) -> Self {
         Self::with_runner(runner(mtp), streams)
+    }
+
+    /// A fixture of DFlash2 sessions.
+    fn dflash2() -> Self {
+        let runner = llm_engine::new(&RunnerOptions {
+            model_path: trunk_path(),
+            max_context: CONTEXT,
+            persistence: false,
+            mtp: None,
+            sessions: 2,
+            dflash_model_path: Some(dflash_path()),
+            vision_model_path: None,
+            enable_yarn: false,
+        })
+        .unwrap();
+        Self::with_runner(runner, TransferPool::new(2).unwrap())
     }
 
     fn with_runner(runner: Runner, streams: TransferPool) -> Self {
@@ -1554,4 +1574,76 @@ fn mtp_checkpoints_restore_exactly() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     check(true);
     check_slot_reuse(true);
+}
+
+/// `CheckPeerGraphCapture` (Gufo #1607) with RadixArk's drafter: the
+/// scheduler captures a parked DFlash2 session's snapshot on a worker while
+/// another session decodes, whose passes record and replay decode graphs on
+/// the execution stream. A capture prepares under the model's lock and
+/// waits for the window's rows on their fence. A peer decodes on its own
+/// thread for the whole snapshot; its steps succeed, the snapshot holds the
+/// live drafter window (2048 wide), and it restores into another slot with
+/// the same logits and continuation.
+fn check_peer_decode_capture() {
+    let f = Fixture::dflash2();
+    let prompt = f
+        .runner
+        .tokenize("Continue the list with ten more entries: red, blue, red, blue,")
+        .unwrap();
+    let (mut live, _guard_live) = f.slot();
+    let (mut restored, _guard_restored) = f.slot();
+    let (mut peer, _guard_peer) = f.slot();
+    f.sync(&mut live, &prompt, 0);
+    let _ = f.decode(&mut live, 48, false);
+    // The peer's first steps record its decode graphs.
+    f.sync(&mut peer, &prompt, 0);
+    let _ = f.decode(&mut peer, 8, false);
+
+    // The peer steps until the snapshot is done, at least once beside it;
+    // its steps and the capture take turns at the model's lock.
+    let started = Barrier::new(2);
+    let captured = AtomicBool::new(false);
+    let (checkpoint, peer_steps) = std::thread::scope(|scope| {
+        let decoder = scope.spawn(|| {
+            let mut sampler = sampler(&peer, false);
+            started.wait();
+            let mut steps = 0;
+            loop {
+                let step = f.runner.decode_step(&mut peer, 8, &mut sampler).unwrap();
+                steps += 1;
+                if step.stop || captured.load(Ordering::Acquire) {
+                    return steps;
+                }
+            }
+        });
+        started.wait();
+        let checkpoint = f.capture(&mut live);
+        captured.store(true, Ordering::Release);
+        (checkpoint, decoder.join().unwrap())
+    });
+    assert!(peer_steps >= 1, "the peer did not decode beside the snapshot");
+
+    // The drafter window was captured live, not skipped.
+    let window = f.adapter.components().iter().zip(&checkpoint.bytes).any(|(d, bytes)| {
+        d.row_bytes == 0
+            && bytes.len() == window_bytes(2048)
+            && WindowHeader::decode(bytes).is_some_and(|header| header.rows != 0)
+    });
+    assert!(window, "the snapshot held no live drafter window");
+    f.restore(&mut restored, &checkpoint);
+    same_logits(&live, &restored);
+    assert_eq!(
+        f.decode(&mut live, 32, false),
+        f.decode(&mut restored, 32, false),
+        "restored DFlash2 session diverged"
+    );
+    // The peer's stream state outlived the snapshot.
+    let _ = f.decode(&mut peer, 8, false);
+    println!("DFlash2,peer_decode_capture,PASS");
+}
+
+#[test]
+fn dflash2_snapshot_beside_a_peer_decode() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    check_peer_decode_capture();
 }

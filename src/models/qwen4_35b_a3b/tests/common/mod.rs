@@ -41,6 +41,22 @@ pub fn mtp_path() -> PathBuf {
     artifact("GUFO_QWEN4_MTP_MODEL", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
 }
 
+/// RadixArk's DFlash2 drafter, converted and quantized to Q4_K_M
+/// (`GUFO_QWEN4_DFLASH_MODEL`, else the pinned snapshot of
+/// `gufo-org/Qwen4-35B-A3B-DFlash2-GGUF` in the Hugging Face cache).
+pub fn dflash_path() -> PathBuf {
+    std::env::var_os("GUFO_QWEN4_DFLASH_MODEL").filter(|path| !path.is_empty()).map_or_else(
+        || {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(
+                ".cache/huggingface/hub/models--gufo-org--Qwen4-35B-A3B-DFlash2-GGUF/\
+                 snapshots/66d7eb473e4a26ce6331e7cf78a2551b439e341a/\
+                 Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf",
+            )
+        },
+        PathBuf::from,
+    )
+}
+
 /// The vision sidecar (`GUFO_QWEN4_MMPROJ`).
 pub fn vision_sidecar() -> PathBuf {
     artifact("GUFO_QWEN4_MMPROJ", "mmproj-BF16.gguf")

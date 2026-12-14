@@ -41,7 +41,7 @@ use gufo_hip::cache_backing::{
     PinnedPages, RESTORE_LEASES, RESTORE_PRIORITY, RESTORE_STREAMS, TransferPool,
 };
 use gufo_hip::copy_engine::device_copy_engine;
-use gufo_qwen38_flash_next::dflash2::{WINDOW_BYTES, WindowHeader};
+use gufo_qwen38_flash_next::dflash2::{WindowHeader, window_bytes};
 use gufo_qwen38_flash_next::engine::{Model, ModelOptions, Session};
 use gufo_qwen38_flash_next::llm_engine::{self, Qwen4expEngine};
 use gufo_qwen38_flash_next::rope_scaling::RopeScaling;
@@ -1602,7 +1602,7 @@ fn check_peer_decode_capture() {
     // The drafter window was captured live, not skipped.
     let window = f.adapter.components().iter().zip(&checkpoint.bytes).any(|(d, bytes)| {
         d.row_bytes == 0
-            && bytes.len() == WINDOW_BYTES
+            && bytes.len() == window_bytes(2560)
             && WindowHeader::decode(bytes).is_some_and(|header| header.rows != 0)
     });
     assert!(window, "the snapshot held no live drafter window");

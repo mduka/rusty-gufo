@@ -1,7 +1,7 @@
 //! Qwen4-35B-A3B prompt and chat (`RunQwen4Prompt` and `RunQwen4Chat` in
 //! the extension's `drivers.cpp`): Flash-Next's drivers over the
 //! `gufo-qwen4-35b-a3b` engine at the CLI's 4,096-token context,
-//! autoregressive, with MTP or DFlash2 (which the model refuses), and
+//! autoregressive, with MTP or DFlash2 (RadixArk's drafter), and
 //! images through the BF16 vision sidecar. Prompts follow the dialect of the
 //! GGUF's chat template (`QwenChatTemplate::DialectOf`): Qwen4's encoding
 //! for its pinned templates.

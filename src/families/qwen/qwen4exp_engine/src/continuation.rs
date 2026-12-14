@@ -95,7 +95,7 @@ pub struct Layout {
 impl Layout {
     /// `kept_rows`: the trunk rows the draft block keeps (MTP only);
     /// `draft_window_bytes`: a DFlash2 session's cached drafter window
-    /// ([`crate::dflash2::WINDOW_BYTES`]), zero for none.
+    /// ([`crate::dflash2::Dflash2::window_bytes`]), zero for none.
     pub fn new(
         c: &Config,
         mtp: bool,
@@ -261,7 +261,8 @@ fn is_sha256_hex(value: &str) -> bool {
 /// `Qwen4expCompatibilityIdentity`: what a persisted continuation of the
 /// model of `traits` depends on, byte for byte as the C++ runner writes it.
 /// The fingerprints are the artifacts' GGUF identities (`mtp_fingerprint`
-/// only with MTP).
+/// only with MTP; `dflash2_fingerprint`, non-empty with a DFlash2 drafter,
+/// whose context window the cached states hold, the drafter artifact's).
 #[allow(clippy::too_many_arguments)]
 pub fn compatibility_identity(
     traits: &dyn ModelTraits,
@@ -272,6 +273,7 @@ pub fn compatibility_identity(
     max_draft_tokens: u32,
     decode_concurrency: u32,
     position_policy: &str,
+    dflash2_fingerprint: &str,
 ) -> Result<Identity, String> {
     if !is_sha256_hex(artifact_fingerprint) {
         return Err(format!(
@@ -282,6 +284,12 @@ pub fn compatibility_identity(
     if has_mtp && !is_sha256_hex(mtp_fingerprint) {
         return Err(format!(
             "{} MTP disk cache requires a draft artifact fingerprint",
+            traits.display_name()
+        ));
+    }
+    if !dflash2_fingerprint.is_empty() && (has_mtp || !is_sha256_hex(dflash2_fingerprint)) {
+        return Err(format!(
+            "{} DFlash2 disk cache requires a drafter fingerprint",
             traits.display_name()
         ));
     }
@@ -306,6 +314,13 @@ pub fn compatibility_identity(
         identity.push_str(&format!(
             "draft_backend=qfn-mtp-v1\n\
              draft_artifact_id={scheme}:{mtp_fingerprint}\n\
+             draft_max_tokens={max_draft_tokens}\n\
+             draft_cost_concurrency={decode_concurrency}\n"
+        ));
+    } else if !dflash2_fingerprint.is_empty() {
+        identity.push_str(&format!(
+            "draft_backend=qfn-dflash2-v1\n\
+             draft_artifact_id={scheme}:{dflash2_fingerprint}\n\
              draft_max_tokens={max_draft_tokens}\n\
              draft_cost_concurrency={decode_concurrency}\n"
         ));
@@ -653,13 +668,14 @@ mod tests {
         // drafter's window last (`ContinuationLayout`'s draft_window_bytes).
         let c = flash_next();
         let text = Layout::new(&c, false, 100_000, 8, 0).unwrap();
-        let drafter = Layout::new(&c, false, 100_000, 8, crate::dflash2::WINDOW_BYTES).unwrap();
+        let bytes = crate::dflash2::window_bytes(c.hidden_size as usize);
+        let drafter = Layout::new(&c, false, 100_000, 8, bytes).unwrap();
         assert_eq!(drafter.components().len(), text.components().len() + 1);
         let window = drafter.components().last().unwrap();
         assert_eq!(window.part, Part::DraftWindow);
         assert_eq!(window.descriptor.kind, ComponentKind::PrivateState);
         assert_eq!(window.descriptor.state_bytes, 64 + 2048 * 5120);
-        assert_eq!(drafter.private_bytes() - text.private_bytes(), crate::dflash2::WINDOW_BYTES);
+        assert_eq!(drafter.private_bytes() - text.private_bytes(), bytes);
         assert_eq!(drafter.positions(10, 0, 2, 0).unwrap().last().unwrap().valid_rows, 10);
         assert!(Layout::new(&c, false, 0, 8, 0).is_err());
         assert!(Layout::new(&c, true, 100_000, 0, 0).is_err());

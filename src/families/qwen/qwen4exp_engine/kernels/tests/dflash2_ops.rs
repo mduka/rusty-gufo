@@ -1,8 +1,10 @@
-//! The DFlash2 drafter's kernels (`kernels/rocm/dflash2.hip`, Gufo #1550's
-//! `dflash2_ops_test.cpp`): a context GEMV's rows do not depend on the pass
-//! they come in (the drafter's eight-row context passes rely on it), top-k
-//! against a host sort, and the target features' stream mean. No model:
-//! random blocks, activations and residuals:
+//! The DFlash2 drafters' kernels (`rocm/dflash2.hip`, Gufo v0.41.0's
+//! `dflash2_ops_test.cpp`) at each drafter shape: a context GEMV's rows do
+//! not depend on the pass they come in (passes of up to eight rows and
+//! row-invariant wider ones; the drafter's context passes and its batches
+//! with a sampled session rely on it), top-k against a host sort, and the
+//! target features (stream mean and mixed read). No model: random blocks,
+//! activations and residuals:
 //! cargo test --profile gpu-test -p gufo-qwen4exp-kernels --features gpu --test dflash2_ops
 
 #![cfg(feature = "gpu")]
@@ -65,15 +67,39 @@ fn random_blocks(ty: u32, m: usize, k: usize, rng: &mut Rng) -> Vec<u8> {
     w
 }
 
-/// `CheckGemvPasses`: GemvK of 8 rows in one pass, then in passes of 1,
-/// 3 + 5 and 2 + 6 rows; every row's outputs match bitwise.
+/// Every drafter matrix's shape (rows x inputs), each once (`main`'s
+/// list).
+fn matrix_shapes() -> Vec<(usize, usize)> {
+    let mut shapes = Vec::new();
+    for d in d2::SHAPES {
+        for t in [
+            (d.conv_coef(), d.embd),
+            (d.ff, d.embd),
+            (d.embd, d.ff),
+            (d.kv(), d.embd),
+            (d.q(), d.embd),
+            (d.embd, d.q()),
+            (d2::RANK, d.embd),
+            (d.embd, d.feat()),
+        ] {
+            if !shapes.contains(&t) {
+                shapes.push(t);
+            }
+        }
+    }
+    shapes
+}
+
+/// `CheckGemvPasses`: GemvK of 64 rows in passes of 8, then in narrower
+/// passes and in wider row-invariant ones (each pass list repeated until
+/// every row is done); every row's outputs match bitwise.
 #[test]
 fn context_rows_do_not_depend_on_their_pass() {
     let stream = Stream::new().unwrap();
     let mut rng = Rng(1234);
-    const ROWS: usize = 8;
+    const ROWS: usize = 64;
     for ty in [12u32, 14] {
-        for (m, kk) in [(640usize, 2560usize), (2560, 7680), (1024, 2560), (256, 2560)] {
+        for (m, kk) in matrix_shapes() {
             let w = upload(&stream, &random_blocks(ty, m, kk, &mut rng));
             let x: Vec<F16> = (0..ROWS * kk).map(|_| F16::from_f32(rng.normal())).collect();
             let x = upload(&stream, &x);
@@ -84,30 +110,35 @@ fn context_rows_do_not_depend_on_their_pass() {
             let mut run = |passes: &[usize]| {
                 let mut y = stream.alloc::<f32>(ROWS * m).unwrap();
                 let mut row = 0;
-                for &n in passes {
-                    let launched = k::d2_gemv_k(
-                        &stream,
-                        ty,
-                        1,
-                        &[w.as_slice()],
-                        &[m as u32],
-                        kk as u32,
-                        x.slice(row * kk..(row + n) * kk),
-                        &mut [y.slice_mut(row * m..(row + n) * m)],
-                        n as u32,
-                        qa.as_mut_slice(),
-                        qs.as_mut_slice(),
-                        xs.as_mut_slice(),
-                        None,
-                    )
-                    .unwrap();
-                    assert_eq!(launched, Launch::Launched);
-                    row += n;
+                while row < ROWS {
+                    for &n in passes {
+                        let launched = k::d2_gemv_k(
+                            &stream,
+                            ty,
+                            1,
+                            &[w.as_slice()],
+                            &[m as u32],
+                            kk as u32,
+                            x.slice(row * kk..(row + n) * kk),
+                            &mut [y.slice_mut(row * m..(row + n) * m)],
+                            n as u32,
+                            qa.as_mut_slice(),
+                            qs.as_mut_slice(),
+                            xs.as_mut_slice(),
+                            None,
+                            n > 8,
+                        )
+                        .unwrap();
+                        assert_eq!(launched, Launch::Launched);
+                        row += n;
+                    }
                 }
                 download(&stream, &y)
             };
             let whole = run(&[8]);
-            for passes in [&[1usize; 8][..], &[3, 5], &[2, 6]] {
+            for passes in
+                [&[1usize][..], &[3, 5], &[2, 6], &[14, 18], &[21, 43], &[7, 57], &[16], &[64]]
+            {
                 let split = run(passes);
                 let bad =
                     whole.iter().zip(&split).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
@@ -163,38 +194,61 @@ fn top_k_matches_a_host_sort() {
     }
 }
 
-/// `CheckHcMean`: the mean of the four streams of residual rows
-/// `[row0, row0 + n)` into slot `slot` of F16 feature rows; the other
-/// slots stay.
+/// `CheckFeature`: the target features of rows `[row0, row0 + n)`,
+/// `hidden` wide, into slot `slot` of F16 feature rows: the mean of the
+/// four streams of the residual rows (`HcMean`) or the mixed-read rows
+/// themselves (`MixedFeature`); the other slots stay.
 #[test]
-fn features_are_the_stream_mean() {
+fn features_are_the_stream_mean_or_the_mixed_read() {
     let stream = Stream::new().unwrap();
     let mut rng = Rng(5);
-    const E: usize = d2::EMBD;
-    let (rows, row0, n, slot) = (13usize, 3usize, 9usize, 3usize);
-    let res: Vec<f32> = (0..rows * 4 * E).map(|_| 2.0 * rng.normal()).collect();
-    let dr = upload(&stream, &res);
-    let mut out = upload(&stream, &vec![F16::from_f32(0.0); n * d2::FEAT]);
-    let launched = k::d2_hc_mean(
-        &stream,
-        dr.as_slice(),
-        row0 as u32,
-        n as u32,
-        out.as_mut_slice(),
-        d2::FEAT as u32,
-        slot as u32,
-    )
-    .unwrap();
-    assert_eq!(launched, Launch::Launched);
-    let y = download(&stream, &out);
-    let mut err = 0.0f64;
-    for r in 0..n {
-        for c in 0..E {
-            let m = (0..4).map(|s| f64::from(res[((row0 + r) * 4 + s) * E + c])).sum::<f64>() / 4.0;
-            let g = f64::from(y[r * d2::FEAT + slot * E + c].to_f32());
-            err = err.max((g - m).abs() / (1.0 + m.abs()));
-            assert_eq!(y[r * d2::FEAT + c].to_f32(), 0.0, "slot 0 untouched");
+    for d in d2::SHAPES {
+        for mixed in [false, true] {
+            let (e, f) = (d.embd, d.feat());
+            let (rows, row0, n, slot) = (13usize, 3usize, 9usize, 3usize);
+            let streams = if mixed { 1 } else { 4 };
+            let res: Vec<f32> = (0..rows * streams * e).map(|_| 2.0 * rng.normal()).collect();
+            let dr = upload(&stream, &res);
+            let mut out = upload(&stream, &vec![F16::from_f32(0.0); n * f]);
+            let launched = if mixed {
+                k::d2_mixed_feature(
+                    &stream,
+                    e as u32,
+                    dr.as_slice(),
+                    row0 as u32,
+                    n as u32,
+                    out.as_mut_slice(),
+                    f as u32,
+                    slot as u32,
+                )
+            } else {
+                k::d2_hc_mean(
+                    &stream,
+                    e as u32,
+                    dr.as_slice(),
+                    row0 as u32,
+                    n as u32,
+                    out.as_mut_slice(),
+                    f as u32,
+                    slot as u32,
+                )
+            }
+            .unwrap();
+            assert_eq!(launched, Launch::Launched);
+            let y = download(&stream, &out);
+            let mut err = 0.0f64;
+            for r in 0..n {
+                for c in 0..e {
+                    let m = (0..streams)
+                        .map(|s| f64::from(res[((row0 + r) * streams + s) * e + c]))
+                        .sum::<f64>()
+                        / streams as f64;
+                    let g = f64::from(y[r * f + slot * e + c].to_f32());
+                    err = err.max((g - m).abs() / (1.0 + m.abs()));
+                    assert_eq!(y[r * f + c].to_f32(), 0.0, "slot 0 untouched");
+                }
+            }
+            assert!(err < 2e-3, "{e} wide, mixed {mixed}: {err:.3e}");
         }
     }
-    assert!(err < 2e-3, "stream mean: {err:.3e}");
 }

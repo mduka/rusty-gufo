@@ -612,7 +612,7 @@ impl Qwen4expSession {
             offset: 0,
             bytes: st.restore_bytes().range(0..dflash2::WINDOW_HEADER_BYTES),
         }];
-        let rows = header.rows as usize * dflash2::WINDOW_ROW_BYTES;
+        let rows = header.rows as usize * st.window_row_bytes();
         let model;
         match self.checkpoint() {
             Some(c) if rows != 0 => {
@@ -1346,7 +1346,7 @@ impl Qwen4expEngine {
         let speculative = use_mtp || model.has_dflash2();
         let mode = if speculative { SessionMode::Speculative } else { SessionMode::Autoregressive };
         let max_speculative = model.max_speculative();
-        let window = if speculative && model.has_dflash2() { dflash2::WINDOW_BYTES } else { 0 };
+        let window = if speculative { model.dflash2_window_bytes() } else { 0 };
         let layout = Layout::new(model.config(), use_mtp, context, max_speculative, window)
             .map_err(Error::invalid)?;
         let mut inventory = inventory(
@@ -1977,7 +1977,7 @@ mod tests {
         // a private block of its own, last.
         for drafter in [0u32, 1, 2] {
             let mtp = drafter == 1;
-            let window = if drafter == 2 { crate::dflash2::WINDOW_BYTES } else { 0 };
+            let window = if drafter == 2 { crate::dflash2::window_bytes(2560) } else { 0 };
             let layout = Layout::new(&config, mtp, 100_000, 8, window).unwrap();
             assert_eq!(
                 layout.components().last().map(|c| c.part == Part::DraftWindow),

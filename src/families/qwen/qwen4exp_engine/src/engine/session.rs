@@ -64,12 +64,14 @@ impl Session {
         self.begin_d2_request();
     }
 
-    /// A request's own DFlash2 copy trust and sampled calibration: sampled
-    /// widths learn within the request only, so a seeded request replays
-    /// the same widths, and so the same text, whatever ran before it.
+    /// A request's own DFlash2 copy trust, sampled calibration and sampled
+    /// long-run rate (`ResetSampledDraftPolicy`): sampled widths learn
+    /// within the request only, so a seeded request replays the same
+    /// widths, and so the same text, whatever ran before it.
     pub(super) fn begin_d2_request(&mut self) {
         self.copy_trust = 1.0;
-        self.d2_cal_sampled = Calibration::new(true);
+        self.d2_cal_sampled = self.d2_costs.calibration(true);
+        self.d2_rate_sampled = Rate::new(self.d2_costs);
     }
 
     /// Cancellation is checked at forward, layer and snapshot-copy
@@ -105,6 +107,7 @@ impl Model {
             }
             _ => None,
         };
+        let d2_costs = Costs::new(self.traits.dflash2_policy());
         Ok(Session {
             native,
             tokens: Vec::new(),
@@ -129,8 +132,11 @@ impl Model {
             lookup: PromptLookup::default(),
             copy_trust: 1.0,
             d2,
-            d2_cal: Calibration::new(false),
-            d2_cal_sampled: Calibration::new(true),
+            d2_costs,
+            d2_cal: d2_costs.calibration(false),
+            d2_cal_sampled: d2_costs.calibration(true),
+            d2_rate: Rate::new(d2_costs),
+            d2_rate_sampled: Rate::new(d2_costs),
         })
     }
 

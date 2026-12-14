@@ -187,6 +187,20 @@ pub(crate) fn load_model(
                 }
                 None => None,
             };
+        // Cached states hold the drafter's context window, which its
+        // weights encode: a DFlash2 disk cache is keyed by the drafter
+        // artifact too (Gufo #1660), at the draft length it runs with.
+        let (dflash2, max_draft_tokens) = match &options.dflash_model_path {
+            Some(path) if !use_mtp => {
+                let id = GgufFiles::open(path)
+                    .and_then(|files| gguf_identity::identity_hex(&files.paths))
+                    .map_err(|e| {
+                        engine(format!("{name} DFlash2 disk cache fingerprinting failed: {e}"))
+                    })?;
+                (id, crate::policy::MAX_DRAFT_TOKENS)
+            }
+            _ => (String::new(), max_draft_tokens),
+        };
         component_identity = continuation::compatibility_identity(
             traits,
             &artifact,
@@ -196,6 +210,7 @@ pub(crate) fn load_model(
             max_draft_tokens,
             decode_concurrency,
             &rope_position_policy(&model.config().rope_scaling),
+            &dflash2,
         )
         .map_err(Error::invalid)?;
     }

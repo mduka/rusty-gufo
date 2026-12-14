@@ -27,6 +27,37 @@ pub struct MtpCostTable {
     pub sampled_subset: [[f32; 8]; 3],
 }
 
+/// A model's DFlash2 cycle costs on gfx1151, in milliseconds, and its
+/// drafter's acceptance priors (`Dflash2PolicyTable`;
+/// [`crate::dflash2_policy`] chooses verification widths with them).
+/// Fixed, never request timings: a seeded sampled request replays the same
+/// widths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dflash2PolicyTable {
+    /// One session's verification pass over 1..=8 rows (`[0]` unused).
+    pub one: [f64; 9],
+    /// Passes of several sessions: `s` sessions of one row each (`[s]`,
+    /// s = 1..=8; `[0]` unused), then each further row at up to 3, 4 and
+    /// more sessions.
+    pub base: [f64; 9],
+    pub slope: [f64; 3],
+    /// The drafter's pass over one session's block, and each further
+    /// session's.
+    pub draft: f64,
+    pub draft_per_session: f64,
+    /// P(accepted | the drafter's top probability) per calibration bin
+    /// (tenths below 0.9, then up to 0.95, 0.98, 0.99, 0.998 and above),
+    /// measured with every draft verified: greedy, and at the model's
+    /// sampling defaults.
+    pub greedy_prior: [f64; 14],
+    pub sampled_prior: [f64; 14],
+    /// A session's width maximises its long-run rate
+    /// ([`crate::dflash2_policy::choose_width_at_rate`]) rather than each
+    /// cycle's emitted tokens per cost
+    /// ([`crate::dflash2_policy::choose_width`]).
+    pub long_run_rate: bool,
+}
+
 /// The tags a model's disk-cache identity carries (`ContinuationTags`); part
 /// of the stored key, so a change invalidates the model's stored states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +87,9 @@ pub trait ModelTraits: Debug + Send + Sync {
     /// This model's measured MTP cycle costs, which the draft policy prices
     /// drafts with ([`crate::policy`]).
     fn mtp_costs(&self) -> &'static MtpCostTable;
+    /// This model's DFlash2 costs and priors ([`crate::dflash2_policy`]),
+    /// used when a drafter is attached (`dflash2_policy`).
+    fn dflash2_policy(&self) -> &'static Dflash2PolicyTable;
 
     /// Whether wide prefill passes keep the hyper-connection residual as
     /// BF16 between their combines (half the combine traffic; Loom's

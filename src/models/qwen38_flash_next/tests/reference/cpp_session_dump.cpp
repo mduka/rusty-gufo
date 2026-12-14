@@ -9,11 +9,13 @@
 // logits_<i>.bin (f32, the last token's logits), snapshot_<i>.bin and
 // stats_<i>.bin (u64 cycles, drafted, accepted). TEMP 0 decodes greedily;
 // otherwise the sampler has that temperature, top_k 40 and seed SEED + i.
-// It also prints the sync and decode times.
+// It also prints the sync and decode times. MTP of the form dflash2=PATH
+// drafts with the DFlash2 drafter at PATH instead of an MTP head.
 //
 // Build against the C++ baseline like cpp_forward_dump.cpp, compiling this
 // file instead:
 //   ./cpp_session_dump MODEL MTP PROMPT OUTDIR K STEPS TEMP SEED [MAX_CONTEXT]
+//   ./cpp_session_dump MODEL dflash2=DRAFTER PROMPT OUTDIR K STEPS TEMP SEED
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -82,7 +84,11 @@ int main(int argc, char** argv) {
   options.ops = &target::rocm::Ops();
   options.max_context =
       argc > 9 ? static_cast<std::uint32_t>(std::atoi(argv[9])) : 4096;
-  options.mtp_model_path = argv[2];
+  const std::string draft = argv[2];
+  if (draft.starts_with("dflash2="))
+    options.dflash_model_path = draft.substr(8);
+  else
+    options.mtp_model_path = draft;
   options.decode_concurrency = static_cast<std::uint32_t>(k);
   std::filesystem::create_directories(out);
 

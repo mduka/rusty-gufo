@@ -3,7 +3,10 @@
 
 use gufo_qwen::chat_template::{Dialect, OFFICIAL_TEMPLATE_SHA256};
 use gufo_qwen4exp::config::{FLASH_NEXT_GEOMETRY, Geometry};
-use gufo_qwen4exp::model_traits::{ContinuationTags, ModelTraits, MtpCostTable};
+use gufo_qwen4exp::dflash2_policy::FLASH_NEXT_DFLASH2_POLICY;
+use gufo_qwen4exp::model_traits::{
+    ContinuationTags, Dflash2PolicyTable, ModelTraits, MtpCostTable,
+};
 use gufo_qwen4exp::policy::FLASH_NEXT_MTP_COSTS;
 
 /// Qwen3.8-Flash-Next's traits, which [`crate::model_options`] passes to
@@ -40,5 +43,10 @@ impl ModelTraits for FlashNextTraits {
 
     fn mtp_costs(&self) -> &'static MtpCostTable {
         &FLASH_NEXT_MTP_COSTS
+    }
+
+    /// incoai's drafter: the table its policy shipped with (Gufo #1550).
+    fn dflash2_policy(&self) -> &'static Dflash2PolicyTable {
+        &FLASH_NEXT_DFLASH2_POLICY
     }
 }

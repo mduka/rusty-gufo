@@ -3,24 +3,55 @@
 //! A cycle proposes up to seven tokens in one drafter pass (a fixed cost,
 //! about a tenth of a decode step), then verifies the anchor plus the first
 //! W of them in one target pass whose cost grows with W. The width maximises
-//! the expected emitted tokens per cost: the drafter's probability of its
+//! the expected emitted tokens per cost ([`choose_width`]), or the session's
+//! long-run rate ([`choose_width_at_rate`]; the model's choice,
+//! [`Dflash2PolicyTable::long_run_rate`]): the drafter's probability of its
 //! top candidate at each position, mapped through an acceptance calibration
 //! that keeps learning from the outcomes, gives the chance that a prefix
-//! survives. The costs are a fixed table, never request timings, so a
-//! seeded sampled request replays the same widths (the length controller's
-//! rule). None of this changes a greedy token: verification is exact. A
-//! sampled width must also leave the distribution exact: whether a draft is
-//! verified may depend only on what was known before it was drawn (the
-//! earlier drafts and its position's distribution). Choosing by the drawn
-//! token's own probability, or looking past a draft at later positions
+//! survives. The costs are the model's fixed table
+//! ([`crate::model_traits::ModelTraits::dflash2_policy`]), never request
+//! timings, so a seeded sampled request replays the same widths (the length
+//! controller's rule). None of this changes a greedy token: verification is
+//! exact. A sampled width must also leave the distribution exact: whether a
+//! draft is verified may depend only on what was known before it was drawn
+//! (the earlier drafts and its position's distribution). Choosing by the
+//! drawn token's own probability, or looking past a draft at later positions
 //! (whose distributions follow from it), favours the drafter's likely tokens
 //! (exact enumeration: up to 5% total variation on a three-token toy), so
 //! sampled widths stop at the first width that does not pay.
 
 use crate::dflash2::{MAX_SESSIONS, Request, TOP_K};
+use crate::model_traits::Dflash2PolicyTable;
 
 /// Bins of the calibration.
 pub const BINS: usize = 14;
+
+/// incoai's drafter of Qwen3.8 Flash-Next, gfx1151, Q4 target
+/// (`kDflash2Policy` of its `traits.cpp`). Costs measured with HTTP decode
+/// at short context (2026-12-01): a verification pass over `rows` rows of
+/// `sessions` sessions, and the drafter's pass over the sessions' blocks. A
+/// session's one-row step is an ordinary decode; each further row adds the
+/// experts it routes to (fewer new ones as the union fills). Priors
+/// measured with every draft verified (8 chat prompts x 400 tokens and 4
+/// three-turn conversations, greedy; the same prompts at the default
+/// sampling, seeds 100..400 and block verification, 3,363 cycles, smoothed
+/// to rise with the bin). Sampled positions are binned by their top
+/// candidate's probability; at the default top-p most of them are a single
+/// candidate (the last bin, 96% kept).
+pub const FLASH_NEXT_DFLASH2_POLICY: Dflash2PolicyTable = Dflash2PolicyTable {
+    one: [0.0, 31.6, 37.0, 41.7, 45.9, 50.0, 53.5, 58.3, 63.0],
+    base: [0.0, 31.6, 46.8, 53.4, 65.0, 76.7, 85.6, 94.5, 95.5],
+    slope: [4.8, 4.5, 4.15],
+    draft: 2.2,
+    draft_per_session: 0.6,
+    greedy_prior: [
+        0.10, 0.34, 0.19, 0.30, 0.39, 0.50, 0.54, 0.62, 0.71, 0.85, 0.89, 0.93, 0.96, 0.99,
+    ],
+    sampled_prior: [
+        0.26, 0.26, 0.38, 0.43, 0.47, 0.49, 0.55, 0.60, 0.64, 0.68, 0.69, 0.70, 0.80, 0.96,
+    ],
+    long_run_rate: false,
+};
 
 /// P(accepted | the drafter's probability), as running counts that start
 /// from a measured prior (`Dflash2Calibration`). Tenths below 0.9, then bins
@@ -35,19 +66,11 @@ const PRIOR_WEIGHT: f64 = 16.0;
 const WINDOW: f64 = 1024.0;
 
 impl Calibration {
-    /// Priors measured on this drafter with every draft verified (8 chat
-    /// prompts x 400 tokens and 4 three-turn conversations, greedy; the
-    /// same prompts at the default sampling, seeds 100..400 and block
-    /// verification, 3,363 cycles, smoothed to rise with the bin). Sampled
-    /// positions are binned by their top candidate's probability; at the
-    /// default top-p most of them are a single candidate (the last bin, 96%
-    /// kept).
-    pub fn new(sampled: bool) -> Self {
-        Self::with_prior(&if sampled {
-            [0.26, 0.26, 0.38, 0.43, 0.47, 0.49, 0.55, 0.60, 0.64, 0.68, 0.69, 0.70, 0.80, 0.96]
-        } else {
-            [0.10, 0.34, 0.19, 0.30, 0.39, 0.50, 0.54, 0.62, 0.71, 0.85, 0.89, 0.93, 0.96, 0.99]
-        })
+    /// The model's measured priors ([`Dflash2PolicyTable`]): greedy or
+    /// sampled. Sampled positions are binned by their top candidate's
+    /// probability.
+    pub fn new(table: &Dflash2PolicyTable, sampled: bool) -> Self {
+        Self::with_prior(if sampled { &table.sampled_prior } else { &table.greedy_prior })
     }
 
     pub fn with_prior(prior: &[f64; BINS]) -> Self {
@@ -75,12 +98,6 @@ impl Calibration {
     }
 }
 
-impl Default for Calibration {
-    fn default() -> Self {
-        Self::new(false)
-    }
-}
-
 fn bin(p: f32) -> usize {
     // NaN: the lowest bin
     let p = if p.is_nan() { 0.0 } else { p };
@@ -93,40 +110,59 @@ fn bin(p: f32) -> usize {
 /// Most rows of a verification pass the costs cover (`kMaxRows`).
 pub const MAX_ROWS: usize = 64;
 
-/// A verification pass over `rows` rows of `sessions` sessions in
-/// milliseconds (`Dflash2Costs::Verify`; gfx1151, Q4 target, measured with
-/// HTTP decode at short context, 2026-12-01). A session's one-row step is an
-/// ordinary decode; each further row adds the experts it routes to (fewer
-/// new ones as the union fills). Context costs little (GDN layers and sparse
-/// attention): at 30K tokens one session's pass takes about 1 ms more at any
-/// width, four sessions' a few ms. Fixed, never request timings: a seeded
-/// sampled request replays the same widths.
-pub fn verify_ms(rows: usize, context: u32, sessions: usize) -> f64 {
-    // one session: measured per width (1..8 rows)
-    const ONE: [f64; 9] = [0.0, 31.6, 37.0, 41.7, 45.9, 50.0, 53.5, 58.3, 63.0];
-    // sessions x one row, then the per-row slope of a batch
-    const BASE: [f64; 9] = [0.0, 31.6, 46.8, 53.4, 65.0, 76.7, 85.6, 94.5, 95.5];
-    let sessions = sessions.clamp(1, 8);
-    let rows = rows.max(sessions);
-    let mut ms = if sessions == 1 && rows <= 8 {
-        ONE[rows]
-    } else {
-        let slope = match sessions {
-            ..=3 => 4.8,
-            4 => 4.5,
-            _ => 4.15,
-        };
-        BASE[sessions] + slope * (rows - sessions) as f64
-    };
-    let k = f64::from(context.min(262_144)) / 4096.0;
-    ms += k * (0.1 * sessions as f64 + 0.02 * (rows - sessions) as f64);
-    ms
+/// Cycle costs in milliseconds (`Dflash2Costs`): the model's table, a
+/// verification pass over `rows` rows of `sessions` sessions and the
+/// drafter's pass over the sessions' blocks. Context costs little (GDN
+/// layers and sparse attention): at 30K tokens one session's pass takes
+/// about 1 ms more at any width, four sessions' a few ms (Flash-Next's
+/// term, every model's).
+#[derive(Debug, Clone, Copy)]
+pub struct Costs {
+    table: &'static Dflash2PolicyTable,
 }
 
-/// The drafter's pass over the blocks of `sessions` sessions in
-/// milliseconds (`Dflash2Costs::Draft`).
-pub fn draft_ms(sessions: usize) -> f64 {
-    2.2 + 0.6 * (sessions.max(1) - 1) as f64
+impl Costs {
+    pub fn new(table: &'static Dflash2PolicyTable) -> Self {
+        Self { table }
+    }
+
+    /// A verification pass (`Verify`).
+    pub fn verify(&self, rows: usize, context: u32, sessions: usize) -> f64 {
+        let t = self.table;
+        let sessions = sessions.clamp(1, 8);
+        let rows = rows.max(sessions);
+        let mut ms = if sessions == 1 && rows <= 8 {
+            // one session: measured per width
+            t.one[rows]
+        } else {
+            // sessions x one row, then the per-row slope of a batch
+            let slope = t.slope[match sessions {
+                ..=3 => 0,
+                4 => 1,
+                _ => 2,
+            }];
+            t.base[sessions] + slope * (rows - sessions) as f64
+        };
+        let k = f64::from(context.min(262_144)) / 4096.0;
+        ms += k * (0.1 * sessions as f64 + 0.02 * (rows - sessions) as f64);
+        ms
+    }
+
+    /// The drafter's pass over the blocks of `sessions` sessions (`Draft`).
+    pub fn draft(&self, sessions: usize) -> f64 {
+        self.table.draft + self.table.draft_per_session * (sessions.max(1) - 1) as f64
+    }
+
+    /// Whether a session's width maximises its long-run rate.
+    pub fn long_run_rate(&self) -> bool {
+        self.table.long_run_rate
+    }
+
+    /// The table's acceptance priors (greedy or sampled), freshly
+    /// calibrated.
+    pub fn calibration(&self, sampled: bool) -> Calibration {
+        Calibration::new(self.table, sampled)
+    }
 }
 
 /// The number of drafts (0 ..= n) to verify after drafting `p.len()`, given
@@ -138,17 +174,18 @@ pub fn draft_ms(sessions: usize) -> f64 {
 pub fn choose_width(
     p: &[f32],
     cal: &Calibration,
+    costs: &Costs,
     context: u32,
     draft_ms: f64,
     lookahead: bool,
 ) -> usize {
     let (mut survive, mut expect) = (1.0, 1.0);
     let mut best = 0;
-    let mut best_rate = 1.0 / (draft_ms + verify_ms(1, context, 1));
+    let mut best_rate = 1.0 / (draft_ms + costs.verify(1, context, 1));
     for (w, &pw) in p.iter().enumerate().map(|(i, p)| (i + 1, p)) {
         survive *= cal.estimate(pw);
         expect += survive;
-        let rate = expect / (draft_ms + verify_ms(w + 1, context, 1));
+        let rate = expect / (draft_ms + costs.verify(w + 1, context, 1));
         if rate > best_rate {
             best_rate = rate;
             best = w;
@@ -157,6 +194,83 @@ pub fn choose_width(
         }
     }
     best
+}
+
+/// A running estimate of a session's long-run rate (emitted tokens per
+/// modeled millisecond, `Dflash2Rate`): an exponential average over its past
+/// cycles of their emitted tokens over the cost table's price of the cycle.
+/// Never request timings: a seeded sampled request replays the same widths.
+#[derive(Debug, Clone, Copy)]
+pub struct Rate {
+    costs: Costs,
+    rate: f64,
+}
+
+impl Rate {
+    const ALPHA: f64 = 0.05;
+
+    pub fn new(costs: Costs) -> Self {
+        Self { costs, rate: 2.0 / (costs.draft(1) + costs.verify(2, 0, 1)) }
+    }
+
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// A cycle that verified `verified` drafts and emitted `emitted`
+    /// tokens at `context`.
+    pub fn observe(&mut self, emitted: u32, verified: u32, context: u32) {
+        let ms = self.costs.draft(1) + self.costs.verify(1 + verified as usize, context, 1);
+        self.rate += Self::ALPHA * (f64::from(emitted) / ms - self.rate);
+    }
+}
+
+/// The number of drafts (0 ..= n) to verify that maximises E[emitted] -
+/// rate x cost, `rate` the session's long-run rate ([`Rate`];
+/// `ChooseDflash2WidthAtRate`): draft w pays when the chance that it
+/// survives exceeds rate x its row's price. This maximises the long-run rate
+/// (Dinkelbach's rule); [`choose_width`]'s per-cycle ratio verifies too much
+/// in weak cycles and too little in strong ones. Without `lookahead`
+/// (sampled drafts) the first draft that does not pay ends the search.
+pub fn choose_width_at_rate(
+    p: &[f32],
+    cal: &Calibration,
+    costs: &Costs,
+    context: u32,
+    rate: f64,
+    lookahead: bool,
+) -> usize {
+    let (mut survive, mut gain, mut best_gain) = (1.0, 0.0, 0.0);
+    let mut best = 0;
+    for (w, &pw) in p.iter().enumerate().map(|(i, p)| (i + 1, p)) {
+        survive *= cal.estimate(pw);
+        gain += survive - rate * (costs.verify(w + 1, context, 1) - costs.verify(w, context, 1));
+        if gain > best_gain {
+            best_gain = gain;
+            best = w;
+        } else if !lookahead {
+            break;
+        }
+    }
+    best
+}
+
+/// A session's width when it verifies alone (or as a sampled session of a
+/// batch; `ChooseDflash2SessionWidth`): the model's rule
+/// ([`Costs::long_run_rate`]).
+pub fn choose_session_width(
+    p: &[f32],
+    cal: &Calibration,
+    costs: &Costs,
+    rate: &Rate,
+    context: u32,
+    lookahead: bool,
+) -> usize {
+    if costs.long_run_rate() {
+        choose_width_at_rate(p, cal, costs, context, rate.rate(), lookahead)
+    } else {
+        choose_width(p, cal, costs, context, costs.draft(1), lookahead)
+    }
 }
 
 /// One session of a batched cycle: its drafts' top-candidate probabilities
@@ -176,6 +290,7 @@ pub struct BatchSession<'a> {
 /// [`choose_width`].
 pub fn choose_batch_widths(
     sessions: &[BatchSession<'_>],
+    costs: &Costs,
     context: u32,
     draft_ms: f64,
     lookahead: bool,
@@ -190,7 +305,7 @@ pub fn choose_batch_widths(
     let mut w = vec![0; sessions.len()];
     let mut rows = n + fixed_rows;
     let mut expect = (n + fixed_rows) as f64;
-    let mut best_rate = expect / (draft_ms + verify_ms(rows, context, all));
+    let mut best_rate = expect / (draft_ms + costs.verify(rows, context, all));
     let mut best_rows = rows;
     while rows < MAX_ROWS {
         let mut pick = None;
@@ -213,7 +328,7 @@ pub fn choose_batch_widths(
         order[rows] = pick;
         rows += 1;
         expect += gain;
-        let rate = expect / (draft_ms + verify_ms(rows, context, all));
+        let rate = expect / (draft_ms + costs.verify(rows, context, all));
         if rate > best_rate {
             best_rate = rate;
             best_rows = rows;
@@ -366,8 +481,9 @@ pub fn fit_block<G: BlockGrammar>(rq: &mut Request, grammar: &mut G) {
 
 #[cfg(test)]
 mod tests {
-    //! `tests/models/qwen38_flash_next/dflash2_policy_test.cpp`: calibration,
-    //! cost tables, single and batched width choices and grammar fits.
+    //! `tests/families/qwen/qwen4exp/dflash2_policy_test.cpp`: calibration,
+    //! cost tables, the long-run rate, single and batched width choices and
+    //! grammar fits.
     use super::*;
     use crate::dflash2::MAX_DRAFT;
 
@@ -452,21 +568,27 @@ mod tests {
         }
     }
 
+    /// A model's table (`ModelTraits::dflash2_policy`): Flash-Next's.
+    const TABLE: &Dflash2PolicyTable = &FLASH_NEXT_DFLASH2_POLICY;
+
     #[test]
     fn costs_grow_with_rows_sessions_and_context() {
+        let costs = Costs::new(TABLE);
         for s in 1..=8 {
             for r in s..MAX_ROWS {
-                assert!(verify_ms(r + 1, 0, s) > verify_ms(r, 0, s));
-                assert!(verify_ms(r, 32768, s) > verify_ms(r, 0, s));
+                assert!(costs.verify(r + 1, 0, s) > costs.verify(r, 0, s));
+                assert!(costs.verify(r, 32768, s) > costs.verify(r, 0, s));
             }
         }
-        assert!(verify_ms(1, 0, 1) < verify_ms(2, 0, 2));
-        assert!(draft_ms(8) > draft_ms(1));
+        assert!(costs.verify(1, 0, 1) < costs.verify(2, 0, 2));
+        assert!(costs.draft(8) > costs.draft(1));
+        assert_eq!(costs.verify(3, 0, 1), TABLE.one[3]);
+        assert!((costs.verify(10, 0, 2) - (46.8 + 4.8 * 8.0)).abs() < 1e-9);
     }
 
     #[test]
     fn calibration_starts_at_its_prior_and_follows_observations() {
-        let mut cal = Calibration::default();
+        let mut cal = Calibration::new(TABLE, false);
         assert!(cal.estimate(0.995) > 0.9);
         for i in 0..2000 {
             cal.observe(0.995, i % 2 == 0);
@@ -477,15 +599,16 @@ mod tests {
 
     #[test]
     fn widths_follow_the_drafts_confidence() {
-        let fresh = Calibration::default();
+        let costs = Costs::new(TABLE);
+        let fresh = Calibration::new(TABLE, false);
         let sure = [0.999f32; 7];
         let none = [0.05f32; 7];
         let mixed = [0.999f32, 0.999, 0.05, 0.999, 0.999, 0.999, 0.999];
-        assert_eq!(choose_width(&sure, &fresh, 0, 3.0, true), 7);
-        assert_eq!(choose_width(&none, &fresh, 0, 3.0, true), 0);
-        let w = choose_width(&mixed, &fresh, 0, 3.0, true);
+        assert_eq!(choose_width(&sure, &fresh, &costs, 0, 3.0, true), 7);
+        assert_eq!(choose_width(&none, &fresh, &costs, 0, 3.0, true), 0);
+        let w = choose_width(&mixed, &fresh, &costs, 0, 3.0, true);
         assert!((2..7).contains(&w));
-        assert_eq!(choose_width(&sure[..3], &fresh, 0, 3.0, true), 3);
+        assert_eq!(choose_width(&sure[..3], &fresh, &costs, 0, 3.0, true), 3);
         // batched: rows go to the confident session first; nothing for
         // hopeless ones; the total stays within the table
         let sessions = [
@@ -493,12 +616,60 @@ mod tests {
             BatchSession { p: &none, cal: &fresh },
             BatchSession { p: &mixed, cal: &fresh },
         ];
-        let widths = choose_batch_widths(&sessions, 0, draft_ms(3), true, 0, 0);
+        let widths = choose_batch_widths(&sessions, &costs, 0, costs.draft(3), true, 0, 0);
         assert!(widths[0] >= widths[2]);
         assert_eq!(widths[1], 0);
         assert!(widths[0] > 0);
-        let fixed = choose_batch_widths(&sessions, 0, draft_ms(3), true, 20, 5);
+        let fixed = choose_batch_widths(&sessions, &costs, 0, costs.draft(3), true, 20, 5);
         assert!(fixed[0] <= widths[0]);
+    }
+
+    /// The long-run-rate rule (one session's widths): the same choices at
+    /// the initial rate; a faster long-run rate verifies no more drafts; the
+    /// rate follows the cycles' emitted tokens per modeled millisecond; a
+    /// session's width takes the model's rule.
+    #[test]
+    fn widths_at_the_long_run_rate() {
+        let costs = Costs::new(TABLE);
+        let fresh = Calibration::new(TABLE, false);
+        let sure = [0.999f32; 7];
+        let none = [0.05f32; 7];
+        let mixed = [0.999f32, 0.999, 0.05, 0.999, 0.999, 0.999, 0.999];
+        let fall = [0.95f32, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4];
+        let mut rate = Rate::new(costs);
+        let r0 = rate.rate();
+        assert!(r0 > 0.0);
+        let at_rate = |q: &[f32], r: f64| choose_width_at_rate(q, &fresh, &costs, 0, r, true);
+        assert_eq!(at_rate(&sure, r0), 7);
+        assert_eq!(at_rate(&none, r0), 0);
+        let wr = at_rate(&mixed, r0);
+        assert!((2..7).contains(&wr));
+        assert_eq!(at_rate(&sure[..3], r0), 3);
+        for k in 0..20 {
+            let slow = 0.01 * f64::from(k);
+            assert!(at_rate(&fall, slow + 0.01) <= at_rate(&fall, slow));
+        }
+        assert_eq!(at_rate(&fall, 0.0), 7);
+        assert_eq!(at_rate(&fall, 10.0), 0);
+        for _ in 0..400 {
+            rate.observe(4, 3, 0);
+        }
+        let want = 4.0 / (costs.draft(1) + costs.verify(4, 0, 1));
+        assert!((rate.rate() - want).abs() < 1e-3 * want);
+        static BY_RATE: Dflash2PolicyTable =
+            Dflash2PolicyTable { long_run_rate: true, ..FLASH_NEXT_DFLASH2_POLICY };
+        let rate_costs = Costs::new(&BY_RATE);
+        let fixed_rate = Rate::new(rate_costs);
+        for q in [&sure, &none, &mixed, &fall] {
+            assert_eq!(
+                choose_session_width(q, &fresh, &costs, &fixed_rate, 0, true),
+                choose_width(q, &fresh, &costs, 0, costs.draft(1), true)
+            );
+            assert_eq!(
+                choose_session_width(q, &fresh, &rate_costs, &fixed_rate, 0, true),
+                choose_width_at_rate(q, &fresh, &rate_costs, 0, fixed_rate.rate(), true)
+            );
+        }
     }
 
     /// Sampled widths are stopping rules: draft W + 1 is dropped by
@@ -507,8 +678,10 @@ mod tests {
     /// sampled tokens).
     #[test]
     fn sampled_widths_are_stopping_rules() {
+        let costs = Costs::new(TABLE);
+        let r0 = Rate::new(costs).rate();
         let mut rng = Uniforms(7);
-        let sampled = Calibration::new(true);
+        let sampled = Calibration::new(TABLE, true);
         // often a single candidate, as at the default top-p
         let mut draw = || {
             let first = rng.next();
@@ -517,18 +690,27 @@ mod tests {
         for _ in 0..20_000 {
             let a: [f32; 7] = std::array::from_fn(|_| draw());
             let mut b = a;
-            let wa = choose_width(&a, &sampled, 0, 2.2, false);
+            let wa = choose_width(&a, &sampled, &costs, 0, 2.2, false);
             for x in b.iter_mut().skip(wa + 1) {
                 *x = draw();
             }
-            assert_eq!(choose_width(&b, &sampled, 0, 2.2, false), wa);
+            assert_eq!(choose_width(&b, &sampled, &costs, 0, 2.2, false), wa);
+            // and at a long-run rate
+            let ar: [f32; 7] = std::array::from_fn(|_| draw());
+            let mut br = ar;
+            let war = choose_width_at_rate(&ar, &sampled, &costs, 0, r0, false);
+            for x in br.iter_mut().skip(war + 1) {
+                *x = draw();
+            }
+            assert_eq!(choose_width_at_rate(&br, &sampled, &costs, 0, r0, false), war);
             // batched: the same for every session's rows after its last
             // kept one
             let a2: [f32; 7] = std::array::from_fn(|_| draw());
             let w1 = choose_batch_widths(
                 &[BatchSession { p: &a, cal: &sampled }, BatchSession { p: &a2, cal: &sampled }],
+                &costs,
                 0,
-                draft_ms(2),
+                costs.draft(2),
                 false,
                 0,
                 0,
@@ -537,8 +719,9 @@ mod tests {
             let b2: [f32; 7] = std::array::from_fn(|i| if i <= w1[1] { a2[i] } else { draw() });
             let w2 = choose_batch_widths(
                 &[BatchSession { p: &b, cal: &sampled }, BatchSession { p: &b2, cal: &sampled }],
+                &costs,
                 0,
-                draft_ms(2),
+                costs.draft(2),
                 false,
                 0,
                 0,

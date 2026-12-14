@@ -7,7 +7,7 @@
       "id": "qwen4-35b-a3b-q4",
       "provider": "qwen4-35b-a3b-q4",
       "license": "apache-2.0",
-      "description": "Qwen4 35B-A3B, UD-Q4_K_XL GGUF",
+      "description": "Qwen4 35B-A3B, UD-Q4_K_XL GGUF, with RadixArk's DFlash2 drafter",
       "components": [
         {
           "role": "weights",
@@ -21,6 +21,18 @@
             "UD-Q4_K_XL/*"
           ],
           "entry": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        },
+        {
+          "role": "dflash2",
+          "option": "--dflash-model",
+          "install": "default",
+          "source": {
+            "hf": "gufo-org/Qwen4-35B-A3B-DFlash2-GGUF",
+            "revision": "66d7eb473e4a26ce6331e7cf78a2551b439e341a"
+          },
+          "include": [
+            "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+          ]
         },
         {
           "role": "mtp",

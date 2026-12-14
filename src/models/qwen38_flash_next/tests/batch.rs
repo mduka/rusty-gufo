@@ -108,6 +108,7 @@ fn batched_forwards_match_isolated(separate: bool) {
             max_speculative: 8,
             max_context: 0,
             dflash2_layers: [0; 5],
+            dflash2_mixed: false,
             bf16_prefill_residual: false,
         },
     )

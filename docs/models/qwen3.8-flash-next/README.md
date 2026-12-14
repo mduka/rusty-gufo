@@ -56,9 +56,10 @@ loaded. The MTP and DFlash2 drafters are exclusive.
 DFlash2 always proposes a whole block of seven tokens (about a fourteenth of
 a decode step) and then verifies only the prefix that is likely to be kept:
 it learns from each request's outcomes how often its proposals at each
-confidence are accepted. Greedy requests decoding together share one
-drafter pass, and the verified rows go to the requests most likely to keep
-them. In tool calls and JSON it drafts only tokens the grammar admits. A
+confidence are accepted. Requests decoding together share one drafter
+pass (a sampled request's drafts round as when it drafts alone, so a seeded
+request replays), and the verified rows go to the greedy requests most
+likely to keep them. In tool calls and JSON it drafts only tokens the grammar admits. A
 session's drafter state takes a fixed 62 MiB, whatever the context; its
 context window (the last 2048 positions) is part of the session's cached
 checkpoints, so a request continuing from the cache drafts at once.

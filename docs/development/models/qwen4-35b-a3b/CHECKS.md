@@ -7,8 +7,9 @@ shapes and formats by Gufo #1614; this crate holds the model's traits, probe
 and checks, which are Flash-Next's at this model's geometry, on its
 artifact. The tests read the trunk, the MTP
 file and the projector from `GUFO_QWEN4_MODEL`, `GUFO_QWEN4_MTP_MODEL` and
-`GUFO_QWEN4_MMPROJ`, else from the pinned snapshot in the Hugging Face
-cache ([model files](../../TESTING.md#model-files)).
+`GUFO_QWEN4_MMPROJ`, and RadixArk's DFlash2 drafter from
+`GUFO_QWEN4_DFLASH_MODEL`, else from the pinned snapshots in the Hugging
+Face cache ([model files](../../TESTING.md#model-files)).
 
 ## On the host
 
@@ -21,12 +22,15 @@ not), the draft identity of the model file's own MTP block, the upload's
 host re-encodings (IQ4_NL exactly; Q5_K and Q6_K rows dequantized and
 quantized to Q8_0 with the C++ host arithmetic; F16 and BF16 widened
 exactly), and Flash-Next's n-gram, MTP policy, continuation and inventory
-checks. The compatibility identity is Qwen4's own, as Gufo v0.41.0's
+checks, and the DFlash2 width policy at Qwen4's table (its long-run-rate
+rule; `dflash2_policy`'s unit tests at a table's `long_run_rate`). The
+compatibility identity is Qwen4's own, as Gufo v0.41.0's
 `Qwen4expCompatibilityIdentity` writes it: state ABI
 `qwen4-35b-a3b-rocm-session-v1`, model kind `qwen4-35b-a3b`, chat template
 `qwen4-reasoning-compiled-v1` and the digest of Qwen4's official template.
 Gufo keeps goldens for Flash-Next only; Qwen4's are those with these four
-lines (`continuation_identity.rs`):
+lines (`continuation_identity.rs`, which also checks the DFlash2 drafter's
+identity lines, `draft_backend=qfn-dflash2-v1`, and their refusals):
 
 ```sh
 cargo test -p gufo-qwen4exp --lib
@@ -54,9 +58,10 @@ cargo test --profile gpu-test -p gufo-qwen4-35b-a3b-kernels --features gpu
 
 On the artifact: the upload (`upload.rs`: weights kept as stored byte for
 byte, the re-encoded ones at their Q8_0 size, the Q6_K head, the F16
-stacks, the split MTP projection, and DFlash2 refused on the uploaded
-model), the forward and session dumps of Gufo v0.41.0's C++ build
-(`forward.rs`, `session.rs`), and Flash-Next's model tests (`quality.rs`,
+stacks, the split MTP projection, and the Q8_0 embedding and head a DFlash2
+drafter reads), the forward and session dumps of Gufo v0.41.0's C++ build
+(`forward.rs`, `session.rs`, MTP and DFlash2 sessions), and Flash-Next's
+model tests (`quality.rs`,
 `serving.rs`, `snapshot.rs`, `checkpoint.rs`, `batch.rs`,
 `component_adapter.rs`, `conformance.rs` and the rest), where they hold for
 Qwen4 ([pass splits](#pass-splits-and-in-pass-checkpoints)):
@@ -109,6 +114,18 @@ cd target/qwen4-35b-a3b
 ./cpp_session_dump $M $MTP prompt50.bin cpp-session-sampled50 1 24 0.8 42
 ./cpp_session_dump $M $MTP prompt50.bin cpp-batch-sampled50 4 16 0.8 7
 ./cpp_session_dump $M $MTP prompt50.bin cpp-batch-greedy50 3 16 0 0
+```
+
+The DFlash2 sessions of `session.rs` (`dflash2_sessions_match_the_cpp_engine`)
+read the same tool's dumps with the drafter in place of the MTP file
+(`$DFLASH`, RadixArk's drafter; not recorded yet):
+
+```sh
+../../src/models/qwen4_35b_a3b/tests/reference/build.sh $UPSTREAM cpp_session_dump
+./cpp_session_dump $M dflash2=$DFLASH prompt2600.bin cpp-dflash2-greedy2600 1 24 0 0
+./cpp_session_dump $M dflash2=$DFLASH prompt50.bin cpp-dflash2-sampled50 1 24 0.8 42
+./cpp_session_dump $M dflash2=$DFLASH prompt50.bin cpp-dflash2-batch-sampled50 4 16 0.8 7
+./cpp_session_dump $M dflash2=$DFLASH prompt50.bin cpp-dflash2-batch-greedy50 3 16 0 0
 ```
 
 The first run on the device (December 6, 2026, against Gufo v0.40.0)
@@ -199,8 +216,11 @@ holds:
   (`attention_ops_test`) and of the routed pass routes at Qwen4's
   2048 x 512, top-8 shape (`routed_wmma_ops_test`) have no Rust counterpart;
   neither does Flash-Next's crate port those checks.
-- Flash-Next's DFlash2 snapshot beside a peer's decode (Gufo #1607) has no
-  counterpart: the model refuses DFlash2.
+- The DFlash2 drafter (Gufo #1660) has run on the device in no test yet:
+  `session.rs` awaits its C++ dumps, `component_adapter.rs` its snapshot
+  beside a peer's decode, the kernel crate the drafter's kernels at Qwen4's
+  widths (`dflash2_ops.rs`), and Gufo's own measurements of its drafts
+  (acceptance, rates) are not repeated here.
 - Gufo's F32 reference probe, MTP audit and quality measurements went with
   the C++ engine ([quality](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/models/qwen4-35b-a3b/QUALITY.md)).
 - Gufo's check that `RopeSinCos` gives `sincosf`'s bits (#1763,

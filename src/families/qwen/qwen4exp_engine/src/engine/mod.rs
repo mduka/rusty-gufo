@@ -21,7 +21,7 @@ use crate::checkpoint::{CheckpointStorage, MAX_PASS_CHECKPOINTS, PrefillCheckpoi
 use crate::config::Config;
 use crate::device::DeviceModel;
 use crate::dflash2::{self, Dflash2};
-use crate::dflash2_policy::Calibration;
+use crate::dflash2_policy::{Calibration, Costs, Rate};
 use crate::executor::{Executor, ForwardMode, LayeredPass, Options, SessionMode};
 use crate::lookup::{self, LookupState, PromptLookup};
 use crate::model_traits::ModelTraits;
@@ -304,10 +304,16 @@ pub struct Session {
     /// long as a sampled one before it replaces the drafter's proposal.
     copy_trust: f32,
     /// DFlash2 sessions (speculative mode with a DFlash2 drafter): the
-    /// drafter's context rings and acceptance calibrations.
+    /// drafter's context rings, the model's costs, and the acceptance
+    /// calibrations and long-run rates its own widths use (greedy across
+    /// requests; sampled per request, so a seeded request replays the same
+    /// widths).
     d2: Option<dflash2::State>,
+    d2_costs: Costs,
     d2_cal: Calibration,
     d2_cal_sampled: Calibration,
+    d2_rate: Rate,
+    d2_rate_sampled: Rate,
 }
 
 /// Captures idle sessions without the model lock, on a transfer stream of
@@ -459,16 +465,15 @@ fn wmma_context_limit(c: &Config) -> u32 {
     }
 }
 
-/// Whether DFlash2's drafter can read `device`'s token embedding and output
-/// head (`Model::Load`): Q8_0 and Flash-Next's 2560 columns, which
-/// Qwen4-35B-A3B's 2048-wide model never has, so it refuses DFlash2 once its
-/// weights are uploaded.
+/// Whether a DFlash2 drafter can read `device`'s token embedding and
+/// output head (`Model::Load`): Q8_0 rows of the model's hidden size.
 pub fn dflash2_target(device: &DeviceModel) -> Result<(), String> {
     let (embd, head) = (&device.token_embd, &device.output);
+    let hidden = device.config.hidden_size;
     if embd.format() != GgmlType::Q8_0
         || head.format() != GgmlType::Q8_0
-        || embd.cols != 2560
-        || head.cols != 2560
+        || embd.cols != hidden
+        || head.cols != hidden
     {
         return Err("DFlash2 needs the Q8_0 token embedding and output head".into());
     }
@@ -612,9 +617,20 @@ impl Model {
             }
         }
         drop(stream);
-        if dflash_path.is_some() {
-            dflash2_target(&device)?;
-        }
+        // The drafter's capture layers and feature configure the executor,
+        // which the drafter's scratch then follows onto its stream.
+        let spec = match &dflash_path {
+            Some(path) => {
+                dflash2_target(&device)?;
+                let target = dflash2::Target {
+                    width: c.hidden_size,
+                    layers: c.num_layers,
+                    vocab: c.vocab_size,
+                };
+                Some(dflash2::Spec::read(path, target)?)
+            }
+            None => None,
+        };
         let max_batch = (WIDE_PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS).min(options.max_context);
         let max_logit_rows = if mtp.is_some() || dflash_path.is_some() {
             max_batch.min(options.max_draft_tokens + 1)
@@ -632,7 +648,8 @@ impl Model {
                 max_logit_rows,
                 max_speculative: max_logit_rows,
                 max_context: options.max_context,
-                dflash2_layers: if dflash_path.is_some() { dflash2::TARGET_LAYERS } else { [0; 5] },
+                dflash2_layers: spec.map_or([0; 5], |s| s.target_layers),
+                dflash2_mixed: spec.is_some_and(|s| s.feature == dflash2::Feature::MixedRead),
                 bf16_prefill_residual: traits.bf16_prefill_residual(),
             },
         )?;
@@ -823,6 +840,12 @@ impl Model {
         self.dflash.is_some()
     }
 
+    /// A DFlash2 session's cached window bytes (`WindowBytes`), zero
+    /// without a drafter.
+    pub fn dflash2_window_bytes(&self) -> usize {
+        self.dflash.as_ref().map_or(0, Dflash2::window_bytes)
+    }
+
     pub fn decode_concurrency(&self) -> u32 {
         self.options.decode_concurrency
     }
@@ -862,10 +885,9 @@ impl Model {
         } else {
             0
         };
-        let drafter = if mode == SessionMode::Speculative && self.dflash.is_some() {
-            dflash2::State::bytes()
-        } else {
-            0
+        let drafter = match &self.dflash {
+            Some(dflash) if mode == SessionMode::Speculative => dflash.state_bytes(),
+            _ => 0,
         };
         self.executor.session_bytes(mode, context, depth) + drafter
     }

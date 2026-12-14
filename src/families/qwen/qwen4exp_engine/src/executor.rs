@@ -165,9 +165,13 @@ pub struct Options {
     pub max_context: u32,
     /// A DFlash2 drafter is attached ([`crate::dflash2`]): speculative
     /// sessions verify its proposals, and every pass captures its target
-    /// features ([`DflashFeatures`]) at the inputs of these layers (the
-    /// completed outputs of layers 5, 15, 25, 35 and 45); all zero: none.
+    /// features ([`DflashFeatures`]) at these layers (the drafter's
+    /// [`crate::dflash2::Spec::target_layers`]); all zero: none.
     pub dflash2_layers: [u32; 5],
+    /// The features are the layers' mixed reads instead of the four-stream
+    /// mean of their residual (`dflash2_mixed`, the drafter's
+    /// [`crate::dflash2::Feature::MixedRead`]).
+    pub dflash2_mixed: bool,
     /// Wide prefill passes keep the residual as BF16 between their combines
     /// (`ModelTraits::bf16_prefill_residual`, Gufo #1754).
     pub bf16_prefill_residual: bool,
@@ -191,8 +195,9 @@ pub struct DflashRange {
 }
 
 /// Target feature rows of the last pass (DFlash2, `DflashFeatures`): F16
-/// `[rows][5 x hidden]`, the four-stream mean of the residual at each
-/// capture layer, in the prompt passes' buffer or the other passes' one.
+/// `[rows][5 x hidden]`, each capture layer's feature (the four-stream mean
+/// of its residual or its mixed read), in the prompt passes' buffer or the
+/// other passes' one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DflashFeatures {
     /// In the prompt passes' buffer.
@@ -220,6 +225,9 @@ impl DflashFeatures {
 /// rows.
 pub(crate) struct DflashCapture {
     layers: [u32; 5],
+    hidden: u32,
+    /// The features are the layers' mixed reads (`dflash2_mixed`).
+    mixed: bool,
     small: gufo_hip::DeviceBuffer<gufo_hip::F16>,
     wide: gufo_hip::DeviceBuffer<gufo_hip::F16>,
     /// The last prompt pass's features (empty after
@@ -228,8 +236,8 @@ pub(crate) struct DflashCapture {
 }
 
 impl DflashCapture {
-    fn new(stream: &Stream, layers: [u32; 5]) -> Result<Self, String> {
-        let row = crate::dflash2::FEATURE_VALUES;
+    fn new(stream: &Stream, layers: [u32; 5], hidden: u32, mixed: bool) -> Result<Self, String> {
+        let row = Self::values(hidden);
         let alloc = |rows: usize| {
             stream
                 .alloc_persistent::<gufo_hip::F16>(rows * row)
@@ -237,10 +245,18 @@ impl DflashCapture {
         };
         Ok(Self {
             layers,
+            hidden,
+            mixed,
             small: alloc(DFLASH_SMALL_ROWS as usize)?,
             wide: alloc((MAX_PASS_CHECKPOINTS + 1) * DFLASH_PREFILL_ROWS as usize)?,
             prompt: DflashFeatures::default(),
         })
+    }
+
+    /// Feature values per row: five target features of `hidden`
+    /// (`DflashFeatureValues`).
+    fn values(hidden: u32) -> usize {
+        gufo_qwen4exp_kernels::dflash2::FEATURES * hidden as usize
     }
 
     /// Whether an `n`-row pass captures layer `il`'s features.
@@ -248,16 +264,32 @@ impl DflashCapture {
         n != 0 && self.layers.contains(&il)
     }
 
-    /// Captures layer `il`'s input features of an `n`-row pass from its
-    /// residual `res` when `il` is a DFlash2 layer (`CaptureDflash`, after
-    /// its attention mixer): a prompt pass its windows ending at its end and
-    /// at each checkpoint (`checkpoints`: the rows before each), others all
-    /// rows. Other passes replay captured graphs without the host: their
-    /// rows always start the small buffer.
+    /// Whether layer `il` is a capture layer whose feature is its mixed
+    /// read: its mixer keeps the F32 rows (`DflashLayer` with
+    /// `dflash2_mixed`).
+    pub fn reads_mixed(&self, il: u32) -> bool {
+        self.mixed && self.layers.contains(&il)
+    }
+
+    /// Whether the features read the residual (`EnsureRes32` before
+    /// `HcMean`) rather than the mixed read.
+    pub fn reads_residual(&self) -> bool {
+        !self.mixed
+    }
+
+    /// Captures layer `il`'s features of an `n`-row pass when `il` is a
+    /// DFlash2 layer (`CaptureDflash`, after its attention mixer): the
+    /// four-stream mean of its residual `res`, or its mixed read `mixed`;
+    /// a prompt pass its windows ending at its end and at each checkpoint
+    /// (`checkpoints`: the rows before each), others all rows. Other passes
+    /// replay captured graphs without the host: their rows always start the
+    /// small buffer.
+    #[allow(clippy::too_many_arguments)]
     pub fn capture(
         &mut self,
         stream: &Stream,
         res: gufo_hip::DeviceSlice<'_, f32>,
+        mixed: gufo_hip::DeviceSlice<'_, f32>,
         il: u32,
         n: u32,
         prompt: bool,
@@ -302,22 +334,40 @@ impl DflashCapture {
                 row += hi - lo;
             }
         }
-        let feat = crate::dflash2::FEATURE_VALUES;
+        let feat = Self::values(self.hidden);
         let out = if prompt { &mut self.wide } else { &mut self.small };
         for r in f.ranges() {
             let at = r.row as usize * feat;
-            crate::routes::launched(
-                k::d2_hc_mean(
-                    stream,
-                    res,
-                    r.first,
-                    r.rows,
-                    out.slice_mut(at..at + r.rows as usize * feat),
-                    feat as u32,
-                    slot as u32,
-                ),
-                "d2_hc_mean",
-            )?;
+            let rows = out.slice_mut(at..at + r.rows as usize * feat);
+            if self.mixed {
+                crate::routes::launched(
+                    k::d2_mixed_feature(
+                        stream,
+                        self.hidden,
+                        mixed,
+                        r.first,
+                        r.rows,
+                        rows,
+                        feat as u32,
+                        slot as u32,
+                    ),
+                    "d2_mixed_feature",
+                )?;
+            } else {
+                crate::routes::launched(
+                    k::d2_hc_mean(
+                        stream,
+                        self.hidden,
+                        res,
+                        r.first,
+                        r.rows,
+                        rows,
+                        feat as u32,
+                        slot as u32,
+                    ),
+                    "d2_hc_mean",
+                )?;
+            }
         }
         if prompt {
             self.prompt = f;
@@ -825,6 +875,7 @@ impl Executor {
             max_speculative: options.max_speculative.clamp(1, max_logit_rows),
             max_context: options.max_context,
             dflash2_layers: options.dflash2_layers,
+            dflash2_mixed: options.dflash2_mixed,
             bf16_prefill_residual: options.bf16_prefill_residual,
         };
         let dflash2 = options.dflash2_layers[0] != 0;
@@ -899,8 +950,12 @@ impl Executor {
         let id = NEXT_EXECUTOR.fetch_add(1, Ordering::Relaxed);
         // Admission reserved the lazy scratch: snapshots must not take it.
         let pool = Pool::new(lazy_scratch_bytes(&model.config, options, model.mtp.is_some()))?;
-        let dflash =
-            if dflash2 { Some(DflashCapture::new(&stream, options.dflash2_layers)?) } else { None };
+        let dflash = if dflash2 {
+            let (layers, mixed) = (options.dflash2_layers, options.dflash2_mixed);
+            Some(DflashCapture::new(&stream, layers, c.hidden_size, mixed)?)
+        } else {
+            None
+        };
         let saver = crate::snapshot::Saver::new(
             id,
             model.config.clone(),
@@ -3021,11 +3076,14 @@ impl Core {
                 pass.ple(p, history, rollback, n, b.speculative, b.embeddings_ready)?;
             }
             // Both stacked SSM projections of a wide linear layer read the
-            // same F16 rows: the mixer then writes no F32 or Q8 copy.
+            // same F16 rows: the mixer then writes no F32 or Q8 copy. A layer
+            // whose mixed read is a drafter feature keeps its F32 copy.
+            let feature = pass.dflash.as_deref().is_some_and(|d| d.reads_mixed(il));
             let half_only = match &layer.block {
                 Block::Linear(l) => {
                     pass.ctx.wide_prefill(n)
                         && n <= pass.ctx.max_batch
+                        && !feature
                         && l.ssm_in.as_ref().is_some_and(|ssm_in| {
                             pass.ctx.dense_f16_route(ssm_in, n)
                                 && l.alpha_beta.format() == gufo_formats::GgmlType::F16
@@ -3442,6 +3500,7 @@ mod invalid_routing {
             max_speculative: 8,
             max_context: 0,
             dflash2_layers: [0; 5],
+            dflash2_mixed: false,
             bf16_prefill_residual: false,
         };
         Executor::new(Arc::new(device), Some(Arc::new(ngram)), options).unwrap()

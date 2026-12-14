@@ -1,19 +1,23 @@
-//! incoai's DFlash2 drafter of Qwen3.8 Flash-Next (`dflash2.{hpp,cpp}`,
-//! `--speculative dflash2 --dflash-model PATH`), the Q4_K_M GGUF of
-//! incoai/Qwen4-35B-A3B-DFlash2-GGUF.
+//! The DFlash2 drafters of the qwen4exp models (`dflash2.{hpp,cpp}`,
+//! `--speculative dflash2 --dflash-model PATH`): incoai's of Qwen3.8
+//! Flash-Next, the Q4_K_M GGUF of incoai/Qwen3.8-Flash-Next-DFlash2-GGUF,
+//! and RadixArk's of Qwen4-35B-A3B, the Q4_K_M GGUF of
+//! gufo-org/Qwen4-35B-A3B-DFlash2-GGUF.
 //!
-//! Context: each committed token's five target features (the four-stream
-//! mean of the residual entering target layers 6, 16, 26, 36 and 46: the
-//! completed outputs of layers 5..45; the executor's DFlash2 features)
-//! become `c = rms_norm(fc . f)`, and every drafter layer keeps
+//! Context: each committed token's five target features (at the GGUF's
+//! `dflash.target_layers`; the executor's DFlash2 features: the four-stream
+//! mean of the residual entering each target layer, or with
+//! `dflash.target_feature` "hc_mixed" the layer's mixed read) become
+//! `c = rms_norm(fc . f)`, and every drafter layer keeps
 //! `K = rope(k_norm(W_k c))` and `V = W_v c` in a ring of the last
 //! [`WINDOW`] positions. A block `[anchor, mask x 7]` at positions
-//! `pos..pos + 7` runs five layers (non-causal attention over the context
-//! window and the block, each sublayer wrapped in a two-tap grouped dynamic
-//! convolution over the block rows), and the candidate selector walks the
-//! target head's top 16 of each row with the predecessor/successor
-//! codebooks' transition scores. The kernels are the Inkling 2 Mini
-//! drafter's at Flash-Next's widths (`kernels/rocm/dflash2.hip`).
+//! `pos..pos + 7` runs five layers (attention over the context window and
+//! the block, non-causal or, with `dflash.attention.causal`, block-causal;
+//! each sublayer wrapped in a two-tap grouped dynamic convolution over the
+//! block rows), and the candidate selector walks the target head's top 16
+//! of each row with the predecessor/successor codebooks' transition scores.
+//! The kernels are the Inkling 2 Mini drafter's at each drafter's widths
+//! (`rocm/dflash2.hip`, [`d2::Shape`]).
 //!
 //! The kernels, their arguments and order and the host arithmetic are
 //! `dflash2.cpp`'s. Differences:
@@ -26,23 +30,31 @@
 //!   ([`State::set_table`]); a proposal uploads the tables of its sessions
 //!   into one device buffer instead of keeping one per session.
 //! - A session's state is one allocation per ring and region instead of
-//!   one `hipMalloc`, its cached window's header sits in front of the
-//!   restored rows (the continuation component's own layout), and no event
-//!   marks the stored rows: captures read them under the model's lock after
-//!   synchronizing its stream (Gufo #1607's `AwaitStored`).
+//!   one `hipMalloc`, and its cached window's header sits in front of the
+//!   restored rows (the continuation component's own layout); captures
+//!   wait for the stored rows on their fence (Gufo #1607's `AwaitStored`).
+//! - A single session's proposal graphs (Gufo #1787) belong to its state,
+//!   at most [`MAX_PROPOSE_GRAPHS`] per session, and follow
+//!   [`GraphCache`]'s rules: a new key runs eagerly first, the second run
+//!   captures, and every replay is validated. Gufo captures at the first
+//!   run and keeps at most 32 graphs over all sessions.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 
 use gufo_core::gguf::{Gguf, Value};
 use gufo_hip::{
     DeviceBuffer, DeviceCopy, DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, F16,
-    GgmlType, IndexSpec, Launch, LaunchError, MappedFile, Pending, PinnedBuffer, Placement,
-    QuantSlice, Stream, StreamFence, WeightLoader,
+    GgmlType, GraphCache, IndexSpec, Launch, LaunchError, MappedFile, Pending, PinnedBuffer,
+    Placement, QuantSlice, Stream, StreamFence, WeightLoader,
 };
 use gufo_qwen4exp_kernels::{self as k, dflash2 as d2};
 
 use crate::device::DeviceModel;
+use crate::routes::Error as PassError;
+
+pub use d2::Shape;
 
 /// Drafter layers, proposals per block, block rows, sessions per proposal
 /// batch and candidates per proposal (`Dflash2::kLayers`, `kMaxDraft`,
@@ -56,49 +68,62 @@ pub const TOP_K: usize = d2::TOP_K;
 pub const WINDOW: usize = 2048;
 /// Ring rows per layer: the window plus the widest commit.
 pub const RING_ROWS: usize = WINDOW + 64;
-/// Features per committed row (F16).
-pub const FEATURE_VALUES: usize = d2::FEAT;
 /// Rows of a session's draft vocabulary table.
 pub const TABLE_ROWS: usize = d2::TABLE_ROWS;
-/// The target layers whose inputs are the features (`TargetLayers`).
-pub const TARGET_LAYERS: [u32; 5] = [6, 16, 26, 36, 46];
 /// A cached context window (a continuation component): its header, then
-/// [`WINDOW`] rows of encoded context (F16 `[WINDOW][2560]`), the first
+/// [`WINDOW`] rows of encoded context (F16 `[WINDOW][width]`), the first
 /// `rows` of them valid, ending at position `end` (`WindowHeader`).
 pub const WINDOW_MAGIC: u32 = 0x3257_4644; // "DFW2"
 pub const WINDOW_HEADER_BYTES: usize = 64;
-pub const WINDOW_ROW_BYTES: usize = d2::EMBD * 2;
-pub const WINDOW_BYTES: usize = WINDOW_HEADER_BYTES + WINDOW * WINDOW_ROW_BYTES;
+/// Single-session proposal graphs a session keeps; a new shape beyond them
+/// drops them all (`propose_graphs`' cap).
+pub const MAX_PROPOSE_GRAPHS: usize = 32;
 
-const E: usize = d2::EMBD;
-const E32: u32 = E as u32;
-const KV: usize = d2::KV;
-const KV32: u32 = KV as u32;
+/// A cached window's bytes at `width` (`WindowBytes`).
+pub const fn window_bytes(width: usize) -> usize {
+    WINDOW_HEADER_BYTES + WINDOW * width * 2
+}
+
+/// Device bytes of one session's state of a drafter of `sh`
+/// (`StateBytes`): five layers' K and V rings, the context ring and the
+/// restore rows, the table.
+pub const fn state_bytes(sh: &Shape) -> usize {
+    LAYERS * 2 * RING_ROWS * sh.kv() * 2 + (RING_ROWS + WINDOW) * sh.embd * 2 + TABLE_ROWS * 4
+}
+
 const S: usize = MAX_SESSIONS;
 /// Block rows of a full batch.
 const R: usize = S * BLOCK;
 /// Rows per context GEMV pass (`kInjectRows`). The GEMVs pick kernels by
 /// row count (Q4_K rounds differently above 16 rows, Q2_K above 8), and a
 /// position's row comes from a prompt pass, a decode commit (1..8 rows) or
-/// a restored window: at most 8 rows per pass round every row as a commit
-/// does, so the context, and a seeded request's drafts, do not depend on
-/// how its rows arrived.
-const INJECT_ROWS: usize = 8;
-/// One session's attention split workspace (`kAttnWs`).
-const ATTN_WS: usize = d2::attn_ws_floats(d2::ATTN_SPLITS);
+/// a restored window: the context launches are row-invariant (the GEMVs'
+/// `row_invariant`), so every row rounds as a commit does and the context,
+/// and a seeded request's drafts, do not depend on how its rows arrived.
+/// 64 rows per pass take an 8K prompt's window in 33 passes instead of 264.
+const INJECT_ROWS: usize = 64;
 /// Positions the kernels take (below 2^30).
 const POS_BOUND: u32 = 1 << 30;
 /// 2^24, the unit of the selector's masses.
 const MASS_UNITS: f32 = (1u32 << 24) as f32;
 
-const _: () = assert!(d2::FEAT == FEATURE_VALUES && WINDOW_BYTES == 64 + 2048 * 5120);
+const _: () = assert!(window_bytes(2560) == 64 + 2048 * 5120);
 
 fn fail<T>(why: impl std::fmt::Display) -> Result<T, String> {
-    Err(format!("flash-next dflash2: {why}"))
+    Err(format!("dflash2: {why}"))
+}
+
+/// A pass's failure as the drafter reports it.
+fn message(e: PassError) -> String {
+    format!("dflash2: {e}")
+}
+
+fn launched(result: Result<Launch, LaunchError>, what: &'static str) -> Result<(), PassError> {
+    crate::routes::launched(result, what)
 }
 
 fn run(result: Result<Launch, LaunchError>, what: &'static str) -> Result<(), String> {
-    crate::routes::launched(result, what).map_err(|e| format!("flash-next dflash2: {e}"))
+    launched(result, what).map_err(message)
 }
 
 fn u32_of(v: usize, what: &str) -> Result<u32, String> {
@@ -107,10 +132,7 @@ fn u32_of(v: usize, what: &str) -> Result<u32, String> {
 
 fn alloc<T: DeviceCopy>(stream: &Stream, len: usize) -> Result<DeviceBuffer<T>, String> {
     stream.alloc_persistent::<T>(len.max(1)).map_err(|e| {
-        format!(
-            "flash-next dflash2: cannot allocate {} bytes of device memory: {e}",
-            len * size_of::<T>()
-        )
+        format!("dflash2: cannot allocate {} bytes of device memory: {e}", len * size_of::<T>())
     })
 }
 
@@ -119,11 +141,11 @@ fn indices(stream: &Stream, len: usize, bound: u32) -> Result<DeviceIndices, Str
     let buffer = alloc::<u32>(stream, len)?;
     stream
         .zeroed_indices_with(buffer, IndexSpec::below(bound).signed())
-        .map_err(|e| format!("flash-next dflash2: indices: {e}"))
+        .map_err(|e| format!("dflash2: indices: {e}"))
 }
 
 fn pinned(len: usize) -> Result<PinnedBuffer<u32>, String> {
-    PinnedBuffer::zeroed(len).map_err(|e| format!("flash-next dflash2: pinned: {e}"))
+    PinnedBuffer::zeroed(len).map_err(|e| format!("dflash2: pinned: {e}"))
 }
 
 /// Disjoint views of the first `count` blocks of `n` values of `s`.
@@ -135,6 +157,11 @@ fn blocks<T>(mut s: DeviceSliceMut<'_, T>, n: usize, count: usize) -> Vec<Device
         s = rest;
     }
     out
+}
+
+/// The widths every shape-dependent launch takes first.
+fn dims(sh: &Shape) -> (u32, u32, u32, u32) {
+    (sh.embd as u32, sh.heads as u32, sh.kv_heads as u32, sh.ff as u32)
 }
 
 /// A cached window's header (`WindowHeader`): `rows` valid rows ending at
@@ -166,9 +193,22 @@ impl WindowHeader {
     }
 }
 
+/// The shape of a single session's proposal pass, its graph's key
+/// (`ProposeKey`; the session is the state that keeps the graph): the
+/// drafts, the context's first position, the attention's splits and the
+/// draft vocabulary table's rows when the pass scores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ProposeKey {
+    n: usize,
+    first: usize,
+    nsplits: u32,
+    subset: bool,
+    table_count: usize,
+}
+
 /// One session's context (`Dflash2::State`): the K/V rings of the five
-/// layers (F16 `[RING_ROWS][1024]`, position p at row p % RING_ROWS), the
-/// encoded context rows they came from (F16 `[RING_ROWS][2560]`, the same
+/// layers (F16 `[RING_ROWS][kv]`, position p at row p % RING_ROWS), the
+/// encoded context rows they came from (F16 `[RING_ROWS][width]`, the same
 /// rows; a cached window), and the committed positions they hold:
 /// `[first, valid)`, of which the last [`WINDOW`] count. `restore` receives
 /// a cached window (its header, then its rows); `pending` of its rows,
@@ -181,6 +221,7 @@ pub struct State {
     v: Vec<DeviceBuffer<F16>>,
     ctx: DeviceBuffer<F16>,
     restore: DeviceBuffer<u8>,
+    width: usize,
     pub first: usize,
     pub valid: usize,
     pub pending: usize,
@@ -188,14 +229,11 @@ pub struct State {
     table: Vec<u32>,
     table_count: usize,
     stored: StreamFence,
+    /// The session's single-session proposal graphs (Gufo #1787).
+    graphs: GraphCache<ProposeKey>,
 }
 
 impl State {
-    /// Device bytes of one session's state (`StateBytes`).
-    pub const fn bytes() -> usize {
-        LAYERS * 2 * RING_ROWS * KV * 2 + (RING_ROWS + WINDOW) * WINDOW_ROW_BYTES + TABLE_ROWS * 4
-    }
-
     /// Whether a proposal at `pos` has its context (`Ready`).
     pub fn ready(&self, pos: usize) -> bool {
         pos > 0 && self.valid == pos
@@ -235,6 +273,16 @@ impl State {
         self.table_count
     }
 
+    /// The drafter's width: an encoded context row's values.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Bytes of one encoded context row (`WindowRowBytes`).
+    pub fn window_row_bytes(&self) -> usize {
+        self.width * 2
+    }
+
     /// Waits on the host until the context rows queued so far are written
     /// (`AwaitStored`, Gufo #1607). Readers beside the passes (cache
     /// captures) wait for these rows alone instead of the stream they were
@@ -249,15 +297,13 @@ impl State {
     /// The window of the live context (`LiveWindow`): its header and the
     /// (up to two) byte ranges of its rows in the ring, oldest first.
     pub fn live_window(&self) -> (WindowHeader, [std::ops::Range<usize>; 2]) {
+        let row = self.window_row_bytes();
         let lo = self.first.max(self.valid.saturating_sub(WINDOW));
         let rows = self.valid.saturating_sub(lo);
         let r0 = lo % RING_ROWS;
         let head = rows.min(RING_ROWS - r0);
         let header = WindowHeader { rows: rows as u32, end: self.valid as u64 };
-        let ranges = [
-            r0 * WINDOW_ROW_BYTES..(r0 + head) * WINDOW_ROW_BYTES,
-            0..(rows - head) * WINDOW_ROW_BYTES,
-        ];
+        let ranges = [r0 * row..(r0 + head) * row, 0..(rows - head) * row];
         (header, ranges)
     }
 
@@ -336,6 +382,132 @@ impl Default for Request {
     }
 }
 
+/// What a target feature is (`Dflash2::Feature`): at each target layer,
+/// the mean of the four hyper-connection streams of the residual entering
+/// it (incoai's drafter), or the layer's mixed read, the hyper-connection
+/// mix its attention consumes (RadixArk's; the GGUF's
+/// `dflash.target_feature` "hc_mixed").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    StreamMean,
+    MixedRead,
+}
+
+/// The target a drafter attaches to (`Dflash2::Target`'s sizes): its hidden
+/// size (the drafter's width), trunk layers (the target layers lie below)
+/// and vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub width: u32,
+    pub layers: u32,
+    pub vocab: u32,
+}
+
+/// A drafter's hyperparameters as `Open` reads and checks them: its widths,
+/// the target layers and feature its context reads, and its attention.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spec {
+    pub shape: Shape,
+    /// The target layers the features are taken at (`TargetLayers`): the
+    /// GGUF's `dflash.target_layers`, llama.cpp's convention (the layers
+    /// whose inputs follow the checkpoint's target layers).
+    pub target_layers: [u32; 5],
+    pub feature: Feature,
+    pub theta: f32,
+    pub eps: f32,
+    pub softcap: f32,
+    /// `dflash.attention.causal`: block-causal attention.
+    pub causal: bool,
+    pub mask: u32,
+}
+
+impl Spec {
+    /// The drafter of the GGUF at `path`, checked against `target`
+    /// (`Open`'s checks, before any upload): the executor's capture layers
+    /// and feature come from it.
+    pub fn read(path: &Path, target: Target) -> Result<Self, String> {
+        let file =
+            MappedFile::open(path).map_err(|e| format!("DFlash2 draft {}: {e}", path.display()))?;
+        let r = Gguf::parse(file.bytes())
+            .map_err(|e| format!("DFlash2 draft {}: {e}", path.display()))?;
+        Self::of(&r, target).map_err(|e| format!("DFlash2 draft {}: {e}", path.display()))
+    }
+
+    fn of(r: &Gguf<'_>, target: Target) -> Result<Self, String> {
+        if r.string("general.architecture") != Some(&b"dflash"[..]) {
+            return Err("not a DFlash GGUF".into());
+        }
+        if r.tensor("selector_hidden.weight").is_none() {
+            return Err("not a DFlash2 GGUF (no candidate selector)".into());
+        }
+        let dim = |key: &str| r.u32(key).unwrap_or(0) as usize;
+        let shape = Shape {
+            embd: dim("dflash.embedding_length"),
+            heads: dim("dflash.attention.head_count"),
+            kv_heads: dim("dflash.attention.head_count_kv"),
+            ff: dim("dflash.feed_forward_length"),
+        };
+        // llama.cpp's convention: the target layers whose inputs follow
+        // the checkpoint's target layers (incoai's completed layers 5..45,
+        // RadixArk's 19..35, plus one)
+        let ids: Vec<i64> = match r.metadata("dflash.target_layers") {
+            Some(Value::UIntArray(v)) => v.iter().map(|&x| x as i64).collect(),
+            Some(Value::IntArray(v)) => v.clone(),
+            _ => Vec::new(),
+        };
+        let feature = match r.string("dflash.target_feature").unwrap_or_default() {
+            b"hc_mixed" => Feature::MixedRead,
+            b"" | b"stream_mean" => Feature::StreamMean,
+            other => {
+                return Err(format!(
+                    "unsupported DFlash2 target feature {}",
+                    String::from_utf8_lossy(other)
+                ));
+            }
+        };
+        let theta = r.f32("dflash.rope.freq_base").unwrap_or(1e4);
+        let eps = r.f32("dflash.attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
+        let softcap = r.f32("dflash.final_logit_softcapping").unwrap_or(0.0);
+        let causal = r.bool("dflash.attention.causal").unwrap_or(false);
+        let hyper = [
+            ("dflash.block_count", LAYERS),
+            ("dflash.block_size", BLOCK),
+            ("dflash.conv_kernel_size", 2),
+            ("dflash.conv_group_size", 16),
+            ("dflash.selector_rank", d2::RANK),
+            ("dflash.selector_top_k", TOP_K),
+            ("dflash.attention.sliding_window", WINDOW),
+        ];
+        if hyper.iter().any(|&(key, want)| dim(key) != want) || !shape.known() {
+            return Err("unsupported DFlash2 hyperparameters".into());
+        }
+        if shape.embd != target.width as usize {
+            return Err(format!(
+                "DFlash2 width {} is not the target's hidden size {}",
+                shape.embd, target.width
+            ));
+        }
+        let mut target_layers = [0u32; 5];
+        let ok = ids.len() == target_layers.len()
+            && ids.iter().enumerate().all(|(i, &id)| {
+                id >= 1 && id < i64::from(target.layers) && (i == 0 || id > ids[i - 1])
+            });
+        if !ok {
+            return Err("unsupported DFlash2 target layers".into());
+        }
+        for (slot, &id) in target_layers.iter_mut().zip(&ids) {
+            *slot = id as u32;
+        }
+        let Some(mask) = r.u32("tokenizer.ggml.mask_token_id").filter(|&m| m < target.vocab) else {
+            return Err("DFlash2 mask token outside the vocabulary".into());
+        };
+        if !target.vocab.is_multiple_of(16) {
+            return Err("target vocabulary not a multiple of 16".into());
+        }
+        Ok(Self { shape, target_layers, feature, theta, eps, softcap, causal, mask })
+    }
+}
+
 /// A K-quant weight matrix of the Q4_K_M recipe (Q4_K or Q6_K; `Mat`).
 struct Mat {
     w: DeviceTensor<u8>,
@@ -379,7 +551,7 @@ struct Weights {
 }
 
 /// The GEMVs' int8 input (`qa`, `qs`, the block sums `xs`, Q2_K's
-/// 16-value sums `xs16`): 64 rows of up to [`FEATURE_VALUES`] inputs.
+/// 16-value sums `xs16`): 64 rows of up to `feat()` inputs.
 struct Quant {
     qa: DeviceBuffer<u8>,
     qs: DeviceBuffer<f32>,
@@ -460,11 +632,16 @@ struct Inject {
     vraw: DeviceBuffer<f32>,
 }
 
-/// incoai's DFlash2 drafter (`Dflash2`).
+/// A qwen4exp DFlash2 drafter (`Dflash2`).
 pub struct Dflash2 {
     /// The target tensors the drafter shares: the Q8_0 token embedding and
     /// output head.
     target: Arc<DeviceModel>,
+    /// The drafter's widths (a [`d2::SHAPES`] entry).
+    sh: Shape,
+    target_layers: [u32; 5],
+    feature: Feature,
+    causal: bool,
     vocab: u32,
     /// The draft vocabulary's leading head rows (0: none): a subset request
     /// scores them and its session's table.
@@ -538,7 +715,8 @@ impl Queue<'_> {
 
 /// `y[i] = W[i] x` for matrices of one input (F16 rows of `k` values;
 /// `Gemv`): one launch per K-quant type (Q4_K, then Q6_K), the input
-/// quantized once; `ready`: its producer already wrote the int8 copy.
+/// quantized once; `ready`: its producer already wrote the int8 copy;
+/// `row_invariant`: every row rounds as in a launch of its own block.
 #[allow(clippy::too_many_arguments)]
 fn gemv(
     stream: &Stream,
@@ -550,7 +728,8 @@ fn gemv(
     y: &mut [DeviceSliceMut<'_, f32>],
     rows: u32,
     ready: bool,
-) -> Result<(), String> {
+    row_invariant: bool,
+) -> Result<(), PassError> {
     let mut quantized = ready;
     for ty in [GgmlType::Q4K, GgmlType::Q6K] {
         let pick: Vec<usize> = (0..w.len()).filter(|&i| w[i].ty == ty).collect();
@@ -567,7 +746,7 @@ fn gemv(
             .collect();
         let n = pick.len() as u32;
         if quantized {
-            run(
+            launched(
                 k::d2_gemv_k_quantized(
                     stream,
                     ty.id(),
@@ -581,11 +760,12 @@ fn gemv(
                     quant.qs.as_slice(),
                     quant.xs.as_slice(),
                     None,
+                    row_invariant,
                 ),
                 "d2_gemv_k_quantized",
             )?;
         } else {
-            run(
+            launched(
                 k::d2_gemv_k(
                     stream,
                     ty.id(),
@@ -600,6 +780,7 @@ fn gemv(
                     quant.qs.as_mut_slice(),
                     quant.xs.as_mut_slice(),
                     None,
+                    row_invariant,
                 ),
                 "d2_gemv_k",
             )?;
@@ -610,13 +791,14 @@ fn gemv(
 }
 
 /// The K/V rows of at most [`INJECT_ROWS`] encoded context rows `c16`
-/// (F16 `[m][2560]`) at positions `[pos0, pos0 + m)` into a state's rings
+/// (F16 `[m][width]`) at positions `[pos0, pos0 + m)` into a state's rings
 /// `kc`, `vc`, and the rows themselves into its context ring `ctx`
-/// (`StoreContext`, one pass); `quantized`: their int8 copy is in the GEMV
-/// scratch.
+/// (`StoreContext`, one pass, row-invariant); `quantized`: their int8 copy
+/// is in the GEMV scratch.
 #[allow(clippy::too_many_arguments)]
 fn store_context(
     stream: &Stream,
+    sh: &Shape,
     w: &Weights,
     quant: &mut Quant,
     (kraw, vraw): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
@@ -626,11 +808,13 @@ fn store_context(
     pos0: usize,
     quantized: bool,
 ) -> Result<(), String> {
-    let m = c16.len() / E;
+    let (e, heads, kv_heads, ff) = dims(sh);
+    let m = c16.len() / sh.embd;
     if m == 0 || m > INJECT_ROWS || kc.len() < LAYERS || vc.len() < LAYERS {
         return fail("context rows");
     }
-    let kv = INJECT_ROWS * KV;
+    let kvw = sh.kv() as u32;
+    let kv = INJECT_ROWS * sh.kv();
     let ring = u32_of(RING_ROWS, "ring rows")?;
     let p = u32_of(pos0, "position")?;
     // every layer's K and V of the same rows, quantized once
@@ -640,7 +824,8 @@ fn store_context(
         let vs = blocks(vraw.as_mut_slice(), kv, LAYERS);
         let mut y: Vec<DeviceSliceMut<'_, f32>> =
             ks.into_iter().zip(vs).flat_map(|(k, v)| [k, v]).collect();
-        gemv(stream, quant, &wkv, &[KV32; 2 * LAYERS], E32, c16, &mut y, m as u32, quantized)?;
+        gemv(stream, quant, &wkv, &[kvw; 2 * LAYERS], e, c16, &mut y, m as u32, quantized, true)
+            .map_err(message)?;
     }
     let knorm: Vec<DeviceSlice<'_, f32>> = w.layers.iter().map(|y| y.k_norm.view()).collect();
     let kk: Vec<DeviceSlice<'_, f32>> =
@@ -652,6 +837,10 @@ fn store_context(
     run(
         k::d2_kv_store5(
             stream,
+            e,
+            heads,
+            kv_heads,
+            ff,
             LAYERS as u32,
             &kk,
             &vv,
@@ -659,7 +848,7 @@ fn store_context(
             &mut kcs,
             &mut vcs,
             &[ring; LAYERS],
-            KV32,
+            kvw,
             p,
             m as u32,
             theta,
@@ -667,12 +856,26 @@ fn store_context(
         ),
         "d2_kv_store5",
     )?;
-    run(k::d2_store_ring(stream, c16, ctx.as_mut_slice(), ring, p, m as u32), "d2_store_ring")
+    run(
+        k::d2_store_ring(
+            stream,
+            e,
+            heads,
+            kv_heads,
+            ff,
+            c16,
+            ctx.as_mut_slice(),
+            ring,
+            p,
+            m as u32,
+        ),
+        "d2_store_ring",
+    )
 }
 
 impl Dflash2 {
     /// Opens and uploads the drafter at `path` (`Open`). `target` holds the
-    /// Q8_0 token embedding and output head of 2560 columns; `prefix` is
+    /// Q8_0 token embedding and output head of its hidden size; `prefix` is
     /// the draft vocabulary's head rows (0: none).
     pub fn open(
         stream: &Stream,
@@ -692,53 +895,23 @@ impl Dflash2 {
     ) -> Result<Self, String> {
         let file = Arc::new(MappedFile::open(path).map_err(|e| e.to_string())?);
         let r = Gguf::parse(file.bytes()).map_err(|e| e.to_string())?;
-        if r.string("general.architecture") != Some(&b"dflash"[..]) {
-            return Err("not a DFlash GGUF".into());
-        }
-        if r.tensor("selector_hidden.weight").is_none() {
-            return Err("not a DFlash2 GGUF (no candidate selector)".into());
-        }
-        let hyper = [
-            ("dflash.block_count", 5),
-            ("dflash.embedding_length", E32),
-            ("dflash.feed_forward_length", d2::FF as u32),
-            ("dflash.attention.head_count", 32),
-            ("dflash.attention.head_count_kv", 8),
-            ("dflash.block_size", 8),
-            ("dflash.conv_kernel_size", 2),
-            ("dflash.conv_group_size", 16),
-            ("dflash.selector_rank", 256),
-            ("dflash.selector_top_k", 16),
-            ("dflash.attention.sliding_window", WINDOW as u32),
-        ];
-        if hyper.iter().any(|&(key, want)| r.u32(key) != Some(want)) {
-            return Err("unsupported DFlash2 hyperparameters".into());
-        }
-        // llama.cpp's convention: the target layers whose inputs are the
-        // features (incoai's completed layers 5..45, plus one)
-        let ids: Vec<i64> = match r.metadata("dflash.target_layers") {
-            Some(Value::UIntArray(v)) => v.iter().map(|&x| x as i64).collect(),
-            Some(Value::IntArray(v)) => v.clone(),
-            _ => Vec::new(),
-        };
-        if ids != TARGET_LAYERS.map(i64::from) {
-            return Err("unsupported DFlash2 target layers".into());
-        }
-        let theta = r.f32("dflash.rope.freq_base").unwrap_or(1e4);
-        let eps = r.f32("dflash.attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
-        let softcap = r.f32("dflash.final_logit_softcapping").unwrap_or(0.0);
-        let vocab = target.config.vocab_size;
-        let Some(mask_id) = r.u32("tokenizer.ggml.mask_token_id").filter(|&m| m < vocab) else {
-            return Err("DFlash2 mask token outside the vocabulary".into());
-        };
-        if !vocab.is_multiple_of(16) {
-            return Err("target vocabulary not a multiple of 16".into());
-        }
+        let config = &target.config;
+        let spec = Spec::of(
+            &r,
+            Target {
+                width: config.hidden_size,
+                layers: config.num_layers,
+                vocab: config.vocab_size,
+            },
+        )?;
+        let sh = spec.shape;
+        let (e32, heads, kv_heads, ff) = dims(&sh);
+        let vocab = config.vocab_size;
         let (embd, head) = (&target.token_embd, &target.output);
         if embd.format() != GgmlType::Q8_0
             || head.format() != GgmlType::Q8_0
-            || embd.cols != E32
-            || head.cols != E32
+            || embd.cols != e32
+            || head.cols != e32
             || head.rows < vocab
             || embd.rows < vocab
         {
@@ -746,7 +919,8 @@ impl Dflash2 {
         }
         let head_rows = vocab as usize;
         let v = u64::from(vocab);
-        if r.tensor("selector_predecessor.weight").is_none_or(|t| t.elements() != v * 256) {
+        let rank = d2::RANK as u64;
+        if r.tensor("selector_predecessor.weight").is_none_or(|t| t.elements() != v * rank) {
             return Err("unexpected DFlash2 selector codebooks".into());
         }
         let mut q = Queue {
@@ -755,30 +929,32 @@ impl Dflash2 {
             f32s: Vec::new(),
             mats: Vec::new(),
         };
-        let e = E as u64;
-        q.mat(&r, &file, "fc.weight", e, d2::FEAT as u64)?;
+        let e = sh.embd as u64;
+        let (qw, kvw, ffw) = (sh.q() as u64, sh.kv() as u64, sh.ff as u64);
+        let coef = sh.conv_coef() as u64;
+        q.mat(&r, &file, "fc.weight", e, sh.feat() as u64)?;
         q.f32(&r, &file, "enc.output_norm.weight", e)?;
         q.f32(&r, &file, "output_norm.weight", e)?;
-        q.mat(&r, &file, "selector_hidden.weight", 256, e)?;
-        q.mat(&r, &file, "selector_predecessor.weight", v, 256)?;
-        q.mat(&r, &file, "selector_successor.weight", v, 256)?;
+        q.mat(&r, &file, "selector_hidden.weight", rank, e)?;
+        q.mat(&r, &file, "selector_predecessor.weight", v, rank)?;
+        q.mat(&r, &file, "selector_successor.weight", v, rank)?;
         for l in 0..LAYERS {
             let b = format!("blk.{l}.");
             q.f32(&r, &file, &format!("{b}attn_norm.weight"), e)?;
             q.f32(&r, &file, &format!("{b}ffn_norm.weight"), e)?;
-            q.f32(&r, &file, &format!("{b}attn_q_norm.weight"), 128)?;
-            q.f32(&r, &file, &format!("{b}attn_k_norm.weight"), 128)?;
-            q.mat(&r, &file, &format!("{b}attn_q.weight"), d2::Q as u64, e)?;
-            q.mat(&r, &file, &format!("{b}attn_k.weight"), KV as u64, e)?;
-            q.mat(&r, &file, &format!("{b}attn_v.weight"), KV as u64, e)?;
-            q.mat(&r, &file, &format!("{b}attn_output.weight"), e, d2::Q as u64)?;
-            q.mat(&r, &file, &format!("{b}ffn_gate.weight"), d2::FF as u64, e)?;
-            q.mat(&r, &file, &format!("{b}ffn_up.weight"), d2::FF as u64, e)?;
-            q.mat(&r, &file, &format!("{b}ffn_down.weight"), e, d2::FF as u64)?;
+            q.f32(&r, &file, &format!("{b}attn_q_norm.weight"), d2::HEAD as u64)?;
+            q.f32(&r, &file, &format!("{b}attn_k_norm.weight"), d2::HEAD as u64)?;
+            q.mat(&r, &file, &format!("{b}attn_q.weight"), qw, e)?;
+            q.mat(&r, &file, &format!("{b}attn_k.weight"), kvw, e)?;
+            q.mat(&r, &file, &format!("{b}attn_v.weight"), kvw, e)?;
+            q.mat(&r, &file, &format!("{b}attn_output.weight"), e, qw)?;
+            q.mat(&r, &file, &format!("{b}ffn_gate.weight"), ffw, e)?;
+            q.mat(&r, &file, &format!("{b}ffn_up.weight"), ffw, e)?;
+            q.mat(&r, &file, &format!("{b}ffn_down.weight"), e, ffw)?;
             q.f32(&r, &file, &format!("{b}attn_conv_base"), 4 * e)?;
             q.f32(&r, &file, &format!("{b}ffn_conv_base"), 4 * e)?;
-            q.mat(&r, &file, &format!("{b}attn_conv_proj.weight"), d2::CONV_COEF as u64, e)?;
-            q.mat(&r, &file, &format!("{b}ffn_conv_proj.weight"), d2::CONV_COEF as u64, e)?;
+            q.mat(&r, &file, &format!("{b}attn_conv_proj.weight"), coef, e)?;
+            q.mat(&r, &file, &format!("{b}ffn_conv_proj.weight"), coef, e)?;
         }
         let Queue { up, total, f32s, mats } = q;
         // complete on return, also after a failed copy
@@ -831,43 +1007,45 @@ impl Dflash2 {
             });
         }
         let w = Weights { layers, fc, sel_hidden, pcb, scb, enc_norm, out_norm };
+        let (embd_w, feat) = (sh.embd, sh.feat());
+        // GEMV activation scratch: 64 rows of up to feat() inputs
         let quant = Quant {
-            qa: alloc(stream, d2::quant_bytes(d2::GEMV_ROWS, d2::GEMV_K))?,
-            qs: alloc(stream, d2::quant_scales(d2::GEMV_ROWS, d2::GEMV_K))?,
-            xs: alloc(stream, d2::quant_scales(d2::GEMV_ROWS, d2::GEMV_K))?,
-            xs16: alloc(stream, d2::quant_sums16(d2::GEMV_ROWS, d2::GEMV_K))?,
+            qa: alloc(stream, d2::quant_bytes(d2::GEMV_ROWS, feat))?,
+            qs: alloc(stream, d2::quant_scales(d2::GEMV_ROWS, feat))?,
+            xs: alloc(stream, d2::quant_scales(d2::GEMV_ROWS, feat))?,
+            xs16: alloc(stream, d2::quant_sums16(d2::GEMV_ROWS, feat))?,
         };
         let mut blk = Block {
-            x: alloc(stream, R * E)?,
-            h: alloc(stream, R * E)?,
-            y: alloc(stream, R * E)?,
-            h16: alloc(stream, R * E)?,
-            hc16: alloc(stream, R * E)?,
-            a16: alloc(stream, R * d2::FF)?,
-            q: alloc(stream, R * d2::Q)?,
-            o16: alloc(stream, R * d2::Q)?,
+            x: alloc(stream, R * embd_w)?,
+            h: alloc(stream, R * embd_w)?,
+            y: alloc(stream, R * embd_w)?,
+            h16: alloc(stream, R * embd_w)?,
+            hc16: alloc(stream, R * embd_w)?,
+            a16: alloc(stream, R * sh.ff)?,
+            q: alloc(stream, R * sh.q())?,
+            o16: alloc(stream, R * sh.q())?,
             succ_f: alloc(stream, R * TOP_K * d2::RANK)?,
             pred_f: alloc(stream, R * TOP_K * d2::RANK)?,
             panc_f: alloc(stream, S * d2::RANK)?,
-            k: alloc(stream, R * KV)?,
-            v: alloc(stream, R * KV)?,
-            g: alloc(stream, R * d2::FF)?,
-            u: alloc(stream, R * d2::FF)?,
-            coef: alloc(stream, R * d2::CONV_COEF)?,
+            k: alloc(stream, R * sh.kv())?,
+            v: alloc(stream, R * sh.kv())?,
+            g: alloc(stream, R * sh.ff)?,
+            u: alloc(stream, R * sh.ff)?,
+            coef: alloc(stream, R * sh.conv_coef())?,
             hid: alloc(stream, R * d2::RANK)?,
             logits: alloc(stream, R * head_rows)?,
-            head2: alloc(stream, d2::q2k_bytes(head_rows, E))?,
+            head2: alloc(stream, d2::q2k_bytes(head_rows, embd_w))?,
             cand_v: alloc(stream, R * d2::SHORTLIST)?,
             cand_x: alloc(stream, R * d2::SHORTLIST)?,
             cand_i: indices(stream, R * d2::SHORTLIST, vocab)?,
             tab_x: alloc(stream, R * TABLE_ROWS)?,
             tables: indices(stream, S * TABLE_ROWS, vocab)?,
-            wsa: alloc(stream, S * ATTN_WS)?,
+            wsa: alloc(stream, S * sh.attn_ws_floats(d2::ATTN_SPLITS))?,
             tk_ws: alloc(stream, d2::top_k_workspace(R, head_rows))?,
             tk_vals: alloc(stream, R * TOP_K)?,
             tk_list: alloc(stream, R * TOP_K)?,
             tk_ids: indices(stream, R * TOP_K, vocab)?,
-            mask: alloc(stream, E)?,
+            mask: alloc(stream, embd_w)?,
             d_anchor: indices(stream, S, vocab)?,
             d_pos: indices(stream, S, POS_BOUND)?,
             d_tok: alloc(stream, R)?,
@@ -879,37 +1057,47 @@ impl Dflash2 {
                 stream,
                 head.view(),
                 u32_of(head_rows, "head rows")?,
-                E32,
+                e32,
                 blk.head2.as_mut_slice(),
             ),
             "d2_q8_to_q2k",
         )?;
         let inj = Inject {
-            c16: alloc(stream, INJECT_ROWS * E)?,
-            c: alloc(stream, INJECT_ROWS * E)?,
-            kraw: alloc(stream, LAYERS * INJECT_ROWS * KV)?,
-            vraw: alloc(stream, LAYERS * INJECT_ROWS * KV)?,
+            c16: alloc(stream, INJECT_ROWS * embd_w)?,
+            c: alloc(stream, INJECT_ROWS * embd_w)?,
+            kraw: alloc(stream, LAYERS * INJECT_ROWS * sh.kv())?,
+            vraw: alloc(stream, LAYERS * INJECT_ROWS * sh.kv())?,
         };
         // The mask row: the target's embedding of the mask token.
-        stream.upload_indices(&[mask_id], &mut blk.d_anchor).map_err(|e| format!("mask: {e}"))?;
-        k::d2_embed_row(
-            stream,
-            embd.view(),
-            blk.d_anchor.slice(0..1),
-            blk.mask.as_mut_slice(),
-            vocab as usize,
-        )
-        .map_err(|e| format!("mask: {e}"))?;
+        stream.upload_indices(&[spec.mask], &mut blk.d_anchor).map_err(|e| format!("mask: {e}"))?;
+        run(
+            k::d2_embed_row(
+                stream,
+                e32,
+                heads,
+                kv_heads,
+                ff,
+                embd.view(),
+                blk.d_anchor.slice(0..1),
+                blk.mask.as_mut_slice(),
+                vocab as usize,
+            ),
+            "mask",
+        )?;
         stream.synchronize().map_err(|e| format!("mask: {e}"))?;
         file.release_pages();
         let weight_bytes = total;
         Ok(Self {
+            sh,
+            target_layers: spec.target_layers,
+            feature: spec.feature,
+            causal: spec.causal,
             vocab,
             prefix,
             head_rows,
-            theta,
-            eps,
-            softcap,
+            theta: spec.theta,
+            eps: spec.eps,
+            softcap: spec.softcap,
             weight_bytes,
             w,
             quant,
@@ -927,6 +1115,45 @@ impl Dflash2 {
         self.weight_bytes
     }
 
+    /// The drafter's widths.
+    pub fn shape(&self) -> Shape {
+        self.sh
+    }
+
+    /// The target layers the features are taken at (`TargetLayers`).
+    pub fn target_layers(&self) -> [u32; 5] {
+        self.target_layers
+    }
+
+    pub fn feature(&self) -> Feature {
+        self.feature
+    }
+
+    /// The drafter's width (the target's hidden size, `Width`).
+    pub fn width(&self) -> usize {
+        self.sh.embd
+    }
+
+    /// Features per committed row (F16, `FeatureValues`).
+    pub fn feature_values(&self) -> usize {
+        self.sh.feat()
+    }
+
+    /// A cached window's row and total bytes (`WindowRowBytes`,
+    /// `WindowBytes`).
+    pub fn window_row_bytes(&self) -> usize {
+        self.sh.embd * 2
+    }
+
+    pub fn window_bytes(&self) -> usize {
+        window_bytes(self.sh.embd)
+    }
+
+    /// Device bytes of one session's state (`StateBytes`).
+    pub fn state_bytes(&self) -> usize {
+        state_bytes(&self.sh)
+    }
+
     /// Whether subset requests may score the draft vocabulary
     /// (`HasSubset`).
     pub fn has_subset(&self) -> bool {
@@ -935,7 +1162,7 @@ impl Dflash2 {
 
     /// A session's state (`NewState`), empty.
     pub fn new_state(&self, stream: &Stream) -> Result<State, String> {
-        let ring = RING_ROWS * KV;
+        let ring = RING_ROWS * self.sh.kv();
         let mut k = Vec::with_capacity(LAYERS);
         let mut v = Vec::with_capacity(LAYERS);
         for _ in 0..LAYERS {
@@ -945,8 +1172,9 @@ impl Dflash2 {
         Ok(State {
             k,
             v,
-            ctx: alloc(stream, RING_ROWS * E)?,
-            restore: alloc(stream, WINDOW_BYTES)?,
+            ctx: alloc(stream, RING_ROWS * self.sh.embd)?,
+            restore: alloc(stream, self.window_bytes())?,
+            width: self.sh.embd,
             first: 0,
             valid: 0,
             pending: 0,
@@ -954,11 +1182,12 @@ impl Dflash2 {
             table: vec![0; TABLE_ROWS],
             table_count: 0,
             stored: StreamFence::new().map_err(|e| format!("DFlash2 session event: {e}"))?,
+            graphs: GraphCache::new(),
         })
     }
 
     /// Writes the context rows of committed positions `[pos0, pos0 + n)`
-    /// from their features (F16 `[n][FEATURE_VALUES]`; `Inject`).
+    /// from their features (F16 `[n][feature_values()]`; `Inject`).
     pub fn inject(
         &mut self,
         stream: &Stream,
@@ -970,7 +1199,13 @@ impl Dflash2 {
         if n == 0 {
             return Ok(());
         }
-        if feats.len() < n * FEATURE_VALUES {
+        let (sh, feat) = (self.sh, self.sh.feat());
+        let (e, heads, kv_heads, ff) = dims(&sh);
+        let rows = sh.embd;
+        if st.width != rows {
+            return fail("a state of another drafter");
+        }
+        if feats.len() < n * feat {
             return fail("features shorter than their rows");
         }
         // a gap (or a rewrite reaching back past the ring's slack): the
@@ -981,30 +1216,40 @@ impl Dflash2 {
         let Self { w, quant, inj, theta, eps, .. } = self;
         let Inject { c16, c, kraw, vraw } = inj;
         let State { k: kc, v: vc, ctx, .. } = st;
-        let mut done = 0;
+        // The ring keeps the last RING_ROWS positions: earlier rows of a
+        // longer injection would be overwritten before this call returns,
+        // so a long prompt pass encodes only its tail and leaves the same
+        // ring.
+        let mut done = n.saturating_sub(RING_ROWS);
         while done < n {
             let m = (n - done).min(INJECT_ROWS);
             gemv(
                 stream,
                 quant,
                 &[&w.fc],
-                &[E32],
-                d2::FEAT as u32,
-                feats.range(done * FEATURE_VALUES..(done + m) * FEATURE_VALUES),
+                &[e],
+                feat as u32,
+                feats.range(done * feat..(done + m) * feat),
                 &mut [c.as_mut_slice()],
                 m as u32,
                 false,
-            )?;
+                true,
+            )
+            .map_err(message)?;
             // the encoded rows, and their int8 copy for the K/V projections
             {
                 let (qa, qs, xs) = quant.kq(true);
                 run(
                     k::d2_rms_norm(
                         stream,
-                        c.slice(0..m * E),
+                        e,
+                        heads,
+                        kv_heads,
+                        ff,
+                        c.slice(0..m * rows),
                         w.enc_norm.view(),
                         None,
-                        Some(c16.slice_mut(0..m * E)),
+                        Some(c16.slice_mut(0..m * rows)),
                         m as u32,
                         *eps,
                         qa,
@@ -1016,12 +1261,13 @@ impl Dflash2 {
             }
             store_context(
                 stream,
+                &sh,
                 w,
                 quant,
                 (kraw, vraw),
                 (*theta, *eps),
                 (kc, vc, ctx),
-                c16.slice(0..m * E),
+                c16.slice(0..m * rows),
                 pos0 + done,
                 true,
             )?;
@@ -1034,7 +1280,7 @@ impl Dflash2 {
         Ok(())
     }
 
-    /// The encoded context rows of `n` feature rows (F16 `[n][2560]` to
+    /// The encoded context rows of `n` feature rows (F16 `[n][width]` to
     /// `out`): a window cached at an in-pass checkpoint (`Encode`).
     pub fn encode(
         &mut self,
@@ -1043,7 +1289,10 @@ impl Dflash2 {
         n: usize,
         mut out: DeviceSliceMut<'_, F16>,
     ) -> Result<(), String> {
-        if feats.len() < n * FEATURE_VALUES || out.len() < n * E {
+        let (sh, feat) = (self.sh, self.sh.feat());
+        let (e, heads, kv_heads, ff) = dims(&sh);
+        let rows = sh.embd;
+        if feats.len() < n * feat || out.len() < n * rows {
             return fail("window rows shorter than their features");
         }
         let Self { w, quant, inj, eps, .. } = self;
@@ -1054,20 +1303,26 @@ impl Dflash2 {
                 stream,
                 quant,
                 &[&w.fc],
-                &[E32],
-                d2::FEAT as u32,
-                feats.range(done * FEATURE_VALUES..(done + m) * FEATURE_VALUES),
+                &[e],
+                feat as u32,
+                feats.range(done * feat..(done + m) * feat),
                 &mut [inj.c.as_mut_slice()],
                 m as u32,
                 false,
-            )?;
+                true,
+            )
+            .map_err(message)?;
             run(
                 k::d2_rms_norm(
                     stream,
-                    inj.c.slice(0..m * E),
+                    e,
+                    heads,
+                    kv_heads,
+                    ff,
+                    inj.c.slice(0..m * rows),
                     w.enc_norm.view(),
                     None,
-                    Some(out.reborrow().range(done * E..(done + m) * E)),
+                    Some(out.reborrow().range(done * rows..(done + m) * rows)),
                     m as u32,
                     *eps,
                     None,
@@ -1090,11 +1345,12 @@ impl Dflash2 {
         let n = st.pending.min(WINDOW);
         let pos0 = st.pending_end - n;
         st.pending = 0;
+        let sh = self.sh;
+        let (rows, row_bytes) = (sh.embd, self.window_row_bytes());
         let Self { w, quant, inj, theta, eps, .. } = self;
         let State { k: kc, v: vc, ctx, restore, stored, .. } = st;
-        let Some(rows) = restore
-            .slice(WINDOW_HEADER_BYTES..WINDOW_HEADER_BYTES + n * WINDOW_ROW_BYTES)
-            .cast::<F16>()
+        let Some(restored) =
+            restore.slice(WINDOW_HEADER_BYTES..WINDOW_HEADER_BYTES + n * row_bytes).cast::<F16>()
         else {
             return fail("restored window rows");
         };
@@ -1104,12 +1360,13 @@ impl Dflash2 {
             let m = (n - done).min(INJECT_ROWS);
             store_context(
                 stream,
+                &sh,
                 w,
                 quant,
                 (&mut inj.kraw, &mut inj.vraw),
                 (*theta, *eps),
                 (kc, vc, ctx),
-                rows.range(done * E..(done + m) * E),
+                restored.range(done * rows..(done + m) * rows),
                 pos0 + done,
                 false,
             )?;
@@ -1122,22 +1379,29 @@ impl Dflash2 {
     }
 
     /// One block per request (1..=[`MAX_SESSIONS`]), `states[g]` the context
-    /// of `req[g]`, then waits for the stream (`Propose`).
+    /// of `req[g]`, then waits for the stream (`Propose`). With a sampled
+    /// request in the batch every request gets the drafts it gets alone,
+    /// bit for bit, given the `subset` rule (a sampled request shares a
+    /// batch only with requests of its own `subset`, Gufo #1775). A single
+    /// session's pass up to the selector replays its state's graph of the
+    /// pass's shape (Gufo #1787).
     pub fn propose(
         &mut self,
         stream: &Stream,
         req: &mut [Request],
-        states: &[&State],
+        states: &mut [&mut State],
     ) -> Result<(), String> {
         let ns = req.len();
         if !(1..=S).contains(&ns) || states.len() != ns {
             return fail("bad proposal batch");
         }
+        let sh = self.sh;
         let Self {
             w,
             theta,
             eps,
             softcap,
+            causal,
             vocab,
             prefix,
             head_rows,
@@ -1150,15 +1414,29 @@ impl Dflash2 {
             target,
             ..
         } = self;
-        let (theta, eps, softcap, vocab, prefix, head_rows) =
-            (*theta, *eps, *softcap, *vocab, *prefix, *head_rows);
+        let fixed = Fixed {
+            sh,
+            w,
+            target,
+            theta: *theta,
+            eps: *eps,
+            causal: *causal,
+            vocab: *vocab,
+            prefix: *prefix,
+            head_rows: *head_rows,
+        };
+        let softcap = *softcap;
         let mut nmax = 0;
+        // A sampled session's drafts decide its text: with one in the batch
+        // every row rounds as when its session drafts alone.
+        let mut invariant = false;
         {
             let anchors = h_anchor.host_mut().map_err(|e| e.to_string())?;
             let positions = h_pos.host_mut().map_err(|e| e.to_string())?;
             for (g, r) in req.iter_mut().enumerate() {
                 r.n = r.n.min(MAX_DRAFT);
                 nmax = nmax.max(r.n);
+                invariant = invariant || (ns > 1 && r.sampled);
                 // the kernels' int32 values (refused below when out of range)
                 anchors[g] = r.anchor as u32;
                 positions[g] = u32::try_from(r.pos).unwrap_or(u32::MAX);
@@ -1169,260 +1447,6 @@ impl Dflash2 {
         }
         stream.upload_indices_async(h_anchor, ns, &mut blk.d_anchor).map_err(|e| e.to_string())?;
         stream.upload_indices_async(h_pos, ns, &mut blk.d_pos).map_err(|e| e.to_string())?;
-        let row = |g: usize| g * BLOCK;
-        let rows = (BLOCK * ns) as u32;
-        let ring = u32_of(RING_ROWS, "ring rows")?;
-        // Every matrix is a K-quant: each producer writes the int8 copy its
-        // consumer reads, no F16 copies.
-        {
-            let (qa, qs, xs) = quant.kq(true);
-            run(
-                k::d2_embed(
-                    stream,
-                    target.token_embd.view(),
-                    blk.d_anchor.slice(0..ns),
-                    blk.mask.as_slice(),
-                    w.layers[0].attn_norm.view(),
-                    blk.x.as_mut_slice(),
-                    blk.h.as_mut_slice(),
-                    None,
-                    ns as u32,
-                    eps,
-                    qa,
-                    qs,
-                    xs,
-                    vocab as usize,
-                ),
-                "d2_embed",
-            )?;
-        }
-        for l in 0..LAYERS {
-            let ly = &w.layers[l];
-            // attention, wrapped in the attention convolution
-            gemv(
-                stream,
-                quant,
-                &[&ly.aconv],
-                &[d2::CONV_COEF as u32],
-                E32,
-                blk.h16.as_slice(),
-                &mut [blk.coef.as_mut_slice()],
-                rows,
-                true,
-            )?;
-            {
-                let (qa, qs, xs) = quant.kq(true);
-                run(
-                    k::d2_dyn_conv(
-                        stream,
-                        blk.h.as_slice(),
-                        blk.coef.as_slice(),
-                        ly.aconv_base.view(),
-                        0,
-                        None,
-                        None,
-                        rows,
-                        qa,
-                        qs,
-                        xs,
-                    ),
-                    "d2_dyn_conv",
-                )?;
-            }
-            gemv(
-                stream,
-                quant,
-                &[&ly.wq, &ly.wk, &ly.wv],
-                &[d2::Q as u32, KV32, KV32],
-                E32,
-                blk.a16.as_slice(),
-                &mut [blk.q.as_mut_slice(), blk.k.as_mut_slice(), blk.v.as_mut_slice()],
-                rows,
-                true,
-            )?;
-            run(
-                k::d2_qk_norm_rope(
-                    stream,
-                    blk.q.slice_mut(0..ns * BLOCK * d2::Q),
-                    blk.k.slice_mut(0..ns * BLOCK * KV),
-                    ly.q_norm.view(),
-                    ly.k_norm.view(),
-                    blk.d_pos.slice(0..ns),
-                    theta,
-                    eps,
-                    ns as u32,
-                ),
-                "d2_qk_norm_rope",
-            )?;
-            {
-                let kc: Vec<DeviceSlice<'_, F16>> =
-                    states.iter().map(|st| st.k[l].as_slice()).collect();
-                let vc: Vec<DeviceSlice<'_, F16>> =
-                    states.iter().map(|st| st.v[l].as_slice()).collect();
-                // block row 0 sees keys within WINDOW - 1 positions
-                let window = WINDOW - 1;
-                let mut first = Vec::with_capacity(ns);
-                let mut nsplits = Vec::with_capacity(ns);
-                for (rq, st) in req.iter().zip(states) {
-                    first.push(u32_of(st.first, "context start")?);
-                    let lo = st.first.max(rq.pos.saturating_sub(window));
-                    nsplits.push(d2::attn_splits(rq.pos.saturating_sub(lo) + BLOCK) as u32);
-                }
-                let mut ws: Vec<DeviceSliceMut<'_, f32>> =
-                    blocks(blk.wsa.as_mut_slice(), ATTN_WS, ns)
-                        .into_iter()
-                        .zip(&nsplits)
-                        .map(|(s, &splits)| s.range(0..d2::attn_ws_floats(splits as usize)))
-                        .collect();
-                // the wo input's int8 copy (session g's rows 8g ..)
-                let (qa, qs, xs) = quant.kq(true);
-                run(
-                    k::d2_attn(
-                        stream,
-                        ns as u32,
-                        blk.q.slice(0..ns * BLOCK * d2::Q),
-                        blk.k.slice(0..ns * BLOCK * KV),
-                        blk.v.slice(0..ns * BLOCK * KV),
-                        &kc,
-                        &vc,
-                        &vec![ring; ns],
-                        blk.d_pos.slice(0..ns),
-                        window as u32,
-                        &first,
-                        &mut ws,
-                        &nsplits,
-                        None,
-                        qa,
-                        qs,
-                        xs,
-                    ),
-                    "d2_attn",
-                )?;
-            }
-            gemv(
-                stream,
-                quant,
-                &[&ly.wo],
-                &[E32],
-                d2::Q as u32,
-                blk.o16.as_slice(),
-                &mut [blk.y.as_mut_slice()],
-                rows,
-                true,
-            )?;
-            {
-                let (qa, qs, xs) = quant.kq(true);
-                run(
-                    k::d2_conv_add_norm(
-                        stream,
-                        blk.y.as_slice(),
-                        blk.coef.as_slice(),
-                        ly.aconv_base.view(),
-                        blk.x.as_mut_slice(),
-                        ly.ffn_norm.view(),
-                        blk.h.as_mut_slice(),
-                        None,
-                        rows,
-                        eps,
-                        qa,
-                        qs,
-                        xs,
-                    ),
-                    "d2_conv_add_norm",
-                )?;
-            }
-            // MLP, wrapped in the MLP convolution
-            gemv(
-                stream,
-                quant,
-                &[&ly.fconv],
-                &[d2::CONV_COEF as u32],
-                E32,
-                blk.h16.as_slice(),
-                &mut [blk.coef.as_mut_slice()],
-                rows,
-                true,
-            )?;
-            {
-                let (qa, qs, xs) = quant.kq(true);
-                run(
-                    k::d2_dyn_conv(
-                        stream,
-                        blk.h.as_slice(),
-                        blk.coef.as_slice(),
-                        ly.fconv_base.view(),
-                        0,
-                        None,
-                        None,
-                        rows,
-                        qa,
-                        qs,
-                        xs,
-                    ),
-                    "d2_dyn_conv",
-                )?;
-            }
-            gemv(
-                stream,
-                quant,
-                &[&ly.wg, &ly.wu],
-                &[d2::FF as u32, d2::FF as u32],
-                E32,
-                blk.a16.as_slice(),
-                &mut [blk.g.as_mut_slice(), blk.u.as_mut_slice()],
-                rows,
-                true,
-            )?;
-            {
-                let (qa, qs, xs) = quant.kq(true);
-                run(
-                    k::d2_swiglu(
-                        stream,
-                        blk.g.slice(0..rows as usize * d2::FF),
-                        blk.u.slice(0..rows as usize * d2::FF),
-                        None,
-                        rows * d2::FF as u32,
-                        qa,
-                        qs,
-                        xs,
-                    ),
-                    "d2_swiglu",
-                )?;
-            }
-            gemv(
-                stream,
-                quant,
-                &[&ly.wd],
-                &[E32],
-                d2::FF as u32,
-                blk.a16.as_slice(),
-                &mut [blk.y.as_mut_slice()],
-                rows,
-                true,
-            )?;
-            // the last norm writes F16 rows for the head (compacted below)
-            let next = w.layers.get(l + 1);
-            let norm = next.map_or(w.out_norm.view(), |n| n.attn_norm.view());
-            let (qa, qs, xs) = quant.kq(next.is_some());
-            run(
-                k::d2_conv_add_norm(
-                    stream,
-                    blk.y.as_slice(),
-                    blk.coef.as_slice(),
-                    ly.fconv_base.view(),
-                    blk.x.as_mut_slice(),
-                    norm,
-                    blk.h.as_mut_slice(),
-                    next.is_none().then(|| blk.h16.as_mut_slice()),
-                    rows,
-                    eps,
-                    qa,
-                    qs,
-                    xs,
-                ),
-                "d2_conv_add_norm",
-            )?;
-        }
         // The head and the selector read only the rows proposals come from:
         // proposal j of session g comes from block row j + 1 (compacted).
         let mut off = [0usize; S];
@@ -1431,337 +1455,747 @@ impl Dflash2 {
             off[g] = hrows;
             hrows += rq.n;
         }
-        if ns > 1 {
-            for (g, rq) in req.iter().enumerate().filter(|(_, rq)| rq.n > 0) {
-                let src = (row(g) + 1) * E;
-                stream
-                    .copy(
-                        blk.h16.slice(src..src + rq.n * E),
-                        blk.hc16.slice_mut(off[g] * E..(off[g] + rq.n) * E),
-                    )
-                    .map_err(|e| format!("head rows: {e}"))?;
-            }
+        let subset = *prefix > 0 && req.iter().all(|rq| rq.n == 0 || rq.subset);
+        // block row 0 sees keys within WINDOW - 1 positions
+        let mut first = Vec::with_capacity(ns);
+        let mut nsplits = Vec::with_capacity(ns);
+        for (rq, st) in req.iter().zip(states.iter()) {
+            first.push(u32_of(st.first, "context start")?);
+            let lo = st.first.max(rq.pos.saturating_sub(WINDOW - 1));
+            nsplits.push(d2::attn_splits(rq.pos.saturating_sub(lo) + BLOCK) as u32);
         }
-        // one session: rows 1..n of its block
-        let hh =
-            if ns > 1 { blk.hc16.slice(0..hrows * E) } else { blk.h16.slice(E..(1 + hrows) * E) };
-        let hrows32 = hrows as u32;
-        let nids = hrows * TOP_K;
-        // a shortlist from the draft-only Q2_K head, its exact Q8_0 logits,
-        // the best 16. The draft vocabulary shortlists the head's leading
-        // rows and adds its table's rows, exactly scored.
-        let subset = prefix > 0 && req.iter().all(|rq| rq.n == 0 || rq.subset);
-        let (m, n) = if subset { (prefix, prefix) } else { (head_rows as u32, vocab) };
-        run(
-            k::d2_gemv_k(
-                stream,
-                GgmlType::Q2K.id(),
-                1,
-                &[blk.head2.as_slice()],
-                &[m],
-                E32,
-                hh,
-                &mut [blk.logits.as_mut_slice()],
-                hrows32,
-                quant.qa.as_mut_slice(),
-                quant.qs.as_mut_slice(),
-                quant.xs.as_mut_slice(),
-                Some(quant.xs16.as_mut_slice()),
-            ),
-            "d2_gemv_k",
-        )?;
-        run(
-            k::d2_top_k(
-                stream,
-                blk.logits.as_slice(),
-                m,
-                n,
-                hrows32,
-                blk.tk_ws.as_mut_slice(),
-                blk.cand_v.as_mut_slice(),
-                blk.cand_i.view_mut(),
-                d2::SHORTLIST as u32,
-            ),
-            "d2_top_k",
-        )?;
-        run(
-            k::d2_rescore(
-                stream,
-                target.output.view(),
-                hh,
-                blk.cand_i.slice(0..hrows * d2::SHORTLIST),
-                hrows32,
-                blk.cand_x.as_mut_slice(),
-                head_rows,
-            ),
-            "d2_rescore",
-        )?;
-        let Some(cand_i) = blk.cand_i.view().values().cast::<i32>() else {
-            return fail("candidate ids");
-        };
+        // the tables of the sessions that draft, one after another
+        let mut tables = Tables::default();
         if subset {
-            // the tables of the sessions that draft, one after another
-            let mut count = Vec::new();
-            let mut row0 = Vec::new();
-            let mut nrows = Vec::new();
             {
                 let host = h_tables.host_mut().map_err(|e| e.to_string())?;
                 for (g, (rq, st)) in
-                    req.iter().zip(states).enumerate().filter(|(_, (rq, _))| rq.n > 0)
+                    req.iter().zip(states.iter()).enumerate().filter(|(_, (rq, _))| rq.n > 0)
                 {
-                    let t = count.len();
+                    let t = tables.count.len();
                     host[t * TABLE_ROWS..t * TABLE_ROWS + st.table_count]
                         .copy_from_slice(&st.table[..st.table_count]);
-                    count.push(st.table_count as u32);
-                    row0.push(off[g] as u32);
-                    nrows.push(rq.n as u32);
+                    tables.count.push(st.table_count as u32);
+                    tables.row0.push(off[g] as u32);
+                    tables.rows.push(rq.n as u32);
                 }
             }
-            let tables = count.len();
             stream
-                .upload_indices_async(h_tables, tables * TABLE_ROWS, &mut blk.tables)
+                .upload_indices_async(h_tables, tables.count.len() * TABLE_ROWS, &mut blk.tables)
                 .map_err(|e| e.to_string())?;
-            run(
-                k::d2_rescore_table(
-                    stream,
-                    target.output.view(),
-                    hh,
-                    tables as u32,
-                    blk.tables.slice(0..tables * TABLE_ROWS),
-                    &count,
-                    &row0,
-                    &nrows,
-                    hrows32,
-                    blk.tab_x.as_mut_slice(),
-                    head_rows,
-                ),
-                "d2_rescore_table",
-            )?;
-            run(
-                k::d2_top16_of_list_table(
-                    stream,
-                    blk.cand_x.as_slice(),
-                    cand_i,
-                    blk.tab_x.as_slice(),
-                    tables as u32,
-                    blk.tables.slice(0..tables * TABLE_ROWS),
-                    &count,
-                    &row0,
-                    &nrows,
-                    hrows32,
-                    blk.tk_vals.as_mut_slice(),
-                    blk.tk_list.as_mut_slice(),
-                    head_rows,
-                ),
-                "d2_top16_of_list_table",
-            )?;
-        } else {
-            run(
-                k::d2_top16_of_list(
-                    stream,
-                    blk.cand_x.as_slice(),
-                    cand_i,
-                    hrows32,
-                    blk.tk_vals.as_mut_slice(),
-                    blk.tk_list.as_mut_slice(),
-                ),
-                "d2_top16_of_list",
-            )?;
         }
-        run(
-            k::d2_bound_ids(
+        let plan = Plan {
+            ns,
+            n: req.iter().map(|rq| rq.n).collect(),
+            off,
+            hrows,
+            first,
+            nsplits,
+            subset,
+            tables,
+            invariant,
+        };
+        if ns == 1 {
+            let State { k, v, graphs, table_count, first, .. } = &mut *states[0];
+            let key = ProposeKey {
+                n: req[0].n,
+                first: *first,
+                nsplits: plan.nsplits[0],
+                subset,
+                table_count: if subset { *table_count } else { 0 },
+            };
+            if !graphs.contains(&key) && graphs.len() >= MAX_PROPOSE_GRAPHS {
+                graphs.clear();
+            }
+            let rings = [(&k[..], &v[..])];
+            let failure = RefCell::new(None);
+            let to_launch = |e: PassError| match e {
+                PassError::Launch(error, _) => error,
+                PassError::Other(text) => {
+                    *failure.borrow_mut() = Some(text);
+                    LaunchError::InvalidArgument { param: "dflash2", reason: "the proposal failed" }
+                }
+            };
+            graphs
+                .run(stream, key, |s| {
+                    pass_body(s, &fixed, &plan, &rings, quant, blk).map_err(to_launch)
+                })
+                .map_err(|e| match failure.into_inner() {
+                    Some(text) => format!("dflash2: {text}"),
+                    None => format!("dflash2: propose graph: {e}"),
+                })?;
+        } else {
+            let rings: Vec<_> = states.iter().map(|st| (&st.k[..], &st.v[..])).collect();
+            pass_body(stream, &fixed, &plan, &rings, quant, blk).map_err(message)?;
+        }
+        select(stream, softcap, req, &plan, blk, h_out)
+    }
+}
+
+/// What every proposal pass reads besides its plan: the drafter's widths,
+/// weights and settings and the target's head.
+struct Fixed<'a> {
+    sh: Shape,
+    w: &'a Weights,
+    target: &'a DeviceModel,
+    theta: f32,
+    eps: f32,
+    causal: bool,
+    vocab: u32,
+    prefix: u32,
+    head_rows: usize,
+}
+
+/// The tables of a subset pass's drafting sessions (`TableBatch`): their
+/// row counts, first head rows and drafts.
+#[derive(Default)]
+struct Tables {
+    count: Vec<u32>,
+    row0: Vec<u32>,
+    rows: Vec<u32>,
+}
+
+/// One proposal pass's sessions: their drafts and head rows, context
+/// starts and attention splits, whether the draft vocabulary is scored, and
+/// whether every row rounds as in its session's own pass.
+struct Plan {
+    ns: usize,
+    n: Vec<usize>,
+    off: [usize; S],
+    hrows: usize,
+    first: Vec<u32>,
+    nsplits: Vec<u32>,
+    subset: bool,
+    tables: Tables,
+    invariant: bool,
+}
+
+/// The rings of one session's layers: K, then V.
+type Rings<'a> = (&'a [DeviceBuffer<F16>], &'a [DeviceBuffer<F16>]);
+
+/// A proposal pass from the embedding through the codebook gathers
+/// (`run_body`, what a single session's graph holds): the five layers over
+/// the sessions' blocks, the head's shortlist and its exact scores, the top
+/// 16 of each draft row and the selector's inputs.
+fn pass_body(
+    stream: &Stream,
+    d: &Fixed<'_>,
+    plan: &Plan,
+    rings: &[Rings<'_>],
+    quant: &mut Quant,
+    blk: &mut Block,
+) -> Result<(), PassError> {
+    let sh = d.sh;
+    let (e, heads, kv_heads, ff) = dims(&sh);
+    let (embd_w, qw, kvw) = (sh.embd, sh.q(), sh.kv());
+    let ns = plan.ns;
+    let row = |g: usize| g * BLOCK;
+    let rows = (BLOCK * ns) as u32;
+    let ring = RING_ROWS as u32;
+    let invariant = plan.invariant;
+    // Every matrix is a K-quant: each producer writes the int8 copy its
+    // consumer reads, no F16 copies.
+    {
+        let (qa, qs, xs) = quant.kq(true);
+        launched(
+            k::d2_embed(
                 stream,
-                blk.tk_list.slice(0..nids),
-                nids as u32,
-                blk.tk_ids.slice_mut(0..nids),
-                vocab,
+                e,
+                heads,
+                kv_heads,
+                ff,
+                d.target.token_embd.view(),
+                blk.d_anchor.slice(0..ns),
+                blk.mask.as_slice(),
+                d.w.layers[0].attn_norm.view(),
+                blk.x.as_mut_slice(),
+                blk.h.as_mut_slice(),
+                None,
+                ns as u32,
+                d.eps,
+                qa,
+                qs,
+                xs,
+                d.vocab as usize,
             ),
-            "d2_bound_ids",
+            "d2_embed",
         )?;
-        // the selector's GEMV reads the Q2_K head's int8 copy of the rows
+    }
+    for l in 0..LAYERS {
+        let ly = &d.w.layers[l];
+        // attention, wrapped in the attention convolution
         gemv(
             stream,
             quant,
-            &[&w.sel_hidden],
-            &[d2::RANK as u32],
-            E32,
-            hh,
-            &mut [blk.hid.as_mut_slice()],
-            hrows32,
+            &[&ly.aconv],
+            &[sh.conv_coef() as u32],
+            e,
+            blk.h16.as_slice(),
+            &mut [blk.coef.as_mut_slice()],
+            rows,
             true,
-        )?;
-        run(
-            k::d2_dequant_rows256(
-                stream,
-                w.scb.q(),
-                blk.tk_ids.slice(0..nids),
-                nids as u32,
-                blk.succ_f.as_mut_slice(),
-                vocab as usize,
-            ),
-            "d2_dequant_rows256",
-        )?;
-        run(
-            k::d2_dequant_rows256(
-                stream,
-                w.pcb.q(),
-                blk.tk_ids.slice(0..nids),
-                nids as u32,
-                blk.pred_f.as_mut_slice(),
-                vocab as usize,
-            ),
-            "d2_dequant_rows256",
-        )?;
-        run(
-            k::d2_dequant_rows256(
-                stream,
-                w.pcb.q(),
-                blk.d_anchor.slice(0..ns),
-                ns as u32,
-                blk.panc_f.as_mut_slice(),
-                vocab as usize,
-            ),
-            "d2_dequant_rows256",
+            invariant,
         )?;
         {
-            let Some(ids) = blk.tk_ids.view().values().cast::<i32>() else {
-                return fail("candidate ids");
-            };
-            let cand = TOP_K * d2::RANK;
-            let mut sb_vals = Vec::with_capacity(ns);
-            let mut sb_ids = Vec::with_capacity(ns);
-            let mut sb_hid = Vec::with_capacity(ns);
-            let mut sb_sf = Vec::with_capacity(ns);
-            let mut sb_pf = Vec::with_capacity(ns);
-            let mut sb_pa = Vec::with_capacity(ns);
-            let mut sb_n = Vec::with_capacity(ns);
-            let mut sb_temperature = Vec::with_capacity(ns);
-            let mut sb_top_p = Vec::with_capacity(ns);
-            let mut sb_min_p = Vec::with_capacity(ns);
-            let mut sb_u: [Vec<u32>; MAX_DRAFT] = Default::default();
-            let mut spans = Vec::with_capacity(ns);
-            for (g, rq) in req.iter().enumerate() {
-                let n = rq.n;
-                if n == 0 {
-                    continue;
-                }
-                let o = off[g];
-                spans.push((o, n));
-                sb_vals.push(blk.tk_vals.slice(o * TOP_K..(o + n) * TOP_K));
-                sb_ids.push(ids.range(o * TOP_K..(o + n) * TOP_K));
-                sb_hid.push(blk.hid.slice(o * d2::RANK..(o + n) * d2::RANK));
-                sb_sf.push(blk.succ_f.slice(o * cand..(o + n) * cand));
-                sb_pf.push(blk.pred_f.slice(o * cand..(o + n) * cand));
-                sb_pa.push(blk.panc_f.slice(g * d2::RANK..(g + 1) * d2::RANK));
-                sb_n.push(n as u32);
-                let temperature = if rq.sampled { rq.temperature.max(1e-3) } else { 0.0 };
-                sb_temperature.push(temperature.to_bits());
-                sb_top_p.push(rq.top_p.to_bits());
-                sb_min_p.push(rq.min_p.to_bits());
-                for (j, u) in rq.u.iter().enumerate() {
-                    sb_u[j].push(u.to_bits());
-                }
-            }
-            let mut sb_tokens = Vec::with_capacity(spans.len());
-            let mut sb_conf = Vec::with_capacity(spans.len());
-            let mut sb_mass = Vec::with_capacity(spans.len());
-            {
-                let (mut tok, mut conf, mut mass) = (
-                    blk.d_tok.as_mut_slice(),
-                    blk.d_conf.as_mut_slice(),
-                    blk.d_mass.as_mut_slice(),
-                );
-                let mut at = 0;
-                for &(o, n) in &spans {
-                    let (_, t) = tok.split_at(o - at);
-                    let (t, rest) = t.split_at(n);
-                    tok = rest;
-                    let (_, c) = conf.split_at(o - at);
-                    let (c, rest) = c.split_at(n);
-                    conf = rest;
-                    let (_, ms) = mass.split_at((o - at) * TOP_K);
-                    let (ms, rest) = ms.split_at(n * TOP_K);
-                    mass = rest;
-                    at = o + n;
-                    sb_tokens.push(t);
-                    sb_conf.push(c);
-                    sb_mass.push(ms);
-                }
-            }
-            run(
-                k::d2_select(
+            let (qa, qs, xs) = quant.kq(true);
+            launched(
+                k::d2_dyn_conv(
                     stream,
-                    softcap,
-                    sb_n.len() as u32,
-                    &sb_vals,
-                    &sb_ids,
-                    &sb_hid,
-                    &sb_sf,
-                    &sb_pf,
-                    &sb_pa,
-                    &mut sb_tokens,
-                    &mut sb_conf,
-                    &mut sb_mass,
-                    &sb_n,
-                    &sb_temperature,
-                    &sb_top_p,
-                    &sb_min_p,
-                    &sb_u[0],
-                    &sb_u[1],
-                    &sb_u[2],
-                    &sb_u[3],
-                    &sb_u[4],
-                    &sb_u[5],
-                    &sb_u[6],
+                    e,
+                    heads,
+                    kv_heads,
+                    ff,
+                    blk.h.as_slice(),
+                    blk.coef.as_slice(),
+                    ly.aconv_base.view(),
+                    0,
+                    None,
+                    None,
+                    rows,
+                    qa,
+                    qs,
+                    xs,
                 ),
-                "d2_select",
+                "d2_dyn_conv",
             )?;
         }
-        // one transfer: tokens, confidences, candidate ids, masses (hrows
-        // rows)
-        let any_candidates = req.iter().any(|rq| (rq.sampled || rq.constrained) && rq.n > 0);
+        gemv(
+            stream,
+            quant,
+            &[&ly.wq, &ly.wk, &ly.wv],
+            &[qw as u32, kvw as u32, kvw as u32],
+            e,
+            blk.a16.as_slice(),
+            &mut [blk.q.as_mut_slice(), blk.k.as_mut_slice(), blk.v.as_mut_slice()],
+            rows,
+            true,
+            invariant,
+        )?;
+        launched(
+            k::d2_qk_norm_rope(
+                stream,
+                e,
+                heads,
+                kv_heads,
+                ff,
+                blk.q.slice_mut(0..ns * BLOCK * qw),
+                blk.k.slice_mut(0..ns * BLOCK * kvw),
+                ly.q_norm.view(),
+                ly.k_norm.view(),
+                blk.d_pos.slice(0..ns),
+                d.theta,
+                d.eps,
+                ns as u32,
+            ),
+            "d2_qk_norm_rope",
+        )?;
         {
-            let (Some(tok), Some(conf), Some(ids)) = (
-                blk.d_tok.slice(0..hrows).cast::<u32>(),
-                blk.d_conf.slice(0..hrows).cast::<u32>(),
-                blk.tk_ids.view().values().range(0..nids).cast::<u32>(),
-            ) else {
-                return fail("draft rows");
-            };
-            let mut dl = stream.begin_download(h_out).map_err(|e| e.to_string())?;
-            dl.copy_2d(tok, hrows, 0, hrows, hrows, 1).map_err(|e| e.to_string())?;
-            dl.copy_2d(conf, hrows, hrows, hrows, hrows, 1).map_err(|e| e.to_string())?;
-            if any_candidates {
-                dl.copy_2d(ids, nids, 2 * hrows, nids, nids, 1).map_err(|e| e.to_string())?;
-                dl.copy_2d(blk.d_mass.slice(0..nids), nids, 2 * hrows + nids, nids, nids, 1)
-                    .map_err(|e| e.to_string())?;
-            }
-            dl.finish().map_err(|e| e.to_string())?;
+            let kc: Vec<DeviceSlice<'_, F16>> = rings.iter().map(|r| r.0[l].as_slice()).collect();
+            let vc: Vec<DeviceSlice<'_, F16>> = rings.iter().map(|r| r.1[l].as_slice()).collect();
+            let ws_len = sh.attn_ws_floats(d2::ATTN_SPLITS);
+            let mut ws: Vec<DeviceSliceMut<'_, f32>> = blocks(blk.wsa.as_mut_slice(), ws_len, ns)
+                .into_iter()
+                .zip(&plan.nsplits)
+                .map(|(s, &splits)| s.range(0..sh.attn_ws_floats(splits as usize)))
+                .collect();
+            // the wo input's int8 copy (session g's rows 8g ..)
+            let (qa, qs, xs) = quant.kq(true);
+            launched(
+                k::d2_attn(
+                    stream,
+                    e,
+                    heads,
+                    kv_heads,
+                    ff,
+                    ns as u32,
+                    blk.q.slice(0..ns * BLOCK * qw),
+                    blk.k.slice(0..ns * BLOCK * kvw),
+                    blk.v.slice(0..ns * BLOCK * kvw),
+                    &kc,
+                    &vc,
+                    &vec![ring; ns],
+                    blk.d_pos.slice(0..ns),
+                    (WINDOW - 1) as u32,
+                    &plan.first,
+                    &mut ws,
+                    &plan.nsplits,
+                    None,
+                    qa,
+                    qs,
+                    xs,
+                    d.causal,
+                ),
+                "d2_attn",
+            )?;
         }
-        stream.synchronize().map_err(|e| format!("propose sync: {e}"))?;
-        let host = h_out.host().map_err(|e| e.to_string())?;
-        for (g, rq) in req.iter_mut().enumerate() {
-            let o = off[g];
-            for j in 0..rq.n {
-                rq.tokens[j] = host[o + j] as i32;
-                rq.confidence[j] = f32::from_bits(host[hrows + o + j]);
-                // greedy draws the top candidate
-                rq.top[j] = rq.confidence[j];
-                if rq.sampled || rq.constrained {
-                    let at = 2 * hrows + (o + j) * TOP_K;
-                    for c in 0..TOP_K {
-                        rq.ids[j][c] = host[at + c] as i32;
-                        rq.mass[j][c] = host[2 * hrows + nids + (o + j) * TOP_K + c];
-                    }
-                }
-                if rq.sampled {
-                    let top = rq.mass[j].iter().copied().max().unwrap_or(0);
-                    rq.top[j] = top as f32 / MASS_UNITS;
-                }
-            }
+        gemv(
+            stream,
+            quant,
+            &[&ly.wo],
+            &[e],
+            qw as u32,
+            blk.o16.as_slice(),
+            &mut [blk.y.as_mut_slice()],
+            rows,
+            true,
+            invariant,
+        )?;
+        {
+            let (qa, qs, xs) = quant.kq(true);
+            launched(
+                k::d2_conv_add_norm(
+                    stream,
+                    e,
+                    heads,
+                    kv_heads,
+                    ff,
+                    blk.y.as_slice(),
+                    blk.coef.as_slice(),
+                    ly.aconv_base.view(),
+                    blk.x.as_mut_slice(),
+                    ly.ffn_norm.view(),
+                    blk.h.as_mut_slice(),
+                    None,
+                    rows,
+                    d.eps,
+                    qa,
+                    qs,
+                    xs,
+                ),
+                "d2_conv_add_norm",
+            )?;
         }
-        Ok(())
+        // MLP, wrapped in the MLP convolution
+        gemv(
+            stream,
+            quant,
+            &[&ly.fconv],
+            &[sh.conv_coef() as u32],
+            e,
+            blk.h16.as_slice(),
+            &mut [blk.coef.as_mut_slice()],
+            rows,
+            true,
+            invariant,
+        )?;
+        {
+            let (qa, qs, xs) = quant.kq(true);
+            launched(
+                k::d2_dyn_conv(
+                    stream,
+                    e,
+                    heads,
+                    kv_heads,
+                    ff,
+                    blk.h.as_slice(),
+                    blk.coef.as_slice(),
+                    ly.fconv_base.view(),
+                    0,
+                    None,
+                    None,
+                    rows,
+                    qa,
+                    qs,
+                    xs,
+                ),
+                "d2_dyn_conv",
+            )?;
+        }
+        gemv(
+            stream,
+            quant,
+            &[&ly.wg, &ly.wu],
+            &[ff, ff],
+            e,
+            blk.a16.as_slice(),
+            &mut [blk.g.as_mut_slice(), blk.u.as_mut_slice()],
+            rows,
+            true,
+            invariant,
+        )?;
+        {
+            let (qa, qs, xs) = quant.kq(true);
+            launched(
+                k::d2_swiglu(
+                    stream,
+                    e,
+                    heads,
+                    kv_heads,
+                    ff,
+                    blk.g.slice(0..rows as usize * sh.ff),
+                    blk.u.slice(0..rows as usize * sh.ff),
+                    None,
+                    rows * ff,
+                    qa,
+                    qs,
+                    xs,
+                ),
+                "d2_swiglu",
+            )?;
+        }
+        gemv(
+            stream,
+            quant,
+            &[&ly.wd],
+            &[e],
+            ff,
+            blk.a16.as_slice(),
+            &mut [blk.y.as_mut_slice()],
+            rows,
+            true,
+            invariant,
+        )?;
+        // the last norm writes F16 rows for the head (compacted below)
+        let next = d.w.layers.get(l + 1);
+        let norm = next.map_or(d.w.out_norm.view(), |n| n.attn_norm.view());
+        let (qa, qs, xs) = quant.kq(next.is_some());
+        launched(
+            k::d2_conv_add_norm(
+                stream,
+                e,
+                heads,
+                kv_heads,
+                ff,
+                blk.y.as_slice(),
+                blk.coef.as_slice(),
+                ly.fconv_base.view(),
+                blk.x.as_mut_slice(),
+                norm,
+                blk.h.as_mut_slice(),
+                next.is_none().then(|| blk.h16.as_mut_slice()),
+                rows,
+                d.eps,
+                qa,
+                qs,
+                xs,
+            ),
+            "d2_conv_add_norm",
+        )?;
     }
+    let hrows = plan.hrows;
+    if ns > 1 {
+        for g in (0..ns).filter(|&g| plan.n[g] > 0) {
+            let (src, at, n) = ((row(g) + 1) * embd_w, plan.off[g] * embd_w, plan.n[g] * embd_w);
+            stream
+                .copy(blk.h16.slice(src..src + n), blk.hc16.slice_mut(at..at + n))
+                .map_err(|e| PassError::Other(format!("head rows: {e}")))?;
+        }
+    }
+    // one session: rows 1..n of its block
+    let hh = if ns > 1 {
+        blk.hc16.slice(0..hrows * embd_w)
+    } else {
+        blk.h16.slice(embd_w..(1 + hrows) * embd_w)
+    };
+    let hrows32 = hrows as u32;
+    let nids = hrows * TOP_K;
+    // a shortlist from the draft-only Q2_K head, its exact Q8_0 logits, the
+    // best 16. The draft vocabulary shortlists the head's leading rows and
+    // adds its table's rows, exactly scored.
+    let (m, n) = if plan.subset { (d.prefix, d.prefix) } else { (d.head_rows as u32, d.vocab) };
+    launched(
+        k::d2_gemv_k(
+            stream,
+            GgmlType::Q2K.id(),
+            1,
+            &[blk.head2.as_slice()],
+            &[m],
+            e,
+            hh,
+            &mut [blk.logits.as_mut_slice()],
+            hrows32,
+            quant.qa.as_mut_slice(),
+            quant.qs.as_mut_slice(),
+            quant.xs.as_mut_slice(),
+            Some(quant.xs16.as_mut_slice()),
+            invariant,
+        ),
+        "d2_gemv_k",
+    )?;
+    launched(
+        k::d2_top_k(
+            stream,
+            blk.logits.as_slice(),
+            m,
+            n,
+            hrows32,
+            blk.tk_ws.as_mut_slice(),
+            blk.cand_v.as_mut_slice(),
+            blk.cand_i.view_mut(),
+            d2::SHORTLIST as u32,
+        ),
+        "d2_top_k",
+    )?;
+    launched(
+        k::d2_rescore(
+            stream,
+            e,
+            heads,
+            kv_heads,
+            ff,
+            d.target.output.view(),
+            hh,
+            blk.cand_i.slice(0..hrows * d2::SHORTLIST),
+            hrows32,
+            blk.cand_x.as_mut_slice(),
+            d.head_rows,
+        ),
+        "d2_rescore",
+    )?;
+    let Some(cand_i) = blk.cand_i.view().values().cast::<i32>() else {
+        return Err(PassError::Other("candidate ids".into()));
+    };
+    if plan.subset {
+        let t = &plan.tables;
+        let count = t.count.len();
+        launched(
+            k::d2_rescore_table(
+                stream,
+                e,
+                heads,
+                kv_heads,
+                ff,
+                d.target.output.view(),
+                hh,
+                count as u32,
+                blk.tables.slice(0..count * TABLE_ROWS),
+                &t.count,
+                &t.row0,
+                &t.rows,
+                hrows32,
+                blk.tab_x.as_mut_slice(),
+                d.head_rows,
+            ),
+            "d2_rescore_table",
+        )?;
+        launched(
+            k::d2_top16_of_list_table(
+                stream,
+                blk.cand_x.as_slice(),
+                cand_i,
+                blk.tab_x.as_slice(),
+                count as u32,
+                blk.tables.slice(0..count * TABLE_ROWS),
+                &t.count,
+                &t.row0,
+                &t.rows,
+                hrows32,
+                blk.tk_vals.as_mut_slice(),
+                blk.tk_list.as_mut_slice(),
+                d.head_rows,
+            ),
+            "d2_top16_of_list_table",
+        )?;
+    } else {
+        launched(
+            k::d2_top16_of_list(
+                stream,
+                blk.cand_x.as_slice(),
+                cand_i,
+                hrows32,
+                blk.tk_vals.as_mut_slice(),
+                blk.tk_list.as_mut_slice(),
+            ),
+            "d2_top16_of_list",
+        )?;
+    }
+    launched(
+        k::d2_bound_ids(
+            stream,
+            blk.tk_list.slice(0..nids),
+            nids as u32,
+            blk.tk_ids.slice_mut(0..nids),
+            d.vocab,
+        ),
+        "d2_bound_ids",
+    )?;
+    // the selector's GEMV reads the Q2_K head's int8 copy of the rows
+    gemv(
+        stream,
+        quant,
+        &[&d.w.sel_hidden],
+        &[d2::RANK as u32],
+        e,
+        hh,
+        &mut [blk.hid.as_mut_slice()],
+        hrows32,
+        true,
+        invariant,
+    )?;
+    for (codebook, out) in [(&d.w.scb, &mut blk.succ_f), (&d.w.pcb, &mut blk.pred_f)] {
+        launched(
+            k::d2_dequant_rows256(
+                stream,
+                codebook.q(),
+                blk.tk_ids.slice(0..nids),
+                nids as u32,
+                out.as_mut_slice(),
+                d.vocab as usize,
+            ),
+            "d2_dequant_rows256",
+        )?;
+    }
+    launched(
+        k::d2_dequant_rows256(
+            stream,
+            d.w.pcb.q(),
+            blk.d_anchor.slice(0..ns),
+            ns as u32,
+            blk.panc_f.as_mut_slice(),
+            d.vocab as usize,
+        ),
+        "d2_dequant_rows256",
+    )
+}
+
+/// The candidate selector over a pass's draft rows, then one transfer of
+/// the drafts, confidences, candidate ids and masses, and the requests'
+/// results once the stream has finished.
+fn select(
+    stream: &Stream,
+    softcap: f32,
+    req: &mut [Request],
+    plan: &Plan,
+    blk: &mut Block,
+    h_out: &mut PinnedBuffer<u32>,
+) -> Result<(), String> {
+    let (hrows, off) = (plan.hrows, &plan.off);
+    let nids = hrows * TOP_K;
+    {
+        let Some(ids) = blk.tk_ids.view().values().cast::<i32>() else {
+            return fail("candidate ids");
+        };
+        let ns = req.len();
+        let cand = TOP_K * d2::RANK;
+        let mut sb_vals = Vec::with_capacity(ns);
+        let mut sb_ids = Vec::with_capacity(ns);
+        let mut sb_hid = Vec::with_capacity(ns);
+        let mut sb_sf = Vec::with_capacity(ns);
+        let mut sb_pf = Vec::with_capacity(ns);
+        let mut sb_pa = Vec::with_capacity(ns);
+        let mut sb_n = Vec::with_capacity(ns);
+        let mut sb_temperature = Vec::with_capacity(ns);
+        let mut sb_top_p = Vec::with_capacity(ns);
+        let mut sb_min_p = Vec::with_capacity(ns);
+        let mut sb_u: [Vec<u32>; MAX_DRAFT] = Default::default();
+        let mut spans = Vec::with_capacity(ns);
+        for (g, rq) in req.iter().enumerate() {
+            let n = rq.n;
+            if n == 0 {
+                continue;
+            }
+            let o = off[g];
+            spans.push((o, n));
+            sb_vals.push(blk.tk_vals.slice(o * TOP_K..(o + n) * TOP_K));
+            sb_ids.push(ids.range(o * TOP_K..(o + n) * TOP_K));
+            sb_hid.push(blk.hid.slice(o * d2::RANK..(o + n) * d2::RANK));
+            sb_sf.push(blk.succ_f.slice(o * cand..(o + n) * cand));
+            sb_pf.push(blk.pred_f.slice(o * cand..(o + n) * cand));
+            sb_pa.push(blk.panc_f.slice(g * d2::RANK..(g + 1) * d2::RANK));
+            sb_n.push(n as u32);
+            let temperature = if rq.sampled { rq.temperature.max(1e-3) } else { 0.0 };
+            sb_temperature.push(temperature.to_bits());
+            sb_top_p.push(rq.top_p.to_bits());
+            sb_min_p.push(rq.min_p.to_bits());
+            for (j, u) in rq.u.iter().enumerate() {
+                sb_u[j].push(u.to_bits());
+            }
+        }
+        let mut sb_tokens = Vec::with_capacity(spans.len());
+        let mut sb_conf = Vec::with_capacity(spans.len());
+        let mut sb_mass = Vec::with_capacity(spans.len());
+        {
+            let (mut tok, mut conf, mut mass) =
+                (blk.d_tok.as_mut_slice(), blk.d_conf.as_mut_slice(), blk.d_mass.as_mut_slice());
+            let mut at = 0;
+            for &(o, n) in &spans {
+                let (_, t) = tok.split_at(o - at);
+                let (t, rest) = t.split_at(n);
+                tok = rest;
+                let (_, c) = conf.split_at(o - at);
+                let (c, rest) = c.split_at(n);
+                conf = rest;
+                let (_, ms) = mass.split_at((o - at) * TOP_K);
+                let (ms, rest) = ms.split_at(n * TOP_K);
+                mass = rest;
+                at = o + n;
+                sb_tokens.push(t);
+                sb_conf.push(c);
+                sb_mass.push(ms);
+            }
+        }
+        run(
+            k::d2_select(
+                stream,
+                softcap,
+                sb_n.len() as u32,
+                &sb_vals,
+                &sb_ids,
+                &sb_hid,
+                &sb_sf,
+                &sb_pf,
+                &sb_pa,
+                &mut sb_tokens,
+                &mut sb_conf,
+                &mut sb_mass,
+                &sb_n,
+                &sb_temperature,
+                &sb_top_p,
+                &sb_min_p,
+                &sb_u[0],
+                &sb_u[1],
+                &sb_u[2],
+                &sb_u[3],
+                &sb_u[4],
+                &sb_u[5],
+                &sb_u[6],
+            ),
+            "d2_select",
+        )?;
+    }
+    // one transfer: tokens, confidences, candidate ids, masses (hrows rows)
+    let any_candidates = req.iter().any(|rq| (rq.sampled || rq.constrained) && rq.n > 0);
+    {
+        let (Some(tok), Some(conf), Some(ids)) = (
+            blk.d_tok.slice(0..hrows).cast::<u32>(),
+            blk.d_conf.slice(0..hrows).cast::<u32>(),
+            blk.tk_ids.view().values().range(0..nids).cast::<u32>(),
+        ) else {
+            return fail("draft rows");
+        };
+        let mut dl = stream.begin_download(h_out).map_err(|e| e.to_string())?;
+        dl.copy_2d(tok, hrows, 0, hrows, hrows, 1).map_err(|e| e.to_string())?;
+        dl.copy_2d(conf, hrows, hrows, hrows, hrows, 1).map_err(|e| e.to_string())?;
+        if any_candidates {
+            dl.copy_2d(ids, nids, 2 * hrows, nids, nids, 1).map_err(|e| e.to_string())?;
+            dl.copy_2d(blk.d_mass.slice(0..nids), nids, 2 * hrows + nids, nids, nids, 1)
+                .map_err(|e| e.to_string())?;
+        }
+        dl.finish().map_err(|e| e.to_string())?;
+    }
+    stream.synchronize().map_err(|e| format!("propose sync: {e}"))?;
+    let host = h_out.host().map_err(|e| e.to_string())?;
+    for (g, rq) in req.iter_mut().enumerate() {
+        let o = off[g];
+        for j in 0..rq.n {
+            rq.tokens[j] = host[o + j] as i32;
+            rq.confidence[j] = f32::from_bits(host[hrows + o + j]);
+            // greedy draws the top candidate
+            rq.top[j] = rq.confidence[j];
+            if rq.sampled || rq.constrained {
+                let at = 2 * hrows + (o + j) * TOP_K;
+                for c in 0..TOP_K {
+                    rq.ids[j][c] = host[at + c] as i32;
+                    rq.mass[j][c] = host[2 * hrows + nids + (o + j) * TOP_K + c];
+                }
+            }
+            if rq.sampled {
+                let top = rq.mass[j].iter().copied().max().unwrap_or(0);
+                rq.top[j] = top as f32 / MASS_UNITS;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1777,9 +2211,16 @@ mod tests {
         assert!(bytes[16..].iter().all(|&b| b == 0));
         assert_eq!(WindowHeader::decode(&bytes), Some(header));
         assert_eq!(WindowHeader::decode(&[0; 64]), None);
-        assert_eq!(WINDOW_BYTES, 64 + WINDOW * 5120);
-        // `StateBytes`: five layers' K and V rings, the context ring and
-        // the restore rows, the table.
-        assert_eq!(State::bytes(), 5 * 2 * 2112 * 1024 * 2 + (2112 + 2048) * 5120 + 1024 * 4);
+        // `WindowBytes(width)`: Flash-Next's and Qwen4's.
+        assert_eq!(window_bytes(2560), 64 + WINDOW * 5120);
+        assert_eq!(window_bytes(2048), 64 + WINDOW * 4096);
+        assert_eq!(
+            state_bytes(&d2::FLASH_NEXT_SHAPE),
+            5 * 2 * 2112 * 1024 * 2 + (2112 + 2048) * 5120 + 1024 * 4
+        );
+        assert_eq!(
+            state_bytes(&d2::QWEN4_SHAPE),
+            5 * 2 * 2112 * 256 * 2 + (2112 + 2048) * 4096 + 1024 * 4
+        );
     }
 }

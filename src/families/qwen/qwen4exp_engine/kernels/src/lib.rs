@@ -163,31 +163,20 @@ pub const fn moe_tiled_scratch(
         + round_256(rows * (k.div_ceil(512) * 512) * 144 / 128 + 128 * 144)
 }
 
-/// The DFlash2 drafter's geometry (`rocm/dflash2.hpp`, `dflash2.hpp`).
+/// The DFlash2 drafters' geometry (`rocm/dflash2_kernels.hpp`,
+/// `dflash2.hpp`).
 pub mod dflash2 {
-    /// Hidden width, attention widths, heads and the FFN width (`kEmbd`,
-    /// `kQ`, `kKV`, `kHead`, `kHeads`, `kKvHeads`, `kFf`).
-    pub const EMBD: usize = 2560;
-    pub const Q: usize = 4096;
-    pub const KV: usize = 1024;
+    /// Head width, block rows and layers (`kHead`, `kBlock`,
+    /// `Dflash2::kLayers`).
     pub const HEAD: usize = 128;
-    pub const HEADS: usize = 32;
-    pub const KV_HEADS: usize = 8;
-    pub const FF: usize = 7680;
-    /// Block rows and layers (`kBlock`, `Dflash2::kLayers`).
     pub const BLOCK: usize = 8;
     pub const LAYERS: usize = 5;
-    /// Convolution groups of 16 channels and the coefficients of a row
-    /// (`kGroups`, `kConvCoef`: [side][tap][group]).
-    pub const GROUPS: usize = EMBD / 16;
-    pub const CONV_COEF: usize = 2 * 2 * GROUPS;
-    /// Candidates per proposal, selector rank, target features, the fc
-    /// input width and the shortlist rescored per draft row (`kTopK`,
-    /// `kRank`, `kFeatures`, `kFeat`, `kShortlist`).
+    /// Candidates per proposal, selector rank, target features and the
+    /// shortlist rescored per draft row (`kTopK`, `kRank`, `kFeatures`,
+    /// `kShortlist`).
     pub const TOP_K: usize = 16;
     pub const RANK: usize = 256;
     pub const FEATURES: usize = 5;
-    pub const FEAT: usize = FEATURES * EMBD;
     pub const SHORTLIST: usize = 64;
     /// Most splits of the block attention, sequences of a batch and
     /// matrices of a K-quant GEMV (`kAttnSplits`, `kMaxSelect`,
@@ -199,9 +188,66 @@ pub mod dflash2 {
     pub const TABLE_ROWS: usize = 1024;
     /// Most proposals of a selected sequence (`SelectSeq::u`).
     pub const MAX_PROPOSALS: usize = 7;
-    /// Rows of the GEMVs' int8 scratch and their widest input (`qa`).
+    /// Rows of the GEMVs' int8 scratch (`qa`: 64 rows of up to `feat()`
+    /// inputs).
     pub const GEMV_ROWS: usize = 64;
-    pub const GEMV_K: usize = FEAT;
+
+    /// A drafter's widths (`d2::Shape`): the kernels are compiled for each
+    /// of [`SHAPES`], and a launch takes its drafter's.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct Shape {
+        /// Hidden size: the target's.
+        pub embd: usize,
+        /// Query heads of [`HEAD`].
+        pub heads: usize,
+        /// KV heads of [`HEAD`].
+        pub kv_heads: usize,
+        /// FFN width.
+        pub ff: usize,
+    }
+
+    impl Shape {
+        pub const fn q(&self) -> usize {
+            self.heads * HEAD
+        }
+
+        pub const fn kv(&self) -> usize {
+            self.kv_heads * HEAD
+        }
+
+        /// Dynamic-convolution groups (16 channels each).
+        pub const fn groups(&self) -> usize {
+            self.embd / 16
+        }
+
+        /// Per-row dynamic-convolution coefficients: [side][tap][group].
+        pub const fn conv_coef(&self) -> usize {
+            2 * 2 * self.groups()
+        }
+
+        /// The fc input: [`FEATURES`] target features.
+        pub const fn feat(&self) -> usize {
+            FEATURES * self.embd
+        }
+
+        /// Floats of one session's split workspace for `nsplits` splits
+        /// (`AttnWs` for all of them).
+        pub const fn attn_ws_floats(&self, nsplits: usize) -> usize {
+            self.heads * nsplits * BLOCK * (HEAD + 2)
+        }
+
+        /// Whether the kernels are compiled for this shape (`KnownShape`).
+        pub fn known(&self) -> bool {
+            SHAPES.contains(self)
+        }
+    }
+
+    /// incoai's Qwen3.8 Flash-Next drafter (`kFlashNextShape`).
+    pub const FLASH_NEXT_SHAPE: Shape = Shape { embd: 2560, heads: 32, kv_heads: 8, ff: 7680 };
+    /// RadixArk's Qwen4-35B-A3B drafter (`kQwen4Shape`).
+    pub const QWEN4_SHAPE: Shape = Shape { embd: 2048, heads: 16, kv_heads: 2, ff: 6144 };
+    /// The shapes the kernels are compiled for (`kShapes`).
+    pub const SHAPES: [Shape; 2] = [FLASH_NEXT_SHAPE, QWEN4_SHAPE];
 
     /// Floats of the top-k workspace of `rows` rows of `n` logits
     /// (`TopKWorkspace`).
@@ -219,12 +265,6 @@ pub mod dflash2 {
         } else {
             n
         }
-    }
-
-    /// Floats of one session's split workspace for `nsplits` splits
-    /// (`kAttnWs` for all of them).
-    pub const fn attn_ws_floats(nsplits: usize) -> usize {
-        HEADS * nsplits * BLOCK * (HEAD + 2)
     }
 
     /// Bytes of the int8 activation tiles (`qa`) of `rows` rows of `k`
@@ -255,26 +295,39 @@ pub mod dflash2 {
 
         #[test]
         fn geometry_matches_the_cpp_header() {
+            let (f, q) = (FLASH_NEXT_SHAPE, QWEN4_SHAPE);
             assert_eq!(
-                (EMBD, Q, KV, HEAD, HEADS, KV_HEADS, FF),
-                (2560, 4096, 1024, 128, 32, 8, 7680)
+                (f.embd, f.q(), f.kv(), f.heads, f.kv_heads, f.ff),
+                (2560, 4096, 1024, 32, 8, 7680)
             );
+            assert_eq!((f.groups(), f.conv_coef(), f.feat()), (160, 640, 12800));
             assert_eq!(
-                (BLOCK, GROUPS, CONV_COEF, TOP_K, RANK, FEAT),
-                (8, 160, 640, 16, 256, 12800)
+                (q.embd, q.q(), q.kv(), q.heads, q.kv_heads, q.ff),
+                (2048, 2048, 256, 16, 2, 6144)
             );
+            assert_eq!((q.groups(), q.conv_coef(), q.feat()), (128, 512, 10240));
+            assert!(f.known() && q.known());
+            assert!(!Shape { ff: 7168, ..f }.known());
+            // The kernels' tiling (the header's static_assert).
+            for s in SHAPES {
+                assert!(s.embd % 512 == 0 && s.ff % 256 == 0 && s.q() % 256 == 0);
+                assert!(s.heads % 4 == 0 && (s.heads / 4) % s.kv_heads == 0);
+            }
+            assert_eq!((HEAD, BLOCK, TOP_K, RANK, FEATURES), (128, 8, 16, 256, 5));
             assert_eq!((SHORTLIST, ATTN_SPLITS, MAX_SELECT, MAX_GEMV_MATS), (64, 32, 8, 12));
             assert_eq!(top_k_workspace(56, 248_320), 56 * 7760);
             // AttnSplits: clamp((nkeys + 127) / 128, 2, kAttnSplits).
             assert_eq!([attn_splits(8), attn_splits(708), attn_splits(2055)], [2, 6, 17]);
             assert_eq!(attn_splits(100_000), ATTN_SPLITS);
-            // dflash2.cpp's kAttnWs.
-            assert_eq!(attn_ws_floats(ATTN_SPLITS), 32 * 32 * 8 * 130);
-            // D.qa, qs, xs and xs16: 64 rows of up to kFeat.
-            assert_eq!(quant_bytes(GEMV_ROWS, GEMV_K), 64 * 12800);
-            assert_eq!(quant_scales(GEMV_ROWS, GEMV_K), 64 * 12800 / 32);
-            assert_eq!(quant_sums16(GEMV_ROWS, GEMV_K), 64 * 12800 / 16);
-            assert_eq!(q2k_bytes(248_320, EMBD), 248_320 * 10 * 84);
+            // dflash2.cpp's AttnWs(sh).
+            assert_eq!(f.attn_ws_floats(ATTN_SPLITS), 32 * 32 * 8 * 130);
+            assert_eq!(q.attn_ws_floats(ATTN_SPLITS), 16 * 32 * 8 * 130);
+            // D.qa, qs, xs and xs16: 64 rows of up to feat().
+            assert_eq!(quant_bytes(GEMV_ROWS, f.feat()), 64 * 12800);
+            assert_eq!(quant_scales(GEMV_ROWS, f.feat()), 64 * 12800 / 32);
+            assert_eq!(quant_sums16(GEMV_ROWS, f.feat()), 64 * 12800 / 16);
+            assert_eq!(q2k_bytes(248_320, f.embd), 248_320 * 10 * 84);
+            assert_eq!(q2k_bytes(248_320, q.embd), 248_320 * 8 * 84);
         }
     }
 }

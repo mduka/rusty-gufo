@@ -235,10 +235,11 @@ impl Pass<'_> {
         self.ctx.config()
     }
 
-    /// Captures layer `il`'s input features of this `n`-row pass from the
-    /// residual when `il` is a DFlash2 layer (`CaptureDflash`; after its
-    /// attention mixer): a prompt pass's windows ending at its end and at
-    /// each checkpoint (`checkpoints`: their rows), others all rows.
+    /// Captures layer `il`'s features of this `n`-row pass (the residual's
+    /// stream mean or the mixer's mixed read) when `il` is a DFlash2 layer
+    /// (`CaptureDflash`; after its attention mixer): a prompt pass's windows
+    /// ending at its end and at each checkpoint (`checkpoints`: their rows),
+    /// others all rows.
     pub fn capture_dflash(
         &mut self,
         il: u32,
@@ -246,15 +247,22 @@ impl Pass<'_> {
         prompt: bool,
         checkpoints: &[u32],
     ) -> Result<()> {
-        if !self.dflash.as_deref().is_some_and(|capture| capture.captures(il, n)) {
+        let Some(capture) = self.dflash.as_deref() else {
+            return Ok(());
+        };
+        if !capture.captures(il, n) {
             return Ok(());
         }
-        // The features read the residual as F32.
-        self.ensure_res32(n)?;
+        // The stream mean reads the residual as F32; the mixed read is the
+        // mixer's F32 output.
+        if capture.reads_residual() {
+            self.ensure_res32(n)?;
+        }
         let Some(capture) = self.dflash.as_deref_mut() else {
             return Ok(());
         };
-        capture.capture(self.ctx.stream, self.s.res.as_slice(), il, n, prompt, checkpoints)
+        let (res, mixed) = (self.s.res.as_slice(), self.s.mixed.as_slice());
+        capture.capture(self.ctx.stream, res, mixed, il, n, prompt, checkpoints)
     }
 
     fn inject_offset(&self) -> usize {

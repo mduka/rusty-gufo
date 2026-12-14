@@ -38,7 +38,7 @@ fn flash(
     concurrency: u32,
     policy: &str,
 ) -> Vec<u8> {
-    compatibility_identity(&TRAITS, artifact, draft, mtp, context, tokens, concurrency, policy)
+    compatibility_identity(&TRAITS, artifact, draft, mtp, context, tokens, concurrency, policy, "")
         .unwrap()
 }
 
@@ -64,16 +64,47 @@ fn compatibility_identities_match_cpp() {
 fn fingerprints_are_checked() {
     for bad in [String::new(), "a".repeat(63), "A".repeat(64), "g".repeat(64), "a".repeat(65)] {
         assert_eq!(
-            compatibility_identity(&TRAITS, &bad, DRAFT, false, 4096, 4, 1, "absolute-v1")
+            compatibility_identity(&TRAITS, &bad, DRAFT, false, 4096, 4, 1, "absolute-v1", "")
                 .unwrap_err(),
             "Qwen4-35B-A3B disk cache requires an artifact fingerprint"
         );
         assert_eq!(
-            compatibility_identity(&TRAITS, ARTIFACT, &bad, true, 4096, 4, 1, "absolute-v1")
+            compatibility_identity(&TRAITS, ARTIFACT, &bad, true, 4096, 4, 1, "absolute-v1", "")
                 .unwrap_err(),
             "Qwen4-35B-A3B MTP disk cache requires a draft artifact fingerprint"
         );
     }
+}
+
+/// A DFlash2 drafter keys the identity by its artifact (Gufo #1660);
+/// without one the identity is the autoregressive one.
+#[test]
+fn dflash2_drafters_key_the_identity() {
+    let id = |fingerprint: &str| {
+        compatibility_identity(&TRAITS, ARTIFACT, "", false, 4096, 7, 1, "absolute-v1", fingerprint)
+    };
+    let ar = id("").unwrap();
+    let a = id(DRAFT).unwrap();
+    let b = id(&"c".repeat(64)).unwrap();
+    assert_eq!(ar, flash(ARTIFACT, "ignored", false, 4096, 7, 1, "absolute-v1"));
+    assert!(a != ar && a != b, "DFlash2 drafters share an identity");
+    let text = String::from_utf8(a).unwrap();
+    assert!(text.ends_with(&format!(
+        "draft_backend=qfn-dflash2-v1\ndraft_artifact_id=gguf-sha256-v1:{DRAFT}\n\
+         draft_max_tokens=7\ndraft_cost_concurrency=1\n"
+    )));
+    for bad in ["a".repeat(63), "A".repeat(64)] {
+        assert_eq!(
+            id(&bad).unwrap_err(),
+            "Qwen4-35B-A3B DFlash2 disk cache requires a drafter fingerprint"
+        );
+    }
+    // With MTP the drafter is refused.
+    assert_eq!(
+        compatibility_identity(&TRAITS, ARTIFACT, DRAFT, true, 4096, 7, 1, "absolute-v1", DRAFT)
+            .unwrap_err(),
+        "Qwen4-35B-A3B DFlash2 disk cache requires a drafter fingerprint"
+    );
 }
 
 #[test]

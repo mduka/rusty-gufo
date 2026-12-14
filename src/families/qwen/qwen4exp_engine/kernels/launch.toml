@@ -3010,10 +3010,12 @@ probes = [{ w_a = "Q4_K", w_b = "Q4_K", m = 640, k = 2560, n_tokens = 40, n_expe
 
 
 # --- DFlash2 drafter (rocm/dflash2.hpp) ---------------------------------------------
-# incoai's DFlash2 drafter at Flash-Next's widths: hidden 2560 (80 int8
-# blocks of 32), attention 4096 / 1024, FFN 7680 (240 blocks), five 2560-wide
-# target features (12800). Its kernels are F32 drafting arithmetic the target
-# verifies; the adapters (adapters_dflash2.hip) build Gufo's structs.
+# The DFlash2 drafters at their widths (d2::Shape: embd, heads, kv_heads, ff;
+# the kernels are compiled for incoai's Flash-Next drafter, 2560 / 32 / 8 /
+# 7680, and RadixArk's Qwen4 drafter, 2048 / 16 / 2 / 6144): attention
+# heads * 128 / kv_heads * 128, five embd-wide target features. Their kernels
+# are F32 drafting arithmetic the target verifies; the adapters
+# (adapters_dflash2.hip) build Gufo's structs and refuse another shape.
 
 # The drafter's kernels keep the engine kernels' flags.
 [[source]]
@@ -3027,22 +3029,27 @@ path = "src/families/qwen/qwen4exp_engine/kernels/adapters_dflash2.hip"
 name = "d2_rms_norm"
 cpp = "D2RmsNorm"
 returns = "supported"
-doc = "d2::RmsNorm: rms_norm(x) * w of the n rows [n][2560] into out (F32), out16 (binary16) and the int8 copy qa, qs, xs as rows 0 .. n, each when given."
+doc = "d2::RmsNorm: rms_norm(x) * w of the n rows [n][embd] into out (F32), out16 (binary16) and the int8 copy qa, qs, xs as rows 0 .. n, each when given."
 params = [
-  { name = "x", kind = "in", elem = "f32", len = "n * 2560" },
-  { name = "w", kind = "in", elem = "f32", len = "2560" },
-  { name = "out", kind = "out", elem = "f32", optional = true, len = "n * 2560" },
-  { name = "out16", kind = "out", elem = "f16", optional = true, len = "n * 2560" },
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f32", len = "n * embd" },
+  { name = "w", kind = "in", elem = "f32", len = "embd" },
+  { name = "out", kind = "out", elem = "f32", optional = true, len = "n * embd" },
+  { name = "out16", kind = "out", elem = "f16", optional = true, len = "n * embd" },
   { name = "n", kind = "scalar", type = "u32" },
   { name = "eps", kind = "scalar", type = "f32" },
-  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(n + 15) / 16 * 80 * 512" },
-  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 80 * 16" },
-  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 80 * 16" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(n + 15) / 16 * (embd / 32) * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * (embd / 32) * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * (embd / 32) * 16" },
 ]
-requires = ["n >= 1"]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "n >= 1"]
 probes = [
-  { n = 9, eps = 1e-6, with = ["out", "out16", "qa", "qs", "xs"] },
-  { n = 8, eps = 1e-6, with = ["out16"] },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, n = 9, eps = 1e-6, with = ["out", "out16", "qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, n = 9, eps = 1e-6, with = ["out", "out16", "qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, n = 8, eps = 1e-6, with = ["out16"] },
 ]
 
 [[launcher]]
@@ -3051,39 +3058,51 @@ cpp = "D2Embed"
 returns = "supported"
 doc = "d2::Embed: the blocks of `sessions` sessions at rows 8g .. 8g + 8 of x and h: session g's row 0 the Q8_0 row token_embd[anchor[g]], rows 1 .. 8 the mask row; h = rms_norm(x) * w, with the binary16 copy and the int8 copy (rows 0 .. 8 sessions) of h when given."
 params = [
-  { name = "token_embd", kind = "quant", rows = "vocab", cols = "2560", formats = ["Q8_0"] },
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
+  { name = "token_embd", kind = "quant", rows = "vocab", cols = "embd", formats = ["Q8_0"] },
   { name = "anchor", kind = "indices", signed = true, len = "sessions", below = "vocab" },
-  { name = "mask", kind = "in", elem = "f32", len = "2560" },
-  { name = "w", kind = "in", elem = "f32", len = "2560" },
-  { name = "x", kind = "out", elem = "f32", len = "sessions * 8 * 2560" },
-  { name = "h", kind = "out", elem = "f32", len = "sessions * 8 * 2560" },
-  { name = "h16", kind = "out", elem = "f16", optional = true, len = "sessions * 8 * 2560" },
+  { name = "mask", kind = "in", elem = "f32", len = "embd" },
+  { name = "w", kind = "in", elem = "f32", len = "embd" },
+  { name = "x", kind = "out", elem = "f32", len = "sessions * 8 * embd" },
+  { name = "h", kind = "out", elem = "f32", len = "sessions * 8 * embd" },
+  { name = "h16", kind = "out", elem = "f16", optional = true, len = "sessions * 8 * embd" },
   { name = "sessions", kind = "scalar", type = "u32" },
   { name = "eps", kind = "scalar", type = "f32" },
-  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(sessions * 8 + 15) / 16 * 80 * 512" },
-  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(sessions * 8 + 15) / 16 * 80 * 16" },
-  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(sessions * 8 + 15) / 16 * 80 * 16" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(sessions * 8 + 15) / 16 * (embd / 32) * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(sessions * 8 + 15) / 16 * (embd / 32) * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(sessions * 8 + 15) / 16 * (embd / 32) * 16" },
   { name = "vocab", kind = "scalar", type = "usize", contract_only = true },
 ]
-requires = ["sessions >= 1", "vocab >= 1"]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "sessions >= 1", "vocab >= 1"]
 probes = [
-  { token_embd = "Q8_0", sessions = 3, eps = 1e-6, vocab = 20, with = ["h16", "qa", "qs", "xs"] },
-  { token_embd = "Q8_0", sessions = 8, eps = 1e-6, vocab = 2 },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, token_embd = "Q8_0", sessions = 3, eps = 1e-6, vocab = 20, with = ["h16", "qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, token_embd = "Q8_0", sessions = 3, eps = 1e-6, vocab = 20, with = ["h16", "qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, token_embd = "Q8_0", sessions = 8, eps = 1e-6, vocab = 2 },
 ]
 
 [[launcher]]
 name = "d2_embed_row"
 cpp = "D2EmbedRow"
-returns = "void"
+returns = "supported"
 doc = "d2::EmbedRow: x = the Q8_0 row token_embd[id[0]] as F32 (the drafter's mask row)."
 params = [
-  { name = "token_embd", kind = "quant", rows = "vocab", cols = "2560", formats = ["Q8_0"] },
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
+  { name = "token_embd", kind = "quant", rows = "vocab", cols = "embd", formats = ["Q8_0"] },
   { name = "id", kind = "indices", signed = true, len = "1", below = "vocab" },
-  { name = "x", kind = "out", elem = "f32", len = "2560" },
+  { name = "x", kind = "out", elem = "f32", len = "embd" },
   { name = "vocab", kind = "scalar", type = "usize", contract_only = true },
 ]
-requires = ["vocab >= 1"]
-probes = [{ token_embd = "Q8_0", vocab = 7 }]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "vocab >= 1"]
+probes = [
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, token_embd = "Q8_0", vocab = 7 },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, token_embd = "Q8_0", vocab = 7 },
+]
 
 [[launcher]]
 name = "d2_kv_store5"
@@ -3091,12 +3110,16 @@ cpp = "D2KvStore5"
 returns = "supported"
 doc = "d2::KvStore5 of `layers` (1 to 5) layers in one launch: layer l's rows r < n of k[l] (per-head RMS norm knorm[l], NeoX RoPE at position pos0 + r) and v[l] (stride ld) into the binary16 rings kc[l] and vc[l] of cap[l] rows at row (pos0 + r) % cap[l]."
 params = [
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
   { name = "layers", kind = "scalar", type = "u32" },
-  { name = "k", kind = "in", elem = "f32", list = "layers", len = "(n - 1) * ld + 1024" },
-  { name = "v", kind = "in", elem = "f32", list = "layers", len = "(n - 1) * ld + 1024" },
+  { name = "k", kind = "in", elem = "f32", list = "layers", len = "(n - 1) * ld + kv_heads * 128" },
+  { name = "v", kind = "in", elem = "f32", list = "layers", len = "(n - 1) * ld + kv_heads * 128" },
   { name = "knorm", kind = "in", elem = "f32", list = "layers", len = "128" },
-  { name = "kc", kind = "out", elem = "f16", list = "layers", len = "cap * 1024" },
-  { name = "vc", kind = "out", elem = "f16", list = "layers", len = "cap * 1024" },
+  { name = "kc", kind = "out", elem = "f16", list = "layers", len = "cap * kv_heads * 128" },
+  { name = "vc", kind = "out", elem = "f16", list = "layers", len = "cap * kv_heads * 128" },
   { name = "cap", kind = "scalar", type = "u32", list = "layers" },
   { name = "ld", kind = "scalar", type = "u32" },
   { name = "pos0", kind = "scalar", type = "u32" },
@@ -3104,10 +3127,11 @@ params = [
   { name = "theta", kind = "scalar", type = "f32" },
   { name = "eps", kind = "scalar", type = "f32" },
 ]
-requires = ["layers >= 1", "layers <= 5", "n >= 1", "n <= 65535", "ld >= 1024", "cap >= 1", "pos0 + n <= 1073741824"]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "layers >= 1", "layers <= 5", "n >= 1", "n <= 65535", "ld >= kv_heads * 128", "cap >= 1", "pos0 + n <= 1073741824"]
 probes = [
-  { layers = 5, cap = [2112, 2112, 7, 2112, 100], ld = 1024, pos0 = 2000, n = 8, theta = 1e4, eps = 1e-6 },
-  { layers = 1, cap = 3, ld = 2048, pos0 = 0, n = 5, theta = 1e4, eps = 1e-6 },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, layers = 5, cap = [2112, 2112, 7, 2112, 100], ld = 1024, pos0 = 2000, n = 8, theta = 1e4, eps = 1e-6 },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, layers = 5, cap = [2112, 2112, 7, 2112, 100], ld = 1024, pos0 = 2000, n = 8, theta = 1e4, eps = 1e-6 },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, layers = 1, cap = 3, ld = 2048, pos0 = 0, n = 5, theta = 1e4, eps = 1e-6 },
 ]
 
 [[launcher]]
@@ -3116,21 +3140,26 @@ cpp = "D2DynConv"
 returns = "supported"
 doc = "d2::DynConv of side `side` (0 or 1): y[t][c] = the sum over the two taps of (base[side][tap][c] + coef[t][side][tap][c / 16]) * x[t - tap][c] (x[t - 1] zero at each 8-row block's first row) for the n rows, into out (F32), out16 (binary16) and the int8 copy (rows 0 .. n), each when given."
 params = [
-  { name = "x", kind = "in", elem = "f32", len = "n * 2560" },
-  { name = "coef", kind = "in", elem = "f32", len = "n * 640" },
-  { name = "base", kind = "in", elem = "f32", len = "(side + 1) * 5120" },
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f32", len = "n * embd" },
+  { name = "coef", kind = "in", elem = "f32", len = "n * (embd / 4)" },
+  { name = "base", kind = "in", elem = "f32", len = "(side + 1) * 2 * embd" },
   { name = "side", kind = "scalar", type = "u32" },
-  { name = "out", kind = "out", elem = "f32", optional = true, len = "n * 2560" },
-  { name = "out16", kind = "out", elem = "f16", optional = true, len = "n * 2560" },
+  { name = "out", kind = "out", elem = "f32", optional = true, len = "n * embd" },
+  { name = "out16", kind = "out", elem = "f16", optional = true, len = "n * embd" },
   { name = "n", kind = "scalar", type = "u32" },
-  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(n + 15) / 16 * 80 * 512" },
-  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 80 * 16" },
-  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 80 * 16" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(n + 15) / 16 * (embd / 32) * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * (embd / 32) * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * (embd / 32) * 16" },
 ]
-requires = ["n >= 1", "side <= 1"]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "n >= 1", "side <= 1"]
 probes = [
-  { side = 0, n = 16, with = ["out16", "qa", "qs", "xs"] },
-  { side = 1, n = 9, with = ["out"] },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, side = 0, n = 16, with = ["out16", "qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, side = 0, n = 16, with = ["out16", "qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, side = 1, n = 9, with = ["out"] },
 ]
 
 [[launcher]]
@@ -3139,54 +3168,68 @@ cpp = "D2ConvAddNorm"
 returns = "supported"
 doc = "d2::ConvAddNorm: x += d2_dyn_conv(y, side 1); h = rms_norm(x) * w for the n rows, with the binary16 copy and the int8 copy (rows 0 .. n) of h when given."
 params = [
-  { name = "y", kind = "in", elem = "f32", len = "n * 2560" },
-  { name = "coef", kind = "in", elem = "f32", len = "n * 640" },
-  { name = "base", kind = "in", elem = "f32", len = "10240" },
-  { name = "x", kind = "inout", elem = "f32", len = "n * 2560" },
-  { name = "w", kind = "in", elem = "f32", len = "2560" },
-  { name = "h", kind = "out", elem = "f32", len = "n * 2560" },
-  { name = "h16", kind = "out", elem = "f16", optional = true, len = "n * 2560" },
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
+  { name = "y", kind = "in", elem = "f32", len = "n * embd" },
+  { name = "coef", kind = "in", elem = "f32", len = "n * (embd / 4)" },
+  { name = "base", kind = "in", elem = "f32", len = "4 * embd" },
+  { name = "x", kind = "inout", elem = "f32", len = "n * embd" },
+  { name = "w", kind = "in", elem = "f32", len = "embd" },
+  { name = "h", kind = "out", elem = "f32", len = "n * embd" },
+  { name = "h16", kind = "out", elem = "f16", optional = true, len = "n * embd" },
   { name = "n", kind = "scalar", type = "u32" },
   { name = "eps", kind = "scalar", type = "f32" },
-  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(n + 15) / 16 * 80 * 512" },
-  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 80 * 16" },
-  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 80 * 16" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(n + 15) / 16 * (embd / 32) * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * (embd / 32) * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * (embd / 32) * 16" },
 ]
-requires = ["n >= 1"]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "n >= 1"]
 probes = [
-  { n = 16, eps = 1e-6, with = ["h16", "qa", "qs", "xs"] },
-  { n = 3, eps = 1e-6 },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, n = 16, eps = 1e-6, with = ["h16", "qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, n = 16, eps = 1e-6, with = ["h16", "qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, n = 3, eps = 1e-6 },
 ]
 
 [[launcher]]
 name = "d2_swiglu"
 cpp = "D2Swiglu"
 returns = "supported"
-doc = "d2::Swiglu: binary16(silu(g[i]) * u[i]) for n values (a multiple of 32) of rows of 7680 into out16 and the int8 copy (rows 0 ..), each when given."
+doc = "d2::Swiglu: binary16(silu(g[i]) * u[i]) for n values (a multiple of 32) of rows of ff into out16 and the int8 copy (rows 0 ..), each when given."
 params = [
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
   { name = "g", kind = "in", elem = "f32", len = "n" },
   { name = "u", kind = "in", elem = "f32", len = "n" },
   { name = "out16", kind = "out", elem = "f16", optional = true, len = "n" },
   { name = "n", kind = "scalar", type = "u32" },
-  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "((n + 7679) / 7680 + 15) / 16 * 240 * 512" },
-  { name = "qs", kind = "out", elem = "f32", optional = true, len = "((n + 7679) / 7680 + 15) / 16 * 240 * 16" },
-  { name = "xs", kind = "out", elem = "f32", optional = true, len = "((n + 7679) / 7680 + 15) / 16 * 240 * 16" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "((n + ff - 1) / ff + 15) / 16 * (ff / 32) * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "((n + ff - 1) / ff + 15) / 16 * (ff / 32) * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "((n + ff - 1) / ff + 15) / 16 * (ff / 32) * 16" },
 ]
-requires = ["n >= 32", "n % 32 == 0"]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "n >= 32", "n % 32 == 0"]
 probes = [
-  { n = 23040, with = ["out16", "qa", "qs", "xs"] },
-  { n = 491520, with = ["qa", "qs", "xs"] },
-  { n = 32, with = ["out16"] },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, n = 23040, with = ["out16", "qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, n = 23040, with = ["out16", "qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, n = 491520, with = ["qa", "qs", "xs"] },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, n = 32, with = ["out16"] },
 ]
 
 [[launcher]]
 name = "d2_qk_norm_rope"
 cpp = "D2QkNormRope"
 returns = "supported"
-doc = "d2::QkNormRope: per-head RMS norm (qnorm, knorm) and NeoX RoPE at position pos[g] + r of the block rows of `sessions` sessions, q [sessions * 8][4096] and k [sessions * 8][1024], in place."
+doc = "d2::QkNormRope: per-head RMS norm (qnorm, knorm) and NeoX RoPE at position pos[g] + r of the block rows of `sessions` sessions, q [sessions * 8][heads * 128] and k [sessions * 8][kv_heads * 128], in place."
 params = [
-  { name = "q", kind = "inout", elem = "f32", len = "sessions * 8 * 4096" },
-  { name = "k", kind = "inout", elem = "f32", len = "sessions * 8 * 1024" },
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
+  { name = "q", kind = "inout", elem = "f32", len = "sessions * 8 * heads * 128" },
+  { name = "k", kind = "inout", elem = "f32", len = "sessions * 8 * kv_heads * 128" },
   { name = "qnorm", kind = "in", elem = "f32", len = "128" },
   { name = "knorm", kind = "in", elem = "f32", len = "128" },
   { name = "pos", kind = "indices", signed = true, len = "sessions", below = "1073741824" },
@@ -3194,36 +3237,45 @@ params = [
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "sessions", kind = "scalar", type = "u32" },
 ]
-requires = ["sessions >= 1", "sessions <= 8"]
-probes = [{ pos = 100, theta = 1e4, eps = 1e-6, sessions = 3 }]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "sessions >= 1", "sessions <= 8"]
+probes = [
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, pos = 100, theta = 1e4, eps = 1e-6, sessions = 3 },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, pos = 100, theta = 1e4, eps = 1e-6, sessions = 3 },
+]
 
 [[launcher]]
 name = "d2_attn"
 cpp = "D2Attn"
 returns = "supported"
-doc = "d2::Attn of `count` (1 to 8) sessions: every block row of session g's q [8][4096] (rows 8g ..) attends to the ring rows kc[g], vc[g] (cap[g] rows) of positions [max(first[g], pos[g] - window), pos[g]) and to the block's k, v [8][1024] (rounded to binary16) in nsplits[g] (1 to 32) splits of ws[g], into out16 (rows 8g ..) and the int8 copy (rows 8g .. 8g + 8), each when given."
+doc = "d2::Attn of `count` (1 to 8) sessions (block-causal among the block rows with `causal`): every block row of session g's q [8][heads * 128] (rows 8g ..) attends to the ring rows kc[g], vc[g] (cap[g] rows) of positions [max(first[g], pos[g] - window), pos[g]) and to the block's k, v [8][kv_heads * 128] (rounded to binary16) in nsplits[g] (1 to 32) splits of ws[g], into out16 (rows 8g ..) and the int8 copy (rows 8g .. 8g + 8), each when given."
 params = [
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
   { name = "count", kind = "scalar", type = "u32" },
-  { name = "q", kind = "in", elem = "f32", len = "count * 8 * 4096" },
-  { name = "k", kind = "in", elem = "f32", len = "count * 8 * 1024" },
-  { name = "v", kind = "in", elem = "f32", len = "count * 8 * 1024" },
-  { name = "kc", kind = "in", elem = "f16", list = "count", len = "cap * 1024" },
-  { name = "vc", kind = "in", elem = "f16", list = "count", len = "cap * 1024" },
+  { name = "q", kind = "in", elem = "f32", len = "count * 8 * heads * 128" },
+  { name = "k", kind = "in", elem = "f32", len = "count * 8 * kv_heads * 128" },
+  { name = "v", kind = "in", elem = "f32", len = "count * 8 * kv_heads * 128" },
+  { name = "kc", kind = "in", elem = "f16", list = "count", len = "cap * kv_heads * 128" },
+  { name = "vc", kind = "in", elem = "f16", list = "count", len = "cap * kv_heads * 128" },
   { name = "cap", kind = "scalar", type = "u32", list = "count" },
   { name = "pos", kind = "indices", signed = true, len = "count", below = "1073741824" },
   { name = "window", kind = "scalar", type = "u32" },
   { name = "first", kind = "scalar", type = "u32", list = "count" },
-  { name = "ws", kind = "out", elem = "f32", list = "count", len = "32 * nsplits * 8 * 130" },
+  { name = "ws", kind = "out", elem = "f32", list = "count", len = "heads * nsplits * 8 * 130" },
   { name = "nsplits", kind = "scalar", type = "u32", list = "count" },
-  { name = "out16", kind = "out", elem = "f16", optional = true, len = "count * 8 * 4096" },
-  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(count * 8 + 15) / 16 * 128 * 512" },
-  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(count * 8 + 15) / 16 * 128 * 16" },
-  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(count * 8 + 15) / 16 * 128 * 16" },
+  { name = "out16", kind = "out", elem = "f16", optional = true, len = "count * 8 * heads * 128" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(count * 8 + 15) / 16 * (heads * 4) * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(count * 8 + 15) / 16 * (heads * 4) * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(count * 8 + 15) / 16 * (heads * 4) * 16" },
+  { name = "causal", kind = "scalar", type = "bool" },
 ]
-requires = ["count >= 1", "count <= 8", "cap >= 1", "nsplits >= 1", "nsplits <= 32", "window <= 1073741824", "first <= 1073741824"]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "count >= 1", "count <= 8", "cap >= 1", "nsplits >= 1", "nsplits <= 32", "window <= 1073741824", "first <= 1073741824"]
 probes = [
-  { count = 2, cap = [2112, 50], pos = 37, window = 2047, first = [0, 10], nsplits = [32, 2], with = ["qa", "qs", "xs"] },
-  { count = 1, cap = 6144, pos = 7000, window = 2047, first = 6500, nsplits = 4, with = ["out16"] },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, count = 2, cap = [2112, 50], pos = 37, window = 2047, first = [0, 10], nsplits = [32, 2], with = ["qa", "qs", "xs"], causal = true },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, count = 2, cap = [2112, 50], pos = 37, window = 2047, first = [0, 10], nsplits = [32, 2], with = ["qa", "qs", "xs"], causal = false },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, count = 1, cap = 6144, pos = 7000, window = 2047, first = 6500, nsplits = 4, with = ["out16"], causal = false },
 ]
 
 [[launcher]]
@@ -3251,17 +3303,24 @@ probes = [
 name = "d2_rescore"
 cpp = "D2Rescore"
 returns = "supported"
-doc = "d2::Rescore: out[r][c] = the Q8_0 head row ids[r][c] . h[r] (binary16 [rows][2560]) for the 64 shortlisted rows c of each row r."
+doc = "d2::Rescore: out[r][c] = the Q8_0 head row ids[r][c] . h[r] (binary16 [rows][embd]) for the 64 shortlisted rows c of each row r."
 params = [
-  { name = "head", kind = "quant", rows = "head_rows", cols = "2560", formats = ["Q8_0"] },
-  { name = "h", kind = "in", elem = "f16", len = "rows * 2560" },
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
+  { name = "head", kind = "quant", rows = "head_rows", cols = "embd", formats = ["Q8_0"] },
+  { name = "h", kind = "in", elem = "f16", len = "rows * embd" },
   { name = "ids", kind = "indices", signed = true, len = "rows * 64", below = "head_rows" },
   { name = "rows", kind = "scalar", type = "u32" },
   { name = "out", kind = "out", elem = "f32", len = "rows * 64" },
   { name = "head_rows", kind = "scalar", type = "usize", contract_only = true },
 ]
-requires = ["rows >= 1", "head_rows >= 1"]
-probes = [{ head = "Q8_0", rows = 3, head_rows = 100 }]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "rows >= 1", "head_rows >= 1"]
+probes = [
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, head = "Q8_0", rows = 3, head_rows = 100 },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, head = "Q8_0", rows = 3, head_rows = 100 },
+]
 
 [[launcher]]
 name = "d2_top16_of_list"
@@ -3282,10 +3341,14 @@ probes = [{ rows = 4 }]
 name = "d2_rescore_table"
 cpp = "D2RescoreTable"
 returns = "supported"
-doc = "d2::RescoreTable: out[r][c] = the Q8_0 head row of table g's id c . h[r] (binary16 [hrows][2560]) for the table_count[g] ids of each of `count` (1 to 8) tables (tables[g * 1024 ..]) and its rows r in row0[g] .. row0[g] + rows[g]; out is [hrows][1024]."
+doc = "d2::RescoreTable: out[r][c] = the Q8_0 head row of table g's id c . h[r] (binary16 [hrows][embd]) for the table_count[g] ids of each of `count` (1 to 8) tables (tables[g * 1024 ..]) and its rows r in row0[g] .. row0[g] + rows[g]; out is [hrows][1024]."
 params = [
-  { name = "head", kind = "quant", rows = "head_rows", cols = "2560", formats = ["Q8_0"] },
-  { name = "h", kind = "in", elem = "f16", len = "hrows * 2560" },
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
+  { name = "head", kind = "quant", rows = "head_rows", cols = "embd", formats = ["Q8_0"] },
+  { name = "h", kind = "in", elem = "f16", len = "hrows * embd" },
   { name = "count", kind = "scalar", type = "u32" },
   { name = "tables", kind = "indices", signed = true, len = "count * 1024", below = "head_rows" },
   { name = "table_count", kind = "scalar", type = "u32", list = "count" },
@@ -3295,8 +3358,11 @@ params = [
   { name = "out", kind = "out", elem = "f32", len = "hrows * 1024" },
   { name = "head_rows", kind = "scalar", type = "usize", contract_only = true },
 ]
-requires = ["count >= 1", "count <= 8", "table_count <= 1024", "rows >= 1", "row0 + rows <= hrows", "head_rows >= 1"]
-probes = [{ head = "Q8_0", count = 2, tables = 1, table_count = [3, 40], row0 = [0, 3], rows = [3, 2], hrows = 5, head_rows = 2048 }]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "count >= 1", "count <= 8", "table_count <= 1024", "rows >= 1", "row0 + rows <= hrows", "head_rows >= 1"]
+probes = [
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, head = "Q8_0", count = 2, tables = 1, table_count = [3, 40], row0 = [0, 3], rows = [3, 2], hrows = 5, head_rows = 2048 },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, head = "Q8_0", count = 2, tables = 1, table_count = [3, 40], row0 = [0, 3], rows = [3, 2], hrows = 5, head_rows = 2048 },
+]
 
 [[launcher]]
 name = "d2_top16_of_list_table"
@@ -3378,7 +3444,7 @@ probes = [
 name = "d2_gemv_k"
 cpp = "D2GemvK"
 returns = "supported"
-doc = "d2::GemvK: y[i][r][j] = w[i] row j . x[r] for n (1 to 12) matrices [m[i]][k] (m[i] multiples of 16, k of 256) of one K-quant ggml type w_type (10 Q2_K tiled, 12 Q4_K, 14 Q6_K) and nrows (1 to 64) binary16 rows x [nrows][k], quantizing x into qa, qs, xs (and xs16, which Q2_K needs) first."
+doc = "d2::GemvK (with row_invariant every row rounds as in a launch of at most eight rows): y[i][r][j] = w[i] row j . x[r] for n (1 to 12) matrices [m[i]][k] (m[i] multiples of 16, k of 256) of one K-quant ggml type w_type (10 Q2_K tiled, 12 Q4_K, 14 Q6_K) and nrows (1 to 64) binary16 rows x [nrows][k], quantizing x into qa, qs, xs (and xs16, which Q2_K needs) first."
 params = [
   { name = "w_type", kind = "scalar", type = "u32" },
   { name = "n", kind = "scalar", type = "u32" },
@@ -3392,14 +3458,15 @@ params = [
   { name = "qs", kind = "out", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
   { name = "xs", kind = "out", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
   { name = "xs16", kind = "out", elem = "f32", optional = true, len = "(nrows + 15) / 16 * (k / 32) * 32" },
+  { name = "row_invariant", kind = "scalar", type = "bool" },
 ]
 requires = ["w_type >= 10", "w_type <= 14", "w_type % 2 == 0", "n >= 1", "n <= 12", "nrows >= 1", "nrows <= 64", "k >= 256", "k % 256 == 0", "m >= 16", "m % 16 == 0"]
 probes = [
-  { w_type = 12, n = 2, m = [640, 208], k = 2560, nrows = 40 },
-  { w_type = 10, n = 1, m = 256, k = 2560, nrows = 8, with = ["xs16"] },
-  { w_type = 10, n = 2, m = [16, 48], k = 2560, nrows = 20, with = ["xs16"] },
-  { w_type = 14, n = 3, m = [16, 32, 2560], k = 7680, nrows = 64 },
-  { w_type = 12, n = 12, m = 16, k = 256, nrows = 1 },
+  { w_type = 12, n = 2, m = [640, 208], k = 2560, nrows = 40, row_invariant = false },
+  { w_type = 10, n = 1, m = 256, k = 2560, nrows = 8, with = ["xs16"], row_invariant = false },
+  { w_type = 10, n = 2, m = [16, 48], k = 2560, nrows = 20, with = ["xs16"], row_invariant = false },
+  { w_type = 14, n = 3, m = [16, 32, 2560], k = 7680, nrows = 64, row_invariant = false },
+  { w_type = 12, n = 12, m = 16, k = 256, nrows = 1, row_invariant = false },
 ]
 
 [[launcher]]
@@ -3419,12 +3486,13 @@ params = [
   { name = "qs", kind = "in", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
   { name = "xs", kind = "in", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
   { name = "xs16", kind = "in", elem = "f32", optional = true, len = "(nrows + 15) / 16 * (k / 32) * 32" },
+  { name = "row_invariant", kind = "scalar", type = "bool" },
 ]
 requires = ["w_type >= 10", "w_type <= 14", "w_type % 2 == 0", "n >= 1", "n <= 12", "nrows >= 1", "nrows <= 64", "k >= 256", "k % 256 == 0", "m >= 16", "m % 16 == 0"]
 probes = [
-  { w_type = 12, n = 10, m = 1024, k = 2560, nrows = 8 },
-  { w_type = 10, n = 1, m = 256, k = 2560, nrows = 5, with = ["xs16"] },
-  { w_type = 14, n = 1, m = 2560, k = 7680, nrows = 33 },
+  { w_type = 12, n = 10, m = 1024, k = 2560, nrows = 8, row_invariant = false },
+  { w_type = 10, n = 1, m = 256, k = 2560, nrows = 5, with = ["xs16"], row_invariant = false },
+  { w_type = 14, n = 1, m = 2560, k = 7680, nrows = 33, row_invariant = false },
 ]
 
 [[launcher]]
@@ -3445,19 +3513,40 @@ probes = [{ src = "Q8_0", rows = 32, k = 2560 }]
 name = "d2_hc_mean"
 cpp = "D2HcMean"
 returns = "supported"
-doc = "d2::HcMean: the drafter's target feature `slot`: out[r * ld + slot * 2560 + c] = binary16 of the mean of the four hyper-connection streams res[row0 + r][s][c] (F32 [rows][4][2560]) for r < n; the other slots stay."
+doc = "d2::HcMean: the drafter's target feature `slot`: out[r * ld + slot * hidden + c] = binary16 of the mean of the four hyper-connection streams res[row0 + r][s][c] (F32 [rows][4][hidden]) for r < n; the other slots stay."
 params = [
-  { name = "res", kind = "in", elem = "f32", len = "(row0 + n) * 4 * 2560" },
+  { name = "hidden", kind = "scalar", type = "u32" },
+  { name = "res", kind = "in", elem = "f32", len = "(row0 + n) * 4 * hidden" },
   { name = "row0", kind = "scalar", type = "u32" },
   { name = "n", kind = "scalar", type = "u32" },
-  { name = "out", kind = "inout", elem = "f16", len = "(n - 1) * ld + (slot + 1) * 2560" },
+  { name = "out", kind = "inout", elem = "f16", len = "(n - 1) * ld + (slot + 1) * hidden" },
   { name = "ld", kind = "scalar", type = "u32" },
   { name = "slot", kind = "scalar", type = "u32" },
 ]
-requires = ["n >= 1", "n <= 65535", "slot <= 4", "(slot + 1) * 2560 <= ld"]
+requires = ["hidden >= 512", "hidden % 512 == 0", "n >= 1", "n <= 65535", "slot <= 4", "(slot + 1) * hidden <= ld"]
 probes = [
-  { row0 = 3, n = 9, ld = 12800, slot = 3 },
-  { row0 = 0, n = 1, ld = 2560, slot = 0 },
+  { hidden = 2560, row0 = 3, n = 9, ld = 12800, slot = 3 },
+  { hidden = 2048, row0 = 0, n = 1, ld = 2048, slot = 0 },
+]
+
+[[launcher]]
+name = "d2_mixed_feature"
+cpp = "D2MixedFeature"
+returns = "supported"
+doc = "d2::MixedFeature: out[r * ld + slot * hidden + c] = binary16 of mixed[row0 + r][c] (F32 [rows][hidden]), a target layer's mixed read, for the n rows r (RadixArk's drafter's features)."
+params = [
+  { name = "hidden", kind = "scalar", type = "u32" },
+  { name = "mixed", kind = "in", elem = "f32", len = "(row0 + n) * hidden" },
+  { name = "row0", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "out", kind = "inout", elem = "f16", len = "(n - 1) * ld + (slot + 1) * hidden" },
+  { name = "ld", kind = "scalar", type = "u32" },
+  { name = "slot", kind = "scalar", type = "u32" },
+]
+requires = ["hidden >= 512", "hidden % 512 == 0", "n >= 1", "n <= 65535", "slot <= 4", "(slot + 1) * hidden <= ld"]
+probes = [
+  { hidden = 2560, row0 = 3, n = 9, ld = 12800, slot = 3 },
+  { hidden = 2048, row0 = 0, n = 1, ld = 2048, slot = 0 },
 ]
 
 [[launcher]]
@@ -3483,16 +3572,21 @@ probes = [
 name = "d2_store_ring"
 cpp = "D2StoreRing"
 returns = "supported"
-doc = "d2::StoreRing: ring[(pos0 + r) % cap] = src[r] for the n rows of 2560 binary16 values."
+doc = "d2::StoreRing: ring[(pos0 + r) % cap] = src[r] for the n rows of embd binary16 values."
 params = [
-  { name = "src", kind = "in", elem = "f16", len = "n * 2560" },
-  { name = "ring", kind = "inout", elem = "f16", len = "cap * 2560" },
+  { name = "embd", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "ff", kind = "scalar", type = "u32" },
+  { name = "src", kind = "in", elem = "f16", len = "n * embd" },
+  { name = "ring", kind = "inout", elem = "f16", len = "cap * embd" },
   { name = "cap", kind = "scalar", type = "u32" },
   { name = "pos0", kind = "scalar", type = "u32" },
   { name = "n", kind = "scalar", type = "u32" },
 ]
-requires = ["cap >= 1", "n >= 1", "n <= 65535", "pos0 + n <= 1073741824"]
+requires = ["embd % 512 == 0", "heads % 4 == 0", "kv_heads >= 1", "ff % 256 == 0", "cap >= 1", "n >= 1", "n <= 65535", "pos0 + n <= 1073741824"]
 probes = [
-  { cap = 2112, pos0 = 2100, n = 8 },
-  { cap = 5, pos0 = 0, n = 5 },
+  { embd = 2048, heads = 16, kv_heads = 2, ff = 6144, cap = 2112, pos0 = 2100, n = 8 },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, cap = 2112, pos0 = 2100, n = 8 },
+  { embd = 2560, heads = 32, kv_heads = 8, ff = 7680, cap = 5, pos0 = 0, n = 5 },
 ]

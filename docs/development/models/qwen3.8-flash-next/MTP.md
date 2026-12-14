@@ -106,22 +106,29 @@ Timings report
 `--speculative dflash2 --dflash-model PATH` loads incoai's
 `Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf` (`incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`
 revision `4f5a39be8f0a`; Q4_K and Q6_K matrices only), Gufo #1550's port of
-the Inkling 2 Mini drafter at Flash-Next's widths: `src/dflash2.rs` (host,
-`dflash2.{hpp,cpp}`), `src/dflash2_policy.rs` (`dflash2_policy.hpp`) and
-`kernels/rocm/dflash2.{hpp,hip}` (verbatim device code, launched through
-`kernels/adapters_dflash2.hip`). MTP and DFlash2 are exclusive.
+the Inkling 2 Mini drafter, which Gufo #1660 made the qwen4exp engine's
+drafter at each drafter's widths (Qwen4-35B-A3B's is RadixArk's):
+`src/dflash2.rs` (host, `dflash2.{hpp,cpp}`), `src/dflash2_policy.rs`
+(`dflash2_policy.hpp`, with each model's cost table and priors from its
+traits) and `rocm/dflash2{.hip,_kernels.hpp}` (verbatim device code at
+v0.41.0, launched through `kernels/adapters_dflash2.hip`). MTP and DFlash2
+are exclusive.
 
 - **Features.** The drafter reads the completed outputs of target layers 5,
-  15, 25, 35 and 45, averaged over the four hyper-connection streams.
-  `executor::Options::dflash2_layers` captures them right after each of
-  layers 6..46's attention mixer (`DflashCapture`, F16): all rows of a
+  15, 25, 35 and 45, averaged over the four hyper-connection streams (the
+  GGUF's `dflash.target_layers` 6..46; Qwen4's drafter reads the mixed reads
+  of layers 20..36 instead, `dflash.target_feature` "hc_mixed", whose
+  mixers then keep their F32 rows). `executor::Options::dflash2_layers`
+  captures them right after each of those layers' attention mixer
+  (`DflashCapture`, F16): all rows of a
   decode, verification or batched pass (they replay as graphs, so their rows
   always start the small buffer), and of a prompt pass the 2,048 rows ending
   at its end and at each in-pass checkpoint.
 - **Context.** Each committed row (prompt rows, a verification's kept rows,
   ordinary decode rows) is encoded once into a ring of encoded rows and the
-  five layers' K/V rings (2,112 rows), in passes of at most eight rows so a
-  row rounds alike however it arrived. Rejected rows are never injected, so
+  five layers' K/V rings (2,112 rows), in row-invariant passes of up to 64
+  rows (Gufo #1754) so a row rounds alike however it arrived; a longer
+  injection encodes only the ring's last rows. Rejected rows are never injected, so
   the drafter has no rollback. 62 MiB of device state per session; DFlash2
   sessions keep no MTP state.
 - **Proposal.** One block (anchor plus seven mask rows) per session; the
@@ -138,9 +145,13 @@ the Inkling 2 Mini drafter at Flash-Next's widths: `src/dflash2.rs` (host,
   survival; the width maximises expected tokens per cost from a fixed
   table of verification costs (never timings, so seeded sampled requests
   replay). Sampled widths are a stopping rule: a draft's verification
-  depends only on what was known before it was drawn. Greedy sessions of a
-  batched step share one drafter pass and joint widths; each sampled session
-  drafts alone.
+  depends only on what was known before it was drawn. The sessions of a
+  batched step share one drafter pass, whose launches round each row as
+  its session's own pass when a sampled session takes part (Gufo #1775;
+  the draft-vocabulary and whole-head requests then take a pass each);
+  greedy sessions choose joint widths, sampled ones their own. A single
+  session's pass up to the selector replays a graph its state keeps per
+  shape (Gufo #1787).
 - **Cache.** DFlash2 sessions use the autoregressive continuation components
   plus the drafter's window (its 64-byte header and the last 2,048 encoded
   rows); the identity's drafter word is 2. An in-pass checkpoint's window is

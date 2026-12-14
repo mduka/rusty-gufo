@@ -1,6 +1,6 @@
 // Flat launchers for the DFlash2 drafter's kernels (adapters_dflash2.hpp):
-// the struct arguments of rocm/dflash2.hpp filled as Gufo v0.40.0's
-// dflash2.cpp fills them.
+// the struct arguments of rocm/dflash2.hpp filled as Gufo v0.41.0's
+// dflash2.cpp fills them, at the drafter's d2::Shape.
 #include <hip/hip_runtime.h>
 
 #include <bit>
@@ -91,6 +91,16 @@ bool MakeTables(std::uint32_t count, const std::int32_t* tables,
   return true;
 }
 
+/// A drafter's widths (d2::Shape); false for a shape the kernels are not
+/// compiled for.
+bool MakeShape(std::uint32_t embd, std::uint32_t heads, std::uint32_t kv_heads,
+               std::uint32_t ff, d2::Shape* sh) {
+  if (!FitInt({embd, heads, kv_heads, ff}))
+    return false;
+  *sh = {I(embd), I(heads), I(kv_heads), I(ff)};
+  return d2::KnownShape(*sh);
+}
+
 /// D2BoundIds: an id outside [0, bound) becomes 0.
 __global__ void __launch_bounds__(256)
     k_bound_ids(const std::int32_t* __restrict__ id, int n, std::uint32_t bound,
@@ -105,41 +115,55 @@ __global__ void __launch_bounds__(256)
 
 }  // namespace
 
-bool D2RmsNorm(const float* x, const float* w, float* out, __half* out16,
-               std::uint32_t n, float eps, void* qa, float* qs, float* xs,
-               hipStream_t stream) {
+bool D2RmsNorm(std::uint32_t embd, std::uint32_t heads, std::uint32_t kv_heads,
+               std::uint32_t ff, const float* x, const float* w, float* out,
+               __half* out16, std::uint32_t n, float eps, void* qa, float* qs,
+               float* xs, hipStream_t stream) {
   d2::KqOut q{};
-  if (n == 0 || !FitInt({n}) || !MakeKq(qa, qs, xs, 0, n, &q))
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) || n == 0 || !FitInt({n}) ||
+      !MakeKq(qa, qs, xs, 0, n, &q))
     return false;
-  d2::RmsNorm(stream, x, w, out, reinterpret_cast<_Float16*>(out16), I(n), eps,
-              q);
+  d2::RmsNorm(stream, sh, x, w, out, reinterpret_cast<_Float16*>(out16), I(n),
+              eps, q);
   return true;
 }
 
-bool D2Embed(const void* token_embd, const std::int32_t* anchor,
-             const float* mask, const float* w, float* x, float* h, __half* h16,
-             std::uint32_t sessions, float eps, void* qa, float* qs, float* xs,
-             hipStream_t stream) {
+bool D2Embed(std::uint32_t embd, std::uint32_t heads, std::uint32_t kv_heads,
+             std::uint32_t ff, const void* token_embd,
+             const std::int32_t* anchor, const float* mask, const float* w,
+             float* x, float* h, __half* h16, std::uint32_t sessions, float eps,
+             void* qa, float* qs, float* xs, hipStream_t stream) {
   const std::size_t rows = std::size_t{sessions} * d2::kBlock;
   d2::KqOut q{};
-  if (sessions == 0 || !FitInt({rows}) || !MakeKq(qa, qs, xs, 0, rows, &q))
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) || sessions == 0 ||
+      !FitInt({rows}) || !MakeKq(qa, qs, xs, 0, rows, &q))
     return false;
-  d2::Embed(stream, token_embd, anchor, mask, w, x, h,
+  d2::Embed(stream, sh, token_embd, anchor, mask, w, x, h,
             reinterpret_cast<_Float16*>(h16), I(sessions), eps, q);
   return true;
 }
 
-void D2EmbedRow(const void* token_embd, const std::int32_t* id, float* x,
-                hipStream_t stream) {
-  d2::EmbedRow(stream, token_embd, id, x);
+bool D2EmbedRow(std::uint32_t embd, std::uint32_t heads, std::uint32_t kv_heads,
+                std::uint32_t ff, const void* token_embd,
+                const std::int32_t* id, float* x, hipStream_t stream) {
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh))
+    return false;
+  d2::EmbedRow(stream, sh, token_embd, id, x);
+  return true;
 }
 
-bool D2KvStore5(std::uint32_t layers, const float* const* k,
+bool D2KvStore5(std::uint32_t embd, std::uint32_t heads, std::uint32_t kv_heads,
+                std::uint32_t ff, std::uint32_t layers, const float* const* k,
                 const float* const* v, const float* const* knorm,
                 __half* const* kc, __half* const* vc, const std::uint32_t* cap,
                 std::uint32_t ld, std::uint32_t pos0, std::uint32_t n,
                 float theta, float eps, hipStream_t stream) {
-  if (layers == 0 || layers > 5 || n == 0 || n > 65535 || ld < d2::kKV ||
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) || layers == 0 || layers > 5 ||
+      n == 0 || n > 65535 || ld < static_cast<std::uint32_t>(sh.kv()) ||
       !FitInt({ld, std::size_t{pos0} + n}))
     return false;
   d2::KvStore5Args a{};
@@ -159,63 +183,82 @@ bool D2KvStore5(std::uint32_t layers, const float* const* k,
   a.theta = theta;
   a.eps = eps;
   a.layers = I(layers);
-  d2::KvStore5(stream, a);
+  d2::KvStore5(stream, sh, a);
   return true;
 }
 
-bool D2DynConv(const float* x, const float* coef, const float* base,
-               std::uint32_t side, float* out, __half* out16, std::uint32_t n,
-               void* qa, float* qs, float* xs, hipStream_t stream) {
+bool D2DynConv(std::uint32_t embd, std::uint32_t heads, std::uint32_t kv_heads,
+               std::uint32_t ff, const float* x, const float* coef,
+               const float* base, std::uint32_t side, float* out, __half* out16,
+               std::uint32_t n, void* qa, float* qs, float* xs,
+               hipStream_t stream) {
   // k_dynconv: a thread per value of the n rows.
   d2::KqOut q{};
-  if (n == 0 || side > 1 || !FitInt({std::size_t{n} * d2::kEmbd + 255}) ||
-      !MakeKq(qa, qs, xs, 0, n, &q))
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) || n == 0 || side > 1 ||
+      !FitInt({std::size_t{n} * embd + 255}) || !MakeKq(qa, qs, xs, 0, n, &q))
     return false;
-  d2::DynConv(stream, x, coef, base, I(side), out,
+  d2::DynConv(stream, sh, x, coef, base, I(side), out,
               reinterpret_cast<_Float16*>(out16), I(n), q);
   return true;
 }
 
-bool D2ConvAddNorm(const float* y, const float* coef, const float* base,
-                   float* x, const float* w, float* h, __half* h16,
-                   std::uint32_t n, float eps, void* qa, float* qs, float* xs,
+bool D2ConvAddNorm(std::uint32_t embd, std::uint32_t heads,
+                   std::uint32_t kv_heads, std::uint32_t ff, const float* y,
+                   const float* coef, const float* base, float* x,
+                   const float* w, float* h, __half* h16, std::uint32_t n,
+                   float eps, void* qa, float* qs, float* xs,
                    hipStream_t stream) {
   d2::KqOut q{};
-  if (n == 0 || !FitInt({n}) || !MakeKq(qa, qs, xs, 0, n, &q))
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) || n == 0 || !FitInt({n}) ||
+      !MakeKq(qa, qs, xs, 0, n, &q))
     return false;
-  d2::ConvAddNorm(stream, y, coef, base, x, w, h,
+  d2::ConvAddNorm(stream, sh, y, coef, base, x, w, h,
                   reinterpret_cast<_Float16*>(h16), I(n), eps, q);
   return true;
 }
 
-bool D2Swiglu(const float* g, const float* u, __half* out16, std::uint32_t n,
-              void* qa, float* qs, float* xs, hipStream_t stream) {
+bool D2Swiglu(std::uint32_t embd, std::uint32_t heads, std::uint32_t kv_heads,
+              std::uint32_t ff, const float* g, const float* u, __half* out16,
+              std::uint32_t n, void* qa, float* qs, float* xs,
+              hipStream_t stream) {
   // k_swiglu leaves in whole waves, and a 32-value block of the int8 copy
   // is one wave's.
   d2::KqOut q{};
-  if (n == 0 || n % 32 != 0 || !FitInt({std::size_t{n} + 255}) ||
-      !MakeKq(qa, qs, xs, 0, (std::size_t{n} + d2::kFf - 1) / d2::kFf, &q))
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) || n == 0 || n % 32 != 0 ||
+      !FitInt({std::size_t{n} + 255}) ||
+      !MakeKq(qa, qs, xs, 0, (std::size_t{n} + sh.ff - 1) / sh.ff, &q))
     return false;
-  d2::Swiglu(stream, g, u, reinterpret_cast<_Float16*>(out16), I(n), q);
+  d2::Swiglu(stream, sh, g, u, reinterpret_cast<_Float16*>(out16), I(n), q);
   return true;
 }
 
-bool D2QkNormRope(float* q, float* k, const float* qnorm, const float* knorm,
+bool D2QkNormRope(std::uint32_t embd, std::uint32_t heads,
+                  std::uint32_t kv_heads, std::uint32_t ff, float* q, float* k,
+                  const float* qnorm, const float* knorm,
                   const std::int32_t* pos, float theta, float eps,
                   std::uint32_t sessions, hipStream_t stream) {
-  if (sessions == 0 || sessions > 65535)
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) || sessions == 0 ||
+      sessions > 65535)
     return false;
-  d2::QkNormRope(stream, q, k, qnorm, knorm, pos, theta, eps, I(sessions));
+  d2::QkNormRope(stream, sh, q, k, qnorm, knorm, pos, theta, eps, I(sessions));
   return true;
 }
 
-bool D2Attn(std::uint32_t count, const float* q, const float* k, const float* v,
-            const __half* const* kc, const __half* const* vc,
-            const std::uint32_t* cap, const std::int32_t* pos,
-            std::uint32_t window, const std::uint32_t* first, float* const* ws,
+bool D2Attn(std::uint32_t embd, std::uint32_t heads, std::uint32_t kv_heads,
+            std::uint32_t ff, std::uint32_t count, const float* q,
+            const float* k, const float* v, const __half* const* kc,
+            const __half* const* vc, const std::uint32_t* cap,
+            const std::int32_t* pos, std::uint32_t window,
+            const std::uint32_t* first, float* const* ws,
             const std::uint32_t* nsplits, __half* out16, void* qa, float* qs,
-            float* xs, hipStream_t stream) {
-  if (count == 0 || count > d2::kMaxSelect || !FitInt({window}))
+            float* xs, bool causal, hipStream_t stream) {
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) || count == 0 ||
+      count > d2::kMaxSelect || !FitInt({window}))
     return false;
   d2::KqOut kq{};
   if (!MakeKq(qa, qs, xs, 0, std::size_t{count} * d2::kBlock, &kq))
@@ -227,9 +270,9 @@ bool D2Attn(std::uint32_t count, const float* q, const float* k, const float* v,
       return false;
     const std::size_t row = std::size_t{g} * d2::kBlock;
     d2::AttnArgs& a = b.a[g];
-    a.q = q + row * d2::kQ;
-    a.k = k + row * d2::kKV;
-    a.v = v + row * d2::kKV;
+    a.q = q + row * sh.q();
+    a.k = k + row * sh.kv();
+    a.v = v + row * sh.kv();
     a.kc = reinterpret_cast<const _Float16*>(kc[g]);
     a.vc = reinterpret_cast<const _Float16*>(vc[g]);
     a.cap = I(cap[g]);
@@ -239,13 +282,14 @@ bool D2Attn(std::uint32_t count, const float* q, const float* k, const float* v,
     a.ws = ws[g];
     a.out16 = out16 == nullptr
                   ? nullptr
-                  : reinterpret_cast<_Float16*>(out16) + row * d2::kQ;
+                  : reinterpret_cast<_Float16*>(out16) + row * sh.q();
     a.nsplits = I(nsplits[g]);
     a.kq = kq;
     a.row0 = I(row);
+    a.causal = causal;
   }
   b.count = I(count);
-  d2::Attn(stream, b);
+  d2::Attn(stream, sh, b);
   return true;
 }
 
@@ -262,12 +306,16 @@ bool D2TopK(const float* logits, std::uint32_t ld, std::uint32_t n,
   return true;
 }
 
-bool D2Rescore(const void* head, const __half* h, const std::int32_t* ids,
-               std::uint32_t rows, float* out, hipStream_t stream) {
-  if (rows == 0 || !FitInt({std::size_t{rows} * d2::kShortlist + 7}))
+bool D2Rescore(std::uint32_t embd, std::uint32_t heads, std::uint32_t kv_heads,
+               std::uint32_t ff, const void* head, const __half* h,
+               const std::int32_t* ids, std::uint32_t rows, float* out,
+               hipStream_t stream) {
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) || rows == 0 ||
+      !FitInt({std::size_t{rows} * d2::kShortlist + 7}))
     return false;
-  d2::Rescore(stream, head, reinterpret_cast<const _Float16*>(h), ids, I(rows),
-              out);
+  d2::Rescore(stream, sh, head, reinterpret_cast<const _Float16*>(h), ids,
+              I(rows), out);
   return true;
 }
 
@@ -279,15 +327,20 @@ bool D2Top16OfList(const float* v, const std::int32_t* id, std::uint32_t rows,
   return true;
 }
 
-bool D2RescoreTable(const void* head, const __half* h, std::uint32_t count,
+bool D2RescoreTable(std::uint32_t embd, std::uint32_t heads,
+                    std::uint32_t kv_heads, std::uint32_t ff, const void* head,
+                    const __half* h, std::uint32_t count,
                     const std::int32_t* tables,
                     const std::uint32_t* table_count, const std::uint32_t* row0,
                     const std::uint32_t* rows, std::uint32_t hrows, float* out,
                     hipStream_t stream) {
   d2::TableBatch b{};
-  if (!MakeTables(count, tables, table_count, row0, rows, hrows, &b))
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) ||
+      !MakeTables(count, tables, table_count, row0, rows, hrows, &b))
     return false;
-  d2::RescoreTable(stream, head, reinterpret_cast<const _Float16*>(h), b, out);
+  d2::RescoreTable(stream, sh, head, reinterpret_cast<const _Float16*>(h), b,
+                   out);
   return true;
 }
 
@@ -358,13 +411,13 @@ bool D2Select(float cap, std::uint32_t count, const float* const* vals,
 bool D2GemvK(std::uint32_t w_type, std::uint32_t n, const void* const* w,
              const std::uint32_t* m, std::uint32_t k, const __half* x,
              float* const* y, std::uint32_t nrows, void* qa, float* qs,
-             float* xs, float* xs16, hipStream_t stream) {
+             float* xs, float* xs16, bool row_invariant, hipStream_t stream) {
   int mm[d2::kMaxGemvMats];
   if (!GemvKFits(w_type, n, m, k, nrows, xs16 != nullptr, mm))
     return false;
   d2::GemvK(stream, I(w_type), I(n), w, mm, I(k),
-            reinterpret_cast<const _Float16*>(x), y, I(nrows), qa, qs, xs,
-            xs16);
+            reinterpret_cast<const _Float16*>(x), y, I(nrows), qa, qs, xs, xs16,
+            false, row_invariant);
   return true;
 }
 
@@ -372,14 +425,16 @@ bool D2GemvKQuantized(std::uint32_t w_type, std::uint32_t n,
                       const void* const* w, const std::uint32_t* m,
                       std::uint32_t k, float* const* y, std::uint32_t nrows,
                       const void* qa, const float* qs, const float* xs,
-                      const float* xs16, hipStream_t stream) {
+                      const float* xs16, bool row_invariant,
+                      hipStream_t stream) {
   int mm[d2::kMaxGemvMats];
   if (!GemvKFits(w_type, n, m, k, nrows, xs16 != nullptr, mm))
     return false;
   // `quantized`: the GEMV kernels only read qa, qs, xs and xs16.
   d2::GemvK(stream, I(w_type), I(n), w, mm, I(k), nullptr, y, I(nrows),
             const_cast<void*>(qa), const_cast<float*>(qs),
-            const_cast<float*>(xs), const_cast<float*>(xs16), true);
+            const_cast<float*>(xs), const_cast<float*>(xs16), true,
+            row_invariant);
   return true;
 }
 
@@ -393,16 +448,32 @@ bool D2Q8ToQ2K(const void* src, std::uint32_t rows, std::uint32_t k, void* dst,
   return true;
 }
 
-bool D2HcMean(const float* res, std::uint32_t row0, std::uint32_t n,
-              __half* out, std::uint32_t ld, std::uint32_t slot,
-              hipStream_t stream) {
-  // k_hc_mean: two channels a thread, a 512-channel block of a row.
-  if (n == 0 || n > 65535 || slot >= d2::kFeatures ||
-      std::size_t{slot + 1} * d2::kEmbd > ld ||
-      !FitInt({std::size_t{row0} + n, ld}))
+/// The feature launches' geometry: two channels a thread, a 512-channel
+/// block of a row.
+bool FeatureFits(std::uint32_t hidden, std::uint32_t row0, std::uint32_t n,
+                 std::uint32_t ld, std::uint32_t slot) {
+  return hidden != 0 && hidden % 512 == 0 && n != 0 && n <= 65535 &&
+         slot < d2::kFeatures && std::size_t{slot + 1} * hidden <= ld &&
+         FitInt({hidden, std::size_t{row0} + n, ld});
+}
+
+bool D2HcMean(std::uint32_t hidden, const float* res, std::uint32_t row0,
+              std::uint32_t n, __half* out, std::uint32_t ld,
+              std::uint32_t slot, hipStream_t stream) {
+  if (!FeatureFits(hidden, row0, n, ld, slot))
     return false;
-  d2::HcMean(stream, res, I(row0), I(n), reinterpret_cast<_Float16*>(out),
-             I(ld), I(slot));
+  d2::HcMean(stream, I(hidden), res, I(row0), I(n),
+             reinterpret_cast<_Float16*>(out), I(ld), I(slot));
+  return true;
+}
+
+bool D2MixedFeature(std::uint32_t hidden, const float* mixed,
+                    std::uint32_t row0, std::uint32_t n, __half* out,
+                    std::uint32_t ld, std::uint32_t slot, hipStream_t stream) {
+  if (!FeatureFits(hidden, row0, n, ld, slot))
+    return false;
+  d2::MixedFeature(stream, I(hidden), mixed, I(row0), I(n),
+                   reinterpret_cast<_Float16*>(out), I(ld), I(slot));
   return true;
 }
 
@@ -415,11 +486,15 @@ bool D2DequantRows256(WeightType w_type, const void* w, const std::int32_t* ids,
   return true;
 }
 
-bool D2StoreRing(const __half* src, __half* ring, std::uint32_t cap,
-                 std::uint32_t pos0, std::uint32_t n, hipStream_t stream) {
-  if (cap == 0 || n == 0 || !FitInt({cap, std::size_t{pos0} + n}))
+bool D2StoreRing(std::uint32_t embd, std::uint32_t heads,
+                 std::uint32_t kv_heads, std::uint32_t ff, const __half* src,
+                 __half* ring, std::uint32_t cap, std::uint32_t pos0,
+                 std::uint32_t n, hipStream_t stream) {
+  d2::Shape sh{};
+  if (!MakeShape(embd, heads, kv_heads, ff, &sh) || cap == 0 || n == 0 ||
+      !FitInt({cap, std::size_t{pos0} + n}))
     return false;
-  d2::StoreRing(stream, reinterpret_cast<const _Float16*>(src),
+  d2::StoreRing(stream, sh, reinterpret_cast<const _Float16*>(src),
                 reinterpret_cast<_Float16*>(ring), I(cap), I(pos0), I(n));
   return true;
 }

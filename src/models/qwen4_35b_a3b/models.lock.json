@@ -24,6 +24,23 @@
           }
         ]
       },
+      "dflash2": {
+        "source": {
+          "hf": "gufo-org/Qwen4-35B-A3B-DFlash2-GGUF",
+          "revision": "66d7eb473e4a26ce6331e7cf78a2551b439e341a"
+        },
+        "include": [
+          "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf",
+            "size": 240356608,
+            "sha256": "a03cca1d7211e663fd032689fe8c128c7d7e8cb47f19632747875fa75cee0cac"
+          }
+        ]
+      },
       "mtp": {
         "source": {
           "hf": "unsloth/Qwen4-35B-A3B-GGUF",

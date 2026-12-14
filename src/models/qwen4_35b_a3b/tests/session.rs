@@ -3,7 +3,8 @@
 //! snapshots, one session and batches of several, in the layout of
 //! `tests/reference/cpp_session_dump.cpp`: the tokens and
 //! tokens per step, the last logits bit for bit, the draft statistics and
-//! the snapshot bytes after the prompt and after decoding:
+//! the snapshot bytes after the prompt and after decoding; DFlash2 sessions
+//! (`cpp_session_dump` with `dflash2=DRAFTER`) the same way:
 //! cargo test -p gufo-qwen4-35b-a3b --features gpu --test session
 //!
 //! `GUFO_QWEN4_FIXTURES` names the directory with `prompt*.bin` and the
@@ -15,8 +16,9 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
-use common::{mtp_path, trunk_path};
+use common::{dflash_path, mtp_path, trunk_path};
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_qwen4_35b_a3b::engine::{
     DecodeRequest, Model, ModelOptions, SNAPSHOT_PAYLOAD_VERSION, Session,
@@ -77,6 +79,20 @@ pub fn load(concurrency: u32) -> Model {
     .unwrap()
 }
 
+/// The model with its DFlash2 drafter instead of the MTP file.
+fn load_dflash2(concurrency: u32) -> Model {
+    Model::load(
+        &trunk_path(),
+        ModelOptions {
+            max_context: 4096,
+            dflash_model_path: Some(dflash_path()),
+            decode_concurrency: concurrency,
+            ..gufo_qwen4_35b_a3b::model_options()
+        },
+    )
+    .unwrap()
+}
+
 pub fn sampler(temperature: f32, seed: i64) -> SamplerState {
     let config = if temperature > 0.0 {
         SamplingConfig { temperature, top_k: 40, seed, ..SamplingConfig::default() }
@@ -120,6 +136,22 @@ pub fn compare(model: &Model, dir: &Path, i: usize, out: Outcome<'_>) {
     same_bytes(&format!("{label}: snapshot"), &rust, &cpp);
 }
 
+/// Decodes `session` on until it has emitted at least `n` tokens.
+fn decode_at_least(
+    model: &mut Model,
+    session: &mut Session,
+    sampler: &mut SamplerState,
+    n: usize,
+) -> Vec<u32> {
+    let mut tokens = Vec::new();
+    while tokens.len() < n {
+        let result = model.decode_step(session, 8, sampler, false, 1).unwrap();
+        assert!(!result.tokens.is_empty(), "a decode step emitted no token");
+        tokens.extend(result.tokens.iter().map(|&t| t as u32));
+    }
+    tokens
+}
+
 fn run_single(
     model: &mut Model,
     name: &str,
@@ -127,6 +159,7 @@ fn run_single(
     steps: usize,
     temperature: f32,
     seed: i64,
+    dflash2: bool,
 ) {
     let dir = fixtures().join(name);
     let prompt: Vec<i32> = words(&fixtures().join(prompt)).into_iter().map(|t| t as i32).collect();
@@ -146,7 +179,7 @@ fn run_single(
         tokens.extend(result.tokens.iter().map(|&t| t as u32));
     }
     compare(model, &dir, 0, Outcome { tokens, steps: counts, session: &mut session });
-    // The final snapshot restores into a fresh session and decodes on as
+    // The final snapshot restores into a fresh session, which decodes on as
     // the original does.
     let snapshot = model.save_snapshot(&mut session).unwrap();
     let mut restored = model.create_session(SessionMode::Speculative, 4096).unwrap();
@@ -156,10 +189,31 @@ fn run_single(
         &model.save_snapshot(&mut restored).unwrap(),
         &snapshot,
     );
-    let mut a = sampler.clone();
-    let first = model.decode_step(&mut session, 8, &mut a, false, 1).unwrap();
-    let second = model.decode_step(&mut restored, 8, &mut sampler, false, 1).unwrap();
-    assert_eq!(first, second, "{name}: decode after restore");
+    if !dflash2 {
+        // MTP: step for step.
+        let mut a = sampler.clone();
+        let first = model.decode_step(&mut session, 8, &mut a, false, 1).unwrap();
+        let second = model.decode_step(&mut restored, 8, &mut sampler, false, 1).unwrap();
+        assert_eq!(first, second, "{name}: decode after restore");
+        return;
+    }
+    // A DFlash2 session's width policy (its acceptance calibrations and
+    // long-run rates, d2_cal_, d2_cal_sampled_, d2_rate_ and
+    // d2_rate_sampled_ in Gufo v0.41.0's engine.hpp, observed after every
+    // cycle) belongs to the session, not to its snapshot: the restored
+    // session starts from the priors and may verify other widths than the
+    // original, in Gufo too. Greedy tokens do not depend on the widths, so
+    // both sessions continue with the same tokens, in steps that may split
+    // them differently. Sampled widths also decide the rejection draws and
+    // with them the tokens, so a sampled restore is checked by the restored
+    // snapshot's bytes above only.
+    if temperature > 0.0 {
+        return;
+    }
+    let original = decode_at_least(model, &mut session, &mut sampler.clone(), 16);
+    let continued = decode_at_least(model, &mut restored, &mut sampler, 16);
+    let n = original.len().min(continued.len());
+    assert_eq!(original[..n], continued[..n], "{name}: greedy tokens after restore");
 }
 
 /// `k` sessions on the first `len - 7 i` prompt tokens decoded together for
@@ -225,8 +279,12 @@ fn run_batch(model: &mut Model, name: &str, k: usize, steps: usize, temperature:
     }
 }
 
+/// One model on the device at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 #[test]
 fn sessions_match_the_cpp_engine() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     if !trunk_path().exists() || !mtp_path().exists() {
         panic!("the Qwen4-35B-A3B artifacts are missing");
     }
@@ -234,8 +292,8 @@ fn sessions_match_the_cpp_engine() {
         let mut model = load(1);
         // Sparse attention in the trunk and the draft block, greedy drafts
         // verified on the device.
-        run_single(&mut model, "cpp-session-greedy2600", "prompt2600.bin", 24, 0.0, 0);
-        run_single(&mut model, "cpp-session-sampled50", "prompt50.bin", 24, 0.8, 42);
+        run_single(&mut model, "cpp-session-greedy2600", "prompt2600.bin", 24, 0.0, 0, false);
+        run_single(&mut model, "cpp-session-sampled50", "prompt50.bin", 24, 0.8, 42, false);
     }
     // The policy's cost model takes the configured concurrency: one model
     // per batch size, one at a time.
@@ -317,4 +375,28 @@ fn check_logprobs(model: &mut Model) {
             }
         }
     }
+}
+
+/// DFlash2 sessions against the C++ engine's, as the MTP ones: a session
+/// greedy over the 2,600-token prompt (a context longer than the drafter's
+/// window) and one sampled, then sampled sessions sharing one drafter pass
+/// (Gufo #1775) and greedy ones decoding together. A restored session
+/// starts its width policy afresh, so only the greedy one is decoded on.
+#[test]
+fn dflash2_sessions_match_the_cpp_engine() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    if !trunk_path().exists() || !dflash_path().exists() {
+        panic!("the Qwen4-35B-A3B artifacts or its DFlash2 drafter are missing");
+    }
+    {
+        let mut model = load_dflash2(1);
+        run_single(&mut model, "cpp-dflash2-greedy2600", "prompt2600.bin", 24, 0.0, 0, true);
+        run_single(&mut model, "cpp-dflash2-sampled50", "prompt50.bin", 24, 0.8, 42, true);
+    }
+    {
+        let mut model = load_dflash2(4);
+        run_batch(&mut model, "cpp-dflash2-batch-sampled50", 4, 16, 0.8, 7);
+    }
+    let mut model = load_dflash2(3);
+    run_batch(&mut model, "cpp-dflash2-batch-greedy50", 3, 16, 0.0, 0);
 }

@@ -962,8 +962,8 @@ fn start_flash_next(
 
 /// Qwen4-35B-A3B text serving (`CreateQwen4TextRunner`): Flash-Next's
 /// serving at this model's geometry. MTP drafts with `--mtp-model` or the
-/// model file's own MTP block; DFlash2 is refused when the model loads, as
-/// its drafter needs Flash-Next's width.
+/// model file's own MTP block; DFlash2 with RadixArk's drafter
+/// (`--dflash-model`).
 fn start_qwen4(
     options: &LlmOptions,
     session_count: usize,
