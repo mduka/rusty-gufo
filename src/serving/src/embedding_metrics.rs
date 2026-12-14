@@ -24,11 +24,16 @@ pub struct EmbeddingMetrics {
     video_inputs: Counter,
     input_tokens: Counter,
     request_seconds: Histogram,
+    queue_seconds: Histogram,
     in_flight: IntGauge,
 }
 
 const REQUEST_SECONDS: [f64; 12] =
     [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+/// As `gufo_request_queue_seconds`: a request can wait behind long batches.
+const QUEUE_SECONDS: [f64; 16] = [
+    0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0,
+];
 
 impl EmbeddingMetrics {
     pub fn new() -> Self {
@@ -65,6 +70,13 @@ impl EmbeddingMetrics {
             "Time from admission to the end of an embedding request",
             &REQUEST_SECONDS,
         );
+        let queue_seconds = registry.histogram(
+            "gufo_embedding_queue_seconds",
+            "Seconds an embedding request spent blocked behind other requests inside the runner, \
+             summed over every wait including those between its batches; observed only when the \
+             runner reports it",
+            &QUEUE_SECONDS,
+        );
         let in_flight = registry.int_gauge(
             "gufo_embedding_requests_in_flight",
             "Embedding requests admitted and not finished",
@@ -83,6 +95,7 @@ impl EmbeddingMetrics {
             video_inputs,
             input_tokens,
             request_seconds,
+            queue_seconds,
             in_flight,
         }
     }
@@ -140,6 +153,9 @@ impl<'a> EmbeddingRequestScope<'a> {
 
     pub fn finish(&mut self, status: EmbeddingStatus, batch: &EmbeddingBatch) {
         self.status = status;
+        if let Some(queue_ms) = batch.queue_ms.filter(|ms| *ms >= 0.0) {
+            self.metrics.queue_seconds.observe(queue_ms / 1000.0);
+        }
         if status == EmbeddingStatus::Ok {
             self.metrics
                 .input_tokens

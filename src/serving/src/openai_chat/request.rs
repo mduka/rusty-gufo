@@ -18,21 +18,19 @@ pub fn parse_openai_response_controls(
 }
 
 /// `ParseRequest`: Chat Completions bodies decode in gufo-chat-request
-/// (`crate::chat_request`). Without `require_model`, a request without
-/// `model` names the primary served model.
+/// (`crate::chat_request`). A request with a missing or empty `model` names
+/// the primary served model.
 pub(super) fn parse_request(
     request: &HttpRequest,
     backend: &Arc<dyn TextGenerationBackend>,
     output: &mut ParsedChatRequest,
-    require_model: bool,
 ) -> Result<Option<HttpResponse>> {
     let environment = chat_environment(backend);
-    let decoded =
-        match decode_chat_request(ChatApi::Chat, &request.body, &environment, require_model) {
-            Ok(Decoded::Accepted(decoded)) => decoded,
-            Ok(Decoded::Rejected(response)) => return Ok(Some(response)),
-            Err(failure) => return Err(Error::new(ErrorKind::Logic, failure.to_string())),
-        };
+    let decoded = match decode_chat_request(ChatApi::Chat, &request.body, &environment) {
+        Ok(Decoded::Accepted(decoded)) => decoded,
+        Ok(Decoded::Rejected(response)) => return Ok(Some(response)),
+        Err(failure) => return Err(Error::new(ErrorKind::Logic, failure.to_string())),
+    };
     output.chat = decoded.chat;
     output.chat.client_id = request.client_id.clone();
     output.model = decoded.model.unwrap_or_default();

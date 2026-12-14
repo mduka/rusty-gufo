@@ -123,6 +123,10 @@ fn a_rerank_only_server_serves_lists_and_reports_ready() {
         tei.contains("\r\n\r\n[{\"index\":1,\"score\":3,\"text\":\"abc\"},{\"index\":0,\"score\":1,\"text\":\"a\"}]"),
         "{tei}"
     );
+    // An empty name selects the loaded model, as in llama-server.
+    let empty_model = server.post("/v1/rerank", r#"{"model":"","query":"q","documents":["a"]}"#);
+    expect_status(&empty_model, 200);
+    assert!(empty_model.contains(r#""model":"rerank-test""#), "{empty_model}");
     let missing_model =
         server.post("/v1/rerank", r#"{"model":"other","query":"q","documents":["a"]}"#);
     expect_status(&missing_model, 404);

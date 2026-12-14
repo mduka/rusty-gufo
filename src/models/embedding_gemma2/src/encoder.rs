@@ -803,17 +803,20 @@ impl EncoderRuntime {
         is_cancelled: Option<CancelCheck>,
     ) -> Result<Vec<Vec<f32>>, String> {
         let inputs = sequences.iter().map(|tokens| EncoderSequence::text(tokens.clone())).collect();
-        self.embed_multimodal(inputs, is_cancelled)
+        self.embed_multimodal(inputs, is_cancelled, &mut None)
     }
 
     /// Like [`Self::embed`], for sequences that may hold images or audio. A
     /// call with an image or audio runs in a batch of its own, in arrival
     /// order. The first such call loads the vision or audio tower in that
-    /// batch, so a failed load fails only that call.
+    /// batch, so a failed load fails only that call. A call that reaches the
+    /// scheduler sets `queue_ms` to its time queued behind other calls,
+    /// whatever the outcome.
     pub fn embed_multimodal(
         &self,
         sequences: Vec<EncoderSequence>,
         is_cancelled: Option<CancelCheck>,
+        queue_ms: &mut Option<f64>,
     ) -> Result<Vec<Vec<f32>>, String> {
         let text = &self.config.text;
         for sequence in &sequences {
@@ -880,7 +883,12 @@ impl EncoderRuntime {
                 return Err("embedding_gemma2: token id out of range".into());
             }
         }
-        match self.scheduler.run(sequences.into(), is_cancelled, &|batch| self.on_device(batch)) {
+        match self.scheduler.run(
+            sequences.into(),
+            is_cancelled,
+            &|batch| self.on_device(batch),
+            queue_ms,
+        ) {
             Outcome::Ok(embeddings) => Ok(embeddings),
             Outcome::Cancelled => Err(CANCELLED_MESSAGE.into()),
             Outcome::Failed(error) => Err(error),

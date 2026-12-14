@@ -327,7 +327,7 @@ fn decode_compatibility_chat(
             },
         )
     }));
-    match decode_chat_request(api, &body, &environment, true) {
+    match decode_chat_request(api, &body, &environment) {
         Ok(Decoded::Accepted(decoded)) => Ok(Ok(decoded)),
         Ok(Decoded::Rejected(response)) => Ok(Err(response)),
         Err(DecodeFailed) => Err(Error::new(TextErrorKind::Logic, DecodeFailed.to_string())),

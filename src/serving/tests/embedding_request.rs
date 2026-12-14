@@ -227,8 +227,8 @@ const PARTS: Dimension = Dimension {
 };
 
 const MODELS: Dimension = Dimension {
-    valid: &[r#""model":"m""#, r#""model":"alias""#, r#""model":null"#],
-    invalid: &[r#""model":"other""#, r#""model":1"#, r#""model":"""#, r#""model":["m"]"#],
+    valid: &[r#""model":"m""#, r#""model":"alias""#, r#""model":null"#, r#""model":"""#],
+    invalid: &[r#""model":"other""#, r#""model":1"#, r#""model":["m"]"#],
 };
 const FORMATS: Dimension = Dimension {
     valid: &[

@@ -866,7 +866,7 @@ pub fn handle_openai_chat(
     backend: &Arc<dyn TextGenerationBackend>,
 ) -> Result<HttpResponse> {
     let mut parsed = unparsed_chat(backend);
-    if let Some(response) = parse_request(request, backend, &mut parsed, true)? {
+    if let Some(response) = parse_request(request, backend, &mut parsed)? {
         return Ok(response);
     }
     let initial = backend.initial_output_state(&parsed.chat);
@@ -896,7 +896,7 @@ pub fn handle_openai_chat_input_tokens(
     backend: &Arc<dyn TextGenerationBackend>,
 ) -> Result<HttpResponse> {
     let mut parsed = unparsed_chat(backend);
-    if let Some(response) = parse_request(request, backend, &mut parsed, true)? {
+    if let Some(response) = parse_request(request, backend, &mut parsed)? {
         return Ok(response);
     }
     count_openai_input_tokens(&parsed.chat, backend)
@@ -936,7 +936,7 @@ pub fn handle_apply_template(
     backend: &Arc<dyn TextGenerationBackend>,
 ) -> Result<HttpResponse> {
     let mut parsed = unparsed_chat(backend);
-    if let Some(response) = parse_request(request, backend, &mut parsed, false)? {
+    if let Some(response) = parse_request(request, backend, &mut parsed)? {
         return Ok(response);
     }
     // As in llama-server, `stream` is ignored: the prompt is one JSON

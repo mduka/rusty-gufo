@@ -112,7 +112,7 @@ fn image_and_audio_embeddings_match_the_reference_model() {
         for case in fixture(file).find("cases").unwrap().items() {
             let name = case.member_str("name", "");
             let vectors = runtime
-                .embed_multimodal(vec![sequence(case)], None)
+                .embed_multimodal(vec![sequence(case)], None, &mut None)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(vectors[0].len(), 768, "{name} width");
             assert!(vectors[0].iter().all(|v| v.is_finite()), "{name} finite");
@@ -171,7 +171,7 @@ fn video_embeddings_match_the_reference_model() {
             }
         }
         let vectors = runtime
-            .embed_multimodal(vec![sequence], None)
+            .embed_multimodal(vec![sequence], None, &mut None)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(vectors[0].iter().all(|v| v.is_finite()), "{name} finite");
         let cosine = cosine_with(&vectors[0], case.find("embedding").unwrap());

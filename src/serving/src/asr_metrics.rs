@@ -25,6 +25,7 @@ pub struct AsrMetrics {
     batch_audio_seconds: FloatCounter,
     live_audio_seconds: FloatCounter,
     request_seconds: Histogram,
+    queue_seconds: Histogram,
     real_time_factor: Histogram,
     in_flight: IntGauge,
     pub live_sessions: Sessions,
@@ -35,6 +36,10 @@ pub struct AsrMetrics {
 
 const REQUEST_SECONDS: [f64; 12] =
     [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0];
+/// As `gufo_request_queue_seconds`: a request can wait behind long uploads.
+const QUEUE_SECONDS: [f64; 16] = [
+    0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0,
+];
 const REAL_TIME_FACTOR: [f64; 8] = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0];
 
 impl AsrMetrics {
@@ -57,10 +62,17 @@ impl AsrMetrics {
              queued behind other requests",
             &REQUEST_SECONDS,
         );
+        let queue_seconds = registry.histogram(
+            "gufo_asr_queue_seconds",
+            "Seconds a transcription request spent blocked behind other requests inside the \
+             runner, summed over every wait including those between its chunks; observed only \
+             when the runner reports it",
+            &QUEUE_SECONDS,
+        );
         let real_time_factor = registry.histogram(
             "gufo_asr_real_time_factor",
             "Processing seconds per second of audio in successful requests, from the runner's \
-             own timing, or wall time when it reports none",
+             own timing less its queue wait, or wall time when it reports none",
             &REAL_TIME_FACTOR,
         );
         let in_flight = registry.int_gauge(
@@ -85,6 +97,7 @@ impl AsrMetrics {
             batch_audio_seconds,
             live_audio_seconds,
             request_seconds,
+            queue_seconds,
             real_time_factor,
             in_flight,
             live_sessions,
@@ -108,6 +121,7 @@ pub struct AsrRequestScope<'a> {
     start: Instant,
     audio_seconds: f64,
     processing_seconds: Option<f64>,
+    queue_seconds: Option<f64>,
 }
 
 impl<'a> AsrRequestScope<'a> {
@@ -119,13 +133,24 @@ impl<'a> AsrRequestScope<'a> {
             start: Instant::now(),
             audio_seconds: 0.0,
             processing_seconds: None,
+            queue_seconds: None,
+        }
+    }
+
+    /// Records the runner's reported queue wait, whatever the outcome.
+    pub fn reported(&mut self, queue_ms: Option<f64>) {
+        if let Some(queue_ms) = queue_ms.filter(|ms| *ms >= 0.0) {
+            self.queue_seconds = Some(queue_ms / 1000.0);
         }
     }
 
     pub fn succeeded(&mut self, result: &TranscriptionResult) {
         self.outcome = &self.metrics.ok;
+        // The runner's total includes its queue wait, which is not
+        // processing.
         if result.timings.total_ms > 0.0 {
-            self.processing_seconds = Some(result.timings.total_ms / 1000.0);
+            let queue_ms = result.timings.queue_ms.unwrap_or(0.0).max(0.0);
+            self.processing_seconds = Some((result.timings.total_ms - queue_ms).max(0.0) / 1000.0);
         }
         if result.sample_rate != 0 {
             self.audio_seconds = result.audio_samples as f64 / f64::from(result.sample_rate);
@@ -147,6 +172,9 @@ impl Drop for AsrRequestScope<'_> {
         self.metrics.in_flight.add(-1);
         self.outcome.add(1);
         self.metrics.request_seconds.observe(seconds);
+        if let Some(queue_seconds) = self.queue_seconds {
+            self.metrics.queue_seconds.observe(queue_seconds);
+        }
         if self.audio_seconds > 0.0 {
             self.metrics.batch_audio_seconds.add(self.audio_seconds);
             self.metrics

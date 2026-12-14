@@ -46,7 +46,13 @@ pub struct TranscriptionTimings {
     pub feature_extraction_ms: f64,
     pub audio_encoder_ms: f64,
     pub text_decoder_ms: f64,
+    /// Wall time of the call, including `queue_ms`.
     pub total_ms: f64,
+    /// Total time the request spent blocked behind other requests, summed
+    /// over every wait in the model, including waits between its own chunks;
+    /// `None` when the model does not report it. A failed or cancelled call
+    /// reports it in [`TranscriptionError::queue_ms`].
+    pub queue_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,15 +91,19 @@ impl Default for TranscriptionResult {
 /// A failed transcription: a human-readable message, and
 /// `TranscriptionResult::invalid_audio`: the request's audio could not be
 /// decoded, so the caller's input, not the model, is at fault.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TranscriptionError {
     pub message: String,
     pub invalid_audio: bool,
+    /// The wait the model measured before it failed or was cancelled
+    /// (`timings.queue_ms` of the C++ result), as
+    /// [`TranscriptionTimings::queue_ms`].
+    pub queue_ms: Option<f64>,
 }
 
 impl From<String> for TranscriptionError {
     fn from(message: String) -> Self {
-        Self { message, invalid_audio: false }
+        Self { message, invalid_audio: false, queue_ms: None }
     }
 }
 

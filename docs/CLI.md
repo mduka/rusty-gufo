@@ -153,7 +153,10 @@ seed. Speed depends on acceptance and verification cost.
   once, so a router can fail over.
 - `--max-pending-per-client` — the same cap but per client IP. It defaults to
   `--max-pending` and is at most that; set it lower so one client cannot hog
-  the whole queue. `0` lets a client run only on a free session.
+  the whole queue. `0` lets a client run only on a free session. Behind a
+  reverse proxy on the same host, the client is the address the proxy appends
+  to `X-Forwarded-For`; a local forwarder that passes the header through
+  unchanged, such as `ssh -L` or socat, lets clients choose it.
 - `--request-timeout-ms` — requests are killed after this many milliseconds. In
   practice: prevents stuck requests from holding GPU sessions forever.
 - `--stall-timeout-ms` — the server exits as `device_lost` when generation makes

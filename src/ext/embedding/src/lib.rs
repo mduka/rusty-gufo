@@ -55,6 +55,12 @@ pub struct EmbeddingBatch {
     /// Index of the offending input, set only with
     /// [`EmbeddingStatus::InputTooLong`].
     pub failed_index: usize,
+    /// Total time the request spent blocked behind other requests, summed
+    /// over every wait in the model, such as each batch of a split request.
+    /// Time spent in a batch with other requests is not a wait. `None` when
+    /// the model does not report it; set with every status where the model
+    /// measured it.
+    pub queue_ms: Option<f64>,
 }
 
 /// `EmbeddingPart::Type`.

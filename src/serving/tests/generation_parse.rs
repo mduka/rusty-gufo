@@ -374,17 +374,7 @@ fn parse(setup: &Setup, response: &[u8], enforce_required: bool) -> Run {
 #[derive(Default)]
 struct Leave {
     reasoning_whitespace: bool,
-    content: bool,
     tools: BTreeSet<usize>,
-}
-
-/// The content deltas joined.
-fn streamed_content(run: &Run) -> Vec<u8> {
-    run.events
-        .iter()
-        .filter(|event| event.kind == Kind::Content)
-        .flat_map(|e| e.text.clone())
-        .collect()
 }
 
 /// What a client assembles from a stream: the joined deltas and the final
@@ -425,9 +415,7 @@ fn assembled(run: &Run, leave: &Leave) -> String {
         reasoning.truncate(kept);
     }
     out += &format!("reasoning {}\n", dump(&text(&reasoning)));
-    if !leave.content {
-        out += &format!("content {}\n", dump(&text(&content)));
-    }
+    out += &format!("content {}\n", dump(&text(&content)));
     for (index, tool) in &tools {
         if !leave.tools.contains(index) {
             out += &format!(
@@ -478,7 +466,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Why a stream assembles differently from the whole response, when that
 /// is by design; nothing when it is unexplained.
-fn explained(item: &Case, variant: &str, whole: &Run, run: &Run) -> Option<&'static str> {
+fn explained(item: &Case, whole: &Run, run: &Run) -> Option<&'static str> {
     // Partial calls stream only from multi-piece input; one the final parse
     // rejects ends the stream with an error.
     if run.outcome == Outcome::UnsafeStream && whole.outcome != Outcome::UnsafeStream {
@@ -519,31 +507,6 @@ fn explained(item: &Case, variant: &str, whole: &Run, run: &Run) -> Option<&'sta
     let whitespace = Leave { reasoning_whitespace: true, ..Leave::default() };
     if assembled(run, &whitespace) == assembled(whole, &whitespace) {
         return Some("streamed reasoning lost trailing whitespace");
-    }
-    // A provisional inline quote (the defect in issue-backtick.md): a
-    // backtick run that ends a piece closes the span around the call markup
-    // before it, which then streams as content; later backticks reopen the
-    // span and the final parse accepts the call. Everything else agrees, the
-    // streamed content is P + X + T with X running from the first call
-    // marker to the last '>', and the whole stream's content is P + T': T
-    // and T' only backticks.
-    let no_content = Leave { content: true, ..Leave::default() };
-    if variant.starts_with("inline") && assembled(run, &no_content) == assembled(whole, &no_content)
-    {
-        let streamed = streamed_content(run);
-        let expected = streamed_content(whole);
-        let markers = markup(item.setup.dialect.as_deref()).markers;
-        let first = markers.iter().filter_map(|marker| find(&streamed, marker.as_bytes())).min();
-        let last = streamed.iter().rposition(|&byte| byte == b'>');
-        let ticks = |text: &[u8]| text.iter().all(|&byte| byte == b'`');
-        if let (Some(first), Some(last)) = (first, last)
-            && first < last
-            && expected.starts_with(&streamed[..first])
-            && ticks(&expected[first..])
-            && ticks(&streamed[last + 1..])
-        {
-            return Some("a provisional inline quote streamed call markup");
-        }
     }
     None
 }
@@ -592,7 +555,7 @@ fn splits(item: &Case, prefix: &str, response: &[u8], counts: &mut Counts, total
         if assembled == reference {
             continue;
         }
-        if let Some(reason) = explained(item, prefix, &whole, &run) {
+        if let Some(reason) = explained(item, &whole, &run) {
             *counts.entry(reason).or_default() += 1;
             continue;
         }

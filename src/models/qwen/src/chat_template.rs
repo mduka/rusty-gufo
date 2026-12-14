@@ -29,6 +29,9 @@ pub const OFFICIAL_QWEN4_TEMPLATE_SHA256: &str =
 /// SHA-256 of `unsloth/Qwen4-35B-A3B-GGUF`'s `tokenizer.chat_template`.
 pub const UNSLOTH_QWEN4_TEMPLATE_SHA256: &str =
     "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78";
+/// SHA-256 of `ggml-org/Qwen4-35B-A3B-GGUF`'s `tokenizer.chat_template`.
+pub const GGML_ORG_QWEN4_TEMPLATE_SHA256: &str =
+    "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f";
 
 /// The template the compiled formatter follows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -48,7 +51,8 @@ pub enum Dialect {
     /// no error for a conversation without a user query.
     Qwen36,
     /// Qwen4's encoding (`encoding_qwen4.py`; its templates
-    /// [`OFFICIAL_QWEN4_TEMPLATE_SHA256`], [`UNSLOTH_QWEN4_TEMPLATE_SHA256`]):
+    /// [`OFFICIAL_QWEN4_TEMPLATE_SHA256`], [`UNSLOTH_QWEN4_TEMPLATE_SHA256`],
+    /// [`GGML_ORG_QWEN4_TEMPLATE_SHA256`]):
     /// a reasoning-effort system turn, system and tool turns in place, tool
     /// results reordered by their call, tight `<think>...</think>` blocks,
     /// and each data segment tokenized on its own ([`encode_rendered_with`]).
@@ -291,6 +295,11 @@ pub struct ContentSpan {
 pub struct Rendered {
     pub text: String,
     pub image_offsets: Vec<usize>,
+    /// Qwen4, which reorders tool results, renders the input messages in
+    /// this order (indices into them), and `image_offsets` follow it
+    /// (`rendered_order`). Empty for the dialects that render messages, and
+    /// so their images, in input order.
+    pub message_order: Vec<usize>,
     /// Message text, in order: tokenized as text, never as framing, so a
     /// control token a client spells stays the characters it wrote
     /// ([`encode_rendered`]).
@@ -325,7 +334,9 @@ fn is_qwen38_reasoning_template(template: &[u8]) -> bool {
 
 fn is_qwen4_encoding_template(template: &[u8]) -> bool {
     let hash = sha256_hex(template);
-    hash == OFFICIAL_QWEN4_TEMPLATE_SHA256 || hash == UNSLOTH_QWEN4_TEMPLATE_SHA256
+    hash == OFFICIAL_QWEN4_TEMPLATE_SHA256
+        || hash == UNSLOTH_QWEN4_TEMPLATE_SHA256
+        || hash == GGML_ORG_QWEN4_TEMPLATE_SHA256
 }
 
 /// Whether the GGUF names a Qwen4 model (`IsQwen4Artifact`): its pinned
@@ -732,10 +743,10 @@ fn append_qwen4_tool_calls(output: &mut String, calls: &[ToolCall], spans: &mut 
     }
 }
 
-/// The messages in Qwen4's order (`Qwen4MessageOrder`,
+/// The indices of the messages in Qwen4's order (`Qwen4MessageOrder`,
 /// `_reorder_tool_results`): each run of tool results ordered as the
 /// preceding assistant's calls when every result names one of them.
-fn qwen4_message_order(messages: &[ChatMessage]) -> Vec<&ChatMessage> {
+fn qwen4_message_order(messages: &[ChatMessage]) -> Vec<usize> {
     let mut order = Vec::with_capacity(messages.len());
     let mut call_ids: Vec<&str> = Vec::new();
     let mut i = 0;
@@ -745,7 +756,7 @@ fn qwen4_message_order(messages: &[ChatMessage]) -> Vec<&ChatMessage> {
             if message.role == ChatRole::Assistant {
                 call_ids = message.tool_calls.iter().map(|call| call.id.as_str()).collect();
             }
-            order.push(message);
+            order.push(i);
             i += 1;
             continue;
         }
@@ -755,7 +766,7 @@ fn qwen4_message_order(messages: &[ChatMessage]) -> Vec<&ChatMessage> {
             let id = messages[i].tool_call_id.as_str();
             let found = call_ids.iter().position(|call| *call == id);
             resolved = resolved && !id.is_empty() && found.is_some();
-            run.push((found.unwrap_or(call_ids.len()), &messages[i]));
+            run.push((found.unwrap_or(call_ids.len()), i));
             i += 1;
         }
         if resolved {
@@ -772,7 +783,8 @@ fn render_qwen4(
     tools: &[ChatTool],
     options: &ChatTemplateOptions,
 ) -> Result<Rendered, String> {
-    let order = qwen4_message_order(messages);
+    let message_order = qwen4_message_order(messages);
+    let order: Vec<&ChatMessage> = message_order.iter().map(|&index| &messages[index]).collect();
     let mut output = String::new();
     let mut image_offsets = Vec::new();
     let mut spans = Vec::new();
@@ -858,6 +870,7 @@ fn render_qwen4(
     Ok(Rendered {
         text: output,
         image_offsets,
+        message_order,
         content_spans: spans,
         stable_prefix_bytes,
         dialect: Dialect::Qwen4,
@@ -1130,6 +1143,7 @@ pub fn render(
     Ok(Rendered {
         text: output,
         image_offsets,
+        message_order: Vec::new(),
         content_spans,
         stable_prefix_bytes,
         dialect: options.dialect,

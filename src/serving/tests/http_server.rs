@@ -1353,6 +1353,12 @@ fn served_model_names() {
         let unknown = post(path, fields, "additional");
         expect_status(&unknown, 404);
         assert!(unknown.contains("model_not_found"), "{path}");
+        // A missing or empty name selects the primary name, as in
+        // llama-server.
+        for response in [post(path, fields, ""), server.post(path, &format!("{{{fields}}}"))] {
+            expect_status(&response, 200);
+            assert!(!echoes || model_of(&response) == "test", "{path}");
+        }
     }
 
     let names: Vec<String> = ["test", "additional", "books"].map(String::from).into();
@@ -1970,6 +1976,86 @@ fn listen_addresses() {
     };
     assert_eq!(peers("::1", &["::1"]), ["::1"]);
     assert_eq!(peers("::", &["::1", "127.0.0.1"]), ["::1", "127.0.0.1"]);
+}
+
+/// Answers `GET /peer` with the request's client ID.
+fn add_peer_route(server: &RunningServer) {
+    server.server.add(
+        "GET",
+        "/peer",
+        Arc::new(|request, _| {
+            Ok(HttpResponse::new(200, "OK", request.client_id.clone().into_bytes()))
+        }),
+    );
+}
+
+/// A loopback peer is a local reverse proxy: the client is the rightmost
+/// address in X-Forwarded-For that is not loopback. The decoder's unit tests
+/// in src/protocol/http_server cover remote peers and malformed entries
+/// (`TestForwardedClient`).
+#[test]
+fn forwarded_client() {
+    let server = RunningServer::new(HttpServerOptions::default());
+    add_peer_route(&server);
+    let peer = |headers: &str| {
+        let response = server.send(&format!("GET /peer HTTP/1.1\r\n{headers}\r\n"), false);
+        expect_status(&response, 200);
+        body_of(&response).to_owned()
+    };
+    assert_eq!(peer(""), "127.0.0.1");
+    assert_eq!(peer("X-Forwarded-For: 198.51.100.1\r\n"), "198.51.100.1");
+    assert_eq!(peer("X-Forwarded-For: 1.2.3.4, 198.51.100.1, 127.0.0.1\r\n"), "198.51.100.1");
+    assert_eq!(peer("X-Forwarded-For: 198.51.100.1\r\nX-Forwarded-For: ::1\r\n"), "198.51.100.1");
+    assert_eq!(peer("X-Forwarded-For: 198.51.100.1, unknown\r\n"), "127.0.0.1");
+
+    // The scheduler's client is the forwarded one.
+    let chat = r#"{"model":"test","messages":[{"role":"user","content":"hi"}]}"#;
+    expect_status(
+        &server.send(
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\n\
+                 X-Forwarded-For: 198.51.100.1\r\nContent-Length: {}\r\n\r\n{chat}",
+                chat.len()
+            ),
+            false,
+        ),
+        200,
+    );
+    assert_eq!(server.backend.last_call().client_id, "198.51.100.1");
+
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        println!("IPv6 loopback unavailable; skipping the IPv6 proxy check.");
+        return;
+    }
+    let ipv6 = RunningServer::on_host("::1");
+    add_peer_route(&ipv6);
+    let mut stream = std::net::TcpStream::connect(("::1", ipv6.server.port())).expect("connect");
+    stream.write_all(b"GET /peer HTTP/1.1\r\nX-Forwarded-For: 2001:db8::1\r\n\r\n").expect("send");
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    let response = String::from_utf8_lossy(&response).into_owned();
+    expect_status(&response, 200);
+    assert_eq!(body_of(&response), "2001:db8::1");
+}
+
+/// A proxy reuses one upstream connection for many clients, so the client is
+/// chosen per request, not per connection (`TestForwardedClientPerRequest`).
+#[test]
+fn forwarded_client_per_request() {
+    let server = RunningServer::new(keep_alive(Duration::from_secs(30)));
+    add_peer_route(&server);
+    let mut stream = server.connect();
+    let mut buffered = Vec::new();
+    for client in ["198.51.100.1", "198.51.100.2"] {
+        stream
+            .write_all(
+                format!("GET /peer HTTP/1.1\r\nX-Forwarded-For: {client}\r\n\r\n").as_bytes(),
+            )
+            .expect("send");
+        let response = read_framed_response(&mut stream, &mut buffered);
+        expect_status(&response, 200);
+        assert_eq!(body_of(&response), client);
+    }
 }
 
 /// A free port on the loopback, released for the code under test.

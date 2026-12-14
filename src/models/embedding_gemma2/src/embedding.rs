@@ -149,11 +149,14 @@ trait Engine {
         is_cancelled: Option<&CancellationCheck>,
     ) -> Result<AudioFeatures, String>;
     /// One embedding per sequence; `is_cancelled` is polled before each
-    /// device batch.
+    /// device batch. A call that reaches the batch scheduler sets
+    /// `queue_ms` to its time queued behind other calls, whatever the
+    /// outcome.
     fn embed(
         &self,
         sequences: Vec<EncoderSequence>,
         is_cancelled: Option<CancellationCheck>,
+        queue_ms: &mut Option<f64>,
     ) -> Result<Vec<Vec<f32>>, String>;
     /// True once a device failure was confirmed by a probe.
     fn device_lost(&self) -> bool;
@@ -251,8 +254,9 @@ impl Engine for Native {
         &self,
         sequences: Vec<EncoderSequence>,
         is_cancelled: Option<CancellationCheck>,
+        queue_ms: &mut Option<f64>,
     ) -> Result<Vec<Vec<f32>>, String> {
-        self.encoder.embed_multimodal(sequences, is_cancelled)
+        self.encoder.embed_multimodal(sequences, is_cancelled, queue_ms)
     }
 
     fn device_lost(&self) -> bool {
@@ -524,7 +528,7 @@ fn embed_inputs(
         batch.token_counts.push(sequence.tokens.len());
         sequences.push(sequence);
     }
-    match engine.embed(sequences, is_cancelled.cloned()) {
+    match engine.embed(sequences, is_cancelled.cloned(), &mut batch.queue_ms) {
         Ok(embeddings) => {
             batch.embeddings = embeddings;
             EmbeddingStatus::Ok
@@ -671,6 +675,7 @@ mod tests {
             &self,
             sequences: Vec<EncoderSequence>,
             is_cancelled: Option<CancellationCheck>,
+            _: &mut Option<f64>,
         ) -> Result<Vec<Vec<f32>>, String> {
             *self.sequences.lock().unwrap() = sequences.iter().map(|s| s.tokens.clone()).collect();
             if is_cancelled.is_some_and(|cancelled| cancelled()) {

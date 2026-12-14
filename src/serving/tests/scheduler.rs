@@ -622,6 +622,31 @@ fn zero_pending_limits_admit_only_free_sessions() {
     );
 }
 
+/// A pending limit near `usize::MAX` admits work for a free session
+/// instead of overflowing (`TestMaximumPendingLimitsAdmitWithAFreeSession`).
+#[test]
+fn maximum_pending_limits_admit_with_a_free_session() {
+    for limit in [usize::MAX - 2, usize::MAX - 1, usize::MAX] {
+        let control = FakeControl::new(Config::default());
+        let scheduler = make_scheduler(
+            &control,
+            2,
+            0,
+            TextSchedulerPolicy {
+                max_pending_requests: limit,
+                max_pending_requests_per_client: limit,
+                ..TextSchedulerPolicy::default()
+            },
+        );
+        let mut result = submit_for(&scheduler, &[1], 1, "client").expect("submit");
+        assert_eq!(
+            wait(&mut result).tokens,
+            expected_tokens(1, 1),
+            "maximum pending limits admit work while a session is free"
+        );
+    }
+}
+
 #[test]
 fn pending_clients_are_round_robin_and_individually_bounded() {
     let control = FakeControl::with_gate(Config::default(), |g| g.block_advance_label = Some(1));

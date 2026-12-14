@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Instant;
 
 use crate::audio_processor::SequenceAudio;
 use crate::config::IMAGE_TOKEN_ID;
@@ -74,6 +75,9 @@ struct Caller {
     remaining_tokens: usize,
     embeddings: Vec<Vec<f32>>,
     outcome: Option<Outcome>,
+    /// When the caller last entered the queue, and its total time queued.
+    queued_at: Instant,
+    queue_ms: f64,
 }
 
 #[derive(Default)]
@@ -82,6 +86,23 @@ struct State {
     queue: VecDeque<u64>,
     running: bool,
     next_id: u64,
+}
+
+impl State {
+    /// Queues caller `id` and starts its wait (`Enqueue`).
+    fn enqueue(&mut self, id: u64) {
+        self.callers.get_mut(&id).expect("registered caller").queued_at = Instant::now();
+        self.queue.push_back(id);
+    }
+
+    /// Takes the caller at the front of the queue and ends its wait
+    /// (`Dequeued`).
+    fn dequeue(&mut self) -> Option<u64> {
+        let id = self.queue.pop_front()?;
+        let caller = self.callers.get_mut(&id).expect("queued caller");
+        caller.queue_ms += caller.queued_at.elapsed().as_secs_f64() * 1e3;
+        Some(id)
+    }
 }
 
 /// The sequences `[first, last)` of one caller within a batch.
@@ -130,12 +151,16 @@ impl BatchScheduler {
     /// builds the batch, which may belong to another call, with the
     /// scheduler's lock held, so it must not block. A cancelled call sends no
     /// further sequences to the runner. A failed batch fails every call with
-    /// sequences in it.
+    /// sequences in it. A call that reaches the queue sets `queue_ms` to its
+    /// total time there across its batches, in milliseconds, whatever the
+    /// outcome; time in a batch that another call's thread runs is not queue
+    /// time.
     pub fn run(
         &self,
         sequences: Arc<[EncoderSequence]>,
         is_cancelled: Option<CancelCheck>,
         runner: Runner<'_>,
+        queue_ms: &mut Option<f64>,
     ) -> Outcome {
         if sequences.is_empty() {
             return Outcome::Ok(Vec::new());
@@ -163,9 +188,11 @@ impl BatchScheduler {
                 remaining_tokens: tokens,
                 embeddings: Vec::with_capacity(count),
                 outcome: None,
+                queued_at: Instant::now(),
+                queue_ms: 0.0,
             },
         );
-        state.queue.push_back(id);
+        state.enqueue(id);
         loop {
             state = self
                 .changed
@@ -179,6 +206,7 @@ impl BatchScheduler {
             state = self.run_next_batch(state, runner);
         }
         let caller = state.callers.remove(&id).expect("registered caller");
+        *queue_ms = Some(caller.queue_ms);
         match caller.outcome.expect("finished caller") {
             Outcome::Ok(_) => Outcome::Ok(caller.embeddings),
             other => other,
@@ -223,7 +251,7 @@ impl BatchScheduler {
             } else {
                 break;
             }
-            state.queue.pop_front();
+            state.dequeue();
             let caller = state.callers.get_mut(&id).expect("queued caller");
             if caller.is_cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
                 caller.outcome = Some(Outcome::Cancelled);
@@ -290,7 +318,7 @@ impl BatchScheduler {
                     if caller.next == caller.sequences.len() {
                         caller.outcome = Some(Outcome::Ok(Vec::new()));
                     } else {
-                        state.queue.push_back(slice.caller);
+                        state.enqueue(slice.caller);
                     }
                 }
             }

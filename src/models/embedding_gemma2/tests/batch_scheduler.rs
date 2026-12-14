@@ -85,8 +85,14 @@ impl FakeDevice {
 struct Rig {
     device: Arc<FakeDevice>,
     scheduler: Arc<BatchScheduler>,
-    calls: Vec<(Vec<EncoderSequence>, JoinHandle<Outcome>)>,
+    calls: Vec<(Vec<EncoderSequence>, JoinHandle<Timed>)>,
 }
+
+/// A call's outcome and reported queue time.
+type Timed = (Outcome, Option<f64>);
+
+/// A call's sequences, outcome and reported queue time.
+type Finished = (Vec<EncoderSequence>, Outcome, Option<f64>);
 
 impl Rig {
     fn new() -> Self {
@@ -99,15 +105,30 @@ impl Rig {
 
     /// Runs a call on this thread.
     fn run(&self, sequences: Vec<EncoderSequence>, cancelled: Option<CancelCheck>) -> Outcome {
+        self.run_timed(sequences, cancelled).0
+    }
+
+    /// Runs a call on this thread; also its reported queue time.
+    fn run_timed(&self, sequences: Vec<EncoderSequence>, cancelled: Option<CancelCheck>) -> Timed {
         let device = self.device.clone();
-        self.scheduler.run(sequences.into(), cancelled, &|batch| device.run(batch))
+        let mut queue_ms = None;
+        let outcome = self.scheduler.run(
+            sequences.into(),
+            cancelled,
+            &|batch| device.run(batch),
+            &mut queue_ms,
+        );
+        (outcome, queue_ms)
     }
 
     fn start(&mut self, sequences: Vec<EncoderSequence>, cancelled: Option<CancelCheck>) {
         let (device, scheduler) = (self.device.clone(), self.scheduler.clone());
         let input = sequences.clone();
         let handle = thread::spawn(move || {
-            scheduler.run(input.into(), cancelled, &|batch| device.run(batch))
+            let mut queue_ms = None;
+            let outcome =
+                scheduler.run(input.into(), cancelled, &|batch| device.run(batch), &mut queue_ms);
+            (outcome, queue_ms)
         });
         self.calls.push((sequences, handle));
     }
@@ -129,10 +150,18 @@ impl Rig {
 
     /// Releases the held batch and returns every call's outcome.
     fn drain(&mut self) -> Vec<(Vec<EncoderSequence>, Outcome)> {
+        self.drain_timed().into_iter().map(|(sequences, outcome, _)| (sequences, outcome)).collect()
+    }
+
+    /// [`Self::drain`] with each call's reported queue time.
+    fn drain_timed(&mut self) -> Vec<Finished> {
         self.device.release();
         self.calls
             .drain(..)
-            .map(|(sequences, handle)| (sequences, handle.join().unwrap()))
+            .map(|(sequences, handle)| {
+                let (outcome, queue_ms) = handle.join().unwrap();
+                (sequences, outcome, queue_ms)
+            })
             .collect()
     }
 }
@@ -191,6 +220,53 @@ fn a_caller_that_fits_is_not_split() {
         expect_embedded(&sequences, &outcome, "own vectors");
     }
     assert_eq!(rig.device.batches(), [vec![HOLD], vec![10, 11], vec![12, 13, 14]]);
+}
+
+/// Queue time runs from entering the queue until a batch takes the caller,
+/// for every outcome; time inside a batch, held or not, is not queue time
+/// (`TestQueueTime`).
+#[test]
+fn queue_time() {
+    const HELD: Duration = Duration::from_millis(30);
+    let held_ms = HELD.as_secs_f64() * 1e3;
+    let mut rig = Rig::new();
+    // Splits, so it queues again behind the caller that arrived meanwhile.
+    rig.hold(vec![tokens(80, HOLD), tokens(80, 10)], None);
+    rig.queue(vec![tokens(5, 20)], None);
+    let cancel = Arc::new(AtomicBool::new(false));
+    rig.queue(vec![tokens(5, 21)], flag(&cancel));
+    cancel.store(true, Ordering::SeqCst);
+    thread::sleep(HELD);
+    let finished = rig.drain_timed();
+    let [held, waiting, cancelled] = &finished[..] else { panic!("three calls") };
+    assert!(
+        matches!(held.1, Outcome::Ok(_))
+            && matches!(waiting.1, Outcome::Ok(_))
+            && cancelled.1 == Outcome::Cancelled,
+        "the calls finish as queued"
+    );
+    assert!(
+        held.2.is_some_and(|ms| (0.0..held_ms).contains(&ms)),
+        "a caller's own held batch is not queue time: {:?}",
+        held.2
+    );
+    assert!(
+        waiting.2.is_some_and(|ms| ms >= held_ms),
+        "a caller behind a held batch reports the wait: {:?}",
+        waiting.2
+    );
+    assert!(
+        cancelled.2.is_some_and(|ms| ms >= held_ms),
+        "a cancelled caller reports the wait it had: {:?}",
+        cancelled.2
+    );
+    let (outcome, lone) = rig.run_timed(vec![tokens(5, 30)], None);
+    assert!(
+        matches!(outcome, Outcome::Ok(_)) && lone.is_some_and(|ms| (0.0..held_ms).contains(&ms)),
+        "a lone caller barely queues: {lone:?}"
+    );
+    // A call refused before it queues reports none.
+    assert_eq!(rig.run_timed(vec![tokens(MAX_TOKENS + 1, 31)], None).1, None);
 }
 
 #[test]

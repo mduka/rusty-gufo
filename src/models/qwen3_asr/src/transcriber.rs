@@ -43,7 +43,11 @@ pub struct Timings {
     pub feature_extraction_ms: f64,
     pub audio_encoder_ms: f64,
     pub text_decoder_ms: f64,
+    /// Wall time of the call, including `queue_ms`.
     pub total_ms: f64,
+    /// Time blocked behind other requests at the frontend admission and at
+    /// every chunk's device turn.
+    pub queue_ms: f64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -66,15 +70,18 @@ pub struct Transcription {
 /// A failed transcription: a human-readable message, and whether the
 /// request's audio could not be decoded (`TranscriptionResult::invalid_audio`):
 /// then the caller's input, not the model, is at fault.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TranscribeError {
     pub message: String,
     pub invalid_audio: bool,
+    /// The time [`Transcriber::transcribe`] waited behind other requests
+    /// before it failed, as [`Timings::queue_ms`].
+    pub queue_ms: Option<f64>,
 }
 
 impl From<String> for TranscribeError {
     fn from(message: String) -> Self {
-        Self { message, invalid_audio: false }
+        Self { message, invalid_audio: false, queue_ms: None }
     }
 }
 
@@ -247,15 +254,42 @@ impl Transcriber {
 
     /// Transcribes `request`. `cancelled` is polled between phases and layers
     /// and while queued; `on_text` receives the cumulative transcript while
-    /// tokens are generated and stops the request by returning `false`.
+    /// tokens are generated and stops the request by returning `false`. The
+    /// time spent waiting at either gate is reported on every outcome:
+    /// [`Timings::queue_ms`], or [`TranscribeError::queue_ms`].
     pub fn transcribe(
         &self,
         request: &Request<'_>,
         cancelled: &dyn Fn() -> bool,
+        on_text: Option<&mut dyn FnMut(&str) -> bool>,
+    ) -> Result<Transcription, TranscribeError> {
+        let mut queue_ms = 0.0;
+        match self.transcribe_queued(request, cancelled, on_text, &mut queue_ms) {
+            Ok(mut result) => {
+                result.timings.queue_ms = queue_ms;
+                Ok(result)
+            }
+            Err(mut error) => {
+                error.queue_ms = Some(queue_ms);
+                Err(error)
+            }
+        }
+    }
+
+    /// [`Self::transcribe`], adding the time blocked at the gates to
+    /// `queue_ms` as it goes.
+    fn transcribe_queued(
+        &self,
+        request: &Request<'_>,
+        cancelled: &dyn Fn() -> bool,
         mut on_text: Option<&mut dyn FnMut(&str) -> bool>,
+        queue_ms: &mut f64,
     ) -> Result<Transcription, TranscribeError> {
         let total = Instant::now();
-        let _admission = self.frontend_gate.acquire(cancelled)?;
+        let admission_begin = Instant::now();
+        let admission = self.frontend_gate.acquire(cancelled);
+        *queue_ms += milliseconds(admission_begin);
+        let _admission = admission?;
         let check = || {
             if cancelled() { Err("Qwen3-ASR transcription cancelled".to_string()) } else { Ok(()) }
         };
@@ -270,8 +304,9 @@ impl Transcriber {
         let decoded_waveform;
         let waveform: &[f32] = match request.audio {
             Audio::Wav(bytes) => {
-                let decoded = audio::decode_recording(bytes)
-                    .map_err(|message| TranscribeError { message, invalid_audio: true })?;
+                let decoded = audio::decode_recording(bytes).map_err(|message| {
+                    TranscribeError { message, invalid_audio: true, queue_ms: None }
+                })?;
                 decoded_waveform = audio::resample_mono_16k(&decoded)?;
                 &decoded_waveform
             }
@@ -323,7 +358,10 @@ impl Transcriber {
             result.prompt_tokens += prompt.len();
             check()?;
 
-            let _lease = self.device_gate.acquire(cancelled)?;
+            let device_wait_begin = Instant::now();
+            let lease = self.device_gate.acquire(cancelled);
+            *queue_ms += milliseconds(device_wait_begin);
+            let _lease = lease?;
             let mut device = self.device();
             let Device { weights, encoder, decoder, stream } = &mut *device;
             let begin = Instant::now();

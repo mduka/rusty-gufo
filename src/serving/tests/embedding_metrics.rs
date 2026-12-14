@@ -36,6 +36,8 @@ struct Controls {
     cancel_after_run: AtomicBool,
     late_cancel: AtomicBool,
     delay_ms: AtomicU64,
+    /// The queue wait the runner reports, with every status.
+    queue_ms: Mutex<Option<f64>>,
 }
 
 fn input(parts: &[(EmbeddingPartType, &str)]) -> EmbeddingInput {
@@ -66,6 +68,7 @@ impl EmbeddingServer {
             cancel_after_run: AtomicBool::new(false),
             late_cancel: AtomicBool::new(false),
             delay_ms: AtomicU64::new(0),
+            queue_ms: Mutex::new(None),
         });
         let runner_controls = controls.clone();
         let runner = move |inputs: &[EmbeddingInput],
@@ -74,6 +77,8 @@ impl EmbeddingServer {
                            error: &mut String| {
             let c = &runner_controls;
             std::thread::sleep(Duration::from_millis(c.delay_ms.load(Ordering::SeqCst)));
+            // Reported with every status, as the runners do.
+            batch.queue_ms = *c.queue_ms.lock().expect("queue_ms");
             assert!(!c.throws.load(Ordering::SeqCst), "injected throw");
             let status = *c.status.lock().expect("status");
             if status != EmbeddingStatus::Ok {
@@ -158,6 +163,7 @@ fn embedding_server_metrics() {
     expect(&fresh, ok, "0");
     expect(&fresh, "gufo_embedding_requests_in_flight", "0");
     expect(&fresh, "gufo_embedding_request_seconds_count", "0");
+    expect(&fresh, "gufo_embedding_queue_seconds_count", "0");
     expect(&fresh, "gufo_device_lost_total", "0");
     assert!(!fresh.contains("llamacpp:"));
     assert_eq!(server.server.scrape("/v1/metrics"), fresh);
@@ -228,6 +234,20 @@ fn embedding_server_metrics() {
     let body = server.scrape();
     expect(&body, error, "5");
     expect(&body, "gufo_embedding_requests_in_flight", "0");
+    // A runner that reports no wait adds no observations.
+    expect(&body, "gufo_embedding_queue_seconds_count", "0");
+
+    // A reported wait is observed whatever the status.
+    *server.controls.queue_ms.lock().expect("queue_ms") = Some(300.0);
+    assert_eq!(server.embed(&[text("a")]), EmbeddingStatus::Ok);
+    server.set_status(EmbeddingStatus::Failed);
+    assert_eq!(server.embed(&[text("a")]), EmbeddingStatus::Failed);
+    server.set_status(EmbeddingStatus::Ok);
+    *server.controls.queue_ms.lock().expect("queue_ms") = None;
+    let body = server.scrape();
+    expect(&body, "gufo_embedding_queue_seconds_count", "2");
+    expect(&body, "gufo_embedding_queue_seconds_bucket{le=\"0.25\"}", "0");
+    expect(&body, "gufo_embedding_queue_seconds_bucket{le=\"0.5\"}", "2");
 
     let fast_before = bucket(&body, "0.01");
     let all_before = bucket(&body, "+Inf");

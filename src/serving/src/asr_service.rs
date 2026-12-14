@@ -91,6 +91,10 @@ impl AsrService {
     ) -> Result<TranscriptionResult, TranscriptionError> {
         let mut scope = AsrRequestScope::new(&self.metrics);
         let outcome = self.transcribe_admitted(request, on_text, is_cancelled);
+        scope.reported(match &outcome {
+            Ok(result) => result.timings.queue_ms,
+            Err(error) => error.queue_ms,
+        });
         match &outcome {
             Ok(result) => scope.succeeded(result),
             Err(_) if is_cancelled() => scope.cancelled(),

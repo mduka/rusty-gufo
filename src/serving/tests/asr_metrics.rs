@@ -10,8 +10,8 @@ mod fake_asr;
 mod metrics_scrape;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_ext_asr::{
@@ -51,6 +51,8 @@ struct Controls {
     mode: AtomicU8,
     delay_ms: AtomicU64,
     processing_ms: AtomicU64,
+    /// The queue wait the runner reports, on every outcome.
+    queue_ms: Mutex<Option<f64>>,
     entered: AtomicUsize,
     release: Semaphore,
     refuse_sessions: AtomicBool,
@@ -74,16 +76,23 @@ impl AsrServer {
                 c.release.acquire();
             }
             std::thread::sleep(Duration::from_millis(c.delay_ms.load(Ordering::SeqCst)));
+            // Reported on every outcome, as the runners do.
+            let queue_ms = *c.queue_ms.lock().expect("queue_ms");
             let mode = c.mode.load(Ordering::SeqCst);
             assert!(mode != THROW, "injected throw");
             if mode == INVALID {
                 return Err(TranscriptionError {
                     message: "undecodable".into(),
                     invalid_audio: true,
+                    queue_ms,
                 });
             }
             if mode == ERROR || is_cancelled() {
-                return Err("injected".into());
+                return Err(TranscriptionError {
+                    message: "injected".into(),
+                    queue_ms,
+                    ..Default::default()
+                });
             }
             let mut result = TranscriptionResult {
                 audio_samples: 32000,
@@ -91,6 +100,7 @@ impl AsrServer {
                 ..TranscriptionResult::default()
             };
             result.timings.total_ms = c.processing_ms.load(Ordering::SeqCst) as f64;
+            result.timings.queue_ms = queue_ms;
             Ok(result)
         };
         let live_controls = controls.clone();
@@ -157,6 +167,7 @@ fn asr_server_metrics() {
     expect(&fresh, ok, "0");
     expect(&fresh, "gufo_asr_requests_in_flight", "0");
     expect(&fresh, "gufo_asr_request_seconds_count", "0");
+    expect(&fresh, "gufo_asr_queue_seconds_count", "0");
     expect(&fresh, "gufo_asr_live_sessions", "0");
     expect(&fresh, "gufo_asr_voice_sessions", "0");
     assert!(!fresh.contains("llamacpp:"));
@@ -224,6 +235,28 @@ fn asr_server_metrics() {
     assert_eq!(bucket(&body, seconds, "+Inf"), seconds_all + 1);
     assert_eq!(bucket(&body, factor, "0.2"), factor_before);
     assert_eq!(bucket(&body, factor, "0.5"), factor_half + 1);
+    // A runner that reports no wait adds no observations.
+    expect(&body, "gufo_asr_queue_seconds_count", "0");
+
+    // A reported wait is observed and leaves the real-time factor: 500 ms
+    // total with 400 ms queued is 0.1 s of processing for 2 s of audio.
+    let factor_tenth = bucket(&body, factor, "0.05");
+    *server.controls.queue_ms.lock().expect("queue_ms") = Some(400.0);
+    assert!(server.transcribe());
+    let body = server.scrape();
+    expect(&body, "gufo_asr_queue_seconds_count", "1");
+    assert_eq!(bucket(&body, "gufo_asr_queue_seconds", "0.25"), 0);
+    assert_eq!(bucket(&body, "gufo_asr_queue_seconds", "0.5"), 1);
+    assert_eq!(bucket(&body, factor, "0.05"), factor_tenth + 1);
+    // A failed request still reports the wait it measured. A request
+    // cancelled before the runner runs reports nothing.
+    server.set_mode(ERROR);
+    assert!(!server.transcribe());
+    assert!(!server.transcribe_cancelled(true));
+    server.set_mode(OK);
+    *server.controls.queue_ms.lock().expect("queue_ms") = None;
+    server.controls.processing_ms.store(0, Ordering::SeqCst);
+    expect(&server.scrape(), "gufo_asr_queue_seconds_count", "2");
 
     let mut live = server.service.create_live_transcription(16000).expect("live");
     let samples = vec![0.0; 8000];

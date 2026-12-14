@@ -833,7 +833,7 @@ The response holds one embedding per input in request order:
 ```
 
 - `input` is required.  It is a string or an array of 1 to 2048 strings or typed content objects.  The server rejects empty strings.  Token-array input, meaning integers or arrays of integers, is not supported and returns 400 `unsupported_input`, so send text.
-- `model` is optional.  When present it must equal the served model ID, or the request returns 404 `model_not_found`.
+- `model` is optional, and an empty name selects the served model.  Any other name must equal the served model ID, or the request returns 404 `model_not_found`.
 - `encoding_format` is `float` by default or `base64`.  Base64 carries the little-endian float32 bytes of the vector, as OpenAI's SDKs expect.  The server writes floats with enough digits to round-trip a float32 exactly.
 - `dimensions` is optional and must be 128, 256, 512, or 768, which is the default.  Any other value returns 400 `invalid_dimensions`.  A smaller value keeps the leading components of the normalized vector, which is Matryoshka truncation, and renormalizes them to unit length.
 - `user` is accepted and ignored when it is a string, and a non-string `user` returns 400 `invalid_parameter_type`.
@@ -921,7 +921,7 @@ returned. Scores are written with enough digits to read back the same float.
 | `return_documents` | Read in the Jina form only, default false as in llama-server. Each result then carries `document`: `{"text": ...}` for a string, the object as sent otherwise, as vLLM and Jina return it |
 | `instruction` | The task of an instruction-following reranker; empty takes the model's default |
 | `truncate` | `false` by default: a query and document over the model's limit is a 400 `context_length_exceeded` naming the document; `true` cuts the end of the document instead |
-| `model` | Optional; a served ID or alias, else 404 `model_not_found`. The response carries the primary ID |
+| `model` | Optional; empty, a served ID or alias, else 404 `model_not_found`. The response carries the primary ID |
 | Any member other than `text`, `image` or `content` (such as `video`) in a query or document | 400 `unsupported_input`. Null members are ignored; `text` or `image` with `content` is a 400 |
 
 As in llama.cpp, unknown request members are ignored. The service hands the
@@ -1296,7 +1296,8 @@ ordinary continuation.
 
 `POST /v1/chat/completions` accepts the common compatibility subset:
 
-- `model`
+- `model`: optional. A missing or empty name selects the primary served ID,
+  as in llama-server; another name returns 404 `model_not_found`
 - `messages`: `system` and `developer` messages may appear at any position.
   Agent clients such as Codex send them mid-conversation after context
   compaction or when session settings change. DeepSeek renders them in place.
@@ -1630,7 +1631,8 @@ primary and the others are accepted aliases, so llama-swap `aliases:` entries
 reach the process unchanged; a duplicate fails at startup. Text responses
 report the ID the request named, other services their primary ID. Requests
 naming another model get 404, except the audio and video routes, which answer
-400 `invalid_model`. Besides its IDs, a Qwen3-TTS server also accepts
+400 `invalid_model`. On text, embedding and rerank routes, a missing or empty
+`model` selects the primary ID, as in llama-server. Besides its IDs, a Qwen3-TTS server also accepts
 `qwen3-tts`, and a Qwen3-ASR server `qwen3-asr` and `qwen3-asr-1.7b`;
 OmniVoice, VoxCPM2 and Nemotron ASR answer only to their IDs. A video server
 lists `minimax-h3`, then its preset names `minimax-h3-exact`,
@@ -1758,9 +1760,30 @@ bounds admission and output buffering and propagates client cancellation to
 model runners. An in-flight GPU operation may finish before its request retires.
 See [CLI.md](CLI.md) for supported configuration flags.
 
-Admission groups text requests by the socket peer's IP address across chat and
-compatibility endpoints. Caller-provided identity headers do not affect quotas;
-clients behind the same proxy or NAT share a peer quota.
+Admission groups text requests by client IP address across chat and
+compatibility endpoints. The client is the socket peer, except that a loopback
+peer is taken to be a reverse proxy on the same host: the client is then the
+rightmost address in `X-Forwarded-For` that is not loopback, so chained local
+proxies are skipped. Each proxy appends the address it received the connection
+from, so entries a client wrote itself stay to the left and cannot select its
+identity. Without the header, with only loopback entries, or when the rightmost
+other entry is not an address, the peer stays the client. For any other peer
+the header is ignored: clients behind a proxy on another host or behind NAT
+share one quota. IPv4-mapped IPv6 addresses count as IPv4, and an IPv6 zone is
+dropped. The client is chosen per request, so one proxy connection can carry
+several clients. Local processes can set the header and choose their identity;
+without it they share the loopback quota.
+
+This trusts every loopback forwarder to append the address it received the
+connection from. A forwarder that passes the client's header through unchanged
+lets that client choose its identity: `ssh -L`, socat, stunnel, `kubectl
+port-forward` and other TCP-level tunnels, HAProxy `option forwardfor if-none`,
+and nginx without `proxy_set_header X-Forwarded-For
+$proxy_add_x_forwarded_for;`. Such a client can take a fresh
+`--max-pending-per-client` allowance per request, fill another client's
+allowance by naming its address, and choose the address admission logs record.
+`--max-pending` still bounds the queue, and `--api-key` is unaffected. llama-swap
+and Caddy append the header by default.
 
 Cancellation retains the last successfully executed conversation frontier,
 on some models also a prompt's completed prefill passes
@@ -1995,6 +2018,7 @@ or a requested `dimensions` prefix has no usable norm.
 | `gufo_embedding_inputs_total{modality}` | counter | Input parts received before the runner runs, by `text`, `image`, `audio` or `video`; parts of a request that is then rejected still count |
 | `gufo_embedding_input_tokens_total` | counter | Tokens embedded by successful requests, after truncation |
 | `gufo_embedding_request_seconds` | histogram | Time from admission to the end of a request, in buckets from 5 ms to 30 s |
+| `gufo_embedding_queue_seconds` | histogram | The model's reported queue wait (`EmbeddingBatch::queue_ms`): time the request spent blocked behind other requests inside the model, summed over every wait, in buckets from 1 ms to 1,200 s. EmbeddingGemma 2 counts each batch a split request waits for; time spent in a batch shared with other requests is not a wait. Observed for every outcome the model reports it on, and never for a model that does not, so the count shows how many requests reported. Unlike `gufo_request_queue_seconds`, it can include waits after work has started |
 | `gufo_embedding_requests_in_flight` | gauge | Requests admitted and not yet finished |
 | `gufo_device_lost_total` | counter | Confirmed GPU context losses, counted when the service first reports a lost device |
 
@@ -2013,7 +2037,8 @@ detect a lost device, so an ASR server exports no `gufo_device_lost_total`.
 | `gufo_asr_requests_total{status}` | counter | `transcribe` calls by `ok`, `error`, `cancelled` or `invalid` |
 | `gufo_asr_audio_seconds_total{kind}` | counter | Seconds of audio transcribed: `batch` adds the audio of each successful call, `live` the samples of each push of a live transcription that succeeds |
 | `gufo_asr_request_seconds` | histogram | Wall time from admission to the end of a call, queueing included, in buckets from 50 ms to 120 s |
-| `gufo_asr_real_time_factor` | histogram | Processing seconds per audio second of successful calls (the runner's `total_ms`, or wall time when it reports none), in buckets from 0.01 to 2 |
+| `gufo_asr_queue_seconds` | histogram | The model's reported queue wait (`timings.queue_ms`): time the call spent blocked behind other requests inside the model, summed over every wait, in buckets from 1 ms to 1,200 s. Qwen3-ASR counts its frontend admission and every per-chunk device turn, so the value includes waits between a request's own chunks. Observed for every outcome the model reports it on, and never for a model that does not (Nemotron ASR), so the count shows how many calls reported |
+| `gufo_asr_real_time_factor` | histogram | Processing seconds per audio second of successful calls (the runner's `total_ms` less its `queue_ms` when `total_ms` is nonzero, or wall time otherwise; a model that reports no `queue_ms` counts its waits as processing), in buckets from 0.01 to 2 |
 | `gufo_asr_requests_in_flight` | gauge | Calls admitted and not yet finished |
 | `gufo_asr_live_sessions`, `gufo_asr_voice_sessions` | gauge | Open realtime sessions; voice conversations are not served here, so the voice gauge stays 0 |
 | `gufo_asr_sessions_total{kind}` | counter | Realtime sessions opened, by `live` or `voice` |
@@ -2157,9 +2182,10 @@ directly, so
 
 Prompt text, message bodies and API keys stay unlogged at every level, and debug
 lines use the same escaping and redaction as the rest of the log. Client
-identity is the exception: scheduler admission lines name a client by the peer
-address of its socket (`client_id=127.0.0.1` on the default loopback bind), so a
-public `--host` writes client IP addresses into the debug tier.
+identity is the exception: scheduler admission lines name a client by its
+address ([Lifecycle and limits](#lifecycle-and-limits)), so a public `--host` or
+a local reverse proxy that sets `X-Forwarded-For` writes client IP addresses
+into the debug tier.
 
 Pass `--log-progress` to `gufo serve llm` to log each prefill chunk, each
 50-token decode boundary, and the final decode remainder. Each line includes the

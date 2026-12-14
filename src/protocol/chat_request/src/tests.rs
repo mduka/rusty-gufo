@@ -99,6 +99,19 @@ fn chat_decodes_in_order_and_calls_the_helpers() {
 }
 
 #[test]
+fn chat_answers_a_missing_or_empty_model_under_the_primary_name() {
+    let defaults = Defaults { model_id: "m".into(), ..Defaults::default() };
+    for body in [
+        r#"{"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"model":null,"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"model":"","messages":[{"role":"user","content":"a"}]}"#,
+    ] {
+        let draft = decode(Api::Chat, body.as_bytes(), &defaults, &mut Fake::default()).unwrap();
+        assert_eq!(draft.model.as_deref(), Some("m"), "{body}");
+    }
+}
+
+#[test]
 fn chat_rejections_keep_their_messages() {
     let mut host = Fake::default();
     let cases = [

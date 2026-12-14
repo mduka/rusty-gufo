@@ -377,16 +377,18 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             let count = queue.count;
             let client = queue.clients.iter().position(|c| c.client_id == work.client_id);
             let client_queued = client.map_or(0, |index| queue.clients[index].requests.len());
-            // Queued requests first claim the free sessions; only the rest
-            // wait, so only they count against the pending limits.
-            // `--max-pending 0` thus admits work for a free session and
-            // refuses everything else (Gufo #1206). Lock order: queue, then
-            // sessions, as in `pop_queued`.
+            // Queued requests take free sessions first. A zero limit still
+            // allows a free session and refuses work that would have to wait
+            // (Gufo #1206); a limit near `usize::MAX` does not overflow
+            // (Gufo #1682). Lock order: queue, then sessions, as in
+            // `pop_queued`.
             let free_sessions =
                 lock(&self.shared.sessions).iter().filter(|session| session.is_none()).count();
-            if count >= policy.max_pending_requests + free_sessions {
+            if count >= free_sessions && count - free_sessions >= policy.max_pending_requests {
                 Err(("queue_full", count, None))
-            } else if client_queued >= policy.max_pending_requests_per_client + free_sessions {
+            } else if client_queued >= free_sessions
+                && client_queued - free_sessions >= policy.max_pending_requests_per_client
+            {
                 Err(("client_quota", count, Some(client_queued)))
             } else if host_shortfall.is_some() {
                 // Other processes left the host short of its reserve. New

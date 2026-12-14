@@ -306,7 +306,8 @@ fn rerank(request: &HttpRequest, service: &RerankService) -> Result<HttpResponse
         if !model.is_string() {
             return Err(bad_request("'model' must be a string", "invalid_parameter_type"));
         }
-        if !service.serves_model(model.str()) {
+        // An empty name selects the loaded model, as a missing one does.
+        if !model.str().is_empty() && !service.serves_model(model.str()) {
             return Err(error(404, "requested rerank model is not loaded", "model_not_found"));
         }
     }

@@ -136,6 +136,9 @@ fn an_embedding_only_server_serves_lists_and_reports_ready() {
     let native = server.post_to("/embeddings", native_request, auth);
     expect_status(&native, 200);
     assert!(native.contains("\r\n\r\n[{\"index\":0,\"embedding\":[[1,0]]}]"), "{native}");
+    let empty_model = server.post(r#"{"model":"","input":"hi"}"#, auth);
+    expect_status(&empty_model, 200);
+    assert!(empty_model.contains(r#""model":"embedding-test""#), "{empty_model}");
     let missing_model = server.post(r#"{"model":"other","input":"hi"}"#, auth);
     expect_status(&missing_model, 404);
     assert!(missing_model.contains(r#""code":"model_not_found""#));

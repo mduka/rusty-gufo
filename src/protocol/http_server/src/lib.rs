@@ -21,6 +21,7 @@
 
 mod bridge;
 mod connection;
+mod forwarded;
 mod listener;
 mod loading;
 mod platform;
@@ -54,11 +55,14 @@ pub struct GufoHttpRequest {
     pub body: Bytes,
     /// Header names in lower case, values as received.
     pub headers: Vec<(String, Vec<u8>)>,
-    /// The peer's address, an IPv4-mapped IPv6 one as IPv4.
-    pub peer_addr: String,
+    /// The client's address, an IPv4-mapped IPv6 one as IPv4: the peer's, or
+    /// behind a loopback proxy the rightmost non-loopback `X-Forwarded-For`
+    /// entry (`forwarded.rs`).
+    pub client_addr: String,
     pub http11: bool,
-    /// Set once the client is gone or the server stops.
-    pub cancel: GufoHttpCancel,
+    /// Set once the client is gone or the server stops; the transport and
+    /// every observer own a reference.
+    pub cancel: Arc<GufoHttpCancel>,
     /// The status the transport refuses the request with (400, 413, 431 or
     /// 500) before its handler runs; the handler still answers it.
     pub rejection: Option<u16>,

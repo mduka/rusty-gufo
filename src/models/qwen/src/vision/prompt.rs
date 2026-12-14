@@ -195,7 +195,14 @@ pub fn prepare(
     identity.update(encoder_identity.as_bytes());
     let mut cursor = 0;
     let mut offsets = rendered.image_offsets.iter();
-    for image in messages.iter().flat_map(|message| &message.images) {
+    // Qwen4 may render tool results in another order; the images follow it
+    // (Gufo #1742).
+    let ordered: Vec<&ChatMessage> = if rendered.message_order.is_empty() {
+        messages.iter().collect()
+    } else {
+        rendered.message_order.iter().map(|&index| &messages[index]).collect()
+    };
+    for image in ordered.iter().flat_map(|message| &message.images) {
         if encoder_identity.is_empty() {
             return Err(Error::invalid("image input requires the model's matching mmproj"));
         }
@@ -230,6 +237,9 @@ pub fn prepare(
             prefix_identity: identity.clone().finalize().into(),
         }));
         cursor = offset + "<|image_pad|>".len();
+    }
+    if offsets.next().is_some() {
+        return Err(Error::logic("image rendering added an unexpected part"));
     }
     append(&mut prompt, cursor, text.len())?;
     prompt.stable_prefix_tokens = stable_prefix_tokens(tokenizer, &rendered, &prompt.tokens)?;

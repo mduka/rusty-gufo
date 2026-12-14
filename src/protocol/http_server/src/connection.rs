@@ -24,7 +24,7 @@ use tokio::time::Sleep;
 
 use crate::GufoHttpRequest;
 use crate::bridge::{GufoHttpCancel, GufoHttpResponder, ResponseBody, StreamAbortError};
-use crate::platform::format_peer_addr;
+use crate::forwarded::client_addr;
 
 /// A request body that stops arriving, or a client that stops reading its
 /// response, fails after this long without progress, like the socket timeouts
@@ -383,7 +383,8 @@ pub(crate) async fn serve_connection(
 ) {
     let ConnectionContext { slot, evict, mut shutdown, options, runtime } = ctx;
     let _ = stream.set_nodelay(true);
-    let peer_str = peer_addr.map(format_peer_addr).unwrap_or_else(|| "anonymous".to_string());
+    // The client is chosen per request: a local proxy names each one it serves.
+    let peer_ip = peer_addr.map(|addr| addr.ip());
     let served_count = Arc::new(AtomicUsize::new(0));
     let pipelined = Arc::new(AtomicBool::new(false));
 
@@ -409,7 +410,6 @@ pub(crate) async fn serve_connection(
     let runtime_svc = runtime.clone();
     let shutdown_svc = shutdown.clone();
     let served_svc = Arc::clone(&served_count);
-    let peer_svc = Arc::new(peer_str);
     let pipelined_svc = Arc::clone(&pipelined);
 
     let service = service_fn(move |req: Request<Incoming>| {
@@ -418,7 +418,6 @@ pub(crate) async fn serve_connection(
         let runtime = runtime_svc.clone();
         let shutdown = shutdown_svc.clone();
         let served = Arc::clone(&served_svc);
-        let peer = Arc::clone(&peer_svc);
         let pipelined = Arc::clone(&pipelined_svc);
         async move {
             slot.mark_serving();
@@ -431,7 +430,7 @@ pub(crate) async fn serve_connection(
                 || req.headers().contains_key(http::header::TRANSFER_ENCODING);
             let resp = handle_hyper_request(
                 req,
-                &peer,
+                peer_ip,
                 force_close,
                 &options,
                 &runtime,
@@ -486,14 +485,14 @@ pub(crate) async fn serve_connection(
 }
 
 struct CancelOnDrop {
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<GufoHttpCancel>,
     armed: bool,
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            self.cancel.store(true, Ordering::Release);
+            self.cancel.cancel();
         }
     }
 }
@@ -568,7 +567,7 @@ async fn read_body(body: Incoming, limit: usize) -> Result<Bytes, u16> {
 
 async fn handle_hyper_request(
     mut req: Request<Incoming>,
-    peer_addr: &str,
+    peer_ip: Option<std::net::IpAddr>,
     force_close: bool,
     options: &ConnectionOptions,
     runtime: &Handle,
@@ -595,6 +594,8 @@ async fn handle_hyper_request(
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
         .collect();
+    let client = peer_ip
+        .map_or_else(|| "anonymous".to_string(), |ip| client_addr(ip, req.headers()).to_string());
 
     let body_bytes = if rejection.is_some() || is_upgrade {
         Bytes::new()
@@ -610,11 +611,10 @@ async fn handle_hyper_request(
     // Unread or partial body bytes cannot be followed by another request.
     let force_close = force_close || rejection.is_some();
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(GufoHttpCancel::default());
     let mut cancel_guard = CancelOnDrop { cancel: Arc::clone(&cancel), armed: true };
     let (resp_tx, resp_rx) = oneshot::channel();
     let handler = Arc::clone(&options.handler);
-    let peer = peer_addr.to_string();
     let rt_handle = runtime.clone();
     let sse_interval = options.sse_heartbeat_interval;
     let cancel_for_handler = Arc::clone(&cancel);
@@ -628,9 +628,9 @@ async fn handle_hyper_request(
             query,
             body: body_bytes,
             headers,
-            peer_addr: peer,
+            client_addr: client,
             http11,
-            cancel: GufoHttpCancel::new(Arc::clone(&cancel_for_handler)),
+            cancel: Arc::clone(&cancel_for_handler),
             rejection,
         };
         let mut responder = GufoHttpResponder::new(

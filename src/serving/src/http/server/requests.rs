@@ -33,11 +33,11 @@ pub(super) fn invalid_compatibility_request(message: &str) -> HttpResponse {
 }
 
 /// The served name a validated request selected (`RequestedModel`);
-/// responses echo it. A request without one is answered under the primary
-/// name.
+/// responses echo it. A request without one, or with an empty one, is
+/// answered under the primary name.
 pub(super) fn requested_model(body: &Value, backend: &Arc<dyn TextGenerationBackend>) -> String {
     match body.find("model") {
-        Some(Value::String(model)) => model.clone(),
+        Some(Value::String(model)) if !model.is_empty() => model.clone(),
         _ => backend.model_id(),
     }
 }
@@ -79,7 +79,8 @@ pub(crate) fn read_compatibility_options(
         let Value::String(model) = model else {
             return Err(invalid_compatibility_request("'model' must be a string"));
         };
-        if !backend.serves_model(model) {
+        // An empty name selects the primary model, as a missing one does.
+        if !model.is_empty() && !backend.serves_model(model) {
             return Err(err(
                 404,
                 "Not Found",

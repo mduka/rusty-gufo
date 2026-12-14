@@ -498,7 +498,6 @@ pub fn decode_chat_request(
     api: ChatApi,
     body: &[u8],
     environment: &ChatDecodeEnvironment<'_>,
-    require_model: bool,
 ) -> Result<Decoded<DecodedChatRequest>, DecodeFailed> {
     let mut budget = ImageReadBudget {
         accepts_images: environment.accepts_images,
@@ -507,7 +506,6 @@ pub fn decode_chat_request(
     let mut decoder = Decoder::new(environment, &mut budget);
     let defaults = Defaults {
         model_id: environment.model_id.clone(),
-        require_model,
         reasoning: reasoning_defaults(&environment.reasoning_defaults),
         tool_names: Vec::new(),
         tool_choice: gufo_chat_request::ToolChoice::Auto,
@@ -530,7 +528,6 @@ fn decode_fragment(
     decoder.pending.chat = chat.clone();
     let defaults = Defaults {
         model_id: String::new(),
-        require_model: true,
         reasoning: reasoning_defaults(&chat.reasoning),
         tool_names: chat.tools.iter().map(|tool| tool.name.as_bytes().to_vec()).collect(),
         tool_choice: tool_choice_default(chat.tool_choice),
@@ -571,7 +568,6 @@ pub fn decode_response_item(
     let mut decoder = Decoder::new(&environment, budget);
     let defaults = Defaults {
         model_id: String::new(),
-        require_model: true,
         reasoning: reasoning_defaults(&ReasoningOptions::default()),
         tool_names: Vec::new(),
         tool_choice: gufo_chat_request::ToolChoice::Auto,

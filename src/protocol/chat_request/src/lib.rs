@@ -38,7 +38,6 @@ pub use host::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Defaults {
     pub model_id: String,
-    pub require_model: bool,
     pub reasoning: Reasoning,
     pub tool_names: Vec<Vec<u8>>,
     pub tool_choice: ToolChoice,
@@ -48,7 +47,6 @@ impl Default for Defaults {
     fn default() -> Self {
         Self {
             model_id: String::new(),
-            require_model: true,
             reasoning: Reasoning::default(),
             tool_names: Vec::new(),
             tool_choice: ToolChoice::Auto,

@@ -140,6 +140,7 @@ fn transcribe(
             audio_encoder_ms: utterance.encoder_ms(),
             text_decoder_ms: utterance.decoder_ms(),
             total_ms: since(total),
+            queue_ms: None,
         },
     })
 }

@@ -572,6 +572,51 @@ fn low_detail_prompts_bound_large_images() {
     );
 }
 
+/// When Qwen4 renders tool results in their calls' order, their images
+/// follow that order, so the prompt equals the one of the results given in
+/// order (`TestQwen4ReorderedToolImages`, Gufo #1742).
+#[test]
+fn qwen4_reordered_tool_images() {
+    let mut tokens: Vec<Vec<u8>> =
+        (0..=255u8).map(|b| byte_level(b).to_string().into_bytes()).collect();
+    for special in
+        ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|vision_start|>", "<|vision_end|>"]
+    {
+        tokens.push(special.as_bytes().to_vec());
+    }
+    let bytes = gguf_image(&[], &[("tokenizer.ggml.tokens", tokens)]);
+    let tokenizer = QwenTokenizer::from_gguf(&Gguf::parse(&bytes).unwrap()).unwrap();
+    let options = ChatTemplateOptions { dialect: Dialect::Qwen4, ..ChatTemplateOptions::default() };
+    let lookup = |id: &str| ToolCall { id: id.into(), name: "lookup".into(), arguments: vec![] };
+    let mut assistant = message(ChatRole::Assistant, "");
+    assistant.tool_calls = vec![lookup("first"), lookup("second")];
+    let tool = |content: &str, image: Arc<Vec<u8>>| {
+        let mut tool =
+            ChatMessage { tool_call_id: content.into(), ..message(ChatRole::Tool, content) };
+        tool.images.push(ImagePart {
+            offset: content.len(),
+            bytes: image,
+            detail: Default::default(),
+        });
+        tool
+    };
+    let mut messages = vec![
+        message(ChatRole::User, "Compare"),
+        assistant,
+        tool("first", png(17, 320, 224)),
+        tool("second", png(42, 64, 64)),
+    ];
+    let prepare = |messages: &[ChatMessage]| {
+        vision::prepare(&tokenizer, messages, &[], &options, "encoder", 8192, None).unwrap()
+    };
+    let ordered = prepare(&messages);
+    assert_eq!(ordered.images.len(), 2);
+    assert_eq!(ordered.images[0].pixels.pixels[0], 17);
+    assert_eq!(ordered.images[1].pixels.pixels[0], 42);
+    messages.swap(2, 3);
+    assert_eq!(prepare(&messages), ordered);
+}
+
 /// With reasoning dropped (`preserve_thinking=false`), a new user turn
 /// removes the reasoning of the preceding tool cycle: the stable prefix ends
 /// before that cycle's first assistant, after every image, and survives the

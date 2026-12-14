@@ -150,7 +150,7 @@ pub(super) fn dispatch_request(
             .collect(),
         is_cancelled: Some(Arc::new(move || gufo_http_server::cancel_is_cancelled(&cancel))),
         request_id: format!("r{}", shared.next_request.fetch_add(1, Ordering::Relaxed) + 1),
-        client_id: if view.peer_addr.is_empty() { "anonymous".into() } else { view.peer_addr },
+        client_id: if view.client_addr.is_empty() { "anonymous".into() } else { view.client_addr },
     };
     // Successful health, metrics and video status polling stay quiet at the
     // default level; debug shows them, to tell whether anything arrives.
