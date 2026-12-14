@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use gufo_hip::{Bf16, DeviceBuffer, DeviceSlice, Event, Fork, LaunchError, SlotStep, Stream};
 use gufo_inkling2_kernels as k;
 
-use super::model::{Layer, Model, MoeFormat, Tensor};
+use super::model::{Layer, Model, MoeFormat, Tensor, tap};
 use super::scratch::Decode;
 use super::{
     CHUNK, CONV_CHANNELS, CONV_OFF_ATTN, CONV_OFF_FFN, EMBD, Engine, Error, FEATURE_FLOATS,
@@ -656,7 +656,7 @@ impl Body<'_, '_> {
                             l.attn_rel.q(),
                             l.attn_k.q(),
                             l.attn_v.q(),
-                            l.attn_sink_proj.q(),
+                            l.sink_w()?,
                             d.qa.as_slice(),
                             d.qs.as_slice(),
                             d.inp.as_slice(),
@@ -675,9 +675,9 @@ impl Body<'_, '_> {
                             l.attn_rel.q(),
                             l.attn_k.q(),
                             l.attn_v.q(),
-                            l.attn_sink_proj.q(),
-                            tiny(&l.attn_k_conv_proj)?.q(),
-                            tiny(&l.attn_v_conv_proj)?.q(),
+                            l.sink_w()?,
+                            l.kconv_w()?,
+                            l.vconv_w()?,
                             d.qa.as_slice(),
                             d.qs.as_slice(),
                             d.inp.as_slice(),
@@ -720,7 +720,7 @@ impl Body<'_, '_> {
                                 l.attn_rel.q(),
                                 l.attn_k.q(),
                                 l.attn_v.q(),
-                                l.attn_sink_proj.q(),
+                                l.sink_w()?,
                                 x,
                                 ni,
                                 S_IN as u32,
@@ -737,9 +737,9 @@ impl Body<'_, '_> {
                                 l.attn_rel.q(),
                                 l.attn_k.q(),
                                 l.attn_v.q(),
-                                l.attn_sink_proj.q(),
-                                tiny(&l.attn_k_conv_proj)?.q(),
-                                tiny(&l.attn_v_conv_proj)?.q(),
+                                l.sink_w()?,
+                                l.kconv_w()?,
+                                l.vconv_w()?,
                                 x,
                                 ni,
                                 S_IN as u32,
@@ -769,7 +769,7 @@ impl Body<'_, '_> {
                 let r = if swa {
                     k::tiny_window(
                         s,
-                        l.attn_sink_proj.q(),
+                        l.sink_w()?,
                         d.inp.as_slice(),
                         ni,
                         S_IN as u32,
@@ -780,9 +780,9 @@ impl Body<'_, '_> {
                 } else {
                     k::tiny_global(
                         s,
-                        l.attn_sink_proj.q(),
-                        tiny(&l.attn_k_conv_proj)?.q(),
-                        tiny(&l.attn_v_conv_proj)?.q(),
+                        l.sink_w()?,
+                        l.kconv_w()?,
+                        l.vconv_w()?,
                         d.inp.as_slice(),
                         ni,
                         S_IN as u32,
@@ -799,13 +799,13 @@ impl Body<'_, '_> {
                 if !swa {
                     Self::generic(
                         s,
-                        tiny(&l.attn_k_conv_proj)?,
+                        tap(&l.attn_k_conv_proj)?,
                         from(&d.inp, ik),
                         d.dyn_taps.as_mut_slice(),
                     )?;
                     Self::generic(
                         s,
-                        tiny(&l.attn_v_conv_proj)?,
+                        tap(&l.attn_v_conv_proj)?,
                         from(&d.inp, iv),
                         from_mut(&mut d.dyn_taps, 32),
                     )?;
@@ -1660,13 +1660,6 @@ impl Body<'_, '_> {
         }
         Ok(())
     }
-}
-
-fn tiny(t: &Option<Tensor>) -> LResult<&Tensor> {
-    t.as_ref().ok_or(LaunchError::InvalidArgument {
-        param: "conv_proj",
-        reason: "a global layer without its tap projections",
-    })
 }
 
 /// Uploads the step's tokens and positions to the fixed device inputs.

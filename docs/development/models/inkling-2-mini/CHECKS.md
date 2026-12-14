@@ -31,6 +31,12 @@ kernels against Gufo's kernel tests (`dflash2_kernels.rs`):
 cargo test --profile gpu-test -p gufo-inkling2-kernels --features gpu
 ```
 
+Gufo #1618 (v0.41.0) widens Q8_0 sink and convolution projections to F32 at
+load (`pad_rows_to_f32`, probed with Q8_0 rows too), so a GGUF from
+llama.cpp's converter, which writes them as Q8_0, decodes sessions in
+batches as one with BF16 ones does. Unsloth's GGUF stores them as BF16: its
+path and fixtures do not change.
+
 ## Engine, cache, drafter and vision
 
 With `GUFO_INKLING2_MODEL`, `GUFO_INKLING2_MMPROJ`,

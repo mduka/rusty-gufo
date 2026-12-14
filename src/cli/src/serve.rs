@@ -533,7 +533,7 @@ fn load_image(
 /// loaded per job, or the exit status after printing why it cannot serve.
 fn load_video(options: VideoOptions) -> std::result::Result<VideoJobService, u8> {
     let mut load_log = ModelLoadLog::new("video_inventory", &options.model);
-    let service = VideoJobService::new(VideoJobServiceOptions {
+    let options = VideoJobServiceOptions {
         model_root: options.model.clone(),
         source_manifest: options.manifest,
         storage_root: options.root,
@@ -549,7 +549,23 @@ fn load_video(options: VideoOptions) -> std::result::Result<VideoJobService, u8>
         resolve: Some(Box::new(|root: &Path, manifest: Option<&Path>| {
             gufo_minimax_h3::video_model::resolve(root, manifest)
         })),
-    });
+    };
+    // A model that panics while restart recovery checks a stored job stops
+    // the start; report it like any other startup failure.
+    let service = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        VideoJobService::new(options)
+    })) {
+        Ok(service) => service,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("the video model failed");
+            eprintln!("Error enabling MiniMax H3 video service: {message}");
+            return Err(1);
+        }
+    };
     if !service.ready() {
         eprintln!("Error enabling MiniMax H3 video service: {}", service.initialization_error());
         return Err(1);

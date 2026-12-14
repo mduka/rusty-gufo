@@ -1,22 +1,26 @@
-//! Port of Gufo v0.40.0's `tests/serving/vision/video_jobs_test.cpp`, with
-//! the model a fake `VideoModel` (`fake_video`, Gufo's MiniMax H3 provider
-//! entries and the test's generation) where Gufo registers the real provider
-//! and passes a runner. The cases after `runner_output_boundary` are ours:
-//! they cover what Gufo's API tests reach only through HTTP (keyframe
-//! staging with its SHA-256, `job.json` v2 and its recovery, model aliases)
-//! and the `resolve` hook that stands for the provider's `resolve`.
+//! Port of Gufo v0.41.0's `tests/serving/vision/video_jobs_test.cpp`, which
+//! runs the service (`gufo-video-jobs`) through its host, with the model a
+//! fake `VideoModel` (`fake_video`, Gufo's MiniMax H3 provider entries and
+//! the test's generation) where Gufo registers the real provider and passes
+//! a runner, and panics where Gufo's provider hooks throw. The cases after
+//! `provider_failures` are ours: they cover what Gufo's API tests reach only
+//! through HTTP (keyframe staging with its SHA-256, `job.json` v2 and its
+//! recovery, model aliases) and the `resolve` hook that stands for the
+//! provider's `resolve`.
 
 mod fake_video;
 
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_core::text::Error;
 use gufo_ext_video::{
-    CancellationCheck, VideoError, VideoModel, VideoProgress, VideoRequest, VideoTelemetry,
+    CancellationCheck, VideoError, VideoInfo, VideoModel, VideoParameters, VideoProgress,
+    VideoRequest, VideoTelemetry,
 };
 use gufo_serve::video_jobs::{
     VideoJobRequest, VideoJobResult, VideoJobService, VideoJobServiceOptions, VideoJobStatus,
@@ -604,6 +608,142 @@ fn runner_output_boundary() {
         fs::read_to_string(&external).expect("external"),
         "must-not-be-published",
         "runner output rejection preserves the external target"
+    );
+}
+
+/// The MiniMax H3 model with hooks that panic while their switch is set,
+/// where Gufo registers a provider whose hooks throw.
+struct Faulty {
+    inner: Arc<dyn VideoModel>,
+    duration_panics: AtomicBool,
+    report_panics: AtomicBool,
+    telemetry_panics: AtomicBool,
+}
+
+impl VideoModel for Faulty {
+    fn info(&self) -> &VideoInfo {
+        self.inner.info()
+    }
+
+    fn resolve_preset(&self, name: &str) -> gufo_core::text::Result<VideoParameters> {
+        self.inner.resolve_preset(name)
+    }
+
+    fn resolve_duration_frames(&self, seconds: &str) -> gufo_core::text::Result<i32> {
+        assert!(!self.duration_panics.load(Ordering::SeqCst), "duration failed");
+        self.inner.resolve_duration_frames(seconds)
+    }
+
+    fn validate_parameters(&self, parameters: &VideoParameters) -> gufo_core::text::Result<()> {
+        self.inner.validate_parameters(parameters)
+    }
+
+    fn parameters_json(
+        &self,
+        parameters: &VideoParameters,
+        seed: u64,
+        prompt_sha256: &str,
+    ) -> String {
+        assert!(!self.report_panics.load(Ordering::SeqCst), "report failed");
+        self.inner.parameters_json(parameters, seed, prompt_sha256)
+    }
+
+    fn telemetry_json(&self, telemetry: &VideoTelemetry) -> String {
+        assert!(!self.telemetry_panics.load(Ordering::SeqCst), "telemetry failed");
+        self.inner.telemetry_json(telemetry)
+    }
+
+    fn generate(
+        &self,
+        request: &VideoRequest,
+        is_cancelled: CancellationCheck<'_>,
+        progress: VideoProgress<'_>,
+    ) -> Outcome {
+        self.inner.generate(request, is_cancelled, progress)
+    }
+}
+
+/// Provider hooks that panic: a report or telemetry fails its job, a
+/// duration fails the create that needs it, which resumes the panic, and at
+/// a restart it stops recovery with every job directory kept.
+#[test]
+fn provider_failures() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let root = base.path().join("provider-failures");
+    let runner = Arc::new(FakeRunner::default());
+    let faulty = Arc::new(Faulty {
+        inner: runner.model(),
+        duration_panics: AtomicBool::new(false),
+        report_panics: AtomicBool::new(false),
+        telemetry_panics: AtomicBool::new(false),
+    });
+    let make_options = || options(&root, 7000, faulty.clone());
+    let finished = |service: &VideoJobService, id: &str| {
+        wait_until(
+            || {
+                service.get(id).job.is_some_and(|job| {
+                    !matches!(job.status, VideoJobStatus::Queued | VideoJobStatus::InProgress)
+                })
+            },
+            "job did not finish",
+        );
+        service.get(id).job.expect("job")
+    };
+    let entries = || fs::read_dir(&root).expect("root").count();
+    let kept;
+    {
+        let service = VideoJobService::new(make_options());
+        assert!(service.ready(), "{}", service.initialization_error());
+        faulty.report_panics.store(true, Ordering::SeqCst);
+        let created = service.create(&mp4_request("report"));
+        let id = created.job.expect("job with a failing report admitted").id;
+        let job = finished(&service, &id);
+        faulty.report_panics.store(false, Ordering::SeqCst);
+        assert!(
+            job.status == VideoJobStatus::Failed
+                && job.error_message == "cannot persist video job parameters",
+            "a report the provider cannot make fails the job"
+        );
+        assert_eq!(
+            runner.state.lock().expect("runner").calls,
+            0,
+            "a job without a report does not run"
+        );
+        faulty.telemetry_panics.store(true, Ordering::SeqCst);
+        let created = service.create(&mp4_request("telemetry"));
+        runner.wait_for_calls(1);
+        runner.release();
+        let job = finished(&service, &created.job.expect("job").id);
+        faulty.telemetry_panics.store(false, Ordering::SeqCst);
+        assert!(
+            job.status == VideoJobStatus::Failed
+                && job.error_message == "cannot persist video job telemetry",
+            "telemetry the provider cannot make fails the job"
+        );
+        faulty.duration_panics.store(true, Ordering::SeqCst);
+        let threw =
+            catch_unwind(AssertUnwindSafe(|| service.create(&mp4_request("duration")))).is_err();
+        faulty.duration_panics.store(false, Ordering::SeqCst);
+        assert!(threw, "create resumes the provider's panic");
+        let created = service.create(&mp4_request("kept"));
+        kept = created.job.expect("job after the failures admitted").id;
+        assert_eq!(
+            finished(&service, &kept).status,
+            VideoJobStatus::Completed,
+            "job after the failures completes"
+        );
+    }
+    let stored = entries();
+    faulty.duration_panics.store(true, Ordering::SeqCst);
+    let threw = catch_unwind(AssertUnwindSafe(|| VideoJobService::new(make_options()))).is_err();
+    faulty.duration_panics.store(false, Ordering::SeqCst);
+    assert!(threw, "a restart resumes the provider's panic");
+    assert_eq!(entries(), stored, "a failing provider removes no job directory");
+    let restarted = VideoJobService::new(make_options());
+    assert!(restarted.ready(), "{}", restarted.initialization_error());
+    assert!(
+        restarted.get(&kept).job.is_some_and(|job| job.status == VideoJobStatus::Completed),
+        "the completed job is recovered once the provider works"
     );
 }
 

@@ -1412,10 +1412,10 @@ probes = [{ rows = 2304 }]
 name = "pad_rows_to_f32"
 cpp = "fast::PadRowsToF32"
 returns = "void"
-doc = "`dst` [padded_rows][cols] F32 = the rows x cols F32, F16 or BF16 weights, zero rows after them."
+doc = "`dst` [padded_rows][cols] F32 = the rows x cols F32, F16, BF16 or Q8_0 (cols a multiple of 32) weights, zero rows after them."
 params = [
   { name = "stream", kind = "stream" },
-  { name = "src", kind = "quant", rows = "rows", cols = "cols", formats = ["F32", "F16", "BF16"] },
+  { name = "src", kind = "quant", rows = "rows", cols = "cols", formats = ["F32", "F16", "BF16", "Q8_0"] },
   { name = "src_type", kind = "format", of = "src" },
   { name = "rows", kind = "scalar", type = "i32" },
   { name = "padded_rows", kind = "scalar", type = "i32" },
@@ -1423,7 +1423,7 @@ params = [
   { name = "dst", kind = "out", elem = "f32", len = "padded_rows * cols" },
 ]
 requires = ["rows >= 1", "padded_rows >= rows", "cols >= 1"]
-probes = [{ src = "BF16", rows = 24, padded_rows = 64, cols = 2304 }, { src = "F32", rows = 3, padded_rows = 3, cols = 5 }]
+probes = [{ src = "BF16", rows = 24, padded_rows = 64, cols = 2304 }, { src = "F32", rows = 3, padded_rows = 3, cols = 5 }, { src = "Q8_0", rows = 32, padded_rows = 64, cols = 2304 }]
 
 [[launcher]]
 name = "gemm_dense"

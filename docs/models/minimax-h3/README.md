@@ -179,8 +179,9 @@ SHA-256.
 
 The engine is the Rust crate
 [`src/models/minimax_h3`](../../../src/models/minimax_h3) over Gufo's HIP
-kernels in its `kernels` crate; the job service and the HTTP API live in
-`gufo-serve` over the `gufo-ext-video` contract. The
+kernels in its `kernels` crate; the job service is Gufo's Rust crate
+`gufo-video-jobs`, which `gufo-serve` hosts and serves over HTTP through the
+`gufo-ext-video` contract. The
 [pinned sources](../../../src/models/minimax_h3/UPSTREAM.md) list what comes
 from Gufo.
 

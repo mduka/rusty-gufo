@@ -1070,8 +1070,9 @@ taken it. At startup the server reads every job directory under `--root`:
 completed jobs that have not expired and still have their output come back
 with their status and download, also from `gufo.video-job.v1` files; queued,
 running and failed jobs, expired ones and directories whose `job.json` does
-not read are deleted, and so are half-written files. Directories whose names
-are not job IDs are left alone.
+not read are deleted, and so are half-written files, once every directory has
+been judged: a model that fails while it checks a stored job stops the start
+and deletes nothing. Directories whose names are not job IDs are left alone.
 
 Other errors of `POST /v1/videos`: 400 `parse_error` (invalid JSON),
 `invalid_body` (not an object), `invalid_multipart_form` (a bad boundary,

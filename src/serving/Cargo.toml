@@ -17,6 +17,7 @@ gufo-embedding-request.workspace = true
 gufo-speech-request.workspace = true
 gufo-image-request.workspace = true
 gufo-video-request.workspace = true
+gufo-video-jobs.workspace = true
 gufo-speech-stream.workspace = true
 gufo-realtime-voice.workspace = true
 gufo-metrics.workspace = true

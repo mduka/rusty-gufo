@@ -5,6 +5,25 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* `gufo serve video` runs its jobs on Gufo 0.41.0's Rust job service
+  (#1598), with its fixes: a job deleted while its parameters report fails
+  leaves no directory behind, a report or telemetry the model cannot make
+  fails the job with `storage_error` instead of stopping the worker, a model
+  that fails while restart recovery checks a stored job stops the start and
+  keeps every job, progress no longer overflows for very large phase totals,
+  the worker generates on an 8 MiB stack, and storage errors no longer end
+  in ` (os error N)`.
+* Streamed Qwen3-TTS speech starts sooner, as in Gufo 0.41.0 (#1782): the
+  first chunk is sent after 2 codec frames (160 ms of audio) instead of 4,
+  and the chunks grow through 2, 4, 6 and 10 frames to 16, so playback that
+  starts with the first chunk no longer stalls before the second. The
+  streamed samples change with the decoder's chunk boundaries; the codes and
+  buffered audio do not.
+* Inkling 2 Mini GGUFs whose sink and convolution projections are Q8_0, as
+  llama.cpp's converter writes them, read those projections as F32 copies
+  and decode concurrent sessions in one batch, as in Gufo 0.41.0 (#1618);
+  they ran one session at a time on the generic kernels before, and their
+  output changes as Gufo's does. Unsloth's GGUF is unchanged.
 * MiniMax H3 video generation (FL2VA BF16), as in Gufo 0.40.0:
   `gufo video` renders a prompt, optionally anchored on a first and last
   frame (`--first-frame`, `--last-frame`), with Gufo's presets, to an MP4

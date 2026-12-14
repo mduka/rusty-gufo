@@ -112,7 +112,8 @@ pub(crate) struct Layer {
     pub proj: bool,
     /// attn_output is Q8_0, K = 3072.
     pub oproj: bool,
-    /// The sink and dynamic-tap projections are F32, F16 or BF16.
+    /// The sink and dynamic-tap projections are F32, F16, BF16 or Q8_0 (the
+    /// decode kernels read Q8_0 ones from their F32 copies).
     pub tiny: bool,
     pub moe: Option<MoeFormat>,
     /// F16 `[1024][16]` relative bias table.
@@ -125,6 +126,23 @@ pub(crate) struct Layer {
 }
 
 impl Layer {
+    /// The sink projection as the decode kernels read it ([`small`]).
+    pub fn sink_w(&self) -> std::result::Result<QuantSlice<'_>, LaunchError> {
+        small(&self.attn_sink_proj, &self.sink_f)
+    }
+
+    /// The K dynamic-tap projection of a global layer as the decode kernels
+    /// read it ([`small`]).
+    pub fn kconv_w(&self) -> std::result::Result<QuantSlice<'_>, LaunchError> {
+        small(tap(&self.attn_k_conv_proj)?, &self.kconv_f)
+    }
+
+    /// The V dynamic-tap projection of a global layer as the decode kernels
+    /// read it ([`small`]).
+    pub fn vconv_w(&self) -> std::result::Result<QuantSlice<'_>, LaunchError> {
+        small(tap(&self.attn_v_conv_proj)?, &self.vconv_f)
+    }
+
     /// The input norm of attention input `j` (q, k, v): the window layers'
     /// one norm, or the global layers' per-input norms.
     pub fn input_norm(&self, j: usize) -> std::result::Result<&Tensor, LaunchError> {
@@ -175,12 +193,41 @@ pub(crate) struct Model {
     pub head_fast: bool,
 }
 
+/// The K or V dynamic-tap projection of a global layer.
+pub(crate) fn tap(t: &Option<Tensor>) -> std::result::Result<&Tensor, LaunchError> {
+    t.as_ref().ok_or(LaunchError::InvalidArgument {
+        param: "conv_proj",
+        reason: "a global layer without its tap projections",
+    })
+}
+
+/// A sink or dynamic-tap projection as the decode kernels read it: Q8_0 rows
+/// from their F32 copy (the decode kernels take F32, F16 or BF16 only).
+fn small<'a>(
+    t: &'a Tensor,
+    f32: &'a Option<DeviceTensor<f32>>,
+) -> std::result::Result<QuantSlice<'a>, LaunchError> {
+    if t.ty != GgmlType::Q8_0 {
+        return Ok(t.q());
+    }
+    f32.as_ref()
+        .and_then(|x| x.view().cast::<u8>())
+        .map(|bytes| QuantSlice::new(bytes, GgmlType::F32))
+        .ok_or(LaunchError::InvalidArgument {
+            param: "tiny",
+            reason: "a Q8_0 projection without its F32 copy",
+        })
+}
+
 fn error(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Failed(format!("inkling2: {what}: {e}"))
 }
 
+/// The sink and convolution projections are widened to F32 at load
+/// (`pad_rows_to_f32`): llama.cpp's converter writes them as Q8_0, Unsloth's
+/// GGUFs as BF16.
 fn is_small(t: &TensorRef) -> bool {
-    matches!(t.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+    matches!(t.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0)
 }
 
 impl Model {

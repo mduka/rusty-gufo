@@ -199,6 +199,16 @@ Radeon 8060S (gfx1151), 128 GiB, ROCm 10.0, 2026-10-26.
   tokens per second while it ran. With the arbiter connected and no pressure,
   text generation ran at 43 tokens per second. Rates between separate runs
   vary by about 10%, so compare within a row.
+- **Chunk schedule.** These runs streamed Qwen3-TTS's earlier chunks: the
+  first after 4 codec frames (0.32 s of audio), then 16 (1.28 s). Since
+  Gufo 0.41.0 (#1782) the first comes after 2 frames (0.16 s), and the
+  chunks grow through 2, 4, 6 and 10 frames to 16. The arbiter's model needs
+  no change for it: every chunk adds its own duration to the modelled
+  buffer, whatever its size, and the TTS reports on its own 50 ms cadence,
+  not per chunk. A stream starts with half the buffer, so pressure is higher
+  for its first fraction of a second, which is the stretch the smaller first
+  chunks are meant to keep from running dry. The gaps at the start of a
+  request above are to be measured again with the new schedule.
 - **Off, there is no cost.** The A/B runs of
   [relation to Gufo](development/PARITY.md#performance-against-gufo) use servers without
   `--arbiter`.

@@ -44,6 +44,7 @@ members = [
   "src/protocol/chat_response",
   "src/serving/text/generation_parse",
   "src/serving/metrics",
+  "src/serving/vision/video_jobs",
   "src/tooling/eval",
   "src/ffmpeg",
   "src/runtime/quant",
@@ -188,6 +189,9 @@ gufo-http-server = { path = "src/protocol/http_server" }
 gufo-generation-parse = { path = "src/serving/text/generation_parse" }
 # Gufo 0.39.0's Prometheus registry, verbatim: `/metrics` of every server.
 gufo-metrics = { path = "src/serving/metrics" }
+# Gufo 0.41.0's video job service without its C interface: the queue, worker,
+# job directories and recovery of `gufo serve video`.
+gufo-video-jobs = { path = "src/serving/vision/video_jobs" }
 # Gufo 0.39.0's JSON parser, value tree and writer, verbatim: requests, tool
 # calls and model files.
 gufo-json = { path = "src/formats/json" }

@@ -73,9 +73,11 @@ Outside this directory: Gufo's `src/ext/video.hpp` is `gufo-ext-video`
 `gufo-video-request` at the same path, its `src/cli/video/video.cpp` is
 `src/cli/src/video.rs`, and its `RunMediaMux` and `RunCapture`
 (`src/platform/os/process_posix.cpp`) are `gufo-ffmpeg`'s `mux`. Its
-`src/serving/vision/video_jobs.cpp` and `src/serving/api/video_api.cpp`
-are not carried as files: `gufo-serve`'s own service (`video_jobs.rs`,
-`video_api.rs`) follows their v0.40.0 behaviour.
+`src/serving/vision/video_jobs`, which v0.41.0 moved to Rust (#1598), is
+`gufo-video-jobs` at the same path, without its C interface and C++
+service, whose host part is `gufo-serve`'s `video_jobs.rs`; its
+`src/serving/api/video_api.cpp` is not carried as a file: `gufo-serve`'s
+`video_api.rs` follows its behaviour.
 
 ## Differences from Gufo
 

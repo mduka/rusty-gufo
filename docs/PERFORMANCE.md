@@ -145,6 +145,9 @@ confidence and a warm, resonant tone.":
 | CustomVoice (voice `vivian`) | 199 ms | 2.02 s | 0.39 s |
 | VoiceDesign ("A calm, warm female voice.") | 200 ms | 2.02 s | 0.39 s |
 
+Measured with the earlier chunk schedule, whose first chunk waited for 4
+codec frames; since Gufo 0.41.0's ramp (#1782) it comes after 2.
+
 ## OmniVoice
 
 The same sentence, streamed, seed 42, `max_new_tokens` 64 (2.76 s of audio): the

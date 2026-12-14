@@ -138,13 +138,16 @@ outputs.
 ## Serving and the command line
 
 ```sh
-cargo test -p gufo-ext-video -p gufo-video-request
+cargo test -p gufo-ext-video -p gufo-video-request -p gufo-video-jobs
 cargo test -p gufo-serve --test video_api --test video_jobs --test video_request
 cargo test -p gufo --test cli_parity
 ```
 
 - `gufo-video-request`: Gufo v0.40.0's decoder tests, verbatim without the
   C ABI and the allocator test.
+- `gufo-video-jobs`: Gufo v0.41.0's job service tests with a host fake
+  (admission, the worker's outcomes, deletion, expiry, recovery, payload
+  release, failing host callbacks), verbatim.
 - `src/serving/tests/video_request.rs`: the server's request decoding
   through gufo-video-request against a frozen copy of the handler it
   replaced (`video_api_reference`), as Gufo's `video_request_test.cpp`
@@ -152,10 +155,11 @@ cargo test -p gufo --test cli_parity
   multipart forms (drawn with the shared `mt19937_64`, so not the C++
   test's bodies), 2,485 cases with 0 differences.
 - `video_api.rs`, `video_jobs.rs`: Gufo's `video_api_test.cpp` and
-  `video_jobs_test.cpp` with a fake model (`fake_video`) in place of the
-  registered provider, and cases of their own for keyframe staging with its
-  SHA-256, `job.json` v2 and its recovery, model aliases and the `resolve`
-  hook.
+  `video_jobs_test.cpp` (v0.41.0's, through the job service's host) with a
+  fake model (`fake_video`) in place of the registered provider, which
+  panics where Gufo's provider hooks throw, and cases of their own for
+  keyframe staging with its SHA-256, `job.json` v2 and its recovery, model
+  aliases and the `resolve` hook.
 - `cli_parity.rs`: the help texts of `gufo video` and `gufo serve video`
   among Gufo's goldens, and `gufo_video_cases`: 20 invocations refused by
   the checks after the parser (`src/cli/tests/fixtures/video_cli_cases.json`,

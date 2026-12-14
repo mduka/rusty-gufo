@@ -1122,6 +1122,7 @@ dependencies = [
  "gufo-realtime-voice",
  "gufo-speech-request",
  "gufo-speech-stream",
+ "gufo-video-jobs",
  "gufo-video-request",
  "gufo-websocket",
  "jiff",
@@ -1157,6 +1158,14 @@ name = "gufo-tokenizer-json"
 version = "0.1.0"
 dependencies = [
  "gufo-json",
+]
+
+[[package]]
+name = "gufo-video-jobs"
+version = "0.1.0"
+dependencies = [
+ "gufo-json",
+ "sha2",
 ]
 
 [[package]]

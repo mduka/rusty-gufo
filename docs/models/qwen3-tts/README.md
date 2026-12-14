@@ -73,7 +73,11 @@ curl -N http://127.0.0.1:8080/v1/audio/speech \
   --output speech.pcm
 ```
 
-PCM is signed little-endian 16-bit mono at 24 kHz. `stream_format: "sse"`
+PCM is signed little-endian 16-bit mono at 24 kHz. The first chunk is sent
+once 2 codec frames (160 ms of audio) are generated; the chunks then grow
+through 2, 4, 6 and 10 frames to 16 frames (1.28 s), as in Gufo 0.41.0
+(#1782), so playback can start early and the later, larger chunks keep up
+with it. `stream_format: "sse"`
 instead emits OpenAI `speech.audio.delta` events containing base64 `audio`,
 then `speech.audio.done`; SSE requires PCM. This streams the same generation
 as a complete-text request, without sentence splitting or a server flag.

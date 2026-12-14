@@ -231,15 +231,23 @@ numbers are the double that shortest float text spells (0.8, not
 ## Video serving
 
 `gufo serve video` runs a video job service and `/v1/videos` that behave
-as Gufo v0.40.0's: rusty-gufo's own Rust port, the
-[job service](../../src/serving/src/video_jobs.rs) and the
-[API](../../src/serving/src/video_api.rs), over a loaded model of the video
-contract ([gufo-ext-video](../../src/ext/video/src/lib.rs)), which the CLI
-creates (MiniMax H3) and hands over with the model's `resolve` as a hook.
-The service resolves the model root against its source manifest before it
-admits requests, recovers the completed jobs of its storage root and starts
-one worker thread (`gufo-video`); it admits one job beside the running one
-and refuses more as a full queue. The API decodes `POST /v1/videos` with
+as Gufo v0.41.0's. The job service is Gufo's Rust crate
+[gufo-video-jobs](../../src/serving/vision/video_jobs/src/lib.rs) (Gufo
+#1598) with the server as its host
+([video_jobs.rs](../../src/serving/src/video_jobs.rs), as Gufo's C++
+service is), and the [API](../../src/serving/src/video_api.rs) is
+rusty-gufo's port of Gufo's, over a loaded model of the video contract
+([gufo-ext-video](../../src/ext/video/src/lib.rs)), which the CLI creates
+(MiniMax H3) and hands over with the model's `resolve` as a hook. The host
+resolves the model root against its source manifest before the service
+starts; the service recovers the completed jobs of its storage root and
+starts one worker thread (`video-jobs`, with an 8 MiB stack, since the
+model generates on it); it admits one job beside the running one and
+refuses more as a full queue. The host keeps the model, the clock, job IDs
+and each job's prompt and parameters, which the service holds as an opaque
+payload; a panic of the model in a call into the service fails that call
+without changing anything and is then resumed, as Gufo rethrows a provider
+hook's exception. The API decodes `POST /v1/videos` with
 [gufo-video-request](../../src/protocol/video_request/src/lib.rs), Gufo's
 Rust decoder: the server implements its host (model names and aliases,
 durations through the model, keyframes from a `data:` URL through
@@ -252,22 +260,25 @@ the keyframe anchors there first (`first_frame.img`, `last_frame.img`) with
 their SHA-256, then `job.json` (schema `gufo.video-job.v2`, whose
 `keyframes` member carries that provenance; recovery also reads v1); a job
 that cannot stage its anchors is refused and its directory removed. The
-queued request keeps the prompt but no keyframe bytes. The worker moves the
-prompt out under the service lock and wipes it, writes `parameters.json`
-(the model's report with the prompt's SHA-256), and calls the model's
-`generate` with the job's cancellation flag as the check and a progress
-callback that maps each phase to a range of `progress` (inventory 1 to 3,
-prompt 3 to 10, denoiser 10 to 80, VisualVAE 80 to 90, AudioVAE 90 to 97,
-media 97 to 99). A finished job keeps `output.mp4`, or for the `dev` preset
+queued payload keeps the prompt but no keyframe bytes. The worker writes
+`parameters.json` (the model's report with the prompt's SHA-256; a job
+whose report cannot be made fails with `storage_error` and does not run),
+moves the prompt into the generation request, wipes the payload's copy, and
+calls the model's `generate` with the job's cancellation flag as the check
+and a progress callback that maps each phase to a range of `progress`
+(inventory 1 to 3, prompt 3 to 10, denoiser 10 to 80, VisualVAE 80 to 90,
+AudioVAE 90 to 97, media 97 to 99). A finished job keeps `output.mp4`, or for the `dev` preset
 the selected PPM frame as `output.ppm`, and `telemetry.json`; content is
 served only from a regular file inside the storage root. Every transition
 is written to `job.json` atomically (a partial file and a rename). Deletion
 sets the job's flag, which the model polls, and removes the directory at
 once for a queued job, or after the generation returns for the running one;
-expired jobs are swept on each request. Log lines go to the `video` log:
-`event=queued`, `started`, `progress` (per phase and tenth),
-`backend_failed` and `finished`; `started`, `progress` and `finished` carry
-the memory status.
+expired jobs are swept on each request; a job deleted while its
+parameters report fails leaves no directory behind. Log lines go to the
+`video` log: `event=queued`, `started`, `progress` (per phase and tenth),
+`backend_failed`, `telemetry_failed` (telemetry the model could not make,
+which fails the job) and `finished`; `started`, `progress` and `finished`
+carry the memory status.
 
 ## Focused checks
 
@@ -291,10 +302,11 @@ the memory status.
   routes, service and metrics with fake models (Gufo's `rerank_api_test.cpp`
   and the `TestRerankService` cases of `http_server_test.cpp`).
 - `cargo test -p gufo-serve --test video_api --test video_jobs --test
-  video_request` and `cargo test -p gufo-video-request -p gufo-ext-video`:
-  the video API, job service and request decoder with a fake model (Gufo's
-  `video_api_test.cpp`, `video_jobs_test.cpp` and `video_request_test.cpp`,
-  the last against a frozen copy of the handler the decoder replaced).
+  video_request` and `cargo test -p gufo-video-jobs -p gufo-video-request
+  -p gufo-ext-video`: the video API, job service and request decoder with a
+  fake model (Gufo's `video_api_test.cpp`, `video_jobs_test.cpp` and
+  `video_request_test.cpp`, the last against a frozen copy of the handler
+  the decoder replaced), and the job service's own tests with a host fake.
 - `cargo test -p gufo-serve --lib sched` and `--test scheduler`: the
   work-unit policy (Gufo's `policy_test.cpp`) and the scheduler with a fake
   runner, layer-split passes included.

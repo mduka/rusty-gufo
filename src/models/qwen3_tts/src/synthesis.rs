@@ -16,6 +16,25 @@ use crate::tokenizer::Tokenizer;
 
 const CANCELLED: &str = "Qwen3-TTS native generation cancelled";
 
+/// `NextStreamChunkFrames`: the progressive streaming chunk schedule
+/// (2 -> 2 -> 4 -> 6 -> 10 -> 16 frames, Gufo #1782).
+///
+/// Emitting the first chunk at 2 frames (160 ms of 24 kHz audio) cuts the
+/// first audio's latency against waiting for 4 frames, while ramping the
+/// chunk size gradually keeps every chunk's talker and waveform-decoder time
+/// inside the accumulated real-time playout buffer (no stall between the
+/// first and the second chunk, as when jumping straight from 4 to 16 frames)
+/// before settling at the decoder's 16-frame steady state.
+fn next_stream_chunk_frames(emitted_frames: usize) -> usize {
+    match emitted_frames {
+        0..4 => 2,
+        4..8 => 4,
+        8..14 => 6,
+        14..24 => 10,
+        _ => 16,
+    }
+}
+
 struct PromptTokens {
     input: Vec<u32>,
     instruction: Vec<u32>,
@@ -257,8 +276,8 @@ impl Synthesizer {
         Ok((reference_ids, encoded))
     }
 
-    /// `GenerateStreaming`: decodes after the first 4 frames, then every 16,
-    /// and flushes the rest at the end.
+    /// `GenerateStreaming`: decodes whenever the frames pending reach
+    /// [`next_stream_chunk_frames`] and flushes the rest at the end.
     fn generate_streaming(
         &mut self,
         request: &SynthesisRequest,
@@ -277,8 +296,7 @@ impl Synthesizer {
         let decoder = &mut self.decoder;
         let mut emit = |generated: &TalkerGenerationOutput, flush: bool| -> bool {
             let pending = generated.frames - emitted_frames;
-            let threshold = if emitted_frames == 0 { 4 } else { 16 };
-            if pending == 0 || (!flush && pending < threshold) {
+            if pending == 0 || (!flush && pending < next_stream_chunk_frames(emitted_frames)) {
                 return true;
             }
             if is_cancelled() {
@@ -358,5 +376,23 @@ impl Synthesizer {
             samples: audio.samples,
             codes: generated.codes.iter().map(|&code| code as i32).collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_chunks_ramp_up_to_16_frames() {
+        // Frames emitted after each chunk while generation keeps going.
+        let mut emitted = 0;
+        let boundaries: Vec<usize> = (0..8)
+            .map(|_| {
+                emitted += next_stream_chunk_frames(emitted);
+                emitted
+            })
+            .collect();
+        assert_eq!(boundaries, [2, 4, 8, 14, 24, 40, 56, 72]);
     }
 }
