@@ -57,23 +57,40 @@ def remove_disk_caches(group_output):
             shutil.rmtree(path, ignore_errors=True)
 
 
+# Each model's files under --weights (its Hugging Face repository layout, the
+# DFlash2 drafter beside them as in the README quickstart) and the sampling
+# defaults its responses are checked against.
+LAYOUTS = {
+    "flash-next-q4": {
+        "model": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+        "mtp": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+        "dflash2": "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf",
+        "sampling": "qwen38",
+    },
+    "qwen4-35b-a3b-q4": {
+        "model": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "mtp": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        "dflash2": "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf",
+        "sampling": "provider",
+    },
+}
+
+
 def command(group, binary, weights, output):
     profile = group["profile"]
-    if profile not in ("flash-next-q4/off", "flash-next-q4/mtp", "flash-next-q4/dflash2"):
-        raise ValueError("Cluster executor only supports Flash-Next: " + profile)
+    model, mode = profile.split("/")
+    layout = LAYOUTS.get(model)
+    if layout is None or mode not in ("off", "mtp", "dflash2"):
+        raise ValueError("Cluster executor only supports Flash-Next and Qwen4 35B-A3B: " + profile)
     settings = group["settings"]
     args = [sys.executable, str(HERE / "run.py"), "--output", str(output),
-            "--sampling-preset", "qwen38", "--expected-input-modalities", "text,image",
+            "--sampling-preset", layout["sampling"], "--expected-input-modalities", "text,image",
             "--startup-timeout", "600", "--record-baseline"]
     for suite in group["suites"]:
         args += ["--suite", suite]
-    mode = profile.split("/")[1]
-    # The DFlash2 drafter sits in the weights folder (the README quickstart's layout).
-    draft = (["--dflash-model", str(weights / "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf")]
-             if mode == "dflash2" else
-             ["--mtp-model", str(weights / "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf")])
-    args += ["--", str(binary), "serve", "llm", "--model",
-             str(weights / "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"),
+    draft = (["--dflash-model", str(weights / layout["dflash2"])] if mode == "dflash2" else
+             ["--mtp-model", str(weights / layout["mtp"])])
+    args += ["--", str(binary), "serve", "llm", "--model", str(weights / layout["model"]),
              "--mmproj", str(weights / "mmproj-BF16.gguf"), *draft,
              "--speculative", mode,
              "--context", str(settings["context"]), "--sessions", str(settings["sessions"])]

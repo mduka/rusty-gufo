@@ -46,7 +46,8 @@ class ImpactTest(unittest.TestCase):
         self.assertEqual(result["paths"][0]["rules"], ["qwen4exp-continuation"])
         self.assertEqual({row["profile"] for row in result["selected"]},
                          {"flash-next-q4/off", "flash-next-q4/dflash2",
-                          "qwen4-35b-a3b-q4/off", "qwen4-35b-a3b-q4/mtp"})
+                          "qwen4-35b-a3b-q4/off", "qwen4-35b-a3b-q4/mtp",
+                          "qwen4-35b-a3b-q4/dflash2"})
         names = {row["suite"] for row in result["selected"]}
         self.assertLessEqual({"cache", "long-context", "cache-edits", "discovery", "state-edges"}, names)
 
@@ -145,6 +146,19 @@ class ImpactTest(unittest.TestCase):
         broken["suites"]["discovery"]["escalate"] = ["src/**"]
         with self.assertRaises(ValueError):
             impact.validate(broken, impact.suite_names(HERE / "suites.py"))
+
+    def test_executor_serves_each_model_from_its_layout(self):
+        group = {"profile": "qwen4-35b-a3b-q4/dflash2", "configuration": "standard",
+                 "suites": ["discovery"], "settings": {"context": 32768, "sessions": 2}}
+        args = cluster.command(group, Path("/binary"), Path("/weights"), Path("/out"))
+        served = args[args.index("--") + 1:]
+        self.assertEqual(served[:4], ["/binary", "serve", "llm", "--model"])
+        self.assertEqual(served[4], "/weights/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+        self.assertIn("/weights/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf", served)
+        self.assertEqual(args[args.index("--sampling-preset") + 1], "provider")
+        with self.assertRaises(ValueError):
+            cluster.command({**group, "profile": "qwen27-q4/dflash2"},
+                            Path("/binary"), Path("/weights"), Path("/out"))
 
     def test_executor_reports_the_plan_tier(self):
         plan = impact.plan(self.manifest, ["src/serving/src/openai_chat/mod.rs"],

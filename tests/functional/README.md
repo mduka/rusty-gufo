@@ -303,9 +303,10 @@ Qwen27 Q4/Q8 can omit the requested line or call a tool instead, so these parser
 checks must not depend on a model following a request to copy tool markup.
 
 No hosted workflow runs these suites: they need the gfx1151 and local weights.
-`cluster.py` executes a Flash-Next plan locally, with the Q4 shards and vision
-projector under `--weights` in the Hugging Face repository layout, and the
-DFlash2 drafter (`dflash2` profiles) or the MTP sidecar (`mtp`) beside them:
+`cluster.py` executes a Flash-Next or Qwen4 35B-A3B plan locally, with the Q4
+shards and vision projector under `--weights` in the Hugging Face repository
+layout, and the DFlash2 drafter (`dflash2` profiles) or the MTP sidecar
+(`mtp`) beside them:
 
 ```sh
 python3 tests/functional/impact.py --model flash-next-q4/dflash2 \
@@ -322,8 +323,10 @@ slower or faster only when every repeat moves by more than 5% and 10 ms. A phase
 slower in every repeat gets two more balanced pairs (one base-first, one
 candidate-first), up to `--max-repeats` (six), until it clears or holds in all
 of them, so one stalled candidate arm reads as inconclusive instead of slower;
-`--timing-checks` limits the confirmation to the listed phase patterns. These
-are observations, not qualified timing regressions.
+`--timing-checks` limits the confirmation to the listed phase patterns. Every
+request must generate its tokens, and every arm must execute MTP drafts,
+counted per arm rather than per request (Gufo #1758). These are observations,
+not qualified timing regressions.
 
 Install the client from the pinned `requirements.txt`, because newer
 unpinned SDKs break every suite inside the client. Keep it

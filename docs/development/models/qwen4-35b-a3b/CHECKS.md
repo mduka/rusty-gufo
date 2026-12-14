@@ -118,7 +118,10 @@ cd target/qwen4-35b-a3b
 
 The DFlash2 sessions of `session.rs` (`dflash2_sessions_match_the_cpp_engine`)
 read the same tool's dumps with the drafter in place of the MTP file
-(`$DFLASH`, RadixArk's drafter; not recorded yet):
+(`$DFLASH`, RadixArk's drafter). A restored DFlash2 session starts its width
+policy afresh, as Gufo's does (the calibration and long-run rate belong to
+the session, not to its snapshot), so only the greedy one is decoded on,
+comparing tokens rather than steps:
 
 ```sh
 ../../src/models/qwen4_35b_a3b/tests/reference/build.sh $UPSTREAM cpp_session_dump
@@ -216,11 +219,10 @@ holds:
   (`attention_ops_test`) and of the routed pass routes at Qwen4's
   2048 x 512, top-8 shape (`routed_wmma_ops_test`) have no Rust counterpart;
   neither does Flash-Next's crate port those checks.
-- The DFlash2 drafter (Gufo #1660) has run on the device in no test yet:
-  `session.rs` awaits its C++ dumps, `component_adapter.rs` its snapshot
-  beside a peer's decode, the kernel crate the drafter's kernels at Qwen4's
-  widths (`dflash2_ops.rs`), and Gufo's own measurements of its drafts
-  (acceptance, rates) are not repeated here.
+- Gufo's own measurements of the DFlash2 drafter's drafts (acceptance,
+  rates) are not repeated here; its sessions (`session.rs`), its snapshot
+  beside a peer's decode (`component_adapter.rs`) and its kernels at Qwen4's
+  widths (`dflash2_ops.rs`) are checked on the device.
 - Gufo's F32 reference probe, MTP audit and quality measurements went with
   the C++ engine ([quality](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/models/qwen4-35b-a3b/QUALITY.md)).
 - Gufo's check that `RopeSinCos` gives `sincosf`'s bits (#1763,

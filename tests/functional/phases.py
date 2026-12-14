@@ -347,6 +347,21 @@ def evaluate(arms):
     return phases, diverged
 
 
+def check_workload(arms, mode):
+    """Every request does its token work; every speculative arm executes drafts.
+
+    Drafts are counted per arm: a gated drafter may correctly propose none
+    for one of the word-list prompts (Gufo #1758).
+    """
+    for arm in arms:
+        requests = arm['requests'].values()
+        for request in requests:
+            if request['completion_tokens'] != GENERATED_TOKENS or request['prompt_tokens'] <= 0:
+                raise ValueError('phase workload did not perform the expected token work')
+        if mode != 'off' and sum(request['draft_tokens'] for request in requests) <= 0:
+            raise ValueError('phase workload did not execute actual drafts')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-binary", type=Path, required=True)
@@ -393,12 +408,8 @@ def main():
     repeats, confirmations = repeat_paired(measure, args.repeats, args.max_repeats,
                                            lambda: evaluate(arms)[0], args.timing_checks)
     phases, diverged = evaluate(arms)
-    for arm in arms:
-        for request in arm['requests'].values():
-            if request['completion_tokens'] != GENERATED_TOKENS or request['prompt_tokens'] <= 0:
-                raise ValueError('phase workload did not perform the expected token work')
-            if request['draft_tokens'] <= 0:
-                raise ValueError('phase workload did not execute actual drafts')
+    # The arms run MTP ("speculative" below).
+    check_workload(arms, 'mtp')
     result = {
         "schema": 1,
         "revisions": {"base": args.base_revision, "head": args.head_revision},

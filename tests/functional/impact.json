@@ -27,7 +27,8 @@
     "deepseek4/off": {"model": "deepseek4", "mode": "off", "vision": false},
     "deepseek4/dspark": {"model": "deepseek4", "mode": "dspark", "vision": false},
     "qwen4-35b-a3b-q4/off": {"model": "qwen4-35b-a3b-q4", "mode": "off", "vision": true},
-    "qwen4-35b-a3b-q4/mtp": {"model": "qwen4-35b-a3b-q4", "mode": "mtp", "vision": true}
+    "qwen4-35b-a3b-q4/mtp": {"model": "qwen4-35b-a3b-q4", "mode": "mtp", "vision": true},
+    "qwen4-35b-a3b-q4/dflash2": {"model": "qwen4-35b-a3b-q4", "mode": "dflash2", "vision": true}
   },
   "suites": {
     "logprobs": {"covers": ["sampling", "streaming"], "uses": ["tokenization", "framing", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
@@ -125,7 +126,8 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "qwen4-35b-a3b-q4/off",
-        "qwen4-35b-a3b-q4/mtp"
+        "qwen4-35b-a3b-q4/mtp",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "*"
@@ -158,7 +160,8 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "qwen4-35b-a3b-q4/off",
-        "qwen4-35b-a3b-q4/mtp"
+        "qwen4-35b-a3b-q4/mtp",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "*"
@@ -187,7 +190,8 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "qwen4-35b-a3b-q4/off",
-        "qwen4-35b-a3b-q4/mtp"
+        "qwen4-35b-a3b-q4/mtp",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "*"
@@ -242,7 +246,8 @@
       "priority": 10,
       "profiles": [
         "qwen4-35b-a3b-q4/off",
-        "qwen4-35b-a3b-q4/mtp"
+        "qwen4-35b-a3b-q4/mtp",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "*"
@@ -342,7 +347,8 @@
         "flash-next-q4/off",
         "flash-next-q4/dflash2",
         "qwen4-35b-a3b-q4/off",
-        "qwen4-35b-a3b-q4/mtp"
+        "qwen4-35b-a3b-q4/mtp",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "continuation"
@@ -370,7 +376,8 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "qwen4-35b-a3b-q4/off",
-        "qwen4-35b-a3b-q4/mtp"
+        "qwen4-35b-a3b-q4/mtp",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "continuation"
@@ -397,7 +404,8 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "qwen4-35b-a3b-q4/off",
-        "qwen4-35b-a3b-q4/mtp"
+        "qwen4-35b-a3b-q4/mtp",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "structured",
@@ -424,7 +432,8 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "qwen4-35b-a3b-q4/off",
-        "qwen4-35b-a3b-q4/mtp"
+        "qwen4-35b-a3b-q4/mtp",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "sampling"
@@ -450,7 +459,8 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "qwen4-35b-a3b-q4/off",
-        "qwen4-35b-a3b-q4/mtp"
+        "qwen4-35b-a3b-q4/mtp",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "framing",
@@ -494,7 +504,8 @@
       "deepseek4/off",
       "deepseek4/dspark",
       "qwen4-35b-a3b-q4/off",
-      "qwen4-35b-a3b-q4/mtp"
+      "qwen4-35b-a3b-q4/mtp",
+      "qwen4-35b-a3b-q4/dflash2"
     ],
     "affects": [
       "*"

@@ -68,6 +68,20 @@ Notable user-facing changes are recorded here. Versions follow
   and decode concurrent sessions in one batch, as in Gufo 0.41.0 (#1618);
   they ran one session at a time on the generic kernels before, and their
   output changes as Gufo's does. Unsloth's GGUF is unchanged.
+* Qwen4 35B-A3B and Qwen3.8 Flash-Next run on one shared engine, as in
+  Gufo 0.41.0 (#1628), with Gufo's changes to it (#1655, #1674, #1688,
+  #1694 to #1697, #1705, #1712, #1754, #1759, #1763, #1771): Qwen4's prompt
+  logits and text change as Gufo's do; Flash-Next's text does not change.
+  `gufo model install qwen4-35b-a3b-q4` installs Unsloth's upload with
+  Qwen's updated MTP weights (revision 400b9113).
+* Qwen4 35B-A3B drafts with RadixArk's DFlash2 drafter
+  (`--speculative dflash2`), which `gufo model install qwen4-35b-a3b-q4`
+  installs from gufo-org's GGUF, as in Gufo 0.41.0 (#1660, #1755). Both
+  models' drafters read their shape from the GGUF, the sampled sessions of a
+  batch share one drafter pass (#1775), and a session replays its proposals
+  from captured graphs (#1787). A DFlash2 session's disk cache is keyed by
+  its drafter, so conversations that DFlash2 sessions cached before are
+  computed again.
 * MiniMax H3 video generation (FL2VA BF16), as in Gufo 0.40.0:
   `gufo video` renders a prompt, optionally anchored on a first and last
   frame (`--first-frame`, `--last-frame`), with Gufo's presets, to an MP4
