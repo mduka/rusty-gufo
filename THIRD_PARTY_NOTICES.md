@@ -101,9 +101,9 @@ Upstream license texts are retained in `licenses/` and
 Distribute these with `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and this inventory alongside the
 binary. Preserve embedded copyright notices when modifying adapted code. Model-private changes and import boundaries are recorded in the
 [DS4 provenance](src/models/deepseek_v4_flash/UPSTREAM.md),
-[DS4 HIP import](src/models/deepseek_v4_flash/kernels/rocm/mmq/VENDOR.md),
-[Flash-Next HIP import](src/models/qwen38_flash_next/kernels/rocm/mmq/VENDOR.md)
-and [Qwen4 35B-A3B HIP import](src/models/qwen4_35b_a3b/kernels/rocm/mmq/VENDOR.md).
+[DS4 HIP import](src/models/deepseek_v4_flash/kernels/rocm/mmq/VENDOR.md)
+and [qwen4exp HIP import](src/families/qwen/qwen4exp_mmq/VENDOR.md) (Qwen3.8-Flash-Next and
+Qwen4 35B-A3B).
 
 The mikealanni/gufo fork retains the same Copyright (c) 2026 gufo contributors
 notice and MIT text as Gufo's root `LICENSE`.

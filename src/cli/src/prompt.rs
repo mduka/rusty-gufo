@@ -444,7 +444,7 @@ fn load_flash_next(
             max_draft_tokens: options.draft_tokens,
             vision_model_path: (!options.vision_model_path.is_empty())
                 .then(|| options.vision_model_path.clone().into()),
-            ..ModelOptions::default()
+            ..gufo_qwen38_flash_next::model_options()
         },
     );
     engine_load_time(load_start, loaded.is_ok());

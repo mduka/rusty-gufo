@@ -1,13 +1,16 @@
 # Qwen3.8 Flash-Next: checks
 
-The engine runs in Rust. Its session, batch, sampling, prefill, snapshot and
-serving checks live in
+The engine runs in Rust, on the `qwen4exp` engine it shares with
+[Qwen4 35B-A3B](../qwen4-35b-a3b/CHECKS.md) (`gufo-qwen4exp`,
+`src/families/qwen/qwen4exp_engine`, Gufo #1628). Its session, batch,
+sampling, prefill, snapshot and serving checks live in
 [`src/models/qwen38_flash_next/tests`](../../../../src/models/qwen38_flash_next/tests)
 (`quality.rs`, `serving.rs`, `snapshot.rs`; `GUFO_FLASH_NEXT_QUALITY=batch`,
-`prefill`, `cache` or `replay` selects a part of `quality.rs`), its unit checks
-(metadata, n-gram hashing, reads and each sequence's row counts, the MTP
-policy and proposal sampling, the routed batch's report of non-finite router
-logits) next to the code. On the device, the executor's `invalid_routing`
+`prefill`, `cache` or `replay` selects a part of `quality.rs`), the engine's
+unit checks (metadata at both geometries, n-gram hashing, reads and each
+sequence's row counts, the MTP policy and proposal sampling, the routed
+batch's report of non-finite router logits) next to its code. On the device,
+the executor's `invalid_routing`
 check (Gufo #1596's `--invalid-router-only`, on the artifact) refuses a
 prefill whose first router holds a NaN before the expert GEMMs, returns from
 it with no n-gram read pending, and the next prefill equals the controls bit
@@ -23,7 +26,7 @@ vector tile, equal their sessions' own forwards (`batch.rs`), also with
 separate attention projections, which a model file whose Q/K/V are not all
 Q8_0 keeps (the stacked rows split for the test); three sessions draft
 through an MTP block with separate projections in batches as in their own
-steps, and its batched catch-up runs (library test
+steps, and its batched catch-up runs (the engine's library test
 `separate_mtp_projections`, the shared drafter's rows split). Both batches
 refused separate projections before, so every batch of such a model fell
 back to one session at a time; compact sampled
@@ -32,17 +35,18 @@ verification under a grammar decides each row as its full row does
 synthetic ones):
 
 ```sh
-cargo test -p gufo-qwen38-flash-next --lib
-cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --lib invalid_routing
-cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --lib separate_mtp_projections
+cargo test -p gufo-qwen4exp --lib
+cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib invalid_routing::flash_next
+cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib separate_mtp_projections
 cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --test batch
 cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu \
   --test quality --test serving --test snapshot --test checkpoint -- --ignored --nocapture
 ```
 
 The host's runner serves the engine of the extension API's LLM contract
-(`src/llm_engine.rs`). Its inventory keeps C++'s component layout, metadata
-and compatibility identity (`src/continuation.rs`; its unit checks, a unit
+(the engine's `src/llm_engine.rs`, with this model's traits). Its inventory
+keeps C++'s component layout, metadata and compatibility identity (the
+engine's `src/continuation.rs`; its unit checks, a unit
 check of the inventory against the layout, and `continuation_identity.rs`
 against C++'s goldens): pooled indexer rows count blocks and the draft
 block's rows lag the trunk, the raw indexer rings and the draft residual are
@@ -72,15 +76,15 @@ trips, refusals, lent rows, split prefills, and states decoding together
 emit what each emits alone.
 
 ```sh
-cargo test -p gufo-qwen38-flash-next --lib continuation
-cargo test -p gufo-qwen38-flash-next --lib llm_engine
+cargo test -p gufo-qwen4exp --lib continuation
+cargo test -p gufo-qwen4exp --lib llm_engine
 cargo test -p gufo-qwen38-flash-next --test continuation_identity
 cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu,models \
   --test component_adapter --test conformance -- --test-threads 1
 ```
 
-The kernel crate's GPU tests port the C++ operator checks of the routes this
-engine shares with Gufo, among them attention chains that cross the token
+The shared kernel crate's GPU tests (`gufo-qwen4exp-kernels`) port the C++
+operator checks of the routes this engine shares with Gufo, among them attention chains that cross the token
 budget (`attention.rs`, `CheckBudgetRows`), the one-launch decode mixer
 against the separate and the batched kernels, eager and replayed
 (`hc_mix.rs`, `CheckFusedDecodeMixer`), and projection rows across pass
@@ -110,7 +114,12 @@ GEMV rows against their pass split, top-k against a host sort and the
 target features' stream mean (`dflash2_ops.rs`, part of Gufo #1550's
 `dflash2_ops_test`):
 
+This model's kernel crate holds its operator table, the fused decode mixer
+at its geometry (`rocm/model_ops.hip.cpp`), and probes its launchers'
+extents:
+
 ```sh
+cargo test --profile gpu-test -p gufo-qwen4exp-kernels --features gpu
 cargo test --profile gpu-test -p gufo-qwen38-flash-next-kernels --features gpu
 ```
 

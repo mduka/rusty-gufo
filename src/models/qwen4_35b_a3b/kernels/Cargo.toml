@@ -1,7 +1,7 @@
 [package]
 name = "gufo-qwen4-35b-a3b-kernels"
 version = "0.1.0"
-description = "Qwen4-35B-A3B HIP kernels behind generated, checked Rust launchers"
+description = "Qwen4-35B-A3B's qwen4exp operator table: the family's fused decode mixer at its geometry behind generated, checked Rust launchers"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,6 +13,8 @@ gpu = []
 
 [dependencies]
 gufo-hip.workspace = true
+# The table's type.
+gufo-qwen4exp-kernels = { path = "../../../families/qwen/qwen4exp_engine/kernels" }
 
 [build-dependencies]
 gufo-kernel-build.workspace = true

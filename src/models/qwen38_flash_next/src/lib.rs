@@ -1,33 +1,32 @@
-//! Qwen3.8-Flash-Next (`qwen4exp`) on gfx1151, a port of the C++ package in
-//! Gufo v0.34.0's `src/models/qwen38_flash_next`: four hyper-connection
-//! residual streams, Gated DeltaNet layers with a sparse-attention layer
-//! every fourth, 512 routed experts plus a shared one, the PLE n-gram
-//! embedding read from disk, and the MTP draft block of a sidecar GGUF.
+//! Qwen3.8-Flash-Next (`qwen4exp`, 2,560 wide) on gfx1151, a port of Gufo
+//! #1628's `src/models/qwen38_flash_next`: the model's traits ([`TRAITS`])
+//! and probe on the shared `qwen4exp` engine (`gufo-qwen4exp`), which runs
+//! its operator table ([`OPS`], `gufo-qwen38-flash-next-kernels`): 48
+//! layers, 512 routed experts plus a shared one, the MTP draft block of a
+//! sidecar GGUF and the DFlash2 drafter. The engine's modules are
+//! re-exported as this crate's.
 
 #![forbid(unsafe_code)]
 
-pub mod batch;
-mod borrowed;
-pub mod checkpoint;
-pub mod config;
-pub mod continuation;
-pub mod device;
-pub mod dflash2;
-pub mod dflash2_policy;
-pub mod engine;
-pub mod executor;
-mod forward;
+pub use gufo_qwen4exp::{
+    batch, checkpoint, config, continuation, device, dflash2, dflash2_policy, engine, executor,
+    lookup, model_traits, mtp, ngram, policy, rope_scaling, snapshot, state, weights,
+};
+pub use gufo_qwen38_flash_next_kernels::OPS;
+
 pub mod llm_engine;
-pub mod lookup;
-pub mod mtp;
-pub mod ngram;
-pub mod policy;
-pub mod rope_scaling;
-mod routes;
 pub mod runner;
-pub mod snapshot;
-pub mod state;
-pub mod weights;
+mod traits;
+
+pub use traits::TRAITS;
+
+use engine::ModelOptions;
+
+/// [`ModelOptions`] with this model's traits and operator table, for
+/// `..model_options()` in the options a caller sets.
+pub fn model_options() -> ModelOptions {
+    ModelOptions { traits: Some(&TRAITS), ops: Some(&OPS), ..ModelOptions::default() }
+}
 
 /// The weights `gufo model install` downloads for this model (`models.json`):
 /// the name, version and "models" entries of Gufo v0.36.0's
@@ -36,9 +35,3 @@ pub mod weights;
 pub const MODEL_MANIFEST: &str = include_str!("../models.json");
 /// See [`MODEL_MANIFEST`].
 pub const MODEL_LOCK: &str = include_str!("../models.lock.json");
-
-/// One whole-model load at a time among the library's GPU tests: `cargo test`
-/// runs them on parallel threads, and two Flash-Next loads exceed the
-/// device's memory (the machine stalled on 2026-12-09).
-#[cfg(all(test, feature = "gpu"))]
-pub(crate) static MODEL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());

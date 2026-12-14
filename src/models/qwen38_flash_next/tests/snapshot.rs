@@ -96,7 +96,7 @@ fn snapshots_round_trip_exactly() {
             max_context: CONTEXT,
             mtp_model_path: Some(mtp_path()),
             max_draft_tokens: 7,
-            ..ModelOptions::default()
+            ..gufo_qwen38_flash_next::model_options()
         },
     )
     .unwrap();

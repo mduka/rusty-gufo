@@ -892,7 +892,7 @@ fn start_flash_next(
                 ));
             }
             Some(MtpOptions {
-                model_path: options.draft_model_path.clone().into(),
+                model_path: Some(options.draft_model_path.clone().into()),
                 max_draft_tokens: options.max_draft_tokens,
             })
         }

@@ -36,11 +36,10 @@ def main() -> int:
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     excluded = (
+        "src/families/qwen/qwen4exp_mmq/",
         "src/models/deepseek_v4_flash/kernels/rocm/",
         "src/models/gemma4/kernels/rocm/",
         "src/models/nemotron/kernels/rocm/mmq/",
-        "src/models/qwen38_flash_next/kernels/rocm/mmq/",
-        "src/models/qwen4_35b_a3b/kernels/rocm/mmq/",
     )
     files = sorted(
         str(path.relative_to(root))

@@ -43,6 +43,10 @@ enum class GgmlType : std::uint16_t {
   kBF16 = 30,
 };
 
+/// Declared for the C++ headers of Gufo's that name it in host function
+/// declarations (the qwen4exp `Config::FromGguf`); defined nowhere here.
+class GgufReader;
+
 }  // namespace gufo::core
 
 #endif  // GUFO_CORE_GGUF_READER_HPP_

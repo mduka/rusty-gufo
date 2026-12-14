@@ -395,9 +395,17 @@ ten times slower than the timed one, so attribute kernels within the timed pass.
 `run` and `show` print a pipeline-stage rollup (kernel names grouped by model
 stage), a per-kernel table with launch geometry, GPU-busy-versus-wall-span with
 the idle percentage, and the largest idle gaps attributed to the dispatch on
-either side. A large idle share means launch- or host-bound; a small one means
-the remaining work is genuinely in the kernels. `--stages ''` disables grouping
-for a non-Qwen workload; `--json` emits the same data for scripting.
+either side. Each stage reports summed time and the wall time it owns: union is
+the wall time the stage has any kernel running, exclusive is the wall time only
+that stage runs, and the table is ordered by exclusive because that bounds what
+a change to the stage can save (Gufo #1760); `diff` adds the change in
+exclusive time. A large idle share means launch- or host-bound; a small one
+means the remaining work is genuinely in the kernels. The stage maps are
+`qwen` (the default), `qwen-flash` (the qwen4exp engine of Flash-Next and
+Qwen4 35B-A3B), `qwen-image`, `qwen-asr`, `qwen-tts`, `ds4` and `h3` (MiniMax
+H3); `--stages ''`
+disables grouping for another workload; `--json` emits the same data for
+scripting.
 
 For raw rocprofv3 with counters or ROCTx markers:
 

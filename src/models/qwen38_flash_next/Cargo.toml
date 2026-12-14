@@ -18,27 +18,26 @@ gpu = []
 models = []
 
 [dependencies]
-gufo-cache.workspace = true
 gufo-core.workspace = true
-# The host's runner and the LLM contract the engine implements.
+# The host's runner the engine serves under.
 gufo-engine-runner.workspace = true
-gufo-ext-llm.workspace = true
-gufo-formats.workspace = true
-gufo-hip = { workspace = true, features = ["cache"] }
-# Session state declarations of the demand-mapped K/V.
-gufo-mem.workspace = true
-libc.workspace = true
+gufo-hip.workspace = true
+# The shared qwen4exp engine and this model's operator table.
+gufo-qwen4exp = { path = "../../families/qwen/qwen4exp_engine" }
 gufo-qwen38-flash-next-kernels = { path = "kernels" }
-# The batched greedy argmax of verification rows.
-gufo-qwen-kernels = { path = "../qwen/kernels" }
-# The Qwen3.8 chat template the runner renders prompts with.
+# The chat dialect and template digest of the model's traits.
 gufo-qwen = { path = "../qwen" }
 
 [dev-dependencies]
+gufo-cache.workspace = true
+gufo-ext-llm.workspace = true
+gufo-formats.workspace = true
 # The conformance checks of the engine under the host's runner.
 gufo-engine-runner = { workspace = true, features = ["testing"] }
 # The scheduled backend of the serving QUALITY check.
 gufo-serve.workspace = true
+# The shared kernels some checks launch directly.
+gufo-qwen4exp-kernels = { path = "../../families/qwen/qwen4exp_engine/kernels" }
 
 [build-dependencies]
 gufo-kernel-build.workspace = true

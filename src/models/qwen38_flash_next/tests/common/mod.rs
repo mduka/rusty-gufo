@@ -9,7 +9,7 @@ use gufo_cache::{ComponentId, MutationGuard, ResourceLedger, ResourceLimits, Row
 use gufo_core::sampling::SamplingConfig;
 use gufo_core::text::TextModelRunner;
 use gufo_engine_runner::{EngineRunner, EngineSlot};
-use gufo_qwen38_flash_next::llm_engine::FlashNextEngine;
+use gufo_qwen38_flash_next::llm_engine::Qwen4expEngine;
 
 /// The context of the C++ QUALITY checks.
 pub const CONTEXT: u32 = 6145;
@@ -155,10 +155,10 @@ const NAMES: [&str; 25] = [
 pub struct NoGuard;
 
 /// The host's runner over the engine.
-pub type Runner = EngineRunner<FlashNextEngine>;
+pub type Runner = EngineRunner<Qwen4expEngine>;
 
 /// A state of the host's runner: a cache slot.
-pub type State = EngineSlot<FlashNextEngine>;
+pub type State = EngineSlot<Qwen4expEngine>;
 
 impl MutationGuard<State> for NoGuard {
     fn before_overwrite(

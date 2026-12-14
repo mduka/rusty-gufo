@@ -159,7 +159,7 @@ fn split_pass_logits_equal_the_unsplit_pass() {
             max_context: context,
             mtp_model_path: Some(mtp_path()),
             decode_concurrency: 8,
-            ..ModelOptions::default()
+            ..gufo_qwen4_35b_a3b::model_options()
         },
     )
     .unwrap();

@@ -43,7 +43,7 @@ use gufo_hip::cache_backing::{
 use gufo_hip::copy_engine::device_copy_engine;
 use gufo_qwen38_flash_next::dflash2::{WINDOW_BYTES, WindowHeader};
 use gufo_qwen38_flash_next::engine::{Model, ModelOptions, Session};
-use gufo_qwen38_flash_next::llm_engine::{self, FlashNextEngine};
+use gufo_qwen38_flash_next::llm_engine::{self, Qwen4expEngine};
 use gufo_qwen38_flash_next::rope_scaling::RopeScaling;
 use gufo_qwen38_flash_next::runner::{MtpOptions, RunnerOptions};
 
@@ -60,7 +60,7 @@ fn runner(mtp: bool) -> Runner {
         model_path: trunk_path(),
         max_context: CONTEXT,
         persistence: false,
-        mtp: mtp.then(|| MtpOptions { model_path: mtp_path(), max_draft_tokens: 7 }),
+        mtp: mtp.then(|| MtpOptions { model_path: Some(mtp_path()), max_draft_tokens: 7 }),
         sessions: 2,
         dflash_model_path: None,
         vision_model_path: None,
@@ -107,8 +107,8 @@ fn engine_runner(
     mtp: bool,
     context: u32,
     identity: &[u8],
-) -> (Runner, InventoryAdapter<FlashNextEngine>) {
-    let engine = FlashNextEngine::with_model(model, mtp, context, identity.to_vec()).unwrap();
+) -> (Runner, InventoryAdapter<Qwen4expEngine>) {
+    let engine = Qwen4expEngine::with_model(model, mtp, context, identity.to_vec()).unwrap();
     let runner = EngineRunner::new(engine);
     let adapter = InventoryAdapter::new(Arc::clone(runner.engine()), identity.to_vec()).unwrap();
     (runner, adapter)
@@ -955,7 +955,7 @@ fn check_dynamic_yarn(mtp: bool) {
                 original_context: 2048,
                 ..RopeScaling::default()
             }),
-            ..ModelOptions::default()
+            ..gufo_qwen38_flash_next::model_options()
         },
     )
     .unwrap();
@@ -1049,7 +1049,7 @@ fn check_images(mtp: bool) {
             max_context: 64,
             mtp_model_path: Some(mtp_path()),
             vision_model_path: Some(vision_sidecar()),
-            ..ModelOptions::default()
+            ..gufo_qwen38_flash_next::model_options()
         },
     )
     .unwrap();

@@ -42,10 +42,11 @@ class ImpactTest(unittest.TestCase):
             impact.validate(self.manifest, [*names, "new-suite"])
 
     def test_private_continuation_overrides_runtime_scope(self):
-        result = impact.plan(self.manifest, ["src/models/qwen38_flash_next/src/snapshot.rs"])
-        self.assertEqual(result["paths"][0]["rules"], ["flash-next-continuation"])
+        result = impact.plan(self.manifest, ["src/families/qwen/qwen4exp_engine/src/snapshot.rs"])
+        self.assertEqual(result["paths"][0]["rules"], ["qwen4exp-continuation"])
         self.assertEqual({row["profile"] for row in result["selected"]},
-                         {"flash-next-q4/off", "flash-next-q4/dflash2"})
+                         {"flash-next-q4/off", "flash-next-q4/dflash2",
+                          "qwen4-35b-a3b-q4/off", "qwen4-35b-a3b-q4/mtp"})
         names = {row["suite"] for row in result["selected"]}
         self.assertLessEqual({"cache", "long-context", "cache-edits", "discovery", "state-edges"}, names)
 
@@ -58,11 +59,11 @@ class ImpactTest(unittest.TestCase):
         self.assertTrue(result["obligations"])
 
     def test_multiple_changes_preserve_independent_reasons(self):
-        result = impact.plan(self.manifest, ["src/models/qwen38_flash_next/src/engine/mod.rs",
+        result = impact.plan(self.manifest, ["src/families/qwen/qwen4exp_engine/src/engine/mod.rs",
                                              "src/models/deepseek_v4_flash/src/engine.rs"])
         for row in result["selected"]:
-            if row["profile"].startswith("flash-next"):
-                self.assertTrue(all("qwen38_flash_next" in reason["path"] for reason in row["reasons"]))
+            if row["profile"].startswith(("flash-next", "qwen4-35b-a3b")):
+                self.assertTrue(all("qwen4exp_engine" in reason["path"] for reason in row["reasons"]))
 
     def test_unknown_paths_expand_and_deferred_are_visible(self):
         result = impact.plan(self.manifest, ["src/new_component.rs"], ["flash-next-q4"])
@@ -106,7 +107,7 @@ class ImpactTest(unittest.TestCase):
             impact.plan(self.manifest, [], ["typo"])
 
     def test_profile_filter_keeps_one_mode(self):
-        paths = ["src/models/qwen38_flash_next/src/engine/mod.rs"]
+        paths = ["src/families/qwen/qwen4exp_engine/src/engine/mod.rs"]
         plan = impact.plan(self.manifest, paths, ["flash-next-q4/dflash2"])
         self.assertTrue(plan["groups"])
         self.assertEqual({group["profile"] for group in plan["groups"]}, {"flash-next-q4/dflash2"})
@@ -130,7 +131,7 @@ class ImpactTest(unittest.TestCase):
         self.assertNotIn("cache-stalls", {row["suite"] for row in cache["release_only"]})
         stalls = next(row for row in cache["selected"] if row["suite"] == "cache-stalls")
         self.assertEqual(stalls["escalated_by"], ["src/runtime/cache/src/ledger.rs"])
-        kernel = impact.plan(self.manifest, ["src/models/qwen38_flash_next/src/engine/mod.rs"],
+        kernel = impact.plan(self.manifest, ["src/families/qwen/qwen4exp_engine/src/engine/mod.rs"],
                              dflash2, "pr")
         names = {row["suite"] for row in kernel["selected"]}
         self.assertIn("cache-depth", names)
@@ -184,7 +185,7 @@ class ImpactTest(unittest.TestCase):
                          [f"flash-next-q4-dflash2-standard-{number}" for number in range(1, 5)])
 
     def test_executor_retains_failed_groups_and_runs_both_modes(self):
-        plan = impact.plan(self.manifest, ["src/models/qwen38_flash_next/src/engine/mod.rs"], ["flash-next-q4"])
+        plan = impact.plan(self.manifest, ["src/families/qwen/qwen4exp_engine/src/engine/mod.rs"], ["flash-next-q4"])
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
             output = Path(directory) / "results"
             servers = [server for group in plan["groups"]
@@ -206,7 +207,7 @@ class ImpactTest(unittest.TestCase):
                 self.assertIn("--record-baseline", args)
 
     def test_executor_reports_failure_detail_and_removes_disk_caches(self):
-        plan = impact.plan(self.manifest, ["src/models/qwen38_flash_next/src/engine/mod.rs"], ["flash-next-q4"])
+        plan = impact.plan(self.manifest, ["src/families/qwen/qwen4exp_engine/src/engine/mod.rs"], ["flash-next-q4"])
 
         def fake_run(args, stdout, stderr):
             group = Path(args[args.index("--output") + 1])

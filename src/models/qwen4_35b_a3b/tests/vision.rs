@@ -30,7 +30,7 @@ fn an_image_after_text_decodes_as_on_a_fresh_session() {
         ModelOptions {
             max_context: CONTEXT,
             vision_model_path: Some(vision),
-            ..ModelOptions::default()
+            ..gufo_qwen4_35b_a3b::model_options()
         },
     )
     .unwrap();

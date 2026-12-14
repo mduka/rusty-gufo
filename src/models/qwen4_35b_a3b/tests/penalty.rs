@@ -10,7 +10,7 @@
 
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenId};
 use gufo_hip::Stream;
-use gufo_qwen4_35b_a3b_kernels as k;
+use gufo_qwen4exp_kernels as k;
 
 fn check_penalty_argmax(vocab: u32) {
     let stream = Stream::new().unwrap();

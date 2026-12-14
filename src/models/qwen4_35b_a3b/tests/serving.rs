@@ -180,7 +180,7 @@ fn serving_keeps_sampling_state() {
             mtp_model_path: Some(mtp_path()),
             max_draft_tokens: 7,
             decode_concurrency: SESSIONS as u32,
-            ..ModelOptions::default()
+            ..gufo_qwen4_35b_a3b::model_options()
         },
     )
     .unwrap();

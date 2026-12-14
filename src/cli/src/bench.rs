@@ -1155,7 +1155,7 @@ mod flash_next {
                 mtp_model_path: mtp.then(|| o.mtp_model_path.clone().into()),
                 dflash_model_path: dflash.then(|| o.dflash_model_path.clone().into()),
                 max_draft_tokens: o.draft_tokens.max(1),
-                ..ModelOptions::default()
+                ..gufo_qwen38_flash_next::model_options()
             },
         );
         let mut model = match loaded {

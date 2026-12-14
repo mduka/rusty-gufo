@@ -7,7 +7,8 @@ Validates that:
    (gufo-ffmpeg, the FFmpeg boundary), in src/models/loom/embed
    (gufo-loom-embed, the Loom runtime's C API) and in the jobserver handoff
    of src/kernel_build/src/compile.rs.
-2. Kernel crates (src/models/*/kernels, src/cli/kernels) allow `unsafe_code`
+2. Kernel crates (src/models/*/kernels, src/families/*/*/kernels, src/cli/kernels)
+   allow `unsafe_code`
    only on their generated module and deny it everywhere else.
 3. Every other crate root forbids `unsafe_code`.
 """
@@ -28,7 +29,7 @@ UNSAFE_CRATE_ROOTS = {"src/runtime/hip/src/lib.rs", "src/ffmpeg/src/lib.rs",
                       "src/models/loom/embed/src/lib.rs"}
 UNSAFE_FILES = {"src/kernel_build/src/compile.rs"}
 DENY_ROOTS = {"src/kernel_build/src/lib.rs"}
-KERNEL_ROOT = re.compile(r"^src/(models/[^/]+|cli)/kernels/src/lib\.rs$")
+KERNEL_ROOT = re.compile(r"^src/(models/[^/]+|families/[^/]+/[^/]+|cli)/kernels/src/lib\.rs$")
 UNSAFE_TOKEN = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|extern\b|trait\b)|allow\s*\(\s*unsafe_code\s*\)")
 GENERATED_MODULE = re.compile(r"#\[allow\(unsafe_code\)\]\s*mod generated\s*\{")
 RAW_STRING = re.compile(r'r(#*)"(?:.|\n)*?"\1')

@@ -88,9 +88,11 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | `gufo-cli-kernels` | `src/cli/kernels` | The binary's own kernels (the allocation benchmark of `gufo diagnose`) |
 | `gufo-hip-smoke` | `src/runtime/hip/smoke` | Starts the HIP runtime as a `gufo` executable does; the template for executables' build scripts |
 | `gufo-<model>`, `gufo-<model>-kernels` | `src/models/<model>` | A model's engine (`#![forbid(unsafe_code)]`) and its kernels with their contract |
+| `gufo-qwen4exp`, `gufo-qwen4exp-kernels` | `src/families/qwen/qwen4exp_engine` | The `qwen4exp` engine Qwen3.8-Flash-Next and Qwen4-35B-A3B share (Gufo #1628) and its kernels, at Gufo's `src/families/qwen` paths; each model's crate passes its traits and its kernel crate's operator table |
 
 The models are `qwen35` (the `qwen35` architecture: Qwen3.8 27B and the
-dense Qwen3.5 family), `qwen38_flash_next`, `deepseek_v4_flash`,
+dense Qwen3.5 family), `qwen38_flash_next` and `qwen4_35b_a3b` (on the
+shared `qwen4exp` engine), `deepseek_v4_flash`,
 `qwen35moe` (Qwen3.6 35B-A3B), `qwen3_asr`, `qwen3_tts`, `qwen_image_21`,
 `embedding_gemma2`, `qwen3_reranker` (Qwen3-Reranker-0.6B), `minimax_h3`
 (MiniMax H3), `gemma4`, `inkling2` (Inkling 2 Mini), `nemotron` (Nemotron
@@ -106,11 +108,20 @@ engine's inventory could name, so it implements the text runner interface of
 holds what the Qwen language models share: the chat template, the vision
 encoder and the kernel crate over Gufo's Qwen family HIP sources, which stay
 at Gufo v0.28.1's `src/models/qwen` paths (Gufo 0.34.0 moved them to
-`src/families/qwen`).
+`src/families/qwen`). The `qwen4exp` engine is Gufo #1628's at Gufo's
+`src/families/qwen/qwen4exp_{engine,kernels,mmq,model}` paths: one engine
+and one kernel crate, the shapes that differ between its models
+(`config::Geometry`) compile-time arguments of the kernels, each model's
+instantiations of them its operator table (`Qwen4expOps`, its kernel
+crate's `rocm/model_ops.hip.cpp`), and what else differs at runtime its
+traits (`model_traits::ModelTraits`: names, continuation identity, chat
+dialect, MTP costs, MTP block); a model's crate keeps its traits, probe,
+manifests and checks.
 Model code, kernels, tests and numerical contracts stay together, and no
 model calls another model's kernels (the Qwen language models share
-`gufo-qwen-kernels`), so a kernel change cannot alter another model's output
-or speed.
+`gufo-qwen-kernels`, the `qwen4exp` models `gufo-qwen4exp-kernels`), so a
+kernel change cannot alter another model's output or speed unless it is
+one of these shared kernels.
 
 ## Extension contracts
 

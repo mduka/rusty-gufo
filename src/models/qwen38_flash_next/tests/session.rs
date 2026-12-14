@@ -71,7 +71,7 @@ pub fn load(concurrency: u32) -> Model {
             max_context: 4096,
             mtp_model_path: Some(mtp_path()),
             decode_concurrency: concurrency,
-            ..ModelOptions::default()
+            ..gufo_qwen38_flash_next::model_options()
         },
     )
     .unwrap()

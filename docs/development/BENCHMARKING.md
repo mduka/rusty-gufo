@@ -120,7 +120,12 @@ what a cold prefill costs the requests that decode beside it.
 
 `tools/bench/speculative-corpus.py` compares direct autoregressive and
 speculative token traces. Request correctness, acceptance, and end-to-end
-speed are separate requirements.
+speed are separate requirements. It reads each driver's `gufo prompt
+--verbose` output: Qwen3.8 27B's and DeepSeek V4 Flash's after their
+generation marker on standard output, and the shared engine's of Flash-Next
+and Qwen4 35B-A3B, whose completion alone is on standard output and whose
+count, rate and `[Speculative]: cycles=...` line are on standard error (Gufo
+#1733).
 
 ## Quality method (matched-token, per position)
 

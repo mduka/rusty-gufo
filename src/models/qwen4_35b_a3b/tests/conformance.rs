@@ -25,7 +25,7 @@ use common::{mtp_path, trunk_path};
 
 use gufo_engine_runner::testing::{Conformance, check_batch, conformance};
 use gufo_engine_runner::{EngineRunner, InventoryAdapter};
-use gufo_qwen4_35b_a3b::llm_engine::{self, Qwen4Engine};
+use gufo_qwen4_35b_a3b::llm_engine::{self, Qwen4expEngine};
 use gufo_qwen4_35b_a3b::runner::{MtpOptions, RunnerOptions};
 
 /// One model on the device at a time: each check loads its own engine.
@@ -43,7 +43,7 @@ const CHECKS: Conformance<'static> = Conformance {
     decode_tokens: 24,
 };
 
-fn runner(mtp: bool) -> EngineRunner<Qwen4Engine> {
+fn runner(mtp: bool) -> EngineRunner<Qwen4expEngine> {
     llm_engine::new(&RunnerOptions {
         model_path: trunk_path(),
         max_context: CONTEXT,

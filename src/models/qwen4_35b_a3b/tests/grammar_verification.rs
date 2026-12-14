@@ -95,7 +95,7 @@ fn grammar_rows_verify_like_their_full_rows() {
         ModelOptions {
             max_context: 4096,
             mtp_model_path: Some(mtp_path()),
-            ..ModelOptions::default()
+            ..gufo_qwen4_35b_a3b::model_options()
         },
     )
     .unwrap();

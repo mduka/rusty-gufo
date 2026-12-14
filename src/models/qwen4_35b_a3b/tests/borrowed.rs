@@ -31,7 +31,7 @@ fn load() -> Model {
             max_context: CONTEXT,
             mtp_model_path: Some(mtp_path()),
             max_draft_tokens: 7,
-            ..ModelOptions::default()
+            ..gufo_qwen4_35b_a3b::model_options()
         },
     )
     .unwrap()

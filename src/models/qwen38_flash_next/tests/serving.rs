@@ -35,7 +35,7 @@ fn backend(mtp: bool) -> ScheduledBackend<Runner> {
         model_path: trunk_path(),
         max_context: CONTEXT,
         persistence: false,
-        mtp: mtp.then(|| MtpOptions { model_path: mtp_path(), max_draft_tokens: 7 }),
+        mtp: mtp.then(|| MtpOptions { model_path: Some(mtp_path()), max_draft_tokens: 7 }),
         sessions: SESSIONS,
         dflash_model_path: None,
         vision_model_path: None,
@@ -180,7 +180,7 @@ fn serving_keeps_sampling_state() {
             mtp_model_path: Some(mtp_path()),
             max_draft_tokens: 7,
             decode_concurrency: SESSIONS as u32,
-            ..ModelOptions::default()
+            ..gufo_qwen38_flash_next::model_options()
         },
     )
     .unwrap();

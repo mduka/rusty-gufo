@@ -53,7 +53,9 @@ for inference; everything around inference is free to change.
    2's new audio decoder was checked against v0.34.0). HIP and C++ sources
    keep Gufo's paths, except the Qwen family's shared sources, which keep
    v0.28.1's `src/models/qwen` paths where Gufo 0.34.0 moved them to
-   `src/families/qwen`, as do the comments that cite them. Comments that
+   `src/families/qwen`, as do the comments that cite them; the `qwen4exp`
+   engine Flash-Next and Qwen4 share keeps Gufo #1628's
+   `src/families/qwen/qwen4exp_*` paths. Comments that
    cite a C++ file (`src/cli/serve/openai_chat.cpp`,
    `tests/cli/http_server_test.cpp`) mean the reference's tree: Gufo v0.34.0,
    where `git show v0.34.0:<path>` in a Gufo clone finds them, or for the
@@ -78,7 +80,7 @@ Against Gufo v0.40.0, and for inference against each model's reference above, fo
 | The extension side of `gufo model` (Gufo #1203, #1287, #1522): models of installed extensions, `gufo model list --registry` with the models of reviewed registry extensions, the NixOS model sync | Not ported: there are no installed or registry extensions, and no Nix packaging. The catalog does not read the extension store, and `--registry` is an unexpected argument that the usage does not name (the `rusty-gufo:` lines of gufo-extension-manager's `model/catalog.rs` and `model/mod.rs`). `gufo model list --json` keeps the fields (`extensionStatus` is always `built-in`). |
 | The Nix flake (package, development shell and reference packages), its ROCr queue-memory patch and the Devlab CI workflows | Not ported: Cargo builds the binary against the installed ROCm, the Python tools install from `tools/requirements.txt`, the benchmark references build with `tools/bench/build-reference.sh`, and hosted CI runs the ROCm-free checks. A ROCm built with Gufo's [queue-memory patch](https://github.com/gufo-org/gufo/blob/v0.27.0/.devops/nix/patches/rocr-fixed-cwsr-rocm10.patch) keeps the same protection against queue evictions during host memory compaction. |
 | Gufo 0.34.0's spoken conversations on `/v1/realtime` (without `intent`) and their browser page `GET /voice`, decision models (`gufo serve decision`, `POST /v1/systemone`, `gufo decide`), `gufo speak`, and `--mmproj` for speech models (Gufo #942) | Not ported: extension contracts that no model here implements. Live transcription and server turn detection (`server_vad`) of the same change are ported; gufo-realtime-voice holds Gufo 0.39.0's conversation session verbatim beside the transcription session the server runs. |
-| Flash-Next n-gram table keep-warm reads (Gufo #1459, `NgramTable::KeepWarm`) | Not ported: Gufo starts them only for its `O_DIRECT` table reads; this engine reads the table through the page cache, and they would add a timed wakeup, which costs GPU clock on Strix Halo. |
+| Flash-Next n-gram table keep-warm reads (Gufo #1459, `NgramTable::KeepWarm`) | Not ported: since Gufo #1671 Gufo's rows, like this engine's, read through the page cache, and Gufo keeps a device warm only through a second `O_DIRECT` handle; they would add a timed wakeup, which costs GPU clock on Strix Halo. |
 | Opus audio (Gufo decodes Ogg Opus through libopus: EmbeddingGemma 2 audio, Nemotron 3.5 ASR and Qwen3-ASR uploads; Gufo 0.39.0 also WebM Opus, and serve decodes uploads for every ASR model) | Not ported: rusty-gufo links no libopus. Ogg and WebM Opus are refused as an unsupported codec; every other format of Gufo 0.34.0's audio decoder (`gufo-audio-decode`, symphonia 0.6.1) decodes to Gufo's samples bit for bit. |
 
 ### Implemented differently

@@ -1031,12 +1031,11 @@ dependencies = [
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
- "gufo-mem",
  "gufo-qwen",
- "gufo-qwen-kernels",
  "gufo-qwen38-flash-next-kernels",
+ "gufo-qwen4exp",
+ "gufo-qwen4exp-kernels",
  "gufo-serve",
- "libc",
 ]
 
 [[package]]
@@ -1045,6 +1044,7 @@ version = "0.1.0"
 dependencies = [
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-qwen4exp-kernels",
 ]
 
 [[package]]
@@ -1058,13 +1058,11 @@ dependencies = [
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
- "gufo-mem",
  "gufo-qwen",
- "gufo-qwen-kernels",
  "gufo-qwen4-35b-a3b-kernels",
+ "gufo-qwen4exp",
+ "gufo-qwen4exp-kernels",
  "gufo-serve",
- "libc",
- "sha2",
 ]
 
 [[package]]
@@ -1073,6 +1071,38 @@ version = "0.1.0"
 dependencies = [
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-qwen4exp-kernels",
+]
+
+[[package]]
+name = "gufo-qwen4exp"
+version = "0.1.0"
+dependencies = [
+ "gufo-cache",
+ "gufo-core",
+ "gufo-engine-runner",
+ "gufo-ext-llm",
+ "gufo-formats",
+ "gufo-hip",
+ "gufo-kernel-build",
+ "gufo-mem",
+ "gufo-qwen",
+ "gufo-qwen-kernels",
+ "gufo-qwen38-flash-next-kernels",
+ "gufo-qwen4-35b-a3b-kernels",
+ "gufo-qwen4exp-kernels",
+ "libc",
+ "sha2",
+]
+
+[[package]]
+name = "gufo-qwen4exp-kernels"
+version = "0.1.0"
+dependencies = [
+ "gufo-hip",
+ "gufo-kernel-build",
+ "gufo-qwen38-flash-next-kernels",
+ "gufo-qwen4-35b-a3b-kernels",
 ]
 
 [[package]]

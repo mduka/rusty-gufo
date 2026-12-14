@@ -7,6 +7,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use gufo_qwen38_flash_next::TRAITS;
 use gufo_qwen38_flash_next::continuation::{compatibility_identity, process_identity};
 
 const ARTIFACT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -36,7 +37,8 @@ fn flash(
     concurrency: u32,
     policy: &str,
 ) -> Vec<u8> {
-    compatibility_identity(artifact, draft, mtp, context, tokens, concurrency, policy).unwrap()
+    compatibility_identity(&TRAITS, artifact, draft, mtp, context, tokens, concurrency, policy)
+        .unwrap()
 }
 
 #[test]
@@ -61,11 +63,13 @@ fn compatibility_identities_match_cpp() {
 fn fingerprints_are_checked() {
     for bad in [String::new(), "a".repeat(63), "A".repeat(64), "g".repeat(64), "a".repeat(65)] {
         assert_eq!(
-            compatibility_identity(&bad, DRAFT, false, 4096, 4, 1, "absolute-v1").unwrap_err(),
+            compatibility_identity(&TRAITS, &bad, DRAFT, false, 4096, 4, 1, "absolute-v1")
+                .unwrap_err(),
             "Qwen3.8-Flash-Next disk cache requires an artifact fingerprint"
         );
         assert_eq!(
-            compatibility_identity(ARTIFACT, &bad, true, 4096, 4, 1, "absolute-v1").unwrap_err(),
+            compatibility_identity(&TRAITS, ARTIFACT, &bad, true, 4096, 4, 1, "absolute-v1")
+                .unwrap_err(),
             "Qwen3.8-Flash-Next MTP disk cache requires a draft artifact fingerprint"
         );
     }

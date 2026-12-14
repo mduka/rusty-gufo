@@ -117,7 +117,7 @@ fn load(o: &PromptOptions, load_start: Instant) -> Option<(Model, Session)> {
             max_draft_tokens: o.draft_tokens,
             vision_model_path: (!o.vision_model_path.is_empty())
                 .then(|| o.vision_model_path.clone().into()),
-            ..ModelOptions::default()
+            ..gufo_qwen4_35b_a3b::model_options()
         },
     );
     engine_load_time(load_start, loaded.is_ok());

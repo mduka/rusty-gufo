@@ -1,27 +1,32 @@
 # Qwen4 35B-A3B: checks
 
-The engine is a copy of [Flash-Next's](../qwen3.8-flash-next/CHECKS.md),
-generalized to Qwen4's shapes and formats as Gufo v0.40.0's
-`src/models/qwen4_35b_a3b` is (Gufo #1614); the checks are Flash-Next's at
-this model's geometry, on its artifact. The tests read the trunk, the MTP
+The engine is the `qwen4exp` engine it shares with
+[Flash-Next](../qwen3.8-flash-next/CHECKS.md) (`gufo-qwen4exp`,
+`src/families/qwen/qwen4exp_engine`, Gufo #1628), generalized to Qwen4's
+shapes and formats by Gufo #1614; this crate holds the model's traits, probe
+and checks, which are Flash-Next's at this model's geometry, on its
+artifact. The tests read the trunk, the MTP
 file and the projector from `GUFO_QWEN4_MODEL`, `GUFO_QWEN4_MTP_MODEL` and
 `GUFO_QWEN4_MMPROJ`, else from the pinned snapshot in the Hugging Face
 cache ([model files](../../TESTING.md#model-files)).
 
 ## On the host
 
-The unit checks: the metadata (only Qwen4's geometry passes, Flash-Next's is
-refused as `unsupported Qwen4-35B-A3B kernel geometry`), the probe
+The unit checks: the metadata (both known geometries pass the engine's
+checks; the model's traits refuse Flash-Next's as `unsupported Qwen4-35B-A3B
+kernel geometry` when it loads), the probe
 (`probe_test.cpp`: the 2048-wide geometry is claimed, Flash-Next's 2560-wide
 one, an expert format the engine cannot load and another architecture are
 not), the draft identity of the model file's own MTP block, the upload's
 host re-encodings (IQ4_NL exactly; Q5_K and Q6_K rows dequantized and
 quantized to Q8_0 with the C++ host arithmetic; F16 and BF16 widened
 exactly), and Flash-Next's n-gram, MTP policy, continuation and inventory
-checks. The compatibility identity keeps Flash-Next's bytes, as Gufo's Qwen4
-package writes them, against C++'s goldens (`continuation_identity.rs`):
+checks. The compatibility identity keeps Flash-Next's bytes, as Gufo
+v0.40.0's Qwen4 package writes them, against C++'s goldens
+(`continuation_identity.rs`):
 
 ```sh
+cargo test -p gufo-qwen4exp --lib
 cargo test -p gufo-qwen4-35b-a3b --lib
 cargo test -p gufo-qwen4-35b-a3b --test continuation_identity
 cargo test -p gufo-qwen4-35b-a3b --features models --test binding
@@ -32,13 +37,15 @@ checks the probe and `resolve_mtp_path` on the artifact.
 
 ## On the device
 
-The kernel crate's checks are Flash-Next's, with the one-launch decode
-mixer also at 2048 x rank 256 against both routes and with the MoE epilogue
-(`hc_mix.rs`, the Qwen4 cases of Gufo's `hc_mix_ops_test`), and every
-launcher's extents probed at both geometries (`extents.rs`, from
-`launch.toml`):
+The shared kernel crate's checks are Flash-Next's, with the one-launch
+decode mixer at both geometries, each through its model's operator table,
+against both routes and with the MoE epilogue (`hc_mix.rs`, the Qwen4 cases
+of Gufo's `hc_mix_ops_test`), and every launcher's extents probed at both
+geometries (`extents.rs`, from `launch.toml`); this model's kernel crate
+holds its operator table and probes its launchers:
 
 ```sh
+cargo test --profile gpu-test -p gufo-qwen4exp-kernels --features gpu
 cargo test --profile gpu-test -p gufo-qwen4-35b-a3b-kernels --features gpu
 ```
 
@@ -65,14 +72,16 @@ These tests draft through the MTP file, whose attention projections are
 stacked. The model file's own MTP block keeps them separate (Q5_K,
 re-encoded as Q8_0): a library test decodes three sessions, sampled and
 greedy, through it in batches against their own steps priced at the cohort
-width, and runs its batched catch-up, which refused the separate
+width, and runs its batched catch-up (the engine's library test), which
+refused the separate
 projections before, so that every batch fell back to one session at a time.
 The trunk's batch takes separate projections the same way, which a model
 file whose Q/K/V are not all Q8_0 keeps: `batch.rs` splits the stacked rows
 and its chains still equal their sessions' own forwards bit for bit:
 
 ```sh
-cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --lib own_mtp_block
+cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib own_mtp_block
+cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib invalid_routing::qwen4
 cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --test batch
 ```
 

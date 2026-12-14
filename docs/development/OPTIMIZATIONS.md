@@ -95,7 +95,7 @@ Bit-exact pitfalls, all met here (details in
 - Compare a rewritten kernel with the old one bit for bit: through a
   temporary reference launcher, or permanently by keeping the old kernel as
   the fallback of a dual path
-  (`src/models/qwen38_flash_next/kernels/tests/small_gemm.rs`).
+  (`src/families/qwen/qwen4exp_engine/kernels/tests/small_gemm.rs`).
 - Kernel counts and kernel times from `rocprofv3 --kernel-trace` hold; its
   gaps and host times do not (F7).
 - Per removed kernel F8 gained ~1.4 to 2 µs of a decode step; the large

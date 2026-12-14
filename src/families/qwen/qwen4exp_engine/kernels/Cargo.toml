@@ -1,0 +1,27 @@
+[package]
+name = "gufo-qwen4exp-kernels"
+version = "0.1.0"
+description = "The qwen4exp engine's HIP kernels (Qwen3.8-Flash-Next, Qwen4-35B-A3B) behind generated, checked Rust launchers"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Tests that need a gfx1151 device: cargo test -p gufo-qwen4exp-kernels --features gpu
+gpu = []
+
+[dependencies]
+gufo-hip.workspace = true
+
+[dev-dependencies]
+# Each model's operator table: the fused decode mixer at its geometry, which
+# the mixer checks compare with the shared kernels' unfused route.
+gufo-qwen38-flash-next-kernels = { path = "../../../../models/qwen38_flash_next/kernels" }
+gufo-qwen4-35b-a3b-kernels = { path = "../../../../models/qwen4_35b_a3b/kernels" }
+
+[build-dependencies]
+gufo-kernel-build.workspace = true
+
+[lints]
+workspace = true

@@ -178,6 +178,33 @@ impl MappedFile {
         }
     }
 
+    /// [`MappedFile::release_pages`] for the pages of `len` bytes from
+    /// `offset`, clamped to the mapping (`ReleaseMappedRange`): a tensor
+    /// read on the host, whose pages would otherwise stay resident until the
+    /// mapping goes. Pages shared with a neighbour refault when it is read.
+    pub fn release_range(&self, offset: usize, len: usize) {
+        if offset >= self.len
+            || len == 0
+            || self.registration.lock().is_ok_and(|registration| registration.strong_count() != 0)
+        {
+            return;
+        }
+        // SAFETY: sysconf has no preconditions.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0);
+        if page == 0 {
+            return;
+        }
+        let start = offset - offset % page;
+        let end = offset + len.min(self.len - offset);
+        // SAFETY: a page-aligned range inside the private read-only mapping
+        // (`start` <= `offset` < `end` <= `len`); dropping its page-table
+        // entries leaves every byte readable.
+        unsafe {
+            let address = self.ptr.as_ptr().add(start);
+            let _ = libc::madvise(address.cast(), end - start, libc::MADV_DONTNEED);
+        }
+    }
+
     /// Visits the whole mapping in `chunk_bytes` pieces (a multiple of the
     /// page size) from up to `workers` threads (`VisitMappedChunks`). Each
     /// chunk is populated from the page cache or disk before `visit(worker,
@@ -541,6 +568,29 @@ mod host_tests {
         assert_eq!(resident_kib(base), 0);
         assert_eq!(file.bytes(), bytes.as_slice(), "the mapping stays readable");
         assert_eq!(resident_kib(base), bytes.len() / 1024);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A released range drops the pages it touches, partial ones included,
+    /// and no other (`ReleaseMappedRange`, Gufo #1657).
+    #[test]
+    fn a_released_range_drops_its_pages_only() {
+        let path =
+            std::env::temp_dir().join(format!("gufo-release-range-{}.bin", std::process::id()));
+        let bytes: Vec<u8> = (0..4 * 4096).map(|i| (i % 241) as u8).collect();
+        std::fs::write(&path, &bytes).expect("write");
+        let file = MappedFile::open(&path).expect("map");
+        file.prefault(0..bytes.len()).expect("prefault");
+        let base = file.bytes().as_ptr();
+        // Bytes 4100..8292 touch the second and third pages.
+        file.release_range(4096 + 4, 4096 + 100);
+        assert_eq!(resident_kib(base), 2 * 4);
+        // Past the mapping: nothing; a length past its end is clamped.
+        file.release_range(bytes.len(), 1);
+        file.release_range(3 * 4096, usize::MAX / 2);
+        assert_eq!(resident_kib(base), 4);
+        assert_eq!(file.bytes(), bytes.as_slice(), "the mapping stays readable");
         drop(file);
         let _ = std::fs::remove_file(&path);
     }

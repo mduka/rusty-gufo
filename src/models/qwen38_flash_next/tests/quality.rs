@@ -47,7 +47,7 @@ fn load() -> Model {
             // greedy requests on the small head only alone or planned.
             decode_concurrency: 8,
             vision_model_path: vision.is_file().then_some(vision),
-            ..ModelOptions::default()
+            ..gufo_qwen38_flash_next::model_options()
         },
     )
     .unwrap()
@@ -141,6 +141,26 @@ fn snapshot_during_graph_capture(model: &mut Model) {
 fn execution_modes(model: &mut Model) {
     let mut ar = model.create_session(SessionMode::Autoregressive, 128).unwrap();
     let mut mtp = model.create_session(SessionMode::Speculative, 128).unwrap();
+    // Gufo #1668: the declared demand-mapped part is the session's page
+    // charge, and a pooled-key row within an existing page leaves the page
+    // budget's growth per token unchanged.
+    for (session, mode) in [(&ar, SessionMode::Autoregressive), (&mtp, SessionMode::Speculative)] {
+        let demand = model.demand_mapped_bytes(mode, 128);
+        assert!(
+            session.state_account().is_some_and(|account| account.full_bytes() == demand),
+            "demand claim differs from the session's page charge"
+        );
+        if demand != 0 {
+            let before = model.session_bytes(mode, 4098);
+            let middle = model.session_bytes(mode, 4099);
+            let after = model.session_bytes(mode, 4100);
+            assert_eq!(
+                after - middle,
+                middle - before,
+                "a pooled-key row within an existing page changed the page budget"
+            );
+        }
+    }
     assert!(ar.allocated_bytes() < mtp.allocated_bytes(), "AR allocated predictor state");
     let prompt = model.tokenize("Continue: red, blue, red, blue,");
     model.sync(&mut ar, &prompt).unwrap();

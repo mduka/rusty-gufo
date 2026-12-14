@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gufo_engine_runner::testing::{Conformance, check_batch, conformance};
 use gufo_engine_runner::{EngineRunner, InventoryAdapter};
-use gufo_qwen38_flash_next::llm_engine::{self, FlashNextEngine};
+use gufo_qwen38_flash_next::llm_engine::{self, Qwen4expEngine};
 use gufo_qwen38_flash_next::runner::{MtpOptions, RunnerOptions};
 
 /// One model on the device at a time: each check loads its own engine.
@@ -46,13 +46,13 @@ fn path(variable: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("{variable} names the model"))
 }
 
-fn runner(mtp: bool) -> EngineRunner<FlashNextEngine> {
+fn runner(mtp: bool) -> EngineRunner<Qwen4expEngine> {
     llm_engine::new(&RunnerOptions {
         model_path: path("GUFO_FLASH_NEXT_MODEL"),
         max_context: CONTEXT,
         persistence: false,
         mtp: mtp.then(|| MtpOptions {
-            model_path: path("GUFO_FLASH_NEXT_MTP_MODEL"),
+            model_path: Some(path("GUFO_FLASH_NEXT_MTP_MODEL")),
             max_draft_tokens: 7,
         }),
         sessions: 4,

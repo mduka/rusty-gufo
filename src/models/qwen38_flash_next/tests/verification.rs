@@ -18,11 +18,11 @@ use std::sync::Arc;
 use gufo_core::json_constraint::{ConstraintVocabulary, JsonConstraint, Piece, TokenConstraint};
 use gufo_core::sampling::{LogitCandidate, SamplerState, SamplingConfig, TokenId};
 use gufo_hip::Stream;
+use gufo_qwen4exp_kernels as k;
 use gufo_qwen38_flash_next::mtp::{MTP_CANDIDATES, MtpCandidates};
 use gufo_qwen38_flash_next::policy::{
     sample_proposal, try_verify_proposal_candidates, verify_proposal, verify_proposal_candidates,
 };
-use gufo_qwen38_flash_next_kernels as k;
 
 /// The full row, the row rebuilt from the candidates and the candidates give
 /// the same distribution bit for bit, and verification draws alike.

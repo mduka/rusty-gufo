@@ -88,7 +88,7 @@ fn bench(o: &CliOptions) -> Result<(), String> {
             mtp_model_path: mtp_path,
             dflash_model_path: dflash.then(|| o.dflash_model_path.clone().into()),
             max_draft_tokens: o.draft_tokens.max(1),
-            ..ModelOptions::default()
+            ..gufo_qwen4_35b_a3b::model_options()
         },
     );
     let mut model = match loaded {

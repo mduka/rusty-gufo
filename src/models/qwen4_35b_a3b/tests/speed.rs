@@ -49,7 +49,7 @@ fn session_speed() {
             max_context: 4096,
             mtp_model_path: Some(mtp_path()),
             decode_concurrency: k as u32,
-            ..ModelOptions::default()
+            ..gufo_qwen4_35b_a3b::model_options()
         },
     )
     .unwrap();
@@ -164,6 +164,7 @@ fn executor_speed() {
         Arc::new(device),
         Some(Arc::new(ngram)),
         Options {
+            ops: &gufo_qwen4_35b_a3b::OPS,
             max_batch: 2048,
             narrow_batch: 0,
             max_logit_rows: 8,

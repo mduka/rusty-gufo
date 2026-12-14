@@ -107,7 +107,7 @@ fn unaligned_continuation_steps_end_on_the_selection_block() {
 
     let mut model = Model::load(
         &trunk_path(),
-        ModelOptions { max_context: CONTEXT, ..ModelOptions::default() },
+        ModelOptions { max_context: CONTEXT, ..gufo_qwen38_flash_next::model_options() },
     )
     .unwrap();
     for case in &cases {

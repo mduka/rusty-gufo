@@ -1,0 +1,46 @@
+[package]
+name = "gufo-qwen4exp"
+version = "0.1.0"
+description = "The qwen4exp engine (Qwen3.8-Flash-Next, Qwen4-35B-A3B) on gfx1151, run by each model's traits and operator table"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+# The kernels and HIP sources of the engine share the directory.
+include = ["Cargo.toml", "build.rs", "src/**/*.rs"]
+
+[features]
+# Tests that need a gfx1151 device and the model files:
+# cargo test -p gufo-qwen4exp --features gpu
+gpu = []
+
+[dependencies]
+gufo-cache.workspace = true
+gufo-core.workspace = true
+# The host's runner and the LLM contract the engine implements.
+gufo-engine-runner.workspace = true
+gufo-ext-llm.workspace = true
+gufo-formats.workspace = true
+gufo-hip = { workspace = true, features = ["cache"] }
+# Session state declarations of the demand-mapped K/V.
+gufo-mem.workspace = true
+libc.workspace = true
+# The draft identity of the model file's own MTP block.
+sha2.workspace = true
+# The shared qwen4exp kernels; each model passes its operator table.
+gufo-qwen4exp-kernels = { path = "kernels" }
+# The batched greedy argmax of verification rows.
+gufo-qwen-kernels = { path = "../../../models/qwen/kernels" }
+# The Qwen chat templates the runner renders prompts with.
+gufo-qwen = { path = "../../../models/qwen" }
+
+[dev-dependencies]
+# The operator tables of the engine's own GPU checks (`test_models`).
+gufo-qwen38-flash-next-kernels = { path = "../../../models/qwen38_flash_next/kernels" }
+gufo-qwen4-35b-a3b-kernels = { path = "../../../models/qwen4_35b_a3b/kernels" }
+
+[build-dependencies]
+gufo-kernel-build.workspace = true
+
+[lints]
+workspace = true

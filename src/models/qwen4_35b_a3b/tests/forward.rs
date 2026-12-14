@@ -97,6 +97,7 @@ fn load(max_batch: u32) -> Loaded {
         Arc::new(device),
         Some(Arc::new(ngram)),
         Options {
+            ops: &gufo_qwen4_35b_a3b::OPS,
             max_batch,
             narrow_batch: 0,
             max_logit_rows: 1,

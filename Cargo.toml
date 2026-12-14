@@ -85,6 +85,8 @@ members = [
   "src/models/qwen3_tts/kernels",
   "src/models/qwen4_35b_a3b",
   "src/models/qwen4_35b_a3b/kernels",
+  "src/families/qwen/qwen4exp_engine",
+  "src/families/qwen/qwen4exp_engine/kernels",
   "src/models/qwen_image_21",
   "src/models/qwen_image_21/kernels",
   "src/models/voxcpm",

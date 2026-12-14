@@ -281,7 +281,7 @@ locally without running Gufo:
 
 ```sh
 python3 tests/functional/impact.py --model flash-next-q4 \
-  src/models/qwen38_flash_next/src/checkpoint.rs
+  src/families/qwen/qwen4exp_engine/src/checkpoint.rs
 ```
 
 `--repo PATH --base SHA --head SHA` reads a Git diff instead. Renames retain both

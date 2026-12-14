@@ -1,37 +1,32 @@
-//! Qwen4-35B-A3B (`qwen4exp`, 2,048 wide) on gfx1151, a port of the C++
-//! package in Gufo v0.40.0's `src/models/qwen4_35b_a3b`: four
-//! hyper-connection residual streams, Gated DeltaNet layers with a
-//! sparse-attention layer every fourth, 256 routed experts plus a shared
-//! one, the PLE n-gram embedding read from disk, and the MTP draft block of
-//! the model file or of a sidecar GGUF. The engine is Qwen3.8-Flash-Next's
-//! (`gufo-qwen38-flash-next`) at this model's geometry, with the formats of
-//! its GGUF conversions re-encoded on upload.
+//! Qwen4-35B-A3B (`qwen4exp`, 2,048 wide) on gfx1151, a port of Gufo
+//! #1628's `src/models/qwen4_35b_a3b`: the model's traits ([`TRAITS`]) and
+//! probe on the shared `qwen4exp` engine (`gufo-qwen4exp`), which runs its
+//! operator table ([`OPS`], `gufo-qwen4-35b-a3b-kernels`): 40 layers, 256
+//! routed experts plus a shared one, the MTP draft block of the model file
+//! or of a sidecar GGUF, and the formats of its GGUF conversions re-encoded
+//! on upload. The engine's modules are re-exported as this crate's.
 
 #![forbid(unsafe_code)]
 
-pub mod batch;
-mod borrowed;
-pub mod checkpoint;
-pub mod config;
-pub mod continuation;
-pub mod device;
-pub mod dflash2;
-pub mod dflash2_policy;
-pub mod engine;
-pub mod executor;
-mod forward;
+pub use gufo_qwen4_35b_a3b_kernels::OPS;
+pub use gufo_qwen4exp::{
+    batch, checkpoint, config, continuation, device, dflash2, dflash2_policy, engine, executor,
+    lookup, model_traits, mtp, ngram, policy, rope_scaling, snapshot, state, weights,
+};
+
 pub mod llm_engine;
-pub mod lookup;
-pub mod mtp;
-pub mod ngram;
-pub mod policy;
-mod reencode;
-pub mod rope_scaling;
-mod routes;
 pub mod runner;
-pub mod snapshot;
-pub mod state;
-pub mod weights;
+mod traits;
+
+pub use traits::TRAITS;
+
+use engine::ModelOptions;
+
+/// [`ModelOptions`] with this model's traits and operator table, for
+/// `..model_options()` in the options a caller sets.
+pub fn model_options() -> ModelOptions {
+    ModelOptions { traits: Some(&TRAITS), ops: Some(&OPS), ..ModelOptions::default() }
+}
 
 /// The weights `gufo model install` downloads for this model (`models.json`):
 /// the name, version and "models" entries of Gufo v0.40.0's
@@ -40,9 +35,3 @@ pub mod weights;
 pub const MODEL_MANIFEST: &str = include_str!("../models.json");
 /// See [`MODEL_MANIFEST`].
 pub const MODEL_LOCK: &str = include_str!("../models.lock.json");
-
-/// One whole-model load at a time among the library's GPU tests: `cargo test`
-/// runs them on parallel threads, and two Flash-Next loads exceed the
-/// device's memory (the machine stalled on 2026-12-09).
-#[cfg(all(test, feature = "gpu"))]
-pub(crate) static MODEL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());

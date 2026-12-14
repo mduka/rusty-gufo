@@ -101,6 +101,7 @@ fn batched_forwards_match_isolated(separate: bool) {
         Arc::new(device),
         Some(Arc::new(ngram)),
         Options {
+            ops: &gufo_qwen38_flash_next::OPS,
             max_batch: 2048,
             narrow_batch: 0,
             max_logit_rows: 8,

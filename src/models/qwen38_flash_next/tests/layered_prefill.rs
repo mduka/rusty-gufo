@@ -48,7 +48,7 @@ fn runner(mtp: bool) -> Arc<Runner> {
             model_path: trunk_path(),
             max_context: CONTEXT,
             persistence: false,
-            mtp: mtp.then(|| MtpOptions { model_path: mtp_path(), max_draft_tokens: 7 }),
+            mtp: mtp.then(|| MtpOptions { model_path: Some(mtp_path()), max_draft_tokens: 7 }),
             sessions: 4,
             dflash_model_path: None,
             vision_model_path: None,
@@ -159,7 +159,7 @@ fn split_pass_logits_equal_the_unsplit_pass() {
             max_context: context,
             mtp_model_path: Some(mtp_path()),
             decode_concurrency: 8,
-            ..ModelOptions::default()
+            ..gufo_qwen38_flash_next::model_options()
         },
     )
     .unwrap();
