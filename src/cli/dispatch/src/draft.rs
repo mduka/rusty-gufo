@@ -4,6 +4,11 @@
 
 use crate::parser::{Kind, Parsed, Value};
 
+pub(crate) const MTP_MODEL_HELP: &[u8] =
+    b"Path to the MTP draft GGUF (Qwen3.8-Flash-Next: mtp-...-shared-*.gguf). \
+For Qwen4-35B-A3B with embedded MTP weights, pass the same GGUF as --model \
+(the first shard if split).";
+
 // rusty-gufo: the C mirror of the C ABI (`GufoCliDraft`, `Draft::ffi`) is cut with the ABI.
 
 /// The draft options a command line set.
@@ -58,19 +63,12 @@ impl DraftOptions {
                 GROUP,
                 Kind::Custom,
             ),
-            mtp_model: add(
-                b"",
-                b"--mtp-model",
-                b"PATH",
-                b"Path to GGUF model containing MTP draft weights",
-                GROUP,
-                Kind::Bytes,
-            ),
+            mtp_model: add(b"", b"--mtp-model", b"PATH", MTP_MODEL_HELP, GROUP, Kind::Bytes),
             dflash_model: add(
                 b"",
                 b"--dflash-model",
                 b"PATH",
-                b"Path to GGUF model containing DFlash draft weights",
+                b"Path to the DFlash2 drafter",
                 GROUP,
                 Kind::Bytes,
             ),

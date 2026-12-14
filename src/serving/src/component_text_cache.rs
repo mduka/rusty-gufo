@@ -40,8 +40,8 @@ use gufo_cache::{
 };
 use gufo_core::json::Value;
 use gufo_core::text::{
-    CancellationCheck, ComponentCacheResources, Error, HOST_SNAPSHOT_HEADROOM_BYTES,
-    HostMemorySample, PromptContext, Result, TextModelRunner, TextRunnerState, Token,
+    CancellationCheck, ComponentCacheResources, Error, HostMemorySample, PromptContext, Result,
+    TextModelRunner, TextRunnerState, Token,
 };
 use gufo_mem::{StateAccount, StateLedger, StateReservation};
 use sha2::{Digest, Sha256};
@@ -792,11 +792,11 @@ fn host_reserve_message(sessions: usize, requested: usize, available: usize) -> 
     const MIB: usize = 1 << 20;
     format!(
         "{sessions} {} {} MiB for the RAM cache above the {} MiB host reserve{}. Use fewer \
-         --sessions, a smaller --context, or --cache-ram-bytes off to serve without RAM \
-         checkpoints",
+         --sessions, a smaller --context, a smaller --cache-ram-reserve-bytes, or \
+         --cache-ram-bytes off to serve without RAM checkpoints",
         if sessions == 1 { "session leaves" } else { "sessions leave" },
         available / MIB,
-        HOST_SNAPSHOT_HEADROOM_BYTES / MIB as u64,
+        gufo_mem::host_reserve_bytes() / MIB as u64,
         if requested == 0 {
             String::new()
         } else {
@@ -2569,7 +2569,13 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             let automatic = measured.saturating_add(owned / 2).saturating_add(borrowable);
             let host_ceiling = claim.retained_snapshot_ceiling_bytes.unwrap_or(measured);
             let ceiling = host_ceiling.saturating_add(owned).saturating_add(borrowable);
-            automatic_bytes = TextRunnerRamCacheOptions::AUTOMATIC_MAX_BYTES.min(automatic);
+            // A configured host reserve replaces the automatic cap: the cache
+            // takes what the reserve leaves.
+            automatic_bytes = if gufo_mem::host_reserve_configured() {
+                automatic
+            } else {
+                TextRunnerRamCacheOptions::AUTOMATIC_MAX_BYTES.min(automatic)
+            };
             // Staging is pinned host memory too, so the host keeps its
             // reserve only if both fit under the ceiling.
             let staging = ledger.limits().staging_bytes;
@@ -3789,7 +3795,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
 
     /// Commits `bytes` of free RAM-cache backing before readiness, within
     /// the budget, and keeps them free through idle periods
-    /// (`--cache-ram-reserve-bytes`). Nothing with the RAM cache off.
+    /// (`--cache-ram-warm-bytes`). Nothing with the RAM cache off.
     pub fn reserve_backing(&self, bytes: usize) {
         if let Some(reserve) = &self.shared.resources.reserve_backing
             && self.shared.budget != 0

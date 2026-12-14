@@ -1,5 +1,12 @@
 {
   "help": {
+    "bench": [
+      {
+        "old": "  -c, --concurrency <n,n,...>  Simultaneous requests, 1..8 (default: 1); pp is aggregate, tg per user\n",
+        "new": "  -c, --concurrency <n,n,...>  DS4 simultaneous requests, 1..8 (default: 1); pp is aggregate, tg per user\n",
+        "reason": "DeepSeek V4 Flash, which Gufo 0.41.0 removed (Gufo #1715), stays with Gufo 0.40.0's wording (docs/development/PARITY.md, Command lines)"
+      }
+    ],
     "serve": [
       {
         "old": "  decision   Serve decision models (/v1/systemone)\n",
@@ -14,9 +21,14 @@
     ],
     "serve-llm": [
       {
+        "old": "      --dspark-model <PATH>    Path to DeepSeek V4.1 Flash DSpark draft GGUF file\n",
+        "new": "      --dspark-model <PATH>    Path to DeepSeek V4 Flash DSpark support GGUF file\n",
+        "reason": "DeepSeek V4 Flash, which Gufo 0.41.0 removed (Gufo #1715), stays with Gufo 0.40.0's wording (docs/development/PARITY.md, Command lines)"
+      },
+      {
         "old": "      --cache-disk-staging-bytes <N>  Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)\n",
-        "new": "      --cache-disk-staging-bytes <N>  Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)\n      --cache-ram-reserve-bytes <N>   Free RAM-cache memory committed before the server is ready and kept when idle, within the RAM-cache budget, so the first requests and those after a pause find it ready (default: the model's, 536870912 unless it sets one; 0 commits it as prefills need it and returns it after 30 s idle)\n",
-        "reason": "rusty-gufo's --cache-ram-reserve-bytes (docs/development/PARITY.md, Only in rusty-gufo)"
+        "new": "      --cache-disk-staging-bytes <N>  Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)\n      --cache-ram-warm-bytes <N>      Free RAM-cache memory committed before the server is ready and kept when idle, within the RAM-cache budget, so the first requests and those after a pause find it ready (default: the model's, 536870912 unless it sets one; 0 commits it as prefills need it and returns it after 30 s idle)\n",
+        "reason": "rusty-gufo's --cache-ram-warm-bytes (docs/development/PARITY.md, Only in rusty-gufo)"
       },
       {
         "old": "\nServer:\n",
@@ -92,6 +104,28 @@
       "stdout": "",
       "stderr": "Error: --model <DIR> is required for tts server\n",
       "reason": "rusty-gufo's --api-key is a server option before the modality, as the serve help lists it (docs/development/PARITY.md, Only in rusty-gufo)"
+    },
+    {
+      "argv": [
+        "bench",
+        "--concurrency",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: --concurrency requires DS4 request counts between 1 and 8\n\nUsage: gufo bench [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "DeepSeek V4 Flash, which Gufo 0.41.0 removed (Gufo #1715), stays with Gufo 0.40.0's wording (docs/development/PARITY.md, Command lines)"
+    },
+    {
+      "argv": [
+        "bench",
+        "-c",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: --concurrency requires DS4 request counts between 1 and 8\n\nUsage: gufo bench [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "DeepSeek V4 Flash, which Gufo 0.41.0 removed (Gufo #1715), stays with Gufo 0.40.0's wording (docs/development/PARITY.md, Command lines)"
     }
   ]
 }

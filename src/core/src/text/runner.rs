@@ -557,10 +557,10 @@ pub trait TextModelRunner: Send + Sync + 'static {
 
     /// The model's default for the free RAM-cache backing committed before
     /// readiness and kept through idle periods, where
-    /// `--cache-ram-reserve-bytes` is not given; `None` takes the host's
+    /// `--cache-ram-warm-bytes` is not given; `None` takes the host's
     /// default of 512 MiB. Rust only (Gufo commits a fixed 2 GiB for every
     /// model).
-    fn ram_cache_reserve_bytes(&self) -> Option<usize> {
+    fn ram_cache_warm_bytes(&self) -> Option<usize> {
         None
     }
 
@@ -1029,28 +1029,33 @@ impl HostMemorySample {
             .saturating_sub(self.outstanding)
     }
 
-    /// The automatic snapshot budget: half of [`Self::pinnable_bytes`]
-    /// (`SnapshotBudgetBytes`).
+    /// The automatic snapshot budget: half of [`Self::pinnable_bytes`], or
+    /// [`Self::snapshot_ceiling_bytes`] when `--cache-ram-reserve-bytes` set
+    /// the reserve (`SnapshotBudgetBytes`).
     pub fn snapshot_budget_bytes(&self) -> u64 {
+        if gufo_mem::host_reserve_configured() {
+            return self.snapshot_ceiling_bytes();
+        }
         self.pinnable_bytes() / 2
     }
 
     /// The most an explicit cache limit may pin: available less the larger
-    /// of free CMA pages and [`HOST_SNAPSHOT_HEADROOM_BYTES`], within the
-    /// cgroup limit less the headroom, less outstanding state
-    /// (`SnapshotCeilingBytes`). The reserve and free CMA pages overlap: the
-    /// OS and other processes keep their headroom in pages pins cannot use,
-    /// so it is not subtracted twice (#1198). Pins still never count CMA
-    /// pages.
+    /// of free CMA pages and the host reserve
+    /// ([`gufo_mem::host_reserve_bytes`]), within the cgroup limit less the
+    /// reserve, less outstanding state (`SnapshotCeilingBytes`). The reserve
+    /// and free CMA pages overlap: the OS and other processes keep their
+    /// headroom in pages pins cannot use, so it is not subtracted twice
+    /// (#1198). Pins still never count CMA pages.
     pub fn snapshot_ceiling_bytes(&self) -> u64 {
-        let host = self.available.saturating_sub(self.cma_free.max(HOST_SNAPSHOT_HEADROOM_BYTES));
-        let cgroup = self.cgroup_available.saturating_sub(HOST_SNAPSHOT_HEADROOM_BYTES);
+        let reserve = gufo_mem::host_reserve_bytes();
+        let host = self.available.saturating_sub(self.cma_free.max(reserve));
+        let cgroup = self.cgroup_available.saturating_sub(reserve);
         host.min(cgroup).saturating_sub(self.outstanding)
     }
 
     /// How far the host's available memory is below its reserve
     /// (`HostReserveShortfallBytes`): max(`CmaFree`,
-    /// [`HOST_SNAPSHOT_HEADROOM_BYTES`]) minus `MemAvailable`, or 0. Memory
+    /// [`gufo_mem::host_reserve_bytes`]) minus `MemAvailable`, or 0. Memory
     /// actually in use, not state promised to sessions: a page the RAM
     /// cache borrowed from that promise and gives back raises the promise
     /// as much as `MemAvailable`, so only real memory measures what a
@@ -1058,7 +1063,7 @@ impl HostMemorySample {
     /// shortfall means memory another process took (Gufo #932). The cgroup
     /// limit is not used: state pages are not charged to it.
     pub fn reserve_shortfall_bytes(&self) -> u64 {
-        self.cma_free.max(HOST_SNAPSHOT_HEADROOM_BYTES).saturating_sub(self.available)
+        self.cma_free.max(gufo_mem::host_reserve_bytes()).saturating_sub(self.available)
     }
 
     /// The sample and the ceiling it implies, as space-separated key=value
@@ -1070,9 +1075,9 @@ impl HostMemorySample {
             text += &format!(" cgroup_available_bytes={}", self.cgroup_available);
         }
         text + &format!(
-            " outstanding_state_bytes={} host_reserve_bytes={HOST_SNAPSHOT_HEADROOM_BYTES} \
-             host_ceiling_bytes={}",
+            " outstanding_state_bytes={} host_reserve_bytes={} host_ceiling_bytes={}",
             self.outstanding,
+            gufo_mem::host_reserve_bytes(),
             self.snapshot_ceiling_bytes()
         )
     }
@@ -1208,8 +1213,9 @@ pub fn component_cache_hooks() -> gufo_cache::resources::ComponentCacheHooks {
     )
 }
 
-/// RAM an explicit retained-snapshot limit always leaves to the OS and other
-/// processes.
+/// Default RAM an explicit retained-snapshot limit leaves to the OS and
+/// other processes; `--cache-ram-reserve-bytes` replaces it
+/// ([`gufo_mem::host_reserve_bytes`]).
 pub const HOST_SNAPSHOT_HEADROOM_BYTES: u64 = 4 << 30;
 
 /// The most an explicit `--cache-ram-bytes` may claim on this host

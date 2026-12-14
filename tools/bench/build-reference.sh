@@ -25,8 +25,9 @@ usage() {
 name=$1
 case $name in
   llama-cpp)
+    # Release 1.1.1: Qwen3.8, DFlash2 and Qwen4 (Gufo #1713).
     url=https://github.com/ggml-org/llama.cpp.git
-    rev=68d9053afd4f4d0752ced6187585f862355a40be ;;
+    rev=1579b02545274244eb159d204218d8dfab37baf0 ;;
   llama-cpp-mtp)
     # The Flash-Next MTP implementation from ggml-org/llama.cpp#28243.
     url=https://github.com/danielhanchen/llama.cpp.git
@@ -62,13 +63,17 @@ mkdir -p "$bin"
 
 case $name in
   llama-cpp | llama-cpp-mtp)
+    # The reference serves the API only: 1.1.1 builds its chat UI apart, and
+    # neither builds nor downloads it here.
+    ui=()
+    [ "$name" = llama-cpp ] && ui=(-DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF)
     cmake -S "$src" -B "$work/build" -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DGGML_HIP=ON -DGPU_TARGETS=gfx1151 -DGGML_NATIVE=OFF \
       -DLLAMA_HIP_UMA=ON \
       -DCMAKE_HIP_COMPILER="$rocm/llvm/bin/clang" \
       -DCMAKE_HIP_FLAGS="--rocm-path=$rocm -mllvm --amdgpu-unroll-threshold-local=600" \
-      -DLLAMA_BUILD_COMMIT:STRING="${rev:0:8}"
+      -DLLAMA_BUILD_COMMIT:STRING="${rev:0:8}" "${ui[@]}"
     cmake --build "$work/build" -j "$jobs"
     # Distinct names (llama-server-mtp) let both revisions share one PATH.
     suffix=${name#llama-cpp}

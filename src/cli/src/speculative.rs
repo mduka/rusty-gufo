@@ -68,7 +68,11 @@ pub fn require_draft_model(
         return Ok(());
     }
     Err(match config.backend {
-        SpeculativeBackend::Mtp => "MTP requires --mtp-model",
+        SpeculativeBackend::Mtp => {
+            "MTP requires --mtp-model PATH. For Qwen4-35B-A3B with embedded MTP weights, use the \
+             same GGUF as --model (the first shard if split). For other models, use the separate \
+             MTP draft GGUF."
+        }
         SpeculativeBackend::DFlash => "DFlash2 requires --dflash-model",
         _ => "DSpark requires --dspark-model",
     }
@@ -89,6 +93,14 @@ pub fn refuse_driver_without_draft(
 ) -> Option<ExitCode> {
     let error =
         require_draft_model(backend, mtp_model_path, dflash_model_path, dspark_model_path).err()?;
+    refuse_driver(model_path, &error, start)
+}
+
+/// A model's own driver refusing its command line before it loads
+/// (`PrepareForProvider` with `driver`): `error` and the failed load time,
+/// status 2. Gufo opens the GGUF first, so a file that does not open as one
+/// is left to the driver's load error.
+pub fn refuse_driver(model_path: &str, error: &str, start: Instant) -> Option<ExitCode> {
     let readable = gufo_hip::MappedFile::open(Path::new(model_path))
         .is_ok_and(|file| gufo_core::gguf::Gguf::parse(file.bytes()).is_ok());
     if !readable {
@@ -148,7 +160,12 @@ mod tests {
         let rejects = |backend: &str, message: &str| {
             assert_eq!(require_draft_model(backend, "", "", ""), Err(message.into()), "{backend}");
         };
-        rejects("mtp", "MTP requires --mtp-model");
+        rejects(
+            "mtp",
+            "MTP requires --mtp-model PATH. For Qwen4-35B-A3B with embedded MTP weights, use the \
+             same GGUF as --model (the first shard if split). For other models, use the separate \
+             MTP draft GGUF.",
+        );
         rejects("dflash2", "DFlash2 requires --dflash-model");
         rejects("dspark", "DSpark requires --dspark-model");
         rejects("eagle", "speculative backend 'eagle' is not supported");

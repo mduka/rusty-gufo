@@ -1,9 +1,10 @@
 //! `prompt` and `chat` for a Loom package (`RunRunnerPrompt` and
 //! `RunRunnerChat` of Gufo's `runner_cli.cpp`, #1303): a model directory
 //! that the Loom provider claims runs on the server's backend in-process,
-//! with one session. Like `serve`, it makes no HIP call. Other providers
-//! without a driver of their own (Inkling 2 Mini) run the same way
-//! ([`prompt_on`], [`chat_on`]).
+//! with one session of `--context` tokens (0: the package's own). Like
+//! `serve`, it makes no HIP call. Other providers without a driver of their
+//! own (Inkling 2 Mini) run the same way ([`prompt_on`], [`chat_on`]); the
+//! `--image` files go with the first user turn (#1639).
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gufo_core::text::{
-    ChatMessage, ChatRequest, ChatRole, Error, ReasoningMarkup, Result, TextModelRunner,
+    ChatMessage, ChatRequest, ChatRole, Error, ImagePart, ReasoningMarkup, Result, TextModelRunner,
 };
 use gufo_loom::{LoomOptions, LoomRunner};
 use gufo_serve::backend::{GenerationResult, TextGenerationBackend, TokenPiece};
@@ -50,6 +51,7 @@ pub(super) fn refuse_directory(options: &PromptOptions) -> Option<ExitCode> {
 /// it can draft.
 pub(crate) fn load_backend(
     model: &str,
+    max_context: u32,
     vision_model: &str,
     speculative: Result<SpeculativeConfig, String>,
     start: Instant,
@@ -59,6 +61,7 @@ pub(crate) fn load_backend(
         let runner = gufo_loom::load(&LoomOptions {
             model_path: model.to_owned(),
             sessions: 1,
+            max_context,
             vision_model_path: (!vision_model.is_empty()).then(|| vision_model.into()),
             speculative: loom_backend(speculative.backend),
             draft_model: (!speculative.draft_model_path.is_empty())
@@ -130,6 +133,28 @@ fn print_stats(result: &GenerationResult) {
     }
 }
 
+/// `AttachImages`: the `--image` files, read whole, before the text of
+/// `message`.
+fn attach_images(options: &PromptOptions, message: &mut ChatMessage) -> Result<(), String> {
+    for path in &options.image_paths {
+        let bytes = std::fs::read(path).map_err(|error| {
+            // As the C++ mapped-file errors read: the step and the system's
+            // description, without Rust's "(os error N)".
+            let text = error.to_string();
+            let reason =
+                text.rsplit_once(" (os error ").map_or(text.as_str(), |(reason, _)| reason);
+            let step = if std::fs::File::open(path).is_err() { "cannot open: " } else { "" };
+            format!("Failed to read image '{path}': {step}{reason}")
+        })?;
+        message.images.push(ImagePart {
+            offset: 0,
+            bytes: Arc::new(bytes),
+            detail: Default::default(),
+        });
+    }
+    Ok(())
+}
+
 /// Writes each piece as it arrives.
 fn print(piece: &TokenPiece<'_>) -> bool {
     let mut out = std::io::stdout().lock();
@@ -157,9 +182,13 @@ fn split_reasoning(text: &str, markup: &ReasoningMarkup) -> (String, String) {
 }
 
 pub(super) fn run_prompt(options: &PromptOptions, start: Instant) -> ExitCode {
-    let Some(backend) =
-        load_backend(&options.model_path, &options.vision_model_path, options.speculative(), start)
-    else {
+    let Some(backend) = load_backend(
+        &options.model_path,
+        options.max_context,
+        &options.vision_model_path,
+        options.speculative(),
+        start,
+    ) else {
         return ExitCode::from(1);
     };
     prompt_on(&backend, options)
@@ -170,6 +199,7 @@ pub(super) fn prompt_on<R: TextModelRunner>(
     backend: &ScheduledBackend<R>,
     options: &PromptOptions,
 ) -> ExitCode {
+    // Raw prompts take no images: the command line refused them.
     let result = if options.use_chat_template {
         let mut request = ChatRequest::default();
         if !options.system_prompt.is_empty() {
@@ -177,7 +207,13 @@ pub(super) fn prompt_on<R: TextModelRunner>(
                 .messages
                 .push(ChatMessage::new(ChatRole::System, options.system_prompt.as_str()));
         }
-        request.messages.push(ChatMessage::new(ChatRole::User, options.prompt_text.as_str()));
+        let mut user = ChatMessage::new(ChatRole::User, options.prompt_text.as_str());
+        if let Err(error) = attach_images(options, &mut user) {
+            eprintln!("\nError: {error}");
+            return ExitCode::from(1);
+        }
+        request.messages.push(user);
+        request.add_vision_id = options.add_vision_id;
         request.reasoning.enabled = thinking(options);
         backend.chat(&request, options.max_tokens, &options.sampling, None, Some(&mut print))
     } else {
@@ -209,9 +245,13 @@ pub(super) fn prompt_on<R: TextModelRunner>(
 }
 
 pub(super) fn run_chat(options: &PromptOptions, start: Instant) -> ExitCode {
-    let Some(backend) =
-        load_backend(&options.model_path, &options.vision_model_path, options.speculative(), start)
-    else {
+    let Some(backend) = load_backend(
+        &options.model_path,
+        options.max_context,
+        &options.vision_model_path,
+        options.speculative(),
+        start,
+    ) else {
         return ExitCode::from(1);
     };
     chat_on(&backend, options)
@@ -225,9 +265,11 @@ pub(super) fn chat_on<R: TextModelRunner>(
 ) -> ExitCode {
     let mut request = ChatRequest::default();
     request.reasoning.enabled = thinking(options);
+    request.add_vision_id = options.add_vision_id;
     if !options.system_prompt.is_empty() {
         request.messages.push(ChatMessage::new(ChatRole::System, options.system_prompt.as_str()));
     }
+    let mut first_turn = true;
     let markup = backend.scheduler().runner().reasoning_markup();
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
@@ -243,7 +285,13 @@ pub(super) fn chat_on<R: TextModelRunner>(
         if line.is_empty() {
             continue;
         }
-        request.messages.push(ChatMessage::new(ChatRole::User, line));
+        let mut user = ChatMessage::new(ChatRole::User, line);
+        if first_turn && let Err(error) = attach_images(options, &mut user) {
+            eprintln!("\nError: {error}");
+            return ExitCode::from(1);
+        }
+        first_turn = false;
+        request.messages.push(user);
         let result = match backend.chat(
             &request,
             options.max_tokens,

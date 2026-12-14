@@ -1745,7 +1745,7 @@ impl<D: ServeDraft> QwenEngine<D> {
             // APU they come from the same RAM as host allocations, and HIP's
             // free figure does not see host pressure: they are capped by both.
             snapshots_in_device_heap: true,
-            ram_cache_reserve_bytes: None,
+            ram_cache_warm_bytes: None,
             ram_cache_short_grow_ahead_bytes: None,
             transfers_per_session: false,
             calls_end_settled: false,

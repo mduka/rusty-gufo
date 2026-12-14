@@ -55,10 +55,11 @@ pub use backend::{
     LendBackend, PageFixup, ReleasedPages, StateBackend, ViewDecommit, ViewMapError,
 };
 pub use ledger::{
-    PAGE_BYTES, StateLedger, StateMemoryTotals, background_floor_bytes,
+    DEFAULT_HOST_RESERVE_BYTES, PAGE_BYTES, StateLedger, StateMemoryTotals, background_floor_bytes,
     can_create_pages_without_reclaim, heap_covers_host, host_available_bytes, host_floor_bytes,
-    host_free_bytes, host_free_floor_bytes, host_total_bytes, less_outstanding,
-    parse_buddyinfo_page_blocks, parse_meminfo_available, parse_meminfo_free, round_up_to_page,
+    host_free_bytes, host_free_floor_bytes, host_reserve_bytes, host_reserve_configured,
+    host_total_bytes, less_outstanding, parse_buddyinfo_page_blocks, parse_meminfo_available,
+    parse_meminfo_free, round_up_to_page, set_host_reserve_bytes,
 };
 pub use lendable::{
     Decommitted, LendableRange, LendableRangeFactory, RestorePage, SelectPages,

@@ -48,6 +48,9 @@ const CONTEXT: u32 = 4096;
 /// `PromptOptions`.
 struct PromptOptions {
     model_path: String,
+    /// `--context`: context tokens per session for a model without a driver
+    /// of its own; 0 keeps the model's native context.
+    max_context: u32,
     vision_model_path: String,
     image_paths: Vec<String>,
     add_vision_id: bool,
@@ -95,8 +98,14 @@ impl PromptOptions {
     }
 
     /// A model's own driver reads the draft model from the command line,
-    /// so it needs one (`PrepareForProvider` with `driver`).
-    fn refuse_driver_without_draft(&self, start: Instant) -> Option<ExitCode> {
+    /// so it needs one, and sizes its context itself, so it refuses
+    /// `--context` (`PrepareForProvider` with `driver`, Gufo #1690). `id`
+    /// names the model in the refusal (its provider's ID).
+    fn refuse_driver_options(
+        &self,
+        id: impl FnOnce() -> &'static str,
+        start: Instant,
+    ) -> Option<ExitCode> {
         refuse_driver_without_draft(
             &self.model_path,
             &self.speculative_backend,
@@ -105,6 +114,15 @@ impl PromptOptions {
             &self.dspark_model_path,
             start,
         )
+        .or_else(|| {
+            (self.max_context != 0).then(|| {
+                crate::speculative::refuse_driver(
+                    &self.model_path,
+                    &format!("--context is not supported for {} models in prompt or chat", id()),
+                    start,
+                )
+            })?
+        })
     }
 }
 
@@ -112,6 +130,7 @@ impl Default for PromptOptions {
     fn default() -> Self {
         Self {
             model_path: String::new(),
+            max_context: 0,
             vision_model_path: String::new(),
             image_paths: Vec::new(),
             add_vision_id: false,
@@ -189,6 +208,10 @@ fn reasoning(options: &PromptOptions) -> ReasoningOptions {
 /// command line gufo-cli parsed, after the checks Gufo's host makes, in its
 /// order; the error is the message after `Error: ` (a usage error).
 fn options_of(request: &Request) -> Result<PromptOptions, String> {
+    // Raw prompts take text only (Gufo #1639).
+    if request.raw && !request.images.is_empty() {
+        return Err("--raw cannot be used with --image".into());
+    }
     let defaults = PromptOptions::default();
     let string = |value: &Option<Vec<u8>>, default: String| value.as_deref().map_or(default, text);
     let draft = &request.draft;
@@ -196,6 +219,10 @@ fn options_of(request: &Request) -> Result<PromptOptions, String> {
     let gemma4 = crate::host::gemma4_options(&request.provider_options)?;
     let o = PromptOptions {
         model_path: text(&request.model),
+        // gufo-cli reads `--context` as a 32-bit count.
+        max_context: request
+            .max_context
+            .map_or(0, |context| u32::try_from(context).unwrap_or(u32::MAX)),
         vision_model_path: text(&request.mmproj),
         image_paths: request.images.iter().map(|image| text(image)).collect(),
         add_vision_id: request.add_vision_id,
@@ -235,9 +262,6 @@ fn options_of(request: &Request) -> Result<PromptOptions, String> {
         ..defaults
     };
     o.sampling.validate().map_err(|e| e.message().to_owned())?;
-    if (!o.image_paths.is_empty() || !o.vision_model_path.is_empty()) && !o.use_chat_template {
-        return Err("image input requires ROCm and chat framing".into());
-    }
     if request.cpu && !o.speculative_backend.is_empty() {
         return Err("speculative decoding requires the ROCm backend; remove --cpu".into());
     }
@@ -714,6 +738,26 @@ fn respond(
     Ok(())
 }
 
+/// The ID of the provider whose driver runs `options`' model, after Gemma 4,
+/// Inkling 2 and Loom: Gufo's provider IDs, and for the models Gufo runs
+/// as extensions ours (Nemotron 3.5 Bolt's model ID, the Qwen3.6
+/// extension's provider ID).
+fn driver_id(options: &PromptOptions) -> &'static str {
+    if deepseek::supports(options) {
+        "deepseek4"
+    } else if nemotron::supports(options) {
+        "nemotron-3.5-bolt"
+    } else if qwen4::supports(options) {
+        "qwen4-35b-a3b-q4"
+    } else if qwen35moe::supports(options) {
+        "qwen35moe"
+    } else if flash_next_engine(options) {
+        "flash-next-q4"
+    } else {
+        "qwen27-q4"
+    }
+}
+
 /// The other engines refuse Gemma 4's provider options.
 fn refuse_gemma4_options(o: &PromptOptions) -> Option<ExitCode> {
     let flag = if !o.draft_calibration.is_empty() {
@@ -756,7 +800,7 @@ fn run_prompt(mut o: PromptOptions) -> ExitCode {
         return code;
     }
     if gemma4::supports(&o) {
-        if let Some(code) = o.refuse_driver_without_draft(model_load_start) {
+        if let Some(code) = o.refuse_driver_options(|| "gemma4", model_load_start) {
             return code;
         }
         resolve_sampling(&mut o);
@@ -771,7 +815,7 @@ fn run_prompt(mut o: PromptOptions) -> ExitCode {
         resolve_sampling(&mut o);
         return inkling2::run_prompt(&o, model_load_start);
     }
-    if let Some(code) = o.refuse_driver_without_draft(model_load_start) {
+    if let Some(code) = o.refuse_driver_options(|| driver_id(&o), model_load_start) {
         return code;
     }
     if deepseek::supports(&o) {
@@ -956,7 +1000,7 @@ fn run_chat(mut o: PromptOptions) -> ExitCode {
         return code;
     }
     if gemma4::supports(&o) {
-        if let Some(code) = o.refuse_driver_without_draft(model_load_start) {
+        if let Some(code) = o.refuse_driver_options(|| "gemma4", model_load_start) {
             return code;
         }
         resolve_sampling(&mut o);
@@ -971,7 +1015,7 @@ fn run_chat(mut o: PromptOptions) -> ExitCode {
         resolve_sampling(&mut o);
         return inkling2::run_chat(&o, model_load_start);
     }
-    if let Some(code) = o.refuse_driver_without_draft(model_load_start) {
+    if let Some(code) = o.refuse_driver_options(|| driver_id(&o), model_load_start) {
         return code;
     }
     if deepseek::supports(&o) {
@@ -1281,14 +1325,19 @@ mod tests {
             "--reasoning-effort cannot be set while --think is off"
         );
         assert_eq!(refused(&["--image-tokens", "x"]), "invalid value for --image-tokens: x");
+        // Raw prompts take no images, but a raw prompt may name a sidecar
+        // (Gufo #1639).
         assert_eq!(
-            refused(&["--raw", "--image", "a.png"]),
-            "image input requires ROCm and chat framing"
+            refused(&["--raw", "--image", "a.png", "Compare"]),
+            "--raw cannot be used with --image"
         );
+        assert!(parse(&["--raw", "--mmproj", "m.gguf", "a"], "prompt").unwrap().is_ok());
         let o = parse_prompt(&["-p", "a", "b", "--raw", "--no-display-prompt", "-n", "9"]);
         assert_eq!(o.prompt_text, "a b");
         assert!(!o.use_chat_template);
         assert_eq!(o.max_tokens, 9);
+        assert_eq!(o.max_context, 0);
+        assert_eq!(parse_prompt(&["-c", "8192"]).max_context, 8192);
         let o = parse_prompt(&["--image-tokens", "560", "--prefill-weights=compact"]);
         assert_eq!((o.image_tokens, o.prefill_weights.as_str()), (Some(560), "compact"));
         // The CPU fallback is not ported.

@@ -379,9 +379,10 @@ The actual selected limits are reported at startup:
 schema=component-cache-v1 event=configured sessions=1 snapshot_entries=128 capacity_bytes=8589934592 staging_capacity_bytes=1048576 automatic_bytes=8589934592 max_bytes=13958643712 disk_capacity_bytes=0 slot_pinned_bytes=0 ram_cache=on disk_backing_bytes=0
 ```
 
-When the sessions leave no RAM for the cache above the 4 GiB host reserve,
-the server refuses to load with that reason and the remedies: fewer
-`--sessions`, a smaller `--context`, or `--cache-ram-bytes off`. `off` loads
+When the sessions leave no RAM for the cache above the host reserve (4 GiB, or
+`--cache-ram-reserve-bytes`), the server refuses to load with that reason and
+the remedies: fewer `--sessions`, a smaller `--context`, a smaller
+`--cache-ram-reserve-bytes`, or `--cache-ram-bytes off`. `off` loads
 even when the host is already below its reserve before the sessions allocate.
 The refusal also logs `event=ram_cache_refused` with the host sample it
 judged: `host_available_bytes`, `cma_free_bytes`, `cgroup_available_bytes`
@@ -398,7 +399,7 @@ captures in progress share the RAM budget.
 
 | Limit | Default | Set by |
 | --- | --- | --- |
-| Retained checkpoint bytes, RAM | smaller of 32 GiB and half the available host RAM; an explicit value up to `MemAvailable` minus the larger of `CmaFree` and 4 GiB (within a container, its limit minus 4 GiB); 27B also checks HIP free memory | `--cache-ram-bytes` |
+| Retained checkpoint bytes, RAM | smaller of 32 GiB and half the available host RAM (with `--cache-ram-reserve-bytes`, the available RAM above that reserve); an explicit value up to `MemAvailable` minus the larger of `CmaFree` and the 4 GiB host reserve (within a container, its limit minus the reserve); 27B also checks HIP free memory | `--cache-ram-bytes`, `--cache-ram-reserve-bytes` |
 | RAM checkpoint records | 128, independent of `--sessions` | internal safety limit |
 | Disk bytes | 8 GiB | `--cache-disk-bytes` |
 
@@ -439,6 +440,20 @@ captures prompt features into one pinned host buffer per model, which grows to
 the longest prompt and serves every session; it is not charged to
 `capacity_bytes`, and the startup line reports `slot_pinned_bytes=0`
 ([implemented differently](development/PARITY.md#implemented-differently)).
+
+To let the cache use all free RAM except what you keep for the system, set
+`--cache-ram-reserve-bytes`:
+
+```sh
+gufo serve llm --model "$MODEL" --cache-ram-reserve-bytes 8589934592   # leave 8 GiB
+```
+
+With a reserve set, the automatic budget is the RAM available at load minus
+the reserve, without the 32 GiB cap, and the reserve replaces the 4 GiB
+wherever this page names it: the ceiling of an explicit value, the load
+refusal and `event=host_pressure_release`. When other processes later push
+available RAM below the reserve, the cache gives memory back until it
+recovers.
 
 Both are sampled after weights and execution states are allocated, then fixed
 for the server run. The models use half the available host RAM, respecting
@@ -598,7 +613,8 @@ Every model uses the cache options with these meanings:
 | Option | Meaning |
 | --- | --- |
 | `--cache-ram-bytes` | The automatic and explicit sizing above, as a cap. Up to about 89% of it is backing for checkpoint state, rows, partial tails and idle-session spill, committed in pinned 64 KiB pages as needed; the rest is reserved for cache metadata, which grows with use. There is no separate spill budget. |
-| `--cache-ram-reserve-bytes` | Free backing committed before readiness and kept through idle periods, within the RAM budget: the first captures, and those after a pause, find it ready. By default the model's: 2 GiB for dense Qwen (the 27B) and DeepSeek V4 Flash, where it saves a freshly started server 1 to 2% in time to first token for 1.5 GiB more pinned memory while idle, and 512 MiB for the other models; 0 commits nothing before the first prefill and returns all free backing when idle. Gufo commits a fixed 2 GiB for every model. |
+| `--cache-ram-reserve-bytes` | Host RAM the cache leaves to the OS and other processes, 4 GiB by default. When given, the automatic budget is everything above it, without the 32 GiB cap, and the cache gives memory back when other processes push available RAM below it. The free-page floor of cache growth is the background floor plus the larger of 4 GiB and the reserve. As Gufo's. |
+| `--cache-ram-warm-bytes` | Free backing committed before readiness and kept through idle periods, within the RAM budget: the first captures, and those after a pause, find it ready. By default the model's: 2 GiB for dense Qwen (the 27B) and DeepSeek V4 Flash, where it saves a freshly started server 1 to 2% in time to first token for 1.5 GiB more pinned memory while idle, and 512 MiB for the other models; 0 commits nothing before the first prefill and returns all free backing when idle. Gufo commits a fixed 2 GiB for every model. |
 | `--cache-disk-bytes` | Counts referenced, temporary, orphaned and use-history files. A lower budget at startup removes temporaries and orphans, then applies the runtime's lineage-aware eviction order with the persisted use history. |
 | `--cache-disk-staging-bytes` | Ignored, with an `event=option_ignored` warning. Disk transfers use an internal 8 MiB pinned buffer; checkpoints of any size stream through it. Writes move one 1 MiB piece at a time, whose size did not change write speed in Gufo (#562); restores read and check eight pieces in parallel while copying others out. |
 | `--cache-disk DIR` | Owned by one server. A second one fails at startup, before committing its RAM budget, with an ownership error naming the directory. |
@@ -609,7 +625,7 @@ larger explicit budgets can reach the record limit.
 
 The backing is committed in segments of at least 128 MiB, large enough for two
 of the model's largest payloads; a payload stays within one segment. Before
-readiness the server commits a free reserve of `--cache-ram-reserve-bytes`
+readiness the server commits free backing of `--cache-ram-warm-bytes`
 (the model's default: 2 GiB for dense Qwen and DeepSeek V4 Flash, else
 512 MiB; Gufo commits 2 GiB). Before a prefill, a helper thread
 commits segments until the free committed backing reaches 2 GiB (prefills of
@@ -619,9 +635,10 @@ prefill (Gufo: 2 GiB or 1 GiB); a capture
 that still finds no free space commits a segment itself and pays for it on its
 own thread. A segment whose checkpoints all left the cache stays committed
 while the server works; after 30 s without prefill, capture or restore, free
-segments beyond the reserve go back
+segments beyond the warm backing go back
 ([implemented differently](development/PARITY.md#implemented-differently)).
-A step is skipped while the host would keep less than 4 GiB available, or
+A step is skipped while the host would keep less than its reserve available
+(4 GiB, or `--cache-ram-reserve-bytes`), or
 while registering the segment's pages would take the device heap below its
 4 GiB dispatch reserve (`schema=component-cache-v1 event=backing_limited`);
 the cache then works within what it has committed, evicting as at a full
@@ -821,12 +838,12 @@ Cache lines start with `schema=component-cache-v1`:
 | `event=ram_admission` | the startup RAM sizing: requested and granted bytes, the host ceiling, recovered `owned_manifest_bytes` (counted once inside the budget), slot pins, staging, the ledger, `borrowable_bytes` and the `additional_bytes` still to allocate |
 | `event=state_lending` | at shutdown, with state pages: `sheds`, the checkpoints evicted so sessions could borrow their pages back; a shed skips the checkpoints an in-flight RAM restore found, since the restore pins their pages |
 | `event=ram_cache_refused` | warning before a load refusal for RAM: the sessions leave the cache nothing above the host reserve. Reports `sessions`, `budget_bytes` when the slots could not allocate under the budget, and the host sample before they allocated: `host_available_bytes` (`MemAvailable`), `cma_free_bytes`, `cgroup_available_bytes` under a container limit, `outstanding_state_bytes`, `host_reserve_bytes` and `host_ceiling_bytes` |
-| `event=host_pressure_release` | warning: the idle scheduler found `MemAvailable` below the host reserve (the larger of `CmaFree` and 4 GiB; another process took memory) and the RAM cache gave memory back. Reports `shortfall_bytes`, `wanted_bytes` (shortfall + 2 GiB), `released_bytes`, `evicted` checkpoints, `ms` and the host sample. Logged on each release, and once when nothing more can go |
-| `event=ram_cache_trimmed` | an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
+| `event=host_pressure_release` | warning: the idle scheduler found `MemAvailable` below the host reserve (the larger of `CmaFree` and 4 GiB or `--cache-ram-reserve-bytes`; another process took memory) and the RAM cache gave memory back. Reports `shortfall_bytes`, `wanted_bytes` (shortfall + 2 GiB), `released_bytes`, `evicted` checkpoints, `ms` and the host sample. Logged on each release, and once when nothing more can go |
+| `event=ram_cache_trimmed` | an explicit `--cache-ram-bytes` exceeds what the host keeps above its reserve (4 GiB or `--cache-ram-reserve-bytes`) after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
 | `event=option_ignored option=--cache-disk-staging-bytes` | the staging option is ignored; disk transfers use the internal buffer |
 | `event=backing_prepared`, `event=backing_grown`, `event=backing_released reason=idle` or `reason=host_pressure` | committed backing: the pool was created (with its `capacity_bytes` and `backing=state_pages` or `host_pages`), grew ahead of a prefill or for a capture (`acquire_ms`), or gave free segments of pinned host pages back when idle or, with whole free state pages (`state_pages`), under host memory pressure; each reports `committed_bytes` |
 | `event=backing_limited reason=own_share` | with state pages: a segment of pinned host pages would take the cache past its own share (`own_grant_bytes`); it grows on state pages only |
-| `event=backing_limited reason=host_reserve` or `reason=device_heap_reserve` | the backing stopped growing below its budget, because the host would keep less than 4 GiB available or the device heap less than its dispatch reserve |
+| `event=backing_limited reason=host_reserve` or `reason=device_heap_reserve` | the backing stopped growing below its budget, because the host would keep less than its reserve available (4 GiB, or `--cache-ram-reserve-bytes`) or the device heap less than its dispatch reserve |
 | `event=acquire` | a request's reuse (`live`, `ram`, `disk` or `none`), the restored tokens and bytes, the `remapped_bytes` of them a restore took by mapping the pages a checkpoint keeps instead of copying, and `restore_ms` |
 | `event=restore_failed` | restoring the candidate at `tokens` failed with `reason`; the request tries a shallower candidate or prefills from the start |
 | `event=restore_source_evicted` | another capture evicted the checkpoint at `tokens` while it was being restored; the restore is kept |

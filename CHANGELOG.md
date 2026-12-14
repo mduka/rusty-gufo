@@ -5,6 +5,50 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* `serve llm --cache-ram-reserve-bytes N` is Gufo 0.41.0's (#1736): the RAM
+  the cache leaves to the OS and other processes (default 4 GiB). When it is
+  given, the automatic RAM-cache budget takes all free RAM above it instead
+  of half, without the 32 GiB cap, and the cache gives memory back when
+  other processes push free RAM below it. rusty-gufo's own option of that
+  name, the cache backing committed before readiness and kept when idle, is
+  now `--cache-ram-warm-bytes`, with the same meaning and defaults: command
+  lines that set it must use the new spelling.
+* `gufo model clean` lists what in the model directory no installed model
+  needs (unused files, partial downloads, leftovers of interrupted installs;
+  with `--keep ID` also every other installed model) and deletes it only
+  with `--delete`, as in Gufo 0.41.0 (#1788). A model directory shared with
+  Gufo's C++ build can lose models and partial downloads that only that
+  build knows: list first ([model files](docs/CLI.md#model-files)).
+* `prompt` and `chat` take `-c`/`--context N` (Gufo #1690): Inkling 2 Mini
+  and Loom packages run one session of N tokens, the models with a driver of
+  their own refuse a non-zero value. Their runner commands send `--image`
+  files with the first user turn (#1639), and `--raw` refuses `--image` only.
+* A chat completion without a `model`, or with an empty one, is served by
+  the primary served name instead of failing with 400 `missing_model`, and
+  an empty `model` counts as missing on the other routes, as llama-server
+  does (Gufo #1727).
+* Behind a reverse proxy on the loopback interface, the per-client queue
+  limits count the client named by `X-Forwarded-For` (Gufo #1735).
+* The `/metrics` of ASR and embedding servers export the time requests wait
+  for the model (`gufo_asr_queue_seconds`, `gufo_embedding_queue_seconds`),
+  and the ASR real-time factor leaves that wait out (Gufo #1729).
+* Tool calls and reasoning parse and stream as in Gufo 0.41.0: a call glued
+  to a closing code fence parses (#1687), reasoning after the first tool
+  call streams with repeating reasoning markup (#1664), call markup in a
+  quote that a streamed piece closes only at its end is no longer streamed
+  as content (#1584), and a DeepSeek V4 Flash argument marked
+  `string="true"` whose schema's `const` or `enum` lists its JSON value takes
+  that JSON type (#1715).
+* Qwen4 35B-A3B pairs the images of tool results with their placeholders in
+  the order its template renders the results (Gufo #1742), and the chat
+  template of ggml-org's Qwen4 GGUF selects the Qwen4 encoding (#1648).
+* Command-line fixes from Gufo 0.41.0: `--mtp-model` explains Qwen4's
+  embedded MTP weights (#1637); the Inkling 2 and Loom benches run prompt
+  sizes or generation lengths alone (#1684); a whole-number `PORT` outside
+  the port range is refused even beyond 32 bits (#1738); the startup banner
+  follows the parsed `--json` mode (#1748) and recognizes every UTF-8
+  spelling of the locale's codeset (#1753); `--max-pending` values near the
+  integer maximum no longer overflow (#1682).
 * `gufo serve video` runs its jobs on Gufo 0.41.0's Rust job service
   (#1598), with its fixes: a job deleted while its parameters report fails
   leaves no directory behind, a report or telemetry the model cannot make
@@ -64,7 +108,7 @@ Notable user-facing changes are recorded here. Versions follow
   and a greedy copy continues past the committed history (#1601). A
   Flash-Next or Qwen4 load is reported on standard error as Gufo does
   (`Model loaded in N ms (success).`), not among the generated text.
-* Every command line is parsed as in Gufo 0.40.0 (#1580, #1585, #1590): help
+* Every command line is parsed as in Gufo 0.41.0 (#1580, #1585, #1590): help
   comes from clap (an about line, usage, then the options under their
   headings) on standard output, and an unknown or invalid option is a usage
   error that names it and exits with status 2. Gufo's commands and options
@@ -235,11 +279,11 @@ Notable user-facing changes are recorded here. Versions follow
   `--cache-disk-staging-bytes` is ignored with a warning, and `usage.gufo`
   drops `cache_shared_prefix_snapshots`, `cache_shared_prefix_bytes` and
   `cache_shared_prefix_ms`. The cache's pinned host memory grows ahead of
-  each prefill from a free reserve committed before readiness
-  (`--cache-ram-reserve-bytes`: by default Gufo's 2 GiB for Qwen3.8 27B, the
+  each prefill from free backing committed before readiness
+  (`--cache-ram-warm-bytes`: by default Gufo's 2 GiB for Qwen3.8 27B, the
   dense Qwen3.5 and DeepSeek V4 Flash, which saves a freshly started server
   1 to 2% in time to first token, and 512 MiB for the other models), and
-  what checkpoints do not use beyond that reserve goes back to the system
+  what checkpoints do not use beyond that goes back to the system
   after 30 s without cache work. Ahead of a prompt under 512 tokens it grows
   until 1 GiB is free for those three models, as in Gufo, and 512 MiB for
   the others; ahead of longer prompts 2 GiB.

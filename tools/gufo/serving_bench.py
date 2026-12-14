@@ -188,6 +188,8 @@ def load_prompt_suite(
     categories: set[str] | None = None,
     excluded_categories: set[str] | None = None,
 ) -> list[PromptCase]:
+    if limit is not None and limit <= 0:
+        raise ValueError("limit must be positive")
     document = json.loads(path.read_text(encoding="utf-8"))
     prompts = document.get("prompts") if isinstance(document, dict) else None
     if not isinstance(prompts, list) or not prompts:
@@ -477,7 +479,10 @@ def run_request(
 
     prompt_tokens = usage.get("prompt_tokens")
     completion_tokens = usage.get("completion_tokens")
-    details = usage.get("prompt_tokens_details", {})
+    # Some endpoints send null for omitted optional usage fields.
+    details = usage.get("prompt_tokens_details")
+    if details is None:
+        details = {}
     metrics = usage.get("gufo")
     if endpoint_profile == "openai" and not isinstance(metrics, dict):
         metrics = None
@@ -495,7 +500,9 @@ def run_request(
         or (metrics is not None and not isinstance(metrics, dict))
     ):
         raise RuntimeError("terminal usage has an incompatible schema")
-    cached_prompt_tokens = details.get("cached_tokens", 0)
+    cached_prompt_tokens = details.get("cached_tokens")
+    if cached_prompt_tokens is None:
+        cached_prompt_tokens = 0
     if (
         isinstance(cached_prompt_tokens, bool)
         or not isinstance(cached_prompt_tokens, int)

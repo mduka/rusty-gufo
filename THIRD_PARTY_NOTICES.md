@@ -145,7 +145,7 @@ Nathan Wilson's notice is retained in
 | OpenAI Python SDK | Local API compatibility checks; not shipped | `Apache-2.0` | 2.41.1; tools/requirements.txt | [openai-python](https://github.com/openai/openai-python) |
 | SoX | Development audio utility | `GPL-2.0-or-later` | System package | [SoX](https://sourceforge.net/projects/sox/) |
 | antirez/ds4 | Optional benchmark package; not shipped | `MIT` | `0aaea5a238fb41a35106a551e73c8409dfb751ac` | [Build script](tools/bench/build-reference.sh) |
-| llama.cpp reference builds | Optional benchmark packages; not shipped | `MIT` | Release `68d9053a`; Flash-Next MTP `6fcaa16f` | [Build script](tools/bench/build-reference.sh) |
+| llama.cpp reference builds | Optional benchmark packages; not shipped | `MIT` | Release 1.1.1 `1579b025`; Flash-Next MTP `6fcaa16f` | [Build script](tools/bench/build-reference.sh) |
 
 Python/PyTorch and reference scripts are not installed with the binary. Their
 own transitive dependencies, including Triton and MIOpen, remain

@@ -930,8 +930,8 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         }
     }
 
-    fn ram_cache_reserve_bytes(&self) -> Option<usize> {
-        self.engine.info().ram_cache_reserve_bytes
+    fn ram_cache_warm_bytes(&self) -> Option<usize> {
+        self.engine.info().ram_cache_warm_bytes
     }
 
     fn ram_cache_short_grow_ahead_bytes(&self) -> Option<usize> {

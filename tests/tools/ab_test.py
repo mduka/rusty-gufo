@@ -283,7 +283,7 @@ class AbTest(unittest.TestCase):
         self.assertEqual(ab.workload_digest(workload()), digest)
         self.assertNotEqual(ab.workload_digest(workload(temperature=0.8)), digest)
         # The candidate's own arguments leave the baseline's key alone.
-        self.assertEqual(ab.workload_digest(workload(candidate_args=["--cache-ram-reserve-bytes", "1"])), digest)
+        self.assertEqual(ab.workload_digest(workload(candidate_args=["--cache-ram-warm-bytes", "1"])), digest)
         # So does the idle sample.
         idle = workload()
         idle.idle_seconds, idle.idle_round = 40.0, 5
@@ -302,14 +302,14 @@ class AbTest(unittest.TestCase):
         a = self.fake_server("A", FAKE_ARGV=str(argv_log))
         b = self.fake_server("B", FAKE_ARGV=str(argv_log))
         code, report = self.run_serve(a, b, EQUAL_SIDES, "--candidate-server-args",
-                                      "--cache-ram-reserve-bytes 2147483648")
+                                      "--cache-ram-warm-bytes 2147483648")
         self.assertEqual(code, 0)
         lines = argv_log.read_text().splitlines()
         self.assertTrue(lines)
         for line in lines:
-            self.assertEqual("--cache-ram-reserve-bytes 2147483648" in line, line.startswith("B "), line)
-        self.assertEqual(report["procedure"]["candidate_args"], ["--cache-ram-reserve-bytes", "2147483648"])
-        self.assertNotIn("--cache-ram-reserve-bytes", report["workload"]["arguments"])
+            self.assertEqual("--cache-ram-warm-bytes 2147483648" in line, line.startswith("B "), line)
+        self.assertEqual(report["procedure"]["candidate_args"], ["--cache-ram-warm-bytes", "2147483648"])
+        self.assertNotIn("--cache-ram-warm-bytes", report["workload"]["arguments"])
 
     def test_serve_judges_latency_and_throughput_per_level(self) -> None:
         code, report = self.run_serve(self.fake_server("A"), self.fake_server("B"), EQUAL_SIDES)

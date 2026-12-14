@@ -106,7 +106,11 @@ of text, images, video and audio.
   0 (the default) sizes it automatically, `off` keeps none. In practice: more
   RAM keeps more conversations ready to continue without prefilling them
   again ([limits](KV-CACHE.md#limits)).
-- `--cache-ram-reserve-bytes` — cache memory committed before the server is
+- `--cache-ram-reserve-bytes` — RAM the cache leaves to the OS and other
+  processes (default 4 GiB). In practice: when given, the automatic budget
+  takes all free RAM above it instead of half (without the 32 GiB cap), and
+  the cache gives memory back when other processes push free RAM below it.
+- `--cache-ram-warm-bytes` — cache memory committed before the server is
   ready and kept when idle (by default the model's: 2 GiB for dense Qwen
   such as the 27B and for DeepSeek V4 Flash, 512 MiB for the others). In practice: the first
   requests, and requests after a pause, do not wait for the cache to grow; 0
@@ -138,7 +142,9 @@ seed. Speed depends on acceptance and verification cost.
 - Without `--speculative`, `--dspark-model` selects `dspark`, else
   `--dflash-model` selects `dflash2` (Gufo #1527); `--speculative off`
   decodes without drafts.
-- `--mtp-model` — path to the MTP draft model.
+- `--mtp-model` — path to the MTP draft model (Flash-Next: the
+  `mtp-...-shared-*.gguf` file). For Qwen4 35B-A3B with the MTP weights in its
+  model file, pass the same GGUF as `--model` (the first shard if split).
 - `--draft-tokens`, `--min-draft-tokens`, `--draft-policy` — deprecated and
   ignored with a warning, as in Gufo: each model sets its own draft settings.
   Qwen3.8 27B and Flash-Next draft adaptive DFlash2 blocks of up to 7 tokens, Flash-Next MTP
@@ -351,9 +357,16 @@ These apply to every modality, before or after the subcommand:
 | `gufo diagnose` | System, driver, memory and GPU checks |
 | `gufo model` | Downloads, lists, updates, verifies and removes [model weights](#model-files) |
 
+`gufo prompt` and `gufo chat` take `-c`/`--context` for the models without a
+driver of their own, Inkling 2 Mini and Loom packages: the session's context
+in tokens, the model's native context with 0 (the default). The other models
+size their context themselves and refuse a non-zero value with status 2.
+`--image` files go with the prompt, or in `chat` with the first user turn; a
+raw prompt (`--raw`) takes no images.
+
 Every command takes `--help`; `gufo --version` prints the version. Unknown
 options and invalid combinations return an error instead of being ignored.
-The command lines are Gufo's, parsed as Gufo 0.40.0 parses them: help goes to
+The command lines are Gufo's, parsed as Gufo 0.41.0 parses them: help goes to
 standard output, and a usage error names the option and exits with status 2.
 The help of a command can name Gufo features this build does not have (CPU
 execution, the speech and decision commands, extension models); such
@@ -508,6 +521,7 @@ gufo transcribe --model qwen3-asr --audio speech.wav
 gufo model update                 # move to the files the models pin now
 gufo model verify                 # check the installed files' SHA-256
 gufo model remove qwen3-asr
+gufo model clean                  # list what no installed model needs
 ```
 
 Models resolved at install time are named by their Hugging Face repository:
@@ -533,6 +547,30 @@ interruption and reuse files already in the Hugging Face cache. Models live in
 (`~/.local/share/gufo/models`), in the layout Gufo uses, so both can share
 one directory; models that share a file store it once, and `remove` deletes
 the files no other model uses.
+
+`gufo model clean` lists what in the model directory no installed model
+needs: unused files, partial downloads and leftovers of interrupted installs.
+It deletes nothing until you add `--delete`, and even then it leaves to you any
+entry `gufo model` did not write, such as weights you copied there. Hidden
+entries are neither listed nor deleted.
+
+```sh
+gufo model clean                               # list
+gufo model clean --keep qwen3-asr              # also list every other installed model
+gufo model clean --keep qwen3-asr --delete     # delete what that lists
+```
+
+`--keep ID` takes an installed model or one rusty-gufo offers; repeat it for
+each model. An ID that is neither makes the command fail without deleting
+anything.
+
+> **Warning:** the model directory may be shared with Gufo's C++ build or
+> another installation. `--delete` judges that directory by what this
+> installation knows: with `--keep` it removes every installed model you did
+> not name, those the other installation installed included, and it deletes
+> partial downloads of models only the other installation offers, such as an
+> interrupted install of a Gufo extension's model. List first, or give each
+> installation its own model directory (`GUFO_MODELS_DIR`).
 
 A Hugging Face token is optional. Set `HF_TOKEN`, or run `hf auth login`, for
 gated models and higher rate limits; it is sent only to Hugging Face, never to

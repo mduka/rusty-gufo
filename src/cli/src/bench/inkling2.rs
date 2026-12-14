@@ -17,7 +17,7 @@ pub(super) fn supports(o: &CliOptions) -> bool {
 pub(super) fn run(o: &CliOptions, start: Instant) -> ExitCode {
     let model = o.model_path.borrow().clone();
     let Some(backend) =
-        crate::prompt::inkling2::load_backend(&model, "", false, o.speculative(), start)
+        crate::prompt::inkling2::load_backend(&model, 0, "", o.speculative(), start)
     else {
         return ExitCode::from(1);
     };

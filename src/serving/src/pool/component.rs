@@ -1556,6 +1556,8 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             claim.retained_snapshot_ceiling_bytes.unwrap_or(automatic).saturating_add(borrowable);
         let requested = if ram_cache.capacity_bytes != 0 {
             ram_cache.capacity_bytes
+        } else if gufo_mem::host_reserve_configured() {
+            automatic
         } else {
             TextRunnerRamCacheOptions::AUTOMATIC_MAX_BYTES.min(automatic)
         };
@@ -1616,9 +1618,9 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             }
             cache.reserve_backing(
                 ram_cache
-                    .reserve_bytes
-                    .or_else(|| runner.ram_cache_reserve_bytes())
-                    .unwrap_or(TextRunnerRamCacheOptions::DEFAULT_RESERVE_BYTES),
+                    .warm_bytes
+                    .or_else(|| runner.ram_cache_warm_bytes())
+                    .unwrap_or(TextRunnerRamCacheOptions::DEFAULT_WARM_BYTES),
             );
         }
         cache.start_serving();

@@ -36,7 +36,7 @@
 # temperature it started at.
 #
 # The candidate's `serve llm` servers also get CANDIDATE_SERVE_ARGS (default
-# `--cache-ram-reserve-bytes 2147483648`, Gufo's fixed cache reserve; empty:
+# `--cache-ram-warm-bytes 2147483648`, Gufo's fixed cache backing; empty:
 # rusty-gufo's default of 512 MiB), which the baseline's key leaves out.
 #
 # Models come from the environment; a workload whose model is unset is
@@ -77,10 +77,10 @@ failed=0
 
 COOL=${COOL:-50} COOL_TIMEOUT=${COOL_TIMEOUT:-300}
 # rusty-gufo commits 512 MiB of RAM-cache backing before readiness by default
-# (--cache-ram-reserve-bytes), Gufo a fixed 2 GiB: the candidate's text
+# (--cache-ram-warm-bytes), Gufo a fixed 2 GiB: the candidate's text
 # servers get Gufo's value, so both sides start with the same backing.
 # Empty measures rusty-gufo's default. Outside the baseline's key.
-CANDIDATE_SERVE_ARGS=${CANDIDATE_SERVE_ARGS-"--cache-ram-reserve-bytes 2147483648"}
+CANDIDATE_SERVE_ARGS=${CANDIDATE_SERVE_ARGS-"--cache-ram-warm-bytes 2147483648"}
 record() { # run --baseline|--candidate binary rounds repeat workload args...
   local run=$1 cool=()
   case $(basename "$run") in

@@ -213,6 +213,12 @@ positive value sets a byte cap that may exceed the automatic budget, up to
 a container, its limit minus 4 GiB). The OS keeps its reserve in the free CMA
 pages, which the cache cannot pin, so the two are not subtracted together. The
 startup line reports both as `automatic_bytes` and `max_bytes`.
+`--cache-ram-reserve-bytes N` replaces the 4 GiB reserve with `N` everywhere it
+applies: the explicit-cap ceiling, the shortfall that makes the cache release
+memory and refuse new work, and the refusal message. With it set, the
+automatic budget is that ceiling instead of half the available RAM, and the
+32 GiB cap does not apply. The free-page growth floor uses the larger of 4 GiB
+and `N`, so a smaller reserve never lets page creation force compaction.
 The pinned disk staging buffer comes out of that ceiling, and `max_bytes`
 excludes it.
 The 128 checkpoint records are independent of `--sessions`; more than one can
@@ -220,10 +226,10 @@ belong to a conversation.
 The cache pins pages for up to about 89% of its budget: before each prefill a
 helper thread commits them until 512 MiB is free (1 GiB for dense Qwen and
 DeepSeek V4 Flash, 2 GiB before 512 prompt tokens or more), and a capture that finds no free space commits more; the rest covers
-cache metadata as it grows. Before readiness it commits the model's reserve of
-them (`--cache-ram-reserve-bytes`: 2 GiB for dense Qwen and DeepSeek V4 Flash, else 512 MiB), and free pages beyond that go back to the system
+cache metadata as it grows. Before readiness it commits the model's warm share of
+them (`--cache-ram-warm-bytes`: 2 GiB for dense Qwen and DeepSeek V4 Flash, else 512 MiB), and free pages beyond that go back to the system
 after 30 s without cache work. Growth stops early while the host would keep less than
-4 GiB available. The pages hold checkpoint state and rows, partial tails and
+its reserve available (4 GiB, or `--cache-ram-reserve-bytes`). The pages hold checkpoint state and rows, partial tails and
 idle-session spill; there is no separate spill option.
 Under pressure, optional copies give way before another conversation's last
 useful checkpoint.
@@ -1696,7 +1702,8 @@ Use appropriate HTTP status codes:
   scheduler failed (`scheduler_failed`), a running request stopped so others
   sharing session state could continue (`memory_pressure`, retryable; see
   [shared session state](#shared-session-state)), or a host that other processes left
-  more than 2 GiB short of its 4 GiB memory reserve (`insufficient_memory`,
+  more than 2 GiB short of its memory reserve (4 GiB, or
+  `--cache-ram-reserve-bytes`; `insufficient_memory`,
   retryable, with the shortfall as `error.required_bytes`,
   `error.remaining_bytes` 0 and the same values under `usage.gufo`). While
   the server is idle and the host is short of its reserve, the RAM cache

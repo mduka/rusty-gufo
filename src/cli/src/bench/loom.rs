@@ -1,10 +1,11 @@
 //! `gufo bench` for a Loom package (`RunRunnerBench` of Gufo's
 //! `runner_cli.cpp`, #1303): the server's backend in-process with one
 //! session; prompt processing (pp) and token generation (tg) rates are the
-//! medians over the repetitions. Like `serve`, it makes no HIP call. Other
-//! providers without a driver of their own (Inkling 2 Mini) run the same
-//! way ([`bench_on`]).
+//! medians over the repetitions, and either side may be omitted (Gufo
+//! #1684). Like `serve`, it makes no HIP call. Other providers without a
+//! driver of their own (Inkling 2 Mini) run the same way ([`bench_on`]).
 
+use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
@@ -26,7 +27,7 @@ fn median(mut values: Vec<f64>) -> f64 {
 pub(super) fn run(o: &CliOptions) -> ExitCode {
     let model = o.model_path.borrow().clone();
     let Some(backend) =
-        crate::prompt::loom::load_backend(&model, "", o.speculative(), Instant::now())
+        crate::prompt::loom::load_backend(&model, 0, "", o.speculative(), Instant::now())
     else {
         return ExitCode::from(1);
     };
@@ -34,8 +35,27 @@ pub(super) fn run(o: &CliOptions) -> ExitCode {
 }
 
 /// The pp and tg rates on a loaded backend (`RunRunnerBench` after
-/// `LoadBackend`).
+/// `LoadBackend`), on standard output.
 pub(super) fn bench_on<B: TextGenerationBackend>(backend: &B, o: &CliOptions) -> ExitCode {
+    match bench_session(backend, o, &mut std::io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("\nError: {}", error.message());
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Runs the requested prefill and decode workloads on a loaded backend
+/// (`RunBenchSession`). A one-sided workload runs too: prompt sizes alone
+/// generate one token and print only their pp rows, generation lengths
+/// alone start from a one-token prompt and print only their tg rows. Rows
+/// that cannot be written are dropped, as Gufo's stream drops them.
+fn bench_session<B: TextGenerationBackend>(
+    backend: &B,
+    o: &CliOptions,
+    out: &mut impl Write,
+) -> gufo_core::text::Result<()> {
     // A prompt of exactly `tokens` tokens, from repeated text.
     let prompt_of = |tokens: usize| {
         let mut text = String::new();
@@ -47,10 +67,16 @@ pub(super) fn bench_on<B: TextGenerationBackend>(backend: &B, o: &CliOptions) ->
         }
         text
     };
-    println!("| model | test | t/s |\n|---|---|---|");
-    for &n_prompt in &o.n_prompts {
-        for &n_gen in &o.n_gens {
-            let prompt = prompt_of(n_prompt);
+    let _ = writeln!(out, "| model | test | t/s |\n|---|---|---|");
+    if o.n_prompts.is_empty() && o.n_gens.is_empty() {
+        return Ok(());
+    }
+    // An omitted side runs once, as zero.
+    let lengths = |values: &[usize]| if values.is_empty() { vec![0] } else { values.to_vec() };
+    for n_prompt in lengths(&o.n_prompts) {
+        // Generation needs a seed token even when prefill is not measured.
+        let prompt = prompt_of(n_prompt.max(1));
+        for n_gen in lengths(&o.n_gens) {
             let (mut prefill, mut decode) = (Vec::new(), Vec::new());
             for _ in 0..o.repetitions.max(1) {
                 let result = backend
@@ -80,14 +106,7 @@ pub(super) fn bench_on<B: TextGenerationBackend>(backend: &B, o: &CliOptions) ->
                             false,
                             false,
                         ),
-                    });
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => {
-                        eprintln!("\nError: {}", error.message());
-                        return ExitCode::from(1);
-                    }
-                };
+                    })?;
                 if result.prefill_ms > 0.0 {
                     prefill.push(result.prompt_tokens as f64 / (result.prefill_ms / 1000.0));
                 }
@@ -97,11 +116,125 @@ pub(super) fn bench_on<B: TextGenerationBackend>(backend: &B, o: &CliOptions) ->
                 }
             }
             let id = backend.model_id();
-            println!("| {id} | pp{n_prompt} | {} |", cpp_double(median(prefill)));
+            if !o.n_prompts.is_empty() {
+                let _ = writeln!(out, "| {id} | pp{n_prompt} | {} |", cpp_double(median(prefill)));
+            }
             if n_gen > 0 {
-                println!("| {id} | tg{n_gen} | {} |", cpp_double(median(decode)));
+                let _ = writeln!(out, "| {id} | tg{n_gen} | {} |", cpp_double(median(decode)));
             }
         }
     }
-    ExitCode::SUCCESS
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use gufo_core::sampling::SamplingConfig;
+    use gufo_core::text::{CancellationCheck, ChatRequest, Result};
+    use gufo_serve::backend::{GenerationRequest, GenerationResult, TokenCallback};
+
+    use super::*;
+
+    /// A backend whose tokens are bytes and whose raw completion records
+    /// its prompt and limit (Gufo's `ChatBackend` fixture).
+    #[derive(Default)]
+    struct Recorder {
+        calls: Mutex<Vec<(usize, usize)>>,
+    }
+
+    impl TextGenerationBackend for Recorder {
+        fn model_id(&self) -> String {
+            "chat-fixture".into()
+        }
+
+        fn ready(&self) -> bool {
+            true
+        }
+
+        fn count_tokens(&self, text: &str) -> usize {
+            text.len()
+        }
+
+        fn start_complete(
+            &self,
+            _: &str,
+            _: usize,
+            _: &SamplingConfig,
+            _: Option<CancellationCheck>,
+            _: bool,
+            _: bool,
+            _: &str,
+            _: &[String],
+            _: bool,
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Box<dyn GenerationRequest>>> {
+            // The fixture's raw completion has no end-of-sequence token.
+            Ok(None)
+        }
+
+        fn complete(
+            &self,
+            prompt: &str,
+            max_tokens: usize,
+            _: &SamplingConfig,
+            _: Option<&CancellationCheck>,
+            _: Option<TokenCallback<'_>>,
+            _: &str,
+            _: &[String],
+            _: bool,
+            _: bool,
+        ) -> Result<GenerationResult> {
+            self.calls.lock().unwrap().push((prompt.len(), max_tokens));
+            Ok(GenerationResult {
+                prompt_tokens: prompt.len(),
+                completion_tokens: max_tokens,
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+                ..GenerationResult::default()
+            })
+        }
+
+        fn chat(
+            &self,
+            _: &ChatRequest,
+            _: usize,
+            _: &SamplingConfig,
+            _: Option<&CancellationCheck>,
+            _: Option<TokenCallback<'_>>,
+        ) -> Result<GenerationResult> {
+            unreachable!("bench completes raw prompts")
+        }
+    }
+
+    /// Prompt sizes alone, generation lengths alone and both run every
+    /// requested workload and print only its rows (`CheckBenchSession`).
+    #[test]
+    fn one_sided_workloads_run() {
+        type Lengths = &'static [usize];
+        let cases: [(Lengths, Lengths, Lengths, Lengths); 3] = [
+            (&[4, 8], &[], &[4, 8], &[1, 1]),
+            (&[], &[5, 9], &[1, 1], &[5, 9]),
+            (&[4, 8], &[5, 9], &[4, 4, 8, 8], &[5, 9, 5, 9]),
+        ];
+        for (prompts, generations, lengths, limits) in cases {
+            let backend = Recorder::default();
+            let o = CliOptions {
+                n_prompts: prompts.to_vec(),
+                n_gens: generations.to_vec(),
+                repetitions: 1,
+                ..CliOptions::default()
+            };
+            let mut out = Vec::new();
+            bench_session(&backend, &o, &mut out).unwrap();
+            let calls = backend.calls.into_inner().unwrap();
+            let (seen_lengths, seen_limits): (Vec<usize>, Vec<usize>) = calls.into_iter().unzip();
+            assert_eq!((&seen_lengths[..], &seen_limits[..]), (lengths, limits), "{prompts:?}");
+            let rows = String::from_utf8(out).unwrap();
+            assert_eq!(rows.contains("| pp"), !prompts.is_empty(), "{rows}");
+            assert_eq!(rows.contains("| tg"), !generations.is_empty(), "{rows}");
+        }
+    }
 }

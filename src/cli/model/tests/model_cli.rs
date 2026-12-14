@@ -1,6 +1,6 @@
 //! `gufo model` end to end against a private store and a local server that
 //! answers like Hugging Face: `/resolve` redirects to a CDN host that serves
-//! byte ranges, `/api/models/<repo>/tree` lists a repository (Gufo 0.40.0's
+//! byte ranges, `/api/models/<repo>/tree` lists a repository (Gufo 0.41.0's
 //! `tests/extensions/model_cli_test.py`, without its extension store and
 //! registry). Each test runs again in a child process whose environment
 //! names its store, as gufo-extension-manager reads `GUFO_MODELS_DIR` from
@@ -642,6 +642,26 @@ fn install_verify_and_remove() {
     assert_eq!(ok(&context, &["verify", "fixture-model"]).out, "fixture-model: ok\n");
 
     ok(&context, &["install", "gated-model"]);
+    exactly(gufo(&context, &["clean"]), 0, "Nothing to clean\n", "");
+    std::fs::create_dir(store.join("fixture-model.staging")).unwrap();
+    let listed = ok(&context, &["clean", "--keep", "gated-model"]).out;
+    let listed: Vec<&str> = listed.lines().take(2).collect();
+    // Gufo's big file has 70 MiB (73 MB), this one three chunks.
+    assert_eq!(
+        listed,
+        [
+            "fixture-model.staging  directory  left by an interrupted install",
+            "fixture-model/  3 MB  installed, not kept"
+        ]
+    );
+    assert!(directory.exists(), "clean without --delete deletes nothing");
+    exactly(
+        gufo(&context, &["clean", "--delete"]),
+        0,
+        "Deleted fixture-model.staging\nDeleted 1 entry, 0 MB. Running gufo processes keep open \
+         files until they exit.\n",
+        "",
+    );
     let removed = ok(&context, &["remove", "fixture-model"]);
     assert_eq!(
         removed.out,

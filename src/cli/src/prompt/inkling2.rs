@@ -1,7 +1,7 @@
 //! `prompt` and `chat` for Inkling 2 Mini, whose provider has no driver of
 //! its own (`RunRunnerPrompt`, `RunRunnerChat` and `LoadBackend` of Gufo's
-//! `runner_cli.cpp`): the server's backend in-process, with one session at
-//! the model's native context.
+//! `runner_cli.cpp`): the server's backend in-process, with one session of
+//! `--context` tokens (0: the model's native context).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -23,14 +23,13 @@ pub(super) fn supports(options: &PromptOptions) -> bool {
     gufo_inkling2::runner::supports(Path::new(&options.model_path))
 }
 
-/// The server's backend with one session (`LoadBackend`), with the
-/// provider's speculative defaults (seven drafts a cycle) and the vision
-/// projector of `--mmproj`. Gufo's runner commands never attach `--image`
-/// files to the request; here they are refused instead of dropped.
+/// The server's backend with one session of `max_context` tokens
+/// (`LoadBackend`), with the provider's speculative defaults (seven drafts
+/// a cycle) and the vision projector of `--mmproj`.
 pub(crate) fn load_backend(
     model: &str,
+    max_context: u32,
     vision_model: &str,
-    images: bool,
     speculative: Result<SpeculativeConfig, String>,
     start: Instant,
 ) -> Option<ScheduledBackend<Inkling2HostRunner>> {
@@ -38,18 +37,13 @@ pub(crate) fn load_backend(
         let speculative = speculative.map_err(Error::invalid)?;
         let options = crate::serve::inkling2_options(
             model,
-            0,
+            max_context,
             false,
             speculative.backend,
             &speculative.draft_model_path,
             DRAFT_TOKENS,
             vision_model,
         )?;
-        if images {
-            return Err(Error::invalid(
-                "Inkling 2 Mini's prompt and chat take no --image: send images through gufo serve",
-            ));
-        }
         let runner = gufo_inkling2::runner::new(&options)?;
         let pool = TextRunnerPool::with_ram_cache(
             Arc::new(runner),
@@ -69,8 +63,8 @@ const DRAFT_TOKENS: u32 = 7;
 fn load(options: &PromptOptions, start: Instant) -> Option<ScheduledBackend<Inkling2HostRunner>> {
     load_backend(
         &options.model_path,
+        options.max_context,
         &options.vision_model_path,
-        !options.image_paths.is_empty(),
         options.speculative(),
         start,
     )

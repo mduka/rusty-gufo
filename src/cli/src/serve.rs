@@ -264,6 +264,8 @@ fn serve(request: serve_cli::ServeRequest) -> u8 {
             Err(code) => return code,
         },
         Modality::Llm(mut options) => {
+            // Before any runner samples the host for its cache budget.
+            gufo_mem::set_host_reserve_bytes(options.cache_ram_reserve_bytes);
             // Every text runner declares a scheduling profile and the host
             // splits prompt passes beside decoders by layers.
             if options.prefill_chunk_supplied {

@@ -273,8 +273,8 @@ and the blocks into segments of at least 128 MiB that fit two of the largest
 payloads; a payload never spans two segments, so a joined transfer never
 crosses a registration (Gufo #1117). `gufo-hip` commits a segment as
 anonymous base pages registered with HIP, or pageable pages when HIP refuses.
-Before readiness the server commits a free reserve
-(`--cache-ram-reserve-bytes`, the model's `ram_cache_reserve_bytes`: 2 GiB
+Before readiness the server commits free warm backing
+(`--cache-ram-warm-bytes`, the model's `ram_cache_warm_bytes`: 2 GiB
 for dense Qwen and DeepSeek V4 Flash, else 512 MiB; Gufo commits 2 GiB); further segments
 are committed ahead of a prefill on a helper thread up to a free target
 (2 GiB for prefills of at least 512 tokens, as Gufo's `PreparePrefill`, else
@@ -282,10 +282,11 @@ the model's `ram_cache_short_grow_ahead_bytes`: 1 GiB for dense Qwen and
 DeepSeek V4 Flash as Gufo, 512 MiB for the others) or by a capture that finds no free run.
 Segments whose checkpoints left stay committed while the server works, as
 Gufo keeps them; after 30 s without prefill, capture or restore the free ones
-beyond the reserve are released. Releasing while serving unregistered pages beside
+beyond the warm backing are released. Releasing while serving unregistered pages beside
 running captures (stalling them 8-20 ms) and committed them again before the
 next prefill. A segment is admitted only while
-the host keeps 4 GiB available and, on hosts that charge registered pages to
+the host keeps its reserve available (4 GiB, or `--cache-ram-reserve-bytes`)
+and, on hosts that charge registered pages to
 the device heap, while the heap keeps its dispatch reserve (Gufo #903). The
 io_uring long-term pin and the alias copy kernel are not ported.
 

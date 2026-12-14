@@ -83,32 +83,34 @@ impl Default for TextRunnerDiskCacheOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextRunnerRamCacheOptions {
     /// Zero selects min(the model's snapshot budget, 32 GiB) after session
-    /// allocation; an explicit limit may exceed that budget up to the
-    /// model's ceiling, which keeps 4 GiB of host RAM free.
+    /// allocation, or the whole budget when `--cache-ram-reserve-bytes` set
+    /// the host reserve; an explicit limit may exceed that budget up to the
+    /// model's ceiling, which keeps the host reserve free
+    /// ([`gufo_mem::host_reserve_bytes`], 4 GiB by default).
     pub capacity_bytes: usize,
     /// False keeps no RAM checkpoints and reserves no RAM-cache backing, and
     /// `capacity_bytes` is ignored. Sessions still reuse their own live
     /// state.
     pub enabled: bool,
     /// Free backing committed before readiness and kept through idle
-    /// periods, within the budget (`--cache-ram-reserve-bytes`; C++ commits
+    /// periods, within the budget (`--cache-ram-warm-bytes`; C++ commits
     /// a fixed 2 GiB and keeps everything). Zero commits nothing before the
     /// first prefill and returns all free backing when idle; `None` takes the
-    /// model's default ([`TextModelRunner::ram_cache_reserve_bytes`]), else
-    /// [`Self::DEFAULT_RESERVE_BYTES`].
-    pub reserve_bytes: Option<usize>,
+    /// model's default ([`TextModelRunner::ram_cache_warm_bytes`]), else
+    /// [`Self::DEFAULT_WARM_BYTES`].
+    pub warm_bytes: Option<usize>,
 }
 
 impl Default for TextRunnerRamCacheOptions {
     fn default() -> Self {
-        Self { capacity_bytes: 0, enabled: true, reserve_bytes: None }
+        Self { capacity_bytes: 0, enabled: true, warm_bytes: None }
     }
 }
 
 impl TextRunnerRamCacheOptions {
     pub const AUTOMATIC_MAX_BYTES: usize = 32 << 30;
-    /// The reserve of a model that sets none of its own.
-    pub const DEFAULT_RESERVE_BYTES: usize = 512 << 20;
+    /// The warm backing of a model that sets none of its own.
+    pub const DEFAULT_WARM_BYTES: usize = 512 << 20;
 }
 
 /// A `--cache-ram-bytes` value (`ParseRamCacheOption`): `off`, or a byte

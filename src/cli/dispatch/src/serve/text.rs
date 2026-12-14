@@ -1,6 +1,7 @@
 //! `gufo serve llm`, the default modality (`TextServeConfig`).
 
 use super::{Command, Outcome, ServedNames, parse_modality};
+use crate::draft::MTP_MODEL_HELP;
 use crate::parser::{self, Kind, Parsed, Parser};
 use crate::provider::Declared;
 use crate::sampling::{Sampling, SamplingOptions};
@@ -38,6 +39,7 @@ pub struct Config {
     pub max_buffered_output_bytes_total: Option<u64>,
     pub cache_ram: Option<Vec<u8>>,
     pub cache_disk_directory: Vec<u8>,
+    pub cache_ram_reserve_bytes: Option<u64>,
     pub cache_disk_bytes: Option<u64>,
     pub cache_disk_staging_bytes: Option<u64>,
     pub log_progress: bool,
@@ -81,6 +83,7 @@ pub(crate) struct Options {
     max_buffered_output_total: usize,
     cache_ram: usize,
     cache_disk: usize,
+    cache_ram_reserve_bytes: usize,
     cache_disk_bytes: usize,
     cache_disk_staging_bytes: usize,
     log_progress: usize,
@@ -196,7 +199,7 @@ native until it holds more than 262144 tokens",
             b"",
             b"--dflash-model",
             b"PATH",
-            b"Path to Qwen DFlash2 GGUF file",
+            b"Path to the DFlash2 drafter",
             SPECULATIVE,
             Kind::Bytes,
         );
@@ -206,19 +209,13 @@ native until it holds more than 262144 tokens",
             b"",
             b"--dspark-model",
             b"PATH",
+            // rusty-gufo: Gufo 0.40.0's wording; DeepSeek V4 Flash, which
+            // Gufo 0.41.0 replaced by V4.1 (#1715), stays.
             b"Path to DeepSeek V4 Flash DSpark support GGUF file",
             SPECULATIVE,
             Kind::Bytes,
         );
-        let mtp_model = add(
-            b"",
-            b"--mtp-model",
-            b"PATH",
-            b"Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the mtp-...-shared-*.gguf \
-sidecar)",
-            SPECULATIVE,
-            Kind::Bytes,
-        );
+        let mtp_model = add(b"", b"--mtp-model", b"PATH", MTP_MODEL_HELP, SPECULATIVE, Kind::Bytes);
         let draft_tokens =
             add(b"-d", b"--draft-tokens", b"N", DEPRECATED_DRAFT, SPECULATIVE, Kind::Unsigned);
         let min_draft_tokens =
@@ -300,6 +297,16 @@ Flash-Next then use up to 512 MiB of backing for disk captures)",
             b"Cache",
             Kind::Custom,
         );
+        let cache_ram_reserve_bytes = add(
+            b"",
+            b"--cache-ram-reserve-bytes",
+            b"N",
+            b"RAM the cache leaves to the OS and other processes (default: 4294967296). When set, \
+the automatic RAM-cache budget uses all free RAM above it instead of half, without the 32 GiB \
+cap; the cache gives memory back when other processes push free RAM below it",
+            b"Cache",
+            Kind::Unsigned,
+        );
         let cache_disk = add(
             b"",
             b"--cache-disk",
@@ -367,6 +374,7 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
             max_buffered_output_bytes,
             max_buffered_output_total,
             cache_ram,
+            cache_ram_reserve_bytes,
             cache_disk,
             cache_disk_bytes,
             cache_disk_staging_bytes,
@@ -421,6 +429,7 @@ impl Options {
             max_buffered_output_bytes_total: parsed.unsigned(self.max_buffered_output_total),
             cache_ram: parsed.bytes(self.cache_ram),
             cache_disk_directory: bytes(self.cache_disk),
+            cache_ram_reserve_bytes: parsed.unsigned(self.cache_ram_reserve_bytes),
             cache_disk_bytes: parsed.unsigned(self.cache_disk_bytes),
             cache_disk_staging_bytes: parsed.unsigned(self.cache_disk_staging_bytes),
             log_progress: parsed.flag(self.log_progress),

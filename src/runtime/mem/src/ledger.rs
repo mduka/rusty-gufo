@@ -2,7 +2,7 @@
 //! floors (`src/mem/ledger.{hpp,cpp}`).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// One physical page of demand-mapped state (`kPageBytes`). A single size
 /// keeps the pool free of external fragmentation, and 2 MiB pages read as
@@ -341,14 +341,47 @@ pub fn parse_buddyinfo_page_blocks(buddyinfo: &str) -> Option<u64> {
     any.then_some(bytes)
 }
 
+/// Default host RAM the cache leaves to the OS and other processes
+/// (`kDefaultHostReserveBytes`).
+pub const DEFAULT_HOST_RESERVE_BYTES: u64 = 4 * GIB;
+
+/// The configured reserve (`detail::ConfiguredHostReserve`); `u64::MAX`
+/// means unset.
+static CONFIGURED_HOST_RESERVE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether `--cache-ram-reserve-bytes` set the reserve
+/// (`HostReserveConfigured`).
+pub fn host_reserve_configured() -> bool {
+    CONFIGURED_HOST_RESERVE.load(Ordering::Relaxed) != u64::MAX
+}
+
+/// Host RAM the cache leaves to the OS and other processes
+/// (`HostReserveBytes`): `--cache-ram-reserve-bytes`, or
+/// [`DEFAULT_HOST_RESERVE_BYTES`].
+pub fn host_reserve_bytes() -> u64 {
+    match CONFIGURED_HOST_RESERVE.load(Ordering::Relaxed) {
+        u64::MAX => DEFAULT_HOST_RESERVE_BYTES,
+        bytes => bytes,
+    }
+}
+
+/// Sets the reserve for the process; call before a model loads
+/// (`SetHostReserveBytes`). `None` restores the default.
+pub fn set_host_reserve_bytes(bytes: Option<u64>) {
+    CONFIGURED_HOST_RESERVE.store(bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
 /// Free pages state memory leaves while serving (`HostFreeFloorBytes`): the
-/// background floor plus 4 GiB. Disk-tier writes fill free pages with page
+/// background floor plus the larger of 4 GiB and [`host_reserve_bytes`]. A
+/// smaller reserve keeps the 4 GiB: the floor guards free pages against
+/// compaction, not the reserve. Disk-tier writes fill free pages with page
 /// cache (7-8 GB in a round of four agents), and with 7-9 GB free the
 /// kernel's page migration evicted the GPU queues for about 1 s per round
-/// (11-15 GB free: none). Read once per process.
+/// (11-15 GB free: none). The background floor is read once per process.
 pub fn host_free_floor_bytes() -> u64 {
-    static FLOOR: OnceLock<u64> = OnceLock::new();
-    *FLOOR.get_or_init(|| host_floor_bytes() + 4 * GIB)
+    static BACKGROUND: OnceLock<u64> = OnceLock::new();
+    let background = *BACKGROUND.get_or_init(host_floor_bytes);
+    background + DEFAULT_HOST_RESERVE_BYTES.max(host_reserve_bytes())
 }
 
 /// Whether `bytes` of 2 MiB pages can be made from free blocks as they are

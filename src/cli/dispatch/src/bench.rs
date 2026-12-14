@@ -107,6 +107,8 @@ fn options(declared: &[Declared]) -> Options {
         b"-c",
         b"--concurrency",
         b"n,n,...",
+        // rusty-gufo: Gufo 0.40.0's wording; DeepSeek V4 Flash, which Gufo
+        // 0.41.0 removed (#1715), stays.
         b"DS4 simultaneous requests, 1..8 (default: 1); pp is aggregate, tg per user",
         WORKLOAD,
         Kind::Custom,
@@ -184,6 +186,7 @@ impl Options {
                 {
                     Ok(())
                 }
+                // rusty-gufo: Gufo 0.40.0's wording, as the help's.
                 _ => Err(b"--concurrency requires DS4 request counts between 1 and 8".to_vec()),
             }
         } else {

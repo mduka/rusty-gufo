@@ -178,6 +178,10 @@ pub struct LlmOptions {
     /// `--cache-ram-bytes`: zero is automatic, `off` disables the RAM cache;
     /// see `TextRunnerRamCacheOptions`.
     pub cache_ram: TextRunnerRamCacheOptions,
+    /// `--cache-ram-reserve-bytes`: host RAM the cache leaves to the OS and
+    /// other processes. `None` keeps the default reserve and automatic
+    /// budget.
+    pub cache_ram_reserve_bytes: Option<u64>,
     /// Empty disables the disk cache.
     pub cache_disk_directory: PathBuf,
     pub cache_disk_bytes: usize,
@@ -289,7 +293,8 @@ struct LlmCli {
     max_buffered_output_bytes: usize,
     max_buffered_output_bytes_total: usize,
     cache_ram: TextRunnerRamCacheOptions,
-    cache_ram_reserve_bytes: Option<usize>,
+    cache_ram_warm_bytes: Option<usize>,
+    cache_ram_reserve_bytes: Option<u64>,
     cache_disk_directory: PathBuf,
     cache_disk_bytes: usize,
     cache_disk_staging_bytes: usize,
@@ -332,6 +337,7 @@ impl LlmCli {
             max_buffered_output_bytes: DEFAULT_MAX_BUFFERED_OUTPUT_BYTES,
             max_buffered_output_bytes_total: DEFAULT_MAX_BUFFERED_OUTPUT_BYTES_TOTAL,
             cache_ram: TextRunnerRamCacheOptions::default(),
+            cache_ram_warm_bytes: None,
             cache_ram_reserve_bytes: None,
             cache_disk_directory: PathBuf::new(),
             cache_disk_bytes: TextRunnerDiskCacheOptions::DEFAULT_CAPACITY_BYTES,
@@ -386,12 +392,24 @@ pub fn resolve_reasoning_defaults(
     Ok(options)
 }
 
-/// `std::from_chars` into an `int`, as the port environment variables use.
-fn parse_port(value: &str) -> Option<i32> {
-    if value.starts_with('+') {
+/// `PORT` as a whole decimal integer (`EnvPortValue`: `std::from_chars`
+/// into an `int`); `None` keeps the default. A whole integer outside `int`
+/// saturates, so the port check refuses it instead of the default applying.
+fn env_port_value(value: &str) -> Option<i32> {
+    // `std::from_chars` reads an optional minus and digits, and the whole
+    // value must be read.
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    value.parse().ok()
+    match value.parse::<i32>() {
+        Ok(port) => Some(port),
+        Err(error) => match error.kind() {
+            std::num::IntErrorKind::PosOverflow => Some(i32::MAX),
+            std::num::IntErrorKind::NegOverflow => Some(i32::MIN),
+            _ => None,
+        },
+    }
 }
 
 /// The shortest `--stall-timeout-ms`: deep snapshot captures and
@@ -449,7 +467,9 @@ fn server_of(server: &cli::Server, env: &dyn Fn(&str) -> Option<String>) -> Serv
         },
         port: match server.port {
             Some(port) => port,
-            None => non_empty("PORT").and_then(|port| parse_port(&port)).unwrap_or(defaults.port),
+            None => {
+                non_empty("PORT").and_then(|port| env_port_value(&port)).unwrap_or(defaults.port)
+            }
         },
         session_count: server.session_count.map_or(defaults.session_count, size),
         max_connections: server.max_connections.map_or(defaults.max_connections, size),
@@ -534,8 +554,9 @@ fn llm_cli_of(config: &cli::text::Config, tokens: &[Vec<u8>]) -> Result<LlmCli, 
         // The parser checked the value.
         cli.cache_ram = parse_ram_cache_option(&text(value))?;
     }
-    cli.cache_ram_reserve_bytes = own.cache_ram_reserve_bytes.map(size);
+    cli.cache_ram_warm_bytes = own.cache_ram_warm_bytes.map(size);
     cli.cache_disk_directory = path(&config.cache_disk_directory);
+    cli.cache_ram_reserve_bytes = config.cache_ram_reserve_bytes;
     cli.cache_disk_bytes = config.cache_disk_bytes.map_or(cli.cache_disk_bytes, size);
     cli.cache_disk_staging_bytes =
         config.cache_disk_staging_bytes.map_or(cli.cache_disk_staging_bytes, size);
@@ -751,9 +772,10 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
             ..TextSchedulerPolicy::default()
         },
         cache_ram: TextRunnerRamCacheOptions {
-            reserve_bytes: cli.cache_ram_reserve_bytes,
+            warm_bytes: cli.cache_ram_warm_bytes,
             ..cli.cache_ram
         },
+        cache_ram_reserve_bytes: cli.cache_ram_reserve_bytes,
         cache_disk_directory: cli.cache_disk_directory,
         cache_disk_bytes: cli.cache_disk_bytes,
         cache_disk_staging_bytes: cli.cache_disk_staging_bytes,
@@ -1085,10 +1107,12 @@ mod tests {
                 "2",
                 "--request-timeout-ms",
                 "1500",
-                "--cache-ram-reserve-bytes",
+                "--cache-ram-warm-bytes",
                 "0",
                 "--cache-ram-bytes",
                 "1073741824",
+                "--cache-ram-reserve-bytes",
+                "17179869184",
                 "--cache-disk",
                 "cache",
                 "-j",
@@ -1140,13 +1164,14 @@ mod tests {
         assert_eq!(options.cache_disk_directory, PathBuf::from("cache"));
         assert_eq!(options.cache_disk_bytes, 8 << 30);
         assert_eq!(options.cache_disk_staging_bytes, 0, "no staging option");
-        // The reserve stays set whatever the budget option's position.
+        assert_eq!(options.cache_ram_reserve_bytes, Some(16 << 30));
+        // The warm backing stays set whatever the budget option's position.
         assert_eq!(
             options.cache_ram,
             TextRunnerRamCacheOptions {
                 capacity_bytes: 1 << 30,
                 enabled: true,
-                reserve_bytes: Some(0),
+                warm_bytes: Some(0),
             }
         );
 
@@ -1174,8 +1199,9 @@ mod tests {
         assert!(!options.prefill_chunk_supplied);
         assert_eq!(options.reasoning, ReasoningOptions::default());
         assert_eq!(options.sampling, SamplingConfig::default());
-        // Unset: the model's default.
-        assert_eq!(options.cache_ram.reserve_bytes, None);
+        // Unset: the model's default, and the default host reserve.
+        assert_eq!(options.cache_ram.warm_bytes, None);
+        assert_eq!(options.cache_ram_reserve_bytes, None);
 
         let request = run_request(
             &["--dflash-model", "d.gguf", "-m", "m.gguf"],
@@ -1198,6 +1224,38 @@ mod tests {
         );
         // `--trace` is not ported.
         assert!(refused(&["-m", "m.gguf", "--trace", "t.jsonl"]).starts_with("--trace is not"));
+    }
+
+    /// Every whole decimal integer `PORT` applies, so one outside the port
+    /// range is refused even beyond `int`; anything else keeps the default
+    /// (Gufo #1738, `serve_port_env_test.py`).
+    #[test]
+    fn whole_integer_ports_apply() {
+        let port = |value: &str| match parse(&["llm", "-m", "m.gguf"], &[("PORT", value)]) {
+            Ok(request) => Ok(request.server.port),
+            Err((_, message)) => Err(message),
+        };
+        const REFUSED: &str = "--port must be between 0 and 65535";
+        for (value, applied) in [("8080", 8080), ("40000", 40000), ("65535", 65535)] {
+            assert_eq!(port(value), Ok(applied), "PORT={value}");
+        }
+        for value in [
+            "65536",
+            "70000",
+            "-5",
+            "2147483647",
+            "2147483648",
+            "3000000000",
+            "99999999999",
+            "-3000000000",
+        ] {
+            assert_eq!(port(value), Err(REFUSED.to_owned()), "PORT={value}");
+        }
+        for value in ["8080abc", "", "+80", " 80", "99999999999abc", "-"] {
+            assert_eq!(port(value), Ok(8080), "PORT={value:?}");
+        }
+        assert_eq!(env_port_value("-0"), Some(0));
+        assert_eq!(env_port_value("-2147483648"), Some(i32::MIN));
     }
 
     /// Gemma 4's provider options parse into [`Gemma4Options`]; the

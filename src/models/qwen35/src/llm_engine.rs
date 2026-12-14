@@ -1899,7 +1899,7 @@ impl QwenEngine {
             // +1.7 %, four concurrent requests +1.2 to +2.0 % per token; with
             // 2 GiB -0.4 to +0.9 % and +0.5 to +1.8 %), for 1.5 GiB more RAM
             // held when idle.
-            ram_cache_reserve_bytes: Some(2 << 30),
+            ram_cache_warm_bytes: Some(2 << 30),
             // Gufo's 1 GiB: four concurrent requests capture more than
             // 512 MiB between prefills, so with the host's 512 MiB their
             // captures grow the backing on their own threads (serving

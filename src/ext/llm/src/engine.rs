@@ -84,7 +84,7 @@ pub struct EngineInfo {
     /// The host's default free RAM-cache backing and its grow-ahead for
     /// short prompts, where the model wants other values than the host's
     /// 512 MiB.
-    pub ram_cache_reserve_bytes: Option<usize>,
+    pub ram_cache_warm_bytes: Option<usize>,
     pub ram_cache_short_grow_ahead_bytes: Option<usize>,
     /// The cache gets transfer streams and leases for the number of
     /// sessions the server runs (`CreateComponentCacheResourcesForSessions`)

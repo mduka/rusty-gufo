@@ -862,7 +862,7 @@ impl DeepSeekEngine {
             // time to first token +2.3 %, three of eight rounds above 1.8 s;
             // with 2 GiB +0.2 to +1.7 %, four concurrent requests even), for
             // 1.5 GiB more RAM held when idle.
-            ram_cache_reserve_bytes: Some(2 << 30),
+            ram_cache_warm_bytes: Some(2 << 30),
             // Gufo's 1 GiB, as for the 27B: concurrent requests capture more
             // than 512 MiB between prefills.
             ram_cache_short_grow_ahead_bytes: Some(1 << 30),

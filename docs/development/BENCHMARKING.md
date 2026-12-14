@@ -92,8 +92,8 @@ subset. Qualify acceptance with a fresh server so prompt-cache hits do not
 hide work. See [serving benchmark commands](PERFORMANCE.md) for invocation.
 
 `tools/serving/gufo-interface-bench.py` measures the serving interface rather
-than the model. It speaks raw HTTP/1.1 to report connect, first response byte,
-first SSE event, client TTFT, inter-token gaps with p99 and >10/30/100 ms
+than the model. It speaks raw HTTP/1.1 to report connect, the first byte of
+the final response (past 1xx interim heads), first SSE event, client TTFT, inter-token gaps with p99 and >10/30/100 ms
 counts, events and bytes per read, and the delta between client TTFT and the
 server's `usage.gufo.ttft_ms`. That server clock runs from backend entry to
 the first selected token, so the delta also holds request parsing, admission
@@ -105,6 +105,18 @@ levels. The artifact records the served model ID, the source revision and a
 prompt SHA-256, and omits hosts, base paths, prompts, generated text, token
 IDs and timestamps. See [interface benchmark](PERFORMANCE.md#interface-benchmark)
 for invocation.
+
+`tools/serving/gufo-mixed-bench.py` measures how decoding requests share the
+server with cold prefills (Gufo #1633). It runs N concurrent decoding
+requests, N concurrent long prefills, then mixed shapes (`--shapes 2x2,6x2`,
+generators x prefillers) where the prefills start `--lead-s` seconds after the
+generators. Each mixed record reports the generators' summed token rate and
+longest inter-token gap alone, during the prefill and after it, plus the
+prefill rate. Every prompt is unique with `cache_prompt: false`. A window
+counts only when each request's streamed pieces match the server's
+`completion_tokens` within 1% and every generator spans it; otherwise the
+record is invalid and says why. The artifact omits the base URL. It shows
+what a cold prefill costs the requests that decode beside it.
 
 `tools/bench/speculative-corpus.py` compares direct autoregressive and
 speculative token traces. Request correctness, acceptance, and end-to-end

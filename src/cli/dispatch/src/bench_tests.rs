@@ -54,6 +54,7 @@ fn rejects_malformed_workloads() {
     for count in ["0", "9", "1,", "x", ""] {
         assert_eq!(
             rejection(&["-c", count]),
+            // rusty-gufo: Gufo 0.40.0's wording (`bench.rs`).
             "--concurrency requires DS4 request counts between 1 and 8"
         );
     }

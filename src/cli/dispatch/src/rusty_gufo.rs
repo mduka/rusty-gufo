@@ -1,7 +1,7 @@
 //! What only rusty-gufo's command line has, outside Gufo's verbatim modules:
 //! the server options `--api-key`, `--arbiter` and `--sse-ping-interval`,
 //! `gufo serve llm`'s `--api-compat`, `--responses-reasoning-target` and
-//! `--cache-ram-reserve-bytes`, the `gufo arbiter` command and the help
+//! `--cache-ram-warm-bytes`, the `gufo arbiter` command and the help
 //! topics `arbiter` and `model`. The verbatim modules reach this module only
 //! at the lines marked `rusty-gufo:`. The binary checks the values, as Gufo's
 //! host checks Gufo's.
@@ -79,15 +79,15 @@ pub struct Llm {
     /// `--responses-reasoning-target`: `summary`, `reasoning-text` or
     /// `reasoning`.
     pub responses_reasoning_target: Option<Vec<u8>>,
-    /// `--cache-ram-reserve-bytes`.
-    pub cache_ram_reserve_bytes: Option<u64>,
+    /// `--cache-ram-warm-bytes`.
+    pub cache_ram_warm_bytes: Option<u64>,
 }
 
 /// The indices of the `gufo serve llm` options in a parser.
 pub(crate) struct LlmOptions {
     api_compat: usize,
     responses_reasoning_target: usize,
-    cache_ram_reserve_bytes: usize,
+    cache_ram_warm_bytes: usize,
 }
 
 impl LlmOptions {
@@ -99,9 +99,9 @@ impl LlmOptions {
         // The two API options have a heading of their own: under Reasoning
         // Defaults, clap would move every help there to a line of its own.
         Self {
-            cache_ram_reserve_bytes: add(
+            cache_ram_warm_bytes: add(
                 b"",
-                b"--cache-ram-reserve-bytes",
+                b"--cache-ram-warm-bytes",
                 b"N",
                 b"Free RAM-cache memory committed before the server is ready and kept when idle, \
 within the RAM-cache budget, so the first requests and those after a pause find it ready \
@@ -135,7 +135,7 @@ summary)",
         Llm {
             api_compat: parsed.bytes(self.api_compat),
             responses_reasoning_target: parsed.bytes(self.responses_reasoning_target),
-            cache_ram_reserve_bytes: parsed.unsigned(self.cache_ram_reserve_bytes),
+            cache_ram_warm_bytes: parsed.unsigned(self.cache_ram_warm_bytes),
         }
     }
 }
@@ -276,18 +276,18 @@ mod tests {
         };
         let options = LlmOptions::register(&mut add);
         let parsed = parser
-            .parse(&args(&["--api-compat", "llama.cpp", "--cache-ram-reserve-bytes=0"]), &|_| None)
+            .parse(&args(&["--api-compat", "llama.cpp", "--cache-ram-warm-bytes=0"]), &|_| None)
             .unwrap();
         assert_eq!(
             options.values(&parsed),
             Llm {
                 api_compat: Some(b"llama.cpp".to_vec()),
                 responses_reasoning_target: None,
-                cache_ram_reserve_bytes: Some(0),
+                cache_ram_warm_bytes: Some(0),
             }
         );
         let help = String::from_utf8(parser.help()).unwrap();
-        assert!(help.contains("Cache:\n      --cache-ram-reserve-bytes <N>"), "{help}");
+        assert!(help.contains("Cache:\n      --cache-ram-warm-bytes <N>"), "{help}");
         assert!(
             help.contains(
                 "API:\n      --api-compat <MODE>\n          Request semantics where Gufo and \

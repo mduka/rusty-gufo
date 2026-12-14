@@ -197,7 +197,7 @@ pub struct ComponentCacheResources<A: Adapter + ?Sized> {
     pub await_capture: Option<AwaitCapture>,
     /// After `commit_backing`, before readiness: commits this many bytes of
     /// free backing and keeps them free through idle periods
-    /// (`--cache-ram-reserve-bytes`); returns when they are committed.
+    /// (`--cache-ram-warm-bytes`); returns when they are committed.
     pub reserve_backing: Option<ReserveBacking>,
     /// Optional: the free backing `prepare_prefill` grows ahead of prompts
     /// shorter than [`crate::backing::LONG_PREFILL_TOKENS`], the model's in

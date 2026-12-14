@@ -1411,7 +1411,7 @@ impl Qwen4Engine {
             preview_first_token: true,
             // Checkpoints live in host memory, not in the device state pool.
             snapshots_in_device_heap: false,
-            ram_cache_reserve_bytes: None,
+            ram_cache_warm_bytes: None,
             ram_cache_short_grow_ahead_bytes: None,
             transfers_per_session: true,
             calls_end_settled: false,

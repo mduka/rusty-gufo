@@ -55,8 +55,10 @@ Useful options:
 The runtime library is not built by Cargo. Build it from hrx-system v0.3.0
 (`e2c41a72`, the release loom-fun packages target, with Gufo v0.40.0's
 `src/models/loom/embed` sources and `-DLOOM_IMPORT_CXX=ON`, which packages
-with C++ program sources need), then let rusty-gufo find it. It is looked
-for, in order:
+with C++ program sources need), then let rusty-gufo find it. When the
+hrx-system revision changes, build it again in an empty build directory:
+objects of the previous revision would otherwise pass as up to date, or stay
+behind (Gufo #1675). It is looked for, in order:
 
 1. `GUFO_LOOM_LIBRARY`, a path to `libloom_text_embed.so`: tried alone when
    set (for development against a runtime outside the install layout).

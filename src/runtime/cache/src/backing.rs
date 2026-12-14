@@ -8,7 +8,7 @@
 //! ([`grow_ahead_target`], as C++ `PreparePrefill` with a smaller target for
 //! short prefills), or by a capture that finds no free run. Before readiness
 //! the server commits a free reserve
-//! ([`CommittedBackingPool::reserve`], `--cache-ram-reserve-bytes`; C++
+//! ([`CommittedBackingPool::reserve`], `--cache-ram-warm-bytes`; C++
 //! commits a fixed 2 GiB). A segment whose payloads all dropped stays
 //! committed while the server works, as C++ keeps it; after
 //! [`IDLE_RELEASE`] without prefill, capture or restore every fully free

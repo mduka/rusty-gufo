@@ -506,7 +506,7 @@ impl Gemma4Engine {
             // Snapshots are device allocations carved from host RAM on the
             // APU.
             snapshots_in_device_heap: true,
-            ram_cache_reserve_bytes: None,
+            ram_cache_warm_bytes: None,
             ram_cache_short_grow_ahead_bytes: None,
             transfers_per_session: false,
             calls_end_settled: false,
