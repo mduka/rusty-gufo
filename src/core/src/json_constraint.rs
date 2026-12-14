@@ -14,12 +14,13 @@ mod unicode_set;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::json::Value;
 use crate::text::{Error, Result};
 
-use compiler::Compiler;
+use compiler::{Compiler, SharedRegexCache};
 use lexeme::{JsonSchemaLexeme, LexemeState, ReasoningEnd, dump};
 
 const TERMINAL: u32 = 1 << 31;
@@ -404,10 +405,13 @@ struct ToolSchemaValidation {
 }
 
 /// `ValidateToolSchema`: the schema normalized as tool parameters and its
-/// JSON grammar, best effort when strict compilation fails.
+/// JSON grammar, best effort when strict compilation fails. With
+/// `regex_cache`, its compilers share string pattern DFAs with the
+/// caller's.
 fn validate_tool_schema(
     schema: &Value,
     strict: bool,
+    regex_cache: Option<&SharedRegexCache>,
 ) -> std::result::Result<ToolSchemaValidation, SchemaError> {
     let catchable =
         |error: &SchemaError| matches!(error, SchemaError::Empty(_) | SchemaError::Invalid(_));
@@ -436,7 +440,13 @@ fn validate_tool_schema(
     // As in llama.cpp, a required call uses the same argument grammar as an
     // optional one; tool_choice only decides whether a call must happen.
     // Validation only on native models; JSON models keep it.
-    let validator = || Compiler::new(&normalized, strict, true);
+    let validator = || {
+        let compiler = Compiler::new(&normalized, strict, true)?;
+        Ok(match regex_cache {
+            Some(cache) => compiler.with_regex_cache(cache),
+            None => compiler,
+        })
+    };
     let grammar = match validator().and_then(|compiler| compiler.compile(false, false)) {
         Ok(grammar) => Some(Arc::new(grammar)),
         Err(error) if strict || !catchable(&error) => return Err(error),
@@ -575,7 +585,7 @@ impl JsonConstraint {
         if let Some(found) = lock(&CACHE).get(&key) {
             return Ok(found.clone());
         }
-        let validation = validate_tool_schema(schema, strict)?;
+        let validation = validate_tool_schema(schema, strict, None)?;
         let mut grammar = validation.grammar;
         if validation.open_untyped || (grammar.is_none() && !strict) {
             grammar = Some(Self::object()?);
@@ -631,7 +641,9 @@ impl JsonConstraint {
     ) -> std::result::Result<Arc<Self>, SchemaError> {
         let catchable =
             |error: &SchemaError| matches!(error, SchemaError::Empty(_) | SchemaError::Invalid(_));
-        let validation = validate_tool_schema(schema, strict)?;
+        // One string pattern DFA for every route's compilers.
+        let regex_cache = SharedRegexCache::default();
+        let validation = validate_tool_schema(schema, strict, Some(&regex_cache))?;
         let normalized = &validation.normalized;
         let mut grammar = validation.grammar;
         let mut best_effort = validation.best_effort;
@@ -643,7 +655,9 @@ impl JsonConstraint {
                 // The JSON grammar validated the schema; spell the same
                 // contract natively.
                 match Compiler::new(normalized, strict, true)
-                    .and_then(|compiler| compiler.with_values(&syntax.values))
+                    .and_then(|compiler| {
+                        compiler.with_regex_cache(&regex_cache).with_values(&syntax.values)
+                    })
                     .and_then(|compiler| compiler.compile(false, best_effort))
                 {
                     Ok(native) => grammar = Some(Arc::new(native)),
@@ -668,9 +682,9 @@ impl JsonConstraint {
         if open_untyped {
             grammar = Some(Self::open_tool_parameters_syntax(syntax)?);
         } else if grammar.is_some() {
-            match Compiler::new(normalized, strict, true)
-                .and_then(|compiler| compiler.tool_parameters(tags, best_effort))
-            {
+            match Compiler::new(normalized, strict, true).and_then(|compiler| {
+                compiler.with_regex_cache(&regex_cache).tool_parameters(tags, best_effort)
+            }) {
                 Ok(native) => grammar = native.map(Arc::new),
                 Err(error) if strict || !catchable(&error) => return Err(error),
                 Err(_) => {
@@ -688,9 +702,9 @@ impl JsonConstraint {
         // llama.cpp.
         match grammar {
             Some(grammar) => Ok(grammar),
-            None => match Compiler::new(normalized, strict, true)
-                .and_then(|compiler| compiler.loose_tool_parameters(tags))
-            {
+            None => match Compiler::new(normalized, strict, true).and_then(|compiler| {
+                compiler.with_regex_cache(&regex_cache).loose_tool_parameters(tags)
+            }) {
                 Ok(grammar) => Ok(Arc::new(grammar)),
                 Err(error) if !catchable(&error) => Err(error),
                 Err(_) => Self::open_tool_parameters_syntax(syntax),
@@ -758,17 +772,15 @@ impl JsonConstraint {
         strict: bool,
         open: bool,
     ) -> std::result::Result<Arc<Self>, SchemaError> {
-        let key = format!(
-            "{}{}{}",
-            if strict { "strict:" } else { "schema:" },
-            if open { "open:" } else { "" },
-            dump(schema)?
-        );
-        if key.len() > MAX_SCHEMA_BYTES {
+        // The limit holds for the schema itself, not for its cache key.
+        let serialized = dump(schema)?;
+        if serialized.len() > MAX_SCHEMA_BYTES {
             return Err(SchemaError::invalid("maximum schema size is 2 MiB"));
         }
+        type Key = (String, bool, bool);
+        let key: Key = (serialized, strict, open);
         // Compile outside the lock so unrelated requests proceed.
-        static CACHE: Mutex<BTreeMap<String, Arc<JsonConstraint>>> = Mutex::new(BTreeMap::new());
+        static CACHE: Mutex<BTreeMap<Key, Arc<JsonConstraint>>> = Mutex::new(BTreeMap::new());
         if let Some(found) = lock(&CACHE).get(&key) {
             return Ok(found.clone());
         }
@@ -1474,19 +1486,25 @@ impl JsonConstraint {
                 if !lexeme.allows_byte(byte) {
                     continue;
                 }
-                let mut candidate = stack.clone();
-                let result = lexeme.advance(&mut candidate.lexeme, byte);
-                if result.prefix && result.complete {
-                    next.push(candidate.clone());
-                } else if result.prefix {
-                    next.push(candidate);
+                // Only a byte the lexeme takes copies the stack.
+                let mut lexeme_state = stack.lexeme.clone();
+                let result = lexeme.advance(&mut lexeme_state, byte);
+                if !result.prefix && !result.complete {
                     continue;
                 }
+                let mut candidate = Stack {
+                    symbols: stack.symbols.clone(),
+                    lexeme: lexeme_state,
+                    used_parameters: stack.used_parameters.clone(),
+                };
                 if result.complete {
+                    if result.prefix {
+                        next.push(candidate.clone());
+                    }
                     candidate.symbols.pop();
                     candidate.lexeme.clear();
-                    next.push(candidate);
                 }
+                next.push(candidate);
             } else if self.classes[(symbol & !TERMINAL) as usize].test(byte) {
                 let mut candidate = stack.clone();
                 candidate.symbols.pop();
@@ -1609,17 +1627,25 @@ pub struct ConstraintVocabulary {
     reasoning_boundary_tokens: Vec<u32>,
 }
 
+/// A byte transition of an interned state that no stack admits.
+const REJECTED: u32 = u32::MAX - 1;
+
+/// Interned states of one mask computation; with the rejection, 8,192
+/// transition targets.
+const MAX_LIVE_STATES: usize = 8191;
+
 /// A grammar state interned during a trie walk, with its byte transitions
-/// (`u32::MAX` unknown, 0 dead).
+/// (`u32::MAX` unknown, [`REJECTED`] dead).
 struct CachedState {
-    state: State,
+    /// Shared with the intern map's key.
+    state: Rc<State>,
     /// A lexeme on top keeps text the walk may not intern.
     uncacheable: bool,
     next: Box<[u32; 256]>,
 }
 
 impl CachedState {
-    fn new(grammar: &JsonConstraint, state: State) -> Self {
+    fn new(grammar: &JsonConstraint, state: Rc<State>) -> Self {
         Self { uncacheable: grammar.uncacheable(&state), state, next: Box::new([u32::MAX; 256]) }
     }
 }
@@ -1627,7 +1653,7 @@ impl CachedState {
 /// The states and transitions of one mask computation.
 struct Walk {
     states: Vec<CachedState>,
-    intern: BTreeMap<State, u32>,
+    intern: BTreeMap<Rc<State>, u32>,
 }
 
 impl ConstraintVocabulary {
@@ -1757,12 +1783,10 @@ impl ConstraintVocabulary {
         // Long word tokens share both trie prefixes and string-body
         // transitions; expanding a pushdown state once per byte edge would
         // otherwise dominate decode time.
+        let initial = Rc::new(state.clone());
         let mut walk = Walk {
-            states: vec![
-                CachedState::new(grammar, State::new()),
-                CachedState::new(grammar, state.clone()),
-            ],
-            intern: BTreeMap::from([(State::new(), 0), (state.clone(), 1)]),
+            states: vec![CachedState::new(grammar, initial.clone())],
+            intern: BTreeMap::from([(initial, 0)]),
         };
         let mut work = 0usize;
         self.walk(grammar, &mut walk, &mut mask, &mut work)?;
@@ -1783,7 +1807,7 @@ impl ConstraintVocabulary {
         work: &mut usize,
     ) -> Result<()> {
         // Node and interned state.
-        let mut pending: Vec<(u32, u32)> = vec![(0, 1)];
+        let mut pending: Vec<(u32, u32)> = vec![(0, 0)];
         while let Some((node, current)) = pending.pop() {
             let node = node as usize;
             let cached = &walk.states[current as usize];
@@ -1825,26 +1849,29 @@ impl ConstraintVocabulary {
             let mut transition = walk.states[current as usize].next[usize::from(byte)];
             if transition == u32::MAX {
                 let next = grammar.advance(&walk.states[current as usize].state, byte)?;
-                transition = match walk.intern.get(&next) {
-                    Some(&id) => id,
-                    // Cache capacity is an optimization limit, not a
-                    // language limit.
-                    None if walk.states.len() >= 8192 => {
-                        if !next.is_empty() {
+                transition = if next.is_empty() {
+                    REJECTED
+                } else {
+                    match walk.intern.get(&next) {
+                        Some(&id) => id,
+                        // Cache capacity is an optimization limit, not a
+                        // language limit.
+                        None if walk.states.len() >= MAX_LIVE_STATES => {
                             self.direct(grammar, child as usize, &next, mask, work)?;
+                            continue;
                         }
-                        continue;
-                    }
-                    None => {
-                        let id = walk.states.len() as u32;
-                        walk.intern.insert(next.clone(), id);
-                        walk.states.push(CachedState::new(grammar, next));
-                        id
+                        None => {
+                            let id = walk.states.len() as u32;
+                            let next = Rc::new(next);
+                            walk.intern.insert(next.clone(), id);
+                            walk.states.push(CachedState::new(grammar, next));
+                            id
+                        }
                     }
                 };
                 walk.states[current as usize].next[usize::from(byte)] = transition;
             }
-            if transition != 0 {
+            if transition != REJECTED {
                 pending.push((child, transition));
             }
         }

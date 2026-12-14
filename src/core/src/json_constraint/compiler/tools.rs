@@ -143,8 +143,7 @@ impl<'a> Compiler<'a> {
                     if schema.contains("pattern") {
                         return Ok(None);
                     }
-                    let matcher =
-                        JsonSchemaLexeme::raw_string(&self.string_predicate(schema), close)?;
+                    let matcher = self.raw_string_lexeme(&self.string_predicate(schema), close)?;
                     let nullable = matcher.check(b"").complete;
                     let value = self.lexeme(matcher);
                     if nullable { self.optional(value)? } else { value }
@@ -361,7 +360,7 @@ impl<'a> Compiler<'a> {
                 Ok(None)
             };
         }
-        let matcher = JsonSchemaLexeme::raw_string(&self.string_predicate(schema), close)?;
+        let matcher = self.raw_string_lexeme(&self.string_predicate(schema), close)?;
         let nullable = matcher.check(b"").complete;
         let value = self.lexeme(matcher);
         if nullable { self.optional(value).map(Some) } else { Ok(Some(value)) }
@@ -546,7 +545,8 @@ impl<'a> Compiler<'a> {
     /// Whether `schema` compiles on its own into a productive grammar, with
     /// unknown keys ignored (the loose route's probe).
     pub(super) fn probe_finished(&self, schema: &Value) -> Result<bool, SchemaError> {
-        let mut probe = Compiler::new(self.schema, self.strict, true)?;
+        let mut probe =
+            Compiler::new(self.schema, self.strict, true)?.with_regex_cache(&self.regex_cache);
         probe.ignore_unknown_keys = true;
         match probe.visit(schema, 1).and_then(|root| {
             probe.grammar.root = root;
@@ -561,7 +561,8 @@ impl<'a> Compiler<'a> {
     /// Whether `schema` compiles on its own; a separate compiler, since a
     /// failed visit can leave unfinished recursive rules behind.
     pub(super) fn probe(&self, schema: &Value) -> Result<bool, SchemaError> {
-        let mut probe = Compiler::new(self.schema, self.strict, true)?;
+        let mut probe =
+            Compiler::new(self.schema, self.strict, true)?.with_regex_cache(&self.regex_cache);
         probe.ignore_unknown_keys = self.ignore_unknown_keys;
         match probe.visit(schema, 1) {
             Ok(_) => Ok(true),

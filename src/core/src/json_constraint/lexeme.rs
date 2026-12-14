@@ -8,7 +8,7 @@
 use std::sync::{Arc, OnceLock};
 
 use super::SchemaError;
-use super::regex::JsonSchemaRegex;
+use super::regex::{DEAD, JsonSchemaRegex};
 use crate::json::{self, Value};
 
 /// Bytes a lexeme state keeps inline.
@@ -130,8 +130,8 @@ fn invalid(reason: &str) -> SchemaError {
 }
 
 /// A schema keyword's value as gufo-json-schema reads it
-/// (`JsonSchemaKeywords`): a number with its canonical spelling when it is
-/// finite, a string's text, or another kind.
+/// (`JsonSchemaKeywords`): a number, with its canonical spelling when it is
+/// finite and the reader needs it, a string's text, or another kind.
 enum Keyword<'a> {
     Absent,
     Number(f64, String),
@@ -140,12 +140,13 @@ enum Keyword<'a> {
 }
 
 impl<'a> Keyword<'a> {
-    fn of(value: Option<&'a Value>) -> Result<Self, SchemaError> {
+    fn of(value: Option<&'a Value>, encode_numbers: bool) -> Result<Self, SchemaError> {
         Ok(match value {
             None => Self::Absent,
             Some(value) if value.is_number() => {
                 let number = value.as_double(0.0);
-                let text = if number.is_finite() { dump(value)? } else { String::new() };
+                let text =
+                    if encode_numbers && number.is_finite() { dump(value)? } else { String::new() };
                 Self::Number(number, text)
             }
             Some(value) if value.is_string() => Self::String(value.str()),
@@ -165,12 +166,14 @@ impl<'a> Keyword<'a> {
     }
 }
 
-/// The values of `keys` in `schema`, in order.
+/// The values of `keys` in `schema`, in order; numbers without their
+/// spelling unless `encode_numbers` (string lengths need only the value).
 fn keywords<'a, const N: usize>(
     schema: &'a Value,
     keys: &[&str; N],
+    encode_numbers: bool,
 ) -> Result<Vec<Keyword<'a>>, SchemaError> {
-    keys.iter().map(|key| Keyword::of(schema.find(key))).collect()
+    keys.iter().map(|key| Keyword::of(schema.find(key), encode_numbers)).collect()
 }
 
 /// Bounded whitespace between tokens (`WhitespaceLexeme`): at most 32 bytes
@@ -198,7 +201,7 @@ pub(crate) struct NumberLexeme(gufo_json_schema::Number);
 
 impl NumberLexeme {
     fn new(schema: &Value, integer: bool) -> Result<Self, SchemaError> {
-        let keywords = keywords(schema, &gufo_json_schema::NUMBER_KEYWORDS)?;
+        let keywords = keywords(schema, &gufo_json_schema::NUMBER_KEYWORDS, true)?;
         let values = std::array::from_fn(|i| keywords[i].value());
         let number =
             gufo_json_schema::Number::new(&values, integer, MAX_JSON_NUMBER_DIGITS as i64)?;
@@ -266,34 +269,50 @@ fn encode_state(state: &StringState, encoded: &mut LexemeState) {
 pub(crate) struct StringLexeme {
     minimum: u32,
     maximum: u32,
+    /// The regex's [`JsonSchemaRegex::maximum_suffix`].
+    maximum_suffix: u32,
     scalar_only: bool,
     regex: Arc<JsonSchemaRegex>,
 }
 
 impl StringLexeme {
-    fn new(schema: &Value) -> Result<Self, SchemaError> {
+    /// With `cache`, the DFA of the patterns and bound the cache holds is
+    /// reused, and a newly compiled one replaces it.
+    fn new(schema: &Value, cache: Option<&mut JsonSchemaRegexCache>) -> Result<Self, SchemaError> {
         // Lengths, pattern and format, checked by gufo-json-schema. Formats
         // follow JSON Schema's RFC-backed string formats. The grammar
         // validates decoded strings, so an escaped character has exactly the
         // same meaning as its UTF-8 spelling.
-        let keywords = keywords(schema, &gufo_json_schema::STRING_KEYWORDS)?;
+        let keywords = keywords(schema, &gufo_json_schema::STRING_KEYWORDS, false)?;
         let values = std::array::from_fn(|i| keywords[i].value());
         let gufo_json_schema::StringPlan { minimum, maximum, patterns } =
             gufo_json_schema::string_plan(&values)?;
+        let patterns: Vec<&[u8]> = patterns.iter().flatten().map(|p| p.as_ref()).collect();
         let scalar_only = patterns.is_empty();
         let regex = if scalar_only {
             static UNCONSTRAINED: OnceLock<Result<Arc<JsonSchemaRegex>, SchemaError>> =
                 OnceLock::new();
             UNCONSTRAINED.get_or_init(|| JsonSchemaRegex::compile(&[], u32::MAX)).clone()?
+        } else if let Some(regex) = cache.as_deref().and_then(|c| c.find(&patterns, maximum)) {
+            regex
         } else {
-            JsonSchemaRegex::compile(&patterns, maximum)?
+            let regex = JsonSchemaRegex::compile(&patterns, maximum)?;
+            if let Some(cache) = cache {
+                cache.last = Some(CachedRegex {
+                    patterns: patterns.iter().map(|p| p.to_vec()).collect(),
+                    maximum,
+                    regex: regex.clone(),
+                });
+            }
+            regex
         };
+        let maximum_suffix = regex.maximum_suffix();
         if !regex.can_finish(regex.start(), minimum, maximum) {
             return Err(SchemaError::empty(
                 "JSON Schema: string predicates and lengths have no matching value",
             ));
         }
-        Ok(Self { minimum, maximum, scalar_only, regex })
+        Ok(Self { minimum, maximum, maximum_suffix, scalar_only, regex })
     }
 
     /// Makes the count part of a mask cache key canonical
@@ -312,7 +331,7 @@ impl StringLexeme {
         // A token can complete at most one Unicode character per byte. If
         // even its longest accepting suffix fits, the upper bound cannot
         // affect its mask.
-        let window = token_bytes as u64 + u64::from(self.regex.maximum_suffix());
+        let window = token_bytes as u64 + u64::from(self.maximum_suffix);
         let count = state[COUNT];
         if self.scalar_only && count < self.minimum && (self.minimum - count) as usize > token_bytes
         {
@@ -556,7 +575,13 @@ impl StringLexeme {
         let count = state[COUNT] + 1;
         if !self.scalar_only {
             let next = self.regex.advance(state[DFA], code_point);
-            if !self.regex.can_finish(next, self.remaining_minimum(count), self.maximum - count) {
+            // Every live transition can finish within `maximum_suffix` code
+            // points.
+            let remaining = self.maximum - count;
+            if next == DEAD
+                || ((count < self.minimum || remaining < self.maximum_suffix)
+                    && !self.regex.can_finish(next, self.remaining_minimum(count), remaining))
+            {
                 return false;
             }
             state[DFA] = next;
@@ -950,6 +975,12 @@ impl ReasoningLexeme {
             state.closing_fence = 0;
             state.nonblank = 0;
         } else if !matches!(byte, b' ' | b'\t' | b'\r') {
+            // A closing run glued to markup (```<tool_call>) ends the block,
+            // as generation parsing's quote tracker reads it.
+            if byte == b'<' && state.fence != 0 && state.closing_fence != 0 {
+                state.fence = 0;
+                state.fence_char = 0;
+            }
             state.closing_fence = 0;
         }
         // Overlapping marker prefixes, without allocating per byte.
@@ -977,6 +1008,51 @@ impl ReasoningLexeme {
     }
 }
 
+/// The last string pattern DFA compiled (`JsonSchemaRegexCache`): one
+/// immutable DFA shared by a schema compiler and its temporary probes, and
+/// by the compilers of one tool's parameters, while consecutive strings
+/// constrain the same patterns under the same bound.
+#[derive(Debug, Default)]
+pub(crate) struct JsonSchemaRegexCache {
+    last: Option<CachedRegex>,
+}
+
+#[derive(Debug)]
+struct CachedRegex {
+    patterns: Vec<Vec<u8>>,
+    maximum: u32,
+    regex: Arc<JsonSchemaRegex>,
+}
+
+impl JsonSchemaRegexCache {
+    fn find(&self, patterns: &[&[u8]], maximum: u32) -> Option<Arc<JsonSchemaRegex>> {
+        self.last
+            .as_ref()
+            .filter(|last| {
+                last.maximum == maximum
+                    && last.patterns.len() == patterns.len()
+                    && last.patterns.iter().zip(patterns).all(|(a, b)| a.as_slice() == *b)
+            })
+            .map(|last| last.regex.clone())
+    }
+
+    /// A string under `schema`'s lengths, patterns and format
+    /// (`JsonSchemaLexeme::String`), its DFA through this cache.
+    pub(crate) fn string(&mut self, schema: &Value) -> Result<Arc<JsonSchemaLexeme>, SchemaError> {
+        Ok(Arc::new(JsonSchemaLexeme::String(StringLexeme::new(schema, Some(self))?)))
+    }
+
+    /// [`JsonSchemaLexeme::raw_string`] through this cache.
+    pub(crate) fn raw_string(
+        &mut self,
+        schema: &Value,
+        delimiter: &str,
+    ) -> Result<Arc<JsonSchemaLexeme>, SchemaError> {
+        let string = StringLexeme::new(schema, Some(self))?;
+        Ok(Arc::new(JsonSchemaLexeme::RawString(RawStringLexeme::new(string, delimiter))))
+    }
+}
+
 /// A primitive's incremental constraint (`JsonSchemaLexeme`).
 #[derive(Debug)]
 pub(crate) enum JsonSchemaLexeme {
@@ -994,10 +1070,6 @@ impl JsonSchemaLexeme {
         WHITESPACE.get_or_init(|| Arc::new(Self::Whitespace)).clone()
     }
 
-    pub(crate) fn string(schema: &Value) -> Result<Arc<Self>, SchemaError> {
-        Ok(Arc::new(Self::String(StringLexeme::new(schema)?)))
-    }
-
     pub(crate) fn number(schema: &Value, integer: bool) -> Result<Arc<Self>, SchemaError> {
         Ok(Arc::new(Self::Number(NumberLexeme::new(schema, integer)?)))
     }
@@ -1005,7 +1077,8 @@ impl JsonSchemaLexeme {
     /// A native tool argument checked by the string predicate of `schema`,
     /// ending before `delimiter` (`JsonSchemaLexeme::RawString`).
     pub(crate) fn raw_string(schema: &Value, delimiter: &str) -> Result<Arc<Self>, SchemaError> {
-        Ok(Arc::new(Self::RawString(RawStringLexeme::new(StringLexeme::new(schema)?, delimiter))))
+        let string = StringLexeme::new(schema, None)?;
+        Ok(Arc::new(Self::RawString(RawStringLexeme::new(string, delimiter))))
     }
 
     /// Native reasoning ending at `end`: at `close` or at a complete
@@ -1099,7 +1172,7 @@ pub(crate) fn dump(value: &Value) -> Result<String, SchemaError> {
 /// The least common multiple of two `multipleOf` steps
 /// (`IntersectMultipleOf`), exact in gufo-json-schema.
 pub(crate) fn intersect_multiple_of(a: &Value, b: &Value) -> Result<Value, SchemaError> {
-    let (a, b) = (Keyword::of(Some(a))?, Keyword::of(Some(b))?);
+    let (a, b) = (Keyword::of(Some(a), true)?, Keyword::of(Some(b), true)?);
     let common = gufo_json_schema::intersect_multiple_of(&a.value(), &b.value())?;
     // A parse failure is a `std::runtime_error` in C++.
     let result = json::parse(&common).map_err(|error| SchemaError::runtime(error.message()))?;
@@ -1122,4 +1195,36 @@ pub(crate) fn format(format: &str) -> Result<Value, SchemaError> {
         schema.set("maxLength", f64::from(cap));
     }
     Ok(schema)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lexeme's match as Gufo's `json_schema_test.cpp` names it.
+    fn name(result: Match) -> &'static str {
+        match (result.prefix, result.complete) {
+            (true, true) => "PC",
+            (true, false) => "P",
+            (false, true) => "C",
+            (false, false) => "-",
+        }
+    }
+
+    fn string(schema: &str) -> Arc<JsonSchemaLexeme> {
+        JsonSchemaRegexCache::default().string(&json::parse_str(schema).unwrap()).unwrap()
+    }
+
+    /// A pattern under `maxLength` is checked only where the bound can
+    /// matter, and still refuses a character, spelled or escaped, that no
+    /// accepted value continues (`Strings` of `json_schema_test.cpp`).
+    #[test]
+    fn bounded_pattern_strings() {
+        let lexeme = string(r#"{"pattern":"^(?:ab)*c$","maxLength":5}"#);
+        for (text, expected) in
+            [(r#""ababc""#, "C"), (r#""ababa"#, "-"), (r#""ababa"#, "-"), (r#""x"#, "-")]
+        {
+            assert_eq!(name(lexeme.check(text.as_bytes())), expected, "{text}");
+        }
+    }
 }

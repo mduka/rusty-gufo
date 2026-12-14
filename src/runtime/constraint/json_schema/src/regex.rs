@@ -6,7 +6,7 @@
 //! The expressions, their ids, the alphabet and the state numbering follow
 //! the C++ compiler of Gufo 0.35.0 step for step, so the tables match it.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 
 use crate::chars::{Chars, SURROGATES};
 use crate::error::{Result, invalid};
@@ -117,9 +117,11 @@ impl Expressions {
     }
 
     fn add(&mut self, node: Expression) -> Result<Id> {
-        if let Some(&id) = self.ids.get(&node) {
-            return Ok(id);
-        }
+        let entry = match self.ids.entry(node) {
+            Entry::Occupied(entry) => return Ok(*entry.get()),
+            Entry::Vacant(entry) => entry,
+        };
+        let node = entry.key();
         if self.nodes.len() >= MAX_EXPRESSIONS {
             return invalid("regex expression budget exceeded");
         }
@@ -144,8 +146,8 @@ impl Expressions {
             return Ok(self.empty);
         }
         let id = self.nodes.len() as Id;
-        self.ids.insert(node.clone(), id);
-        self.nodes.push(node);
+        self.nodes.push(node.clone());
+        entry.insert(id);
         self.minimums.push(minimum);
         Ok(id)
     }
@@ -189,6 +191,9 @@ impl Expressions {
     }
 
     fn combine(&mut self, kind: Kind, parts: Vec<Id>) -> Result<Id> {
+        if let [part] = parts.as_slice() {
+            return Ok(*part);
+        }
         let mut flat: Vec<Id> = Vec::new();
         for part in parts {
             if kind == Kind::Concat {
@@ -782,6 +787,8 @@ pub struct Dfa {
     pub accepting: Vec<u8>,
     /// The fewest codepoints to an accepting state, or `DEAD`.
     pub distance: Vec<Id>,
+    /// Whether an accepting continuation longer than the shortest exists.
+    pub longer: Vec<u8>,
     /// The distinct successors of each state, before pruning dead ones:
     /// `successors[successor_offsets[s]..successor_offsets[s + 1]]`.
     pub successor_offsets: Vec<Id>,
@@ -892,22 +899,45 @@ pub fn compile(patterns: &[&[u8]], maximum: Id, sets: &mut dyn UnicodeSets) -> R
             distance[state] = 0;
             queue.push_back(state as Id);
         }
-        let unique: BTreeSet<Id> = next[state * classes..(state + 1) * classes]
-            .iter()
-            .copied()
-            .filter(|&n| n != DEAD)
-            .collect();
-        for &successor in &unique {
-            successors.push(successor);
-            predecessors[successor as usize].push(state as Id);
+        let begin = successors.len();
+        for &successor in &next[state * classes..(state + 1) * classes] {
+            if successor == DEAD {
+                continue;
+            }
+            // Each state's row is visited in one pass. Its id is already last
+            // in the reverse list if another class reached the same successor.
+            let parents = &mut predecessors[successor as usize];
+            if parents.last() != Some(&(state as Id)) {
+                parents.push(state as Id);
+                successors.push(successor);
+            }
         }
+        successors[begin..].sort_unstable();
         successor_offsets.push(successors.len() as Id);
     }
+    // A longer accepting walk must use an edge that doesn't decrease
+    // distance by one. Collect those edges' sources during the distance
+    // traversal, then mark every state that can reach one.
+    let mut longer = vec![0; count];
+    let mut detours = Vec::new();
     while let Some(state) = queue.pop_front() {
-        for &previous in &predecessors[state as usize] {
-            if distance[previous as usize] == DEAD {
-                distance[previous as usize] = distance[state as usize] + 1;
-                queue.push_back(previous);
+        let via = distance[state as usize] + 1;
+        for &parent in &predecessors[state as usize] {
+            let p = parent as usize;
+            if distance[p] == DEAD {
+                distance[p] = via;
+                queue.push_back(parent);
+            } else if via > distance[p] && longer[p] == 0 {
+                longer[p] = 1;
+                detours.push(parent);
+            }
+        }
+    }
+    while let Some(state) = detours.pop() {
+        for &parent in &predecessors[state as usize] {
+            if longer[parent as usize] == 0 {
+                longer[parent as usize] = 1;
+                detours.push(parent);
             }
         }
     }
@@ -922,6 +952,7 @@ pub fn compile(patterns: &[&[u8]], maximum: Id, sets: &mut dyn UnicodeSets) -> R
         next,
         accepting,
         distance,
+        longer,
         successor_offsets,
         successors,
         maximum_suffix,

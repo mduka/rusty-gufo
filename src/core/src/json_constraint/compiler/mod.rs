@@ -5,12 +5,12 @@
 //! siblings live in reference-counted storage whose addresses stay fixed
 //! until compilation ends.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::lexeme::{self, JsonSchemaLexeme, dump};
+use super::lexeme::{self, JsonSchemaLexeme, JsonSchemaRegexCache, dump};
 use super::{
     ARGUMENTS, ArgumentSet, ByteClass, JsonConstraint, LEAF, LEXEME, MAX_DEPTH, MAX_RULES,
     MAX_STATES, Rule, SchemaError, Sequence, TERMINAL, TaggedArguments, ValueSyntax,
@@ -284,7 +284,13 @@ pub(super) struct Compiler<'a> {
     /// How values are spelled ([`Compiler::with_values`]); JSON by
     /// default.
     values: ValueSyntax,
+    /// The string pattern DFA this compiler shares with its probes
+    /// ([`Compiler::with_regex_cache`]).
+    regex_cache: SharedRegexCache,
 }
+
+/// A [`JsonSchemaRegexCache`] several compilers of one schema share.
+pub(super) type SharedRegexCache = Rc<RefCell<JsonSchemaRegexCache>>;
 
 impl<'a> Compiler<'a> {
     /// With `tool`, a non-strict schema compiles as tool parameters, whose
@@ -320,6 +326,7 @@ impl<'a> Compiler<'a> {
             open_response_objects: false,
             ignore_unknown_keys: false,
             values: ValueSyntax::default(),
+            regex_cache: SharedRegexCache::default(),
         };
         let whitespace = c.lexeme(JsonSchemaLexeme::whitespace());
         c.ws = c.optional(whitespace)?;
@@ -403,6 +410,32 @@ impl<'a> Compiler<'a> {
     /// semantics with another spelling, such as Gemma 4's `<|"|>` strings
     /// and bare sorted keys or Python keyword arguments (the `values`
     /// argument of the C++ compiler).
+    /// Shares `cache`'s string pattern DFA with other compilers of the
+    /// same schema, as tool parameters' routes do.
+    pub(super) fn with_regex_cache(mut self, cache: &SharedRegexCache) -> Self {
+        self.regex_cache = cache.clone();
+        self
+    }
+
+    /// A string lexeme of `predicate` through the shared pattern DFA
+    /// (`regex_cache_->String`).
+    pub(super) fn string_lexeme(
+        &self,
+        predicate: &Value,
+    ) -> Result<Arc<JsonSchemaLexeme>, SchemaError> {
+        self.regex_cache.borrow_mut().string(predicate)
+    }
+
+    /// A raw string lexeme of `predicate` ending before `delimiter`,
+    /// through the shared pattern DFA (`regex_cache_->RawString`).
+    pub(super) fn raw_string_lexeme(
+        &self,
+        predicate: &Value,
+        delimiter: &str,
+    ) -> Result<Arc<JsonSchemaLexeme>, SchemaError> {
+        self.regex_cache.borrow_mut().raw_string(predicate, delimiter)
+    }
+
     pub(super) fn with_values(mut self, values: &ValueSyntax) -> Result<Self, SchemaError> {
         self.values = values.clone();
         if values.string_open.is_empty() != values.string_close.is_empty() {

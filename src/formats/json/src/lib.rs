@@ -1,6 +1,6 @@
 //! JSON text to events in document order, as `gufo::json::parse` reads it,
 //! a value tree built from them and a writer that spells values as C++
-//! `json::Value::dump` does: Gufo 0.39.0's `src/formats/json`, whose
+//! `json::Value::dump` does: Gufo 0.41.0's `src/formats/json`, whose
 //! `parse.rs` (but for its allocation-failure test, which needs an unsafe
 //! global allocator), `value.rs`, `write.rs` and `access.rs` are taken
 //! verbatim, without its C ABI (`write_abi.rs` and the event interface).

@@ -292,6 +292,25 @@ fn rejected_schemas() {
     assert_eq!(unsupported, SchemaError::Invalid("JSON Schema: unsupported keyword: oneOf".into()));
 }
 
+/// The 2 MiB limit holds for the serialized schema itself, whatever the
+/// cache key adds (`TestSchemaSizeLimit`).
+#[test]
+fn schema_size_limit() {
+    let _serial = serial();
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let mut schema = parse(r#"{"type":"object","additionalProperties":false,"description":""}"#);
+    let overhead = schema.dump().unwrap().len();
+    schema.set("description", "a".repeat(LIMIT - overhead));
+    assert_eq!(schema.dump().unwrap().len(), LIMIT);
+    assert!(accepts(&JsonConstraint::compile_response(&schema, true).unwrap(), "{}"));
+    schema.set("description", "a".repeat(LIMIT + 1 - overhead));
+    let error = JsonConstraint::compile_response(&schema, true).unwrap_err();
+    assert!(
+        matches!(&error, SchemaError::Invalid(message) if message.contains("maximum schema size")),
+        "{error:?}"
+    );
+}
+
 /// A root `anyOf` of objects, one per tool as agent frameworks send it, up to
 /// 32 branches with each branch's arguments enforced; other roots stay
 /// refused (`TestRootAnyOfObjects`).
@@ -1125,6 +1144,33 @@ fn string_mask_cache() {
     assert!(!grammar.start().unwrap().is_empty());
 }
 
+/// Consecutive strings with the same pattern share one DFA only under the
+/// same bound: each keeps its own lengths, and another pattern compiles its
+/// own.
+#[test]
+fn repeated_string_predicates() {
+    let _serial = serial();
+    let grammar = compile(
+        r#"{
+    "type": "object",
+    "properties": {
+      "a": {"type": "string", "pattern": "^a+$", "maxLength": 2},
+      "b": {"type": "string", "pattern": "^a+$", "minLength": 2, "maxLength": 2},
+      "c": {"type": "string", "pattern": "^a+$", "maxLength": 3},
+      "d": {"type": "string", "pattern": "^b+$", "maxLength": 3}
+    },
+    "required": ["a", "b", "c", "d"],
+    "additionalProperties": false
+  }"#,
+        true,
+    );
+    assert!(accepts(&grammar, r#"{"a":"a","b":"aa","c":"aaa","d":"bbb"}"#));
+    assert!(!accepts(&grammar, r#"{"a":"a","b":"a","c":"aaa","d":"bbb"}"#));
+    assert!(!accepts(&grammar, r#"{"a":"a","b":"aaa","c":"aaa","d":"bbb"}"#));
+    assert!(!accepts(&grammar, r#"{"a":"a","b":"aa","c":"aaaa","d":"bbb"}"#));
+    assert!(!accepts(&grammar, r#"{"a":"a","b":"aa","c":"aaa","d":"aaa"}"#));
+}
+
 #[test]
 fn unsupported_patterns() {
     let _serial = serial();
@@ -1338,6 +1384,11 @@ fn reasoning_and_tool_constraints() {
                 format!("Example:\n```xml\n{native}\n```\nNow call it.</think>{native}")
             ));
             assert!(accepts(&native_grammar, format!("Example: ``{native}``.</think>{native}")));
+            // A call glued to a closing fence is a call, constrained like
+            // any.
+            assert!(accepts(&native_grammar, format!("Example:\n```xml\nx\n```{native}")));
+            let invalid_glued = native.replacen("42", "43", 1);
+            assert!(!accepts(&native_grammar, format!("Example:\n```xml\nx\n```{invalid_glued}")));
             let invalid = native.replacen("42", "43", 1);
             assert!(!accepts(&native_grammar, format!("Read the file.\n\n{invalid}")));
             // The fast reasoning mask agrees with scalar grammar evaluation,

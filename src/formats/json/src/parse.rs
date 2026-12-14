@@ -64,10 +64,16 @@ fn reject<T>(reason: &'static str) -> Result<T, Failure> {
 
 /// Parses `text` and reports its values to `sink`.
 pub fn parse(text: &[u8], sink: &mut impl Sink) -> Result<(), Failure> {
-    let mut parser = Parser { s: text, i: 0, scratch: Vec::new(), keys: Vec::new(), objects: 0 };
+    let mut parser = Parser {
+        s: text,
+        i: 0,
+        scratch: Vec::new(),
+        keys: Vec::new(),
+        objects: 0,
+        retained_capacity: 0,
+    };
     parser.value(sink, 0)?;
-    parser.skip_ws();
-    if parser.i != text.len() {
+    if parser.skip_ws().is_some() {
         return reject("trailing input");
     }
     Ok(())
@@ -81,60 +87,78 @@ enum Text {
     Scratch,
 }
 
-/// Up to this many keys, an object's keys are compared one by one.
-const FEW_KEYS: usize = 16;
+// Above this width, use a hash set to bound the cost of fingerprint collisions.
+const LINEAR_KEYS: usize = 32;
+const MAX_SPARE_CAPACITY: usize = 256;
 
-/// The keys of one open object, to reject duplicates. Keys without escapes
-/// borrow the text.
-enum Keys<'a> {
-    Few(Vec<Cow<'a, [u8]>>),
-    Many(HashSet<Cow<'a, [u8]>>),
-}
-
-impl<'a> Keys<'a> {
-    /// Adds `key`; false when the object already has it.
-    fn insert(&mut self, key: Cow<'a, [u8]>) -> Result<bool, Failure> {
-        match self {
-            Self::Few(keys) => {
-                if keys.contains(&key) {
-                    return Ok(false);
-                }
-                if keys.len() < FEW_KEYS {
-                    keys.try_reserve(1)?;
-                    keys.push(key);
-                    return Ok(true);
-                }
-                let mut set = HashSet::new();
-                set.try_reserve(2 * FEW_KEYS)?;
-                set.extend(keys.drain(..));
-                set.insert(key);
-                *self = Self::Many(set);
-                Ok(true)
-            }
-            Self::Many(set) => {
-                set.try_reserve(1)?;
-                Ok(set.insert(key))
-            }
-        }
-    }
-
-    /// Forgets the keys; small buffers are kept for the next object.
-    fn clear(&mut self) {
-        match self {
-            Self::Few(keys) => keys.clear(),
-            Self::Many(_) => *self = Self::Few(Vec::new()),
-        }
-    }
-}
+type KeySet<'a> = HashSet<Cow<'a, [u8]>>;
 
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     scratch: Vec<u8>,
-    /// The keys of each open object, outermost first; entries past `objects`
-    /// are cleared buffers kept for reuse.
-    keys: Vec<Keys<'a>>,
+    keys: Vec<ObjectKeys<'a>>,
     objects: usize,
+    // Total capacity of the cleared hash tables kept for later sibling objects.
+    retained_capacity: usize,
+}
+
+#[derive(Default)]
+struct ObjectKeys<'a> {
+    small: Vec<Cow<'a, [u8]>>,
+    fingerprints: u64,
+    sample: Option<usize>,
+    previous_width: usize,
+    // A nonempty table tracks an active wide object. An empty table is available
+    // to the next wide sibling at this depth.
+    wide: Option<KeySet<'a>>,
+}
+
+impl<'a> ObjectKeys<'a> {
+    // Reuse a distinguishing byte position across siblings with similar field
+    // names. Change it only before accumulating bits for a new object.
+    fn choose_sample(&mut self, first: &[u8], second: &[u8]) {
+        if first.len() == second.len() && self.fingerprint(first) == self.fingerprint(second) {
+            self.sample = first.iter().zip(second).rposition(|(a, b)| a != b);
+        }
+    }
+
+    fn fingerprint(&self, key: &[u8]) -> u64 {
+        let at = self.sample.unwrap_or(key.len() / 2);
+        let sample = usize::from(key.get(at).copied().unwrap_or(0));
+        let last = usize::from(key.last().copied().unwrap_or(0));
+        1 << ((key.len() ^ (sample << 2) ^ last) % 64)
+    }
+
+    fn insert(&mut self, key: Cow<'a, [u8]>, retained: &mut usize) -> Result<bool, Failure> {
+        if let Some(set) = self.wide.as_mut().filter(|set| !set.is_empty()) {
+            set.try_reserve(1)?;
+            return Ok(set.insert(key));
+        }
+
+        let bit = self.fingerprint(&key);
+        let keys = &mut self.small;
+        if self.fingerprints & bit != 0 && keys.contains(&key) {
+            return Ok(false);
+        }
+        // A wide sibling may leave a ready table. After an oversized table was
+        // dropped, give the next object the full linear range before allocating.
+        let promote_at =
+            if self.wide.is_some() && self.previous_width > LINEAR_KEYS { 16 } else { LINEAR_KEYS };
+        if keys.len() == promote_at {
+            let mut set = self.wide.take().unwrap_or_default();
+            *retained -= set.capacity();
+            set.try_reserve(self.previous_width.clamp(LINEAR_KEYS + 1, MAX_SPARE_CAPACITY))?;
+            set.extend(keys.drain(..));
+            set.insert(key);
+            self.wide = Some(set);
+        } else {
+            keys.try_reserve(1)?;
+            keys.push(key);
+            self.fingerprints |= bit;
+        }
+        Ok(true)
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -142,8 +166,13 @@ impl<'a> Parser<'a> {
         self.s.get(self.i).copied()
     }
 
-    fn skip_ws(&mut self) {
-        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
+    /// Skips whitespace and returns the first byte left in the input.
+    fn skip_ws(&mut self) -> Option<u8> {
+        loop {
+            let byte = self.peek()?;
+            if !matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                return Some(byte);
+            }
             self.i += 1;
         }
     }
@@ -156,8 +185,7 @@ impl<'a> Parser<'a> {
     }
 
     fn value(&mut self, sink: &mut impl Sink, depth: usize) -> Result<(), Failure> {
-        self.skip_ws();
-        let Some(c) = self.peek() else {
+        let Some(c) = self.skip_ws() else {
             return reject("unexpected end of input");
         };
         if (c == b'{' || c == b'[') && depth >= MAX_DEPTH {
@@ -179,71 +207,110 @@ impl<'a> Parser<'a> {
     fn object(&mut self, sink: &mut impl Sink, depth: usize) -> Result<(), Failure> {
         self.i += 1;
         sink.event(Event::BeginObject)?;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
+        if self.skip_ws() == Some(b'}') {
             self.i += 1;
             return Ok(sink.event(Event::End)?);
+        }
+        self.object_members(sink, depth)
+    }
+
+    fn object_members(&mut self, sink: &mut impl Sink, depth: usize) -> Result<(), Failure> {
+        // A small object can keep its decoded keys in this stack frame.
+        // The fifth key moves this prefix into the reusable depth buffer.
+        let mut first: [Cow<'a, [u8]>; 4] = std::array::from_fn(|_| Cow::Borrowed(&[][..]));
+        for i in 0..first.len() {
+            let (_, key) = self.object_key()?;
+            if first[..i].contains(&key) {
+                return reject("duplicate object key");
+            }
+            sink.event(Event::Key(&key))?;
+            self.value(sink, depth)?;
+            if !self.next_member()? {
+                return Ok(sink.event(Event::End)?);
+            }
+            first[i] = key;
         }
         let level = self.objects;
         if self.keys.len() == level {
             self.keys.try_reserve(1)?;
-            self.keys.push(Keys::Few(Vec::new()));
+            self.keys.push(ObjectKeys::default());
         }
+        let keys = &mut self.keys[level];
+        keys.small.try_reserve(first.len())?;
+        keys.choose_sample(&first[0], &first[1]);
+        keys.fingerprints = first.iter().fold(0, |bits, key| bits | keys.fingerprint(key));
+        keys.small.extend(first);
         self.objects += 1;
         loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return reject("expected object key string");
-            }
-            let key = self.string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return reject("expected ':' after key");
-            }
-            self.i += 1;
-            let s: &'a [u8] = self.s;
-            let unique = match key {
-                Text::Input(start, end) => Cow::Borrowed(&s[start..end]),
-                Text::Scratch => {
-                    let mut owned = Vec::new();
-                    owned.try_reserve_exact(self.scratch.len())?;
-                    owned.extend_from_slice(&self.scratch);
-                    Cow::Owned(owned)
-                }
-            };
-            if !self.keys[level].insert(unique)? {
+            let (key, unique) = self.object_key()?;
+            if !self.keys[level].insert(unique, &mut self.retained_capacity)? {
                 return reject("duplicate object key");
             }
             sink.event(Event::Key(self.text(key)))?;
             self.value(sink, depth)?;
-            self.skip_ws();
-            match self.peek() {
-                None => return reject("unterminated object"),
-                Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    break;
-                }
-                Some(_) => return reject("expected ',' or '}' in object"),
+            if !self.next_member()? {
+                break;
             }
         }
         self.objects -= 1;
-        self.keys[level].clear();
+        let keys = &mut self.keys[level];
+        keys.previous_width = keys.small.len();
+        keys.small.clear();
+        if let Some(set) = keys.wide.as_mut().filter(|set| !set.is_empty()) {
+            keys.previous_width = set.len();
+            if set.capacity() <= MAX_SPARE_CAPACITY - self.retained_capacity {
+                self.retained_capacity += set.capacity();
+                set.clear();
+            } else {
+                keys.wide = None;
+            }
+        }
         Ok(sink.event(Event::End)?)
+    }
+
+    fn object_key(&mut self) -> Result<(Text, Cow<'a, [u8]>), Failure> {
+        if self.skip_ws() != Some(b'"') {
+            return reject("expected object key string");
+        }
+        let key = self.string()?;
+        if self.skip_ws() != Some(b':') {
+            return reject("expected ':' after key");
+        }
+        self.i += 1;
+        let s: &'a [u8] = self.s;
+        let unique = match key {
+            Text::Input(start, end) => Cow::Borrowed(&s[start..end]),
+            Text::Scratch => {
+                let mut owned = Vec::new();
+                owned.try_reserve_exact(self.scratch.len())?;
+                owned.extend_from_slice(&self.scratch);
+                Cow::Owned(owned)
+            }
+        };
+        Ok((key, unique))
+    }
+
+    fn next_member(&mut self) -> Result<bool, Failure> {
+        let more = match self.skip_ws() {
+            Some(b',') => true,
+            Some(b'}') => false,
+            None => return reject("unterminated object"),
+            Some(_) => return reject("expected ',' or '}' in object"),
+        };
+        self.i += 1;
+        Ok(more)
     }
 
     fn array(&mut self, sink: &mut impl Sink, depth: usize) -> Result<(), Failure> {
         self.i += 1;
         sink.event(Event::BeginArray)?;
-        self.skip_ws();
-        if self.peek() == Some(b']') {
+        if self.skip_ws() == Some(b']') {
             self.i += 1;
             return Ok(sink.event(Event::End)?);
         }
         loop {
             self.value(sink, depth)?;
-            self.skip_ws();
-            match self.peek() {
+            match self.skip_ws() {
                 None => return reject("unterminated array"),
                 Some(b',') => self.i += 1,
                 Some(b']') => {
@@ -295,9 +362,16 @@ impl<'a> Parser<'a> {
     /// UTF-8, as it was when the C++ parser reached it first.
     fn plain(&self, from: usize) -> Result<(usize, u8), Failure> {
         let s = self.s;
-        // Most keys and strings are short: their first bytes are checked one
-        // by one, then the rest of a long run eight bytes at a time.
+        // A single ASCII word often contains the closing quote of a short key.
         let mut i = from;
+        if let Some(chunk) = s[from..].first_chunk::<8>().filter(|chunk| chunk.is_ascii()) {
+            let found = special_word(u64::from_le_bytes(*chunk));
+            if found != 0 {
+                let at = (found.trailing_zeros() / 8) as usize;
+                return Ok((from + at, chunk[at]));
+            }
+            i += 8;
+        }
         let short_end = s.len().min(from + SHORT_RUN);
         while i < short_end {
             let c = s[i];
@@ -455,30 +529,21 @@ impl<'a> Parser<'a> {
             return Ok(sink.event(Event::Number(value, token))?);
         }
         let nonzero = s[start..mantissa_end].iter().any(|c| (b'1'..=b'9').contains(c));
-        // Both parsers round correctly, but Rust reads an exponent exactly up
-        // to 655,359 only and `std::from_chars` up to 2^28, while both count
-        // every mantissa digit. A long mantissa can offset a larger exponent,
-        // so such a token is read as 0.<digits from the first nonzero>e<shift>.
+        // A long mantissa can offset an exponent beyond the range Rust's
+        // float parser reads exactly. Read such tokens as
+        // 0.<digits from the first nonzero>e<shift>.
         let mut scaled = Vec::new();
         let mut text = token;
         if nonzero && mantissa_end < self.i {
-            let mut exponent = 0i64;
-            let mut sign = 1;
-            for &c in &s[mantissa_end + 1..self.i] {
-                match c {
-                    b'-' => sign = -1,
-                    b'+' => {}
-                    // The saturation of `std::from_chars` (fast_float).
-                    _ if exponent < 0x1000_0000 => exponent = 10 * exponent + i64::from(c - b'0'),
-                    _ => {}
-                }
-            }
-            if exponent > 0xffff {
+            let Some(exponent) = decimal_exponent(&s[mantissa_end + 1..self.i], token.len()) else {
+                return reject("bad number");
+            };
+            if exponent.abs() > MAX_RESCALE_EXPONENT {
                 let mantissa = s[digits..mantissa_end].iter().filter(|c| c.is_ascii_digit());
                 let zeros = mantissa.clone().take_while(|&&c| c == b'0').count();
-                let shift = (integer_end - digits) as i64 - zeros as i64 + sign * exponent;
+                let shift = (integer_end - digits) as i128 - zeros as i128 + exponent;
                 // Then the value is at least 10^65535 or below 10^-65536.
-                if shift.abs() > 0xffff {
+                if shift.abs() > MAX_RESCALE_EXPONENT {
                     return reject("bad number");
                 }
                 // The token's sign and digits, "0." and "e-" with five
@@ -511,7 +576,29 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Up to this many bytes of an unescaped run are checked one by one.
+const MAX_RESCALE_EXPONENT: i128 = 0xffff;
+
+// The JSON grammar has already validated the optional sign and digits.
+fn decimal_exponent(text: &[u8], token_len: usize) -> Option<i128> {
+    let (sign, digits) = match text {
+        [b'-', tail @ ..] => (-1, tail),
+        [b'+', tail @ ..] => (1, tail),
+        _ => (1, text),
+    };
+    // The mantissa can shift the decimal place by at most token_len. Reject
+    // irrecoverable magnitudes before another digit could overflow the count.
+    let limit = token_len as i128 + MAX_RESCALE_EXPONENT;
+    let mut magnitude = 0;
+    for &digit in digits {
+        magnitude = 10 * magnitude + i128::from(digit - b'0');
+        if magnitude > limit {
+            return None;
+        }
+    }
+    Some(sign * magnitude)
+}
+
+/// Check the remaining prefix one code point at a time before scanning longer runs.
 const SHORT_RUN: usize = 32;
 
 /// The length of the UTF-8 sequence at the start of `bytes`, whose first byte
@@ -549,22 +636,27 @@ fn append(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The index of the first quote, backslash or control byte. Eight bytes are
-/// tested at once: the lowest byte each test flags is a true match, since a
-/// borrow only carries past a matching byte.
-fn special(bytes: &[u8]) -> Option<usize> {
+/// The lowest flagged byte is the first quote, backslash or control byte.
+/// A borrow can only carry past an actual match.
+#[inline]
+fn special_word(word: u64) -> u64 {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x8080_8080_8080_8080;
+    let quote = word ^ (ONES * u64::from(b'"'));
+    let backslash = word ^ (ONES * u64::from(b'\\'));
+    ((quote.wrapping_sub(ONES) & !quote)
+        | (backslash.wrapping_sub(ONES) & !backslash)
+        | (word.wrapping_sub(ONES * 0x20) & !word))
+        & HIGH
+}
+
+/// The index of the first quote, backslash or control byte.
+fn special(bytes: &[u8]) -> Option<usize> {
     let (chunks, rest) = bytes.as_chunks::<8>();
     let mut offset = 0;
     for chunk in chunks {
         let word = u64::from_le_bytes(*chunk);
-        let quote = word ^ (ONES * u64::from(b'"'));
-        let backslash = word ^ (ONES * u64::from(b'\\'));
-        let found = ((quote.wrapping_sub(ONES) & !quote)
-            | (backslash.wrapping_sub(ONES) & !backslash)
-            | (word.wrapping_sub(ONES * 0x20) & !word))
-            & HIGH;
+        let found = special_word(word);
         if found != 0 {
             return Some(offset + (found.trailing_zeros() / 8) as usize);
         }
@@ -738,6 +830,14 @@ mod tests {
     }
 
     #[test]
+    fn exponent_is_limited_by_the_available_mantissa_digits() {
+        assert_eq!(decimal_exponent(b"-2684354560", 268_435_470), None);
+        assert_eq!(decimal_exponent(b"-2684354560", 2_684_354_580), Some(-2_684_354_560));
+        assert_eq!(decimal_exponent(b"+000700001", 700_010), Some(700_001));
+        assert_eq!(decimal_exponent(b"999999999999999999999999", 30), None);
+    }
+
+    #[test]
     fn short_integers_match_the_general_path() {
         let mut tokens = vec![
             "0".to_string(),
@@ -790,6 +890,72 @@ mod tests {
         assert_eq!(rejected(text.as_bytes()), "duplicate object key");
         // Sibling objects keep their own keys.
         assert!(events(b"[{\"a\":{\"a\":1}},{\"a\":2}]").is_ok());
+    }
+
+    #[test]
+    fn object_keys_survive_nested_promotions_and_fingerprint_collisions() {
+        // Some names differ at the learned byte and others still share a bit.
+        // Reordered and escaped equal keys must go through exact comparison.
+        let members = |count: usize| {
+            (0..count).map(|k| format!(r#""k{k:03}ending":0"#)).collect::<Vec<_>>().join(",")
+        };
+        for width in [1, 16, 24, 31, 32, 33, 63, 256, 300] {
+            let row = members(width);
+            let wide = members(64);
+            for (parent, child) in [(&row, &wide), (&wide, &row)] {
+                let object = format!(r#"{{{parent},"child":{{{child}}}}}"#);
+                assert!(events(format!("[{object},{object}]").as_bytes()).is_ok());
+                let duplicate = r#""\u006b000ending":0"#;
+                let bad_parent = format!(r#"{{{parent},"child":{{{child}}},{duplicate}}}"#);
+                let bad_child = format!(r#"{{{parent},"child":{{{child},{duplicate}}}}}"#);
+                for bad in [bad_parent, bad_child] {
+                    assert_eq!(
+                        rejected(format!("[{object},{bad}]").as_bytes()),
+                        "duplicate object key"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sample_changes_only_between_objects() {
+        let mut keys = ObjectKeys::default();
+        keys.choose_sample(b"x0suffix", b"x1suffix");
+        assert_ne!(keys.fingerprint(b"x0suffix"), keys.fingerprint(b"x1suffix"));
+        assert_eq!(keys.fingerprint(b"x0suffix"), keys.fingerprint(b"y0suffix"));
+        let row = r#"{"x0suffix":0,"x1suffix":1,"a":2,"b":3,"y0suffix":4}"#;
+        let different = r#"{"suffix0x":0,"suffix1x":1,"a":2,"b":3,"suffix0y":4}"#;
+        assert!(events(format!("[{row},{different},{row}]").as_bytes()).is_ok());
+        let duplicate = r#"{"x0suffix":0,"x1suffix":1,"a":2,"b":3,"y0suffix":4,"\u00790suffix":5}"#;
+        assert_eq!(
+            rejected(format!("[{different},{duplicate}]").as_bytes()),
+            "duplicate object key"
+        );
+    }
+
+    #[test]
+    fn retained_tables_share_one_budget_across_depths() {
+        let mut nested = "null".to_owned();
+        for _ in 0..5 {
+            let keys = (0..70).map(|k| format!(r#""k{k}":0"#)).collect::<Vec<_>>().join(",");
+            nested = format!(r#"{{{keys},"child":{nested}}}"#);
+        }
+        let text = format!("[{nested},{{}},{nested}]");
+        let mut parser = Parser {
+            s: text.as_bytes(),
+            i: 0,
+            scratch: Vec::new(),
+            keys: Vec::new(),
+            objects: 0,
+            retained_capacity: 0,
+        };
+        parser.value(&mut Record::default(), 0).unwrap();
+        let tables = parser.keys.iter().filter_map(|keys| keys.wide.as_ref());
+        assert!(tables.clone().all(KeySet::is_empty));
+        let capacity = tables.map(KeySet::capacity).sum::<usize>();
+        assert_eq!(capacity, parser.retained_capacity);
+        assert!(capacity > 0 && capacity <= MAX_SPARE_CAPACITY);
     }
 
     #[test]

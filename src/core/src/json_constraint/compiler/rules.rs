@@ -158,7 +158,7 @@ impl<'a> Compiler<'a> {
     /// A quoted root string as raw text, so it cannot hold its own quote
     /// (`PythonString`).
     pub(super) fn python_string(&mut self, predicate: &Value) -> Result<u32, SchemaError> {
-        let raw = JsonSchemaLexeme::raw_string(predicate, &self.values.string_close)?;
+        let raw = self.raw_string_lexeme(predicate, &self.values.string_close)?;
         let nullable = raw.check(b"").complete;
         let mut text = self.lexeme(raw);
         if nullable {

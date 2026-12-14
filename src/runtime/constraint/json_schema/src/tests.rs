@@ -108,6 +108,38 @@ fn languages() {
 }
 
 #[test]
+fn longer_suffix_flags_match_exact_lengths() {
+    for pattern in ["^$", "^(?:abc|xyz)$", "^(?:x|a(?:b|cde))$", "^(?:a|bb)*c$", "^a{5}$"] {
+        for maximum in [2, u32::MAX] {
+            let regex = compile(&[pattern], maximum).unwrap();
+            let t = &regex.dfa;
+            let states = t.states();
+            let classes = t.alphabet.len();
+            let mut accepts = t.accepting.clone();
+            let mut first = vec![None; states];
+            let mut longer = vec![0; states];
+            // A witness can reach one detour edge on a simple path and
+            // finish along a shortest path, in fewer than 3 * states steps.
+            for length in 0..=3 * states {
+                for (state, &accept) in accepts.iter().enumerate() {
+                    if accept != 0 && *first[state].get_or_insert(length) < length {
+                        longer[state] = 1;
+                    }
+                }
+                accepts = t
+                    .next
+                    .chunks_exact(classes)
+                    .map(|row| {
+                        u8::from(row.iter().any(|&s| s != regex::DEAD && accepts[s as usize] != 0))
+                    })
+                    .collect();
+            }
+            assert_eq!(longer, t.longer, "{pattern} at {maximum}");
+        }
+    }
+}
+
+#[test]
 fn rejections() {
     assert_eq!(rejected("(a"), "truncated regex");
     assert_eq!(rejected("a)"), "unbalanced regex parentheses");
@@ -147,8 +179,11 @@ fn string_and_format() {
     ];
     let plan = string_plan(&keywords).unwrap();
     assert_eq!((plan.minimum, plan.maximum), (1, 253));
-    assert_eq!(plan.patterns.len(), 2);
-    assert_eq!(plan.patterns[0], b"x");
+    // The pattern is borrowed from its keyword, the format's built.
+    let patterns: Vec<&[u8]> = plan.patterns.iter().flatten().map(|p| p.as_ref()).collect();
+    assert_eq!(patterns.len(), 2);
+    assert_eq!(patterns[0], b"x");
+    assert!(matches!(plan.patterns[0], Some(std::borrow::Cow::Borrowed(_))));
     assert_eq!(format(b"nope"), Err(Failure::Rejected("unsupported string format".into())));
     // Every format compiles.
     for name in

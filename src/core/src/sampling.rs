@@ -568,9 +568,25 @@ impl<'a> PenaltyWalk<'a> {
 
     /// Whether no penalty falls in `begin..end`.
     fn none_in(&mut self, begin: usize, end: usize) -> bool {
-        self.at(begin);
-        self.rest.first().is_none_or(|p| p.token as usize >= end)
+        self.within(begin, end).is_empty()
     }
+
+    /// The penalties in `begin..end`, without consuming them; later calls
+    /// start at `begin`.
+    fn within(&mut self, begin: usize, end: usize) -> &'a [TokenPenalty] {
+        self.at(begin);
+        let count = self.rest.iter().take_while(|p| (p.token as usize) < end).count();
+        &self.rest[..count]
+    }
+}
+
+/// `value`, or the failure of a penalty that made a finite logit
+/// non-finite.
+fn finite_penalized(value: f64) -> Result<f64> {
+    if !value.is_finite() {
+        return Err(Error::runtime("sampling penalties produced a non-finite logit"));
+    }
+    Ok(value)
 }
 
 /// The penalized value of the finite `logit` at `index`, the walk supplying
@@ -584,11 +600,7 @@ fn adjusted_logit(
     let Some(penalty) = walk.at(index) else {
         return Ok(f64::from(logit));
     };
-    let adjusted = penalize(f64::from(logit), config, penalty);
-    if !adjusted.is_finite() {
-        return Err(Error::runtime("sampling penalties produced a non-finite logit"));
-    }
-    Ok(adjusted)
+    finite_penalized(penalize(f64::from(logit), config, penalty))
 }
 
 /// The vocabulary block the samplers test as a whole before visiting its
@@ -610,6 +622,79 @@ fn block_maximum(block: &[f32]) -> f32 {
         return lanes.into_iter().fold(f32::NEG_INFINITY, larger);
     }
     block.iter().fold(f32::NEG_INFINITY, |a, &value| larger(a, value))
+}
+
+/// The first token with the largest penalized logit (`greedy` of Gufo's
+/// logit sampler); `mask`, as long as the row, removes the tokens it marks
+/// false. A block that cannot exceed the best value is skipped: its bound is
+/// the larger of the maximum of its unpenalized logits and of its penalized
+/// values, each checked as the scan checks it, so a skipped block fails
+/// exactly as a scanned one. An equal later value never replaces the earlier
+/// token.
+fn greedy_scan(
+    logits: &[f32],
+    config: &SamplingConfig,
+    penalties: &[TokenPenalty],
+    mask: Option<&[bool]>,
+) -> Result<TokenId> {
+    let mut best_logit = f64::NEG_INFINITY;
+    let mut best = None;
+    let mut walk = PenaltyWalk::new(penalties);
+    for (block_index, block) in logits.chunks(SKIP_BLOCK).enumerate() {
+        let begin = block_index * SKIP_BLOCK;
+        let allowed = mask.map(|mask| &mask[begin..begin + block.len()]);
+        let penalized = walk.within(begin, begin + block.len());
+        if penalized.is_empty() {
+            if best.is_some() && f64::from(block_maximum(block)) <= best_logit {
+                continue;
+            }
+        } else {
+            let mut unpenalized = [f32::NEG_INFINITY; SKIP_BLOCK];
+            unpenalized[..block.len()].copy_from_slice(block);
+            let mut bound = f64::NEG_INFINITY;
+            for penalty in penalized {
+                let at = penalty.token as usize - begin;
+                unpenalized[at] = f32::NEG_INFINITY;
+                let logit = block[at];
+                if !logit.is_finite() || allowed.is_some_and(|allowed| !allowed[at]) {
+                    continue;
+                }
+                let value = finite_penalized(penalize(f64::from(logit), config, penalty))?;
+                bound = if value > bound { value } else { bound };
+            }
+            let maximum = f64::from(block_maximum(&unpenalized));
+            if best.is_some() && (if maximum > bound { maximum } else { bound }) <= best_logit {
+                continue;
+            }
+        }
+        let mut visit = |offset: usize, logit: f32| -> Result<()> {
+            let index = begin + offset;
+            let value = adjusted_logit(config, &mut walk, index, logit)?;
+            if best.is_none() || value > best_logit {
+                best_logit = value;
+                best = Some(index as TokenId);
+            }
+            Ok(())
+        };
+        // Separate loops, so the unmasked scan carries no mask test.
+        match allowed {
+            None => {
+                for (offset, &logit) in block.iter().enumerate() {
+                    if logit.is_finite() {
+                        visit(offset, logit)?;
+                    }
+                }
+            }
+            Some(allowed) => {
+                for (offset, (&logit, &allowed)) in block.iter().zip(allowed).enumerate() {
+                    if allowed && logit.is_finite() {
+                        visit(offset, logit)?;
+                    }
+                }
+            }
+        }
+    }
+    best.ok_or_else(|| Error::runtime("logit distribution contains no finite values"))
 }
 
 fn apply_penalties(
@@ -1968,68 +2053,16 @@ impl SamplerState {
         if logits.len() != mask.len() {
             return Err(Error::invalid("JSON constraint vocabulary differs from logits"));
         }
-        let mut best_logit = f64::NEG_INFINITY;
-        let mut best = None;
-        let mut walk = PenaltyWalk::new(&self.penalty_counts);
-        for (block_index, (block, allowed)) in
-            logits.chunks(SKIP_BLOCK).zip(mask.chunks(SKIP_BLOCK)).enumerate()
-        {
-            let begin = block_index * SKIP_BLOCK;
-            // As in `sample_greedy`, an unpenalized block that cannot beat
-            // the best allowed value is skipped: the mask only removes
-            // candidates.
-            if best.is_some()
-                && walk.none_in(begin, begin + block.len())
-                && f64::from(block_maximum(block)) <= best_logit
-            {
-                continue;
-            }
-            for (offset, (&logit, &allowed)) in block.iter().zip(allowed).enumerate() {
-                if !allowed || !logit.is_finite() {
-                    continue;
-                }
-                let index = begin + offset;
-                let value = self.walk_adjusted(&mut walk, index, logit)?;
-                if best.is_none() || value > best_logit {
-                    best_logit = value;
-                    best = Some(index as TokenId);
-                }
-            }
-        }
-        best.ok_or_else(|| Error::runtime("logit distribution contains no finite values"))
+        greedy_scan(logits, &self.config, &self.penalty_counts, Some(&mask))
     }
 
     fn sample_greedy(&self, logits: &[f32]) -> Result<TokenId> {
-        let no_finite = || Error::runtime("logit distribution contains no finite values");
         if self.penalty_counts.is_empty() {
-            return first_finite_max(logits).map(|index| index as TokenId).ok_or_else(no_finite);
+            return first_finite_max(logits)
+                .map(|index| index as TokenId)
+                .ok_or_else(|| Error::runtime("logit distribution contains no finite values"));
         }
-        let mut best_logit = f64::NEG_INFINITY;
-        let mut best = None;
-        let mut walk = PenaltyWalk::new(&self.penalty_counts);
-        for (block_index, block) in logits.chunks(SKIP_BLOCK).enumerate() {
-            let begin = block_index * SKIP_BLOCK;
-            // An unpenalized block that cannot exceed the best value is
-            // skipped; an equal later value never replaces the earlier token.
-            if best.is_some()
-                && walk.none_in(begin, begin + block.len())
-                && f64::from(block_maximum(block)) <= best_logit
-            {
-                continue;
-            }
-            for (offset, &logit) in block.iter().enumerate() {
-                if !logit.is_finite() {
-                    continue;
-                }
-                let index = begin + offset;
-                let adjusted = self.walk_adjusted(&mut walk, index, logit)?;
-                if best.is_none() || adjusted > best_logit {
-                    best_logit = adjusted;
-                    best = Some(index as TokenId);
-                }
-            }
-        }
-        best.ok_or_else(no_finite)
+        greedy_scan(logits, &self.config, &self.penalty_counts, None)
     }
 
     /// Full-vocabulary softmax with the min-p threshold, in token order
@@ -2486,6 +2519,91 @@ mod tests {
         assert_eq!(first_finite_max(&[-0.0, 0.0, f32::NAN]), Some(0));
         assert_eq!(first_finite_max(&[f32::NAN; 40]), None);
         assert_eq!(first_finite_max(&[f32::NEG_INFINITY, -f32::MAX]), Some(1));
+    }
+
+    /// The unskipped greedy scan: every token in order.
+    fn reference_greedy(
+        logits: &[f32],
+        config: &SamplingConfig,
+        penalties: &[TokenPenalty],
+        mask: Option<&[bool]>,
+    ) -> Result<TokenId> {
+        let mut best: Option<(f64, TokenId)> = None;
+        for (index, &logit) in logits.iter().enumerate() {
+            if mask.is_some_and(|mask| !mask[index]) || !logit.is_finite() {
+                continue;
+            }
+            let value = match find_penalty(penalties, index as TokenId) {
+                Some(penalty) => finite_penalized(penalize(f64::from(logit), config, penalty))?,
+                None => f64::from(logit),
+            };
+            if best.is_none_or(|(best, _)| value > best) {
+                best = Some((value, index as TokenId));
+            }
+        }
+        best.map(|(_, token)| token)
+            .ok_or_else(|| Error::runtime("logit distribution contains no finite values"))
+    }
+
+    /// Skipping blocks, penalized ones included, selects what the full scan
+    /// selects and fails where it fails (Gufo #1723's
+    /// `matches_the_unskipped_scan`).
+    #[test]
+    fn greedy_matches_the_unskipped_scan() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || next_random(&mut state);
+        let configs = [
+            SamplingConfig::default(),
+            SamplingConfig {
+                repeat_penalty: 1.1,
+                presence_penalty: 0.5,
+                frequency_penalty: 0.5,
+                ..SamplingConfig::default()
+            },
+            // A large penalty that lifts negative logits above the rest.
+            SamplingConfig { repeat_penalty: 1e30, ..SamplingConfig::default() },
+            // Divides a positive repeated logit by zero: refused.
+            SamplingConfig { repeat_penalty: 0.0, ..SamplingConfig::default() },
+            // Scales a repeated zero logit by infinity: NaN, also refused.
+            SamplingConfig { repeat_penalty: f32::INFINITY, ..SamplingConfig::default() },
+        ];
+        for round in 0..3000 {
+            let n = 1 + (next() % 400) as usize;
+            let mut logits: Vec<f32> =
+                (0..n).map(|_| ((next() % 2001) as f32 - 1000.0) / 64.0).collect();
+            for _ in 0..next() % 4 {
+                let at = (next() as usize) % n;
+                logits[at] = match next() % 6 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    3 => -0.0,
+                    // Ties with an existing value.
+                    _ => logits[(next() as usize) % n],
+                };
+            }
+            let mut penalties: Vec<TokenPenalty> = (0..next() % 12)
+                .map(|_| TokenPenalty {
+                    token: (next() % n as u64) as TokenId,
+                    generated_count: (next() % 3) as u32,
+                    repeated: (next() % 2) as u32,
+                })
+                .collect();
+            penalties.sort_by_key(|penalty| penalty.token);
+            penalties.dedup_by_key(|penalty| penalty.token);
+            let mask: Vec<bool> = (0..n).map(|_| next() % 4 != 0).collect();
+            let config = &configs[round % configs.len()];
+            for mask in [None, Some(&mask[..])] {
+                let expected = reference_greedy(&logits, config, &penalties, mask);
+                let got = greedy_scan(&logits, config, &penalties, mask);
+                assert_eq!(
+                    got.as_ref().map_err(ToString::to_string),
+                    expected.as_ref().map_err(ToString::to_string),
+                    "round={round} masked={}",
+                    mask.is_some()
+                );
+            }
+        }
     }
 
     #[test]

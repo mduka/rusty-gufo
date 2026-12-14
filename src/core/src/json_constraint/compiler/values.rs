@@ -105,7 +105,7 @@ impl<'a> Compiler<'a> {
                 Some(check) => check.clone(),
                 None => {
                     let check = if value.is_string() {
-                        JsonSchemaLexeme::string(&self.string_predicate(schema))?
+                        self.string_lexeme(&self.string_predicate(schema))?
                     } else {
                         JsonSchemaLexeme::number(schema, false)?
                     };
@@ -260,14 +260,15 @@ impl<'a> Compiler<'a> {
         root: bool,
     ) -> Result<u32, SchemaError> {
         if self.values.string_open.is_empty() || self.values.keyword_root {
-            let json_string = self.lexeme(JsonSchemaLexeme::string(predicate)?);
+            let json_string = self.string_lexeme(predicate)?;
+            let json_string = self.lexeme(json_string);
             if root && self.values.keyword_root {
                 let python = self.python_string(predicate)?;
                 return self.alt(vec![json_string, python]);
             }
             return Ok(json_string);
         }
-        let raw = JsonSchemaLexeme::raw_string(predicate, &self.values.string_close)?;
+        let raw = self.raw_string_lexeme(predicate, &self.values.string_close)?;
         let nullable = raw.check(b"").complete;
         let mut text = self.lexeme(raw);
         if nullable {
