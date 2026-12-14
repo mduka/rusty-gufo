@@ -3662,13 +3662,13 @@ fn retokenized_answer_continues_the_live_frontier() {
         acquire(&cache, &[90, 91], true).invalidate();
         let mut prompt = vec![1, 2, 22, 50, 6];
         let mut stable = 0;
-        assert!(cache.align_to_live_frontier(&mut prompt, &mut stable, 4096, false));
+        assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, false));
         assert_eq!(prompt, [1, 2, 20, 21, 50, 6]);
         let mut resumed = acquire(&cache, &prompt, true);
         assert_eq!(resumed.cached_tokens(), frontier.len());
         resumed.invalidate();
         let mut edited = vec![1, 2, 22, 34, 50, 6];
-        assert!(!cache.align_to_live_frontier(&mut edited, &mut stable, 4096, false));
+        assert!(!cache.align_to_live_frontier(&mut edited, &mut None, &mut stable, 4096, false));
     }
     {
         // After a restart the frontier is durable only, and its tokens live
@@ -3689,7 +3689,7 @@ fn retokenized_answer_continues_the_live_frontier() {
                 .expect("cache");
         let mut prompt = vec![1, 2, 22, 50, 6];
         let mut stable = 0;
-        assert!(cache.align_to_live_frontier(&mut prompt, &mut stable, 4096, false));
+        assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, false));
         assert_eq!(prompt, [1, 2, 20, 21, 50, 6]);
         let mut resumed = acquire(&cache, &prompt, true);
         assert!(resumed.restored_from_disk());
@@ -3707,7 +3707,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         commit(&cache, &[1, 2, 22, 50, 6, 7], 5);
         let mut retry = vec![1, 2, 22, 50, 6];
         let mut stable = 0;
-        assert!(!cache.align_to_live_frontier(&mut retry, &mut stable, 4096, false));
+        assert!(!cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, false));
         assert!(retry == [1, 2, 22, 50, 6] && stable == 0);
     }
     {
@@ -3725,7 +3725,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         // The stable boundary before the user turn moves with the rewrite.
         let mut retry = vec![1, 2, 22, 50, 6];
         let mut stable = 4;
-        assert!(cache.align_to_live_frontier(&mut retry, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, true));
         assert!(retry == aligned && stable == 5);
         let mut again = acquire_stable(&cache, &retry, stable);
         assert!(again.cache_hit());
@@ -3733,12 +3733,12 @@ fn retokenized_answer_continues_the_live_frontier() {
         // "sk\u{fd}" ends at the same text as the frontier's "sk" "\u{fd}".
         let mut retry = vec![1, 2, 22, 50, 6];
         let mut stable = 3;
-        assert!(cache.align_to_live_frontier(&mut retry, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, true));
         assert!(retry == aligned && stable == 4);
         // Without that checkpoint a prompt ending inside the frontier stays.
         let mut shorter = vec![1, 2, 22, 50];
         let mut stable = 0;
-        assert!(!cache.align_to_live_frontier(&mut shorter, &mut stable, 4096, true));
+        assert!(!cache.align_to_live_frontier(&mut shorter, &mut None, &mut stable, 4096, true));
         assert_eq!(shorter, [1, 2, 22, 50]);
     }
     {
@@ -3748,7 +3748,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         commit(&cache, &[1, 40, 42, 50], 1);
         let mut prompt = vec![1, 40, 50, 6];
         let mut stable = 0;
-        assert!(cache.align_to_live_frontier(&mut prompt, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, true));
         let aligned = [1, 40, 42, 50, 6];
         assert_eq!(prompt, aligned);
         let mut lease = acquire(&cache, &prompt, true);
@@ -3760,7 +3760,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         // The stable boundary after the trimmed edge maps across it.
         let mut retry = vec![1, 40, 50, 6];
         let mut stable = 3;
-        assert!(cache.align_to_live_frontier(&mut retry, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, true));
         assert!(retry == aligned && stable == 4);
         let mut again = acquire(&cache, &retry, true);
         assert!(again.cache_hit() && again.cached_tokens() == aligned.len());
@@ -3773,7 +3773,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         let mut prompt = prompt.to_vec();
         let original = prompt.clone();
         let mut stable = 0;
-        if !cache.align_to_live_frontier(&mut prompt, &mut stable, 4096, trimmed) {
+        if !cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, trimmed) {
             assert!(prompt == original && stable == 0);
             return None;
         }
@@ -3822,7 +3822,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         commit(&cache, &[1, 40, 42, 50], 1);
         let mut prompt = vec![1, 40, 50, 6];
         let mut stable = 0;
-        assert!(cache.align_to_live_frontier(&mut prompt, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, true));
         assert_eq!(prompt, vec![1, 40, 42, 50, 6]);
         let mut lease = acquire(&cache, &prompt, true);
         assert!(lease.cache_hit() && lease.cached_tokens() == 4);
@@ -3830,7 +3830,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         append(&runner, &mut lease, &[6, 7]);
         lease.commit(Vec::new(), None, vec![1, 40, 42, 50, 6, 7]).expect("commit");
         let mut next = vec![1, 40, 50, 6, 7, 8];
-        assert!(cache.align_to_live_frontier(&mut next, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut next, &mut None, &mut stable, 4096, true));
         assert_eq!(next, vec![1, 40, 42, 50, 6, 7, 8]);
     }
     let cache = off(&runner);
@@ -3839,7 +3839,8 @@ fn retokenized_answer_continues_the_live_frontier() {
     let unchanged = |prompt: &[Token], stable: usize, limit: usize| {
         let mut changed = prompt.to_vec();
         let mut new_stable = stable;
-        let aligned = cache.align_to_live_frontier(&mut changed, &mut new_stable, limit, true);
+        let aligned =
+            cache.align_to_live_frontier(&mut changed, &mut None, &mut new_stable, limit, true);
         !aligned && changed == prompt && new_stable == stable
     };
     // Already the frontier's own tokens.
@@ -3856,7 +3857,7 @@ fn retokenized_answer_continues_the_live_frontier() {
     assert!(unchanged(&[1, 2, 3, 22, 4, 30, 31, 5, 6, 7], 0, 11));
     let mut prompt = vec![1, 2, 3, 22, 4, 30, 31, 5, 6, 7];
     let mut stable = 8;
-    assert!(cache.align_to_live_frontier(&mut prompt, &mut stable, 4096, true));
+    assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, true));
     assert_eq!(prompt, vec![1, 2, 3, 20, 21, 4, 32, 33, 5, 6, 7]);
     assert_eq!(stable, 9);
     let mut lease = cache
@@ -3867,8 +3868,285 @@ fn retokenized_answer_continues_the_live_frontier() {
     // A busy frontier is not offered.
     let mut busy = vec![1, 2, 3, 22, 4, 30, 31, 5, 6, 7];
     let mut busy_stable = 0;
-    assert!(!cache.align_to_live_frontier(&mut busy, &mut busy_stable, 4096, true));
+    assert!(!cache.align_to_live_frontier(&mut busy, &mut None, &mut busy_stable, 4096, true));
     lease.invalidate();
+}
+
+use component_fixture::{FAKE_IMAGE_TOKEN, FakeImage};
+
+/// The images of a [`FakeContext`], each `(first, count, pixels)`
+/// (`MovableImages::Make`).
+fn images(images: &[(usize, usize, u8)], movable: bool) -> Option<Arc<FakeContext>> {
+    let images = images.iter().map(|&(first, count, pixels)| FakeImage { first, count, pixels });
+    Some(Arc::new(FakeContext::with_images(images.collect(), movable)))
+}
+
+/// Gufo #1539: the replayed answer re-tokenizes as in #1154, and the prompt
+/// carries images. Images after the replaced tokens move with the rewrite;
+/// those the frontier ran must be the same ones (Gufo #1610, #1726,
+/// `RetokenizedAnswerMovesLaterImages`).
+#[test]
+fn retokenized_answer_moves_later_images() {
+    const IMAGE: Token = FAKE_IMAGE_TOKEN;
+    let runner = Arc::new(FakeRunner::with_hooks(TextHooks));
+    let off =
+        || ComponentTextCache::new(runner.clone(), 1, 0, None, false, 0, false).expect("cache");
+    let acquire = |cache: &ComponentTextCache<FakeRunner>,
+                   prompt: &[Token],
+                   context: Option<Arc<FakeContext>>| {
+        cache
+            .acquire(prompt, None, context, true, 0, true, true)
+            .expect("acquire")
+            .expect("not cancelled")
+    };
+    let retry_checkpoint = |lease: &mut ComponentLease<FakeRunner>, tokens: &[Token]| {
+        let bytes = lease.capture_bytes().expect("capture bytes");
+        assert!(lease.try_reserve_snapshot(
+            bytes,
+            tokens.len(),
+            false,
+            SnapshotPurpose::Retry,
+            tokens
+        ));
+        let snapshot = lease.capture().expect("capture");
+        assert!(lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false) != 0);
+    };
+    // Commits `frontier`, whose reply the model generated from `reply` on.
+    let commit = |cache: &ComponentTextCache<FakeRunner>,
+                  frontier: &[Token],
+                  reply: usize,
+                  context: Option<Arc<FakeContext>>| {
+        let mut lease = acquire(cache, &frontier[..reply], context);
+        lease.prepare_prefill(reply);
+        append(&runner, &mut lease, frontier);
+        lease.commit(Vec::new(), None, frontier.to_vec()).expect("commit");
+    };
+    // The live frontier's tokens the aligned prompt resumes, or none.
+    let resume = |frontier: &[Token],
+                  reply: usize,
+                  frontier_context: Option<Arc<FakeContext>>,
+                  prompt: &[Token],
+                  context: Option<Arc<FakeContext>>,
+                  aligned: &[Token],
+                  moved: &[(usize, u8)]|
+     -> Option<usize> {
+        let cache = off();
+        commit(&cache, frontier, reply, frontier_context);
+        let mut prompt = prompt.to_vec();
+        let mut context = context;
+        let (original, original_context) = (prompt.clone(), context.clone());
+        let mut stable = 0;
+        if !cache.align_to_live_frontier(&mut prompt, &mut context, &mut stable, 4096, true) {
+            assert!(
+                prompt == original
+                    && match (&context, &original_context) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (a, b) => a.is_none() && b.is_none(),
+                    }
+            );
+            return None;
+        }
+        assert_eq!(prompt, aligned);
+        let placed = &context.as_ref().expect("a context").images;
+        assert_eq!(
+            placed.iter().map(|image| (image.first, image.pixels)).collect::<Vec<_>>(),
+            moved
+        );
+        let mut lease = acquire(&cache, &prompt, context);
+        let cached = lease.cached_tokens();
+        lease.invalidate();
+        Some(cached)
+    };
+    // A text-only frontier, then the session's first image.
+    assert_eq!(
+        resume(
+            &[1, 2, 20, 21, 50],
+            2,
+            None,
+            &[1, 2, 22, 50, 6, IMAGE, IMAGE, 7],
+            images(&[(5, 2, 9)], true),
+            &[1, 2, 20, 21, 50, 6, IMAGE, IMAGE, 7],
+            &[(6, 9)]
+        ),
+        Some(5)
+    );
+    // A frontier with an image, then a second one.
+    let imaged = [1, IMAGE, IMAGE, 2, 20, 21, 50];
+    assert_eq!(
+        resume(
+            &imaged,
+            4,
+            images(&[(1, 2, 9)], true),
+            &[1, IMAGE, IMAGE, 2, 22, 50, 6, IMAGE, IMAGE, 7],
+            images(&[(1, 2, 9), (6, 2, 8)], true),
+            &[1, IMAGE, IMAGE, 2, 20, 21, 50, 6, IMAGE, IMAGE, 7],
+            &[(1, 9), (7, 8)]
+        ),
+        Some(imaged.len())
+    );
+    // The turn after: the frontier kept the aligned tokens and the image it
+    // ran, and the next prompt re-tokenizes the reply before that image
+    // again.
+    let after = [1, 2, 20, 21, 50, 6, IMAGE, IMAGE, 7, 9];
+    assert_eq!(
+        resume(
+            &after,
+            9,
+            images(&[(6, 2, 9)], true),
+            &[1, 2, 22, 50, 6, IMAGE, IMAGE, 7, 9, 11, IMAGE, IMAGE],
+            images(&[(5, 2, 9), (10, 2, 8)], true),
+            &[1, 2, 20, 21, 50, 6, IMAGE, IMAGE, 7, 9, 11, IMAGE, IMAGE],
+            &[(6, 9), (11, 8)]
+        ),
+        Some(after.len())
+    );
+    // Not when that image's pixels differ from the frontier's.
+    assert_eq!(
+        resume(
+            &after,
+            9,
+            images(&[(6, 2, 9)], true),
+            &[1, 2, 22, 50, 6, IMAGE, IMAGE, 7, 9, 11],
+            images(&[(5, 2, 7)], true),
+            &[],
+            &[]
+        ),
+        None
+    );
+    // The frontier ran other pixels at the same placeholders.
+    assert_eq!(
+        resume(
+            &imaged,
+            4,
+            images(&[(1, 2, 7)], true),
+            &[1, IMAGE, IMAGE, 2, 22, 50, 6],
+            images(&[(1, 2, 9)], true),
+            &[],
+            &[]
+        ),
+        None
+    );
+    // A context that cannot move its images keeps the rendered tokens.
+    assert_eq!(
+        resume(
+            &[1, 2, 20, 21, 50],
+            2,
+            None,
+            &[1, 2, 22, 50, 6, IMAGE, IMAGE, 7],
+            images(&[(5, 2, 9)], false),
+            &[],
+            &[]
+        ),
+        None
+    );
+    // The frontier's session went to another request, as a cancelled
+    // stream's continuation takes it: the frontier is retained in RAM only,
+    // with the identity of the image it ran.
+    for pixels in [9, 7] {
+        let cache = cache(&runner, 1);
+        commit(&cache, &after, 9, images(&[(6, 2, 9)], true));
+        acquire(&cache, &[90, 91], None).invalidate();
+        let mut prompt = vec![1, 2, 22, 50, 6, IMAGE, IMAGE, 7, 9, 11, IMAGE, IMAGE];
+        let mut context = images(&[(5, 2, pixels), (10, 2, 8)], true);
+        let mut stable = 0;
+        let aligned =
+            cache.align_to_live_frontier(&mut prompt, &mut context, &mut stable, 4096, true);
+        // Not when the frontier ran other pixels.
+        assert_eq!(aligned, pixels == 9);
+        if !aligned {
+            continue;
+        }
+        assert_eq!(prompt, [1, 2, 20, 21, 50, 6, IMAGE, IMAGE, 7, 9, 11, IMAGE, IMAGE]);
+        let mut lease = acquire(&cache, &prompt, context);
+        assert_eq!(lease.cached_tokens(), after.len());
+        lease.invalidate();
+    }
+    // A turn branched off the frontier, as a stream the client cancelled to
+    // send the next turn does: the live frontier now ends in other text, and
+    // the retained one ends in whitespace the template trimmed from the
+    // reply, which only a live frontier's reply edges allow. The checkpoint
+    // of the aligned image prompt still serves a re-tokenization.
+    for pixels in [9, 7] {
+        let cache = cache(&runner, 1);
+        let image_prompt = &after[..9];
+        let trimmed = [1, 2, 20, 21, 50, 6, IMAGE, IMAGE, 7, 9, 42];
+        let image_context = images(&[(6, 2, 9)], true);
+        let mut lease = acquire(&cache, image_prompt, image_context.clone());
+        lease.prepare_prefill(image_prompt.len());
+        append(&runner, &mut lease, image_prompt);
+        retry_checkpoint(&mut lease, image_prompt);
+        append(&runner, &mut lease, &[9, 42]);
+        lease.commit(Vec::new(), None, trimmed.to_vec()).expect("commit");
+        // The branch: another user turn (13) and its cancelled reply (14).
+        let mut branch = trimmed.to_vec();
+        branch.push(13);
+        let mut next = acquire(&cache, &branch, image_context.clone());
+        assert_eq!(next.cached_tokens(), trimmed.len());
+        next.prepare_prefill(branch.len());
+        append(&runner, &mut next, &[13, 14]);
+        branch.push(14);
+        next.commit(Vec::new(), None, branch).expect("commit");
+        let mut prompt = vec![1, 2, 22, 50, 6, IMAGE, IMAGE, 7, 9, 11];
+        let mut context = images(&[(5, 2, pixels)], true);
+        let mut stable = 0;
+        let aligned =
+            cache.align_to_live_frontier(&mut prompt, &mut context, &mut stable, 4096, true);
+        // Not when the checkpoint ran other pixels.
+        assert_eq!(aligned, pixels == 9);
+        if !aligned {
+            continue;
+        }
+        assert_eq!(prompt, [1, 2, 20, 21, 50, 6, IMAGE, IMAGE, 7, 9, 42, 11]);
+        let mut resumed = acquire(&cache, &prompt, context);
+        assert_eq!(resumed.cached_tokens(), trimmed.len());
+        resumed.invalidate();
+    }
+    // Prefill stopped before the request's first image, as a cancel
+    // retaining partial prefill does: the frontier ran no image, so a
+    // text-only follow-up resumes it as it would without the image (Gufo
+    // #1725, #1726).
+    for image in [false, true] {
+        let cache = off();
+        let prefix = [1, 2, 20, 21, 50];
+        let full = [&prefix[..], &[6, IMAGE, IMAGE, 7]].concat();
+        let context = if image { images(&[(6, 2, 9)], true) } else { None };
+        let mut lease = acquire(&cache, &full, context);
+        lease.prepare_prefill(prefix.len());
+        append(&runner, &mut lease, &prefix);
+        lease.commit(Vec::new(), None, prefix.to_vec()).expect("commit");
+        let follow = [&prefix[..], &[8]].concat();
+        let mut resumed = acquire(&cache, &follow, None);
+        assert_eq!(resumed.cached_tokens(), prefix.len(), "image {image}");
+        resumed.invalidate();
+    }
+    // A re-tokenized prompt ending inside a live frontier, where the
+    // frontier's later image turn began: the retry checkpoint there serves
+    // it, whatever image the frontier ran after it (Gufo #1725, #1726).
+    for image in [false, true] {
+        let cache = cache(&runner, 1);
+        let split = [1, 2, 20, 21, 50, 6];
+        let rest = [IMAGE, IMAGE, 7];
+        let mut extended = [&split[..], &rest[..]].concat();
+        let context = if image { images(&[(6, 2, 9)], true) } else { None };
+        let mut lease = acquire(&cache, &extended, context);
+        lease.prepare_prefill(split.len());
+        append(&runner, &mut lease, &split);
+        retry_checkpoint(&mut lease, &split);
+        lease.prepare_prefill(extended.len());
+        append(&runner, &mut lease, &rest);
+        append(&runner, &mut lease, &[8]);
+        extended.push(8);
+        lease.commit(Vec::new(), None, extended).expect("commit");
+        assert_eq!(cache.cached_prefix_tokens(&split, None, false), split.len());
+        let mut retry = vec![1, 2, 22, 50, 6];
+        let mut context = None;
+        let mut stable = 0;
+        assert!(cache.align_to_live_frontier(&mut retry, &mut context, &mut stable, 4096, true));
+        assert_eq!(retry, split);
+        let mut resumed = acquire(&cache, &retry, context);
+        assert_eq!(resumed.cached_tokens(), split.len(), "image {image}");
+        resumed.invalidate();
+    }
 }
 
 /// Accounts a fully committed disk-capture pool without its bytes.

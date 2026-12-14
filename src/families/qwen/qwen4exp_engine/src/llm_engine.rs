@@ -1105,6 +1105,19 @@ impl PromptContext for Qwen4expPrompt {
     fn tokenization_independent(&self) -> bool {
         self.0.tokenization_independent()
     }
+
+    /// The images move with a realigned answer (`QwenImageContext::Realigned`,
+    /// Gufo #1610).
+    fn realigned(
+        &self,
+        tokens: &[Token],
+        common: usize,
+        seam: usize,
+        aligned_seam: usize,
+    ) -> Option<Self> {
+        let moved = self.0.realigned(tokens, common, seam, aligned_seam)?;
+        Some(Self(Arc::new(moved)))
+    }
 }
 
 impl ImagePrompt for Qwen4expPrompt {

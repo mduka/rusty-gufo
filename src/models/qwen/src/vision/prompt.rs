@@ -9,6 +9,7 @@ use gufo_core::image::{Image, decode_image};
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_core::text::{
     ChatMessage, ChatRequest, ChatTool, ContinuationInputPrefix, Error, PromptContext, Result,
+    Token, find_placeholder_run,
 };
 use sha2::{Digest, Sha256};
 
@@ -151,6 +152,9 @@ pub struct Prompt {
     /// version and the encoder identity; empty without images. The tokens
     /// remain a separate key.
     pub cache_identity: Vec<u8>,
+    /// The encoder identity `cache_identity` starts with; empty without
+    /// images.
+    pub encoder_identity: String,
 }
 
 impl Prompt {
@@ -163,6 +167,23 @@ impl Prompt {
             .find(|image| (image.grid.offset as usize) < token_count)
             .map_or(&[], |image| &image.prefix_identity)
     }
+}
+
+/// The cache identity's start: the preprocessing version and the encoder
+/// identity (`StartIdentity`).
+fn start_identity(encoder_identity: &str) -> Sha256 {
+    let mut identity = Sha256::new();
+    identity.update(PREPROCESSING);
+    identity.update(encoder_identity.as_bytes());
+    identity
+}
+
+/// An image's placement and pixels in the cache identity (`HashImage`).
+fn hash_image(identity: &mut Sha256, grid: &ImageGrid, pixels: &Image) {
+    for value in [grid.offset, grid.height, grid.width] {
+        identity.update(value.to_le_bytes());
+    }
+    identity.update(&pixels.pixels);
 }
 
 /// Renders and tokenizes `messages`, decoding and resizing every image.
@@ -190,9 +211,7 @@ pub fn prepare(
         prompt.tokens.extend_from_slice(&tokens);
         Ok(())
     };
-    let mut identity = Sha256::new();
-    identity.update(PREPROCESSING);
-    identity.update(encoder_identity.as_bytes());
+    let mut identity = start_identity(encoder_identity);
     let mut cursor = 0;
     let mut offsets = rendered.image_offsets.iter();
     // Qwen4 may render tool results in another order; the images follow it
@@ -225,10 +244,7 @@ pub fn prepare(
                 "image tokens exceed model context",
             ));
         }
-        for value in [grid.offset, grid.height, grid.width] {
-            identity.update(value.to_le_bytes());
-        }
-        identity.update(&pixels.pixels);
+        hash_image(&mut identity, &grid, &pixels);
         prompt.tokens.resize(prompt.tokens.len() + count, IMAGE_TOKEN);
         prompt.rope.images.push(grid);
         prompt.images.push(Arc::new(PreparedImage {
@@ -246,8 +262,62 @@ pub fn prepare(
     prompt.rope.validate(max_context)?;
     if !prompt.images.is_empty() {
         prompt.cache_identity = identity.finalize().to_vec();
+        prompt.encoder_identity = encoder_identity.to_owned();
     }
     Ok(prompt)
+}
+
+/// `prompt` for `tokens`, another tokenization of its text that keeps its
+/// first `common` tokens and continues with its tokens from `seam` on at
+/// `aligned_seam` (`Realign`, Gufo #1539, #1610): images after the seam
+/// move, images inside `[common, seam)` move in order to the image-pad runs
+/// `tokens` holds there, and the cache identity follows them. `None` when
+/// an image straddles `common` or `seam`, or its pads are not found.
+pub fn realign(
+    prompt: &Prompt,
+    tokens: &[TokenId],
+    common: usize,
+    seam: usize,
+    aligned_seam: usize,
+) -> Option<Prompt> {
+    let shift = |position: usize| {
+        if position >= seam { position - seam + aligned_seam } else { position }
+    };
+    let mut out = Prompt {
+        tokens: tokens.to_vec(),
+        stable_prefix_tokens: shift(prompt.stable_prefix_tokens),
+        encoder_identity: prompt.encoder_identity.clone(),
+        ..Prompt::default()
+    };
+    let mut identity = start_identity(&prompt.encoder_identity);
+    // Where the next replaced image's pads may begin.
+    let mut from = common;
+    for image in &prompt.images {
+        let mut grid = image.grid;
+        let offset = grid.offset as usize;
+        let count = grid.height as usize * grid.width as usize;
+        if offset + count > common && offset < seam {
+            if offset < common || offset + count > seam {
+                return None;
+            }
+            let at = find_placeholder_run(tokens.get(..aligned_seam)?, from, IMAGE_TOKEN, count)?;
+            grid.offset = at as u32;
+            from = at + count;
+        } else {
+            grid.offset = shift(offset) as u32;
+        }
+        hash_image(&mut identity, &grid, &image.pixels);
+        out.rope.images.push(grid);
+        out.images.push(Arc::new(PreparedImage {
+            pixels: Arc::clone(&image.pixels),
+            grid,
+            prefix_identity: identity.clone().finalize().into(),
+        }));
+    }
+    if !out.images.is_empty() {
+        out.cache_identity = identity.finalize().to_vec();
+    }
+    Some(out)
 }
 
 /// A request's image prompt as the serving prompt context
@@ -284,6 +354,18 @@ impl PromptContext for ImageContext {
 
     fn cache_prefixes(&self) -> &[ContinuationInputPrefix] {
         &self.cache_prefixes
+    }
+
+    /// The images move with the rewritten tokens ([`realign`]).
+    fn realigned(
+        &self,
+        tokens: &[Token],
+        common: usize,
+        seam: usize,
+        aligned_seam: usize,
+    ) -> Option<Self> {
+        let moved = realign(&self.prompt, tokens, common, seam, aligned_seam)?;
+        Some(Self::new(Arc::new(moved)))
     }
 }
 

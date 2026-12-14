@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use gufo_core::sampling::SamplingConfig;
 use gufo_core::text::{
-    ErrorKind, GenerationErrorCode, PromptTooLong, TextSchedulingProfile, Token,
+    ContinuationInputPrefix, ErrorKind, GenerationErrorCode, PromptTooLong, TextSchedulingProfile,
+    Token,
 };
 use gufo_serve::backend::{
     FinishReason, GenerationResult, PromptProgress, StreamCallbacks, TokenPiece,
@@ -3446,6 +3447,246 @@ fn shared_state_waits_in_order() {
     );
 }
 
+/// A conversation whose live frontier already holds over half of the shared
+/// state admits its next turn without waiting for state, as concurrent
+/// continuations do after a held request, and an uncached request on the
+/// same prefix reclaims the unused frontier (Gufo #1673, #1716,
+/// `TestSharedStateContinuesOverHalfCapFrontier`).
+#[test]
+fn shared_state_continues_over_half_cap_frontier() {
+    let _serial = shared_state_serial();
+    const PAGE: usize = gufo_mem::PAGE_BYTES;
+    let control = FakeControl::new(Config {
+        // 16 pages at full context.
+        max_context: 16384,
+        shared_full_sessions: Some(1),
+        snapshots: true,
+        ..Config::default()
+    });
+    let scheduler = scheduler(&control, 3);
+    let shared = scheduler.shared_state_snapshot().expect("shared state");
+    assert_eq!(shared.shared_bytes, 16 * PAGE, "three sessions share one 16-page full context");
+
+    let prompt1 = labeled_prompt(40, 10000);
+    let r1 = wait(&mut submit(&scheduler, &prompt1, 1));
+    assert!(
+        !r1.cancelled && r1.tokens.len() == 1,
+        "turn 1 completes at 10,001 tokens (over half of the 16-page cap)"
+    );
+    let mut prompt2 = prompt1.clone();
+    prompt2.push(r1.tokens[0]);
+    prompt2.extend(500..700);
+    let r2 = wait(&mut submit(&scheduler, &prompt2, 1));
+    assert!(
+        !r2.cancelled && r2.tokens.len() == 1 && r2.cached_prompt_tokens == prompt1.len() + 1,
+        "turn 2 continues turn 1's live frontier without deadlocking"
+    );
+    let mid = scheduler.shared_state_snapshot().expect("shared state");
+    assert_eq!(mid.waits, 0, "continuing an over-half-cap idle frontier needs no state wait");
+
+    // Two concurrent continuations behind a held request: the first takes
+    // the frontier once the holder finishes, and the second waits, then
+    // runs.
+    control.gate().block_prefill_label = Some(41);
+    let mut hold = submit(&scheduler, &labeled_prompt(41, 6000), 1);
+    control.wait_for_prefill(41);
+    let mut prompt3 = prompt2.clone();
+    prompt3.push(r2.tokens[0]);
+    prompt3.extend(800..1000);
+    let mut w1 = submit(&scheduler, &prompt3, 1);
+    let mut w2 = submit(&scheduler, &prompt3, 1);
+    control.release_prefill();
+    let (rh, rw1, rw2) = (wait(&mut hold), wait(&mut w1), wait(&mut w2));
+    assert!(
+        !rh.cancelled
+            && !rw1.cancelled
+            && !rw2.cancelled
+            && rw1.tokens.len() == 1
+            && rw2.tokens.len() == 1,
+        "queued over-half-cap continuations drain without deadlock"
+    );
+
+    // Without cache_prompt on the same long prompt, the reclaim drops the
+    // unused live frontier instead of protecting it forever.
+    let uncached = RequestMetadata { cache_prompt: false, ..RequestMetadata::default() };
+    let r3 = wait(
+        &mut scheduler
+            .submit(prompt3, 1, &SamplingConfig::with_temperature(0.0), None, false, uncached)
+            .expect("submit"),
+    );
+    assert!(
+        !r3.cancelled && r3.tokens.len() == 1 && r3.cached_prompt_tokens == 0,
+        "cache_prompt false reclaims an over-half-cap frontier"
+    );
+
+    drop(scheduler);
+    control.accounts.lock().expect("accounts").clear();
+    let ledger = gufo_mem::StateLedger::process();
+    assert!(
+        ledger.charged_bytes() == 0 && ledger.promise_cap() == 0,
+        "the ledger returns to zero after the over-half-cap continuations"
+    );
+}
+
+/// `std::mt19937`, so the property test draws Gufo's sequence.
+struct Mt19937 {
+    state: [u32; 624],
+    index: usize,
+}
+
+impl Mt19937 {
+    fn new(seed: u32) -> Self {
+        let mut state = [0u32; 624];
+        state[0] = seed;
+        for i in 1..624 {
+            let previous = state[i - 1];
+            state[i] =
+                1_812_433_253u32.wrapping_mul(previous ^ (previous >> 30)).wrapping_add(i as u32);
+        }
+        Self { state, index: 624 }
+    }
+
+    fn next(&mut self) -> u32 {
+        if self.index == 624 {
+            for i in 0..624 {
+                let y = (self.state[i] & 0x8000_0000) | (self.state[(i + 1) % 624] & 0x7fff_ffff);
+                let mut value = self.state[(i + 397) % 624] ^ (y >> 1);
+                if y & 1 != 0 {
+                    value ^= 0x9908_b0df;
+                }
+                self.state[i] = value;
+            }
+            self.index = 0;
+        }
+        let mut y = self.state[self.index];
+        self.index += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c_5680;
+        y ^= (y << 15) & 0xefc6_0000;
+        y ^ (y >> 18)
+    }
+
+    /// A draw below `bound` (`rng() % bound`).
+    fn below(&mut self, bound: usize) -> usize {
+        self.next() as usize % bound
+    }
+}
+
+/// A 1,000-step randomized property check across four sessions sharing 1.5
+/// full contexts (16 pages beside 8 fixed each, 16,384-token sessions): it
+/// mixes over-half-cap multi-turn continuations, branches, cold prompts,
+/// uncached requests and cancellations, and the charged state never exceeds
+/// the cap nor deadlocks (Gufo #1673, #1716,
+/// `TestSharedStateRandomizedProperty`).
+#[test]
+fn shared_state_randomized_property() {
+    let _serial = shared_state_serial();
+    // The generator is std::mt19937: its 10,000th draw from the default
+    // seed is the standard's check value.
+    let mut check = Mt19937::new(5489);
+    assert_eq!((0..10_000).map(|_| check.next()).last(), Some(4_123_659_995));
+    const PAGE: usize = gufo_mem::PAGE_BYTES;
+    let control = FakeControl::new(Config {
+        max_context: 16384,
+        shared_fixed_bytes: 8 * PAGE,
+        // 2 * (16 + 8) - 4 * 8 = 16 pages.
+        shared_full_sessions: Some(2),
+        snapshots: true,
+        ..Config::default()
+    });
+    let scheduler = scheduler(&control, 4);
+    let ledger = gufo_mem::StateLedger::process();
+    let cap = ledger.promise_cap();
+    assert!(
+        scheduler.shared_state_snapshot().is_some() && cap == 16 * PAGE,
+        "the property test's cap is 16 pages"
+    );
+
+    let mut rng = Mt19937::new(1673);
+    let mut histories: Vec<Vec<Token>> = Vec::new();
+    let mut inflight: std::collections::VecDeque<(SchedulerRequest, Vec<Token>)> =
+        std::collections::VecDeque::new();
+    let drain = |keep_max: usize,
+                 inflight: &mut std::collections::VecDeque<(SchedulerRequest, Vec<Token>)>,
+                 histories: &mut Vec<Vec<Token>>,
+                 rng: &mut Mt19937| {
+        while inflight.len() > keep_max {
+            assert!(ledger.charged_bytes() <= cap, "charged bytes stay within the cap");
+            let (mut handle, prompt) = inflight.pop_front().expect("in flight");
+            let result = handle.wait(None).expect("wait");
+            assert!(ledger.charged_bytes() <= cap, "charged bytes stay within the cap");
+            if !result.cancelled && !result.tokens.is_empty() {
+                let mut next = prompt;
+                next.extend_from_slice(&result.tokens);
+                if next.len() + 512 < 15500 {
+                    if histories.len() < 6 {
+                        histories.push(next);
+                    } else {
+                        let at = rng.below(histories.len());
+                        histories[at] = next;
+                    }
+                }
+            }
+        }
+    };
+
+    for step in 0..1000usize {
+        assert!(ledger.charged_bytes() <= cap, "charged bytes stay within the cap");
+        let mode = rng.below(10);
+        let mut metadata = RequestMetadata::default();
+        let mut prompt;
+        if !histories.is_empty() && mode < 6 {
+            // Continue or branch a conversation, often over half the cap.
+            prompt = histories[rng.below(histories.len())].clone();
+            if mode == 5 && prompt.len() > 2048 {
+                prompt.truncate(prompt.len() - 500);
+            }
+            let extra = 64 + rng.below(400);
+            for i in 0..extra {
+                if prompt.len() >= 15800 {
+                    break;
+                }
+                prompt.push((2000 + step * 3 + i) as Token);
+            }
+            metadata.cache_prompt = mode != 4;
+        } else {
+            // A cold prompt, half of them over half the cap (9 to 12 pages).
+            let length = if mode >= 8 { 9200 + rng.below(3000) } else { 512 + rng.below(4000) };
+            prompt = labeled_prompt((100 + step % 500) as Token, length);
+            metadata.cache_prompt = mode != 7;
+        }
+        let max_tokens = 1 + rng.below(4);
+        let handle = scheduler
+            .submit(
+                prompt.clone(),
+                max_tokens,
+                &SamplingConfig::with_temperature(0.0),
+                None,
+                false,
+                metadata,
+            )
+            .expect("submit");
+        if rng.below(7) == 0 {
+            handle.cancel();
+        }
+        inflight.push_back((handle, prompt));
+        if rng.below(5) == 0 && !inflight.is_empty() {
+            let at = rng.below(inflight.len());
+            inflight[at].0.cancel();
+        }
+        let keep = 3 + rng.below(4);
+        drain(keep, &mut inflight, &mut histories, &mut rng);
+    }
+    drain(0, &mut inflight, &mut histories, &mut rng);
+
+    drop(scheduler);
+    control.accounts.lock().expect("accounts").clear();
+    assert!(
+        ledger.charged_bytes() == 0 && ledger.promise_cap() == 0,
+        "the 1,000-step property test leaves no charged bytes"
+    );
+}
+
 /// Two requests that each decode to the end of the context need more than
 /// the shared state: one pauses until the other cannot grow either, then
 /// the most recently admitted is stopped with memory_pressure and the older
@@ -3613,11 +3854,12 @@ fn batch_completion_failure_isolation() {
 /// A runner may attach a prompt context to every request (Inkling 2 passes
 /// its tool names). A context that declares itself independent of the
 /// tokenization, and carries no cache inputs, keeps the replayed answer
-/// aligned to its frontier (#1154); any other context keeps the rendered
-/// tokens (Gufo #1427, `TestPromptContextAllowsFrontierAlignment`).
+/// aligned to its frontier (#1154), as does one that moves its image after
+/// the replayed answer (Gufo #1539); any other context keeps the rendered
+/// tokens (Gufo #1427, #1610, `TestPromptContextAllowsFrontierAlignment`).
 #[test]
 fn prompt_context_allows_frontier_alignment() {
-    for kind in 0..3 {
+    for kind in 0..4 {
         let control = FakeControl::new(Config {
             snapshots: true,
             incremental_text_is_exact: true,
@@ -3627,9 +3869,19 @@ fn prompt_context_allows_frontier_alignment() {
         let scheduler = scheduler(&control, 1);
         let first = wait(&mut submit(&scheduler, &[1, 10], 1));
         assert_eq!(first.tokens, expected_tokens(1, 1), "the answer samples 100");
-        let context = FakePromptContext {
-            independent: kind != 0,
-            identity: if kind == 2 { vec![1] } else { Vec::new() },
+        let context = if kind == 3 {
+            FakePromptContext {
+                identity: vec![1],
+                image: 4,
+                prefixes: vec![ContinuationInputPrefix { token_count: 4, identity: Vec::new() }],
+                ..FakePromptContext::default()
+            }
+        } else {
+            FakePromptContext {
+                independent: kind != 0,
+                identity: if kind == 2 { vec![1] } else { Vec::new() },
+                ..FakePromptContext::default()
+            }
         };
         // Pieces "10" and "0" replay the text of the sampled token 100.
         let replay = wait(
@@ -3647,7 +3899,7 @@ fn prompt_context_allows_frontier_alignment() {
                 )
                 .expect("submit"),
         );
-        let aligned = kind == 1;
+        let aligned = kind == 1 || kind == 3;
         assert!(
             replay.prompt_tokens == if aligned { 4 } else { 5 }
                 && (!aligned || replay.cached_prompt_tokens == 3),

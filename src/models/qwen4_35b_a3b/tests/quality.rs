@@ -396,6 +396,7 @@ fn image_snapshot_attachment(model: &mut Model) {
                 prefix_identity: identity,
             })],
             cache_identity: identity.to_vec(),
+            encoder_identity: String::new(),
         })
     };
     let (red, blue) = (image(false), image(true));

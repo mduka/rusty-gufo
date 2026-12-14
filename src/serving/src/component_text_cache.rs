@@ -47,6 +47,7 @@ use gufo_mem::{StateAccount, StateLedger, StateReservation};
 use sha2::{Digest, Sha256};
 
 use crate::continuation_types::{ContinuationLookup, SnapshotEventReason, SnapshotPurpose};
+use crate::frontier_text::{TrimEdges, frontier_text_end};
 use crate::logging::{self, LogLevel};
 use crate::pool::{TextRunnerDiskCacheOptions, TextRunnerRamCacheOptions};
 use crate::publication_wait::PendingPublication;
@@ -66,6 +67,60 @@ const STATE_MEMORY_SHORT: &str = "shared session state exhausted";
 pub struct StateClaim<'a> {
     pub tokens: usize,
     pub reservation: &'a mut StateReservation,
+    /// The pin of the idle live frontier the reservation credited
+    /// ([`ComponentTextCache::reserve_state`]): the acquire takes that slot
+    /// and lets go of the pin (Gufo #1716).
+    pub pinned_slot: &'a mut Option<SlotPin>,
+}
+
+/// State reserved ahead of choosing a session
+/// ([`ComponentTextCache::reserve_state`], `StateClaim`): the incremental
+/// ledger bytes, and the pin on the idle live frontier the prompt continues
+/// when the reservation credited it.
+#[derive(Debug)]
+pub struct ReservedState {
+    pub reservation: StateReservation,
+    pub pinned_slot: Option<SlotPin>,
+}
+
+/// A pin on the idle live frontier a reserved request continues
+/// (`SlotPin`, Gufo #1716): neither state reclaim nor another request's
+/// acquire takes that slot until the request's acquire does, or the pin
+/// drops with its ticket.
+pub struct SlotPin {
+    /// Gone with the cache: the pin then has nothing to release.
+    state: Weak<Mutex<State>>,
+    slot: usize,
+}
+
+impl SlotPin {
+    /// Pins `slot`; under the state lock (`PinSlotLocked`).
+    fn new(state: &Arc<Mutex<State>>, st: &mut State, slot: usize) -> Self {
+        st.entries[slot].reserved = true;
+        Self { state: Arc::downgrade(state), slot }
+    }
+
+    /// The acquire took the slot and cleared its mark under the state lock:
+    /// the pin releases nothing more (`Disarm`).
+    fn disarm(mut self) {
+        self.state = Weak::new();
+    }
+}
+
+impl std::fmt::Debug for SlotPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotPin").field("slot", &self.slot).finish_non_exhaustive()
+    }
+}
+
+impl Drop for SlotPin {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade()
+            && let Some(entry) = lock(&state).entries.get_mut(self.slot)
+        {
+            entry.reserved = false;
+        }
+    }
 }
 const PERSISTENCE_DEPTH: usize = 8;
 /// Backing that disk captures copy through when the RAM cache is off. It
@@ -840,6 +895,10 @@ struct Entry {
     /// Acquisition order; cold assignment replaces the oldest frontier.
     used: u64,
     busy: bool,
+    /// Pinned by [`ComponentTextCache::reserve_state`] for a request about
+    /// to continue this slot's live frontier, until its acquire takes the
+    /// slot or its ticket drops ([`SlotPin`]).
+    reserved: bool,
     /// A generated-frontier capture of this slot runs after its commit;
     /// admission waits for it (`frontier_ready`).
     frontier_active: bool,
@@ -3085,6 +3144,12 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         }
         let shared = &self.shared;
         let input = inputs(prompt.len(), context.as_deref())?;
+        let (claim, pinned_slot) = match state {
+            Some(StateClaim { tokens, reservation, pinned_slot }) => {
+                (Some((tokens, reservation)), Some(pinned_slot))
+            }
+            None => (None, None),
+        };
         let Some((found, index, mut live, reply_starts, reply_ends, common, history)) = self
             .select_entry(
                 prompt,
@@ -3094,6 +3159,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 cancelled,
                 run_copies.as_mut(),
                 waited_checkpoint,
+                pinned_slot,
             )?
         else {
             return Ok(None);
@@ -3164,13 +3230,13 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         // Claim the request's tokens before a restore or prefill writes
         // them. An older frontier's need falls to them; its pages past them
         // stay charged until reclaimed.
-        if let Some(claim) = state.filter(|claim| claim.tokens != 0)
+        if let Some((tokens, reservation)) = claim.filter(|&(tokens, _)| tokens != 0)
             && let Some(account) = shared.accounts[index].clone()
         {
-            if !account.claim(claim.tokens, Some(claim.reservation)) {
+            if !account.claim(tokens, Some(reservation)) {
                 return Err(Error::runtime(STATE_MEMORY_SHORT));
             }
-            let _ = account.set_need(claim.tokens);
+            let _ = account.set_need(tokens);
             lease.account = Some(account);
         }
         // Any error from here invalidates the lease (its drop).
@@ -3192,7 +3258,10 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// Picks the slot of an exact live continuation, or a cold slot, and
     /// marks it busy (the selection of `Acquire`). Taking a slot cold fails
     /// disk writes that read its rows in place: it waits once for those
-    /// worth it ([`Shared::await_writes`]), then selects again.
+    /// worth it ([`Shared::await_writes`]), then selects again. A request
+    /// whose reservation pinned a slot ([`SlotPin`]) takes that one, which
+    /// no other request takes meanwhile, and lets go of the pin (Gufo
+    /// #1716).
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn select_entry(
         &self,
@@ -3203,6 +3272,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         cancellation: Option<&CancellationCheck>,
         mut run_copies: Option<&mut RestoreRunner<'_>>,
         waited_checkpoint: u64,
+        pinned_slot: Option<&mut Option<SlotPin>>,
     ) -> Result<
         Option<(
             PrefixLookup,
@@ -3216,6 +3286,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     > {
         let shared = &self.shared;
         let cancelled = || cancellation.is_some_and(|check| check());
+        let pinned = pinned_slot.as_deref().and_then(Option::as_ref).map(|pin| pin.slot);
         let mut guard = lock(&shared.state);
         let mut awaited = false;
         let (found, index, live, common) = loop {
@@ -3253,9 +3324,18 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             }
             let mut selected = None;
             let mut live = None;
-            if let Some(location) = found.selected.as_ref().and_then(|s| s.live) {
+            if let Some(slot) = pinned {
+                if !st.entries[slot].busy {
+                    selected = Some(slot);
+                    live = found
+                        .selected
+                        .as_ref()
+                        .and_then(|s| s.live)
+                        .filter(|location| location.slot.0 as usize - 1 == slot);
+                }
+            } else if let Some(location) = found.selected.as_ref().and_then(|s| s.live) {
                 let index = location.slot.0 as usize - 1;
-                if !st.entries[index].busy {
+                if !st.entries[index].busy && !st.entries[index].reserved {
                     selected = Some(index);
                     live = Some(location);
                 }
@@ -3280,7 +3360,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 let rank = |i: usize| -> Rank { shared.cold_rank(st, i) };
                 let mut selected_rank: Option<Rank> = None;
                 for i in 0..st.entries.len() {
-                    if st.entries[i].busy {
+                    if st.entries[i].busy || st.entries[i].reserved {
                         continue;
                     }
                     let Some(current) = selected else {
@@ -3303,7 +3383,11 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     let mut ready: Option<(usize, Rank)> = None;
                     for i in 0..st.entries.len() {
                         let candidate = &st.entries[i];
-                        if i == current || candidate.busy || !shared.slots[i].execution_complete() {
+                        if i == current
+                            || candidate.busy
+                            || candidate.reserved
+                            || !shared.slots[i].execution_complete()
+                        {
                             continue;
                         }
                         let candidate_rank = rank(i);
@@ -3316,6 +3400,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                                 st.entries.iter().enumerate().any(|(j, other)| {
                                     j != i
                                         && !other.busy
+                                        && !other.reserved
                                         && other.live.is_some()
                                         && other
                                             .history
@@ -3377,6 +3462,10 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             }
         };
         let st = &mut *guard;
+        if let Some(pin) = pinned_slot.and_then(Option::take) {
+            st.entries[pin.slot].reserved = false;
+            pin.disarm();
+        }
         st.clock += 1;
         let clock = st.clock;
         let live_index = st.entries[index].live.take();
@@ -3619,27 +3708,41 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// model generated it; whitespace missing anywhere else is an edit. A
     /// frontier ending inside a prompt token continues with the rest of that
     /// token. `stable` follows the rewrite, and the prompt stays below
-    /// `max_tokens`. Returns whether the prompt changed.
+    /// `max_tokens`. A `context` that is not tokenization independent is
+    /// replaced by its [`realigned`](PromptContext::realigned) copy, and the
+    /// rewrite needs one whose inputs match the frontier's (Gufo #1539,
+    /// #1610). Returns whether the prompt changed.
     pub fn align_to_live_frontier(
         &self,
         prompt: &mut Vec<Token>,
+        context: &mut Option<Arc<R::PromptContext>>,
         stable: &mut usize,
         max_tokens: usize,
         trimmed: bool,
     ) -> bool {
         let shared = &self.shared;
         let state = lock(&shared.state);
+        // A context that holds no token positions follows any tokenization;
+        // others move their inputs through `realigned` (Gufo #1539).
+        let independent = context.as_deref().is_none_or(|context| {
+            context.tokenization_independent() && context.cache_identity().is_empty()
+        });
+        let movable = if independent { None } else { context.as_deref() };
+        // The rewritten prompt and context of the deepest frontier so far.
         let mut selected: Vec<Token> = Vec::new();
-        let (mut seam, mut exact_depth, mut aligned_stable) = (0, 0, 0);
+        let mut selected_context: Option<Arc<R::PromptContext>> = None;
+        let (mut depth, mut seam, mut split, mut exact_depth, mut aligned_stable) = (0, 0, 0, 0, 0);
         // The prompt's own tokens already begin a frontier, as an unchanged
         // retry does. Rewriting it to an older frontier's tokens would only
         // change what the identical request samples.
         let mut covered = false;
-        // Tokens for the rest of a prompt token the frontier ends inside.
-        let mut rest = Vec::new();
+        let Ok(prompt_inputs) = inputs(prompt.len(), movable) else {
+            return false;
+        };
         let original: &[Token] = prompt;
+        let original_context = context.as_ref();
         let original_stable = *stable;
-        let mut consider = |frontier: &[Token], edges: TrimEdges<'_>| {
+        let mut consider = |frontier: &[Token], frontier_input: &[u8], edges: TrimEdges<'_>| {
             let (prompt, stable) = (original, original_stable);
             let common = frontier.iter().zip(prompt.iter()).take_while(|(a, b)| a == b).count();
             if common == prompt.len() {
@@ -3647,11 +3750,15 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 return;
             }
             if common == frontier.len() {
-                exact_depth = exact_depth.max(frontier.len());
+                // Image placeholders repeat one token: other images are no
+                // continuation.
+                if at(&prompt_inputs, frontier.len()) == frontier_input {
+                    exact_depth = exact_depth.max(frontier.len());
+                }
                 return;
             }
             if common == 0
-                || (!selected.is_empty() && frontier.len() <= selected.len())
+                || (depth != 0 && frontier.len() <= depth)
                 || frontier.len() <= exact_depth
             {
                 return;
@@ -3662,17 +3769,13 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             };
             let mut frontier = frontier;
             let mut mapped = 0;
-            if end.frontier < frontier.len() {
-                // A prompt ending inside the frontier gains only from a
-                // checkpoint exactly at that end: an unchanged retry of an
-                // aligned prompt, whose fresh tokenization would otherwise
-                // diverge from the retained one.
+            // A prompt ending inside the frontier gains only from a
+            // checkpoint exactly at that end: an unchanged retry of an
+            // aligned prompt, whose fresh tokenization would otherwise
+            // diverge from the retained one.
+            let inside = end.frontier < frontier.len();
+            if inside {
                 frontier = &frontier[..end.frontier];
-                let query = shared.query(frontier, at(&CacheInput::plain(0, Vec::new()), 0));
-                if state.index().cached_prefix_tokens(&query).unwrap_or(0) != frontier.len() as Rows
-                {
-                    return;
-                }
                 // The whole prompt is rewritten, so its stable boundary moves
                 // to the frontier token boundary ending the same text, if
                 // there is one.
@@ -3692,9 +3795,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                         _ => return,
                     }
                 }
-                if (!selected.is_empty() && frontier.len() <= selected.len())
-                    || frontier.len() <= exact_depth
-                {
+                if (depth != 0 && frontier.len() <= depth) || frontier.len() <= exact_depth {
                     return;
                 }
             } else if stable != 0 && stable < end.prompt {
@@ -3719,22 +3820,58 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 }
                 tail = tokens;
             }
-            if frontier.len() + tail.len() + (prompt.len() - end.prompt) >= max_tokens {
+            let aligned_seam = frontier.len() + tail.len();
+            if aligned_seam + (prompt.len() - end.prompt) >= max_tokens {
                 return;
             }
-            selected = frontier.to_vec();
+            let mut aligned = Vec::with_capacity(aligned_seam + prompt.len() - end.prompt);
+            aligned.extend_from_slice(frontier);
+            aligned.extend_from_slice(&tail);
+            aligned.extend_from_slice(&prompt[end.prompt..]);
+            // Inputs after the seam move with the rewrite, and those before
+            // the frontier's end must be the ones the frontier ran.
+            let moved = match movable {
+                None => original_context.cloned(),
+                Some(context) => {
+                    match context.realigned(&aligned, common, end.prompt, aligned_seam) {
+                        Some(moved) => Some(Arc::new(moved)),
+                        None => return,
+                    }
+                }
+            };
+            let Ok(aligned_inputs) =
+                inputs(aligned.len(), if independent { None } else { moved.as_deref() })
+            else {
+                return;
+            };
+            if inside {
+                // The frontier's own identity covers its uncut end, which may
+                // hold a later image: the checkpoint at the cut checks the
+                // inputs reused (Gufo #1725, #1726).
+                let query = PrefixQuery {
+                    compatibility: shared.identity.clone(),
+                    tokens: frontier,
+                    input: aligned_inputs.through(frontier.len() as Rows),
+                    stable_prefix_tokens: 0,
+                    reuse: true,
+                };
+                if state.index().cached_prefix_tokens(&query).unwrap_or(0) != frontier.len() as Rows
+                {
+                    return;
+                }
+            } else if at(&aligned_inputs, frontier.len()) != frontier_input {
+                return;
+            }
+            selected = aligned;
+            selected_context = moved;
+            depth = frontier.len();
             seam = end.prompt;
+            split = tail.len();
             aligned_stable = if stable != 0 { mapped + tail.len() } else { 0 };
-            rest = tail;
         };
         for entry in &state.entries {
             let frontier = &entry.live_tokens;
-            // Positions of image inputs would move with the rewrite.
-            if entry.live.is_none()
-                || entry.busy
-                || frontier.is_empty()
-                || !entry.live_input.is_empty()
-            {
+            if entry.live.is_none() || entry.busy || frontier.is_empty() {
                 continue;
             }
             let edges = if trimmed {
@@ -3742,35 +3879,45 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             } else {
                 TrimEdges { starts: &[], ends: &[] }
             };
-            consider(frontier, edges);
+            consider(frontier, &entry.live_input, edges);
         }
-        // Retained checkpoints have no template whitespace-edge metadata:
-        // only byte-identical text is rewritten after a cold assignment or a
-        // restart.
-        state.index().visit_generated(&shared.identity, &mut |frontier| {
-            consider(frontier, TrimEdges { starts: &[], ends: &[] });
+        // Retained checkpoints have no template whitespace-edge metadata of
+        // their own: one that begins a live frontier shares its replies'
+        // edges, as when a cancelled stream continued it. Otherwise only
+        // byte-identical text may be rewritten, as after a cold assignment
+        // or a restart. A checkpoint carries its images' identity.
+        state.index().visit_generated(&shared.identity, &mut |frontier, input| {
+            let edges = state
+                .entries
+                .iter()
+                .find(|entry| {
+                    trimmed
+                        && entry.live.is_some()
+                        && !entry.busy
+                        && entry.live_tokens.starts_with(frontier)
+                })
+                .map_or(TrimEdges { starts: &[], ends: &[] }, |entry| TrimEdges {
+                    starts: &entry.reply_starts,
+                    ends: &entry.reply_ends,
+                });
+            consider(frontier, input, edges);
         });
-        if covered || selected.is_empty() || exact_depth >= selected.len() {
+        if covered || depth == 0 || exact_depth >= depth {
             return false;
         }
         if logging::enabled(LogLevel::Debug) {
             logging::debug(
                 "cache",
                 &format!(
-                    "event=frontier_aligned frontier_tokens={} prompt_seam={seam} split_tokens={} \
-                     prompt_tokens={}",
-                    selected.len(),
-                    rest.len(),
+                    "event=frontier_aligned frontier_tokens={depth} prompt_seam={seam} \
+                     split_tokens={split} prompt_tokens={}",
                     prompt.len()
                 ),
             );
         }
         *stable = aligned_stable;
-        let mut aligned = Vec::with_capacity(selected.len() + rest.len() + prompt.len() - seam);
-        aligned.extend_from_slice(&selected);
-        aligned.extend_from_slice(&rest);
-        aligned.extend_from_slice(&prompt[seam..]);
-        *prompt = aligned;
+        *prompt = selected;
+        *context = selected_context;
         true
     }
 
@@ -3924,7 +4071,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     }
 
     /// Charged bytes that [`reclaim_state`](Self::reclaim_state) could free:
-    /// tails of all sessions and idle sessions' frontiers.
+    /// tails of all sessions and idle sessions' frontiers, but none of a
+    /// pinned session's ([`SlotPin`]).
     pub fn reclaimable_state_bytes(&self) -> usize {
         if !self.shared_state() {
             return 0;
@@ -3934,6 +4082,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             .accounts
             .iter()
             .zip(&state.entries)
+            .filter(|(_, entry)| !entry.reserved)
             .filter_map(|(account, entry)| {
                 account.as_ref().map(|account| {
                     if entry.busy { account.tail_bytes() } else { account.charged_bytes() }
@@ -3942,13 +4091,111 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             .sum()
     }
 
+    /// Reserves `bytes` of shared state for `prompt` (`ReserveState`, Gufo
+    /// #1716). With `reuse`, the idle live frontier `prompt` continues, as
+    /// the prefix lookup with the stable boundary `stable` selects it, is
+    /// credited with what it holds and pinned ([`SlotPin`]): only the growth
+    /// beyond it is reserved, and neither reclaim nor another request takes
+    /// that slot before this request's acquire does. Other sessions' state
+    /// is reclaimed when short ([`reclaim_state`](Self::reclaim_state)).
+    /// `None` when the bytes do not fit now. Call where no model work is in
+    /// flight.
+    pub fn reserve_state(
+        &self,
+        bytes: usize,
+        prompt: &[Token],
+        context: Option<&R::PromptContext>,
+        write_wait: Duration,
+        reuse: bool,
+        stable: usize,
+    ) -> Option<ReservedState> {
+        let reservation = StateReservation::new(bytes);
+        if reservation.ok() {
+            return Some(ReservedState { reservation, pinned_slot: None });
+        }
+        drop(reservation);
+        if !self.shared_state() {
+            return None;
+        }
+        let shared = &self.shared;
+        let lookup_stable = stable.min(prompt.len());
+        let mut continued = 0;
+        let mut pinned_slot = None;
+        {
+            // A frontier capture after a commit runs alone on the device;
+            // admission waits for it, as an acquire does.
+            let guard = lock(&shared.state);
+            let mut guard = shared
+                .frontier_ready
+                .wait_while(guard, |st| st.entries.iter().any(|entry| entry.frontier_active))
+                .unwrap_or_else(PoisonError::into_inner);
+            let st = &mut *guard;
+            if let Some(catalog) = st.catalog.as_mut() {
+                catalog.reconcile(st.retention.index_mut());
+            }
+            let continues = if reuse {
+                inputs(prompt.len(), context)
+                    .ok()
+                    .and_then(|input| {
+                        st.index()
+                            .lookup(&PrefixQuery {
+                                compatibility: shared.identity.clone(),
+                                tokens: prompt,
+                                input,
+                                stable_prefix_tokens: lookup_stable as Rows,
+                                reuse: true,
+                            })
+                            .ok()
+                    })
+                    .and_then(|found| found.selected.and_then(|selected| selected.live))
+                    .map(|live| live.slot.0 as usize - 1)
+            } else {
+                None
+            };
+            if let Some(slot) = continues
+                && !st.entries[slot].busy
+                && !st.entries[slot].reserved
+                && let Some(account) = &shared.accounts[slot]
+            {
+                continued = account.charged_bytes();
+                if continued != 0 {
+                    pinned_slot = Some(SlotPin::new(&shared.state, st, slot));
+                }
+            }
+        }
+        let needed = bytes.saturating_sub(continued);
+        if needed == 0 {
+            return Some(ReservedState { reservation: StateReservation::new(0), pinned_slot });
+        }
+        let mut reservation = StateReservation::new(needed);
+        if !reservation.ok() {
+            drop(reservation);
+            // Waiters retry on every scheduler turn: skip the reclaim when
+            // even everything reclaimable would not cover them.
+            if StateLedger::process()
+                .chargeable_bytes()
+                .saturating_add(self.reclaimable_state_bytes())
+                < needed
+                || !self.reclaim_state(needed, prompt, context, write_wait, reuse, lookup_stable)
+            {
+                return None;
+            }
+            reservation = StateReservation::new(needed);
+            if !reservation.ok() {
+                return None;
+            }
+        }
+        Some(ReservedState { reservation, pinned_slot })
+    }
+
     /// Frees state pages of sessions until `bytes` can be charged to the
     /// shared budget (`ReclaimState`): first pages mapped past each
     /// session's need (no state lost), then the live frontiers of idle
     /// sessions, the cheapest to lose first, never the one `prompt` would
-    /// continue. Unmapping waits for the device: call it where no model work
-    /// is in flight (the scheduler, between work units). Returns whether
-    /// `bytes` can be charged now.
+    /// continue with `reuse` (looked up with the stable boundary `stable`)
+    /// nor a pinned one ([`SlotPin`]). Unmapping waits for the device: call
+    /// it where no model work is in flight (the scheduler, between work
+    /// units). Returns whether `bytes` can be charged now.
     ///
     /// A frontier that a disk write still reads in place goes last, and
     /// stays while the write is younger than `write_wait`: dropping it would
@@ -3961,6 +4208,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         prompt: &[Token],
         context: Option<&R::PromptContext>,
         write_wait: Duration,
+        reuse: bool,
+        stable: usize,
     ) -> bool {
         let ledger = StateLedger::process();
         if !self.shared_state() || ledger.chargeable_bytes() >= bytes {
@@ -4007,7 +4256,9 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 .iter_mut()
                 .enumerate()
                 .filter(|(i, entry)| {
-                    shared.accounts[*i].is_some() && (entry.busy || entry.live.is_some())
+                    shared.accounts[*i].is_some()
+                        && !entry.reserved
+                        && (entry.busy || entry.live.is_some())
                 })
                 .map(|(i, entry)| (i, entry.observed_writes().tokens))
                 .collect()
@@ -4038,27 +4289,35 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         let mut order: Vec<(usize, Option<Instant>, ColdRank)> = {
             let mut guard = lock(&shared.state);
             let st = &mut *guard;
-            let keep = inputs(prompt.len(), context)
-                .ok()
-                .and_then(|input| {
-                    st.index()
-                        .lookup(&PrefixQuery {
-                            compatibility: shared.identity.clone(),
-                            tokens: prompt,
-                            input,
-                            stable_prefix_tokens: prompt.len() as Rows,
-                            reuse: true,
-                        })
-                        .ok()
-                })
-                .and_then(|found| found.selected.and_then(|selected| selected.live))
-                .map(|live| live.slot.0 as usize - 1);
+            let keep = if reuse {
+                inputs(prompt.len(), context)
+                    .ok()
+                    .and_then(|input| {
+                        st.index()
+                            .lookup(&PrefixQuery {
+                                compatibility: shared.identity.clone(),
+                                tokens: prompt,
+                                input,
+                                stable_prefix_tokens: stable.min(prompt.len()) as Rows,
+                                reuse: true,
+                            })
+                            .ok()
+                    })
+                    .and_then(|found| found.selected.and_then(|selected| selected.live))
+                    .map(|live| live.slot.0 as usize - 1)
+            } else {
+                None
+            };
             let mut order = Vec::new();
             for i in 0..st.entries.len() {
                 let Some(account) = &shared.accounts[i] else {
                     continue;
                 };
-                if st.entries[i].busy || keep == Some(i) || account.charged_bytes() == 0 {
+                if st.entries[i].busy
+                    || st.entries[i].reserved
+                    || keep == Some(i)
+                    || account.charged_bytes() == 0
+                {
                     continue;
                 }
                 let writing = st.entries[i].observed_writes().since;
@@ -4079,7 +4338,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             let worker = {
                 let mut guard = lock(&shared.state);
                 let st = &mut *guard;
-                if st.entries[i].busy {
+                if st.entries[i].busy || st.entries[i].reserved {
                     continue;
                 }
                 if writing.is_some() && st.entries[i].observed_writes().since.is_some() {
@@ -4151,172 +4410,6 @@ struct Reclaimed {
     dropped_writes: usize,
     reassign_ms: f64,
     unmap_ms: f64,
-}
-
-/// Unicode White_Space and the separators Python's `str.strip` also
-/// removes: what chat templates trim from the ends of message content.
-fn trimmed_whitespace(text: &[u8]) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    let mut i = 0;
-    while i < text.len() {
-        let lead = text[i];
-        let mut cp = u32::from(lead);
-        let mut length = 1;
-        if lead >= 0x80 {
-            // No whitespace needs four bytes.
-            if lead & 0xE0 == 0xC0 {
-                cp = u32::from(lead & 0x1F);
-                length = 2;
-            } else if lead & 0xF0 == 0xE0 {
-                cp = u32::from(lead & 0x0F);
-                length = 3;
-            } else {
-                return false;
-            }
-            if i + length > text.len() {
-                return false;
-            }
-            for &next in &text[i + 1..i + length] {
-                if next & 0xC0 != 0x80 {
-                    return false;
-                }
-                cp = (cp << 6) | u32::from(next & 0x3F);
-            }
-        }
-        let whitespace = (0x09..=0x0D).contains(&cp)
-            || cp == 0x20
-            || (0x1C..=0x1F).contains(&cp)
-            || cp == 0x85
-            || cp == 0xA0
-            || cp == 0x1680
-            || (0x2000..=0x200A).contains(&cp)
-            || cp == 0x2028
-            || cp == 0x2029
-            || cp == 0x202F
-            || cp == 0x205F
-            || cp == 0x3000;
-        if !whitespace {
-            return false;
-        }
-        i += length;
-    }
-    true
-}
-
-/// Where the text of all of a frontier ends in a prompt.
-struct FrontierEnd {
-    /// Prompt tokens the frontier's text covers.
-    prompt: usize,
-    /// Bytes of the last of them past the frontier's end, when it ends
-    /// inside one, as a reply cut off by the token limit can.
-    partial: Vec<u8>,
-    /// Frontier tokens whose text the prompt covers: all of them, or fewer
-    /// when the whole prompt is byte-identical text ending at a frontier
-    /// token boundary (an unchanged retry of a prompt that was itself
-    /// aligned).
-    frontier: usize,
-}
-
-/// Where a chat template may have trimmed whitespace from a reply in the
-/// frontier: at the start of a reply, or at its end or before its final
-/// (end-of-turn) token. Without a template nothing was trimmed.
-#[derive(Clone, Copy)]
-struct TrimEdges<'a> {
-    starts: &'a [usize],
-    ends: &'a [usize],
-}
-
-/// Where the text of all of `frontier` ends in `prompt`, or `None` when the
-/// texts differ first. A prompt whose whole text exactly equals a longer
-/// prefix of the frontier, ending at one of its token boundaries, covers that
-/// prefix. Only tokens past an ID mismatch are decoded; equal IDs at a shared
-/// boundary are skipped as they are. Frontier whitespace the prompt lacks
-/// matches only at the edges of a reply, where the frontier ends or both
-/// continue with the same token.
-fn frontier_text_end<R: TextModelRunner>(
-    frontier: &[Token],
-    prompt: &[Token],
-    common: usize,
-    runner: &R,
-    edges: TrimEdges<'_>,
-) -> Option<FrontierEnd> {
-    let piece = |token: Token| runner.decode(&[token]).unwrap_or_default();
-    let (mut f, mut p) = (common, common);
-    // Bytes one side has consumed past the other's last token boundary.
-    let mut ahead: Vec<u8> = Vec::new();
-    let mut frontier_ahead = false;
-    // Whitespace was just dropped at a reply edge. A prompt ending there
-    // would gain whitespace it never had, unless later text follows the edge.
-    let mut trimmed = false;
-    loop {
-        if ahead.is_empty() {
-            if f == frontier.len() {
-                return Some(FrontierEnd { prompt: p, partial: Vec::new(), frontier: f });
-            }
-            if p == prompt.len() {
-                if trimmed || f == common {
-                    return None;
-                }
-                return Some(FrontierEnd { prompt: p, partial: Vec::new(), frontier: f });
-            }
-            if frontier[f] == prompt[p] {
-                f += 1;
-                p += 1;
-                trimmed = false;
-                continue;
-            }
-            trimmed = false;
-            ahead = piece(frontier[f]);
-            f += 1;
-            frontier_ahead = true;
-            if ahead.is_empty() {
-                return None;
-            }
-        }
-        let (lagging, at) = if frontier_ahead { (prompt, &mut p) } else { (frontier, &mut f) };
-        if *at == lagging.len() {
-            if frontier_ahead {
-                return None;
-            }
-            return Some(FrontierEnd { prompt: p, partial: ahead, frontier: f });
-        }
-        let next = piece(lagging[*at]);
-        *at += 1;
-        let n = ahead.len().min(next.len());
-        if next.is_empty() || ahead[..n] != next[..n] {
-            *at -= 1;
-            if !frontier_ahead || !trimmed_whitespace(&ahead) {
-                return None;
-            }
-            // `ahead` is the rest of frontier token f - 1; all of it when the
-            // whitespace starts at that token.
-            let first = f - 1;
-            let whole = ahead.len() == piece(frontier[first]).len();
-            while f < frontier.len()
-                && frontier[f] != prompt[p]
-                && trimmed_whitespace(&piece(frontier[f]))
-            {
-                f += 1;
-            }
-            if f < frontier.len() && frontier[f] != prompt[p] {
-                return None;
-            }
-            if !edges.ends.contains(&f) && (!whole || !edges.starts.contains(&first)) {
-                return None;
-            }
-            trimmed = true;
-            ahead.clear();
-            continue;
-        }
-        if next.len() <= ahead.len() {
-            ahead.drain(..n);
-        } else {
-            ahead = next[n..].to_vec();
-            frontier_ahead = !frontier_ahead;
-        }
-    }
 }
 
 /// Clears a slot's frontier barrier and wakes admission unless a frontier
@@ -6316,11 +6409,10 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let mut async_frontier = false;
         if capture_frontier {
             let mut state = lock(&shared.state);
-            async_frontier = state
-                .entries
-                .iter()
-                .enumerate()
-                .all(|(i, e)| i == self.index || (!e.busy && !e.frontier_active));
+            async_frontier =
+                state.entries.iter().enumerate().all(|(i, e)| {
+                    i == self.index || (!e.busy && !e.reserved && !e.frontier_active)
+                });
             if async_frontier {
                 state.entries[self.index].frontier_active = true;
                 barrier.armed = true;
@@ -6350,7 +6442,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
             self.invalidate();
             return Err(error.into());
         }
-        let live_input = at(&self.input, self.prompt.len());
+        // The inputs the frontier ran: prefill may have stopped before a
+        // later image of the prompt (Gufo #1725, #1726).
+        let live_input = at(&self.input, live_tokens.len().min(self.prompt.len()));
         let mut guard = lock(&shared.state);
         let state = &mut *guard;
         let entry = &mut state.entries[self.index];

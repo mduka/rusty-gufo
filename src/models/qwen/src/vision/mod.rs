@@ -17,7 +17,7 @@ pub use input::VisionInput;
 pub(crate) use prompt::context_exceeded;
 pub use prompt::{
     ImageContext, ImageGrid, PreparedImage, Prompt, RopeLayout, count_request_tokens,
-    count_request_tokens_with, prepare, prepare_request, prepare_request_with,
+    count_request_tokens_with, prepare, prepare_request, prepare_request_with, realign,
     validate_image_grids,
 };
 pub use resize::resize_image;

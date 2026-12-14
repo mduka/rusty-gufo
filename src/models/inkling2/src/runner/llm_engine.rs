@@ -42,7 +42,7 @@ use crate::state_layout::{
     StateMeta, VISITS, can_capture_in_pass, next_pass,
 };
 use crate::text::gufo_adapter as ga;
-use crate::vision::prompt::{cache_identity, image_counts, place_images, refuse_images};
+use crate::vision::prompt::{image_counts, place_images, refuse_images};
 
 /// The parts the inventory names a state's components by.
 mod parts {
@@ -517,13 +517,15 @@ impl PromptFormat<Inkling2PromptContext> for Inkling2Runner {
         }
         if let Some(vision) = self.vision.as_ref().filter(|_| !images.is_empty()) {
             place_images(&mut images, &rendered.image_positions)?;
+            for e in &mut images {
+                e.placeholder = tokens[e.first];
+            }
             // The tokens (placeholders) are a separate key, so a prefix
             // reuses state only when its images are the same pixels at the
             // same positions.
-            let identity = cache_identity(vision.identity(), &images);
-            context.cache_identity = identity.complete;
-            context.cache_prefixes = identity.prefixes;
             context.images = images;
+            context.vision_identity = vision.identity().to_owned();
+            context.identify_images();
         }
         Ok(Some(TextPreparedPrompt {
             tokens,

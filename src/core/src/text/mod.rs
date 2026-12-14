@@ -22,7 +22,7 @@ pub use runner::{
     TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerMeasuredResources,
     TextRunnerNgramRows, TextRunnerResourceClaim, TextRunnerState, TextSchedulingProfile, Token,
     cgroup_available_bytes, component_cache_hooks, default_advance_batch, default_decode_batch,
-    default_decode_step, host_snapshot_budget_bytes, host_snapshot_ceiling_bytes,
-    meminfo_available_bytes, meminfo_sample, prefix_input_identity, sample_host_meminfo,
-    sample_host_memory, set_cache_log,
+    default_decode_step, find_placeholder_run, host_snapshot_budget_bytes,
+    host_snapshot_ceiling_bytes, meminfo_available_bytes, meminfo_sample, prefix_input_identity,
+    sample_host_meminfo, sample_host_memory, set_cache_log,
 };

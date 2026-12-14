@@ -35,7 +35,7 @@ use gufo_core::sampling::{SamplerState, collect_logprobs};
 use gufo_core::text::{
     self, CancellationCheck, ContinuationInputPrefix, Error, PromptContext, Result,
     TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextPrefillPass, TextPrefillProgress,
-    TextPrefillStep, TextRunnerAdvance, TextRunnerDecode, Token,
+    TextPrefillStep, TextRunnerAdvance, TextRunnerDecode, Token, find_placeholder_run,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, MappedFile};
 
@@ -54,7 +54,7 @@ use crate::state_layout::{Block, can_capture_in_pass, next_pass};
 use crate::text::gguf_meta::TokenizerData;
 use crate::text::tokenizer::Tokenizer;
 use crate::text::tool_dialect as dialect;
-use crate::vision::prompt::{PromptImage, Vision};
+use crate::vision::prompt::{PromptImage, Vision, cache_identity};
 
 mod llm_engine;
 
@@ -467,10 +467,21 @@ pub struct Inkling2PromptContext {
     tokens: Vec<i32>,
     /// The request's images, placed at their placeholders.
     images: Vec<PromptImage>,
+    /// With images: the encoder identity their cache identity starts with.
+    vision_identity: String,
     /// With images: the encoder's and every image's identity, and the
     /// identities of the prefixes before each image ([`cache_identity`]).
     cache_identity: Vec<u8>,
     cache_prefixes: Vec<ContinuationInputPrefix>,
+}
+
+impl Inkling2PromptContext {
+    /// The cache identity of the placed images (`IdentifyImages`).
+    fn identify_images(&mut self) {
+        let identity = cache_identity(&self.vision_identity, &self.images);
+        self.cache_identity = identity.complete;
+        self.cache_prefixes = identity.prefixes;
+    }
 }
 
 impl PromptContext for Inkling2PromptContext {
@@ -488,6 +499,57 @@ impl PromptContext for Inkling2PromptContext {
     /// (`TokenizationIndependent`).
     fn tokenization_independent(&self) -> bool {
         self.images.is_empty()
+    }
+
+    /// Images move with the text after the seam; their rows do not depend
+    /// on position (`Realigned`, Gufo #1610).
+    fn realigned(
+        &self,
+        aligned: &[Token],
+        common: usize,
+        seam: usize,
+        aligned_seam: usize,
+    ) -> Option<Self> {
+        // Where the next replaced image's placeholders may begin.
+        let mut from = common;
+        let mut images = Vec::with_capacity(self.images.len());
+        for e in &self.images {
+            let first = if e.first + e.count <= common {
+                e.first
+            } else if e.first >= seam {
+                e.first - seam + aligned_seam
+            } else if e.first >= common && e.first + e.count <= seam {
+                let at = find_placeholder_run(
+                    aligned.get(..aligned_seam)?,
+                    from,
+                    e.placeholder,
+                    e.count,
+                )?;
+                from = at + e.count;
+                at
+            } else {
+                return None;
+            };
+            images.push(e.moved_to(first));
+        }
+        let mut out = Self {
+            call_required: self.call_required,
+            single_call: self.single_call,
+            call_names: self.call_names.clone(),
+            header_names: self.header_names,
+            tokens: if self.tokens.is_empty() {
+                Vec::new()
+            } else {
+                aligned.iter().map(|&t| t as i32).collect()
+            },
+            images,
+            vision_identity: self.vision_identity.clone(),
+            ..Self::default()
+        };
+        if !out.images.is_empty() {
+            out.identify_images();
+        }
+        Some(out)
     }
 }
 
@@ -2661,5 +2723,63 @@ mod tests {
             });
             assert!(runs.iter().all(|c| c.load(Ordering::Relaxed) == 1), "{threads} {n} {sampled}");
         }
+    }
+
+    /// A prompt with images moves them with a realigned answer: placeholders
+    /// after the seam shift, placeholders inside the replaced tokens move to
+    /// their runs there, and the identity is that of images placed at the
+    /// new positions; an image straddling the seam refuses (Gufo #1610).
+    #[test]
+    fn realigned_images_follow_the_rewritten_tokens() {
+        use gufo_core::image::Image;
+
+        use crate::vision::image_cache::DecodedImage;
+
+        const PAD: Token = 77;
+        let image = |shade: u8, placed: usize| {
+            let decoded =
+                DecodedImage::new(Image::new(40, 80, vec![shade; 40 * 80 * 3]).expect("an image"));
+            let mut image = PromptImage::new(Arc::new(decoded));
+            image.first = placed;
+            image.placeholder = PAD;
+            image
+        };
+        let context = |images: Vec<PromptImage>, tokens: &[Token]| {
+            let mut context = Inkling2PromptContext {
+                tokens: tokens.iter().map(|&t| t as i32).collect(),
+                call_names: vec![vec![5, 6]],
+                images,
+                vision_identity: "inkling2-vision".into(),
+                ..Inkling2PromptContext::default()
+            };
+            context.identify_images();
+            context
+        };
+        // Two-row images at 1 and 6; the answer at 4..6 is re-tokenized into
+        // three tokens.
+        let prompt = [1, PAD, PAD, 2, 22, 50, PAD, PAD, 7];
+        assert_eq!(image(1, 0).count, 2);
+        let original = context(vec![image(1, 1), image(2, 6)], &prompt);
+        let aligned = [1, PAD, PAD, 2, 20, 21, 50, PAD, PAD, 7];
+        let moved = original.realigned(&aligned, 4, 6, 7).expect("moved");
+        let expected = context(vec![image(1, 1), image(2, 7)], &aligned);
+        assert_eq!(moved.cache_identity, expected.cache_identity);
+        assert_eq!(moved.cache_prefixes, expected.cache_prefixes);
+        assert_eq!(moved.tokens, expected.tokens);
+        assert_eq!(moved.call_names, original.call_names);
+        assert_eq!(
+            moved.images.iter().map(|e| (e.first, e.placeholder)).collect::<Vec<_>>(),
+            [(1, PAD), (7, PAD)]
+        );
+        // Both images inside the replaced tokens move to their runs there.
+        let shifted = [9, 1, PAD, PAD, 2, 22, 50, PAD, PAD, 7];
+        let inside = original.realigned(&shifted, 0, prompt.len(), shifted.len()).expect("moved");
+        assert_eq!(
+            inside.cache_identity,
+            context(vec![image(1, 2), image(2, 7)], &[]).cache_identity
+        );
+        // Replaced tokens may not cover part of an image.
+        assert!(original.realigned(&aligned, 2, 6, 7).is_none());
+        assert!(original.realigned(&aligned, 4, 7, 8).is_none());
     }
 }

@@ -877,12 +877,12 @@ impl PrefixIndex {
         found
     }
 
-    /// Visits the usable generated frontiers of `compatibility` that carry
-    /// no non-text input identity, in entry order. The tokens are valid only
-    /// during the callback; copy them to retain. Durable-only frontiers are
-    /// rebuilt from the tree into a charged buffer and skipped when the
-    /// ledger cannot admit it (Gufo #1476).
-    pub fn visit_generated(&self, compatibility: &[u8], visit: &mut dyn FnMut(&[Token])) {
+    /// Visits the usable generated frontiers of `compatibility` with the
+    /// input identity at their boundary, in entry order. The tokens are
+    /// valid only during the callback; copy them to retain. Durable-only
+    /// frontiers are rebuilt from the tree into a charged buffer and skipped
+    /// when the ledger cannot admit it (Gufo #1476).
+    pub fn visit_generated(&self, compatibility: &[u8], visit: &mut dyn FnMut(&[Token], &[u8])) {
         let Ok(tree) = self.tree_of(compatibility) else {
             return;
         };
@@ -908,7 +908,7 @@ impl PrefixIndex {
             let Ok(record) = self.record(IndexEntryId(id)) else {
                 continue;
             };
-            if record.tree == tree && record.input().is_empty() && durable_only(record) {
+            if record.tree == tree && durable_only(record) {
                 any = true;
                 deepest = deepest.max(record.boundary() as usize);
             }
@@ -938,15 +938,15 @@ impl PrefixIndex {
             let Ok(record) = self.record(IndexEntryId(id)) else {
                 continue;
             };
-            if record.tree != tree || !record.input().is_empty() {
+            if record.tree != tree {
                 continue;
             }
             if let Some(checkpoint) = record.checkpoint.as_ref().filter(|_| resident(record)) {
-                visit(checkpoint.tokens());
+                visit(checkpoint.tokens(), record.input());
             } else if any && record.boundary() as usize <= deepest && durable_only(record) {
                 scratch.resize(record.boundary() as usize, 0);
                 if self.trie.copy_path(node, &mut scratch).is_ok() {
-                    visit(&scratch);
+                    visit(&scratch, record.input());
                 }
             }
         }

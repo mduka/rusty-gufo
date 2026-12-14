@@ -83,10 +83,65 @@ pub trait PromptContext: Send + Sync + 'static {
     /// (`TokenizationIndependent`, Gufo #1427). The host may then rewrite a
     /// replayed answer to the tokens a live frontier sampled for that text
     /// (#1154), as for a request without a context. A context with cache
-    /// inputs is never rewritten. The default keeps the rendered tokens.
+    /// inputs is rewritten only through [`realigned`](Self::realigned). The
+    /// default keeps the rendered tokens.
     fn tokenization_independent(&self) -> bool {
         false
     }
+
+    /// The context for `tokens`, another tokenization of this prompt's text
+    /// that keeps its first `common` tokens and continues with its tokens
+    /// from `seam` on at `aligned_seam` (`Realigned`, Gufo #1539). Inputs
+    /// before `common` stay, inputs at or after `seam` move by
+    /// `aligned_seam - seam`, and inputs inside `[common, seam)` move, in
+    /// order, to where `tokens` repeats their placeholders before
+    /// `aligned_seam` ([`find_placeholder_run`]); their cache identities
+    /// follow the moved positions. The host keeps the rewrite only when the
+    /// identity up to the frontier's end is the frontier's own. `None` when
+    /// an input straddles `common` or `seam`, when its placeholders are not
+    /// found, or when the context cannot move its inputs, as the default
+    /// does: the host then keeps the rendered tokens.
+    fn realigned(
+        &self,
+        tokens: &[Token],
+        common: usize,
+        seam: usize,
+        aligned_seam: usize,
+    ) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        let _ = (tokens, common, seam, aligned_seam);
+        None
+    }
+}
+
+/// For [`PromptContext::realigned`]: the first run of exactly `count`
+/// `placeholder` tokens in `tokens` at or after `from`
+/// (`FindPlaceholderRun`).
+pub fn find_placeholder_run(
+    tokens: &[Token],
+    from: usize,
+    placeholder: Token,
+    count: usize,
+) -> Option<usize> {
+    let mut i = from;
+    while i + count <= tokens.len() {
+        if tokens[i] != placeholder || (i != 0 && tokens[i - 1] == placeholder) {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < tokens.len() && tokens[end] == placeholder {
+            end += 1;
+        }
+        if end - i == count {
+            return Some(i);
+        }
+        // The token at `end` is no placeholder: no run starts there.
+        i = end + 1;
+    }
+    None
 }
 
 /// The prompt context of runners without model-owned prompt inputs.
@@ -1239,5 +1294,23 @@ mod batch_fallback_tests {
             log.snapshot(),
             BatchFallbacks { count: 2, last_reason: Some("second".to_owned()) }
         );
+    }
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_runs_match_their_whole_length() {
+        let tokens = [1, 9, 9, 2, 9, 9, 9, 3, 9, 9];
+        assert_eq!(find_placeholder_run(&tokens, 0, 9, 2), Some(1));
+        assert_eq!(find_placeholder_run(&tokens, 2, 9, 2), Some(8));
+        assert_eq!(find_placeholder_run(&tokens, 0, 9, 3), Some(4));
+        // A run is found only from its first token.
+        assert_eq!(find_placeholder_run(&tokens, 5, 9, 3), None);
+        assert_eq!(find_placeholder_run(&tokens, 0, 9, 1), None);
+        assert_eq!(find_placeholder_run(&tokens[..9], 0, 9, 1), Some(8));
+        assert_eq!(find_placeholder_run(&tokens, 0, 9, 4), None);
     }
 }

@@ -2232,7 +2232,7 @@ fn visit_generated_rebuilds_durable_only_paths() {
     let visit = |f: &Tiered| {
         let index = f.index();
         let mut seen: Vec<Vec<Token>> = Vec::new();
-        index.visit_generated(&identity, &mut |tokens| {
+        index.visit_generated(&identity, &mut |tokens, _input| {
             // Reentrant lookups stay valid.
             let _ =
                 index.cached_prefix_tokens(&PrefixQuery::new(identity.clone(), tokens, Vec::new()));

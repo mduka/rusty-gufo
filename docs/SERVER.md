@@ -2080,11 +2080,15 @@ refused as before. Every other budget (the RAM cache, snapshots, scratch) then
 sees what it would see with only the sessions that fit.
 
 A request reserves its prompt plus up to 8,192 generated tokens before it
-takes a session. When the shared state is short, the scheduler first unmaps
-pages mapped past each session's need, then drops idle sessions' live
-frontiers, cheapest to lose first and never the one the request continues; a
-frontier that a disk write still reads goes last and stays for up to 30 s
-from its capture (`event=state_reclaimed`). A request that still does not
+takes a session. A request that continues an idle session's live frontier
+(with `cache_prompt`) reserves only what it adds to the state that frontier
+already holds, and that session stays its own until the request takes it, so
+a conversation over half the shared state continues without waiting (Gufo
+#1716). When the shared state is short, the scheduler first unmaps pages
+mapped past each session's need, then drops idle sessions' live frontiers,
+cheapest to lose first and never the one the request continues; a frontier
+that a disk write still reads goes last and stays for up to 30 s from its
+capture (`event=state_reclaimed`). A request that still does not
 fit waits in arrival order (`event=state_wait`, `event=state_wait_end`). A
 decoding request claims 8,192 more tokens when fewer than 1,024 of its claim
 remain, and pauses when it cannot (`event=state_paused`,

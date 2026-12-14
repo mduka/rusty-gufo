@@ -24,9 +24,11 @@ use crate::vision::{
 };
 
 /// A request's image prompt ([`ImageContext`]) as an engine's prompt
-/// context: the same cache identities and prefill stops.
+/// context: the same cache identities and prefill stops. The second field
+/// says whether its images move when the host rewrites a replayed answer to
+/// a live frontier's tokens ([`QwenPromptFormat::realigning_images`]).
 #[derive(Clone)]
-pub struct QwenPrompt(pub Arc<ImageContext>);
+pub struct QwenPrompt(pub Arc<ImageContext>, bool);
 
 impl PromptContext for QwenPrompt {
     fn cache_identity(&self) -> &[u8] {
@@ -47,6 +49,20 @@ impl PromptContext for QwenPrompt {
 
     fn tokenization_independent(&self) -> bool {
         self.0.tokenization_independent()
+    }
+
+    fn realigned(
+        &self,
+        tokens: &[Token],
+        common: usize,
+        seam: usize,
+        aligned_seam: usize,
+    ) -> Option<Self> {
+        if !self.1 {
+            return None;
+        }
+        let moved = self.0.realigned(tokens, common, seam, aligned_seam)?;
+        Some(Self(Arc::new(moved), true))
     }
 }
 
@@ -150,6 +166,8 @@ pub struct QwenPromptFormat {
     /// Decoded and resized images of earlier requests.
     image_cache: ImageCache,
     max_context: u32,
+    /// The prompt contexts move their images ([`Self::realigning_images`]).
+    realigns: bool,
 }
 
 impl QwenPromptFormat {
@@ -159,7 +177,24 @@ impl QwenPromptFormat {
         vision: Option<Arc<Encoder>>,
         max_context: u32,
     ) -> Self {
-        Self { tokenizer, dialect, vision, image_cache: ImageCache::default(), max_context }
+        Self {
+            tokenizer,
+            dialect,
+            vision,
+            image_cache: ImageCache::default(),
+            max_context,
+            realigns: false,
+        }
+    }
+
+    /// Prompt contexts that move their images when the host rewrites a
+    /// replayed answer to the tokens a live frontier sampled
+    /// ([`PromptContext::realigned`], Gufo #1610): the runners of Gufo's
+    /// own Qwen models do. Without it a prompt with images keeps its
+    /// rendered tokens, as the default context of an extension does.
+    pub fn realigning_images(mut self) -> Self {
+        self.realigns = true;
+        self
     }
 
     /// The template options of `request` in the model's dialect.
@@ -199,7 +234,7 @@ impl PromptFormat<QwenPrompt> for QwenPromptFormat {
         )?;
         Ok(Some(TextPreparedPrompt {
             tokens: prepared.tokens,
-            context: context.map(|context| Arc::new(QwenPrompt(context))),
+            context: context.map(|context| Arc::new(QwenPrompt(context, self.realigns))),
             cache_prefix_tokens: prepared.cache_prefix_tokens,
         }))
     }
@@ -246,10 +281,13 @@ mod tests {
             prompt: Arc::new(crate::vision::Prompt::default()),
             cache_prefixes: vec![ContinuationInputPrefix { token_count: 3, identity: vec![7; 4] }],
         };
-        let prompt = QwenPrompt(Arc::new(context));
+        let prompt = QwenPrompt(Arc::new(context), true);
         assert_eq!(prompt.cache_prefixes().len(), 1);
         assert_eq!(prompt.cache_identity_for(2), prompt.0.cache_identity_for(2));
         assert_eq!(prompt.prefill_stop(5, true), 5);
         assert!(prompt.images().is_empty());
+        // Only the contexts of a realigning format move their images.
+        assert!(prompt.realigned(&[], 0, 0, 0).is_some());
+        assert!(QwenPrompt(Arc::clone(&prompt.0), false).realigned(&[], 0, 0, 0).is_none());
     }
 }

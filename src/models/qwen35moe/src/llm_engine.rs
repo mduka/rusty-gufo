@@ -1752,6 +1752,9 @@ impl<D: ServeDraft> QwenEngine<D> {
         };
         // One tokenizer for the token table and the prompt format.
         let tokenizer = Arc::new(tokenizer);
+        // The extension's image context keeps the default `Realigned`
+        // (Gufo #1610 moves images only for Gufo's own models): a prompt with
+        // images keeps its rendered tokens.
         let prompt = QwenPromptFormat::new(
             Arc::clone(&tokenizer),
             dialect,

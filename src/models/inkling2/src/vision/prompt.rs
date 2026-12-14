@@ -26,7 +26,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use gufo_core::image::decode_image;
-use gufo_core::text::{ChatRequest, ContinuationInputPrefix, Error, ImageDetail, Result};
+use gufo_core::text::{ChatRequest, ContinuationInputPrefix, Error, ImageDetail, Result, Token};
 use sha2::{Digest, Sha256};
 
 use super::encoder::VisionEncoder;
@@ -55,6 +55,8 @@ pub struct PromptImage {
     pub first: usize,
     /// Rows = placeholder tokens.
     pub count: usize,
+    /// The placeholder token, once placed.
+    pub placeholder: Token,
     /// Held while the rows are looked up or encoded (`ImageEntry::mutex`).
     encoding: Mutex<()>,
     rows: OnceLock<Arc<ImageRows>>,
@@ -74,7 +76,31 @@ impl PromptImage {
     /// An image whose placeholders are not placed yet.
     pub fn new(image: Arc<DecodedImage>) -> Self {
         let count = count_tokens(image.pixels.width as usize, image.pixels.height as usize);
-        Self { image, first: 0, count, encoding: Mutex::new(()), rows: OnceLock::new() }
+        Self {
+            image,
+            first: 0,
+            count,
+            placeholder: 0,
+            encoding: Mutex::new(()),
+            rows: OnceLock::new(),
+        }
+    }
+
+    /// This image at `first`, with the rows it has: they do not depend on
+    /// the position (`Inkling2PromptContext::Realigned`).
+    pub fn moved_to(&self, first: usize) -> Self {
+        let rows = OnceLock::new();
+        if let Some(encoded) = self.rows() {
+            let _ = rows.set(Arc::clone(encoded));
+        }
+        Self {
+            image: Arc::clone(&self.image),
+            first,
+            count: self.count,
+            placeholder: self.placeholder,
+            encoding: Mutex::new(()),
+            rows,
+        }
     }
 
     /// The rows, once [`Vision::ensure_rows`] produced them.

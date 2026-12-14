@@ -21,6 +21,7 @@ pub mod continuation_types;
 pub mod embedding_metrics;
 pub mod embedding_service;
 pub mod embeddings_api;
+mod frontier_text;
 pub mod generation_metrics;
 pub mod generation_parse;
 pub mod gpu_share;

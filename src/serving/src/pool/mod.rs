@@ -25,7 +25,7 @@ use gufo_core::text::{
 use gufo_mem::{SessionFit, StateLedger, StateReservation};
 
 pub use crate::component_text_cache::RestoreRunner;
-use crate::component_text_cache::{ComponentCacheMetrics, ComponentTextCache, StateClaim};
+use crate::component_text_cache::{ComponentCacheMetrics, ComponentTextCache, SlotPin, StateClaim};
 use crate::continuation_types::{ContinuationLookup, SnapshotEventReason, SnapshotPurpose};
 use crate::logging;
 use crate::publication_wait::PendingPublication;
@@ -195,11 +195,14 @@ impl<C> Default for AcquireOptions<C> {
     }
 }
 
-/// State a request reserved ahead of its session (`StateTicket`).
+/// State a request reserved ahead of its session (`StateTicket`), with the
+/// pin on the idle live frontier it continues when the reservation
+/// credited that frontier's state (Gufo #1716).
 #[derive(Debug)]
 pub struct StateTicket {
     pub tokens: usize,
     pub reservation: StateReservation,
+    pub pinned_slot: Option<SlotPin>,
 }
 
 struct Validated<R> {
@@ -499,39 +502,30 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         low.saturating_sub(1)
     }
 
-    /// Reserves `tokens` of state for a request about to be admitted, first
-    /// reclaiming idle sessions' state when short (never the frontier
-    /// `prompt` continues): `ReserveState`. `None` when they do not fit now.
-    /// Call where no model work is in flight.
+    /// Reserves `tokens` of state for a request about to be admitted
+    /// (`ReserveState`): with `reuse_prompt`, the idle live frontier
+    /// `prompt` continues (up to its stable boundary `cache_prefix_tokens`)
+    /// is credited and pinned, so only the growth is reserved (Gufo #1716);
+    /// idle sessions' state is reclaimed when short. `None` when they do not
+    /// fit now. Call where no model work is in flight.
     pub fn reserve_state(
         &self,
         tokens: usize,
         prompt: &[Token],
         context: Option<&R::PromptContext>,
+        reuse_prompt: bool,
+        cache_prefix_tokens: usize,
     ) -> Option<StateTicket> {
         let bytes = self.cache.state_bytes_for(tokens);
-        let reservation = StateReservation::new(bytes);
-        if reservation.ok() {
-            return Some(StateTicket { tokens, reservation });
-        }
-        drop(reservation);
-        // Waiters retry on every scheduler turn: skip the prefix lookup
-        // when even everything reclaimable would not cover them.
-        if StateLedger::process()
-            .chargeable_bytes()
-            .saturating_add(self.cache.reclaimable_state_bytes())
-            < bytes
-            || !self.cache.reclaim_state(
-                bytes,
-                prompt,
-                context,
-                ComponentTextCache::<R>::STATE_WRITE_WAIT,
-            )
-        {
-            return None;
-        }
-        let reservation = StateReservation::new(bytes);
-        reservation.ok().then_some(StateTicket { tokens, reservation })
+        let claim = self.cache.reserve_state(
+            bytes,
+            prompt,
+            context,
+            ComponentTextCache::<R>::STATE_WRITE_WAIT,
+            reuse_prompt,
+            cache_prefix_tokens,
+        )?;
+        Some(StateTicket { tokens, reservation: claim.reservation, pinned_slot: claim.pinned_slot })
     }
 
     /// Charged state bytes [`ComponentTextCache::reclaim_state`] could free.
@@ -558,7 +552,13 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         {
             return false;
         }
-        self.cache.reclaim_state(needed, request.prompt(), request.prompt_context(), Duration::ZERO)
-            && account.claim(tokens, None)
+        self.cache.reclaim_state(
+            needed,
+            request.prompt(),
+            request.prompt_context(),
+            Duration::ZERO,
+            true,
+            usize::MAX,
+        ) && account.claim(tokens, None)
     }
 }

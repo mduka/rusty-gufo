@@ -1911,12 +1911,15 @@ impl QwenEngine {
         };
         // One tokenizer for the token table and the prompt format.
         let tokenizer = Arc::new(tokenizer);
+        // Gufo's own Qwen runner moves a prompt's images with a realigned
+        // answer (`QwenImageContext::Realigned`, Gufo #1610).
         let prompt = QwenPromptFormat::new(
             Arc::clone(&tokenizer),
             gufo_qwen::chat_template::Dialect::Qwen38,
             core.vision.clone(),
             core.max_context,
-        );
+        )
+        .realigning_images();
         Ok(Self {
             device_probe: DeviceProbe::new().map_err(|e| engine(format!("device probe: {e}")))?,
             images: core.vision.is_some().then_some(QwenImages),

@@ -14,12 +14,12 @@ use gufo_cache::testing::FakeAdapter;
 use gufo_cache::{ResourceLedger, Rows};
 use gufo_core::sampling::{SamplingConfig, TokenLogprob, TokenLogprobs};
 use gufo_core::text::{
-    ChatRequest, ComponentCacheResources, DeviceStatus, Error, GenerationErrorCode, PromptContext,
-    Result, Sampler, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner,
-    TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextRunnerAdvance,
-    TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
-    TextRunnerState, TextSchedulingProfile, Token, default_advance_batch, default_decode_batch,
-    default_decode_step,
+    ChatRequest, ComponentCacheResources, ContinuationInputPrefix, DeviceStatus, Error,
+    GenerationErrorCode, PromptContext, Result, Sampler, TextDecodeSelection, TextDecodeStep,
+    TextExecutionPlan, TextModelRunner, TextPrefillPass, TextPrefillProgress, TextPrefillStep,
+    TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor,
+    TextRunnerResourceClaim, TextRunnerState, TextSchedulingProfile, Token, default_advance_batch,
+    default_decode_batch, default_decode_step,
 };
 use gufo_serve::backend::GenerationResult;
 use gufo_serve::pool::TextRunnerPool;
@@ -372,11 +372,15 @@ impl SlotFields for FakeFields {
 pub type FakeState = ObservedSlot<FakeFields>;
 
 /// A prompt context that may declare itself independent of the prompt's
-/// tokenization ([`PromptContext::tokenization_independent`]).
+/// tokenization ([`PromptContext::tokenization_independent`]), or carry a
+/// movable image ([`PromptContext::realigned`]).
 #[derive(Debug, Default)]
 pub struct FakePromptContext {
     pub independent: bool,
     pub identity: Vec<u8>,
+    /// A movable image at this position, or none (0).
+    pub image: usize,
+    pub prefixes: Vec<ContinuationInputPrefix>,
 }
 
 impl PromptContext for FakePromptContext {
@@ -384,8 +388,32 @@ impl PromptContext for FakePromptContext {
         &self.identity
     }
 
+    fn cache_prefixes(&self) -> &[ContinuationInputPrefix] {
+        &self.prefixes
+    }
+
     fn tokenization_independent(&self) -> bool {
         self.independent
+    }
+
+    /// The image moves with the tokens after the seam.
+    fn realigned(
+        &self,
+        _tokens: &[Token],
+        _common: usize,
+        seam: usize,
+        aligned_seam: usize,
+    ) -> Option<Self> {
+        if self.image == 0 || self.image < seam {
+            return None;
+        }
+        let image = self.image - seam + aligned_seam;
+        Some(Self {
+            independent: self.independent,
+            identity: self.identity.clone(),
+            image,
+            prefixes: vec![ContinuationInputPrefix { token_count: image, identity: Vec::new() }],
+        })
     }
 }
 

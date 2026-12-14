@@ -50,6 +50,7 @@ fn an_image_after_text_decodes_as_on_a_fresh_session() {
             prefix_identity: identity,
         })],
         cache_identity: identity.to_vec(),
+        encoder_identity: String::new(),
     });
     let tokens: Vec<i32> = red.tokens.iter().map(|&t| t as i32).collect();
 

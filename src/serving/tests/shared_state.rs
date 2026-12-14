@@ -1,13 +1,15 @@
 //! Shared session state in the component cache (Gufo #715, the
-//! `SharedStateReclaimWaitsForDiskWrites` case of
+//! `SharedStateReclaimWaitsForDiskWrites` and
+//! `SharedStateReserveCreditsContinuedFrontier` cases of
 //! `tests/cli/component_text_cache_test.cpp`), in a process of its own: the
 //! state ledger's promise cap is the process's, and every cache created
-//! while it is set leases each slot once at load.
+//! while it is set leases each slot once at load. The tests run one at a
+//! time ([`serial`]).
 
 mod component_fixture;
 mod fake_cache;
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gufo_cache::Region;
@@ -56,18 +58,39 @@ impl Gate {
     }
 }
 
-/// Sessions with one 8-page region each in an account; trims record the
+/// One test at a time shares session state: the promise cap is the
+/// process's.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    lock(&LOCK)
+}
+
+/// Sessions with one region of `shape` each in an account; trims record the
 /// rows they kept and unmap what those rows no longer need, as a region
 /// does.
 struct SharedHooks {
     gate: Arc<Gate>,
     accounts: Arc<Mutex<Vec<Arc<StateAccount>>>>,
     trims: Arc<Mutex<Vec<usize>>>,
+    shape: RegionShape,
+    max_context: u32,
+}
+
+impl SharedHooks {
+    fn new(shape: RegionShape, max_context: u32) -> Self {
+        Self {
+            gate: Arc::default(),
+            accounts: Arc::default(),
+            trims: Arc::default(),
+            shape,
+            max_context,
+        }
+    }
 }
 
 impl Hooks for SharedHooks {
     fn descriptor(&self, _runner: &FakeRunner, base: TextRunnerDescriptor) -> TextRunnerDescriptor {
-        TextRunnerDescriptor { max_context: 8192, ..base }
+        TextRunnerDescriptor { max_context: self.max_context, ..base }
     }
 
     fn resources(
@@ -79,17 +102,18 @@ impl Hooks for SharedHooks {
     ) -> Result<()> {
         let accounts = self.accounts.clone();
         let trims = self.trims.clone();
+        let shape = self.shape;
         runner.adapter().set_slot_accounts(Arc::new(move || {
             let account = Arc::new(StateAccount::new(0));
             let weak = Arc::downgrade(&account);
             let trims = trims.clone();
             account.add_region(
-                SHAPE,
+                shape,
                 1,
                 Some(Arc::new(move |rows| {
                     lock(&trims).push(rows);
                     if let Some(account) = weak.upgrade() {
-                        let keep = SHAPE.page_bytes(rows);
+                        let keep = shape.page_bytes(rows);
                         let mapped = account.mapped_bytes();
                         if mapped > keep {
                             account.on_unmap(mapped - keep);
@@ -123,6 +147,7 @@ fn iota(count: usize, first: Token) -> Vec<Token> {
 /// (`SharedStateReclaimWaitsForDiskWrites`).
 #[test]
 fn shared_state_reclaim_waits_for_disk_writes() {
+    let _serial = serial();
     const PAGE: usize = PAGE_BYTES;
     let ledger = StateLedger::process();
     assert!(ledger.charged_bytes() == 0 && ledger.promise_cap() == 0);
@@ -139,8 +164,7 @@ fn shared_state_reclaim_waits_for_disk_writes() {
     let other = iota(3000, 20000);
     let hash;
     {
-        let hooks =
-            SharedHooks { gate: Arc::default(), accounts: Arc::default(), trims: Arc::default() };
+        let hooks = SharedHooks::new(SHAPE, 8192);
         let (gate, trims) = (hooks.gate.clone(), hooks.trims.clone());
         let runner = Arc::new(FakeRunner {
             rows_per_chunk: 64,
@@ -162,7 +186,11 @@ fn shared_state_reclaim_waits_for_disk_writes() {
                 true,
                 true,
                 None,
-                Some(StateClaim { tokens: prompt.len(), reservation: &mut reservation }),
+                Some(StateClaim {
+                    tokens: prompt.len(),
+                    reservation: &mut reservation,
+                    pinned_slot: &mut None,
+                }),
                 0,
             )
             .expect("acquire")
@@ -204,7 +232,9 @@ fn shared_state_reclaim_waits_for_disk_writes() {
             4 * PAGE,
             &other,
             None,
-            ComponentTextCache::<FakeRunner>::STATE_WRITE_WAIT
+            ComponentTextCache::<FakeRunner>::STATE_WRITE_WAIT,
+            true,
+            usize::MAX
         ));
         {
             let trims = lock(&trims);
@@ -226,6 +256,8 @@ fn shared_state_reclaim_waits_for_disk_writes() {
                 &other,
                 None,
                 ComponentTextCache::<FakeRunner>::STATE_WRITE_WAIT,
+                true,
+                usize::MAX,
             );
             if !reclaimed {
                 std::thread::sleep(Duration::from_millis(1));
@@ -252,4 +284,127 @@ fn shared_state_reclaim_waits_for_disk_writes() {
         .expect("not cancelled");
     assert!(lease.restored_from_disk() && lease.cached_tokens() == prompt.len());
     assert_eq!(runner.adapter().recurrent_hash(lease.state().expect("state")), hash);
+}
+
+/// Continuing a live frontier that already holds over half of the shared
+/// state cap reserves only the incremental growth, pins that slot against
+/// reclaim and cold assignment until its acquire takes it, releases the pin
+/// when the ticket drops before that acquire, and reclaims the frontier when
+/// reuse is off (Gufo #1673, #1716,
+/// `SharedStateReserveCreditsContinuedFrontier`).
+#[test]
+fn shared_state_reserve_credits_continued_frontier() {
+    let _serial = serial();
+    const PAGE: usize = PAGE_BYTES;
+    let shape = RegionShape { row_bytes: PAGE / 1000, rows: 8000, segments: 1, segment_stride: 0 };
+    let ledger = StateLedger::process();
+    assert!(ledger.charged_bytes() == 0 && ledger.promise_cap() == 0);
+    ledger.set_promise_cap(8 * PAGE);
+    {
+        let hooks = SharedHooks::new(shape, 8000);
+        // No disk writes here; a stray one would not wait.
+        hooks.gate.release();
+        let runner = Arc::new(FakeRunner::with_hooks(hooks));
+        let cache = ComponentTextCache::new(runner.clone(), 2, 0, None, false, 0, false)
+            .expect("component cache");
+        assert!(cache.shared_state());
+        let acquire =
+            |prompt: &[Token],
+             reuse: bool,
+             tokens: usize,
+             claim: &mut gufo_serve::component_text_cache::ReservedState| {
+                cache
+                    .acquire_claiming(
+                        prompt,
+                        None,
+                        None,
+                        reuse,
+                        0,
+                        true,
+                        false,
+                        None,
+                        Some(StateClaim {
+                            tokens,
+                            reservation: &mut claim.reservation,
+                            pinned_slot: &mut claim.pinned_slot,
+                        }),
+                        0,
+                    )
+                    .expect("acquire")
+                    .expect("not cancelled")
+            };
+        let reserve = |bytes: usize, prompt: &[Token], reuse: bool| {
+            cache.reserve_state(bytes, prompt, None, Duration::ZERO, reuse, usize::MAX)
+        };
+
+        let turn1 = iota(5000, 100);
+        {
+            let mut claim1 = reserve(5 * PAGE, &turn1, true).expect("turn 1 fits");
+            let mut lease1 = acquire(&turn1, true, turn1.len(), &mut claim1);
+            runner
+                .adapter()
+                .append(lease1.state_mut().expect("state"), &turn1, &turn1)
+                .expect("append");
+            let account = lease1.state().expect("state").account().expect("an account");
+            assert!(account.on_map(5 * PAGE));
+            lease1.commit(turn1.clone(), None, turn1.clone()).expect("commit");
+        }
+        // The idle live frontier holds 5 pages; 3 remain chargeable.
+        assert_eq!(ledger.chargeable_bytes(), 3 * PAGE);
+
+        let mut turn2 = turn1.clone();
+        turn2.extend(iota(1500, 10000));
+        // 7 pages for the whole prompt, 5 already on the frontier: 2 pages.
+        {
+            let cancelled = reserve(7 * PAGE, &turn2, true).expect("turn 2 fits");
+            assert!(cancelled.pinned_slot.is_some());
+            assert_eq!(cancelled.reservation.bytes(), 2 * PAGE);
+            assert_eq!(ledger.chargeable_bytes(), PAGE);
+            // While pinned, neither the reclaimable bytes nor a reclaim for
+            // another prompt touch the frontier.
+            let cold = vec![99; 4000];
+            assert_eq!(cache.reclaimable_state_bytes(), 0);
+            assert!(!cache.reclaim_state(4 * PAGE, &cold, None, Duration::ZERO, true, usize::MAX));
+            // Dropping the ticket, as a cancellation before the acquire
+            // does, unpins the slot and returns the 2 pages.
+        }
+        assert_eq!(ledger.chargeable_bytes(), 3 * PAGE);
+        assert_eq!(cache.reclaimable_state_bytes(), 5 * PAGE);
+
+        // Admitting turn 2 continues the 5,000-token frontier without a
+        // reclaim.
+        let mut claim2 = reserve(7 * PAGE, &turn2, true).expect("turn 2 fits");
+        assert!(claim2.pinned_slot.is_some());
+        // A short cold acquire meanwhile takes the second slot instead of
+        // the pinned one.
+        {
+            let short_cold = [777, 778];
+            let mut side = reserve(PAGE, &short_cold, true).expect("a page fits");
+            assert!(side.pinned_slot.is_none());
+            let side_lease = acquire(&short_cold, true, short_cold.len(), &mut side);
+            assert_eq!(side_lease.cached_tokens(), 0);
+            let mut side_lease = side_lease;
+            side_lease.commit(short_cold.to_vec(), None, short_cold.to_vec()).expect("commit");
+        }
+        let mut lease2 = acquire(&turn2, true, 7000, &mut claim2);
+        assert_eq!(lease2.cached_tokens(), turn1.len());
+        let account = lease2.state().expect("state").account().expect("an account");
+        assert_eq!(account.charged_bytes(), 7 * PAGE);
+        runner
+            .adapter()
+            .append(lease2.state_mut().expect("state"), &turn2[turn1.len()..], &turn2)
+            .expect("append");
+        assert!(account.on_map(2 * PAGE));
+        lease2.commit(turn2.clone(), None, turn2.clone()).expect("commit");
+        drop(lease2);
+
+        // Without reuse of the same prefix, the reservation protects no
+        // frontier and reclaims it, so the uncached request fits.
+        let mut uncached = reserve(7 * PAGE, &turn2, false).expect("reclaimed");
+        assert!(uncached.pinned_slot.is_none());
+        let uncached_lease = acquire(&turn2, false, 7000, &mut uncached);
+        assert_eq!(uncached_lease.cached_tokens(), 0);
+    }
+    assert_eq!(ledger.charged_bytes(), 0);
+    ledger.set_promise_cap(0);
 }

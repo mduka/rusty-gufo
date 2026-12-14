@@ -126,6 +126,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             state.as_mut().map(|ticket| StateClaim {
                 tokens: ticket.tokens,
                 reservation: &mut ticket.reservation,
+                pinned_slot: &mut ticket.pinned_slot,
             }),
             waited_checkpoint,
         )?
@@ -167,19 +168,23 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         Ok(request)
     }
 
-    /// When a text-only prompt repeats an idle live frontier's text, uses
-    /// that frontier's tokens for it, so a different split of a previous
-    /// answer does not lose the frontier (#1154, `AlignToLiveFrontier`).
-    /// Moves `cache_prefix_tokens` with the rewrite; `chat_template` allows
-    /// whitespace the template trimmed from the edges of a reply.
+    /// When a prompt repeats an idle live frontier's text, uses that
+    /// frontier's tokens for it, so a different split of a previous answer
+    /// does not lose the frontier (#1154, `AlignToLiveFrontier`). Moves
+    /// `cache_prefix_tokens` with the rewrite, and image positions through
+    /// [`PromptContext::realigned`](gufo_core::text::PromptContext::realigned)
+    /// (Gufo #1539); `chat_template` allows whitespace the template trimmed
+    /// from the edges of a reply.
     pub fn align_to_live_frontier(
         &self,
         prompt: &mut Vec<Token>,
+        context: &mut Option<Arc<R::PromptContext>>,
         cache_prefix_tokens: &mut usize,
         chat_template: bool,
     ) -> bool {
         self.cache.align_to_live_frontier(
             prompt,
+            context,
             cache_prefix_tokens,
             self.validated.descriptor.max_context as usize,
             chat_template,

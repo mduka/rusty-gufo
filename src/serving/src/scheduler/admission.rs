@@ -15,6 +15,7 @@ impl<R: TextModelRunner> Worker<R> {
         };
         if !self.pool.align_to_live_frontier(
             &mut work.prompt,
+            &mut work.prompt_context,
             &mut work.cache_prefix_tokens,
             chat_template,
         ) {

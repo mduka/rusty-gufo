@@ -572,6 +572,60 @@ fn low_detail_prompts_bound_large_images() {
     );
 }
 
+/// Gufo #1539: a re-tokenized replay before an image moves it. One more
+/// text token before the second image moves it as preparation places it,
+/// identity included (`TestRealign`, Gufo #1610).
+#[test]
+fn realigned_images_move_as_prepared() {
+    let mut tokens: Vec<Vec<u8>> =
+        (0..=255u8).map(|b| byte_level(b).to_string().into_bytes()).collect();
+    for special in
+        ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|vision_start|>", "<|vision_end|>"]
+    {
+        tokens.push(special.as_bytes().to_vec());
+    }
+    let bytes = gguf_image(&[], &[("tokenizer.ggml.tokens", tokens)]);
+    let tokenizer = QwenTokenizer::from_gguf(&Gguf::parse(&bytes).unwrap()).unwrap();
+    let options = ChatTemplateOptions { enable_thinking: false, ..ChatTemplateOptions::default() };
+    let (red, blue) = (png(17, 48, 32), png(42, 256, 256));
+    let prepare = |text: &str, second: usize| {
+        let mut user = message(ChatRole::User, text);
+        let image = |offset, bytes: &Arc<Vec<u8>>| ImagePart {
+            offset,
+            bytes: Arc::clone(bytes),
+            detail: ImageDetail::default(),
+        };
+        user.images = vec![image(0, &red), image(second, &blue)];
+        vision::prepare(&tokenizer, &[user], &[], &options, "encoder", 8192, None).unwrap()
+    };
+    let prompt = prepare("beforeafter", 6);
+    let longer = prepare("beforeXafter", 7);
+    let common = prompt.tokens.iter().zip(&longer.tokens).take_while(|(a, b)| a == b).count();
+    assert!(
+        (prompt.images[0].grid.offset as usize) < common
+            && prompt.images[1].grid.offset as usize > common
+    );
+    let moved = vision::realign(&prompt, &longer.tokens, common, common, common + 1).unwrap();
+    assert_eq!(moved, longer);
+    assert_eq!(moved.encoder_identity, "encoder");
+    // Back again, and unchanged where nothing moves.
+    let back = vision::realign(&moved, &prompt.tokens, common, common + 1, common).unwrap();
+    assert_eq!(back, prompt);
+    // Both images inside the replaced tokens move to their pads there.
+    let earlier = prepare("xbeforeafter", 7);
+    let shifted = prepare("xYbeforeafter", 8);
+    let inside =
+        vision::realign(&earlier, &shifted.tokens, 0, earlier.tokens.len(), shifted.tokens.len())
+            .unwrap();
+    let expected =
+        vision::Prompt { stable_prefix_tokens: inside.stable_prefix_tokens, ..shifted.clone() };
+    assert_eq!(inside, expected);
+    // Replaced tokens may not cover an image.
+    let first = prompt.images[0].grid.offset as usize;
+    assert!(vision::realign(&prompt, &prompt.tokens, first, first + 1, first + 1).is_none());
+    assert!(vision::realign(&prompt, &prompt.tokens, first + 1, common, common).is_none());
+}
+
 /// When Qwen4 renders tool results in their calls' order, their images
 /// follow that order, so the prompt equals the one of the results given in
 /// order (`TestQwen4ReorderedToolImages`, Gufo #1742).

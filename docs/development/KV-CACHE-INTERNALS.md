@@ -24,6 +24,7 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Cancellation and wakeups | `gufo-cache`: `stop.rs` (`StopSource`, `StopToken`, `StopWake`), `signal.rs` (`Signal`) |
 | Pinned pages, transfer streams, copies | `gufo-hip`: `src/runtime/hip/src/cache_backing.rs` (feature `cache`; `PinnedPages`, `TransferPool`, `TransferStream`, `Settled`, `DeviceRows`, `CopyRuns`), Gufo's snapshot copy kernel in `src/runtime/hip/shim/snapshot_copy.hip` |
 | Serving cache: slots, leases, captures, persistence, logs | `ComponentTextCache`, `src/serving/src/component_text_cache.rs` |
+| Text matching of a re-tokenized answer against a frontier | `frontier_text_end`, `src/serving/src/frontier_text.rs` |
 | Request logic: alignment, stops, planned and in-pass captures, commit and cancel | `PoolRequest`, `src/serving/src/pool/` (`component.rs`, `acquire.rs`, `batch.rs`) |
 | Shared types (purposes, lookup, input identity) | `src/serving/src/continuation_types.rs` |
 | Waiting for a peer's prefix | `wait_for_shared_prefix`, `src/serving/src/scheduler/admission.rs` |
@@ -567,7 +568,9 @@ compare intervals instead of token lists. `DiskCatalog::is_prefix_of` checks
 a durable ancestor against a capture, `visit_tokens` rebuilds one path into a
 charged buffer for indexing after recovery, and the index's `visit_generated`
 rebuilds durable-only frontiers from its own tree into one buffer charged for
-the deepest, skipping them when the ledger refuses it. The completion of a
+the deepest, skipping them when the ledger refuses it; it hands each frontier
+over with the input identity at its boundary, which frontier alignment
+compares with a realigned image prompt's (Gufo #1610). The completion of a
 publication releases the store's copy on every exit, after tracking and
 indexing it; a resident checkpoint attaches its durable copy before that
 release, since `attach_durable` compares the store's tokens.

@@ -297,13 +297,10 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
         };
         // A client replays the previous answer as text, and the next
         // prompt's tokenization of it need not match the sampled tokens
-        // (#1154). Comparing that text needs exact per-token decoding, and a
-        // prompt context must allow the rewrite (#1427).
-        let context_allows = metadata.prompt_context.as_deref().is_none_or(|context| {
-            context.tokenization_independent() && context.cache_identity().is_empty()
-        });
+        // (#1154). Comparing that text needs exact per-token decoding. A
+        // prompt context with image positions decides at admission whether
+        // it can move them (Gufo #1539).
         let align_frontier = (metadata.cache_prompt
-            && context_allows
             && self.pool.descriptor().capabilities.incremental_text_is_exact)
             .then_some(metadata.chat_template);
         let mut work = Box::new(Work {

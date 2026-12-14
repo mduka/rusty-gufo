@@ -11,9 +11,10 @@ use super::*;
 const STATE_LEAD_TOKENS: usize = 1024;
 
 impl<R: TextModelRunner> Worker<R> {
-    /// Reserves the tokens `work` claims at admission, reclaiming idle
-    /// sessions' state when short (`ReserveState`). False when they do not
-    /// fit now; an error for a request that can never fit.
+    /// Reserves the tokens `work` claims at admission, crediting the idle
+    /// live frontier it continues and reclaiming idle state when short
+    /// (`ReserveState`, Gufo #1716). False when they do not fit now; an
+    /// error for a request that can never fit.
     pub(super) fn reserve_state(&self, work: &mut Work<R>) -> Result<bool> {
         if work.state_ticket.is_some() {
             return Ok(true);
@@ -28,9 +29,13 @@ impl<R: TextModelRunner> Worker<R> {
                 ),
             ));
         };
-        let Some(ticket) =
-            self.pool.reserve_state(tokens, &work.prompt, work.prompt_context.as_deref())
-        else {
+        let Some(ticket) = self.pool.reserve_state(
+            tokens,
+            &work.prompt,
+            work.prompt_context.as_deref(),
+            work.cache_prompt,
+            work.cache_prefix_tokens,
+        ) else {
             return Ok(false);
         };
         work.state_ticket = Some(ticket);

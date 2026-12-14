@@ -22,6 +22,7 @@ use gufo_core::text::{
     Sampler, TextDecodeSelection, TextExecutionPlan, TextModelRunner, TextPrefillPass,
     TextPrefillProgress, TextPrefillStep, TextRunnerCapabilities, TextRunnerDescriptor,
     TextRunnerNgramRows, TextRunnerResourceClaim, TextSchedulingProfile, Token,
+    find_placeholder_run,
 };
 use gufo_serve::sched::PREFILL_UNIT_TOKENS;
 
@@ -44,6 +45,42 @@ pub struct FakeContext {
     /// A broken hook: a stop inside an input always moves to its start,
     /// also when asked to move up.
     pub wrong_way: bool,
+    /// Images at token positions ([`FakeContext::with_images`]).
+    pub images: Vec<FakeImage>,
+    /// [`PromptContext::realigned`] moves the images.
+    pub movable: bool,
+}
+
+/// The placeholder token of a [`FakeImage`].
+pub const FAKE_IMAGE_TOKEN: Token = 60;
+
+/// An image of [`FakeContext::with_images`]: `count` placeholder tokens
+/// ([`FAKE_IMAGE_TOKEN`]) from `first`, with `pixels` standing for its
+/// contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FakeImage {
+    pub first: usize,
+    pub count: usize,
+    pub pixels: u8,
+}
+
+impl FakeContext {
+    /// Images whose identity covers each image's position and pixels, as
+    /// the models' does; `movable` lets [`PromptContext::realigned`] move
+    /// them (`MovableImages::Make`).
+    pub fn with_images(images: Vec<FakeImage>, movable: bool) -> Self {
+        let mut identity = Vec::new();
+        let mut prefixes = Vec::new();
+        for image in &images {
+            prefixes.push(ContinuationInputPrefix {
+                token_count: image.first,
+                identity: identity.clone(),
+            });
+            identity.push(image.first as u8);
+            identity.push(image.pixels);
+        }
+        Self { identity, prefixes, images, movable, ..Self::default() }
+    }
 }
 
 impl PromptContext for FakeContext {
@@ -62,6 +99,39 @@ impl PromptContext for FakeContext {
             }
         }
         position
+    }
+
+    /// Images after the seam move with it; images inside the replaced
+    /// tokens move to their placeholders there (`MovableImages::Realigned`).
+    fn realigned(
+        &self,
+        tokens: &[Token],
+        common: usize,
+        seam: usize,
+        aligned_seam: usize,
+    ) -> Option<Self> {
+        if !self.movable {
+            return None;
+        }
+        let mut moved = self.images.clone();
+        let mut from = common;
+        for image in &mut moved {
+            if image.first >= seam {
+                image.first = image.first - seam + aligned_seam;
+            } else if image.first >= common && image.first + image.count <= seam {
+                let at = find_placeholder_run(
+                    &tokens[..aligned_seam],
+                    from,
+                    FAKE_IMAGE_TOKEN,
+                    image.count,
+                )?;
+                image.first = at;
+                from = at + image.count;
+            } else if image.first + image.count > common {
+                return None;
+            }
+        }
+        Some(Self::with_images(moved, true))
     }
 }
 
