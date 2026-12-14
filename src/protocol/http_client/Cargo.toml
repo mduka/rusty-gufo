@@ -1,7 +1,7 @@
 [package]
 name = "gufo-http-client"
 version = "0.1.0"
-description = "The HTTP/1.1 client of Gufo's outgoing requests (Gufo 0.39.0's src/protocol/http_client, verbatim): hyper over tokio with rustls"
+description = "The HTTP/1.1 client of Gufo's outgoing requests (Gufo 0.41.0's src/protocol/http_client, verbatim): hyper over tokio with rustls"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -24,13 +24,5 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["rin
 # Calls the HttpConnector and Tunnel services.
 tower-service = { version = "=0.3.3", default-features = false }
 
-# The workspace lints, and an allowance: fetch.rs and the redirect tests stay
-# Gufo 0.39.0's nested ifs, which its clippy predates collapsing into let
-# chains.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
-unwrap_used = "deny"
-collapsible_if = "allow"
+[lints]
+workspace = true

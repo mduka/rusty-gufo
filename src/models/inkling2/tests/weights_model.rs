@@ -24,6 +24,7 @@ use gufo_inkling2::config::Inkling2Config;
 use gufo_inkling2::probe::probe_inkling2;
 use gufo_inkling2::state_layout::{DraftShape, UBATCH, declare_session_state};
 use gufo_inkling2::weights::{Inkling2Weights, LoopStream, nvfp4_bytes};
+use gufo_mem::StateBytes;
 
 fn model_path() -> PathBuf {
     std::env::var_os("GUFO_INKLING2_MODEL")
@@ -177,5 +178,5 @@ fn probe_and_state() {
     let ring = DraftShape::none().ring_rows(UBATCH);
     let layout =
         declare_session_state(&config, config.n_ctx_train, ring, &DraftShape::none()).unwrap();
-    assert_eq!(layout.context_bytes(), 32 * 1024 * config.n_ctx_train as usize);
+    assert_eq!(layout.context_bytes(StateBytes::Size), 32 * 1024 * config.n_ctx_train as usize);
 }

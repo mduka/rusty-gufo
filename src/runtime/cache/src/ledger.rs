@@ -726,9 +726,8 @@ impl ResourceLedger {
             active: AtomicBool::new(false),
         });
         let mut lock = self.state.lock(LedgerStep::Reserve);
-        lock.fail(LedgerStep::Reserve)?;
         let limits = lock.limits;
-        let s = &mut lock.snapshot;
+        let s = &lock.snapshot;
         // Subtraction comparisons avoid overflow even for unlimited budgets.
         let exceeds = bytes > limits.total_bytes - s.total_bytes
             || if category == STAGING {
@@ -739,6 +738,9 @@ impl ResourceLedger {
         if exceeds {
             return Err(Error::Exhausted);
         }
+        // An armed fault is consumed only by a reservation that fits.
+        lock.fail(LedgerStep::Reserve)?;
+        let s = &mut lock.snapshot;
         s.bytes[category.index()] += bytes;
         s.reserved_bytes[category.index()] += bytes;
         s.total_bytes += bytes;

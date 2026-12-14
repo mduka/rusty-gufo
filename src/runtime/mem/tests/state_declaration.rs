@@ -114,6 +114,18 @@ fn invalid_shapes() {
     );
     assert!(state.buffers().is_empty());
 
+    // A span must leave a page of the address space above it, as a
+    // session's region does.
+    let last_span = usize::MAX - PAGE_BYTES;
+    assert_eq!(
+        state.context(RegionShape::new(last_span + 1, 1), 1),
+        Err(ShapeError::NoPageHeadroom)
+    );
+    assert_eq!(state.whole(shape(16, 1, 2, last_span - 15)), Err(ShapeError::NoPageHeadroom));
+    let largest = state.context(RegionShape::new(last_span, 1), 1).unwrap();
+    assert_eq!(state.buffer_bytes(largest, StateBytes::Size), Some(last_span));
+    assert_eq!(state.buffer_bytes(largest, StateBytes::Pages), Some(last_span + 1));
+
     let adjacent = state.whole(shape(3, 2, 2, 6)).unwrap();
     assert_eq!(state.buffer_bytes(adjacent, StateBytes::Size), Some(12));
 }

@@ -260,16 +260,17 @@ pub fn declare_session_state(
 }
 
 impl SessionStateLayout {
-    /// Device bytes of one session without demand mapping
-    /// (`Engine::session_bytes`).
-    pub fn session_bytes(&self) -> usize {
-        self.declaration.bytes(StateBytes::Size)
+    /// Device bytes of one session, counted as `count`
+    /// (`Engine::session_bytes`: pages where state is demand-mapped, sizes
+    /// otherwise).
+    pub fn session_bytes(&self, count: StateBytes) -> usize {
+        self.declaration.bytes(count)
     }
 
     /// The part of [`SessionStateLayout::session_bytes`] in demand-mapped
-    /// regions (`Engine::demand_mapped_bytes`, where state is demand-mapped).
-    pub fn context_bytes(&self) -> usize {
-        self.declaration.context_bytes(StateBytes::Size)
+    /// regions (`Engine::demand_mapped_bytes` counts their pages).
+    pub fn context_bytes(&self, count: StateBytes) -> usize {
+        self.declaration.context_bytes(count)
     }
 }
 
@@ -629,7 +630,7 @@ mod tests {
             assert_eq!(d.margin_tokens(), 64);
             assert_eq!(d.buffers().len(), 48 * 2 + 3);
             // 16 context regions of the 8 global slots: 32 KiB per token.
-            assert_eq!(layout.context_bytes(), 32 * 1024 * context as usize);
+            assert_eq!(layout.context_bytes(StateBytes::Size), 32 * 1024 * context as usize);
             assert_eq!(
                 d.buffers().iter().filter(|b| b.kind == gufo_mem::StateKind::Context).count(),
                 16
@@ -638,10 +639,15 @@ mod tests {
             let rings = 80 * 2048 * ring;
             assert_eq!(rings, 1120 << 20);
             let fixed = rings + 48 * 79_872 + 48 * 32 + 200_058 * 4;
-            assert_eq!(layout.session_bytes(), 32 * 1024 * context as usize + fixed);
+            assert_eq!(
+                layout.session_bytes(StateBytes::Size),
+                32 * 1024 * context as usize + fixed
+            );
             // Pages: every region rounds up to whole 2 MiB pages.
             let pages = (context as usize * 2048).div_ceil(2 << 20) * (2 << 20);
-            assert_eq!(d.context_bytes(StateBytes::Pages), 16 * pages);
+            assert_eq!(layout.context_bytes(StateBytes::Pages), 16 * pages);
+            // Fixed buffers count at their size either way.
+            assert_eq!(layout.session_bytes(StateBytes::Pages), 16 * pages + fixed);
         }
         // The buffer order: K and V per slot, then the histories, the table
         // and the logits.
@@ -667,8 +673,11 @@ mod tests {
         let ring = dflash2.ring_rows(UBATCH);
         let plain = declare_session_state(&c, context, ring, &DraftShape::none()).unwrap();
         let layout = declare_session_state(&c, context, ring, &dflash2).unwrap();
-        assert_eq!(layout.session_bytes() - plain.session_bytes(), 10 * 2048 * 8192 + 9216);
-        assert_eq!(layout.context_bytes(), plain.context_bytes());
+        assert_eq!(
+            layout.session_bytes(StateBytes::Size) - plain.session_bytes(StateBytes::Size),
+            10 * 2048 * 8192 + 9216
+        );
+        assert_eq!(layout.context_bytes(StateBytes::Size), plain.context_bytes(StateBytes::Size));
         assert_eq!(layout.draft_k.len(), 5);
         assert_eq!(layout.draft_f.map(StateBufferId::index), Some(99 + 10));
     }

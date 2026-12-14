@@ -52,10 +52,9 @@ pub(crate) struct MetadataPlan {
     pub(crate) tokens: usize,
 }
 
-/// Plans the decoded manifest's retained vector capacities from its bytes,
-/// before decoding allocates them (`PlanMetadata`).
-pub(crate) fn plan_metadata(bytes: &[u8]) -> Result<MetadataPlan> {
-    let plan = codec::plan(bytes).map_err(check)?;
+/// The retained vector capacities of a manifest of `plan`'s counts
+/// (`RetainedMetadata`).
+pub(crate) fn retained_metadata(plan: &codec::Plan) -> Result<MetadataPlan> {
     let mut retained =
         add(plan.input_bytes as u64, (plan.tokens * std::mem::size_of::<Token>()) as u64)?;
     retained = add(retained, (plan.components * std::mem::size_of::<DiskComponent>()) as u64)?;
@@ -65,6 +64,12 @@ pub(crate) fn plan_metadata(bytes: &[u8]) -> Result<MetadataPlan> {
         references: plan.references,
         tokens: plan.tokens,
     })
+}
+
+/// Plans the decoded manifest's retained vector capacities from its bytes,
+/// before decoding allocates them (`PlanMetadata`).
+pub(crate) fn plan_metadata(bytes: &[u8]) -> Result<MetadataPlan> {
+    retained_metadata(&codec::plan(bytes).map_err(check)?)
 }
 
 fn codec_payload(p: &DiskPayload) -> codec::Payload {
@@ -78,13 +83,15 @@ fn disk_payload(p: &codec::Payload) -> DiskPayload {
 /// Encodes a manifest; rejects incoherent geometry and excessive metadata.
 /// The window format version is used only with window components.
 pub fn encode_manifest(m: &DiskManifest) -> Result<Vec<u8>> {
-    encode(m, &m.tokens)
+    let mut bytes = Vec::new();
+    encode(m, &m.tokens, &mut bytes)?;
+    Ok(bytes)
 }
 
-/// Encodes `m` with `tokens` in place of `m.tokens`, so a store that holds
-/// an entry's tokens beside its manifest writes the same bytes.
-pub(crate) fn encode(m: &DiskManifest, tokens: &[Token]) -> Result<Vec<u8>> {
-    // Oversized manifests are rejected before their codec view is built.
+/// The payloads of every component of `m` in order, which the codec's view
+/// of `m` borrows (`CodecView`). Oversized manifests are rejected before
+/// the view is built.
+fn codec_chunks(m: &DiskManifest) -> Result<Vec<codec::Payload>> {
     if m.components.len() > codec::MAX_COMPONENTS {
         return invalid();
     }
@@ -99,8 +106,17 @@ pub(crate) fn encode(m: &DiskManifest, tokens: &[Token]) -> Result<Vec<u8>> {
     for c in &m.components {
         chunks.extend(c.chunks.iter().map(codec_payload));
     }
+    Ok(chunks)
+}
+
+/// The codec's view of `m`'s header and components, the components
+/// borrowing their payloads from `chunks` ([`codec_chunks`]).
+fn codec_view<'c>(
+    m: &DiskManifest,
+    chunks: &'c [codec::Payload],
+) -> (codec::Header, Vec<codec::Component<&'c [codec::Payload]>>) {
     let mut components = Vec::with_capacity(m.components.len());
-    let mut rest = &chunks[..];
+    let mut rest = chunks;
     for c in &m.components {
         let d = &c.descriptor;
         let (own, next) = rest.split_at(c.chunks.len());
@@ -127,13 +143,31 @@ pub(crate) fn encode(m: &DiskManifest, tokens: &[Token]) -> Result<Vec<u8>> {
         purpose: m.purpose as u8,
         rank: m.rank,
     };
-    let mut bytes = Vec::new();
+    (header, components)
+}
+
+/// Validates `m`'s geometry and returns the exact length of its encoding,
+/// trailer included, without encoding it (`gufo_cache_manifest_validate`):
+/// a streamed publication rejects an invalid manifest and budgets its bytes
+/// before its payloads' checksums resolve, then encodes it once.
+pub(crate) fn validate_and_size(m: &DiskManifest) -> Result<usize> {
+    let chunks = codec_chunks(m)?;
+    let (header, components) = codec_view(m, &chunks);
+    codec::validate_and_size(&header, m.input.len(), m.tokens.len(), &components).map_err(check)
+}
+
+/// Encodes `m` with `tokens` in place of `m.tokens` into `bytes`, which it
+/// resizes to the encoded length, so a store that holds an entry's tokens
+/// beside its manifest writes the same bytes and can reserve their storage
+/// beforehand.
+pub(crate) fn encode(m: &DiskManifest, tokens: &[Token], bytes: &mut Vec<u8>) -> Result<()> {
+    let chunks = codec_chunks(m)?;
+    let (header, components) = codec_view(m, &chunks);
     codec::encode(&header, &m.input, tokens, &components, |len| {
         bytes.resize(len, 0);
         Ok(&mut bytes[..])
     })
-    .map_err(check)?;
-    Ok(bytes)
+    .map_err(check)
 }
 
 /// Builds a [`DiskManifest`] from the codec's report. A value the disk types

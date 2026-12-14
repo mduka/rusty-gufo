@@ -2,6 +2,7 @@
 //! (`src/mem/state_declaration.{hpp,cpp}`).
 
 use crate::account::RegionShape;
+use crate::ledger::PAGE_BYTES;
 
 /// How a buffer of session state takes memory (`StateKind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,6 +60,9 @@ pub enum ShapeError {
     /// The span does not fit the address space (C++ computes it modulo
     /// 2^64).
     TooLarge,
+    /// The span leaves less than a 2 MiB page of the address space above
+    /// it, which a session's region needs.
+    NoPageHeadroom,
 }
 
 impl std::fmt::Display for ShapeError {
@@ -67,6 +71,7 @@ impl std::fmt::Display for ShapeError {
             Self::NoRows => "state buffer without rows",
             Self::SegmentsOverlap => "state buffer segments overlap",
             Self::TooLarge => "state buffer larger than the address space",
+            Self::NoPageHeadroom => "state buffer span leaves no page headroom",
         })
     }
 }
@@ -81,8 +86,12 @@ fn check_shape(shape: &RegionShape) -> Result<(), ShapeError> {
     if shape.segment_stride != 0 && shape.rows > shape.segment_stride / shape.row_bytes {
         return Err(ShapeError::SegmentsOverlap);
     }
-    if shape.checked_span_bytes().is_none() {
+    // Match the session's region (`checked_shape` in `region.rs`).
+    let Some(span) = shape.checked_span_bytes() else {
         return Err(ShapeError::TooLarge);
+    };
+    if span > usize::MAX - PAGE_BYTES {
+        return Err(ShapeError::NoPageHeadroom);
     }
     Ok(())
 }

@@ -11,12 +11,5 @@ license.workspace = true
 clap.workspace = true
 gufo-eval.workspace = true
 
-# The workspace lints, and an allowance: the verbatim modules stay Gufo
-# 0.40.0's, whose clippy predates the lint.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
-unwrap_used = "deny"
-collapsible_if = "allow"
+[lints]
+workspace = true

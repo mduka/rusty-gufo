@@ -93,14 +93,20 @@ pub fn id(n: u32) -> DiskFileId {
     id
 }
 
-/// Flips the first byte of a file.
-pub fn corrupt(path: &std::path::Path, byte: u8) {
+/// Overwrites the byte at `offset` of a payload file in place. The store
+/// skips the checksum of a file it verified while its inode, size, mtime and
+/// ctime are unchanged, and Linux stamps those times from a coarse clock, so
+/// a write in the same tick as the file's last change can leave them all
+/// equal. Moving mtime forward makes the store check the file again.
+pub fn corrupt(path: &std::path::Path, offset: u64, byte: u8) {
     use std::io::{Seek, SeekFrom, Write};
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
         .expect("open file to corrupt");
-    file.seek(SeekFrom::Start(0)).expect("seek");
+    file.seek(SeekFrom::Start(offset)).expect("seek");
     file.write_all(&[byte]).expect("corrupt");
+    let modified = file.metadata().and_then(|m| m.modified()).expect("mtime");
+    file.set_modified(modified + std::time::Duration::from_secs(1)).expect("move mtime");
 }

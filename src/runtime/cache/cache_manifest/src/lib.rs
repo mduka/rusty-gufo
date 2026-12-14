@@ -1,5 +1,5 @@
 //! The `GUFOMNF2` disk manifest of the component cache and its CRC-64:
-//! Gufo 0.39.0's `src/runtime/cache/cache_manifest`, without its C ABI.
+//! Gufo 0.41.0's `src/runtime/cache/cache_manifest`, without its C ABI.
 //! `manifest.rs` is taken verbatim; `crc.rs` too, but for its folding path,
 //! which this build compiles in by target feature (PCLMULQDQ and SSSE3)
 //! instead of detecting the CPU, so that it needs no `unsafe`. The checksum
@@ -7,7 +7,8 @@
 //! retention stay with the caller.
 //!
 //! [`encode`] validates a manifest and writes it into the buffer of the
-//! encoded length the caller hands out; [`plan`] reads the counts of an
+//! encoded length the caller hands out; [`validate_and_size`] validates it
+//! and reports that length without encoding; [`plan`] reads the counts of an
 //! encoded manifest, so the caller can charge its storage before
 //! [`decode`] validates it and reports it to a [`Sink`].
 
@@ -20,6 +21,7 @@ pub use manifest::{
     APPEND_ROWS, Component, FORMAT_VERSION, Failure, Header, MAGIC, MAX_COMPONENTS,
     MAX_INPUT_BYTES, MAX_MANIFEST_BYTES, MAX_PURPOSE, MAX_REFERENCES, MAX_TOKENS, PRIVATE_STATE,
     Payload, Plan, Sink, Stopped, WINDOW_FORMAT_VERSION, WINDOW_ROWS, decode, encode, plan,
+    validate_and_size,
 };
 
 #[cfg(test)]
@@ -116,6 +118,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(&out[..8], &MAGIC);
+        assert_eq!(
+            validate_and_size(&header, input.len(), token_list.len(), &components),
+            Ok(out.len())
+        );
         assert_eq!(
             plan(&out).unwrap(),
             Plan { input_bytes: 8, tokens: 40, components: 2, chunks: 2, references: 4 }

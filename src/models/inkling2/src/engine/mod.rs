@@ -68,7 +68,7 @@ use gufo_hip::{
     LaunchError, MappedFile, SlotBatch, SlotCaches, SlotTable, Stream,
 };
 use gufo_inkling2_kernels as k;
-use gufo_mem::StateAccount;
+use gufo_mem::{StateAccount, StateBytes};
 
 use crate::config::Inkling2Config;
 use crate::device_weights::DeviceWeights;
@@ -731,14 +731,22 @@ impl Engine {
         self.weight_bytes
     }
 
-    /// Device bytes of one session without demand mapping.
+    /// Device bytes one session claims: where state is demand-mapped, the
+    /// whole pages its regions reserve (fixed buffers at their size), else
+    /// the sizes of its allocations.
     pub fn session_bytes(&self) -> usize {
-        self.layout.session_bytes()
+        let count =
+            if gufo_hip::vmm::demand_mapped() { StateBytes::Pages } else { StateBytes::Size };
+        self.layout.session_bytes(count)
     }
 
-    /// The part of [`Engine::session_bytes`] in demand-mapped regions.
+    /// The pages of [`Engine::session_bytes`] in demand-mapped regions.
     pub fn demand_mapped_bytes(&self) -> usize {
-        if gufo_hip::vmm::demand_mapped() { self.layout.context_bytes() } else { 0 }
+        if gufo_hip::vmm::demand_mapped() {
+            self.layout.context_bytes(StateBytes::Pages)
+        } else {
+            0
+        }
     }
 
     /// Most tokens of one prefill pass (`kUbatch`).

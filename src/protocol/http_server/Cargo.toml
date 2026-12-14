@@ -19,12 +19,5 @@ hyper-util = { version = "=0.1.14", default-features = false, features = ["tokio
 socket2 = { version = "=0.5.10", default-features = false }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 
-# The workspace lints, and an allowance: the crate stays Gufo 0.39.0's nested
-# ifs, which its clippy predates collapsing into let chains.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
-unwrap_used = "deny"
-collapsible_if = "allow"
+[lints]
+workspace = true

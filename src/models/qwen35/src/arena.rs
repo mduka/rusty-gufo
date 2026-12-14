@@ -46,9 +46,11 @@ pub fn declare_state(
 }
 
 /// Attention K/V bytes of one session at `max_context` (`KvBytes`): the
-/// demand-mapped part of its state.
+/// demand-mapped part of its state, in the whole pages its regions reserve
+/// where state is demand-mapped.
 pub fn kv_bytes(c: &ModelConfig, max_context: u32) -> Result<usize, String> {
-    Ok(declare_state(c, max_context)?.0.context_bytes(StateBytes::Size))
+    let count = if gufo_hip::vmm::demand_mapped() { StateBytes::Pages } else { StateBytes::Size };
+    Ok(declare_state(c, max_context)?.0.context_bytes(count))
 }
 
 /// Splits of the split-K decode attention (`kSplitKDecodeAttentionMaxSplits`).

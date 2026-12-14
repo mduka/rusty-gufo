@@ -34,8 +34,8 @@ use crate::stop::StopToken;
 use crate::types::{ComponentDescriptor, Rows, Token, first_chunk_row};
 
 use super::format::{
-    MetadataPlan, decode_manifest, disk_checksum, disk_file_name, encode, encode_manifest, invalid,
-    parse_name, plan_metadata,
+    MetadataPlan, decode_manifest, disk_checksum, disk_file_name, encode, invalid, parse_name,
+    plan_metadata, retained_metadata, validate_and_size,
 };
 use super::io::{self as fsio, FileInfo, FileMode, Io, ReadKind};
 use super::{
@@ -1562,6 +1562,14 @@ impl StoreShared {
         Ok(())
     }
 
+    /// Encodes a publication's manifest ([`encode`]).
+    fn encode(&self, m: &DiskManifest, tokens: &[Token], bytes: &mut Vec<u8>) -> Result<()> {
+        if self.io.manifest_encode_fails() {
+            return Err(Error::Alloc);
+        }
+        encode(m, tokens, bytes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn publish(
         &self,
@@ -1586,15 +1594,36 @@ impl StoreShared {
                 checked_add(128, checked_multiply(c.chunks.len() as u64, 32)?)?,
             )?;
         }
-        let refs = reference_count(m) as u64;
+        // What the decoded manifest would retain, counted from `m`.
+        let counts = gufo_cache_manifest::Plan {
+            input_bytes: m.input.len(),
+            tokens: m.tokens.len(),
+            components: m.components.len(),
+            chunks: m.components.iter().map(|c| c.chunks.len()).sum(),
+            references: reference_count(m),
+        };
         let _working = charge(
             &self.ledger,
-            checked_add(checked_multiply(estimate, 2)?, checked_multiply(refs, 256)?)? as usize,
+            checked_add(
+                checked_multiply(estimate, 2)?,
+                checked_multiply(counts.references as u64, 256)?,
+            )? as usize,
         )?;
-        let mut bytes = encode_manifest(m)?;
-        let plan = plan_metadata(&bytes)?;
-        let (mut retained, tokens) = self.reserve_retained(&plan)?;
-        let mut candidate_manifest = decode_manifest(&bytes)?;
+        // Streamed checksums are final only after the payloads are written:
+        // validate the manifest and reserve its encoding before admitting
+        // any disk writes, and encode it once they are durable.
+        let streamed = !staging.is_empty();
+        let mut bytes = Vec::new();
+        let manifest_bytes = if streamed {
+            let total = validate_and_size(m)?;
+            bytes.reserve_exact(total);
+            total
+        } else {
+            self.encode(m, &m.tokens, &mut bytes)?;
+            bytes.len()
+        } as u64;
+        let (mut retained, tokens) = self.reserve_retained(&retained_metadata(&counts)?)?;
+        let mut candidate_manifest = m.clone();
         let (held, token_count) = self.separate_tokens(&mut candidate_manifest, tokens)?;
         let availability = self.new_availability()?;
         let pin = Arc::new(charge(&self.ledger, std::mem::size_of::<ResourceCharge>())?);
@@ -1674,9 +1703,9 @@ impl StoreShared {
         // sufficient.
         let managed = lock(&self.stats).managed_bytes;
         let mut remaining = self.budget_bytes.saturating_sub(managed);
-        let mut check_capacity = bytes.len() as u64 > remaining;
+        let mut check_capacity = manifest_bytes > remaining;
         if !check_capacity {
-            remaining -= bytes.len() as u64;
+            remaining -= manifest_bytes;
             for d in dependencies.values() {
                 if d.payload.bytes > remaining {
                     check_capacity = true;
@@ -1686,7 +1715,7 @@ impl StoreShared {
             }
         }
         if check_capacity {
-            let mut required = bytes.len() as u64;
+            let mut required = manifest_bytes;
             for d in dependencies.values() {
                 if d.attested.is_none() {
                     required = checked_add(required, d.payload.bytes)?;
@@ -1700,8 +1729,7 @@ impl StoreShared {
         }
         // A streamed publication may leave a published chunk's checksum at 0,
         // with or without new sources (Gufo #1549).
-        let streamed = !staging.is_empty();
-        let mut additional = bytes.len() as u64;
+        let mut additional = manifest_bytes;
         for (&(private_file, _), d) in dependencies.iter_mut() {
             let id = d.payload.file;
             let area = payload_area(private_file);
@@ -1987,9 +2015,9 @@ impl StoreShared {
                 streamed.then(|| (entry.manifest.clone(), self.held(entry)))
             };
             if let Some((manifest, tokens)) = final_manifest {
-                // Free the provisional encoding before allocating the final.
-                drop(std::mem::take(&mut bytes));
-                bytes = encode(&manifest, &tokens)?;
+                // The payload bytes are durable and their checksums final:
+                // encode the one manifest into the storage reserved above.
+                self.encode(&manifest, &tokens, &mut bytes)?;
             }
             let target = self.create(st, &name)?;
             self.write_file(st, &target, &bytes)?;
@@ -2444,14 +2472,26 @@ impl DiskStore {
         budget_bytes: u64,
         faults: Arc<super::io::IoFaults>,
     ) -> Result<Self> {
-        Self::open_with(
+        Self::open_with_storage_and_faults(
             ledger,
             directory,
             budget_bytes,
-            Io { faults: Some(faults) },
             DiskTokenStorage::Manifest,
-            None,
+            faults,
         )
+    }
+
+    /// As [`DiskStore::open_with_faults`], keeping decoded tokens as
+    /// `storage` says.
+    #[cfg(feature = "testing")]
+    pub fn open_with_storage_and_faults(
+        ledger: &ResourceLedger,
+        directory: &Path,
+        budget_bytes: u64,
+        storage: DiskTokenStorage,
+        faults: Arc<super::io::IoFaults>,
+    ) -> Result<Self> {
+        Self::open_with(ledger, directory, budget_bytes, Io { faults: Some(faults) }, storage, None)
     }
 
     fn open_with(

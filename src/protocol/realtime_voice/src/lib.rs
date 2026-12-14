@@ -1,4 +1,4 @@
-//! OpenAI Realtime sessions: Gufo 0.39.0's `src/protocol/realtime_voice`,
+//! OpenAI Realtime sessions: Gufo 0.41.0's `src/protocol/realtime_voice`,
 //! whose sessions (`session.rs` and `transcription/` but `ffi.rs`, with their
 //! tests) are taken verbatim, without the C ABI. The server runs the
 //! transcription session (`/v1/realtime?intent=transcription`) through

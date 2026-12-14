@@ -14,7 +14,8 @@ use std::sync::{Arc, Barrier};
 
 use gufo_cache::disk::{
     DiskComponent, DiskFileId, DiskManifest, DiskPayload, DiskPublicationStep, DiskStore,
-    DiskWriteBuffer, DiskWriteSource, IoFaults, disk_checksum, disk_file_name, encode_manifest,
+    DiskTokenStorage, DiskWriteBuffer, DiskWriteSource, IoFaults, disk_checksum, disk_file_name,
+    encode_manifest,
 };
 use gufo_cache::{
     CheckpointId, ComponentDescriptor, ComponentPosition, Error, LedgerStep, LineageId,
@@ -617,6 +618,112 @@ fn ledger_failures() {
             }
         }
         assert!(completed);
+    }
+}
+
+/// A streamed publication validates its manifest and budgets its encoded
+/// length before it reads a source, and encodes the manifest once the
+/// payloads are written: a failed encoding leaves no entry, file, owned
+/// metadata or reservation, and retries retain nothing more.
+#[test]
+fn streamed_manifest_admission_and_retry() {
+    let f = Fixture::new(1);
+    let encoded = encode_manifest(&f.manifest).expect("encode");
+    let buffers = f.buffers();
+    let total = encoded.len() as u64 + buffers.iter().map(|b| b.bytes.len() as u64).sum::<u64>();
+    let faults = IoFaults::new();
+    let reads = AtomicUsize::new(0);
+    let fail_after_read = AtomicBool::new(false);
+    let sources = || -> Vec<DiskWriteSource<'_>> {
+        buffers
+            .iter()
+            .map(|b| DiskWriteSource {
+                private_file: b.private_file,
+                file: b.file,
+                bytes: b.bytes.len() as u64,
+                read: Box::new(|offset, destination: &mut [u8]| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    let start = offset as usize;
+                    destination.copy_from_slice(&b.bytes[start..start + destination.len()]);
+                    faults
+                        .fail_manifest_encode
+                        .store(fail_after_read.load(Ordering::SeqCst), Ordering::SeqCst);
+                    Ok(())
+                }),
+                alignment: 1,
+            })
+            .collect()
+    };
+    let mut staging = [0u8; 4];
+    let publish = |store: &DiskStore, staging: &mut [u8]| {
+        store.publish_stream(
+            id(100),
+            &f.manifest,
+            &mut sources(),
+            staging,
+            None,
+            None,
+            &StopToken::none(),
+        )
+    };
+    for mode in [DiskTokenStorage::Manifest, DiskTokenStorage::Separate] {
+        let (_dir, path) = temp();
+        let local = ResourceLedger::new(ResourceLimits::new(1 << 32, 1 << 32, 0, 0));
+        let open = |budget: u64| {
+            DiskStore::open_with_storage_and_faults(&local, &path, budget, mode, faults.clone())
+                .expect("open store")
+        };
+        {
+            let store = open(total - 1);
+            reads.store(0, Ordering::SeqCst);
+            assert!(matches!(publish(&store, &mut staging), Err(Error::DiskExhausted)));
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+            assert_eq!(managed(&path), 0);
+        }
+        let owned;
+        {
+            let store = open(total);
+            // The first attempt grows the entry index. Its capacity stays
+            // charged until close, but a second failure must retain no
+            // additional storage.
+            let mut after_failure = 0;
+            for attempt in 0..2 {
+                reads.store(0, Ordering::SeqCst);
+                fail_after_read.store(true, Ordering::SeqCst);
+                let result = publish(&store, &mut staging);
+                faults.fail_manifest_encode.store(false, Ordering::SeqCst);
+                fail_after_read.store(false, Ordering::SeqCst);
+                assert!(matches!(result, Err(Error::Alloc)), "{result:?}");
+                assert!(reads.load(Ordering::SeqCst) > 0 && store.entries().is_empty());
+                assert_eq!(store.owned_manifest_bytes().expect("owned"), 0);
+                assert_eq!(store.stats().managed_bytes, 0);
+                assert_eq!(managed(&path), 0);
+                let snapshot = local.snapshot();
+                assert!(snapshot.reserved_bytes.iter().all(|&bytes| bytes == 0));
+                if attempt > 0 {
+                    assert_eq!(snapshot.ram_bytes, after_failure);
+                }
+                after_failure = snapshot.ram_bytes;
+                store.check_claims_for_testing().expect("claims");
+            }
+            publish(&store, &mut staging).expect("publish");
+            assert_eq!(store.stats().managed_bytes, total);
+            assert_eq!(managed(&path), total);
+            let entries = store.entries();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].token_count(), f.manifest.tokens.len() as u64);
+            owned = store.owned_manifest_bytes().expect("owned");
+            store.check_claims_for_testing().expect("claims");
+            check_published(&store, &path);
+        }
+        assert_eq!(local.snapshot().ram_bytes, 0);
+        let reopened = open(total);
+        let entries = reopened.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(reopened.owned_manifest_bytes().expect("owned"), owned);
+        assert_eq!(entries[0].token_count(), f.manifest.tokens.len() as u64);
+        reopened.check_claims_for_testing().expect("claims");
+        check_published(&reopened, &path);
     }
 }
 

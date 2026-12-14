@@ -2,7 +2,7 @@
 //! with rustls for HTTPS. It reads proxies from the environment and follows
 //! redirects as curl does, and reports each failure as a named code.
 //!
-//! Gufo 0.39.0's `src/protocol/http_client`, verbatim but this file's
+//! Gufo 0.41.0's `src/protocol/http_client`, verbatim but this file's
 //! attributes and its `ffi` module: callers use [`fetch`] directly, where
 //! Gufo's C++ goes through the C ABI (`ffi.rs` and its tests).
 

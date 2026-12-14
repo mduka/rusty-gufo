@@ -536,7 +536,7 @@ fn corruption_invalidates_all_dependents() {
     let chunk = first.manifest().components[0].chunks[0];
     assert_eq!(chunk, second.manifest().components[0].chunks[0]);
     let path = f.chunk_path(chunk.file);
-    corrupt(&path, 0xff);
+    corrupt(&path, 0, 0xff);
     let mut destination = f.adapter.create_slot(guard()).expect("slot");
     let mut timing = TransferTiming::default();
     let mut fallback = false;
@@ -1255,7 +1255,7 @@ fn publication_corruption_quarantines_immediately() {
             pinned(&description)
                 && f.index().lookup(&f.query()).expect("lookup").selected.is_some()
         );
-        corrupt(&f.chunk_path(chunk.file), 0xff);
+        corrupt(&f.chunk_path(chunk.file), 0, 0xff);
         if queued {
             let queue = small_queue(&f, || true, None);
             assert!(
@@ -1305,7 +1305,7 @@ fn republished_quarantine_cannot_rehabilitate_old_ram() {
         manifest.checkpoint = CheckpointId(999);
         manifest.components.truncate(1);
         let chunk = manifest.components[0].chunks[0];
-        corrupt(&f.chunk_path(chunk.file), 0xff);
+        corrupt(&f.chunk_path(chunk.file), 0, 0xff);
         let failed = write_without_sources(&f, tiered_file(4, 999, 0), &manifest);
         assert!(matches!(failed, Err(Error::DiskDependency { .. })), "{failed:?}");
         assert!(old.quarantined());

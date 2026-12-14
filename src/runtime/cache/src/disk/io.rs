@@ -106,6 +106,9 @@ pub struct IoFaults {
     pub events: std::sync::Mutex<Vec<String>>,
     pub manifest_bytes: std::sync::atomic::AtomicU64,
     pub payload_bytes: std::sync::atomic::AtomicU64,
+    /// Every manifest encoding of a publication fails as out of memory
+    /// (the C++ test wraps `gufo_cache_manifest_encode`).
+    pub fail_manifest_encode: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(feature = "testing")]
@@ -131,6 +134,7 @@ impl Default for IoFaults {
             events: std::sync::Mutex::new(Vec::new()),
             manifest_bytes: AtomicU64::new(0),
             payload_bytes: AtomicU64::new(0),
+            fail_manifest_encode: AtomicBool::new(false),
         }
     }
 }
@@ -177,6 +181,15 @@ fn errno(error: Errno) -> io::Error {
 }
 
 impl Io {
+    /// Whether a test made manifest encoding fail.
+    pub(crate) fn manifest_encode_fails(&self) -> bool {
+        #[cfg(feature = "testing")]
+        if let Some(faults) = &self.faults {
+            return faults.fail_manifest_encode.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        false
+    }
+
     /// `fsync`, retried on `EINTR`.
     pub(crate) fn sync(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
         loop {

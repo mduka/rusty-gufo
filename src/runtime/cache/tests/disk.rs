@@ -91,6 +91,21 @@ fn write(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).expect("write");
 }
 
+/// Overwrites one byte of a payload file in place. The store skips the
+/// checksum of a file it verified while its inode, size, mtime and ctime are
+/// unchanged, and Linux stamps those times from a coarse clock, so a write in
+/// the same tick as the file's last change can leave them all equal. Moving
+/// mtime forward makes the store check the file again.
+fn corrupt(path: &Path, offset: u64) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file =
+        std::fs::OpenOptions::new().read(true).write(true).open(path).expect("open payload");
+    file.seek(SeekFrom::Start(offset)).expect("seek");
+    file.write_all(&[0xff]).expect("corrupt");
+    let modified = file.metadata().and_then(|m| m.modified()).expect("mtime");
+    file.set_modified(modified + std::time::Duration::from_secs(1)).expect("move mtime");
+}
+
 fn resize(path: &Path, bytes: u64) {
     std::fs::OpenOptions::new()
         .write(true)
@@ -279,16 +294,7 @@ fn large_piece_read_and_corruption() {
     assert_eq!(read.bytes, state.len() as u64);
     assert!(!read.verification_cached);
     disk.prefetch_payload(&snapshot, true, &state_payload, state_payload.bytes).expect("prefetch");
-    {
-        use std::io::{Seek, SeekFrom, Write};
-        let mut corrupt = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path.join("v2/private").join(disk_file_name(id(3))))
-            .expect("open payload");
-        corrupt.seek(SeekFrom::Start(513)).expect("seek");
-        corrupt.write_all(&[0xff]).expect("corrupt");
-    }
+    corrupt(&path.join("v2/private").join(disk_file_name(id(3))), 513);
     let result =
         disk.read_payload(&snapshot, true, &state_payload, &mut staging, &mut |_, _| Ok(()), None);
     assert!(matches!(

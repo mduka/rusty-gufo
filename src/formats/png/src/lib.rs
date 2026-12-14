@@ -1,4 +1,4 @@
-//! PNG images in and out: Gufo 0.39.0's `src/formats/png`, whose
+//! PNG images in and out: Gufo 0.41.0's `src/formats/png`, whose
 //! `decode.rs`, `rgba.rs` and `encode.rs` are taken verbatim, without its C
 //! ABI.
 //!

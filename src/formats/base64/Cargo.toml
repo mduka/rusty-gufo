@@ -1,18 +1,11 @@
 [package]
 name = "gufo-base64"
 version = "0.1.0"
-description = "Standard base64 (RFC 4648) with strict decoding (Gufo 0.39.0's src/formats/base64: codec.rs verbatim but for the C ABI's uninitialized decode)"
+description = "Standard base64 (RFC 4648) with strict decoding (Gufo 0.41.0's src/formats/base64: codec.rs verbatim but for the C ABI's uninitialized decode)"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
-# The workspace lints, and an allowance: codec.rs stays Gufo 0.39.0's, whose
-# clippy predates `chunks_exact_to_as_chunks`.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
-unwrap_used = "deny"
-chunks_exact_to_as_chunks = "allow"
+[lints]
+workspace = true

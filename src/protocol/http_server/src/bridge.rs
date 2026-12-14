@@ -90,10 +90,10 @@ pub(crate) enum ResponseBody {
 
 impl Drop for ResponseBody {
     fn drop(&mut self) {
-        if let Self::Stream { cancel, done, .. } = self {
-            if !*done {
-                cancel.store(true, Ordering::Release);
-            }
+        if let Self::Stream { cancel, done, .. } = self
+            && !*done
+        {
+            cancel.store(true, Ordering::Release);
         }
     }
 }
@@ -167,10 +167,10 @@ impl Body for ResponseBody {
                             });
                             if sleep.as_mut().poll(cx).is_ready() {
                                 sleep.as_mut().reset(Instant::now() + *heartbeat_interval);
-                                if let Ok(guard) = on_heartbeat.lock() {
-                                    if let Some(cb) = guard.as_ref() {
-                                        cb.notify(SSE_PING);
-                                    }
+                                if let Ok(guard) = on_heartbeat.lock()
+                                    && let Some(cb) = guard.as_ref()
+                                {
+                                    cb.notify(SSE_PING);
                                 }
                                 return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
                                     SSE_PING,
@@ -259,10 +259,9 @@ impl GufoHttpResponder {
                 && status_code != StatusCode::NOT_MODIFIED
                 && !status_code.is_informational()
                 && !map.contains_key(http::header::CONTENT_LENGTH)
+                && let Ok(val) = HeaderValue::from_str(&body.len().to_string())
             {
-                if let Ok(val) = HeaderValue::from_str(&body.len().to_string()) {
-                    map.insert(http::header::CONTENT_LENGTH, val);
-                }
+                map.insert(http::header::CONTENT_LENGTH, val);
             }
             if !map.contains_key(http::header::CONNECTION) {
                 map.insert(
@@ -497,10 +496,10 @@ impl GufoHttpStream {
     }
 
     pub(crate) fn abort_deferred(mut self, responder: &mut GufoHttpResponder) {
-        if !self.started {
-            if let Some(tx) = self.responder_tx.take() {
-                responder.restore_tx(tx);
-            }
+        if !self.started
+            && let Some(tx) = self.responder_tx.take()
+        {
+            responder.restore_tx(tx);
         }
     }
 }

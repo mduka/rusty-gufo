@@ -1,4 +1,4 @@
-//! Encoded audio to float samples: Gufo 0.39.0's `src/formats/audio_decode`
+//! Encoded audio to float samples: Gufo 0.41.0's `src/formats/audio_decode`
 //! with the C++ glue of its `cpp/audio.{hpp,cpp}` (`DecodeAudio`,
 //! `DownmixMono`, `Resample`) as its Rust interface instead of the C ABI.
 //!

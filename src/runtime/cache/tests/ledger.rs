@@ -377,6 +377,21 @@ fn limits_and_faults() {
     assert_eq!(unchanged.peak_bytes[STAGING.index()], 30);
     assert_eq!(unchanged.peak_persistence_pinned_bytes, 20);
 
+    {
+        let _full = ledger.reserve(PRIVATE, ledger.limits().ram_bytes).unwrap();
+        ledger.fail_after(LedgerStep::Reserve, 1).unwrap();
+        unchanged = ledger.snapshot();
+        exhausted(ledger.reserve(PRIVATE, 1));
+        exhausted(ledger.reserve_shared(1));
+        assert_eq!(ledger.snapshot(), unchanged);
+        // Both declined attempts leave the armed fault untouched.
+        let _fitting = ledger.reserve(STAGING, 1).unwrap();
+        unchanged = ledger.snapshot();
+        assert!(matches!(ledger.reserve(STAGING, 1), Err(Error::Alloc)));
+        assert_eq!(ledger.snapshot(), unchanged);
+        assert!(ledger.reserve(STAGING, 1).is_ok());
+    }
+
     ledger.fail_after(LedgerStep::Reserve, 1).unwrap();
     let first = ledger.reserve(METADATA, 1).unwrap();
     logic(first.pin_persistence());

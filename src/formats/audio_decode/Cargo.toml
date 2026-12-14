@@ -1,7 +1,7 @@
 [package]
 name = "gufo-audio-decode"
 version = "0.1.0"
-description = "Encoded audio to float samples: Gufo 0.39.0's src/formats/audio_decode (symphonia) and its C++ glue (cpp/audio.cpp), without Opus"
+description = "Encoded audio to float samples: Gufo 0.41.0's src/formats/audio_decode (symphonia) and its C++ glue (cpp/audio.cpp), without Opus"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -33,12 +33,5 @@ symphonia = { version = "=0.6.1", default-features = false, features = [
 serde_json.workspace = true
 sha2.workspace = true
 
-# The workspace lints, and an allowance: decode.rs and pcm.rs stay
-# Gufo 0.39.0's, whose clippy predates `chunks_exact_to_as_chunks`.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
-unwrap_used = "deny"
-chunks_exact_to_as_chunks = "allow"
+[lints]
+workspace = true

@@ -417,7 +417,7 @@ fn prefetch_does_not_validate_or_admit_payload() {
         .expect("read");
     assert!(!read.verification_cached && read.bytes == payload.bytes);
     let _ = disk.prefetch_payload(&snapshot, false, &payload, payload.bytes);
-    corrupt(&chunk_path(dir.path(), payload.file), 0xff);
+    corrupt(&chunk_path(dir.path(), payload.file), 0, 0xff);
     let invalid =
         disk.read_payload(&snapshot, false, &payload, &mut staging, &mut |_, _| Ok(()), None);
     assert!(
@@ -453,7 +453,7 @@ fn restore_groups_adjacent_files_within_staging() {
     // The second file of a group still validates independently; no partial
     // group may leave partially restored state.
     let file = fixture.manifest.components[0].chunks[3].file;
-    corrupt(&chunk_path(dir.path(), file), 0xff);
+    corrupt(&chunk_path(dir.path(), file), 0, 0xff);
     let mut failed = TransferTiming::default();
     assert!(!fixture.restore(&streams, 1, &mut destination, &mut failed));
     assert!(fixture.adapter.positions(&destination).iter().all(|p| p.valid_rows == 0));
@@ -564,7 +564,7 @@ fn restore_reads_groups_in_parallel() {
     // A corrupt file in a later group fails after earlier groups were
     // copied.
     let file = fixture.manifest.components[0].chunks[7].file;
-    corrupt(&chunk_path(dir.path(), file), 0xff);
+    corrupt(&chunk_path(dir.path(), file), 0, 0xff);
     restore_fails_at(&fixture, &streams, file);
 }
 
@@ -592,16 +592,7 @@ fn restore_reads_large_files_in_pieces() {
         assert_eq!(fixture.adapter.recurrent_hash(&destination), fixture.hash);
     }
     let file = fixture.manifest.components[0].chunks[5].file;
-    {
-        use std::io::{Seek, SeekFrom, Write};
-        let mut corrupted = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(chunk_path(dir.path(), file))
-            .expect("open file to corrupt");
-        corrupted.seek(SeekFrom::Start(9)).expect("seek");
-        corrupted.write_all(&[0xff]).expect("corrupt");
-    }
+    corrupt(&chunk_path(dir.path(), file), 9, 0xff);
     restore_fails_at(&fixture, &streams, file);
 }
 
@@ -718,7 +709,7 @@ fn round_trip_and_failures() {
         assert!(stats.verification_cached && stats.bytes == payload.bytes);
         assert!(!disk.retire(CheckpointId(1)).expect("retire"));
     }
-    corrupt(&chunk_path(dir.path(), id(1)), 99);
+    corrupt(&chunk_path(dir.path(), id(1)), 0, 99);
     {
         // Resolving an unspecified checksum still attests the existing file;
         // a new durable checkpoint cannot hide a corrupt shared chunk.
