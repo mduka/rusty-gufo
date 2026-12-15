@@ -27,28 +27,11 @@
 //             Needs MTP_MODEL as the last argument.
 // PROMPT is a file of u32 token IDs.
 //
-// Build against a Gufo v0.34.0 checkout ($UPSTREAM), built with the release
-// preset as in docs/development/PARITY.md ("The C++ reference"):
-//   R=/opt/rocm/core-10.1 O=$UPSTREAM B=$O/build/release X=$B/extensions/build
-//   $R/llvm/bin/clang++ -std=c++20 -O2 -DENGINE_ENABLE_HIP=1 \
-//     -D__HIP_PLATFORM_AMD__ -I$O -I$O/include -isystem $R/include \
-//     --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 cpp_decode_dump.cpp \
-//     -o cpp_decode_dump -Wl,--start-group $X/qwen/build/libgufo_qwen.a \
-//     $X/qwen/build/libgufo_qwen_hip.a \
-//     $B/src/families/qwen/text/libgufo_qwen_text.a \
-//     $B/src/families/qwen/kernels/libgufo_qwen_kernels.a \
-//     $B/src/families/qwen/config/libgufo_qwen_config.a \
-//     $B/src/families/qwen/vision/libgufo_qwen_vision.a $B/libgufo_core.a \
-//     $B/libgufo_cache_hip.a $B/src/cache/libgufo_cache.a \
-//     $B/src/ext/libgufo_ext_runtime.a $B/src/ext/libgufo_logging.a \
-//     $B/src/sched/libgufo_sched.a $B/libgufo_hip_host.a \
-//     $B/src/core/platform/libgufo_platform.a \
-//     $B/src/core/rust/cargo/relwithdebinfo/libgufo_rust.a -Wl,--end-group \
-//     -L$R/lib -Wl,-rpath,$R/lib -lhipblaslt -lhipblas -lrocblas -lamdhip64 \
-//     -licuuc -licui18n -lcrypto -lpng -lz -ljpeg -lwebp -lcurl -lgomp \
-//     -lpthread -ldl -lm
-//   ./cpp_decode_dump MODEL PROMPT OUTDIR decode|prefill|generate N
-//   [MAX_CONTEXT]
+// Build against a Gufo v0.42.0 source tree ($UPSTREAM) built with its release
+// preset, as docs/development/PARITY.md ("The C++ reference") describes:
+//   ./build.sh $UPSTREAM cpp_decode_dump
+//   ./cpp_decode_dump MODEL PROMPT OUTDIR MODE N [MAX_CONTEXT]
+//     [SUFFIX|DFLASH_MODEL|MTP_MODEL]
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,14 +45,14 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/speculative/speculative_verifier.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
 #include "src/models/qwen/hip/qwen_speculative_verifier.hpp"
+#include "src/runtime/speculative/speculative_verifier.hpp"
 
 namespace {
 

@@ -24,10 +24,6 @@ path = "src/models/qwen/vision/kernels.hip"
 path = "src/models/qwen/hip/kernels/attention_decode.hip"
 
 [[source]]
-path = "src/models/qwen/hip/kernels/attention_decode_verify_wave64.hip"
-flags = ["-mwavefrontsize64"]
-
-[[source]]
 path = "src/models/qwen/hip/kernels/attention_decode_graph.hip"
 
 [[source]]
@@ -35,6 +31,9 @@ path = "src/models/qwen/hip/kernels/attention_tile.hip"
 
 [[source]]
 path = "src/models/qwen/hip/kernels/attention_wmma.hip"
+
+[[source]]
+path = "src/models/qwen/hip/kernels/attention_wmma_decode.hip"
 
 [[source]]
 path = "src/models/qwen/hip/kernels/dflash_kernels.hip"
@@ -532,7 +531,7 @@ probes = [
 name = "attention_write"
 cpp = "LaunchAttention"
 returns = "void"
-doc = "Decode attention with gate for one row at a scalar position: writes its K/V into the FP16 cache first, then attends rows 0..=pos; split-K when the scratch is given (batched decode)."
+doc = "Decode attention with gate for one row at a scalar position: writes its K/V into the FP16 cache first, then attends rows 0..=pos; with the scratch from a context of 128, on WMMA for six or eight query heads per 256-wide KV head and split-K otherwise (batched decode)."
 requires = ["pos < max_context"]
 params = [
   { name = "q", kind = "in", elem = "f32", len = "num_heads * head_dim" },
@@ -660,7 +659,7 @@ probes = [
 name = "attention_split_k"
 cpp = "LaunchAttention"
 returns = "void"
-doc = "Decode attention with gate over the FP16 cache rows 0..=pos with a scalar position; split-K from a context of 128."
+doc = "Decode attention with gate over the FP16 cache rows 0..=pos with a scalar position; from a context of 128 on WMMA for six or eight query heads per 256-wide KV head, split-K otherwise."
 requires = ["pos < max_context"]
 params = [
   { name = "q", kind = "in", elem = "f32", len = "num_heads * head_dim" },
@@ -1489,7 +1488,7 @@ probes = [
 name = "causal_decode_attention"
 cpp = "LaunchCausalDecodeAttentionFlat"
 returns = "void"
-doc = "Decode attention of `batch_size` consecutive rows at `start_pos..`, each over its causal prefix of the FP16 cache (already written), with the scalar decode arithmetic; split-K uses the scratch when it holds the rows."
+doc = "Decode attention of `batch_size` consecutive rows at `start_pos..`, each over its causal prefix of the FP16 cache (already written), with the bits of that position decoded alone (`attention_split_k`); the WMMA and split-K routes use the scratch when it holds the rows."
 requires = ["batch_size > 0", "start_pos + batch_size <= max_context"]
 params = [
   { name = "q", kind = "in", elem = "f32", len = "batch_size * num_heads * head_dim" },
@@ -1513,6 +1512,41 @@ probes = [
   { layer_idx = 0, start_pos = 20, batch_size = 7, max_context = 64, num_heads = 24, num_kv_heads = 4, head_dim = 256, scratch_len = 0 },
   { layer_idx = 0, start_pos = 124, batch_size = 7, max_context = 256, num_heads = 24, num_kv_heads = 4, head_dim = 256, scratch_len = 198144 },
   { layer_idx = 0, start_pos = 0, batch_size = 1, max_context = 8, num_heads = 24, num_kv_heads = 4, head_dim = 256, scratch_len = 0 },
+  # Rows on both sides of the 256-to-512 key partition step run one by one.
+  { layer_idx = 0, start_pos = 4090, batch_size = 8, max_context = 4100, num_heads = 24, num_kv_heads = 4, head_dim = 256, scratch_len = 1585152 },
+]
+
+[[launcher]]
+name = "wmma_decode_attention"
+cpp = "LaunchQwenWmmaDecodeAttentionFlat"
+returns = "supported"
+doc = "Decode and verification attention with gate of `positions` consecutive rows at `start_pos..`, each over its causal prefix of the FP16 cache (already written), on WMMA with FP16 queries and probabilities; declines other than six or eight query heads per 256-wide KV head, or a scratch below `positions` split-K rows. Every row gets the bits of that position decoded alone."
+requires = ["positions > 0", "start_pos + positions <= max_context"]
+params = [
+  { name = "q", kind = "in", elem = "f32", len = "positions * num_heads * head_dim" },
+  { name = "gate", kind = "in", elem = "f32", len = "positions * num_heads * head_dim" },
+  { name = "k_cache_f16", kind = "in", elem = "f16", len = "(layer_idx * max_context + start_pos + positions) * num_kv_heads * head_dim" },
+  { name = "v_cache_f16", kind = "in", elem = "f16", len = "(layer_idx * max_context + start_pos + positions) * num_kv_heads * head_dim" },
+  { name = "out_context", kind = "out", elem = "f32", len = "positions * num_heads * head_dim" },
+  { name = "layer_idx", kind = "scalar", type = "u32" },
+  { name = "start_pos", kind = "scalar", type = "u32" },
+  { name = "positions", kind = "scalar", type = "usize" },
+  { name = "max_context", kind = "scalar", type = "u32" },
+  { name = "num_heads", kind = "scalar", type = "u32" },
+  { name = "num_kv_heads", kind = "scalar", type = "u32" },
+  { name = "head_dim", kind = "scalar", type = "u32" },
+  # DecodeAttentionScratchElements per row: heads x 32 splits x (head_dim + 2).
+  { name = "scratch", kind = "inout", elem = "f32", len = "scratch_len" },
+  { name = "scratch_len", kind = "scalar", type = "usize" },
+]
+probes = [
+  { layer_idx = 1, start_pos = 200, positions = 1, max_context = 256, num_heads = 24, num_kv_heads = 4, head_dim = 256, scratch_len = 198144 },
+  # Blocks of eight positions (48 rows), then three (32 rows).
+  { layer_idx = 1, start_pos = 5000, positions = 11, max_context = 5120, num_heads = 24, num_kv_heads = 4, head_dim = 256, scratch_len = 2179584 },
+  # Rows on both sides of the 256-to-512 key partition step run one by one.
+  { layer_idx = 0, start_pos = 4090, positions = 8, max_context = 4100, num_heads = 24, num_kv_heads = 4, head_dim = 256, scratch_len = 1585152 },
+  # Eight query heads per KV head: blocks of four positions, then one.
+  { layer_idx = 1, start_pos = 300, positions = 5, max_context = 320, num_heads = 16, num_kv_heads = 2, head_dim = 256, scratch_len = 660480 },
 ]
 
 # --- DFlash2 draft model -------------------------------------------------------

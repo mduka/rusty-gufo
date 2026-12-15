@@ -186,6 +186,18 @@ void LaunchCausalDecodeAttentionFlat(
       std::span<float>(scratch, scratch_len));
 }
 
+bool LaunchQwenWmmaDecodeAttentionFlat(
+    const float* q, const float* gate, const void* k_cache_f16,
+    const void* v_cache_f16, float* out_context, std::uint32_t layer_idx,
+    std::uint32_t start_pos, std::size_t positions, std::uint32_t max_context,
+    std::uint32_t num_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    float* scratch, std::size_t scratch_len, hipStream_t stream) {
+  return LaunchQwenWmmaDecodeAttention(
+      q, gate, k_cache_f16, v_cache_f16, out_context, layer_idx, start_pos,
+      positions, max_context, num_heads, num_kv_heads, head_dim, stream,
+      std::span<float>(scratch, scratch_len));
+}
+
 namespace {
 
 /// The selector's numeric sampling controls over device penalty words.

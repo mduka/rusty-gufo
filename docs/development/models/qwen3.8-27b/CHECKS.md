@@ -71,10 +71,17 @@ residual correction do not. The Rust checks:
   1,023 to 248,320 tokens, top counts 1 to 64, ties, signed zeros and
   nonfinite logits.
 - Verification attention (`src/models/qwen/kernels/tests/attention.rs`): 1
-  to 10 rows behind 100 to 3,000 cached tokens, on both sides of the
-  512-token shared-KV threshold, equal one scalar split-K decode per row bit
-  for bit; two to eight rows share each KV tile (Gufo #1185), with the ISA of
-  the C++ v0.35.0 build.
+  to 10 rows behind 100 to 3,000 cached tokens, below, across and beyond
+  the 128-position split-K threshold, equal one decode per row bit for bit.
+  From 128 positions decode and verification run on the matrix cores (Gufo
+  #1912): for six (the 27B's 24/4) and eight (16/2) query heads per KV head,
+  one to eleven rows at one and many key partitions, on both sides of a
+  partition-size step and with peaked attention, every row equals the same
+  position decoded alone over a cache holding other values past it, bit for
+  bit, and each head agrees with an FP64 reference to FP16 precision
+  (upstream `wmma_decode_ops_test.cpp`). The decode kernels, and the tiled
+  and WMMA prefill attention, which take their scale from the head size
+  since Gufo #1921, have the ISA of the C++ v0.42.0 build.
 - Verification projections (`src/models/qwen/kernels/tests/small_batch.rs`):
   five-token IQ4_XS and three/four/eight-token Q4_K rows on the 27B gate/up
   and down shapes equal the decode GEMV byte for byte, with no write past
@@ -135,6 +142,12 @@ restores checkpoints at an inner boundary and at the prompt's end, with rows
 copied or borrowed from the live slot, into fresh and used slots, also on the
 copy engine, and continues with the tokens and log probabilities of the
 uninterrupted run.
+
+The disk cache's compatibility identity equals Gufo v0.42.0's goldens byte
+for byte (`src/models/qwen35/src/runner.rs`, goldens of
+`continuation_identity_test.cpp` in `tests/fixtures/continuation_identity`).
+Its `decode_attention` line (Gufo #1912) makes stored caches of the 27B and
+of dense Qwen3.5 from earlier versions miss.
 
 In-pass prompt checkpoints, as Gufo 0.35.0's (`PrefillThrough`, Gufo #1224):
 

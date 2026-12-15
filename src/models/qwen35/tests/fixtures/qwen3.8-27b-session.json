@@ -1,5 +1,5 @@
 {
- "source": "src/models/qwen35/tests/reference/cpp_decode_dump.cpp session against C++ Gufo v0.34.0 (gufo-org/gufo 2845939b, ROCm 10.1), Qwen3.8-27B-UD-Q4_K_XL.gguf (unsloth/Qwen3.8-27B-GGUF ce331efc), max_context 6144: Generate, then GenerateFromPrefix over prompt + output + suffix with prompt + output retained",
+ "source": "src/models/qwen35/tests/reference/cpp_decode_dump.cpp session against C++ Gufo v0.42.0 (gufo-org/gufo 4c07096a, ROCm 10.1), Qwen3.8-27B-UD-Q4_K_XL.gguf (unsloth/Qwen3.8-27B-GGUF ce331efc), max_context 6144: Generate, then GenerateFromPrefix over prompt + output + suffix with prompt + output retained",
  "suffix": [248046, 198, 248045, 846, 198, 6820, 799, 883, 22767, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271],
  "cases": [
   {

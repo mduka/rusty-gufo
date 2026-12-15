@@ -1,5 +1,5 @@
 {
- "source": "src/models/qwen35/tests/reference/cpp_decode_dump.cpp prefill|generate against C++ Gufo v0.34.0 (gufo-org/gufo 2845939b, ROCm 10.1), Qwen3.8-27B-UD-Q4_K_XL.gguf (unsloth/Qwen3.8-27B-GGUF ce331efc), max_context 6144",
+ "source": "src/models/qwen35/tests/reference/cpp_decode_dump.cpp prefill|generate against C++ Gufo v0.42.0 (gufo-org/gufo 4c07096a, ROCm 10.1), Qwen3.8-27B-UD-Q4_K_XL.gguf (unsloth/Qwen3.8-27B-GGUF ce331efc), max_context 6144",
  "prompt": "head + body + tail; body[i] = 1000 + (7919 i + 13) % 50000",
  "head": [248045, 846, 198],
  "tail": [248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271],
@@ -21,19 +21,19 @@
    "body": 341,
    "prompt_len": 353,
    "ids": [760, 1414, 488, 3766, 7701, 310, 381, 264, 2972],
-   "logits_fnv1a64": ["0dcc7a7202d70464", "f871c7fdeaa4567c", "d1cdbe0d5056d177", "3cd691ca9c8d1988", "6f588a656c0b3cf6", "fc93f84b72b7e252", "32952d57a18ebd97", "6bab2c2a885c7652", "c83e1fbcd01ceaef"]
+   "logits_fnv1a64": ["0dcc7a7202d70464", "fd8bedf0f9ee004c", "84b7ccfc4fe36ba9", "430e5bc447698950", "aa969be8f33d7b3a", "e92921fcf04e0ff2", "c5ebb37b589c3649", "372bb1149bff17a9", "98f69adac8c6fff3"]
   },
   {
    "body": 1129,
    "prompt_len": 1141,
    "ids": [760, 1414, 488, 3766, 7701, 310, 381, 264, 2972],
-   "logits_fnv1a64": ["50e816ab09ee01b8", "cfc8726a2c830971", "ac56dd621ac3d366", "e8a0cb2288e19b8e", "103c9d93535b1646", "24916d677ee7e47d", "bfff1bbac2b5456d", "809b945a3025f19f", "8cacb1e26bb905be"]
+   "logits_fnv1a64": ["50e816ab09ee01b8", "a5342520c63c7e4c", "a3d1054b17cbb8ef", "0b9fe8c26ad5eb5d", "d2f6fc6534cbd784", "60e393485ff1af39", "bed8c4aeacb5a76a", "3b6a87e082a3c01b", "1522fdccd80c985a"]
   },
   {
    "body": 5077,
    "prompt_len": 5089,
    "ids": [760, 1414, 488, 3766, 7701, 310, 381, 264, 50240],
-   "logits_fnv1a64": ["d2d0cbbca6911146", "daa2ff1517ce3bf9", "7b4f5c3e7c355e2c", "aab164abe63dfab3", "64b23678450a2210", "c4ee629ac7f98c27", "3a9ffb603c707a3f", "3684e8edb1622537", "5928286a014a3229"]
+   "logits_fnv1a64": ["d2d0cbbca6911146", "56677ece83f4e8b5", "0136d0c08e926c27", "17693c74b3b19336", "7c04477aeb7cb3fe", "df21a575c26d8435", "f91d57830c5817fc", "f53a59300411b745", "a0ce265e1c78ad88"]
   }
  ],
  "generate": [

@@ -42,13 +42,48 @@ fn engine(message: String) -> Error {
     Error::runtime(message)
 }
 
+/// The DFlash2 draft as the compatibility identity records it: its artifact,
+/// policy and `SpeculativeOptions`.
+struct DraftIdentity<'a> {
+    fingerprint: &'a str,
+    policy: DraftPolicy,
+    max_draft_tokens: u32,
+    min_draft_tokens: u32,
+    initial_draft_tokens: u32,
+    rolling_window: u32,
+    target_acceptance: f32,
+    adaptive: bool,
+    batched_verification: bool,
+}
+
+impl<'a> DraftIdentity<'a> {
+    /// The serving runner's options (`CreateQwenTextRunner`): blocks of
+    /// `--draft-tokens` from the start, batched verification and no adaptive
+    /// draft length.
+    fn serving(fingerprint: &'a str, options: &DFlashOptions) -> Self {
+        Self {
+            fingerprint,
+            policy: options.policy,
+            max_draft_tokens: options.max_draft_tokens,
+            min_draft_tokens: options.min_draft_tokens,
+            initial_draft_tokens: options.max_draft_tokens,
+            rolling_window: ROLLING_WINDOW,
+            target_acceptance: TARGET_ACCEPTANCE,
+            adaptive: false,
+            batched_verification: true,
+        }
+    }
+}
+
 /// `QwenCompatibilityIdentity`: what a persisted component checkpoint
 /// depends on, byte for byte as the C++ runner writes it (the state ABI's
-/// `-component-v2` suffix and the `qwen-component-v2` payload layout).
+/// `-component-v2` suffix and the `qwen-component-v2` payload layout), under
+/// the production policy: FP16 K/V, whose decode and verification attention
+/// runs on the matrix cores, and FP32 recurrent state.
 fn compatibility_identity(
     artifact_fingerprint: &str,
     max_context: u32,
-    draft: Option<(&str, &DFlashOptions)>,
+    draft: Option<&DraftIdentity<'_>>,
 ) -> Vec<u8> {
     let state_abi = if draft.is_some() { DFLASH_STATE_ABI } else { STATE_ABI };
     let state_abi = format!("{state_abi}-component-v2");
@@ -69,6 +104,7 @@ fn compatibility_identity(
          attention_split_min_context={SPLIT_K_MIN_CONTEXT}\n\
          attention_split_count={SPLIT_K_MAX_SPLITS}\n\
          kv_storage=fp16\n\
+         decode_attention=wmma-fp16-partition256-v1\n\
          recurrent_storage=fp32\n\
          context_tokens={max_context}\n\
          position_policy=absolute-v1\n\
@@ -76,29 +112,33 @@ fn compatibility_identity(
          adapters=none\n",
         gguf_identity::SCHEME
     );
-    if let Some((fingerprint, options)) = draft {
-        let policy = match options.policy {
+    if let Some(draft) = draft {
+        let policy = match draft.policy {
             DraftPolicy::Fixed => "fixed",
             DraftPolicy::Adaptive => "adaptive",
         };
         identity.push_str(&format!(
             "draft_backend=dflash2-gfx1151-v1\n\
-             draft_artifact_id={}:{fingerprint}\n\
+             draft_artifact_id={}:{}\n\
              draft_state_layout=dflash-window-kv-and-frontier-v4\n\
              draft_policy={policy}-v3\n\
              draft_max_tokens={}\n\
              draft_min_tokens={}\n\
              draft_initial_tokens={}\n\
-             draft_rolling_window={ROLLING_WINDOW}\n\
+             draft_rolling_window={}\n\
              draft_target_acceptance={}\n\
-             draft_adaptive=false\n\
-             draft_batched_verification=true\n\
+             draft_adaptive={}\n\
+             draft_batched_verification={}\n\
              draft_target_verification=decode-equivalent-v1\n",
             gguf_identity::SCHEME,
-            options.max_draft_tokens,
-            options.min_draft_tokens,
-            options.max_draft_tokens,
-            max_digits10(TARGET_ACCEPTANCE),
+            draft.fingerprint,
+            draft.max_draft_tokens,
+            draft.min_draft_tokens,
+            draft.initial_draft_tokens,
+            draft.rolling_window,
+            max_digits10(draft.target_acceptance),
+            draft.adaptive,
+            draft.batched_verification,
         ));
     }
     identity.into_bytes()
@@ -340,8 +380,12 @@ pub fn load(options: &RunnerOptions) -> Result<QwenRunner> {
             ),
             None => None,
         };
-        let draft = draft_fingerprint.as_deref().zip(options.dflash.as_ref());
-        component_identity = compatibility_identity(&fingerprint, options.max_context, draft);
+        let draft = draft_fingerprint
+            .as_deref()
+            .zip(options.dflash.as_ref())
+            .map(|(fingerprint, dflash)| DraftIdentity::serving(fingerprint, dflash));
+        component_identity =
+            compatibility_identity(&fingerprint, options.max_context, draft.as_ref());
     }
     let (dflash, draft) = match &options.dflash {
         Some(dflash) => {
@@ -489,6 +533,96 @@ mod tests {
         assert_eq!(copy_rows_for(&config, 4, 1000, 24, 0, Some(4 * (1024 + wide))), 64);
         assert_eq!(copy_rows_for(&config, 4, 1000, 24, 0, Some(4 * (1024 + wide) - 1)), 32);
         assert_eq!(copy_rows_for(&config, 4, 1000, 24, 0, Some(0)), SSM_REPLAY_CAPACITY as u32);
+    }
+
+    /// `continuation_identity_test.cpp`: the identities of a disk cache
+    /// shared with C++, byte for byte (C++'s goldens in
+    /// `tests/fixtures/continuation_identity`), for the production policy,
+    /// the only one the engine runs: FP16 K/V and FP32 recurrent state.
+    #[test]
+    fn compatibility_identities_match_the_cpp_goldens() {
+        let golden = |name: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/continuation_identity")
+                .join(format!("{name}.txt"));
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        let check = |name: &str, identity: Vec<u8>| {
+            assert!(
+                identity == golden(name),
+                "{name}: identity bytes differ:\n{}",
+                String::from_utf8_lossy(&identity)
+            );
+        };
+        let artifact = "a".repeat(64);
+        let draft = "b".repeat(64);
+        // C++'s default `SpeculativeOptions` under the adaptive policy.
+        let options = |fingerprint| DraftIdentity {
+            fingerprint,
+            policy: DraftPolicy::Adaptive,
+            max_draft_tokens: 4,
+            min_draft_tokens: 1,
+            initial_draft_tokens: 3,
+            rolling_window: 16,
+            target_acceptance: 0.70,
+            adaptive: true,
+            batched_verification: false,
+        };
+        check("storage-10-draft-0", compatibility_identity(&artifact, 4096, None));
+        check(
+            "storage-10-draft-1",
+            compatibility_identity(&artifact, 4096, Some(&options(&draft))),
+        );
+        check("context", compatibility_identity(&artifact, 131_072, Some(&options(&draft))));
+        check("artifact", compatibility_identity(&draft, 4096, Some(&options(&artifact))));
+        for variant in 0..10 {
+            let mut o = options(&draft);
+            match variant {
+                0 => o.policy = DraftPolicy::Fixed,
+                1 => o.max_draft_tokens = 7,
+                2 => o.min_draft_tokens = 2,
+                3 => o.initial_draft_tokens = 2,
+                4 => o.rolling_window = 32,
+                5 => o.target_acceptance = 0.812_345_7,
+                6 => o.adaptive = false,
+                7 => o.batched_verification = true,
+                // Retained frontier logits (8) and the unfused QK norm (9)
+                // do not enter the identity.
+                _ => {}
+            }
+            check(&format!("option-{variant}"), compatibility_identity(&artifact, 4096, Some(&o)));
+        }
+        // The goldens of FP32 K/V or BF16 recurrent state, which the engine
+        // does not run, differ in their storage lines.
+        for storage in ["00", "01", "11"] {
+            for spec in 0..2 {
+                let text =
+                    String::from_utf8(golden(&format!("storage-{storage}-draft-{spec}"))).unwrap();
+                assert!(
+                    text.contains("kv_storage=fp32\n") || text.contains("recurrent_storage=bf16\n")
+                );
+            }
+        }
+        // The serving runner's draft options.
+        let serving = DFlashOptions {
+            model_path: PathBuf::new(),
+            max_draft_tokens: 7,
+            min_draft_tokens: 1,
+            policy: DraftPolicy::Adaptive,
+        };
+        let identity = compatibility_identity(
+            &artifact,
+            4096,
+            Some(&DraftIdentity::serving(&draft, &serving)),
+        );
+        let text = String::from_utf8(identity).unwrap();
+        for line in [
+            "draft_initial_tokens=7\n",
+            "draft_adaptive=false\n",
+            "draft_batched_verification=true\n",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
     }
 
     /// When no width fits every session at full context but the sessions

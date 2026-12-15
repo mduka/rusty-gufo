@@ -1,5 +1,5 @@
 {
- "source": "src/models/qwen35/tests/reference/cpp_decode_dump.cpp mtp-head and mtp against C++ Gufo v0.34.0 (gufo-org/gufo 2845939b, ROCm 10.1), Qwen3.8-27B-UD-Q4_K_XL.gguf (unsloth/Qwen3.8-27B-GGUF ce331efc) with the test head of src/models/qwen35/tests/reference/mtp_test_head.py, the prompt of qwen3.8-27b-decode.json, max_context 4096",
+ "source": "src/models/qwen35/tests/reference/cpp_decode_dump.cpp mtp-head and mtp against C++ Gufo v0.42.0 (gufo-org/gufo 4c07096a, ROCm 10.1), Qwen3.8-27B-UD-Q4_K_XL.gguf (unsloth/Qwen3.8-27B-GGUF ce331efc) with the test head of src/models/qwen35/tests/reference/mtp_test_head.py, the prompt of qwen3.8-27b-decode.json, max_context 4096",
  "max_context": 4096,
  "head": {
   "hidden_fnv1a64": "bcc29d3c6503a53f",

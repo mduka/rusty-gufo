@@ -115,6 +115,15 @@ void LaunchCausalDecodeAttentionFlat(
     std::uint32_t num_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
     float* scratch, std::size_t scratch_len, hipStream_t stream);
 
+/// LaunchQwenWmmaDecodeAttention with the split-K scratch as pointer and
+/// length; false when it declines the shape, the scratch or the rows.
+[[nodiscard]] bool LaunchQwenWmmaDecodeAttentionFlat(
+    const float* q, const float* gate, const void* k_cache_f16,
+    const void* v_cache_f16, float* out_context, std::uint32_t layer_idx,
+    std::uint32_t start_pos, std::size_t positions, std::uint32_t max_context,
+    std::uint32_t num_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    float* scratch, std::size_t scratch_len, hipStream_t stream);
+
 /// Greedy LaunchDFlashSelectorBatch for one sequence of `count` proposal
 /// rows. The anchor token, which the selector reads as a codebook row, comes
 /// from a checked index buffer and is copied in stream order into `tokens[0]`;
