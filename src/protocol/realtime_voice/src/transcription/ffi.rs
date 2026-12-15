@@ -51,7 +51,8 @@ pub trait TranscriptionHost {
         prompt: &str,
         on_text: &mut dyn FnMut(&[u8]) -> bool,
     ) -> (Result<String, RunFailure>, usize, usize);
-    fn live_open(&self) -> Result<Self::Live, String>;
+    /// Opens a live stream; `language` is the session's, possibly empty.
+    fn live_open(&self, language: &str) -> Result<Self::Live, String>;
     /// Appends samples; the text they add goes to `on_text`.
     fn live_push(
         &self,
@@ -150,8 +151,8 @@ impl<H: TranscriptionHost> Host for Adapter<H> {
         (call(result), chunks, samples)
     }
 
-    fn live_open(&self) -> Result<Handle, String> {
-        Ok(self.lives.open(self.host.live_open()?))
+    fn live_open(&self, language: &str) -> Result<Handle, String> {
+        Ok(self.lives.open(self.host.live_open(language)?))
     }
 
     fn live_push(&self, live: Handle, samples: &[f32], on_text: OnText) -> Call {
@@ -279,7 +280,7 @@ mod tests {
             (Ok(String::new()), 0, 0)
         }
 
-        fn live_open(&self) -> Result<Counted, String> {
+        fn live_open(&self, _: &str) -> Result<Counted, String> {
             Ok(Counted::new(&self.0))
         }
 

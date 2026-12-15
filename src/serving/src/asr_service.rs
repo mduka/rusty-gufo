@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gufo_core::cancellable_gate::CancellableGate;
 use gufo_ext_asr::{
-    AsrModel, LiveTranscription, TextSink, TranscriptionError, TranscriptionRequest,
-    TranscriptionResult,
+    AsrModel, LiveTranscription, LiveTranscriptionOptions, TextSink, TranscriptionError,
+    TranscriptionRequest, TranscriptionResult,
 };
 
 use crate::asr_metrics::{AsrMetrics, AsrRequestScope, MeteredLiveTranscription};
@@ -124,14 +124,16 @@ impl AsrService {
         self.model.live().is_some()
     }
 
-    /// A live transcription of a stream at `rate` Hz.
-    pub fn create_live_transcription(
-        &self,
-        rate: u32,
-    ) -> Result<Box<dyn LiveTranscription + '_>, String> {
+    /// A live transcription of a stream at `options.rate` Hz, with the
+    /// options' language, context, token budget and cancellation.
+    pub fn create_live_transcription<'a>(
+        &'a self,
+        options: LiveTranscriptionOptions<'a>,
+    ) -> Result<Box<dyn LiveTranscription + 'a>, String> {
         match self.model.live() {
             Some(live) => {
-                let live = live.create(rate)?;
+                let rate = options.rate;
+                let live = live.create(options)?;
                 Ok(Box::new(MeteredLiveTranscription::new(live, self.metrics.clone(), rate)))
             }
             None => Err("live transcription is not supported by this model".into()),

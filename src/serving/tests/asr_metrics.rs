@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_ext_asr::{
-    LiveTranscription, TextDelta, TranscriptionError, TranscriptionRequest, TranscriptionResult,
+    LiveTranscription, LiveTranscriptionOptions, TextDelta, TranscriptionError,
+    TranscriptionRequest, TranscriptionResult,
 };
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::http::server::HttpServices;
@@ -104,12 +105,13 @@ impl AsrServer {
             Ok(result)
         };
         let live_controls = controls.clone();
-        let live = move |_: u32| -> Result<Box<dyn LiveTranscription>, String> {
-            if live_controls.refuse_sessions.load(Ordering::SeqCst) {
-                return Err("refused".into());
-            }
-            Ok(Box::new(FakeLive(String::new())))
-        };
+        let live =
+            move |_: LiveTranscriptionOptions<'_>| -> Result<Box<dyn LiveTranscription>, String> {
+                if live_controls.refuse_sessions.load(Ordering::SeqCst) {
+                    return Err("refused".into());
+                }
+                Ok(Box::new(FakeLive(String::new())))
+            };
         let service = Arc::new(AsrService::new(
             fake_asr::with_live(runner, live),
             AsrServiceOptions { model_id: "asr-test".into(), ..AsrServiceOptions::default() },
@@ -149,6 +151,11 @@ impl AsrServer {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+/// A live stream at 16 kHz with the defaults (`{.rate = 16000}`).
+fn live_options() -> LiveTranscriptionOptions<'static> {
+    LiveTranscriptionOptions { rate: 16000, ..LiveTranscriptionOptions::default() }
 }
 
 fn bucket(body: &str, family: &str, bound: &str) -> u64 {
@@ -258,7 +265,7 @@ fn asr_server_metrics() {
     server.controls.processing_ms.store(0, Ordering::SeqCst);
     expect(&server.scrape(), "gufo_asr_queue_seconds_count", "2");
 
-    let mut live = server.service.create_live_transcription(16000).expect("live");
+    let mut live = server.service.create_live_transcription(live_options()).expect("live");
     let samples = vec![0.0; 8000];
     assert_eq!(live.push(&samples, &mut |_| true), Ok(true));
     assert_eq!(live.push(&samples, &mut |_| true), Ok(true));
@@ -275,7 +282,7 @@ fn asr_server_metrics() {
     expect(&body, live_seconds, "1");
 
     server.controls.refuse_sessions.store(true, Ordering::SeqCst);
-    assert!(server.service.create_live_transcription(16000).is_err());
+    assert!(server.service.create_live_transcription(live_options()).is_err());
     let body = server.scrape();
     expect(&body, "gufo_asr_sessions_total{kind=\"live\"}", "1");
     expect(&body, "gufo_asr_live_sessions", "0");

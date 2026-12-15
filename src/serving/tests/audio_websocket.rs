@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_core::json::{self, Value};
-use gufo_ext_asr::{LiveTranscription, TextDelta, TranscriptionResult};
+use gufo_ext_asr::{LiveTranscription, LiveTranscriptionOptions, TextDelta, TranscriptionResult};
 use gufo_ext_tts::SynthesisResult;
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::audio_stream::{encode_audio_base64, encode_pcm16};
@@ -494,8 +494,8 @@ fn realtime_live_transcription() {
     let asr = Arc::new(AsrService::new(
         fake_asr::with_live(
             |_, _, _| Err("no upload path".into()),
-            |rate: u32| -> Result<Box<dyn LiveTranscription>, String> {
-                assert_eq!(rate, 24000);
+            |options: LiveTranscriptionOptions<'_>| -> Result<Box<dyn LiveTranscription>, String> {
+                assert_eq!(options.rate, 24000);
                 Ok(Box::new(FakeLive::default()))
             },
         ),

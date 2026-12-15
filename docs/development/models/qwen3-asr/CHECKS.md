@@ -5,7 +5,11 @@ and [checkpoint](https://huggingface.co/Qwen/Qwen3-ASR-1.7B/tree/7278e1e70fe206f
 Tests and the independent runner live in
 [`src/models/qwen3_asr`](../../../../src/models/qwen3_asr).
 Select the changed test: `frontend` or `transcription` of `gufo-qwen3-asr`, or
-`checkpoint`, `graphs` or `text_ops` of its kernel crate:
+`batched`, `checkpoint`, `graphs` or `text_ops` of its kernel crate.
+`transcription` also checks that concurrent requests (one to eight) and the
+pieces of a long recording decode together with the tokens each has alone,
+and live streams; `batched` that the batched decode kernels equal batch-one
+calls:
 
 ```sh
 cargo test --profile gpu-test -p gufo-qwen3-asr --features gpu --test <name>

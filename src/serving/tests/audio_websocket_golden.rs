@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use gufo_core::json::{self, Value};
 use gufo_ext_asr::{
-    LiveTranscription, TextDelta, TextSink, TranscriptionError, TranscriptionRequest,
-    TranscriptionResult,
+    LiveTranscription, LiveTranscriptionOptions, TextDelta, TextSink, TranscriptionError,
+    TranscriptionRequest, TranscriptionResult,
 };
 use gufo_ext_tts::{
     ConditioningCapabilities, ConditioningMode, SynthesisResult, TtsInfo, TtsModel,
@@ -534,8 +534,8 @@ fn golden_sequences() {
     let live_asr = Arc::new(AsrService::new(
         fake_asr::with_live(
             scripted_transcribe,
-            |rate: u32| -> Result<Box<dyn LiveTranscription>, String> {
-                call(call_record("live.open").with("rate", f64::from(rate)));
+            |options: LiveTranscriptionOptions<'_>| -> Result<Box<dyn LiveTranscription>, String> {
+                call(call_record("live.open").with("rate", f64::from(options.rate)));
                 match next("live.open").as_str() {
                     "fail" => Err("scripted open failure".into()),
                     "throw" => panic!("scripted open throw"),

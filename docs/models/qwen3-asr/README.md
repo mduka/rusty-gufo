@@ -62,26 +62,35 @@ For microphone input, connect a WebSocket to `/v1/realtime?intent=transcription`
 ```
 
 Send mono PCM16 at 24 kHz; the server resamples to 16 kHz. Append messages can arrive
-continuously. Commit an utterance when it is ready for transcription; the server
-returns `input_audio_buffer.committed`, an identified conversation item, and
-`conversation.item.input_audio_transcription.delta` / `.completed` events.
-Further utterances reuse the connection. `input_audio_buffer.clear` discards
-uncommitted audio. Each buffer is limited to 120 seconds, with a 100-ms minimum
-for commit.
+continuously. Commit an utterance when it is complete;
+`input_audio_buffer.clear` discards uncommitted audio. Each buffer is limited
+to 120 seconds, with a 100-ms minimum for commit, and further utterances
+reuse the connection.
+
+Text arrives while you speak: `conversation.item.input_audio_transcription.delta`
+events carry each word once two decodes of the growing utterance agree on it,
+so they can come before `input_audio_buffer.committed` and the identified
+conversation item. The rest follows the commit, then `.completed` with the
+whole transcript. An utterance longer than one piece is split where a file
+would be split, and the text near a split is sent once the split is made. A
+word already sent isn't revised, so the transcript can differ slightly from
+transcribing the same audio as a file. With a `prompt`, or a `language` other
+than English, each utterance is transcribed after its commit instead.
+`gufo transcribe --live` streams a file the same way. Qwen3-ASR returns no
+timestamps and does no forced alignment.
 
 The client commits the turns, or the server finds them with
 `turn_detection: {"type":"server_vad"}` in `session.update`
 ([server](../../SERVER.md#other-model-services)), which commits each turn after its
-trailing silence. Qwen3-ASR transcribes each committed utterance; it has no
-live transcription, revisable rolling hypotheses, timestamps or forced
-alignment. Choosing shorter
-utterances reduces latency and future context; their concatenated transcript
-need not equal recognition of a complete recording.
+trailing silence.
 
-Two requests can prepare CPU frontends concurrently. Device state remains
-isolated by FIFO admission between audio chunks; cancellation removes queued
-work. `--context` controls capacity per chunk; `--served-model-name` sets
-the public model ID. TTS runs separately with `gufo serve tts`.
+Up to four requests prepare audio at the same time. The GPU decodes up to
+eight pieces together, from different requests or from one long recording,
+and each piece's text is the same as when it runs alone. Each extra piece
+decoded at once holds up to 224 MiB of GPU memory at the default `--context`
+(1024), freed when the server goes idle. Cancelling a request removes its
+queued pieces. `--context` controls capacity per chunk; `--served-model-name`
+sets the public model ID. TTS runs separately with `gufo serve tts`.
 See [server limits](../../SERVER.md) and [quality gaps](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3-asr/QUALITY.md).
 
 

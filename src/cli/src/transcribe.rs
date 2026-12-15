@@ -2,8 +2,7 @@
 //! (`src/cli/transcribe/transcribe.cpp`), plus the generated token IDs. The
 //! report is written as Gufo's `json::Value::dump` writes it.
 //! Qwen3-ASR and Nemotron 3.5 ASR (recognized by its directory, as Gufo
-//! probes its extension) transcribe offline; Nemotron also live
-//! (`--live`).
+//! probes its extension) transcribe offline and live (`--live`).
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -13,7 +12,9 @@ use std::time::Instant;
 
 use gufo_cli::transcribe::Request;
 use gufo_core::json::Value;
-use gufo_ext_asr::{AsrModel, LiveTranscriber, TranscriptionRequest, TranscriptionTimings};
+use gufo_ext_asr::{
+    AsrModel, LiveTranscriber, LiveTranscriptionOptions, TranscriptionRequest, TranscriptionTimings,
+};
 use gufo_nemotron_asr::asr::NemotronAsr;
 use gufo_qwen3_asr::asr::Qwen3Asr;
 use gufo_serve::transcription_audio::decode_transcription_audio;
@@ -147,9 +148,11 @@ fn mono(samples: &[f32], channels: u32) -> Vec<f32> {
 /// as fast as the model decodes (`RunLiveTranscription`). A piece's time is
 /// the delay it adds after its audio arrives. The recording is decoded with
 /// the transcription limits and containers, as offline transcription
-/// decodes it (Gufo #1890).
+/// decodes it (Gufo #1890); the stream takes the command's language, prompt,
+/// `--max-tokens` and interrupt (Gufo #1812).
 fn run_live(
     live: &dyn LiveTranscriber,
+    options: LiveTranscriptionOptions<'_>,
     wav: &[u8],
     format: &str,
     interrupted: &AtomicBool,
@@ -163,7 +166,12 @@ fn run_live(
     };
     let rate = decoded.sample_rate;
     let pcm = mono(&decoded.samples, decoded.channels);
-    let mut stream = match live.create(rate) {
+    let options = LiveTranscriptionOptions {
+        rate,
+        is_cancelled: Some(Box::new(|| interrupted.load(Ordering::Relaxed))),
+        ..options
+    };
+    let mut stream = match live.create(options) {
         Ok(stream) => stream,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -273,7 +281,13 @@ pub fn run(request: &Request) -> ExitCode {
             eprintln!("Error: --live is not supported by this model");
             return ExitCode::from(2);
         };
-        return run_live(live, &wav, &options.format, &interrupted);
+        let live_options = LiveTranscriptionOptions {
+            language: (!options.language.is_empty()).then(|| options.language.clone()),
+            context: options.context.clone(),
+            max_new_tokens: options.max_tokens,
+            ..LiveTranscriptionOptions::default()
+        };
+        return run_live(live, live_options, &wav, &options.format, &interrupted);
     }
 
     let request = TranscriptionRequest {

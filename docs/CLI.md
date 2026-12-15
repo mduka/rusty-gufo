@@ -196,9 +196,11 @@ per audio chunk, so long files do not require one enormous context. The
 standalone `gufo transcribe` command also uses `--model` and `--context`;
 `--prompt` supplies optional transcription hints. It recognizes Qwen3-ASR
 and Nemotron 3.5 ASR directories. `transcribe --live` feeds the audio in
-100 ms pieces to models with live transcription (Nemotron 3.5 ASR) and
-prints text as it is decoded; `--format json` reports the transcript and
-the slowest piece's delay (`gufo.live-transcription.v1`).
+100 ms pieces to models with live transcription (Qwen3-ASR and Nemotron 3.5
+ASR) and prints text as it is decoded; `--format json` reports the
+transcript and the slowest piece's delay (`gufo.live-transcription.v1`).
+The stream takes `--language`, `--prompt` and `--max-tokens` (per piece),
+which Qwen3-ASR applies and Nemotron 3.5 ASR ignores, and Ctrl-C stops it.
 
 **Voices**
 

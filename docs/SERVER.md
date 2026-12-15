@@ -511,7 +511,7 @@ A text server (`gufo serve llm`) answers:
 | `POST` | `/embeddings`, `/embedding` | llama.cpp's non-OpenAI embeddings form, on the same `gufo serve embedding` process; other servers answer 404 |
 | `POST` | `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`, `/v2/rerank` | `gufo serve rerank` (Qwen3-Reranker-0.6B). A text server answers 501, and other servers answer 404 |
 | `POST` | `/v1/audio/transcriptions` | `gufo serve asr` (Qwen3-ASR, Nemotron 3.5 ASR) |
-| `GET` | `/v1/realtime?intent=transcription` | `gufo serve asr`: OpenAI's realtime transcription WebSocket, live for Nemotron 3.5 ASR |
+| `GET` | `/v1/realtime?intent=transcription` | `gufo serve asr`: OpenAI's realtime transcription WebSocket, live for Qwen3-ASR and Nemotron 3.5 ASR |
 | `POST` | `/v1/audio/speech` | `gufo serve tts` (Qwen3-TTS, OmniVoice, VoxCPM2) |
 | `GET` | `/v1/audio/speech/stream` | `gufo serve tts`: the vLLM-Omni incremental-text WebSocket |
 | `GET` | `/v1/audio/voices` | `gufo serve tts`: the voices a request may name |
@@ -710,8 +710,11 @@ streaming). Other failures return 500 `transcription_failed`.
 `GET /v1/realtime?intent=transcription` upgrades to OpenAI's realtime
 transcription WebSocket interface. [ASR streaming examples](models/qwen3-asr/README.md#streaming)
 describe PCM format, append/commit/clear, event IDs and limits. Models with
-live transcription stream text deltas while audio is still being appended;
-the commit ends the utterance with its last deltas and the transcript.
+live transcription stream text deltas while audio is still being appended,
+when the session has no prompt and no language or English; the stream
+receives that language. Other sessions transcribe each buffer after its
+commit. The commit ends the utterance with its last deltas and the
+transcript.
 `turn_detection: {"type": "server_vad"}` lets the server find the turns,
 for every model: `input_audio_buffer.speech_started` when 100 ms of speech
 start a turn and `input_audio_buffer.speech_stopped` after its trailing

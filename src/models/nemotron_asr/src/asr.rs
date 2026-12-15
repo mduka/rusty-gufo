@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use gufo_audio_decode::{AudioLimits, Formats, decode_audio, resample};
 use gufo_ext_asr::{
-    AsrInfo, AsrModel, LiveTranscriber, LiveTranscription, TextDelta, TextSink, TranscriptionError,
-    TranscriptionRequest, TranscriptionResult, TranscriptionTimings,
+    AsrInfo, AsrModel, LiveTranscriber, LiveTranscription, LiveTranscriptionOptions, TextDelta,
+    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult, TranscriptionTimings,
 };
 
 use crate::config::Config;
@@ -182,8 +182,14 @@ impl AsrModel for NemotronAsr {
 }
 
 impl LiveTranscriber for NemotronAsr {
-    fn create(&self, rate: u32) -> Result<Box<dyn LiveTranscription + '_>, String> {
-        let live = Live::new(&self.model, rate).map_err(message)?;
+    /// Gufo's default overload: the stream takes the options' rate and
+    /// transcribes as it would without their language, context, token budget
+    /// and cancellation.
+    fn create<'a>(
+        &'a self,
+        options: LiveTranscriptionOptions<'a>,
+    ) -> Result<Box<dyn LiveTranscription + 'a>, String> {
+        let live = Live::new(&self.model, options.rate).map_err(message)?;
         Ok(Box::new(LiveSession(live)))
     }
 }

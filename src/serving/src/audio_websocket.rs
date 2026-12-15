@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use gufo_core::text::Result;
-use gufo_ext_asr::{LiveTranscription, TranscriptionRequest};
+use gufo_ext_asr::{LiveTranscription, LiveTranscriptionOptions, TranscriptionRequest};
 use gufo_ext_tts::ConditioningMode;
 use gufo_realtime_voice::{GufoRealtimeVadEvent, RunFailure, Transcription, TranscriptionHost};
 use gufo_speech_stream::{Call, FAILED, KEEP_READING, Service, Session};
@@ -265,10 +265,15 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
         (transcript, chunks, samples)
     }
 
-    fn live_open(&self) -> std::result::Result<Self::Live, String> {
-        match run(|| {
-            self.service.create_live_transcription(REALTIME_RATE).map_err(RunFailure::Failed)
-        }) {
+    fn live_open(&self, language: &str) -> std::result::Result<Self::Live, String> {
+        let socket = self.socket;
+        let options = LiveTranscriptionOptions {
+            rate: REALTIME_RATE,
+            language: (!language.is_empty()).then(|| language.to_owned()),
+            is_cancelled: Some(Box::new(move || socket.cancelled())),
+            ..LiveTranscriptionOptions::default()
+        };
+        match run(|| self.service.create_live_transcription(options).map_err(RunFailure::Failed)) {
             Ok(live) => Ok(live),
             Err(RunFailure::Failed(message) | RunFailure::Threw(message)) => Err(message),
         }

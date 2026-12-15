@@ -1,12 +1,13 @@
 //! Qwen3-ASR as a speech recognition model of `gufo serve asr` and `gufo
-//! transcribe` (Gufo's `TranscriptionHipRuntime`): the transcriber admits
-//! requests per audio chunk itself, so the host lets them in together.
+//! transcribe` (Gufo's `TranscriptionHipRuntime`): the transcriber batches
+//! the pieces of concurrent requests itself, so the host lets them in
+//! together, and it transcribes live streams.
 
 use std::path::Path;
 
 use gufo_ext_asr::{
-    AsrInfo, AsrModel, TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult,
-    TranscriptionTimings,
+    AsrInfo, AsrModel, LiveTranscriber, LiveTranscription, LiveTranscriptionOptions, TextSink,
+    TranscriptionError, TranscriptionRequest, TranscriptionResult, TranscriptionTimings,
 };
 
 use crate::config::ModelConfig;
@@ -19,7 +20,7 @@ pub const FAMILY: &str = "qwen3-asr";
 
 /// What the model serves: its ID, which requests may also give when the
 /// operator names another, and the family's name. The transcriber admits
-/// requests per audio chunk itself.
+/// the pieces of requests into its decode slots itself.
 pub fn info() -> AsrInfo {
     AsrInfo {
         model_id: MODEL_ID.into(),
@@ -104,5 +105,20 @@ impl AsrModel for Qwen3Asr {
                 queue_ms: Some(timings.queue_ms),
             },
         })
+    }
+
+    fn live(&self) -> Option<&dyn LiveTranscriber> {
+        Some(self)
+    }
+}
+
+/// Live streams decode on the transcriber's worker beside the pieces of
+/// other requests ([`Transcriber::live`]).
+impl LiveTranscriber for Qwen3Asr {
+    fn create<'a>(
+        &'a self,
+        options: LiveTranscriptionOptions<'a>,
+    ) -> Result<Box<dyn LiveTranscription + 'a>, String> {
+        Ok(Box::new(self.transcriber.live(options)?))
     }
 }

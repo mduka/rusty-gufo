@@ -7,11 +7,15 @@
 #![allow(dead_code)]
 
 use gufo_ext_asr::{
-    AsrInfo, AsrModel, LiveTranscriber, LiveTranscription, TextSink, TranscriptionError,
-    TranscriptionRequest, TranscriptionResult,
+    AsrInfo, AsrModel, LiveTranscriber, LiveTranscription, LiveTranscriptionOptions, TextSink,
+    TranscriptionError, TranscriptionRequest, TranscriptionResult,
 };
 
-type Live = Box<dyn Fn(u32) -> Result<Box<dyn LiveTranscription>, String> + Send + Sync>;
+type Live = Box<
+    dyn Fn(LiveTranscriptionOptions<'_>) -> Result<Box<dyn LiveTranscription>, String>
+        + Send
+        + Sync,
+>;
 
 struct Fake<F> {
     info: AsrInfo,
@@ -110,7 +114,10 @@ pub fn with_live(
     + Send
     + Sync
     + 'static,
-    live: impl Fn(u32) -> Result<Box<dyn LiveTranscription>, String> + Send + Sync + 'static,
+    live: impl Fn(LiveTranscriptionOptions<'_>) -> Result<Box<dyn LiveTranscription>, String>
+    + Send
+    + Sync
+    + 'static,
 ) -> Box<dyn AsrModel> {
     fake(qwen(), transcribe, Some(Box::new(live)))
 }

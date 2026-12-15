@@ -139,18 +139,67 @@ pub trait LiveTranscription {
     fn text(&self) -> &str;
 }
 
+/// How a live transcription stream is opened (`LiveTranscriptionOptions`).
+pub struct LiveTranscriptionOptions<'a> {
+    /// Sample rate of the pushed audio, in Hz.
+    pub rate: u32,
+    /// As [`TranscriptionRequest::language`]; `None` lets the model detect
+    /// it.
+    pub language: Option<String>,
+    /// As [`TranscriptionRequest::context`].
+    pub context: String,
+    /// Maximum generated tokens per live audio piece; zero uses the model's
+    /// default budget.
+    pub max_new_tokens: usize,
+    /// Optional cancellation predicate polled while a live pass waits or
+    /// decodes.
+    pub is_cancelled: Option<Box<dyn Fn() -> bool + 'a>>,
+}
+
+impl Default for LiveTranscriptionOptions<'_> {
+    fn default() -> Self {
+        Self {
+            rate: AUDIO_SAMPLE_RATE,
+            language: None,
+            context: String::new(),
+            max_new_tokens: 0,
+            is_cancelled: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for LiveTranscriptionOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveTranscriptionOptions")
+            .field("rate", &self.rate)
+            .field("language", &self.language)
+            .field("context", &self.context)
+            .field("max_new_tokens", &self.max_new_tokens)
+            .field("is_cancelled", &self.is_cancelled.is_some())
+            .finish()
+    }
+}
+
 /// Creates the live transcriptions of a model that supports them
-/// (`CreateLiveTranscription`); `rate` is the input sample rate.
+/// (`CreateLiveTranscription`). A model may ignore the options' language,
+/// context, token budget and cancellation, as Gufo's default overload does;
+/// the stream lives no longer than the options' cancellation predicate.
 pub trait LiveTranscriber: Send + Sync {
-    fn create(&self, rate: u32) -> Result<Box<dyn LiveTranscription + '_>, String>;
+    fn create<'a>(
+        &'a self,
+        options: LiveTranscriptionOptions<'a>,
+    ) -> Result<Box<dyn LiveTranscription + 'a>, String>;
 }
 
 impl<F> LiveTranscriber for F
 where
-    F: Fn(u32) -> Result<Box<dyn LiveTranscription>, String> + Send + Sync,
+    F: Fn(LiveTranscriptionOptions<'_>) -> Result<Box<dyn LiveTranscription>, String> + Send + Sync,
 {
-    fn create(&self, rate: u32) -> Result<Box<dyn LiveTranscription + '_>, String> {
-        self(rate)
+    fn create<'a>(
+        &'a self,
+        options: LiveTranscriptionOptions<'a>,
+    ) -> Result<Box<dyn LiveTranscription + 'a>, String> {
+        self(options)
     }
 }
 

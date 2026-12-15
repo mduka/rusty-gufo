@@ -14,13 +14,18 @@ pub mod config;
 pub mod decoder;
 pub mod encoder;
 pub mod gemm;
+pub mod live;
+pub mod live_text;
 pub mod prompt;
 pub mod safetensors;
 pub mod tokenizer;
 pub mod transcriber;
 pub mod weights;
 
-pub use transcriber::{Audio, Request, Timings, TranscribeError, Transcriber, Transcription};
+pub use live::LiveSession;
+pub use transcriber::{
+    Audio, MAX_LIVE_SESSIONS, Request, Timings, TranscribeError, Transcriber, Transcription,
+};
 
 /// The weights `gufo model install` downloads for this model (`models.json`):
 /// the name, version and "models" entries of Gufo v0.36.0's

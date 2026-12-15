@@ -12,9 +12,9 @@ mod common;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
 
-use gufo_qwen3_asr::{Audio, Request, Transcriber, audio, prompt};
+use gufo_ext_asr::{LiveTranscription, LiveTranscriptionOptions};
+use gufo_qwen3_asr::{Audio, MAX_LIVE_SESSIONS, Request, Transcriber, audio, prompt};
 use serde_json::Value;
 
 /// One loaded model for the tests of this binary, one test at a time, so
@@ -33,6 +33,31 @@ fn fixture() -> Value {
 
 fn request(wav: &[u8]) -> Request<'_> {
     Request { audio: Audio::Wav(wav), context: "", language: None, max_new_tokens: 256 }
+}
+
+fn live_options(language: Option<&str>) -> LiveTranscriptionOptions<'static> {
+    LiveTranscriptionOptions {
+        rate: audio::SAMPLE_RATE,
+        language: language.map(str::to_string),
+        ..LiveTranscriptionOptions::default()
+    }
+}
+
+/// Streams `samples` to a live session in pushes of `step` samples; the
+/// deltas it sent, which must concatenate to its text.
+fn stream(model: &Transcriber, samples: &[f32], step: usize, language: Option<&str>) -> String {
+    let mut session = model.live(live_options(language)).unwrap();
+    let mut deltas = String::new();
+    let mut append = |delta: &str| {
+        deltas.push_str(delta);
+        true
+    };
+    for piece in samples.chunks(step) {
+        assert!(session.push(piece, &mut append).unwrap());
+    }
+    assert!(session.finish(&mut append).unwrap());
+    assert_eq!(session.text(), deltas, "live deltas concatenate to the text");
+    deltas
 }
 
 #[test]
@@ -104,8 +129,8 @@ fn partial_transcripts_stream_and_cancellation_stops_the_request() {
         model.transcribe(&request(&wav), &|| false, Some(&mut stop_after_three)).unwrap_err();
     assert!(error.message.contains("cancelled"), "{error}");
 
-    // Two admissions (frontend and device) and four phase checks precede
-    // the encoder.
+    // Six checks (two frontend admissions among them) precede the wait for
+    // the worker; the seventh stops the piece the worker took.
     let polls = Cell::new(0);
     let cancel_in_encoder = || {
         polls.set(polls.get() + 1);
@@ -146,19 +171,44 @@ fn a_forced_language_and_context_change_the_prompt_only() {
 fn long_audio_is_split_into_chunks_within_the_context() {
     let wav = common::fixture_wav();
     let waveform = audio::resample_mono_16k(&audio::decode_recording(&wav).unwrap()).unwrap();
-    // Four copies (60 s) with a 256-token capacity need several chunks.
+    // Four copies (60 s) with a 512-token capacity and 128 tokens per piece
+    // need several chunks (Gufo's `transcription_hip_test.cpp`).
     let long: Vec<f32> = waveform.iter().copied().cycle().take(waveform.len() * 4).collect();
-    let small = Request { audio: Audio::Pcm16k(&long), max_new_tokens: 64, ..request(&wav) };
-    let model = Transcriber::load(&common::model_root(), 256).unwrap();
-    let result = model.transcribe(&small, &|| false, None).unwrap();
+    let small = Request { audio: Audio::Pcm16k(&long), max_new_tokens: 128, ..request(&wav) };
+    let model = Transcriber::load(&common::model_root(), 512).unwrap();
+    let mut streamed = String::new();
+    let mut append = |text: &str| {
+        assert!(text.starts_with(&streamed), "streamed transcript only appends");
+        streamed = text.to_string();
+        true
+    };
+    let result = model.transcribe(&small, &|| false, Some(&mut append)).unwrap();
     assert!(result.chunks > 1, "{} chunks", result.chunks);
     assert_eq!(result.audio_samples, long.len());
+    assert_eq!(streamed, result.text);
     assert!(result.text.contains("Oh yeah"), "{}", result.text);
 
-    // A shorter request that arrives while the long one runs takes the
-    // device between its chunks and finishes first, and both transcripts
-    // equal the serial ones.
-    let short = Request { max_new_tokens: 64, ..request(&wav) };
+    // The pieces decode together, each with the tokens it has alone
+    // (Gufo's "long recording equals isolated chunk inference and merge").
+    let overhead = prompt::build_prompt(model.tokenizer(), "", None, 1).unwrap().len() - 1;
+    let budget = 512 - overhead - 128;
+    let pieces = audio::split_audio(&long, audio::audio_samples_for_token_budget(budget)).unwrap();
+    assert_eq!(pieces.len(), result.chunks);
+    let mut text = String::new();
+    let mut ids = Vec::new();
+    for piece in &pieces {
+        let samples = &long[piece.offset..piece.offset + piece.samples];
+        let alone = Request { audio: Audio::Pcm16k(samples), ..small };
+        let part = model.transcribe(&alone, &|| false, None).unwrap();
+        text += &part.text;
+        ids.extend(part.generated_ids);
+    }
+    assert_eq!(result.generated_ids, ids);
+    assert_eq!(result.text, text);
+
+    // A shorter request that arrives while the long one runs decodes beside
+    // its pieces, and both transcripts equal the serial ones.
+    let short = Request { max_new_tokens: 128, ..request(&wav) };
     let alone = model.transcribe(&short, &|| false, None).unwrap();
     assert!(alone.chunks < result.chunks);
     let started = AtomicBool::new(false);
@@ -168,19 +218,131 @@ fn long_audio_is_split_into_chunks_within_the_context() {
                 started.store(true, Ordering::Release);
                 true
             };
-            let transcript = model.transcribe(&small, &|| false, Some(&mut first));
-            (transcript, Instant::now())
+            model.transcribe(&small, &|| false, Some(&mut first))
         });
         while !started.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
         let transcript = model.transcribe(&short, &|| false, None);
-        let short_done = Instant::now();
-        let (transcript_long, long_done) = long.join().unwrap();
-        assert!(short_done < long_done);
-        (transcript_long.unwrap(), transcript.unwrap())
+        (long.join().unwrap().unwrap(), transcript.unwrap())
     });
     assert_eq!(long_result.generated_ids, result.generated_ids);
     assert_eq!(short_result.generated_ids, alone.generated_ids);
     assert_eq!(short_result.text, alone.text);
+    assert!(model.peak_decode_batch() > 1, "the pieces decode together");
+
+    // A live stream ends with the text of a recording of the same audio:
+    // pieces are cut where the recording is cut, also when one push holds
+    // several pieces.
+    let recording =
+        model.transcribe(&Request { max_new_tokens: 256, ..small }, &|| false, None).unwrap();
+    assert!(recording.chunks > 1, "the long recording spans pieces");
+    let step = audio::SAMPLE_RATE as usize / 10;
+    assert_eq!(stream(&model, &long, step, None), recording.text);
+    assert_eq!(stream(&model, &long, long.len(), None), recording.text);
+}
+
+#[test]
+fn live_streams_send_text_while_the_audio_arrives() {
+    let wav = common::fixture_wav();
+    let mono = audio::resample_mono_16k(&audio::decode_recording(&wav).unwrap()).unwrap();
+    let guard = transcriber();
+    let model: &Transcriber = &guard;
+    let result = model.transcribe(&request(&wav), &|| false, None).unwrap();
+
+    // Pushes of 100 ms send deltas that concatenate to the stream's text.
+    let mut live = model.live(live_options(None)).unwrap();
+    let mut concatenated = String::new();
+    let mut append = |delta: &str| {
+        concatenated.push_str(delta);
+        true
+    };
+    for piece in mono.chunks(audio::SAMPLE_RATE as usize / 10) {
+        assert!(live.push(piece, &mut append).unwrap());
+    }
+    // Two passes agreed on text before the stream ended.
+    assert!(!live.text().is_empty(), "text is sent while the audio arrives");
+    assert!(live.finish(&mut append).unwrap());
+    assert_eq!(live.text(), concatenated);
+
+    // A forced language reaches the stream: decoding German instead of the
+    // speech's English changes the text. Greedy ties in the translation may
+    // resolve differently than in a recording, so only the language counts.
+    let german = Request { language: Some("German"), ..request(&wav) };
+    assert_ne!(model.transcribe(&german, &|| false, None).unwrap().text, result.text);
+    assert_ne!(stream(model, &mono, mono.len(), Some("de")), result.text);
+
+    // The token budget bounds each piece's text.
+    let mut capped =
+        model.live(LiveTranscriptionOptions { max_new_tokens: 8, ..live_options(None) }).unwrap();
+    assert!(capped.push(&mono, &mut |_| true).unwrap());
+    assert!(capped.finish(&mut |_| true).unwrap());
+    assert!(!capped.text().is_empty() && capped.text().len() < result.text.len());
+
+    // Cancellation stops a stream at once and leaves the model healthy.
+    let mut cancelled = model
+        .live(LiveTranscriptionOptions {
+            is_cancelled: Some(Box::new(|| true)),
+            ..live_options(None)
+        })
+        .unwrap();
+    let error = cancelled.push(&mono, &mut |_| true).unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    let recovered = model.transcribe(&request(&wav), &|| false, None).unwrap();
+    assert_eq!(recovered.generated_ids, result.generated_ids);
+
+    // Open streams are bounded and a closed one frees its place.
+    drop((live, capped, cancelled));
+    let mut sessions: Vec<_> =
+        (0..MAX_LIVE_SESSIONS).map(|_| model.live(live_options(None)).unwrap()).collect();
+    let refused = model.live(live_options(None)).err().unwrap();
+    assert!(refused.contains("session limit"), "{refused}");
+    sessions.pop();
+    assert!(model.live(live_options(None)).is_ok(), "a closed stream frees its place");
+}
+
+#[test]
+fn concurrent_requests_decode_together_with_the_tokens_of_one() {
+    let wav = common::fixture_wav();
+    let guard = transcriber();
+    let model: &Transcriber = &guard;
+    let plain = request(&wav);
+    let named = Request { context: "Names: Gufo.", ..request(&wav) };
+    let expected = [
+        model.transcribe(&plain, &|| false, None).unwrap().generated_ids,
+        model.transcribe(&named, &|| false, None).unwrap().generated_ids,
+    ];
+    for concurrency in 1..=8 {
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let requests: Vec<_> = (0..concurrency)
+                .map(|i| {
+                    let request = if i % 2 == 0 { &plain } else { &named };
+                    scope.spawn(move || model.transcribe(request, &|| false, None))
+                })
+                .collect();
+            requests.into_iter().map(|request| request.join().unwrap().unwrap()).collect()
+        });
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(
+                result.generated_ids,
+                expected[i % 2],
+                "request {i} of {concurrency} concurrent requests"
+            );
+            assert!(result.timings.queue_ms >= 0.0);
+            assert!(result.timings.queue_ms <= result.timings.total_ms);
+        }
+    }
+    assert!(model.peak_decode_batch() > 1, "concurrent requests decode in batched steps");
+
+    // Once the worker idles it frees the extra slots; two requests then
+    // start a 256-token extra slot (211 prompt tokens) that grows to 512
+    // while it decodes, and keep the tokens of one.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| model.transcribe(&plain, &|| false, None));
+        let second = model.transcribe(&plain, &|| false, None);
+        (first.join().unwrap().unwrap(), second.unwrap())
+    });
+    assert_eq!(first.generated_ids, expected[0]);
+    assert_eq!(second.generated_ids, expected[0]);
 }
