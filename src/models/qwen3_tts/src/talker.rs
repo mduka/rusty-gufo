@@ -13,6 +13,15 @@
 //! context bucket replays every step. Both run through [`GraphCache`]: a key
 //! runs eagerly first and is captured on its second run, where Gufo captures
 //! at load; the launches are the same.
+//!
+//! As in Gufo v0.42.0 (#1808), up to [`MAX_BATCH_SLOTS`] requests share the
+//! talker and the code predictor one frame at a time ([`batched`]): each
+//! slot keeps its own caches, sampling and random engine, and a lone slot 0
+//! takes the single-request path above.
+
+mod batched;
+
+pub use batched::MAX_BATCH_SLOTS;
 
 use std::cell::RefCell;
 
@@ -273,6 +282,9 @@ pub struct Talker {
     cache: KvCache,
     predictor_cache: KvCache,
     fast: Fast,
+    /// The caches of batch slots 1 to 7, while the worker is busy.
+    extra_slots: Vec<batched::ExtraSlot>,
+    batch: batched::BatchBuffers,
     candidate_scratch: Vec<TokenScore>,
     predictor_logits: Vec<f32>,
     generated_first_code_flags: Vec<u8>,
@@ -423,6 +435,126 @@ fn gemm_grouped(
     }
     for group in groups {
         gemm(device, group.weights, inputs, group.output.reborrow(), batch, group.rows, columns)?;
+    }
+    Ok(())
+}
+
+/// `GemvDecode`: the BF16 GEMV over chunks of at most [`MAX_BATCH_SLOTS`]
+/// rows, hipBLAS only for a chunk the GEMV declines, so that every row
+/// reduces as it does alone whatever the batch (Gufo #1808).
+fn gemv_decode(
+    device: &Device,
+    weights: View<Bf16>,
+    inputs: DeviceSlice<'_, Bf16>,
+    mut output: DeviceSliceMut<'_, f32>,
+    batch: usize,
+    rows: usize,
+    columns: usize,
+) -> Result<(), String> {
+    let weights = device.region.slice(weights)?;
+    let mut offset = 0;
+    while offset < batch {
+        let chunk = MAX_BATCH_SLOTS.min(batch - offset);
+        let chunk_in = inputs.range(offset * columns..(offset + chunk) * columns);
+        let mut chunk_out = output.reborrow().range(offset * rows..(offset + chunk) * rows);
+        let route = k::bf16_gemv(
+            &device.stream,
+            weights,
+            chunk_in,
+            chunk_out.reborrow(),
+            chunk,
+            rows,
+            columns,
+        )
+        .map_err(launch)?;
+        if !matches!(route, Launch::Launched) {
+            device
+                .blas
+                .gemm(
+                    &device.stream,
+                    Op::T,
+                    Op::N,
+                    rows,
+                    chunk,
+                    columns,
+                    weights,
+                    columns,
+                    chunk_in,
+                    columns,
+                    chunk_out,
+                    rows,
+                )
+                .map_err(launch)?;
+        }
+        offset += chunk;
+    }
+    Ok(())
+}
+
+/// `GemvGroupedDecode`: [`gemm_grouped`] over chunks of at most
+/// [`MAX_BATCH_SLOTS`] rows, each chunk one grouped GEMV, else one
+/// [`gemv_decode`] per projection.
+fn gemv_grouped_decode(
+    device: &Device,
+    groups: &mut [Group<'_>],
+    inputs: DeviceSlice<'_, Bf16>,
+    batch: usize,
+    columns: usize,
+) -> Result<(), String> {
+    let mut offset = 0;
+    while offset < batch {
+        let chunk = MAX_BATCH_SLOTS.min(batch - offset);
+        let chunk_in = inputs.range(offset * columns..(offset + chunk) * columns);
+        let rows = |rows: usize| offset * rows..(offset + chunk) * rows;
+        let route = match groups {
+            [first, second] => k::bf16_gemv_grouped(
+                &device.stream,
+                device.region.slice(first.weights)?,
+                first.output.reborrow().range(rows(first.rows)),
+                first.rows,
+                device.region.slice(second.weights)?,
+                second.output.reborrow().range(rows(second.rows)),
+                second.rows,
+                None,
+                None,
+                0,
+                chunk_in,
+                chunk,
+                columns,
+            ),
+            [first, second, third] => k::bf16_gemv_grouped(
+                &device.stream,
+                device.region.slice(first.weights)?,
+                first.output.reborrow().range(rows(first.rows)),
+                first.rows,
+                device.region.slice(second.weights)?,
+                second.output.reborrow().range(rows(second.rows)),
+                second.rows,
+                Some(device.region.slice(third.weights)?),
+                Some(third.output.reborrow().range(rows(third.rows))),
+                third.rows,
+                chunk_in,
+                chunk,
+                columns,
+            ),
+            _ => Ok(Launch::Unsupported),
+        }
+        .map_err(launch)?;
+        if !matches!(route, Launch::Launched) {
+            for group in groups.iter_mut() {
+                let range = rows(group.rows);
+                gemv_decode(
+                    device,
+                    group.weights,
+                    chunk_in,
+                    group.output.reborrow().range(range),
+                    chunk,
+                    group.rows,
+                    columns,
+                )?;
+            }
+        }
+        offset += chunk;
     }
     Ok(())
 }
@@ -779,6 +911,30 @@ fn project_predictor_input(
     config: &ModelConfig,
     rows: usize,
 ) -> Result<(), String> {
+    let Buffers { attention_output, scratch, hidden, .. } = buffers;
+    project_predictor_input_to(
+        device,
+        weights,
+        config,
+        attention_output.as_slice(),
+        scratch,
+        hidden.as_mut_slice(),
+        rows,
+    )
+}
+
+/// `ProjectPredictorInputTo`: `rows` talker-width rows of `input` through
+/// the BF16 `scratch`, projected to the predictor width into `output` by
+/// [`gemv_decode`] (one or two rows take the GEMV, as `Gemm` does).
+fn project_predictor_input_to(
+    device: &Device,
+    weights: &Weights,
+    config: &ModelConfig,
+    input: DeviceSlice<'_, f32>,
+    scratch: &mut DeviceBuffer<Bf16>,
+    mut output: DeviceSliceMut<'_, f32>,
+    rows: usize,
+) -> Result<(), String> {
     let talker = &config.talker;
     let predictor = &config.code_predictor;
     if rows == 0 || rows > talker.num_code_groups as usize {
@@ -788,16 +944,16 @@ fn project_predictor_input(
     let predictor_hidden = predictor.hidden_size as usize;
     qk::float_to_bf16(
         &device.stream,
-        buffers.attention_output.slice(0..rows * hidden),
-        buffers.scratch.as_mut_slice(),
+        input.range(0..rows * hidden),
+        scratch.as_mut_slice(),
         rows * hidden,
     )
     .map_err(launch)?;
-    gemm(
+    gemv_decode(
         device,
         weights.predictor_projection,
-        buffers.scratch.as_slice(),
-        buffers.hidden.as_mut_slice(),
+        scratch.as_slice(),
+        output.reborrow(),
         rows,
         predictor_hidden,
         hidden,
@@ -805,7 +961,7 @@ fn project_predictor_input(
     k::bf16_bias_in_place(
         &device.stream,
         device.region.slice(weights.predictor_projection_bias)?,
-        buffers.hidden.slice_mut(0..rows * predictor_hidden),
+        output.range(0..rows * predictor_hidden),
         rows,
         predictor_hidden,
     )
@@ -1207,6 +1363,7 @@ impl Talker {
             value: alloc(stream, predictor_elements)?,
         };
         let fast = Self::fast_state(&device, &mut buffers, &weights, &config, maximum_tokens)?;
+        let batch = batched::BatchBuffers::new(&device, &config, weights.predictor_heads.len())?;
         Ok(Self {
             maximum_tokens,
             cache_tokens: 0,
@@ -1216,6 +1373,8 @@ impl Talker {
             cache,
             predictor_cache,
             fast,
+            extra_slots: Vec::new(),
+            batch,
             candidate_scratch: Vec::new(),
             predictor_logits: Vec::new(),
             generated_first_code_flags: Vec::new(),

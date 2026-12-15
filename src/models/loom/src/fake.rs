@@ -24,9 +24,12 @@ pub type Script = Arc<dyn Fn(i32, i32, &mut [f32]) + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
 pub struct Epoch {
+    pub rows: Vec<u32>,
     /// Per row: its logit row was downloaded.
     pub exported: Vec<bool>,
     pub host_tokens: bool,
+    /// A row's prompt or catch-up, not a decode epoch.
+    pub prefill: bool,
 }
 
 pub struct FakeState {
@@ -150,9 +153,9 @@ impl FakeEmbed {
         format!("PROMPT:{}", body.get(..8).unwrap_or(body))
     }
 
-    fn epoch(&mut self, rows: &[u32], host_tokens: bool) {
+    fn epoch(&mut self, rows: &[u32], host_tokens: bool, prefill: bool) {
         let exported = rows.iter().map(|&r| self.rows[r as usize].valid).collect();
-        self.state().epochs.push(Epoch { exported, host_tokens });
+        self.state().epochs.push(Epoch { rows: rows.to_vec(), exported, host_tokens, prefill });
     }
 
     fn step(&mut self, row: u32, token: i32) {
@@ -357,14 +360,14 @@ impl TextEmbed for FakeEmbed {
         let last = *tokens.last().ok_or_else(|| Error::new("empty prefill"))?;
         self.rows[row as usize].position += tokens.len() as u64;
         self.select(row, last);
-        self.epoch(&[row], false);
+        self.epoch(&[row], false, true);
         Ok(())
     }
 
     fn row_decode(&mut self, row: u32) -> Result<()> {
         let token = self.rows[row as usize].pending;
         self.step(row, token);
-        self.epoch(&[row], false);
+        self.epoch(&[row], false, false);
         Ok(())
     }
 
@@ -404,7 +407,7 @@ impl TextEmbed for FakeEmbed {
         for (&row, &token) in rows.iter().zip(&tokens) {
             self.step(row, token);
         }
-        self.epoch(rows, false);
+        self.epoch(rows, false, false);
         Ok(())
     }
 
@@ -412,12 +415,25 @@ impl TextEmbed for FakeEmbed {
         for (&row, &token) in rows.iter().zip(tokens) {
             self.step(row, token);
         }
-        self.epoch(rows, true);
+        self.epoch(rows, true, false);
         Ok(())
     }
 
-    fn verify_batch(&mut self, _rows: &[u32], _limits: &[u32]) -> Result<Vec<Verified>> {
-        Err(Error::new("no drafting"))
+    /// A drafter that never gets a draft accepted: each row consumes its
+    /// pending token and emits only the next selection, as one recorded
+    /// epoch.
+    fn verify_batch(&mut self, rows: &[u32], _limits: &[u32]) -> Result<Vec<Verified>> {
+        if self.state().draft_depth == 0 {
+            return Err(Error::new("no drafting"));
+        }
+        let mut verified = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let token = self.rows[row as usize].pending;
+            self.step(row, token);
+            verified.push(Verified { tokens: vec![self.rows[row as usize].pending], consumed: 1 });
+        }
+        self.epoch(rows, false, false);
+        Ok(verified)
     }
 
     fn row_pin(&mut self, _row: u32) -> Result<Option<FakeCheckpoint>> {

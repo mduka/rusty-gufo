@@ -12,6 +12,7 @@ use gufo_ext_tts::{
 struct Fake<F> {
     info: TtsInfo,
     synthesize: F,
+    concurrent: bool,
 }
 
 impl<F> TtsModel for Fake<F>
@@ -36,6 +37,10 @@ where
     ) -> Result<SynthesisResult, String> {
         (self.synthesize)(request, on_audio, is_cancelled)
     }
+
+    fn concurrent(&self) -> bool {
+        self.concurrent
+    }
 }
 
 /// A model that declares `info` and synthesizes with `synthesize`.
@@ -50,7 +55,23 @@ pub fn model(
     + Sync
     + 'static,
 ) -> Box<dyn TtsModel> {
-    Box::new(Fake { info, synthesize })
+    Box::new(Fake { info, synthesize, concurrent: false })
+}
+
+/// [`model`] that admits concurrent requests itself, as a batching model
+/// does.
+pub fn concurrent_model(
+    info: TtsInfo,
+    synthesize: impl Fn(
+        &SynthesisRequest,
+        Option<AudioSink<'_>>,
+        &dyn Fn() -> bool,
+    ) -> Result<SynthesisResult, String>
+    + Send
+    + Sync
+    + 'static,
+) -> Box<dyn TtsModel> {
+    Box::new(Fake { info, synthesize, concurrent: true })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

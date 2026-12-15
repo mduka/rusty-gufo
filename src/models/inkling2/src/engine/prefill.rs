@@ -1467,9 +1467,7 @@ fn experts<'e>(
             p.wts.as_slice(),
         )?;
     } else {
-        // The generic expert kernels. As in the C++, this path does not mix
-        // the next layer's messages (`side` runs only beside the fast
-        // kernels): the next visit waits for the last mix of its parity.
+        // The generic expert kernels.
         let route = match p.generic_route.take() {
             Some(r) if r.0 == pairs => r,
             _ => (
@@ -1489,6 +1487,11 @@ fn experts<'e>(
                 off.slice_mut(0..129),
                 sorted.slice_mut(0..pairs),
             )?;
+            // The next layer's messages are mixed beside the expert GEMMs on
+            // the side stream, as beside the fast kernels.
+            if let Some(il) = next {
+                mixes = Some(launch_msgs(s, side, m, p, ub, il)?);
+            }
             k::moe_gemm(
                 s,
                 l.ffn_gate_up_exps.q(),
@@ -2280,9 +2283,9 @@ fn visits(
                 Some(_) => {
                     return Err(Error::Failed("inkling2: message mixes of another layer".into()));
                 }
-                // Not mixed beside the generic experts: the last mix of the
-                // parity, as in the C++.
-                None => s.wait_event(&st.side.msg[b])?,
+                None => {
+                    return Err(Error::Failed("inkling2: a visit without message mixes".into()));
+                }
             }
             u.ub.msg_inv = (t >= MSG_INV_TOKENS).then_some(b);
             let next = layer(

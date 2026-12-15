@@ -244,10 +244,33 @@ params = [
   { name = "groups", kind = "scalar", type = "usize" },
   { name = "hidden_size", kind = "scalar", type = "usize" },
   { name = "rows", kind = "scalar", type = "usize", contract_only = true },
+  { name = "per_frame_text", kind = "const", cpp_type = "bool", value = "false" },
 ]
 probes = [
   { frames = 1, groups = 16, hidden_size = 2048, rows = 5, with = ["text_embedding"] },
   { frames = 3, groups = 2, hidden_size = 7, rows = 1 },
+]
+
+[[launcher]]
+name = "codec_embedding_sum_per_frame"
+cpp = "LaunchBatchedCodecEmbeddingSumList"
+returns = "void"
+doc = "`codec_embedding_sum` with one text row per frame (the batched talker step, one frame per slot)."
+params = [
+  { name = "tables", kind = "in", elem = "bf16", list = "groups", len = "rows * hidden_size" },
+  { name = "device_tables", kind = "out", elem = "bytes", len = "groups * 8" },
+  { name = "codes", kind = "indices", len = "frames * groups", below = "rows" },
+  { name = "text_embedding", kind = "in", elem = "f32", len = "frames * hidden_size" },
+  { name = "output", kind = "out", elem = "f32", len = "frames * hidden_size" },
+  { name = "frames", kind = "scalar", type = "usize" },
+  { name = "groups", kind = "scalar", type = "usize" },
+  { name = "hidden_size", kind = "scalar", type = "usize" },
+  { name = "rows", kind = "scalar", type = "usize", contract_only = true },
+  { name = "per_frame_text", kind = "const", cpp_type = "bool", value = "true" },
+]
+probes = [
+  { frames = 8, groups = 16, hidden_size = 2048, rows = 5 },
+  { frames = 1, groups = 2, hidden_size = 7, rows = 1 },
 ]
 
 [[launcher]]
@@ -434,6 +457,139 @@ probes = [
   { vocab_size = 2048, round_bfloat16 = true },
   { vocab_size = 2048, round_bfloat16 = true, params = 1 },
   { vocab_size = 3, round_bfloat16 = false, params = 1 },
+]
+
+# --- Continuous batching of up to 8 slots (Gufo #1808) ------------------------
+
+[[launcher]]
+name = "bf16_qk_norm_rope_batched"
+cpp = "LaunchBfloat16QkNormRoPEBatchedList"
+returns = "supported"
+doc = "`bf16_qk_norm_rope` of `tokens_per_slot` rows per slot, each slot with its own cache, position and capacity (`BatchedSlotAttentionArgs`), every slot as its standalone launch. Declines more than 8 slots, heads wider than one workgroup and a cache window overrun."
+params = [
+  { name = "query", kind = "inout", elem = "f32", len = "slots * tokens_per_slot * num_heads * head_dim" },
+  { name = "key", kind = "inout", elem = "f32", len = "slots * tokens_per_slot * num_key_value_heads * head_dim" },
+  { name = "value", kind = "inout", elem = "f32", len = "slots * tokens_per_slot * num_key_value_heads * head_dim" },
+  { name = "query_weight", kind = "in", elem = "f32", len = "head_dim" },
+  { name = "key_weight", kind = "in", elem = "f32", len = "head_dim" },
+  { name = "key_cache", kind = "inout", elem = "f32", list = "slots", len = "(layer_index + 1) * num_key_value_heads * capacity * head_dim" },
+  { name = "value_cache", kind = "inout", elem = "f32", list = "slots", len = "(layer_index + 1) * num_key_value_heads * capacity * head_dim" },
+  { name = "position", kind = "scalar", type = "u32", list = "slots" },
+  { name = "capacity", kind = "scalar", type = "u32", list = "slots" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "tokens_per_slot", kind = "scalar", type = "u32" },
+  { name = "num_heads", kind = "scalar", type = "u32" },
+  { name = "num_key_value_heads", kind = "scalar", type = "u32" },
+  { name = "head_dim", kind = "scalar", type = "u32" },
+  { name = "rope_theta", kind = "scalar", type = "f32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+  { name = "layer_index", kind = "scalar", type = "u32" },
+]
+requires = ["slots <= 8", "position + tokens_per_slot <= capacity"]
+probes = [
+  { slots = 2, tokens_per_slot = 2, num_heads = 16, num_key_value_heads = 8, head_dim = 128, rope_theta = 1e6, epsilon = 1e-6, layer_index = 1, position = [0, 3], capacity = [16, 5] },
+  { slots = 3, tokens_per_slot = 1, num_heads = 4, num_key_value_heads = 2, head_dim = 64, rope_theta = 1e6, epsilon = 1e-6, layer_index = 0, position = [5, 0, 31], capacity = [6, 1, 32] },
+]
+
+[[launcher]]
+name = "bf16_attention_batched"
+cpp = "LaunchBfloat16AttentionBatchedList"
+returns = "void"
+doc = "`bf16_attention` of `tokens_per_slot` rows per slot over each slot's own cache, position and capacity (`BatchedSlotAttentionArgs`), after `bf16_qk_norm_rope_batched` stored this step's K/V; every slot reduces in the order of its standalone launch."
+params = [
+  { name = "query", kind = "in", elem = "f32", len = "slots * tokens_per_slot * heads * head_dim" },
+  { name = "output", kind = "out", elem = "bf16", len = "slots * tokens_per_slot * heads * head_dim" },
+  { name = "key_cache", kind = "in", elem = "f32", list = "slots", len = "(layer + 1) * kv_heads * capacity * head_dim" },
+  { name = "value_cache", kind = "in", elem = "f32", list = "slots", len = "(layer + 1) * kv_heads * capacity * head_dim" },
+  { name = "position", kind = "scalar", type = "u32", list = "slots" },
+  { name = "capacity", kind = "scalar", type = "u32", list = "slots" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "tokens_per_slot", kind = "scalar", type = "u32" },
+  { name = "layer", kind = "scalar", type = "usize" },
+  { name = "heads", kind = "scalar", type = "usize" },
+  { name = "kv_heads", kind = "scalar", type = "usize" },
+  { name = "head_dim", kind = "scalar", type = "usize" },
+]
+requires = ["slots > 0", "slots <= 8", "tokens_per_slot > 0", "position + tokens_per_slot <= capacity"]
+probes = [
+  { slots = 2, tokens_per_slot = 2, layer = 1, heads = 16, kv_heads = 8, head_dim = 128, position = [0, 3], capacity = [16, 5] },
+  { slots = 3, tokens_per_slot = 1, layer = 0, heads = 4, kv_heads = 2, head_dim = 64, position = [5, 0, 63], capacity = [6, 1, 64] },
+]
+
+[[launcher]]
+name = "batched_bf16_embedding_lookup"
+cpp = "LaunchBatchedBfloat16EmbeddingLookup"
+returns = "void"
+doc = "Row `token_ids[r]` of a BF16 table widened to f32 row `r` of `output`, for `count` rows (`LaunchEmbeddingLookup` per row)."
+params = [
+  { name = "table", kind = "in", elem = "bf16", len = "rows * hidden_size" },
+  { name = "token_ids", kind = "indices", len = "count", below = "rows" },
+  { name = "output", kind = "out", elem = "f32", len = "count * hidden_size" },
+  { name = "count", kind = "scalar", type = "usize" },
+  { name = "hidden_size", kind = "scalar", type = "usize" },
+  { name = "rows", kind = "scalar", type = "usize", contract_only = true },
+]
+probes = [{ count = 8, hidden_size = 2048, rows = 3 }, { count = 1, hidden_size = 3, rows = 1 }]
+
+[[launcher]]
+name = "gather_strided_bf16_rows"
+cpp = "LaunchGatherStridedBfloat16Rows"
+returns = "void"
+doc = "BF16 row `s * row_stride + row_offset` of `input` into row `s` of `output`, for `slots` rows (each slot's last predictor row)."
+params = [
+  { name = "input", kind = "in", elem = "bf16", len = "((slots - 1) * row_stride + row_offset + 1) * hidden_size" },
+  { name = "output", kind = "out", elem = "bf16", len = "slots * hidden_size" },
+  { name = "slots", kind = "scalar", type = "usize" },
+  { name = "row_stride", kind = "scalar", type = "usize" },
+  { name = "row_offset", kind = "scalar", type = "usize" },
+  { name = "hidden_size", kind = "scalar", type = "usize" },
+]
+requires = ["slots > 0"]
+probes = [
+  { slots = 8, row_stride = 2, row_offset = 1, hidden_size = 1024 },
+  { slots = 1, row_stride = 1, row_offset = 0, hidden_size = 3 },
+]
+
+[[launcher]]
+name = "batched_projected_predictor_lookup_indirect"
+cpp = "LaunchBatchedProjectedPredictorLookupIndirect"
+returns = "void"
+doc = "`projected_predictor_lookup_indirect` for `batch` slots: row `frame_codes[b * code_stride + code_offset]` of a BF16 table (row 0 for a code at or above `vocab_size`) widened to f32 row `b * out_row_stride + out_row_offset`; the other rows keep their values."
+params = [
+  { name = "table", kind = "in", elem = "bf16", len = "vocab_size * hidden_size" },
+  { name = "frame_codes", kind = "indices", len = "(batch - 1) * code_stride + code_offset + 1", below = "vocab_size" },
+  { name = "code_stride", kind = "scalar", type = "usize" },
+  { name = "code_offset", kind = "scalar", type = "usize" },
+  { name = "vocab_size", kind = "scalar", type = "u32" },
+  { name = "output", kind = "inout", elem = "f32", len = "((batch - 1) * out_row_stride + out_row_offset + 1) * hidden_size" },
+  { name = "out_row_stride", kind = "scalar", type = "usize" },
+  { name = "out_row_offset", kind = "scalar", type = "usize" },
+  { name = "batch", kind = "scalar", type = "usize" },
+  { name = "hidden_size", kind = "scalar", type = "usize" },
+]
+requires = ["batch > 0", "vocab_size > 0"]
+probes = [
+  { code_stride = 16, code_offset = 0, vocab_size = 2048, out_row_stride = 2, out_row_offset = 1, batch = 8, hidden_size = 1024 },
+  { code_stride = 16, code_offset = 15, vocab_size = 3, out_row_stride = 1, out_row_offset = 0, batch = 2, hidden_size = 5 },
+]
+
+[[launcher]]
+name = "scatter_strided_f32_rows"
+cpp = "LaunchScatterStridedFloatRows"
+returns = "void"
+doc = "f32 row `b` of `input` into row `b * out_row_stride + out_row_offset` of `output`, for `batch` rows; the other rows keep their values."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "batch * hidden_size" },
+  { name = "output", kind = "inout", elem = "f32", len = "((batch - 1) * out_row_stride + out_row_offset + 1) * hidden_size" },
+  { name = "batch", kind = "scalar", type = "usize" },
+  { name = "out_row_stride", kind = "scalar", type = "usize" },
+  { name = "out_row_offset", kind = "scalar", type = "usize" },
+  { name = "hidden_size", kind = "scalar", type = "usize" },
+]
+requires = ["batch > 0"]
+probes = [
+  { batch = 8, out_row_stride = 2, out_row_offset = 0, hidden_size = 1024 },
+  { batch = 1, out_row_stride = 1, out_row_offset = 0, hidden_size = 3 },
 ]
 
 # --- Speech-tokenizer decoder (f32) -------------------------------------------

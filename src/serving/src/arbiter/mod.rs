@@ -29,7 +29,7 @@ mod websocket_client;
 
 pub use client::{ArbiterClient, Presence, StatusSource};
 pub use config::{ArbiterConfig, InstanceRule};
-pub use playback::{PlaybackBuffer, PlaybackSnapshot};
+pub use playback::{PlaybackBuffer, PlaybackSnapshot, PlaybackStream};
 pub use service::ArbiterService;
 
 use gufo_core::json::Value;

@@ -57,7 +57,8 @@ cargo test --profile gpu-test -p gufo-loom         # no GPU, no Loom runtime
   required tool call in the package's native syntax, automatic tools on the
   device until the call marker, a package without a dialect (no tool
   grammar; a reasoning close other than `</think>` turns grammars off),
-  hosted and device rows in one batch, select/advance against the batch,
+  hosted and device rows in one batch, each row's execution plan the
+  width of the epoch it ran in (#1904), select/advance against the batch,
   the reasoning close from the template, the native grammars accepting
   the templates' own renderings (`qwen_xml`, `gemma4`), and `--speculative`
   refused by a package without a drafter (Gufo 0.39.0's #1374).
@@ -66,11 +67,12 @@ cargo test --profile gpu-test -p gufo-loom         # no GPU, no Loom runtime
   `bench` give a package the backend and the draft model of that backend's
   option, as `serve` does, and leave a missing draft model to it; the
   built-in models' drivers refuse one (`tests/text_cli_dispatch.rs`).
-- `tests/package.rs` (upstream `package_test.cpp`): presets per GPU,
-  installed and fetched layouts, option overrides, missing files, stale
-  private directories (the `flock` owner lock, as Gufo's), linked
-  directories, SDK series, unsafe card paths, probing, and loom-fun
-  repositories resolved to models against a fake Hub.
+- `tests/package.rs` (upstream `package_test.cpp`): presets per GPU (a
+  card without `chat` serves its first preset that is not another GPU's
+  `chat-` one, #1906), installed and fetched layouts, option overrides,
+  missing files, stale private directories (the `flock` owner lock, as
+  Gufo's), linked directories, SDK series, unsafe card paths, probing, and
+  loom-fun repositories resolved to models against a fake Hub.
 
 ## Against Gufo v0.36.0
 
@@ -117,4 +119,8 @@ image and the cache reuse.
   unchanged), so the runtime refuses packages of the 0.2 series. The
   comparison above ran on SDK 0.2.0; a run with a 0.3 package
   (`loom-fun/unsloth-Qwen3.5-2B-loom` at `0cda9705`, Gufo's functional
-  pin) and the runtime Gufo v0.40.0 builds is still to do.
+  pin) and a runtime built from Gufo v0.42.0's embed sources is still to
+  do. Those sources keep the whole sampling record when a request needs
+  logits (#1606): a runtime built from earlier ones keeps 16 bytes of it,
+  so a 32-byte record's penalties and min-p are lost. The change is in the
+  runtime alone; `gufo-loom` sends the same requests.

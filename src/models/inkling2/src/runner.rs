@@ -673,6 +673,7 @@ impl Inkling2Runner {
                 engine.config(),
                 engine.ring_rows(),
                 engine.ubatch(),
+                engine.uses_generic_loop_messages(),
                 fingerprint.as_deref(),
                 &format!("{}:{}:{id}", path.display(), std::process::id()),
                 engine.drafter().map(|_| ("dflash2", draft_fingerprint.as_deref())),

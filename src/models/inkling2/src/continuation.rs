@@ -111,12 +111,17 @@ fn general(value: f64) -> String {
 /// process's engine, so a RAM-only cache never leaks across loads.
 /// `drafter` is the attached drafter (a drafter's context rows are part of
 /// the checkpoints): its kind (`dflash2`, the only one) and its GGUF's
-/// fingerprint (`None`: this process's).
+/// fingerprint (`None`: this process's). `generic_loop_messages`: a looped
+/// core layer before the last takes the generic expert kernels
+/// ([`Engine::uses_generic_loop_messages`]), beside which later passes mix
+/// the next layer's messages, as checkpoints of earlier builds did not.
+#[allow(clippy::too_many_arguments)]
 pub fn compatibility_identity(
     tokenizer: &TokenizerData<'_>,
     c: &Inkling2Config,
     ring_rows: u32,
     ubatch: u32,
+    generic_loop_messages: bool,
     fingerprint: Option<&str>,
     process: &str,
     drafter: Option<(&str, Option<&str>)>,
@@ -147,6 +152,7 @@ pub fn compatibility_identity(
         Some((kind, fingerprint)) => format!("{kind}:{}", fingerprint.unwrap_or("process")),
         None => "none".to_owned(),
     };
+    let generic = if generic_loop_messages { "generic_loop_messages=2\n" } else { "" };
     let text = format!(
         "schema=inkling2-component-cache-v1\n\
          artifact_id={artifact}\n\
@@ -157,6 +163,7 @@ pub fn compatibility_identity(
          loop=phys:{} visits:{} core:{}-{} passes:{} swa_window:{} ring_rows:{ring_rows} \
          chunk_rows:{ROWS_PER_CHUNK}\n\
          numerics=ubatch:{ubatch} softcap:{} log_scale:{}/{} rms_eps:{}\n\
+         {generic}\
          adapters=none\n\
          speculative={speculative}\n",
         c.n_vocab_text,
@@ -177,6 +184,23 @@ pub fn compatibility_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_loop_messages_come_before_the_adapters() {
+        let data = TokenizerData::default();
+        let c = Inkling2Config::default();
+        let text = |generic| {
+            let id = compatibility_identity(&data, &c, 1536, 512, generic, Some("f"), "p", None);
+            String::from_utf8(id).unwrap()
+        };
+        let (fast, generic) = (text(false), text(true));
+        assert!(!fast.contains("generic_loop"));
+        assert_eq!(
+            generic,
+            fast.replace("\nadapters=none\n", "\ngeneric_loop_messages=2\nadapters=none\n")
+        );
+        assert_ne!(generic, fast);
+    }
 
     #[test]
     fn floats_print_as_ostream() {

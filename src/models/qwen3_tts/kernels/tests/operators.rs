@@ -3,14 +3,18 @@
 //! indirect-position attention and q/k norm with rotation equal the direct
 //! launches bit for bit, the projected-embedding lookup equals the BF16 bias
 //! output, the precomputed projection equals the BF16 GEMV plus bias, the
-//! fused SwiGLU GEMV equals the separate kernels, and the device sampler
-//! picks the host sampler's token.
+//! fused SwiGLU GEMV equals the separate kernels, the device sampler
+//! picks the host sampler's token, and the batched q/k norm with rotation
+//! and attention of continuous batching (#1808) equal standalone launches
+//! per slot.
 //! cargo test -p gufo-qwen3-tts-kernels --features gpu --test operators
 
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
 
-use gufo_hip::{Bf16, DeviceBuffer, DeviceCopy, DeviceIndices, Launch, Stream};
+use gufo_hip::{
+    Bf16, DeviceBuffer, DeviceCopy, DeviceIndices, DeviceSlice, DeviceSliceMut, Launch, Stream,
+};
 use gufo_qwen3_tts_kernels as k;
 
 /// `Bf16`: round to nearest even, as the test's reference does.
@@ -510,4 +514,179 @@ fn the_device_sampler_matches_the_host_sampler() {
     let d_nan = device(&stream, &scores);
     let (_, flag) = sample(&d_nan, (50, 1.0, 0.9, true), 0.5);
     assert_ne!(flag, 0, "NaN logit must set nonfinite flag");
+}
+
+/// A value in [-1, 1) from `seed`, the same on every run.
+fn pseudo(seed: usize) -> f32 {
+    (seed.wrapping_mul(2_654_435_761) % 1000) as f32 / 500.0 - 1.0
+}
+
+/// The batched q/k norm with rotation and attention equal standalone
+/// launches per slot bit for bit (Gufo #1808): slots at their own positions
+/// and capacities, one and two rows per slot, slots of short and long
+/// contexts in one launch (128 and 256 threads alone, wave dot products
+/// from 64 positions).
+#[test]
+fn batched_slots_match_standalone_launches() {
+    const HEADS: usize = 4;
+    const KV_HEADS: usize = 2;
+    const DIM: usize = 128;
+    const LAYERS: usize = 2;
+    const LAYER: usize = 1;
+    let stream = Stream::new().unwrap();
+    let weight: Vec<f32> = (0..DIM).map(|d| 0.5 + (d % 7) as f32 / 8.0).collect();
+    let weight = device(&stream, &weight);
+    let shapes: [(&[usize], usize); 4] = [
+        (&[12], 1),
+        (&[0, 3, 40, 70], 2),
+        (&[5, 0, 31, 63, 64, 100, 7, 200], 1),
+        (&[30, 2, 15], 2),
+    ];
+    for (positions, tokens) in shapes {
+        let slots = positions.len();
+        let capacities: Vec<usize> = positions.iter().map(|&p| p + tokens + 3 * (p % 2)).collect();
+        let rows = slots * tokens;
+        let queries: Vec<f32> = (0..rows * HEADS * DIM).map(|i| pseudo(i + 1)).collect();
+        let keys: Vec<f32> = (0..rows * KV_HEADS * DIM).map(|i| pseudo(i + 7)).collect();
+        let values: Vec<f32> = (0..rows * KV_HEADS * DIM).map(|i| pseudo(i + 13)).collect();
+        let cache = |slot: usize, salt: usize| -> Vec<f32> {
+            (0..LAYERS * KV_HEADS * capacities[slot] * DIM)
+                .map(|i| bf16(pseudo(i * 3 + slot * 31 + salt)))
+                .collect()
+        };
+
+        // Each slot alone.
+        let mut expected = Vec::new();
+        for slot in 0..slots {
+            let range = |width: usize| slot * tokens * width..(slot + 1) * tokens * width;
+            let mut q = device(&stream, &queries[range(HEADS * DIM)]);
+            let mut kk = device(&stream, &keys[range(KV_HEADS * DIM)]);
+            let mut v = device(&stream, &values[range(KV_HEADS * DIM)]);
+            let mut kc = device(&stream, &cache(slot, 0));
+            let mut vc = device(&stream, &cache(slot, 1));
+            let route = k::bf16_qk_norm_rope(
+                &stream,
+                q.as_mut_slice(),
+                kk.as_mut_slice(),
+                v.as_mut_slice(),
+                Some(weight.as_slice()),
+                Some(weight.as_slice()),
+                tokens,
+                HEADS as u32,
+                KV_HEADS as u32,
+                DIM as u32,
+                positions[slot] as u32,
+                1e6,
+                1e-6,
+                Some(kc.as_mut_slice()),
+                Some(vc.as_mut_slice()),
+                LAYER as u32,
+                capacities[slot] as u32,
+            )
+            .unwrap();
+            assert!(matches!(route, Launch::Launched));
+            let mut output = stream.alloc::<Bf16>(tokens * HEADS * DIM).unwrap();
+            k::bf16_attention(
+                &stream,
+                q.as_slice(),
+                kk.as_slice(),
+                v.as_slice(),
+                kc.as_mut_slice(),
+                vc.as_mut_slice(),
+                output.as_mut_slice(),
+                LAYER,
+                positions[slot],
+                tokens,
+                capacities[slot],
+                HEADS,
+                KV_HEADS,
+                DIM,
+                true,
+            )
+            .unwrap();
+            expected.push((
+                read(&stream, &q),
+                read(&stream, &kk),
+                read(&stream, &v),
+                read(&stream, &kc),
+                read(&stream, &vc),
+                read_bf16(&stream, &output),
+            ));
+        }
+
+        // Every slot in one launch each.
+        let mut q = device(&stream, &queries);
+        let mut kk = device(&stream, &keys);
+        let mut v = device(&stream, &values);
+        let mut key_caches: Vec<DeviceBuffer<f32>> =
+            (0..slots).map(|slot| device(&stream, &cache(slot, 0))).collect();
+        let mut value_caches: Vec<DeviceBuffer<f32>> =
+            (0..slots).map(|slot| device(&stream, &cache(slot, 1))).collect();
+        let slot_positions: Vec<u32> = positions.iter().map(|&p| p as u32).collect();
+        let slot_capacities: Vec<u32> = capacities.iter().map(|&c| c as u32).collect();
+        {
+            let mut key_views: Vec<DeviceSliceMut<'_, f32>> =
+                key_caches.iter_mut().map(DeviceBuffer::as_mut_slice).collect();
+            let mut value_views: Vec<DeviceSliceMut<'_, f32>> =
+                value_caches.iter_mut().map(DeviceBuffer::as_mut_slice).collect();
+            let route = k::bf16_qk_norm_rope_batched(
+                &stream,
+                q.as_mut_slice(),
+                kk.as_mut_slice(),
+                v.as_mut_slice(),
+                weight.as_slice(),
+                weight.as_slice(),
+                &mut key_views,
+                &mut value_views,
+                &slot_positions,
+                &slot_capacities,
+                slots as u32,
+                tokens as u32,
+                HEADS as u32,
+                KV_HEADS as u32,
+                DIM as u32,
+                1e6,
+                1e-6,
+                LAYER as u32,
+            )
+            .unwrap();
+            assert!(matches!(route, Launch::Launched));
+        }
+        let mut output = stream.alloc::<Bf16>(rows * HEADS * DIM).unwrap();
+        {
+            let key_views: Vec<DeviceSlice<'_, f32>> =
+                key_caches.iter().map(DeviceBuffer::as_slice).collect();
+            let value_views: Vec<DeviceSlice<'_, f32>> =
+                value_caches.iter().map(DeviceBuffer::as_slice).collect();
+            k::bf16_attention_batched(
+                &stream,
+                q.as_slice(),
+                output.as_mut_slice(),
+                &key_views,
+                &value_views,
+                &slot_positions,
+                &slot_capacities,
+                slots as u32,
+                tokens as u32,
+                LAYER,
+                HEADS,
+                KV_HEADS,
+                DIM,
+            )
+            .unwrap();
+        }
+        let (q, kk, v, output) =
+            (read(&stream, &q), read(&stream, &kk), read(&stream, &v), read_bf16(&stream, &output));
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        for (slot, (eq, ek, ev, ekc, evc, eo)) in expected.iter().enumerate() {
+            let range = |width: usize| slot * tokens * width..(slot + 1) * tokens * width;
+            let at = format!("slot {slot} of {positions:?} with {tokens} rows");
+            assert!(same(&q[range(HEADS * DIM)], eq), "q: {at}");
+            assert!(same(&kk[range(KV_HEADS * DIM)], ek), "k: {at}");
+            assert!(same(&v[range(KV_HEADS * DIM)], ev), "v: {at}");
+            assert!(same(&read(&stream, &key_caches[slot]), ekc), "key cache: {at}");
+            assert!(same(&read(&stream, &value_caches[slot]), evc), "value cache: {at}");
+            assert_eq!(&output[range(HEADS * DIM)], &eo[..], "attention: {at}");
+        }
+    }
 }

@@ -332,7 +332,7 @@ class AbTest(unittest.TestCase):
         self.assertFalse(report["verdict"]["stages"]["c2_ms_per_output_token"]["pass"])
 
     def run_tts(self, baseline: Path, candidate: Path,
-                timing: tuple[str, ...] = SLOWER_SIDES) -> tuple[int, dict | None]:
+                timing: tuple[str, ...] = SLOWER_SIDES, *extra: str) -> tuple[int, dict | None]:
         import socket
 
         with socket.socket() as probe:
@@ -343,7 +343,7 @@ class AbTest(unittest.TestCase):
         argv = ["--baseline", str(baseline), "--candidate", str(candidate), "--rounds", "4", "--repeat", "2",
                 "--output", str(output), *self.counters, *timing,
                 "tts", "--model", "voice", "--port", str(port), "--voice", "",
-                "--request", '{"instructions": "calm"}']
+                "--request", '{"instructions": "calm"}', *extra]
         code = ab.main(argv)
         return code, json.loads(output.read_text()) if output.exists() else None
 
@@ -356,6 +356,15 @@ class AbTest(unittest.TestCase):
         code, report = self.run_tts(self.fake_server("A"), self.fake_server("B", FAKE_SCALE=SLOWER))
         self.assertEqual(code, 1)
         self.assertFalse(report["verdict"]["request"]["pass"])
+
+    def test_tts_bursts_are_concurrent_stages_of_the_lone_audio(self) -> None:
+        code, report = self.run_tts(self.fake_server("A"), self.fake_server("B"), EQUAL_SIDES,
+                                    "--concurrent", "3")
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(report["verdict"]["stages"]),
+                         ["c3_first_audio_ms", "c3_streamed_ms", "first_audio_ms", "streamed_ms"])
+        self.assertEqual(report["verdict"]["stages"]["c3_streamed_ms"]["by"], "median")
+        self.assertNotEqual(report["verdict"]["stages"]["streamed_ms"].get("by"), "median")
 
     def test_tts_aborts_on_other_audio(self) -> None:
         code, report = self.run_tts(self.fake_server("A"), self.fake_server("B", FAKE_TEXT="x"))
@@ -910,7 +919,7 @@ class AbTest(unittest.TestCase):
             return ab.tts_workload(argparse.Namespace(**{
                 "model": Path("voice"), "name": "", "server_args": "", "text": "Hello.", "voice": "vivian",
                 "seed": 42, "max_tokens": 64, "request": "{}", "port": 18541, "warmup": 1, "repeat": 3,
-                **changes}))
+                "concurrent": 0, **changes}))
 
         # What a server is sent counts beyond its command line; its port does not.
         key = ab.run_key("a" * 64, tts())
@@ -918,6 +927,12 @@ class AbTest(unittest.TestCase):
         self.assertEqual(key, ab.run_key("a" * 64, tts(port=1)))
         self.assertNotEqual(key, ab.run_key("a" * 64, tts(repeat=5)))
         self.assertNotEqual(key, ab.run_key("a" * 64, tts(text="Goodbye.")))
+        self.assertNotEqual(key, ab.run_key("a" * 64, tts(concurrent=8)))
+        # Without a burst the digest is the one from before bursts existed.
+        before = {name: value for name, value in dataclasses.asdict(tts()).items()
+                  if name not in {"port", "burst"}}
+        digest = hashlib.sha256(json.dumps(["TtsWorkload", before], sort_keys=True, default=str).encode())
+        self.assertEqual(ab.workload_digest(tts()), digest.hexdigest())
 
     def test_candidate_outputs_must_equal_the_stored_baseline(self) -> None:
         baseline = [self.stored_run("A1", "A"), self.stored_run("A2", "A")]

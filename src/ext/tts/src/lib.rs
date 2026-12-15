@@ -162,19 +162,28 @@ pub struct TtsInfo {
     pub aliases: Vec<String>,
 }
 
-/// A loaded speech synthesis model. The host admits one call at a time.
+/// A loaded speech synthesis model. The host admits one call at a time
+/// unless the model admits concurrent calls itself ([`TtsModel::concurrent`]).
 pub trait TtsModel: Send + Sync {
     fn info(&self) -> &TtsInfo;
 
     /// Synthesizes `request`: buffered, or with `on_audio` streamed as it
     /// is generated (the result then holds no samples). `is_cancelled` is
-    /// polled during generation. The error is a human-readable message.
+    /// polled during generation, on the calling thread. The error is a
+    /// human-readable message.
     fn synthesize(
         &self,
         request: &SynthesisRequest,
         on_audio: Option<AudioSink<'_>>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<SynthesisResult, String>;
+
+    /// The model admits concurrent [`TtsModel::synthesize`] calls itself
+    /// (for example by batching them), so the host does not serialize
+    /// requests (`Concurrent`).
+    fn concurrent(&self) -> bool {
+        false
+    }
 }
 
 /// Reference voices a model prepared from recent requests' recordings and

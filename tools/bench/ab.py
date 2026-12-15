@@ -52,7 +52,9 @@ serve` c2, c4, ...) passes when its median ratio is at most 1 +
 (1.5%): how the scheduler interleaves the requests' prefills and decode
 steps, and whether speculative rounds share a pass, depends on timing, so
 one run's rounds fall into two modes on both sides and their interval spans
-several percent even when the medians agree. Peak
+several percent even when the medians agree. A TTS burst (`gufo serve tts
+--concurrent N`: its time to the first audio and to the end of the last
+stream) is judged the same way. Peak
 memory passes when the bound is within the smaller of `--memory-tolerance`
 (1%) and `--memory-limit-mib` (256 MiB) over A's median, and warns as soon as
 B takes measurably more than A (the interval's lower bound above 1): memory
@@ -103,6 +105,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import datetime
 import hashlib
 import json
@@ -457,14 +460,19 @@ class TtsWorkload(Workload):
     """`gufo serve tts`. Each invocation starts the server, waits for /ready
     (the load time), sends `warmup` buffered requests, then `repeat` buffered
     WAV requests (the request time) and as many streamed PCM requests, whose
-    time to the first audio bytes and to the end are gated stages. Every
-    request is seeded, so the WAV and the PCM stream must be identical
-    across repetitions, rounds and sides."""
+    time to the first audio bytes and to the end are gated stages. With
+    `burst` N, each repetition then sends N streamed requests at once (a
+    server that batches them, Gufo #1808): the median time to their first
+    audio and the time to the end of the last are gated as concurrent
+    stages, and every stream must equal the lone one. Every request is
+    seeded, so the WAV and the PCM stream must be identical across
+    repetitions, rounds and sides."""
 
     port: int = 18541
     body: dict[str, Any] = field(default_factory=dict)
     warmup: int = 1
     repetitions: int = 3
+    burst: int = 0
 
     def post(self, base_url: str, body: dict[str, Any], timeout: float) -> tuple[bytes, float, float]:
         request = urllib.request.Request(
@@ -512,6 +520,7 @@ class TtsWorkload(Workload):
                 for _ in range(self.warmup):
                     self.post(base_url, buffered, remaining())
                 request_ms, first_audio, streamed_ms, wavs, pcms = [], [], [], set(), set()
+                burst_first, burst_ms, burst_pcms = [], [], set()
                 for _ in range(self.repetitions):
                     wav, _, total = self.post(base_url, buffered, remaining())
                     request_ms.append(total)
@@ -520,6 +529,14 @@ class TtsWorkload(Workload):
                     first_audio.append(first)
                     streamed_ms.append(total)
                     pcms.add(hashlib.sha256(pcm).hexdigest())
+                    if self.burst:
+                        with concurrent.futures.ThreadPoolExecutor(self.burst) as pool:
+                            started = time.perf_counter()
+                            streams = list(pool.map(
+                                lambda _: self.post(base_url, streamed, remaining()), range(self.burst)))
+                            burst_ms.append((time.perf_counter() - started) * 1000.0)
+                        burst_first.append(statistics.median(first for _, first, _ in streams))
+                        burst_pcms.update(hashlib.sha256(pcm).hexdigest() for pcm, _, _ in streams)
             finally:
                 if process.poll() is None:
                     process.send_signal(signal.SIGINT)
@@ -530,15 +547,21 @@ class TtsWorkload(Workload):
                         process.wait()
         if len(wavs) != 1 or len(pcms) != 1:
             raise ValueError(f"{side}: seeded requests produced different audio")
+        if self.burst and burst_pcms != pcms:
+            raise ValueError(f"{side}: concurrent streams produced other audio than a lone stream")
+        stages = {
+            "first_audio_ms": statistics.median(first_audio),
+            "streamed_ms": statistics.median(streamed_ms),
+        }
+        if self.burst:
+            stages[f"c{self.burst}_first_audio_ms"] = statistics.median(burst_first)
+            stages[f"c{self.burst}_streamed_ms"] = statistics.median(burst_ms)
         return Invocation(
             side=side,
             round=round_index,
             request_ms=request_ms,
             load_ms=load_ms,
-            stages={
-                "first_audio_ms": statistics.median(first_audio),
-                "streamed_ms": statistics.median(streamed_ms),
-            },
+            stages=stages,
             identity={"wav_sha256": wavs.pop(), "pcm_sha256": pcms.pop()},
         )
 
@@ -796,16 +819,20 @@ def tts_workload(args: argparse.Namespace) -> Workload:
         "input": args.text, "seed": args.seed, "max_new_tokens": args.max_tokens,
         **({"voice": args.voice} if args.voice else {}), **json.loads(args.request),
     }
+    stages = ["first_audio_ms", "streamed_ms"]
+    if args.concurrent:
+        stages += [f"c{args.concurrent}_first_audio_ms", f"c{args.concurrent}_streamed_ms"]
     return TtsWorkload(
         name="gufo-serve-tts" + ("-" + args.name if args.name else ""),
         command=["serve", "tts", "--model", str(args.model), *shlex.split(args.server_args)],
         samples="",
-        stage_fields=["first_audio_ms", "streamed_ms"],
-        gated_stages=["first_audio_ms", "streamed_ms"],
+        stage_fields=stages,
+        gated_stages=stages,
         port=args.port,
         body=body,
         warmup=args.warmup,
         repetitions=args.repeat,
+        burst=args.concurrent,
     )
 
 
@@ -1272,9 +1299,10 @@ def gated_metrics(gated_stages: list[str], args: argparse.Namespace) -> dict[str
 
 def concurrent_stage(name: str) -> bool:
     """Whether a gated stage is a server's aggregate time per generated
-    token with more than one concurrent request (`c4_ms_per_output_token`),
+    token with more than one concurrent request (`c4_ms_per_output_token`)
+    or a time of a TTS burst (`c4_first_audio_ms`, `c4_streamed_ms`),
     judged by its median."""
-    level = re.fullmatch(r"c(\d+)_ms_per_output_token", name)
+    level = re.fullmatch(r"c(\d+)_(ms_per_output_token|first_audio_ms|streamed_ms)", name)
     return level is not None and int(level.group(1)) > 1
 
 
@@ -1424,10 +1452,13 @@ def workload_digest(workload: Workload) -> str:
     not change what is measured, and the candidate's own arguments are
     recorded with its runs."""
     fields = {name: value for name, value in asdict(workload).items() if name not in {"port", "candidate_args"}}
-    # Greedy serving keeps the digest it had before sampled runs existed, so
-    # its stored baselines stay valid.
+    # Greedy serving keeps the digest it had before sampled runs existed, and
+    # a TTS workload without a burst the one it had before bursts existed, so
+    # their stored baselines stay valid.
     if not fields.get("temperature", 1.0):
         del fields["temperature"]
+    if not fields.get("burst", 1):
+        del fields["burst"]
     text = json.dumps([type(workload).__name__, fields], sort_keys=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -2022,6 +2053,9 @@ def add_workloads(parser: argparse.ArgumentParser) -> None:
     tts.add_argument("--seed", type=int, default=42)
     tts.add_argument("--max-tokens", type=int, default=64, help="max_new_tokens (codec frames)")
     tts.add_argument("--request", default="{}", help="further request fields as a JSON object")
+    tts.add_argument("--concurrent", type=int, default=0,
+                     help="streamed requests sent at once after each lone pair, each equal to the lone "
+                          "stream (0: none)")
     tts.add_argument("--port", type=int, default=18541)
     image = workloads.add_parser("image", help="gufo serve image: seeded generations or edits")
     image.add_argument("--model", type=Path, required=True)

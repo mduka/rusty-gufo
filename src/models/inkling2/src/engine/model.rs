@@ -473,6 +473,19 @@ impl Model {
         self.layers.iter().any(|f| f.moe.is_none())
     }
 
+    /// Whether a looped core layer before the last one takes the generic
+    /// expert kernels, beside which the next layer's messages are mixed
+    /// (`uses_generic_loop_messages`).
+    pub fn generic_loop_messages(&self) -> bool {
+        let c = &self.config;
+        c.n_passes > 1
+            && self.layers[c.core_start as usize..c.core_end as usize]
+                .iter()
+                .rev()
+                .skip(1)
+                .any(|f| f.moe.is_none())
+    }
+
     /// The loop controllers' prefill inputs (the mixes of their visit and
     /// the messages) are F16 rows: every core visit takes the fused F16
     /// controllers (BF16 controller weights, the F16 projection and expert

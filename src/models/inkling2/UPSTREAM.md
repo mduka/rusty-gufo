@@ -46,7 +46,11 @@ engine (`src/engine`), the drafter (`src/drafter`), the draft width
 policy, the vision encoder and projector (`src/vision`), the serving runner
 and the cache adapter. Each file names the C++ file it ports. Where the
 port behaves differently is listed at the top of `src/runner.rs` and in
-[PARITY](../../../docs/development/PARITY.md). #1589's transfer leases
+[PARITY](../../../docs/development/PARITY.md). The engine has v0.42.0's
+#1534 (`7c576ce3`): a looped core layer on the generic expert kernels
+mixes the next layer's messages beside them, and the checkpoints'
+identity then says `generic_loop_messages=2` (Unsloth's UD-Q4_K_XL takes
+the fast kernels in every layer: neither changes for it). #1589's transfer leases
 (`SessionStateAccess` queuing the cache's copies on its lease) have no
 counterpart here: the host's inventory adapter moves every component, on
 the streams of its transfer pool.

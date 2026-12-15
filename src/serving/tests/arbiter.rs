@@ -1,7 +1,8 @@
 //! The arbiter end to end on loopback: servers connect over its WebSocket,
 //! a streamed TTS whose playback buffer runs low throttles text
-//! generation, a full buffer, client pressure, manual shares and a lost
-//! arbiter change the grant as the rules say.
+//! generation, also while another of its streams is well ahead, and a full
+//! buffer, client pressure, manual shares and a lost arbiter change the
+//! grant as the rules say.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -122,12 +123,12 @@ fn a_streamed_tts_behind_throttles_text_generation() {
     assert_eq!(share.current(), 1.0, "no pressure without synthesis");
 
     // A synthesis starts with an empty buffer: full pressure, the least share.
-    playback.begin();
+    let stream = playback.begin();
     wait_until("the least share", || (share.current() - 0.25).abs() < 1e-3);
     // Ten buffered seconds are far above the target: the grant ends.
-    playback.add(10.0, Instant::now());
+    stream.add(10.0, Instant::now());
     wait_until("the full share", || share.current() == 1.0);
-    playback.end();
+    drop(stream);
 
     // Pressure from any client, and a manual share, apply the same way.
     let pressure = r#"{"source": "assistant", "pressure": 1.0, "ttl_ms": 60000}"#;
@@ -155,6 +156,56 @@ fn a_streamed_tts_behind_throttles_text_generation() {
     wait_until("pressure again", || share.current() < 1.0);
     arbiter.stop();
     wait_until("the release after the arbiter stopped", || share.current() == 1.0);
+}
+
+#[test]
+fn a_lagging_stream_throttles_beside_a_stream_ahead() {
+    let arbiter = Arbiter::start(ArbiterConfig::default());
+    let share = Arc::new(GpuShare::default());
+    let _llm = ArbiterClient::start(
+        arbiter.address.clone(),
+        identity("llm", "text", 5),
+        share.clone(),
+        Some(share.clone()),
+    )
+    .expect("llm client");
+    let playback = Arc::new(PlaybackBuffer::default());
+    let _tts = ArbiterClient::start(
+        arbiter.address.clone(),
+        identity("tts", "speech", 6),
+        playback.clone(),
+        None,
+    )
+    .expect("tts client");
+    wait_until("two instances", || connected(&arbiter) == 2);
+
+    // One stream is ten seconds ahead: no pressure.
+    let ahead = playback.begin();
+    ahead.add(10.0, Instant::now());
+    wait_until("the full share", || share.current() == 1.0);
+    // A second stream of the same server has sent nothing yet: its client
+    // waits, so text generation yields whatever the first one holds.
+    let behind = playback.begin();
+    wait_until("the least share for the lagging stream", || (share.current() - 0.25).abs() < 1e-3);
+    let tts = "tts:speech@127.0.0.1:6";
+    let status = arbiter.instances();
+    let reported = status
+        .find("instances")
+        .and_then(|instances| {
+            instances.items().iter().find(|i| i.member_str("id", "") == tts).cloned()
+        })
+        .expect("the tts instance");
+    let buffer =
+        reported.find("status").map_or(f64::NAN, |s| s.member_double("buffer_s", f64::NAN));
+    assert!(buffer < 0.5, "the report is the lagging stream's buffer: {buffer}");
+    // Caught up, the lagging stream lifts the grant.
+    behind.add(10.0, Instant::now());
+    wait_until("the full share once both are ahead", || share.current() == 1.0);
+    // When the stream ahead ends, the other one alone counts.
+    drop(ahead);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(share.current(), 1.0, "the remaining stream is ahead");
+    drop(behind);
 }
 
 #[test]

@@ -2,8 +2,13 @@
 //! (`hip/synthesis_runtime.cpp`): tokenize, build the variant's prompt,
 //! generate codec frames and decode them, buffered or streamed. Base keeps
 //! the reference audio's speaker embedding and codes for repeated requests.
+//!
+//! [`Synthesizer::generate`] runs one request alone; served requests go
+//! through the GPU worker (`worker.rs`), which batches them frame by frame
+//! and gives each the codes and audio of this path.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use gufo_ext_tts::{AudioBuffer, AudioSink, SynthesisRequest, SynthesisResult};
 
@@ -14,7 +19,8 @@ use crate::encoders::{SpeakerEncoder, SpeakerEncoderOutput, SpeechEncoder, Speec
 use crate::talker::{Talker, TalkerGenerationOutput, TalkerPromptOutput, VoiceClonePromptInput};
 use crate::tokenizer::Tokenizer;
 
-const CANCELLED: &str = "Qwen3-TTS native generation cancelled";
+pub(crate) const CANCELLED: &str = "Qwen3-TTS native generation cancelled";
+pub(crate) const INVALID_FRAMES: &str = "Qwen3-TTS native talker produced invalid codec frames";
 
 /// `NextStreamChunkFrames`: the progressive streaming chunk schedule
 /// (2 -> 2 -> 4 -> 6 -> 10 -> 16 frames, Gufo #1782).
@@ -25,7 +31,7 @@ const CANCELLED: &str = "Qwen3-TTS native generation cancelled";
 /// inside the accumulated real-time playout buffer (no stall between the
 /// first and the second chunk, as when jumping straight from 4 to 16 frames)
 /// before settling at the decoder's 16-frame steady state.
-fn next_stream_chunk_frames(emitted_frames: usize) -> usize {
+pub(crate) fn next_stream_chunk_frames(emitted_frames: usize) -> usize {
     match emitted_frames {
         0..4 => 2,
         4..8 => 4,
@@ -35,15 +41,32 @@ fn next_stream_chunk_frames(emitted_frames: usize) -> usize {
     }
 }
 
-struct PromptTokens {
+/// A request's text and instruction tokens.
+pub(crate) struct PromptTokens {
     input: Vec<u32>,
     instruction: Vec<u32>,
 }
 
-struct NativePrompt {
-    talker: TalkerPromptOutput,
-    reference_codes: SpeechEncoderOutput,
-    prepend_reference_audio: bool,
+/// `Tokenize`: the request's text, and its instruction when it has one.
+pub(crate) fn tokenize(
+    tokenizer: &Tokenizer,
+    request: &SynthesisRequest,
+) -> Result<PromptTokens, String> {
+    let input = tokenizer.encode_assistant_prompt(&request.text)?;
+    let instruction = if request.instruct.is_empty() {
+        Vec::new()
+    } else {
+        tokenizer.encode_instruction_prompt(&request.instruct)?
+    };
+    Ok(PromptTokens { input, instruction })
+}
+
+/// A request's talker prompt, and for ICL the reference codes its audio
+/// follows.
+pub(crate) struct NativePrompt {
+    pub(crate) talker: TalkerPromptOutput,
+    pub(crate) reference_codes: SpeechEncoderOutput,
+    pub(crate) prepend_reference_audio: bool,
 }
 
 /// The encoded reference of the last Base request.
@@ -57,7 +80,7 @@ struct BaseAudioFeatures {
 pub struct Synthesizer {
     maximum_context_tokens: usize,
     variant: ModelVariant,
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     talker: Talker,
     decoder: SpeechDecoder,
     speech_encoder: Option<SpeechEncoder>,
@@ -78,7 +101,7 @@ impl Synthesizer {
         if variant == ModelVariant::Unsupported {
             return Err("unsupported Qwen3-TTS variant".into());
         }
-        let tokenizer = Tokenizer::load(model_root)?;
+        let tokenizer = Arc::new(Tokenizer::load(model_root)?);
         let checkpoint = Checkpoint::load(model_root)?;
         let talker = Talker::new(&checkpoint, maximum_context_tokens)?;
         let decoder = SpeechDecoder::new(&checkpoint)?;
@@ -111,6 +134,20 @@ impl Synthesizer {
         &self.tokenizer
     }
 
+    /// The tokenizer, for callers that tokenize on their own threads.
+    pub(crate) fn shared_tokenizer(&self) -> Arc<Tokenizer> {
+        self.tokenizer.clone()
+    }
+
+    pub(crate) fn maximum_context_tokens(&self) -> usize {
+        self.maximum_context_tokens
+    }
+
+    /// The talker and the speech decoder at once.
+    pub(crate) fn talker_and_decoder(&mut self) -> (&mut Talker, &mut SpeechDecoder) {
+        (&mut self.talker, &mut self.decoder)
+    }
+
     /// `SynthesisHipRuntime::Generate`: buffered audio, or with `on_audio`
     /// the audio as it is decoded (the result then holds no samples).
     pub fn generate(
@@ -122,8 +159,39 @@ impl Synthesizer {
         if is_cancelled() {
             return Err(CANCELLED.into());
         }
-        let tokens = self.tokenize(request)?;
-        let prompt = match self.variant {
+        let tokens = tokenize(&self.tokenizer, request)?;
+        let prompt = self.build_prompt(request, &tokens)?;
+        self.fits_context(&prompt.talker, request.max_new_tokens)?;
+        if let Some(on_audio) = on_audio {
+            return self.generate_streaming(request, &prompt, is_cancelled, on_audio);
+        }
+        let generated = self.talker.generate(
+            &prompt.talker,
+            request.max_new_tokens,
+            &request.sampling,
+            is_cancelled,
+            None,
+        )?;
+        if generated.frames == 0
+            || generated.code_groups != 16
+            || generated.codes.len() != generated.frames * generated.code_groups
+        {
+            return Err(INVALID_FRAMES.into());
+        }
+        if is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        self.decode(&prompt, &generated)
+    }
+
+    /// The prompt builder of the checkpoint's variant: CustomVoice,
+    /// VoiceDesign (which requires an instruction) or Base.
+    pub(crate) fn build_prompt(
+        &mut self,
+        request: &SynthesisRequest,
+        tokens: &PromptTokens,
+    ) -> Result<NativePrompt, String> {
+        Ok(match self.variant {
             ModelVariant::CustomVoice => NativePrompt {
                 talker: self.talker.build_custom_voice_prompt(
                     &tokens.input,
@@ -148,44 +216,13 @@ impl Synthesizer {
                     prepend_reference_audio: false,
                 }
             }
-            ModelVariant::Base => self.build_base_prompt(request, &tokens)?,
+            ModelVariant::Base => self.build_base_prompt(request, tokens)?,
             ModelVariant::Unsupported => return Err("unsupported Qwen3-TTS variant".into()),
-        };
-        self.fits_context(&prompt.talker, request.max_new_tokens)?;
-        if let Some(on_audio) = on_audio {
-            return self.generate_streaming(request, &prompt, is_cancelled, on_audio);
-        }
-        let generated = self.talker.generate(
-            &prompt.talker,
-            request.max_new_tokens,
-            &request.sampling,
-            is_cancelled,
-            None,
-        )?;
-        if generated.frames == 0
-            || generated.code_groups != 16
-            || generated.codes.len() != generated.frames * generated.code_groups
-        {
-            return Err("Qwen3-TTS native talker produced invalid codec frames".into());
-        }
-        if is_cancelled() {
-            return Err(CANCELLED.into());
-        }
-        self.decode(&prompt, &generated)
-    }
-
-    fn tokenize(&self, request: &SynthesisRequest) -> Result<PromptTokens, String> {
-        let input = self.tokenizer.encode_assistant_prompt(&request.text)?;
-        let instruction = if request.instruct.is_empty() {
-            Vec::new()
-        } else {
-            self.tokenizer.encode_instruction_prompt(&request.instruct)?
-        };
-        Ok(PromptTokens { input, instruction })
+        })
     }
 
     /// `FitsContext`.
-    fn fits_context(
+    pub(crate) fn fits_context(
         &self,
         prompt: &TalkerPromptOutput,
         maximum_new_tokens: usize,
@@ -358,10 +395,22 @@ impl Synthesizer {
         prompt: &NativePrompt,
         generated: &TalkerGenerationOutput,
     ) -> Result<SynthesisResult, String> {
+        self.decode_slot(prompt, generated, 0)
+    }
+
+    /// [`Synthesizer::decode`] with the decoder history of batch slot
+    /// `slot` for ICL, which it leaves in use.
+    pub(crate) fn decode_slot(
+        &mut self,
+        prompt: &NativePrompt,
+        generated: &TalkerGenerationOutput,
+        slot: usize,
+    ) -> Result<SynthesisResult, String> {
         let audio = if prompt.prepend_reference_audio {
             let mut codes = prompt.reference_codes.codes.clone();
             codes.extend_from_slice(&generated.codes);
-            self.decoder.decode_after_reference(
+            self.decoder.decode_after_reference_slot(
+                slot,
                 &codes,
                 generated.frames + prompt.reference_codes.frames,
                 prompt.reference_codes.frames,

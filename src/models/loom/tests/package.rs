@@ -76,9 +76,24 @@ fn presets_follow_the_gpu() {
     }
     let (name, warning) = preset(&apus, "gfx1201", 32);
     assert!(name == "chat" && !warning.is_empty());
-    let none = json::parse_str(r#"{"presets": {"a": {}, "b": {}}}"#).unwrap();
-    let error = package::choose_preset(&none, &gpu("gfx1200", 16)).unwrap_err();
-    assert!(error.message().contains("no gfx1151 preset"));
+    // A card that names its presets for its service (Qwen4 35B-A3B's).
+    let vision = json::parse_str(
+        r#"{"presets": {"vision-mtp": {}, "vision-mtp-512k": {}, "vision-mtp-32k": {}}}"#,
+    )
+    .unwrap();
+    for target in ["gfx1151", "gfx1150", "gfx1201"] {
+        let (name, warning) = preset(&vision, target, 128);
+        assert_eq!(name, "vision-mtp", "no chat preset: the first one on {target}");
+        assert!(warning.contains("serving its first preset vision-mtp"), "{warning}");
+    }
+    let other_gpus = json::parse_str(r#"{"presets": {"chat-r9700": {}, "x": {}}}"#).unwrap();
+    assert_eq!(preset(&other_gpus, "gfx1151", 128).0, "x", "never another GPU's chat- preset");
+    let none = json::parse_str(r#"{"presets": {"chat-r9700": {}, "chat-16gb": {}}}"#).unwrap();
+    let error = package::choose_preset(&none, &gpu("gfx1151", 128)).unwrap_err();
+    assert!(error.message().contains("no gfx1151 preset"), "only other GPUs' presets");
+    let (name, warning) =
+        preset(&json::parse_str(r#"{"presets": {"a": {}, "b": {}}}"#).unwrap(), "gfx1200", 16);
+    assert!(name == "a" && warning.contains("no chat preset"), "{name}: {warning}");
     let single = json::parse_str(r#"{"presets": {"chat": {"variant": "gguf"}}}"#).unwrap();
     assert_eq!(preset(&single, "gfx1201", 32).0, "", "one preset: Loom picks it");
 }

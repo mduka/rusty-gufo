@@ -913,6 +913,13 @@ impl Engine {
         self.model.batch_capable()
     }
 
+    /// A looped core layer before the last one takes the generic expert
+    /// kernels, so its visits in later passes mix the next layer's messages
+    /// beside them (`uses_generic_loop_messages`).
+    pub fn uses_generic_loop_messages(&self) -> bool {
+        self.model.generic_loop_messages()
+    }
+
     fn check_token(&self, token: i32) -> Result<()> {
         if token < 0 || token as u32 >= self.model.config.n_vocab_text {
             return fail("token id out of range");

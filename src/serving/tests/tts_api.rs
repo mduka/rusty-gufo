@@ -1,5 +1,7 @@
 //! Port of `tests/models/qwen3_tts/audio_api_test.cpp` (the API and service
-//! cases; the codec sampler cases belong to the TTS model port).
+//! cases; the codec sampler cases belong to the TTS model port), with the
+//! service's admission of a model that batches concurrent requests (Gufo
+//! #1808) and its per-stream playback buffers for the arbiter.
 
 mod common;
 mod fake_tts;
@@ -7,12 +9,13 @@ mod fake_tts;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gufo_ext_tts::{
     AudioBuffer, AudioSink, ConditioningCapabilities, ConditioningMode, SynthesisRequest,
     SynthesisResult, TtsInfo,
 };
+use gufo_serve::arbiter::PlaybackBuffer;
 use gufo_serve::audio_stream::{decode_audio_base64, encode_audio_base64, encode_pcm16};
 use gufo_serve::audio_tts_api::handle_audio_tts_api_request;
 use gufo_serve::http::{HttpRequest, HttpResponse};
@@ -332,6 +335,102 @@ fn queued_cancellation() {
             "queued cancellation does not invalidate the active request"
         );
     });
+}
+
+#[test]
+fn a_concurrent_model_takes_requests_without_the_gate() {
+    let entered = Arc::new(Semaphore::default());
+    let release = Arc::new(Semaphore::default());
+    let service = {
+        let (entered, release) = (entered.clone(), release.clone());
+        let model =
+            fake_tts::concurrent_model(fake_tts::qwen(Variant::CustomVoice), move |_, _, _| {
+                entered.release();
+                release.acquire();
+                Ok(SynthesisResult { sample_rate: 24000, ..SynthesisResult::default() })
+            });
+        TtsService::new(model, TtsServiceOptions::default()).expect("service")
+    };
+    assert!(service.concurrent());
+    std::thread::scope(|scope| {
+        let service = &service;
+        let calls: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(move || {
+                    service.synthesize(&SynthesisRequest::default(), None, &|| false).is_ok()
+                })
+            })
+            .collect();
+        for call in 0..3 {
+            assert!(
+                entered.try_acquire_for(Duration::from_secs(5)),
+                "request {call} reaches the model while the others run"
+            );
+        }
+        release.release_n(3);
+        for call in calls {
+            assert!(call.join().expect("call"));
+        }
+    });
+    // A model without the declaration keeps the FIFO gate.
+    let serial = fake_tts::model(fake_tts::qwen(Variant::CustomVoice), |_, _, _| {
+        Ok(SynthesisResult { sample_rate: 24000, ..SynthesisResult::default() })
+    });
+    assert!(!TtsService::new(serial, TtsServiceOptions::default()).expect("service").concurrent());
+}
+
+#[test]
+fn concurrent_streams_report_their_own_playback_buffers() {
+    let playback = Arc::new(PlaybackBuffer::default());
+    let ahead_sent = Arc::new(Semaphore::default());
+    let behind_entered = Arc::new(Semaphore::default());
+    let finish = Arc::new(Semaphore::default());
+    let service = {
+        let (ahead_sent, behind_entered, finish) =
+            (ahead_sent.clone(), behind_entered.clone(), finish.clone());
+        let model = fake_tts::concurrent_model(
+            fake_tts::qwen(Variant::CustomVoice),
+            move |request, on_audio, _| {
+                let sink = on_audio.expect("streamed");
+                // The stream ahead sends ten seconds at once; the other
+                // sends nothing until both may finish.
+                if request.text == "ahead" {
+                    assert!(sink(&vec![0.0; 240_000]));
+                    ahead_sent.release();
+                } else {
+                    behind_entered.release();
+                }
+                finish.acquire();
+                Ok(SynthesisResult { sample_rate: 24000, ..SynthesisResult::default() })
+            },
+        );
+        let options = TtsServiceOptions { playback: Some(playback.clone()), ..Default::default() };
+        TtsService::new(model, options).expect("service")
+    };
+    std::thread::scope(|scope| {
+        let service = &service;
+        let stream = |text: &'static str| {
+            scope.spawn(move || {
+                let request = SynthesisRequest { text: text.into(), ..SynthesisRequest::default() };
+                let mut sink = |_: &[f32]| true;
+                service.synthesize(&request, Some(&mut sink), &|| false).is_ok()
+            })
+        };
+        let ahead = stream("ahead");
+        assert!(ahead_sent.try_acquire_for(Duration::from_secs(5)));
+        let ahead_only = playback.snapshot(Instant::now());
+        assert!(ahead_only.active && ahead_only.buffer_s > 9.0, "{ahead_only:?}");
+        let behind = stream("behind");
+        assert!(behind_entered.try_acquire_for(Duration::from_secs(5)));
+        // The second stream began with an empty buffer, and the report is
+        // the least buffer: the lagging stream's.
+        let both = playback.snapshot(Instant::now());
+        assert!(both.active && both.buffer_s == 0.0, "{both:?}");
+        assert!((both.audio_s - 10.0).abs() < 1e-9);
+        finish.release_n(2);
+        assert!(ahead.join().expect("ahead") && behind.join().expect("behind"));
+    });
+    assert!(!playback.snapshot(Instant::now()).active, "both streams ended");
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! The bounded TTS service (`src/serving/audio/tts_service.cpp`): the
 //! public model identity, voices and voice presets over a loaded model's
 //! declaration (its conditioning capabilities and output sample rate, Gufo
-//! #984, #983), and FIFO admission of synthesis to the model.
+//! #984, #983), and FIFO admission of synthesis to the model, which a model
+//! that admits concurrent requests itself bypasses (Gufo #1808).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,7 +47,8 @@ pub struct TtsServiceOptions {
     /// and responses.
     pub model_aliases: Vec<String>,
     pub voice_presets: BTreeMap<String, TtsVoicePreset>,
-    /// Streamed syntheses report to it (`--arbiter`).
+    /// Streamed syntheses report to it (`--arbiter`), each stream with a
+    /// buffer of its own.
     pub playback: Option<Arc<PlaybackBuffer>>,
 }
 
@@ -58,6 +60,8 @@ pub struct TtsService {
     model_aliases: Vec<String>,
     voices: Vec<String>,
     voice_presets: BTreeMap<String, TtsVoicePreset>,
+    /// The model admits concurrent requests itself: no gate.
+    concurrent: bool,
     generation_gate: CancellableGate,
     playback: Option<Arc<PlaybackBuffer>>,
 }
@@ -107,6 +111,7 @@ impl TtsService {
             }
         }
         voices.sort();
+        let concurrent = model.concurrent();
         Ok(Self {
             model,
             conditioning,
@@ -115,6 +120,7 @@ impl TtsService {
             model_aliases,
             voices,
             voice_presets,
+            concurrent,
             generation_gate: CancellableGate::default(),
             playback,
         })
@@ -160,31 +166,37 @@ impl TtsService {
         self.sample_rate
     }
 
-    /// Waits for the model in FIFO order (cancellable while queued), then
-    /// synthesizes. `on_audio` receives streamed mono audio at
-    /// [`TtsService::sample_rate`]; a result at another rate fails with
-    /// [`INVALID_SYNTHESIS_RESULT_ERROR`].
+    /// Whether requests skip the gate because the model admits concurrent
+    /// requests itself.
+    pub fn concurrent(&self) -> bool {
+        self.concurrent
+    }
+
+    /// Waits for the model in FIFO order (cancellable while queued) unless
+    /// it admits concurrent requests itself, then synthesizes. `on_audio`
+    /// receives streamed mono audio at [`TtsService::sample_rate`]; a
+    /// result at another rate fails with [`INVALID_SYNTHESIS_RESULT_ERROR`].
     pub fn synthesize(
         &self,
         request: &SynthesisRequest,
         on_audio: Option<AudioSink<'_>>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<SynthesisResult, String> {
-        let _lease = self.generation_gate.acquire(is_cancelled)?;
+        let _lease =
+            if self.concurrent { None } else { Some(self.generation_gate.acquire(is_cancelled)?) };
         let result = match (&self.playback, on_audio) {
             (Some(playback), Some(on_audio)) => {
-                playback.begin();
+                // A stream of its own, which ends when this one does.
+                let stream = playback.begin();
                 let mut report = |chunk: &[f32]| {
                     let sent = on_audio(chunk);
                     if sent {
-                        playback
+                        stream
                             .add(chunk.len() as f64 / f64::from(self.sample_rate), Instant::now());
                     }
                     sent
                 };
-                let result = self.model.synthesize(request, Some(&mut report), is_cancelled);
-                playback.end();
-                result
+                self.model.synthesize(request, Some(&mut report), is_cancelled)
             }
             (_, on_audio) => self.model.synthesize(request, on_audio, is_cancelled),
         }?;

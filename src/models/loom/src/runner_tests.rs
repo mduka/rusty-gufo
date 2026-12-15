@@ -8,7 +8,7 @@ use gufo_core::json_constraint::{JsonConstraint, TokenConstraint, ToolFormat, To
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenLogprobs};
 use gufo_core::text::{
     ChatMessage, ChatRequest, ChatRole, ChatTool, InitialOutputState, OutputGrammar,
-    TextModelRunner, TextRunnerDecode, TextRunnerState as _, ToolChoice,
+    TextExecutionPlanKind, TextModelRunner, TextRunnerDecode, TextRunnerState as _, ToolChoice,
 };
 use gufo_loom_embed::TextEmbed as _;
 
@@ -529,6 +529,79 @@ fn hosted_and_device_rows_share_one_batch() {
     }
     assert_eq!(tokens[0].len(), 5);
     assert_eq!(tokens[0], tokens[1], "same prompt, same greedy tokens");
+}
+
+/// Each row reports the native epoch it ran in (Gufo #1904): its width is
+/// the rows that epoch submitted, never the whole batch, and a row that ran
+/// no epoch keeps the serial default (upstream's `TestExecutionPlan`).
+#[test]
+fn each_row_reports_the_epoch_it_ran_in() {
+    // Prefills `hosted` logprobs rows then `device` plain rows on a fresh
+    // fixture; `depth` gives the package a drafter.
+    let run = |hosted: usize, device: usize, depth: u32, budgets: &[usize]| -> Vec<usize> {
+        let runtime = runtime(Arc::new(peak));
+        runtime.state().draft_depth = depth;
+        let n = hosted + device;
+        let f = Fixture::new(&runtime, true, n, Some(HERMES_CHAT));
+        let mut states: Vec<_> = (0..n as u32).map(|row| f.state(row)).collect();
+        let mut samplers = Vec::new();
+        for (row, state) in states.iter_mut().enumerate() {
+            f.start(state, &default_request());
+            let config = SamplingConfig { logprobs: (row < hosted).then_some(2), ..greedy() };
+            samplers.push(SamplerState::new(config, &[]).unwrap());
+        }
+        let before = runtime.state().epochs.len();
+        let steps = {
+            let mut decodes: Vec<_> = states
+                .iter_mut()
+                .zip(&mut samplers)
+                .enumerate()
+                .map(|(row, (state, sampler))| TextRunnerDecode {
+                    state,
+                    max_tokens: budgets.get(row).copied().unwrap_or(4),
+                    sampler,
+                })
+                .collect();
+            f.runner.decode_batch(&mut decodes).unwrap()
+        };
+        let widths: Vec<usize> = steps
+            .into_iter()
+            .map(|step| {
+                let plan = step.unwrap().execution_plan;
+                assert_eq!(
+                    plan.kind == TextExecutionPlanKind::Batched,
+                    plan.physical_width > 1,
+                    "batched exactly when wider than one"
+                );
+                plan.physical_width
+            })
+            .collect();
+        // Every width is the size of a recorded epoch holding that row.
+        let epochs = runtime.state().epochs[before..].to_vec();
+        for (row, &width) in widths.iter().enumerate() {
+            let holding: Vec<_> = epochs
+                .iter()
+                .filter(|epoch| !epoch.prefill && epoch.rows.contains(&(row as u32)))
+                .collect();
+            assert!(holding.len() <= 1, "one epoch per row");
+            match holding.first() {
+                Some(epoch) => assert_eq!(width, epoch.rows.len(), "width = epoch rows"),
+                None => assert_eq!(width, 1, "no epoch: serial default"),
+            }
+        }
+        widths
+    };
+    assert_eq!(run(0, 2, 0, &[]), [2, 2], "two device rows: one width-2 epoch");
+    assert_eq!(run(2, 0, 0, &[]), [2, 2], "two hosted rows: one width-2 epoch");
+    assert_eq!(run(2, 2, 0, &[]), [2, 2, 2, 2], "mixed: two width-2 epochs, not one of 4");
+    assert_eq!(run(1, 1, 0, &[]), [1, 1], "one of each: two serial epochs");
+    assert_eq!(
+        run(0, 3, 0, &[4, 0, 4]),
+        [2, 1, 2],
+        "an exhausted row neither runs nor widens the others"
+    );
+    assert_eq!(run(0, 3, 3, &[]), [3, 3, 3], "drafted: width is rows, not depth");
+    assert_eq!(run(1, 2, 3, &[]), [1, 2, 2], "drafted device epoch beside a host");
 }
 
 #[test]

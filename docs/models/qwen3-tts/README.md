@@ -48,6 +48,16 @@ Repeated Base requests reuse the same reference's encoder features and exact
 waveform-decoder state. One reference prefix is retained per runtime; changing
 voices replaces it. This preserves generated audio and reduces warm latency.
 
+Concurrent requests share the GPU: up to 8 (or half of `--context`, if
+smaller) advance one codec frame per step together, and each produces the
+audio it would alone, streamed or buffered. A lone request runs the
+single-request kernels, as before. Every request beyond the first holds a
+talker cache of its own, 224 KiB per position, from 128 positions (28 MiB)
+upward, doubling as its audio grows, plus a code predictor cache (0.6 MiB)
+and a waveform decoder history of its own; the server frees them when no
+request is left. Up to 16 requests wait for a slot (see
+[the audio API](../../SERVER.md#other-model-services)).
+
 ## Sampling and streaming
 
 Default sampling follows the checkpoint: top-k 50, top-p 1, temperature 0.9

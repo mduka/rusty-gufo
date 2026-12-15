@@ -42,7 +42,7 @@ void LaunchBatchedCodecEmbeddingSumList(
     const void* const* embedding_tables_bfloat16, void* device_tables,
     const std::uint32_t* codes, const float* text_embedding, float* output,
     std::size_t frames, std::size_t groups, std::size_t hidden_size,
-    hipStream_t stream) {
+    bool per_frame_text, hipStream_t stream) {
   // A pageable copy: the host list may be released once this returns.
   const hipError_t copied = hipMemcpyAsync(
       device_tables, embedding_tables_bfloat16, groups * sizeof(const void*),
@@ -51,7 +51,66 @@ void LaunchBatchedCodecEmbeddingSumList(
     throw std::runtime_error("cannot copy Qwen3-TTS codec table pointers");
   LaunchBatchedCodecEmbeddingSum(
       reinterpret_cast<const void* const*>(device_tables), codes,
-      text_embedding, output, frames, groups, hidden_size, stream);
+      text_embedding, output, frames, groups, hidden_size, stream,
+      per_frame_text);
+}
+
+namespace {
+
+/// The slot arguments of `slots` host-listed caches, or false for more
+/// slots than `BatchedSlotAttentionArgs` holds.
+bool SlotArgs(const float* const* key_caches, const float* const* value_caches,
+              const std::uint32_t* positions, const std::uint32_t* capacities,
+              std::uint32_t slots, std::uint32_t tokens_per_slot,
+              BatchedSlotAttentionArgs* args) {
+  if (slots == 0 || slots > kBfloat16MaxBatchSlots)
+    return false;
+  args->slots = slots;
+  args->tokens_per_slot = tokens_per_slot;
+  for (std::uint32_t slot = 0; slot < slots; ++slot) {
+    // The kernels take mutable caches; the attention only reads them.
+    args->key_caches[slot] = const_cast<float*>(key_caches[slot]);
+    args->value_caches[slot] = const_cast<float*>(value_caches[slot]);
+    args->positions[slot] = positions[slot];
+    args->capacities[slot] = capacities[slot];
+  }
+  return true;
+}
+
+}  // namespace
+
+bool LaunchBfloat16QkNormRoPEBatchedList(
+    float* query, float* key, float* value, const float* query_weight,
+    const float* key_weight, float* const* key_caches,
+    float* const* value_caches, const std::uint32_t* positions,
+    const std::uint32_t* capacities, std::uint32_t slots,
+    std::uint32_t tokens_per_slot, std::uint32_t num_heads,
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
+    float rope_theta, float epsilon, std::uint32_t layer_index,
+    hipStream_t stream) {
+  BatchedSlotAttentionArgs args{};
+  if (!SlotArgs(key_caches, value_caches, positions, capacities, slots,
+                tokens_per_slot, &args))
+    return false;
+  return LaunchBfloat16QkNormRoPEBatched(
+      query, key, value, query_weight, key_weight, args, num_heads,
+      num_key_value_heads, head_dim, rope_theta, epsilon, layer_index, stream);
+}
+
+void LaunchBfloat16AttentionBatchedList(
+    const float* query, void* output_bfloat16,
+    const float* const* key_caches, const float* const* value_caches,
+    const std::uint32_t* positions, const std::uint32_t* capacities,
+    std::uint32_t slots, std::uint32_t tokens_per_slot, std::size_t layer,
+    std::size_t heads, std::size_t kv_heads, std::size_t head_dim,
+    hipStream_t stream) {
+  BatchedSlotAttentionArgs args{};
+  if (!SlotArgs(key_caches, value_caches, positions, capacities, slots,
+                tokens_per_slot, &args))
+    throw std::invalid_argument(
+        "unsupported Qwen3-TTS batched attention slot count");
+  LaunchBfloat16AttentionBatched(query, output_bfloat16, args, layer, heads,
+                                 kv_heads, head_dim, stream);
 }
 
 bool LaunchSamplePredictorTokenFlat(

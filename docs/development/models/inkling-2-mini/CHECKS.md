@@ -61,7 +61,15 @@ With `GUFO_INKLING2_MODEL`, `GUFO_INKLING2_MMPROJ`,
   unsplit one; four sessions decoding together emit what each emits alone.
 - `spec_model.rs` (`tests/spec/spec_test.cpp`): verification rows equal
   one-token decoding; speculative decoding equals plain decoding; batched
-  proposals and verification equal lone ones.
+  proposals and verification equal lone ones. Its ignored
+  `generic_expert_prefill_equals_regenerated_loop_messages` (Gufo #1534's
+  `--generic-loop`) needs `GUFO_INKLING2_GENERIC_LOOP_MODEL`: a copy of
+  the GGUF whose blocks 10 and 20 exchanged the names of their
+  `ffn_down_exps.weight`, with block 10's `ffn_down_exps.scale` renamed to
+  block 20's (equal lengths: only header bytes change). Core layer 10 then
+  takes the generic expert kernels, and an unpaused prefill must equal one
+  paused after every visit. Run it alone
+  (`--test spec_model -- --ignored`), as it loads its own engine.
 - `vision_model.rs`: the encoder's rows equal the C++ rows bit for bit for
   every dump; the prompt path hands each prefill chunk its rows.
 - `dflash2_model.rs`: speculative decoding

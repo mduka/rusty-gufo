@@ -55,12 +55,16 @@ Useful options:
 ## The Loom runtime
 
 The runtime library is not built by Cargo. Build it from hrx-system v0.3.0
-(`e2c41a72`, the release loom-fun packages target, with Gufo v0.40.0's
+(`e2c41a72`, the release loom-fun packages target, with Gufo v0.42.0's
 `src/models/loom/embed` sources and `-DLOOM_IMPORT_CXX=ON`, which packages
-with C++ program sources need), then let rusty-gufo find it. When the
-hrx-system revision changes, build it again in an empty build directory:
-objects of the previous revision would otherwise pass as up to date, or stay
-behind (Gufo #1675). It is looked for, in order:
+with C++ program sources need), then let rusty-gufo find it. A runtime built
+from earlier embed sources keeps only the first 16 bytes of the preset's
+sampling record when a request needs logits: the presence, frequency and
+repeat penalties and min-p of a 32-byte record are lost, and a package may
+ignore the short record altogether (Gufo #1606). When the hrx-system
+revision or the embed sources change, build it again in an empty build
+directory: objects of the previous revision would otherwise pass as up to
+date, or stay behind (Gufo #1675). It is looked for, in order:
 
 1. `GUFO_LOOM_LIBRARY`, a path to `libloom_text_embed.so`: tried alone when
    set (for development against a runtime outside the install layout).
@@ -78,7 +82,9 @@ serves every other model, without it.
 Linux on the Strix Halo GPU (`gfx1151`); the runtime also supports other
 AMD GPUs, for which the package's preset follows Gufo's choice (`chat` on
 gfx1151, `chat-gfx1150`/`chat-gfx1152` on those APUs, `chat-r9700` or
-`chat-16gb` on gfx1201).
+`chat-16gb` on gfx1201). A package without a `chat` preset, whose presets
+are named for its service (`vision-mtp`, `vision-mtp-32k`, ...), serves the
+first one it lists that is not another GPU's `chat-` preset, with a warning.
 
 - A Loom model and a HIP model can't share one `gufo serve`: libamdf and
   ROCm's runtime cannot share the GPU in one process, so a server that

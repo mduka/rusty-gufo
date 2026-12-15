@@ -8,6 +8,10 @@
 //! CustomVoice and VoiceDesign audio equals that of Gufo's C++ engine on the
 //! same ROCm in the A/B runs (`tools/bench/ab.py`):
 //! cargo test -p gufo-qwen3-tts --features gpu,models --test parity -- --ignored record_fixture
+//!
+//! `served_requests_match_the_fixture` runs the same cases one at a time
+//! through the served model, whose batch worker (Gufo #1808) must give a
+//! lone request the single-request engine's codes, samples and chunks.
 
 #![cfg(all(feature = "gpu", feature = "models"))]
 #![allow(clippy::unwrap_used)]
@@ -15,9 +19,10 @@
 mod common;
 
 use gufo_core::json;
-use gufo_ext_tts::{SamplingOptions, SynthesisRequest};
+use gufo_ext_tts::{SamplingOptions, SynthesisRequest, TtsModel};
 use gufo_qwen3_tts::config::ModelVariant;
 use gufo_qwen3_tts::synthesis::Synthesizer;
+use gufo_qwen3_tts::tts::Qwen3Tts;
 
 const CONTEXT: usize = 4096;
 
@@ -49,6 +54,32 @@ fn run_rust(variant: ModelVariant, requests: &[(SynthesisRequest, bool)]) -> Vec
             } else {
                 synthesizer.generate(request, &|| false, None).unwrap()
             };
+            Outcome { codes: result.codes, samples: bits(&result.samples), chunks }
+        })
+        .collect()
+}
+
+/// [`run_rust`] through the served model and its batch worker, one request
+/// at a time.
+fn run_served(variant: ModelVariant, requests: &[(SynthesisRequest, bool)]) -> Vec<Outcome> {
+    let root = common::model_root(variant);
+    let model = Qwen3Tts::load(&root, CONTEXT).unwrap();
+    requests
+        .iter()
+        .map(|(request, streamed)| {
+            let mut chunks = Vec::new();
+            let mut sink = |samples: &[f32]| {
+                chunks.push(bits(samples));
+                true
+            };
+            let result = if *streamed {
+                model.synthesize(request, Some(&mut sink), &|| false).unwrap()
+            } else {
+                model.synthesize(request, None, &|| false).unwrap()
+            };
+            if *streamed {
+                assert_eq!(result.sample_count, chunks.iter().map(Vec::len).sum::<usize>());
+            }
             Outcome { codes: result.codes, samples: bits(&result.samples), chunks }
         })
         .collect()
@@ -183,12 +214,18 @@ fn fixture_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3-tts-parity.json")
 }
 
-/// Runs every case of `variant` on the Rust engine.
-fn run(variant: ModelVariant) -> Vec<(&'static str, Outcome)> {
+/// Runs every case of `variant` on the Rust engine, alone or `served`.
+fn run_cases(variant: ModelVariant, served: bool) -> Vec<(&'static str, Outcome)> {
     let cases: Vec<Case> = cases().into_iter().filter(|c| c.variant == variant).collect();
     let requests: Vec<(SynthesisRequest, bool)> =
         cases.iter().map(|c| (c.request.clone(), c.streamed)).collect();
-    cases.iter().map(|c| c.name).zip(run_rust(variant, &requests)).collect()
+    let outcomes =
+        if served { run_served(variant, &requests) } else { run_rust(variant, &requests) };
+    cases.iter().map(|c| c.name).zip(outcomes).collect()
+}
+
+fn run(variant: ModelVariant) -> Vec<(&'static str, Outcome)> {
+    run_cases(variant, false)
 }
 
 const VARIANTS: [ModelVariant; 3] =
@@ -215,9 +252,18 @@ fn record_fixture() {
 
 #[test]
 fn every_case_matches_the_cpp_engine() {
+    check_fixture(false);
+}
+
+#[test]
+fn served_requests_match_the_fixture() {
+    check_fixture(true);
+}
+
+fn check_fixture(served: bool) {
     let fixture = json::parse_str(&std::fs::read_to_string(fixture_path()).unwrap()).unwrap();
     for variant in VARIANTS {
-        for (name, outcome) in run(variant) {
+        for (name, outcome) in run_cases(variant, served) {
             let expected = fixture.find(name).unwrap_or_else(|| panic!("{name}: no fixture"));
             assert_eq!(&digest(&outcome), expected, "{name}");
             assert!(outcome.codes.len() >= 16, "{name}: no codes");

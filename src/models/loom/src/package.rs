@@ -48,7 +48,11 @@ pub struct PresetChoice {
 /// `chat-gfx1150` or `chat-gfx1152` (else `chat`) for those APUs,
 /// `chat-r9700` for a gfx1201 with 24 GB or more (else `chat-16gb`). Any
 /// other GPU, or a card without the GPU's preset, serves gfx1151's `chat`,
-/// with a warning. Empty lets Loom decide (one preset).
+/// with a warning. A card without `chat` names its presets for its service
+/// instead (`vision-mtp`, `vision-mtp-32k`, ...): it serves the first one
+/// the card lists that is not a `chat-` preset for another GPU, warned; the
+/// rows and context are set here, so those presets differ only in limits
+/// that are overridden. Empty lets Loom decide (one preset).
 pub fn choose_preset(card: &Value, gpu: &Gpu) -> Result<PresetChoice> {
     let Some(presets) = card.find("presets").filter(|p| p.is_object() && p.len() >= 2) else {
         return Ok(PresetChoice::default());
@@ -76,6 +80,18 @@ pub fn choose_preset(card: &Value, gpu: &Gpu) -> Result<PresetChoice> {
         }
     }
     if !has("chat") {
+        if let Some((name, _)) =
+            presets.members().iter().find(|(name, _)| !name.starts_with("chat-"))
+        {
+            return Ok(PresetChoice {
+                preset: name.clone(),
+                note: String::new(),
+                warning: format!(
+                    "this package has no chat preset; serving its first preset {name} (presets: \
+                     {names})"
+                ),
+            });
+        }
         return Err(Error::runtime(format!(
             "loom: this package has no preset for {gpu_name} and no gfx1151 preset (presets: \
              {names})"

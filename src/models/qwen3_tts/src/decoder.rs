@@ -5,6 +5,10 @@
 //! left context; incremental decoding keeps causal convolution histories and
 //! attention K/V to produce the same audio in pieces. Launch order, scratch
 //! assignment and the rocBLAS calls are the C++ ones.
+//!
+//! Concurrent streams decode into histories of their own, one per batch
+//! slot (Gufo #1808): slot 0's is the single-request history, the others
+//! are allocated on first use and freed when the worker idles.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -280,7 +284,9 @@ pub struct SpeechDecoder {
     sliding_window: usize,
     workspace: Workspace,
     conv: ConvSpace,
-    history: DecoderHistory,
+    /// One history per batch slot (`HistoryForSlot`): slot 0's always,
+    /// the others while concurrent streams use them.
+    histories: Vec<DecoderHistory>,
     reference_history: Option<DecoderHistory>,
 }
 
@@ -508,7 +514,7 @@ impl SpeechDecoder {
             sliding_window: config.sliding_window as usize,
             workspace: Workspace { capacity_frames: 0, codes: None, scratch: Vec::new() },
             conv: ConvSpace::default(),
-            history: DecoderHistory::default(),
+            histories: vec![DecoderHistory::default()],
             reference_history: None,
             stream,
         })
@@ -690,13 +696,14 @@ impl SpeechDecoder {
     }
 
     /// `DecodeChunk`: one chunk of codes to samples, with the incremental
-    /// history when `incremental`.
+    /// history of slot `slot` when `incremental`.
     fn decode_chunk(
         &mut self,
         codes: &[u32],
         frames: usize,
         mut trace: Option<&mut SpeechDecoderTrace>,
         incremental: bool,
+        slot: usize,
     ) -> Result<Vec<f32>, String> {
         self.ensure_workspace(frames + if incremental { LEFT_CONTEXT_FRAMES } else { 0 })?;
         let Self {
@@ -706,7 +713,7 @@ impl SpeechDecoder {
             weights,
             workspace,
             conv,
-            history,
+            histories,
             codebook_size,
             rms_norm_eps,
             heads,
@@ -719,7 +726,11 @@ impl SpeechDecoder {
         let (heads, head_dim, rope_theta, window) =
             (*heads, *head_dim, *rope_theta, *sliding_window);
         let stream: &Stream = stream;
-        let mut history = incremental.then_some(history);
+        let mut history = if incremental {
+            Some(histories.get_mut(slot).ok_or("Qwen3-TTS speech decoder slot has no history")?)
+        } else {
+            None
+        };
         let indices =
             workspace.codes.as_mut().ok_or("Qwen3-TTS speech decoder workspace is missing")?;
         stream.upload_indices(codes, indices).map_err(hip("copy Qwen3-TTS codec frames"))?;
@@ -1349,6 +1360,7 @@ impl SpeechDecoder {
                 chunk_frames,
                 trace.as_deref_mut(),
                 false,
+                0,
             )?;
             let drop = context * SAMPLES_PER_CODE;
             let keep = (end - start) * SAMPLES_PER_CODE;
@@ -1375,6 +1387,18 @@ impl SpeechDecoder {
         frames: usize,
         begin_frame: usize,
     ) -> Result<SpeechDecoderOutput, String> {
+        self.decode_incremental_slot(0, codes, frames, begin_frame)
+    }
+
+    /// `DecodeIncrementalSlot`: [`SpeechDecoder::decode_incremental`] with
+    /// the history of batch slot `slot` (Gufo #1808).
+    pub fn decode_incremental_slot(
+        &mut self,
+        slot: usize,
+        codes: &[u32],
+        frames: usize,
+        begin_frame: usize,
+    ) -> Result<SpeechDecoderOutput, String> {
         if frames == 0
             || begin_frame > frames
             || frames > usize::MAX / SAMPLES_PER_CODE
@@ -1382,17 +1406,18 @@ impl SpeechDecoder {
         {
             return Err("invalid incremental speech decoder shape".into());
         }
+        let history = self.history_for_slot(slot);
         if begin_frame == 0 {
-            self.history.codes.clear();
-            self.history.reset_block();
-        } else if self.history.codes.len() != begin_frame * CODE_GROUPS
-            || self.history.codes[..] != codes[..begin_frame * CODE_GROUPS]
+            history.codes.clear();
+            history.reset_block();
+        } else if history.codes.len() != begin_frame * CODE_GROUPS
+            || history.codes[..] != codes[..begin_frame * CODE_GROUPS]
         {
             return Err("incremental speech decoder prefix does not match".into());
         }
         self.check_codes(codes, "incremental speech decoder code is out of range")?;
         let started = Instant::now();
-        let result = self.decode_incremental_chunks(codes, frames, begin_frame);
+        let result = self.decode_incremental_chunks(slot, codes, frames, begin_frame);
         match result {
             Ok(samples) => Ok(SpeechDecoderOutput {
                 samples,
@@ -1402,15 +1427,25 @@ impl SpeechDecoder {
             }),
             Err(error) => {
                 let _ = self.stream.synchronize();
-                self.history.codes.clear();
-                self.history.reset_block();
+                let history = self.history_for_slot(slot);
+                history.codes.clear();
+                history.reset_block();
                 Err(error)
             }
         }
     }
 
+    /// `HistoryForSlot`: slot `slot`'s history, created on first use.
+    fn history_for_slot(&mut self, slot: usize) -> &mut DecoderHistory {
+        if self.histories.len() <= slot {
+            self.histories.resize_with(slot + 1, DecoderHistory::default);
+        }
+        &mut self.histories[slot]
+    }
+
     fn decode_incremental_chunks(
         &mut self,
+        slot: usize,
         codes: &[u32],
         frames: usize,
         begin_frame: usize,
@@ -1419,7 +1454,7 @@ impl SpeechDecoder {
         let mut cursor = begin_frame;
         while cursor < frames {
             if cursor.is_multiple_of(CHUNK_FRAMES) {
-                self.history.reset_block();
+                self.history_for_slot(slot).reset_block();
                 // The offline decoder restarts every 300 frames with 25 prior
                 // frames: rebuild exactly that context without its audio.
                 let mut warm = cursor - cursor.min(LEFT_CONTEXT_FRAMES);
@@ -1430,14 +1465,15 @@ impl SpeechDecoder {
                         count,
                         None,
                         true,
+                        slot,
                     )?;
                     warm += count;
                 }
             }
             let count = 16.min(frames - cursor).min(CHUNK_FRAMES - cursor % CHUNK_FRAMES);
             let chunk = &codes[cursor * CODE_GROUPS..(cursor + count) * CODE_GROUPS];
-            samples.extend(self.decode_chunk(chunk, count, None, true)?);
-            self.history.codes.extend_from_slice(chunk);
+            samples.extend(self.decode_chunk(chunk, count, None, true, slot)?);
+            self.history_for_slot(slot).codes.extend_from_slice(chunk);
             cursor += count;
         }
         Ok(samples)
@@ -1448,6 +1484,19 @@ impl SpeechDecoder {
     /// reference prefix for later requests with the same reference.
     pub fn decode_after_reference(
         &mut self,
+        codes: &[u32],
+        frames: usize,
+        reference_frames: usize,
+    ) -> Result<SpeechDecoderOutput, String> {
+        self.decode_after_reference_slot(0, codes, frames, reference_frames)
+    }
+
+    /// `DecodeAfterReferenceSlot`: [`SpeechDecoder::decode_after_reference`]
+    /// with the history of batch slot `slot`; the kept reference state is
+    /// shared by every slot.
+    pub fn decode_after_reference_slot(
+        &mut self,
+        slot: usize,
         codes: &[u32],
         frames: usize,
         reference_frames: usize,
@@ -1470,18 +1519,17 @@ impl SpeechDecoder {
                 let reusable =
                     self.reference_history.as_ref().is_some_and(|saved| saved.codes[..] == *prefix);
                 if !reusable {
-                    self.decode_incremental(prefix, prefix_frames, 0)?;
+                    self.decode_incremental_slot(slot, prefix, prefix_frames, 0)?;
+                    let history = &self.histories[slot];
                     let mut replacement = DecoderHistory::default();
-                    replacement.copy_from(
-                        &self.history,
-                        width,
-                        self.history.position,
-                        &self.stream,
-                    )?;
+                    replacement.copy_from(history, width, history.position, &self.stream)?;
                     self.stream.synchronize().map_err(hip("capture decoder reference state"))?;
                     self.reference_history = Some(replacement);
                 } else if let Some(saved) = self.reference_history.as_ref() {
-                    self.history.copy_from(
+                    if self.histories.len() <= slot {
+                        self.histories.resize_with(slot + 1, DecoderHistory::default);
+                    }
+                    self.histories[slot].copy_from(
                         saved,
                         width,
                         CHUNK_FRAMES + LEFT_CONTEXT_FRAMES,
@@ -1489,7 +1537,7 @@ impl SpeechDecoder {
                     )?;
                 }
             }
-            let mut output = self.decode_incremental(codes, frames, prefix_frames)?;
+            let mut output = self.decode_incremental_slot(slot, codes, frames, prefix_frames)?;
             let drop = (reference_frames - prefix_frames) * SAMPLES_PER_CODE;
             output.samples.drain(..drop.min(output.samples.len()));
             output.code_frames = frames - reference_frames;
@@ -1498,10 +1546,27 @@ impl SpeechDecoder {
         })();
         if result.is_err() {
             let _ = self.stream.synchronize();
-            self.history.codes.clear();
-            self.history.reset_block();
+            self.release_slot(slot);
         }
         result
+    }
+
+    /// `ReleaseSlot`: forgets slot `slot`'s stream, keeping its buffers.
+    pub fn release_slot(&mut self, slot: usize) {
+        if let Some(history) = self.histories.get_mut(slot) {
+            history.codes.clear();
+            history.reset_block();
+        }
+    }
+
+    /// `ReleaseExtraSlots`: frees the histories of slots above 0 once the
+    /// worker idles, so the memory at rest equals a single stream's.
+    pub fn release_extra_slots(&mut self) {
+        if self.histories.len() <= 1 {
+            return;
+        }
+        let _ = self.stream.synchronize();
+        self.histories.truncate(1);
     }
 }
 

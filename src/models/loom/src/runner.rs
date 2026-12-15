@@ -1413,7 +1413,12 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
     /// selection is known, so a response that ends here releases its
     /// withheld output (tool calls) with its last token. Requests that
     /// sample on the host run their own undrafted epoch with the host's
-    /// token.
+    /// token. Each row reports the epoch it ran in: its width is the rows
+    /// that epoch submitted, so a batch split into hosted and device epochs
+    /// reports each one, and a row that ran no epoch (stopped, forced, out
+    /// of budget) keeps the serial default. The embed API returns no plan of
+    /// its own, so this is the cohort submitted in one successful call, not
+    /// a device measurement.
     fn decode_batch(
         &self,
         decodes: &mut [TextRunnerDecode<'_, LoomState<E>, SamplerState>],

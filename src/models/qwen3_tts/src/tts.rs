@@ -1,9 +1,10 @@
 //! Qwen3-TTS as a speech model of `gufo serve tts` (`provider.cpp`): a
 //! supported checkpoint's synthesizer with the declaration its variant
-//! implies. Requests run one at a time.
+//! implies. Concurrent requests share the GPU frame by frame through the
+//! batch worker (Gufo #1808), so the model admits them itself.
 
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Arc;
 
 use gufo_ext_tts::{
     AudioSink, ConditioningCapabilities, ConditioningMode, SynthesisRequest, SynthesisResult,
@@ -11,7 +12,9 @@ use gufo_ext_tts::{
 };
 
 use crate::config::{ModelConfig, ModelVariant};
-use crate::synthesis::Synthesizer;
+use crate::synthesis::{CANCELLED, Synthesizer, tokenize};
+use crate::tokenizer::Tokenizer;
+use crate::worker::Worker;
 
 /// Why a directory is not a checkpoint this build serves.
 pub const UNSUPPORTED: &str = "Qwen3-TTS service requires a supported 1.7B model";
@@ -82,18 +85,21 @@ pub const FAMILY: &str = "qwen3-tts";
 
 pub struct Qwen3Tts {
     info: TtsInfo,
-    synthesizer: Mutex<Synthesizer>,
+    /// Requests tokenize on their own threads.
+    tokenizer: Arc<Tokenizer>,
+    worker: Worker,
 }
 
 impl Qwen3Tts {
     /// Loads a supported checkpoint with room for `context_tokens`
-    /// (`CreateQwen3TtsRunner`).
+    /// (`CreateQwen3TtsRunner`) and starts its batch worker.
     pub fn load(model_root: &Path, context_tokens: usize) -> Result<Self, String> {
         let config = ModelConfig::load(model_root)
             .filter(ModelConfig::is_supported)
             .ok_or_else(|| UNSUPPORTED.to_owned())?;
         let synthesizer = Synthesizer::new(model_root, context_tokens, config.variant)?;
-        Ok(Self { info: info(&config), synthesizer: Mutex::new(synthesizer) })
+        let tokenizer = synthesizer.shared_tokenizer();
+        Ok(Self { info: info(&config), tokenizer, worker: Worker::start(synthesizer)? })
     }
 }
 
@@ -102,14 +108,24 @@ impl TtsModel for Qwen3Tts {
         &self.info
     }
 
+    /// `SynthesisHipRuntime::Generate` on the GPU: tokenized here, then
+    /// queued for the batch worker.
     fn synthesize(
         &self,
         request: &SynthesisRequest,
         on_audio: Option<AudioSink<'_>>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<SynthesisResult, String> {
-        let mut synthesizer = self.synthesizer.lock().unwrap_or_else(PoisonError::into_inner);
-        synthesizer.generate(request, is_cancelled, on_audio)
+        if is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let tokens = tokenize(&self.tokenizer, request)?;
+        self.worker.synthesize(request, tokens, on_audio, is_cancelled)
+    }
+
+    /// The batch worker admits concurrent requests (`Concurrent`).
+    fn concurrent(&self) -> bool {
+        true
     }
 }
 

@@ -669,6 +669,14 @@ VoxCPM2), which the WebSocket's
 `audio.start` events report. A synthesis result at another rate fails with
 500 `invalid_audio`, buffered or streamed.
 
+Speech requests take turns on the device in arrival order, except with
+Qwen3-TTS on a GPU, which synthesizes up to 8 requests at once (half of
+`--context` when that is smaller), one codec frame for all of them per step.
+Each request produces the same audio as on its own. Up to 16 more wait for a
+slot; a request beyond that fails with 500 `generation_failed` (`audio request
+queue is full`). A waiting or running request whose client disconnects
+leaves at its next frame.
+
 `GET /v1/audio/speech/stream` upgrades to the vLLM-Omni incremental-text
 WebSocket protocol. [TTS streaming examples](models/qwen3-tts/README.md#sampling-and-streaming)
 cover per-session configuration, audio events and optional sentence/clause

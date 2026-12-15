@@ -29,6 +29,16 @@
 //!    in batched verification. The prefill's logits must equal an unsplit
 //!    prefill's, and every decoded row the session's lone decode, byte for
 //!    byte.
+//! 5. `generic_expert_prefill_equals_regenerated_loop_messages` (Gufo
+//!    v0.42.0's `--generic-loop`, #1534; ignored): on a copy of
+//!    Inkling-2-Mini-UD-Q4_K_XL whose blocks 10 and 20 exchanged the GGUF
+//!    names of their `ffn_down_exps.weight` (block 10's
+//!    `ffn_down_exps.scale` renamed to block 20's), core layer 10 takes the
+//!    generic expert kernels. A prefill paused after every visit mixes the
+//!    next layer's messages again at each resume; an unpaused one mixes
+//!    them beside the generic experts, and its logits must be the same
+//!    bytes. `GUFO_INKLING2_GENERIC_LOOP_MODEL` names the copy; run it
+//!    alone with `--ignored`, as it loads its own engine.
 //!
 //! `cargo test --profile gpu-test -p gufo-inkling2 --features gpu,models
 //! --test spec_model`, with `GUFO_INKLING2_MODEL` naming the GGUF and
@@ -512,4 +522,44 @@ fn decoding_in_the_pauses_of_a_layered_prefill() {
     );
     assert!(round > 0, "the layered prefill never paused");
     assert_eq!(bad, 0, "decoding in a layered prefill's pauses differs from decoding alone");
+}
+
+#[test]
+#[ignore = "needs GUFO_INKLING2_GENERIC_LOOP_MODEL, a copy of the GGUF with a generic core expert \
+            layer; loads its own engine"]
+fn generic_expert_prefill_equals_regenerated_loop_messages() {
+    let path = std::env::var_os("GUFO_INKLING2_GENERIC_LOOP_MODEL")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .expect(
+            "GUFO_INKLING2_GENERIC_LOOP_MODEL must name a copy of Inkling-2-Mini-UD-Q4_K_XL whose \
+             blocks 10 and 20 exchanged their ffn_down_exps.weight names",
+        );
+    let file =
+        MappedFile::open(&path).unwrap_or_else(|e| panic!("{}: cannot open: {e}", path.display()));
+    let mut e =
+        Engine::create(file, CONTEXT).unwrap_or_else(|e| panic!("{}: engine: {e}", path.display()));
+    assert!(
+        e.uses_generic_loop_messages(),
+        "generic-loop requires a stock model with a generic expert before the final looped core \
+         block"
+    );
+    let ids = filler_prompt();
+    let mut plain = prefill(&mut e, &ids);
+    // Pausing after each visit makes the resume mix the following layer's
+    // messages again; an uninterrupted generic expert visit must mix them
+    // as well.
+    let mut reference = e.new_session().expect("session");
+    let mut progress = e
+        .begin_forward(&mut reference, &ids, 48, &[], false, PassCall::default())
+        .expect("prefill paused after every visit");
+    while let ForwardProgress::Paused = progress {
+        progress = e.resume_forward(&mut reference, PassCall::default()).expect("resumed prefill");
+    }
+    let equal = same(&logits(&e, &mut plain), &logits(&e, &mut reference));
+    eprintln!(
+        "generic prefill vs regenerated loop messages: {}",
+        if equal { "PASS" } else { "FAIL" }
+    );
+    assert!(equal, "a generic expert visit did not mix the next layer's loop messages");
 }

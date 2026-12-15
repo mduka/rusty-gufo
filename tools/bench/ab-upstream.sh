@@ -279,6 +279,10 @@ ab tts-customvoice 6 3 GUFO_QWEN3_TTS_CUSTOMVOICE -- \
 ab tts-voicedesign 6 3 GUFO_QWEN3_TTS_VOICEDESIGN -- \
   tts --model "${GUFO_QWEN3_TTS_VOICEDESIGN:-}" --name voicedesign --voice "" \
   --request '{"instructions":"A calm, warm female voice."}'
+# Eight streams at once share the GPU frame by frame (Gufo #1808); each must
+# equal the lone stream.
+ab tts-customvoice-c8 6 3 GUFO_QWEN3_TTS_CUSTOMVOICE -- \
+  tts --model "${GUFO_QWEN3_TTS_CUSTOMVOICE:-}" --name customvoice-c8 --concurrent 8
 ab image 4 1 GUFO_QWEN_IMAGE_MODEL -- \
   image --model "${GUFO_QWEN_IMAGE_MODEL:-}" --steps 8 --size 1024x1024
 ab embedding 8 3 GUFO_EMBEDDING_GEMMA2_MODEL -- \

@@ -45,7 +45,11 @@ gufo serve asr --arbiter A ──status (presence)─────────▶
   buffer, assuming playback starts with the first chunk, and reports it with
   whether it synthesizes. While it waits for text it reports no activity, so
   it never slows text generation for nothing. Buffered (whole-file) speech
-  reports nothing.
+  reports nothing. A model that synthesizes several requests at once
+  (Qwen3-TTS) follows one buffer per stream and reports the least of them,
+  so a stream that lags throttles text generation even while the others are
+  ahead. A stream that starts while no other runs continues the buffer the
+  last one left, as a client playing sentences back to back would.
 - **The arbiter decides.** Pressure from a synthesizing TTS is
   `1 − buffer / buffer_target_s`, from 0 to 1. Clients can add pressure of
   their own (`POST /v1/pressure`). The highest pressure sets the share of
@@ -158,7 +162,7 @@ raises no pressure.
 | `gufo_arbiter_instances` | `role` | Connected servers |
 | `gufo_arbiter_share` | `instance`, `modality`, `model` | Share granted to a background server |
 | `gufo_arbiter_yielded_seconds_total` | same | Time a background server paused for grants |
-| `gufo_arbiter_tts_buffer_seconds` | same | The modelled playback buffer of a streamed TTS |
+| `gufo_arbiter_tts_buffer_seconds` | same | The modelled playback buffer of a streamed TTS (the least over its streams) |
 | `gufo_arbiter_tts_audio_seconds_total` | same | Audio a streamed TTS sent |
 
 ## Measurements

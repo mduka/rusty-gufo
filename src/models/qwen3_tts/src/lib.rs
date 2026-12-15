@@ -1,7 +1,8 @@
 //! Qwen3-TTS 12Hz 1.7B (CustomVoice, VoiceDesign and Base) on gfx1151: the
 //! host code of Gufo v0.34.0's `src/models/qwen3_tts` in Rust, calling the
 //! same kernels in the same order with the same rounding boundaries
-//! (docs/development/PARITY.md).
+//! (docs/development/PARITY.md), with Gufo v0.42.0's continuous batching
+//! of concurrent requests (`worker.rs`).
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +20,7 @@ pub mod talker;
 pub mod tokenizer;
 pub mod tts;
 pub mod weights;
+mod worker;
 
 /// The weights `gufo model install` downloads for this model (`models.json`):
 /// the name, version and "models" entries of Gufo v0.36.0's

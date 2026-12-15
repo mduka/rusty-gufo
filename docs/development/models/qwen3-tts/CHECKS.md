@@ -32,6 +32,18 @@ captured graphs, repeats the first. With predictor sampling, a frame draws
 one uniform per head even where a head keeps a single candidate, as Gufo
 does; at the default top-k and top-p no head does, so the fixture stays.
 
+Concurrent requests (Gufo v0.42.0, #1808) run on one batch worker. The
+batched QK-norm/RoPE and attention launchers are held to the per-slot
+launches bit for bit (`tests/operators.rs`, slots of different positions
+and capacities). `tests/concurrent.rs` runs 2, 4 and 8 CustomVoice requests
+at once, half of them joining a running batch and some streamed, and holds
+each one's codes and samples to its run alone; it also cancels a request
+waiting behind busy slots and lets a slot's cache grow past its first
+capacity. `served_requests_match_the_fixture` in `tests/parity.rs` sends
+every fixture case through the worker as a lone request. The A/B workload
+`tts-customvoice-c8` streams eight requests at once beside the lone one and
+requires every stream's PCM to equal the lone stream's.
+
 ```sh
 cargo test --profile gpu-test -p gufo-qwen3-tts-kernels --features gpu
 cargo test --profile gpu-test -p gufo-qwen3-tts --features gpu,models
