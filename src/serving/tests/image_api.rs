@@ -571,6 +571,48 @@ fn recording(
 
 const ALL: ImageCapabilities = ImageCapabilities { guidance: true, image_to_image: true };
 
+/// `--steps-default` fills generations and edits that omit `steps`; a
+/// request's own steps win, and without the option the checkpoint's default
+/// applies (`TestStepsDefault`, Gufo #1860).
+#[test]
+fn steps_default_fills_requests_without_steps() {
+    let seen: Arc<Mutex<Vec<ImageRequest>>> = Arc::default();
+    let service = |steps_default| {
+        let seen = Arc::clone(&seen);
+        model(move |request, _| {
+            seen.lock().expect("requests").push(request.clone());
+            Ok(ImageResult { image: image(), ..ImageResult::default() })
+        })
+        .serve(ImageServiceOptions {
+            model_id: "image-test".into(),
+            steps_default,
+            ..ImageServiceOptions::default()
+        })
+        .expect("service")
+    };
+    let steps = |service: &ImageService, request: &HttpRequest| {
+        let response = handle_image_api_request(request, service).expect("handler");
+        assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+        seen.lock().expect("requests").last().expect("a generation").steps
+    };
+    let omitted =
+        json_request("POST", "/v1/images/generations", r#"{"prompt":"cube","size":"256x256"}"#);
+    let given = json_request(
+        "POST",
+        "/v1/images/generations",
+        r#"{"prompt":"cube","size":"256x256","steps":30}"#,
+    );
+    let plain = service(0);
+    assert_eq!(plain.steps_default(), 0, "no default without the option");
+    assert_eq!(steps(&plain, &omitted), 0, "omitted steps keep the checkpoint's");
+    assert_eq!(steps(&plain, &given), 30, "request steps forwarded");
+    let tuned = service(20);
+    assert_eq!(steps(&tuned, &omitted), 20, "default applies to generations");
+    let edit = edit_request(edit_body(&[image()], &[("prompt", "a")]));
+    assert_eq!(steps(&tuned, &edit), 20, "default applies to edits");
+    assert_eq!(steps(&tuned, &given), 30, "request steps win over the default");
+}
+
 /// Gufo #1212's flat request fields of `model_test.cpp`: the same names on
 /// JSON generations and multipart edits, as SDK `extra_body` sends them.
 #[test]

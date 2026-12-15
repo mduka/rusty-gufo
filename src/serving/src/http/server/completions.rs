@@ -4,7 +4,7 @@
 use super::*;
 use crate::chat_request::{
     ChatApi, DecodeFailed, Decoded, DecodedChatRequest, adapt_compatibility_body, chat_environment,
-    decode_chat_request,
+    decode_chat_request, decode_lora_member,
 };
 
 pub(super) fn openai_completions(
@@ -85,6 +85,12 @@ pub(super) fn openai_completions(
                 "invalid_request_error",
                 "missing_prompt",
             ));
+        }
+        // No text adapter is registered: a nonempty `lora` is refused.
+        if let Some(rejection) = decode_lora_member(&body)
+            .map_err(|failure| Error::new(TextErrorKind::Logic, failure.to_string()))?
+        {
+            return Ok(rejection);
         }
         let mut generation = start_complete(
             backend,

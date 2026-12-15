@@ -49,6 +49,8 @@ Useful options:
 - `--speculative` drafts with the package's drafter, so it needs no draft
   model option; a package without a drafter refuses it instead of decoding
   without drafts.
+- `--speculative off` (`gufo serve llm`): decode without the package's
+  drafter. A package with one drafts by default.
 
 ## The Loom runtime
 

@@ -40,7 +40,9 @@ use crate::bench::cpp_double;
 use crate::exit::ExitCode;
 use crate::host::text;
 use crate::sampling_options::{sampling_of, text_preset_of};
-use crate::speculative::{SpeculativeConfig, refuse_driver_without_draft, speculative_config_for};
+use crate::speculative::{
+    SpeculativeConfig, default_mtp_model_path, refuse_driver_without_draft, speculative_config_for,
+};
 
 /// `kDefaultContext`, the context `QwenGpuExecutor::CreateFromGguf` takes.
 const CONTEXT: u32 = 4096;
@@ -99,13 +101,20 @@ impl PromptOptions {
 
     /// A model's own driver reads the draft model from the command line,
     /// so it needs one, and sizes its context itself, so it refuses
-    /// `--context` (`PrepareForProvider` with `driver`, Gufo #1690). `id`
-    /// names the model in the refusal (its provider's ID).
+    /// `--context` (`PrepareForProvider` with `driver`, Gufo #1690). A
+    /// checkpoint with its own MTP block drafts from itself, as under `gufo
+    /// serve` (`DefaultMtpModelPath`, Gufo #1853). `id` names the model in
+    /// the refusal (its provider's ID).
     fn refuse_driver_options(
-        &self,
-        id: impl FnOnce() -> &'static str,
+        &mut self,
+        id: impl FnOnce(&Self) -> &'static str,
         start: Instant,
     ) -> Option<ExitCode> {
+        self.mtp_model_path = default_mtp_model_path(
+            &self.speculative_backend,
+            &self.model_path,
+            &self.mtp_model_path,
+        );
         refuse_driver_without_draft(
             &self.model_path,
             &self.speculative_backend,
@@ -118,7 +127,10 @@ impl PromptOptions {
             (self.max_context != 0).then(|| {
                 crate::speculative::refuse_driver(
                     &self.model_path,
-                    &format!("--context is not supported for {} models in prompt or chat", id()),
+                    &format!(
+                        "--context is not supported for {} models in prompt or chat",
+                        id(self)
+                    ),
                     start,
                 )
             })?
@@ -311,6 +323,9 @@ pub fn run(command: TextCommand, request: &Request) -> (ExitCode, bool) {
         return (ExitCode::from(2), false);
     }
     if command == TextCommand::Chat {
+        if let Some(code) = crate::text_lora::refuse(&o.model_path, &request.lora) {
+            return (code, false);
+        }
         return (run_chat(o), false);
     }
     if !o.prompt_file.is_empty() {
@@ -327,6 +342,9 @@ pub fn run(command: TextCommand, request: &Request) -> (ExitCode, bool) {
     }
     if o.prompt_text.is_empty() && o.model_path.is_empty() {
         return (ExitCode::SUCCESS, true);
+    }
+    if let Some(code) = crate::text_lora::refuse(&o.model_path, &request.lora) {
+        return (code, false);
     }
     (run_prompt(o), false)
 }
@@ -800,7 +818,7 @@ fn run_prompt(mut o: PromptOptions) -> ExitCode {
         return code;
     }
     if gemma4::supports(&o) {
-        if let Some(code) = o.refuse_driver_options(|| "gemma4", model_load_start) {
+        if let Some(code) = o.refuse_driver_options(|_| "gemma4", model_load_start) {
             return code;
         }
         resolve_sampling(&mut o);
@@ -815,7 +833,7 @@ fn run_prompt(mut o: PromptOptions) -> ExitCode {
         resolve_sampling(&mut o);
         return inkling2::run_prompt(&o, model_load_start);
     }
-    if let Some(code) = o.refuse_driver_options(|| driver_id(&o), model_load_start) {
+    if let Some(code) = o.refuse_driver_options(driver_id, model_load_start) {
         return code;
     }
     if deepseek::supports(&o) {
@@ -1000,7 +1018,7 @@ fn run_chat(mut o: PromptOptions) -> ExitCode {
         return code;
     }
     if gemma4::supports(&o) {
-        if let Some(code) = o.refuse_driver_options(|| "gemma4", model_load_start) {
+        if let Some(code) = o.refuse_driver_options(|_| "gemma4", model_load_start) {
             return code;
         }
         resolve_sampling(&mut o);
@@ -1015,7 +1033,7 @@ fn run_chat(mut o: PromptOptions) -> ExitCode {
         resolve_sampling(&mut o);
         return inkling2::run_chat(&o, model_load_start);
     }
-    if let Some(code) = o.refuse_driver_options(|| driver_id(&o), model_load_start) {
+    if let Some(code) = o.refuse_driver_options(driver_id, model_load_start) {
         return code;
     }
     if deepseek::supports(&o) {
@@ -1259,7 +1277,7 @@ mod tests {
                 let o = parse(flags, command).unwrap().unwrap();
                 assert_eq!(
                     o.speculative(),
-                    Ok(SpeculativeConfig { backend, draft_model_path: draft.into() }),
+                    Ok(SpeculativeConfig { backend, draft_model_path: draft.into(), off: false }),
                     "{command} {flags:?}"
                 );
             }

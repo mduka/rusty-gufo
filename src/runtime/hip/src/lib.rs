@@ -99,8 +99,8 @@ pub use build_info::{BUILD_HIP_VERSION, BUILD_ROCM_ROOT, BUILD_ROCM_VERSION};
 pub use code_objects::{CodeObjectAnchor, CodeObjectLoad, load_code_objects};
 pub use deferred::collect as collect_deferred_frees;
 pub use device::{
-    DeviceProperties, MemoryType, PointerAttributes, device_count, device_properties, error_name,
-    error_string,
+    DeviceProperties, MemoryType, PointerAttributes, device_count, device_pci_bus_id,
+    device_properties, error_name, error_string,
 };
 pub use error::{ErrorKind, HipError, LaunchError};
 pub use graph::{Graph, GraphCache, GraphRun, MismatchPolicy};

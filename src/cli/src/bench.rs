@@ -27,7 +27,9 @@ use sha2::{Digest, Sha256};
 use crate::exit::ExitCode;
 use crate::host::text;
 use crate::sampling_options::sampling_of;
-use crate::speculative::{SpeculativeConfig, refuse_driver_without_draft, speculative_config_for};
+use crate::speculative::{
+    SpeculativeConfig, default_mtp_model_path, refuse_driver_without_draft, speculative_config_for,
+};
 
 /// `BenchOptions` of the C++ command.
 struct CliOptions {
@@ -376,11 +378,14 @@ pub fn run(request: &Request) -> (ExitCode, bool) {
         eprintln!("Error: --model <PATH> is required");
         return (ExitCode::from(2), false);
     }
+    if let Some(code) = crate::text_lora::refuse(&cli.model_path.borrow(), &request.lora) {
+        return (code, false);
+    }
     (run_model(cli), false)
 }
 
 /// `RunBench` once the options are checked.
-fn run_model(cli: CliOptions) -> ExitCode {
+fn run_model(mut cli: CliOptions) -> ExitCode {
     let model_load_start = Instant::now();
     // A model directory the Loom provider claims runs on the server's
     // backend (`RunRunnerBench`).
@@ -394,6 +399,14 @@ fn run_model(cli: CliOptions) -> ExitCode {
     if inkling2::supports(&cli) {
         return inkling2::run(&cli, model_load_start);
     }
+    // A model's own driver reads the draft model from the command line; a
+    // checkpoint with its own MTP block drafts from itself, as under `gufo
+    // serve` (`DefaultMtpModelPath`, Gufo #1853).
+    cli.mtp_model_path = default_mtp_model_path(
+        &cli.speculative_backend,
+        &cli.model_path.borrow(),
+        &cli.mtp_model_path,
+    );
     if gemma4::supports(&cli) {
         if let Some(code) = cli.refuse_driver_without_draft(model_load_start) {
             return code;
@@ -901,7 +914,7 @@ mod tests {
         ] {
             assert_eq!(
                 parse(flags).unwrap().speculative(),
-                Ok(SpeculativeConfig { backend, draft_model_path: draft.into() }),
+                Ok(SpeculativeConfig { backend, draft_model_path: draft.into(), off: false }),
                 "{flags:?}"
             );
         }

@@ -4,6 +4,7 @@
 
 use crate::dispatch::{Host, Registry, error, print, usage_error};
 use crate::draft::{Draft, DraftOptions, Wording};
+use crate::lora::{Lora, LoraOptions};
 use crate::parser::{self, Kind, Parsed, Parser};
 use crate::prompt::CommandLine;
 use crate::provider::{Declared, ProviderOptions};
@@ -16,6 +17,7 @@ use crate::sampling::{Sampling, SamplingOptions};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Request {
     pub model: Vec<u8>,
+    pub lora: Lora,
     pub n_prompt: Option<Vec<u64>>,
     pub n_gen: Option<Vec<u64>>,
     pub n_depth: Option<Vec<u64>>,
@@ -50,6 +52,7 @@ struct Options {
     parser: Parser,
     provider: ProviderOptions,
     model: usize,
+    lora: LoraOptions,
     n_prompt: usize,
     n_gen: usize,
     n_depth: usize,
@@ -147,11 +150,13 @@ fn options(declared: &[Declared]) -> Options {
         b"General",
         Kind::Flag,
     );
+    let lora = LoraOptions::register(&mut add);
     let provider = ProviderOptions::register(&mut parser, declared);
     Options {
         parser,
         provider,
         model,
+        lora,
         n_prompt,
         n_gen,
         n_depth,
@@ -194,11 +199,12 @@ impl Options {
         }
     }
 
-    fn request(&self, parsed: &Parsed) -> Request {
+    fn request(&self, parsed: &Parsed, lora: Lora) -> Request {
         let list = |index, keep_zero| {
             parsed.bytes(index).map(|value| parse_sizes(&value, keep_zero).unwrap_or_default())
         };
         Request {
+            lora,
             model: parsed.bytes(self.model).unwrap_or_default(),
             n_prompt: list(self.n_prompt, false),
             n_gen: list(self.n_gen, false),
@@ -222,14 +228,33 @@ pub(crate) fn parse(
     declared: &[Declared],
     float: &dyn Fn(&[u8]) -> Option<f32>,
 ) -> CommandLine<Request> {
+    let mut lora = Lora::default();
     let options = options(declared);
-    match options
-        .parser
-        .parse_with(args, float, &mut |index, name, value| options.check(index, name, value))
-    {
+    match options.parser.parse_with(args, float, &mut |index, name, value| {
+        options.lora.read(&mut lora, index, name, value)?;
+        options.check(index, name, value)
+    }) {
         Err(message) => CommandLine::Error(message),
         Ok(parsed) if parsed.help => CommandLine::Help,
-        Ok(parsed) => CommandLine::Run(options.request(&parsed)),
+        Ok(parsed) => {
+            let lora = options.lora.finish(&parsed, lora);
+
+            if let Err(message) = lora.reject(
+                &options.parser,
+                &parsed,
+                &[
+                    b"--n-depth",
+                    b"--validate-prefill",
+                    b"--concurrency",
+                    b"--enable-yarn",
+                    b"--verbose",
+                ],
+                b" is unsupported with text LoRA in the shared runner",
+            ) {
+                return CommandLine::Error(message);
+            }
+            CommandLine::Run(options.request(&parsed, lora))
+        }
     }
 }
 

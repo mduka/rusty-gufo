@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use super::sysfs::{GttInfo, LinuxSysfs};
+use super::sysfs::{GttInfo, LinuxSysfs, SysfsGpuDevice};
 
 /// The compiler of this binary, e.g. "rustc 1.98.1".
 pub const COMPILER: &str = env!("GUFO_RUSTC_VERSION");
@@ -47,6 +47,11 @@ pub struct GpuInventory {
     pub pci_id: String,
     pub pci_slot: String,
     pub power_mode: String,
+    /// HIP's index of the RDNA 3.5 card, matched by PCI slot: HIP numbers
+    /// its devices in ROCr topology order, so with a discrete AMD GPU in the
+    /// machine the iGPU need not be device 0, on which inference runs. -1
+    /// when no HIP device matches the sysfs card.
+    pub hip_device_index: i32,
     /// The amdgpu GTT pool; absent without DRM sysfs.
     pub gtt: Option<GttInfo>,
     pub clock_state: String,
@@ -103,6 +108,7 @@ impl Default for SystemInventory {
                 pci_id: UNKNOWN.into(),
                 pci_slot: String::new(),
                 power_mode: UNKNOWN.into(),
+                hip_device_index: -1,
                 gtt: None,
                 clock_state: "unavailable (sysfs unreadable or power-managed)".into(),
                 temperatures: BTreeMap::new(),
@@ -136,7 +142,40 @@ pub(super) fn escape(text: &str) -> String {
     escaped
 }
 
-/// Collects the inventory from `sysfs` and the first HIP device.
+/// The architecture of an RDNA 3.5 APU by its PCI device ID, the only
+/// identifier sysfs gives without HIP (`Rdna35PciArch` of Gufo's
+/// `arch.hpp`, Gufo #682): Strix Point (gfx1150) is 1002:150e, Strix Halo
+/// (gfx1151) 1002:1586, 1587 or 1588. This build runs on gfx1151 only.
+pub(super) fn rdna35_pci_arch(pci_id: &str) -> Option<&'static str> {
+    if pci_id.contains("1002:150e") {
+        Some("gfx1150")
+    } else if ["1002:1586", "1002:1587", "1002:1588"].iter().any(|id| pci_id.contains(id)) {
+        Some("gfx1151")
+    } else {
+        None
+    }
+}
+
+/// The DRM card that carries the RDNA 3.5 iGPU (`SelectRdna35Device`):
+/// `/sys/class/drm` lists cards in index order, so with a discrete AMD GPU
+/// the lowest card is that GPU, whose PCI ID, compute units and GTT would
+/// otherwise describe the machine.
+pub(super) fn select_rdna35_device(gpus: &[SysfsGpuDevice]) -> Option<&SysfsGpuDevice> {
+    gpus.iter().find(|gpu| rdna35_pci_arch(&gpu.pci_id).is_some())
+}
+
+/// The HIP device at `slot`, a sysfs PCI slot, compared in lower case; HIP
+/// numbers its devices independently of `/sys/class/drm`.
+fn hip_device_at(slot: &str, count: i32) -> Option<i32> {
+    let want = slot.to_ascii_lowercase();
+    (0..count).find(|&device| {
+        gufo_hip::device_pci_bus_id(device).is_ok_and(|have| have.to_ascii_lowercase() == want)
+    })
+}
+
+/// Collects the inventory from `sysfs` and the HIP device of the RDNA 3.5
+/// card (Gufo #682): the card is matched to HIP's devices by PCI slot, so
+/// that the name, architecture and compute units describe one part.
 pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
     let mut inventory = SystemInventory::default();
     if let Some(cpu) = sysfs.query_cpu_info() {
@@ -157,8 +196,12 @@ pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
     inventory.toolchain.kernel_release = sysfs.kernel_release().unwrap_or_else(|| "unknown".into());
     inventory.toolchain.amdgpu_status = sysfs.module_state("amdgpu");
 
+    // Prefer the card that is the RDNA 3.5 iGPU over a discrete AMD GPU in
+    // the same machine.
+    let gpus = sysfs.query_drm_gpu_devices();
+    let selected = select_rdna35_device(&gpus).cloned();
     let mut kfd_compute_units = 0;
-    if let Some(primary) = sysfs.query_drm_gpu_devices().into_iter().next() {
+    if let Some(primary) = selected.clone().or_else(|| gpus.into_iter().next()) {
         kfd_compute_units = primary.compute_units;
         let gpu = &mut inventory.gpu;
         gpu.driver_name =
@@ -174,8 +217,8 @@ pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
         if primary.compute_units != 0 {
             gpu.compute_units = primary.compute_units;
         }
-        if ["1002:1586", "1002:1587", "1002:1588"].iter().any(|id| primary.pci_id.contains(id)) {
-            gpu.architecture = "gfx1151".into();
+        if let Some(architecture) = rdna35_pci_arch(&primary.pci_id) {
+            gpu.architecture = architecture.into();
             gpu.availability = "available".into();
         } else {
             gpu.architecture = primary.pci_id.clone();
@@ -184,27 +227,49 @@ pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
     }
 
     let mut integrated = None;
+    let slot = selected.as_ref().map(|card| card.pci_slot.as_str()).filter(|slot| !slot.is_empty());
     match gufo_hip::device_count() {
         Ok(count) if count > 0 => {
-            if let Ok(properties) = gufo_hip::device_properties(0) {
-                integrated = Some(properties.integrated);
-                let gpu = &mut inventory.gpu;
-                gpu.name = properties.name;
-                gpu.total_memory_bytes = properties.total_global_memory;
-                // multiProcessorCount counts WGPs (two CUs each) when HIP
-                // runs in WGP mode, the RDNA default; prefer the KFD CU count
-                // rocminfo reports.
-                if kfd_compute_units == 0 {
-                    gpu.compute_units = properties.multiprocessor_count as u32;
+            // Without an RDNA 3.5 card, HIP's first device.
+            let chosen = match slot {
+                Some(slot) => hip_device_at(slot, count),
+                None => Some(0),
+            };
+            if let Some(chosen) = chosen {
+                inventory.gpu.hip_device_index = chosen;
+                if let Ok(properties) = gufo_hip::device_properties(chosen) {
+                    integrated = Some(properties.integrated);
+                    let gpu = &mut inventory.gpu;
+                    gpu.name = properties.name;
+                    gpu.total_memory_bytes = properties.total_global_memory;
+                    // multiProcessorCount counts WGPs (two CUs each) when HIP
+                    // runs in WGP mode, the RDNA default; prefer the KFD CU
+                    // count rocminfo reports.
+                    if kfd_compute_units == 0 {
+                        gpu.compute_units = properties.multiprocessor_count as u32;
+                    }
+                    // The driver's architecture: gfx1150 and gfx1151 are
+                    // distinct machines and must not share a fingerprint.
+                    if let Some(architecture) = ["gfx1151", "gfx1150"]
+                        .into_iter()
+                        .find(|architecture| properties.arch_name.starts_with(architecture))
+                    {
+                        gpu.architecture = architecture.into();
+                        gpu.availability = "available".into();
+                    } else {
+                        gpu.architecture = properties.arch_name.clone();
+                        gpu.availability = "unsupported architecture".into();
+                    }
+                    gpu.raw_arch_name = properties.arch_name;
                 }
-                if properties.arch_name.contains("gfx1151") {
-                    gpu.architecture = "gfx1151".into();
-                    gpu.availability = "available".into();
-                } else {
-                    gpu.architecture = properties.arch_name.clone();
-                    gpu.availability = "unsupported architecture".into();
-                }
-                gpu.raw_arch_name = properties.arch_name;
+            } else {
+                // The sysfs inventory already identifies the card; HIP's
+                // numbers would come from another device.
+                inventory.gpu.availability = format!(
+                    "available (no HIP device matches the RDNA 3.5 card {}; run with \
+                     ROCR_VISIBLE_DEVICES=<index>)",
+                    slot.unwrap_or_default()
+                );
             }
         }
         result => {
@@ -323,5 +388,69 @@ impl SystemInventory {
             self.toolchain.kernel_release,
             self.toolchain.rocm_version
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &std::path::Path, path: &str, content: &str) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, content).expect("write");
+    }
+
+    /// A laptop with a discrete AMD GPU enumerated first: the RDNA 3.5 card
+    /// is selected by its PCI device ID, which amdgpu prints in upper case,
+    /// with its own compute units and GTT (`linux_sysfs_test.cpp`, Gufo
+    /// #682).
+    #[test]
+    fn the_rdna35_card_is_selected_over_a_discrete_gpu() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let sys = root.path().join("sys");
+        let nodes = "class/kfd/kfd/topology/nodes";
+        // location_id = bus << 8 | device << 3 | function: 03:00.0 is 768,
+        // c4:00.0 50176.
+        write(
+            &sys,
+            &format!("{nodes}/0/properties"),
+            "cpu_cores_count 0\nsimd_count 128\nsimd_per_cu 2\nlocation_id 768\ndomain 0\n",
+        );
+        write(
+            &sys,
+            &format!("{nodes}/1/properties"),
+            "cpu_cores_count 0\nsimd_count 32\nsimd_per_cu 2\nlocation_id 50176\ndomain 0\n",
+        );
+        // card0: a Radeon 7600M XT (RDNA 3, gfx1102).
+        write(
+            &sys,
+            "class/drm/card0/device/uevent",
+            "DRIVER=amdgpu\nPCI_ID=1002:7480\nPCI_SLOT_NAME=0000:03:00.0\n",
+        );
+        write(&sys, "class/drm/card0/device/mem_info_gtt_total", "1\n");
+        // card1: the Strix Point iGPU, its ID in upper case.
+        write(
+            &sys,
+            "class/drm/card1/device/uevent",
+            "DRIVER=amdgpu\nPCI_ID=1002:150E\nPCI_SLOT_NAME=0000:c4:00.0\n",
+        );
+        write(&sys, "class/drm/card1/device/mem_info_gtt_total", "51539607552\n");
+        write(&sys, "class/drm/card1/device/mem_info_gtt_used", "25833472\n");
+        let sysfs = LinuxSysfs::new(&sys, &root.path().join("proc"));
+        let cards = sysfs.query_drm_gpu_devices();
+        assert_eq!(cards.len(), 2, "both DRM cards are enumerated");
+        let rdna = select_rdna35_device(&cards).expect("the RDNA 3.5 card");
+        assert_eq!(rdna.card_name, "card1");
+        assert_eq!(rdna.pci_id, "1002:150e", "the PCI ID in lower case, as HIP spells it");
+        assert_eq!(rdna.compute_units, 16);
+        assert_eq!(rdna.gtt.map(|gtt| gtt.total_bytes), Some(51_539_607_552));
+        assert_eq!(rdna35_pci_arch(&rdna.pci_id), Some("gfx1150"));
+        for id in ["1002:1586", "1002:1587", "1002:1588"] {
+            assert_eq!(rdna35_pci_arch(id), Some("gfx1151"), "{id}");
+        }
+        assert_eq!(rdna35_pci_arch("1002:7480"), None);
+        let discrete: Vec<_> = cards.into_iter().filter(|card| card.card_name == "card0").collect();
+        assert!(select_rdna35_device(&discrete).is_none());
     }
 }

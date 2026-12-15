@@ -45,12 +45,13 @@ MODEL=models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
 DRAFT=models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-DFlash2-Q8_0.gguf
 ./target/release/gufo chat --model "$MODEL"
 ./target/release/gufo prompt --model "$MODEL" --image photo.png -p 'Describe it.'
-./target/release/gufo serve llm --model "$MODEL" --speculative mtp --mtp-model "$MODEL"
+./target/release/gufo serve llm --model "$MODEL" --speculative mtp
 ./target/release/gufo serve llm --model "$MODEL" --speculative dflash2 --dflash-model "$DRAFT"
 ```
 
-- MTP drafts with the target's own MTP layer, so `--mtp-model` names the
-  target file. DFlash2 drafts with the separate draft. Greedy output with
+- MTP drafts with the target's own MTP layer, which `--speculative mtp`
+  takes from the model file when `--mtp-model` is omitted. DFlash2 drafts
+  with the separate draft. Greedy output with
   either draft equals greedy output without it.
 - Concurrent speculative sessions draft less, because each verification row
   reads mostly different experts: DFlash2 two tokens at two verifying

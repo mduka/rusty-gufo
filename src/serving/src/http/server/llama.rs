@@ -1,7 +1,8 @@
 //! The llama.cpp routes (`/completion`, `/tokenize`, `/detokenize`,
-//! `/props`, `/slots`, `/metrics`) and the model list.
+//! `/props`, `/slots`, `/metrics`, `/lora-adapters`) and the model list.
 
 use super::*;
+use crate::chat_request::{decode_lora, decode_lora_member};
 
 pub(super) fn llama_completion(
     request: &HttpRequest,
@@ -30,6 +31,12 @@ pub(super) fn llama_completion(
         let cache_prompt = try_response!(read_cache_prompt(&body));
         let cache_persist = try_response!(read_cache_persist(&body));
         let cache_capture = try_response!(read_cache_capture(&body));
+        // No text adapter is registered: a nonempty `lora` is refused.
+        if let Some(rejection) = decode_lora_member(&body)
+            .map_err(|failure| Error::new(TextErrorKind::Logic, failure.to_string()))?
+        {
+            return Ok(rejection);
+        }
         let result = backend.complete(
             prompt,
             max_tokens,
@@ -60,6 +67,28 @@ pub(super) fn llama_completion(
             .with("cache_persist", cache_persist);
         Ok(with_timing(ok(&response), &result))
     })())
+}
+
+/// `GET /lora-adapters`: the registered text adapters, none in this build
+/// (Gufo #1536).
+pub(super) fn lora_adapters(
+    _request: &HttpRequest,
+    _backend: &Arc<dyn TextGenerationBackend>,
+) -> Result<HttpResponse> {
+    Ok(ok(&Value::array()))
+}
+
+/// `POST /lora-adapters`: new default scales for the registered text
+/// adapters. None is registered, so only an empty array is accepted.
+pub(super) fn replace_lora_adapters(
+    request: &HttpRequest,
+    _backend: &Arc<dyn TextGenerationBackend>,
+) -> Result<HttpResponse> {
+    match decode_lora(&request.body) {
+        Ok(Some(rejection)) => Ok(rejection),
+        Ok(None) => Ok(ok(&Value::object().with("success", true))),
+        Err(failure) => Err(Error::new(TextErrorKind::Logic, failure.to_string())),
+    }
 }
 
 /// A token's bytes as llama-server's `with_pieces` spells them: a string

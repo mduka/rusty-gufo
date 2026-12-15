@@ -1507,6 +1507,57 @@ fn served_model_names() {
     assert_eq!(model_of(&server.post("/v1/responses", r#"{"input":"hi"}"#)), "test");
 }
 
+/// Text adapters (Gufo #1536): none is registered, so every text endpoint
+/// that reads a request's `lora` refuses a nonempty one with `invalid_lora`
+/// and accepts an empty or null one; `/lora-adapters` lists none and takes
+/// only an empty array.
+#[test]
+fn text_adapters_are_refused() {
+    let server = RunningServer::new(HttpServerOptions::default());
+    *server.backend.chat_token_count.lock().expect("count") = Some(1);
+    *server.backend.rendered_prompt.lock().expect("prompt") = Some("p".into());
+    let messages = r#""messages":[{"role":"user","content":"hi"}]"#;
+    let endpoints = [
+        ("/v1/chat/completions", messages),
+        ("/v1/chat/completions/input_tokens", messages),
+        ("/apply-template", messages),
+        ("/v1/responses", r#""input":"hi""#),
+        ("/v1/completions", r#""prompt":"hi""#),
+        ("/completion", r#""prompt":"hi""#),
+    ];
+    let error = |response: &str| {
+        let body = json::parse_str(body_of(response)).expect("json");
+        let error = body.find("error").expect("error").clone();
+        (error.member_str("code", "").to_owned(), error.member_str("message", "").to_owned())
+    };
+    for (path, fields) in endpoints {
+        let post = |lora: &str| server.post(path, &format!(r#"{{{fields},"lora":{lora}}}"#));
+        for accepted in ["[]", "null"] {
+            expect_status(&post(accepted), 200);
+        }
+        for (lora, message) in [
+            (r#"[{"id":0,"scale":1}]"#, "lora entry 0: list exceeds registered adapter count"),
+            (r#"{"id":0,"scale":1}"#, "lora must be an array"),
+        ] {
+            let response = post(lora);
+            expect_status(&response, 400);
+            assert_eq!(error(&response), ("invalid_lora".into(), message.into()), "{path} {lora}");
+        }
+    }
+    let listed = server.send("GET /lora-adapters HTTP/1.1\r\n\r\n", false);
+    expect_status(&listed, 200);
+    assert_eq!(body_of(&listed), "[]");
+    let replaced = server.post("/lora-adapters", "[]");
+    expect_status(&replaced, 200);
+    assert_eq!(body_of(&replaced), r#"{"success":true}"#);
+    let refused = server.post("/lora-adapters", r#"[{"id":0,"scale":0.5}]"#);
+    expect_status(&refused, 400);
+    assert_eq!(
+        error(&refused),
+        ("invalid_lora".into(), "lora entry 0: list exceeds registered adapter count".into())
+    );
+}
+
 /// llama-server's `/apply-template` (`TestApplyTemplate`).
 #[test]
 fn apply_template() {

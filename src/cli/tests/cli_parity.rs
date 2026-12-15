@@ -1,11 +1,11 @@
-//! Help, parse-error and exit-code parity with Gufo v0.41.0 for every
+//! Help, parse-error and exit-code parity with Gufo v0.42.0 for every
 //! subcommand, as a process (Gufo #1518, #1580, `tests/cli/cli_parity.py`).
 //!
-//! `tests/fixtures/cli_parity/` holds Gufo 0.41.0's goldens verbatim: one
+//! `tests/fixtures/cli_parity/` holds Gufo 0.42.0's goldens verbatim: one
 //! help text per parser (`<parser>.help.txt`, the extension providers'
 //! options taken out) and one recorded invocation per line of `cases.jsonl`,
 //! each ending in two unknown options so that parsing fails before anything
-//! loads. Gufo 0.41.0 parses every command line with gufo-cli, which this
+//! loads. Gufo 0.42.0 parses every command line with gufo-cli, which this
 //! binary carries verbatim, so the commands rusty-gufo does not port parse as
 //! Gufo's do and are refused only after their parser.
 //! `tests/fixtures/serve_cli_cases.json` adds `gufo serve` cases that get past
@@ -41,7 +41,7 @@ use serde_json::Value;
 const WORKERS: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The parsers Gufo's goldens cover (`PARSERS` of `cli_parity.py`).
-const PARSERS: [&str; 19] = [
+const PARSERS: [&str; 22] = [
     "prompt",
     "chat",
     "bench",
@@ -61,6 +61,9 @@ const PARSERS: [&str; 19] = [
     "serve-embedding",
     "serve-decision",
     "serve-rerank",
+    "serve-audio-generation",
+    "serve-frame-postprocess",
+    "serve-object-generation",
 ];
 
 /// A probe's arguments after `gufo`, as bytes.

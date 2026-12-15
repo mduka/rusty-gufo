@@ -64,6 +64,7 @@ pub(crate) fn load_backend(
             max_context,
             vision_model_path: (!vision_model.is_empty()).then(|| vision_model.into()),
             speculative: loom_backend(speculative.backend),
+            speculative_off: speculative.off,
             draft_model: (!speculative.draft_model_path.is_empty())
                 .then(|| speculative.draft_model_path.into()),
             ..LoomOptions::default()

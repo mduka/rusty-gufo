@@ -44,6 +44,17 @@ impl Fixture {
     /// A package with or without `llm.logits`; `chat` is the "chat" object
     /// of its llm_config.json, `None` for a package without one.
     fn new(runtime: &FakeRuntime, logits: bool, rows: usize, chat: Option<&str>) -> Self {
+        Self::open(runtime, logits, rows, chat, false)
+    }
+
+    /// [`Fixture::new`], with `--speculative off` when `speculative_off`.
+    fn open(
+        runtime: &FakeRuntime,
+        logits: bool,
+        rows: usize,
+        chat: Option<&str>,
+        speculative_off: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // A package without "llm.logits" samples on the device.
         std::fs::write(
@@ -70,6 +81,7 @@ impl Fixture {
             &LoomOptions {
                 model_path: dir.path().to_string_lossy().into_owned(),
                 sessions: rows,
+                speculative_off,
                 ..LoomOptions::default()
             },
         )
@@ -227,6 +239,35 @@ fn speculation_needs_a_drafter() {
     assert!(error.contains("--speculative dflash2") && error.contains("--dflash-model"), "{error}");
     assert_eq!(create(SpeculativeBackend::Mtp, 4), Ok(()));
     assert_eq!(create(SpeculativeBackend::Disabled, 0), Ok(()));
+}
+
+/// `--speculative off`: a package with a drafter decodes undrafted epochs,
+/// and no step reports a draft (upstream's `TestSpeculativeOff`).
+#[test]
+fn speculative_off_leaves_the_drafter_idle() {
+    let runtime = runtime(Arc::new(peak));
+    runtime.state().draft_depth = 3;
+    let drafted = Fixture::new(&runtime, false, 2, Some(HERMES_CHAT));
+    assert_eq!(drafted.runner.model().draft_depth(), 3, "the package's drafter by default");
+    let off = Fixture::open(&runtime, false, 2, Some(HERMES_CHAT), true);
+    assert_eq!(off.runner.model().draft_depth(), 0, "off: no drafted step");
+    let mut state = off.state(0);
+    off.start(&mut state, &default_request());
+    let mut sampler = SamplerState::new(greedy(), &[]).unwrap();
+    for _ in 0..4 {
+        let step = {
+            let mut decodes =
+                [TextRunnerDecode { state: &mut state, max_tokens: 8, sampler: &mut sampler }];
+            off.runner.decode_batch(&mut decodes).unwrap().pop().unwrap().unwrap()
+        };
+        assert!(
+            step.selections.len() == 1 && step.draft_rounds == 0 && step.draft_tokens == 0,
+            "off: one undrafted token per step"
+        );
+        for selection in &step.selections {
+            sampler.accept(selection.token).unwrap();
+        }
+    }
 }
 
 #[test]

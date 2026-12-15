@@ -28,9 +28,8 @@ fn drivers_refuse_a_backend_without_its_draft_model() {
         for (backend, message) in [
             (
                 "mtp",
-                "Error: MTP requires --mtp-model PATH. For Qwen4-35B-A3B with embedded MTP \
-                 weights, use the same GGUF as --model (the first shard if split). For other \
-                 models, use the separate MTP draft GGUF.\n",
+                "Error: MTP requires --mtp-model PATH: this GGUF carries no MTP block of its \
+                 own. Pass the model's separate MTP draft GGUF.\n",
             ),
             ("dflash2", "Error: DFlash2 requires --dflash-model\n"),
             ("dspark", "Error: DSpark requires --dspark-model\n"),
@@ -89,6 +88,65 @@ fn drivers_refuse_a_context() {
     assert!(stderr.starts_with("Error: DFlash2 requires --dflash-model\n"), "{stderr}");
 }
 
+/// A GGUF of architecture `test-text` with two blocks, the last an MTP
+/// block, and, with `head`, that block's `nextn.eh_proj` tensor (upstream's
+/// `CheckBuiltInMtpHead` fixture).
+fn mtp_gguf(dir: &std::path::Path, head: bool) -> String {
+    let string = |bytes: &mut Vec<u8>, text: &str| {
+        bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+    };
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&u64::from(head).to_le_bytes());
+    bytes.extend_from_slice(&3u64.to_le_bytes());
+    string(&mut bytes, "general.architecture");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    string(&mut bytes, "test-text");
+    for (key, value) in [("test-text.block_count", 2u32), ("test-text.nextn_predict_layers", 1)] {
+        string(&mut bytes, key);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    if head {
+        string(&mut bytes, "blk.1.nextn.eh_proj.weight");
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&32u64.to_le_bytes());
+        bytes.extend_from_slice(&16u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.resize(bytes.len().next_multiple_of(32) + 32 * 16 * 4, 0);
+    }
+    let path = dir.join(if head { "head.gguf" } else { "plain.gguf" });
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// `--speculative mtp` without `--mtp-model` drafts from a GGUF that carries
+/// its own MTP block (Gufo #1853), so the driver's next check, `--context`,
+/// refuses the command line; a GGUF that declares the block without its
+/// tensors still needs `--mtp-model` (upstream's `CheckBuiltInMtpHead`).
+#[test]
+fn drivers_draft_from_the_models_own_mtp_block() {
+    let dir = tempfile::tempdir().unwrap();
+    for (head, message) in [
+        (true, "Error: --context is not supported for qwen27-q4 models in prompt or chat\n"),
+        (false, "Error: MTP requires --mtp-model PATH: "),
+    ] {
+        let model = mtp_gguf(dir.path(), head);
+        for command in ["prompt", "chat"] {
+            let mut args = vec![command, "--model", &model, "--speculative", "mtp", "-c", "8"];
+            if command == "prompt" {
+                args.push("Hello");
+            }
+            let output = Command::new(env!("CARGO_BIN_EXE_gufo")).args(&args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+            assert!(stderr.starts_with(message), "{args:?}: {stderr}");
+        }
+    }
+}
+
 /// A raw prompt takes no images (Gufo #1639): a usage error, exit 2, before
 /// anything loads.
 #[test]
@@ -100,4 +158,40 @@ fn raw_prompts_refuse_images() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stderr.starts_with("Error: --raw cannot be used with --image\n"), "{stderr}");
+}
+
+/// Text adapters (Gufo #1536): no runner of this build registers them, so
+/// `--lora` and `--lora-scaled` fail to load as Gufo's registry fails a
+/// runner without the capability, naming the first adapter, exit 1, before
+/// anything loads. The apply flag alone registers nothing and keeps the
+/// driver, whose `--context` refusal follows.
+#[test]
+fn text_adapters_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = mtp_gguf(dir.path(), true);
+    let refusal =
+        format!("Error loading model '{model}': a.gguf: runner does not support text LoRA\n");
+    for command in ["prompt", "chat", "bench"] {
+        for adapters in [&["--lora", "a.gguf,b.gguf"][..], &["--lora-scaled", "a.gguf:0.5"]] {
+            let mut args = vec![command, "--model", &model];
+            args.extend(adapters);
+            if command == "prompt" {
+                args.push("Hello");
+            }
+            let output = Command::new(env!("CARGO_BIN_EXE_gufo")).args(&args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(stderr.ends_with(&refusal), "{args:?}: {stderr}");
+        }
+    }
+    for command in ["prompt", "chat"] {
+        let mut args = vec![command, "--model", &model, "--lora-init-without-apply", "-c", "8"];
+        if command == "prompt" {
+            args.push("Hello");
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_gufo")).args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.starts_with("Error: --context is not supported"), "{args:?}: {stderr}");
+    }
 }

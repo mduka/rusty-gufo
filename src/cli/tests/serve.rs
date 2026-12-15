@@ -72,3 +72,26 @@ fn rerank_refuses_a_directory_no_model_claims() {
     assert!(stderr.contains("event=load_started kind=rerank"), "{stderr}");
     assert!(stderr.contains("event=load_failed kind=rerank"), "{stderr}");
 }
+
+/// `serve llm --lora` fails to load as Gufo's adapter registry fails a
+/// runner without text LoRA, naming the first adapter, exit 1, before any
+/// weights load (Gufo #1536).
+#[test]
+fn text_adapters_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    std::fs::write(&model, b"").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_gufo"))
+        .args(["serve", "llm", "--lora-scaled", "a.gguf:0.5,b.gguf:1", "--model"])
+        .arg(&model)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!(
+        "Error loading model '{}': a.gguf: runner does not support text LoRA\n",
+        model.display()
+    );
+    assert!(stderr.contains(&expected), "{stderr}");
+}

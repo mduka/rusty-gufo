@@ -479,3 +479,50 @@ fn responses_later_thoughts_join_their_turn() {
     );
     draft.emit(&mut host).unwrap();
 }
+
+/// A request's `lora` (Gufo #1536): entries up to the registered count, in
+/// request order, as adapter ID and float32 scale bits; a list longer than
+/// the registry, a non-array, a bad ID or a scale outside float32 is
+/// `invalid_lora`. rusty-gufo's own test: Gufo checks it through its runners.
+#[test]
+fn lora_entries_emit_ids_and_scale_bits() {
+    let defaults = Defaults { lora_count: 2, ..Defaults::default() };
+    let lora = |body: &str| {
+        let mut host = Fake::default();
+        decode(Api::Lora, body.as_bytes(), &defaults, &mut host)
+            .and_then(|draft| draft.emit(&mut host))
+            .map(|()| {
+                host.events
+                    .iter()
+                    .filter(|event| event.0 == Op::Lora)
+                    .map(|event| (event.1, event.2))
+                    .collect::<Vec<_>>()
+            })
+    };
+    assert_eq!(
+        lora(r#"[{"id":1,"scale":0.5},{"id":0,"scale":-2e0}]"#),
+        Ok(vec![(1, i64::from(0.5f32.to_bits())), (0, i64::from((-2.0f32).to_bits()))])
+    );
+    assert_eq!(lora("[]"), Ok(Vec::new()));
+    let invalid = |message: &str| rejected(400, "invalid_lora", message);
+    for (body, message) in [
+        (r#"{"id":0}"#, "lora must be an array"),
+        (
+            r#"[{"id":0,"scale":1},{"id":1,"scale":1},{"id":1,"scale":1}]"#,
+            "lora entry 2: list exceeds registered adapter count",
+        ),
+        (r#"[{"id":-1,"scale":1}]"#, "lora entry 0: id must be a nonnegative integer"),
+        (r#"[{"id":0,"scale":"1"}]"#, "lora entry 0: scale must be numeric"),
+        (r#"[{"id":0,"scale":1e39}]"#, "lora entry 0: scale outside float32 range"),
+        (r#"[{"id":0,"scale":1e-50}]"#, "lora entry 0: scale outside float32 range"),
+    ] {
+        assert_eq!(lora(body), Err(invalid(message)), "{body}");
+    }
+    let mut host = Fake::default();
+    let chat =
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"lora":[{"id":0,"scale":1}]}"#;
+    assert_eq!(
+        decode(Api::Chat, chat.as_bytes(), &Defaults::default(), &mut host).map(drop),
+        Err(invalid("lora entry 0: list exceeds registered adapter count"))
+    );
+}

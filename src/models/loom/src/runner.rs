@@ -1421,7 +1421,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
         let mut steps: Vec<TextDecodeStep> = vec![TextDecodeStep::default(); decodes.len()];
         let mut failures: Vec<Option<Error>> = vec![None; decodes.len()];
         let mut inner = self.model.lock();
-        let depth = self.model.info().draft_depth;
+        let depth = self.model.draft_depth();
         let mut active = Vec::new();
         let mut rows = Vec::new();
         let mut limits = Vec::new();

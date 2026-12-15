@@ -233,8 +233,8 @@ fn serve(request: serve_cli::ServeRequest) -> u8 {
         _ => Default::default(),
     };
     match request.modality {
-        Modality::Image { model, served_model_names, loras } => {
-            match load_image(&model, &served_model_names, loras) {
+        Modality::Image { model, served_model_names, loras, steps_default } => {
+            match load_image(&model, &served_model_names, loras, steps_default) {
                 Ok(service) => services.images = Some(Arc::new(service)),
                 Err(code) => return code,
             }
@@ -507,10 +507,11 @@ fn load_image(
     model: &Path,
     names: &[String],
     loras: ImageLoraOptions,
+    steps_default: i32,
 ) -> std::result::Result<ImageService, u8> {
     let (model_id, model_aliases) = served_ids(names);
     let mut load_log = ModelLoadLog::new("qwen_image_21", model);
-    let options = ImageServiceOptions { model_id, model_aliases, loras };
+    let options = ImageServiceOptions { model_id, model_aliases, loras, steps_default };
     let service =
         QwenImage::load(model).and_then(|loaded| ImageService::new(Box::new(loaded), options));
     match service {
@@ -1329,6 +1330,7 @@ fn start_loom(
         vision_model_path: (!options.vision_model.is_empty())
             .then(|| options.vision_model.clone().into()),
         speculative: crate::speculative::loom_backend(options.speculative),
+        speculative_off: options.speculative_off,
         draft_model: (!options.draft_model_path.is_empty())
             .then(|| options.draft_model_path.clone().into()),
     })?;
@@ -1416,6 +1418,11 @@ fn load_text_stages(
             return Err(1);
         }
     };
+    // No runner registers text adapters (Gufo #1536).
+    if let Some(message) = crate::text_lora::refusal(&options.model, &options.lora) {
+        eprintln!("{message}");
+        return Err(1);
+    }
     let backend = match start_text(options, session_count) {
         Ok(backend) => backend,
         Err(error) => {

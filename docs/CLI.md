@@ -144,14 +144,24 @@ seed. Speed depends on acceptance and verification cost.
   `--dflash-model` selects `dflash2` (Gufo #1527); `--speculative off`
   decodes without drafts.
 - `--mtp-model` — path to the MTP draft model (Flash-Next: the
-  `mtp-...-shared-*.gguf` file). For Qwen4 35B-A3B with the MTP weights in its
-  model file, pass the same GGUF as `--model` (the first shard if split).
+  `mtp-...-shared-*.gguf` file). Omit it when the `--model` GGUF carries its
+  own MTP block, as Qwen4 35B-A3B and Qwen3.6 35B-A3B do: the model then
+  drafts from itself (Gufo #1853).
 - `--draft-tokens`, `--min-draft-tokens`, `--draft-policy` — deprecated and
   ignored with a warning, as in Gufo: each model sets its own draft settings.
   Qwen3.8 27B, Flash-Next and Qwen4 35B-A3B draft adaptive DFlash2 blocks of
   up to 7 tokens, Flash-Next MTP
   and DeepSeek DSpark up to 7, Gemma 4 MTP up to 15 under its calibrated
   policy, and Nemotron 3.5 Bolt fixed DFlash2 blocks of up to 7.
+
+**Text adapters**
+
+`--lora PATH`, `--lora-scaled PATH:SCALE` (a CSV row each, adapter IDs in
+argument order) and `--lora-init-without-apply` parse as in Gufo on
+`serve llm`, `prompt`, `chat` and `bench` (Gufo #1536), but no model of this
+build applies text LoRA adapters. A command line that names an adapter file fails
+to load with `PATH: runner does not support text LoRA`, exit status 1, before
+any weights load. `--lora-init-without-apply` alone registers nothing.
 
 **Server limits (protecting the machine from clients)**
 
@@ -246,6 +256,7 @@ Use `gufo serve image --model DIR` for [Qwen-Image-2.1](models/qwen-image-2.1/RE
 - `--served-model-name` is the model ID, `Qwen-Image-2.1` by default; repeat it to accept aliases, the first being primary
 - `--lora NAME=PATH` registers a LoRA adapter for the transformer at startup (repeatable); requests select it by name ([LoRA adapters](models/qwen-image-2.1/README.md#lora-adapters)). Names are 1 to 64 of `A-Z a-z 0-9 . _ -`; an adapter that does not fit the checkpoint stops startup
 - `--lora-default NAME:SCALE` applies a registered adapter to requests that omit `loras` (repeatable, in order)
+- `--steps-default N` sets the denoising steps of requests that omit `steps` (2 to 100; the checkpoint's own by default, Turbo accepts only 8)
 - `--max-request-bytes` defaults to 32 MiB here, so an edit can carry its 20 MiB of reference images; an explicit value is kept
 
 ```sh
@@ -511,6 +522,13 @@ driver, the ROCm runtime the binary loads, access to `/dev/kfd` and
 build pinned. `--json` writes the result in a fixed schema, `--section`
 selects a part, and `--benchmark bandwidth` or `allocation` measures memory
 bandwidth or HIP allocation.
+
+With a second AMD GPU in the machine, such as an eGPU dock or a discrete
+card, `gufo diagnose` reports the Strix Halo card rather than the first one
+it finds. HIP numbers its devices in ROCr topology order, so the APU is not
+necessarily device 0, which inference opens: the GPU check prints
+`hipDeviceIndex` and warns when it is not 0; run with
+`ROCR_VISIBLE_DEVICES=<index>`.
 
 ### Model files
 

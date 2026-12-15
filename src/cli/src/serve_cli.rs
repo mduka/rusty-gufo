@@ -133,6 +133,9 @@ impl Gemma4Options {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LlmOptions {
     pub model: String,
+    /// `--lora` and `--lora-scaled`: the adapter files, in adapter ID order.
+    /// No runner registers text adapters, so loading refuses any.
+    pub lora: Vec<String>,
     /// `--mmproj`; empty when not given.
     pub vision_model: String,
     /// `--served-model-name` in command-line order, the first primary; empty
@@ -156,6 +159,9 @@ pub struct LlmOptions {
     /// native one; each session scales only past the native context.
     pub enable_yarn: bool,
     pub speculative: SpeculativeBackend,
+    /// `--speculative off` was given: a Loom package with its own drafter
+    /// decodes without it (Gufo #1907).
+    pub speculative_off: bool,
     /// The DSpark, MTP or (for every other backend) DFlash2 path.
     pub draft_model_path: String,
     pub max_draft_tokens: u32,
@@ -230,6 +236,9 @@ pub enum Modality {
         served_model_names: Vec<String>,
         /// `--lora` adapters and the `--lora-default` set.
         loras: ImageLoraOptions,
+        /// `--steps-default`: steps for requests that omit them; zero keeps
+        /// the checkpoint default.
+        steps_default: i32,
     },
     Embedding {
         model: PathBuf,
@@ -256,6 +265,8 @@ pub struct ServeRequest {
 /// The raw `serve llm` options before validation.
 struct LlmCli {
     model: String,
+    /// `--lora` and `--lora-scaled`: the adapter files, in adapter ID order.
+    lora: Vec<String>,
     served_model_names: Vec<String>,
     /// Zero: the model's native context.
     max_context: u32,
@@ -305,6 +316,7 @@ impl LlmCli {
     fn new() -> Self {
         Self {
             model: String::new(),
+            lora: Vec::new(),
             served_model_names: Vec::new(),
             max_context: 0,
             max_tokens: -1,
@@ -506,6 +518,7 @@ fn llm_cli_of(config: &cli::text::Config, tokens: &[Vec<u8>]) -> Result<LlmCli, 
     let own = &config.rusty_gufo;
     let string = |value: &Option<Vec<u8>>, default: String| value.as_deref().map_or(default, text);
     cli.model = text(&config.model);
+    cli.lora = crate::text_lora::adapter_paths(&config.lora);
     cli.vision_model_path = text(&config.vision_model_path);
     cli.served_model_names = names(&config.served_model_names);
     // The parser bounded the context to 32 bits.
@@ -630,6 +643,8 @@ pub fn request_of(
                 model: path(&config.model),
                 served_model_names: names(&config.served_model_names),
                 loras,
+                // The parser bounded it to 2..=100.
+                steps_default: config.steps_default.map_or(0, |steps| steps as i32),
             }
         }
         cli::Modality::Embedding(config) => {
@@ -676,8 +691,33 @@ pub fn request_of(
                 served_model_names: names(&config.served_model_names),
             }
         }
+        cli::Modality::Media(config) => return Err(refuse_media(config, &server)),
     };
     Ok(ServeRequest { server, modality })
+}
+
+/// The longest `--ttl` of a media server, one year (`kMaxTtlSeconds`).
+const MAX_MEDIA_TTL_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+/// `LaunchMediaServer`'s checks, in its order, for Gufo's experimental media
+/// modalities (audio generation, frame postprocessing, object generation):
+/// only Gufo's extensions provide them and no built-in model does, so a
+/// command line that passes the checks ends in Gufo's refusal when no
+/// provider claims the model (status 2). The job root is neither created
+/// nor locked.
+fn refuse_media(config: &cli::media::Config, server: &ServerOptions) -> String {
+    if let Err(message) = check_server_options(server) {
+        return message;
+    }
+    let subcommand = text(&config.modality);
+    if config.model.is_empty() {
+        return format!("--model <DIR> is required for the {subcommand} server");
+    }
+    let ttl_seconds = config.ttl_seconds.unwrap_or(3600);
+    if ttl_seconds == 0 || ttl_seconds > MAX_MEDIA_TTL_SECONDS {
+        return format!("--ttl must be between 1 and {MAX_MEDIA_TTL_SECONDS} seconds");
+    }
+    format!("no {} provider claims {}", subcommand.replace('-', "_"), text(&config.model))
 }
 
 /// The checks of `serve llm` after parsing, in C++ order.
@@ -739,8 +779,18 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
     if cli.model.is_empty() {
         return Err("--model <PATH> is required".into());
     }
+    // A GGUF that carries its own MTP block drafts from itself, as bench and
+    // prompt do (Gufo #1853). Anything that is not a readable GGUF file is
+    // left to the runner.
+    let draft_model_path = match speculative {
+        SpeculativeBackend::Mtp => {
+            crate::speculative::default_mtp_model_path("mtp", &cli.model, &draft_model_path)
+        }
+        _ => draft_model_path,
+    };
     Ok(LlmOptions {
         model: cli.model,
+        lora: cli.lora,
         vision_model: cli.vision_model_path,
         served_model_names: cli.served_model_names,
         max_context: cli.max_context,
@@ -752,6 +802,7 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
         api_compat,
         enable_yarn: cli.enable_yarn,
         speculative,
+        speculative_off: cli.speculative_backend == "off",
         draft_model_path,
         max_draft_tokens: cli.draft_tokens as u32,
         draft_tokens_supplied: false,
@@ -1450,6 +1501,26 @@ mod tests {
         );
     }
 
+    /// `serve image --steps-default N` reaches the image service; the parser
+    /// refuses a count outside 2..=100 (Gufo #1860, `serve_test.py`).
+    #[test]
+    fn image_steps_default() {
+        let steps = |extra: &[&str]| {
+            let args: Vec<&str> = ["image", "-m", "img"].iter().chain(extra).copied().collect();
+            let Modality::Image { steps_default, .. } = run_request(&args, &[]).modality else {
+                panic!("image modality");
+            };
+            steps_default
+        };
+        assert_eq!(steps(&[]), 0);
+        assert_eq!(steps(&["--steps-default", "20"]), 20);
+        assert_eq!(steps(&["--steps-default=100"]), 100);
+        for value in ["1", "101", "x"] {
+            let args = ["image", "--model", "x", "--steps-default", value];
+            assert_eq!(parse(&args, &[]).map(|_| ()), Err((2, String::new())), "{value}");
+        }
+    }
+
     #[test]
     fn media_modalities_resolve() {
         let request = run_request(&["image", "-m", "img", "--served-model-name", "pic"], &[]);
@@ -1459,6 +1530,7 @@ mod tests {
                 model: "img".into(),
                 served_model_names: vec!["pic".into()],
                 loras: ImageLoraOptions::default(),
+                steps_default: 0,
             }
         );
         // Image edits carry up to 20 MiB of references: 32 MiB requests by
@@ -1552,12 +1624,97 @@ mod tests {
         }
     }
 
+    /// `serve llm --speculative mtp` without `--mtp-model` drafts from a GGUF
+    /// that carries its own MTP block, as prompt and bench do; anything else
+    /// keeps the given path for the runner to judge (Gufo #1853,
+    /// `DefaultMtpModelPathForFile`).
+    #[test]
+    fn mtp_drafts_from_a_gguf_with_its_mtp_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let (head, plain) = (dir.path().join("head.gguf"), dir.path().join("plain.gguf"));
+        crate::speculative::tests::mtp_gguf(&head, true);
+        crate::speculative::tests::mtp_gguf(&plain, false);
+        let draft = |model: &Path, extra: &[&str]| {
+            let model = model.to_string_lossy().into_owned();
+            let args: Vec<&str> =
+                ["llm", "-m", model.as_str()].iter().chain(extra).copied().collect();
+            let Modality::Llm(options) = run_request(&args, &[]).modality else {
+                panic!("llm");
+            };
+            options.draft_model_path
+        };
+        let mtp = ["--speculative", "mtp"];
+        assert_eq!(draft(&head, &mtp), head.to_string_lossy());
+        assert_eq!(draft(&head, &["--speculative", "mtp", "--mtp-model", "d.gguf"]), "d.gguf");
+        assert_eq!(draft(&head, &[]), "");
+        assert_eq!(draft(&head, &["--speculative", "dflash2"]), "");
+        assert_eq!(draft(&plain, &mtp), "");
+        assert_eq!(draft(dir.path(), &mtp), "");
+        assert_eq!(draft(&dir.path().join("missing.gguf"), &mtp), "");
+    }
+
+    /// `--lora` and `--lora-scaled` give the adapter files in adapter ID
+    /// order, across both options, for loading to refuse; the apply flag
+    /// alone gives none (Gufo #1536).
+    #[test]
+    fn text_adapters_reach_the_load() {
+        let lora = |extra: &[&str]| {
+            let args: Vec<&str> = ["llm", "-m", "m.gguf"].iter().chain(extra).copied().collect();
+            let Modality::Llm(options) = run_request(&args, &[]).modality else {
+                panic!("llm");
+            };
+            options.lora
+        };
+        assert!(lora(&[]).is_empty());
+        assert!(lora(&["--lora-init-without-apply"]).is_empty());
+        assert_eq!(
+            lora(&["--lora", "a.gguf,\"b,c.gguf\"", "--lora-scaled", "d.gguf:0.5"]),
+            ["a.gguf", "b,c.gguf", "d.gguf"]
+        );
+    }
+
     /// The modality rusty-gufo does not port parses as Gufo's does and is
     /// refused after the parser.
     #[test]
     fn the_unported_modality_is_refused() {
         let message = refused(&["decision", "-m", "x"]);
         assert!(message.starts_with("gufo serve decision is not ported"), "{message}");
+    }
+
+    /// Gufo's experimental media modalities parse as Gufo's do and take
+    /// `LaunchMediaServer`'s checks; past them, no provider claims the model
+    /// (Gufo #1832).
+    #[test]
+    fn the_media_modalities_have_no_provider() {
+        for (modality, capability) in [
+            ("audio-generation", "audio_generation"),
+            ("frame-postprocess", "frame_postprocess"),
+            ("object-generation", "object_generation"),
+        ] {
+            assert_eq!(
+                refused(&[modality, "--model", "/m/x", "--served-model-name", "a"]),
+                format!("no {capability} provider claims /m/x")
+            );
+            assert_eq!(
+                refused(&["-p", "1", modality, "--ttl", "31536000", "-m", "x"]),
+                format!("no {capability} provider claims x")
+            );
+            assert_eq!(
+                refused(&[modality, "--root", "r"]),
+                format!("--model <DIR> is required for the {modality} server")
+            );
+            for ttl in ["0", "31536001"] {
+                assert_eq!(
+                    refused(&[modality, "-m", "x", "--ttl", ttl]),
+                    "--ttl must be between 1 and 31536000 seconds",
+                    "{ttl}"
+                );
+            }
+            assert_eq!(
+                refused(&[modality, "-m", "x", "-p", "70000"]),
+                "--port must be between 0 and 65535"
+            );
+        }
     }
 
     /// `serve video` takes `LaunchVideoServer`'s defaults and checks: every

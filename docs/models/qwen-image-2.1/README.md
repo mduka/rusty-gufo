@@ -59,7 +59,7 @@ jq -r '.data[0].b64_json' response.json | base64 --decode > output.png
 | Setting | Behavior |
 | --- | --- |
 | `size` | Default `auto`: 1024² generation; reference aspect ratio for edits. Explicit sides must be multiples of 32, at most 4096 per side and 4.5 megapixels total, which covers every [recommended aspect ratio](https://huggingface.co/Qwen/Qwen-Image-2.1#supported-aspect-ratios). |
-| `seed`, `steps` | Seeded replay within the same build and request configuration. The default is the checkpoint's: 40 steps (range 2–100; fewer steps change quality), Turbo 8 (only 8). |
+| `seed`, `steps` | Seeded replay within the same build and request configuration. The default is the checkpoint's: 40 steps (range 2–100; fewer steps change quality), Turbo 8 (only 8); `gufo serve image --steps-default N` changes the default. |
 | `n` | 1–10 outputs with independent seeds; requests execute serially on the GPU. |
 | References | Up to 10 PNG/JPEG/WebP uploads, 20 MiB encoded and 32 megapixels combined; the HTTP body limit (32 MiB for `serve image`) also applies. |
 | `background` | `auto`, `transparent`, or `opaque` (composite over white). |
@@ -116,6 +116,9 @@ and editing paths:
 ./target/release/gufo serve image --model qwen-image-2.1-turbo \
   --served-model-name Qwen-Image-2.1-Turbo --port 8080
 ```
+
+Omit `steps` or pass `8`; any other value, also from `--steps-default`,
+returns HTTP 400.
 
 With the `hf` tool: `hf download Qwen/Qwen-Image-2.1-Turbo --revision
 fc13ba1986fcb905854dc8de2f52eee395f49b5b --exclude 'assets/*'`.

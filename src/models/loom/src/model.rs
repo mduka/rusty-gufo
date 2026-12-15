@@ -96,6 +96,10 @@ pub struct LoomOptions {
     pub vision_model_path: Option<PathBuf>,
     /// `--speculative`: a package without a drafter refuses it.
     pub speculative: SpeculativeBackend,
+    /// `--speculative off` was given (`speculative` is then `Disabled`): a
+    /// package with a drafter decodes without it; without the option it
+    /// drafts.
+    pub speculative_off: bool,
     /// The draft model, given by `speculative`'s draft option: replaces the
     /// card's draft file.
     pub draft_model: Option<PathBuf>,
@@ -187,6 +191,7 @@ pub struct LoomModel<E: TextEmbed> {
     _package: Resolved,
     releases: Arc<Releases>,
     info: Info,
+    draft_depth: u32,
     logits: LogitsInfo,
     chat_config: Option<Value>,
     fingerprint: String,
@@ -275,6 +280,11 @@ impl<E: TextEmbed> LoomModel<E> {
                 options.speculative.draft_option()
             )));
         }
+        // --speculative off decodes without the package's drafter.
+        let draft_depth = if options.speculative_off { 0 } else { info.draft_depth };
+        if options.speculative_off && info.draft_depth != 0 {
+            eprintln!("loom: --speculative off: decoding without the package's drafter");
+        }
         let logits = embed.logits_info();
         Ok(Self {
             inner: Mutex::new(Inner {
@@ -289,6 +299,7 @@ impl<E: TextEmbed> LoomModel<E> {
             _package: package,
             releases: Arc::new(Releases::default()),
             info,
+            draft_depth,
             logits,
         })
     }
@@ -308,6 +319,12 @@ impl<E: TextEmbed> LoomModel<E> {
 
     pub fn info(&self) -> &Info {
         &self.info
+    }
+
+    /// Verified tokens per drafted step: the package's, or zero when the
+    /// package has no drafter or --speculative off turned it off.
+    pub fn draft_depth(&self) -> u32 {
+        self.draft_depth
     }
 
     /// The logits capability of this load (`enabled`: rows can be read).

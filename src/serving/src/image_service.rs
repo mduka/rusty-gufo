@@ -177,6 +177,9 @@ pub struct ImageServiceOptions {
     pub model_aliases: Vec<String>,
     /// Adapters the model registers at startup, and the defaults.
     pub loras: ImageLoraOptions,
+    /// `--steps-default`: steps for requests that omit them; zero keeps the
+    /// checkpoint default.
+    pub steps_default: i32,
 }
 
 pub struct ImageService {
@@ -184,6 +187,7 @@ pub struct ImageService {
     model_id: String,
     model_aliases: Vec<String>,
     loras: ImageLoraOptions,
+    steps_default: i32,
     lora_info: BTreeMap<String, ImageLoraInfo>,
     busy: Mutex<bool>,
     released: Condvar,
@@ -214,7 +218,7 @@ impl ImageService {
     /// file. Names and defaults are checked first
     /// ([`validate_lora_options`]).
     pub fn new(model: Box<dyn ImageModel>, options: ImageServiceOptions) -> Result<Self> {
-        let ImageServiceOptions { mut model_id, model_aliases, loras } = options;
+        let ImageServiceOptions { mut model_id, model_aliases, loras, steps_default } = options;
         if model_id.is_empty() {
             model_id.clone_from(&model.info().model_id);
         }
@@ -226,6 +230,7 @@ impl ImageService {
             model_id,
             model_aliases,
             loras: ImageLoraOptions::default(),
+            steps_default,
             lora_info: BTreeMap::new(),
             busy: Mutex::new(false),
             released: Condvar::new(),
@@ -264,6 +269,11 @@ impl ImageService {
     /// The registered adapters and defaults.
     pub fn loras(&self) -> &ImageLoraOptions {
         &self.loras
+    }
+
+    /// Steps for requests that omit them; zero keeps the checkpoint default.
+    pub fn steps_default(&self) -> i32 {
+        self.steps_default
     }
 
     /// `LoraListings`, parallel to `loras().files`.
@@ -669,7 +679,7 @@ pub fn decode_image_request(
     let mut generation = decoder.request;
     generation.width = options.width;
     generation.height = options.height;
-    generation.steps = options.steps;
+    generation.steps = if options.steps != 0 { options.steps } else { service.steps_default() };
     generation.strength = options.strength;
     if options.has_guidance != 0 {
         generation.guidance_scale = Some(options.guidance_scale as f32);

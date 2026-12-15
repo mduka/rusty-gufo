@@ -495,6 +495,7 @@ A text server (`gufo serve llm`) answers:
 | `POST` | `/v1/chat/completions/input_tokens`, `/v1/responses/input_tokens`, `/v1/messages/count_tokens` | Input token counts without generation ([token counts](#openai-input-token-counts)) |
 | `POST` | `/apply-template` | The rendered prompt of a Chat Completions body, as llama-server returns it |
 | `POST` | `/tokenize`, `/detokenize` | llama-server's token IDs of raw text, and the text of token IDs ([tokenizing](#tokenizing)) |
+| `GET`, `POST` | `/lora-adapters` | The registered text adapters, none, and their default scales: `POST` accepts only `[]`. No model of this build applies text LoRA adapters, so a request's nonempty `lora` is refused with 400 `invalid_lora` |
 | `GET` | `/props`, `/slots` (alias `/v1/slots`) | llama-server's server properties and per-session slots ([metrics](#metrics)) |
 | `GET` | `/health` (aliases `/v1/health`, `/healthz`, `/`) | Process liveness and GPU context |
 | `GET` | `/ready` (aliases `/v1/ready`, `/readyz`) | Model and backend readiness |
@@ -532,7 +533,8 @@ Use `gufo serve image --model SNAPSHOT_DIR` for
 [Qwen-Image-2.1](models/qwen-image-2.1/README.md) and its eight-step Turbo
 checkpoint. Generation accepts JSON; editing accepts multipart PNG/JPEG
 references. Both return base64 PNG data and work through llama-swap's image
-routes. An omitted `steps` takes the checkpoint's default (40, Turbo 8). LoRA
+routes. An omitted `steps` takes `--steps-default N` (2 to 100) when it is
+given, else the checkpoint's default (40, Turbo 8). LoRA
 adapters registered with `--lora NAME=PATH` are selected per request with the
 `loras` field, which edit forms carry as JSON text; see
 [LoRA adapters](models/qwen-image-2.1/README.md#lora-adapters).
@@ -750,7 +752,7 @@ processing defaults; `null` counts as omitted.
 | `prompt` | Required; empty answers `400 {"error": "prompt required"}`. `<lora:...>` tags stay literal text |
 | `negative_prompt` | Default `""`; forwarded |
 | `cfg_scale` | Forwarded as given (A1111 clients send 7), 0 to 100. Omitted uses the model default (1, unguided, for Qwen-Image-2.1 and Turbo, so a negative prompt alone has no effect) |
-| `steps` | 2 to 100; omitted uses the checkpoint default (40; Turbo accepts only 8) |
+| `steps` | 2 to 100; omitted uses `--steps-default`, else the checkpoint default (40; Turbo accepts only 8) |
 | `seed` | Integer; negative or omitted is random. Batch images use consecutive seeds |
 | `width`, `height` | Positive; multiples of 32, at most 4096 per side and 4.5 megapixels. `txt2img` default 1024 × 1024 |
 | `batch_size` | Image count, 1 to 10 (default 1). `n_iter` is ignored |
@@ -774,8 +776,8 @@ The response is `{"images": [base64 PNG, ...], "parameters": <request echo>,
 `all_prompts`, `all_negative_prompts`, `all_seeds` and `generation_info`
 (`seed`, `steps_run`, `loras`, `total_ms`). An omitted `cfg_scale` reports the
 scale the model applied, or `null` if the model does not report it; an
-omitted `steps` is `null` below full strength, where the schedule length is
-not visible to the server.
+omitted `steps` reports `--steps-default` if set, else `null` below full
+strength, where the schedule length is not visible to the server.
 
 `lora` follows sd.cpp: `[{"path": ..., "multiplier": 1, "is_high_noise":
 false}]`, where `path` is a `path` from `GET /sdapi/v1/loras`. An array

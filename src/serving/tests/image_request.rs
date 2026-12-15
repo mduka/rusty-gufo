@@ -158,6 +158,7 @@ fn service(setting: &Setting, recorder: &Recorder) -> ImageService {
         model_id: "Qwen-Image-2.1".into(),
         model_aliases: vec!["qwen-image".into()],
         loras,
+        ..ImageServiceOptions::default()
     })
     .unwrap()
 }

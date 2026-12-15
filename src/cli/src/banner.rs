@@ -55,10 +55,12 @@ pub fn print_startup_banner(version: &str, options: &[String]) {
     // The owl's eyes in orange.
     let (tint, bold, reset) =
         if color { ("\x1b[38;2;232;140;42m", "\x1b[1m", "\x1b[0m") } else { ("", "", "") };
+    // No device query here: serve prints this before it exports
+    // GPU_MAX_HW_QUEUES, which HIP reads once when it starts.
     let _ = write!(
         std::io::stderr().lock(),
         "  {tint},___,{reset}   {bold}gufo{reset} {version}\n  {tint}{eyes}{reset}   Fast LLM & \
-         DiT inference{separator}gfx1151\n"
+         DiT inference{separator}RDNA 3.5\n"
     );
 }
 

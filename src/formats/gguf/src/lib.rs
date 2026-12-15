@@ -1,4 +1,4 @@
-//! GGUF headers (versions 2 and 3) read without copying: Gufo 0.41.0's
+//! GGUF headers (versions 2 and 3) read without copying: Gufo 0.42.0's
 //! `src/formats/gguf`, whose `header.rs` is taken verbatim, without its C
 //! ABI.
 //! The checks, their order, the descriptor budget and the messages are the

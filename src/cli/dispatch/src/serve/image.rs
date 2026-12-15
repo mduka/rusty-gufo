@@ -3,7 +3,7 @@
 use super::{
     Command, Outcome, ServedNames, add_served_model_names, parse_modality, split_name_value,
 };
-use crate::parser::{Kind, Parser};
+use crate::parser::{self, Kind, Parser};
 use crate::provider::Declared;
 
 // rusty-gufo: the C mirror of the C ABI (`GufoCliServeLoraDefault`, `GufoCliServeImage`,
@@ -15,6 +15,7 @@ pub struct Config {
     pub served_model_names: Vec<Vec<u8>>,
     pub loras: Vec<(Vec<u8>, Vec<u8>)>,
     pub lora_defaults: Vec<(Vec<u8>, f32)>,
+    pub steps_default: Option<u64>,
 }
 
 pub(crate) struct Options {
@@ -23,6 +24,7 @@ pub(crate) struct Options {
     names: usize,
     lora: usize,
     lora_default: usize,
+    steps_default: usize,
 }
 
 impl Command for Options {
@@ -57,7 +59,15 @@ name (repeatable)",
             b"Model",
             Kind::Custom,
         );
-        Self { parser, model, names, lora, lora_default }
+        let steps_default = parser.add(
+            b"",
+            b"--steps-default",
+            b"N",
+            b"Denoising steps for requests that omit 'steps' (2-100)",
+            b"Model",
+            Kind::Custom,
+        );
+        Self { parser, model, names, lora, lora_default, steps_default }
     }
     fn parser(&mut self) -> &mut Parser {
         &mut self.parser
@@ -83,6 +93,13 @@ fn lora_default(
     Ok((value[..separator].to_vec(), scale))
 }
 
+/// `--steps-default N`, in the request field's range.
+fn steps_default(value: &[u8]) -> Result<u64, Vec<u8>> {
+    parser::unsigned(value)
+        .filter(|steps| (2..=100).contains(steps))
+        .ok_or_else(|| b"--steps-default must be an integer from 2 to 100".to_vec())
+}
+
 pub(crate) fn parse(
     args: &[&[u8]],
     declared: &[Declared],
@@ -93,8 +110,9 @@ pub(crate) fn parse(
     let mut names = ServedNames::default();
     let mut loras = Vec::new();
     let mut defaults = Vec::new();
-    let (names_index, lora_index, default_index) =
-        (options.names, options.lora, options.lora_default);
+    let mut steps = None;
+    let (names_index, lora_index, default_index, steps_index) =
+        (options.names, options.lora, options.lora_default, options.steps_default);
     let parsed = parse_modality(
         &mut options.parser,
         false,
@@ -109,6 +127,9 @@ pub(crate) fn parse(
                 Ok(())
             } else if index == default_index {
                 defaults.push(lora_default(value, chars)?);
+                Ok(())
+            } else if index == steps_index {
+                steps = Some(steps_default(value)?);
                 Ok(())
             } else {
                 Ok(())
@@ -125,6 +146,7 @@ pub(crate) fn parse(
             served_model_names: names.0,
             loras,
             lora_defaults: defaults,
+            steps_default: steps,
         };
         (server, tokens, config)
     }))

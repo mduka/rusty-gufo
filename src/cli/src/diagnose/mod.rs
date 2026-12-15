@@ -133,27 +133,21 @@ fn collect_diagnostics(sysfs: &LinuxSysfs, section: &str) -> DiagnosticReport {
     }
     if matches!(section, "all" | "gpu" | "inventory") {
         let gpu = &inventory.gpu;
-        let (status, message) = if gpu.architecture == "gfx1151" {
-            (Status::Pass, "Detected AMD Strix Halo GPU (gfx1151)".to_string())
-        } else {
+        let (status, message) = gpu_verdict(gpu);
+        if status == Status::Fail {
             report.add_error(format!("Unsupported GPU architecture: {}", gpu.architecture));
-            (
-                Status::Fail,
-                format!(
-                    "Unsupported GPU architecture: expected gfx1151, detected {}",
-                    gpu.architecture
-                ),
-            )
-        };
-        report.add_check(
-            Check::new("gpu", status, message)
-                .detail("name", &gpu.name)
-                .detail("architecture", &gpu.architecture)
-                .detail("computeUnits", gpu.compute_units)
-                .detail("driverName", &gpu.driver_name)
-                .detail("pciId", &gpu.pci_id)
-                .detail("powerMode", &gpu.power_mode),
-        );
+        }
+        let mut check = Check::new("gpu", status, message)
+            .detail("name", &gpu.name)
+            .detail("architecture", &gpu.architecture)
+            .detail("computeUnits", gpu.compute_units)
+            .detail("driverName", &gpu.driver_name)
+            .detail("pciId", &gpu.pci_id)
+            .detail("powerMode", &gpu.power_mode);
+        if gpu.hip_device_index >= 0 {
+            check = check.detail("hipDeviceIndex", gpu.hip_device_index);
+        }
+        report.add_check(check);
 
         // The GTT pool caps how much system memory the GPU can map. The
         // amdgpu default is half of RAM; the README recommends RAM less
@@ -345,6 +339,34 @@ fn check_gpu() -> bool {
     true
 }
 
+/// The GPU check's status and message (`CollectDiagnostics`, Gufo #682):
+/// the Strix Halo card passes unless inference, which opens HIP device 0,
+/// would land on another device. This build runs on gfx1151 only: Gufo's
+/// gfx1150 target is not built.
+fn gpu_verdict(gpu: &inventory::GpuInventory) -> (Status, String) {
+    const NAME: &str = "AMD Strix Halo GPU (gfx1151, Radeon 8060S/8050S)";
+    if gpu.architecture != "gfx1151" {
+        let message = format!(
+            "Unsupported GPU architecture: expected gfx1151, detected {}",
+            gpu.architecture
+        );
+        return (Status::Fail, message);
+    }
+    if gpu.availability.starts_with("available (no HIP device") {
+        // HIP enumerates devices, but none is this card.
+        (Status::Warn, format!("{NAME} is {}", gpu.availability))
+    } else if gpu.hip_device_index > 0 {
+        let index = gpu.hip_device_index;
+        let message = format!(
+            "{NAME} is HIP device {index}; inference uses device 0, run with \
+             ROCR_VISIBLE_DEVICES={index}"
+        );
+        (Status::Warn, message)
+    } else {
+        (Status::Pass, NAME.into())
+    }
+}
+
 /// `gufo probe`, after gufo-cli parsed its command line.
 pub fn run_probe() -> ExitCode {
     println!("Hello, Strix Halo!");
@@ -384,6 +406,46 @@ mod tests {
         // Exact ties round to even as printf does.
         assert_eq!(format_gib((1 << 30) / 4), "0.2");
         assert_eq!(format_gib(3 * (1 << 30) / 4), "0.8");
+    }
+
+    /// The Strix Halo card passes on HIP device 0 and warns when HIP numbers
+    /// it otherwise or not at all; any other part fails (Gufo #682).
+    #[test]
+    fn the_gpu_check_names_the_hip_device() {
+        let mut gpu = inventory::SystemInventory::default().gpu;
+        gpu.architecture = "gfx1151".into();
+        gpu.availability = "available".into();
+        gpu.hip_device_index = 0;
+        let name = "AMD Strix Halo GPU (gfx1151, Radeon 8060S/8050S)";
+        assert_eq!(gpu_verdict(&gpu), (Status::Pass, name.into()));
+        gpu.hip_device_index = 1;
+        assert_eq!(
+            gpu_verdict(&gpu),
+            (
+                Status::Warn,
+                format!(
+                    "{name} is HIP device 1; inference uses device 0, run with \
+                     ROCR_VISIBLE_DEVICES=1"
+                )
+            )
+        );
+        gpu.hip_device_index = -1;
+        gpu.availability = "available (no HIP device matches the RDNA 3.5 card 0000:c5:00.0; \
+                            run with ROCR_VISIBLE_DEVICES=<index>)"
+            .into();
+        assert_eq!(gpu_verdict(&gpu), (Status::Warn, format!("{name} is {}", gpu.availability)));
+        for architecture in ["gfx1150", "1002:7480"] {
+            gpu.architecture = architecture.into();
+            assert_eq!(
+                gpu_verdict(&gpu),
+                (
+                    Status::Fail,
+                    format!(
+                        "Unsupported GPU architecture: expected gfx1151, detected {architecture}"
+                    )
+                )
+            );
+        }
     }
 
     #[test]

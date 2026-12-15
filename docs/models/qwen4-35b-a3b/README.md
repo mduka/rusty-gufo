@@ -53,9 +53,8 @@ DFLASH=models/qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf
   --sessions 2 --context 32768
 ```
 
-`gufo bench`, `gufo prompt` and `gufo chat` take the head from
-`--mtp-model`: pass the first shard to use the model's own, or the separate
-file.
+`gufo bench`, `gufo prompt` and `gufo chat` draft from the model's own head
+too when `--mtp-model` is omitted; `--mtp-model` names a separate file.
 
 | Mode | Options | What happens |
 | --- | --- | --- |

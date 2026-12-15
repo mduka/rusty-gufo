@@ -109,6 +109,7 @@ unsafe extern "C" {
     pub fn hipGetErrorString(error: HipError) -> *const c_char;
     pub fn hipGetErrorName(error: HipError) -> *const c_char;
     pub fn hipGetDeviceCount(count: *mut i32) -> HipError;
+    pub fn hipDeviceGetPCIBusId(pci_bus_id: *mut c_char, len: i32, device: i32) -> HipError;
     pub fn hipRuntimeGetVersion(version: *mut i32) -> HipError;
     pub fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> HipError;
     pub fn hipGetFuncBySymbol(function: *mut HipFunction, symbol: *const c_void) -> HipError;

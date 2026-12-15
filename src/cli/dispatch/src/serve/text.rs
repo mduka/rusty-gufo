@@ -2,6 +2,7 @@
 
 use super::{Command, Outcome, ServedNames, parse_modality};
 use crate::draft::MTP_MODEL_HELP;
+use crate::lora::{Lora, LoraOptions};
 use crate::parser::{self, Kind, Parsed, Parser};
 use crate::provider::Declared;
 use crate::sampling::{Sampling, SamplingOptions};
@@ -12,6 +13,7 @@ use crate::sampling::{Sampling, SamplingOptions};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
     pub model: Vec<u8>,
+    pub lora: Lora,
     pub vision_model_path: Vec<u8>,
     pub served_model_names: Vec<Vec<u8>>,
     pub max_context: Option<u64>,
@@ -56,6 +58,7 @@ replies to PATH as JSON Lines; the file holds client content";
 pub(crate) struct Options {
     parser: Parser,
     model: usize,
+    lora: LoraOptions,
     mmproj: usize,
     names: usize,
     context: usize,
@@ -343,11 +346,13 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
             Kind::Flag,
         );
         let trace = add(b"", b"--trace", b"PATH", TRACE_HELP, b"Logging", Kind::Bytes);
+        let lora = LoraOptions::register(&mut add);
         // rusty-gufo: the `serve llm` options only rusty-gufo has.
         let rusty_gufo = crate::rusty_gufo::LlmOptions::register(&mut add);
         Self {
             parser,
             model,
+            lora,
             mmproj,
             names,
             context,
@@ -398,10 +403,11 @@ fn check_cache_ram(value: &[u8]) -> Result<(), Vec<u8>> {
 }
 
 impl Options {
-    fn config(&self, parsed: &Parsed, names: Vec<Vec<u8>>) -> Config {
+    fn config(&self, parsed: &Parsed, names: Vec<Vec<u8>>, lora: Lora) -> Config {
         let bytes = |index| parsed.bytes(index).unwrap_or_default();
         Config {
             model: bytes(self.model),
+            lora: self.lora.finish(parsed, lora),
             vision_model_path: bytes(self.mmproj),
             served_model_names: names,
             max_context: parsed.unsigned(self.context),
@@ -446,6 +452,7 @@ pub(crate) fn parse(
     float: &dyn Fn(&[u8]) -> Option<f32>,
 ) -> Outcome<Config> {
     let mut options = Options::new(b"llm");
+    let mut lora = Lora::default();
     let mut names = ServedNames::default();
     let (names_index, cache_ram_index) = (options.names, options.cache_ram);
     let parsed = parse_modality(
@@ -454,7 +461,8 @@ pub(crate) fn parse(
         declared,
         args,
         float,
-        &mut |index, _, value| {
+        &mut |index, name, value| {
+            options.lora.read(&mut lora, index, name, value)?;
             if index == names_index {
                 names.add(value)
             } else if index == cache_ram_index {
@@ -465,7 +473,7 @@ pub(crate) fn parse(
         },
     )?;
     Ok(parsed.map(|(server, tokens, parsed)| {
-        let config = options.config(&parsed, names.0);
+        let config = options.config(&parsed, names.0, lora);
         (server, tokens, config)
     }))
 }

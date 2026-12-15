@@ -31,7 +31,9 @@ fn command(program: &[u8]) -> Command {
     );
     let mut command = Command::new("gufo")
         .bin_name(program)
-        .about("Fast LLM & DiT video inference engine for AMD Strix Halo (gfx1151).")
+        // rusty-gufo: this build carries gfx1151 code objects only (Gufo
+        // #682's gfx1150 target is not built).
+        .about("Fast LLM & DiT video inference engine for AMD RDNA 3.5 APUs (gfx1151 Strix Halo).")
         .after_help(after)
         .no_binary_name(true)
         .disable_help_flag(true)

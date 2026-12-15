@@ -379,6 +379,8 @@ impl HttpServer {
             "/v1/messages/count_tokens",
             Arc::new(move |request, backend| anthropic_count_tokens(request, backend, semantics)),
         );
+        self.add_fn("GET", "/lora-adapters", lora_adapters);
+        self.add_fn("POST", "/lora-adapters", replace_lora_adapters);
         // llama-server
         self.add_fn("POST", "/v1/rerank", not_implemented);
         self.add_fn("POST", "/v1/reranking", not_implemented);

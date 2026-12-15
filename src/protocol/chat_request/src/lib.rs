@@ -41,6 +41,7 @@ pub struct Defaults {
     pub reasoning: Reasoning,
     pub tool_names: Vec<Vec<u8>>,
     pub tool_choice: ToolChoice,
+    pub lora_count: usize,
 }
 
 impl Default for Defaults {
@@ -50,6 +51,7 @@ impl Default for Defaults {
             reasoning: Reasoning::default(),
             tool_names: Vec::new(),
             tool_choice: ToolChoice::Auto,
+            lora_count: 0,
         }
     }
 }
@@ -77,6 +79,7 @@ pub enum Api {
     ResponseControls,
     ResponseItem,
     AnthropicTools,
+    Lora,
 }
 
 /// Decodes `body` as `api` reads it; the draft is complete only on success.
@@ -103,6 +106,11 @@ pub fn decode(
         Api::ResponseItem => {
             let mut draft = fragment()?;
             responses::decode_item(body, &mut draft, host).map(|()| draft)
+        }
+        Api::Lora => {
+            let mut draft = fragment()?;
+            draft.read_lora(&chat::parse_body(body)?, defaults.lora_count)?;
+            Ok(draft)
         }
         Api::AnthropicTools => {
             let mut draft = fragment()?;

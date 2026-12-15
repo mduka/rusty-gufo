@@ -44,6 +44,16 @@ fn make_service(
     capabilities: ImageCapabilities,
     loras: ImageLoraOptions,
 ) -> ImageService {
+    tuned_service(recorder, capabilities, loras, 0)
+}
+
+/// [`make_service`] with `--steps-default`.
+fn tuned_service(
+    recorder: &Arc<Mutex<Recorder>>,
+    capabilities: ImageCapabilities,
+    loras: ImageLoraOptions,
+    steps_default: i32,
+) -> ImageService {
     let recorder = Arc::clone(recorder);
     model(move |request, _| {
         let mut recorder = recorder.lock().expect("recorder");
@@ -66,6 +76,7 @@ fn make_service(
         model_id: "Qwen-Image-2.1".into(),
         model_aliases: vec!["qwen-image".into()],
         loras,
+        steps_default,
     })
     .expect("service")
 }
@@ -342,6 +353,21 @@ fn img2img() {
             && info.find("steps").expect("steps").is_null(),
         "img2img info"
     );
+    // --steps-default is forwarded and reported below full strength.
+    let tuned_recorder: Arc<Mutex<Recorder>> = Arc::default();
+    let tuned = tuned_service(&tuned_recorder, ALL, ImageLoraOptions::default(), 20);
+    let tuned_response = post(
+        &tuned,
+        "img2img",
+        &format!(r#"{{"prompt":"p","init_images":["{init}"],"denoising_strength":0.5}}"#),
+    );
+    assert!(
+        tuned_response.status == 200 && last(&tuned_recorder).steps == 20,
+        "{}",
+        text(&tuned_response)
+    );
+    let tuned_info = json::parse_str(&body(&tuned_response).member_str("info", "")).expect("info");
+    assert_eq!(tuned_info.member_double("steps", 0.0), 20.0, "default steps in info");
     assert!(
         info.find("infotexts").expect("infotexts").items()[0]
             .str()

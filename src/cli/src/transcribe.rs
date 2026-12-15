@@ -16,6 +16,7 @@ use gufo_core::json::Value;
 use gufo_ext_asr::{AsrModel, LiveTranscriber, TranscriptionRequest, TranscriptionTimings};
 use gufo_nemotron_asr::asr::NemotronAsr;
 use gufo_qwen3_asr::asr::Qwen3Asr;
+use gufo_serve::transcription_audio::decode_transcription_audio;
 
 use crate::exit::ExitCode;
 use crate::host::{path, text};
@@ -144,14 +145,16 @@ fn mono(samples: &[f32], channels: u32) -> Vec<f32> {
 
 /// Live transcription of a recording fed as a microphone would deliver it,
 /// as fast as the model decodes (`RunLiveTranscription`). A piece's time is
-/// the delay it adds after its audio arrives.
+/// the delay it adds after its audio arrives. The recording is decoded with
+/// the transcription limits and containers, as offline transcription
+/// decodes it (Gufo #1890).
 fn run_live(
     live: &dyn LiveTranscriber,
     wav: &[u8],
     format: &str,
     interrupted: &AtomicBool,
 ) -> ExitCode {
-    let decoded = match gufo_serve::wav::decode_wav(wav) {
+    let decoded = match decode_transcription_audio(wav, &mut || false) {
         Ok(decoded) => decoded,
         Err(error) => {
             eprintln!("Error: {error}");

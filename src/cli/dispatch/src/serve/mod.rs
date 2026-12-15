@@ -7,6 +7,7 @@
 pub mod decision;
 pub mod embedding;
 pub mod image;
+pub mod media;
 pub mod rerank;
 pub mod speech;
 pub mod text;
@@ -42,6 +43,7 @@ pub enum Modality {
     Embedding(embedding::Config),
     Decision(decision::Config),
     Rerank(rerank::Config),
+    Media(media::Config),
 }
 
 /// The parsed `gufo serve` command line (`GufoCliServeRequest`).
@@ -60,8 +62,19 @@ const LOG_LEVEL_HELP: &[u8] = b"Log verbosity: error, warn, info or debug (defau
 const VERBOSE_HELP: &[u8] = b"Shorthand for --log-level=debug";
 
 /// The modalities `gufo serve` takes as a subcommand.
-const MODALITIES: &[&[u8]] =
-    &[b"llm", b"video", b"tts", b"asr", b"image", b"embedding", b"decision", b"rerank"];
+const MODALITIES: &[&[u8]] = &[
+    b"llm",
+    b"video",
+    b"tts",
+    b"asr",
+    b"image",
+    b"embedding",
+    b"decision",
+    b"rerank",
+    b"audio-generation",
+    b"frame-postprocess",
+    b"object-generation",
+];
 
 /// Indices of the server options in a parser.
 pub(crate) struct ServerOptions {
@@ -223,6 +236,9 @@ fn print_help(host: &impl Host, topic: &[u8]) {
         b"embedding" => modality_help::<embedding::Options>(host, topic, false),
         b"decision" => modality_help::<decision::Options>(host, topic, false),
         b"rerank" => modality_help::<rerank::Options>(host, topic, false),
+        b"audio-generation" | b"frame-postprocess" | b"object-generation" => {
+            modality_help::<media::Options>(host, topic, false)
+        }
         _ => overview(),
     };
     print(&text);
@@ -240,8 +256,9 @@ fn modality_help<C: Command>(host: &impl Host, topic: &[u8], sessions: bool) -> 
 }
 
 /// The modalities, for the overview: name and description.
-// rusty-gufo: the modalities this build serves; `decision` is
-// not ported, so the binary refuses it.
+// rusty-gufo: the modalities this build serves; `decision` and the
+// experimental media modalities (`audio-generation`, `frame-postprocess`,
+// `object-generation`) are not ported, so the binary refuses them.
 const MODALITY_HELP: &[(&str, &str)] = &[
     ("llm", "Serve text LLM endpoints (/v1/chat/completions, /v1/completions) [default]"),
     ("video", "Serve MiniMax H3 video generation endpoint (/v1/video/generations)"),
@@ -310,6 +327,7 @@ fn run_with(host: &impl Host, registry: &Registry, args: &[&[u8]]) -> i32 {
     }
 
     let run = |request: Request| {
+        host.print_banner(&[]);
         let (code, print_usage) = host.run_server(registry, &request);
         if print_usage {
             print_help(host, subcommand);
@@ -374,6 +392,10 @@ fn run_with(host: &impl Host, registry: &Registry, args: &[&[u8]]) -> i32 {
                     .map(|parsed| parsed.map(|(s, t, c)| (s, t, Modality::Embedding(c)))),
                 b"decision" => decision::parse(&sub_args, &declared(subcommand), &float)
                     .map(|parsed| parsed.map(|(s, t, c)| (s, t, Modality::Decision(c)))),
+                b"audio-generation" | b"frame-postprocess" | b"object-generation" => {
+                    media::parse(subcommand, &sub_args, &declared(subcommand), &float)
+                        .map(|parsed| parsed.map(|(s, t, c)| (s, t, Modality::Media(c))))
+                }
                 _ => rerank::parse(&sub_args, &declared(subcommand), &float)
                     .map(|parsed| parsed.map(|(s, t, c)| (s, t, Modality::Rerank(c)))),
             };

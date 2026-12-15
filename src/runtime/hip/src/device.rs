@@ -139,6 +139,18 @@ pub fn device_properties(device: i32) -> Result<DeviceProperties, HipError> {
     })
 }
 
+/// The PCI address of `device`, e.g. `0000:c5:00.0`
+/// (`hipDeviceGetPCIBusId`).
+pub fn device_pci_bus_id(device: i32) -> Result<String, HipError> {
+    let mut bus_id = [0 as std::ffi::c_char; 32];
+    // SAFETY: the buffer holds `len` bytes, which HIP NUL-terminates.
+    let status =
+        unsafe { sys::hipDeviceGetPCIBusId(bus_id.as_mut_ptr(), bus_id.len() as i32, device) };
+    check(status, "hipDeviceGetPCIBusId")?;
+    // SAFETY: HIP wrote a NUL-terminated string into the zeroed buffer.
+    Ok(unsafe { CStr::from_ptr(bus_id.as_ptr()) }.to_string_lossy().into_owned())
+}
+
 /// `hipGetErrorString` of a HIP status code, e.g. "out of memory".
 pub fn error_string(code: i32) -> String {
     // SAFETY: hipGetErrorString returns a static NUL-terminated string for

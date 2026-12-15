@@ -20,6 +20,7 @@ mod sampling_options;
 mod serve;
 mod serve_cli;
 mod speculative;
+mod text_lora;
 mod transcribe;
 mod video;
 

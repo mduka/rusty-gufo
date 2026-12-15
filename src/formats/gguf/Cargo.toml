@@ -1,7 +1,7 @@
 [package]
 name = "gufo-gguf"
 version = "0.1.0"
-description = "GGUF headers (versions 2 and 3): version, typed metadata and tensor index under a descriptor budget (Gufo 0.41.0's src/formats/gguf: header.rs verbatim)"
+description = "GGUF headers (versions 2 and 3): version, typed metadata and tensor index under a descriptor budget (Gufo 0.42.0's src/formats/gguf: header.rs verbatim)"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

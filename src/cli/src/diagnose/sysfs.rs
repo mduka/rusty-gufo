@@ -296,7 +296,10 @@ impl LinuxSysfs {
                     if let Some(driver) = line.strip_prefix("DRIVER=") {
                         gpu.driver = driver.into();
                     } else if let Some(pci_id) = line.strip_prefix("PCI_ID=") {
-                        gpu.pci_id = pci_id.into();
+                        // amdgpu prints the IDs in upper case ("1002:150E"),
+                        // HIP and the PCI database in lower case: keep one
+                        // spelling so either compares (Gufo #682).
+                        gpu.pci_id = pci_id.to_ascii_lowercase();
                     } else if let Some(slot) = line.strip_prefix("PCI_SLOT_NAME=") {
                         gpu.pci_slot = slot.into();
                     }

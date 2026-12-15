@@ -9,9 +9,9 @@
     ],
     "serve": [
       {
-        "old": "  decision   Serve decision models (/v1/systemone)\n",
-        "new": "",
-        "reason": "Decision models are not ported: gufo serve decision parses as Gufo's and is refused (docs/development/PARITY.md, Not carried over)"
+        "old": "  llm                Serve text LLM endpoints (/v1/chat/completions, /v1/completions) [default]\n  video              Serve MiniMax H3 video generation endpoint (/v1/video/generations)\n  image              Serve Qwen-Image-2.1 (/v1/images/generations, /v1/images/edits)\n  tts                Serve Qwen3-TTS speech synthesis (/v1/audio/speech)\n  asr                Serve Qwen3-ASR transcription (/v1/audio/transcriptions)\n  embedding          Serve EmbeddingGemma 2 text, image and audio embeddings (/v1/embeddings)\n  decision           Serve decision models (/v1/systemone)\n  rerank             Serve reranking models (/v1/rerank, /v1/reranking, /rerank)\n  audio-generation   Serve music and sound effects (experimental: /v1/audio/music)\n  frame-postprocess  Serve upscaling and frame interpolation (experimental)\n  object-generation  Serve 3D object generation (experimental: /v1/3d/generations)\n",
+        "new": "  llm        Serve text LLM endpoints (/v1/chat/completions, /v1/completions) [default]\n  video      Serve MiniMax H3 video generation endpoint (/v1/video/generations)\n  image      Serve Qwen-Image-2.1 (/v1/images/generations, /v1/images/edits)\n  tts        Serve Qwen3-TTS speech synthesis (/v1/audio/speech)\n  asr        Serve Qwen3-ASR transcription (/v1/audio/transcriptions)\n  embedding  Serve EmbeddingGemma 2 text, image and audio embeddings (/v1/embeddings)\n  rerank     Serve reranking models (/v1/rerank, /v1/reranking, /rerank)\n",
+        "reason": "Decision models and Gufo's experimental media capabilities (audio-generation, frame-postprocess, object-generation) are not ported: their gufo serve commands parse as Gufo's and are refused, and the overview lists only the modalities this build serves, so its name column stays as wide as embedding (docs/development/PARITY.md, Not carried over)"
       },
       {
         "old": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n",
@@ -84,6 +84,27 @@
       }
     ],
     "serve-rerank": [
+      {
+        "old": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n",
+        "new": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n      --api-key <KEY>          Require Bearer or X-Api-Key authorization outside health routes\n      --arbiter <HOST:PORT>    Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N>  Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n",
+        "reason": "rusty-gufo's server options --api-key, --arbiter and --sse-ping-interval, accepted on either side of the modality (docs/development/PARITY.md, Only in rusty-gufo)"
+      }
+    ],
+    "serve-audio-generation": [
+      {
+        "old": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n",
+        "new": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n      --api-key <KEY>          Require Bearer or X-Api-Key authorization outside health routes\n      --arbiter <HOST:PORT>    Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N>  Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n",
+        "reason": "rusty-gufo's server options --api-key, --arbiter and --sse-ping-interval, accepted on either side of the modality (docs/development/PARITY.md, Only in rusty-gufo)"
+      }
+    ],
+    "serve-frame-postprocess": [
+      {
+        "old": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n",
+        "new": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n      --api-key <KEY>          Require Bearer or X-Api-Key authorization outside health routes\n      --arbiter <HOST:PORT>    Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N>  Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n",
+        "reason": "rusty-gufo's server options --api-key, --arbiter and --sse-ping-interval, accepted on either side of the modality (docs/development/PARITY.md, Only in rusty-gufo)"
+      }
+    ],
+    "serve-object-generation": [
       {
         "old": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n",
         "new": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n      --api-key <KEY>          Require Bearer or X-Api-Key authorization outside health routes\n      --arbiter <HOST:PORT>    Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N>  Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n",
